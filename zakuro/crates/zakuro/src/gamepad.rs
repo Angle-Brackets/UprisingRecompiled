@@ -3,12 +3,30 @@
 use gilrs::{Axis, Button, EventType, Gamepad, Gilrs};
 use zakuro_core::services::hid::{InputState, PadState};
 
-use crate::gyro::GyroDelta;
+use crate::gyro::{GyroDelta, HidButtons, HidGamepadState};
 use crate::input::{
     AimContribution, MOUSE_AIM, MOUSE_AIM_RECENTER, MOUSE_LOOK, MOUSE_LOOK_CENTER,
     MOUSE_LOOK_HOLD, MOUSE_LOOK_RECENTER, MOUSE_RETICLE_CENTER,
 };
 use crate::settings::{ButtonLabels, PadButtons, SprintMode};
+
+/// On Windows, `gilrs` WGI `RawGameController` drops wired DualSense input and misreads
+/// Switch Pro / 8BitDo Switch-mode `0x30` full-mode stick packets. Native HID gamepad decoding
+/// in `gyro.rs` handles DualSense, DualShock 4, and Switch Pro / 8BitDo Switch mode directly
+/// while keeping Linux (`evdev`) and macOS untouched (overridable via `ZAKURO_HID_GAMEPAD=1/0`).
+fn default_use_hid_gamepad() -> bool {
+    match std::env::var("ZAKURO_HID_GAMEPAD").ok().as_deref() {
+        Some("1" | "true" | "yes") => true,
+        Some("0" | "false" | "no") => false,
+        _ => cfg!(target_os = "windows"),
+    }
+}
+
+#[inline]
+fn matches_hid_vid_pid(pad_vid: Option<u16>, pad_pid: Option<u16>, hid: Option<&HidGamepadState>) -> bool {
+    let Some(h) = hid else { return false };
+    pad_vid == Some(h.vid) && pad_pid == Some(h.pid)
+}
 
 /// Analog trigger press threshold so digital and analog triggers behave identically.
 const TRIGGER_THRESHOLD: f32 = 0.40;
@@ -128,9 +146,19 @@ pub fn detect_button_style(name: &str) -> ButtonLabels {
 }
 
 pub struct Gamepads {
-    /// none when the system could not be asked for controllers.
+    /// none when not yet initialized or the system could not be asked for controllers.
     gilrs: Option<Gilrs>,
+    /// true once `Gilrs::new()` has been attempted (deferred on desktop until the window exists
+    /// so Windows WGI attaches cleanly to the live HWND).
+    gilrs_initialized: bool,
     gyro: Option<crate::gyro::GyroReader>,
+    /// true on Windows (or `ZAKURO_HID_GAMEPAD=1`) to read DualSense / DS4 / Switch Pro /
+    /// 8BitDo Switch-mode buttons & sticks directly from native HID reports.
+    use_hid_gamepad: bool,
+    /// Previous frame's native HID button bitmask for rising-edge detection in `poll()`.
+    hid_prev_buttons: HidButtons,
+    #[cfg(test)]
+    test_hid_state: Option<HidGamepadState>,
     buttons: PadButtons,
     deadzone: f32,
     /// whether a controller has been touched/used (buttons or sticks past deadzone).
@@ -159,13 +187,25 @@ pub struct Gamepads {
 }
 
 impl Gamepads {
+    /// Creates `Gamepads` and immediately initializes `gilrs`.
+    #[cfg(test)]
     pub fn new(buttons: PadButtons) -> Gamepads {
-        let gilrs = Gilrs::new()
-            .inspect_err(|error| log::warn!("controllers are not available, {error}"))
-            .ok();
+        let mut pads = Self::new_deferred(buttons);
+        pads.ensure_initialized();
+        pads
+    }
+
+    /// Creates `Gamepads` without initializing `gilrs` yet; call [`Self::ensure_initialized`]
+    /// right after the application window is created so Windows WGI attaches to the active HWND.
+    pub fn new_deferred(buttons: PadButtons) -> Gamepads {
         Gamepads {
-            gilrs,
+            gilrs: None,
+            gilrs_initialized: false,
             gyro: None,
+            use_hid_gamepad: default_use_hid_gamepad(),
+            hid_prev_buttons: HidButtons::default(),
+            #[cfg(test)]
+            test_hid_state: None,
             buttons,
             deadzone: DEFAULT_DEADZONE,
             active: false,
@@ -187,6 +227,36 @@ impl Gamepads {
             vehicle_tap: None,
             suppress_until_released: Vec::new(),
         }
+    }
+
+    /// Initializes `gilrs` once (idempotent). Safe to call right after creating the window.
+    pub fn ensure_initialized(&mut self) {
+        if self.gilrs_initialized {
+            return;
+        }
+        self.gilrs_initialized = true;
+        self.gilrs = Gilrs::new()
+            .inspect_err(|error| log::warn!("controllers are not available, {error}"))
+            .ok();
+    }
+
+    /// Returns the active native HID gamepad snapshot when native HID gamepad mode is enabled
+    /// (Windows by default; always `None` on Linux unless `ZAKURO_HID_GAMEPAD=1`).
+    fn active_hid_gamepad(&self) -> Option<HidGamepadState> {
+        if !self.use_hid_gamepad {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some(state) = &self.test_hid_state {
+            return Some(state.clone());
+        }
+        self.gyro.as_ref().and_then(|g| g.gamepad_state())
+    }
+
+    /// True if `pad` is the WGI duplicate of an already-decoded native HID controller
+    /// (prevents double-firing and filters out Windows WGI's garbled Switch Pro `0x30` reading).
+    fn is_shadowed_by_hid(pad: Gamepad<'_>, hid: Option<&HidGamepadState>) -> bool {
+        matches_hid_vid_pid(pad.vendor_id(), pad.product_id(), hid)
     }
 
     /// Starts the background HID gyro reader for DualSense / DualShock 4 / Switch Pro / Steam Deck.
@@ -227,28 +297,33 @@ impl Gamepads {
     /// Live connected controller info, gyro availability, and stick deflections for the settings UI.
     pub fn snapshot(&self) -> GamepadSnapshot {
         let gyro_device = self.gyro.as_ref().and_then(|g| g.active_device());
-        let Some(gilrs) = &self.gilrs else {
-            return GamepadSnapshot { detected_style: ButtonLabels::Generic, gyro_device, ..Default::default() };
-        };
+        let hid = self.active_hid_gamepad();
         let mut connected = Vec::new();
         let mut left_stick = (0.0f32, 0.0f32);
         let mut right_stick = (0.0f32, 0.0f32);
-        for (_, pad) in gilrs.gamepads() {
-            if !pad.is_connected() {
-                continue;
-            }
-            let lower = pad.name().to_ascii_lowercase();
-            if lower.contains("system control") || lower.contains("consumer control") {
-                continue;
-            }
-            connected.push(pad.name().to_owned());
-            let (lx, ly) = (pad.value(Axis::LeftStickX).clamp(-1.0, 1.0), pad.value(Axis::LeftStickY).clamp(-1.0, 1.0));
-            if lx.hypot(ly) > left_stick.0.hypot(left_stick.1) {
-                left_stick = (lx, ly);
-            }
-            let (rx, ry) = (pad.value(Axis::RightStickX).clamp(-1.0, 1.0), pad.value(Axis::RightStickY).clamp(-1.0, 1.0));
-            if rx.hypot(ry) > right_stick.0.hypot(right_stick.1) {
-                right_stick = (rx, ry);
+        if let Some(h) = &hid {
+            connected.push(h.name.clone());
+            left_stick = (h.left_stick.0.clamp(-1.0, 1.0), h.left_stick.1.clamp(-1.0, 1.0));
+            right_stick = (h.right_stick.0.clamp(-1.0, 1.0), h.right_stick.1.clamp(-1.0, 1.0));
+        }
+        if let Some(gilrs) = &self.gilrs {
+            for (_, pad) in gilrs.gamepads() {
+                if !pad.is_connected() || Self::is_shadowed_by_hid(pad, hid.as_ref()) {
+                    continue;
+                }
+                let lower = pad.name().to_ascii_lowercase();
+                if lower.contains("system control") || lower.contains("consumer control") {
+                    continue;
+                }
+                connected.push(pad.name().to_owned());
+                let (lx, ly) = (pad.value(Axis::LeftStickX).clamp(-1.0, 1.0), pad.value(Axis::LeftStickY).clamp(-1.0, 1.0));
+                if lx.hypot(ly) > left_stick.0.hypot(left_stick.1) {
+                    left_stick = (lx, ly);
+                }
+                let (rx, ry) = (pad.value(Axis::RightStickX).clamp(-1.0, 1.0), pad.value(Axis::RightStickY).clamp(-1.0, 1.0));
+                if rx.hypot(ry) > right_stick.0.hypot(right_stick.1) {
+                    right_stick = (rx, ry);
+                }
             }
         }
         let detected_style = connected
@@ -263,10 +338,22 @@ impl Gamepads {
     /// buttons pressed meanwhile (including analog trigger pulls past threshold).
     pub fn poll(&mut self) -> Vec<Button> {
         let mut pressed = Vec::new();
+        let hid = self.active_hid_gamepad();
+        if let Some(h) = &hid {
+            let rising = h.buttons.rising_edges(self.hid_prev_buttons);
+            self.hid_prev_buttons = h.buttons;
+            if !rising.is_empty() {
+                self.active = true;
+                pressed.extend(rising);
+            }
+        } else {
+            self.hid_prev_buttons = HidButtons::default();
+        }
         let Some(gilrs) = &mut self.gilrs else { return pressed };
         while let Some(event) = gilrs.next_event() {
+            let shadowed = Self::is_shadowed_by_hid(gilrs.gamepad(event.id), hid.as_ref());
             match event.event {
-                EventType::ButtonPressed(button, _) => {
+                EventType::ButtonPressed(button, _) if !shadowed => {
                     if button != Button::Unknown {
                         self.active = true;
                         if button == Button::LeftTrigger2 {
@@ -274,17 +361,21 @@ impl Gamepads {
                         } else if button == Button::RightTrigger2 {
                             self.rt_analog_held = true;
                         }
-                        pressed.push(button);
+                        if !pressed.contains(&button) {
+                            pressed.push(button);
+                        }
                     }
                 }
-                EventType::ButtonReleased(button, _) => {
+                EventType::ButtonReleased(button, _) if !shadowed => {
                     if button == Button::LeftTrigger2 {
                         self.lt_analog_held = false;
                     } else if button == Button::RightTrigger2 {
                         self.rt_analog_held = false;
                     }
                 }
-                EventType::ButtonChanged(button @ (Button::LeftTrigger2 | Button::RightTrigger2), val, _) => {
+                EventType::ButtonChanged(button @ (Button::LeftTrigger2 | Button::RightTrigger2), val, _)
+                    if !shadowed =>
+                {
                     let held = if button == Button::LeftTrigger2 {
                         &mut self.lt_analog_held
                     } else {
@@ -293,7 +384,9 @@ impl Gamepads {
                     if val >= TRIGGER_THRESHOLD && !*held {
                         *held = true;
                         self.active = true;
-                        pressed.push(button);
+                        if !pressed.contains(&button) {
+                            pressed.push(button);
+                        }
                     } else if val < TRIGGER_THRESHOLD * 0.6 {
                         *held = false;
                     }
@@ -313,47 +406,62 @@ impl Gamepads {
         if button == Button::Unknown {
             return false;
         }
-        self.gilrs.as_ref().is_some_and(|gilrs| gilrs.gamepads().any(|(_, pad)| holding_on(pad, button)))
+        let hid = self.active_hid_gamepad();
+        if hid.as_ref().is_some_and(|h| h.buttons.contains(button)) {
+            return true;
+        }
+        self.gilrs.as_ref().is_some_and(|gilrs| {
+            gilrs
+                .gamepads()
+                .any(|(_, pad)| !Self::is_shadowed_by_hid(pad, hid.as_ref()) && holding_on(pad, button))
+        })
     }
 
     /// Reads combined D-pad + Left Stick menu navigation directions `(up, down, left, right)`
     /// without disturbing gameplay input state.
     pub fn nav_directions(&self) -> (bool, bool, bool, bool) {
-        let Some(gilrs) = &self.gilrs else {
-            return (false, false, false, false);
-        };
+        let hid = self.active_hid_gamepad();
         let mut up = false;
         let mut down = false;
         let mut left = false;
         let mut right = false;
         let mut stick = (0.0f32, 0.0f32);
-        for (_, pad) in gilrs.gamepads() {
-            if !pad.is_connected() {
-                continue;
-            }
-            let lower = pad.name().to_ascii_lowercase();
-            if lower.contains("system control") || lower.contains("consumer control") {
-                continue;
-            }
-            up |= holding_on(pad, Button::DPadUp)
-                || holding_on(pad, self.buttons.up)
-                || pad.value(Axis::DPadY) > 0.5;
-            down |= holding_on(pad, Button::DPadDown)
-                || holding_on(pad, self.buttons.down)
-                || pad.value(Axis::DPadY) < -0.5;
-            left |= holding_on(pad, Button::DPadLeft)
-                || holding_on(pad, self.buttons.left)
-                || pad.value(Axis::DPadX) < -0.5;
-            right |= holding_on(pad, Button::DPadRight)
-                || holding_on(pad, self.buttons.right)
-                || pad.value(Axis::DPadX) > 0.5;
+        if let Some(h) = &hid {
+            up |= h.buttons.contains(Button::DPadUp) || h.buttons.contains(self.buttons.up);
+            down |= h.buttons.contains(Button::DPadDown) || h.buttons.contains(self.buttons.down);
+            left |= h.buttons.contains(Button::DPadLeft) || h.buttons.contains(self.buttons.left);
+            right |= h.buttons.contains(Button::DPadRight) || h.buttons.contains(self.buttons.right);
+            stick = (h.left_stick.0.clamp(-1.0, 1.0), h.left_stick.1.clamp(-1.0, 1.0));
+        }
+        if let Some(gilrs) = &self.gilrs {
+            for (_, pad) in gilrs.gamepads() {
+                if !pad.is_connected() || Self::is_shadowed_by_hid(pad, hid.as_ref()) {
+                    continue;
+                }
+                let lower = pad.name().to_ascii_lowercase();
+                if lower.contains("system control") || lower.contains("consumer control") {
+                    continue;
+                }
+                up |= holding_on(pad, Button::DPadUp)
+                    || holding_on(pad, self.buttons.up)
+                    || pad.value(Axis::DPadY) > 0.5;
+                down |= holding_on(pad, Button::DPadDown)
+                    || holding_on(pad, self.buttons.down)
+                    || pad.value(Axis::DPadY) < -0.5;
+                left |= holding_on(pad, Button::DPadLeft)
+                    || holding_on(pad, self.buttons.left)
+                    || pad.value(Axis::DPadX) < -0.5;
+                right |= holding_on(pad, Button::DPadRight)
+                    || holding_on(pad, self.buttons.right)
+                    || pad.value(Axis::DPadX) > 0.5;
 
-            let (lx, ly) = (
-                pad.value(Axis::LeftStickX).clamp(-1.0, 1.0),
-                pad.value(Axis::LeftStickY).clamp(-1.0, 1.0),
-            );
-            if lx.hypot(ly) > stick.0.hypot(stick.1) {
-                stick = (lx, ly);
+                let (lx, ly) = (
+                    pad.value(Axis::LeftStickX).clamp(-1.0, 1.0),
+                    pad.value(Axis::LeftStickY).clamp(-1.0, 1.0),
+                );
+                if lx.hypot(ly) > stick.0.hypot(stick.1) {
+                    stick = (lx, ly);
+                }
             }
         }
         crate::pad_nav::stick_and_dpad_to_dirs((up, down, left, right), stick)
@@ -401,8 +509,18 @@ impl Gamepads {
 
     /// raw left-stick axes `(x, y)` (up positive) from the first deflected controller.
     pub fn left_stick(&self, deadzone: f32) -> (f32, f32) {
+        let hid = self.active_hid_gamepad();
+        if let Some(h) = &hid {
+            let (x, y) = h.left_stick;
+            if x.hypot(y) > deadzone {
+                return (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0));
+            }
+        }
         let Some(gilrs) = &self.gilrs else { return (0.0, 0.0) };
         for (_, pad) in gilrs.gamepads() {
+            if Self::is_shadowed_by_hid(pad, hid.as_ref()) {
+                continue;
+            }
             let (x, y) = (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY));
             if x.hypot(y) > deadzone {
                 return (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0));
@@ -413,8 +531,18 @@ impl Gamepads {
 
     /// raw right-stick axes `(x, y)` (up positive) from the first deflected controller.
     pub fn right_stick(&self, deadzone: f32) -> (f32, f32) {
+        let hid = self.active_hid_gamepad();
+        if let Some(h) = &hid {
+            let (x, y) = h.right_stick;
+            if x.hypot(y) > deadzone {
+                return (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0));
+            }
+        }
         let Some(gilrs) = &self.gilrs else { return (0.0, 0.0) };
         for (_, pad) in gilrs.gamepads() {
+            if Self::is_shadowed_by_hid(pad, hid.as_ref()) {
+                continue;
+            }
             let (x, y) = (pad.value(Axis::RightStickX), pad.value(Axis::RightStickY));
             if x.hypot(y) > deadzone {
                 return (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0));
@@ -619,9 +747,42 @@ impl Gamepads {
         suppress_select_button: bool,
         suppress_sprint_button: bool,
     ) -> InputState {
-        let Some(gilrs) = &self.gilrs else { return state };
         let dz = self.deadzone.max(0.05);
+        let hid = self.active_hid_gamepad();
+        if let Some(h) = &hid {
+            for (button, bound) in self.buttons.map() {
+                if suppress_select_button && bound == Button::Select {
+                    continue;
+                }
+                if suppress_sprint_button
+                    && self.buttons.sprint != Button::Unknown
+                    && bound == self.buttons.sprint
+                {
+                    continue;
+                }
+                if self.suppress_until_released.contains(&bound) {
+                    continue;
+                }
+                if h.buttons.contains(bound) {
+                    state.buttons.set(button, true);
+                }
+            }
+            let (lx, ly) = h.left_stick;
+            if lx.hypot(ly) > dz {
+                state.circle_x = lx.clamp(-1.0, 1.0);
+                state.circle_y = ly.clamp(-1.0, 1.0);
+            }
+            let (rx, ry) = h.right_stick;
+            if rx.hypot(ry) > dz {
+                state.c_stick_x = rx.clamp(-1.0, 1.0);
+                state.c_stick_y = ry.clamp(-1.0, 1.0);
+            }
+        }
+        let Some(gilrs) = &self.gilrs else { return state };
         for (_, pad) in gilrs.gamepads() {
+            if Self::is_shadowed_by_hid(pad, hid.as_ref()) {
+                continue;
+            }
             for (button, bound) in self.buttons.map() {
                 if suppress_select_button && bound == Button::Select {
                     continue;
@@ -916,5 +1077,107 @@ mod tests {
         );
         assert!(contrib.is_none(), "untouched idle controller must not drift KBM aim");
         assert!(!pads.is_active());
+    }
+
+    #[test]
+    fn windows_native_hid_gamepad_drives_dualsense_and_switch_pro_even_without_gilrs() {
+        let mut pads = Gamepads::new_deferred(PadButtons::default());
+        assert!(pads.gilrs.is_none(), "deferred init leaves gilrs uninitialized until window exists");
+        pads.use_hid_gamepad = true;
+
+        let mut btns = HidButtons::default();
+        btns.set(Button::RightTrigger2, true); // ZR -> fires L in KIU battle
+        btns.set(Button::South, true); // B / Cross
+        btns.set(Button::DPadUp, true);
+        let state = HidGamepadState {
+            vid: 0x054C,
+            pid: 0x0CE6,
+            name: "DualSense Wireless Controller".to_owned(),
+            buttons: btns,
+            left_stick: (0.90, 0.20),
+            right_stick: (-0.50, 0.60),
+        };
+        pads.test_hid_state = Some(state.clone());
+
+        // Snapshot exposes connected DualSense & live stick deflection with PlayStation style.
+        let snap = pads.snapshot();
+        assert_eq!(snap.connected, vec!["DualSense Wireless Controller"]);
+        assert_eq!(snap.detected_style, ButtonLabels::PlayStation);
+        assert!((snap.left_stick.0 - 0.90).abs() < 1e-4 && (snap.left_stick.1 - 0.20).abs() < 1e-4);
+
+        // First poll returns rising edges and activates the controller; second poll returns empty.
+        let pressed = pads.poll();
+        assert!(pressed.contains(&Button::RightTrigger2));
+        assert!(pressed.contains(&Button::South));
+        assert!(pressed.contains(&Button::DPadUp));
+        assert!(pads.is_active());
+        assert!(pads.poll().is_empty(), "held buttons must not re-fire rising edges");
+
+        // holding(), nav_directions(), left_stick(), right_stick(), apply_filtered() all work.
+        assert!(pads.holding(Button::RightTrigger2));
+        assert_eq!(pads.nav_directions(), (true, false, false, true)); // DPadUp + left stick right
+        assert_eq!(pads.left_stick(0.1), (0.90, 0.20));
+        assert_eq!(pads.right_stick(0.1), (-0.50, 0.60));
+
+        let mut input = pads.apply_filtered(InputState::default(), false, false);
+        assert!(input.buttons.contains(PadState::ZR));
+        assert!(input.buttons.contains(PadState::B));
+        assert!((input.circle_x - 0.90).abs() < 1e-4 && (input.circle_y - 0.20).abs() < 1e-4);
+
+        // KIU battle aim contribution converts ZR -> L fire and emits non-inverted right-stick aim.
+        let contrib = pads
+            .take_kiu_aim_contribution(kiu_common::GAME_ON_FOOT, PadAimSettings::default(), &mut input)
+            .expect("native HID DualSense should drive KIU battle aim");
+        assert!(input.buttons.contains(PadState::L));
+        assert!(contrib.dx < 0.0, "right_stick.x < 0 aims left");
+        assert!(contrib.dy < 0.0, "right_stick.y > 0 (up) pitches camera up (negative screen dy)");
+
+        // WGI shadowing matches exact VID/PID and leaves Xbox controllers untouched.
+        assert!(matches_hid_vid_pid(Some(0x054C), Some(0x0CE6), Some(&state)));
+        assert!(!matches_hid_vid_pid(Some(0x045E), Some(0x02EA), Some(&state)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_keeps_evdev_gilrs_by_default() {
+        let pads = Gamepads::new_deferred(PadButtons::default());
+        assert!(
+            !pads.use_hid_gamepad || std::env::var_os("ZAKURO_HID_GAMEPAD").is_some(),
+            "Linux must keep native evdev/gilrs gamepad input untouched by default"
+        );
+    }
+
+    #[test]
+    #[ignore = "live hardware probe requiring a connected Switch Pro / DualSense controller"]
+    fn live_hardware_controller_probe() {
+        // 1. Default Linux mode: evdev/gilrs + hidraw gyro
+        let mut pads = Gamepads::new_deferred(PadButtons::default());
+        pads.ensure_initialized();
+        pads.start_gyro();
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        let _ = pads.poll();
+        let linux_snap = pads.snapshot();
+        eprintln!("LINUX_DEFAULT_SNAP: {linux_snap:?}");
+        assert!(!linux_snap.connected.is_empty(), "expected connected controller on Linux");
+        assert!(linux_snap.gyro_device.is_some(), "expected gyro device on Linux");
+        assert!(linux_snap.left_stick.0.abs() < 0.15 && linux_snap.left_stick.1.abs() < 0.15);
+
+        // 2. Windows native HID mode on the exact same real hardware (verifies 0x30 parsing & WGI shadowing)
+        pads.use_hid_gamepad = true;
+        let _ = pads.poll();
+        let win_hid_snap = pads.snapshot();
+        eprintln!("WIN_HID_SNAP: {win_hid_snap:?}");
+        assert_eq!(win_hid_snap.connected.len(), 1, "HID mode must shadow duplicate gilrs entry");
+        assert!(win_hid_snap.gyro_device.is_some());
+        assert!(
+            win_hid_snap.left_stick.0.abs() < 0.10 && win_hid_snap.left_stick.1.abs() < 0.10,
+            "resting 0x30 left stick must auto-center cleanly: {:?}",
+            win_hid_snap.left_stick
+        );
+        assert!(
+            win_hid_snap.right_stick.0.abs() < 0.10 && win_hid_snap.right_stick.1.abs() < 0.10,
+            "resting 0x30 right stick must auto-center cleanly: {:?}",
+            win_hid_snap.right_stick
+        );
     }
 }

@@ -1,8 +1,9 @@
-//! Native PC controller gyro (IMU) input via OS-native HID (`hidapi`).
+//! Native PC controller gyro (IMU) and Windows HID gamepad input via `hidapi`.
 //!
 //! Supports Sony DualSense / DualSense Edge, DualShock 4, Nintendo Switch Pro
-//! Controller, and Valve Steam Deck on Windows, Linux (`hidraw`), and macOS.
-//! Runs on a lightweight background thread so high-rate IMU packets (60–1000 Hz)
+//! Controller (including 8BitDo controllers in Switch mode), and Valve Steam Deck
+//! on Windows, Linux (`hidraw`), and macOS.
+//! Runs on a lightweight background thread so high-rate HID/IMU packets (60–1000 Hz)
 //! are cleanly integrated with zero dropped motion and zero frame-time stalls.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,9 +11,158 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use gilrs::Button;
+
 const SONY_VID: u16 = 0x054C;
 const NINTENDO_VID: u16 = 0x057E;
 const VALVE_VID: u16 = 0x28DE;
+const TRIGGER_BYTE_THRESHOLD: u8 = 102; // ~40% pull, matching gamepad::TRIGGER_THRESHOLD
+
+/// Compact bitmask of standard `gilrs::Button` states decoded from native HID reports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HidButtons(pub u32);
+
+impl HidButtons {
+    pub const ALL_BUTTONS: [Button; 17] = [
+        Button::South,
+        Button::East,
+        Button::North,
+        Button::West,
+        Button::LeftTrigger,
+        Button::RightTrigger,
+        Button::LeftTrigger2,
+        Button::RightTrigger2,
+        Button::Select,
+        Button::Start,
+        Button::Mode,
+        Button::LeftThumb,
+        Button::RightThumb,
+        Button::DPadUp,
+        Button::DPadDown,
+        Button::DPadLeft,
+        Button::DPadRight,
+    ];
+
+    #[inline]
+    fn bit_for(button: Button) -> Option<u32> {
+        let idx = match button {
+            Button::South => 0,
+            Button::East => 1,
+            Button::North => 2,
+            Button::West => 3,
+            Button::LeftTrigger => 4,
+            Button::RightTrigger => 5,
+            Button::LeftTrigger2 => 6,
+            Button::RightTrigger2 => 7,
+            Button::Select => 8,
+            Button::Start => 9,
+            Button::Mode => 10,
+            Button::LeftThumb => 11,
+            Button::RightThumb => 12,
+            Button::DPadUp => 13,
+            Button::DPadDown => 14,
+            Button::DPadLeft => 15,
+            Button::DPadRight => 16,
+            _ => return None,
+        };
+        Some(1u32 << idx)
+    }
+
+    #[inline]
+    pub fn set(&mut self, button: Button, pressed: bool) {
+        if let Some(bit) = Self::bit_for(button) {
+            if pressed {
+                self.0 |= bit;
+            } else {
+                self.0 &= !bit;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn contains(self, button: Button) -> bool {
+        Self::bit_for(button).is_some_and(|bit| (self.0 & bit) != 0)
+    }
+
+    /// Buttons newly pressed relative to `prev`.
+    pub fn rising_edges(self, prev: HidButtons) -> Vec<Button> {
+        let newly = self.0 & !prev.0;
+        if newly == 0 {
+            return Vec::new();
+        }
+        Self::ALL_BUTTONS
+            .into_iter()
+            .filter(|&btn| Self::bit_for(btn).is_some_and(|bit| (newly & bit) != 0))
+            .collect()
+    }
+}
+
+/// Live buttons and sticks decoded directly from a DualSense, DualShock 4, or Switch Pro /
+/// 8BitDo Switch-mode HID report (used on Windows where WGI `RawGameController` drops wired
+/// DualSense input and misreads Switch Pro `0x30` full-mode stick reports).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HidGamepadState {
+    pub vid: u16,
+    pub pid: u16,
+    pub name: String,
+    pub buttons: HidButtons,
+    /// Left stick `(x, y)` in `[-1.0, 1.0]` (`+x` right, `+y` up).
+    pub left_stick: (f32, f32),
+    /// Right stick `(x, y)` in `[-1.0, 1.0]` (`+x` right, `+y` up).
+    pub right_stick: (f32, f32),
+}
+
+/// Dynamic center + span calibration for Nintendo Switch Pro / 8BitDo Switch-mode 12-bit sticks.
+#[derive(Debug, Clone, Copy)]
+pub struct SwitchStickCalib {
+    initialized: bool,
+    left_center: (f32, f32),
+    right_center: (f32, f32),
+    left_span: (f32, f32),
+    right_span: (f32, f32),
+}
+
+impl Default for SwitchStickCalib {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            left_center: (2048.0, 2048.0),
+            right_center: (2048.0, 2048.0),
+            left_span: (1450.0, 1450.0),
+            right_span: (1450.0, 1450.0),
+        }
+    }
+}
+
+impl SwitchStickCalib {
+    fn normalize(&mut self, lx: u16, ly: u16, rx: u16, ry: u16) -> ((f32, f32), (f32, f32)) {
+        let (lx, ly, rx, ry) = (lx as f32, ly as f32, rx as f32, ry as f32);
+        if !self.initialized {
+            // Capture resting center on first valid report (only if near nominal center so a
+            // stick held at startup doesn't permanently offset zero).
+            if (1500.0..=2600.0).contains(&lx) && (1500.0..=2600.0).contains(&ly) {
+                self.left_center = (lx, ly);
+            }
+            if (1500.0..=2600.0).contains(&rx) && (1500.0..=2600.0).contains(&ry) {
+                self.right_center = (rx, ry);
+            }
+            self.initialized = true;
+        }
+        let dlx = lx - self.left_center.0;
+        let dly = ly - self.left_center.1;
+        let drx = rx - self.right_center.0;
+        let dry = ry - self.right_center.1;
+
+        self.left_span.0 = self.left_span.0.max(dlx.abs()).min(2048.0);
+        self.left_span.1 = self.left_span.1.max(dly.abs()).min(2048.0);
+        self.right_span.0 = self.right_span.0.max(drx.abs()).min(2048.0);
+        self.right_span.1 = self.right_span.1.max(dry.abs()).min(2048.0);
+
+        let left = ((dlx / self.left_span.0).clamp(-1.0, 1.0), (dly / self.left_span.1).clamp(-1.0, 1.0));
+        let right = ((drx / self.right_span.0).clamp(-1.0, 1.0), (dry / self.right_span.1).clamp(-1.0, 1.0));
+        (left, right)
+    }
+}
 
 /// Standard Bosch BMI055 / BMI270 ±2000 deg/s sensitivity (DS4, DualSense, Steam Deck).
 const SONY_DPS_PER_LSB: f32 = 2000.0 / 32768.0;
@@ -70,12 +220,13 @@ pub struct GyroDelta {
 #[derive(Default)]
 struct SharedState {
     device_name: Option<String>,
+    gamepad: Option<HidGamepadState>,
     yaw_turns: f32,
     pitch_turns: f32,
     recalibrate: bool,
 }
 
-/// Manages background HID gyro polling for supported PC controllers.
+/// Manages background HID gyro (and on Windows, native HID gamepad) polling for supported PC controllers.
 pub struct GyroReader {
     shared: Arc<Mutex<SharedState>>,
     stop: Arc<AtomicBool>,
@@ -98,6 +249,11 @@ impl GyroReader {
     /// Name of the active gyro-capable HID controller, if one is connected and streaming.
     pub fn active_device(&self) -> Option<String> {
         self.shared.lock().ok().and_then(|s| s.device_name.clone())
+    }
+
+    /// Latest buttons & stick axes decoded from the connected HID controller, if streaming.
+    pub fn gamepad_state(&self) -> Option<HidGamepadState> {
+        self.shared.lock().ok().and_then(|s| s.gamepad.clone())
     }
 
     /// Requests immediate zero-bias recalibration (call when user clicks "Calibrate Gyro").
@@ -130,6 +286,157 @@ impl Drop for GyroReader {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+fn apply_sony_hat(buttons: &mut HidButtons, hat: u8) {
+    let (up, right, down, left) = match hat & 0x0F {
+        0 => (true, false, false, false),
+        1 => (true, true, false, false),
+        2 => (false, true, false, false),
+        3 => (false, true, true, false),
+        4 => (false, false, true, false),
+        5 => (false, false, true, true),
+        6 => (false, false, false, true),
+        7 => (true, false, false, true),
+        _ => (false, false, false, false),
+    };
+    buttons.set(Button::DPadUp, up);
+    buttons.set(Button::DPadRight, right);
+    buttons.set(Button::DPadDown, down);
+    buttons.set(Button::DPadLeft, left);
+}
+
+#[inline]
+fn norm_u8_x(v: u8) -> f32 {
+    ((v as f32 - 127.5) / 127.5).clamp(-1.0, 1.0)
+}
+
+#[inline]
+fn norm_u8_y_up(v: u8) -> f32 {
+    // Standard HID / Sony sticks report 0 = UP, 255 = DOWN; convert to +1.0 = UP, -1.0 = DOWN.
+    -((v as f32 - 127.5) / 127.5).clamp(-1.0, 1.0)
+}
+
+fn decode_sony_common(
+    lx: u8,
+    ly: u8,
+    rx: u8,
+    ry: u8,
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    l2_analog: u8,
+    r2_analog: u8,
+) -> (HidButtons, (f32, f32), (f32, f32)) {
+    let mut buttons = HidButtons::default();
+    apply_sony_hat(&mut buttons, b0);
+    buttons.set(Button::West, (b0 & 0x10) != 0); // Square
+    buttons.set(Button::South, (b0 & 0x20) != 0); // Cross
+    buttons.set(Button::East, (b0 & 0x40) != 0); // Circle
+    buttons.set(Button::North, (b0 & 0x80) != 0); // Triangle
+
+    buttons.set(Button::LeftTrigger, (b1 & 0x01) != 0); // L1
+    buttons.set(Button::RightTrigger, (b1 & 0x02) != 0); // R1
+    buttons.set(Button::LeftTrigger2, (b1 & 0x04) != 0 || l2_analog >= TRIGGER_BYTE_THRESHOLD); // L2
+    buttons.set(Button::RightTrigger2, (b1 & 0x08) != 0 || r2_analog >= TRIGGER_BYTE_THRESHOLD); // R2
+    buttons.set(Button::Select, (b1 & 0x10) != 0); // Create / Share
+    buttons.set(Button::Start, (b1 & 0x20) != 0); // Options
+    buttons.set(Button::LeftThumb, (b1 & 0x40) != 0); // L3
+    buttons.set(Button::RightThumb, (b1 & 0x80) != 0); // R3
+    buttons.set(Button::Mode, (b2 & 0x01) != 0); // PS
+
+    let left = (norm_u8_x(lx), norm_u8_y_up(ly));
+    let right = (norm_u8_x(rx), norm_u8_y_up(ry));
+    (buttons, left, right)
+}
+
+/// Decodes buttons and normalized sticks (`+x` right, `+y` up) from a native HID report.
+/// Supports DualSense (USB `0x01`, BT full `0x31`, BT short `0x01`), DualShock 4 (USB `0x01`,
+/// BT `0x11`), and Nintendo Switch Pro / 8BitDo Switch-mode (`0x30` full 60 Hz report).
+pub fn parse_gamepad_report(
+    kind: GyroKind,
+    buf: &[u8],
+    switch_calib: &mut SwitchStickCalib,
+) -> Option<(HidButtons, (f32, f32), (f32, f32))> {
+    let id = *buf.first()?;
+    match kind {
+        GyroKind::DualSense => match id {
+            0x01 if buf.len() >= 64 => Some(decode_sony_common(
+                buf[1], buf[2], buf[3], buf[4], buf[8], buf[9], buf[10], buf[5], buf[6],
+            )),
+            0x31 if buf.len() >= 12 => Some(decode_sony_common(
+                buf[2], buf[3], buf[4], buf[5], buf[9], buf[10], buf[11], buf[6], buf[7],
+            )),
+            0x01 if buf.len() >= 10 => Some(decode_sony_common(
+                buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
+            )),
+            _ => None,
+        },
+        GyroKind::DualShock4 => match id {
+            0x01 if buf.len() >= 10 => Some(decode_sony_common(
+                buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
+            )),
+            0x11 if buf.len() >= 12 => Some(decode_sony_common(
+                buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
+            )),
+            _ => None,
+        },
+        GyroKind::SwitchPro => {
+            if id != 0x30 || buf.len() < 12 {
+                return None;
+            }
+            let (b3, b4, b5) = (buf[3], buf[4], buf[5]);
+            let mut buttons = HidButtons::default();
+            // Right byte (buf[3]): Y, X, B, A, SR, SL, R, ZR
+            buttons.set(Button::West, (b3 & 0x01) != 0); // Y
+            buttons.set(Button::North, (b3 & 0x02) != 0); // X
+            buttons.set(Button::South, (b3 & 0x04) != 0); // B
+            buttons.set(Button::East, (b3 & 0x08) != 0); // A
+            buttons.set(Button::RightTrigger, (b3 & 0x40) != 0); // R
+            buttons.set(Button::RightTrigger2, (b3 & 0x80) != 0); // ZR
+            // Shared byte (buf[4]): Minus, Plus, R3, L3, Home, Capture
+            buttons.set(Button::Select, (b4 & 0x01) != 0); // Minus
+            buttons.set(Button::Start, (b4 & 0x02) != 0); // Plus
+            buttons.set(Button::RightThumb, (b4 & 0x04) != 0); // R3
+            buttons.set(Button::LeftThumb, (b4 & 0x08) != 0); // L3
+            buttons.set(Button::Mode, (b4 & 0x10) != 0); // Home
+            // Left byte (buf[5]): Down, Up, Right, Left, SR, SL, L, ZL
+            buttons.set(Button::DPadDown, (b5 & 0x01) != 0);
+            buttons.set(Button::DPadUp, (b5 & 0x02) != 0);
+            buttons.set(Button::DPadRight, (b5 & 0x04) != 0);
+            buttons.set(Button::DPadLeft, (b5 & 0x08) != 0);
+            buttons.set(Button::LeftTrigger, (b5 & 0x40) != 0); // L
+            buttons.set(Button::LeftTrigger2, (b5 & 0x80) != 0); // ZL
+
+            // Packed 12-bit unsigned sticks: +X = right, +Y = up natively in Nintendo 0x30 reports.
+            let lx = (buf[6] as u16) | (((buf[7] & 0x0F) as u16) << 8);
+            let ly = ((buf[7] >> 4) as u16) | ((buf[8] as u16) << 4);
+            let rx = (buf[9] as u16) | (((buf[10] & 0x0F) as u16) << 8);
+            let ry = ((buf[10] >> 4) as u16) | ((buf[11] as u16) << 4);
+            let (left, right) = switch_calib.normalize(lx, ly, rx, ry);
+            Some((buttons, left, right))
+        }
+        GyroKind::SteamDeck => None,
+    }
+}
+
+/// Scores a HID interface so Windows/macOS always open the Generic Desktop Gamepad/Joystick
+/// collection (`usage_page == 0x01`, `usage == 0x04 | 0x05`) instead of a DualSense audio/vendor
+/// collection, while Linux `hidraw` (which often reports `usage_page == 0`) still matches cleanly.
+pub fn hid_interface_priority(kind: GyroKind, usage_page: u16, usage: u16) -> Option<u8> {
+    if kind == GyroKind::SteamDeck {
+        // Valve Steam Deck IMU lives on vendor page 0xFF00 / interface 2.
+        return Some(if usage_page == 0xFF00 || usage_page == 0 { 2 } else { 1 });
+    }
+    if usage_page == 0x01 && matches!(usage, 0x04 | 0x05) {
+        Some(3)
+    } else if usage_page == 0 {
+        // Linux hidraw devices without parsed usage page.
+        Some(2)
+    } else {
+        // Reject audio/vendor/consumer collections on Windows/macOS when gamepad collection exists.
+        None
     }
 }
 
@@ -305,20 +612,27 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>) {
     let mut buf = [0u8; 128];
     while !stop.load(Ordering::Relaxed) {
         let _ = api.refresh_devices();
-        let found = api.device_list().find_map(|info| {
-            let kind = identify_device(info.vendor_id(), info.product_id())?;
-            let path = info.path().to_owned();
-            let name = info
-                .product_string()
-                .filter(|s| !s.trim().is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| kind.display_name().to_owned());
-            Some((kind, path, name))
-        });
+        let found = api
+            .device_list()
+            .filter_map(|info| {
+                let vid = info.vendor_id();
+                let pid = info.product_id();
+                let kind = identify_device(vid, pid)?;
+                let prio = hid_interface_priority(kind, info.usage_page(), info.usage())?;
+                let path = info.path().to_owned();
+                let name = info
+                    .product_string()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| kind.display_name().to_owned());
+                Some((prio, kind, vid, pid, path, name))
+            })
+            .max_by_key(|(prio, ..)| *prio);
 
-        let Some((kind, path, name)) = found else {
+        let Some((_, kind, vid, pid, path, name)) = found else {
             if let Ok(mut s) = shared.lock() {
                 s.device_name = None;
+                s.gamepad = None;
             }
             // Wait up to 1.5 s before rescanning, waking quickly on shutdown.
             for _ in 0..15 {
@@ -339,7 +653,7 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>) {
             }
         };
 
-        log::info!("gyro: connected {name} ({:?})", kind);
+        log::info!("gyro: connected {name} ({:?}, {:04X}:{:04X})", kind, vid, pid);
         let mut subcmd_counter = 0u8;
         init_device(kind, &dev, &mut subcmd_counter);
         if let Ok(mut s) = shared.lock() {
@@ -348,9 +662,11 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>) {
         }
 
         let mut filter = BiasFilter::new();
+        let mut switch_calib = SwitchStickCalib::default();
         let mut last_sample = Instant::now();
         let mut empty_reads = 0u32;
         let mut zero_imu_reads = 0u32;
+        let mut simple_hid_reads = 0u32;
 
         while !stop.load(Ordering::Relaxed) {
             if let Ok(mut s) = shared.lock() {
@@ -373,18 +689,48 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>) {
                     let now = Instant::now();
                     let dt = now.saturating_duration_since(last_sample).as_secs_f32().clamp(0.0005, 0.05);
                     last_sample = now;
-                    if let Some((raw_yaw_dps, raw_pitch_dps)) = parse_report_dps(kind, &buf[..n]) {
-                        zero_imu_reads = 0;
-                        let (yaw_tps, pitch_tps) = filter.filter_turns_per_sec(raw_yaw_dps, raw_pitch_dps);
+
+                    let parsed_pad = parse_gamepad_report(kind, &buf[..n], &mut switch_calib);
+                    let parsed_gyro = parse_report_dps(kind, &buf[..n]);
+
+                    if parsed_pad.is_some() || parsed_gyro.is_some() {
+                        let gyro_delta = parsed_gyro.map(|(raw_yaw_dps, raw_pitch_dps)| {
+                            zero_imu_reads = 0;
+                            filter.filter_turns_per_sec(raw_yaw_dps, raw_pitch_dps)
+                        });
                         if let Ok(mut s) = shared.lock() {
-                            s.yaw_turns = (s.yaw_turns + yaw_tps * dt).clamp(-1.0, 1.0);
-                            s.pitch_turns = (s.pitch_turns + pitch_tps * dt).clamp(-1.0, 1.0);
+                            if let Some((buttons, left_stick, right_stick)) = parsed_pad {
+                                simple_hid_reads = 0;
+                                s.gamepad = Some(HidGamepadState {
+                                    vid,
+                                    pid,
+                                    name: name.clone(),
+                                    buttons,
+                                    left_stick,
+                                    right_stick,
+                                });
+                            }
+                            if let Some((yaw_tps, pitch_tps)) = gyro_delta {
+                                s.yaw_turns = (s.yaw_turns + yaw_tps * dt).clamp(-1.0, 1.0);
+                                s.pitch_turns = (s.pitch_turns + pitch_tps * dt).clamp(-1.0, 1.0);
+                            }
                         }
-                    } else if kind == GyroKind::SwitchPro && n >= 49 && buf[0] == 0x30 {
+                    }
+
+                    if parsed_gyro.is_none() && kind == GyroKind::SwitchPro && n >= 49 && buf[0] == 0x30 {
                         // Re-enable Switch Pro IMU if the OS driver (`hid_nintendo`) put it back to sleep.
                         zero_imu_reads = zero_imu_reads.saturating_add(1);
                         if zero_imu_reads >= 15 {
                             zero_imu_reads = 0;
+                            send_switch_pro_subcmd(&dev, &mut subcmd_counter, 0x40, 0x01);
+                        }
+                    } else if kind == GyroKind::SwitchPro && n > 0 && buf[0] == 0x3F {
+                        // Switch Pro / 8BitDo Switch controller still in Simple HID mode (e.g. Bluetooth);
+                        // re-request 0x30 full report mode + IMU enable so buttons, sticks & gyro stream cleanly.
+                        simple_hid_reads = simple_hid_reads.saturating_add(1);
+                        if simple_hid_reads >= 5 {
+                            simple_hid_reads = 0;
+                            send_switch_pro_subcmd(&dev, &mut subcmd_counter, 0x03, 0x30);
                             send_switch_pro_subcmd(&dev, &mut subcmd_counter, 0x40, 0x01);
                         }
                     }
@@ -398,6 +744,7 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>) {
 
         if let Ok(mut s) = shared.lock() {
             s.device_name = None;
+            s.gamepad = None;
         }
     }
 }
@@ -467,5 +814,108 @@ mod tests {
         let (yaw, pitch) = f.filter_turns_per_sec(92.5, -1.5);
         assert!(yaw > 0.24 && yaw < 0.26, "yaw={yaw}");
         assert!(pitch.abs() < 0.005, "pitch={pitch}");
+    }
+
+    #[test]
+    fn parses_dualsense_and_ds4_gamepad_buttons_and_sticks() {
+        let mut calib = SwitchStickCalib::default();
+        // DualSense USB (0x01, 64 B): left stick up-right, right stick down-left, Cross + L1 + R2 analog + DPadUp
+        let mut usb = [0u8; 64];
+        usb[0] = 0x01;
+        usb[1] = 255; // LX right (+1.0)
+        usb[2] = 0; // LY up (+1.0)
+        usb[3] = 0; // RX left (-1.0)
+        usb[4] = 255; // RY down (-1.0)
+        usb[5] = 0; // L2 analog released
+        usb[6] = 200; // R2 analog pressed
+        usb[8] = 0x00 | 0x20; // Hat N (DPadUp) + Cross (South)
+        usb[9] = 0x01 | 0x20; // L1 (LeftTrigger) + Options (Start)
+        usb[10] = 0x01; // PS (Mode)
+        let (btns, left, right) = parse_gamepad_report(GyroKind::DualSense, &usb, &mut calib).unwrap();
+        assert!(btns.contains(Button::South));
+        assert!(btns.contains(Button::DPadUp));
+        assert!(btns.contains(Button::LeftTrigger));
+        assert!(btns.contains(Button::RightTrigger2));
+        assert!(!btns.contains(Button::LeftTrigger2));
+        assert!(btns.contains(Button::Start));
+        assert!(btns.contains(Button::Mode));
+        assert!(left.0 > 0.99 && left.1 > 0.99, "left={left:?}");
+        assert!(right.0 < -0.99 && right.1 < -0.99, "right={right:?}");
+
+        // DualSense BT full (0x31, 78 B): shifted +1 byte
+        let mut bt = [0u8; 78];
+        bt[0] = 0x31;
+        bt[2] = 128;
+        bt[3] = 0; // LY up
+        bt[4] = 128;
+        bt[5] = 128;
+        bt[9] = 0x08 | 0x40; // Hat neutral + Circle (East)
+        bt[10] = 0x02 | 0x40; // R1 + L3
+        let (bt_btns, bt_left, _) = parse_gamepad_report(GyroKind::DualSense, &bt, &mut calib).unwrap();
+        assert!(bt_btns.contains(Button::East));
+        assert!(bt_btns.contains(Button::RightTrigger));
+        assert!(bt_btns.contains(Button::LeftThumb));
+        assert!(!bt_btns.contains(Button::DPadUp));
+        assert!(bt_left.1 > 0.99);
+
+        // DualShock 4 USB (0x01, 64 B)
+        let mut ds4 = [0u8; 64];
+        ds4[0] = 0x01;
+        ds4[1] = 0; // LX left
+        ds4[2] = 0; // LY up
+        ds4[3] = 128;
+        ds4[4] = 128;
+        ds4[5] = 0x02 | 0x10; // Hat E (DPadRight) + Square (West)
+        ds4[8] = 220; // L2 analog
+        let (ds4_btns, ds4_left, _) = parse_gamepad_report(GyroKind::DualShock4, &ds4, &mut calib).unwrap();
+        assert!(ds4_btns.contains(Button::West));
+        assert!(ds4_btns.contains(Button::DPadRight));
+        assert!(ds4_btns.contains(Button::LeftTrigger2));
+        assert!(ds4_left.0 < -0.99 && ds4_left.1 > 0.99);
+    }
+
+    #[test]
+    fn parses_switch_pro_and_8bitdo_0x30_report_with_non_inverted_sticks() {
+        let pack_stick = |x: u16, y: u16| -> [u8; 3] {
+            [(x & 0xFF) as u8, (((x >> 8) & 0x0F) | ((y & 0x0F) << 4)) as u8, ((y >> 4) & 0xFF) as u8]
+        };
+        let mut calib = SwitchStickCalib::default();
+
+        // First packet at resting offset (e.g. 2010, 2090) calibrates dead center cleanly.
+        let mut rest = [0u8; 49];
+        rest[0] = 0x30;
+        rest[6..9].copy_from_slice(&pack_stick(2010, 2090));
+        rest[9..12].copy_from_slice(&pack_stick(2040, 2000));
+        let (btns0, l0, r0) = parse_gamepad_report(GyroKind::SwitchPro, &rest, &mut calib).unwrap();
+        assert_eq!(btns0.0, 0);
+        assert!(l0.0.abs() < 1e-4 && l0.1.abs() < 1e-4, "rest left={l0:?}");
+        assert!(r0.0.abs() < 1e-4 && r0.1.abs() < 1e-4, "rest right={r0:?}");
+
+        // Push Left Stick UP-RIGHT (higher X, higher Y) and Right Stick DOWN-LEFT (lower X, lower Y).
+        let mut active = [0u8; 49];
+        active[0] = 0x30;
+        active[3] = 0x08 | 0x80; // A (East) + ZR (RightTrigger2)
+        active[4] = 0x01 | 0x08; // Minus (Select) + L3 (LeftThumb)
+        active[5] = 0x02 | 0x40; // DPadUp + L (LeftTrigger)
+        active[6..9].copy_from_slice(&pack_stick(3600, 3650)); // Right (+1), Up (+1)
+        active[9..12].copy_from_slice(&pack_stick(400, 450)); // Left (-1), Down (-1)
+        let (btns, left, right) = parse_gamepad_report(GyroKind::SwitchPro, &active, &mut calib).unwrap();
+        assert!(btns.contains(Button::East));
+        assert!(btns.contains(Button::RightTrigger2));
+        assert!(btns.contains(Button::Select));
+        assert!(btns.contains(Button::LeftThumb));
+        assert!(btns.contains(Button::DPadUp));
+        assert!(btns.contains(Button::LeftTrigger));
+        assert!(left.0 > 0.95 && left.1 > 0.95, "Switch Pro up-right must be +X,+Y, got {left:?}");
+        assert!(right.0 < -0.95 && right.1 < -0.95, "Switch Pro down-left must be -X,-Y, got {right:?}");
+    }
+
+    #[test]
+    fn hid_interface_priority_selects_gamepad_on_windows_and_hidraw_on_linux() {
+        assert_eq!(hid_interface_priority(GyroKind::DualSense, 0x01, 0x05), Some(3));
+        assert_eq!(hid_interface_priority(GyroKind::DualSense, 0x0C, 0x01), None); // Audio/Consumer rejected
+        assert_eq!(hid_interface_priority(GyroKind::DualSense, 0xFF00, 0x01), None); // Vendor rejected
+        assert_eq!(hid_interface_priority(GyroKind::DualSense, 0x00, 0x00), Some(2)); // Linux hidraw accepted
+        assert_eq!(hid_interface_priority(GyroKind::SteamDeck, 0xFF00, 0x01), Some(2));
     }
 }

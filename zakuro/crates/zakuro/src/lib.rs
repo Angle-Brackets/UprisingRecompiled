@@ -223,7 +223,7 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         },
         sprint: input::SprintController::default(),
         gamepads: {
-            let mut pads = gamepad::Gamepads::new(settings.pad.clone());
+            let mut pads = gamepad::Gamepads::new_deferred(settings.pad.clone());
             pads.set_deadzone(settings.pad_deadzone);
             pads
         },
@@ -1345,7 +1345,6 @@ impl ApplicationHandler for App {
                 }
             }
         }
-        self.gamepads.start_gyro();
         let renderer = self.options.renderer.unwrap_or(match self.settings.renderer {
             Renderer::Vulkan => RendererKind::Vulkan,
             Renderer::OpenGl => RendererKind::OpenGl,
@@ -1411,6 +1410,10 @@ impl ApplicationHandler for App {
                 self.gui = Some(Gui::new(&window));
                 self.window = Some(window);
                 self.backend = Some(backend);
+                // Initialize gilrs (Windows WGI) and native HID gyro/gamepad reader *after*
+                // the window exists so Windows Gaming Input attaches cleanly to the live HWND.
+                self.gamepads.ensure_initialized();
+                self.gamepads.start_gyro();
                 if self.settings.window_mode != WindowMode::Windowed {
                     // Window launched straight into fullscreen/borderless without a prior
                     // windowed configure; force a proper size when later returning to Windowed.
