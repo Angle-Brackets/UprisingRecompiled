@@ -203,7 +203,7 @@ pub fn identify_device(vid: u16, pid: u16) -> Option<GyroKind> {
         (SONY_VID, 0x0CE6 | 0x0DF2) => Some(GyroKind::DualSense),
         (SONY_VID, 0x05C4 | 0x09CC | 0x0BA0) => Some(GyroKind::DualShock4),
         (NINTENDO_VID, 0x2009) => Some(GyroKind::SwitchPro),
-        (VALVE_VID, 0x1205) => Some(GyroKind::SteamDeck),
+        (VALVE_VID, 0x1205 | 0x12FE) => Some(GyroKind::SteamDeck),
         _ => None,
     }
 }
@@ -421,13 +421,24 @@ pub fn parse_gamepad_report(
     }
 }
 
-/// Scores a HID interface so Windows/macOS always open the Generic Desktop Gamepad/Joystick
-/// collection (`usage_page == 0x01`, `usage == 0x04 | 0x05`) instead of a DualSense audio/vendor
-/// collection, while Linux `hidraw` (which often reports `usage_page == 0`) still matches cleanly.
-pub fn hid_interface_priority(kind: GyroKind, usage_page: u16, usage: u16) -> Option<u8> {
+/// Scores a HID interface so:
+/// - Steam Deck (`28DE:1205` / `12FE`) strictly opens **interface 2** (the Valve controller + IMU
+///   collection, vendor usage page `0xFFFF`), rejecting lizard-mode mouse (interface 0) and
+///   keyboard (interface 1) interfaces that lack IMU packets and are often root-only on SteamOS.
+/// - DualSense / DS4 / Switch Pro prefer the Generic Desktop Gamepad/Joystick collection
+///   (`usage_page == 0x01`, `usage == 0x04 | 0x05`) on Windows/macOS instead of audio/vendor
+///   collections, while Linux `hidraw` (which often reports `usage_page == 0`) still matches cleanly.
+pub fn hid_interface_priority(kind: GyroKind, usage_page: u16, usage: u16, interface_number: i32) -> Option<u8> {
     if kind == GyroKind::SteamDeck {
-        // Valve Steam Deck IMU lives on vendor page 0xFF00 / interface 2.
-        return Some(if usage_page == 0xFF00 || usage_page == 0 { 2 } else { 1 });
+        // USB interfaces 0 (mouse) and 1 (keyboard) never emit 0x09 IMU reports.
+        if interface_number == 2 {
+            return Some(3);
+        }
+        if interface_number >= 0 {
+            return None;
+        }
+        // Fallback for OS backends where interface_number is unavailable (-1): require vendor page.
+        return matches!(usage_page, 0xFFFF | 0xFF00).then_some(2);
     }
     if usage_page == 0x01 && matches!(usage, 0x04 | 0x05) {
         Some(3)
@@ -493,12 +504,27 @@ pub fn parse_report_dps(kind: GyroKind, buf: &[u8]) -> Option<(f32, f32)> {
             Some((sum_yaw / 3.0, sum_pitch / 3.0))
         }
         GyroKind::SteamDeck => {
-            if *buf.first()? != 0x01 || buf.len() < 40 || buf.get(2).copied() != Some(0x09) {
+            // Valve `ID_CONTROLLER_DECK_STATE` (`0x09`) 64-byte HID report:
+            //   [0..2] unReportVersion (0x0001), [2] ucType (0x09), [3] ucLength,
+            //   [4..8] unPacketNum, [8..16] ulButtons, [16..24] pads, [24..30] accel XYZ,
+            //   [30..32] sGyroX (+pitch up), [32..34] sGyroY (-roll CCW), [34..36] sGyroZ (+yaw left).
+            // Matches Linux `drivers/hid/hid-steam.c` (`steam_do_deck_sensors_event`) and
+            // SDL `SDL_hidapi_steamdeck.c`. Support optional leading 0x00 Report ID byte.
+            let base = if buf.len() >= 36 && buf[0] == 0x01 && buf[2] == 0x09 {
+                0usize
+            } else if buf.len() >= 37 && buf[0] == 0x00 && buf[1] == 0x01 && buf[3] == 0x09 {
+                1usize
+            } else {
+                return None;
+            };
+            // When the Deck's IMU is asleep/disabled (e.g. Steam Input layout with gyro off),
+            // bytes 30..36 are all zeros; ignore so resting bias calibration isn't poisoned.
+            if buf[base + 30..base + 36].iter().all(|&b| b == 0) {
                 return None;
             }
-            let pitch = i16_le(34)? * SONY_DPS_PER_LSB;
-            let roll = i16_le(36)? * SONY_DPS_PER_LSB;
-            let yaw = i16_le(38)? * SONY_DPS_PER_LSB;
+            let pitch = i16_le(base + 30)? * SONY_DPS_PER_LSB;
+            let roll = -i16_le(base + 32)? * SONY_DPS_PER_LSB;
+            let yaw = i16_le(base + 34)? * SONY_DPS_PER_LSB;
             Some((-(yaw + ROLL_BLEND * roll), pitch))
         }
     }
@@ -566,6 +592,20 @@ fn send_switch_pro_subcmd(dev: &hidapi::HidDevice, counter: &mut u8, subcmd: u8,
     let _ = dev.write(&pkt);
 }
 
+/// Enables raw gyro + accel streaming on the Steam Deck (`STEAM_REG_GYRO_MODE = 0x30`,
+/// value `0x0018 = SEND_RAW_GYRO | SEND_RAW_ACCEL`) via `ID_SET_SETTINGS_VALUES` (`0x87`).
+/// Touches only the IMU register so Steam Input button/trackpad/lizard-mode state is untouched.
+fn send_steam_deck_enable_imu(dev: &hidapi::HidDevice) {
+    let mut feat = [0u8; 65];
+    feat[0] = 0x00; // HID Report ID 0
+    feat[1] = 0x87; // ID_SET_SETTINGS_VALUES / STEAM_CMD_WRITE_REGISTER
+    feat[2] = 0x03; // 3 payload bytes: 1-byte register + 2-byte little-endian value
+    feat[3] = 0x30; // STEAM_REG_GYRO_MODE / SETTING_IMU_MODE
+    feat[4] = 0x18; // SEND_RAW_ACCEL (0x08) | SEND_RAW_GYRO (0x10)
+    feat[5] = 0x00;
+    let _ = dev.send_feature_report(&feat);
+}
+
 fn init_device(kind: GyroKind, dev: &hidapi::HidDevice, subcmd_counter: &mut u8) {
     match kind {
         GyroKind::SwitchPro => {
@@ -596,7 +636,18 @@ fn init_device(kind: GyroKind, dev: &hidapi::HidDevice, subcmd_counter: &mut u8)
             feat[0] = 0x02;
             let _ = dev.get_feature_report(&mut feat);
         }
-        GyroKind::SteamDeck => {}
+        GyroKind::SteamDeck => {
+            // If the Deck IMU isn't already streaming non-zero gyro samples (e.g. Desktop Mode
+            // without Steam, or Gaming Mode layout with Steam gyro off), wake the IMU register.
+            let mut probe = [0u8; 128];
+            let already_active = matches!(
+                dev.read_timeout(&mut probe, 30),
+                Ok(n) if parse_report_dps(GyroKind::SteamDeck, &probe[..n]).is_some()
+            );
+            if !already_active {
+                send_steam_deck_enable_imu(dev);
+            }
+        }
     }
 }
 
@@ -612,13 +663,18 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>) {
     let mut buf = [0u8; 128];
     while !stop.load(Ordering::Relaxed) {
         let _ = api.refresh_devices();
-        let found = api
+        let mut candidates: Vec<_> = api
             .device_list()
             .filter_map(|info| {
                 let vid = info.vendor_id();
                 let pid = info.product_id();
                 let kind = identify_device(vid, pid)?;
-                let prio = hid_interface_priority(kind, info.usage_page(), info.usage())?;
+                let prio = hid_interface_priority(
+                    kind,
+                    info.usage_page(),
+                    info.usage(),
+                    info.interface_number(),
+                )?;
                 let path = info.path().to_owned();
                 let name = info
                     .product_string()
@@ -627,9 +683,25 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>) {
                     .unwrap_or_else(|| kind.display_name().to_owned());
                 Some((prio, kind, vid, pid, path, name))
             })
-            .max_by_key(|(prio, ..)| *prio);
+            .collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
-        let Some((_, kind, vid, pid, path, name)) = found else {
+        // Try matching HID interfaces in descending priority order so a root-only or busy
+        // secondary interface can never block an accessible controller/IMU interface.
+        let mut opened = None;
+        for (_, kind, vid, pid, path, name) in candidates {
+            match api.open_path(&path) {
+                Ok(dev) => {
+                    opened = Some((dev, kind, vid, pid, name));
+                    break;
+                }
+                Err(err) => {
+                    log::debug!("gyro: could not open {name} ({:04X}:{:04X}): {err}", vid, pid);
+                }
+            }
+        }
+
+        let Some((dev, kind, vid, pid, name)) = opened else {
             if let Ok(mut s) = shared.lock() {
                 s.device_name = None;
                 s.gamepad = None;
@@ -642,15 +714,6 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>) {
                 thread::sleep(Duration::from_millis(100));
             }
             continue;
-        };
-
-        let dev = match api.open_path(&path) {
-            Ok(d) => d,
-            Err(err) => {
-                log::debug!("gyro: could not open {name}: {err}");
-                thread::sleep(Duration::from_millis(800));
-                continue;
-            }
         };
 
         log::info!("gyro: connected {name} ({:?}, {:04X}:{:04X})", kind, vid, pid);
@@ -723,6 +786,17 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>) {
                         if zero_imu_reads >= 15 {
                             zero_imu_reads = 0;
                             send_switch_pro_subcmd(&dev, &mut subcmd_counter, 0x40, 0x01);
+                        }
+                    } else if parsed_gyro.is_none()
+                        && kind == GyroKind::SteamDeck
+                        && ((n >= 36 && buf[0] == 0x01 && buf[2] == 0x09)
+                            || (n >= 37 && buf[0] == 0x00 && buf[1] == 0x01 && buf[3] == 0x09))
+                    {
+                        // Re-enable Steam Deck IMU if Steam Input / lizard mode put it back to sleep.
+                        zero_imu_reads = zero_imu_reads.saturating_add(1);
+                        if zero_imu_reads >= 15 {
+                            zero_imu_reads = 0;
+                            send_steam_deck_enable_imu(&dev);
                         }
                     } else if kind == GyroKind::SwitchPro && n > 0 && buf[0] == 0x3F {
                         // Switch Pro / 8BitDo Switch controller still in Simple HID mode (e.g. Bluetooth);
@@ -912,10 +986,51 @@ mod tests {
 
     #[test]
     fn hid_interface_priority_selects_gamepad_on_windows_and_hidraw_on_linux() {
-        assert_eq!(hid_interface_priority(GyroKind::DualSense, 0x01, 0x05), Some(3));
-        assert_eq!(hid_interface_priority(GyroKind::DualSense, 0x0C, 0x01), None); // Audio/Consumer rejected
-        assert_eq!(hid_interface_priority(GyroKind::DualSense, 0xFF00, 0x01), None); // Vendor rejected
-        assert_eq!(hid_interface_priority(GyroKind::DualSense, 0x00, 0x00), Some(2)); // Linux hidraw accepted
-        assert_eq!(hid_interface_priority(GyroKind::SteamDeck, 0xFF00, 0x01), Some(2));
+        assert_eq!(hid_interface_priority(GyroKind::DualSense, 0x01, 0x05, 3), Some(3));
+        assert_eq!(hid_interface_priority(GyroKind::DualSense, 0x0C, 0x01, 3), None); // Audio/Consumer rejected
+        assert_eq!(hid_interface_priority(GyroKind::DualSense, 0xFF00, 0x01, 3), None); // Vendor rejected
+        assert_eq!(hid_interface_priority(GyroKind::DualSense, 0x00, 0x00, 3), Some(2)); // Linux hidraw accepted
+
+        // Steam Deck: MUST reject interface 0 (mouse) and 1 (keyboard) and pick interface 2 (controller/IMU).
+        assert_eq!(hid_interface_priority(GyroKind::SteamDeck, 0x01, 0x02, 0), None);
+        assert_eq!(hid_interface_priority(GyroKind::SteamDeck, 0x00, 0x00, 0), None);
+        assert_eq!(hid_interface_priority(GyroKind::SteamDeck, 0x01, 0x06, 1), None);
+        assert_eq!(hid_interface_priority(GyroKind::SteamDeck, 0x00, 0x00, 1), None);
+        assert_eq!(hid_interface_priority(GyroKind::SteamDeck, 0xFFFF, 0x01, 2), Some(3));
+        assert_eq!(hid_interface_priority(GyroKind::SteamDeck, 0x00, 0x00, 2), Some(3));
+        assert_eq!(hid_interface_priority(GyroKind::SteamDeck, 0xFFFF, 0x01, -1), Some(2));
+        assert_eq!(hid_interface_priority(GyroKind::SteamDeck, 0x01, 0x02, -1), None);
+    }
+
+    #[test]
+    fn parses_steam_deck_0x09_report_at_kernel_offsets_and_ignores_quaternions() {
+        assert_eq!(identify_device(0x28DE, 0x1205), Some(GyroKind::SteamDeck));
+        assert_eq!(identify_device(0x28DE, 0x12FE), Some(GyroKind::SteamDeck));
+
+        // Sleeping IMU (zeros in 30..36, even with non-zero quaternion in 36..44) must return None.
+        let mut sleeping = [0u8; 64];
+        sleeping[0] = 0x01;
+        sleeping[2] = 0x09;
+        sleeping[3] = 0x38;
+        sleeping[36..38].copy_from_slice(&16384i16.to_le_bytes()); // sGyroQuatW
+        sleeping[38..40].copy_from_slice(&(-12000i16).to_le_bytes()); // sGyroQuatX
+        assert!(parse_report_dps(GyroKind::SteamDeck, &sleeping).is_none());
+
+        // Active 64-byte Linux hidraw packet: +100 dps pitch up (sGyroX@30), 0 roll (sGyroY@32),
+        // -100 dps yaw left -> +100 dps yaw right (sGyroZ@34), plus large quaternion at 36..44.
+        let mut pkt = sleeping;
+        pkt[30..32].copy_from_slice(&1638i16.to_le_bytes()); // sGyroX (+pitch up)
+        pkt[32..34].copy_from_slice(&0i16.to_le_bytes()); // sGyroY (-roll CCW)
+        pkt[34..36].copy_from_slice(&(-1638i16).to_le_bytes()); // sGyroZ (+yaw left -> +100 dps right)
+        let (yaw, pitch) = parse_report_dps(GyroKind::SteamDeck, &pkt).unwrap();
+        assert!((yaw - 100.0).abs() < 0.2, "yaw={yaw}");
+        assert!((pitch - 100.0).abs() < 0.2, "pitch={pitch}");
+
+        // 65-byte report with leading 0x00 Report ID parses identically.
+        let mut pkt65 = [0u8; 65];
+        pkt65[1..65].copy_from_slice(&pkt);
+        let (yaw65, pitch65) = parse_report_dps(GyroKind::SteamDeck, &pkt65).unwrap();
+        assert!((yaw65 - yaw).abs() < 1e-4);
+        assert!((pitch65 - pitch).abs() < 1e-4);
     }
 }
