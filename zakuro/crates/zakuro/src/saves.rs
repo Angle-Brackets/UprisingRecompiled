@@ -1,0 +1,295 @@
+//! 3DS save file import & export for Kid Icarus: Uprising (USA `0004000000030100`).
+//!
+//! Decrypted 3DS saves dumped with Checkpoint, JKSM, Citra, Azahar, or exported
+//! from Switch UprisingNX (`00.SAV`, `01.SAV`, `02.SAV`, `03.SAV`) are binary-compatible
+//! with Zakuro's host archive. Importing backs up any existing live save automatically
+//! and writes KIU's required 16-byte `.format` header so fresh installs recognize it.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const KIU_TITLE_ID_HEX: &str = "0004000000030100";
+
+/// Exact 16-byte archive format metadata expected by Kid Icarus: Uprising
+/// (`total_size = 0x0004_0000` / 256 KiB, `directories = 1`, `files = 4`,
+/// `duplicate_data = 1`).
+pub const KIU_SAVE_FORMAT_BYTES: [u8; 16] = [
+    0x00, 0x00, 0x04, 0x00,
+    0x01, 0x00, 0x00, 0x00,
+    0x04, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00,
+];
+
+/// Maximum size of a single `.SAV` file we will accept (KIU's entire save archive is 256 KiB).
+const MAX_SAV_FILE_BYTES: u64 = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveOpReport {
+    pub files: Vec<String>,
+    pub backup_dir: Option<PathBuf>,
+}
+
+pub fn live_save_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("user").join("savedata").join(KIU_TITLE_ID_HEX)
+}
+
+pub fn live_format_file(data_dir: &Path) -> PathBuf {
+    data_dir
+        .join("user")
+        .join("savedata")
+        .join(format!("{KIU_TITLE_ID_HEX}.format"))
+}
+
+fn is_valid_sav_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.') {
+        return false;
+    }
+    let is_sav = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sav"));
+    if !is_sav {
+        return false;
+    }
+    match fs::metadata(path) {
+        Ok(meta) => meta.is_file() && meta.len() > 0 && meta.len() <= MAX_SAV_FILE_BYTES,
+        Err(_) => false,
+    }
+}
+
+fn direct_sav_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| is_valid_sav_file(p))
+        .collect();
+    files.sort();
+    files
+}
+
+fn find_sav_files_recursive(dir: &Path, max_depth: usize) -> Vec<PathBuf> {
+    let direct = direct_sav_files(dir);
+    if !direct.is_empty() {
+        return direct;
+    }
+    if max_depth == 0 {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut subdirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.') && n != "__MACOSX")
+        })
+        .collect();
+    subdirs.sort();
+    for sub in subdirs {
+        let found = find_sav_files_recursive(&sub, max_depth - 1);
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
+}
+
+fn unique_stamped_dir(parent: &Path, prefix: &str) -> PathBuf {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let base = parent.join(format!("{prefix}_{secs}"));
+    if !base.exists() {
+        return base;
+    }
+    for n in 1u32..1000 {
+        let candidate = parent.join(format!("{prefix}_{secs}_{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    base
+}
+
+fn backup_live_saves(data_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let live_dir = live_save_dir(data_dir);
+    let existing = direct_sav_files(&live_dir);
+    if existing.is_empty() {
+        return Ok(None);
+    }
+    let backups_root = data_dir.join("save_backups");
+    let backup_dir = unique_stamped_dir(&backups_root, "backup");
+    fs::create_dir_all(&backup_dir)
+        .map_err(|e| format!("Could not create backup folder: {e}"))?;
+    for src in &existing {
+        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let dst = backup_dir.join(name.to_ascii_uppercase());
+        fs::copy(src, &dst).map_err(|e| format!("Backup failed for {name}: {e}"))?;
+    }
+    let fmt = live_format_file(data_dir);
+    if fmt.is_file() {
+        let _ = fs::copy(&fmt, backup_dir.join(format!("{KIU_TITLE_ID_HEX}.format")));
+    }
+    Ok(Some(backup_dir))
+}
+
+/// Imports one or more `.SAV` files (or a Checkpoint / JKSM / Citra / Azahar save folder)
+/// into `<data_dir>/user/savedata/0004000000030100/`, backing up any existing live save first.
+pub fn import_from_paths(data_dir: &Path, inputs: &[PathBuf]) -> Result<SaveOpReport, String> {
+    let mut source_files: Vec<PathBuf> = Vec::new();
+    for path in inputs {
+        if path.is_dir() {
+            source_files.extend(find_sav_files_recursive(path, 3));
+        } else if is_valid_sav_file(path) {
+            source_files.push(path.clone());
+        }
+    }
+    source_files.sort();
+    source_files.dedup();
+    if source_files.is_empty() {
+        return Err(
+            "No valid .SAV files found (expected decrypted 3DS saves like 00.SAV–03.SAV, <= 256 KiB)."
+                .to_owned(),
+        );
+    }
+
+    let live_dir = live_save_dir(data_dir);
+    // Avoid overwriting files onto themselves if the user picked the live save directory.
+    if let (Ok(live_canon), Some(first_parent)) = (fs::canonicalize(&live_dir), source_files[0].parent()) {
+        if let Ok(src_canon) = fs::canonicalize(first_parent) {
+            if src_canon == live_canon {
+                return Err("Selected files are already in the live save folder.".to_owned());
+            }
+        }
+    }
+
+    let backup_dir = backup_live_saves(data_dir)?;
+
+    fs::create_dir_all(&live_dir).map_err(|e| format!("Could not create save folder: {e}"))?;
+    for old in direct_sav_files(&live_dir) {
+        let _ = fs::remove_file(old);
+    }
+
+    let mut imported_names = Vec::with_capacity(source_files.len());
+    for src in &source_files {
+        let name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Invalid save filename".to_owned())?
+            .to_ascii_uppercase();
+        let dst = live_dir.join(&name);
+        fs::copy(src, &dst).map_err(|e| format!("Could not copy {name}: {e}"))?;
+        imported_names.push(name);
+    }
+
+    let fmt_path = live_format_file(data_dir);
+    if let Some(parent) = fmt_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&fmt_path, KIU_SAVE_FORMAT_BYTES)
+        .map_err(|e| format!("Could not write save format header: {e}"))?;
+
+    Ok(SaveOpReport {
+        files: imported_names,
+        backup_dir,
+    })
+}
+
+/// Exports all live `.SAV` files into `dest_dir` (compatible with Checkpoint, Citra, Azahar, and Switch).
+pub fn export_to_dir(data_dir: &Path, dest_dir: &Path) -> Result<Vec<String>, String> {
+    let live_dir = live_save_dir(data_dir);
+    let live_files = direct_sav_files(&live_dir);
+    if live_files.is_empty() {
+        return Err("No live save files found yet — start the game once to create a save.".to_owned());
+    }
+    fs::create_dir_all(dest_dir).map_err(|e| format!("Could not create export folder: {e}"))?;
+    let mut exported = Vec::with_capacity(live_files.len());
+    for src in &live_files {
+        let name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Invalid save filename".to_owned())?
+            .to_ascii_uppercase();
+        let dst = dest_dir.join(&name);
+        fs::copy(src, &dst).map_err(|e| format!("Could not export {name}: {e}"))?;
+        exported.push(name);
+    }
+    Ok(exported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zakuro-saves-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn imports_folder_backs_up_existing_and_writes_format_header() {
+        let data = temp_dir("import-data");
+        let src_root = temp_dir("import-src");
+        let nested = src_root.join("Checkpoint").join("KIU_Backup");
+        fs::create_dir_all(&nested).unwrap();
+
+        // Pre-populate an existing live save so backup is verified.
+        let live = live_save_dir(&data);
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("00.SAV"), b"old-save-data").unwrap();
+
+        // Create incoming 3DS saves (lowercase + macOS AppleDouble junk to ignore).
+        fs::write(nested.join("00.sav"), b"new-slot-0").unwrap();
+        fs::write(nested.join("01.SAV"), b"new-slot-1").unwrap();
+        fs::write(nested.join("._00.SAV"), b"appledouble").unwrap();
+
+        let report = import_from_paths(&data, &[src_root.clone()]).unwrap();
+        assert_eq!(report.files, vec!["00.SAV", "01.SAV"]);
+        let backup = report.backup_dir.expect("expected existing save backup");
+        assert_eq!(fs::read(backup.join("00.SAV")).unwrap(), b"old-save-data");
+        assert_eq!(fs::read(live.join("00.SAV")).unwrap(), b"new-slot-0");
+        assert_eq!(fs::read(live.join("01.SAV")).unwrap(), b"new-slot-1");
+        assert_eq!(fs::read(live_format_file(&data)).unwrap(), KIU_SAVE_FORMAT_BYTES);
+
+        // Verify export roundtrip.
+        let export_dir = temp_dir("export-dst");
+        let exported = export_to_dir(&data, &export_dir).unwrap();
+        assert_eq!(exported, vec!["00.SAV", "01.SAV"]);
+        assert_eq!(fs::read(export_dir.join("00.SAV")).unwrap(), b"new-slot-0");
+
+        let _ = fs::remove_dir_all(&data);
+        let _ = fs::remove_dir_all(&src_root);
+        let _ = fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn rejects_empty_or_oversized_files() {
+        let data = temp_dir("reject-data");
+        let src = temp_dir("reject-src");
+        fs::write(src.join("00.SAV"), b"").unwrap();
+        fs::write(src.join("01.SAV"), vec![0u8; (MAX_SAV_FILE_BYTES + 1) as usize]).unwrap();
+
+        assert!(import_from_paths(&data, &[src.clone()]).is_err());
+
+        let _ = fs::remove_dir_all(&data);
+        let _ = fs::remove_dir_all(&src);
+    }
+}

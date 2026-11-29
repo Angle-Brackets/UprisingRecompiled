@@ -51,6 +51,14 @@ pub enum Action {
     ChangeRom,
     /// rebuild the native AOT code cache for the active Kid Icarus: Uprising ROM.
     RebuildAotCache,
+    /// import one or more decrypted 3DS .SAV files into KIU's live save archive.
+    ImportSaveFiles,
+    /// import a decrypted 3DS save folder (Checkpoint / JKSM / Citra / Azahar).
+    ImportSaveFolder,
+    /// export KIU's live save files to a chosen folder.
+    ExportSave,
+    /// open KIU's live save folder in the OS file manager.
+    OpenSaveFolder,
     /// recalibrate the connected PC controller's gyro zero-drift bias.
     CalibrateGyro,
     /// copy what a report on the game wants.
@@ -109,6 +117,8 @@ impl SettingsTab {
 pub struct Menus {
     /// true when running in KIU-first PC launcher mode (`uprising-recompiled`).
     pub kiu_mode: bool,
+    /// transient status banner shown under 3DS Save Data in Settings -> System `(is_error, msg)`.
+    pub save_notice: Option<(bool, String)>,
     /// the menu over a running game.
     pub menu_open: bool,
     /// the cheats window, and the cheat being written in it.

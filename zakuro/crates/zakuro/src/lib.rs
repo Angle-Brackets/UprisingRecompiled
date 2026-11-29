@@ -16,6 +16,7 @@ mod menus;
 mod present;
 mod recompile;
 mod report;
+mod saves;
 mod settings;
 mod warm;
 mod zig;
@@ -1663,6 +1664,53 @@ impl App {
         }
     }
 
+    fn import_kiu_saves(&mut self, inputs: &[PathBuf]) {
+        let Some(data_dir) = self.data_dir.clone() else {
+            self.menus.save_notice = Some((true, "No data directory configured.".to_owned()));
+            return;
+        };
+        match saves::import_from_paths(&data_dir, inputs) {
+            Ok(report) => {
+                let n = report.files.len();
+                let s = if n == 1 { "" } else { "s" };
+                let backup_note = if report.backup_dir.is_some() {
+                    " (previous save backed up)"
+                } else {
+                    ""
+                };
+                log::info!(
+                    "kiu: imported {n} save file{s} ({:?}), backup={:?}",
+                    report.files,
+                    report.backup_dir
+                );
+                let active_rom = self.game.as_ref().map(|g| g.path.clone());
+                if let Some(rom_path) = active_rom {
+                    self.stop_active_game();
+                    self.menus.settings_open = false;
+                    self.menus.menu_open = false;
+                    self.menus.save_notice = Some((
+                        false,
+                        format!("Imported {n} save file{s}{backup_note} and reloaded game."),
+                    ));
+                    self.menus.toast = Some((
+                        format!("Imported {n} save file{s} ({}) — reloading!", report.files.join(", ")),
+                        Instant::now(),
+                    ));
+                    self.launch_kiu_path(rom_path, false, false);
+                } else {
+                    self.menus.save_notice = Some((
+                        false,
+                        format!("Imported {n} save file{s} ({}){backup_note}.", report.files.join(", ")),
+                    ));
+                }
+            }
+            Err(err) => {
+                log::warn!("kiu: save import failed: {err}");
+                self.menus.save_notice = Some((true, err));
+            }
+        }
+    }
+
     fn stop_active_game(&mut self) {
         self.game = None;
         if let Some(window) = &self.window {
@@ -2420,7 +2468,11 @@ impl App {
             }
             Action::Reset => {
                 if let Some(path) = self.game.as_ref().map(|game| game.path.clone()) {
-                    if let Err(error) = self.play(&path) {
+                    if self.kiu_mode {
+                        self.stop_active_game();
+                        self.menus.settings_open = false;
+                        self.launch_kiu_path(path, false, false);
+                    } else if let Err(error) = self.play(&path) {
                         self.menus.message = Some(error);
                     }
                 }
@@ -2488,6 +2540,58 @@ impl App {
                         notice: Some(kiu_common::RomNotice::missing_rom(KIU_ROM_HINT)),
                         hovered_file: false,
                     };
+                }
+            }
+            Action::ImportSaveFiles => {
+                let picked = rfd::FileDialog::new()
+                    .set_title("Select Decrypted 3DS Save Files (.SAV)")
+                    .add_filter("3DS Save Files (.SAV)", &["sav", "SAV"])
+                    .pick_files();
+                self.next_frame = Instant::now();
+                if let Some(files) = picked {
+                    self.import_kiu_saves(&files);
+                }
+            }
+            Action::ImportSaveFolder => {
+                let picked = rfd::FileDialog::new()
+                    .set_title("Select 3DS / Checkpoint / Citra / Switch Save Folder")
+                    .pick_folder();
+                self.next_frame = Instant::now();
+                if let Some(folder) = picked {
+                    self.import_kiu_saves(&[folder]);
+                }
+            }
+            Action::ExportSave => {
+                let Some(data_dir) = self.data_dir.clone() else {
+                    self.menus.save_notice = Some((true, "No data directory configured.".to_owned()));
+                    return;
+                };
+                let picked = rfd::FileDialog::new()
+                    .set_title("Choose Folder for 3DS Save Backup Export")
+                    .pick_folder();
+                self.next_frame = Instant::now();
+                if let Some(dest) = picked {
+                    match saves::export_to_dir(&data_dir, &dest) {
+                        Ok(files) => {
+                            let n = files.len();
+                            let s = if n == 1 { "" } else { "s" };
+                            log::info!("kiu: exported {n} save file{s} to {}", dest.display());
+                            self.menus.save_notice = Some((
+                                false,
+                                format!("Exported {n} save file{s} ({}) to {}", files.join(", "), dest.display()),
+                            ));
+                        }
+                        Err(err) => {
+                            self.menus.save_notice = Some((true, err));
+                        }
+                    }
+                }
+            }
+            Action::OpenSaveFolder => {
+                if let Some(data_dir) = &self.data_dir {
+                    let dir = saves::live_save_dir(data_dir);
+                    let _ = std::fs::create_dir_all(&dir);
+                    show_folder(&dir);
                 }
             }
             Action::CalibrateGyro => {

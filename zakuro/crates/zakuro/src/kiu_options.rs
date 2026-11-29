@@ -93,7 +93,7 @@ impl Menus {
                                     SettingsTab::AudioWindow => tab_audio_window(ui, settings, &mut actions),
                                     SettingsTab::Controls => tab_controls(ui, self, settings),
                                     SettingsTab::Controller => tab_controller(ui, self, settings, pad_snapshot, &mut actions),
-                                    SettingsTab::System => tab_system(ui, self.kiu_mode, settings, &mut actions),
+                                    SettingsTab::System => tab_system(ui, self, settings, &mut actions),
                                 }
                                 ui.add_space(6.0);
                             });
@@ -690,7 +690,8 @@ fn tab_controller(
     );
 }
 
-fn tab_system(ui: &mut Ui, kiu_mode: bool, settings: &mut Settings, actions: &mut Vec<Action>) {
+fn tab_system(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &mut Vec<Action>) {
+    let kiu_mode = menus.kiu_mode;
     let col_w = label_col_width(ui);
     let cw = combo_width(ui);
 
@@ -738,6 +739,54 @@ fn tab_system(ui: &mut Ui, kiu_mode: bool, settings: &mut Settings, actions: &mu
                 });
             }
         });
+
+    if kiu_mode {
+        ui.add_space(12.0);
+        plate(ui, "3DS SAVE DATA");
+        egui::Grid::new("kiu_sys_saves")
+            .num_columns(2)
+            .min_col_width(col_w)
+            .spacing([16.0, 8.0])
+            .show(ui, |ui| {
+                row(
+                    ui,
+                    "Import 3DS save",
+                    "Import decrypted 00.SAV–03.SAV files or a Checkpoint / JKSM / Citra / Azahar / Switch save folder. Existing saves are backed up automatically.",
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if parchment_button(ui, "Import .SAV Files...", vec2(148.0, 28.0), true).clicked() {
+                                actions.push(Action::ImportSaveFiles);
+                            }
+                            if parchment_button(ui, "Import Folder...", vec2(126.0, 28.0), false).clicked() {
+                                actions.push(Action::ImportSaveFolder);
+                            }
+                        })
+                        .response
+                    },
+                );
+                row(
+                    ui,
+                    "Backup & folder",
+                    "Export a 3DS/Switch-compatible backup or open the live save folder.",
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if parchment_button(ui, "Export Backup...", vec2(134.0, 28.0), false).clicked() {
+                                actions.push(Action::ExportSave);
+                            }
+                            if parchment_button(ui, "Open Save Folder", vec2(134.0, 28.0), false).clicked() {
+                                actions.push(Action::OpenSaveFolder);
+                            }
+                        })
+                        .response
+                    },
+                );
+            });
+        if let Some((is_err, msg)) = &menus.save_notice {
+            ui.add_space(4.0);
+            let color = if *is_err { RED } else { Color32::from_rgb(0x1E, 0x6B, 0x3A) };
+            ui.label(RichText::new(msg).small().strong().color(color));
+        }
+    }
 
     ui.add_space(12.0);
     plate(ui, "EMULATION");
