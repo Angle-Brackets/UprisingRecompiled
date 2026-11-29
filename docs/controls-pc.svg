@@ -305,8 +305,8 @@
 
 <text x="456" y="430" class="lbl">DESKTOP HOTKEYS</text>
 <line x1="456" y1="443" x2="824" y2="443" stroke="#15171C" stroke-width="1.5"/>
-<text x="456" y="468.5" class="tp">Esc Pause/Settings · F11 Fullscreen · F1 Mouse</text>
-<text x="456" y="487.5" class="ts">P = 3DS Start · Start/Options on controller</text>
+<text x="456" y="468.5" class="tp">Esc Settings · F11 Fullscreen · F2 Bottom Screen</text>
+<text x="456" y="487.5" class="ts">F1 Mouse capture · P = 3DS Start (Skip Cutscenes)</text>
 
 <text x="864" y="430" class="lbl">CONTROLLER PROFILES</text>
 <line x1="864" y1="443" x2="1232" y2="443" stroke="#15171C" stroke-width="1.5"/>

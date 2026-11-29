@@ -936,9 +936,9 @@ struct App {
     saved_windowed_size: Option<winit::dpi::PhysicalSize<u32>>,
     /// last windowed outer position before entering fullscreen / borderless.
     saved_windowed_pos: Option<winit::dpi::PhysicalPosition<i32>>,
-    /// target windowed size requested when leaving fullscreen/borderless (guards against
-    /// Wayland `0x0` configure events collapsing the window on un-fullscreen).
-    pending_windowed_restore: Option<winit::dpi::Size>,
+    /// target windowed size + expiry deadline requested when leaving fullscreen/borderless
+    /// (guards against asynchronous Wayland `0x0` or `2x1` configure events collapsing the window).
+    pending_windowed_restore: Option<(winit::dpi::Size, Instant)>,
     /// active keyboard modifiers (for Alt+Enter / Cmd+Ctrl+F fullscreen).
     modifiers: ModifiersState,
     /// true on first launch before hardware-aware KIU quality defaults have been selected.
@@ -1204,7 +1204,10 @@ impl ApplicationHandler for App {
 
         let size = self.window_size();
         let title = if self.kiu_mode { KIU_WINDOW_TITLE } else { "Zakuro" };
-        let mut attributes = Window::default_attributes().with_title(title).with_inner_size(size);
+        let mut attributes = Window::default_attributes()
+            .with_title(title)
+            .with_inner_size(size)
+            .with_min_inner_size(winit::dpi::LogicalSize::new(320.0, 240.0));
         if let Some(bytes) = self.window_icon {
             if let Ok(img) = image::load_from_memory(bytes) {
                 let rgba = img.into_rgba8();
@@ -1336,15 +1339,9 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Resized(size) => {
-                if size.width == 0 || size.height == 0 {
-                    // Wayland compositors commonly send 0x0 on un-fullscreen when the client
-                    // should supply its own windowed size. Never shrink the swapchain to 1x1.
-                    if let (Some(restore), Some(window)) = (self.pending_windowed_restore, &self.window) {
-                        let _ = window.request_inner_size(restore);
-                        window.set_visible(true);
-                        window.request_redraw();
-                    }
-                    return;
+                // Expire any stale post-fullscreen restore window once its 500ms guard elapses.
+                if self.pending_windowed_restore.is_some_and(|(_, until)| Instant::now() >= until) {
+                    self.pending_windowed_restore = None;
                 }
                 // Detect external OS/WM un-fullscreen (e.g. clicking a titlebar/compositor shrink action).
                 let externally_unfullscreened = self.active_window_mode.is_fullscreen_like()
@@ -1356,25 +1353,35 @@ impl ApplicationHandler for App {
                     self.settings.fullscreen = false;
                     self.settings.save();
                     if let Some(window) = &self.window {
-                        window.set_decorations(true);
-                        if size.width < 200 || size.height < 150 {
-                            let restore = self.clamped_window_size(window);
-                            self.pending_windowed_restore = Some(restore);
+                        if !window.is_decorated() {
+                            window.set_decorations(true);
+                        }
+                    }
+                }
+                // Guard against degenerate 0x0 / 2x1 sizes sent by Wayland/GNOME Mutter during
+                // un-fullscreen or CSD transitions (never collapse the swapchain to 2x1).
+                if size.width < 200 || size.height < 150 {
+                    let minimized = self.window.as_ref().is_some_and(|w| w.is_minimized() == Some(true));
+                    if !minimized && self.active_window_mode == WindowMode::Windowed {
+                        if let Some(window) = &self.window {
+                            let restore = self
+                                .pending_windowed_restore
+                                .map(|(s, _)| s)
+                                .or_else(|| self.saved_windowed_size.map(winit::dpi::Size::Physical))
+                                .unwrap_or_else(|| self.clamped_window_size(window));
+                            self.pending_windowed_restore = Some((restore, Instant::now() + Duration::from_millis(500)));
                             let _ = window.request_inner_size(restore);
                             window.set_visible(true);
                             window.focus_window();
                             window.request_redraw();
-                            return;
                         }
                     }
+                    return;
                 }
-                if size.width >= 200 && size.height >= 150 {
-                    self.pending_windowed_restore = None;
-                    if self.active_window_mode == WindowMode::Windowed
-                        && self.window.as_ref().is_some_and(|w| !w.is_maximized())
-                    {
-                        self.saved_windowed_size = Some(size);
-                    }
+                if self.active_window_mode == WindowMode::Windowed
+                    && self.window.as_ref().is_some_and(|w| !w.is_maximized())
+                {
+                    self.saved_windowed_size = Some(size);
                 }
                 if let Some(backend) = &mut self.backend {
                     backend.resize(size.width, size.height);
@@ -2582,13 +2589,19 @@ impl App {
         match mode {
             WindowMode::Windowed => {
                 window.set_fullscreen(None);
-                window.set_decorations(true);
-                window.set_minimized(false);
+                if !window.is_decorated() {
+                    window.set_decorations(true);
+                }
+                if window.is_minimized() == Some(true) {
+                    window.set_minimized(false);
+                }
                 if self.maximized_before_full_screen {
                     window.set_maximized(true);
                     self.pending_windowed_restore = None;
                 } else {
-                    window.set_maximized(false);
+                    if window.is_maximized() {
+                        window.set_maximized(false);
+                    }
                     let target = if !self.resize_after_full_screen {
                         self.saved_windowed_size
                             .map(winit::dpi::Size::Physical)
@@ -2596,7 +2609,7 @@ impl App {
                     } else {
                         self.clamped_window_size(window)
                     };
-                    self.pending_windowed_restore = Some(target);
+                    self.pending_windowed_restore = Some((target, Instant::now() + Duration::from_millis(500)));
                     let _ = window.request_inner_size(target);
                     if let Some(pos) = self.saved_windowed_pos {
                         window.set_outer_position(pos);
@@ -2628,7 +2641,14 @@ impl App {
                     window.set_visible(true);
                     window.focus_window();
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "linux")]
+                {
+                    // Wayland/X11 fullscreen hides titlebars automatically; keep CSD intact
+                    // so returning to Windowed never triggers a degenerate 2x1 sctk-adwaita rebuild.
+                    let monitor = window.current_monitor().or_else(|| window.primary_monitor());
+                    window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 {
                     let monitor = window.current_monitor().or_else(|| window.primary_monitor());
                     window.set_decorations(false);
@@ -2642,7 +2662,16 @@ impl App {
                     window.set_decorations(true);
                     window.set_fullscreen(Some(Fullscreen::Borderless(None)));
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "linux")]
+                {
+                    if let Some(exclusive) = Self::best_exclusive_mode(window) {
+                        window.set_fullscreen(Some(Fullscreen::Exclusive(exclusive)));
+                    } else {
+                        let monitor = window.current_monitor().or_else(|| window.primary_monitor());
+                        window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                    }
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 {
                     window.set_decorations(false);
                     if let Some(exclusive) = Self::best_exclusive_mode(window) {

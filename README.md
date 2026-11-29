@@ -1,80 +1,104 @@
 # Kid Icarus: Uprising Recompiled
 
-A self-bootstrapping ahead-of-time (AOT) recompilation and native runtime port of *Kid Icarus: Uprising* (Nintendo 3DS, USA `0004000000030100` / `CTR-P-AKDE`) for **Windows**, **macOS (Apple Silicon)**, **Linux / Steam Deck**, and **Nintendo Switch** *(formerly **UprisingNX**)*.
+Play *Kid Icarus: Uprising* natively in widescreen HD—with **mouse & keyboard**, **modern twin-stick + gyro controllers**, **Zelda-style Z-targeting**, and **smooth high-FPS playback up to 240+ FPS**—on **Windows**, **macOS (Apple Silicon)**, **Linux / Steam Deck**, and **Nintendo Switch** *(formerly **UprisingNX**)*.
 
-Every release ships with **zero copyrighted game code or assets**. On first launch, the app validates your legally dumped, decrypted USA 1.0 ROM and compiles all `12.14 MB` of ARMv6K + Thumb + VFPv2 game code directly into native **x86-64** or **AArch64** machine code on your device, caching the compiled binary for instant launches afterward.
+No emulator setup, no shader pack hunting, and no copyrighted game files shipped. Just drop in your own decrypted USA copy of the game on first launch—the app compiles it directly into native machine code for your device in seconds and remembers it for instant launches afterward.
 
 ---
 
 ## Showcase
 
-### Native 1× (3DS 240p) vs 16× Ultra HD (6400×3840 + 16× AF)
+### Native 3DS (240p) vs 16× Ultra HD (6400×3840 + 16× AF)
 
 ![1x Native vs 16x Ultra HD comparison](docs/screenshots/pc_1x_vs_16x.jpg)
 
 **[Watch Gameplay Demo on YouTube →](https://www.youtube.com/watch?v=jP63aGFbcz8)**  
-*(Recorded on an earlier Switch build; v0.2.0 brings the full native Windows, macOS & Linux/Steam Deck port alongside Switch.)*
+*(Recorded on an earlier Switch build; v0.2.0 adds the full native Windows, macOS, and Linux / Steam Deck port alongside Switch.)*
 
-| Title Screen (16:9 Upscaled) | Air Battle & Unified HUD |
+| Unified 16:9 Title Screen | Unified 16:9 Air Battle & HUD |
 | :---: | :---: |
 | ![Title Screen](docs/screenshots/title_screen.jpg) | ![Air Battle HUD](docs/screenshots/air_battle_hud.jpg) |
 
-| Desktop Settings — Graphics | Desktop Settings — Controller & Gyro |
+| First-Launch Drag-and-Drop Setup | Graphics, Window Modes & High FPS |
 | :---: | :---: |
-| ![PC Graphics Settings](docs/screenshots/pc_settings_graphics.png) | ![PC Controller Settings](docs/screenshots/pc_settings_controller.png) |
+| ![First-Launch ROM Setup](docs/screenshots/pc_setup_rom.png) | ![PC Graphics Settings](docs/screenshots/pc_settings_graphics.png) |
+
+| Action-First Keyboard & Mouse Controls | Controller, Gyro & Deadzone Tuning |
+| :---: | :---: |
+| ![PC Keyboard & Mouse Controls](docs/screenshots/pc_settings_controls.png) | ![PC Controller Settings](docs/screenshots/pc_settings_controller.png) |
+
+| 3DS Save Import & One-Click Updates | Switch In-Game Video Settings |
+| :---: | :---: |
+| ![PC Save Import & Auto-Updater](docs/screenshots/pc_settings_system.png) | ![Switch Video Settings](docs/screenshots/settings_video.png) |
 
 ---
 
-## Quick Start
+## What You Need Before Installing
 
-> **ROM Requirement (All Platforms):** You need a legally dumped, **decrypted USA 1.0** copy of *Kid Icarus: Uprising* (`.cia`, `.3ds`, or `.cci`, Title ID `0004000000030100`). Encrypted dumps must be decrypted on your 3DS with GodMode9 first.
+> **Game File Required (All Platforms):** You need a legally dumped, **decrypted USA 1.0** copy of *Kid Icarus: Uprising* (`.3ds`, `.cci`, or `.cia` — Title ID `0004000000030100`).
+> - Encrypted dumps won't work—decrypt them on your 3DS first using GodMode9.
+> - EU and Japanese ROMs are not supported yet.
+
+---
+
+## How to Install & Play
 
 ### Windows, macOS & Linux / Steam Deck
 
-1. **Download from [Releases](https://github.com/Angle-Brackets/UprisingNX/releases):**
-   - **Windows (x64):** `uprising-recompiled-windows-x64.exe` *(requires a Vulkan 1.3 GPU driver)*
-   - **macOS (Apple Silicon `arm64`):** `uprising-recompiled-macos-arm64.dmg` *(drag **Kid Icarus Uprising Recompiled.app** to `/Applications`; bundles MoltenVK 1.4+)*
-   - **Linux / Steam Deck (x64):** `uprising-recompiled-linux-x64.tar.gz` *(extract and run `./uprising-recompiled`)*
-2. **Import your ROM on first launch:** Click **Select ROM** (or drag-and-drop your decrypted `.cia` / `.3ds` / `.cci` onto the window). The app imports the ROM, compiles it to native x86-64 or AArch64 in a few seconds, caches it, and boots straight into the game.
-3. **Play:** Press **`Esc`** in-game for the Pause / Settings menu, or **`F11`** to toggle fullscreen. First-launch resolution and quality settings automatically adapt to your GPU class (dedicated desktop GPU, Apple Silicon unified memory, or integrated/handheld).
+1. **Download the latest release** from **[GitHub Releases](https://github.com/Angle-Brackets/UprisingNX/releases)**:
 
-**Desktop Data Directory** (saves, settings, imported ROM, per-arch AOT cache):
+   | Platform | File to Download | How to Run |
+   | --- | --- | --- |
+   | **Windows (64-bit)** | `uprising-recompiled-windows-x64.exe` | Double-click to run *(needs an up-to-date Vulkan 1.3 GPU driver)* |
+   | **macOS (Apple Silicon M1/M2/M3/M4)** | `uprising-recompiled-macos-arm64.dmg` | Open the `.dmg`, drag **Kid Icarus Uprising Recompiled.app** to **Applications**, and launch |
+   | **Linux / Steam Deck (64-bit)** | `uprising-recompiled-linux-x64.tar.gz` | Extract the archive and run `./uprising-recompiled` |
+
+2. **Drop in your ROM (one-time setup):** On first launch, click **Select Decrypted USA ROM**—or just drag and drop your `.3ds`, `.cci`, or `.cia` file right onto the window. The app imports it, compiles it into native code for your CPU in a few seconds, and boots straight into the game.
+3. **Play!** Resolution and graphics presets are automatically tuned for your GPU on first launch.
+   - Press **`Esc`** at any time to open **Pause & Settings** (graphics, FPS limit, window mode, controls, saves, and updates).
+   - Press **`F11`** to toggle fullscreen, **`F2`** to peek at the 3DS bottom screen, and **`P`** (or controller **`Start`**) to pause or skip cutscenes.
+
+<details>
+<summary>Where are desktop saves, settings, and cached data stored?</summary>
+
 - **Windows:** `%APPDATA%\zakuro\`
 - **macOS:** `~/Library/Application Support/zakuro/`
-- **Linux / Steam Deck:** `~/.local/share/zakuro/` *(or `$XDG_DATA_HOME/zakuro/`)*
+- **Linux / Steam Deck:** `~/.local/share/zakuro/` *(settings in `~/.config/zakuro/settings.toml`)*
+
+</details>
 
 ---
 
 ### Nintendo Switch (`UprisingNX`)
 
-1. **Extract the release** — Download `UprisingNX-vX.Y.Z.zip` from [Releases](https://github.com/Angle-Brackets/UprisingNX/releases) and extract the `switch/` folder to the root of your SD card.
-2. **Add your decrypted US ROM** — Copy your decrypted USA 1.0 dump (`.cia`, `.3ds`, or `.cci`) into:
+1. **Extract to your SD card:** Download `UprisingNX-vX.Y.Z.zip` from **[GitHub Releases](https://github.com/Angle-Brackets/UprisingNX/releases)** and extract the `switch/` folder onto the root of your Switch SD card.
+2. **Copy your decrypted US ROM** into:
    ```text
    sdmc:/switch/uprisingnx/rom/
    ```
-   Any filename works (e.g., `baserom.cia`).
-3. **Launch via Title Override** — Hold **R** while opening any installed Switch game from the HOME Menu to enter Homebrew Menu with full memory and JIT permissions, then launch **UprisingNX**:
-   - **First launch:** Compiles your ROM on-console to native AArch64 (~30–60s with a live progress bar) and saves the cache to your SD card.
-   - **Subsequent launches:** Streams the cached binary directly into executable memory without recompiling.
+   Any filename works (for example, `baserom.cia` or `kiu.3ds`).
+3. **Open via Title Override:** On your Switch HOME Menu, **hold `R` while launching any installed game** to open the Homebrew Menu with full memory access (Album / Applet mode will not work), then select **UprisingNX**.
+   - **First launch:** Compiles your ROM right on the Switch (~30–60 seconds with a progress bar) and saves the result to your SD card.
+   - **Every launch after that:** Loads straight from the cache with no waiting.
 
 ![First-Time On-Switch AOT Setup](docs/screenshots/first_launch_aot.png)
 
 <details>
-<summary>Switch SD Card Layout</summary>
+<summary>Switch SD Card Folder Layout</summary>
 
 ```text
 sdmc:/switch/uprisingnx/
 ├── uprising_nx.nro                         # Switch homebrew executable
-├── settings.ini                            # Auto-generated preferences
+├── settings.ini                            # Auto-generated settings
 ├── rom/
 │   └── baserom.cia                         # Your decrypted US 1.0 ROM (.cia/.3ds/.cci)
 ├── cache/
 │   └── aot_v1_0004000000030100_*.bin       # On-console compiled AArch64 cache
 ├── save/
-│   ├── import/                             # Drop 3DS saves here for automatic import
+│   ├── import/                             # Drop 3DS saves here to auto-import
 │   └── export/                             # Exported 3DS-compatible backups
 └── data/
-    ├── cache/pipelines/                    # Cached Tegra Vulkan graphics pipelines
+    ├── cache/pipelines/                    # Cached Tegra Vulkan shaders
     └── user/savedata/0004000000030100/     # Live save data
 ```
 
@@ -82,11 +106,13 @@ sdmc:/switch/uprisingnx/
 
 ---
 
-## Features
+## Cool Features
 
-### Unified 16:9 Single-Screen UI & Up to 16× HD Upscaling
-
-Every major screen—Title Screen, Mode Select, Solo Hub, Chapter Select, Fiend's Cauldron, Arms Altar, Gear, Weapon Fusion, and the in-battle HUD & dialogue portraits—has been reworked for a single 16:9 display instead of cramped side-by-side 3DS screens. On PC & macOS, internal resolution scales up to **16× (6400×3840)** with **16× anisotropic filtering**, hardware-aware first-launch presets, **Windowed / Windowed Borderless / Fullscreen** modes, and **selectable FPS limits (`30`, `60`, `90`, `120`, `144`, `165`, `240`, or `Uncapped`)** backed by arbitrary-`t` GPU 3D frame interpolation (1× game speed & audio).
+### Full 16:9 Single-Screen Redesign & Up to 16× Ultra HD
+Every major screen—Title Screen, Mode Select, Solo Hub, Chapter Select, Fiend's Cauldron, Arms Altar, Gear, Weapon Fusion, and the in-battle HUD & dialogue portraits—has been rebuilt for a single 16:9 screen instead of cramped dual 3DS displays.
+- **Scale up to 16× (6400×3840)** with **16× anisotropic filtering** on PC & macOS.
+- **Windowed, Windowed Borderless, and Fullscreen** display modes with smart hardware-aware first-launch presets.
+- Need the classic bottom screen? Press **`F2`** (PC/macOS) or click **Right Stick (`R3`)** (controller/Switch) to toggle it anytime.
 
 | Solo Hub | Chapter Select |
 | :---: | :---: |
@@ -96,34 +122,29 @@ Every major screen—Title Screen, Mode Select, Solo Hub, Chapter Select, Fiend'
 | :---: | :---: |
 | ![Fiend's Cauldron](docs/screenshots/fiends_cauldron.jpg) | ![Weapon Select](docs/screenshots/weapon_select.jpg) |
 
-<br>
+### Smooth High-FPS Play (30 / 60 / 90 / 120 / 144 / 165 / 240 / Uncapped)
+*Kid Icarus: Uprising* originally ran at 30 FPS on 3DS. With **Frame Interpolation** enabled, the GPU smoothly interpolates 3D motion to your monitor's refresh rate—**60, 90, 120, 144, 165, 240 FPS, or Uncapped** on desktop (and up to **60 FPS** on Switch)—while keeping game logic, physics, and audio locked at authentic 1× speed.
 
-### Keyboard + Mouse, Twin-Stick, Native HID Gyro & Zelda-Style Z-Targeting
+### Mouse + Keyboard, Twin-Stick, Native Gyro & Zelda-Style Z-Targeting
+No more hand cramps from stylus controls!
+- **Mouse & Keyboard (PC / macOS):** Play like a native PC shooter with `WASD` movement, direct 1:1 mouse aiming, left-click fire, hold right-click camera view, `R` Z-target / quick-turn, `F` power activation, and mouse-wheel power cycling. Every action is clearly labeled and rebindable in **Settings → Controls**.
+- **Twin-Stick + Native HID Gyro:** Plug in an **Xbox**, **DualSense**, **DualShock 4**, **Switch Pro**, or play on **Steam Deck / Switch** for full right-stick camera & reticle control plus direct hardware gyroscope aiming, auto-detected button glyphs, live stick/deadzone scopes, and separate Air & Ground sensitivity sliders.
+- **Zelda-Style Z-Targeting (`R` / `RB` / `R1`):** Tap on foot to snap the camera and crosshair onto nearby enemies; hold to stay locked on while circle-strafing and flick the right stick to switch targets. Press `T` / `Y` / `△` to center only the reticle, or `Middle Click` / `L3` to center both camera and reticle behind Pit.
 
-- **Direct Mouse + Keyboard (PC/macOS):** Play naturally with `WASD` movement, raw 1:1 mouse aiming, left-click fire, hold right-click camera view, middle-click camera level, `R` Z-target / quick turn, `F` power activation, and mouse-wheel power cycling.
-- **Twin-Stick & Native HID Gyro Aiming:** Full analog camera and reticle control with Switch-parity `L`/`ZL`/`ZR` firing (`LB`/`LT`/`RT`, `L1`/`L2`/`R2`), plus direct HID gyroscope aiming on **DualSense**, **DualShock 4**, **Switch Pro**, **Steam Deck**, and **Nintendo Switch**—complete with independent sensitivity tuning, separate Air and Ground Y-axis inversion, live stick/deadzone scopes, and auto-detected button glyph styles (`Xbox` / `PlayStation` / `Nintendo`).
-- **Z-Targeting (`R` / `RB`) & Reticle Center (`Y` / `L3`):** Tap or hold **R / RB** on foot to quick-turn / lock directly onto visible enemies up to `160` units away (`±65°` forward cone prioritizing your crosshair, with a `360°` fallback within `80` units if a boss dashes past you) while centering the reticle. Holding **R / RB** maintains a tight 1:1 lock for circle-strafing and flicking the right stick switches targets. Press **Y / △** (`T` on keyboard) on foot to center **only the reticle** (without moving the camera) or click **Left Stick (`L3`)** to center both camera and reticle behind Pit. In Air Battles, **R**, **Y**, and **L3** all recenter the reticle.
+### Bring Your 3DS Saves & Update With One Click
+- **3DS Save Import & Export:** Decrypted USA saves (`00.SAV`, `01.SAV`, etc.) from **Checkpoint**, **JKSM**, **Citra**, and **Azahar** work directly on all platforms—with automatic backups before overwriting anything.
+  - **PC / macOS / Steam Deck:** Open **Settings → System → Save Data** (`Import Save Files`, `Import Save Folder`, or `Export Save`).
+  - **Nintendo Switch:** Drop `.SAV` files (or a Checkpoint folder) into `sdmc:/switch/uprisingnx/save/import/` or manage them in **Settings → Save & System**.
+- **Built-In Auto-Updater:** Checks GitHub Releases automatically and installs new versions with one click right from **Settings → System → Updates** (desktop) or **Settings → Save & System** (Switch)—including an optional snapshot/pre-release toggle for early builds.
 
-<br>
-
-### Baked-In Portable Shader Warmup
-
-Every build embeds **493 driver-independent *Kid Icarus: Uprising* PICA200 pipeline keys** (~67 KB). On startup, these keys warm up native Vulkan pipelines in the background and persist them to disk, cutting down first-playthrough shader compilation hitches across desktop Vulkan, MoltenVK, and Switch NVK.
-
-<br>
-
-### 3DS Save Compatibility & Cross-Platform Auto-Updater
-
-- **3DS Save Import & Export:** Decrypted US saves (`00.SAV`, `01.SAV`, etc.) from Checkpoint, JKSM, Citra, and Azahar work directly across all platforms — with automatic backup before replacing an existing save.
-  - **PC / macOS / Steam Deck:** Use **Settings → System → Save Data** (`Import Save Files`, `Import Save Folder`, `Export Save`) or place files in `<data_dir>/user/savedata/0004000000030100/`.
-  - **Nintendo Switch:** Drop `.SAV` files (or a Checkpoint folder) into `sdmc:/switch/uprisingnx/save/import/` for automatic backup + import, or manage imports/exports in **Settings → Save & System**.
-- **In-App Auto-Updater (Windows, macOS, Linux & Switch):** Quietly checks GitHub Releases on startup and supports one-click updates (plus an opt-in Pre-release / Snapshot test channel) right from **Settings → System → Updates** on desktop and **Settings → Save & System → Software update / Version history** on Switch.
+### Smart Switch Handheld & Docked Presets
+On Nintendo Switch, Handheld and Docked settings are stored separately and switch automatically the instant you dock or undock—defaulting to smooth interpolated play out of the box, with a crisp locked-30 `Quality` mode and full `Custom` tuning available anytime.
 
 ---
 
-## Controls & Settings
+## Controls Quick Reference
 
-### PC, macOS & Steam Deck Controls
+### PC, macOS & Steam Deck
 
 ![Default PC and macOS Keyboard, Mouse, and Gamepad Controls](docs/controls-pc.svg)
 
@@ -137,63 +158,59 @@ Every build embeds **493 driver-independent *Kid Icarus: Uprising* PICA200 pipel
 | **Center Reticle** | `T` | `Y` / `△` / `X` |
 | **Activate Power** | `F` | D-Pad Down |
 | **Cycle Powers** | `Q` `E` / `Mouse Wheel` | D-Pad Left / Right |
-| **Pause / Settings Menu** | `Esc` *(Pause & Settings)* · `P` *(3DS Start)* | `Start`/`Options`/`+` *(3DS Start)* · `Back`/`Share`/`-` *(Select)* |
-| **Display / Mouse Hotkeys** | `F11` *(Fullscreen)* · `F1` *(Toggle mouse capture)* | — |
+| **Toggle Bottom Screen** | `F2` *(rebindable)* | `R3` *(Right Stick Click)* |
+| **Skip Cutscenes / 3DS Start** | `P` | `Start` / `Options` / `+` |
+| **App Pause & Settings** | `Esc` | `Esc` *(or in-game menu)* |
+| **Window / Mouse Hotkeys** | `F11` *(Fullscreen)* · `F1` *(Toggle mouse capture)* | — |
 
-All keyboard bindings, controller presets, stick deadzones, button label styles, and gyro tuning are configurable live in the parchment **Settings** menu (`Esc` → **Settings**).
-
----
-
-### Nintendo Switch Controls & Presets
+### Nintendo Switch
 
 ![Default Nintendo Switch Controls](docs/controls.svg)
 
 | Input | Action |
 | --- | --- |
-| **Left / Right Stick + Gyro** | Movement & native aiming / camera control |
-| **R** | Quick Turn / Z-Target + center reticle on foot (tap to snap, hold to lock 1:1, right-stick flick to switch) / recenter reticle in air |
-| **Y** | Center reticle only on foot (keeps camera angle, pauses gyro while held) / recenter reticle in air |
-| **Left Stick Click (`L3`)** | Dedicated center camera & reticle behind Pit (on foot) / recenter reticle (air) |
+| **Left / Right Stick + Gyro** | Move & native aiming / camera control |
+| **L / ZL / ZR** | Fire / Melee |
+| **R** | Quick Turn / Z-Target + center reticle on foot *(tap to snap, hold to lock, flick Right Stick to switch)* / recenter reticle in air |
+| **Y** | Center reticle only on foot *(pauses gyro while held)* / recenter reticle in air |
+| **Left Stick Click (`L3`)** | Center camera & reticle behind Pit |
 | **Right Stick Click (`R3`)** | Toggle bottom screen overlay |
 | **`Minus` (`-`)** | Open / close tabbed Settings menu (`L` / `R` switches tabs) |
-| **`Plus` (`+`)** | 3DS `Start` |
-| **Hold `R3` + D-Pad Left** | Cycle Handheld / Docked preset (`Performance` → `Quality` → `Custom`) |
-| **Hold `R3` + D-Pad Up / Down** | Adjust internal resolution (`1x`–`4x`) for battles or menus |
-| **Hold `R3` + D-Pad Right** | Toggle Smooth Mode (up to 60 fps frame interpolation) |
+| **`Plus` (`+`)** | 3DS `Start` *(Pause / Skip Cutscenes)* |
+| **Hold `R3` + D-Pad** | Left: Cycle Preset · Up/Down: Resolution (`1x`–`4x`) · Right: Toggle Smooth Mode |
 | **`Plus` + `Minus`** | Quit immediately |
 
 <details>
-<summary>Switch Handheld / Docked Video Presets (settings.ini)</summary>
+<summary>Switch Handheld & Docked Presets (settings.ini)</summary>
 
-Handheld and Docked configurations are stored independently in `sdmc:/switch/uprisingnx/settings.ini` and switch automatically when docking or undocking:
-
-| Preset | Mode | Resolution | Smooth Mode | Performance Target |
+| Preset | Mode | Resolution | Smooth Mode | Target |
 | --- | --- | --- | --- | --- |
-| **`performance`** *(default)* | Handheld | Battles `1x` (240p) · Menus `2x` (480p) | **On** | **Up to 60 fps** (interpolated from 30 fps) |
-| **`performance`** *(default)* | Docked | Battles `3x` (720p) · Menus `4x` (960p) | **On** | **Up to 60 fps** (interpolated from 30 fps) |
-| **`quality`** | Handheld | `2x` (480p) everywhere | Off | **Locked 30 fps** (native KIU cadence) |
-| **`quality`** | Docked | `4x` (960p) everywhere | Off | **Locked 30 fps** (native KIU cadence) |
-| **`custom`** | Handheld / Docked | User-defined `1x`–`4x` (`battle_scale`, `menu_scale`) | User-defined | Depends on chosen scale & dynamic resolution |
-
-*Kid Icarus: Uprising* runs its core simulation at 30 fps on 3DS. **Smooth Mode** doubles visual output toward **60 fps** via frame interpolation and automatically backs off temporarily during GPU-heavy bursts so frame pacing stays steady, then re-engages once headroom returns.
+| **`performance`** *(default)* | Handheld | Battles `1x` (240p) · Menus `2x` (480p) | **On** | Up to **60 fps** (interpolated) |
+| **`performance`** *(default)* | Docked | Battles `3x` (720p) · Menus `4x` (960p) | **On** | Up to **60 fps** (interpolated) |
+| **`quality`** | Handheld | `2x` (480p) everywhere | Off | Locked **30 fps** |
+| **`quality`** | Docked | `4x` (960p) everywhere | Off | Locked **30 fps** |
+| **`custom`** | Handheld / Docked | User-defined `1x`–`4x` (`battle_scale`, `menu_scale`) | User-defined | Custom |
 
 </details>
 
 ---
 
-## Known Limitations (v0.2)
+## Good to Know (v0.2 Limitations)
 
-- **USA 1.0 ROM only:** Only the decrypted USA 1.0 release (`0004000000030100`) is currently supported. EU/JP releases and encrypted dumps are rejected with a setup notice.
-- **Vulkan 1.3 required on PC:** Windows and Linux require a Vulkan 1.3-capable GPU and driver (macOS Apple Silicon bundles MoltenVK 1.4+ over Metal).
-- **Switch requires Title Override:** Album (Applet) mode restricts memory and JIT permissions and is not supported.
-- **Offline / solo only:** Local single-player only—online multiplayer and StreetPass are not implemented.
-- **Occasional first-time shader hitches:** New visual effects encountered before background warmup finishes may briefly hitch once while their Vulkan pipeline compiles and caches to disk.
+- **USA 1.0 ROM only:** Only decrypted USA 1.0 (`0004000000030100`) dumps are supported right now.
+- **Vulkan 1.3 required on PC:** Windows and Linux need a Vulkan 1.3-capable GPU driver (macOS Apple Silicon bundles MoltenVK over Metal automatically).
+- **Switch requires Title Override:** Hold `R` while opening a game to enter Homebrew Menu; Album (Applet) mode doesn't have enough memory/JIT permissions.
+- **Single-player / offline only:** Online multiplayer and StreetPass aren't implemented.
+- **Brief first-time shader warmup:** A new visual effect seen for the first time may briefly hitch once while its shader compiles and caches to disk.
 
 ---
 
-## Architecture & Design Decisions
+## Technical Architecture & Building From Source
 
-The project is structured around a shared multi-platform core: a **dual-architecture self-bootstrapping AOT compiler (`x86-64` & `AArch64`)**, a **3DS kernel & HLE runtime**, a **shared KIU UI/aiming crate (`kiu-common`)**, a **PICA200 → Vulkan 1.3 renderer**, and thin platform frontends for **Desktop** and **Nintendo Switch**.
+<details>
+<summary>Architecture Overview, Design Decisions & Repository Layout</summary>
+
+The project is built around a shared multi-platform core: a **dual-architecture self-bootstrapping AOT compiler (`x86-64` & `AArch64`)**, a **3DS kernel & HLE runtime**, a **shared KIU UI/aiming crate (`kiu-common`)**, a **PICA200 → Vulkan 1.3 renderer**, and thin platform frontends for **Desktop** and **Nintendo Switch**.
 
 ```mermaid
 flowchart LR
@@ -222,60 +239,26 @@ flowchart LR
     FeNX --> VkNX
 ```
 
-> **Layer Legend:** **Amber** = ROM & Dual-Arch AOT Compiler · **Blue** = 3DS Core, Overrides & Shared `kiu-common` · **Purple** = PICA200 → Vulkan 1.3 Stack (Desktop / MoltenVK / NVK) · **Teal** = Desktop & Switch Frontends
-
-### 1. Why Self-Bootstrapping Dual-Arch AOT (`x86-64` & `AArch64`)?
-Traditional static recompilation (compiling 3DS code to C and linking it into the release) either forces users to install a build toolchain or embeds copyrighted game code in the binary. Pure interpreters are far too slow for full-speed 3DS gameplay on handhelds, and dynamic CPU JITs introduce runtime compilation stutter and compete with platform executable-memory limits.
-
-`zakuro-aot` (`zakuro/crates/zakuro-aot/`) compiles the user's ROM directly on first launch using two native machine-code backends sharing one CFG discovery and linking pipeline:
-- **Zero game code in any release:** Reads the user's decrypted ROM locally, lowers ARMv6K, Thumb-1, and VFPv2 directly to position-independent **x86-64** (`compiler_x64/`) or **AArch64** (`compiler_a64.rs`) across CPU cores, and writes an architecture-keyed binary cache to disk.
-- **1.0× single-owner instruction deduplication:** Every guest instruction is emitted once rather than duplicated across overlapping CFG paths. All `12.14 MB` of *Kid Icarus: Uprising* compiles into `~87 MiB` of native AArch64—fitting inside **one** Horizon `CodeMemory` slot (leaving the remaining 9 slots free for the GPU vertex shader JIT on Switch) with direct relative branches (`±128 MiB` on AArch64, `±2 GiB` on x86-64).
-- **Platform-native executable memory:** Uses `VirtualAlloc`/`VirtualProtect` (`PAGE_EXECUTE_READ`) on Windows, `mmap`/`mprotect` on Linux, `MAP_JIT` + RAII `pthread_jit_write_protect_np` + `sys_icache_invalidate` + dynamic 16 KiB page sizing on macOS Apple Silicon, and Horizon `jitCreate` streaming on Nintendo Switch.
-- **Literal-pool folding, SMC safety & host FP isolation:** Constant pools embedded in `.text` are folded into immediate loads, hot MobiClip video-decode loops lower to SIMD intrinsics, entry `STALE_PTR` guards cleanly unwind patched callees after `LoadedAot::check()`, and host `MXCSR`/`FPCR` state is saved and restored across every `LoadedAot::enter` and helper call.
-
-### 2. Shared Gameplay Hooks & 16:9 UI (`kiu_overrides.rs` & `kiu-common`)
-*Kid Icarus: Uprising* was designed around a resistive touchscreen stylus and two stacked 4:3/5:3 displays. Simple input emulation leaves camera control sluggish because the game routes touch deltas through an internal spring-damper and deadzone.
-
-Instead of patching the ROM on disk, `zakuro-aot` binds targeted Rust overrides (`zakuro/crates/zakuro-aot/src/kiu_overrides.rs`) directly at compile/link time, sharing layout and aiming logic across PC, macOS, and Switch via `crates/kiu-common/`:
-- Bypass the stylus damper during mouse aim, twin-stick aim, gyro aim, and Z-targeting, writing camera angles directly for crisp 1:1 responsiveness.
-- Drive unified 16:9 single-screen layouts, battle HUD scaling, and subtitle alignment without breaking the underlying 3DS menu state machines.
-- Coordinate 30 → 60 fps Smooth Mode interpolation cleanly with the game's frame pacing.
-
-### 3. PICA200 → Vulkan 1.3 Across 3 Driver Stacks + Portable Warmup
-`zakuro-gpu` translates 3DS PICA200 fixed-function TEV combiners and rasterization state to **Vulkan 1.3** (`dynamic_rendering`, `synchronization2`), while PICA200 programmable vertex shaders run on a multi-threaded **Cranelift JIT** (`zakuro-gpu/src/shader/jit.rs`):
-- **Windows & Linux:** Native system Vulkan 1.3 drivers with up to 16× internal resolution and 16× anisotropic filtering, plus automatic first-launch GPU profiling (`VulkanPresenter::gpu_profile`).
-- **macOS Apple Silicon:** Discovers bundled `Contents/Frameworks/libMoltenVK.dylib` (`>= 1.3.0`) first, enables `VK_KHR_portability_enumeration` / `VK_KHR_portability_subset`, and configures TBDR-safe render pass paths over Metal.
-- **Nintendo Switch:** Statically linked `mesa-switch` (Nouveau/NVK on Tegra X1) presenting to `VK_NN_vi_surface`.
-- **Portable shader warmup:** Rather than shipping brittle driver-specific `VkPipelineCache` blobs, all targets embed **493 compact PICA200 pipeline keys** (~67 KB) that compile asynchronously into each device's native pipeline cache on startup.
-
-### 4. Input & Audio Across Desktop and Switch
-- **Desktop (`zakuro/crates/zakuro/`):** Combines `winit` raw mouse/keyboard events, `gilrs` cross-platform gamepad support (with automatic analog/digital trigger unification and glyph-style detection), a dedicated `hidapi` motion thread (`gyro.rs`) reading raw IMU packets directly from DualSense, DualShock 4, Switch Pro, and Steam Deck controllers, and `cpal` low-latency audio playback.
-- **Nintendo Switch (`platforms/nx/c/source/audio.c`):** Decouples audio onto a dedicated thread feeding Horizon's `audren` service through a **WSOLA (Waveform Similarity Overlap-Add)** time-stretcher that smoothly adapts tempo to ring-buffer fill, eliminating crackles and pitch drops during brief slowdowns.
-
-### 5. Verification, Differential Fuzzing & Hardware-in-the-Loop Tooling
-- **Cross-architecture ISA verification:** `zakuro-aot`'s differential test suite (`verify.rs` + `fuzz_isa.rs`) runs 256,000+ randomized ARMv6K/Thumb/VFPv2 executions against the `zakuro-cpu` reference interpreter on **both x86-64 (`ubuntu-latest`) and real Apple Silicon (`macos-15` with `MAP_JIT`)** in CI.
-- **Switch hardware-in-the-loop ([Kickstand](https://github.com/Angle-Brackets/kickstand)):** Switch development, live screenshot capture, input/gyro injection, stack-sampled CPU profiling (`platforms/nx/c/source/prof.c`), and Atmosphere crash symbolization are driven directly on retail Switch hardware via Kickstand (automatically excluded from release builds with `KICKSTAND=0`).
-
-### 6. Repository Layout
+- **Self-bootstrapping dual-arch AOT (`zakuro-aot`):** Lowers all `12.14 MB` of ARMv6K + Thumb-1 + VFPv2 directly into position-independent `x86-64` or `AArch64` machine code on first launch with 1.0× single-owner deduplication (`~87 MiB` on AArch64, fitting inside a single Horizon `CodeMemory` slot), literal-pool folding, host `MXCSR`/`FPCR` isolation, and 256,000+ differential ISA fuzz tests verified on both `x86-64` and real Apple Silicon `MAP_JIT` in CI.
+- **Direct gameplay hooks (`kiu_overrides.rs` & `kiu-common`):** Bypass the 3DS resistive touchscreen spring-damper for raw 1:1 mouse/stick/gyro/Z-target aiming and drive the unified 16:9 UI layouts cleanly across all platforms without patching the ROM on disk.
+- **PICA200 → Vulkan 1.3 + Arbitrary-`t` 3D Replay Interpolation (`zakuro-gpu`):** Translates PICA200 TEV combiners & raster state to Vulkan 1.3 (`dynamic_rendering`, `synchronization2`) across Desktop Vulkan, MoltenVK (Metal), and `mesa-switch` (NVK), compiles PICA200 vertex shaders via a multi-threaded Cranelift JIT, embeds **493 portable KIU pipeline warmup keys**, and uses a double-buffered device-local `TwinTape` replay engine for arbitrary-`t` high-FPS 3D interpolation (`30`–`240+` FPS).
+- **Input, Audio & Hardware Testing:** Desktop uses `winit` + `egui` + `gilrs` + direct `hidapi` IMU threads + `cpal`; Switch uses `libnx` + a dedicated **WSOLA** time-stretching `audren` audio thread and hardware-in-the-loop testing via [Kickstand](https://github.com/Angle-Brackets/kickstand) (excluded from releases via `KICKSTAND=0`).
 
 | Path | Role |
 | --- | --- |
-| `platforms/pc/` | Desktop entry point (`uprising-recompiled`), Windows icon & `windows_subsystem` (`build.rs`), macOS `Info.plist` & Hardened Runtime entitlements |
-| `platforms/nx/rust/` | Switch frontend staticlib: main loop (`lib.rs`), AOT bootstrapper (`bootstrap.rs`), aiming (`aim.rs`), tabbed overlay UI (`menu.rs`), 3DS saves (`saves.rs`), OTA updater (`updater.rs`) |
-| `platforms/nx/c/` | `libnx` C shell, `Makefile` / NRO packaging, `CodeMemory` allocator (`jit.c`), WSOLA `audren` audio thread (`audio.c`), libcurl/SSL updater helpers |
-| `crates/kiu-common/` | Shared *Kid Icarus: Uprising* 16:9 UI layouts, state detection, aiming math, and 493 baked PICA200 pipeline warmup keys |
-| `zakuro/crates/zakuro/` | Desktop application shell (`winit` + `egui` parchment Settings/Pause/Setup UI, `gilrs` gamepad, `hidapi` gyro, `cpal` audio) |
-| `zakuro/crates/zakuro-aot/` | Self-bootstrapping ARMv6K/Thumb/VFPv2 → `x86-64` & `AArch64` AOT compiler, cache streamer, differential fuzz suite, and `kiu_overrides.rs` |
+| `platforms/pc/` | Desktop entry point (`uprising-recompiled`), Windows icon/subsystem, macOS bundle & Hardened Runtime entitlements |
+| `platforms/nx/rust/` & `platforms/nx/c/` | Switch frontend staticlib, `libnx` C shell, `CodeMemory` allocator, WSOLA `audren` audio, OTA updater |
+| `crates/kiu-common/` | Shared 16:9 UI layouts, state detection, aiming math, and 493 baked PICA200 pipeline keys |
+| `zakuro/crates/zakuro/` | Desktop shell (`winit` + `egui` parchment UI, `gilrs`, `hidapi` gyro, `cpal`, saves, auto-updater) |
+| `zakuro/crates/zakuro-aot/` | Dual-arch ARMv6K/Thumb/VFPv2 → `x86-64` & `AArch64` AOT compiler, differential fuzz suite, and `kiu_overrides.rs` |
 | `zakuro/crates/zakuro-core/` | 3DS kernel, HLE services, memory bus, and RomFS/mod loader |
-| `zakuro/crates/zakuro-gpu/` | PICA200 → Vulkan 1.3 renderer (Desktop Vulkan, MoltenVK, `mesa-switch`) and Cranelift vertex shader JIT |
+| `zakuro/crates/zakuro-gpu/` | PICA200 → Vulkan 1.3 renderer, Cranelift vertex shader JIT, and `TwinTape` arbitrary-`t` frame interpolation |
 | `zakuro/crates/zakuro-fs/` | `.cia` / `.3ds` / `.cci` / `.cxi` ROM parser and encryption validator |
-| `scripts/pc/` | Desktop & macOS `.app`/`.dmg` build, signing, and notarization scripts (`build-pc.sh`, `build-macos.sh`) |
-| `scripts/nx/` | Switch Rust build wrapper (`cargo-nx.sh`) and Horizon `std` setup (`horizon-std-setup.sh`) |
-| `scripts/release/` | Verified release & snapshot publishers (`release.sh`, `snapshot.sh`) |
 
----
+</details>
 
-## Building & Releasing
+<details>
+<summary>Building From Source (Windows, macOS, Linux & Switch)</summary>
 
 ### PC (Linux & Windows)
 
@@ -297,28 +280,26 @@ Requires **Rust 1.95+** and **MoltenVK >= 1.3.0** (`brew install molten-vk`).
 ./scripts/pc/build-macos.sh --arch arm64
 ```
 
-Produces `build/pc/Kid Icarus Uprising Recompiled.app` and `build/pc/uprising-recompiled-macos-arm64.dmg` with bundled `libMoltenVK.dylib`, `AppIcon.icns`, and Hardened Runtime entitlements. Set `APPLE_SIGN_IDENTITY` (plus App Store Connect API key env vars `APPLE_NOTARY_KEY_PATH`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER`) to Developer-ID-sign and notarize automatically.
+Produces `build/pc/Kid Icarus Uprising Recompiled.app` and `build/pc/uprising-recompiled-macos-arm64.dmg` with bundled `libMoltenVK.dylib`, `AppIcon.icns`, and Hardened Runtime entitlements.
 
-### Nintendo Switch
+### Nintendo Switch (`UprisingNX`)
 
-Requires **devkitPro (`devkitA64` + `libnx` + Switch `portlibs`)**, nightly Rust with Horizon `std` sources set up via `scripts/nx/horizon-std-setup.sh`, and a built `mesa-switch` `libvulkan.a` in `build/mesa/`.
+Requires **devkitPro** (`devkitA64` + `libnx` + Switch portlibs) and **Rust nightly** (patched Horizon `std` is prepared automatically via `scripts/nx/horizon-std-setup.sh`).
 
 ```bash
-cd platforms/nx/rust && RUST_MIN_STACK=16777216 ../../../scripts/nx/cargo-nx.sh build --release
-make -C platforms/nx/c clean && make -C platforms/nx/c KICKSTAND=0
+# 1. Build the Rust Switch library
+(cd platforms/nx/rust && ../../../scripts/nx/cargo-nx.sh build --release)
+
+# 2. Link the standalone NRO (KICKSTAND=0 strips dev tooling)
+make -C platforms/nx/c KICKSTAND=0 -j$(nproc)
 ```
 
-### Cutting a Release
+> **Maintainers:** Use `./scripts/release/release.sh` to build and publish a tagged release (CI automatically attaches verified Windows, Linux, and notarized macOS desktop builds).
 
-Update `VERSION` and `platforms/nx/rust/Cargo.toml` together, commit and push to `main`, then run `./scripts/release/release.sh` (or push tag `vX.Y.Z`). `.github/workflows/tag-build.yml` enforces version consistency, runs desktop & Apple Silicon AOT tests, and automatically builds, signs, and attaches the Windows, macOS, and Linux release artifacts.
+</details>
 
 ---
 
-## Credits & License
+## Disclaimer & Legal
 
-- **License:** Released under the [MIT License](LICENSE). Built on **Zakuro** (`zakuro/LICENSE`, MIT License, Copyright © 2026 fearkov).
-- **Hardware Tooling:** Switch bring-up profiled and verified on real hardware with **[Kickstand](https://github.com/Angle-Brackets/kickstand)**.
-- **3D Switch Tutorial Assets** ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), modified with articulated controls):
-  - *"Nintendo Switch"* console mesh by **gabrieljuan0322** ([Sketchfab](https://sketchfab.com/3d-models/nintendo-switch-19f3d13edffd4e85acfbbe8adefb72fb))
-  - *"Joy-con Switch"* controllers by **Wevensson** ([Sketchfab](https://sketchfab.com/3d-models/joy-con-switch-f8cf0fb92ac544d38079e8d294a5330a))
-- **MobiClip `.moflex` Video Encoding:** [`quatric/mobipeg`](https://github.com/quatric/mobipeg) + [`quatric/x264`](https://github.com/quatric/x264)
+This project is an independent, clean-room reimplementation and ahead-of-time recompilation toolchain. It contains **no Nintendo 3DS system files, cryptographic keys, game binaries, or copyrighted assets**. Users must supply their own legally dumped, decrypted copy of *Kid Icarus: Uprising*. *Kid Icarus: Uprising* and *Nintendo 3DS* / *Nintendo Switch* are trademarks of Nintendo Co., Ltd.
