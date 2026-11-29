@@ -40,6 +40,7 @@ pub struct PadAimSettings {
     pub air_speed: f32,
     pub land_speed: f32,
     pub deadzone: f32,
+    pub invert_x: bool,
     pub invert_y: bool,
     pub gyro: bool,
     pub gyro_speed: f32,
@@ -51,6 +52,7 @@ impl Default for PadAimSettings {
             air_speed: 1.0,
             land_speed: 1.0,
             deadzone: DEFAULT_DEADZONE,
+            invert_x: false,
             invert_y: false,
             gyro: true,
             gyro_speed: 1.0,
@@ -334,6 +336,11 @@ impl Gamepads {
         input: &mut InputState,
         mailbox: &mut [u32],
     ) -> bool {
+        // Always consume the 3DS C-stick (`ir:USER` / `ir:rst`) in KIU so the game's
+        // built-in Circle Pad Pro left-handed movement never moves Pit when aiming.
+        input.c_stick_x = 0.0;
+        input.c_stick_y = 0.0;
+
         if said != 0 {
             self.game = said;
             self.quiet = 0;
@@ -416,6 +423,7 @@ impl Gamepads {
         }
 
         let (cx, cy) = stick_curve(rx, ry, dz);
+        let sign_x = if aim.invert_x { -1.0 } else { 1.0 };
         let sign_y = if aim.invert_y { 1.0 } else { -1.0 };
         let air_mult = aim.air_speed.clamp(0.2, 3.0);
         let land_mult = aim.land_speed.clamp(0.2, 3.0);
@@ -425,7 +433,8 @@ impl Gamepads {
         let gyro_yaw_rate = if use_gyro { gyro_delta.yaw_right_turns * 60.0 } else { 0.0 };
         let gyro_pitch_rate = if use_gyro { gyro_delta.pitch_up_turns * 60.0 } else { 0.0 };
         let (dx, dy, mark) = if self.game == kiu_common::GAME_FLYING {
-            let dx = cx * AIR_PX_PER_FRAME * air_mult + gyro_yaw_rate * AIR_GYRO_PX_PER_TURN_RATE * gyro_mult;
+            let dx = cx * sign_x * AIR_PX_PER_FRAME * air_mult
+                + gyro_yaw_rate * sign_x * AIR_GYRO_PX_PER_TURN_RATE * gyro_mult;
             let dy = cy * sign_y * AIR_PX_PER_FRAME * air_mult
                 + gyro_pitch_rate * sign_y * AIR_GYRO_PX_PER_TURN_RATE * gyro_mult;
             let mark = if std::mem::take(&mut self.recenter_pending)
@@ -438,7 +447,8 @@ impl Gamepads {
             };
             (dx, dy, mark)
         } else {
-            let dx = cx * LAND_X_PX_PER_FRAME * land_mult + gyro_yaw_rate * LAND_GYRO_X_PX_PER_TURN_RATE * gyro_mult;
+            let dx = cx * sign_x * LAND_X_PX_PER_FRAME * land_mult
+                + gyro_yaw_rate * sign_x * LAND_GYRO_X_PX_PER_TURN_RATE * gyro_mult;
             let dy = cy * sign_y * LAND_Y_PX_PER_FRAME * land_mult
                 + gyro_pitch_rate * sign_y * LAND_GYRO_Y_PX_PER_TURN_RATE * gyro_mult;
             let mark = if std::mem::take(&mut self.recenter_pending) {

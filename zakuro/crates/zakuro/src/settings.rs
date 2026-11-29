@@ -727,6 +727,9 @@ pub struct Settings {
     /// mouse's, flying and on foot.
     pub air_aim_speed: f32,
     pub land_aim_speed: f32,
+    /// mouse aim moves left for the mouse moved right.
+    #[serde(default)]
+    pub invert_aim_x: bool,
     /// mouse aim moves up for the mouse moved down, as in flight games.
     pub invert_aim_y: bool,
     /// the game stops while another window has the focus.
@@ -749,6 +752,9 @@ pub struct Settings {
     pub pad_land_speed: f32,
     /// Gamepad stick deadzone (0.03..=0.30).
     pub pad_deadzone: f32,
+    /// Invert horizontal right-stick and gyro aiming.
+    #[serde(default)]
+    pub pad_invert_x: bool,
     /// Invert vertical right-stick aiming.
     pub pad_invert_y: bool,
     /// Enable native HID gyro aiming on DualSense / DualShock 4 / Switch Pro / Steam Deck.
@@ -808,6 +814,7 @@ impl Default for Settings {
             show_controls: false,
             air_aim_speed: 0.3,
             land_aim_speed: 0.3,
+            invert_aim_x: false,
             invert_aim_y: false,
             pause_unfocused: true,
             recapture_mouse: true,
@@ -820,6 +827,7 @@ impl Default for Settings {
             pad_air_speed: 1.0,
             pad_land_speed: 1.0,
             pad_deadzone: 0.10,
+            pad_invert_x: false,
             pad_invert_y: false,
             pad_gyro: true,
             pad_gyro_speed: 1.0,

@@ -467,6 +467,9 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             row(ui, "Aim speed (Land battles)", "Camera turn sensitivity in land battles.", |ui| {
                 ui.add(egui::Slider::new(&mut settings.land_aim_speed, 0.1..=5.0))
             });
+            row(ui, "Invert horizontal aim", "Move aim left when moving the mouse right.", |ui| {
+                ui.checkbox(&mut settings.invert_aim_x, "")
+            });
             row(ui, "Invert vertical aim", "Move aim up when pulling the mouse down.", |ui| {
                 ui.checkbox(&mut settings.invert_aim_y, "")
             });
@@ -693,6 +696,9 @@ fn tab_controller(
                     egui::Slider::new(&mut settings.pad_deadzone, 0.03..=0.30)
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                 )
+            });
+            row(ui, "Invert horizontal aim", "Turn left when pushing the right stick or tilting right.", |ui| {
+                ui.checkbox(&mut settings.pad_invert_x, "")
             });
             row(ui, "Invert vertical aim", "Aim up when pulling the right stick or tilting down.", |ui| {
                 ui.checkbox(&mut settings.pad_invert_y, "")

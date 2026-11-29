@@ -1218,11 +1218,11 @@ fn window_title(port: bool, game: Option<(&str, &str)>) -> String {
     }
 }
 
-/// the mouse's raw movement as aim, at a speed, its vertical turned round
-/// when inverted.
-fn aim_delta(delta: (f64, f64), speed: f32, invert_y: bool) -> (f32, f32) {
+/// the mouse's raw movement as aim, at a speed, with optional axis inversion.
+fn aim_delta(delta: (f64, f64), speed: f32, invert_x: bool, invert_y: bool) -> (f32, f32) {
+    let x = if invert_x { -delta.0 } else { delta.0 };
     let y = if invert_y { -delta.1 } else { delta.1 };
-    (delta.0 as f32 * speed, y as f32 * speed)
+    (x as f32 * speed, y as f32 * speed)
 }
 
 /// what the window losing the focus leaves to undo when it gets it back: a
@@ -1515,7 +1515,7 @@ impl ApplicationHandler for App {
                 Some(AimMode::Air) => self.settings.air_aim_speed,
                 _ => self.settings.land_aim_speed,
             };
-            let (x, y) = aim_delta(delta, speed, self.settings.invert_aim_y);
+            let (x, y) = aim_delta(delta, speed, self.settings.invert_aim_x, self.settings.invert_aim_y);
             self.keyboard.aim_by(x, y);
         }
     }
@@ -3527,6 +3527,12 @@ impl App {
                 recorder.record(input);
             }
             // Gamepad right-stick / Z-target aiming for KIU, falling back to KBM mouse-look.
+            if is_kiu && game.replay.is_none() {
+                // Consume the 3DS Circle Pad Pro C-stick even outside battle so KIU's
+                // left-handed Circle Pad Pro handler never moves Pit on right-stick input.
+                input.c_stick_x = 0.0;
+                input.c_stick_y = 0.0;
+            }
             let pad_drove_mailbox = is_kiu
                 && !kiu_paused
                 && game.replay.is_none()
@@ -3536,6 +3542,7 @@ impl App {
                         air_speed: self.settings.pad_air_speed,
                         land_speed: self.settings.pad_land_speed,
                         deadzone: self.settings.pad_deadzone,
+                        invert_x: self.settings.pad_invert_x,
                         invert_y: self.settings.pad_invert_y,
                         gyro: self.settings.pad_gyro,
                         gyro_speed: self.settings.pad_gyro_speed,
@@ -4153,8 +4160,10 @@ mod tests {
 
     #[test]
     fn inverted_aim_turns_only_the_vertical_round() {
-        assert_eq!(aim_delta((4.0, 2.0), 1.5, false), (6.0, 3.0));
-        assert_eq!(aim_delta((4.0, 2.0), 1.5, true), (6.0, -3.0));
+        assert_eq!(aim_delta((4.0, 2.0), 1.5, false, false), (6.0, 3.0));
+        assert_eq!(aim_delta((4.0, 2.0), 1.5, false, true), (6.0, -3.0));
+        assert_eq!(aim_delta((4.0, 2.0), 1.5, true, false), (-6.0, 3.0));
+        assert_eq!(aim_delta((4.0, 2.0), 1.5, true, true), (-6.0, -3.0));
     }
 
     #[test]

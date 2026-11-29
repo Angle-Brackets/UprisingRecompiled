@@ -168,6 +168,11 @@ pub fn parse_report_dps(kind: GyroKind, buf: &[u8]) -> Option<(f32, f32)> {
             if *buf.first()? != 0x30 || buf.len() < 49 {
                 return None;
             }
+            // When IMU is still disabled (e.g., Linux `hid_nintendo` before `0x40 0x01` is ACK'd),
+            // bytes 13..49 are all zeros; ignore so resting bias calibration is not poisoned.
+            if buf[13..49].iter().all(|&b| b == 0) {
+                return None;
+            }
             let mut sum_yaw = 0.0f32;
             let mut sum_pitch = 0.0f32;
             for sample in 0..3 {
@@ -175,7 +180,7 @@ pub fn parse_report_dps(kind: GyroKind, buf: &[u8]) -> Option<(f32, f32)> {
                 let gx = i16_le(off)? * SWITCH_PRO_DPS_PER_LSB;
                 let gy = i16_le(off + 2)? * SWITCH_PRO_DPS_PER_LSB;
                 let gz = i16_le(off + 4)? * SWITCH_PRO_DPS_PER_LSB;
-                sum_yaw += -gz + ROLL_BLEND * gx;
+                sum_yaw += -gz - ROLL_BLEND * gx;
                 sum_pitch += gy;
             }
             Some((sum_yaw / 3.0, sum_pitch / 3.0))
@@ -241,21 +246,36 @@ impl BiasFilter {
     }
 }
 
-fn init_device(kind: GyroKind, dev: &hidapi::HidDevice) {
+const SWITCH_PRO_NEUTRAL_RUMBLE: [u8; 8] = [0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40];
+
+fn send_switch_pro_subcmd(dev: &hidapi::HidDevice, counter: &mut u8, subcmd: u8, arg: u8) {
+    let mut pkt = [0u8; 49];
+    pkt[0] = 0x01;
+    pkt[1] = *counter & 0x0F;
+    *counter = counter.wrapping_add(1);
+    pkt[2..10].copy_from_slice(&SWITCH_PRO_NEUTRAL_RUMBLE);
+    pkt[10] = subcmd;
+    pkt[11] = arg;
+    let _ = dev.write(&pkt);
+}
+
+fn init_device(kind: GyroKind, dev: &hidapi::HidDevice, subcmd_counter: &mut u8) {
     match kind {
         GyroKind::SwitchPro => {
-            // Enable IMU (subcommand 0x40, arg 0x01) and switch to full 60 Hz report mode (0x03, arg 0x30).
-            let mut pkt = [0u8; 49];
-            pkt[0] = 0x01;
-            pkt[1] = 0x00;
-            pkt[10] = 0x40;
-            pkt[11] = 0x01;
-            let _ = dev.write(&pkt);
+            // If connected over raw USB without `hid_nintendo` (Windows/macOS), check if `0x30`
+            // reports are already arriving; if not, run the USB HID handshake first.
+            let mut probe = [0u8; 64];
+            let already_full = matches!(dev.read_timeout(&mut probe, 30), Ok(n) if n >= 49 && probe[0] == 0x30);
+            if !already_full {
+                let _ = dev.write(&[0x80, 0x02]); // USB handshake
+                thread::sleep(Duration::from_millis(20));
+                let _ = dev.write(&[0x80, 0x04]); // Force USB HID-only reporting
+                thread::sleep(Duration::from_millis(20));
+            }
+            // Switch to full 60 Hz report mode (0x03, 0x30) and enable IMU (0x40, 0x01).
+            send_switch_pro_subcmd(dev, subcmd_counter, 0x03, 0x30);
             thread::sleep(Duration::from_millis(20));
-            pkt[1] = 0x01;
-            pkt[10] = 0x03;
-            pkt[11] = 0x30;
-            let _ = dev.write(&pkt);
+            send_switch_pro_subcmd(dev, subcmd_counter, 0x40, 0x01);
         }
         GyroKind::DualSense => {
             // Reading feature report 0x05 switches Bluetooth DualSense into full 0x31 IMU reporting.
@@ -320,7 +340,8 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>) {
         };
 
         log::info!("gyro: connected {name} ({:?})", kind);
-        init_device(kind, &dev);
+        let mut subcmd_counter = 0u8;
+        init_device(kind, &dev, &mut subcmd_counter);
         if let Ok(mut s) = shared.lock() {
             s.device_name = Some(name.clone());
             s.recalibrate = false;
@@ -329,6 +350,7 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>) {
         let mut filter = BiasFilter::new();
         let mut last_sample = Instant::now();
         let mut empty_reads = 0u32;
+        let mut zero_imu_reads = 0u32;
 
         while !stop.load(Ordering::Relaxed) {
             if let Ok(mut s) = shared.lock() {
@@ -352,10 +374,18 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>) {
                     let dt = now.saturating_duration_since(last_sample).as_secs_f32().clamp(0.0005, 0.05);
                     last_sample = now;
                     if let Some((raw_yaw_dps, raw_pitch_dps)) = parse_report_dps(kind, &buf[..n]) {
+                        zero_imu_reads = 0;
                         let (yaw_tps, pitch_tps) = filter.filter_turns_per_sec(raw_yaw_dps, raw_pitch_dps);
                         if let Ok(mut s) = shared.lock() {
                             s.yaw_turns = (s.yaw_turns + yaw_tps * dt).clamp(-1.0, 1.0);
                             s.pitch_turns = (s.pitch_turns + pitch_tps * dt).clamp(-1.0, 1.0);
+                        }
+                    } else if kind == GyroKind::SwitchPro && n >= 49 && buf[0] == 0x30 {
+                        // Re-enable Switch Pro IMU if the OS driver (`hid_nintendo`) put it back to sleep.
+                        zero_imu_reads = zero_imu_reads.saturating_add(1);
+                        if zero_imu_reads >= 15 {
+                            zero_imu_reads = 0;
+                            send_switch_pro_subcmd(&dev, &mut subcmd_counter, 0x40, 0x01);
                         }
                     }
                 }
@@ -407,6 +437,11 @@ mod tests {
 
     #[test]
     fn parses_switch_pro_3_sample_report() {
+        // All-zero IMU payload (disabled IMU) must return None so resting bias isn't poisoned.
+        let mut zero_pkt = [0u8; 49];
+        zero_pkt[0] = 0x30;
+        assert!(parse_report_dps(GyroKind::SwitchPro, &zero_pkt).is_none());
+
         let mut pkt = [0u8; 49];
         pkt[0] = 0x30;
         for s in 0..3 {

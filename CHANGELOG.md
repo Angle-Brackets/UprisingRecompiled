@@ -2,6 +2,17 @@
 
 All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
 
+## [0.2.2] - 2026-11-29
+
+### Fixed
+- **Controller Right Stick Moving Pit (Desktop):** Consumed the 3DS Circle Pad Pro C-stick (`input.c_stick_x` / `input.c_stick_y`) on desktop so *Kid Icarus: Uprising*'s built-in left-handed Circle Pad Pro handler never moves Pit while aiming with the right stick.
+- **Nintendo Switch Pro Controller Gyro Aiming (Desktop):**
+  - Sent required neutral rumble bytes (`[0x00, 0x01, 0x40, 0x40, ...]`) with Switch Pro subcommands and added a USB HID handshake fallback (`0x80 0x02` / `0x80 0x04`) for Windows & macOS.
+  - Ignored all-zero `0x30` IMU payloads so disabled-IMU frames never poison bias calibration, automatically re-enabled IMU (`0x40 0x01`) when Linux `hid_nintendo` leaves it asleep, and fixed Switch Pro roll-to-yaw sign (`-gz - ROLL_BLEND * gx`).
+
+### Added
+- **Invert Horizontal Aim Option:** Added **Invert horizontal aim** toggles right above **Invert vertical aim** in both **Settings → Controller** (`pad_invert_x`) and **Settings → Controls** (`invert_aim_x`).
+
 ## [0.2.1] - 2026-11-29
 
 ### Fixed
