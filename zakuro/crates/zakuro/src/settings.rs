@@ -890,12 +890,18 @@ impl Settings {
 
     /// the saved settings, or the defaults when there are none.
     pub fn load() -> Settings {
-        let Some(path) = path() else { return Settings::default() };
-        match std::fs::read_to_string(&path) {
+        let Some(path) = active_path() else { return Settings::default() };
+        Self::load_from(&path)
+    }
+
+    /// loads settings from an explicit `settings.toml` path, falling back to
+    /// defaults if missing or unreadable.
+    pub fn load_from(path: &Path) -> Settings {
+        match std::fs::read_to_string(path) {
             Ok(text) => Settings::from_toml_str(&text).unwrap_or_else(|error| {
                 // kept aside, the next save would write over it
                 let aside = path.with_extension("toml.bad");
-                let _ = std::fs::copy(&path, &aside);
+                let _ = std::fs::copy(path, &aside);
                 log::warn!("could not read {}, {error}, using the defaults, it is kept as {}", path.display(), aside.display());
                 Settings::default()
             }),
@@ -904,13 +910,17 @@ impl Settings {
     }
 
     pub fn save(&self) {
-        let Some(path) = path() else { return };
-        let written = toml::to_string_pretty(self)
-            .map_err(|error| error.to_string())
-            .and_then(|text| write(&path, &text).map_err(|error| error.to_string()));
-        if let Err(error) = written {
+        let Some(path) = active_path() else { return };
+        if let Err(error) = self.save_to(&path) {
             log::warn!("could not save the settings to {}, {error}", path.display());
         }
+    }
+
+    /// writes settings to an explicit `settings.toml` path, creating parent
+    /// directories as needed.
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        let text = toml::to_string_pretty(self).map_err(|error| error.to_string())?;
+        write(path, &text).map_err(|error| error.to_string())
     }
 }
 
@@ -921,22 +931,30 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
-/// whether a saved settings file already exists on disk.
-pub fn exists() -> bool {
-    path().is_some_and(|path| path.exists())
+static SETTINGS_PATH_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// Overrides the active `settings.toml` location used by `Settings::load()`,
+/// `Settings::save()`, and `settings::exists()` (used by Portable / Local mode
+/// and `--data <dir>`). Passing `None` restores the OS default path.
+pub fn set_settings_path(path: Option<PathBuf>) {
+    if let Ok(mut guard) = SETTINGS_PATH_OVERRIDE.write() {
+        *guard = path;
+    }
 }
 
-/// the system's place for a program's settings.
-fn path() -> Option<PathBuf> {
-    let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
-    let dir = if cfg!(windows) {
-        var("APPDATA")
-    } else if cfg!(target_os = "macos") {
-        var("HOME").map(|home| home.join("Library/Application Support"))
-    } else {
-        var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config")))
-    };
-    dir.map(|dir| dir.join("zakuro").join("settings.toml"))
+/// Active `settings.toml` path (explicit override if set, otherwise OS default).
+pub fn active_path() -> Option<PathBuf> {
+    if let Ok(guard) = SETTINGS_PATH_OVERRIDE.read() {
+        if let Some(path) = guard.as_ref() {
+            return Some(path.clone());
+        }
+    }
+    crate::storage::default_settings_path()
+}
+
+/// whether a saved settings file already exists on disk.
+pub fn exists() -> bool {
+    active_path().is_some_and(|path| path.exists())
 }
 
 #[cfg(test)]

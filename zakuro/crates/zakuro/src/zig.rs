@@ -45,10 +45,10 @@ pub fn download_size() -> Option<u64> {
 }
 
 /// where Zakuro keeps the tools it downloads: the local application data on
-/// Windows, which does not roam with the user, and the data folder
-/// elsewhere.
+/// Windows (unless running in Portable / Local or `--data` mode), and the
+/// data folder elsewhere.
 pub fn tools_dir(data_dir: Option<&Path>) -> Option<PathBuf> {
-    if cfg!(windows) {
+    if cfg!(windows) && !crate::storage::is_self_contained() {
         let local = std::env::var_os("LOCALAPPDATA").filter(|dir| !dir.is_empty())?;
         Some(PathBuf::from(local).join("zakuro").join("tools"))
     } else {

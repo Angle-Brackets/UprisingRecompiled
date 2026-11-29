@@ -824,6 +824,9 @@ pub(crate) fn pipeline_cache(title: u64) -> Option<std::path::PathBuf> {
         }
         return Some(std::path::PathBuf::from(format!("sdmc:/switch/uprisingnx/data/cache/pipelines/{title:016X}.bin")));
     }
+    if let Some(override_dir) = crate::pipeline_cache_dir_override() {
+        return Some(override_dir.join(format!("{title:016X}.bin")));
+    }
     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(std::path::PathBuf::from);
     let dir = if cfg!(windows) {
         var("LOCALAPPDATA")
