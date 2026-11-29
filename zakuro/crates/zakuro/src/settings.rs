@@ -21,7 +21,6 @@ pub enum Renderer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Screens {
-    #[default]
     Stacked,
     SideBySide,
     TopOnly,
@@ -29,11 +28,12 @@ pub enum Screens {
     LargeTop,
     /// the top screen alone while the game is in play, the bottom one over
     /// it in menus, where the game is played on the bottom screen.
+    #[default]
     Auto,
 }
 
 impl Screens {
-    pub const ALL: [Screens; 6] = [Screens::Stacked, Screens::SideBySide, Screens::LargeTop, Screens::TopOnly, Screens::BottomOnly, Screens::Auto];
+    pub const ALL: [Screens; 6] = [Screens::Auto, Screens::TopOnly, Screens::LargeTop, Screens::SideBySide, Screens::Stacked, Screens::BottomOnly];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -558,6 +558,10 @@ pub struct Settings {
     pub recompiled: bool,
     /// window size, times the console's.
     pub scale: u32,
+    /// launch and run in borderless fullscreen.
+    pub fullscreen: bool,
+    /// whether first-launch KIU hardware/layout defaults have already been applied.
+    pub kiu_defaults_applied: bool,
     #[serde(deserialize_with = "or_default")]
     pub layout: Screens,
     /// how the screens' pixels look scaled up.
@@ -644,8 +648,10 @@ impl Default for Settings {
             texture_packs: true,
             frame_interpolation: false,
             recompiled: true,
-            scale: 2,
-            layout: Screens::Stacked,
+            scale: 3,
+            fullscreen: false,
+            kiu_defaults_applied: false,
+            layout: Screens::Auto,
             filter: Filter::Smooth,
             integer_scale: false,
             top_shape: TopShape::Console,
@@ -655,7 +661,7 @@ impl Default for Settings {
             volume: 1.0,
             mute: false,
             show_fps: false,
-            show_controls: true,
+            show_controls: false,
             air_aim_speed: 0.5,
             land_aim_speed: 1.5,
             invert_aim_y: false,
@@ -792,8 +798,8 @@ mod tests {
         assert!(settings.show_fps);
         assert_eq!(settings.keys.a, KeyCode::KeyK);
         assert_eq!(settings.keys.b, Keys::default().b);
-        assert_eq!(settings.scale, 2);
-        assert_eq!(settings.layout, Screens::Stacked);
+        assert_eq!(settings.scale, 3);
+        assert_eq!(settings.layout, Screens::Auto);
     }
 
     #[test]

@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use zakuro_common::Screen;
@@ -80,11 +80,11 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         }
         return;
     }
-    let fresh_kiu_defaults = (linked.is_some() || kiu_mode) && !settings::exists();
     let mut settings = Settings::load();
-    // A dedicated port (Kid Icarus: Uprising Recompiled) boots into 16:9
-    // single-screen Auto layout at 1280x720; exact GPU/display quality defaults
-    // are selected once the presentation backend probes the active GPU.
+    let fresh_kiu_defaults = (linked.is_some() || kiu_mode) && (!settings::exists() || !settings.kiu_defaults_applied);
+    // A dedicated port (Kid Icarus: Uprising Recompiled) boots into the flagship
+    // 16:9 single-screen Auto merged layout at 1280x720; exact GPU/display quality
+    // defaults are selected once the presentation backend probes the active GPU.
     if fresh_kiu_defaults {
         settings.layout = Screens::Auto;
         settings.resolution = 3;
@@ -182,6 +182,7 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         wireless_reboot: None,
         maximized_before_full_screen: false,
         resize_after_full_screen: false,
+        modifiers: ModifiersState::empty(),
         fresh_kiu_defaults,
         window_icon,
     };
@@ -900,6 +901,8 @@ struct App {
     /// the layout or the scale changed while the window was full screen,
     /// which kept its size, so leaving full screen fits the window to them.
     resize_after_full_screen: bool,
+    /// active keyboard modifiers (for Alt+Enter / Cmd+Ctrl+F fullscreen).
+    modifiers: ModifiersState,
     /// true on first launch before hardware-aware KIU quality defaults have been selected.
     fresh_kiu_defaults: bool,
     /// Optional embedded icon image bytes (JPG/PNG/ICO) for the desktop window.
@@ -1094,6 +1097,7 @@ impl ApplicationHandler for App {
                         .or_else(|| window.primary_monitor())
                         .map(|m| m.size().height);
                     apply_hardware_kiu_defaults(&mut self.settings, &profile, monitor_height);
+                    self.settings.kiu_defaults_applied = true;
                     self.settings.save();
                     log::info!(
                         "first-launch KIU defaults for {} ({:?}, {} MiB VRAM, monitor {}): {}x ({}p), {}x AF, 60fps interp={}",
@@ -1106,6 +1110,9 @@ impl ApplicationHandler for App {
                         self.settings.anisotropy,
                         self.settings.frame_interpolation,
                     );
+                }
+                if self.settings.fullscreen {
+                    window.set_fullscreen(Some(Fullscreen::Borderless(None)));
                 }
                 backend.set_layout(self.screens());
                 backend.set_top_width(self.settings.top_shape.width());
@@ -1174,6 +1181,9 @@ impl ApplicationHandler for App {
                 if let Some(backend) = &mut self.backend {
                     backend.resize(size.width, size.height);
                 }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
             }
             WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
             WindowEvent::MouseInput { state, button, .. } => {
@@ -1917,7 +1927,18 @@ impl App {
                     self.settings.save();
                     self.apply_layout();
                 }
-                KeyCode::F11 => self.toggle_fullscreen(),
+                KeyCode::F11 => {
+                    self.toggle_fullscreen();
+                    return;
+                }
+                KeyCode::Enter if self.modifiers.alt_key() => {
+                    self.toggle_fullscreen();
+                    return;
+                }
+                KeyCode::KeyF if self.modifiers.super_key() && self.modifiers.control_key() => {
+                    self.toggle_fullscreen();
+                    return;
+                }
                 // mouse aim: 1 off, for menus, 2 for flying, 3 on foot
                 KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3
                     if self.game.is_some() && !self.menus.menu_open && !self.settings.keys.binds(code) =>
@@ -2056,21 +2077,31 @@ impl App {
         self.keyboard.tilt(tilt);
     }
 
-    fn toggle_fullscreen(&mut self) {
+    fn set_fullscreen(&mut self, want_full: bool) {
         if let Some(window) = &self.window {
             let full = window.fullscreen().is_some();
-            if !full {
+            if full == want_full {
+                return;
+            }
+            if want_full {
                 self.maximized_before_full_screen = window.is_maximized();
                 self.resize_after_full_screen = false;
             }
-            window.set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
+            window.set_fullscreen(want_full.then_some(Fullscreen::Borderless(None)));
             // the layout may have changed meanwhile, which full screen kept
             // the window's size through. a window maximized before comes
             // back maximized, resizing it would take it out of that
-            if full && self.resize_after_full_screen && !self.maximized_before_full_screen {
+            if !want_full && self.resize_after_full_screen && !self.maximized_before_full_screen {
                 let _ = window.request_inner_size(self.window_size());
             }
         }
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        let want_full = self.window.as_ref().is_none_or(|w| w.fullscreen().is_none());
+        self.set_fullscreen(want_full);
+        self.settings.fullscreen = want_full;
+        self.settings.save();
     }
 
     fn apply_volume(&self) {
@@ -2166,6 +2197,9 @@ impl App {
             backend.set_scaling(self.settings.filter.screens(), self.settings.integer_scale);
             backend.set_stereo(self.settings.stereo());
             backend.set_vsync(self.settings.vsync);
+        }
+        if self.window.as_ref().is_some_and(|w| w.fullscreen().is_some() != self.settings.fullscreen) {
+            self.set_fullscreen(self.settings.fullscreen);
         }
         let scale = if self.options.scale.is_none() { self.settings.scale.max(1) } else { self.scale };
         if scale != self.scale || self.settings.layout != self.layout || self.settings.top_shape != self.top_shape {

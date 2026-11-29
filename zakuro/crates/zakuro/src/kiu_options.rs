@@ -263,6 +263,9 @@ fn tab_graphics(ui: &mut Ui, settings: &mut Settings) {
         .min_col_width(col_w)
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
+            row(ui, "Fullscreen", "Run in borderless fullscreen (F11 or Alt+Enter toggles anytime).", |ui| {
+                ui.checkbox(&mut settings.fullscreen, "")
+            });
             row(ui, "Screen layout", "How the dual screens are arranged. Press F9 while playing to cycle, F10 to swap.", |ui| {
                 egui::ComboBox::from_id_salt("kiu_screens")
                     .width(cw)
