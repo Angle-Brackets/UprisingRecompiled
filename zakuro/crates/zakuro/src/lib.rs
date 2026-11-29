@@ -63,6 +63,39 @@ pub fn run_kiu_with_icon(window_icon: Option<&'static [u8]>) {
     run_with_mode(None, true, window_icon);
 }
 
+/// RAII guard enabling 1 ms Windows system timer resolution (`timeBeginPeriod(1)`)
+/// so high-FPS frame pacing (90/120/144/165/240 FPS) does not oversleep in 15.6 ms ticks.
+#[cfg(windows)]
+struct HighResTimerGuard(bool);
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(u_period: u32) -> u32;
+        }
+        // TIMERR_NOERROR == 0
+        let ok = unsafe { timeBeginPeriod(1) } == 0;
+        Self(ok)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(u_period: u32) -> u32;
+            }
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'static [u8]>) {
     report::init();
 
@@ -132,6 +165,8 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         WindowMode::Borderless
     };
 
+    #[cfg(windows)]
+    let _high_res_timer = HighResTimerGuard::acquire();
     let mut app = App {
         keyboard: Keyboard::new(settings.keys.clone()),
         gamepads: {
@@ -177,6 +212,7 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         shown_fps: 0.0,
         replay_epoch: 0,
         replay_start: Instant::now(),
+        last_replay_rendered: None,
         spent: Spent::default(),
         paused: false,
         away: Away::default(),
@@ -887,8 +923,11 @@ struct App {
     shown_fps: f32,
     /// last observed arbitrary-t replay tape epoch from `System::replay_epoch()`.
     replay_epoch: u64,
-    /// wall-clock instant when the active 30 Hz replay tape committed (`t = 0.0`).
+    /// phase-locked start instant of the active 30 Hz replay interval (`t = 0.0`).
     replay_start: Instant,
+    /// `(epoch, t)` of the most recent `prepare_replay(t)` GPU submit so Uncapped
+    /// presentation does not flood the GPU queue with identical `t` replays.
+    last_replay_rendered: Option<(u64, f32)>,
     /// how long emulating and showing frames took since the title was last
     /// updated, for the frame rate's log.
     spent: Spent,
@@ -1127,7 +1166,11 @@ fn sleep_until_precise(deadline: Instant, high_fps: bool) {
     }
     let remaining = deadline - now;
     if high_fps {
-        const SPIN_HEADROOM: Duration = Duration::from_micros(1200);
+        const SPIN_HEADROOM: Duration = if cfg!(windows) {
+            Duration::from_micros(2500)
+        } else {
+            Duration::from_micros(1500)
+        };
         if remaining > SPIN_HEADROOM {
             std::thread::sleep(remaining - SPIN_HEADROOM);
         }
@@ -2214,6 +2257,7 @@ impl App {
         }
         self.replay_epoch = game.system.replay_epoch();
         self.replay_start = Instant::now();
+        self.last_replay_rendered = None;
         self.next_present = Instant::now();
         game.replay = replay;
         if let Some(record) = record {
@@ -2746,6 +2790,7 @@ impl App {
             }
         }
         self.next_present = Instant::now();
+        self.last_replay_rendered = None;
         self.sync_gpu_flags();
         self.apply_camera();
         self.keyboard.set_keys(self.settings.keys.clone());
@@ -3292,21 +3337,36 @@ impl App {
             // (30, 90, 120, 144, 165, 240 FPS, or Uncapped).
             if playing {
                 if Instant::now() >= self.next_frame {
+                    let scheduled = self.next_frame;
                     let start = Instant::now();
                     self.emulate();
-                    self.spent.emulating.add(start.elapsed());
-                    self.next_frame += FRAME_TIME;
+                    let after = Instant::now();
+                    self.spent.emulating.add(after.saturating_duration_since(start));
+                    self.next_frame = (scheduled + FRAME_TIME).max(after - FRAME_TIME);
                     if let Some(game) = &self.game {
                         let epoch = game.system.replay_epoch();
                         if epoch != self.replay_epoch {
+                            // Phase-lock `replay_start` to the scheduled 30 Hz frame tick so
+                            // `t` glides continuously across epoch boundaries instead of
+                            // lagging by `emulate()`'s duration and jumping every 33 ms.
+                            let prev_span = scheduled.saturating_duration_since(self.replay_start);
+                            let keep_phase = self.replay_epoch > 0
+                                && prev_span >= FRAME_TIME
+                                && prev_span <= FRAME_TIME * 3;
                             self.replay_epoch = epoch;
-                            self.replay_start = Instant::now();
+                            self.replay_start = if keep_phase {
+                                scheduled
+                            } else {
+                                scheduled.min(after)
+                            };
+                            self.last_replay_rendered = None;
                         }
                     }
                 }
             } else {
                 self.last_emulated = None;
                 self.next_frame = Instant::now();
+                self.last_replay_rendered = None;
                 if let Some(audio) = &self.audio {
                     audio.hold();
                 }
@@ -3315,7 +3375,7 @@ impl App {
             let interval = present_interval_for(fps_limit, playing);
             let now = Instant::now();
             let present_due = interval.is_none_or(|_| now >= self.next_present);
-            let behind = playing && now > self.next_frame;
+            let behind = playing && now > self.next_frame + FRAME_TIME / 2;
             let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
             if present_due {
                 if skips_showing(playing, behind, waits, self.skipped) {
@@ -3928,14 +3988,25 @@ impl App {
         // the right eye's picture only while the 3D shows
         let stereo = self.settings.stereo != settings::Stereo3d::Off;
         let replay_start = self.replay_start;
+        let replay_epoch = self.replay_epoch;
+        let mut last_replay_rendered = self.last_replay_rendered;
         let (top, bottom, right) = match &mut self.game {
             Some(game) => {
                 if high_fps_replay && game.system.replay_ready() {
                     let span = (FRAME_TIME * 2).as_secs_f32();
                     let t = (Instant::now().saturating_duration_since(replay_start).as_secs_f32() / span).clamp(0.0, 1.0);
-                    game.system.prepare_replay(t);
+                    let reuse = last_replay_rendered
+                        .is_some_and(|(ep, prev_t)| ep == replay_epoch && (t - prev_t).abs() < 0.002);
+                    if !reuse {
+                        if game.system.prepare_replay(t) {
+                            last_replay_rendered = Some((replay_epoch, t));
+                        } else {
+                            last_replay_rendered = None;
+                        }
+                    }
                 } else {
                     game.system.clear_replay_showing();
+                    last_replay_rendered = None;
                 }
                 (
                     shown(&mut game.system, Screen::Top),
@@ -3943,8 +4014,12 @@ impl App {
                     stereo.then(|| shown_right(&mut game.system)).flatten(),
                 )
             }
-            None => (blank(Screen::Top), blank(Screen::Bottom), None),
+            None => {
+                last_replay_rendered = None;
+                (blank(Screen::Top), blank(Screen::Bottom), None)
+            }
         };
+        self.last_replay_rendered = last_replay_rendered;
         let right = right.unwrap_or_else(|| blank(Screen::Top));
         let Some(backend) = &mut self.backend else { return };
         let (((top, top_width, top_height), top_gpu), ((bottom, bottom_width, bottom_height), bottom_gpu)) = (top, bottom);

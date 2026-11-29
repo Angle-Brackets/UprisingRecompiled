@@ -1044,6 +1044,20 @@ pub unsafe extern "C" fn unx_set_font(data: *const u8, len: usize) {
     }
 }
 
+/// hands Zakuro a secondary Simplified Chinese TrueType fallback font from
+/// Switch's `pl:u` (`PlSharedFontType_ChineseSimplified`) so Chinese fan
+/// translations render cleanly alongside the standard JP/US/EU font.
+///
+/// # Safety
+/// `data` points to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn unx_set_cjk_fallback_font(data: *const u8, len: usize) {
+    if !data.is_null() && len > 0 {
+        let font = std::slice::from_raw_parts(data, len);
+        zakuro_core::services::shared_font::set_frontend_cjk_font(font);
+    }
+}
+
 pub enum UnxHandle {
     Running(Box<Unx>),
     Notice {

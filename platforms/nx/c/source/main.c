@@ -57,6 +57,7 @@ void *unx_create(void *nwindow, const char *rom, const char *data_dir, const Unx
 u32 unx_frame(void *unx, const UnxInput *input);
 void unx_destroy(void *unx);
 void unx_set_font(const u8 *data, size_t len);
+void unx_set_cjk_fallback_font(const u8 *data, size_t len);
 u32 unx_minus_opens_menu(void);
 void nx_tls_init(void);
 void prof_start(void);
@@ -279,6 +280,10 @@ static void *game(void *p) {
                 printf("font: Switch standard system font, %u bytes\n", font.size);
                 unx_set_font(font.address, font.size);
             } else printf("font: plGetSharedFontByType failed\n");
+            if (R_SUCCEEDED(plGetSharedFontByType(&font, PlSharedFontType_ChineseSimplified))) {
+                printf("font: Switch Simplified Chinese fallback font, %u bytes\n", font.size);
+                unx_set_cjk_fallback_font(font.address, font.size);
+            }
             plExit();
         } else printf("font: pl:u unavailable\n");
     }

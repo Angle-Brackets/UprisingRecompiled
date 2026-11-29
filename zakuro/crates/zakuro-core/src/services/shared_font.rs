@@ -308,6 +308,9 @@ fn characters() -> Vec<char> {
         0xFFE0..=0xFFE6,
     ];
     characters.extend(ranges.into_iter().flatten().filter_map(char::from_u32));
+    // Simplified Chinese characters used by fan translations of Kid Icarus: Uprising
+    // (contributed in issue #4) so translated text renders cleanly instead of '?'.
+    characters.extend(include_str!("kiu_cn_chars.txt").chars().filter(|c| !c.is_whitespace()));
     characters.sort_unstable();
     characters.dedup();
     characters
@@ -342,9 +345,15 @@ fn pua_stand_in(character: char) -> Option<char> {
 fn host_face() -> Option<&'static Face> {
     static FACE: std::sync::OnceLock<Option<Face>> = std::sync::OnceLock::new();
     FACE.get_or_init(|| {
-        let (path, data, fallback) = host_font()?;
-        let face = rasterize_with_fallback(&data, fallback.as_deref())?;
-        log::info!("the shared font's stand-in draws {} characters from {}", face.glyphs.len(), path.display());
+        let (path, data, fallbacks) = host_font()?;
+        let fb_slices: Vec<&[u8]> = fallbacks.iter().map(Vec::as_slice).collect();
+        let face = rasterize_with_fallbacks(&data, &fb_slices)?;
+        log::info!(
+            "the shared font's stand-in draws {} characters from {} (+{} fallback font(s))",
+            face.glyphs.len(),
+            path.display(),
+            fb_slices.len()
+        );
         Some(face)
     })
     .as_ref()
@@ -353,21 +362,60 @@ fn host_face() -> Option<&'static Face> {
 /// glyphs for the characters a font has, at EM pixels an em.
 #[allow(dead_code)]
 fn rasterize(data: &[u8]) -> Option<Face> {
-    rasterize_with_fallback(data, None)
+    rasterize_with_fallbacks(data, &[])
 }
 
-fn rasterize_with_fallback(data: &[u8], fallback: Option<&[u8]>) -> Option<Face> {
+/// Opens a font slice, preferring a subfont index in a TrueType Collection
+/// that carries `probe` when index 0 lacks it (e.g. NotoSansCJK `.ttc` where
+/// JP is index 0 and Simplified Chinese is index 2).
+fn open_font_for<'a>(data: &'a [u8], probe: Option<char>) -> Option<ab_glyph::FontRef<'a>> {
+    use ab_glyph::{Font, FontRef};
+    let first = FontRef::try_from_slice_and_index(data, 0).ok()?;
+    if let Some(ch) = probe {
+        if first.glyph_id(ch).0 != 0 {
+            return Some(first);
+        }
+        for idx in 1..8u32 {
+            let Ok(face) = FontRef::try_from_slice_and_index(data, idx) else { break };
+            if face.glyph_id(ch).0 != 0 {
+                return Some(face);
+            }
+        }
+    }
+    Some(first)
+}
+
+fn rasterize_with_fallbacks(data: &[u8], fallbacks: &[&[u8]]) -> Option<Face> {
     use ab_glyph::{point, Font, FontRef, PxScale};
 
     let font = FontRef::try_from_slice_and_index(data, 0).ok()?;
     let per_unit = EM / font.units_per_em()?;
     let scale = PxScale::from(font.height_unscaled() * per_unit);
-    let fb = fallback.and_then(|bytes| {
-        let f = FontRef::try_from_slice_and_index(bytes, 0).ok()?;
-        let u = EM / f.units_per_em()?;
-        let s = PxScale::from(f.height_unscaled() * u);
-        Some((f, u, s))
-    });
+    let mut fb_faces: Vec<(FontRef<'_>, f32, PxScale)> = Vec::new();
+    // If the primary file itself is a multi-face TTC (e.g. NotoSansCJK), also
+    // check whether a later subfont carries Simplified Chinese ('进') that index 0 lacks.
+    if font.glyph_id('进').0 == 0 {
+        for idx in 1..8u32 {
+            let Ok(sc) = FontRef::try_from_slice_and_index(data, idx) else { break };
+            if sc.glyph_id('进').0 != 0 {
+                if let Some(upem) = sc.units_per_em() {
+                    let u = EM / upem;
+                    let s = PxScale::from(sc.height_unscaled() * u);
+                    fb_faces.push((sc, u, s));
+                    break;
+                }
+            }
+        }
+    }
+    for bytes in fallbacks {
+        if let Some(f) = open_font_for(bytes, Some('进')) {
+            if let Some(upem) = f.units_per_em() {
+                let u = EM / upem;
+                let s = PxScale::from(f.height_unscaled() * u);
+                fb_faces.push((f, u, s));
+            }
+        }
+    }
     let (width, height) = (CELL_WIDTH as usize, CELL_HEIGHT as usize);
     let raster_one = |font: &FontRef<'_>, per_unit: f32, scale: PxScale, character: char| -> Option<Glyph> {
         let id = font.glyph_id(character);
@@ -391,21 +439,20 @@ fn rasterize_with_fallback(data: &[u8], fallback: Option<&[u8]>) -> Option<Face>
         }
         Some(Glyph { code: character as u16, alpha, left, width: drawn, advance })
     };
+    let raster_chain = |character: char| -> Option<Glyph> {
+        raster_one(&font, per_unit, scale, character).or_else(|| {
+            fb_faces
+                .iter()
+                .find_map(|(f, u, s)| raster_one(f, *u, *s, character))
+        })
+    };
     let make_glyph = |&character: &char| {
-        raster_one(&font, per_unit, scale, character)
-            .or_else(|| {
-                let (f, u, s) = fb.as_ref()?;
-                raster_one(f, *u, *s, character)
-            })
-            .or_else(|| {
-                let stand_in = pua_stand_in(character)?;
-                let mut g = raster_one(&font, per_unit, scale, stand_in).or_else(|| {
-                    let (f, u, s) = fb.as_ref()?;
-                    raster_one(f, *u, *s, stand_in)
-                })?;
-                g.code = character as u16;
-                Some(g)
-            })
+        raster_chain(character).or_else(|| {
+            let stand_in = pua_stand_in(character)?;
+            let mut g = raster_chain(stand_in)?;
+            g.code = character as u16;
+            Some(g)
+        })
     };
     #[cfg(target_os = "horizon")]
     let glyphs: Vec<Glyph> = characters().iter().filter_map(make_glyph).collect();
@@ -416,13 +463,13 @@ fn rasterize_with_fallback(data: &[u8], fallback: Option<&[u8]>) -> Option<Face>
     };
     // a font (plus any system fallback) that lacks kana and basic Latin is unusable
     let has_kana = glyphs.iter().any(|glyph| glyph.code == 0x3042);
-    let has_latin = fallback.is_some() && glyphs.iter().any(|glyph| glyph.code == b'A' as u16);
+    let has_latin = !fb_faces.is_empty() && glyphs.iter().any(|glyph| glyph.code == b'A' as u16);
     if !has_kana && !has_latin {
         return None;
     }
     let wide_ref = if font.glyph_id('\u{3042}').0 != 0 {
         (font.h_advance_unscaled(font.glyph_id('\u{3042}')) * per_unit).round()
-    } else if let Some((f, u, _)) = fb.as_ref().filter(|(f, _, _)| f.glyph_id('\u{3042}').0 != 0) {
+    } else if let Some((f, u, _)) = fb_faces.iter().find(|(f, _, _)| f.glyph_id('\u{3042}').0 != 0) {
         (f.h_advance_unscaled(f.glyph_id('\u{3042}')) * *u).round()
     } else {
         EM
@@ -434,11 +481,21 @@ fn rasterize_with_fallback(data: &[u8], fallback: Option<&[u8]>) -> Option<Face>
 /// a font the embedding frontend hands over (the Switch's own system font,
 /// read from its `pl:u` service), tried after any font file the user placed.
 static FRONTEND_FONT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+/// secondary CJK fallback font from the embedding frontend (e.g. Switch's
+/// `PlSharedFontType_ChineseSimplified`), used for Simplified Chinese glyphs
+/// not covered by the primary JP/US/EU system font.
+static FRONTEND_CJK_FONT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 
 /// gives the stand-in a TrueType font from the frontend. call before the
 /// title first asks for the shared font; the data is copied.
 pub fn set_frontend_font(data: &[u8]) {
     let _ = FRONTEND_FONT.set(data.to_vec());
+}
+
+/// gives the stand-in a secondary CJK fallback TrueType font from the frontend
+/// (e.g. Switch's `PlSharedFontType_ChineseSimplified`).
+pub fn set_frontend_cjk_font(data: &[u8]) {
+    let _ = FRONTEND_CJK_FONT.set(data.to_vec());
 }
 
 /// font files the user may place by hand: the ZAKURO_FONT variable first,
@@ -451,9 +508,21 @@ const USER_FONT_PATHS: &[&str] = &[
 ];
 
 /// the first font for Japanese (or user-placed Latin/serif font backed by
-/// FRONTEND_FONT for missing CJK glyphs) the host has, and where it is.
-fn host_font() -> Option<(std::path::PathBuf, Vec<u8>, Option<Vec<u8>>)> {
+/// FRONTEND_FONT / CJK fallbacks for missing glyphs) the host has, and where it is.
+fn host_font() -> Option<(std::path::PathBuf, Vec<u8>, Vec<Vec<u8>>)> {
     let frontend = FRONTEND_FONT.get().filter(|d| usable(d)).cloned();
+    let cjk_fallback = FRONTEND_CJK_FONT
+        .get()
+        .filter(|d| usable_cjk_sc(d))
+        .cloned()
+        .or_else(|| {
+            cjk_fallback_candidates()
+                .into_iter()
+                .find_map(|path| {
+                    let data = std::fs::read(&path).ok()?;
+                    usable_cjk_sc(&data).then_some(data)
+                })
+        });
     let user = std::env::var_os("ZAKURO_FONT")
         .map(std::path::PathBuf::from)
         .into_iter()
@@ -461,17 +530,41 @@ fn host_font() -> Option<(std::path::PathBuf, Vec<u8>, Option<Vec<u8>>)> {
     for path in user {
         if let Ok(data) = std::fs::read(&path) {
             if usable(&data) || (frontend.is_some() && usable_latin(&data)) {
-                return Some((path, data, frontend));
+                let mut fallbacks = Vec::new();
+                if let Some(f) = frontend {
+                    fallbacks.push(f);
+                }
+                if !usable_cjk_sc(&data) {
+                    if let Some(cjk) = cjk_fallback {
+                        fallbacks.push(cjk);
+                    }
+                }
+                return Some((path, data, fallbacks));
             }
         }
     }
     let system_files = font_candidates().into_iter().find_map(|path| {
         let data = std::fs::read(&path).ok()?;
-        usable(&data).then_some((path, data, None))
+        if !usable(&data) {
+            return None;
+        }
+        let mut fallbacks = Vec::new();
+        if !usable_cjk_sc(&data) {
+            if let Some(cjk) = cjk_fallback.clone() {
+                fallbacks.push(cjk);
+            }
+        }
+        Some((path, data, fallbacks))
     });
     system_files.or_else(|| {
         let data = frontend?;
-        Some(("the frontend's system font".into(), data, None))
+        let mut fallbacks = Vec::new();
+        if !usable_cjk_sc(&data) {
+            if let Some(cjk) = cjk_fallback {
+                fallbacks.push(cjk);
+            }
+        }
+        Some(("the frontend's system font".into(), data, fallbacks))
     })
 }
 
@@ -479,6 +572,12 @@ fn host_font() -> Option<(std::path::PathBuf, Vec<u8>, Option<Vec<u8>>)> {
 fn usable(data: &[u8]) -> bool {
     use ab_glyph::{Font, FontRef};
     FontRef::try_from_slice_and_index(data, 0).is_ok_and(|font| font.glyph_id('\u{3042}').0 != 0)
+}
+
+/// whether a font file (any face in a TTC) covers Simplified Chinese glyphs.
+fn usable_cjk_sc(data: &[u8]) -> bool {
+    use ab_glyph::Font;
+    open_font_for(data, Some('进')).is_some_and(|font| font.glyph_id('进').0 != 0 && font.glyph_id('场').0 != 0)
 }
 
 /// whether a user-supplied font file has printable Latin glyphs (missing kana
@@ -495,6 +594,13 @@ fn font_candidates() -> Vec<std::path::PathBuf> {
     ["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"].iter().map(|name| folder.join(name)).collect()
 }
 
+/// where Windows keeps Simplified Chinese fallback fonts.
+#[cfg(windows)]
+fn cjk_fallback_candidates() -> Vec<std::path::PathBuf> {
+    let folder = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
+    ["msyh.ttc", "simhei.ttf", "simsun.ttc"].iter().map(|name| folder.join(name)).collect()
+}
+
 /// where macOS keeps its fonts for Japanese.
 #[cfg(target_os = "macos")]
 fn font_candidates() -> Vec<std::path::PathBuf> {
@@ -502,6 +608,19 @@ fn font_candidates() -> Vec<std::path::PathBuf> {
         .iter()
         .map(std::path::PathBuf::from)
         .collect()
+}
+
+/// where macOS keeps Simplified Chinese fallback fonts.
+#[cfg(target_os = "macos")]
+fn cjk_fallback_candidates() -> Vec<std::path::PathBuf> {
+    [
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+    ]
+    .iter()
+    .map(std::path::PathBuf::from)
+    .collect()
 }
 
 /// where Linux distributions put Noto's fonts for Japanese, the medium
@@ -520,6 +639,26 @@ fn font_candidates() -> Vec<std::path::PathBuf> {
         }
     }
     paths
+}
+
+/// where Linux distributions keep Simplified Chinese fallback fonts.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "horizon")))]
+fn cjk_fallback_candidates() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    let matched = std::process::Command::new("fc-match").args(["--format=%{file}", ":lang=zh-cn"]).output();
+    if let Some(output) = matched.ok().filter(|output| output.status.success()) {
+        let p = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !p.is_empty() {
+            paths.push(std::path::PathBuf::from(p));
+        }
+    }
+    paths
+}
+
+/// Nintendo Switch supplies its Simplified Chinese system font via `set_frontend_cjk_font`.
+#[cfg(target_os = "horizon")]
+fn cjk_fallback_candidates() -> Vec<std::path::PathBuf> {
+    Vec::new()
 }
 
 /// moves a font block's internal pointers to the address the guest has just
@@ -783,5 +922,37 @@ mod tests {
             assert!(lit > 4, "{character} has {lit} pixels drawn");
         }
         assert!(glyph_of(&font, ' ' as u16).is_some());
+    }
+
+    /// Simplified Chinese characters from fan translations (issue #4) are included in
+    /// the stand-in charset, rasterize cleanly on hosts with CJK coverage, and keep the
+    /// complete shared font block within the 3DS mapping limit (`BLOCK_LIMIT`).
+    #[test]
+    fn simplified_chinese_characters_are_included_and_fit_block_limit() {
+        let chars = characters();
+        for ch in ['进', '场', '战', '魔', '王', '格', '龙', '龟', '斗', '地'] {
+            assert!(chars.contains(&ch), "characters() missing Simplified Chinese glyph {ch}");
+        }
+        if let Some(face) = host_face() {
+            let font = write(BASE, face);
+            assert!(
+                font.len() as u32 <= BLOCK_LIMIT,
+                "shared font block 0x{:X} exceeds BLOCK_LIMIT 0x{:X}",
+                font.len(),
+                BLOCK_LIMIT
+            );
+            // On hosts with a Simplified Chinese font (e.g. NotoSansCJK / msyh / PingFang),
+            // verify the exact issue #4 repro characters ('进', '场') have lit pixels.
+            if glyph_of(&font, '进' as u16).is_some() {
+                for ch in ['进', '场', '战', '龙'] {
+                    let glyph = glyph_of(&font, ch as u16).unwrap_or_else(|| panic!("missing glyph for {ch}"));
+                    let lit = (0..CELL_HEIGHT as u16)
+                        .flat_map(|y| (0..CELL_WIDTH as u16).map(move |x| (x, y)))
+                        .filter(|&(x, y)| pixel(&font, glyph, x, y) != 0)
+                        .count();
+                    assert!(lit > 4, "{ch} has only {lit} pixels drawn");
+                }
+            }
+        }
     }
 }

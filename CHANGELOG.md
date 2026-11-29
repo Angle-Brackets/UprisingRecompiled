@@ -1,6 +1,16 @@
 # Changelog
 
-All notable changes to **UprisingNX** are documented in this file.
+All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
+
+## [0.2.1] - 2026-11-29
+
+### Fixed
+- **Windows & All-Platform High-FPS (>60 FPS) Frame Pacing:**
+  - Enabled Windows 1 ms system timer resolution (`timeBeginPeriod(1)` RAII guard) and tuned spin-tail headroom so `90 / 120 / 144 / 165 / 240 FPS` caps no longer oversleep on Windows' default 15.6 ms timer tick.
+  - Phase-locked arbitrary-`t` 3D interpolation (`replay_start`) to the scheduled 30 Hz cadence with catch-up clamping and `(epoch, t)` replay deduplication, eliminating periodic 33 ms micro-stutters and preventing `Uncapped` mode from flooding the GPU queue.
+- **Simplified Chinese Shared Font Support (Fixes #4):**
+  - Added Simplified Chinese CJK characters (`kiu_cn_chars.txt`, thanks to `@jinchongr117-collab`) to the 3DS shared font stand-in (`8,180` glyphs, comfortably within `BLOCK_LIMIT`).
+  - Added automatic Simplified Chinese fallback font loading across all four platforms: `PlSharedFontType_ChineseSimplified` on Nintendo Switch, `msyh.ttc`/`simhei.ttf` on Windows, `PingFang.ttc`/`STHeiti` on macOS, and `NotoSansCJK` SC subfont / `fc-match :lang=zh-cn` on Linux.
 
 ## [0.2.0] - 2026-11-28
 
