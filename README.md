@@ -12,8 +12,8 @@ No emulator setup, no shader pack hunting, and no copyrighted game files shipped
 
 ![1x Native vs 16x Ultra HD comparison](docs/screenshots/pc_1x_vs_16x.jpg)
 
-**[Watch Gameplay Demo on YouTube →](https://www.youtube.com/watch?v=jP63aGFbcz8)**  
-*(Recorded on an earlier Switch build; v0.2.0 adds the full native Windows, macOS, and Linux / Steam Deck port alongside Switch.)*
+- **[Watch v0.2.0 Gameplay Demo on YouTube →](https://www.youtube.com/watch?v=3rUEIiP0EBU)**
+- **[Watch Switch Gameplay Demo on YouTube →](https://www.youtube.com/watch?v=jP63aGFbcz8)** *(Recorded on an earlier Switch build; v0.2.0 adds the full native Windows, macOS, and Linux / Steam Deck port alongside Switch.)*
 
 | Unified 16:9 Title Screen | Unified 16:9 Air Battle & HUD |
 | :---: | :---: |
