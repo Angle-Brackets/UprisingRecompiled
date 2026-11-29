@@ -1445,11 +1445,16 @@ const KIU_USA_BAKED_KEYS: &[u8] = include_bytes!("../kiu_usa_pipelines.keys32");
 
 /// the pipelines a title used before, from the list beside its cache, each
 /// once, none when there is no list or it is unreadable.
-fn read_keys(cache: &std::path::Path) -> Vec<PipelineKey> {
+///
+/// `use_baked` should only be true when `dynamic.blend` is enabled: the baked
+/// KIU pipeline keys omit static blend state (`blend: None`), so queuing 493
+/// of them on drivers without `VK_EXT_extended_dynamic_state3` (such as macOS
+/// MoltenVK) clogs background compilation with keys that never match blended draws.
+fn read_keys(cache: &std::path::Path, use_baked: bool) -> Vec<PipelineKey> {
     let bytes = std::fs::read(keys_path(cache)).unwrap_or_default();
     // the list from before the lighting's constants, its keys without them
     let old = std::fs::read(cache.with_extension("keys")).unwrap_or_default();
-    let baked: &[u8] = if cache.file_name().and_then(|n| n.to_str()) == Some("0004000000030100.bin") {
+    let baked: &[u8] = if use_baked && cache.file_name().and_then(|n| n.to_str()) == Some("0004000000030100.bin") {
         KIU_USA_BAKED_KEYS
     } else {
         &[]
@@ -2842,7 +2847,7 @@ impl Hardware {
             }
             // then every pipeline the title used before, so that one first
             // seen in an earlier run is ready before it is drawn again
-            let mut used = hardware.kept_pipelines.as_deref().map(read_keys).unwrap_or_default();
+            let mut used = hardware.kept_pipelines.as_deref().map(|p| read_keys(p, dynamic.blend)).unwrap_or_default();
             // the programs translated before, ready from the first draw,
             // and the pipelines made with them
             if let (Some(cache), true) = (hardware.kept_pipelines.clone(), hardware.shades && hardware.translates && !hardware.waits) {
@@ -8898,7 +8903,7 @@ mod tests {
         let cache = dir.join("title.bin");
         let bytes: Vec<u8> = keys.iter().chain(&keys).filter_map(super::key_bytes).flatten().collect();
         std::fs::write(super::keys_path(&cache), bytes).unwrap();
-        assert_eq!(super::read_keys(&cache), keys, "each once, as written");
+        assert_eq!(super::read_keys(&cache, true), keys, "each once, as written");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9185,11 +9190,13 @@ mod tests {
         assert_eq!(KIU_USA_BAKED_KEYS.len() % KEY_BYTES, 0);
         let expected = KIU_USA_BAKED_KEYS.len() / KEY_BYTES;
         assert!(expected >= 400);
-        let decoded = read_keys(std::path::Path::new("/nonexistent/0004000000030100.bin"));
+        let decoded = read_keys(std::path::Path::new("/nonexistent/0004000000030100.bin"), true);
         assert_eq!(decoded.len(), expected);
         assert!(decoded.iter().all(|k| k.vertex == VertexStage::Placed));
+        // Drivers without dynamic blend (e.g. macOS MoltenVK) skip baked dynamic-blend keys.
+        assert!(read_keys(std::path::Path::new("/nonexistent/0004000000030100.bin"), false).is_empty());
         // Non-KIU title should not receive KIU baked keys.
-        assert!(read_keys(std::path::Path::new("/nonexistent/0004000000053F00.bin")).is_empty());
+        assert!(read_keys(std::path::Path::new("/nonexistent/0004000000053F00.bin"), true).is_empty());
     }
 }
 

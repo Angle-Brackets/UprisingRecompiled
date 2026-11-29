@@ -106,6 +106,19 @@ pub(crate) fn load_vulkan_entry() -> Result<ash::Entry, String> {
     }
     #[cfg(target_os = "macos")]
     {
+        // Configure MoltenVK performance defaults before loading libMoltenVK.dylib
+        // unless the user explicitly set them in the environment.
+        for (key, value) in [
+            ("MVK_CONFIG_FAST_MATH_ENABLED", "1"),
+            ("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1"),
+            ("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0"),
+            ("MVK_CONFIG_RESUME_LOST_DEVICE", "1"),
+        ] {
+            if std::env::var_os(key).is_none() {
+                // SAFETY: called once on the main thread before Vulkan/MoltenVK initialization.
+                unsafe { std::env::set_var(key, value) };
+            }
+        }
         let exe = std::env::current_exe().ok();
         let exe_dir = exe.as_deref().and_then(std::path::Path::parent);
         let candidates = macos_loader_candidates(exe_dir);

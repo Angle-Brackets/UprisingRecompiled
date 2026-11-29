@@ -1032,9 +1032,22 @@ fn apply_hardware_kiu_defaults(
             settings.frame_interpolation = true;
         }
         zakuro_gpu::GpuTier::Integrated if profile.device_local_mb >= 8192 => {
-            settings.resolution = display_scale.clamp(3, 6);
-            settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(16));
-            settings.frame_interpolation = true;
+            // Base Apple M1 / M2 (7-10 GPU cores over MoltenVK) run far smoother at
+            // 4x (960p) + 8x AF than 6x (1440p) + 16x AF; Pro/Max/Ultra & M3+ scale higher.
+            let lower = profile.name.to_ascii_lowercase();
+            let base_apple_m1_m2 = (lower.contains("apple m1") || lower.contains("apple m2"))
+                && !lower.contains("pro")
+                && !lower.contains("max")
+                && !lower.contains("ultra");
+            if base_apple_m1_m2 {
+                settings.resolution = display_scale.clamp(3, 4);
+                settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(8));
+                settings.frame_interpolation = true;
+            } else {
+                settings.resolution = display_scale.clamp(3, 6);
+                settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(16));
+                settings.frame_interpolation = true;
+            }
         }
         zakuro_gpu::GpuTier::Integrated => {
             settings.resolution = display_scale.clamp(2, 3);
@@ -4202,25 +4215,25 @@ mod tests {
         );
         assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
 
-        // Apple Silicon M-series unified memory (>=8 GiB integrated) on Retina display -> 6x, 16x AF, 60fps interp.
+        // Apple Silicon M-series Pro/Max/Ultra unified memory (>=8 GiB integrated) on Retina display -> 6x, 16x AF, 60fps interp.
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M2".into() },
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M2 Pro".into() },
             Some(1800),
             Some(900),
         );
         assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (6, 3, 16, true));
 
-        // Apple Silicon M-series base 8 GiB unified memory on 1080p display -> 5x, 16x AF, 60fps interp.
+        // Base Apple M1/M2 (7-10 GPU cores over MoltenVK) -> 4x (960p), 8x AF, 60fps interp.
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
             &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 8192, max_anisotropy: 16, name: "Apple M1".into() },
-            Some(1080),
-            Some(1080),
+            Some(1600),
+            Some(800),
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (5, 16, true));
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
 
         // Integrated GPU (e.g. Steam Deck 800p / Ryzen iGPU) -> 3x (720p), 8x AF, interp on.
         let mut s = Settings::default();

@@ -5204,11 +5204,13 @@ fn mirror_portrait(registers: &[u32], resources: &mut Resources, vertices: Verti
     // its lowest x on the bottom edge, and its y against the end of its own
     // side of the top screen's 400; y runs leftward from the screen's right
     // edge on both screens, so a low y is on the right.
-    // During tutorial movies (`tutorial_dialogue_hold > 0`), both portraits sit
-    // on the same bottom level framing the squeezed subtitle text (`x_screen = 0..51`
-    // for Palutena, `53..193` for text, `194..245` for Pit), leaving `[246..400]`
-    // completely clear for the 3D Switch control cards.
-    let tutorial_mode = resources.portraits.tutorial_dialogue_hold > 0;
+    // During standalone tutorial movies (`tutorial_dialogue_hold > 0` while not in
+    // active battle), both portraits sit on the left framing the squeezed subtitle
+    // text (`x_screen = 0..51` for Palutena, `53..193` for text, `194..245` for Pit),
+    // leaving `[246..400]` clear for the 3D control cards. In active battles, always
+    // use the normal full-width left/right corners even if subtitles come from the
+    // bottom screen (the default on a fresh save file).
+    let tutorial_mode = resources.portraits.tutorial_dialogue_hold > 0 && !resources.portraits.active_battle;
     let scale = if tutorial_mode { TUT_SCALE } else { SCALE };
     let right = (low[1] + high[1]) / 2.0 < 160.0;
     let x = -low[0] * scale;
@@ -5664,27 +5666,34 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
 /// takes the bottom screen's dialogue box text, the title's text buffer
 /// drawn there, for the top screen: centered across it, just above its
 /// bottom edge, where subtitles go. for flush_portraits to draw.
-fn mirror_dialogue(registers: &[u32], resources: &mut Resources, vertices: Vertices) {
+fn mirror_dialogue(registers: &[u32], resources: &mut Resources, vertices: Vertices, tutorial: bool) {
     let Some(top) = resources.portraits.top else { return };
     let Some(vertices) = shaded_in_order(registers, vertices) else { return };
     let Some((low, high)) = bottom_box(&vertices) else { return };
     // buffer terms: x up from the screen's bottom edge, y along it leftward
     // from the right edge, 320 wide below and 400 above.
-    // Squeeze the bottom-screen dialogue (`0.50x`) neatly between Palutena
-    // (`x_screen = 0..51`) and Pit (`x_screen = 194..245`) along the same bottom
-    // row (`x_screen = 51..195`), keeping `[246..400]` clear for Switch cards.
+    // - In standalone tutorial movies (`tutorial == true`), squeeze dialogue
+    //   (`0.50x`) between Palutena (`x_screen = 0..51`) and Pit (`194..245`),
+    //   keeping `[246..400]` clear for 3D control cards.
+    // - In active battles (`tutorial == false`, e.g. fresh save files where KIU
+    //   defaults to bottom-screen subtitles), center full-width (`0.72x`) at
+    //   `y_buf = 200.0` cleanly between the full-width left and right portraits.
     const ABOVE_BOTTOM: f32 = 8.0;
-    const SCALE: f32 = 0.50;
+    let (scale, target_center, min_y, max_y) = if tutorial {
+        (0.50f32, 277.0f32, 205.0f32, 349.0f32)
+    } else {
+        (0.72f32, 200.0f32, 86.0f32, 314.0f32)
+    };
     let mid_y = (low[1] + high[1]) * 0.5;
-    let half_w = (high[1] - low[1]) * 0.5 * SCALE;
-    let center_y_buf = 277.0f32.clamp((205.0 + half_w).min(277.0), (349.0 - half_w).max(277.0));
+    let half_w = (high[1] - low[1]) * 0.5 * scale;
+    let center_y_buf = target_center.clamp((min_y + half_w).min(target_center), (max_y - half_w).max(target_center));
     let mut vertices = vertices;
     for vertex in &mut vertices {
         let w = vertex.clip[3];
         let below = [(vertex.clip[0] / w * 0.5 + 0.5) * 240.0, (vertex.clip[1] / w * 0.5 + 0.5) * 320.0];
         let above = [
-            ABOVE_BOTTOM + (below[0] - low[0]) * SCALE,
-            center_y_buf + (below[1] - mid_y) * SCALE,
+            ABOVE_BOTTOM + (below[0] - low[0]) * scale,
+            center_y_buf + (below[1] - mid_y) * scale,
         ];
         vertex.clip[0] = (above[0] / 120.0 - 1.0) * w;
         vertex.clip[1] = (above[1] / 200.0 - 1.0) * w;
@@ -6194,7 +6203,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     // the dialogue box's text, over the portraits, with the subtitles' shadow
     let subtitle_up = resources.portraits.top_subtitle_quiet <= 12;
     resources.portraits.top_subtitle_quiet = resources.portraits.top_subtitle_quiet.saturating_add(1);
-    if !resources.portraits.in_battle {
+    if !resources.portraits.in_battle || resources.portraits.active_battle {
         resources.portraits.tutorial_dialogue_hold = 0;
     } else {
         resources.portraits.tutorial_dialogue_hold = resources.portraits.tutorial_dialogue_hold.saturating_sub(1);
@@ -8885,8 +8894,11 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                             if resources.portraits.top_subtitle_quiet > 30
                                 && is_bottom_dialogue_box(&shaded)
                             {
-                                resources.portraits.tutorial_dialogue_hold = 120;
-                                mirror_dialogue(registers, resources, Vertices::Shaded(&shaded));
+                                let tutorial = !resources.portraits.active_battle;
+                                if tutorial {
+                                    resources.portraits.tutorial_dialogue_hold = 120;
+                                }
+                                mirror_dialogue(registers, resources, Vertices::Shaded(&shaded), tutorial);
                             } else if (resources.portraits.in_battle || resources.portraits.active_battle)
                                 && is_power_label_text(&resources.portraits, &shaded)
                             {
@@ -12939,6 +12951,32 @@ mod tests {
         let icon_screen = to_screen(&resources.portraits.hud[2].vertices[0], (0.0, 0.0, 240.0, 400.0)).unwrap();
         // bottom-right of `[36..100, 118..182]` -> `x_top < 395`, `y_top` in `74..120` (`screen.x` in `120..166`)
         assert!(icon_screen.x > 120.0 && icon_screen.x < 166.0 && icon_screen.y < 130.0, "icon at {:?}", icon_screen);
+
+        // 4. Standalone tutorial (`active_battle == false`) sets `tutorial_dialogue_hold = 120`
+        //    and squeezes dialogue to the left (`y_buf ~ 277`), whereas entering active battle
+        //    (`active_battle == true`) clears tutorial mode and centers full-width (`y_buf ~ 200`).
+        assert_eq!(resources.portraits.tutorial_dialogue_hold, 120);
+        let tut_y_avg: f32 = resources.portraits.dialogue[0]
+            .vertices
+            .iter()
+            .map(|v| (v.clip[1] / v.clip[3] * 0.5 + 0.5) * 400.0)
+            .sum::<f32>()
+            / resources.portraits.dialogue[0].vertices.len() as f32;
+        assert!((tut_y_avg - 277.0).abs() < 2.0, "tutorial dialogue should sit left-aligned, got y={tut_y_avg}");
+
+        resources.portraits.active_battle = true;
+        resources.portraits.dialogue.clear();
+        resources.portraits.tutorial_dialogue_hold = 0;
+        rasterize(&registers, &mut memory, &mut resources, Vertices::Shaded(&bottom_rect(12.0, 14.0, 290.0, 52.0)));
+        assert_eq!(resources.portraits.tutorial_dialogue_hold, 0, "active battle must never enter tutorial portrait layout");
+        assert_eq!(resources.portraits.dialogue.len(), 1);
+        let battle_y_avg: f32 = resources.portraits.dialogue[0]
+            .vertices
+            .iter()
+            .map(|v| (v.clip[1] / v.clip[3] * 0.5 + 0.5) * 400.0)
+            .sum::<f32>()
+            / resources.portraits.dialogue[0].vertices.len() as f32;
+        assert!((battle_y_avg - 200.0).abs() < 2.0, "active battle dialogue should center full-width, got y={battle_y_avg}");
     }
 
     /// a vertex at x, y of a viewport w by h, with texture coordinates u, v.
