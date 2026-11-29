@@ -150,7 +150,7 @@ entry = {
     "commit": commit,
     "size": int(size_s),
     "sha256": sha256,
-    "nro_url": f"https://github.com/Angle-Brackets/UprisingNX/releases/download/snapshots/uprising_nx-{snap_id}.nro",
+    "nro_url": f"https://github.com/Angle-Brackets/UprisingRecompiled/releases/download/snapshots/uprising_nx-{snap_id}.nro",
     "notes": notes,
 }
 versions.insert(0, entry)
@@ -159,7 +159,7 @@ manifest.setdefault("latest", {})["snapshot"] = snap_id
 manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 lines = [
-    "Rolling archive of all UprisingNX pre-release / release-candidate snapshots (like Minecraft's snapshot history), indexed by [`versions.json`](https://github.com/Angle-Brackets/UprisingNX/blob/main/versions.json).",
+    "Rolling archive of all UprisingNX pre-release / release-candidate snapshots (like Minecraft's snapshot history), indexed by [`versions.json`](https://github.com/Angle-Brackets/UprisingRecompiled/blob/main/versions.json).",
     "",
     "For stable builds, see the main Releases page.",
     "",

@@ -885,7 +885,7 @@ fn tab_system(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &mut
                 row(
                     ui,
                     "App updates",
-                    "Check GitHub Releases (Angle-Brackets/UprisingNX) and self-update in place.",
+                    "Check GitHub Releases (Angle-Brackets/UprisingRecompiled) and self-update in place.",
                     |ui| {
                         ui.vertical(|ui| {
                             ui.horizontal_wrapped(|ui| {

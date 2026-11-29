@@ -21,7 +21,7 @@ version = "0.2.29"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT"
-repository = "https://github.com/Angle-Brackets/UprisingNX"
+repository = "https://github.com/Angle-Brackets/UprisingRecompiled"
 
 [workspace.dependencies]
 kiu-common    = { path = "crates/kiu-common" }

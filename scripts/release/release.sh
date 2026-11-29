@@ -255,8 +255,8 @@ versions.insert(0, {
     "commit": commit,
     "size": len(data),
     "sha256": sha256,
-    "nro_url": f"https://github.com/Angle-Brackets/UprisingNX/releases/download/{tag}/uprising_nx.nro",
-    "zip_url": f"https://github.com/Angle-Brackets/UprisingNX/releases/download/{tag}/UprisingNX-{tag}.zip",
+    "nro_url": f"https://github.com/Angle-Brackets/UprisingRecompiled/releases/download/{tag}/uprising_nx.nro",
+    "zip_url": f"https://github.com/Angle-Brackets/UprisingRecompiled/releases/download/{tag}/UprisingNX-{tag}.zip",
     "notes": summary,
 })
 manifest["versions"] = versions

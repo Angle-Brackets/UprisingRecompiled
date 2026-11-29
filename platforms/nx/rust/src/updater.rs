@@ -1,6 +1,6 @@
 //! In-app GitHub Releases auto-updater (modeled after PaperBoat64's SwitchUpdater).
 //!
-//! - Checks `https://api.github.com/repos/Angle-Brackets/UprisingNX/releases/latest`
+//! - Checks `https://api.github.com/repos/Angle-Brackets/UprisingRecompiled/releases/latest`
 //!   once ~15s after launch (and on demand from `Settings -> Save & System`).
 //! - Downloads the release's `uprising_nx.nro` asset to `<running_nro>.new` with
 //!   live progress, verifies the `"NRO0"` header at offset `0x10`, and on restart
@@ -18,13 +18,13 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "horizon")]
 const VERSIONS_MANIFEST_URL: &str =
-    "https://github.com/Angle-Brackets/UprisingNX/releases/download/snapshots/versions.json";
+    "https://github.com/Angle-Brackets/UprisingRecompiled/releases/download/snapshots/versions.json";
 #[cfg(target_os = "horizon")]
 const LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/Angle-Brackets/UprisingNX/releases/latest";
+    "https://api.github.com/repos/Angle-Brackets/UprisingRecompiled/releases/latest";
 #[cfg(target_os = "horizon")]
 const RELEASES_LIST_URL: &str =
-    "https://api.github.com/repos/Angle-Brackets/UprisingNX/releases?per_page=5";
+    "https://api.github.com/repos/Angle-Brackets/UprisingRecompiled/releases?per_page=5";
 const ASSET_NAME: &str = "uprising_nx.nro";
 const AUTO_CHECK_DELAY: Duration = Duration::from_secs(3);
 const MIN_VALID_NRO_BYTES: u64 = 1024 * 1024; // 1 MiB sanity floor
@@ -231,9 +231,9 @@ impl Updater {
                 tone: UpdateTone::Accent,
                 heading: "Checking GitHub Releases".to_owned(),
                 detail: if self.include_prereleases {
-                    "Contacting github.com/Angle-Brackets/UprisingNX for the latest release or pre-release...".to_owned()
+                    "Contacting github.com/Angle-Brackets/UprisingRecompiled for the latest release or pre-release...".to_owned()
                 } else {
-                    "Contacting github.com/Angle-Brackets/UprisingNX for the latest release...".to_owned()
+                    "Contacting github.com/Angle-Brackets/UprisingRecompiled for the latest release...".to_owned()
                 },
                 progress: None,
             },
@@ -1484,12 +1484,12 @@ mod tests {
             "assets": [
                 {
                     "id": 1,
-                    "browser_download_url": "https://github.com/Angle-Brackets/UprisingNX/releases/download/v0.1.0-abc1234/UprisingNX-v0.1.0-abc1234.zip",
+                    "browser_download_url": "https://github.com/Angle-Brackets/UprisingRecompiled/releases/download/v0.1.0-abc1234/UprisingNX-v0.1.0-abc1234.zip",
                     "name": "UprisingNX-v0.1.0-abc1234.zip"
                 },
                 {
                     "id": 2,
-                    "browser_download_url": "https://github.com/Angle-Brackets/UprisingNX/releases/download/v0.1.0-abc1234/uprising_nx.nro",
+                    "browser_download_url": "https://github.com/Angle-Brackets/UprisingRecompiled/releases/download/v0.1.0-abc1234/uprising_nx.nro",
                     "uploader": { "login": "Angle-Brackets", "nested": [1, 2, {"k": "v"}] },
                     "name": "uprising_nx.nro"
                 }
@@ -1500,7 +1500,7 @@ mod tests {
         assert_eq!(info.tag_name, "v0.1.0-abc1234");
         assert_eq!(
             info.asset_url.as_deref(),
-            Some("https://github.com/Angle-Brackets/UprisingNX/releases/download/v0.1.0-abc1234/uprising_nx.nro")
+            Some("https://github.com/Angle-Brackets/UprisingRecompiled/releases/download/v0.1.0-abc1234/uprising_nx.nro")
         );
     }
 

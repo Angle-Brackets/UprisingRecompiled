@@ -45,7 +45,7 @@ No emulator setup, no shader pack hunting, and no copyrighted game files shipped
 
 ### Windows, macOS & Linux / Steam Deck
 
-1. **Download the latest release** from **[GitHub Releases](https://github.com/Angle-Brackets/UprisingNX/releases)**:
+1. **Download the latest release** from **[GitHub Releases](https://github.com/Angle-Brackets/UprisingRecompiled/releases)**:
 
    | Platform | File to Download | How to Run |
    | --- | --- | --- |
@@ -71,7 +71,7 @@ No emulator setup, no shader pack hunting, and no copyrighted game files shipped
 
 ### Nintendo Switch (`UprisingNX`)
 
-1. **Extract to your SD card:** Download `UprisingNX-vX.Y.Z.zip` from **[GitHub Releases](https://github.com/Angle-Brackets/UprisingNX/releases)** and extract the `switch/` folder onto the root of your Switch SD card.
+1. **Extract to your SD card:** Download `UprisingNX-vX.Y.Z.zip` from **[GitHub Releases](https://github.com/Angle-Brackets/UprisingRecompiled/releases)** and extract the `switch/` folder onto the root of your Switch SD card.
 2. **Copy your decrypted US ROM** into:
    ```text
    sdmc:/switch/uprisingnx/rom/

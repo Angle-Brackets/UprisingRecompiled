@@ -2,7 +2,7 @@
 //!
 //! - Uses `curl` (built into macOS, Windows 10/11, and Linux; falls back to `wget`
 //!   on minimal Linux systems) so there are zero native TLS cross-compile deps.
-//! - Stable channel checks `Angle-Brackets/UprisingNX/releases/latest` and compares
+//! - Stable channel checks `Angle-Brackets/UprisingRecompiled/releases/latest` and compares
 //!   strict semver against `VERSION`.
 //! - Pre-release / test channel checks recent GitHub Releases (including the
 //!   `snapshots` pre-release) and compares both semver and asset `updated_at`
@@ -19,9 +19,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 const GITHUB_LATEST_URL: &str =
-    "https://api.github.com/repos/Angle-Brackets/UprisingNX/releases/latest";
+    "https://api.github.com/repos/Angle-Brackets/UprisingRecompiled/releases/latest";
 const GITHUB_RELEASES_URL: &str =
-    "https://api.github.com/repos/Angle-Brackets/UprisingNX/releases?per_page=10";
+    "https://api.github.com/repos/Angle-Brackets/UprisingRecompiled/releases?per_page=10";
 
 const RAW_VERSION: &str = include_str!("../../../../VERSION");
 const MIN_VALID_ASSET_BYTES: u64 = 512 * 1024;
