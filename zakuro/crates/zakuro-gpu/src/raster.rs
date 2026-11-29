@@ -12674,12 +12674,12 @@ mod tests {
         const SIZE: u32 = 32;
         const OUTPUT: u32 = 0x10_0000;
         const IDENTITY: u32 = 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
-        // o0 = v0 + c0 (translation in clip space), o1 = c1 (solid color)
+        // o0 = c0 + v0 (c0 in src1 [0x20], v0 in src2 [0x00]), o1 = c1 (solid color)
         let mut unit = ShaderUnit::new();
         unit.descriptors[0] = 0xF | IDENTITY;
-        let add_o0_v0_c0 = (0x00 << 26) | (0 << 21) | (0x00 << 12) | (0x20 << 7);
+        let add_o0_c0_v0 = (0x00 << 26) | (0 << 21) | (0x20 << 12) | (0x00 << 7);
         let mov_o1_c1 = (0x13 << 26) | (1 << 21) | (0x21 << 12);
-        unit.program[..3].copy_from_slice(&[add_o0_v0_c0, mov_o1_c1, 0x22 << 26]);
+        unit.program[..3].copy_from_slice(&[add_o0_c0_v0, mov_o1_c1, 0x22 << 26]);
         unit.prepare();
 
         let mut registers = target_registers();
@@ -12759,12 +12759,18 @@ mod tests {
         assert!(hardware.commit_replay_frame(), "replay frame should commit");
 
         // Replay the same committed 30 Hz tape at multiple arbitrary timestamps t!
+        let mut rendered = Vec::new();
         for t in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
             assert!(hardware.replay_between(t).unwrap(), "replay_between({t}) failed");
             assert!(hardware.replay_image(screen).unwrap().is_some(), "replay_image missing at t={t}");
             let (actual, _) = hardware.replay_pixels(screen).unwrap();
             let expected = reference(-1.0 + t).unwrap();
             assert_eq!(actual, expected, "GPU replay pixel mismatch at t={t}");
+            rendered.push(actual);
+        }
+        // Every distinct timestamp must actually produce a distinct frame!
+        for pair in rendered.windows(2) {
+            assert_ne!(pair[0], pair[1], "adjacent timestamps must produce distinct interpolated frames");
         }
     }
 

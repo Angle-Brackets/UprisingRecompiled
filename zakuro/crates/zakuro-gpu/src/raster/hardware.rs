@@ -5849,8 +5849,11 @@ impl Hardware {
         if replay_twin {
             let t_scale = self.surfaces[color].twin_scale;
             let uses_tables = draw.lighting.is_some() || draw.proctex || draw.fog;
+            // Note: `stage_block` swaps freshly staged words into `self.shading.last`
+            // (and leaves them in `last` on cache hit), so `self.shading.last` always
+            // holds the exact shading block for the current draw.
             let base_shading = if delta.is_some() && recorded.shaded.is_some() {
-                self.shading.words.clone()
+                self.shading.last.clone()
             } else {
                 Vec::new()
             };
