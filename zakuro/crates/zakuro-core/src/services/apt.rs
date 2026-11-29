@@ -244,14 +244,22 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             );
             true
         }
-        // IsRegistered(app id) -> true, so a title believes the applet it
-        // asked about exists. any library applet is there only while the
-        // title prepares or runs one, a title told one is there cancels it
-        // and waits for it to close, Yo-kai Watch 2 as it starts
+        // IsRegistered(app id) -> true for system applets, and for library
+        // applets (0x400..=0x4FF) only once prepared or running. Titles like
+        // Kid Icarus: Uprising check IsRegistered(0x402) before calling
+        // PrepareToStartLibraryApplet(0x402), and Yo-kai Watch 2 checks 0x400
+        // at startup and cancels any library applet reported as registered.
         0x0009 => {
             let applet = buffer.get(&mut system.memory, 1);
             let apt = &system.services.apt;
-            let registered = applet != ANY_LIBRARY_APPLET || apt.library_applet.is_some() || apt.keyboard.is_some();
+            let registered = match applet {
+                ANY_LIBRARY_APPLET => apt.library_applet.is_some() || apt.keyboard.is_some(),
+                0x401..=0x4FF => {
+                    apt.library_applet == Some(applet)
+                        || (applet == super::keyboard::APPLET_ID && apt.keyboard.is_some())
+                }
+                _ => true,
+            };
             buffer.reply(&mut system.memory, 0x0009, &[registered as u32]);
             true
         }
@@ -266,7 +274,11 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let signal = buffer.get(&mut system.memory, 3);
             let size = buffer.get(&mut system.memory, 4);
             let data = read_static(system, buffer, 7, size);
-            if system.services.apt.library_applet == Some(destination) && signal == SIGNAL_REQUEST {
+            let is_library_applet = (0x400..=0x4FF).contains(&destination)
+                || super::mii_selector::APPLET_IDS.contains(&destination);
+            if (system.services.apt.library_applet == Some(destination) || is_library_applet)
+                && signal == SIGNAL_REQUEST
+            {
                 // the applet answers with a block to capture the screens into,
                 // as big as the capture info that came with the request says.
                 let capture_size = data.get(..4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
