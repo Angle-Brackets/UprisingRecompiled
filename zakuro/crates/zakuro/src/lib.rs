@@ -920,17 +920,26 @@ fn snap_anisotropy(limit: u32) -> u32 {
 }
 
 /// Selects safe, hardware-appropriate first-launch KIU quality defaults from the active
-/// GPU profile and monitor height. Only called when no `settings.toml` existed on launch.
+/// GPU profile, physical monitor height, and logical monitor height.
 fn apply_hardware_kiu_defaults(
     settings: &mut Settings,
     profile: &zakuro_gpu::GpuProfile,
     monitor_height_px: Option<u32>,
+    monitor_logical_height: Option<u32>,
 ) {
-    let display_scale = monitor_height_px.map(|h| (h / 240).clamp(2, 6)).unwrap_or(4);
+    let display_scale = monitor_height_px.map(|h| h.div_ceil(240).clamp(2, 9)).unwrap_or(4);
+    let window_scale = monitor_logical_height
+        .map(|h| ((h * 3) / 4 / 240).clamp(3, 6))
+        .unwrap_or(3);
     settings.layout = Screens::Auto;
-    settings.scale = 3;
+    settings.scale = window_scale;
     settings.show_controls = false;
     match profile.tier {
+        zakuro_gpu::GpuTier::Discrete if profile.device_local_mb >= 8192 => {
+            settings.resolution = display_scale.clamp(4, 9);
+            settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(16));
+            settings.frame_interpolation = true;
+        }
         zakuro_gpu::GpuTier::Discrete if profile.device_local_mb >= 4096 => {
             settings.resolution = display_scale.clamp(4, 6);
             settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(16));
@@ -942,7 +951,7 @@ fn apply_hardware_kiu_defaults(
             settings.frame_interpolation = true;
         }
         zakuro_gpu::GpuTier::Integrated if profile.device_local_mb >= 8192 => {
-            settings.resolution = display_scale.clamp(3, 5);
+            settings.resolution = display_scale.clamp(3, 6);
             settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(16));
             settings.frame_interpolation = true;
         }
@@ -1092,21 +1101,34 @@ impl ApplicationHandler for App {
                 if self.fresh_kiu_defaults {
                     self.fresh_kiu_defaults = false;
                     let profile = backend.gpu_profile();
-                    let monitor_height = window
-                        .current_monitor()
-                        .or_else(|| window.primary_monitor())
-                        .map(|m| m.size().height);
-                    apply_hardware_kiu_defaults(&mut self.settings, &profile, monitor_height);
+                    let monitor = window.current_monitor().or_else(|| window.primary_monitor());
+                    let monitor_height = monitor.as_ref().map(|m| m.size().height);
+                    let monitor_logical_height = monitor
+                        .as_ref()
+                        .map(|m| (m.size().height as f64 / m.scale_factor().max(1.0)).round() as u32);
+                    apply_hardware_kiu_defaults(
+                        &mut self.settings,
+                        &profile,
+                        monitor_height,
+                        monitor_logical_height,
+                    );
                     self.settings.kiu_defaults_applied = true;
                     self.settings.save();
+                    if self.options.scale.is_none() && self.settings.scale != self.scale {
+                        self.scale = self.settings.scale;
+                        if !self.settings.fullscreen && !window.is_maximized() {
+                            let _ = window.request_inner_size(self.window_size());
+                        }
+                    }
                     log::info!(
-                        "first-launch KIU defaults for {} ({:?}, {} MiB VRAM, monitor {}): {}x ({}p), {}x AF, 60fps interp={}",
+                        "first-launch KIU defaults for {} ({:?}, {} MiB VRAM, monitor {}): {}x ({}p), window {}x, {}x AF, 60fps interp={}",
                         profile.name,
                         profile.tier,
                         profile.device_local_mb,
                         monitor_height.map_or_else(|| "unknown".to_owned(), |h| format!("{h}p")),
                         self.settings.resolution,
                         self.settings.resolution * 240,
+                        self.settings.scale,
                         self.settings.anisotropy,
                         self.settings.frame_interpolation,
                     );
@@ -3482,23 +3504,35 @@ mod tests {
     fn hardware_kiu_defaults_scale_by_gpu_tier_and_display() {
         use zakuro_gpu::{GpuProfile, GpuTier};
 
-        // High-VRAM discrete GPU on 1440p monitor -> 6x (1440p), 16x AF, 60fps interp.
+        // High-VRAM discrete GPU on 4K monitor -> 9x (2160p), 16x AF, 60fps interp, 6x window.
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into() },
+            Some(2160),
+            Some(2160),
+        );
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (9, 6, 16, true));
+
+        // High-VRAM discrete GPU on 1440p monitor -> 6x (1440p), 4x window, 16x AF, 60fps interp.
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
             &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into() },
             Some(1440),
+            Some(1440),
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (6, 16, true));
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (6, 4, 16, true));
 
-        // High-VRAM discrete GPU on 1080p monitor -> 4x (960p), 16x AF, 60fps interp.
+        // High-VRAM discrete GPU on 1080p monitor -> 5x (1200p), 3x window, 16x AF, 60fps interp.
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
             &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into() },
             Some(1080),
+            Some(1080),
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 16, true));
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (5, 3, 16, true));
 
         // Entry-level 2 GiB discrete GPU on 1440p monitor -> capped at 4x, 8x AF.
         let mut s = Settings::default();
@@ -3506,32 +3540,36 @@ mod tests {
             &mut s,
             &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 2048, max_anisotropy: 16, name: "GT 1030".into() },
             Some(1440),
+            Some(1440),
         );
         assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
 
-        // Apple Silicon M-series unified memory (>=8 GiB integrated) on Retina display -> 5x, 16x AF, 60fps interp.
+        // Apple Silicon M-series unified memory (>=8 GiB integrated) on Retina display -> 6x, 16x AF, 60fps interp.
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
             &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M2".into() },
             Some(1800),
+            Some(900),
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (5, 16, true));
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (6, 3, 16, true));
 
-        // Apple Silicon M-series base 8 GiB unified memory on 1080p display -> 4x, 16x AF, 60fps interp.
+        // Apple Silicon M-series base 8 GiB unified memory on 1080p display -> 5x, 16x AF, 60fps interp.
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
             &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 8192, max_anisotropy: 16, name: "Apple M1".into() },
             Some(1080),
+            Some(1080),
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 16, true));
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (5, 16, true));
 
         // Integrated GPU (e.g. Steam Deck 800p / Ryzen iGPU) -> 3x (720p), 8x AF, interp on.
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
             &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 1024, max_anisotropy: 16, name: "RADV VANGOGH".into() },
+            Some(800),
             Some(800),
         );
         assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
@@ -3542,6 +3580,7 @@ mod tests {
             &mut s,
             &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 256, max_anisotropy: 4, name: "Intel UHD".into() },
             Some(1080),
+            Some(1080),
         );
         assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 4, false));
 
@@ -3550,6 +3589,7 @@ mod tests {
         apply_hardware_kiu_defaults(
             &mut s,
             &GpuProfile { tier: GpuTier::Software, device_local_mb: 0, max_anisotropy: 1, name: "llvmpipe".into() },
+            Some(1080),
             Some(1080),
         );
         assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (2, 1, false));
