@@ -9,6 +9,8 @@ mod discord;
 mod gamepad;
 mod gui;
 mod gyro;
+mod hud_rom_assets;
+mod icon_upscale;
 mod input;
 mod kiu_options;
 mod library;
@@ -1336,7 +1338,14 @@ impl ApplicationHandler for App {
             .with_title(title)
             .with_inner_size(size)
             .with_min_inner_size(winit::dpi::LogicalSize::new(320.0, 240.0));
-        if let Some(bytes) = self.window_icon {
+        let cached_icon = self
+            .data_dir
+            .as_deref()
+            .and_then(icon_upscale::load_cached_rom_icon)
+            .and_then(|(rgba, w, h)| winit::window::Icon::from_rgba(rgba, w, h).ok());
+        if let Some(icon) = cached_icon {
+            attributes = attributes.with_window_icon(Some(icon));
+        } else if let Some(bytes) = self.window_icon {
             if let Ok(img) = image::load_from_memory(bytes) {
                 let rgba = img.into_rgba8();
                 let (w, h) = rgba.dimensions();
@@ -2435,21 +2444,58 @@ impl App {
     ) -> Result<(), String> {
         let outdated = system.recompiled.as_ref().is_some_and(|code| code.outdated());
         let smdh = system.title.as_ref().and_then(|title| library::Smdh::parse(title.exefs_file("icon")?));
-        // the window and the taskbar show the game's own icon
-        if let Some(window) = &self.window {
-            let side = library::ICON_SIZE as u32;
-            window.set_window_icon(smdh.as_ref().and_then(|smdh| winit::window::Icon::from_rgba(smdh.icon.clone(), side, side).ok()));
-        }
         let name = self
             .library
             .games
             .iter()
             .find(|game| game.path == path)
             .map(|game| game.name.clone())
-            .or_else(|| smdh.map(|smdh| smdh.name).filter(|name| !name.is_empty()))
+            .or_else(|| smdh.as_ref().map(|smdh| smdh.name.clone()).filter(|name| !name.is_empty()))
             .or_else(|| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
             .unwrap_or_default();
         let mut game = Running::new(system, path.to_owned(), name);
+        // Set the window & taskbar icon from the user's own ROM:
+        // - For Kid Icarus: Uprising, compose a crisp 256x256 icon from Pit's RomFS portrait
+        //   and Chapter 1 Angel Land skybox (cached under `<data_dir>/cache/rom_icon_v2.png`).
+        // - For other 3DS titles, fall back to the upscaled 48x48 SMDH icon.
+        if game.is_kiu {
+            let icon_rgba = self
+                .data_dir
+                .as_deref()
+                .and_then(icon_upscale::load_cached_rom_icon)
+                .or_else(|| {
+                    let composed = game
+                        .system
+                        .title
+                        .as_ref()
+                        .and_then(hud_rom_assets::compose_kiu_rom_icon_from_title)
+                        .or_else(|| {
+                            smdh.as_ref()
+                                .and_then(|s| icon_upscale::upscale_smdh_icon(&s.icon, library::ICON_SIZE as u32))
+                        });
+                    if let (Some(dir), Some((rgba, w, h))) = (self.data_dir.as_deref(), composed.as_ref()) {
+                        icon_upscale::save_cached_rom_icon(dir, rgba, *w, *h);
+                    }
+                    composed
+                });
+            if let Some(window) = &self.window {
+                let icon = icon_rgba
+                    .and_then(|(rgba, w, h)| winit::window::Icon::from_rgba(rgba, w, h).ok());
+                window.set_window_icon(icon);
+            }
+        } else if let Some(smdh_icon) = smdh.as_ref().map(|s| &s.icon) {
+            let side = library::ICON_SIZE as u32;
+            let upscaled = icon_upscale::upscale_smdh_icon(smdh_icon, side);
+            if let Some(window) = &self.window {
+                let icon = match upscaled {
+                    Some((rgba, w, h)) => winit::window::Icon::from_rgba(rgba, w, h).ok(),
+                    None => winit::window::Icon::from_rgba(smdh_icon.clone(), side, side).ok(),
+                };
+                window.set_window_icon(icon);
+            }
+        } else if let Some(window) = &self.window {
+            window.set_window_icon(None);
+        }
         if game.is_kiu && game.system.gpu.interpolates() {
             // Keep frame interpolation off in KIU menus; emulate() enables it automatically
             // during active TopOnly battles so 16:9 merged hubs never flicker.
