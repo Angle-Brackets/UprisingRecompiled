@@ -980,7 +980,7 @@ fn install_downloaded_asset(dmg_path: &Path, info: &UpdateInfo) -> Result<Instal
         Ok(InstallOutcome {
             tag: info.tag.clone(),
             message: format!("Installed {} — click Restart Now to launch the new build.", info.tag),
-            relaunch_target: Some(current_app),
+            relaunch_target: Some(current_app.clone()),
         })
     })();
 
