@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 zakuro-common.workspace = true
 zakuro-core.workspace = true
+kiu-common.workspace = true
 zakuro-fs.workspace = true
 zakuro-gpu = { workspace = true, features = ["opengl", "vulkan", "jit"] }
 log.workspace = true
@@ -28,12 +29,14 @@ egui = { version = "0.36", default-features = false, features = ["default_fonts"
 egui-winit = { version = "0.36", default-features = false, features = ["clipboard", "wayland", "x11"] }
 ab_glyph = "0.2"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
 toml = "1.1.6"
-rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal", "wayland"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "bmp", "ico"] }
 recomp3ds = { git = "https://github.com/fearkov/3dsrecomp" }
 sha2 = "0.10"
 gilrs = { version = "0.11.2", features = ["serde-serialize"] }
+hidapi = { version = "2.6", default-features = false, features = ["linux-native", "windows-native", "macos-shared-device"] }
 
 [dev-dependencies]
 zakuro-fs = { workspace = true, features = ["testing"] }

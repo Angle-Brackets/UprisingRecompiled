@@ -94,6 +94,19 @@ impl Backend {
         }
     }
 
+    /// Active presentation GPU profile for selecting hardware-appropriate first-launch defaults.
+    pub fn gpu_profile(&self) -> zakuro_gpu::GpuProfile {
+        match self {
+            Backend::Vulkan(presenter) => presenter.gpu_profile(),
+            Backend::OpenGl { .. } | Backend::None => zakuro_gpu::GpuProfile {
+                tier: zakuro_gpu::GpuTier::Software,
+                device_local_mb: 0,
+                max_anisotropy: 1,
+                name: self.name().to_owned(),
+            },
+        }
+    }
+
     pub fn set_scaling(&mut self, filter: zakuro_gpu::ScreenFilter, integer: bool) {
         match self {
             Backend::OpenGl { presenter, .. } => presenter.set_scaling(filter, integer),
@@ -106,6 +119,21 @@ impl Backend {
         match self {
             Backend::OpenGl { presenter, .. } => presenter.set_stereo(stereo),
             Backend::Vulkan(presenter) => presenter.set_stereo(stereo),
+            Backend::None => {}
+        }
+    }
+
+    pub fn set_vsync(&mut self, vsync: bool) {
+        match self {
+            Backend::OpenGl { context, surface, .. } => {
+                let interval = if vsync {
+                    SwapInterval::Wait(std::num::NonZeroU32::new(1).unwrap())
+                } else {
+                    SwapInterval::DontWait
+                };
+                let _ = surface.set_swap_interval(context, interval);
+            }
+            Backend::Vulkan(presenter) => presenter.set_vsync(vsync),
             Backend::None => {}
         }
     }
@@ -123,6 +151,35 @@ impl Backend {
             Backend::OpenGl { presenter, .. } => presenter.set_top_width(width),
             Backend::Vulkan(presenter) => presenter.set_top_width(width),
             Backend::None => {}
+        }
+    }
+
+    /// whether this backend supports the merged 16:9 KIU Vulkan hub shaders.
+    pub fn is_vulkan(&self) -> bool {
+        matches!(self, Backend::Vulkan(_))
+    }
+
+    pub fn set_cauldron_state(&mut self, cursor_x: f32, opacity: f32, hud_flags: u32) {
+        if let Backend::Vulkan(presenter) = self {
+            presenter.set_cauldron_state(cursor_x, opacity, hud_flags);
+        }
+    }
+
+    pub fn set_chapter_state(&mut self, title_right: f32) {
+        if let Backend::Vulkan(presenter) = self {
+            presenter.set_chapter_state(title_right);
+        }
+    }
+
+    pub fn set_weapon_state(&mut self, sub: u8) {
+        if let Backend::Vulkan(presenter) = self {
+            presenter.set_weapon_state(sub);
+        }
+    }
+
+    pub fn set_pause_state(&mut self, sub: u8) {
+        if let Backend::Vulkan(presenter) = self {
+            presenter.set_pause_state(sub);
         }
     }
 

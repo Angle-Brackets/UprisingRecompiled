@@ -8,6 +8,7 @@ mod cli;
 mod discord;
 mod gamepad;
 mod gui;
+mod gyro;
 mod input;
 mod kiu_options;
 mod library;
@@ -15,7 +16,9 @@ mod menus;
 mod present;
 mod recompile;
 mod report;
+mod saves;
 mod settings;
+mod updater;
 mod warm;
 mod zig;
 
@@ -25,7 +28,7 @@ use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use zakuro_common::Screen;
@@ -39,13 +42,28 @@ use library::Library;
 use menus::{Action, Menus};
 use present::Backend;
 use recompile::{Job, Stage, Toolchain};
-use settings::{CameraSource, Renderer, Screens, Settings};
+use settings::{CameraSource, FpsLimit, Renderer, Screens, Settings, WindowMode};
 
 pub use zakuro_core::recompiled::Linked;
 
 /// runs the emulator as the command line says, on recompiled code linked
 /// into the program when there is some.
 pub fn run(linked: Option<Linked>) {
+    run_with_mode(linked, false, None);
+}
+
+/// runs Kid Icarus: Uprising Recompiled directly on PC with built-in AOT
+/// compilation/caching and a KIU-first setup flow.
+pub fn run_kiu() {
+    run_with_mode(None, true, None);
+}
+
+/// runs Kid Icarus: Uprising Recompiled with an embedded window icon (PNG/JPG/ICO bytes).
+pub fn run_kiu_with_icon(window_icon: Option<&'static [u8]>) {
+    run_with_mode(None, true, window_icon);
+}
+
+fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'static [u8]>) {
     report::init();
 
     let options = match cli::parse() {
@@ -64,9 +82,35 @@ pub fn run(linked: Option<Linked>) {
         }
         return;
     }
-    // the code and the game into memory before play reaches them
-    warm::start(options.rom.as_deref());
     let mut settings = Settings::load();
+    let fresh_kiu_defaults = (linked.is_some() || kiu_mode) && (!settings::exists() || !settings.kiu_defaults_applied);
+    // A dedicated port (Kid Icarus: Uprising Recompiled) boots into the flagship
+    // 16:9 single-screen Auto merged layout at 1280x720; exact GPU/display quality
+    // defaults are selected once the presentation backend probes the active GPU.
+    if fresh_kiu_defaults {
+        settings.layout = Screens::Auto;
+        settings.resolution = 3;
+        settings.anisotropy = 8;
+        settings.scale = 3;
+        settings.frame_interpolation = false;
+        settings.show_controls = false;
+    }
+    let data_dir = options.data.clone().map(PathBuf::from).or_else(default_data_dir);
+    // the code and the game into memory before play reaches them
+    let warm_rom = options.rom.clone().or_else(|| {
+        kiu_mode
+            .then(|| {
+                settings
+                    .rom_path
+                    .as_ref()
+                    .filter(|p| p.is_file())
+                    .cloned()
+                    .or_else(|| data_dir.as_deref().and_then(find_imported_kiu_rom))
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .flatten()
+    });
+    warm::start(warm_rom.as_deref());
     // the console's own number, made the first time and kept, which tells
     // it apart from others over local wireless
     if settings.console_id == 0 {
@@ -77,27 +121,43 @@ pub fn run(linked: Option<Linked>) {
         settings.save();
     }
 
-    let data_dir = options.data.clone().map(PathBuf::from).or_else(default_data_dir);
     if let Some(dir) = &data_dir {
         report::to_file(dir);
         bring_saves(dir);
     }
 
+    let initial_fullscreen_mode = if settings.window_mode.is_fullscreen_like() {
+        settings.window_mode
+    } else {
+        WindowMode::Borderless
+    };
+
     let mut app = App {
         keyboard: Keyboard::new(settings.keys.clone()),
-        gamepads: gamepad::Gamepads::new(settings.pad.clone()),
+        gamepads: {
+            let mut pads = gamepad::Gamepads::new(settings.pad.clone());
+            pads.set_deadzone(settings.pad_deadzone);
+            pads
+        },
         scale: options.scale.unwrap_or(settings.scale).max(1),
         layout: settings.layout,
         top_shape: settings.top_shape,
         options,
         settings,
         linked,
+        kiu_mode,
+        kiu_launcher: if kiu_mode {
+            KiuLauncher::NeedsRom { notice: None, hovered_file: false }
+        } else {
+            KiuLauncher::Inactive
+        },
         library: Library::new(data_dir.clone()),
         data_dir,
         game: None,
         menus: {
             let mut menus = Menus::default();
             menus.slot = 1;
+            menus.kiu_mode = kiu_mode;
             menus
         },
         jobs: Vec::new(),
@@ -111,8 +171,12 @@ pub fn run(linked: Option<Linked>) {
         last_title_update: Instant::now(),
         last_emulated: None,
         next_frame: Instant::now(),
+        next_present: Instant::now(),
         skipped: 0,
         shown: 0,
+        shown_fps: 0.0,
+        replay_epoch: 0,
+        replay_start: Instant::now(),
         spent: Spent::default(),
         paused: false,
         away: Away::default(),
@@ -130,18 +194,34 @@ pub fn run(linked: Option<Linked>) {
         wireless_reboot: None,
         maximized_before_full_screen: false,
         resize_after_full_screen: false,
+        active_window_mode: WindowMode::Windowed,
+        last_fullscreen_mode: initial_fullscreen_mode,
+        saved_windowed_size: None,
+        saved_windowed_pos: None,
+        pending_windowed_restore: None,
+        modifiers: ModifiersState::empty(),
+        fresh_kiu_defaults,
+        window_icon,
+        pending_dialog: None,
+        updater: updater::Updater::new(),
     };
 
     if let Some(frames) = app.options.headless {
-        app.start();
+        if app.kiu_mode && !app.options.test_pattern {
+            app.start_kiu_headless();
+        } else {
+            app.start();
+        }
         if let Some(game) = &mut app.game {
-            run_headless(&mut game.system, frames);
+            run_headless(game, frames);
         }
         return;
     }
 
-    if let Some(folder) = app.settings.games.clone() {
-        app.library.scan(&folder);
+    if !kiu_mode {
+        if let Some(folder) = app.settings.games.clone() {
+            app.library.scan(&folder);
+        }
     }
     app.audio = if app.options.mute {
         None
@@ -286,12 +366,17 @@ fn paint_test_pattern(config: Config) -> System {
     system
 }
 
-fn run_headless(system: &mut System, frames: u64) {
+fn run_headless(game: &mut Running, frames: u64) {
     let start = Instant::now();
     let mut outcome = FrameOutcome::Completed;
     let mut ran = 0;
     for _ in 0..frames {
-        outcome = system.run_frame();
+        if let Some(replay) = &mut game.replay {
+            let input = replay.input(game.frame);
+            game.system.set_input(input);
+        }
+        game.frame += 1;
+        outcome = game.system.run_frame();
         ran += 1;
         if outcome != FrameOutcome::Completed {
             break;
@@ -301,13 +386,18 @@ fn run_headless(system: &mut System, frames: u64) {
     println!("{outcome:?} after {ran} frames in {elapsed:.2?}");
     println!(
         "{:.1} MIPS, {}",
-        system.cpu.cycles as f64 / elapsed.as_secs_f64() / 1e6,
-        system.status_line()
+        game.system.cpu.cycles as f64 / elapsed.as_secs_f64() / 1e6,
+        game.system.status_line()
     );
-    if !system.fatal_errors.is_empty() {
-        println!("fatal errors: {}", system.fatal_errors.join("; "));
+    #[cfg(not(target_os = "horizon"))]
+    if zakuro_core::lockstep::is_enabled() {
+        let (blocks, insns) = zakuro_core::lockstep::stats();
+        println!("lockstep: verified {blocks} blocks ({insns} guest insns), 0 mismatches");
     }
-    for (thread, pc, hits) in system.hot_spots(10) {
+    if !game.system.fatal_errors.is_empty() {
+        println!("fatal errors: {}", game.system.fatal_errors.join("; "));
+    }
+    for (thread, pc, hits) in game.system.hot_spots(10) {
         println!("  hot {thread:<8} 0x{pc:08X} {hits}");
     }
 }
@@ -337,12 +427,22 @@ struct Running {
     out_of_play: u32,
     /// the game override last said the player is flying, not on foot.
     flying: bool,
+    /// true when running Kid Icarus: Uprising (USA), enabling the shared 16:9 single-screen UI.
+    is_kiu: bool,
+    /// shared KIU 16:9 merged-hub & pause state machine.
+    kiu: kiu_common::KiuUiState,
+    /// one-shot trigger to toggle classic LargeTop vs merged 16:9 hub (F2 / R3).
+    toggle_bottom_pressed: bool,
     /// when the game started, in seconds since 1970, for Discord.
     started: u64,
 }
 
 impl Running {
     fn new(system: System, path: PathBuf, name: String) -> Running {
+        let is_kiu = system
+            .title
+            .as_ref()
+            .is_some_and(|title| title.program_id() == kiu_common::KIU_USA_PROGRAM_ID);
         Running {
             system,
             path,
@@ -355,6 +455,9 @@ impl Running {
             fps: 0.0,
             out_of_play: u32::MAX,
             flying: false,
+            is_kiu,
+            kiu: kiu_common::KiuUiState::new(),
+            toggle_bottom_pressed: false,
             started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs()),
         }
     }
@@ -370,10 +473,376 @@ impl Running {
     }
 }
 
+const KIU_WINDOW_TITLE: &str = "Kid Icarus: Uprising Recompiled";
+const KIU_ROM_HINT: &str = "Select or drag and drop a decrypted .3ds, .cci, or .cia dump onto this window. It will be copied into app data once.";
+const KIU_IMPORTED_STEM: &str = "kid_icarus_uprising";
+const KIU_ROM_EXTS: &[&str] = &["cci", "3ds", "cia", "cxi"];
+
+const KIU_STAGE_IMPORTING: u8 = 0;
+const KIU_STAGE_COMPILING: u8 = 1;
+const KIU_STAGE_SAVING_CACHE: u8 = 2;
+const KIU_STAGE_STARTING: u8 = 3;
+
+struct KiuCompileProgress {
+    copy_done: std::sync::atomic::AtomicU64,
+    copy_total: std::sync::atomic::AtomicU64,
+    importing: std::sync::atomic::AtomicBool,
+    done: std::sync::atomic::AtomicUsize,
+    total: std::sync::atomic::AtomicUsize,
+    stage: std::sync::atomic::AtomicU8,
+}
+
+struct KiuPreparedBoot {
+    rom_path: PathBuf,
+    title: zakuro_fs::Title,
+    code_bytes: Vec<u8>,
+    modded: bool,
+    loaded: Option<zakuro_core::zakuro_aot::LoadedAot>,
+}
+
+struct KiuCompileJob {
+    progress: std::sync::Arc<KiuCompileProgress>,
+    receiver: std::sync::mpsc::Receiver<Result<KiuPreparedBoot, String>>,
+}
+
+impl KiuCompileJob {
+    fn ui_status(&self) -> (String, f32, String) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let stage = self.progress.stage.load(Relaxed);
+        let importing = self.progress.importing.load(Relaxed);
+        let copy_done = self.progress.copy_done.load(Relaxed);
+        let copy_total = self.progress.copy_total.load(Relaxed);
+        let done = self.progress.done.load(Relaxed);
+        let total = self.progress.total.load(Relaxed);
+        match stage {
+            KIU_STAGE_IMPORTING => {
+                let frac = if copy_total > 0 {
+                    (copy_done as f32 / copy_total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let done_mib = copy_done as f64 / (1024.0 * 1024.0);
+                let total_mib = copy_total as f64 / (1024.0 * 1024.0);
+                let detail = if copy_total > 0 {
+                    format!("Copying ROM into app data ({done_mib:.0} / {total_mib:.0} MiB)...")
+                } else {
+                    "Copying ROM into app data...".to_owned()
+                };
+                ("Importing Game Data...".to_owned(), (0.02 + frac * 0.43).clamp(0.02, 0.45), detail)
+            }
+            KIU_STAGE_COMPILING if total == 0 => {
+                let base = if importing { 0.46 } else { 0.04 };
+                (
+                    "Analyzing Kid Icarus: Uprising...".to_owned(),
+                    base,
+                    "Discovering ARMv6K & Thumb-1 functions and jump tables...".to_owned(),
+                )
+            }
+            KIU_STAGE_COMPILING => {
+                let (base, span) = if importing { (0.45, 0.45) } else { (0.05, 0.85) };
+                let frac = base + (done as f32 / total as f32).clamp(0.0, 1.0) * span;
+                (
+                    "Compiling Native Code Cache...".to_owned(),
+                    frac.max(base),
+                    format!("Compiling ARMv6K & VFPv2 functions ({done} / {total})..."),
+                )
+            }
+            KIU_STAGE_SAVING_CACHE => (
+                "Saving Code Cache...".to_owned(),
+                0.93,
+                "Writing compiled .aot cache to disk...".to_owned(),
+            ),
+            _ => (
+                "Starting Game...".to_owned(),
+                0.98,
+                "Preparing executable memory and launching...".to_owned(),
+            ),
+        }
+    }
+}
+
+enum KiuLauncher {
+    Inactive,
+    NeedsRom {
+        notice: Option<kiu_common::RomNotice>,
+        hovered_file: bool,
+    },
+    Compiling(KiuCompileJob),
+    Playing,
+}
+
+fn kiu_game_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("game")
+}
+
+fn kiu_imported_rom_path(data_dir: &Path, source: &Path) -> PathBuf {
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| KIU_ROM_EXTS.contains(&e.as_str()))
+        .unwrap_or_else(|| "cci".to_owned());
+    kiu_game_dir(data_dir).join(format!("{KIU_IMPORTED_STEM}.{ext}"))
+}
+
+fn find_imported_kiu_rom(data_dir: &Path) -> Option<PathBuf> {
+    let dir = kiu_game_dir(data_dir);
+    KIU_ROM_EXTS
+        .iter()
+        .map(|ext| dir.join(format!("{KIU_IMPORTED_STEM}.{ext}")))
+        .find(|p| p.is_file())
+}
+
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn import_kiu_rom(
+    source: &Path,
+    data_dir: &Path,
+    progress: Option<&KiuCompileProgress>,
+) -> Result<PathBuf, String> {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let dest = kiu_imported_rom_path(data_dir, source);
+    if same_file_path(source, &dest) {
+        return Ok(dest);
+    }
+
+    let game_dir = kiu_game_dir(data_dir);
+    std::fs::create_dir_all(&game_dir)
+        .map_err(|err| format!("could not create {}: {err}", game_dir.display()))?;
+
+    let total_bytes = std::fs::metadata(source)
+        .map_err(|err| format!("could not inspect {}: {err}", source.display()))?
+        .len();
+    if let Some(p) = progress {
+        p.importing.store(true, Relaxed);
+        p.copy_total.store(total_bytes, Relaxed);
+        p.copy_done.store(0, Relaxed);
+        p.stage.store(KIU_STAGE_IMPORTING, Relaxed);
+    }
+
+    let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("cci");
+    let tmp_path = dest.with_extension(format!("{ext}.tmp"));
+    let started = Instant::now();
+    let copy_res = (|| -> std::io::Result<u64> {
+        let mut reader = std::fs::File::open(source)?;
+        let mut writer = std::fs::File::create(&tmp_path)?;
+        let mut buf = vec![0u8; 4 << 20];
+        let mut copied = 0u64;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+            copied += n as u64;
+            if let Some(p) = progress {
+                p.copy_done.store(copied, Relaxed);
+            }
+        }
+        writer.flush()?;
+        Ok(copied)
+    })();
+
+    let copied = match copy_res {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("could not copy ROM into {}: {err}", dest.display()));
+        }
+    };
+
+    if let Err(err) = std::fs::rename(&tmp_path, &dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("could not finalize imported ROM {}: {err}", dest.display()));
+    }
+
+    // Remove any previously imported copy with a different extension so we keep only one copy.
+    for other_ext in KIU_ROM_EXTS {
+        let stale = game_dir.join(format!("{KIU_IMPORTED_STEM}.{other_ext}"));
+        if stale != dest && stale.is_file() {
+            let _ = std::fs::remove_file(&stale);
+        }
+    }
+
+    log::info!(
+        "kiu: imported ROM ({:.1} MiB) to {} in {:.2?}",
+        copied as f64 / (1024.0 * 1024.0),
+        dest.display(),
+        started.elapsed()
+    );
+    Ok(dest)
+}
+
+fn kiu_cache_path(data_dir: Option<&Path>, program_id: u64, text_hash: u64) -> PathBuf {
+    let base = data_dir.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    base.join("cache").join(format!(
+        "aot_v{}_{}_{program_id:016X}_{text_hash:016X}.aot",
+        zakuro_core::zakuro_aot::FORMAT_VERSION,
+        std::env::consts::ARCH,
+    ))
+}
+
+fn prepare_kiu_rom(
+    rom_path: &Path,
+    data_dir: Option<&Path>,
+) -> Result<(zakuro_fs::Title, Vec<u8>, bool, u64), kiu_common::RomNotice> {
+    let mut title = kiu_common::validate_kiu_usa_rom(rom_path, KIU_ROM_HINT)?;
+    zakuro_core::mods::lay(&mut title, data_dir);
+    let (code_bytes, modded) = zakuro_core::mods::code(&title, data_dir).map_err(|err| {
+        let name = rom_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("rom");
+        kiu_common::RomNotice::unreadable(name, &err.to_string())
+    })?;
+    let text_hash = zakuro_core::zakuro_aot::discover::Image::text_hash(&title.exheader, &code_bytes);
+    Ok((title, code_bytes, modded, text_hash))
+}
+
+fn attach_kiu_overrides(
+    loaded: zakuro_core::zakuro_aot::LoadedAot,
+    program_id: u64,
+    text_hash: u64,
+) -> zakuro_core::zakuro_aot::LoadedAot {
+    #[cfg(not(target_os = "horizon"))]
+    if zakuro_core::lockstep::is_enabled() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            log::warn!("lockstep verification enabled: skipping KIU native AOT overrides");
+        });
+        return loaded;
+    }
+    loaded
+        .with_overrides(kiu_common::overrides_for(program_id, text_hash))
+        .with_plugin_state(kiu_common::default_plugin_state())
+}
+
+fn load_kiu_aot_cache(
+    cache_path: &Path,
+    program_id: u64,
+    text_hash: u64,
+) -> Option<zakuro_core::zakuro_aot::LoadedAot> {
+    if !cache_path.is_file() {
+        return None;
+    }
+    let started = Instant::now();
+    let file = match std::fs::File::open(cache_path) {
+        Ok(f) => f,
+        Err(err) => {
+            log::warn!("kiu: could not open AOT cache {}: {err}", cache_path.display());
+            return None;
+        }
+    };
+    let reader = std::io::BufReader::new(file);
+    match zakuro_core::zakuro_aot::LoadedAot::read_exec(reader) {
+        Ok(loaded) if loaded.program_id == program_id && loaded.text_hash == text_hash => {
+            log::info!(
+                "kiu: loaded AOT cache {} in {:.0}ms",
+                cache_path.display(),
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+            Some(attach_kiu_overrides(loaded, program_id, text_hash))
+        }
+        Ok(_) => {
+            log::warn!("kiu: AOT cache {} header mismatch, rebuilding", cache_path.display());
+            let _ = std::fs::remove_file(cache_path);
+            None
+        }
+        Err(err) => {
+            log::warn!("kiu: AOT cache {} load failed ({err}), rebuilding", cache_path.display());
+            let _ = std::fs::remove_file(cache_path);
+            None
+        }
+    }
+}
+
+fn save_kiu_aot_cache(
+    cache_path: &Path,
+    image: &zakuro_core::zakuro_aot::AotImage,
+) -> std::io::Result<()> {
+    if let Some(parent) = cache_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = cache_path.with_extension("aot.tmp");
+    let write_res = std::fs::File::create(&tmp_path).and_then(|file| {
+        let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
+        image.write_to(&mut writer)
+    });
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, cache_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn compile_and_cache_kiu_aot(
+    title: &zakuro_fs::Title,
+    code_bytes: &[u8],
+    text_hash: u64,
+    cache_path: &Path,
+    progress: Option<&KiuCompileProgress>,
+) -> Result<zakuro_core::zakuro_aot::LoadedAot, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let program_id = title.program_id();
+    let hints = kiu_common::builtin_hints(program_id, text_hash);
+    let override_addrs: Vec<u32> = kiu_common::overrides_for(program_id, text_hash)
+        .iter()
+        .map(|&(addr, _)| addr)
+        .collect();
+    if let Some(p) = progress {
+        p.stage.store(KIU_STAGE_COMPILING, Relaxed);
+    }
+    let t0 = Instant::now();
+    let image = zakuro_core::zakuro_aot::compile_title(
+        program_id,
+        &title.exheader,
+        code_bytes,
+        &override_addrs,
+        &hints,
+        kiu_common::aot_compile_options(program_id),
+        |done, total| {
+            if let Some(p) = progress {
+                p.done.store(done, Relaxed);
+                p.total.store(total, Relaxed);
+            }
+        },
+    );
+    log::info!(
+        "kiu: compiled {:.2} MiB native AOT in {:.2?}",
+        image.code_bytes().len() as f64 / (1024.0 * 1024.0),
+        t0.elapsed()
+    );
+    if let Some(p) = progress {
+        p.stage.store(KIU_STAGE_SAVING_CACHE, Relaxed);
+    }
+    match save_kiu_aot_cache(cache_path, &image) {
+        Ok(()) => log::info!("kiu: saved AOT cache to {}", cache_path.display()),
+        Err(err) => log::warn!("kiu: could not save AOT cache {}: {err}", cache_path.display()),
+    }
+    if let Some(p) = progress {
+        p.stage.store(KIU_STAGE_STARTING, Relaxed);
+    }
+    let loaded = image.into_loaded_exec()?;
+    Ok(attach_kiu_overrides(loaded, program_id, text_hash))
+}
+
 struct App {
     options: cli::Options,
     settings: Settings,
     linked: Option<Linked>,
+    kiu_mode: bool,
+    kiu_launcher: KiuLauncher,
     data_dir: Option<PathBuf>,
     game: Option<Running>,
     library: Library,
@@ -408,10 +877,18 @@ struct App {
     /// after another, so that a slow one is made up by those after it and
     /// the sound, made as the console runs, keeps up.
     next_frame: Instant,
+    /// when the next presented frame is due when `fps_limit` differs from 60 FPS.
+    next_present: Instant,
     /// frames in a row not shown while catching up.
     skipped: u32,
     /// frames shown since the title was last updated.
     shown: u32,
+    /// most recently measured display presentation rate (FPS) for the FPS overlay.
+    shown_fps: f32,
+    /// last observed arbitrary-t replay tape epoch from `System::replay_epoch()`.
+    replay_epoch: u64,
+    /// wall-clock instant when the active 30 Hz replay tape committed (`t = 0.0`).
+    replay_start: Instant,
     /// how long emulating and showing frames took since the title was last
     /// updated, for the frame rate's log.
     spent: Spent,
@@ -451,6 +928,138 @@ struct App {
     /// the layout or the scale changed while the window was full screen,
     /// which kept its size, so leaving full screen fits the window to them.
     resize_after_full_screen: bool,
+    /// window mode currently applied to the active `winit::Window`.
+    active_window_mode: WindowMode,
+    /// preferred fullscreen-like mode (`Borderless` or `Fullscreen`) toggled by F11 / Alt+Enter.
+    last_fullscreen_mode: WindowMode,
+    /// last non-maximized windowed physical size so returning from fullscreen restores cleanly.
+    saved_windowed_size: Option<winit::dpi::PhysicalSize<u32>>,
+    /// last windowed outer position before entering fullscreen / borderless.
+    saved_windowed_pos: Option<winit::dpi::PhysicalPosition<i32>>,
+    /// target windowed size + expiry deadline requested when leaving fullscreen/borderless
+    /// (guards against asynchronous Wayland `0x0` or `2x1` configure events collapsing the window).
+    pending_windowed_restore: Option<(winit::dpi::Size, Instant)>,
+    /// active keyboard modifiers (for Alt+Enter / Cmd+Ctrl+F fullscreen).
+    modifiers: ModifiersState,
+    /// true on first launch before hardware-aware KIU quality defaults have been selected.
+    fresh_kiu_defaults: bool,
+    /// Optional embedded icon image bytes (JPG/PNG/ICO) for the desktop window.
+    window_icon: Option<&'static [u8]>,
+    /// Active (non-blocking) or deferred native OS file/folder dialog.
+    pending_dialog: Option<PendingFileDialog>,
+    /// GitHub Releases desktop auto-updater.
+    updater: updater::Updater,
+}
+
+enum PendingDialogKind {
+    ImportSaveFiles,
+    ImportSaveFolder,
+    ExportSave,
+    SelectKiuRom,
+    ChangeRom,
+    ChooseFolder,
+    ChooseCameraPicture,
+    ChooseBackground,
+}
+
+enum DialogMode {
+    PickFile,
+    PickFiles,
+    PickFolder,
+}
+
+enum DialogOutcome {
+    File(Option<PathBuf>),
+    Files(Option<Vec<PathBuf>>),
+}
+
+enum PendingFileDialog {
+    /// Background worker running the native picker (Linux xdg-portal / Windows IFileDialog)
+    /// so the winit event loop never freezes or misses Wayland compositor pings.
+    #[cfg(not(target_os = "macos"))]
+    Worker {
+        kind: PendingDialogKind,
+        rx: std::sync::mpsc::Receiver<DialogOutcome>,
+    },
+    /// Deferred main-thread modal picker on macOS (executed in `step()` outside `RedrawRequested`).
+    #[cfg(target_os = "macos")]
+    Deferred {
+        kind: PendingDialogKind,
+        dialog: rfd::FileDialog,
+        mode: DialogMode,
+    },
+}
+
+/// Clamps an anisotropy limit to the highest discrete level supported by the UI (`1, 2, 4, 8, 16`).
+fn snap_anisotropy(limit: u32) -> u32 {
+    for level in [16u32, 8, 4, 2, 1] {
+        if limit >= level {
+            return level;
+        }
+    }
+    1
+}
+
+/// Selects safe, hardware-appropriate first-launch KIU quality defaults from the active
+/// GPU profile, physical monitor height, and logical monitor height.
+fn apply_hardware_kiu_defaults(
+    settings: &mut Settings,
+    profile: &zakuro_gpu::GpuProfile,
+    monitor_height_px: Option<u32>,
+    monitor_logical_height: Option<u32>,
+) {
+    let display_scale = monitor_height_px.map(|h| h.div_ceil(240).clamp(2, 9)).unwrap_or(4);
+    let window_scale = monitor_logical_height
+        .map(|h| ((h * 3) / 4 / 240).clamp(3, 6))
+        .unwrap_or(3);
+    settings.layout = Screens::Auto;
+    settings.scale = window_scale;
+    settings.show_controls = false;
+    match profile.tier {
+        zakuro_gpu::GpuTier::Discrete if profile.device_local_mb >= 8192 => {
+            settings.resolution = display_scale.clamp(4, 9);
+            settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(16));
+            settings.frame_interpolation = true;
+        }
+        zakuro_gpu::GpuTier::Discrete if profile.device_local_mb >= 4096 => {
+            settings.resolution = display_scale.clamp(4, 6);
+            settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(16));
+            settings.frame_interpolation = true;
+        }
+        zakuro_gpu::GpuTier::Discrete => {
+            settings.resolution = display_scale.clamp(2, 4);
+            settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(8));
+            settings.frame_interpolation = true;
+        }
+        zakuro_gpu::GpuTier::Integrated if profile.device_local_mb >= 8192 => {
+            // Base Apple M1 / M2 (7-10 GPU cores over MoltenVK) run far smoother at
+            // 4x (960p) + 8x AF than 6x (1440p) + 16x AF; Pro/Max/Ultra & M3+ scale higher.
+            let lower = profile.name.to_ascii_lowercase();
+            let base_apple_m1_m2 = (lower.contains("apple m1") || lower.contains("apple m2"))
+                && !lower.contains("pro")
+                && !lower.contains("max")
+                && !lower.contains("ultra");
+            if base_apple_m1_m2 {
+                settings.resolution = display_scale.clamp(3, 4);
+                settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(8));
+                settings.frame_interpolation = true;
+            } else {
+                settings.resolution = display_scale.clamp(3, 6);
+                settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(16));
+                settings.frame_interpolation = true;
+            }
+        }
+        zakuro_gpu::GpuTier::Integrated => {
+            settings.resolution = display_scale.clamp(2, 3);
+            settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(8));
+            settings.frame_interpolation = profile.device_local_mb >= 512;
+        }
+        zakuro_gpu::GpuTier::Software => {
+            settings.resolution = 2;
+            settings.anisotropy = 1;
+            settings.frame_interpolation = false;
+        }
+    }
 }
 
 /// how long each step of the loop took, its mean and its longest.
@@ -490,6 +1099,45 @@ const FRAME_TIME: Duration =
 const CATCH_UP_LIMIT: Duration = Duration::from_millis(200);
 /// frames that may go unshown in a row while catching up.
 const MAX_SKIPPED: u32 = 4;
+
+/// Target interval between presented frames for a given `FpsLimit`, or `None`
+/// when running uncapped during gameplay.
+fn present_interval_for(limit: FpsLimit, playing: bool) -> Option<Duration> {
+    match limit {
+        FpsLimit::Fps30 => Some(FRAME_TIME * 2),
+        FpsLimit::Fps60 => Some(FRAME_TIME),
+        FpsLimit::Uncapped => {
+            if playing {
+                None
+            } else {
+                // Keep menus and setup responsive at 120 Hz without pinning CPU at 100% while idle.
+                Some(Duration::from_nanos(1_000_000_000 / 120))
+            }
+        }
+        other => other.hz().map(|hz| Duration::from_nanos(1_000_000_000 / hz as u64)),
+    }
+}
+
+/// Sleeps until `deadline`, using a hybrid coarse-sleep + short spin tail at
+/// high frame rates (> 60 FPS) so OS timer jitter does not cap 144/240 FPS short.
+fn sleep_until_precise(deadline: Instant, high_fps: bool) {
+    let now = Instant::now();
+    if now >= deadline {
+        return;
+    }
+    let remaining = deadline - now;
+    if high_fps {
+        const SPIN_HEADROOM: Duration = Duration::from_micros(1200);
+        if remaining > SPIN_HEADROOM {
+            std::thread::sleep(remaining - SPIN_HEADROOM);
+        }
+        while Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+    } else {
+        std::thread::sleep(remaining);
+    }
+}
 
 /// the window's rectangles no screen covers, beside, above and below each
 /// screen as far as the next screen or the window's edge, in window pixels, as
@@ -555,7 +1203,21 @@ impl ApplicationHandler for App {
         }
 
         let size = self.window_size();
-        let attributes = Window::default_attributes().with_title("Zakuro").with_inner_size(size);
+        let title = if self.kiu_mode { KIU_WINDOW_TITLE } else { "Zakuro" };
+        let mut attributes = Window::default_attributes()
+            .with_title(title)
+            .with_inner_size(size)
+            .with_min_inner_size(winit::dpi::LogicalSize::new(320.0, 240.0));
+        if let Some(bytes) = self.window_icon {
+            if let Ok(img) = image::load_from_memory(bytes) {
+                let rgba = img.into_rgba8();
+                let (w, h) = rgba.dimensions();
+                if let Ok(icon) = winit::window::Icon::from_rgba(rgba.into_raw(), w, h) {
+                    attributes = attributes.with_window_icon(Some(icon));
+                }
+            }
+        }
+        self.gamepads.start_gyro();
         let renderer = self.options.renderer.unwrap_or(match self.settings.renderer {
             Renderer::Vulkan => RendererKind::Vulkan,
             Renderer::OpenGl => RendererKind::OpenGl,
@@ -572,16 +1234,62 @@ impl ApplicationHandler for App {
         match backend {
             Ok((window, mut backend)) => {
                 log::info!("presenting with the {} backend", backend.name());
+                if self.fresh_kiu_defaults {
+                    self.fresh_kiu_defaults = false;
+                    let profile = backend.gpu_profile();
+                    let monitor = window.current_monitor().or_else(|| window.primary_monitor());
+                    let monitor_height = monitor.as_ref().map(|m| m.size().height);
+                    let monitor_logical_height = monitor
+                        .as_ref()
+                        .map(|m| (m.size().height as f64 / m.scale_factor().max(1.0)).round() as u32);
+                    apply_hardware_kiu_defaults(
+                        &mut self.settings,
+                        &profile,
+                        monitor_height,
+                        monitor_logical_height,
+                    );
+                    self.settings.kiu_defaults_applied = true;
+                    self.settings.save();
+                    if self.options.scale.is_none() && self.settings.scale != self.scale {
+                        self.scale = self.settings.scale;
+                        if !self.settings.window_mode.is_fullscreen_like() && !window.is_maximized() {
+                            let _ = window.request_inner_size(self.clamped_window_size(&window));
+                        }
+                    }
+                    log::info!(
+                        "first-launch KIU defaults for {} ({:?}, {} MiB VRAM, monitor {}): {}x ({}p), window {}x, {}x AF, 60fps interp={}",
+                        profile.name,
+                        profile.tier,
+                        profile.device_local_mb,
+                        monitor_height.map_or_else(|| "unknown".to_owned(), |h| format!("{h}p")),
+                        self.settings.resolution,
+                        self.settings.resolution * 240,
+                        self.settings.scale,
+                        self.settings.anisotropy,
+                        self.settings.frame_interpolation,
+                    );
+                }
                 backend.set_layout(self.screens());
                 backend.set_top_width(self.settings.top_shape.width());
                 backend.set_scaling(self.settings.filter.screens(), self.settings.integer_scale);
                 backend.set_stereo(self.settings.stereo());
+                backend.set_vsync(self.settings.vsync);
                 self.gui = Some(Gui::new(&window));
                 self.window = Some(window);
                 self.backend = Some(backend);
+                if self.settings.window_mode != WindowMode::Windowed {
+                    // Window launched straight into fullscreen/borderless without a prior
+                    // windowed configure; force a proper size when later returning to Windowed.
+                    self.resize_after_full_screen = true;
+                    self.apply_window_mode(self.settings.window_mode);
+                }
                 // the game the command line names starts on the device the
                 // presenter may lend the renderer, once there is one
-                self.start();
+                if self.kiu_mode && !self.options.test_pattern {
+                    self.start_kiu_windowed();
+                } else {
+                    self.start();
+                }
             }
             Err(error) => {
                 eprintln!("zakuro: could not start the {renderer:?} backend: {error}");
@@ -631,27 +1339,93 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Resized(size) => {
+                // Expire any stale post-fullscreen restore window once its 500ms guard elapses.
+                if self.pending_windowed_restore.is_some_and(|(_, until)| Instant::now() >= until) {
+                    self.pending_windowed_restore = None;
+                }
+                // Detect external OS/WM un-fullscreen (e.g. clicking a titlebar/compositor shrink action).
+                let externally_unfullscreened = self.active_window_mode.is_fullscreen_like()
+                    && !(cfg!(target_os = "macos") && self.active_window_mode == WindowMode::Borderless)
+                    && self.window.as_ref().is_some_and(|w| w.fullscreen().is_none());
+                if externally_unfullscreened {
+                    self.active_window_mode = WindowMode::Windowed;
+                    self.settings.window_mode = WindowMode::Windowed;
+                    self.settings.fullscreen = false;
+                    self.settings.save();
+                    if let Some(window) = &self.window {
+                        if !window.is_decorated() {
+                            window.set_decorations(true);
+                        }
+                    }
+                }
+                // Guard against degenerate 0x0 / 2x1 sizes sent by Wayland/GNOME Mutter during
+                // un-fullscreen or CSD transitions (never collapse the swapchain to 2x1).
+                if size.width < 200 || size.height < 150 {
+                    let minimized = self.window.as_ref().is_some_and(|w| w.is_minimized() == Some(true));
+                    if !minimized && self.active_window_mode == WindowMode::Windowed {
+                        if let Some(window) = &self.window {
+                            let restore = self
+                                .pending_windowed_restore
+                                .map(|(s, _)| s)
+                                .or_else(|| self.saved_windowed_size.map(winit::dpi::Size::Physical))
+                                .unwrap_or_else(|| self.clamped_window_size(window));
+                            self.pending_windowed_restore = Some((restore, Instant::now() + Duration::from_millis(500)));
+                            let _ = window.request_inner_size(restore);
+                            window.set_visible(true);
+                            window.focus_window();
+                            window.request_redraw();
+                        }
+                    }
+                    return;
+                }
+                if self.active_window_mode == WindowMode::Windowed
+                    && self.window.as_ref().is_some_and(|w| !w.is_maximized())
+                {
+                    self.saved_windowed_size = Some(size);
+                }
                 if let Some(backend) = &mut self.backend {
                     backend.resize(size.width, size.height);
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
             WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
             WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                if pressed {
+                    self.gamepads.set_inactive();
+                }
+                let is_kiu = self.game.as_ref().is_some_and(|game| game.is_kiu);
                 if button == MouseButton::Left && self.keyboard.aiming() {
-                    self.keyboard.fire(state == ElementState::Pressed);
+                    self.keyboard.fire(pressed);
                 } else if button == MouseButton::Left {
-                    self.mouse_down = state == ElementState::Pressed && !self.pointer_taken(consumed);
+                    self.mouse_down = pressed && !self.pointer_taken(consumed);
                     self.touch();
                 }
-                // while aiming the middle button uses the power, as the D-pad's down does
+                // While aiming in KIU:
+                // - Middle click levels & recenters the camera behind Pit (same as L3 on controller).
+                // - Hold Right click changes the camera view (3DS D-Pad Up, same as C).
+                // Neither mouse button activates powers (use F for deliberate power activation).
                 if button == MouseButton::Middle {
-                    self.keyboard.mouse_button(PadState::DOWN, state == ElementState::Pressed);
+                    if is_kiu {
+                        self.keyboard.center_camera(pressed);
+                    } else {
+                        self.keyboard.mouse_button(PadState::DOWN, pressed);
+                    }
                 }
                 if button == MouseButton::Right && self.keyboard.aiming() {
-                    self.keyboard.stylus(state == ElementState::Pressed);
+                    if is_kiu {
+                        self.keyboard.mouse_button(PadState::UP, pressed);
+                    } else {
+                        self.keyboard.stylus(pressed);
+                    }
                 } else if button == MouseButton::Right {
-                    let pressed = state == ElementState::Pressed && !self.pointer_taken(consumed);
-                    self.tilting_from = pressed.then_some(self.cursor);
+                    if is_kiu && !pressed {
+                        self.keyboard.mouse_button(PadState::UP, false);
+                    }
+                    let tilt_pressed = pressed && !self.pointer_taken(consumed);
+                    self.tilting_from = tilt_pressed.then_some(self.cursor);
                     self.tilt();
                 }
             }
@@ -668,6 +1442,21 @@ impl ApplicationHandler for App {
                 self.touch();
                 self.tilt();
             }
+            WindowEvent::HoveredFile(_) => {
+                if let KiuLauncher::NeedsRom { hovered_file, .. } = &mut self.kiu_launcher {
+                    *hovered_file = true;
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                if let KiuLauncher::NeedsRom { hovered_file, .. } = &mut self.kiu_launcher {
+                    *hovered_file = false;
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                if self.kiu_mode && matches!(self.kiu_launcher, KiuLauncher::NeedsRom { .. }) {
+                    self.launch_kiu_path(path, false, true);
+                }
+            }
             WindowEvent::RedrawRequested => self.step(event_loop),
             _ => {}
         }
@@ -676,6 +1465,9 @@ impl ApplicationHandler for App {
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _device: DeviceId, event: DeviceEvent) {
         // raw movement, which keeps coming with the pointer locked in place
         if let DeviceEvent::MouseMotion { delta } = event {
+            if self.keyboard.aiming() && (delta.0 != 0.0 || delta.1 != 0.0) {
+                self.gamepads.set_inactive();
+            }
             let speed = match self.keyboard.aim_mode() {
                 Some(AimMode::Air) => self.settings.air_aim_speed,
                 _ => self.settings.land_aim_speed,
@@ -697,14 +1489,50 @@ impl App {
     /// settings.
     fn config(&self) -> Config {
         let interpret = self.options.interpreter || !self.settings.recompiled;
+        let hardware_renderer = self.options.hardware_rasterizer.unwrap_or(self.settings.hardware_rasterizer);
+        let (aot_overrides, aot_plugin_state, aot_hints) = if self.kiu_mode && !interpret {
+            #[cfg(not(target_os = "horizon"))]
+            let skip_overrides = zakuro_core::lockstep::is_enabled();
+            #[cfg(target_os = "horizon")]
+            let skip_overrides = false;
+            if skip_overrides {
+                (
+                    Vec::new(),
+                    None,
+                    kiu_common::builtin_hints(
+                        kiu_common::KIU_USA_PROGRAM_ID,
+                        kiu_common::KIU_USA_TEXT_HASH,
+                    ),
+                )
+            } else {
+                (
+                    kiu_common::overrides_for(
+                        kiu_common::KIU_USA_PROGRAM_ID,
+                        kiu_common::KIU_USA_TEXT_HASH,
+                    )
+                    .to_vec(),
+                    Some(kiu_common::default_plugin_state()),
+                    kiu_common::builtin_hints(
+                        kiu_common::KIU_USA_PROGRAM_ID,
+                        kiu_common::KIU_USA_TEXT_HASH,
+                    ),
+                )
+            }
+        } else {
+            (Vec::new(), None, Vec::new())
+        };
         Config {
             new3ds: self.options.new3ds,
             data_dir: self.data_dir.clone(),
             language: self.settings.language.code(),
             recompiled: self.options.recompiled.clone().filter(|_| !interpret).map(Into::into),
             linked: self.linked.filter(|_| !interpret),
-            find_recompiled: !interpret,
-            hardware_renderer: self.options.hardware_rasterizer.unwrap_or(self.settings.hardware_rasterizer),
+            find_recompiled: !interpret && !self.kiu_mode,
+            aot_overrides,
+            aot_plugin_state,
+            aot_hints,
+            hardware_renderer,
+            gpu_thread: Some(hardware_renderer),
             texture_packs: self.settings.texture_packs,
             interpolate: self.settings.frame_interpolation,
             enhancements: self
@@ -713,7 +1541,7 @@ impl App {
                 .iter()
                 .filter_map(|(id, names)| Some((u64::from_str_radix(id, 16).ok()?, names.clone())))
                 .collect(),
-            resolution: self.settings.resolution,
+            resolution: self.options.resolution.unwrap_or(self.settings.resolution).clamp(1, zakuro_gpu::MAX_SCALE),
             device: self.backend.as_ref().and_then(Backend::shared_device),
             username: self.nickname(),
             console_id: self.settings.console_id,
@@ -743,41 +1571,619 @@ impl App {
         }
     }
 
-    /// starts the game at path, in place of any other.
-    fn play(&mut self, path: &Path) -> Result<(), String> {
-        // the old game and what it holds on the GPU go first, its sound too
+    fn start_kiu_headless(&mut self) {
+        let Some(rom_path) = self
+            .options
+            .rom
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| self.settings.rom_path.clone())
+        else {
+            eprintln!("{KIU_WINDOW_TITLE}: --headless requires a ROM path");
+            std::process::exit(1);
+        };
+        let (title, code_bytes, modded, text_hash) = match prepare_kiu_rom(&rom_path, self.data_dir.as_deref()) {
+            Ok(prepared) => prepared,
+            Err(notice) => {
+                eprintln!("{KIU_WINDOW_TITLE}: {}", notice.heading);
+                for line in notice.paragraphs {
+                    if !line.is_empty() {
+                        eprintln!("  {line}");
+                    }
+                }
+                std::process::exit(1);
+            }
+        };
+        let interpret = self.options.interpreter || !self.settings.recompiled;
+        let loaded_aot = if !interpret && self.options.recompiled.is_none() {
+            let program_id = title.program_id();
+            let cache_path = kiu_cache_path(self.data_dir.as_deref(), program_id, text_hash);
+            match load_kiu_aot_cache(&cache_path, program_id, text_hash) {
+                Some(loaded) => Some(loaded),
+                None => match compile_and_cache_kiu_aot(&title, &code_bytes, text_hash, &cache_path, None) {
+                    Ok(loaded) => Some(loaded),
+                    Err(err) => {
+                        eprintln!("{KIU_WINDOW_TITLE}: AOT compilation failed: {err}");
+                        std::process::exit(1);
+                    }
+                },
+            }
+        } else {
+            None
+        };
+        if let Err(err) = self.boot_kiu_system(&rom_path, title, Some((code_bytes, modded)), loaded_aot) {
+            eprintln!("{KIU_WINDOW_TITLE}: {err}");
+            std::process::exit(1);
+        }
+        if self.options.profile {
+            if let Some(game) = &mut self.game {
+                game.system.enable_profiler();
+            }
+        }
+    }
+
+    fn start_kiu_windowed(&mut self) {
+        let imported = self.data_dir.as_deref().and_then(find_imported_kiu_rom);
+        let candidate = self
+            .options
+            .rom
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| self.settings.rom_path.as_ref().filter(|p| p.is_file()).cloned())
+            .or(imported)
+            .or_else(|| self.settings.rom_path.clone());
+        match candidate {
+            Some(path) => {
+                self.launch_kiu_path(path, false, true);
+            }
+            None => {
+                self.kiu_launcher = KiuLauncher::NeedsRom { notice: None, hovered_file: false };
+            }
+        }
+    }
+
+    fn launch_kiu_path(&mut self, rom_path: PathBuf, force_rebuild: bool, persist_rom_path: bool) {
+        let (title, code_bytes, modded, text_hash) = match prepare_kiu_rom(&rom_path, self.data_dir.as_deref()) {
+            Ok(prepared) => prepared,
+            Err(notice) => {
+                self.kiu_launcher = KiuLauncher::NeedsRom { notice: Some(notice), hovered_file: false };
+                return;
+            }
+        };
+        self.launch_kiu_prepared(rom_path, title, code_bytes, modded, text_hash, force_rebuild, persist_rom_path);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_kiu_prepared(
+        &mut self,
+        rom_path: PathBuf,
+        title: zakuro_fs::Title,
+        code_bytes: Vec<u8>,
+        modded: bool,
+        text_hash: u64,
+        force_rebuild: bool,
+        persist_rom_path: bool,
+    ) {
+        let interpret = self.options.interpreter || !self.settings.recompiled;
+        let use_aot = !interpret && self.options.recompiled.is_none();
+        let import_dir = self
+            .data_dir
+            .clone()
+            .filter(|dir| !same_file_path(&rom_path, &kiu_imported_rom_path(dir, &rom_path)));
+        let needs_import = import_dir.is_some();
+
+        let program_id = title.program_id();
+        let cache_path = kiu_cache_path(self.data_dir.as_deref(), program_id, text_hash);
+        if force_rebuild {
+            let _ = std::fs::remove_file(&cache_path);
+        }
+
+        if !needs_import {
+            if persist_rom_path && self.settings.rom_path.as_ref() != Some(&rom_path) {
+                self.settings.rom_path = Some(rom_path.clone());
+                self.settings.save();
+            }
+            if !use_aot {
+                if let Err(err) = self.boot_kiu_system(&rom_path, title, Some((code_bytes, modded)), None) {
+                    self.kiu_launcher = KiuLauncher::NeedsRom {
+                        notice: Some(kiu_common::RomNotice::unreadable(
+                            rom_path.file_name().and_then(|n| n.to_str()).unwrap_or("rom"),
+                            &err,
+                        )),
+                        hovered_file: false,
+                    };
+                } else {
+                    self.kiu_launcher = KiuLauncher::Playing;
+                }
+                return;
+            }
+            if !force_rebuild {
+                if let Some(loaded) = load_kiu_aot_cache(&cache_path, program_id, text_hash) {
+                    match self.boot_kiu_system(&rom_path, title, Some((code_bytes, modded)), Some(loaded)) {
+                        Ok(()) => self.kiu_launcher = KiuLauncher::Playing,
+                        Err(err) => {
+                            self.kiu_launcher = KiuLauncher::NeedsRom {
+                                notice: Some(kiu_common::RomNotice::unreadable(
+                                    rom_path.file_name().and_then(|n| n.to_str()).unwrap_or("rom"),
+                                    &err,
+                                )),
+                                hovered_file: false,
+                            };
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        let initial_stage = if needs_import { KIU_STAGE_IMPORTING } else { KIU_STAGE_COMPILING };
+        let progress = std::sync::Arc::new(KiuCompileProgress {
+            copy_done: std::sync::atomic::AtomicU64::new(0),
+            copy_total: std::sync::atomic::AtomicU64::new(0),
+            importing: std::sync::atomic::AtomicBool::new(needs_import),
+            done: std::sync::atomic::AtomicUsize::new(0),
+            total: std::sync::atomic::AtomicUsize::new(0),
+            stage: std::sync::atomic::AtomicU8::new(initial_stage),
+        });
+        let progress_worker = std::sync::Arc::clone(&progress);
+        let data_dir = self.data_dir.clone();
+        let (send, receiver) = std::sync::mpsc::channel();
+        let spawn = std::thread::Builder::new()
+            .name("kiu-aot-compile".into())
+            .stack_size(16 << 20)
+            .spawn(move || {
+                let res = (|| -> Result<KiuPreparedBoot, String> {
+                    let (final_path, final_title) = if let Some(dir) = import_dir {
+                        // Drop the handle to the user's original ROM before re-opening the imported copy
+                        // so the original file can be moved or deleted immediately after import.
+                        drop(title);
+                        let imported_path = import_kiu_rom(&rom_path, &dir, Some(&progress_worker))?;
+                        let mut reopened = zakuro_fs::Title::load(&imported_path)
+                            .map_err(|err| format!("could not open imported ROM {}: {err}", imported_path.display()))?;
+                        zakuro_core::mods::lay(&mut reopened, data_dir.as_deref());
+                        (imported_path, reopened)
+                    } else {
+                        (rom_path, title)
+                    };
+
+                    let loaded = if use_aot {
+                        if !force_rebuild {
+                            if let Some(cached) = load_kiu_aot_cache(&cache_path, program_id, text_hash) {
+                                progress_worker.stage.store(KIU_STAGE_STARTING, std::sync::atomic::Ordering::Relaxed);
+                                Some(cached)
+                            } else {
+                                Some(compile_and_cache_kiu_aot(
+                                    &final_title,
+                                    &code_bytes,
+                                    text_hash,
+                                    &cache_path,
+                                    Some(&progress_worker),
+                                )?)
+                            }
+                        } else {
+                            Some(compile_and_cache_kiu_aot(
+                                &final_title,
+                                &code_bytes,
+                                text_hash,
+                                &cache_path,
+                                Some(&progress_worker),
+                            )?)
+                        }
+                    } else {
+                        progress_worker.stage.store(KIU_STAGE_STARTING, std::sync::atomic::Ordering::Relaxed);
+                        None
+                    };
+                    Ok(KiuPreparedBoot {
+                        rom_path: final_path,
+                        title: final_title,
+                        code_bytes,
+                        modded,
+                        loaded,
+                    })
+                })();
+                let _ = send.send(res);
+            });
+        match spawn {
+            Ok(_) => {
+                self.kiu_launcher = KiuLauncher::Compiling(KiuCompileJob { progress, receiver });
+            }
+            Err(err) => {
+                self.kiu_launcher = KiuLauncher::NeedsRom {
+                    notice: Some(kiu_common::RomNotice {
+                        heading: "Setup Thread Error".to_owned(),
+                        paragraphs: vec![format!("Could not start background setup worker: {err}")],
+                    }),
+                    hovered_file: false,
+                };
+            }
+        }
+    }
+
+    fn poll_kiu_compile(&mut self) {
+        let KiuLauncher::Compiling(job) = &self.kiu_launcher else {
+            return;
+        };
+        match job.receiver.try_recv() {
+            Ok(Ok(prepared)) => {
+                if self.settings.rom_path.as_ref() != Some(&prepared.rom_path) {
+                    self.settings.rom_path = Some(prepared.rom_path.clone());
+                    self.settings.save();
+                }
+                self.kiu_launcher = KiuLauncher::Playing;
+                if let Err(err) = self.boot_kiu_system(
+                    &prepared.rom_path,
+                    prepared.title,
+                    Some((prepared.code_bytes, prepared.modded)),
+                    prepared.loaded,
+                ) {
+                    self.kiu_launcher = KiuLauncher::NeedsRom {
+                        notice: Some(kiu_common::RomNotice::unreadable(
+                            prepared
+                                .rom_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("rom"),
+                            &err,
+                        )),
+                        hovered_file: false,
+                    };
+                }
+            }
+            Ok(Err(err)) => {
+                self.kiu_launcher = KiuLauncher::NeedsRom {
+                    notice: Some(kiu_common::RomNotice {
+                        heading: "Setup Failed".to_owned(),
+                        paragraphs: vec![err],
+                    }),
+                    hovered_file: false,
+                };
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.kiu_launcher = KiuLauncher::NeedsRom {
+                    notice: Some(kiu_common::RomNotice {
+                        heading: "AOT Compilation Failed".to_owned(),
+                        paragraphs: vec!["The background AOT compiler stopped unexpectedly.".to_owned()],
+                    }),
+                    hovered_file: false,
+                };
+            }
+        }
+    }
+
+    fn open_file_dialog(&mut self, kind: PendingDialogKind, mut dialog: rfd::FileDialog, mode: DialogMode) {
+        if self.pending_dialog.is_some() {
+            return;
+        }
+        self.keyboard.release();
+        if let Some(window) = &self.window {
+            dialog = dialog.set_parent(window);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.pending_dialog = Some(PendingFileDialog::Deferred { kind, dialog, mode });
+            self.menus.dialog_open = true;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawn = std::thread::Builder::new()
+                .name("kiu-file-dialog".to_owned())
+                .spawn(move || {
+                    let outcome = match mode {
+                        DialogMode::PickFile => DialogOutcome::File(dialog.pick_file()),
+                        DialogMode::PickFiles => DialogOutcome::Files(dialog.pick_files()),
+                        DialogMode::PickFolder => DialogOutcome::File(dialog.pick_folder()),
+                    };
+                    let _ = tx.send(outcome);
+                });
+            match spawn {
+                Ok(_) => {
+                    self.pending_dialog = Some(PendingFileDialog::Worker { kind, rx });
+                    self.menus.dialog_open = true;
+                }
+                Err(err) => {
+                    log::warn!("could not spawn file dialog worker: {err}");
+                    self.menus.save_notice = Some((true, format!("Could not open file picker: {err}")));
+                }
+            }
+        }
+    }
+
+    fn poll_file_dialog(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(PendingFileDialog::Deferred { kind, dialog, mode }) = self.pending_dialog.take() else {
+                self.menus.dialog_open = false;
+                return;
+            };
+            self.menus.dialog_open = false;
+            let outcome = match mode {
+                DialogMode::PickFile => DialogOutcome::File(dialog.pick_file()),
+                DialogMode::PickFiles => DialogOutcome::Files(dialog.pick_files()),
+                DialogMode::PickFolder => DialogOutcome::File(dialog.pick_folder()),
+            };
+            self.next_frame = Instant::now();
+            self.finish_file_dialog(kind, outcome);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let outcome = match &self.pending_dialog {
+                Some(PendingFileDialog::Worker { rx, .. }) => match rx.try_recv() {
+                    Ok(outcome) => Some(Ok(outcome)),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
+                },
+                None => {
+                    self.menus.dialog_open = false;
+                    return;
+                }
+            };
+            let Some(outcome) = outcome else {
+                self.menus.dialog_open = true;
+                return;
+            };
+            let Some(PendingFileDialog::Worker { kind, .. }) = self.pending_dialog.take() else {
+                return;
+            };
+            self.menus.dialog_open = false;
+            self.next_frame = Instant::now();
+            if let Ok(outcome) = outcome {
+                self.finish_file_dialog(kind, outcome);
+            }
+        }
+    }
+
+    fn finish_file_dialog(&mut self, kind: PendingDialogKind, outcome: DialogOutcome) {
+        match (kind, outcome) {
+            (PendingDialogKind::ImportSaveFiles, DialogOutcome::Files(Some(files))) => {
+                self.import_kiu_saves(&files);
+            }
+            (PendingDialogKind::ImportSaveFolder, DialogOutcome::File(Some(folder))) => {
+                self.import_kiu_saves(&[folder]);
+            }
+            (PendingDialogKind::ExportSave, DialogOutcome::File(Some(dest))) => {
+                self.export_kiu_saves(&dest);
+            }
+            (PendingDialogKind::SelectKiuRom, DialogOutcome::File(Some(path))) => {
+                self.launch_kiu_path(path, false, true);
+            }
+            (PendingDialogKind::ChangeRom, DialogOutcome::File(Some(path))) => {
+                match prepare_kiu_rom(&path, self.data_dir.as_deref()) {
+                    Ok((title, code_bytes, modded, text_hash)) => {
+                        self.stop_active_game();
+                        self.menus.settings_open = false;
+                        self.launch_kiu_prepared(
+                            path,
+                            title,
+                            code_bytes,
+                            modded,
+                            text_hash,
+                            false,
+                            true,
+                        );
+                    }
+                    Err(notice) if self.game.is_some() => {
+                        self.menus.message = Some(format!(
+                            "{}\n\n{}",
+                            notice.heading,
+                            notice.paragraphs.join("\n")
+                        ));
+                    }
+                    Err(notice) => {
+                        self.kiu_launcher = KiuLauncher::NeedsRom {
+                            notice: Some(notice),
+                            hovered_file: false,
+                        };
+                    }
+                }
+            }
+            (PendingDialogKind::ChooseFolder, DialogOutcome::File(Some(folder))) => {
+                self.settings.games = Some(folder.clone());
+                self.settings.save();
+                self.library.scan(&folder);
+            }
+            (PendingDialogKind::ChooseCameraPicture, DialogOutcome::File(Some(file))) => {
+                self.settings.camera = CameraSource::Picture;
+                self.settings.camera_picture = Some(file);
+                self.apply_settings();
+            }
+            (PendingDialogKind::ChooseBackground, DialogOutcome::File(Some(file))) => {
+                self.settings.background = Some(file);
+                self.settings.save();
+            }
+            _ => {}
+        }
+    }
+
+    fn export_kiu_saves(&mut self, dest: &Path) {
+        let Some(data_dir) = self.data_dir.clone() else {
+            self.menus.save_notice = Some((true, "No data directory configured.".to_owned()));
+            return;
+        };
+        match saves::export_to_dir(&data_dir, dest) {
+            Ok(files) => {
+                let n = files.len();
+                let s = if n == 1 { "" } else { "s" };
+                log::info!("kiu: exported {n} save file{s} to {}", dest.display());
+                self.menus.save_notice = Some((
+                    false,
+                    format!("Exported {n} save file{s} ({}) to {}", files.join(", "), dest.display()),
+                ));
+            }
+            Err(err) => {
+                self.menus.save_notice = Some((true, err));
+            }
+        }
+    }
+
+    fn import_kiu_saves(&mut self, inputs: &[PathBuf]) {
+        let Some(data_dir) = self.data_dir.clone() else {
+            self.menus.save_notice = Some((true, "No data directory configured.".to_owned()));
+            return;
+        };
+        // Validate BEFORE stopping the active game so an invalid selection never interrupts play.
+        let source_files = match saves::collect_import_files(&data_dir, inputs) {
+            Ok(files) => files,
+            Err(err) => {
+                log::warn!("kiu: save import validation failed: {err}");
+                self.menus.save_notice = Some((true, err));
+                return;
+            }
+        };
+        let active_rom = self.game.as_ref().map(|g| g.path.clone());
+        if active_rom.is_some() {
+            // Stop the running game first so no save handle is held open while replacing live files.
+            self.stop_active_game();
+        }
+        match saves::install_import_files(&data_dir, &source_files) {
+            Ok(report) => {
+                let n = report.files.len();
+                let s = if n == 1 { "" } else { "s" };
+                let backup_note = if report.backup_dir.is_some() {
+                    " (previous save backed up)"
+                } else {
+                    ""
+                };
+                log::info!(
+                    "kiu: imported {n} save file{s} ({:?}), backup={:?}",
+                    report.files,
+                    report.backup_dir
+                );
+                if let Some(rom_path) = active_rom {
+                    self.menus.settings_open = false;
+                    self.menus.menu_open = false;
+                    self.menus.save_notice = Some((
+                        false,
+                        format!("Imported {n} save file{s}{backup_note} and reloaded game."),
+                    ));
+                    self.menus.toast = Some((
+                        format!("Imported {n} save file{s} ({}) — reloading!", report.files.join(", ")),
+                        Instant::now(),
+                    ));
+                    self.launch_kiu_path(rom_path, false, false);
+                } else {
+                    self.menus.save_notice = Some((
+                        false,
+                        format!("Imported {n} save file{s} ({}){backup_note}.", report.files.join(", ")),
+                    ));
+                }
+            }
+            Err(err) => {
+                log::warn!("kiu: save import failed: {err}");
+                self.menus.save_notice = Some((true, err));
+                if let Some(rom_path) = active_rom {
+                    self.launch_kiu_path(rom_path, false, false);
+                }
+            }
+        }
+    }
+
+    fn stop_active_game(&mut self) {
+        self.game = None;
+        if let Some(window) = &self.window {
+            window.set_window_icon(None);
+        }
+        if let Some(room) = &self.room {
+            room.playing("");
+        }
+        if let Some(audio) = &self.audio {
+            audio.clear();
+        }
+        self.menus.menu_open = false;
+        self.menus.options_open = false;
+        self.set_mouse_aim(None);
+        self.keyboard.release();
+    }
+
+    fn boot_kiu_system(
+        &mut self,
+        path: &Path,
+        title: zakuro_fs::Title,
+        preloaded_code: Option<(Vec<u8>, bool)>,
+        loaded_aot: Option<zakuro_core::zakuro_aot::LoadedAot>,
+    ) -> Result<(), String> {
+        let t0 = Instant::now();
         self.game = None;
         if let Some(audio) = &self.audio {
             audio.clear();
         }
-        // a Download Play guest goes with the game
         self.dlp_guest = None;
+        let program_id = title.program_id();
+        let text_hash = preloaded_code
+            .as_ref()
+            .map(|(bytes, _)| zakuro_core::zakuro_aot::discover::Image::text_hash(&title.exheader, bytes))
+            .unwrap_or(kiu_common::KIU_USA_TEXT_HASH);
         let mut config = self.config();
         config.wireless_reboot = self.wireless_reboot.take();
-        // the update, DLC and Download Play child found with the game in
-        // the library
-        if let Some(game) = self.library.games.iter().find(|game| game.path == path) {
-            config.update = game.update.as_ref().map(|update| update.path.clone());
-            config.dlc = game.dlc.iter().map(|dlc| dlc.path.clone()).collect();
-            config.dlp_child = game.dlp_child.as_ref().map(|child| child.path.clone());
+        if !self.options.interpreter && self.settings.recompiled {
+            #[cfg(not(target_os = "horizon"))]
+            let skip_overrides = zakuro_core::lockstep::is_enabled();
+            #[cfg(target_os = "horizon")]
+            let skip_overrides = false;
+            if skip_overrides {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    log::warn!("lockstep verification enabled: skipping KIU native AOT overrides");
+                });
+                config.aot_overrides.clear();
+                config.aot_plugin_state = None;
+            } else {
+                config.aot_overrides = kiu_common::overrides_for(program_id, text_hash).to_vec();
+                config.aot_plugin_state = Some(kiu_common::default_plugin_state());
+            }
+            config.aot_hints = kiu_common::builtin_hints(program_id, text_hash);
         }
-        // a recording starts the clock at a known time, for playing it back
+        let (record, clock, replay) = self.replay_and_clock(&mut config)?;
+        let mut system = loader::load_preloaded(title, preloaded_code, config, None)
+            .map_err(|error| format!("could not open {}, {error}", path.display()))?;
+        if let Some(aot) = loaded_aot {
+            system.set_aot(aot);
+        }
+        self.finish_starting_game(path, system, replay, record, clock)?;
+        if self.options.profile {
+            if let Some(game) = &mut self.game {
+                game.system.enable_profiler();
+            }
+        }
+        log::info!(
+            "kiu: booted {} in {:.0}ms",
+            path.display(),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(())
+    }
+
+    fn replay_and_clock(
+        &self,
+        config: &mut Config,
+    ) -> Result<(Option<PathBuf>, u64, Option<zakuro_core::replay::Replay>), String> {
         let record = std::env::var_os("ZAKURO_RECORD").map(PathBuf::from);
         let clock = zakuro_core::memory::config::host_clock();
         if record.is_some() {
             config.clock = Some(clock);
         }
-        // and plays back from the clock it was made at
         let replay = match std::env::var_os("ZAKURO_REPLAY").map(PathBuf::from) {
             Some(file) => {
-                let replay = zakuro_core::replay::Replay::open(&file).map_err(|error| format!("could not read {}, {error}", file.display()))?;
+                let replay = zakuro_core::replay::Replay::open(&file)
+                    .map_err(|error| format!("could not read {}, {error}", file.display()))?;
                 log::info!("playing back the inputs in {}", file.display());
                 config.clock = Some(replay.clock());
                 Some(replay)
             }
             None => None,
         };
-        let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
+        Ok((record, clock, replay))
+    }
+
+    fn finish_starting_game(
+        &mut self,
+        path: &Path,
+        system: System,
+        replay: Option<zakuro_core::replay::Replay>,
+        record: Option<PathBuf>,
+        clock: u64,
+    ) -> Result<(), String> {
         let outdated = system.recompiled.as_ref().is_some_and(|code| code.outdated());
         let smdh = system.title.as_ref().and_then(|title| library::Smdh::parse(title.exefs_file("icon")?));
         // the window and the taskbar show the game's own icon
@@ -795,6 +2201,20 @@ impl App {
             .or_else(|| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
             .unwrap_or_default();
         let mut game = Running::new(system, path.to_owned(), name);
+        if game.is_kiu && game.system.gpu.interpolates() {
+            // Keep frame interpolation off in KIU menus; emulate() enables it automatically
+            // during active TopOnly battles so 16:9 merged hubs never flicker.
+            game.system.set_interpolation(false);
+        } else if !game.is_kiu {
+            let want_interp = self.settings.frame_interpolation && self.settings.fps_limit != FpsLimit::Fps30;
+            if game.system.gpu.interpolates() != want_interp {
+                game.system.set_interpolation(want_interp);
+            }
+            game.system.set_interpolation_replay(want_interp && self.settings.fps_limit.is_high_fps());
+        }
+        self.replay_epoch = game.system.replay_epoch();
+        self.replay_start = Instant::now();
+        self.next_present = Instant::now();
         game.replay = replay;
         if let Some(record) = record {
             match zakuro_core::replay::Recorder::create(&record, clock) {
@@ -812,6 +2232,11 @@ impl App {
             ));
         }
         self.game = Some(game);
+        self.sync_gpu_flags();
+        let screens = self.screens();
+        if let Some(backend) = &mut self.backend {
+            backend.set_layout(screens);
+        }
         // the new game's cameras see what the settings say, and it plays
         // in the room the player is in
         self.camera = None;
@@ -830,28 +2255,72 @@ impl App {
         Ok(())
     }
 
-    fn back_to_library(&mut self) {
+    /// starts the game at path, in place of any other.
+    fn play(&mut self, path: &Path) -> Result<(), String> {
+        if self.kiu_mode {
+            let (title, code_bytes, modded, text_hash) =
+                prepare_kiu_rom(path, self.data_dir.as_deref())
+                    .map_err(|notice| format!("{}: {}", notice.heading, notice.paragraphs.join(" ")))?;
+            let interpret = self.options.interpreter || !self.settings.recompiled;
+            let loaded_aot = if !interpret && self.options.recompiled.is_none() {
+                let program_id = title.program_id();
+                let cache_path = kiu_cache_path(self.data_dir.as_deref(), program_id, text_hash);
+                match load_kiu_aot_cache(&cache_path, program_id, text_hash) {
+                    Some(loaded) => Some(loaded),
+                    None => Some(compile_and_cache_kiu_aot(&title, &code_bytes, text_hash, &cache_path, None)?),
+                }
+            } else {
+                None
+            };
+            self.kiu_launcher = KiuLauncher::Playing;
+            return self.boot_kiu_system(path, title, Some((code_bytes, modded)), loaded_aot);
+        }
+        // the old game and what it holds on the GPU go first, its sound too
         self.game = None;
-        if let Some(window) = &self.window {
-            window.set_window_icon(None);
-        }
-        if let Some(room) = &self.room {
-            room.playing("");
-        }
         if let Some(audio) = &self.audio {
             audio.clear();
         }
-        self.menus.menu_open = false;
-        self.menus.options_open = false;
-        self.keyboard.release();
+        // a Download Play guest goes with the game
+        self.dlp_guest = None;
+        let mut config = self.config();
+        config.wireless_reboot = self.wireless_reboot.take();
+        // the update, DLC and Download Play child found with the game in
+        // the library
+        if let Some(game) = self.library.games.iter().find(|game| game.path == path) {
+            config.update = game.update.as_ref().map(|update| update.path.clone());
+            config.dlc = game.dlc.iter().map(|dlc| dlc.path.clone()).collect();
+            config.dlp_child = game.dlp_child.as_ref().map(|child| child.path.clone());
+        }
+        let (record, clock, replay) = self.replay_and_clock(&mut config)?;
+        let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
+        self.finish_starting_game(path, system, replay, record, clock)
+    }
+
+    fn back_to_library(&mut self) {
+        self.stop_active_game();
+        if self.kiu_mode {
+            self.kiu_launcher = KiuLauncher::NeedsRom { notice: None, hovered_file: false };
+        }
     }
 
     fn key(&mut self, event: KeyEvent, consumed: bool) {
         let pressed = event.state == ElementState::Pressed;
         let PhysicalKey::Code(code) = event.physical_key else { return };
-        // Escape leaves a controller binding waiting for a button as it was
-        if pressed && code == KeyCode::Escape && self.menus.rebinding_pad.take().is_some() {
-            return;
+        // Escape cancels controller rebinding; Backspace/Delete unbinds the slot.
+        if pressed && self.menus.rebinding_pad.is_some() {
+            if code == KeyCode::Escape {
+                self.menus.rebinding_pad = None;
+                return;
+            }
+            if matches!(code, KeyCode::Backspace | KeyCode::Delete) {
+                if let Some(index) = self.menus.rebinding_pad.take() {
+                    if let Some((_, bound)) = self.settings.pad.all_mut().into_iter().nth(index) {
+                        *bound = gilrs::Button::Unknown;
+                    }
+                    self.apply_settings();
+                }
+                return;
+            }
         }
         // a binding waiting for a key takes it, Escape leaves it as it was
         if let (true, Some(index)) = (pressed, self.menus.rebinding) {
@@ -870,9 +2339,12 @@ impl App {
         }
         if pressed && !event.repeat {
             match code {
-                // the options go back to the menu they came from
-                KeyCode::Escape if self.menus.options_open => {
+                // the settings/options page goes back to the menu or setup page it came from
+                KeyCode::Escape if self.menus.options_open || (self.kiu_mode && self.menus.settings_open) => {
                     self.menus.options_open = false;
+                    self.menus.settings_open = false;
+                    self.menus.rebinding = None;
+                    self.menus.rebinding_pad = None;
                     return;
                 }
                 KeyCode::Escape if self.game.is_some() => {
@@ -885,6 +2357,18 @@ impl App {
                     self.paused = !self.paused;
                     log::info!("{}", if self.paused { "paused" } else { "resumed" });
                 }
+                code if code == self.settings.keys.toggle_bottom
+                    && !self.menus.menu_open
+                    && !self.menus.settings_open
+                    && !consumed
+                    && !self.gui.as_ref().is_some_and(Gui::wants_keyboard) =>
+                {
+                    if let Some(game) = &mut self.game {
+                        if game.is_kiu {
+                            game.toggle_bottom_pressed = true;
+                        }
+                    }
+                }
                 KeyCode::F9 => {
                     self.settings.layout = self.settings.layout.next();
                     self.settings.save();
@@ -895,7 +2379,18 @@ impl App {
                     self.settings.save();
                     self.apply_layout();
                 }
-                KeyCode::F11 => self.toggle_fullscreen(),
+                KeyCode::F11 => {
+                    self.toggle_fullscreen();
+                    return;
+                }
+                KeyCode::Enter if self.modifiers.alt_key() => {
+                    self.toggle_fullscreen();
+                    return;
+                }
+                KeyCode::KeyF if self.modifiers.super_key() && self.modifiers.control_key() => {
+                    self.toggle_fullscreen();
+                    return;
+                }
                 // mouse aim: 1 off, for menus, 2 for flying, 3 on foot
                 KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3
                     if self.game.is_some() && !self.menus.menu_open && !self.settings.keys.binds(code) =>
@@ -935,7 +2430,17 @@ impl App {
             } else if button == gilrs::Button::Mode && self.game.is_some() {
                 self.menus.menu_open = !self.menus.menu_open;
                 self.menus.options_open = false;
+                if self.kiu_mode {
+                    self.menus.settings_open = false;
+                }
+                self.set_mouse_aim(None);
                 self.keyboard.release();
+            } else if button == gilrs::Button::RightThumb {
+                if let Some(game) = &mut self.game {
+                    if game.is_kiu && self.layout == Screens::Auto {
+                        game.toggle_bottom_pressed = true;
+                    }
+                }
             }
         }
     }
@@ -975,6 +2480,22 @@ impl App {
     fn touch(&mut self) {
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
+        if let Some(game) = &self.game {
+            if game.is_kiu && self.layout == Screens::Auto {
+                let hit = self.mouse_down.then(|| {
+                    game.kiu.touch(
+                        size.width,
+                        size.height,
+                        self.top_shape.width(),
+                        self.settings.integer_scale,
+                        self.cursor.0,
+                        self.cursor.1,
+                    )
+                }).flatten();
+                self.keyboard.touch(hit);
+                return;
+            }
+        }
         let (_, bottom) = layout(size.width, size.height, self.screens(), self.top_shape.width(), self.settings.integer_scale);
         // with the top screen alone there is nothing to touch
         let Some(bottom) = bottom else {
@@ -1008,21 +2529,173 @@ impl App {
         self.keyboard.tilt(tilt);
     }
 
-    fn toggle_fullscreen(&mut self) {
-        if let Some(window) = &self.window {
-            let full = window.fullscreen().is_some();
-            if !full {
-                self.maximized_before_full_screen = window.is_maximized();
-                self.resize_after_full_screen = false;
+    /// Picks the highest-refresh native video mode on the current monitor for exclusive fullscreen.
+    #[cfg(not(target_os = "macos"))]
+    fn best_exclusive_mode(window: &Window) -> Option<winit::monitor::VideoModeHandle> {
+        let monitor = window.current_monitor().or_else(|| window.primary_monitor())?;
+        let mon_size = monitor.size();
+        monitor.video_modes().max_by_key(|m| {
+            let s = m.size();
+            let native = u8::from(s == mon_size);
+            let pixels = (s.width as u64) * (s.height as u64);
+            (native, pixels, m.refresh_rate_millihertz(), m.bit_depth())
+        })
+    }
+
+    /// Computes a windowed inner size that fits comfortably within the current monitor,
+    /// preventing oversized or zero-sized windows when returning from fullscreen.
+    fn clamped_window_size(&self, window: &Window) -> winit::dpi::Size {
+        let sf = window.scale_factor().max(1.0);
+        let desired = self.window_size().to_logical::<f64>(sf);
+        let mut w = desired.width.max(400.0);
+        let mut h = desired.height.max(240.0);
+        if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
+            let mon = monitor.size().to_logical::<f64>(monitor.scale_factor().max(1.0));
+            let max_w = (mon.width * 0.90).max(400.0);
+            let max_h = (mon.height * 0.88).max(240.0);
+            let shrink = (max_w / w).min(max_h / h).min(1.0);
+            w = (w * shrink).round().max(400.0);
+            h = (h * shrink).round().max(240.0);
+        }
+        winit::dpi::LogicalSize::new(w, h).into()
+    }
+
+    fn apply_window_mode(&mut self, mode: WindowMode) {
+        if self.active_window_mode == mode {
+            return;
+        }
+        let Some(window) = &self.window else { return };
+        let prev = self.active_window_mode;
+
+        // Snapshot current windowed geometry when leaving Windowed mode.
+        if prev == WindowMode::Windowed && mode.is_fullscreen_like() {
+            self.maximized_before_full_screen = window.is_maximized();
+            if !self.maximized_before_full_screen {
+                let inner = window.inner_size();
+                if inner.width >= 200 && inner.height >= 150 {
+                    self.saved_windowed_size = Some(inner);
+                }
+                if let Ok(pos) = window.outer_position() {
+                    self.saved_windowed_pos = Some(pos);
+                }
             }
-            window.set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
-            // the layout may have changed meanwhile, which full screen kept
-            // the window's size through. a window maximized before comes
-            // back maximized, resizing it would take it out of that
-            if full && self.resize_after_full_screen && !self.maximized_before_full_screen {
-                let _ = window.request_inner_size(self.window_size());
+            self.resize_after_full_screen = false;
+            self.pending_windowed_restore = None;
+        }
+        if mode.is_fullscreen_like() {
+            self.last_fullscreen_mode = mode;
+        }
+
+        match mode {
+            WindowMode::Windowed => {
+                window.set_fullscreen(None);
+                if !window.is_decorated() {
+                    window.set_decorations(true);
+                }
+                if window.is_minimized() == Some(true) {
+                    window.set_minimized(false);
+                }
+                if self.maximized_before_full_screen {
+                    window.set_maximized(true);
+                    self.pending_windowed_restore = None;
+                } else {
+                    if window.is_maximized() {
+                        window.set_maximized(false);
+                    }
+                    let target = if !self.resize_after_full_screen {
+                        self.saved_windowed_size
+                            .map(winit::dpi::Size::Physical)
+                            .unwrap_or_else(|| self.clamped_window_size(window))
+                    } else {
+                        self.clamped_window_size(window)
+                    };
+                    self.pending_windowed_restore = Some((target, Instant::now() + Duration::from_millis(500)));
+                    let _ = window.request_inner_size(target);
+                    if let Some(pos) = self.saved_windowed_pos {
+                        window.set_outer_position(pos);
+                    } else if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
+                        let mon_pos = monitor.position();
+                        let mon_size = monitor.size();
+                        let phys = target.to_physical::<u32>(window.scale_factor().max(1.0));
+                        let x = mon_pos.x + (mon_size.width.saturating_sub(phys.width) / 2) as i32;
+                        let y = mon_pos.y + (mon_size.height.saturating_sub(phys.height) / 2) as i32;
+                        window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+                    }
+                }
+                self.resize_after_full_screen = false;
+                window.set_visible(true);
+                window.focus_window();
+                window.request_redraw();
+            }
+            WindowMode::Borderless => {
+                self.pending_windowed_restore = None;
+                #[cfg(target_os = "macos")]
+                {
+                    // True Windowed Borderless on the current macOS Space (instant Cmd+Tab).
+                    window.set_fullscreen(None);
+                    window.set_decorations(false);
+                    if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
+                        window.set_outer_position(monitor.position());
+                        let _ = window.request_inner_size(monitor.size());
+                    }
+                    window.set_visible(true);
+                    window.focus_window();
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    // Wayland/X11 fullscreen hides titlebars automatically; keep CSD intact
+                    // so returning to Windowed never triggers a degenerate 2x1 sctk-adwaita rebuild.
+                    let monitor = window.current_monitor().or_else(|| window.primary_monitor());
+                    window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                {
+                    let monitor = window.current_monitor().or_else(|| window.primary_monitor());
+                    window.set_decorations(false);
+                    window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                }
+            }
+            WindowMode::Fullscreen => {
+                self.pending_windowed_restore = None;
+                #[cfg(target_os = "macos")]
+                {
+                    window.set_decorations(true);
+                    window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    if let Some(exclusive) = Self::best_exclusive_mode(window) {
+                        window.set_fullscreen(Some(Fullscreen::Exclusive(exclusive)));
+                    } else {
+                        let monitor = window.current_monitor().or_else(|| window.primary_monitor());
+                        window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                    }
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                {
+                    window.set_decorations(false);
+                    if let Some(exclusive) = Self::best_exclusive_mode(window) {
+                        window.set_fullscreen(Some(Fullscreen::Exclusive(exclusive)));
+                    } else {
+                        let monitor = window.current_monitor().or_else(|| window.primary_monitor());
+                        window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                    }
+                }
             }
         }
+        self.active_window_mode = mode;
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        let next = if self.active_window_mode.is_fullscreen_like() {
+            WindowMode::Windowed
+        } else {
+            self.last_fullscreen_mode
+        };
+        self.apply_window_mode(next);
+        self.settings.window_mode = next;
+        self.settings.fullscreen = next.is_fullscreen_like();
+        self.settings.save();
     }
 
     fn apply_volume(&self) {
@@ -1031,23 +2704,53 @@ impl App {
         }
     }
 
+    /// pushes dynamic PC quality & KIU GPU fast-path flags into `zakuro-gpu`.
+    fn sync_gpu_flags(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(game) = &self.game else { return };
+        let flags = game.system.gpu.flags();
+        flags.anisotropy.store(self.settings.anisotropy.clamp(1, 16) as u8, Relaxed);
+        flags.skip_right_eye.store(self.settings.stereo == settings::Stereo3d::Off, Relaxed);
+        let is_vulkan = self.backend.as_ref().is_some_and(Backend::is_vulkan);
+        flags.skip_screen_sync.store(game.is_kiu && is_vulkan, Relaxed);
+        flags.self_chunks.store(if game.is_kiu { 8 } else { 1 }, Relaxed);
+    }
+
     /// saves the settings and puts to use what can change right away.
     fn apply_settings(&mut self) {
         self.settings.save();
+        let wanted_res = self.settings.resolution.clamp(1, zakuro_gpu::MAX_SCALE);
+        let cli_res_pinned = self.options.resolution.is_some();
+        let slider = self.settings.slider_3d();
+        let interp = self.settings.frame_interpolation && self.settings.fps_limit != FpsLimit::Fps30;
+        let want_replay = interp && self.settings.fps_limit.is_high_fps();
         if let Some(game) = &mut self.game {
-            if game.system.gpu.interpolates() != self.settings.frame_interpolation {
-                let on = game.system.set_interpolation(self.settings.frame_interpolation);
-                log::info!("frame interpolation {}", if on { "on" } else { "off" });
+            if !cli_res_pinned && game.system.gpu.scale() != wanted_res {
+                let actual = game.system.set_resolution(wanted_res);
+                log::info!("internal resolution -> {actual}x");
+            }
+            if !game.is_kiu {
+                if game.system.gpu.interpolates() != interp {
+                    let on = game.system.set_interpolation(interp);
+                    log::info!("frame interpolation {}", if on { "on" } else { "off" });
+                }
+                game.system.set_interpolation_replay(want_replay);
+            } else if !interp && game.system.gpu.interpolates() {
+                game.system.set_interpolation(false);
+            } else if game.system.gpu.interpolates() {
+                game.system.set_interpolation_replay(want_replay);
             }
             // games read the 3D slider every frame
-            let slider = self.settings.slider_3d();
             if game.system.config.slider_3d != slider {
                 game.system.set_slider_3d(slider);
             }
         }
+        self.next_present = Instant::now();
+        self.sync_gpu_flags();
         self.apply_camera();
         self.keyboard.set_keys(self.settings.keys.clone());
         self.gamepads.set_buttons(self.settings.pad.clone());
+        self.gamepads.set_deadzone(self.settings.pad_deadzone);
         self.apply_volume();
         self.apply_layout();
     }
@@ -1082,8 +2785,13 @@ impl App {
     /// the screens shown now, the automatic layout's by whether the game is
     /// in play; before a game runs, as in menus.
     fn screens(&self) -> zakuro_gpu::ScreenLayout {
-        let in_play = self.game.as_ref().is_some_and(|game| game.out_of_play <= IN_PLAY_QUIET);
-        self.layout.screens_in(in_play)
+        if let Some(game) = &self.game {
+            if game.is_kiu && self.layout == Screens::Auto {
+                return game.kiu.layout;
+            }
+            return self.layout.screens_in(game.out_of_play <= IN_PLAY_QUIET);
+        }
+        self.layout.screens_in(false)
     }
 
     fn apply_layout(&mut self) {
@@ -1091,6 +2799,10 @@ impl App {
             backend.set_top_width(self.settings.top_shape.width());
             backend.set_scaling(self.settings.filter.screens(), self.settings.integer_scale);
             backend.set_stereo(self.settings.stereo());
+            backend.set_vsync(self.settings.vsync);
+        }
+        if self.active_window_mode != self.settings.window_mode {
+            self.apply_window_mode(self.settings.window_mode);
         }
         let scale = if self.options.scale.is_none() { self.settings.scale.max(1) } else { self.scale };
         if scale != self.scale || self.settings.layout != self.layout || self.settings.top_shape != self.top_shape {
@@ -1103,19 +2815,34 @@ impl App {
             }
             // a full screen or maximized window keeps its size, resizing
             // it would take it out of that, full screen fits it on leaving
-            match &self.window {
-                Some(window) if window.fullscreen().is_some() => self.resize_after_full_screen = true,
-                Some(window) if !window.is_maximized() => {
-                    let _ = window.request_inner_size(self.window_size());
+            if self.active_window_mode.is_fullscreen_like() {
+                self.resize_after_full_screen = true;
+            } else if let Some(window) = &self.window {
+                if !window.is_maximized() {
+                    let _ = window.request_inner_size(self.clamped_window_size(window));
                 }
-                _ => {}
             }
         }
     }
 
     /// the window size that fits the screens at the chosen scale.
     fn window_size(&self) -> winit::dpi::Size {
-        let (width, height) = self.layout.screens().size(self.top_shape.width());
+        let kiu_16x9 = self.layout == Screens::Auto
+            && (self.kiu_mode
+                || self.linked.is_some()
+                || self.game.as_ref().is_some_and(|game| game.is_kiu));
+        let (width, height) = if kiu_16x9 {
+            let h = 240 * self.scale;
+            let w = (zakuro_gpu::backend::FUSE_DECK_WIDTH * self.scale as f32).round() as u32;
+            if let (true, Some(window)) = (self.settings.integer_scale, &self.window) {
+                let times = (self.scale as f64 * window.scale_factor()).round().max(1.0) as u32;
+                let pw = (zakuro_gpu::backend::FUSE_DECK_WIDTH * times as f32).round() as u32;
+                return winit::dpi::PhysicalSize::new(pw, 240 * times).into();
+            }
+            return winit::dpi::LogicalSize::new(w, h).into();
+        } else {
+            self.layout.screens().size(self.top_shape.width())
+        };
         // scaled by whole numbers, a desktop scaled by 125% say would leave a
         // border, so the window gets whole multiples of the screens' pixels
         if let (true, Some(window)) = (self.settings.integer_scale, &self.window) {
@@ -1221,11 +2948,11 @@ impl App {
                 }
             }
             Action::ChooseFolder => {
-                if let Some(folder) = rfd::FileDialog::new().set_title("Where your games are").pick_folder() {
-                    self.settings.games = Some(folder.clone());
-                    self.settings.save();
-                    self.library.scan(&folder);
-                }
+                self.open_file_dialog(
+                    PendingDialogKind::ChooseFolder,
+                    rfd::FileDialog::new().set_title("Where your games are"),
+                    DialogMode::PickFolder,
+                );
             }
             Action::SaveState => self.save_state(),
             Action::LoadState => self.load_state(),
@@ -1243,25 +2970,22 @@ impl App {
                 self.dlp_own = None;
             }
             Action::ChooseCameraPicture => {
-                let picked = rfd::FileDialog::new()
-                    .set_title("A picture for the cameras")
-                    .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"])
-                    .pick_file();
-                if let Some(file) = picked {
-                    self.settings.camera = CameraSource::Picture;
-                    self.settings.camera_picture = Some(file);
-                    self.apply_settings();
-                }
+                self.open_file_dialog(
+                    PendingDialogKind::ChooseCameraPicture,
+                    rfd::FileDialog::new()
+                        .set_title("A picture for the cameras")
+                        .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"]),
+                    DialogMode::PickFile,
+                );
             }
             Action::ChooseBackground => {
-                let picked = rfd::FileDialog::new()
-                    .set_title("A picture for the library")
-                    .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"])
-                    .pick_file();
-                if let Some(file) = picked {
-                    self.settings.background = Some(file);
-                    self.settings.save();
-                }
+                self.open_file_dialog(
+                    PendingDialogKind::ChooseBackground,
+                    rfd::FileDialog::new()
+                        .set_title("A picture for the library")
+                        .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"]),
+                    DialogMode::PickFile,
+                );
             }
             Action::Rescan => {
                 if let Some(folder) = self.settings.games.clone() {
@@ -1274,13 +2998,117 @@ impl App {
             }
             Action::Reset => {
                 if let Some(path) = self.game.as_ref().map(|game| game.path.clone()) {
-                    if let Err(error) = self.play(&path) {
+                    if self.kiu_mode {
+                        self.stop_active_game();
+                        self.menus.settings_open = false;
+                        self.launch_kiu_path(path, false, false);
+                    } else if let Err(error) = self.play(&path) {
                         self.menus.message = Some(error);
                     }
                 }
             }
             Action::Library => self.back_to_library(),
             Action::Fullscreen => self.toggle_fullscreen(),
+            Action::SelectKiuRom => {
+                self.open_file_dialog(
+                    PendingDialogKind::SelectKiuRom,
+                    rfd::FileDialog::new()
+                        .set_title("Select Decrypted USA ROM (.3ds / .cci / .cia)")
+                        .add_filter("Nintendo 3DS ROMs (.3ds, .cci, .cia)", &["3ds", "cci", "cia", "cxi"]),
+                    DialogMode::PickFile,
+                );
+            }
+            Action::ChangeRom => {
+                self.open_file_dialog(
+                    PendingDialogKind::ChangeRom,
+                    rfd::FileDialog::new()
+                        .set_title("Select Decrypted USA ROM (.3ds / .cci / .cia)")
+                        .add_filter("Nintendo 3DS ROMs (.3ds, .cci, .cia)", &["3ds", "cci", "cia", "cxi"]),
+                    DialogMode::PickFile,
+                );
+            }
+            Action::RebuildAotCache => {
+                let rom_path = self
+                    .game
+                    .as_ref()
+                    .map(|game| game.path.clone())
+                    .or_else(|| self.settings.rom_path.clone());
+                self.stop_active_game();
+                if let Some(path) = rom_path {
+                    self.launch_kiu_path(path, true, false);
+                } else {
+                    self.kiu_launcher = KiuLauncher::NeedsRom {
+                        notice: Some(kiu_common::RomNotice::missing_rom(KIU_ROM_HINT)),
+                        hovered_file: false,
+                    };
+                }
+            }
+            Action::ImportSaveFiles => {
+                self.open_file_dialog(
+                    PendingDialogKind::ImportSaveFiles,
+                    rfd::FileDialog::new()
+                        .set_title("Select Decrypted 3DS Save Files (.SAV)")
+                        .add_filter("3DS Save Files (.SAV)", &["sav", "SAV"]),
+                    DialogMode::PickFiles,
+                );
+            }
+            Action::ImportSaveFolder => {
+                self.open_file_dialog(
+                    PendingDialogKind::ImportSaveFolder,
+                    rfd::FileDialog::new()
+                        .set_title("Select 3DS / Checkpoint / Citra / Switch Save Folder"),
+                    DialogMode::PickFolder,
+                );
+            }
+            Action::ExportSave => {
+                if self.data_dir.is_none() {
+                    self.menus.save_notice = Some((true, "No data directory configured.".to_owned()));
+                    return;
+                }
+                self.open_file_dialog(
+                    PendingDialogKind::ExportSave,
+                    rfd::FileDialog::new().set_title("Choose Folder for 3DS Save Backup Export"),
+                    DialogMode::PickFolder,
+                );
+            }
+            Action::OpenSaveFolder => {
+                if let Some(data_dir) = &self.data_dir {
+                    let dir = saves::live_save_dir(data_dir);
+                    let _ = std::fs::create_dir_all(&dir);
+                    show_folder(&dir);
+                }
+            }
+            Action::CheckForUpdates => {
+                self.updater.start_check(self.settings.update_prereleases, self.data_dir.as_deref());
+                self.menus.update_state = self.updater.state().clone();
+            }
+            Action::InstallUpdate => {
+                self.updater.start_install(self.data_dir.as_deref());
+                self.menus.update_state = self.updater.state().clone();
+            }
+            Action::RestartToUpdate => {
+                let target = match self.updater.state() {
+                    updater::UpdateState::ReadyToRestart { relaunch_target, .. } => relaunch_target.clone(),
+                    _ => None,
+                };
+                self.stop_active_game();
+                match updater::relaunch_updated_app(target.as_deref()) {
+                    Ok(()) => {
+                        self.stop = true;
+                        event_loop.exit();
+                    }
+                    Err(err) => {
+                        log::warn!("updater: relaunch failed: {err}");
+                        self.menus.message = Some(format!(
+                            "Update is installed, but automatic relaunch failed: {err}\n\nClose and reopen the app to use the new version."
+                        ));
+                    }
+                }
+            }
+            Action::CalibrateGyro => {
+                self.gamepads.recalibrate_gyro();
+                self.menus.toast = Some(("Gyro calibrated — hold controller steady for a moment.".into(), Instant::now()));
+            }
             Action::CopyReport => {
                 if let (Some(game), Some(gui)) = (&self.game, &self.gui) {
                     gui.ctx.copy_text(report::text(&game.name, &game.system));
@@ -1355,7 +3183,21 @@ impl App {
         if now > self.next_frame + CATCH_UP_LIMIT {
             self.next_frame = now;
         }
-        self.library.poll();
+        if self.kiu_mode {
+            self.poll_kiu_compile();
+            self.updater.maybe_auto_check(
+                self.settings.check_updates_on_startup,
+                self.settings.update_prereleases,
+                self.data_dir.as_deref(),
+            );
+            if let Some(toast) = self.updater.poll() {
+                self.menus.toast = Some((toast, Instant::now()));
+            }
+            self.menus.update_state = self.updater.state().clone();
+        } else {
+            self.library.poll();
+        }
+        self.poll_file_dialog();
         self.poll_jobs();
         self.poll_gamepads();
         // a room that went away takes the game's local wireless with it
@@ -1380,7 +3222,11 @@ impl App {
             self.game.is_some() && !self.paused && !self.menus.menu_open && !self.menus.settings_open && !typing;
         // Tab or a controller's right trigger, or the right stick's click
         // while ZR has the trigger, whichever no button of the console's is on
-        let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
+        let is_kiu = self.game.as_ref().is_some_and(|game| game.is_kiu);
+        let free = |button: gilrs::Button| {
+            (!is_kiu || !matches!(button, gilrs::Button::RightThumb | gilrs::Button::RightTrigger2))
+                && self.settings.pad.map().iter().all(|&(_, bound)| bound != button)
+        };
         let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
         let fast = playing && (self.fast_forward_key || trigger.is_some_and(|trigger| self.gamepads.holding(trigger)));
         if fast {
@@ -1399,47 +3245,110 @@ impl App {
                 self.next_frame = Instant::now();
             }
         }
-        if playing {
-            let start = Instant::now();
-            self.emulate();
-            self.spent.emulating.add(start.elapsed());
+        let fps_limit = self.settings.fps_limit;
+        let coupled_60 = !fast && fps_limit == FpsLimit::Fps60;
+
+        if fast || coupled_60 {
+            if playing {
+                let start = Instant::now();
+                self.emulate();
+                self.spent.emulating.add(start.elapsed());
+            } else {
+                // a pause is no hitch, the next frame's spacing starts afresh
+                self.last_emulated = None;
+                if let Some(audio) = &self.audio {
+                    // the sound stops with the game, which is not falling behind
+                    audio.hold();
+                }
+            }
+
+            self.next_frame += FRAME_TIME;
+            if fast {
+                // nothing to wait for
+                self.next_frame = Instant::now();
+            }
+            // behind the schedule, showing the frame would wait on the display,
+            // so it goes unshown, a few at most. a presenter that does not wait,
+            // in mailbox mode, shows them all, a game that could not keep up
+            // showed a fifth of its frames. fast forward shows them at the
+            // console's frame rate, waiting on the display for no more
+            let behind = Instant::now() > self.next_frame;
+            let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
+            let unshown = if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
+            if unshown {
+                self.skipped += 1;
+            } else {
+                self.skipped = 0;
+                let start = Instant::now();
+                self.present(event_loop, false);
+                // the next one a frame later, or right away after falling
+                // behind, at the console's rate on average
+                self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
+                self.spent.showing.add(start.elapsed());
+                self.shown += 1;
+            }
         } else {
-            // a pause is no hitch, the next frame's spacing starts afresh
-            self.last_emulated = None;
-            if let Some(audio) = &self.audio {
-                // the sound stops with the game, which is not falling behind
-                audio.hold();
+            // Decoupled emulation (locked to 1x 3DS VBlank rate ~59.83 Hz) and presentation
+            // (30, 90, 120, 144, 165, 240 FPS, or Uncapped).
+            if playing {
+                if Instant::now() >= self.next_frame {
+                    let start = Instant::now();
+                    self.emulate();
+                    self.spent.emulating.add(start.elapsed());
+                    self.next_frame += FRAME_TIME;
+                    if let Some(game) = &self.game {
+                        let epoch = game.system.replay_epoch();
+                        if epoch != self.replay_epoch {
+                            self.replay_epoch = epoch;
+                            self.replay_start = Instant::now();
+                        }
+                    }
+                }
+            } else {
+                self.last_emulated = None;
+                self.next_frame = Instant::now();
+                if let Some(audio) = &self.audio {
+                    audio.hold();
+                }
+            }
+
+            let interval = present_interval_for(fps_limit, playing);
+            let now = Instant::now();
+            let present_due = interval.is_none_or(|_| now >= self.next_present);
+            let behind = playing && now > self.next_frame;
+            let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
+            if present_due {
+                if skips_showing(playing, behind, waits, self.skipped) {
+                    self.skipped += 1;
+                } else {
+                    self.skipped = 0;
+                    let start = Instant::now();
+                    self.present(event_loop, playing && fps_limit.is_high_fps());
+                    if let Some(iv) = interval {
+                        self.next_present = (self.next_present + iv).max(Instant::now() - iv);
+                    }
+                    self.spent.showing.add(start.elapsed());
+                    self.shown += 1;
+                }
             }
         }
 
-        self.next_frame += FRAME_TIME;
-        if fast {
-            // nothing to wait for
-            self.next_frame = Instant::now();
-        }
-        // behind the schedule, showing the frame would wait on the display,
-        // so it goes unshown, a few at most. a presenter that does not wait,
-        // in mailbox mode, shows them all, a game that could not keep up
-        // showed a fifth of its frames. fast forward shows them at the
-        // console's frame rate, waiting on the display for no more
-        let behind = Instant::now() > self.next_frame;
-        let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
-        let unshown = if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
-        if unshown {
-            self.skipped += 1;
-        } else {
-            self.skipped = 0;
-            let start = Instant::now();
-            self.present(event_loop);
-            // the next one a frame later, or right away after falling
-            // behind, at the console's rate on average
-            self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
-            self.spent.showing.add(start.elapsed());
-            self.shown += 1;
+        if !self.stop {
+            if let Some(limit) = std::env::var("ZAKURO_STOP_FRAME").ok().and_then(|v| v.parse::<u64>().ok()) {
+                if self.game.as_ref().is_some_and(|game| game.frame >= limit) {
+                    #[cfg(not(target_os = "horizon"))]
+                    if zakuro_core::lockstep::is_enabled() {
+                        let (blocks, insns) = zakuro_core::lockstep::stats();
+                        log::info!("lockstep: verified {blocks} blocks ({insns} guest insns), 0 mismatches");
+                    }
+                    self.stop = true;
+                }
+            }
         }
 
         if self.last_title_update.elapsed() >= Duration::from_millis(500) {
             let shown = self.shown as f32 / self.last_title_update.elapsed().as_secs_f32();
+            self.shown_fps = shown;
             self.shown = 0;
             self.last_title_update = Instant::now();
             if let Some(game) = &self.game {
@@ -1452,8 +3361,16 @@ impl App {
             }
             if let Some(window) = &self.window {
                 let status = self.game.as_ref().map(|game| game.system.status_line());
-                let game = self.game.as_ref().zip(status.as_deref()).map(|(game, status)| (game.name.as_str(), status));
-                window.set_title(&window_title(self.linked.is_some(), game));
+                let title = if self.kiu_mode {
+                    match status.as_deref() {
+                        Some(status) => format!("{KIU_WINDOW_TITLE} - {status}"),
+                        None => KIU_WINDOW_TITLE.to_owned(),
+                    }
+                } else {
+                    let game = self.game.as_ref().zip(status.as_deref()).map(|(game, status)| (game.name.as_str(), status));
+                    window_title(self.linked.is_some(), game)
+                };
+                window.set_title(&title);
             }
             let underruns = self.audio.as_ref().map_or(0, |audio| audio.take_underruns());
             if underruns > 0 && playing {
@@ -1461,9 +3378,16 @@ impl App {
             }
         }
 
-        let now = Instant::now();
-        if now < self.next_frame {
-            std::thread::sleep(self.next_frame - now);
+        if !fast {
+            if coupled_60 {
+                let now = Instant::now();
+                if now < self.next_frame {
+                    std::thread::sleep(self.next_frame - now);
+                }
+            } else if let Some(_) = present_interval_for(fps_limit, playing) {
+                let wake = if playing { self.next_frame.min(self.next_present) } else { self.next_present };
+                sleep_until_precise(wake, fps_limit.is_high_fps());
+            }
         }
     }
 
@@ -1471,80 +3395,208 @@ impl App {
     fn emulate(&mut self) {
         // what game overrides say the game is doing picks the mouse aim mode,
         // see input::GAME_ON_FOOT; not while the window or a menu has it
-        let said = self.game.as_mut().map_or(0, |game| std::mem::take(&mut game.system.memory.host_mailbox[3]));
-        if self.focused && !self.menus.menu_open {
+        let (said, is_kiu, kiu_pre) = match &mut self.game {
+            Some(game) => {
+                let said = std::mem::take(&mut game.system.memory.host_mailbox[3]);
+                let kiu_pre = if game.is_kiu && self.layout == Screens::Auto {
+                    let toggle = std::mem::take(&mut game.toggle_bottom_pressed);
+                    let flags = game.system.gpu.flags();
+                    let pre = game.kiu.pre_frame(&flags, &mut game.system.memory, said, toggle);
+                    if pre.reset_interpolation {
+                        game.system.reset_interpolation();
+                    }
+                    Some(pre)
+                } else {
+                    None
+                };
+                (said, game.is_kiu, kiu_pre)
+            }
+            None => (0, false, None),
+        };
+
+        let kiu_paused = kiu_pre.is_some_and(|pre| pre.on_pause);
+        if kiu_paused {
+            self.keyboard.clear_game();
+            self.gamepads.clear_kiu_game();
+            if self.keyboard.aiming() {
+                self.set_mouse_aim(None);
+            }
+        } else if is_kiu && self.gamepads.is_active() {
+            if self.keyboard.aiming() {
+                self.set_mouse_aim(None);
+            }
+        } else if self.focused && !self.menus.menu_open {
             if let Some(mode) = self.keyboard.game_mode(said) {
                 self.pick_aim(mode);
             }
         }
-        let Some(game) = &mut self.game else { return };
-        // in play while the overrides say so, see IN_PLAY_QUIET
-        let was_in_play = game.out_of_play <= IN_PLAY_QUIET;
-        game.out_of_play = if said != 0 { 0 } else { game.out_of_play.saturating_add(1) };
-        if said != 0 {
-            game.flying = said == input::GAME_FLYING;
-        }
-        let in_play = game.out_of_play <= IN_PLAY_QUIET;
-        game.system.gpu.set_in_play(in_play);
-        // the automatic layout shows the bottom screen over the top one in
-        // menus, where the game is played on it
-        if in_play != was_in_play && self.layout == Screens::Auto {
-            if let Some(backend) = &mut self.backend {
-                backend.set_layout(self.layout.screens_in(in_play));
+
+        let win_size = self.window.as_ref().map(|w| w.inner_size());
+        let supports_merged = self.backend.as_ref().is_some_and(Backend::is_vulkan);
+        let mut post_paused = false;
+
+        let outcome = {
+            let Some(game) = &mut self.game else { return };
+            // in play while the overrides say so, see IN_PLAY_QUIET
+            let was_in_play = game.out_of_play <= IN_PLAY_QUIET;
+            game.out_of_play = if said != 0 { 0 } else { game.out_of_play.saturating_add(1) };
+            if said != 0 {
+                game.flying = said == input::GAME_FLYING;
             }
-        }
-        let input = match &mut game.replay {
-            Some(replay) => replay.input(game.frame),
-            None => self.gamepads.apply(self.keyboard.state()),
+            if kiu_pre.is_none() {
+                let in_play = game.out_of_play <= IN_PLAY_QUIET;
+                game.system.gpu.set_in_play(in_play);
+                // the automatic layout shows the bottom screen over the top one in
+                // menus, where the game is played on it
+                if in_play != was_in_play && self.layout == Screens::Auto {
+                    if let Some(backend) = &mut self.backend {
+                        backend.set_layout(self.layout.screens_in(in_play));
+                    }
+                }
+            }
+            let mut input = match &mut game.replay {
+                Some(replay) => replay.input(game.frame),
+                None => self.gamepads.apply(self.keyboard.state()),
+            };
+            if kiu_pre.is_some_and(|pre| pre.on_title) && (!input.buttons.is_empty() || self.mouse_down) {
+                input.buttons |= PadState::A;
+            }
+            self.keyboard.frame_done();
+            game.frame += 1;
+            if let Some(recorder) = &mut game.recorder {
+                recorder.record(input);
+            }
+            // Gamepad right-stick / Z-target aiming for KIU, falling back to KBM mouse-look.
+            let pad_drove_mailbox = is_kiu
+                && !kiu_paused
+                && game.replay.is_none()
+                && self.gamepads.feed_kiu_mailbox(
+                    said,
+                    gamepad::PadAimSettings {
+                        air_speed: self.settings.pad_air_speed,
+                        land_speed: self.settings.pad_land_speed,
+                        deadzone: self.settings.pad_deadzone,
+                        invert_y: self.settings.pad_invert_y,
+                        gyro: self.settings.pad_gyro,
+                        gyro_speed: self.settings.pad_gyro_speed,
+                    },
+                    &mut input,
+                    &mut game.system.memory.host_mailbox,
+                );
+            if !pad_drove_mailbox {
+                if is_kiu && self.keyboard.aiming() {
+                    // R (Z-target / level camera) and Y (reticle center) are driven through the
+                    // host mailbox so native KIU button handlers do not fight them.
+                    input.buttons.remove(PadState::R | PadState::Y);
+                }
+                // mouse look on foot / mouse aim in air, see input::MOUSE_LOOK / MOUSE_AIM
+                self.keyboard.feed_mailbox(&mut game.system.memory.host_mailbox);
+            }
+            game.system.set_input(input);
+            let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
+            let before = interpreted(&game.system);
+            let faults = warm::page_faults();
+            let started = Instant::now();
+            let outcome = game.system.run_frame();
+            // a frame far over its 16.7 ms is a hitch the player feels; the log
+            // around it says what the game was doing
+            let took = started.elapsed();
+            let gpu = zakuro_gpu::stats::take();
+            // and the whole time since the last frame, showing it included, which
+            // catches a stall outside the emulation too; a pause or the menu is no hitch
+            let since = self.last_emulated.replace(started).map(|last| started - last).unwrap_or_default();
+            let menu = self.paused || self.menus.menu_open;
+            if !menu && (took.as_millis() >= 50 || since.as_millis() >= 100) {
+                log::warn!(
+                    "hitch: frame {} took {:.0} ms, {:.0} ms since the last, {} instructions interpreted, \
+                     {} draws in {:.0} ms: vertices {:.0} ms, textures {:.0} ms, waiting for the GPU {:.0} ms; \
+                     recompiled code {:.0} ms, services {:.0} ms, frame end {:.0} ms, sound {:.0} ms, \
+                     {} syncs with the GPU in {:.0} ms, {} pages brought in",
+                    game.frame,
+                    took.as_secs_f64() * 1000.0,
+                    since.as_secs_f64() * 1000.0,
+                    interpreted(&game.system) - before,
+                    gpu.draws,
+                    gpu.drawing,
+                    gpu.shading,
+                    gpu.textures,
+                    gpu.waiting,
+                    gpu.recompiled,
+                    gpu.services,
+                    gpu.frame_end,
+                    gpu.audio,
+                    gpu.syncs,
+                    gpu.sync,
+                    warm::page_faults() - faults
+                );
+            }
+            if let Some(pre) = kiu_pre {
+                let touching_slider = self.mouse_down
+                    && !self.menus.menu_open
+                    && win_size.is_some_and(|size| {
+                        kiu_common::is_touching_cauldron_slider(
+                            size.width,
+                            size.height,
+                            self.top_shape.width(),
+                            self.settings.integer_scale,
+                            self.cursor.0,
+                            self.cursor.1,
+                        )
+                    });
+                let flags = game.system.gpu.flags();
+                let post = game.kiu.post_frame(
+                    &flags,
+                    &mut game.system.memory,
+                    pre,
+                    touching_slider,
+                    supports_merged,
+                );
+                post_paused = post.on_pause;
+                if post.reset_interpolation {
+                    game.system.reset_interpolation();
+                }
+                if let Some(backend) = &mut self.backend {
+                    if let Some(sub) = post.pause_state {
+                        backend.set_pause_state(sub);
+                    }
+                    if let Some(title_r) = post.chapter_title_right {
+                        backend.set_chapter_state(title_r);
+                    }
+                    if let Some(sub) = post.weapon_state {
+                        backend.set_weapon_state(sub);
+                    }
+                    if let Some((cx, opacity, hud_flags)) = post.cauldron_state {
+                        backend.set_cauldron_state(cx, opacity, hud_flags);
+                    }
+                    if post.layout_changed {
+                        log::info!("kiu: layout -> {:?} at frame {}", post.layout, game.frame);
+                        backend.set_layout(post.layout);
+                    }
+                }
+                let want_smooth = self.settings.frame_interpolation
+                    && self.settings.fps_limit != FpsLimit::Fps30
+                    && pre.res_battle
+                    && game.kiu.out_of_play <= 2
+                    && !post.on_pause
+                    && post.layout == zakuro_gpu::ScreenLayout::TopOnly;
+                if game.system.gpu.interpolates() != want_smooth {
+                    game.system.set_interpolation(want_smooth);
+                }
+                game.system.set_interpolation_replay(want_smooth && self.settings.fps_limit.is_high_fps());
+            }
+            game.count_frame();
+            let sound = game.system.take_audio();
+            // fast forward plays no sound, there is too much of it too soon
+            if let (Some(audio), false) = (&self.audio, self.fast_forwarding) {
+                audio.push(&sound);
+            }
+            outcome
         };
-        self.keyboard.frame_done();
-        game.frame += 1;
-        if let Some(recorder) = &mut game.recorder {
-            recorder.record(input);
+
+        if post_paused && self.keyboard.aiming() {
+            self.set_mouse_aim(None);
         }
-        game.system.set_input(input);
-        // mouse look on foot, for a game override to take, see input::MOUSE_LOOK
-        self.keyboard.feed_mailbox(&mut game.system.memory.host_mailbox);
-        let interpreted =|system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
-        let before = interpreted(&game.system);
-        let faults = warm::page_faults();
-        let started = Instant::now();
-        let outcome = game.system.run_frame();
-        // a frame far over its 16.7 ms is a hitch the player feels; the log
-        // around it says what the game was doing
-        let took = started.elapsed();
-        let gpu = zakuro_gpu::stats::take();
-        // and the whole time since the last frame, showing it included, which
-        // catches a stall outside the emulation too; a pause or the menu is no hitch
-        let since = self.last_emulated.replace(started).map(|last| started - last).unwrap_or_default();
-        let menu = self.paused || self.menus.menu_open;
-        if !menu && (took.as_millis() >= 50 || since.as_millis() >= 100) {
-            log::warn!(
-                "hitch: frame {} took {:.0} ms, {:.0} ms since the last, {} instructions interpreted,                  {} draws in {:.0} ms: vertices {:.0} ms, textures {:.0} ms, waiting for the GPU {:.0} ms;                  recompiled code {:.0} ms, services {:.0} ms, frame end {:.0} ms, sound {:.0} ms,                  {} syncs with the GPU in {:.0} ms, {} pages brought in",
-                game.frame,
-                took.as_secs_f64() * 1000.0,
-                since.as_secs_f64() * 1000.0,
-                interpreted(&game.system) - before,
-                gpu.draws,
-                gpu.drawing,
-                gpu.shading,
-                gpu.textures,
-                gpu.waiting,
-                gpu.recompiled,
-                gpu.services,
-                gpu.frame_end,
-                gpu.audio,
-                gpu.syncs,
-                gpu.sync,
-                warm::page_faults() - faults
-            );
-        }
-        game.count_frame();
-        let sound = game.system.take_audio();
-        // fast forward plays no sound, there is too much of it too soon
-        if let (Some(audio), false) = (&self.audio, self.fast_forwarding) {
-            audio.push(&sound);
-        }
+
         match outcome {
             FrameOutcome::Completed => {}
             FrameOutcome::Exited => {
@@ -1553,13 +3605,15 @@ impl App {
             }
             FrameOutcome::Faulted => {
                 log::error!("the title stopped on a fault");
-                let errors = game.system.fatal_errors.join("; ");
-                if !errors.is_empty() {
-                    log::error!("{errors}");
+                if let Some(game) = &self.game {
+                    let errors = game.system.fatal_errors.join("; ");
+                    if !errors.is_empty() {
+                        log::error!("{errors}");
+                    }
+                    let message = format!("The game stopped on a fault. {errors}");
+                    self.menus.report = Some((message.clone(), report::text(&game.name, &game.system)));
+                    self.menus.message = Some(message);
                 }
-                let message = format!("The game stopped on a fault. {errors}");
-                self.menus.report = Some((message.clone(), report::text(&game.name, &game.system)));
-                self.menus.message = Some(message);
                 self.back_to_library();
             }
         }
@@ -1723,6 +3777,7 @@ impl App {
         match loaded {
             Ok(()) => {
                 log::info!("loaded the state from {}", path.display());
+                game.kiu.on_state_loaded();
                 self.menus.toast = Some((format!("Loaded slot {slot}"), Instant::now()));
                 self.menus.menu_open = false;
                 if let Some(audio) = &self.audio {
@@ -1758,9 +3813,11 @@ impl App {
             .flatten()
             .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
             .map(ago);
+        let screens = self.screens();
         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
         let show_fps = self.settings.show_fps;
-        let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
+        let display_fps = if self.shown_fps > 0.0 { self.shown_fps } else { self.game.as_ref().map_or(0.0, |g| g.fps) };
+        let game = self.game.as_ref().map(|game| (game.name.clone(), display_fps, game.system.recompiled.is_some()));
         let fast = self.fast_forwarding;
         let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
         let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
@@ -1777,7 +3834,6 @@ impl App {
         });
         // where the controls can go, the window's pixels no screen covers, while
         // a game runs without the 3D, which places the screens otherwise
-        let screens = self.layout.screens_in(self.game.as_ref().is_some_and(|game| game.out_of_play <= IN_PLAY_QUIET));
         let free = (menus::CONTROLS_HINT_ENABLED && self.game.is_some() && self.settings.show_controls &&self.settings.stereo == settings::Stereo3d::Off)
             .then(|| {
                 let size = window.inner_size();
@@ -1792,6 +3848,16 @@ impl App {
             None => "1",
         };
         let warming = self.game.as_ref().and(warm::progress());
+        let compile_status = match &self.kiu_launcher {
+            KiuLauncher::Compiling(job) => Some(job.ui_status()),
+            _ => None,
+        };
+        let (kiu_notice, kiu_hovered) = match &self.kiu_launcher {
+            KiuLauncher::NeedsRom { notice, hovered_file } => (notice.as_ref(), *hovered_file),
+            _ => (None, false),
+        };
+        let kiu_mode = self.kiu_mode;
+        let pad_snapshot = self.gamepads.snapshot();
         let (menus, library, settings, jobs) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs);
         let mut actions = Vec::new();
         let overlay = gui.frame(window, |ui| {
@@ -1819,9 +3885,23 @@ impl App {
                 Some((name, fps, recompiled)) => {
                     actions.extend(menus.game(ui, name, show_fps.then_some(*fps), *recompiled, fast, jobs, saved.as_deref()))
                 }
+                None if kiu_mode => {
+                    let stage = match &compile_status {
+                        Some((stage, fraction, detail)) => menus::KiuSetupStage::Compiling {
+                            stage,
+                            fraction: *fraction,
+                            detail,
+                        },
+                        None => menus::KiuSetupStage::NeedsRom {
+                            notice: kiu_notice,
+                            hovered_file: kiu_hovered,
+                        },
+                    };
+                    actions.extend(menus.kiu_setup(ui, &stage));
+                }
                 None => actions.extend(menus.library(ui, library, settings, jobs)),
             }
-            actions.extend(menus.options(ui.ctx(), settings));
+            actions.extend(menus.options(ui.ctx(), settings, Some(&pad_snapshot)));
             actions.extend(menus.settings(ui.ctx(), settings));
             if menus.multiplayer_open {
                 actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));
@@ -1842,17 +3922,27 @@ impl App {
         overlay
     }
 
-    fn present(&mut self, event_loop: &ActiveEventLoop) {
+    fn present(&mut self, event_loop: &ActiveEventLoop, high_fps_replay: bool) {
         let overlay = self.interface(event_loop);
         let blank = |screen: Screen| ((std::sync::Arc::new(Vec::new()), screen.width(), screen.height()), None);
         // the right eye's picture only while the 3D shows
         let stereo = self.settings.stereo != settings::Stereo3d::Off;
+        let replay_start = self.replay_start;
         let (top, bottom, right) = match &mut self.game {
-            Some(game) => (
-                shown(&mut game.system, Screen::Top),
-                shown(&mut game.system, Screen::Bottom),
-                stereo.then(|| shown_right(&mut game.system)).flatten(),
-            ),
+            Some(game) => {
+                if high_fps_replay && game.system.replay_ready() {
+                    let span = (FRAME_TIME * 2).as_secs_f32();
+                    let t = (Instant::now().saturating_duration_since(replay_start).as_secs_f32() / span).clamp(0.0, 1.0);
+                    game.system.prepare_replay(t);
+                } else {
+                    game.system.clear_replay_showing();
+                }
+                (
+                    shown(&mut game.system, Screen::Top),
+                    shown(&mut game.system, Screen::Bottom),
+                    stereo.then(|| shown_right(&mut game.system)).flatten(),
+                )
+            }
             None => (blank(Screen::Top), blank(Screen::Bottom), None),
         };
         let right = right.unwrap_or_else(|| blank(Screen::Top));
@@ -2000,5 +4090,208 @@ mod tests {
         assert_eq!(leave(true, true, land, true), Away { paused: false, aim: land }, "a pause of the player's own stays theirs");
         assert_eq!(leave(true, false, land, false), Away { paused: true, aim: None }, "no mouse taken back");
         assert_eq!(leave(true, false, None, true), Away { paused: true, aim: None }, "no aim to take back");
+    }
+
+    #[test]
+    fn kiu_cache_path_uses_format_version_program_id_and_text_hash() {
+        let dir = Path::new("/tmp/zakuro-data");
+        let path = kiu_cache_path(Some(dir), 0x0004_0000_0003_0100, 0xD6E0_28C6_175A_2B07);
+        assert_eq!(
+            path,
+            PathBuf::from(format!(
+                "/tmp/zakuro-data/cache/aot_v{}_{}_0004000000030100_D6E028C6175A2B07.aot",
+                zakuro_core::zakuro_aot::FORMAT_VERSION,
+                std::env::consts::ARCH,
+            ))
+        );
+    }
+
+    #[test]
+    fn kiu_aot_cache_save_and_load_roundtrips_and_rejects_mismatch() {
+        let dir = std::env::temp_dir().join(format!("zakuro-kiu-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let program_id = kiu_common::KIU_USA_PROGRAM_ID;
+        let text_hash = kiu_common::KIU_USA_TEXT_HASH;
+        let cache_path = kiu_cache_path(Some(&dir), program_id, text_hash);
+
+        let image = zakuro_core::zakuro_aot::AotImage {
+            program_id,
+            text_hash,
+            enter_offset: 0,
+            code: vec![0xC3; 16],
+            entries: vec![(0x0010_0000, 0)],
+            origins: zakuro_core::zakuro_aot::discover::OriginData {
+                owners: vec![u32::MAX],
+                ..Default::default()
+            },
+        };
+        save_kiu_aot_cache(&cache_path, &image).unwrap();
+        assert!(cache_path.is_file());
+        assert!(!cache_path.with_extension("aot.tmp").exists());
+
+        let loaded = load_kiu_aot_cache(&cache_path, program_id, text_hash);
+        assert!(loaded.is_some());
+
+        // Header mismatch removes stale file and returns None.
+        assert!(load_kiu_aot_cache(&cache_path, program_id, text_hash ^ 1).is_none());
+        assert!(!cache_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kiu_rom_import_copies_atomically_updates_progress_and_cleans_stale_ext() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let dir = std::env::temp_dir().join(format!("zakuro-kiu-import-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_dir = dir.join("data");
+        let src_dir = dir.join("downloads");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        assert_eq!(
+            kiu_imported_rom_path(&data_dir, Path::new("/any/KIU.3DS")),
+            data_dir.join("game").join("kid_icarus_uprising.3ds")
+        );
+        assert_eq!(
+            kiu_imported_rom_path(&data_dir, Path::new("/any/KIU.unknown")),
+            data_dir.join("game").join("kid_icarus_uprising.cci")
+        );
+        assert!(find_imported_kiu_rom(&data_dir).is_none());
+
+        let src_cci = src_dir.join("kiu_usa.cci");
+        let payload_cci: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src_cci, &payload_cci).unwrap();
+
+        let progress = KiuCompileProgress {
+            copy_done: std::sync::atomic::AtomicU64::new(0),
+            copy_total: std::sync::atomic::AtomicU64::new(0),
+            importing: std::sync::atomic::AtomicBool::new(false),
+            done: std::sync::atomic::AtomicUsize::new(0),
+            total: std::sync::atomic::AtomicUsize::new(0),
+            stage: std::sync::atomic::AtomicU8::new(KIU_STAGE_IMPORTING),
+        };
+        let imported = import_kiu_rom(&src_cci, &data_dir, Some(&progress)).unwrap();
+        assert_eq!(imported, data_dir.join("game").join("kid_icarus_uprising.cci"));
+        assert_eq!(std::fs::read(&imported).unwrap(), payload_cci);
+        assert!(!imported.with_extension("cci.tmp").exists());
+        assert!(progress.importing.load(Relaxed));
+        assert_eq!(progress.copy_total.load(Relaxed), payload_cci.len() as u64);
+        assert_eq!(progress.copy_done.load(Relaxed), payload_cci.len() as u64);
+        assert_eq!(find_imported_kiu_rom(&data_dir), Some(imported.clone()));
+
+        // Deleting the original file leaves the imported copy intact.
+        std::fs::remove_file(&src_cci).unwrap();
+        assert_eq!(std::fs::read(&imported).unwrap(), payload_cci);
+
+        // Re-importing the already-imported file is a fast no-op.
+        let same = import_kiu_rom(&imported, &data_dir, None).unwrap();
+        assert_eq!(same, imported);
+
+        // Importing a replacement dump with a different extension replaces the old copy cleanly.
+        let src_3ds = src_dir.join("kiu_rev1.3ds");
+        let payload_3ds = vec![0xA5u8; 4096];
+        std::fs::write(&src_3ds, &payload_3ds).unwrap();
+        let imported_3ds = import_kiu_rom(&src_3ds, &data_dir, None).unwrap();
+        assert_eq!(imported_3ds, data_dir.join("game").join("kid_icarus_uprising.3ds"));
+        assert_eq!(std::fs::read(&imported_3ds).unwrap(), payload_3ds);
+        assert!(!imported.exists(), "stale previous extension copy should be removed");
+        assert_eq!(find_imported_kiu_rom(&data_dir), Some(imported_3ds));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hardware_kiu_defaults_scale_by_gpu_tier_and_display() {
+        use zakuro_gpu::{GpuProfile, GpuTier};
+
+        // High-VRAM discrete GPU on 4K monitor -> 9x (2160p), 16x AF, 60fps interp, 6x window.
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into() },
+            Some(2160),
+            Some(2160),
+        );
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (9, 6, 16, true));
+
+        // High-VRAM discrete GPU on 1440p monitor -> 6x (1440p), 4x window, 16x AF, 60fps interp.
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into() },
+            Some(1440),
+            Some(1440),
+        );
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (6, 4, 16, true));
+
+        // High-VRAM discrete GPU on 1080p monitor -> 5x (1200p), 3x window, 16x AF, 60fps interp.
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into() },
+            Some(1080),
+            Some(1080),
+        );
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (5, 3, 16, true));
+
+        // Entry-level 2 GiB discrete GPU on 1440p monitor -> capped at 4x, 8x AF.
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 2048, max_anisotropy: 16, name: "GT 1030".into() },
+            Some(1440),
+            Some(1440),
+        );
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
+
+        // Apple Silicon M-series Pro/Max/Ultra unified memory (>=8 GiB integrated) on Retina display -> 6x, 16x AF, 60fps interp.
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M2 Pro".into() },
+            Some(1800),
+            Some(900),
+        );
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (6, 3, 16, true));
+
+        // Base Apple M1/M2 (7-10 GPU cores over MoltenVK) -> 4x (960p), 8x AF, 60fps interp.
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 8192, max_anisotropy: 16, name: "Apple M1".into() },
+            Some(1600),
+            Some(800),
+        );
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
+
+        // Integrated GPU (e.g. Steam Deck 800p / Ryzen iGPU) -> 3x (720p), 8x AF, interp on.
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 1024, max_anisotropy: 16, name: "RADV VANGOGH".into() },
+            Some(800),
+            Some(800),
+        );
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
+
+        // Low-VRAM integrated GPU (<512 MiB) -> 3x, interp off.
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 256, max_anisotropy: 4, name: "Intel UHD".into() },
+            Some(1080),
+            Some(1080),
+        );
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 4, false));
+
+        // Software / OpenGL fallback -> conservative 2x (480p), 1x AF, interp off.
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Software, device_local_mb: 0, max_anisotropy: 1, name: "llvmpipe".into() },
+            Some(1080),
+            Some(1080),
+        );
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (2, 1, false));
     }
 }

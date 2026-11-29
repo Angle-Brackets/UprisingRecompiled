@@ -48,6 +48,39 @@ use crate::shader::{ShaderUnit, Vec4, FLOAT_UNIFORMS};
 /// the vertex shader's float uniforms at a draw.
 pub(crate) type Uniforms = [Vec4; FLOAT_UNIFORMS];
 
+/// sparse linear interpolation delta for a moving draw's vertex float uniforms.
+/// each entry stores `(uniform_index, before_vec4, delta_vec4)` where
+/// `delta = now - before` for moving components and `before = now, delta = 0.0`
+/// for stationary or stepped components in that vector.
+#[derive(Clone, Debug)]
+pub(crate) struct UniformDelta {
+    pub(crate) entries: Vec<(u8, Vec4, Vec4)>,
+}
+
+impl UniformDelta {
+    /// writes the interpolated float uniforms at `t` (`0.0..=1.0`) directly into
+    /// the leading `FLOAT_UNIFORMS * 4` words of a staged vertex shading block
+    /// initialized from `now`.
+    pub(crate) fn apply_words(&self, words: &mut [u32], t: f32) {
+        for &(uniform, before, delta) in &self.entries {
+            let base = uniform as usize * 4;
+            if base + 4 <= words.len() {
+                for i in 0..4 {
+                    words[base + i] = (before[i] + delta[i] * t).to_bits();
+                }
+            }
+        }
+    }
+
+    /// evaluates `now` interpolated at `t` (`0.0..=1.0`) into `out`.
+    pub(crate) fn evaluate(&self, now: &Uniforms, out: &mut Uniforms, t: f32) {
+        *out = *now;
+        for &(uniform, before, delta) in &self.entries {
+            out[uniform as usize] = std::array::from_fn(|i| before[i] + delta[i] * t);
+        }
+    }
+}
+
 /// how much a component's move from one frame to the next may differ from
 /// its move the frame before, before the draw counts as a different one, a
 /// jump rather than a move, which is drawn as it is. a model in the distance
@@ -175,6 +208,22 @@ impl Interpolation {
     /// match. a draw through a geometry shader is left as it is. give the
     /// uniforms back once drawn with.
     pub(crate) fn draw(&mut self, registers: &[u32], vertex: &ShaderUnit, geometry: Option<&ShaderUnit>, between: bool) -> Option<Box<Uniforms>> {
+        let delta = self.draw_delta(registers, vertex, geometry, between)?;
+        let mut out = self.spare.take().unwrap_or_else(|| Box::new([[0.0; 4]; FLOAT_UNIFORMS]));
+        delta.evaluate(&vertex.float_uniforms, &mut out, 0.5);
+        Some(out)
+    }
+
+    /// matches a draw against the previous frame and returns a sparse linear
+    /// uniform delta usable at any `t` in `0.0..=1.0`, or `None` if stationary,
+    /// unmatched, geometry-shaded, or jumped.
+    pub(crate) fn draw_delta(
+        &mut self,
+        registers: &[u32],
+        vertex: &ShaderUnit,
+        geometry: Option<&ShaderUnit>,
+        between: bool,
+    ) -> Option<UniformDelta> {
         self.draws += 1;
         let key = key(registers, vertex, geometry);
         let now_drawn = self.now.entry(key).or_default();
@@ -225,8 +274,7 @@ impl Interpolation {
         if !bits().any(|uniform| changes(uniform, &before[uniform], &now[uniform])) {
             return None;
         }
-        let mut between = self.spare.take().unwrap_or_else(|| Box::new([[0.0; 4]; FLOAT_UNIFORMS]));
-        *between = *now;
+        let mut entries = Vec::new();
         let mut jumped = false;
         // a component jumps when its move differs from its move the frame
         // before by more than JUMP says. NaN and infinity compare false,
@@ -235,10 +283,12 @@ impl Interpolation {
             let change = (now - before - moved_before).abs();
             !(change <= JUMP || change <= JUMP_PART * before.abs().max(now.abs()))
         };
-        let mut lerped = false;
         for uniform in bits() {
-            let (out, before, now, moved_before) = (&mut between[uniform], &before[uniform], &now[uniform], &moved_before[uniform]);
+            let (before, now, moved_before) = (&before[uniform], &now[uniform], &moved_before[uniform]);
             let moving: [bool; 4] = std::array::from_fn(|i| moves(uniform, before[i], now[i]));
+            if !moving.contains(&true) {
+                continue;
+            }
             let jumping: [bool; 4] = std::array::from_fn(|i| moving[i] && jumps(before[i], now[i], moved_before[i]));
             if jumping.contains(&true) {
                 // one the coordinates may read too is as the frame has it,
@@ -248,16 +298,11 @@ impl Interpolation {
                     jumped = true;
                     break;
                 }
-                *out = *now;
                 continue;
             }
-            *out = std::array::from_fn(|i| if moving[i] { before[i] + (now[i] - before[i]) * 0.5 } else { now[i] });
-            lerped |= moving.contains(&true);
-        }
-        if !jumped && !lerped {
-            // what moved jumped, and is as the frame has it
-            self.spare = Some(between);
-            return None;
+            let base: Vec4 = std::array::from_fn(|i| if moving[i] { before[i] } else { now[i] });
+            let delta: Vec4 = std::array::from_fn(|i| if moving[i] { now[i] - before[i] } else { 0.0 });
+            entries.push((uniform as u8, base, delta));
         }
         if jumped {
             match restless {
@@ -265,11 +310,14 @@ impl Interpolation {
                 _ => self.jumping += 1,
             }
             *still_restless = RESTLESS;
-            self.spare = Some(between);
+            return None;
+        }
+        if entries.is_empty() {
+            // what moved jumped (shared only), and is as the frame has it
             return None;
         }
         self.moved += 1;
-        Some(between)
+        Some(UniformDelta { entries })
     }
 
     /// takes back the uniforms draw gave.
@@ -615,5 +663,25 @@ mod tests {
         interpolation.frame_done();
         let between = interpolation.draw(&registers, &at(0.4), None, true).expect("a move");
         assert!((between[20][3] - 0.35).abs() < 1e-6);
+    }
+
+    #[test]
+    fn draw_delta_evaluates_smoothly_at_arbitrary_t() {
+        let mut interpolation = Interpolation::default();
+        assert!(interpolation.draw_delta(&registers(3), &unit(1.0), None, true).is_none());
+        interpolation.frame_done();
+        let now_unit = unit(1.4);
+        let delta = interpolation.draw_delta(&registers(3), &now_unit, None, true).expect("moved");
+
+        let mut words: Vec<u32> = now_unit.float_uniforms.as_flattened().iter().map(|v| v.to_bits()).collect();
+        for (t, expected) in [(0.0f32, 1.0), (0.25, 1.1), (0.5, 1.2), (0.75, 1.3), (1.0, 1.4)] {
+            let mut w = words.clone();
+            delta.apply_words(&mut w, t);
+            let actual = f32::from_bits(w[3]);
+            assert!((actual - expected).abs() < 1e-5, "at t={t}: got {actual}, expected {expected}");
+            // Stationary uniform stays untouched.
+            assert_eq!(f32::from_bits(w[7]), 2.0);
+        }
+        words.clear();
     }
 }

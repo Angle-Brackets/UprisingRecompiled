@@ -11,7 +11,7 @@ use zakuro_core::services::keyboard::Request;
 use crate::library::{Library, ICON_SIZE};
 use crate::recompile::{Job, Stage};
 use crate::gamepad::button_name;
-use crate::settings::{CameraSource, Filter, Keys, Language, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape};
+use crate::settings::{CameraSource, Filter, FpsLimit, Keys, Language, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape};
 
 /// what the user asked for.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +45,28 @@ pub enum Action {
     Reset,
     Library,
     Fullscreen,
+    /// select a Kid Icarus: Uprising ROM from the first-launch setup UI.
+    SelectKiuRom,
+    /// pick a different Kid Icarus: Uprising ROM from the KIU-first pause menu.
+    ChangeRom,
+    /// rebuild the native AOT code cache for the active Kid Icarus: Uprising ROM.
+    RebuildAotCache,
+    /// import one or more decrypted 3DS .SAV files into KIU's live save archive.
+    ImportSaveFiles,
+    /// import a decrypted 3DS save folder (Checkpoint / JKSM / Citra / Azahar).
+    ImportSaveFolder,
+    /// export KIU's live save files to a chosen folder.
+    ExportSave,
+    /// open KIU's live save folder in the OS file manager.
+    OpenSaveFolder,
+    /// check GitHub Releases for a newer desktop build.
+    CheckForUpdates,
+    /// download & install the available desktop build update.
+    InstallUpdate,
+    /// relaunch the app to apply a freshly installed desktop update.
+    RestartToUpdate,
+    /// recalibrate the connected PC controller's gyro zero-drift bias.
+    CalibrateGyro,
     /// copy what a report on the game wants.
     CopyReport,
     Quit,
@@ -62,8 +84,51 @@ pub enum Action {
     CheatsFolder,
 }
 
+/// Category tabs for the unified Kid Icarus parchment settings page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Graphics,
+    AudioWindow,
+    Controls,
+    Controller,
+    System,
+}
+
+impl SettingsTab {
+    pub const ALL: [SettingsTab; 5] = [
+        SettingsTab::Graphics,
+        SettingsTab::AudioWindow,
+        SettingsTab::Controls,
+        SettingsTab::Controller,
+        SettingsTab::System,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsTab::Graphics => "Graphics",
+            SettingsTab::AudioWindow => "Audio & Window",
+            SettingsTab::Controls => "Controls",
+            SettingsTab::Controller => "Controller",
+            SettingsTab::System => "System",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&t| t == self).unwrap_or(0)
+    }
+}
+
 #[derive(Default)]
 pub struct Menus {
+    /// true when running in KIU-first PC launcher mode (`uprising-recompiled`).
+    pub kiu_mode: bool,
+    /// transient status banner shown under 3DS Save Data in Settings -> System `(is_error, msg)`.
+    pub save_notice: Option<(bool, String)>,
+    /// true while a native OS file/folder picker is open in the background.
+    pub dialog_open: bool,
+    /// live snapshot of the desktop GitHub Releases auto-updater state.
+    pub update_state: crate::updater::UpdateState,
     /// the menu over a running game.
     pub menu_open: bool,
     /// the cheats window, and the cheat being written in it.
@@ -73,6 +138,14 @@ pub struct Menus {
     pub settings_open: bool,
     /// Kid Icarus' own options, over the menu of the running game.
     pub options_open: bool,
+    /// Active tab in the unified parchment settings page.
+    pub settings_tab: SettingsTab,
+    /// Page navigation animation progress: 0.0 = Setup/Pause, 1.0 = Settings page.
+    pub(crate) settings_anim: f32,
+    settings_anim_time: Option<f64>,
+    /// Tab switch animation progress (0.0 -> 1.0) and direction (-1.0 or +1.0).
+    pub(crate) tab_anim: f32,
+    pub(crate) tab_dir: f32,
     /// the binding waiting for a key, by its place in Keys::all_mut.
     pub rebinding: Option<usize>,
     /// the controller binding waiting for a button, by its place in
@@ -201,7 +274,356 @@ fn cover(area: Vec2, picture: [usize; 2]) -> egui::Rect {
     }
 }
 
+/// Current state of the KIU-first PC setup / AOT compilation screen.
+pub enum KiuSetupStage<'a> {
+    NeedsRom {
+        notice: Option<&'a kiu_common::RomNotice>,
+        hovered_file: bool,
+    },
+    Compiling {
+        stage: &'a str,
+        fraction: f32,
+        detail: &'a str,
+    },
+}
+
+fn setup_parchment_visuals(visuals: &mut egui::Visuals) {
+    visuals.override_text_color = Some(INK);
+    visuals.extreme_bg_color = Color32::WHITE;
+    visuals.selection.bg_fill = RED;
+    visuals.selection.stroke = egui::Stroke::new(1.0, Color32::WHITE);
+    let widgets = &mut visuals.widgets;
+    for (widget, edge) in [
+        (&mut widgets.inactive, INK),
+        (&mut widgets.hovered, RED),
+        (&mut widgets.active, RED),
+        (&mut widgets.open, RED),
+    ] {
+        widget.bg_fill = Color32::WHITE;
+        widget.weak_bg_fill = Color32::WHITE;
+        widget.bg_stroke = egui::Stroke::new(1.2, edge);
+        widget.fg_stroke = egui::Stroke::new(1.5, INK);
+    }
+    widgets.hovered.weak_bg_fill = PAPER_LINE;
+}
+
+pub(crate) fn smootherstep(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+}
+
+pub(crate) fn parchment_frame(margin: i8, alpha: f32) -> egui::Frame {
+    let a = alpha.clamp(0.0, 1.0);
+    egui::Frame::new()
+        .fill(PAPER.gamma_multiply(a))
+        .stroke(egui::Stroke::new(1.5, INK.gamma_multiply(a)))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::same(margin))
+        .shadow(egui::Shadow {
+            offset: [3, 4],
+            blur: 0,
+            spread: 0,
+            color: SHADOW.gamma_multiply(a),
+        })
+}
+
+pub(crate) fn parchment_button(ui: &mut egui::Ui, label: &str, size: Vec2, primary: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let active = response.is_pointer_button_down_on();
+        let round = egui::CornerRadius::same(6);
+        let painter = ui.painter();
+
+        // Subtle parchment drop shadow matching the game's pill buttons; presses down on click.
+        let press_y = if active { 1.5 } else { 0.0 };
+        let btn_rect = rect.translate(Vec2::new(0.0, press_y));
+        if !active {
+            painter.rect_filled(
+                rect.translate(Vec2::new(0.0, 2.5)),
+                round,
+                if primary { Color32::from_rgb(138, 22, 24) } else { PAPER_SHADOW },
+            );
+        }
+
+        let (fill, stroke, text_color) = if primary {
+            let fill = if active {
+                Color32::from_rgb(184, 24, 28)
+            } else if hovered {
+                Color32::from_rgb(236, 46, 48)
+            } else {
+                RED
+            };
+            let stroke = if hovered || active {
+                egui::Stroke::new(2.0, ORANGE)
+            } else {
+                egui::Stroke::new(1.5, INK)
+            };
+            (fill, stroke, Color32::WHITE)
+        } else {
+            let fill = if active {
+                PAPER_SHADOW
+            } else if hovered {
+                PAPER_LINE
+            } else {
+                Color32::from_rgb(252, 248, 240)
+            };
+            let stroke = if hovered || active {
+                egui::Stroke::new(1.6, RED)
+            } else {
+                egui::Stroke::new(1.4, INK)
+            };
+            (fill, stroke, INK)
+        };
+
+        painter.rect_filled(btn_rect, round, fill);
+        painter.rect_stroke(btn_rect, round, stroke, egui::StrokeKind::Inside);
+
+        let galley = painter.layout_no_wrap(
+            label.to_owned(),
+            egui::FontId::proportional(if primary { 14.0 } else { 13.5 }),
+            text_color,
+        );
+        let text_pos = btn_rect.center() - galley.size() / 2.0;
+        painter.galley(text_pos, galley.clone(), text_color);
+        if primary {
+            // Slight ink boldness matching `heavy_title`.
+            painter.galley(text_pos + Vec2::new(0.5, 0.0), galley, text_color);
+        }
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 impl Menus {
+    /// Whether the unified Kid Icarus parchment settings page is open (or requested).
+    pub(crate) fn parchment_settings_target(&self) -> bool {
+        self.options_open || (self.kiu_mode && self.settings_open)
+    }
+
+    /// Advances the page-navigation and tab-switch animations once per frame and returns
+    /// the eased page progress `0.0` (setup/pause) .. `1.0` (settings page).
+    pub(crate) fn step_settings_anim(&mut self, ctx: &egui::Context) -> f32 {
+        const PAGE_SECS: f32 = 0.28;
+        const TAB_SECS: f32 = 0.16;
+        let target = if self.parchment_settings_target() { 1.0 } else { 0.0 };
+        let now = ctx.input(|i| i.time);
+        match self.settings_anim_time {
+            None => {
+                // First frame: settle directly onto the initial state so tests / initial opens don't lag.
+                self.settings_anim = target;
+                self.tab_anim = 1.0;
+                self.settings_anim_time = Some(now);
+            }
+            Some(prev) => {
+                let dt = (now - prev).clamp(0.0, 0.05) as f32;
+                if dt > 0.0 {
+                    self.settings_anim_time = Some(now);
+                    if (self.settings_anim - target).abs() > 1e-4 {
+                        let step = dt / PAGE_SECS;
+                        if target > self.settings_anim {
+                            self.settings_anim = (self.settings_anim + step).min(target);
+                        } else {
+                            self.settings_anim = (self.settings_anim - step).max(target);
+                        }
+                    } else {
+                        self.settings_anim = target;
+                    }
+                    if self.tab_anim < 1.0 {
+                        self.tab_anim = (self.tab_anim + dt / TAB_SECS).min(1.0);
+                    }
+                }
+            }
+        }
+        if (self.settings_anim - target).abs() > 1e-4 || self.tab_anim < 1.0 {
+            ctx.request_repaint();
+        }
+        smootherstep(self.settings_anim)
+    }
+
+    /// Centered KIU-first setup and AOT cache builder UI (replaces generic ROM library).
+    pub fn kiu_setup(&mut self, ui: &mut egui::Ui, stage: &KiuSetupStage<'_>) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let ctx = ui.ctx().clone();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Color32::from_rgb(18, 16, 22)))
+            .show(ui, |_ui| {});
+
+        let eased = self.step_settings_anim(&ctx);
+        let setup_vis = (1.0 - eased * 2.0).clamp(0.0, 1.0);
+        if setup_vis <= 0.01 {
+            return actions;
+        }
+
+        let screen = ctx.content_rect();
+        let margin = 16.0_f32;
+        let width = (screen.width() - margin * 2.0).clamp(280.0, 560.0);
+        let max_inner_height = (screen.height() - margin * 2.0 - 40.0).max(180.0);
+        let slide = (screen.width() * 0.24).clamp(120.0, 300.0);
+        let offset_x = -slide * eased;
+        let frame = parchment_frame(20, setup_vis);
+
+        egui::Window::new("Kid Icarus: Uprising Recompiled Setup")
+            .id(egui::Id::new("kiu setup"))
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .interactable(setup_vis >= 0.95)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::new(offset_x, 0.0))
+            .frame(frame)
+            .min_width(width)
+            .max_width(width)
+            .show(&ctx, |ui| {
+                ui.multiply_opacity(setup_vis);
+                setup_parchment_visuals(ui.visuals_mut());
+                egui::ScrollArea::vertical()
+                    .max_height(max_inner_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let (title_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), egui::Sense::hover());
+                        heavy_title(ui.painter(), "KID ICARUS: UPRISING", title_rect.center().x, title_rect.min.y, 1.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new("Kid Icarus: Uprising Recompiled Setup").strong().size(15.0).color(INK));
+                        });
+                        ui.add_space(12.0);
+
+                        match stage {
+                            KiuSetupStage::NeedsRom { notice, hovered_file } => {
+                                ui.label(
+                                    RichText::new(
+                                        "Provide a decrypted USA copy of Kid Icarus: Uprising (.3ds, .cci, or .cia) to import and launch.",
+                                    )
+                                    .color(INK),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Drag and drop your ROM onto this window or choose a file below. It will be copied into app data once so you don't need to keep the original file around.",
+                                    )
+                                    .color(Color32::from_rgb(76, 68, 62)),
+                                );
+                                ui.add_space(14.0);
+
+                                if let Some(notice) = notice {
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgb(252, 232, 232))
+                                        .stroke(egui::Stroke::new(1.5, RED))
+                                        .corner_radius(6)
+                                        .inner_margin(egui::Margin::same(10))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(RichText::new(&notice.heading).strong().size(14.0).color(RED));
+                                            ui.add_space(4.0);
+                                            for paragraph in &notice.paragraphs {
+                                                if paragraph.is_empty() {
+                                                    ui.add_space(4.0);
+                                                } else {
+                                                    ui.label(RichText::new(paragraph).color(INK));
+                                                }
+                                            }
+                                        });
+                                    ui.add_space(12.0);
+                                }
+
+                                if *hovered_file {
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgb(232, 244, 255))
+                                        .stroke(egui::Stroke::new(1.5, BLUE))
+                                        .corner_radius(6)
+                                        .inner_margin(egui::Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.vertical_centered(|ui| {
+                                                ui.label(RichText::new("Drop ROM file to import and launch").strong().color(INK));
+                                            });
+                                        });
+                                    ui.add_space(12.0);
+                                }
+
+                                let btn_width = ui.available_width().min(390.0);
+                                let lead = ((ui.available_width() - btn_width) * 0.5).max(0.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(lead);
+                                    if parchment_button(
+                                        ui,
+                                        "Select Decrypted USA ROM (.3ds / .cci / .cia)...",
+                                        Vec2::new(btn_width, 38.0),
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(Action::SelectKiuRom);
+                                    }
+                                });
+
+                                ui.add_space(18.0);
+                                // Subtle parchment rule separating primary setup from bottom actions.
+                                let (rule_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), egui::Sense::hover());
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(rule_rect.min.x + 12.0, rule_rect.center().y),
+                                        egui::pos2(rule_rect.max.x - 12.0, rule_rect.center().y),
+                                    ],
+                                    egui::Stroke::new(1.0, PAPER_SHADOW),
+                                );
+                                ui.add_space(12.0);
+
+                                let sub_width = 128.0_f32;
+                                let gap = 14.0_f32;
+                                let row_width = sub_width * 2.0 + gap;
+                                let row_lead = ((ui.available_width() - row_width) * 0.5).max(0.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.add_space(row_lead);
+                                    if parchment_button(ui, "Settings", Vec2::new(sub_width, 32.0), false).clicked() {
+                                        self.settings_open = true;
+                                    }
+                                    ui.add_space(gap);
+                                    if parchment_button(ui, "Quit", Vec2::new(sub_width, 32.0), false).clicked() {
+                                        actions.push(Action::Quit);
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+                            KiuSetupStage::Compiling { stage, fraction, detail } => {
+                                ui.label(RichText::new(*stage).strong().size(14.0).color(INK));
+                                ui.add_space(8.0);
+                                ui.add(
+                                    egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
+                                        .desired_width(ui.available_width())
+                                        .show_percentage()
+                                        .animate(true),
+                                );
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(*detail).color(INK));
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(
+                                        "This one-time setup compiles the native PC executable cache; future launches boot straight into the game.",
+                                    )
+                                    .small()
+                                    .color(Color32::from_rgb(76, 68, 62)),
+                                );
+                                ui.add_space(4.0);
+                                ctx.request_repaint();
+                            }
+                        }
+                    });
+
+                let edge = ui.min_rect().expand(20.0);
+                let painter = ui.painter().with_clip_rect(ctx.content_rect());
+                vine(&painter, edge.min + Vec2::new(7.0, 7.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), 36.0);
+                vine(
+                    &painter,
+                    egui::pos2(edge.max.x - 7.0, edge.min.y + 7.0),
+                    Vec2::new(-1.0, 0.0),
+                    Vec2::new(0.0, 1.0),
+                    36.0,
+                );
+            });
+
+        actions
+    }
+
     /// the library, filling the window.
     pub fn library(&mut self, ui: &mut egui::Ui, library: &Library, settings: &Settings, jobs: &[Job]) -> Vec<Action> {
         let mut actions = Vec::new();
@@ -404,8 +826,197 @@ impl Menus {
                 });
             });
         }
-        // the options take the menu's place while open
-        if !self.menu_open || self.options_open {
+        if !self.menu_open {
+            return actions;
+        }
+
+        if self.kiu_mode {
+            let eased = self.step_settings_anim(&ctx);
+            let pause_vis = (1.0 - eased * 2.0).clamp(0.0, 1.0);
+            if pause_vis <= 0.01 {
+                return actions;
+            }
+            let screen = ctx.content_rect();
+            let width = (screen.width() - 32.0).clamp(280.0, 390.0);
+            let slide = (screen.width() * 0.24).clamp(120.0, 300.0);
+            let offset_x = -slide * eased;
+            let frame = parchment_frame(18, pause_vis);
+
+            egui::Window::new("Paused")
+                .id(egui::Id::new("kiu paused"))
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .interactable(pause_vis >= 0.95)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::new(offset_x, 0.0))
+                .frame(frame)
+                .min_width(width)
+                .max_width(width)
+                .show(&ctx, |ui| {
+                    ui.multiply_opacity(pause_vis);
+                    setup_parchment_visuals(ui.visuals_mut());
+                    let inner_w = width - 36.0;
+                    ui.set_width(inner_w);
+
+                    let (title_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 42.0), egui::Sense::hover());
+                    heavy_title(ui.painter(), "PAUSED", title_rect.center().x, title_rect.min.y, 1.0);
+                    ui.vertical_centered(|ui| {
+                        let subtitle = if recompiled {
+                            format!("{name} · Native AOT")
+                        } else {
+                            format!("{name} · Interpreter")
+                        };
+                        ui.label(RichText::new(subtitle).small().color(Color32::from_rgb(84, 74, 66)));
+                    });
+                    ui.add_space(10.0);
+
+                    if parchment_button(ui, "Resume", Vec2::new(inner_w, 36.0), true).clicked() {
+                        actions.push(Action::Resume);
+                    }
+                    ui.add_space(10.0);
+
+                    let gap = 10.0_f32;
+                    let half = ((inner_w - gap) * 0.5).floor();
+                    let pair = |ui: &mut egui::Ui, a: &str, b: &str| -> (bool, bool) {
+                        let mut res = (false, false);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            res.0 = parchment_button(ui, a, Vec2::new(half, 30.0), false).clicked();
+                            ui.add_space(gap);
+                            res.1 = parchment_button(ui, b, Vec2::new(half, 30.0), false).clicked();
+                        });
+                        res
+                    };
+
+                    let (settings_clicked, fs_clicked) = pair(ui, "Settings", "Fullscreen");
+                    if settings_clicked {
+                        self.settings_open = true;
+                    }
+                    if fs_clicked {
+                        actions.push(Action::Fullscreen);
+                    }
+                    ui.add_space(8.0);
+
+                    // Compact parchment Save / Load State bar with slot selector.
+                    egui::Frame::new()
+                        .fill(PAPER_LINE)
+                        .stroke(egui::Stroke::new(1.0, PAPER_SHADOW))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut self.slot).range(1..=9).prefix("Slot "));
+                                ui.label(
+                                    RichText::new(saved.unwrap_or("Empty slot"))
+                                        .small()
+                                        .color(Color32::from_rgb(84, 74, 66)),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            let slot_half = ((ui.available_width() - 8.0) * 0.5).floor();
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                if parchment_button(ui, "Save State", Vec2::new(slot_half, 28.0), false)
+                                    .on_hover_text("F5 saves to this slot while playing.")
+                                    .clicked()
+                                {
+                                    actions.push(Action::SaveState);
+                                }
+                                ui.add_space(8.0);
+                                let load_enabled = saved.is_some();
+                                ui.add_enabled_ui(load_enabled, |ui| {
+                                    if parchment_button(ui, "Load State", Vec2::new(slot_half, 28.0), false)
+                                        .on_hover_text("F8 loads this slot while playing.")
+                                        .clicked()
+                                    {
+                                        actions.push(Action::LoadState);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
+
+                    let (reset_clicked, cheats_clicked) = pair(ui, "Reset Game", "Cheats");
+                    if reset_clicked {
+                        actions.push(Action::Reset);
+                    }
+                    if cheats_clicked {
+                        self.cheats_open = true;
+                    }
+                    ui.add_space(6.0);
+
+                    let (mp_clicked, cam_clicked) = pair(ui, "Multiplayer", "Camera Image");
+                    if mp_clicked {
+                        self.multiplayer_open = true;
+                    }
+                    if cam_clicked {
+                        actions.push(Action::ChooseCameraPicture);
+                    }
+                    ui.add_space(6.0);
+
+                    let (rom_clicked, cache_clicked) = pair(ui, "Change ROM...", "Rebuild Cache");
+                    if rom_clicked {
+                        actions.push(Action::ChangeRom);
+                    }
+                    if cache_clicked {
+                        actions.push(Action::RebuildAotCache);
+                    }
+
+                    ui.add_space(10.0);
+                    let (rule_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 2.0), egui::Sense::hover());
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(rule_rect.min.x + 6.0, rule_rect.center().y),
+                            egui::pos2(rule_rect.max.x - 6.0, rule_rect.center().y),
+                        ],
+                        egui::Stroke::new(1.0, PAPER_SHADOW),
+                    );
+                    ui.add_space(8.0);
+
+                    let (report_clicked, quit_clicked) = pair(ui, "Copy Report", "Quit");
+                    if report_clicked {
+                        actions.push(Action::CopyReport);
+                    }
+                    if quit_clicked {
+                        actions.push(Action::Quit);
+                    }
+                    ui.add_space(10.0);
+
+                    // Dark ink footer strip matching the unified Settings page.
+                    let corner = egui::CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 };
+                    egui::Frame::new()
+                        .fill(INK.gamma_multiply(pause_vis))
+                        .corner_radius(corner)
+                        .inner_margin(egui::Margin::symmetric(18, 5))
+                        .outer_margin(egui::Margin { left: -18, right: -18, top: 0, bottom: -18 })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("Esc resumes · F5 Save · F8 Load · F11 Fullscreen")
+                                        .color(Color32::WHITE)
+                                        .small(),
+                                );
+                            });
+                        });
+
+                    let edge = ui.min_rect().expand(18.0);
+                    let painter = ui.painter().with_clip_rect(ctx.content_rect());
+                    vine(&painter, edge.min + Vec2::new(7.0, 7.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), 34.0);
+                    vine(
+                        &painter,
+                        egui::pos2(edge.max.x - 7.0, edge.min.y + 7.0),
+                        Vec2::new(-1.0, 0.0),
+                        Vec2::new(0.0, 1.0),
+                        34.0,
+                    );
+                });
+            return actions;
+        }
+
+        // Legacy non-KIU Zakuro pause menu.
+        if self.options_open {
             return actions;
         }
         egui::Window::new("Paused")
@@ -651,8 +1262,11 @@ impl Menus {
         actions
     }
 
-    /// the settings window, when open.
+    /// the settings window, when open (non-KIU Zakuro library mode; KIU mode uses the unified parchment settings page).
     pub fn settings(&mut self, ctx: &egui::Context, settings: &mut Settings) -> Vec<Action> {
+        if self.kiu_mode {
+            return Vec::new();
+        }
         let mut actions = Vec::new();
         let before = settings.clone();
         let mut open = self.settings_open;
@@ -666,16 +1280,29 @@ impl Menus {
             .default_size([460.0, room])
             .max_height(room)
             .show(ctx, |ui| {
-                ui.heading("Games");
-                ui.horizontal(|ui| {
-                    match &settings.games {
-                        Some(folder) => ui.label(folder.display().to_string()),
-                        None => ui.label(RichText::new("none").weak()),
-                    };
-                    if ui.button("Choose…").clicked() {
-                        actions.push(Action::ChooseFolder);
-                    }
-                });
+                if self.kiu_mode {
+                    ui.heading("Kid Icarus: Uprising ROM");
+                    ui.horizontal(|ui| {
+                        match &settings.rom_path {
+                            Some(path) => ui.label(path.display().to_string()),
+                            None => ui.label(RichText::new("none").weak()),
+                        };
+                        if ui.button("Change ROM...").clicked() {
+                            actions.push(Action::ChangeRom);
+                        }
+                    });
+                } else {
+                    ui.heading("Games");
+                    ui.horizontal(|ui| {
+                        match &settings.games {
+                            Some(folder) => ui.label(folder.display().to_string()),
+                            None => ui.label(RichText::new("none").weak()),
+                        };
+                        if ui.button("Choose…").clicked() {
+                            actions.push(Action::ChooseFolder);
+                        }
+                    });
+                }
 
                 ui.separator();
                 ui.heading("Graphics");
@@ -691,15 +1318,41 @@ impl Menus {
                 ui.checkbox(&mut settings.hardware_rasterizer, "Draw the 3D on the GPU");
                 ui.add_enabled(
                     settings.hardware_rasterizer,
-                    egui::Slider::new(&mut settings.resolution, 1..=8).text("Resolution").suffix("x"),
+                    egui::Slider::new(&mut settings.resolution, 1..=zakuro_gpu::MAX_SCALE)
+                        .text("Resolution")
+                        .custom_formatter(|v, _| {
+                            let s = v.round() as u32;
+                            format!("{s}x ({}p)", s * 240)
+                        }),
                 )
-                .on_hover_text("How many times the console's resolution the 3D is drawn at. Past what the window shows, the extra pixels smooth the edges, at a cost to the GPU that grows fast.");
+                .on_hover_text("How many times the console's resolution the 3D is drawn at (changes live, up to 16x = 6400x3840).");
+                let af_label = |v: u32| if v <= 1 { "Off".to_owned() } else { format!("{v}x") };
+                ui.add_enabled_ui(settings.hardware_rasterizer && settings.renderer == Renderer::Vulkan, |ui| {
+                    egui::ComboBox::from_label("Anisotropic filtering")
+                        .selected_text(af_label(settings.anisotropy))
+                        .show_ui(ui, |ui| {
+                            for level in [1u32, 2, 4, 8, 16] {
+                                ui.selectable_value(&mut settings.anisotropy, level, af_label(level));
+                            }
+                        });
+                });
+                egui::ComboBox::from_label("FPS limit")
+                    .selected_text(settings.fps_limit.name())
+                    .show_ui(ui, |ui| {
+                        for limit in FpsLimit::ALL {
+                            ui.selectable_value(&mut settings.fps_limit, limit, limit.name());
+                        }
+                    })
+                    .response
+                    .on_hover_text("Target display frame rate. Emulation stays at 1x speed; above 60 FPS, Frame interpolation renders smooth intermediate 3D frames.");
+                ui.checkbox(&mut settings.vsync, "VSync")
+                    .on_hover_text("Waits for the display refresh. Uncheck for minimum input lag or uncapped FPS above monitor refresh.");
                 ui.add_enabled(settings.hardware_rasterizer, egui::Checkbox::new(&mut settings.texture_packs, "Texture packs"))
                     .on_hover_text("Draw a game's texture pack, made for Citra or Azahar, put in the textures folder of the game's mods folder.");
-                let interpolates = settings.hardware_rasterizer && settings.renderer == Renderer::Vulkan;
+                let interpolates = settings.hardware_rasterizer && settings.renderer == Renderer::Vulkan && settings.fps_limit != FpsLimit::Fps30;
                 ui.add_enabled(interpolates, egui::Checkbox::new(&mut settings.frame_interpolation, "Frame interpolation"))
-                    .on_hover_text("A game at 30 frames a second gets a picture drawn in between each two of its own, with everything halfway between where it was in both, so it moves at 60. The screens show a 60th of a second late. It takes the 3D drawn on the GPU and the Vulkan presenter.");
-                ui.add(egui::Slider::new(&mut settings.scale, 1..=6).text("Window scale"));
+                    .on_hover_text("Interpolates 3D motion between 30 fps frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). Requires GPU + Vulkan.");
+                ui.add(egui::Slider::new(&mut settings.scale, 1..=9).text("Window scale"));
                 egui::ComboBox::from_label("Screens").selected_text(settings.layout.name()).show_ui(ui, |ui| {
                     for layout in Screens::ALL {
                         ui.selectable_value(&mut settings.layout, layout, layout.name());
@@ -984,17 +1637,18 @@ fn controls_sections(k: &Keys) -> Vec<(&'static str, Vec<ControlRow>)> {
         ("MOVE", vec![
             row(vec![n(k.circle_up), n(k.circle_left), n(k.circle_down), n(k.circle_right)], "Move, twice to dash"),
             row(vec![text("Shift")], "Walk"),
-            row(vec![n(k.r)], "Reset camera"),
+            row(vec![n(k.r), text("Middle click")], "Level / Z-target camera"),
+            row(vec![text("Right click"), n(k.up)], "Hold: change camera view"),
         ]),
         ("ATTACK", vec![row(vec![n(k.l), text("Left click")], "Fire, hold for more")]),
         ("POWERS", vec![
             row(vec![n(k.left), n(k.right), text("Wheel")], "Pick a power"),
-            row(vec![n(k.down), text("Middle click")], "Use it"),
+            row(vec![n(k.down)], "Use power"),
         ]),
         ("AIM", vec![
             row(vec![text("1"), text("2"), text("3")], "Off, air, land"),
-            row(vec![text("Mouse")], "Turns the camera on land"),
-            row(vec![text("Right click")], "Hold to drag the stylus on land"),
+            row(vec![text("Mouse")], "Aim in air, turn camera on land"),
+            row(vec![n(k.toggle_bottom)], "Toggle classic bottom screen"),
         ]),
         ("MENUS", vec![
             row(vec![n(k.a), n(k.b)], "A, B"),
@@ -1361,5 +2015,38 @@ mod tests {
         assert_eq!(key_name(KeyCode::ArrowUp), "Up");
         assert_eq!(key_name(KeyCode::Digit1), "1");
         assert_eq!(key_name(KeyCode::Enter), "Enter");
+    }
+
+    #[test]
+    fn kiu_setup_and_esc_menu_render_cleanly() {
+        let ctx = egui::Context::default();
+        let mut menus = Menus { kiu_mode: true, menu_open: true, ..Menus::default() };
+        let notice = kiu_common::RomNotice::wrong_title("eur.cci", 0x0004_0000_0003_0200, "Drop ROM here");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        ctx.run_ui(input.clone(), |ui| {
+            let setup_actions = menus.kiu_setup(
+                ui,
+                &KiuSetupStage::NeedsRom { notice: Some(&notice), hovered_file: false },
+            );
+            assert!(setup_actions.is_empty());
+            let game_actions = menus.game(ui, "Kid Icarus: Uprising", Some(60.0), true, false, &[], None);
+            assert!(game_actions.is_empty());
+        })
+        .drop_without_applying_deltas();
+        assert!(ctx.memory(|m| m.area_rect(egui::Id::new("kiu setup"))).is_some());
+
+        ctx.run_ui(input, |ui| {
+            let compiling_actions = menus.kiu_setup(
+                ui,
+                &KiuSetupStage::Compiling {
+                    stage: "Compiling AOT",
+                    fraction: 0.45,
+                    detail: "100 / 220",
+                },
+            );
+            assert!(compiling_actions.is_empty());
+        })
+        .drop_without_applying_deltas();
     }
 }

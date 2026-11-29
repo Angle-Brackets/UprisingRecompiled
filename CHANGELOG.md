@@ -2,6 +2,34 @@
 
 All notable changes to **UprisingNX** are documented in this file.
 
+## [0.2.0] - 2026-11-28
+
+### Added
+- **Native PC & macOS Port (`uprising-recompiled`):** Self-bootstrapping ahead-of-time (AOT) recompilation of *Kid Icarus: Uprising* now runs natively on **Windows (x64)**, **macOS (Apple Silicon `arm64`)**, and **Linux / Steam Deck (x64)** alongside **Nintendo Switch**.
+  - **x86-64 AOT Backend:** Direct ARMv6K / Thumb-1 / VFPv2 → x86-64 compiler (`zakuro/crates/zakuro-aot/src/compiler_x64/`) with 1.0× instruction deduplication, direct-mapped icache, and fast first-launch ROM compilation.
+  - **macOS Apple Silicon Support:** Native `MAP_JIT` + `pthread_jit_write_protect_np` + 16 KiB page support, bundled `MoltenVK >= 1.3.0` (`VK_KHR_portability_enumeration` / `VK_KHR_portability_subset`), `.app` + `.dmg` bundler (`scripts/pc/build-macos.sh`), Hardened Runtime entitlements, and automated Apple Developer ID signing + notarization in CI.
+  - **Up to 16× HD Upscaling & Hardware-Aware Defaults:** Vulkan 1.3 renderer with automatic first-launch quality/resolution profiling matched to your GPU class and monitor resolution.
+  - **High-Refresh & Uncapped FPS (`30 / 60 / 90 / 120 / 144 / 165 / 240 / Uncapped`):** Selectable FPS limit in **Settings → Graphics** backed by a double-buffered arbitrary-`t` GPU 3D frame interpolation engine that renders smooth intermediate 3D frames on the fly while keeping emulation speed and audio locked to 1×.
+  - **Display Modes (`Windowed`, `Windowed Borderless`, `Fullscreen`):** Full window-mode selector in **Settings → Graphics** and **Audio & Window** (`F11` / `Alt+Enter` toggle) with proper Wayland/desktop size and decoration restoration on exiting fullscreen.
+  - **Keyboard + Mouse, Twin-Stick & Native HID Gyro Aiming:** Direct 1:1 mouse aiming (`WASD` move, `LMB` fire, `Hold RMB` camera view, `Middle Click` / `R` camera level & Z-target, `T` center reticle, `F` use power, scroll cycle powers, rebindable `F2` toggle bottom screen), Switch-parity twin-stick + Z-targeting (`L`/`ZL`/`ZR` fire), and native HID gyroscope support (`hidapi`) for DualSense, DualShock 4, Switch Pro, and Steam Deck controllers.
+  - **Unified Kid Icarus Parchment UI:** Animated 5-tab Settings screen (`Graphics`, `Audio & Window`, `Controls`, `Controller`, `System`) with action-first keyboard & controller bindings, live stick/deadzone visualizer, auto-detected button glyph styles (`Xbox` / `PlayStation` / `Nintendo`), first-launch ROM importer, and in-game `Esc` Pause menu.
+  - **In-App 3DS Save Importer/Exporter:** Import/export decrypted `.SAV` files or Checkpoint/Citra folders from **Settings → System → Save Data** with automatic timestamped backups, validation, non-blocking OS file pickers, and instant reload.
+  - **Cross-Platform Desktop Auto-Updater:** Silent startup update check and one-click in-app updates (Linux `.tar.gz` with `ldd` pre-flight check, Windows `.exe`, signed+notarized macOS `.dmg`) with Stable and opt-in Pre-release channels.
+- **3-Platform Desktop CI:** GitHub Actions (`tag-build.yml`) builds Linux (`ubuntu-24.04` / `glibc <= 2.39`), Windows x64, and signed+notarized macOS Apple Silicon `.dmg`, and runs native Apple Silicon `zakuro-aot` tests on `macos-15`.
+
+### Fixed
+- **Fresh-install "Select a Mii." progression & deadlock (PC & Nintendo Switch):**
+  - Automatically seeds a valid default console Mii database (`CFL_DB.dat` / `CFL_OldDB.dat`) and `frd:u::GetMyMii` using your configured Player Nickname when no Mii exists, so brand-new installs can create new save files immediately without needing a dumped 3DS NAND.
+  - Fixed `APT::IsRegistered(0x401..=0x4FF)` returning `true` prematurely before `PrepareToStartLibraryApplet`, which caused KIU's Mii Selector (`0x402`) flow to deadlock on a blank bottom screen waiting for `SIGNAL_RESPONSE`.
+- **5 AArch64 AOT compiler correctness fixes (benefits both Nintendo Switch and Apple Silicon):**
+  - `STREX*` now unconditionally clears the exclusive monitor on both pass and fail.
+  - `UMULLS` / `SMULLS` / `UMLALS` / `SMLALS` no longer corrupt guest `CPSR.C` when testing the 64-bit zero flag.
+  - Added `STALE_PTR` checks on function entry so patched/stale direct-called and tail-jumped callees unwind cleanly after `LoadedAot::check()`.
+  - Lowered `VCVTR` natively via `FRINTI` + `FCVTZS`/`FCVTZU` (honoring `FPSCR.RMode` and `FPSCR.FZ` with zero interpreter fallbacks).
+  - Isolated host `FPCR` across `LoadedAot::enter` and Rust helper calls.
+
+---
+
 ## [0.1.3] - 2026-11-26
 
 ### Fixed

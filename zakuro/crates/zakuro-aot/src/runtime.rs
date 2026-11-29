@@ -9,10 +9,38 @@ use std::mem::offset_of;
 use recomp_abi::{CodeHash, Context, Piece, Run, NO_ORIGIN};
 
 use crate::discover::{FuncOrigin, OriginData};
-use crate::kiu_overrides::{overrides_for, ZTargetState};
 
-pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOT01";
+#[cfg(target_arch = "x86_64")]
+pub type OverrideFn = unsafe extern "sysv64" fn(*mut AotExecContext, *const u8);
+#[cfg(not(target_arch = "x86_64"))]
+pub type OverrideFn = unsafe extern "C" fn(*mut AotExecContext, *const u8);
+
+/// Opaque game-specific state block carried inside [`AotExecContext`] and [`LoadedAot`].
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Default)]
+pub struct PluginState(pub [u64; 4]);
+
+#[cfg(target_arch = "aarch64")]
+pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOTA2";
+#[cfg(target_arch = "x86_64")]
+pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOTX2";
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOT00";
 pub const FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy)]
+pub struct CompileOptions {
+    /// Fold PC-relative loads from immutable `.text` literal pools into immediate moves.
+    pub fold_text_literals: bool,
+    /// Emit `FPSCR.LEN != 0` short-vector checks on VFP arithmetic.
+    pub emit_vfp_vectors: bool,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self { fold_text_literals: true, emit_vfp_vectors: true }
+    }
+}
 
 pub const ICACHE_SLOTS: usize = 8192;
 
@@ -49,8 +77,10 @@ pub struct AotExecContext {
     pub fn_interpret: usize,         // 248
     pub fn_media_parallel: usize,    // 256
     pub fn_vfp_vector: usize,        // 264
-    pub overrides: [usize; 8],       // 272..336
-    pub ztarget: ZTargetState,       // 336..352
+    pub fn_vfp_to_int: usize,        // 272
+    pub overrides: [usize; 8],       // 280..344
+    pub plugin_state: PluginState,   // 344..376
+    pub stale_ptr: *const u8,        // 376..384
 }
 
 pub mod offsets {
@@ -74,6 +104,8 @@ pub mod offsets {
     pub const CTX_VFP: u16 = 112;
     pub const CTX_FPSCR: u16 = 120;
     pub const SCRATCH_FP: i16 = 144;
+    pub const HOST_MXCSR: i16 = 148;
+    pub const HOST_FPCR: u16 = 152;
     pub const ICACHE_PTR: u16 = 160;
     pub const AOT_ENTER_PTR: u16 = 168;
     pub const RX_BASE: u16 = 176;
@@ -88,7 +120,9 @@ pub mod offsets {
     pub const FN_INTERPRET: u16 = 248;
     pub const FN_MEDIA_PARALLEL: u16 = 256;
     pub const FN_VFP_VECTOR: u16 = 264;
-    pub const OVERRIDES_BASE: u16 = 272;
+    pub const FN_VFP_TO_INT: u16 = 272;
+    pub const OVERRIDES_BASE: u16 = 280;
+    pub const STALE_PTR: u16 = 376;
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -114,6 +148,8 @@ const _: () = {
     assert!(offset_of!(Context, vfp) == offsets::CTX_VFP as usize);
     assert!(offset_of!(Context, fpscr) == offsets::CTX_FPSCR as usize);
     assert!(offset_of!(AotExecContext, scratch_fp) == offsets::SCRATCH_FP as usize);
+    assert!(offset_of!(AotExecContext, scratch_fp) + 4 == offsets::HOST_MXCSR as usize);
+    assert!(offset_of!(AotExecContext, scratch_fp) + 8 == offsets::HOST_FPCR as usize);
     assert!(offset_of!(AotExecContext, icache_ptr) == offsets::ICACHE_PTR as usize);
     assert!(offset_of!(AotExecContext, aot_enter_ptr) == offsets::AOT_ENTER_PTR as usize);
     assert!(offset_of!(AotExecContext, rx_base) == offsets::RX_BASE as usize);
@@ -128,7 +164,9 @@ const _: () = {
     assert!(offset_of!(AotExecContext, fn_interpret) == offsets::FN_INTERPRET as usize);
     assert!(offset_of!(AotExecContext, fn_media_parallel) == offsets::FN_MEDIA_PARALLEL as usize);
     assert!(offset_of!(AotExecContext, fn_vfp_vector) == offsets::FN_VFP_VECTOR as usize);
+    assert!(offset_of!(AotExecContext, fn_vfp_to_int) == offsets::FN_VFP_TO_INT as usize);
     assert!(offset_of!(AotExecContext, overrides) == offsets::OVERRIDES_BASE as usize);
+    assert!(offset_of!(AotExecContext, stale_ptr) == offsets::STALE_PTR as usize);
 };
 
 // ---------------------------------------------------------------------------
@@ -197,39 +235,48 @@ pub unsafe fn mem_write32(ctx: &mut Context, addr: u32, val: u32) {
 }
 
 // ---------------------------------------------------------------------------
-// C-ABI slow-path & ISA helpers called from AOT machine code
+// ABI-uniform slow-path & ISA helpers called from AOT machine code
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn slow_read8(ec: *mut AotExecContext, addr: u32) -> u32 {
+macro_rules! aot_helper_fn {
+    (unsafe fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block) => {
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "sysv64" fn $name($($arg: $ty),*) $(-> $ret)? $body
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? $body
+    };
+}
+
+aot_helper_fn!(unsafe fn slow_read8(ec: *mut AotExecContext, addr: u32) -> u32 {
     unsafe { ((*(*ec).ctx.host).read8)(&mut (*ec).ctx, addr) as u32 }
-}
+});
 
-unsafe extern "C" fn slow_read16(ec: *mut AotExecContext, addr: u32) -> u32 {
+aot_helper_fn!(unsafe fn slow_read16(ec: *mut AotExecContext, addr: u32) -> u32 {
     unsafe { ((*(*ec).ctx.host).read16)(&mut (*ec).ctx, addr) as u32 }
-}
+});
 
-unsafe extern "C" fn slow_read32(ec: *mut AotExecContext, addr: u32) -> u32 {
+aot_helper_fn!(unsafe fn slow_read32(ec: *mut AotExecContext, addr: u32) -> u32 {
     unsafe { ((*(*ec).ctx.host).read32)(&mut (*ec).ctx, addr) }
-}
+});
 
-unsafe extern "C" fn slow_write8(ec: *mut AotExecContext, addr: u32, val: u32) {
+aot_helper_fn!(unsafe fn slow_write8(ec: *mut AotExecContext, addr: u32, val: u32) {
     unsafe { ((*(*ec).ctx.host).write8)(&mut (*ec).ctx, addr, val as u8) };
-}
+});
 
-unsafe extern "C" fn slow_write16(ec: *mut AotExecContext, addr: u32, val: u32) {
+aot_helper_fn!(unsafe fn slow_write16(ec: *mut AotExecContext, addr: u32, val: u32) {
     unsafe { ((*(*ec).ctx.host).write16)(&mut (*ec).ctx, addr, val as u16) };
-}
+});
 
-unsafe extern "C" fn slow_write32(ec: *mut AotExecContext, addr: u32, val: u32) {
+aot_helper_fn!(unsafe fn slow_write32(ec: *mut AotExecContext, addr: u32, val: u32) {
     unsafe { ((*(*ec).ctx.host).write32)(&mut (*ec).ctx, addr, val) };
-}
+});
 
 #[inline(always)]
 pub fn icache_slot(address: u32) -> usize {
     (address.wrapping_mul(0x9E37_79B1) >> (32 - ICACHE_SLOTS.trailing_zeros())) as usize
 }
 
-unsafe extern "C" fn lookup_body(ec: *mut AotExecContext, key: u32) -> *const u8 {
+aot_helper_fn!(unsafe fn lookup_body(ec: *mut AotExecContext, key: u32) -> *const u8 {
     let ec = unsafe { &mut *ec };
     let loaded = unsafe { &*ec.loaded_ptr };
     let ptr = loaded.lookup_uncached(key).unwrap_or(std::ptr::null());
@@ -240,11 +287,11 @@ unsafe extern "C" fn lookup_body(ec: *mut AotExecContext, key: u32) -> *const u8
         }
     }
     ptr
-}
+});
 
-unsafe extern "C" fn do_interpret(ec: *mut AotExecContext, addr: u32, opcode: u32) {
+aot_helper_fn!(unsafe fn do_interpret(ec: *mut AotExecContext, addr: u32, opcode: u32) {
     unsafe { ((*(*ec).ctx.host).interpret)(&mut (*ec).ctx, addr, opcode) };
-}
+});
 
 fn saturate_signed(value: i64, bits: u32) -> i64 {
     let max = (1i64 << (bits - 1)) - 1;
@@ -295,7 +342,7 @@ fn media_lane(
     ((val as u32) & mask, ge)
 }
 
-unsafe extern "C" fn media_parallel_helper(
+aot_helper_fn!(unsafe fn media_parallel_helper(
     ec: *mut AotExecContext,
     packed: u32,
     a: u32,
@@ -342,10 +389,10 @@ unsafe extern "C" fn media_parallel_helper(
         unsafe { (*ec).ctx.ge = ge };
     }
     result
-}
+});
 
-/// Short-vector VFPv2 helper (`packed`: `wide << 20 | op << 16 | d << 10 | n << 5 | m`).
-unsafe extern "C" fn vfp_vector_helper(ec: *mut AotExecContext, packed: u32, _unused: u32) {
+// Short-vector VFPv2 helper (`packed`: `wide << 20 | op << 16 | d << 10 | n << 5 | m`).
+aot_helper_fn!(unsafe fn vfp_vector_helper(ec: *mut AotExecContext, packed: u32, _unused: u32) {
     let ctx = unsafe { &mut (*ec).ctx };
     let wide = ((packed >> 20) & 1) != 0;
     let op = (packed >> 16) & 0xF;
@@ -391,16 +438,19 @@ unsafe extern "C" fn vfp_vector_helper(ec: *mut AotExecContext, packed: u32, _un
                 *ctx.vfp.add(2 * (dd & 15) + 1) = out_hi;
             }
         } else if wide {
-            let a = get_d(ctx.vfp, nn & 15);
-            let b = get_d(ctx.vfp, mm & 15);
-            let acc = get_d(ctx.vfp, dd & 15);
+            let raw_bits = |vfp: *mut u32, idx: usize| -> f64 { get_d(vfp, idx) };
+            let read_d = |vfp: *mut u32, idx: usize| -> f64 { f64::from_bits(flush_d(raw_bits(vfp, idx))) };
+            let a = read_d(ctx.vfp, nn & 15);
+            let b = read_d(ctx.vfp, mm & 15);
+            let acc = read_d(ctx.vfp, dd & 15);
+            let prod = || f64::from_bits(flush_d(a * b));
             let res = match op {
-                0 => acc + a * b,
-                1 => acc - a * b,
-                2 => -acc + a * b,
-                3 => -acc - a * b,
-                4 => a * b,
-                5 => -(a * b),
+                0 => acc + prod(),
+                1 => acc - prod(),
+                2 => prod() - acc,
+                3 => (-prod()) - acc,
+                4 => prod(),
+                5 => -prod(),
                 6 => a + b,
                 7 => a - b,
                 8 => a / b,
@@ -420,16 +470,18 @@ unsafe extern "C" fn vfp_vector_helper(ec: *mut AotExecContext, packed: u32, _un
             };
             unsafe { *ctx.vfp.add(dd) = out };
         } else {
-            let a = f32::from_bits(unsafe { *ctx.vfp.add(nn) });
-            let b = f32::from_bits(unsafe { *ctx.vfp.add(mm) });
-            let acc = f32::from_bits(unsafe { *ctx.vfp.add(dd) });
+            let read_s = |idx: usize| -> f32 { f32::from_bits(flush_s(f32::from_bits(unsafe { *ctx.vfp.add(idx) }))) };
+            let a = read_s(nn);
+            let b = read_s(mm);
+            let acc = read_s(dd);
+            let prod = || f32::from_bits(flush_s(a * b));
             let res = match op {
-                0 => acc + a * b,
-                1 => acc - a * b,
-                2 => -acc + a * b,
-                3 => -acc - a * b,
-                4 => a * b,
-                5 => -(a * b),
+                0 => acc + prod(),
+                1 => acc - prod(),
+                2 => prod() - acc,
+                3 => (-prod()) - acc,
+                4 => prod(),
+                5 => -prod(),
                 6 => a + b,
                 7 => a - b,
                 8 => a / b,
@@ -438,7 +490,79 @@ unsafe extern "C" fn vfp_vector_helper(ec: *mut AotExecContext, packed: u32, _un
             unsafe { *ctx.vfp.add(dd) = flush_s(res) };
         }
     }
-}
+});
+
+// Exact ARM VFPv2 float-to-integer conversion matching `zakuro-cpu/src/vfp.rs`
+// (`NaN -> 0`, rounding mode from `FPSCR[23:22]` or `trunc()` when `round_zero`,
+// saturating to `i32` / `u32`).
+//
+// `packed`: `(double << 12) | (signed << 11) | (round_zero << 10) | (sd << 5) | rm`
+aot_helper_fn!(unsafe fn vfp_to_int_helper(ec: *mut AotExecContext, packed: u32, _unused: u32) {
+    let ctx = unsafe { &mut (*ec).ctx };
+    let double = ((packed >> 12) & 1) != 0;
+    let signed = ((packed >> 11) & 1) != 0;
+    let round_zero = ((packed >> 10) & 1) != 0;
+    let sd = ((packed >> 5) & 31) as usize;
+    let rm = (packed & 31) as usize;
+    let fpscr = unsafe { *ctx.fpscr };
+    let fz = (fpscr & (1 << 24)) != 0;
+
+    let source = if double {
+        let lo = unsafe { *ctx.vfp.add((rm & 15) * 2) } as u64;
+        let hi = unsafe { *ctx.vfp.add((rm & 15) * 2 + 1) } as u64;
+        let mut bits = lo | (hi << 32);
+        if fz && (bits & 0x7FF0_0000_0000_0000) == 0 {
+            bits &= 0x8000_0000_0000_0000;
+        }
+        f64::from_bits(bits)
+    } else {
+        let mut bits = unsafe { *ctx.vfp.add(rm) };
+        if fz && (bits & 0x7F80_0000) == 0 {
+            bits &= 0x8000_0000;
+        }
+        f32::from_bits(bits) as f64
+    };
+
+    let rounded = if round_zero {
+        source.trunc()
+    } else {
+        match (fpscr >> 22) & 3 {
+            0b00 => {
+                let r = source.round();
+                if (source - source.trunc()).abs() == 0.5 && r % 2.0 != 0.0 {
+                    r - source.signum()
+                } else {
+                    r
+                }
+            }
+            0b01 => source.ceil(),
+            0b10 => source.floor(),
+            _ => source.trunc(),
+        }
+    };
+
+    let bits_out = if signed {
+        let val = if rounded.is_nan() {
+            0
+        } else if rounded >= i32::MAX as f64 {
+            i32::MAX
+        } else if rounded <= i32::MIN as f64 {
+            i32::MIN
+        } else {
+            rounded as i32
+        };
+        val as u32
+    } else if rounded.is_nan() {
+        0
+    } else if rounded >= u32::MAX as f64 {
+        u32::MAX
+    } else if rounded <= 0.0 {
+        0
+    } else {
+        rounded as u32
+    };
+    unsafe { *ctx.vfp.add(sd) = bits_out };
+});
 
 // ---------------------------------------------------------------------------
 // Serializable AOT Image & Executable Loader
@@ -448,7 +572,7 @@ pub struct AotImage {
     pub program_id: u64,
     pub text_hash: u64,
     pub enter_offset: u32,
-    pub code: Vec<u32>,
+    pub code: Vec<u8>,
     /// Sorted by `address` (`guest_pc | thumb`). `offset` is byte offset in `code`.
     pub entries: Vec<(u32, u32)>,
     pub origins: OriginData,
@@ -469,7 +593,7 @@ pub struct CacheHeader {
 
 impl AotImage {
     pub fn code_bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.code.as_ptr() as *const u8, self.code.len() * 4) }
+        &self.code
     }
 
     pub fn write_to(&self, mut w: impl Write) -> std::io::Result<()> {
@@ -479,7 +603,7 @@ impl AotImage {
         w.write_all(&self.program_id.to_le_bytes())?;
         w.write_all(&self.text_hash.to_le_bytes())?;
         w.write_all(&self.enter_offset.to_le_bytes())?;
-        let code_bytes_len = (self.code.len() * 4) as u32;
+        let code_bytes_len = self.code.len() as u32;
         w.write_all(&code_bytes_len.to_le_bytes())?;
         w.write_all(&(self.entries.len() as u32).to_le_bytes())?;
         w.write_all(&(self.origins.pieces.len() as u32).to_le_bytes())?;
@@ -544,9 +668,9 @@ impl AotImage {
         })
     }
 
-    #[cfg(all(unix, not(target_os = "horizon")))]
-    pub fn into_loaded_mmap(self) -> Result<LoadedAot, String> {
-        let exec = ExecBuffer::mmap_copy(self.code_bytes())?;
+    #[cfg(not(target_os = "horizon"))]
+    pub fn into_loaded_exec(self) -> Result<LoadedAot, String> {
+        let exec = ExecBuffer::exec_copy(self.code_bytes())?;
         Ok(LoadedAot::new(
             self.program_id,
             self.text_hash,
@@ -555,6 +679,11 @@ impl AotImage {
             self.entries,
             self.origins,
         ))
+    }
+
+    #[cfg(all(unix, not(target_os = "horizon")))]
+    pub fn into_loaded_mmap(self) -> Result<LoadedAot, String> {
+        self.into_loaded_exec()
     }
 }
 
@@ -580,6 +709,29 @@ impl ExecBuffer {
         Self { rx_ptr, len, drop_fn }
     }
 
+    #[cfg(not(target_os = "horizon"))]
+    pub fn exec_copy(bytes: &[u8]) -> Result<Self, String> {
+        Self::exec_stream(bytes.len(), |dst| {
+            dst.copy_from_slice(bytes);
+            Ok(())
+        })
+    }
+
+    #[cfg(not(target_os = "horizon"))]
+    pub fn exec_stream(
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            Self::mmap_stream(len, fill)
+        }
+        #[cfg(windows)]
+        {
+            Self::win_alloc_stream(len, fill)
+        }
+    }
+
     #[cfg(all(unix, not(target_os = "horizon")))]
     pub fn mmap_copy(bytes: &[u8]) -> Result<Self, String> {
         Self::mmap_stream(bytes.len(), |dst| {
@@ -588,12 +740,82 @@ impl ExecBuffer {
         })
     }
 
-    #[cfg(all(unix, not(target_os = "horizon")))]
+    #[cfg(target_os = "macos")]
     pub fn mmap_stream(
         len: usize,
         fill: impl FnOnce(&mut [u8]) -> Result<(), String>,
     ) -> Result<Self, String> {
-        let alloc_len = len.max(4096).next_multiple_of(4096);
+        #[cfg(target_arch = "aarch64")]
+        struct JitWriteGuard;
+        #[cfg(target_arch = "aarch64")]
+        impl JitWriteGuard {
+            fn enter() -> Self {
+                extern "C" {
+                    fn pthread_jit_write_protect_np(enabled: libc::c_int);
+                }
+                unsafe { pthread_jit_write_protect_np(0) };
+                Self
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        impl Drop for JitWriteGuard {
+            fn drop(&mut self) {
+                extern "C" {
+                    fn pthread_jit_write_protect_np(enabled: libc::c_int);
+                }
+                unsafe { pthread_jit_write_protect_np(1) };
+            }
+        }
+
+        extern "C" {
+            fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
+        }
+
+        let page_size = unix_page_size();
+        let alloc_len = len.max(page_size).next_multiple_of(page_size);
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                alloc_len,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_JIT,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err("mmap(MAP_JIT) failed for AOT executable buffer".to_owned());
+        }
+        let rw = ptr as *mut u8;
+        let fill_res = {
+            #[cfg(target_arch = "aarch64")]
+            let _guard = JitWriteGuard::enter();
+            fill(unsafe { std::slice::from_raw_parts_mut(rw, len) })
+        };
+        if let Err(e) = fill_res {
+            unsafe { libc::munmap(ptr, alloc_len) };
+            return Err(e);
+        }
+        unsafe {
+            sys_icache_invalidate(rw as *mut libc::c_void, len);
+        }
+        let addr = ptr as usize;
+        Ok(Self {
+            rx_ptr: rw as *const u8,
+            len,
+            drop_fn: Some(Box::new(move || unsafe {
+                libc::munmap(addr as *mut libc::c_void, alloc_len);
+            })),
+        })
+    }
+
+    #[cfg(all(unix, not(target_os = "horizon"), not(target_os = "macos")))]
+    pub fn mmap_stream(
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let page_size = unix_page_size();
+        let alloc_len = len.max(page_size).next_multiple_of(page_size);
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -631,6 +853,60 @@ impl ExecBuffer {
         })
     }
 
+    #[cfg(windows)]
+    pub fn win_alloc_stream(
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        extern "system" {
+            fn VirtualAlloc(
+                addr: *mut core::ffi::c_void,
+                size: usize,
+                fl_allocation_type: u32,
+                fl_protect: u32,
+            ) -> *mut core::ffi::c_void;
+            fn VirtualProtect(
+                addr: *mut core::ffi::c_void,
+                size: usize,
+                fl_new_protect: u32,
+                lpfl_old_protect: *mut u32,
+            ) -> i32;
+            fn VirtualFree(
+                addr: *mut core::ffi::c_void,
+                size: usize,
+                dw_free_type: u32,
+            ) -> i32;
+        }
+        const MEM_COMMIT_RESERVE: u32 = 0x3000;
+        const MEM_RELEASE: u32 = 0x8000;
+        const PAGE_READWRITE: u32 = 0x04;
+        const PAGE_EXECUTE_READ: u32 = 0x20;
+
+        let alloc_len = len.max(4096).next_multiple_of(4096);
+        let ptr = unsafe { VirtualAlloc(core::ptr::null_mut(), alloc_len, MEM_COMMIT_RESERVE, PAGE_READWRITE) };
+        if ptr.is_null() {
+            return Err("VirtualAlloc failed for AOT executable buffer".to_owned());
+        }
+        let rw = ptr as *mut u8;
+        if let Err(e) = fill(unsafe { core::slice::from_raw_parts_mut(rw, len) }) {
+            unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
+            return Err(e);
+        }
+        let mut old_protect = 0u32;
+        if unsafe { VirtualProtect(ptr, alloc_len, PAGE_EXECUTE_READ, &mut old_protect) } == 0 {
+            unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
+            return Err("VirtualProtect(PAGE_EXECUTE_READ) failed".to_owned());
+        }
+        let addr = ptr as usize;
+        Ok(Self {
+            rx_ptr: rw as *const u8,
+            len,
+            drop_fn: Some(Box::new(move || unsafe {
+                VirtualFree(addr as *mut core::ffi::c_void, 0, MEM_RELEASE);
+            })),
+        })
+    }
+
     #[inline(always)]
     pub fn rx_ptr(&self) -> *const u8 {
         self.rx_ptr
@@ -655,7 +931,13 @@ impl Drop for ExecBuffer {
     }
 }
 
-#[cfg(all(unix, not(target_os = "horizon"), target_arch = "aarch64"))]
+#[cfg(all(unix, not(target_os = "horizon")))]
+fn unix_page_size() -> usize {
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size > 0 { page_size as usize } else { 4096 }
+}
+
+#[cfg(all(unix, not(target_os = "horizon"), not(target_os = "macos"), target_arch = "aarch64"))]
 unsafe fn clear_icache(ptr: *const u8, len: usize) {
     let mut addr = (ptr as usize) & !63;
     let end = (ptr as usize) + len;
@@ -680,9 +962,10 @@ pub struct LoadedAot {
     entries: Vec<(u32, u32)>,
     origins: OriginData,
     stale: Vec<u8>,
+    any_stale: bool,
     icache: UnsafeCell<Box<[ICacheSlot]>>,
     overrides: [usize; 8],
-    ztarget: UnsafeCell<ZTargetState>,
+    plugin_state: UnsafeCell<PluginState>,
 }
 
 // SAFETY: `LoadedAot` is accessed exclusively on the emulated CPU thread during `enter()`.
@@ -699,10 +982,6 @@ impl LoadedAot {
     ) -> Self {
         let stale = vec![0u8; origins.functions.len().max(1)];
         let icache = (0..ICACHE_SLOTS).map(|_| ICacheSlot::default()).collect();
-        let mut overrides = [0usize; 8];
-        for (i, (_, func)) in overrides_for(program_id, text_hash).into_iter().take(8).enumerate() {
-            overrides[i] = func as usize;
-        }
         Self {
             program_id,
             text_hash,
@@ -711,10 +990,32 @@ impl LoadedAot {
             entries,
             origins,
             stale,
+            any_stale: false,
             icache: UnsafeCell::new(icache),
-            overrides,
-            ztarget: UnsafeCell::new(ZTargetState::default()),
+            overrides: [0usize; 8],
+            plugin_state: UnsafeCell::new(PluginState::default()),
         }
+    }
+
+    pub fn set_overrides(&mut self, overrides: &[(u32, OverrideFn)]) {
+        self.overrides = [0usize; 8];
+        for (i, &(_, func)) in overrides.iter().take(8).enumerate() {
+            self.overrides[i] = func as usize;
+        }
+    }
+
+    pub fn has_active_overrides(&self) -> bool {
+        self.overrides.iter().any(|&fn_ptr| fn_ptr != 0)
+    }
+
+    pub fn with_overrides(mut self, overrides: &[(u32, OverrideFn)]) -> Self {
+        self.set_overrides(overrides);
+        self
+    }
+
+    pub fn with_plugin_state(mut self, state: PluginState) -> Self {
+        *self.plugin_state.get_mut() = state;
+        self
     }
 
     /// Streams a cached `UNXAOT01` file directly into a caller-provided executable allocator
@@ -793,6 +1094,46 @@ impl LoadedAot {
         drop(meta);
 
         let code_len = hdr.code_bytes_len as usize;
+        if code_len == 0 || (hdr.enter_offset as usize) >= code_len {
+            return Err(format!(
+                "corrupt AOT image: invalid enter_offset {} for code length {}",
+                hdr.enter_offset, code_len
+            ));
+        }
+        if entries.windows(2).any(|w| w[0].0 >= w[1].0) {
+            return Err("corrupt AOT image: entry table is not strictly sorted".to_owned());
+        }
+        if let Some(&(addr, off)) = entries.iter().find(|&&(_, off)| (off as usize) >= code_len) {
+            return Err(format!(
+                "corrupt AOT image: entry 0x{addr:08X} offset {off} out of bounds ({code_len})"
+            ));
+        }
+        if owners.iter().any(|&owner| owner != NO_ORIGIN && (owner as usize) >= n_funcs) {
+            return Err("corrupt AOT image: owner index out of bounds".to_owned());
+        }
+        if let (Some(first), Some(last)) = (pieces.first(), pieces.last()) {
+            if pieces.iter().any(|p| p.start > p.end)
+                || pieces.windows(2).any(|w| w[0].end > w[1].start)
+            {
+                return Err("corrupt AOT image: origin piece ranges invalid or unsorted".to_owned());
+            }
+            let span = last.end.checked_sub(first.start).ok_or_else(|| {
+                "corrupt AOT image: origin span underflow".to_owned()
+            })?;
+            if span > 128 * 1024 * 1024 {
+                return Err(format!("corrupt AOT image: origin span {span} exceeds 128 MiB"));
+            }
+        }
+        if functions
+            .iter()
+            .any(|f| f.first.checked_add(f.count).is_none_or(|end| end as usize > n_runs))
+        {
+            return Err("corrupt AOT image: function run range out of bounds".to_owned());
+        }
+        if runs.iter().any(|r| r.first > r.end || (r.end as usize) > n_pieces) {
+            return Err("corrupt AOT image: origin run piece index out of bounds".to_owned());
+        }
+
         let exec = alloc_exec(code_len, &mut |dst| {
             r.read_exact(dst).map_err(|e| e.to_string())
         })?;
@@ -807,14 +1148,20 @@ impl LoadedAot {
         ))
     }
 
+    #[cfg(not(target_os = "horizon"))]
+    pub fn read_exec<R: Read>(r: R) -> Result<Self, String> {
+        Self::read_streaming(r, |len, fill| ExecBuffer::exec_stream(len, fill))
+    }
+
     #[cfg(all(unix, not(target_os = "horizon")))]
     pub fn read_mmap<R: Read>(r: R) -> Result<Self, String> {
-        Self::read_streaming(r, |len, fill| ExecBuffer::mmap_stream(len, fill))
+        Self::read_exec(r)
     }
 
     pub fn describe(&self) -> String {
+        let arch = if cfg!(target_arch = "x86_64") { "x86_64" } else { "AArch64" };
         format!(
-            "{} entry points, {:.1} MiB native AArch64 AOT",
+            "{} entry points, {:.1} MiB native {arch} AOT",
             self.entries.len(),
             self.exec.len() as f64 / (1024.0 * 1024.0),
         )
@@ -888,6 +1235,7 @@ impl LoadedAot {
             self.stale[i] = changed as u8;
             stale_count += changed as usize;
         }
+        self.any_stale = stale_count > 0;
         self.clear_icache();
         stale_count
     }
@@ -895,12 +1243,12 @@ impl LoadedAot {
     /// Enters compiled AOT code starting at `target_body_rx`, mutating `ctx` in place.
     ///
     /// # Safety
-    /// Must only be called on `aarch64` with a valid `Context` and `target_body_rx`
+    /// Must only be called on `aarch64` or `x86_64` with a valid `Context` and `target_body_rx`
     /// returned by `self.lookup(...)`.
     pub unsafe fn enter(&self, ctx: &mut Context, target_body_rx: *const u8) {
         let enter_ptr = unsafe { self.exec.rx_ptr().add(self.enter_offset as usize) };
         let icache_ptr = unsafe { (*self.icache.get()).as_mut_ptr() };
-        let ztarget = unsafe { *self.ztarget.get() };
+        let plugin_state = unsafe { *self.plugin_state.get() };
 
         let mut ec = AotExecContext {
             ctx: Context {
@@ -941,15 +1289,16 @@ impl LoadedAot {
             fn_interpret: do_interpret as *const () as usize,
             fn_media_parallel: media_parallel_helper as *const () as usize,
             fn_vfp_vector: vfp_vector_helper as *const () as usize,
+            fn_vfp_to_int: vfp_to_int_helper as *const () as usize,
             overrides: self.overrides,
-            ztarget,
+            plugin_state,
+            stale_ptr: if self.any_stale { self.stale.as_ptr() } else { std::ptr::null() },
         };
 
-        let enter_fn: unsafe extern "C" fn(*mut AotExecContext, *const u8) =
-            unsafe { std::mem::transmute(enter_ptr) };
+        let enter_fn: OverrideFn = unsafe { std::mem::transmute(enter_ptr) };
         unsafe { enter_fn(&mut ec, target_body_rx) };
 
-        unsafe { *self.ztarget.get() = ec.ztarget };
+        unsafe { *self.plugin_state.get() = ec.plugin_state };
         *ctx = ec.ctx;
     }
 }
@@ -972,7 +1321,15 @@ mod tests {
                 runs: vec![Run { first: 0, end: 1 }],
                 owners: vec![0, 0],
             },
-            code: vec![0xD503_201F, 0xD65F_03C0],
+            code: {
+                let mut code = vec![0x90u8; 0x190];
+                let head: Vec<u8> = [0xD503_201Fu32, 0xD65F_03C0u32]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                code[..head.len()].copy_from_slice(&head);
+                code
+            },
         };
         let mut buf = Vec::new();
         image.write_to(&mut buf).unwrap();
@@ -1003,5 +1360,29 @@ mod tests {
         assert_eq!(loaded.origins.pieces.len(), 1);
         assert_eq!(loaded.origins.pieces[0].hash, 0x1234_5678_9ABC_DEF0);
         assert_eq!(captured, image.code_bytes());
+    }
+
+    #[cfg(all(unix, not(target_os = "horizon")))]
+    #[test]
+    fn unix_page_size_is_valid_power_of_two() {
+        let ps = unix_page_size();
+        assert!(ps >= 4096 && ps.is_power_of_two(), "unexpected page size: {ps}");
+    }
+
+    #[cfg(all(unix, not(target_os = "horizon")))]
+    #[test]
+    fn mmap_stream_copies_bytes_and_handles_fill_error() {
+        let payload = [0x90u8, 0xC3, 0x90, 0xC3];
+        let buf = ExecBuffer::mmap_stream(payload.len(), |dst| {
+            dst.copy_from_slice(&payload);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(buf.len(), payload.len());
+        let read_back = unsafe { std::slice::from_raw_parts(buf.rx_ptr(), buf.len()) };
+        assert_eq!(read_back, &payload);
+
+        let err = ExecBuffer::mmap_stream(16, |_| Err("simulated fill failure".to_owned()));
+        assert!(err.is_err());
     }
 }

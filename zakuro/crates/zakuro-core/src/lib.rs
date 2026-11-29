@@ -12,6 +12,8 @@ pub mod hints;
 pub mod idle;
 pub mod kernel;
 pub mod loader;
+#[cfg(not(target_os = "horizon"))]
+pub mod lockstep;
 pub mod memory;
 pub mod mods;
 pub mod replay;
@@ -19,6 +21,8 @@ pub mod room;
 pub mod recompiled;
 pub mod services;
 pub mod state;
+
+pub use zakuro_aot;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,7 +40,7 @@ use services::hid::InputState;
 use services::ServiceState;
 
 /// console settings the frontend can change.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub model: ConsoleModel,
     pub new3ds: bool,
@@ -53,9 +57,15 @@ pub struct Config {
     /// with no library given, run the one 3dsrecomp build installed for the
     /// title, if it did.
     pub find_recompiled: bool,
-    /// compile ARMv6K -> AArch64 AOT code directly in memory at load time
-    /// when running on an `aarch64` host without a prebuilt library.
+    /// compile ARMv6K -> AArch64 / x86_64 AOT code directly in memory at load
+    /// time when running on a desktop host without a prebuilt library.
     pub compile_aot: bool,
+    /// native override functions keyed by guest address for AOT execution.
+    pub aot_overrides: Vec<(u32, zakuro_aot::OverrideFn)>,
+    /// optional opaque game-specific state passed to AOT overrides.
+    pub aot_plugin_state: Option<zakuro_aot::PluginState>,
+    /// extra indirect-branch discovery hints passed to `zakuro_aot::compile_title`.
+    pub aot_hints: Vec<u32>,
     /// where saves and dumped system files live, the working directory
     /// when there is none.
     pub data_dir: Option<std::path::PathBuf>,
@@ -97,6 +107,44 @@ pub struct Config {
     /// the interpreter skips to the next event past loops that change
     /// nothing, see idle.
     pub skip_idle_loops: bool,
+    /// run GPU command lists on a dedicated worker thread (`None` respects
+    /// `ZAKURO_GPU_THREAD`, `Some` provides a default when env is unset).
+    pub gpu_thread: Option<bool>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("model", &self.model)
+            .field("new3ds", &self.new3ds)
+            .field("region", &self.region)
+            .field("language", &self.language)
+            .field("slider_3d", &self.slider_3d)
+            .field("recompiled", &self.recompiled)
+            .field("linked", &self.linked)
+            .field("find_recompiled", &self.find_recompiled)
+            .field("compile_aot", &self.compile_aot)
+            .field("aot_overrides_len", &self.aot_overrides.len())
+            .field("aot_plugin_state", &self.aot_plugin_state.map(|s| s.0))
+            .field("aot_hints_len", &self.aot_hints.len())
+            .field("data_dir", &self.data_dir)
+            .field("hardware_renderer", &self.hardware_renderer)
+            .field("texture_packs", &self.texture_packs)
+            .field("update", &self.update)
+            .field("dlc", &self.dlc)
+            .field("enhancements", &self.enhancements)
+            .field("resolution", &self.resolution)
+            .field("device", &self.device)
+            .field("clock", &self.clock)
+            .field("interpolate", &self.interpolate)
+            .field("username", &self.username)
+            .field("console_id", &self.console_id)
+            .field("dlp_child", &self.dlp_child)
+            .field("wireless_reboot", &self.wireless_reboot)
+            .field("skip_idle_loops", &self.skip_idle_loops)
+            .field("gpu_thread", &self.gpu_thread)
+            .finish()
+    }
 }
 
 impl Default for Config {
@@ -111,6 +159,9 @@ impl Default for Config {
             linked: None,
             find_recompiled: false,
             compile_aot: false,
+            aot_overrides: Vec::new(),
+            aot_plugin_state: None,
+            aot_hints: Vec::new(),
             data_dir: None,
             hardware_renderer: false,
             texture_packs: true,
@@ -126,6 +177,7 @@ impl Default for Config {
             dlp_child: None,
             wireless_reboot: None,
             skip_idle_loops: true,
+            gpu_thread: None,
         }
     }
 }
@@ -161,6 +213,12 @@ struct Pacing {
     /// the screens show the pictures in between at this refresh, and the
     /// title's own at the next.
     between: bool,
+    /// arbitrary-t replay tape is committed and ready for > 60 FPS presents.
+    replay_ready: bool,
+    /// incremented every time a new smooth 30 Hz replay tape commits.
+    replay_epoch: u64,
+    /// true for the duration of a present after `prepare_replay(t)` succeeded.
+    replay_showing: bool,
     /// the refreshes that showed pictures in between so far.
     shown: u64,
 }
@@ -291,12 +349,17 @@ impl System {
         if let Some(dir) = &config.data_dir {
             services.fs.user_dir = dir.join("user");
         }
+        let threaded = std::env::var("ZAKURO_GPU_THREAD")
+            .ok()
+            .map(|v| v != "0")
+            .or(config.gpu_thread)
+            .unwrap_or(false);
         System {
             cpu: Cpu::new(),
             memory: Memory::new(config.new3ds, app_bytes),
             kernel: Kernel::new(0, memory::MemoryRegion::Application, linear_heap_base(0)),
             services,
-            gpu: gpu_thread::GpuCell::new(Gpu::new(), gpu_thread_wanted()),
+            gpu: gpu_thread::GpuCell::new(Gpu::new(), threaded),
             renderer: Box::new(SoftwareRenderer::default()),
             title: None,
             dlc: Vec::new(),
@@ -336,10 +399,23 @@ impl System {
         }
     }
 
-    /// attaches a loaded AArch64 AOT image directly, checking it against guest
-    /// memory first so any modded or patched functions run in the interpreter.
+    /// attaches a loaded AArch64 / x86_64 AOT image directly, checking it against
+    /// guest memory first so any modded or patched functions run in the interpreter.
     pub fn set_aot(&mut self, aot: zakuro_aot::LoadedAot) {
         let mut library = recompiled::Library::from_aot(aot);
+        if !self.config.aot_overrides.is_empty() || self.config.aot_plugin_state.is_some() {
+            #[cfg(not(target_os = "horizon"))]
+            if lockstep::is_enabled() {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    log::warn!("lockstep verification enabled: skipping AOT native overrides in System::set_aot");
+                });
+            } else {
+                library.set_aot_overrides(&self.config.aot_overrides, self.config.aot_plugin_state);
+            }
+            #[cfg(target_os = "horizon")]
+            library.set_aot_overrides(&self.config.aot_overrides, self.config.aot_plugin_state);
+        }
         let stale = library.check(&mut self.memory);
         if stale > 0 {
             log::warn!("{stale} functions changed since AOT compilation, they run in the interpreter");
@@ -867,6 +943,7 @@ impl System {
     /// a refresh each. a title at the full rate, or slower, shows its own
     /// at once, and draws nothing in between.
     fn pace(&mut self) {
+        let replay = self.gpu.interpolation_replay();
         let pacing = &mut self.pacing;
         pacing.refreshes += 1;
         pacing.between = false;
@@ -876,6 +953,8 @@ impl System {
             if pacing.refreshes - pacing.new_at > 2 {
                 // the title slowed down or stopped, the pictures in between
                 // of its next frame would be shown too late
+                pacing.replay_ready = false;
+                pacing.replay_showing = false;
                 self.gpu.set_twins(false);
             }
             return;
@@ -885,15 +964,35 @@ impl System {
         pacing.new_at = pacing.refreshes;
         pacing.last = top;
         let matches = self.gpu.frame_done();
-        let pacing = &mut self.pacing;
-        pacing.matches = matches;
-        pacing.between = gap == 2 && matches.is_some_and(|matches| matches.smooth());
-        pacing.shown += pacing.between as u64;
-        // the next frame is drawn in between too while the title keeps to
-        // every other refresh, or right after a single [3, 1] catch-up so the
-        // normal gap == 2 frame after it is not left without twins.
+        let smooth = gap == 2 && matches.is_some_and(|matches| matches.smooth());
         let keep_twins = gap == 2 || (gap == 1 && prev_gap == 3);
-        self.gpu.set_twins(keep_twins);
+        if replay {
+            let committed = smooth && self.gpu.commit_replay_frame();
+            if !committed {
+                self.gpu.discard_replay_frame();
+            }
+            let pacing = &mut self.pacing;
+            pacing.matches = matches;
+            pacing.replay_ready = committed;
+            if committed {
+                pacing.replay_epoch = pacing.replay_epoch.wrapping_add(1);
+                pacing.shown += 1;
+            } else {
+                pacing.replay_showing = false;
+            }
+            self.gpu.set_twins(keep_twins);
+        } else {
+            let pacing = &mut self.pacing;
+            pacing.matches = matches;
+            pacing.replay_ready = false;
+            pacing.replay_showing = false;
+            pacing.between = smooth;
+            pacing.shown += pacing.between as u64;
+            // the next frame is drawn in between too while the title keeps to
+            // every other refresh, or right after a single [3, 1] catch-up so the
+            // normal gap == 2 frame after it is not left without twins.
+            self.gpu.set_twins(keep_twins);
+        }
     }
 
     /// draws a picture in between each two of the title's own from now on,
@@ -904,6 +1003,38 @@ impl System {
         let on = self.gpu.set_interpolation(on);
         self.gpu.set_interpolating(self.gpu.interpolates());
         on
+    }
+
+    /// enables or disables arbitrary-t (> 60 FPS) twin replay interpolation.
+    pub fn set_interpolation_replay(&mut self, on: bool) {
+        if self.gpu.interpolation_replay() != (on && self.gpu.interpolates()) {
+            self.pacing.replay_ready = false;
+            self.pacing.replay_showing = false;
+            self.gpu.set_interpolation_replay(on);
+        }
+    }
+
+    /// whether an arbitrary-t interpolated replay frame is ready to render.
+    pub fn replay_ready(&self) -> bool {
+        self.pacing.replay_ready
+    }
+
+    /// monotonically incremented each time a new smooth 30 Hz replay tape commits.
+    pub fn replay_epoch(&self) -> u64 {
+        self.pacing.replay_epoch
+    }
+
+    /// renders the active 30 Hz frame's replay tape at fraction `t` (`0.0..=1.0`)
+    /// so the subsequent `gpu_screen` / `gpu_right_eye` calls return it.
+    pub fn prepare_replay(&mut self, t: f32) -> bool {
+        let ok = self.pacing.replay_ready && self.gpu.replay_between(t);
+        self.pacing.replay_showing = ok;
+        ok
+    }
+
+    /// ensures subsequent `gpu_screen` calls use normal non-replayed frames.
+    pub fn clear_replay_showing(&mut self) {
+        self.pacing.replay_showing = false;
     }
 
     /// resets frame interpolation pacing and draw-matching state across a scene
@@ -1235,6 +1366,11 @@ impl System {
             return None;
         }
         let now = self.screen_ref(screen, right)?;
+        if self.pacing.replay_showing {
+            if let Some(replayed) = self.gpu.replay_image(now) {
+                return Some(replayed);
+            }
+        }
         // frame interpolation's picture in between, where the screen has one
         if self.pacing.between {
             if let Some(between) = self.gpu.between_image(now) {
@@ -1495,10 +1631,6 @@ unsafe fn sync_for_cpu_write(gpu: *mut (), linear_base: u32, memory: &mut Memory
 /// as sync_for_cpu.
 unsafe fn wait_for_gpu(gpu: *mut ()) {
     unsafe { &*(gpu as *mut gpu_thread::GpuCell) }.wait_idle_as(1);
-}
-
-fn gpu_thread_wanted() -> bool {
-    std::env::var("ZAKURO_GPU_THREAD").is_ok_and(|value| value != "0")
 }
 
 impl Drop for System {

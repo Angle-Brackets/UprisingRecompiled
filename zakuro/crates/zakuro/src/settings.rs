@@ -17,11 +17,103 @@ pub enum Renderer {
     OpenGl,
 }
 
+/// How the desktop window is presented on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowMode {
+    /// Standard resizable window with title bar and borders.
+    #[default]
+    Windowed,
+    /// Borderless window filling the monitor with instant Alt+Tab / Cmd+Tab and no display mode switch.
+    Borderless,
+    /// True fullscreen (exclusive video mode on Windows/X11, native Fullscreen Space on macOS).
+    Fullscreen,
+}
+
+impl WindowMode {
+    pub const ALL: [WindowMode; 3] = [WindowMode::Windowed, WindowMode::Borderless, WindowMode::Fullscreen];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            WindowMode::Windowed => "Windowed",
+            WindowMode::Borderless => "Windowed Borderless",
+            WindowMode::Fullscreen => "Fullscreen",
+        }
+    }
+
+    pub fn is_fullscreen_like(self) -> bool {
+        matches!(self, WindowMode::Borderless | WindowMode::Fullscreen)
+    }
+}
+
+/// Target frame rate cap for the desktop presenter.
+/// Guest emulation always runs at 1x console speed (~59.83 Hz VBlank, audio synced);
+/// above 60 FPS with Frame Interpolation + Vulkan GPU enabled, smooth intermediate
+/// 3D frames are rendered on the fly at each present timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FpsLimit {
+    Fps30,
+    #[default]
+    Fps60,
+    Fps90,
+    Fps120,
+    Fps144,
+    Fps165,
+    Fps240,
+    Uncapped,
+}
+
+impl FpsLimit {
+    pub const ALL: [FpsLimit; 8] = [
+        FpsLimit::Fps30,
+        FpsLimit::Fps60,
+        FpsLimit::Fps90,
+        FpsLimit::Fps120,
+        FpsLimit::Fps144,
+        FpsLimit::Fps165,
+        FpsLimit::Fps240,
+        FpsLimit::Uncapped,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FpsLimit::Fps30 => "30 FPS",
+            FpsLimit::Fps60 => "60 FPS",
+            FpsLimit::Fps90 => "90 FPS",
+            FpsLimit::Fps120 => "120 FPS",
+            FpsLimit::Fps144 => "144 FPS",
+            FpsLimit::Fps165 => "165 FPS",
+            FpsLimit::Fps240 => "240 FPS",
+            FpsLimit::Uncapped => "Uncapped",
+        }
+    }
+
+    /// Target frame rate in Hz, or `None` when uncapped.
+    pub fn hz(self) -> Option<u32> {
+        match self {
+            FpsLimit::Fps30 => Some(30),
+            FpsLimit::Fps60 => Some(60),
+            FpsLimit::Fps90 => Some(90),
+            FpsLimit::Fps120 => Some(120),
+            FpsLimit::Fps144 => Some(144),
+            FpsLimit::Fps165 => Some(165),
+            FpsLimit::Fps240 => Some(240),
+            FpsLimit::Uncapped => None,
+        }
+    }
+
+    /// Whether this cap exceeds the 3DS's native 60 Hz VBlank rate and should
+    /// use arbitrary-t replay interpolation when Frame Interpolation is enabled.
+    pub fn is_high_fps(self) -> bool {
+        !matches!(self, FpsLimit::Fps30 | FpsLimit::Fps60)
+    }
+}
+
 /// how the screens are arranged in the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Screens {
-    #[default]
     Stacked,
     SideBySide,
     TopOnly,
@@ -29,11 +121,12 @@ pub enum Screens {
     LargeTop,
     /// the top screen alone while the game is in play, the bottom one over
     /// it in menus, where the game is played on the bottom screen.
+    #[default]
     Auto,
 }
 
 impl Screens {
-    pub const ALL: [Screens; 6] = [Screens::Stacked, Screens::SideBySide, Screens::LargeTop, Screens::TopOnly, Screens::BottomOnly, Screens::Auto];
+    pub const ALL: [Screens; 6] = [Screens::Auto, Screens::TopOnly, Screens::LargeTop, Screens::SideBySide, Screens::Stacked, Screens::BottomOnly];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -42,7 +135,7 @@ impl Screens {
             Screens::TopOnly => "Top screen only",
             Screens::BottomOnly => "Bottom screen only",
             Screens::LargeTop => "Big top screen, small bottom one",
-            Screens::Auto => "Top screen, the bottom one over it in menus",
+            Screens::Auto => "Automatic 16:9 single-screen (KIU)",
         }
     }
 
@@ -304,6 +397,8 @@ pub struct Keys {
     pub c_down: KeyCode,
     pub c_left: KeyCode,
     pub c_right: KeyCode,
+    /// Toggle the classic 3DS bottom screen overlay (default F2).
+    pub toggle_bottom: KeyCode,
 }
 
 impl Default for Keys {
@@ -334,6 +429,7 @@ impl Default for Keys {
             c_down: KeyCode::Numpad2,
             c_left: KeyCode::Numpad4,
             c_right: KeyCode::Numpad6,
+            toggle_bottom: KeyCode::F2,
         }
     }
 }
@@ -345,7 +441,7 @@ impl Keys {
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyCode); 22] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyCode); 23] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -369,13 +465,82 @@ impl Keys {
             ("C-stick down", &mut self.c_down),
             ("C-stick left", &mut self.c_left),
             ("C-stick right", &mut self.c_right),
+            ("Toggle bottom screen", &mut self.toggle_bottom),
         ]
+    }
+
+    /// Action-first Kid Icarus movement & combat keyboard bindings `(index_in_all_mut, label)`.
+    pub const KIU_COMBAT_ACTIONS: [(usize, &'static str); 11] = [
+        (12, "Move Forward (Circle Up)"),
+        (13, "Move Backward (Circle Down)"),
+        (14, "Move Left (Circle Left)"),
+        (15, "Move Right (Circle Right)"),
+        (4, "Fire / Attack (L)"),
+        (5, "Z-Target / Level Camera (R)"),
+        (3, "Center Reticle (Y)"),
+        (8, "Change Camera View (D-Up)"),
+        (9, "Use Power (D-Down)"),
+        (10, "Previous Power (D-Left)"),
+        (11, "Next Power (D-Right)"),
+    ];
+
+    /// Action-first Kid Icarus menu & screen keyboard bindings `(index_in_all_mut, label)`.
+    pub const KIU_MENU_ACTIONS: [(usize, &'static str); 6] = [
+        (22, "Toggle Bottom Screen"),
+        (0, "Confirm / Special (A)"),
+        (1, "Cancel / Dismount (B)"),
+        (2, "Menu / Dodge (X)"),
+        (6, "Pause (Start)"),
+        (7, "Select"),
+    ];
+
+    /// Extra 3DS buttons (ZL/ZR and New 3DS C-stick) kept in a secondary section.
+    pub const KIU_EXTRA_ACTIONS: [(usize, &'static str); 6] = [
+        (16, "Fire / Attack Alt (ZL)"),
+        (17, "Fire / Attack Alt (ZR)"),
+        (18, "C-Stick Up"),
+        (19, "C-Stick Down"),
+        (20, "C-Stick Left"),
+        (21, "C-Stick Right"),
+    ];
+}
+
+/// Glyph / button-name style shown in the Controller settings UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ButtonLabels {
+    /// Detect from the connected controller's name (falls back to Generic).
+    #[default]
+    Auto,
+    Xbox,
+    PlayStation,
+    Nintendo,
+    Generic,
+}
+
+impl ButtonLabels {
+    pub const ALL: [ButtonLabels; 5] = [
+        ButtonLabels::Auto,
+        ButtonLabels::Xbox,
+        ButtonLabels::PlayStation,
+        ButtonLabels::Nintendo,
+        ButtonLabels::Generic,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ButtonLabels::Auto => "Auto (detect controller)",
+            ButtonLabels::Xbox => "Xbox / Steam Deck",
+            ButtonLabels::PlayStation => "PlayStation",
+            ButtonLabels::Nintendo => "Nintendo Switch",
+            ButtonLabels::Generic => "Generic / Positional",
+        }
     }
 }
 
 /// the controller buttons the console's buttons are on, the face buttons
 /// where the 3DS has them rather than by their letters. the circle pad is
-/// the left stick and the C-stick the right one.
+/// the left stick and the C-stick the right one. `Button::Unknown` means unbound.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PadButtons {
@@ -417,6 +582,24 @@ impl Default for PadButtons {
 }
 
 impl PadButtons {
+    /// Swaps right bumper and right trigger so RT/R2 Z-targets (R) and RB/R1 fires (ZR).
+    pub fn swap_r_zr() -> Self {
+        PadButtons {
+            r: Button::RightTrigger2,
+            zr: Button::RightTrigger,
+            ..Self::default()
+        }
+    }
+
+    /// Simple preset for controllers without secondary triggers (ZL/ZR left unbound).
+    pub fn no_secondary_triggers() -> Self {
+        PadButtons {
+            zl: Button::Unknown,
+            zr: Button::Unknown,
+            ..Self::default()
+        }
+    }
+
     /// every binding with the name it goes by, to show and change them.
     pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 14] {
         [
@@ -436,6 +619,24 @@ impl PadButtons {
             ("ZR", &mut self.zr),
         ]
     }
+
+    /// Action-first Kid Icarus labels with `(index_in_all_mut, label, optional)` for the parchment UI.
+    pub const KIU_ACTIONS: [(usize, &'static str, bool); 14] = [
+        (4, "Fire / Attack (L)", false),
+        (12, "Fire / Attack Alt (ZL)", true),
+        (13, "Fire / Attack Alt (ZR)", true),
+        (5, "Z-Target / Recenter (R)", false),
+        (0, "Confirm / Special (A)", false),
+        (1, "Cancel / Dismount (B)", false),
+        (2, "Menu / Dodge (X)", false),
+        (3, "Recenter Reticle (Y)", false),
+        (10, "Power Left (D-Left)", false),
+        (11, "Power Right (D-Right)", false),
+        (9, "Use Power (D-Down)", false),
+        (8, "Change Camera View (D-Up)", false),
+        (6, "Pause (Start)", false),
+        (7, "Select", false),
+    ];
 
     /// each of the console's buttons and the controller button it is on.
     pub fn map(&self) -> [(PadState, Button); 14] {
@@ -463,6 +664,9 @@ impl PadButtons {
 pub struct Settings {
     /// the folder the library lists games from.
     pub games: Option<PathBuf>,
+    /// the Kid Icarus: Uprising (USA) ROM path saved for KIU-first PC mode.
+    #[serde(default)]
+    pub rom_path: Option<PathBuf>,
     /// the console's system language, which titles pick their localised
     /// text and files by.
     #[serde(deserialize_with = "or_default")]
@@ -473,6 +677,13 @@ pub struct Settings {
     pub hardware_rasterizer: bool,
     /// how many times the console's resolution the GPU draws the 3D at.
     pub resolution: u32,
+    /// anisotropic texture filtering level for mipmapped 3D surfaces (`1` = off, up to `16`).
+    pub anisotropy: u32,
+    /// wait for display vertical sync (FIFO / Mailbox) or unlock immediately.
+    pub vsync: bool,
+    /// target display frame rate cap (30, 60, 90, 120, 144, 165, 240, or Uncapped).
+    #[serde(deserialize_with = "or_default")]
+    pub fps_limit: FpsLimit,
     /// draw the texture packs put in games' mods folders.
     pub texture_packs: bool,
     /// draw a picture in between each two of a game at 30 frames a second.
@@ -482,6 +693,13 @@ pub struct Settings {
     pub recompiled: bool,
     /// window size, times the console's.
     pub scale: u32,
+    /// presentation window mode (Windowed, Windowed Borderless, or Fullscreen).
+    #[serde(deserialize_with = "or_default")]
+    pub window_mode: WindowMode,
+    /// legacy fullscreen flag kept in sync for backwards compatibility with older configs.
+    pub fullscreen: bool,
+    /// whether first-launch KIU hardware/layout defaults have already been applied.
+    pub kiu_defaults_applied: bool,
     #[serde(deserialize_with = "or_default")]
     pub layout: Screens,
     /// how the screens' pixels look scaled up.
@@ -523,6 +741,20 @@ pub struct Settings {
     pub background_opacity: f32,
     pub keys: Keys,
     pub pad: PadButtons,
+    /// Glyph / label style for controller button names.
+    #[serde(deserialize_with = "or_default")]
+    pub pad_labels: ButtonLabels,
+    /// Gamepad right-stick aim speed multipliers (air and land).
+    pub pad_air_speed: f32,
+    pub pad_land_speed: f32,
+    /// Gamepad stick deadzone (0.03..=0.30).
+    pub pad_deadzone: f32,
+    /// Invert vertical right-stick aiming.
+    pub pad_invert_y: bool,
+    /// Enable native HID gyro aiming on DualSense / DualShock 4 / Switch Pro / Steam Deck.
+    pub pad_gyro: bool,
+    /// Gyro aim sensitivity multiplier (0.2..=3.0).
+    pub pad_gyro_speed: f32,
     /// the enhancements turned on, by name, for each game by its title id.
     pub enhancements: std::collections::BTreeMap<String, Vec<String>>,
     /// what the console's cameras see, and the picture when it is one.
@@ -538,21 +770,32 @@ pub struct Settings {
     pub room_address: String,
     pub room_name: String,
     pub room_port: u16,
+    /// check GitHub Releases automatically on startup (KIU desktop launcher).
+    pub check_updates_on_startup: bool,
+    /// include pre-release / snapshot test builds in the desktop auto-updater.
+    pub update_prereleases: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             games: None,
+            rom_path: None,
             language: Language::English,
             renderer: Renderer::Vulkan,
             hardware_rasterizer: true,
             resolution: 3,
+            anisotropy: 16,
+            vsync: true,
+            fps_limit: FpsLimit::Fps60,
             texture_packs: true,
             frame_interpolation: false,
             recompiled: true,
-            scale: 2,
-            layout: Screens::Stacked,
+            scale: 3,
+            window_mode: WindowMode::Windowed,
+            fullscreen: false,
+            kiu_defaults_applied: false,
+            layout: Screens::Auto,
             filter: Filter::Smooth,
             integer_scale: false,
             top_shape: TopShape::Console,
@@ -562,9 +805,9 @@ impl Default for Settings {
             volume: 1.0,
             mute: false,
             show_fps: false,
-            show_controls: true,
-            air_aim_speed: 0.5,
-            land_aim_speed: 1.5,
+            show_controls: false,
+            air_aim_speed: 0.3,
+            land_aim_speed: 0.3,
             invert_aim_y: false,
             pause_unfocused: true,
             recapture_mouse: true,
@@ -573,6 +816,13 @@ impl Default for Settings {
             background_opacity: 0.35,
             keys: Keys::default(),
             pad: PadButtons::default(),
+            pad_labels: ButtonLabels::Auto,
+            pad_air_speed: 1.0,
+            pad_land_speed: 1.0,
+            pad_deadzone: 0.10,
+            pad_invert_y: false,
+            pad_gyro: true,
+            pad_gyro_speed: 1.0,
             enhancements: std::collections::BTreeMap::new(),
             camera: CameraSource::Webcam,
             camera_picture: None,
@@ -581,6 +831,8 @@ impl Default for Settings {
             room_address: String::new(),
             room_name: String::new(),
             room_port: zakuro_core::room::DEFAULT_PORT,
+            check_updates_on_startup: true,
+            update_prereleases: false,
         }
     }
 }
@@ -613,11 +865,26 @@ impl Settings {
         zakuro_gpu::Stereo { mode: self.stereo.mode(), swap: self.swap_eyes }
     }
 
+    /// Parses saved settings TOML, migrating legacy `fullscreen = true` when
+    /// `window_mode` was not yet written.
+    pub fn from_toml_str(text: &str) -> Result<Settings, toml::de::Error> {
+        let has_window_mode = toml::from_str::<toml::Value>(text)
+            .ok()
+            .and_then(|v| v.as_table().map(|t| t.contains_key("window_mode")))
+            .unwrap_or(false);
+        let mut settings: Settings = toml::from_str(text)?;
+        if !has_window_mode && settings.fullscreen {
+            settings.window_mode = WindowMode::Borderless;
+        }
+        settings.fullscreen = settings.window_mode.is_fullscreen_like();
+        Ok(settings)
+    }
+
     /// the saved settings, or the defaults when there are none.
     pub fn load() -> Settings {
         let Some(path) = path() else { return Settings::default() };
         match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_else(|error| {
+            Ok(text) => Settings::from_toml_str(&text).unwrap_or_else(|error| {
                 // kept aside, the next save would write over it
                 let aside = path.with_extension("toml.bad");
                 let _ = std::fs::copy(&path, &aside);
@@ -644,6 +911,11 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(path, text)
+}
+
+/// whether a saved settings file already exists on disk.
+pub fn exists() -> bool {
+    path().is_some_and(|path| path.exists())
 }
 
 /// the system's place for a program's settings.
@@ -687,8 +959,8 @@ mod tests {
         assert!(settings.show_fps);
         assert_eq!(settings.keys.a, KeyCode::KeyK);
         assert_eq!(settings.keys.b, Keys::default().b);
-        assert_eq!(settings.scale, 2);
-        assert_eq!(settings.layout, Screens::Stacked);
+        assert_eq!(settings.scale, 3);
+        assert_eq!(settings.layout, Screens::Auto);
     }
 
     #[test]
@@ -698,5 +970,67 @@ mod tests {
             layout = layout.next();
         }
         assert_eq!(layout, Screens::Stacked);
+    }
+
+    #[test]
+    fn rom_path_roundtrips_and_defaults_to_none() {
+        let missing: Settings = toml::from_str("show_fps = false\n").unwrap();
+        assert_eq!(missing.rom_path, None);
+
+        let settings = Settings {
+            rom_path: Some(PathBuf::from("/roms/kiu_usa.cci")),
+            ..Settings::default()
+        };
+        let text = toml::to_string_pretty(&settings).unwrap();
+        let loaded: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(loaded.rom_path, Some(PathBuf::from("/roms/kiu_usa.cci")));
+    }
+
+    #[test]
+    fn fps_limit_roundtrips_and_falls_back_on_unknown() {
+        for limit in FpsLimit::ALL {
+            let settings = Settings { fps_limit: limit, ..Settings::default() };
+            let text = toml::to_string_pretty(&settings).unwrap();
+            let loaded: Settings = toml::from_str(&text).unwrap();
+            assert_eq!(loaded.fps_limit, limit);
+            assert_eq!(limit.hz().is_none(), limit == FpsLimit::Uncapped);
+        }
+        let unknown: Settings = toml::from_str("fps_limit = \"fps999\"\n").unwrap();
+        assert_eq!(unknown.fps_limit, FpsLimit::Fps60);
+    }
+
+    #[test]
+    fn kiu_keyboard_action_groups_cover_all_bindings() {
+        let mut keys = Keys::default();
+        assert_eq!(keys.toggle_bottom, KeyCode::F2);
+        let total = keys.all_mut().len();
+        let mut seen = vec![false; total];
+        for &(idx, _) in Keys::KIU_COMBAT_ACTIONS
+            .iter()
+            .chain(&Keys::KIU_MENU_ACTIONS)
+            .chain(&Keys::KIU_EXTRA_ACTIONS)
+        {
+            assert!(!seen[idx], "duplicate KIU keyboard action index {idx}");
+            seen[idx] = true;
+        }
+        assert!(seen.into_iter().all(|v| v), "every Keys::all_mut() entry should appear in a KIU group");
+    }
+
+    #[test]
+    fn window_mode_roundtrips_and_migrates_legacy_fullscreen() {
+        for mode in WindowMode::ALL {
+            let mut s = Settings { window_mode: mode, ..Settings::default() };
+            s.fullscreen = mode.is_fullscreen_like();
+            let text = toml::to_string_pretty(&s).unwrap();
+            let loaded = Settings::from_toml_str(&text).unwrap();
+            assert_eq!(loaded.window_mode, mode);
+            assert_eq!(loaded.fullscreen, mode.is_fullscreen_like());
+        }
+        let legacy = Settings::from_toml_str("fullscreen = true\n").unwrap();
+        assert_eq!(legacy.window_mode, WindowMode::Borderless);
+        assert!(legacy.fullscreen);
+
+        let unknown = Settings::from_toml_str("window_mode = \"vr_dome\"\n").unwrap();
+        assert_eq!(unknown.window_mode, WindowMode::Windowed);
     }
 }

@@ -146,8 +146,115 @@ pub(super) struct Draw<'a> {
     pub(super) fog_table: &'a fog::Table,
 }
 
+/// size of each double-buffered device-local replay staging buffer used for
+/// arbitrary-t (> 60 FPS) frame interpolation.
+const REPLAY_BUFFER_SIZE: u64 = 32 << 20;
+
 /// where something is staged in the ring, and its bytes.
 type Staged = (u64, u64);
+
+/// one recorded twin operation in a 30 Hz frame tape, replayed on demand at any
+/// interpolation fraction `t` in `0.0..=1.0` for high-refresh (> 60 FPS) output.
+enum ReplayOp {
+    /// initialize a surface's twin image before its first twin write in this frame.
+    InitTwin {
+        surface: usize,
+        cleared_to: Option<vk::ClearValue>,
+    },
+    /// clear rows of a twinned surface.
+    ClearRows {
+        surface: usize,
+        rows: (u32, u32),
+        pixel: [u8; 4],
+        pixel_len: u8,
+    },
+    /// re-copy a texture out of a twinned source surface into `twin_copies`.
+    CopyTexture {
+        source: usize,
+        row: u32,
+        rows: u32,
+        texture: DrawnTexture,
+        copy_key: (DrawnTexture, u32),
+        memory_image: Option<vk::Image>,
+    },
+    /// draw into twinned color/depth surfaces, optionally interpolating the vertex
+    /// shader float uniforms at `t` from `base_shading` + `delta`.
+    Draw {
+        recorded: Recorded,
+        delta: Option<crate::interpolation::UniformDelta>,
+        base_shading: Vec<u32>,
+    },
+    /// transfer from source twin -> target twin and optionally rotate upright.
+    DisplayTransfer {
+        source: usize,
+        target: usize,
+        unscaled_constants: [i32; 11],
+        copy_size: (u32, u32),
+        output_tiled: bool,
+        try_blit: bool,
+        make_upright: bool,
+    },
+}
+
+/// double-buffered frame tape holding one 30 Hz frame's twin operations and
+/// GPU-copied staging data for arbitrary-t replay.
+#[derive(Default)]
+struct ReplaySlot {
+    buffer: Option<Local>,
+    used: u64,
+    batch_base: u64,
+    batch_dirty: bool,
+    ops: Vec<ReplayOp>,
+    twinned: Vec<bool>,
+    gen: Vec<u64>,
+    copied_gen: HashMap<(DrawnTexture, u32), (usize, u64)>,
+    last_batch: Option<u64>,
+    has_upright: bool,
+    overflowed: bool,
+}
+
+impl ReplaySlot {
+    fn is_twinned(&self, idx: usize) -> bool {
+        self.twinned.get(idx).copied().unwrap_or(false)
+    }
+
+    fn mark_twinned(&mut self, idx: usize) {
+        if idx >= self.twinned.len() {
+            self.twinned.resize(idx + 1, false);
+        }
+        self.twinned[idx] = true;
+        self.bump_gen(idx);
+    }
+
+    fn untwin(&mut self, idx: usize) {
+        if let Some(flag) = self.twinned.get_mut(idx) {
+            *flag = false;
+        }
+    }
+
+    fn bump_gen(&mut self, idx: usize) {
+        if idx >= self.gen.len() {
+            self.gen.resize(idx + 1, 0);
+        }
+        self.gen[idx] += 1;
+    }
+
+    fn surface_gen(&self, idx: usize) -> u64 {
+        self.gen.get(idx).copied().unwrap_or(0)
+    }
+
+    fn reset_recording(&mut self) {
+        self.used = 0;
+        self.batch_base = 0;
+        self.batch_dirty = false;
+        self.ops.clear();
+        self.twinned.clear();
+        self.gen.clear();
+        self.copied_gen.clear();
+        self.has_upright = false;
+        self.overflowed = false;
+    }
+}
 
 /// a draw as recorded, once what it reads is staged, so the same draw can
 /// go into the twins of its buffers later.
@@ -404,6 +511,9 @@ struct Surface {
     cleared_to: Option<(u64, vk::ClearValue)>,
     /// the twin turned upright, as upright has the image.
     twin_upright: Option<Upright>,
+    /// initial surface snapshot per replay slot when a twinned surface was not
+    /// freshly cleared before its first draw in arbitrary-t replay mode.
+    twin_init: [Option<Image>; 2],
 }
 
 impl Surface {
@@ -648,12 +758,18 @@ fn configured_twin_scale(scale: u32, mixed: bool) -> u32 {
             Some("0") | Some("same") => Mode::Same,
             Some(other) => match other.parse::<u32>() {
                 Ok(0) => Mode::Same,
-                Ok(n) => Mode::Fixed(n.clamp(1, 8)),
+                Ok(n) => Mode::Fixed(n.clamp(1, crate::MAX_SCALE)),
                 Err(_) => Mode::Auto,
             },
         });
         match mode {
-            Mode::Auto => (scale - 1).max(1),
+            Mode::Auto => {
+                if cfg!(target_os = "horizon") {
+                    (scale - 1).max(1)
+                } else {
+                    scale
+                }
+            }
             Mode::Same => scale,
             Mode::Fixed(n) => n.min(scale).max(1),
         }
@@ -1329,11 +1445,16 @@ const KIU_USA_BAKED_KEYS: &[u8] = include_bytes!("../kiu_usa_pipelines.keys32");
 
 /// the pipelines a title used before, from the list beside its cache, each
 /// once, none when there is no list or it is unreadable.
-fn read_keys(cache: &std::path::Path) -> Vec<PipelineKey> {
+///
+/// `use_baked` should only be true when `dynamic.blend` is enabled: the baked
+/// KIU pipeline keys omit static blend state (`blend: None`), so queuing 493
+/// of them on drivers without `VK_EXT_extended_dynamic_state3` (such as macOS
+/// MoltenVK) clogs background compilation with keys that never match blended draws.
+fn read_keys(cache: &std::path::Path, use_baked: bool) -> Vec<PipelineKey> {
     let bytes = std::fs::read(keys_path(cache)).unwrap_or_default();
     // the list from before the lighting's constants, its keys without them
     let old = std::fs::read(cache.with_extension("keys")).unwrap_or_default();
-    let baked: &[u8] = if cache.file_name().and_then(|n| n.to_str()) == Some("0004000000030100.bin") {
+    let baked: &[u8] = if use_baked && cache.file_name().and_then(|n| n.to_str()) == Some("0004000000030100.bin") {
         KIU_USA_BAKED_KEYS
     } else {
         &[]
@@ -2298,8 +2419,11 @@ pub struct Hardware {
     /// the same writing an image, made the first time it is needed.
     upright_image: Option<Compute>,
     samples: Option<Local>,
-    samplers: QuickMap<(u8, Wrap, Wrap, u32, i16), vk::Sampler>,
+    samplers: QuickMap<(u8, Wrap, Wrap, u32, i16, u8), vk::Sampler>,
     default_sampler: vk::Sampler,
+    anisotropy: u8,
+    max_anisotropy: f32,
+    skip_screen_sync: bool,
     ring: Buffer,
     used: u64,
     readback: Option<Buffer>,
@@ -2352,6 +2476,17 @@ pub struct Hardware {
     /// the batch the draw a draw in between follows staged its vertices
     /// and its indices in, and where, which the one in between reads too.
     twinned_inputs: Option<(u64, Staged, Staged)>,
+    /// arbitrary-t (> 60 FPS) replay interpolation mode: records a double-buffered
+    /// twin tape during emulation and replays it on demand at any `t` on present.
+    replay_mode: bool,
+    /// pending sparse uniform delta for the current draw in `replay_mode`.
+    pub(crate) pending_delta: Option<crate::interpolation::UniformDelta>,
+    /// double-buffered frame tapes (one being built, one frozen for replay).
+    replay_slots: [ReplaySlot; 2],
+    replay_build: usize,
+    replay_active: Option<usize>,
+    replay_batch: Option<u64>,
+    replaying: bool,
     batch: u64,
     name: String,
     /// how many times the console's resolution surfaces are drawn at.
@@ -2419,6 +2554,7 @@ impl Hardware {
         let (instance, device, physical, family) = (shared.instance.clone(), shared.device.clone(), shared.physical, shared.family);
         let (logic_ops, statistics, dynamic) = (shared.logic_ops, shared.statistics, shared.dynamic);
         let unrestricted_depth = shared.unrestricted_depth;
+        let max_anisotropy = shared.max_anisotropy;
         // SAFETY: the physical device came from this instance
         let properties = unsafe { instance.get_physical_device_properties(physical) };
         let name = properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -2593,6 +2729,9 @@ impl Hardware {
                 samples: None,
                 samplers: QuickMap::default(),
                 default_sampler: vk::Sampler::null(),
+                anisotropy: 1,
+                max_anisotropy,
+                skip_screen_sync: false,
                 used: 0,
                 readback: None,
                 surfaces: Vec::new(),
@@ -2626,6 +2765,13 @@ impl Hardware {
                 twin_draws: Vec::new(),
                 twin_copies: HashMap::new(),
                 twinned_inputs: None,
+                replay_mode: false,
+                pending_delta: None,
+                replay_slots: [ReplaySlot::default(), ReplaySlot::default()],
+                replay_build: 0,
+                replay_active: None,
+                replay_batch: None,
+                replaying: false,
                 batch: 0,
                 name,
                 scale: 1,
@@ -2701,7 +2847,7 @@ impl Hardware {
             }
             // then every pipeline the title used before, so that one first
             // seen in an earlier run is ready before it is drawn again
-            let mut used = hardware.kept_pipelines.as_deref().map(read_keys).unwrap_or_default();
+            let mut used = hardware.kept_pipelines.as_deref().map(|p| read_keys(p, dynamic.blend)).unwrap_or_default();
             // the programs translated before, ready from the first draw,
             // and the pipelines made with them
             if let (Some(cache), true) = (hardware.kept_pipelines.clone(), hardware.shades && hardware.translates && !hardware.waits) {
@@ -2785,15 +2931,23 @@ impl Hardware {
         self.scale
     }
 
+    pub(crate) fn set_anisotropy(&mut self, anisotropy: u8) {
+        self.anisotropy = anisotropy.clamp(1, 16);
+    }
+
+    pub(crate) fn set_skip_screen_sync(&mut self, skip: bool) {
+        self.skip_screen_sync = skip;
+    }
+
     /// draws at a multiple of the console's resolution from now on, when
     /// the GPU can scale surfaces, and says the one it took.
     pub fn set_scale(&mut self, scale: u32) -> u32 {
         if !self.blits {
             return self.scale;
         }
-        // up to 8, and no more than keeps the largest buffers, 1024
+        // up to MAX_SCALE, and no more than keeps the largest buffers, 1024
         // pixels across, within what the GPU makes
-        let next = scale.clamp(1, 8).min((self.max_image_size / 1024).max(1));
+        let next = scale.clamp(1, crate::MAX_SCALE).min((self.max_image_size / 1024).max(1));
         if next == self.scale {
             return self.scale;
         }
@@ -2808,6 +2962,13 @@ impl Hardware {
             drop(_queue);
             self.twin_draws.clear();
             self.twinned_inputs = None;
+            self.pending_delta = None;
+            self.replay_active = None;
+            self.replay_batch = None;
+            for slot in &mut self.replay_slots {
+                slot.reset_recording();
+                slot.last_batch = None;
+            }
             self.rendering = None;
             self.last_draw_state = None;
             let copies = std::mem::take(&mut self.copies);
@@ -2818,7 +2979,8 @@ impl Hardware {
             for surface in std::mem::take(&mut self.surfaces) {
                 self.destroy_image(&surface.image);
                 let uprights = [surface.upright, surface.twin_upright].into_iter().flatten().map(|upright| upright.image);
-                for image in [surface.native, surface.twin].into_iter().flatten().chain(uprights) {
+                let inits = surface.twin_init.into_iter().flatten();
+                for image in [surface.native, surface.twin].into_iter().flatten().chain(uprights).chain(inits) {
                     self.destroy_image(&image);
                 }
                 for capture in [surface.capture, surface.screen].into_iter().flatten() {
@@ -2840,7 +3002,7 @@ impl Hardware {
         if !self.blits {
             return self.scale;
         }
-        let next = scale.clamp(1, 8).min((self.max_image_size / 1024).max(1));
+        let next = scale.clamp(1, crate::MAX_SCALE).min((self.max_image_size / 1024).max(1));
         if next == self.scale {
             return self.scale;
         }
@@ -3441,7 +3603,21 @@ impl Hardware {
         self.barrier();
         self.clear_rows_of(index, self.surface_view(index, false), rows, pixel, self.surfaces[index].scale);
         // and in between, where it has a twin
-        if self.surfaces[index].twinned {
+        if self.replay_mode && self.twins {
+            let slot = &mut self.replay_slots[self.replay_build];
+            if slot.is_twinned(index) && !slot.overflowed {
+                let mut bytes = [0u8; 4];
+                let len = pixel.len().min(4);
+                bytes[..len].copy_from_slice(&pixel[..len]);
+                slot.ops.push(ReplayOp::ClearRows {
+                    surface: index,
+                    rows,
+                    pixel: bytes,
+                    pixel_len: len as u8,
+                });
+                slot.bump_gen(index);
+            }
+        } else if self.surfaces[index].twinned {
             let twin_scale = self.surfaces[index].twin_scale;
             self.clear_rows_of(index, self.surface_view(index, true), rows, pixel, twin_scale);
         }
@@ -3588,6 +3764,7 @@ impl Hardware {
                     twin_generation: 0,
                     cleared_to: None,
                     twin_upright: None,
+                    twin_init: [None, None],
                 });
                 self.surfaces.len() - 1
             }
@@ -3720,11 +3897,49 @@ impl Hardware {
                 self.end_rendering();
             }
             self.twin_draws.clear();
+            self.pending_delta = None;
+            self.replay_active = None;
+            self.replay_batch = None;
+            self.replay_slots[self.replay_build].reset_recording();
             for surface in &mut self.surfaces {
                 surface.untwin();
             }
         }
         self.twins = twins;
+    }
+
+    /// whether arbitrary-t (> 60 FPS) twin replay mode is active.
+    pub(crate) fn replay_mode(&self) -> bool {
+        self.replay_mode && self.direct
+    }
+
+    /// enables or disables arbitrary-t (> 60 FPS) twin replay mode.
+    pub(crate) fn set_replay_mode(&mut self, on: bool) {
+        let next = on && self.direct;
+        if self.replay_mode == next {
+            return;
+        }
+        if self.recording {
+            self.end_rendering();
+        }
+        self.twin_draws.clear();
+        self.pending_delta = None;
+        self.replay_active = None;
+        self.replay_batch = None;
+        for slot in &mut self.replay_slots {
+            slot.reset_recording();
+        }
+        for surface in &mut self.surfaces {
+            surface.untwin();
+        }
+        self.replay_mode = next;
+    }
+
+    /// untwins a single surface in the currently recording replay slot.
+    fn replay_untwin(&mut self, index: usize) {
+        if self.replay_mode {
+            self.replay_slots[self.replay_build].untwin(index);
+        }
     }
 
     /// whether a texture is rows of a surface with a twin.
@@ -3924,6 +4139,7 @@ impl Hardware {
         // what memory holds is the same in between
         self.surfaces[index].replaced();
         self.surfaces[index].untwin();
+        self.replay_untwin(index);
         Ok(())
     }
 
@@ -4142,7 +4358,16 @@ impl Hardware {
     /// a sampler for a unit, which goes between an image's sizes down to
     /// smallest, as guest mipmaps and texture pack pictures have them.
     fn sampler(&mut self, filters: u8, s: Wrap, t: Wrap, smallest: u32, lod_bias: i16) -> Result<vk::Sampler, String> {
-        if let Some(&sampler) = self.samplers.get(&(filters, s, t, smallest, lod_bias)) {
+        let (mag, min, mip) = (filters & 1 != 0, filters & 2 != 0, filters & 4 != 0);
+        // Apply anisotropic filtering only to mipmapped linear-minified 3D textures so
+        // 2D UI quads, fonts, and nearest sprites never sample neighboring atlas texels.
+        let eff_aniso = if self.anisotropy > 1 && smallest > 0 && min && self.max_anisotropy > 1.0 {
+            (self.anisotropy as f32).min(self.max_anisotropy)
+        } else {
+            1.0
+        };
+        let aniso_key = eff_aniso.round() as u8;
+        if let Some(&sampler) = self.samplers.get(&(filters, s, t, smallest, lod_bias, aniso_key)) {
             return Ok(sampler);
         }
         // the border is the shader's to draw, past the edge it clamps
@@ -4151,7 +4376,6 @@ impl Hardware {
             Wrap::MirroredRepeat => vk::SamplerAddressMode::MIRRORED_REPEAT,
             _ => vk::SamplerAddressMode::CLAMP_TO_EDGE,
         };
-        let (mag, min, mip) = (filters & 1 != 0, filters & 2 != 0, filters & 4 != 0);
         let filter = |linear: bool| if linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
         let between = if smallest > 0 && (min || mip) { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST };
         let mut bias = if smallest > 0 { lod_bias as f32 / 256.0 } else { 0.0 };
@@ -4163,7 +4387,7 @@ impl Hardware {
             bias = value;
         }
         let smallest_lod = if *NO_MIPS.get_or_init(|| std::env::var_os("ZAKURO_NO_MIPS").is_some()) { 0 } else { smallest };
-        let info = vk::SamplerCreateInfo::default()
+        let mut info = vk::SamplerCreateInfo::default()
             .mag_filter(filter(mag))
             .min_filter(filter(min))
             .mipmap_mode(between)
@@ -4172,9 +4396,12 @@ impl Hardware {
             .address_mode_v(mode(t))
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .max_lod(smallest_lod as f32);
+        if eff_aniso > 1.0 {
+            info = info.anisotropy_enable(true).max_anisotropy(eff_aniso);
+        }
         // SAFETY: plain object creation on our device
         let sampler = unsafe { self.device.create_sampler(&info, None) }.map_err(vk_error("create a sampler"))?;
-        self.samplers.insert((filters, s, t, smallest, lod_bias), sampler);
+        self.samplers.insert((filters, s, t, smallest, lod_bias, aniso_key), sampler);
         Ok(sampler)
     }
 
@@ -4523,6 +4750,7 @@ impl Hardware {
                 surface.cleared = None;
                 surface.stale = None;
                 surface.checked = false;
+                self.replay_untwin(index);
                 continue;
             }
             let pixel = filled[..bpp].to_vec();
@@ -4580,6 +4808,7 @@ impl Hardware {
             surface.checked = cfg!(target_os = "horizon");
             surface.replaced();
             surface.cleared_to = Some((surface.generation, cleared_to));
+            self.replay_untwin(index);
         }
         Ok(())
     }
@@ -5083,6 +5312,7 @@ impl Hardware {
     }
 
     pub(super) fn draw<M: GpuMemory>(&mut self, memory: &mut M, draw: &Draw) -> Result<(), String> {
+        let delta = self.pending_delta.take();
         let pass = self.pass;
         if pass == Pass::Twin && !self.twins {
             return Ok(());
@@ -5142,7 +5372,32 @@ impl Hardware {
             && matches!(self.surfaces[color].kind, Kind::Color(_))
             && self.surfaces[color].width <= 128
             && self.surfaces[color].height <= 256;
-        let twinned = self.twins
+        let replay_twin = if self.replay_mode && self.twins && !self.replay_slots[self.replay_build].overflowed {
+            let slot = &self.replay_slots[self.replay_build];
+            let reads_replay_twin = draw.textures.iter().flatten().filter_map(|bound| bound.drawn).any(|drawn| {
+                self.texture_source(&drawn).is_some_and(|(src, _)| slot.is_twinned(src))
+            });
+            let want = delta.is_some()
+                || slot.is_twinned(color)
+                || depth.is_some_and(|d| slot.is_twinned(d))
+                || reads_replay_twin;
+            if want {
+                let made = self.replay_ensure_twin(color).and_then(|()| depth.map_or(Ok(()), |d| self.replay_ensure_twin(d)));
+                if let Err(error) = made {
+                    log::error!("the GPU could not prepare replay twin, {error}");
+                    self.replay_slots[self.replay_build].overflowed = true;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let twinned = !self.replay_mode
+            && self.twins
             && match pass {
                 Pass::Real => {
                     self.surfaces[color].twinned
@@ -5186,7 +5441,15 @@ impl Hardware {
                         Some(drawn) => match self.direct_source(&drawn, color) {
                             Some(source) => {
                                 views[unit] = self.surface_view(source, false);
-                                twin_views[unit] = self.surface_view(source, true);
+                                twin_views[unit] = if replay_twin {
+                                    if self.replay_slots[self.replay_build].is_twinned(source) {
+                                        self.surfaces[source].twin.as_ref().map_or(views[unit], |img| img.view)
+                                    } else {
+                                        views[unit]
+                                    }
+                                } else {
+                                    self.surface_view(source, true)
+                                };
                                 direct |= 1 << unit;
                                 0
                             }
@@ -5196,6 +5459,8 @@ impl Hardware {
                                 }
                                 if twin {
                                     twin_views[unit] = self.copy_texture(&drawn, bound, true)?;
+                                } else if replay_twin {
+                                    twin_views[unit] = self.replay_record_copy_texture(&drawn, bound, views[unit])?;
                                 }
                                 0
                             }
@@ -5228,7 +5493,7 @@ impl Hardware {
                     let real_scale = self.surfaces[color].scale;
                     let twin_scale = self.surfaces[color].twin_scale;
                     samplers[unit] = self.sampler(filters, bound.wrap_s, bound.wrap_t, smallest, lod_bias_for(real_scale))?;
-                    twin_samplers[unit] = if twin && twin_scale != real_scale {
+                    twin_samplers[unit] = if (twin || replay_twin) && twin_scale != real_scale {
                         self.sampler(filters, bound.wrap_s, bound.wrap_t, smallest, lod_bias_for(twin_scale))?
                     } else {
                         samplers[unit]
@@ -5586,11 +5851,59 @@ impl Hardware {
                 ..recorded
             });
         }
+        if replay_twin {
+            let t_scale = self.surfaces[color].twin_scale;
+            let uses_tables = draw.lighting.is_some() || draw.proctex || draw.fog;
+            // Note: `stage_block` swaps freshly staged words into `self.shading.last`
+            // (and leaves them in `last` on cache hit), so `self.shading.last` always
+            // holds the exact shading block for the current draw.
+            let base_shading = if delta.is_some() && recorded.shaded.is_some() {
+                self.shading.last.clone()
+            } else {
+                Vec::new()
+            };
+            let slot = &mut self.replay_slots[self.replay_build];
+            let base = slot.batch_base;
+            let replay_rec = Recorded {
+                viewport: viewport_at(t_scale),
+                scissor: scissor_at(t_scale),
+                views: twin_views,
+                samplers: twin_samplers,
+                uniforms: recorded.uniforms + base,
+                tables: if uses_tables { recorded.tables + base } else { 0 },
+                shaded: recorded.shaded.map(|s| s.map(|(off, len)| (off + base, len))),
+                placed: if recorded.shaded.is_none() {
+                    (recorded.placed.0 + base, recorded.placed.1 + base)
+                } else {
+                    (0, 0)
+                },
+                ..recorded
+            };
+            slot.batch_dirty = true;
+            if color_mask != 0 {
+                slot.bump_gen(color);
+            }
+            if let Some(d) = depth.filter(|_| depth_write || (stencil_test && writable)) {
+                slot.bump_gen(d);
+            }
+            slot.ops.push(ReplayOp::Draw {
+                recorded: replay_rec,
+                delta,
+                base_shading,
+            });
+        }
         Ok(())
     }
 
     /// records a draw, inside the rendering into its buffers or their twins.
     fn record(&mut self, recorded: &Recorded) {
+        self.record_with_buffers(recorded, self.ring.buffer, self.ring.buffer);
+    }
+
+    /// records a draw using `data_buf` for static staged data (fragment uniforms,
+    /// tables, shader programs, vertex inputs, indices) and `shading_buf` for the
+    /// vertex shading uniform block (which changes per `t` during replay).
+    fn record_with_buffers(&mut self, recorded: &Recorded, data_buf: vk::Buffer, shading_buf: vk::Buffer) {
         let r = recorded;
         let image_infos: [[vk::DescriptorImageInfo; 1]; 3] = std::array::from_fn(|unit| {
             [vk::DescriptorImageInfo::default()
@@ -5598,10 +5911,15 @@ impl Hardware {
                 .image_view(r.views[unit])
                 .image_layout(vk::ImageLayout::GENERAL)]
         });
-        let uniform_info = [vk::DescriptorBufferInfo::default().buffer(self.ring.buffer).offset(r.uniforms).range(UNIFORM_SIZE)];
-        let tables_info = [vk::DescriptorBufferInfo::default().buffer(self.ring.buffer).offset(r.tables).range(TABLES_SIZE)];
+        let uniform_info = [vk::DescriptorBufferInfo::default().buffer(data_buf).offset(r.uniforms).range(UNIFORM_SIZE)];
+        let tables_info = [vk::DescriptorBufferInfo::default().buffer(data_buf).offset(r.tables).range(TABLES_SIZE)];
         let vertex_infos = r.shaded.map(|staged| {
-            staged.map(|(offset, range)| [vk::DescriptorBufferInfo::default().buffer(self.ring.buffer).offset(offset).range(range)])
+            let mut idx = 0usize;
+            staged.map(|(offset, range)| {
+                let buf = if idx == 1 { shading_buf } else { data_buf };
+                idx += 1;
+                [vk::DescriptorBufferInfo::default().buffer(buf).offset(offset).range(range)]
+            })
         });
         let mut writes = [vk::WriteDescriptorSet::default(); 9];
         let fixed = [
@@ -5722,12 +6040,12 @@ impl Hardware {
             }
             match vertex_infos {
                 Some(infos) => {
-                    device.cmd_bind_index_buffer(commands, self.ring.buffer, infos[3][0].offset, vk::IndexType::UINT32);
+                    device.cmd_bind_index_buffer(commands, data_buf, infos[3][0].offset, vk::IndexType::UINT32);
                     device.cmd_draw_indexed(commands, r.count, 1, 0, 0, 0);
                 }
                 None => {
-                    device.cmd_bind_vertex_buffers(commands, 0, &[self.ring.buffer], &[r.placed.0]);
-                    device.cmd_bind_index_buffer(commands, self.ring.buffer, r.placed.1, vk::IndexType::UINT32);
+                    device.cmd_bind_vertex_buffers(commands, 0, &[data_buf], &[r.placed.0]);
+                    device.cmd_bind_index_buffer(commands, data_buf, r.placed.1, vk::IndexType::UINT32);
                     device.cmd_draw_indexed(commands, r.count, 1, 0, 0, 0);
                 }
             }
@@ -5787,6 +6105,12 @@ impl Hardware {
     /// been put back as a saved state had it. each buffer takes memory's
     /// bytes at its next use.
     pub(crate) fn forget(&mut self) {
+        self.pending_delta = None;
+        self.replay_active = None;
+        self.replay_batch = None;
+        for slot in &mut self.replay_slots {
+            slot.reset_recording();
+        }
         for surface in &mut self.surfaces {
             surface.untwin();
             surface.shadow.clear();
@@ -5836,7 +6160,8 @@ impl Hardware {
             }
         }
         static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let dirty = if len == 0x5dc00 && *SKIP.get_or_init(|| std::env::var_os("ZAKURO_SKIP_SCREEN_SYNC").is_some()) { Vec::new() } else { dirty };
+        let skip_sync = self.skip_screen_sync || *SKIP.get_or_init(|| std::env::var_os("ZAKURO_SKIP_SCREEN_SYNC").is_some());
+        let dirty = if len == 0x5dc00 && skip_sync { Vec::new() } else { dirty };
         self.write_back(memory, dirty)?;
         for i in overlapping {
             self.surfaces[i].checked = cfg!(target_os = "horizon");
@@ -5932,7 +6257,21 @@ impl Hardware {
         let unscaled_constants = constants_for(1);
         // and in between, from the input's twin into the output's, which
         // holds what the output did before
-        let twinned = self.twins && (self.surfaces[source].twinned || self.surfaces[target].twinned);
+        let replay_twinned = self.replay_mode
+            && self.twins
+            && !self.replay_slots[self.replay_build].overflowed
+            && (self.replay_slots[self.replay_build].is_twinned(source)
+                || self.replay_slots[self.replay_build].is_twinned(target));
+        let replay_twinned = replay_twinned
+            && match self.replay_ensure_twin(target) {
+                Ok(()) => true,
+                Err(error) => {
+                    log::error!("the GPU could not prepare replay transfer target, {error}");
+                    self.replay_slots[self.replay_build].overflowed = true;
+                    false
+                }
+            };
+        let twinned = !self.replay_mode && self.twins && (self.surfaces[source].twinned || self.surfaces[target].twinned);
         let twinned = twinned
             && match self.make_twin(target) {
                 Ok(()) => true,
@@ -5969,6 +6308,36 @@ impl Hardware {
                 self.dispatch_transfer((self.surface_view(source, true), self.surface_view(target, true)), twin_constants, twin_size)?;
             }
             self.surfaces[target].twin_changed();
+        }
+        if replay_twinned {
+            // If non-blit dispatch transfer needs matching scales between source and target,
+            // ensure source's twin is initialized in the replay tape as well.
+            if !blitted {
+                let dst_scale = self.surfaces[target].twin_scale;
+                let src_scale = if self.replay_slots[self.replay_build].is_twinned(source) {
+                    self.surfaces[source].twin_scale
+                } else {
+                    self.surfaces[source].scale
+                };
+                if src_scale != dst_scale {
+                    self.replay_ensure_twin(source)?;
+                }
+            }
+            let make_upright = !t.output_tiled && self.direct;
+            let slot = &mut self.replay_slots[self.replay_build];
+            slot.ops.push(ReplayOp::DisplayTransfer {
+                source,
+                target,
+                unscaled_constants,
+                copy_size: t.copy,
+                output_tiled: t.output_tiled,
+                try_blit: blitted,
+                make_upright,
+            });
+            slot.bump_gen(target);
+            if make_upright {
+                slot.has_upright = true;
+            }
         }
         self.surfaces[target].changed();
         self.surfaces[target].guard_writes(memory);
@@ -6719,6 +7088,567 @@ impl Hardware {
         }))
     }
 
+    /// ensures a surface's twin image is allocated and records its initial clear
+    /// or snapshot into the currently recording arbitrary-t replay slot.
+    fn replay_ensure_twin(&mut self, index: usize) -> Result<(), String> {
+        let slot_idx = self.replay_build;
+        if self.replay_slots[slot_idx].is_twinned(index) {
+            return Ok(());
+        }
+        let (real_width, real_height, width, height, kind) = {
+            let s = &self.surfaces[index];
+            (s.width * s.scale, s.height * s.scale, s.width * s.twin_scale, s.height * s.twin_scale, s.kind)
+        };
+        if self.surfaces[index].twin.is_none() {
+            let (format, usage, aspect) = surface_image(kind, self.depth_format);
+            let image = self.image(width, height, format, usage, aspect)?;
+            self.surfaces[index].twin = Some(image);
+        }
+        static TWIN_CLEAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let twin_clear = *TWIN_CLEAR.get_or_init(|| std::env::var("ZAKURO_TWIN_CLEAR").map_or(true, |v| v != "0"));
+        let cleared_to = self.surfaces[index]
+            .cleared_to
+            .filter(|&(generation, _)| twin_clear && generation == self.surfaces[index].generation)
+            .map(|(_, value)| value);
+        if cleared_to.is_none() {
+            self.begin()?;
+            self.end_rendering();
+            if self.surfaces[index].twin_init[slot_idx].is_none() {
+                let (format, usage, aspect) = surface_image(kind, self.depth_format);
+                let init_img = self.image(width, height, format, usage, aspect)?;
+                self.surfaces[index].twin_init[slot_idx] = Some(init_img);
+            }
+            self.mark(Work::Twin, false);
+            self.barrier();
+            let s = &self.surfaces[index];
+            let Some(init_img) = &s.twin_init[slot_idx] else { unreachable!("made above") };
+            let aspect = match kind {
+                Kind::Color(_) => vk::ImageAspectFlags::COLOR,
+                Kind::Depth(_) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+            };
+            let layers = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
+            let region = [vk::ImageCopy::default()
+                .src_subresource(layers)
+                .dst_subresource(layers)
+                .extent(vk::Extent3D { width, height, depth: 1 })];
+            let blit_region = [vk::ImageBlit::default()
+                .src_subresource(layers)
+                .src_offsets([vk::Offset3D::default(), vk::Offset3D { x: real_width as i32, y: real_height as i32, z: 1 }])
+                .dst_subresource(layers)
+                .dst_offsets([vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }])];
+            let blit_filter = match kind {
+                Kind::Color(_) => vk::Filter::LINEAR,
+                Kind::Depth(_) => vk::Filter::NEAREST,
+            };
+            // SAFETY: recording, outside rendering, both images in general layout
+            unsafe {
+                self.unfenced = true;
+                if (real_width, real_height) == (width, height) {
+                    self.device.cmd_copy_image(
+                        self.commands,
+                        s.image.image,
+                        vk::ImageLayout::GENERAL,
+                        init_img.image,
+                        vk::ImageLayout::GENERAL,
+                        &region,
+                    );
+                } else {
+                    self.device.cmd_blit_image(
+                        self.commands,
+                        s.image.image,
+                        vk::ImageLayout::GENERAL,
+                        init_img.image,
+                        vk::ImageLayout::GENERAL,
+                        &blit_region,
+                        blit_filter,
+                    );
+                }
+            }
+            self.uploads = true;
+        }
+        let slot = &mut self.replay_slots[slot_idx];
+        slot.ops.push(ReplayOp::InitTwin { surface: index, cleared_to });
+        slot.mark_twinned(index);
+        Ok(())
+    }
+
+    /// records a copy-texture operation for `replay_mode` without touching the
+    /// live `twin_copies` image contents during emulation.
+    fn replay_record_copy_texture(
+        &mut self,
+        texture: &DrawnTexture,
+        bound: &BoundTexture,
+        fallback_real_view: vk::ImageView,
+    ) -> Result<vk::ImageView, String> {
+        let (source, row) = self.texture_source(texture).ok_or("the buffer a texture was drawn into is gone")?;
+        let slot_idx = self.replay_build;
+        if !self.replay_slots[slot_idx].is_twinned(source) {
+            return Ok(fallback_real_view);
+        }
+        let rows = (self.surfaces[source].height - row).min(texture.height);
+        let s_scale = self.surfaces[source].twin_scale;
+        let copy_key = (*texture, s_scale);
+        let batch = self.batch;
+        if !self.twin_copies.contains_key(&copy_key) {
+            let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST;
+            self.end_rendering();
+            let image = self.image(texture.width * s_scale, texture.height * s_scale, COLOR_FORMAT, usage, vk::ImageAspectFlags::COLOR)?;
+            self.twin_copies.insert(copy_key, Copied { image, surface: source, generation: 0, memory: None, used: batch });
+        }
+        if let Some(copy) = self.twin_copies.get_mut(&copy_key) {
+            copy.used = batch;
+        }
+        let view = self.twin_copies[&copy_key].image.view;
+        let gen = self.replay_slots[slot_idx].surface_gen(source);
+        if self.replay_slots[slot_idx].copied_gen.get(&copy_key) == Some(&(source, gen)) {
+            return Ok(view);
+        }
+        let memory_image = if rows < texture.height {
+            if bound.texels.len() != (texture.width * texture.height) as usize {
+                return Err("a texture reaching past the buffer drawn into it came without its texels".to_owned());
+            }
+            self.texture(bound)?;
+            let key = Arc::as_ptr(&bound.texels) as *const u8 as usize;
+            let from = self.textures.get(&key).ok_or("a texture reaching past the buffer drawn into it was not uploaded")?.image.image;
+            Some(from)
+        } else {
+            None
+        };
+        let slot = &mut self.replay_slots[slot_idx];
+        slot.copied_gen.insert(copy_key, (source, gen));
+        slot.ops.push(ReplayOp::CopyTexture {
+            source,
+            row,
+            rows,
+            texture: *texture,
+            copy_key,
+            memory_image,
+        });
+        Ok(view)
+    }
+
+    /// copies the current batch's staged ring slice into the active build
+    /// slot's device-local replay buffer right before submitting the batch.
+    fn replay_flush_ring_copy(&mut self) -> Result<(), String> {
+        let slot_idx = self.replay_build;
+        let copy_len = self.used;
+        if copy_len == 0 || self.replay_slots[slot_idx].overflowed {
+            self.replay_slots[slot_idx].batch_dirty = false;
+            return Ok(());
+        }
+        let batch_base = self.replay_slots[slot_idx].batch_base;
+        if batch_base + copy_len > REPLAY_BUFFER_SIZE {
+            self.replay_slots[slot_idx].overflowed = true;
+            self.replay_slots[slot_idx].batch_dirty = false;
+            return Ok(());
+        }
+        if self.replay_slots[slot_idx].buffer.is_none() {
+            let usage = vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::VERTEX_BUFFER
+                | vk::BufferUsageFlags::INDEX_BUFFER
+                | vk::BufferUsageFlags::UNIFORM_BUFFER
+                | vk::BufferUsageFlags::STORAGE_BUFFER;
+            // SAFETY: plain device-local buffer creation on our device
+            let local = unsafe {
+                let buffer = self
+                    .device
+                    .create_buffer(&vk::BufferCreateInfo::default().size(REPLAY_BUFFER_SIZE).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE), None)
+                    .map_err(vk_error("create replay buffer"))?;
+                let requirements = self.device.get_buffer_memory_requirements(buffer);
+                let (memory, _) = match self.allocate(requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                    Ok(allocated) => allocated,
+                    Err(error) => {
+                        self.device.destroy_buffer(buffer, None);
+                        return Err(error);
+                    }
+                };
+                if let Err(error) = self.device.bind_buffer_memory(buffer, memory, 0).map_err(vk_error("bind replay buffer")) {
+                    self.device.destroy_buffer(buffer, None);
+                    self.device.free_memory(memory, None);
+                    return Err(error);
+                }
+                Local { buffer, memory, size: REPLAY_BUFFER_SIZE }
+            };
+            self.replay_slots[slot_idx].buffer = Some(local);
+        }
+        let dst = self.replay_slots[slot_idx].buffer.as_ref().expect("allocated above").buffer;
+        let region = [vk::BufferCopy::default().src_offset(0).dst_offset(batch_base).size(copy_len)];
+        // SAFETY: recording, outside rendering, src and dst within bounds
+        unsafe {
+            self.device.cmd_copy_buffer(self.commands, self.ring.buffer, dst, &region);
+            self.unfenced = true;
+        }
+        let slot = &mut self.replay_slots[slot_idx];
+        slot.used = (batch_base + copy_len).next_multiple_of(256);
+        slot.batch_base = slot.used;
+        slot.batch_dirty = false;
+        slot.last_batch = Some(self.batch);
+        Ok(())
+    }
+
+    /// promotes the just-completed 30 Hz frame's replay tape to active and
+    /// prepares the alternate slot for recording the next 30 Hz frame.
+    pub(crate) fn commit_replay_frame(&mut self) -> bool {
+        if !self.replay_mode || !self.direct {
+            return false;
+        }
+        if self.recording && self.replay_slots[self.replay_build].batch_dirty {
+            if let Err(error) = self.submit() {
+                log::error!("the GPU could not finish a replay tape batch, {error}");
+                self.discard_replay_frame();
+                return false;
+            }
+        }
+        let build = self.replay_build;
+        let ready = !self.replay_slots[build].overflowed
+            && self.replay_slots[build].has_upright
+            && self.replay_slots[build].buffer.is_some();
+        if !ready {
+            self.discard_replay_frame();
+            return false;
+        }
+        self.replay_active = Some(build);
+        self.replay_build = build ^ 1;
+        let next = self.replay_build;
+        if let Some(batch) = self.replay_slots[next].last_batch {
+            let _ = self.wait_for(batch);
+        }
+        self.replay_slots[next].reset_recording();
+        true
+    }
+
+    /// clears the active and building replay tapes (e.g. across a camera cut or menu).
+    pub(crate) fn discard_replay_frame(&mut self) {
+        self.replay_active = None;
+        self.replay_batch = None;
+        self.replay_slots[self.replay_build].reset_recording();
+    }
+
+    /// replays the active 30 Hz frame's twin tape at interpolation fraction `t`
+    /// (`0.0..=1.0`), producing fresh upright screen images ready for presentation.
+    pub(crate) fn replay_between(&mut self, t: f32) -> Result<bool, String> {
+        if !self.replay_mode || !self.direct {
+            return Ok(false);
+        }
+        let Some(slot_idx) = self.replay_active else {
+            return Ok(false);
+        };
+        if self.replay_slots[slot_idx].overflowed
+            || !self.replay_slots[slot_idx].has_upright
+            || self.replay_slots[slot_idx].buffer.is_none()
+        {
+            return Ok(false);
+        }
+        // Finish any partial emulation batch first so replay gets a clean command buffer
+        // without interfering with the alternate build slot.
+        if self.recording {
+            self.submit()?;
+        }
+        let t = t.clamp(0.0, 1.0);
+        self.replaying = true;
+        let ops = std::mem::take(&mut self.replay_slots[slot_idx].ops);
+        let result = self.replay_between_ops(slot_idx, &ops, t);
+        self.replay_slots[slot_idx].ops = ops;
+        self.replaying = false;
+        result
+    }
+
+    fn replay_between_ops(&mut self, slot_idx: usize, ops: &[ReplayOp], t: f32) -> Result<bool, String> {
+        let Some(slot_buf) = self.replay_slots[slot_idx].buffer.as_ref().map(|b| b.buffer) else {
+            return Ok(false);
+        };
+        for surface in &mut self.surfaces {
+            surface.twinned = false;
+        }
+        self.begin()?;
+        let mut into: Option<(usize, Option<usize>)> = None;
+        let close_pass = |this: &mut Self, into: &mut Option<(usize, Option<usize>)>| {
+            if into.take().is_some() {
+                // SAFETY: begun below in this command buffer
+                unsafe { this.device.cmd_end_rendering(this.commands) };
+                this.unfenced = true;
+                this.barrier();
+            }
+        };
+
+        for op in ops {
+            match op {
+                ReplayOp::InitTwin { surface, cleared_to } => {
+                    close_pass(self, &mut into);
+                    let index = *surface;
+                    let (width, height, kind) = {
+                        let s = &self.surfaces[index];
+                        (s.width * s.twin_scale, s.height * s.twin_scale, s.kind)
+                    };
+                    let Some(twin) = self.surfaces[index].twin.as_ref().map(|img| img.image) else {
+                        continue;
+                    };
+                    self.mark(Work::Twin, false);
+                    self.barrier();
+                    let aspect = match kind {
+                        Kind::Color(_) => vk::ImageAspectFlags::COLOR,
+                        Kind::Depth(_) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+                    };
+                    let range = [vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1)];
+                    let layers = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
+                    let region = [vk::ImageCopy::default()
+                        .src_subresource(layers)
+                        .dst_subresource(layers)
+                        .extent(vk::Extent3D { width, height, depth: 1 })];
+                    // SAFETY: recording, outside rendering, images in general layout
+                    unsafe {
+                        self.unfenced = true;
+                        match (cleared_to, kind) {
+                            (Some(value), Kind::Color(_)) => {
+                                self.device.cmd_clear_color_image(self.commands, twin, vk::ImageLayout::GENERAL, &value.color, &range);
+                            }
+                            (Some(value), Kind::Depth(_)) => {
+                                self.device.cmd_clear_depth_stencil_image(self.commands, twin, vk::ImageLayout::GENERAL, &value.depth_stencil, &range);
+                            }
+                            (None, _) => {
+                                if let Some(init_img) = self.surfaces[index].twin_init[slot_idx].as_ref() {
+                                    self.device.cmd_copy_image(
+                                        self.commands,
+                                        init_img.image,
+                                        vk::ImageLayout::GENERAL,
+                                        twin,
+                                        vk::ImageLayout::GENERAL,
+                                        &region,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    self.surfaces[index].twinned = true;
+                    self.surfaces[index].twin_changed();
+                    self.barrier();
+                }
+                ReplayOp::ClearRows { surface, rows, pixel, pixel_len } => {
+                    close_pass(self, &mut into);
+                    let index = *surface;
+                    if self.surfaces[index].twinned {
+                        self.barrier();
+                        let twin_scale = self.surfaces[index].twin_scale;
+                        self.clear_rows_of(index, self.surface_view(index, true), *rows, &pixel[..*pixel_len as usize], twin_scale);
+                        self.surfaces[index].twin_changed();
+                        self.barrier();
+                    }
+                }
+                ReplayOp::CopyTexture { source, row, rows, texture, copy_key, memory_image } => {
+                    close_pass(self, &mut into);
+                    let Some((view, image)) = self.twin_copies.get(copy_key).map(|c| (c.image.view, c.image.image)) else {
+                        continue;
+                    };
+                    if let Some(copy) = self.twin_copies.get_mut(copy_key) {
+                        copy.used = self.batch;
+                    }
+                    let s_scale = self.surfaces[*source].twin_scale;
+                    if let Some(from_mem) = *memory_image {
+                        self.barrier();
+                        let n = s_scale;
+                        let rect = |n: u32| {
+                            let (width, top, bottom) = ((texture.width * n) as i32, (*rows * n) as i32, (texture.height * n) as i32);
+                            [vk::Offset3D { x: 0, y: top, z: 0 }, vk::Offset3D { x: width, y: bottom, z: 1 }]
+                        };
+                        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+                        let region = [vk::ImageBlit::default().src_subresource(layers).src_offsets(rect(1)).dst_subresource(layers).dst_offsets(rect(n))];
+                        // SAFETY: recording, outside rendering, images in general layout
+                        unsafe {
+                            self.unfenced = true;
+                            self.device.cmd_blit_image(
+                                self.commands,
+                                from_mem,
+                                vk::ImageLayout::GENERAL,
+                                image,
+                                vk::ImageLayout::GENERAL,
+                                &region,
+                                vk::Filter::NEAREST,
+                            );
+                        }
+                    }
+                    if let Kind::Depth(bytes) = self.surfaces[*source].kind {
+                        self.copy_depth(*source, *row, bytes, view, texture, true)?;
+                    } else {
+                        let format = format_index(texture.format);
+                        let n = s_scale;
+                        let (width, height) = ((texture.width * n) as i32, (*rows * n) as i32);
+                        let (row_s, source_height) = ((*row * n) as i32, (self.surfaces[*source].height * n) as i32);
+                        let constants = [width, height, height, height, 1, 1, 1, format, format, row_s, source_height];
+                        let (surface_width, top) = ((self.surfaces[*source].width * n) as i32, source_height - row_s);
+                        let blit = format == 0 && width <= surface_width && top - height >= 0 && top <= source_height && height > 0 && width > 0;
+                        if blit && *TRANSFER_BLIT.get_or_init(transfer_blit) {
+                            let from = match &self.surfaces[*source].twin {
+                                Some(twin_image) if self.surfaces[*source].twinned => twin_image.image,
+                                _ => self.surfaces[*source].image.image,
+                            };
+                            let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+                            let region = vk::ImageBlit::default()
+                                .src_subresource(layers)
+                                .src_offsets([vk::Offset3D { x: 0, y: top - height, z: 0 }, vk::Offset3D { x: width, y: top, z: 1 }])
+                                .dst_subresource(layers)
+                                .dst_offsets([vk::Offset3D { x: 0, y: height, z: 0 }, vk::Offset3D { x: width, y: 0, z: 1 }]);
+                            self.barrier();
+                            // SAFETY: recording, outside rendering, images in general layout
+                            unsafe {
+                                self.device.cmd_blit_image(self.commands, from, vk::ImageLayout::GENERAL, image, vk::ImageLayout::GENERAL, &[region], vk::Filter::NEAREST);
+                                self.unfenced = true;
+                            }
+                        } else {
+                            let from = self.surface_view(*source, true);
+                            self.dispatch_transfer((from, view), constants, (texture.width * n, *rows * n))?;
+                        }
+                    }
+                    self.barrier();
+                }
+                ReplayOp::Draw { recorded, delta, base_shading } => {
+                    if self.used > RING_FLUSH {
+                        close_pass(self, &mut into);
+                        self.submit()?;
+                        self.begin()?;
+                    }
+                    let buffers = (recorded.color, recorded.depth);
+                    if into != Some(buffers) {
+                        close_pass(self, &mut into);
+                        let twin = |index: usize| self.surfaces[index].twin.as_ref().map(|twin| twin.view);
+                        let Some(color_view) = twin(recorded.color) else { continue };
+                        let depth_view = match recorded.depth {
+                            Some(index) => match twin(index) {
+                                Some(view) => Some(view),
+                                None => continue,
+                            },
+                            None => None,
+                        };
+                        let twin_scale = self.surfaces[recorded.color].twin_scale;
+                        self.begin_rendering_into(recorded.color, color_view, depth_view, twin_scale);
+                        into = Some(buffers);
+                    }
+                    let mut draw_rec = *recorded;
+                    let shading_buf = if let (Some(delta), Some(mut staged)) = (delta.as_ref(), draw_rec.shaded) {
+                        if !base_shading.is_empty() {
+                            let size = (base_shading.len() * 4) as u64;
+                            let mut block = std::mem::take(&mut self.shading);
+                            block.words.clear();
+                            block.words.extend_from_slice(base_shading);
+                            delta.apply_words(&mut block.words, t);
+                            let offset = self.stage_block(&mut block, size, self.storage_alignment.max(self.uniform_alignment));
+                            self.shading = block;
+                            staged[1].0 = offset?;
+                            draw_rec.shaded = Some(staged);
+                            self.ring.buffer
+                        } else {
+                            slot_buf
+                        }
+                    } else {
+                        slot_buf
+                    };
+                    self.record_with_buffers(&draw_rec, slot_buf, shading_buf);
+                }
+                ReplayOp::DisplayTransfer { source, target, unscaled_constants, copy_size, output_tiled, try_blit, make_upright } => {
+                    close_pass(self, &mut into);
+                    let twin_blitted = *try_blit && self.blit_transfer(*source, *target, *unscaled_constants, *copy_size, *output_tiled, true);
+                    if !twin_blitted {
+                        let dst_scale = self.surfaces[*target].twin_scale;
+                        let n = dst_scale as i32;
+                        let mut c = *unscaled_constants;
+                        c[0] *= n;
+                        c[1] *= n;
+                        c[2] *= n;
+                        c[3] *= n;
+                        c[9] *= n;
+                        c[10] *= n;
+                        let twin_size = (copy_size.0 * dst_scale, copy_size.1 * dst_scale);
+                        self.dispatch_transfer((self.surface_view(*source, true), self.surface_view(*target, true)), c, twin_size)?;
+                    }
+                    self.surfaces[*target].twin_changed();
+                    if *make_upright {
+                        self.upright_image(*target, true)?;
+                    }
+                }
+            }
+        }
+        close_pass(self, &mut into);
+        let replay_batch = self.batch;
+        self.replay_slots[slot_idx].last_batch = Some(replay_batch);
+        self.replay_batch = Some(replay_batch);
+        self.submit()?;
+        Ok(true)
+    }
+
+    /// returns the upright screen image produced by the most recent `replay_between` call.
+    pub(crate) fn replay_image(&mut self, screen: ScreenRef) -> Result<Option<crate::GpuScreen>, String> {
+        if !self.direct {
+            return Ok(None);
+        }
+        let Some(replay_batch) = self.replay_batch else {
+            return Ok(None);
+        };
+        let (row_pixels, rows) = screen.size;
+        let found = self.surfaces.iter().position(|s| {
+            s.addr == screen.addr && s.width == row_pixels && s.height == rows && s.kind == Kind::Color(screen.format) && !s.tiled
+        });
+        let Some(index) = found else { return Ok(None) };
+        let Some(upright) = self.surfaces[index].twin_upright.as_ref().filter(|u| u.batch == replay_batch) else {
+            return Ok(None);
+        };
+        let view = upright.image.view;
+        let scale = self.surfaces[index].twin_scale;
+        let (first, count) = screen.rows;
+        let (width, height) = ((rows * scale) as f32, (row_pixels * scale) as f32);
+        let (left, right) = ((first * scale) as f32, ((first + count) * scale) as f32);
+        let (top, bottom) = (((row_pixels - screen.columns) * scale) as f32, (row_pixels * scale) as f32);
+        Ok(Some(crate::GpuScreen {
+            view,
+            area: [left / width, top / height, (right - left) / width, (bottom - top) / height],
+            bounds: [(left + 0.5) / width, (top + 0.5) / height, (right - 0.5) / width, (bottom - 0.5) / height],
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replay_pixels(&mut self, screen: ScreenRef) -> Result<(Vec<u8>, u32), String> {
+        let replay_batch = self.replay_batch.ok_or("no replay frame rendered")?;
+        let (row_pixels, rows) = screen.size;
+        let index = self
+            .surfaces
+            .iter()
+            .position(|s| s.addr == screen.addr && s.width == row_pixels && s.height == rows && s.kind == Kind::Color(screen.format) && !s.tiled)
+            .ok_or("no surface for replay screen")?;
+        let upright = self.surfaces[index]
+            .twin_upright
+            .as_ref()
+            .filter(|u| u.batch == replay_batch)
+            .ok_or("replay screen has no upright image for replay batch")?;
+        let image = upright.image.image;
+        let s_scale = self.surfaces[index].twin_scale;
+        let (width, height) = (rows * s_scale, row_pixels * s_scale);
+        let size = (width * height * 4) as u64;
+        self.begin()?;
+        self.end_rendering();
+        self.barrier();
+        let buffer = self.buffer(size, vk::BufferUsageFlags::TRANSFER_DST, true)?;
+        let region = [vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+            .image_extent(vk::Extent3D { width, height, depth: 1 })];
+        // SAFETY: recording, outside rendering, image in general layout
+        unsafe {
+            self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, buffer.buffer, &region);
+        }
+        self.submit()?;
+        self.wait()?;
+        let mut pixels = vec![0u8; size as usize];
+        // SAFETY: GPU waited to idle, buffer is host-visible and mapped
+        unsafe {
+            if buffer.mapped.is_null() {
+                self.device.destroy_buffer(buffer.buffer, None);
+                self.device.free_memory(buffer.memory, None);
+                return Err("replay readback buffer not mapped".into());
+            }
+            std::ptr::copy_nonoverlapping(buffer.mapped as *const u8, pixels.as_mut_ptr(), size as usize);
+            self.device.destroy_buffer(buffer.buffer, None);
+            self.device.free_memory(buffer.memory, None);
+        }
+        Ok((pixels, width))
+    }
+
     /// the newest picture a display transfer left in a buffer for a screen,
     /// while guest memory still holds what the transfer wrote there, or the
     /// GPU has not written it back yet. from now on each picture it gets is
@@ -6953,6 +7883,9 @@ impl Hardware {
             return Ok(());
         }
         self.end_rendering();
+        if self.replay_mode && !self.replaying && self.replay_slots[self.replay_build].batch_dirty {
+            self.replay_flush_ring_copy()?;
+        }
         self.mark(Work::Other, true);
         if let Some(&pool) = self.timing.as_ref().and_then(|timing| timing.statistics.as_ref()?.get(&self.commands)) {
             // SAFETY: begun when the batch began, outside rendering
@@ -7424,6 +8357,7 @@ impl Hardware {
                 surface.stale = None;
                 surface.checked = false;
                 surface.replaced();
+                self.replay_untwin(index);
                 return;
             }
             if changed > 0 {
@@ -7537,8 +8471,15 @@ impl Drop for Hardware {
             for surface in &self.surfaces {
                 self.destroy_image(&surface.image);
                 let uprights = [&surface.upright, &surface.twin_upright].into_iter().flatten().map(|upright| &upright.image);
-                for image in [&surface.native, &surface.twin].into_iter().flatten().chain(uprights) {
+                let inits = surface.twin_init.iter().flatten();
+                for image in [&surface.native, &surface.twin].into_iter().flatten().chain(uprights).chain(inits) {
                     self.destroy_image(image);
+                }
+            }
+            for slot in &self.replay_slots {
+                if let Some(buf) = &slot.buffer {
+                    self.device.destroy_buffer(buf.buffer, None);
+                    self.device.free_memory(buf.memory, None);
                 }
             }
             self.destroy_image(&self.blank);
@@ -7741,6 +8682,7 @@ pub(crate) fn render_device(
     let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
     let mut extensions = vec![ash::khr::push_descriptor::NAME.as_ptr()];
     extensions.extend_from_slice(extra);
+    crate::device::enable_portability_subset(instance, physical, &mut extensions);
     // a viewport depth range past 0..1, for the depth maps that need one:
     // without it those draws work their depth out in the fragment shader,
     // which turns the early depth test off for them. ZAKURO_DEPTH_IN_SHADER=1
@@ -7755,12 +8697,20 @@ pub(crate) fn render_device(
     }
     log::info!("depth ranges past 0..1 in the viewport: {unrestricted_depth}");
     // SAFETY: the physical device came from this instance
-    let supported = unsafe { instance.get_physical_device_features(physical) };
+    let (supported, properties) = unsafe {
+        (
+            instance.get_physical_device_features(physical),
+            instance.get_physical_device_properties(physical),
+        )
+    };
     let logic_ops = supported.logic_op == vk::TRUE;
+    let has_aniso = supported.sampler_anisotropy == vk::TRUE;
+    let max_anisotropy = if has_aniso { properties.limits.max_sampler_anisotropy } else { 1.0 };
     log::info!(
-        "device features: geometry shaders {}, shader clip distance {}",
+        "device features: geometry shaders {}, shader clip distance {}, max anisotropy {:.0}x",
         supported.geometry_shader == vk::TRUE,
-        supported.shader_clip_distance == vk::TRUE
+        supported.shader_clip_distance == vk::TRUE,
+        max_anisotropy
     );
     let mut dynamic = dynamic_state(instance, physical, logic_ops);
     dynamic.libraries = links_libraries(instance, physical);
@@ -7786,6 +8736,7 @@ pub(crate) fn render_device(
     let features = vk::PhysicalDeviceFeatures::default()
         .depth_clamp(true)
         .logic_op(logic_ops)
+        .sampler_anisotropy(has_aniso)
         .pipeline_statistics_query(statistics);
     // the cache control, to make a pipeline only when the cache on disk
     // has it, every Vulkan 1.3 device does
@@ -7812,7 +8763,7 @@ pub(crate) fn render_device(
     // SAFETY: a queue the device was made with
     let queue = unsafe { device.get_device_queue(family, 0) };
     let (_entry, instance) = (entry.clone(), instance.clone());
-    Ok(SharedDevice { _entry, instance, physical, family, device, queue, queue_lock: Default::default(), logic_ops, statistics, unrestricted_depth, dynamic })
+    Ok(SharedDevice { _entry, instance, physical, family, device, queue, queue_lock: Default::default(), logic_ops, statistics, unrestricted_depth, dynamic, max_anisotropy })
 }
 
 /// which of the blend state the device lets draws set as they go, none
@@ -7881,27 +8832,18 @@ fn links_libraries(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bo
     links
 }
 
-/// the Vulkan entry points: the system's loader, or on Horizon the driver
-/// linked into the program.
-pub(crate) fn vulkan_entry() -> Result<ash::Entry, String> {
-    #[cfg(target_os = "horizon")]
-    {
-        Ok(ash::Entry::linked())
-    }
-    #[cfg(not(target_os = "horizon"))]
-    {
-        // SAFETY: loads the system's Vulkan library, which has no other
-        // requirements
-        unsafe { ash::Entry::load() }.map_err(|e| format!("no Vulkan loader, {e}"))
-    }
-}
-
 /// a device of the renderer's own, on the GPU pick chooses.
 pub(crate) fn own_device() -> Result<SharedDevice, String> {
-    let entry = vulkan_entry()?;
+    let entry = crate::device::load_vulkan_entry()?;
     let app = vk::ApplicationInfo::default().application_name(c"zakuro").api_version(vk::API_VERSION_1_3);
-    // SAFETY: a plain instance with no layers or extensions
-    let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }
+    let mut extensions = Vec::new();
+    let flags = crate::device::enable_portability_enumeration(&entry, &mut extensions);
+    let instance_info = vk::InstanceCreateInfo::default()
+        .application_info(&app)
+        .enabled_extension_names(&extensions)
+        .flags(flags);
+    // SAFETY: a plain instance with only loader-supported portability enumeration if present
+    let instance = unsafe { entry.create_instance(&instance_info, None) }
         .map_err(vk_error("create an instance"))?;
     let made = pick(&instance).and_then(|(physical, family)| render_device(&entry, &instance, physical, family, &[]));
     if made.is_err() {
@@ -7961,7 +8903,7 @@ mod tests {
         let cache = dir.join("title.bin");
         let bytes: Vec<u8> = keys.iter().chain(&keys).filter_map(super::key_bytes).flatten().collect();
         std::fs::write(super::keys_path(&cache), bytes).unwrap();
-        assert_eq!(super::read_keys(&cache), keys, "each once, as written");
+        assert_eq!(super::read_keys(&cache, true), keys, "each once, as written");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8056,6 +8998,7 @@ mod tests {
                 twin_generation: 0,
                 cleared_to: None,
                 twin_upright: None,
+                twin_init: [None, None],
             };
             let (size, bpp, row) = (surface.size() as usize, kind.bytes() as usize, surface.row_bytes() as usize);
             // the bytes the shadow stands for, none before the first upload
@@ -8247,11 +9190,13 @@ mod tests {
         assert_eq!(KIU_USA_BAKED_KEYS.len() % KEY_BYTES, 0);
         let expected = KIU_USA_BAKED_KEYS.len() / KEY_BYTES;
         assert!(expected >= 400);
-        let decoded = read_keys(std::path::Path::new("/nonexistent/0004000000030100.bin"));
+        let decoded = read_keys(std::path::Path::new("/nonexistent/0004000000030100.bin"), true);
         assert_eq!(decoded.len(), expected);
         assert!(decoded.iter().all(|k| k.vertex == VertexStage::Placed));
+        // Drivers without dynamic blend (e.g. macOS MoltenVK) skip baked dynamic-blend keys.
+        assert!(read_keys(std::path::Path::new("/nonexistent/0004000000030100.bin"), false).is_empty());
         // Non-KIU title should not receive KIU baked keys.
-        assert!(read_keys(std::path::Path::new("/nonexistent/0004000000053F00.bin")).is_empty());
+        assert!(read_keys(std::path::Path::new("/nonexistent/0004000000053F00.bin"), true).is_empty());
     }
 }
 

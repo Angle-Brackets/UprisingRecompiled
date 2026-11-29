@@ -1355,15 +1355,20 @@ pub(crate) struct DrawnTexture {
     pub(crate) format: ColorFormat,
 }
 
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+fn feedback_loop_enabled(env: Option<&str>, is_test: bool, is_macos: bool) -> bool {
+    env.map(|v| v.trim() != "0")
+        .unwrap_or(!is_test && !is_macos)
+}
+
 /// whether a draw reading its own target samples it directly; on by default
-/// (ZAKURO_FEEDBACK_LOOP=0 falls back to a snapshot copy).
+/// on non-macOS targets (off by default on macOS for Apple Silicon TBDR
+/// safety; override with `ZAKURO_FEEDBACK_LOOP=1` or `ZAKURO_FEEDBACK_LOOP=0`).
 pub(crate) fn feedback_loop() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("ZAKURO_FEEDBACK_LOOP")
-            .ok()
-            .map(|v| v.trim() != "0")
-            .unwrap_or(!cfg!(test))
+        let env = std::env::var("ZAKURO_FEEDBACK_LOOP").ok();
+        feedback_loop_enabled(env.as_deref(), cfg!(test), cfg!(target_os = "macos"))
     })
 }
 
@@ -1473,6 +1478,8 @@ pub struct Resources {
     pub(crate) hardware: Option<hardware::Hardware>,
     /// dialogue portraits drawn again on the top screen, see mirror_portrait.
     pub(crate) portraits: Portraits,
+    /// dynamic self-sampling chunk count (`0` falls back to 1 unless env overrides).
+    pub(crate) self_chunks: u8,
 }
 
 /// what mirror_portrait needs to put the bottom screen's portraits on the
@@ -5197,11 +5204,13 @@ fn mirror_portrait(registers: &[u32], resources: &mut Resources, vertices: Verti
     // its lowest x on the bottom edge, and its y against the end of its own
     // side of the top screen's 400; y runs leftward from the screen's right
     // edge on both screens, so a low y is on the right.
-    // During tutorial movies (`tutorial_dialogue_hold > 0`), both portraits sit
-    // on the same bottom level framing the squeezed subtitle text (`x_screen = 0..51`
-    // for Palutena, `53..193` for text, `194..245` for Pit), leaving `[246..400]`
-    // completely clear for the 3D Switch control cards.
-    let tutorial_mode = resources.portraits.tutorial_dialogue_hold > 0;
+    // During standalone tutorial movies (`tutorial_dialogue_hold > 0` while not in
+    // active battle), both portraits sit on the left framing the squeezed subtitle
+    // text (`x_screen = 0..51` for Palutena, `53..193` for text, `194..245` for Pit),
+    // leaving `[246..400]` clear for the 3D control cards. In active battles, always
+    // use the normal full-width left/right corners even if subtitles come from the
+    // bottom screen (the default on a fresh save file).
+    let tutorial_mode = resources.portraits.tutorial_dialogue_hold > 0 && !resources.portraits.active_battle;
     let scale = if tutorial_mode { TUT_SCALE } else { SCALE };
     let right = (low[1] + high[1]) / 2.0 < 160.0;
     let x = -low[0] * scale;
@@ -5657,27 +5666,34 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
 /// takes the bottom screen's dialogue box text, the title's text buffer
 /// drawn there, for the top screen: centered across it, just above its
 /// bottom edge, where subtitles go. for flush_portraits to draw.
-fn mirror_dialogue(registers: &[u32], resources: &mut Resources, vertices: Vertices) {
+fn mirror_dialogue(registers: &[u32], resources: &mut Resources, vertices: Vertices, tutorial: bool) {
     let Some(top) = resources.portraits.top else { return };
     let Some(vertices) = shaded_in_order(registers, vertices) else { return };
     let Some((low, high)) = bottom_box(&vertices) else { return };
     // buffer terms: x up from the screen's bottom edge, y along it leftward
     // from the right edge, 320 wide below and 400 above.
-    // Squeeze the bottom-screen dialogue (`0.50x`) neatly between Palutena
-    // (`x_screen = 0..51`) and Pit (`x_screen = 194..245`) along the same bottom
-    // row (`x_screen = 51..195`), keeping `[246..400]` clear for Switch cards.
+    // - In standalone tutorial movies (`tutorial == true`), squeeze dialogue
+    //   (`0.50x`) between Palutena (`x_screen = 0..51`) and Pit (`194..245`),
+    //   keeping `[246..400]` clear for 3D control cards.
+    // - In active battles (`tutorial == false`, e.g. fresh save files where KIU
+    //   defaults to bottom-screen subtitles), center full-width (`0.72x`) at
+    //   `y_buf = 200.0` cleanly between the full-width left and right portraits.
     const ABOVE_BOTTOM: f32 = 8.0;
-    const SCALE: f32 = 0.50;
+    let (scale, target_center, min_y, max_y) = if tutorial {
+        (0.50f32, 277.0f32, 205.0f32, 349.0f32)
+    } else {
+        (0.72f32, 200.0f32, 86.0f32, 314.0f32)
+    };
     let mid_y = (low[1] + high[1]) * 0.5;
-    let half_w = (high[1] - low[1]) * 0.5 * SCALE;
-    let center_y_buf = 277.0f32.clamp((205.0 + half_w).min(277.0), (349.0 - half_w).max(277.0));
+    let half_w = (high[1] - low[1]) * 0.5 * scale;
+    let center_y_buf = target_center.clamp((min_y + half_w).min(target_center), (max_y - half_w).max(target_center));
     let mut vertices = vertices;
     for vertex in &mut vertices {
         let w = vertex.clip[3];
         let below = [(vertex.clip[0] / w * 0.5 + 0.5) * 240.0, (vertex.clip[1] / w * 0.5 + 0.5) * 320.0];
         let above = [
-            ABOVE_BOTTOM + (below[0] - low[0]) * SCALE,
-            center_y_buf + (below[1] - mid_y) * SCALE,
+            ABOVE_BOTTOM + (below[0] - low[0]) * scale,
+            center_y_buf + (below[1] - mid_y) * scale,
         ];
         vertex.clip[0] = (above[0] / 120.0 - 1.0) * w;
         vertex.clip[1] = (above[1] / 200.0 - 1.0) * w;
@@ -6187,11 +6203,6 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     // the dialogue box's text, over the portraits, with the subtitles' shadow
     let subtitle_up = resources.portraits.top_subtitle_quiet <= 12;
     resources.portraits.top_subtitle_quiet = resources.portraits.top_subtitle_quiet.saturating_add(1);
-    if !resources.portraits.in_battle {
-        resources.portraits.tutorial_dialogue_hold = 0;
-    } else {
-        resources.portraits.tutorial_dialogue_hold = resources.portraits.tutorial_dialogue_hold.saturating_sub(1);
-    }
     /// how many flushes the text must stay before it shows.
     const DIALOGUE_HOLD: u32 = 6;
     let dialogue = if bottom_seen || !resources.portraits.dialogue.is_empty() {
@@ -6215,6 +6226,13 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     } else {
         resources.portraits.last_dialogue.clone()
     };
+    let no_portraits = resources.portraits.sides.iter().all(|s| s.shown.is_none());
+    let no_dialogue = resources.portraits.dialogue_missing > 4 && resources.portraits.last_dialogue.is_empty();
+    if !resources.portraits.in_battle || resources.portraits.active_battle || (no_portraits && no_dialogue) {
+        resources.portraits.tutorial_dialogue_hold = 0;
+    } else {
+        resources.portraits.tutorial_dialogue_hold = resources.portraits.tutorial_dialogue_hold.saturating_sub(1);
+    }
     let dialogue = if resources.portraits.dialogue_held >= DIALOGUE_HOLD { dialogue } else { Vec::new() };
     let lift_power_label = subtitle_up || !dialogue.is_empty();
     if power_label_mode() == PowerLabelMode::Bottom {
@@ -6328,6 +6346,25 @@ impl Resources {
             return hardware.twins();
         }
         false
+    }
+
+    /// whether arbitrary-t (> 60 FPS) twin replay mode is active.
+    pub(crate) fn replay_mode(&self) -> bool {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.hardware.as_ref() {
+            return hardware.replay_mode();
+        }
+        false
+    }
+
+    /// attaches the sparse uniform interpolation delta for the next draw in replay mode.
+    pub(crate) fn set_replay_delta(&mut self, delta: Option<crate::interpolation::UniformDelta>) {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.hardware.as_mut() {
+            hardware.pending_delta = delta;
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = delta;
     }
 }
 
@@ -8859,8 +8896,11 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                             if resources.portraits.top_subtitle_quiet > 30
                                 && is_bottom_dialogue_box(&shaded)
                             {
-                                resources.portraits.tutorial_dialogue_hold = 120;
-                                mirror_dialogue(registers, resources, Vertices::Shaded(&shaded));
+                                let tutorial = !resources.portraits.active_battle;
+                                if tutorial {
+                                    resources.portraits.tutorial_dialogue_hold = 120;
+                                }
+                                mirror_dialogue(registers, resources, Vertices::Shaded(&shaded), tutorial);
                             } else if (resources.portraits.in_battle || resources.portraits.active_battle)
                                 && is_power_label_text(&resources.portraits, &shaded)
                             {
@@ -9308,8 +9348,9 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
             // ZAKURO_SELF_CHUNKS=N: a draw reading the buffer it draws into
             // goes in N runs of triangles, each reading what the one before
             // drew, as the console's tile by tile drawing does (a test)
-            static CHUNKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            let chunks = *CHUNKS.get_or_init(|| std::env::var("ZAKURO_SELF_CHUNKS").ok().and_then(|v| v.parse().ok()).unwrap_or(1));
+            static CHUNKS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+            let env_chunks = *CHUNKS.get_or_init(|| std::env::var("ZAKURO_SELF_CHUNKS").ok().and_then(|v| v.parse().ok()));
+            let chunks = env_chunks.unwrap_or_else(|| (resources.self_chunks as usize).max(1));
             let own = chunks > 1
                 && state.textures[0].as_ref().and_then(|t| t.drawn).is_some_and(|d| d.addr & 0x00FF_FFFF == (registers[REG_COLOR_BUFFER_ADDRESS] << 3) & 0x00FF_FFFF);
             let drawn_on_gpu = if own {
@@ -12640,6 +12681,113 @@ mod tests {
         assert_eq!(twin_2x, ref_2x, "2x twin frame matches 2x reference");
     }
 
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn replay_mode_interpolates_at_arbitrary_t() {
+        use crate::format::ColorFormat::Rgba8;
+        const SIZE: u32 = 32;
+        const OUTPUT: u32 = 0x10_0000;
+        const IDENTITY: u32 = 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
+        // o0 = c0 + v0 (c0 in src1 [0x20], v0 in src2 [0x00]), o1 = c1 (solid color)
+        let mut unit = ShaderUnit::new();
+        unit.descriptors[0] = 0xF | IDENTITY;
+        let add_o0_c0_v0 = (0x00 << 26) | (0 << 21) | (0x20 << 12) | (0x00 << 7);
+        let mov_o1_c1 = (0x13 << 26) | (1 << 21) | (0x21 << 12);
+        unit.program[..3].copy_from_slice(&[add_o0_c0_v0, mov_o1_c1, 0x22 << 26]);
+        unit.prepare();
+
+        let mut registers = target_registers();
+        registers[REG_VIEWPORT_WIDTH] = float24(SIZE as f32 / 2.0);
+        registers[REG_VIEWPORT_HEIGHT] = float24(SIZE as f32 / 2.0);
+        registers[REG_FRAMEBUFFER_DIMENSIONS] = SIZE | ((SIZE - 1) << 12);
+        registers[REG_SHADER_OUTPUT_TOTAL] = 2;
+        registers[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
+        registers[REG_SHADER_OUTPUT_MAP + 1] = 0x0B0A_0908;
+        registers[REG_VS_OUTPUT_MASK] = 0b11;
+
+        let transfer = hardware::Transfer {
+            input: COLOR,
+            output: OUTPUT,
+            input_width: SIZE,
+            output_width: SIZE,
+            output_height: SIZE,
+            copy: (SIZE, SIZE),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: false,
+            input_format: Rgba8,
+            output_format: Rgba8,
+        };
+
+        let band_inputs = || {
+            let mut inputs = vec![[shader::ZERO; shader::INPUT_REGISTERS]; 6];
+            for (input, &[x, y]) in inputs.iter_mut().zip(&[[0.0, -1.0], [0.5, -1.0], [0.0, 1.0], [0.5, -1.0], [0.5, 1.0], [0.0, 1.0]]) {
+                input[0] = [x, y, 0.0, 1.0];
+            }
+            inputs
+        };
+        let order: Vec<usize> = (0..6).collect();
+        let inputs = band_inputs();
+
+        // Reference renderer drawing the band at an exact offset x.
+        let reference = |offset_x: f32| -> Option<Vec<u8>> {
+            let device = hardware::own_device().ok()?;
+            let hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).unwrap();
+            let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+            let mut memory = ConsoleMemory::default();
+            rasterize_shaded(&registers, &mut memory, &mut resources, &cover(0.0, BLUE));
+            let mut u = unit.clone();
+            u.float_uniforms[0] = [offset_x, 0.0, 0.0, 0.0];
+            u.float_uniforms[1] = RED;
+            u.sync_wide_uniforms();
+            let verts = Vertices::Unshaded { vertex_shader: &u, geometry_shader: &u, inputs: &inputs, order: Some(&order) };
+            assert!(rasterize(&registers, &mut memory, &mut resources, verts).is_some());
+            let hardware = resources.hardware.as_mut().unwrap();
+            assert!(hardware.display_transfer(&mut memory, &transfer).unwrap());
+            let screen = hardware.screen(OUTPUT, (SIZE, SIZE), SIZE, Rgba8, &[]).expect("drawn on GPU");
+            Some(hardware.upright_pixels(screen, false).unwrap().0)
+        };
+
+        let Ok(device) = hardware::own_device() else { return };
+        let mut hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).unwrap();
+        hardware.set_replay_mode(true);
+        hardware.set_twins(true);
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        let mut memory = ConsoleMemory::default();
+
+        // Background + moving red band (from x = -1.0 to x = 0.0) recorded in replay mode.
+        rasterize_shaded(&registers, &mut memory, &mut resources, &cover(0.0, BLUE));
+        let mut u = unit.clone();
+        u.float_uniforms[0] = [0.0, 0.0, 0.0, 0.0];
+        u.float_uniforms[1] = RED;
+        u.sync_wide_uniforms();
+        resources.set_replay_delta(Some(crate::interpolation::UniformDelta {
+            entries: vec![(0, [-1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0])],
+        }));
+        let verts = Vertices::Unshaded { vertex_shader: &u, geometry_shader: &u, inputs: &inputs, order: Some(&order) };
+        assert!(rasterize(&registers, &mut memory, &mut resources, verts).is_some());
+        let hardware = resources.hardware.as_mut().unwrap();
+        assert!(hardware.display_transfer(&mut memory, &transfer).unwrap());
+        let screen = hardware.screen(OUTPUT, (SIZE, SIZE), SIZE, Rgba8, &[]).expect("drawn on GPU");
+        assert!(hardware.commit_replay_frame(), "replay frame should commit");
+
+        // Replay the same committed 30 Hz tape at multiple arbitrary timestamps t!
+        let mut rendered = Vec::new();
+        for t in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            assert!(hardware.replay_between(t).unwrap(), "replay_between({t}) failed");
+            assert!(hardware.replay_image(screen).unwrap().is_some(), "replay_image missing at t={t}");
+            let (actual, _) = hardware.replay_pixels(screen).unwrap();
+            let expected = reference(-1.0 + t).unwrap();
+            assert_eq!(actual, expected, "GPU replay pixel mismatch at t={t}");
+            rendered.push(actual);
+        }
+        // Every distinct timestamp must actually produce a distinct frame!
+        for pair in rendered.windows(2) {
+            assert_ne!(pair[0], pair[1], "adjacent timestamps must produce distinct interpolated frames");
+        }
+    }
+
     /// a quad covering x from `x.0` to `x.1` and y from `y.0` to `y.1` in
     /// normalized device coordinates, as a list of two triangles.
     fn quad(x: (f32, f32), y: (f32, f32), color: Vec4) -> Vec<Vertex> {
@@ -12805,6 +12953,51 @@ mod tests {
         let icon_screen = to_screen(&resources.portraits.hud[2].vertices[0], (0.0, 0.0, 240.0, 400.0)).unwrap();
         // bottom-right of `[36..100, 118..182]` -> `x_top < 395`, `y_top` in `74..120` (`screen.x` in `120..166`)
         assert!(icon_screen.x > 120.0 && icon_screen.x < 166.0 && icon_screen.y < 130.0, "icon at {:?}", icon_screen);
+
+        // 4. Standalone tutorial (`active_battle == false`) sets `tutorial_dialogue_hold = 120`
+        //    and squeezes dialogue to the left (`y_buf ~ 277`), whereas entering active battle
+        //    (`active_battle == true`) clears tutorial mode and centers full-width (`y_buf ~ 200`).
+        assert_eq!(resources.portraits.tutorial_dialogue_hold, 120);
+        let tut_y_avg: f32 = resources.portraits.dialogue[0]
+            .vertices
+            .iter()
+            .map(|v| (v.clip[1] / v.clip[3] * 0.5 + 0.5) * 400.0)
+            .sum::<f32>()
+            / resources.portraits.dialogue[0].vertices.len() as f32;
+        assert!((tut_y_avg - 277.0).abs() < 2.0, "tutorial dialogue should sit left-aligned, got y={tut_y_avg}");
+
+        resources.portraits.active_battle = true;
+        resources.portraits.dialogue.clear();
+        resources.portraits.tutorial_dialogue_hold = 0;
+        rasterize(&registers, &mut memory, &mut resources, Vertices::Shaded(&bottom_rect(12.0, 14.0, 290.0, 52.0)));
+        assert_eq!(resources.portraits.tutorial_dialogue_hold, 0, "active battle must never enter tutorial portrait layout");
+        assert_eq!(resources.portraits.dialogue.len(), 1);
+        let battle_y_avg: f32 = resources.portraits.dialogue[0]
+            .vertices
+            .iter()
+            .map(|v| (v.clip[1] / v.clip[3] * 0.5 + 0.5) * 400.0)
+            .sum::<f32>()
+            / resources.portraits.dialogue[0].vertices.len() as f32;
+        assert!((battle_y_avg - 200.0).abs() < 2.0, "active battle dialogue should center full-width, got y={battle_y_avg}");
+
+        // 5. Skipping a How-to-Play cutscene (portraits & dialogue stop drawing while
+        //    `active_battle` is still false) clears `tutorial_dialogue_hold` immediately
+        //    once the fade/missing window passes, instead of lingering for 120 frames.
+        resources.portraits.active_battle = false;
+        resources.portraits.in_battle = true;
+        resources.portraits.tutorial_dialogue_hold = 120;
+        resources.portraits.sides = Default::default();
+        resources.portraits.dialogue.clear();
+        resources.portraits.last_dialogue.clear();
+        resources.portraits.dialogue_missing = 0;
+        for _ in 0..6 {
+            resources.portraits.bottom_seen = true;
+            flush_portraits(&mut memory, &mut resources);
+        }
+        assert_eq!(
+            resources.portraits.tutorial_dialogue_hold, 0,
+            "skipping How-to-Play must clear tutorial_dialogue_hold immediately once portraits/dialogue vanish"
+        );
     }
 
     /// a vertex at x, y of a viewport w by h, with texture coordinates u, v.
@@ -13098,5 +13291,24 @@ mod tests {
         note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut chap_uncleared);
         note_title_draw(&top_tex_regs(256, 64, TextureFormat::Etc1), &mut chap_uncleared);
         assert!(chap_uncleared.chapter_active && chap_uncleared.chapter_top_seen, "uncleared Chapter Select detected");
+    }
+
+    #[test]
+    fn feedback_loop_defaults_off_on_macos_and_respects_env_override() {
+        // Non-macOS runtime defaults to enabled; `0` disables it.
+        assert!(feedback_loop_enabled(None, false, false));
+        assert!(!feedback_loop_enabled(Some("0"), false, false));
+        assert!(feedback_loop_enabled(Some("1"), false, false));
+
+        // macOS runtime defaults to disabled for Apple Silicon TBDR safety;
+        // `ZAKURO_FEEDBACK_LOOP=1` re-enables it.
+        assert!(!feedback_loop_enabled(None, false, true));
+        assert!(feedback_loop_enabled(Some("1"), false, true));
+        assert!(!feedback_loop_enabled(Some("0"), false, true));
+
+        // Test builds default to disabled unless overridden.
+        assert!(!feedback_loop_enabled(None, true, false));
+        assert!(!feedback_loop_enabled(None, true, true));
+        assert!(feedback_loop_enabled(Some("1"), true, true));
     }
 }

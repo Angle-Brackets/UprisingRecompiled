@@ -38,14 +38,22 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         // GetMyScreenName, the user's name in eleven UTF-16 units
         0x0009 => {
             let mut name = [0u8; 24];
-            for (i, unit) in "Zakuro".encode_utf16().enumerate() {
+            let display = match system.config.username.trim() {
+                "" => "Player",
+                n => n,
+            };
+            for (i, unit) in display.encode_utf16().take(10).enumerate() {
                 name[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
             }
             let words: Vec<u32> = name.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect();
             buffer.reply(memory, command, &words);
         }
         // GetMyMii
-        0x000A => buffer.reply(memory, command, &[0; 24]),
+        0x000A => {
+            let mii = super::mii_selector::console_mii_named(&system.config.username);
+            let words: Vec<u32> = mii.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect();
+            buffer.reply(memory, command, &words);
+        }
         // GetMyLocalAccountId
         0x000B => buffer.reply(memory, command, &[1]),
         // GetMyPlayingGame and GetMyFavoriteGame, a title id, its version

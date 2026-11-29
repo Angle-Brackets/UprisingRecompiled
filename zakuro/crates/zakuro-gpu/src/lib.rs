@@ -36,11 +36,14 @@ pub mod texture;
 use format::ColorFormat;
 pub use interpolation::Matches;
 use registers::*;
-pub use backend::{layout, place, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport};
+pub use backend::{layout, place, GpuProfile, GpuScreen, GpuTier, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport};
 pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
 pub use raster::{power_label_mode, set_power_label_mode, PowerLabelMode};
 #[cfg(feature = "vulkan")]
 pub use device::SharedDevice;
+
+/// Maximum internal 3D resolution scale factor supported (`16x` = 6400x3840).
+pub const MAX_SCALE: u32 = 16;
 
 /// how the GPU reaches guest memory.
 pub trait GpuMemory {
@@ -178,6 +181,10 @@ pub struct Flags {
     pub cauldron_room_rgb: std::sync::atomic::AtomicU32,
     pub menu_override: std::sync::atomic::AtomicBool,
     pub bottom_blank: std::sync::atomic::AtomicBool,
+    pub skip_right_eye: std::sync::atomic::AtomicBool,
+    pub skip_screen_sync: std::sync::atomic::AtomicBool,
+    pub self_chunks: std::sync::atomic::AtomicU8,
+    pub anisotropy: std::sync::atomic::AtomicU8,
 }
 
 pub struct Gpu {
@@ -426,7 +433,7 @@ impl Gpu {
         output_dimensions: u32,
         flags: u32,
     ) {
-        if skip_right_eye() {
+        if self.should_skip_right_eye() {
             let top = self.framebuffers[0];
             let right = output_paddr != 0 && (output_paddr == top.address_a_right || output_paddr == top.address_b_right);
             if right {
@@ -437,6 +444,8 @@ impl Gpu {
                 return;
             }
             self.right_eye_age = self.right_eye_age.saturating_add(1);
+        } else {
+            self.right_eye_source = None;
         }
         self.take_flags();
         self.flush_draws(memory);
@@ -811,6 +820,7 @@ impl Gpu {
         let on = on && self.shows_directly();
         if !on {
             self.set_twins(false);
+            self.set_interpolation_replay(false);
         }
         self.interpolation = on.then(Default::default);
         on
@@ -846,6 +856,12 @@ impl Gpu {
         self.resources.portraits.active_battle = self.flags.active_battle.load(Relaxed);
         self.resources.portraits.pause_active = self.flags.on_pause.load(Relaxed);
         self.resources.portraits.menu_override = self.flags.menu_override.load(Relaxed);
+        self.resources.self_chunks = self.flags.self_chunks.load(Relaxed);
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.set_anisotropy(self.flags.anisotropy.load(Relaxed));
+            hardware.set_skip_screen_sync(self.flags.skip_screen_sync.load(Relaxed));
+        }
     }
 
     /// hands what the GPU noted for the frontend over, after a command.
@@ -948,6 +964,69 @@ impl Gpu {
             match hardware.between_image(screen) {
                 Ok(image) => return image,
                 Err(error) => log::error!("the GPU could not show a picture in between, {error}"),
+            }
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = screen;
+        None
+    }
+
+    /// enables or disables arbitrary-t (> 60 FPS) twin replay interpolation.
+    pub fn set_interpolation_replay(&mut self, on: bool) {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.set_replay_mode(on && self.interpolation.is_some());
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = on;
+    }
+
+    /// whether arbitrary-t (> 60 FPS) twin replay interpolation is active.
+    pub fn interpolation_replay(&self) -> bool {
+        self.interpolation.is_some() && self.resources.replay_mode()
+    }
+
+    /// promotes the just-completed 30 Hz frame's twin replay tape to active.
+    pub fn commit_replay_frame(&mut self) -> bool {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            return hardware.commit_replay_frame();
+        }
+        false
+    }
+
+    /// discards any active/building replay tape (across scene cuts or menus).
+    pub fn discard_replay_frame(&mut self) {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.discard_replay_frame();
+        }
+    }
+
+    /// renders the active 30 Hz frame's replay tape at interpolation fraction `t` (`0.0..=1.0`).
+    pub fn replay_between(&mut self, t: f32) -> bool {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            match hardware.replay_between(t) {
+                Ok(ok) => return ok,
+                Err(error) => {
+                    log::error!("the GPU could not replay an interpolated frame, {error}");
+                    hardware.discard_replay_frame();
+                }
+            }
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = t;
+        false
+    }
+
+    /// returns the upright GPU screen produced by the latest `replay_between` call.
+    pub fn replay_image(&mut self, screen: ScreenRef) -> Option<GpuScreen> {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            match hardware.replay_image(screen) {
+                Ok(image) => return image,
+                Err(error) => log::error!("the GPU could not fetch a replayed frame, {error}"),
             }
         }
         #[cfg(not(feature = "vulkan"))]
@@ -1339,7 +1418,17 @@ impl Gpu {
     /// title copies to the right eye's framebuffer, while the top screen is
     /// in 3D and that copy was seen lately (a title draws both eyes even
     /// with the slider down, the same picture twice).
+    fn should_skip_right_eye(&self) -> bool {
+        match env_skip_right_eye() {
+            Some(on) => on,
+            None => self.flags.skip_right_eye.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
     fn right_eye_draw(&self) -> bool {
+        if !self.should_skip_right_eye() {
+            return false;
+        }
         let Some(source) = self.right_eye_source else { return false };
         if self.right_eye_age > 6 || self.framebuffers[0].format & 0x60 != 0x20 {
             return false;
@@ -1369,6 +1458,27 @@ impl Gpu {
         // frame interpolation draws it again in between, where it moved
         let geometry = self.internal[REG_GEOSTAGE_CONFIG] & 0x3 == 2;
         let twins = self.resources.twins();
+        if self.resources.replay_mode() {
+            let delta = match self.interpolation.as_mut() {
+                Some(interpolation) => interpolation.draw_delta(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), twins),
+                None => None,
+            };
+            self.resources.set_replay_delta(delta);
+            self.resources.set_pass(raster::Pass::Real);
+            let vertices = raster::draw(
+                &self.internal,
+                &self.vertex_shader,
+                &self.geometry_shader,
+                &self.fixed_attributes,
+                memory,
+                &mut self.resources,
+                indexed,
+                false,
+            );
+            self.resources.set_replay_delta(None);
+            self.vertices_drawn += vertices as u64;
+            return;
+        }
         let between = match self.interpolation.as_mut() {
             Some(interpolation) => interpolation.draw(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), twins),
             None => None,
@@ -2738,9 +2848,13 @@ mod tests {
 
 
 /// ZAKURO_SKIP_RIGHT_EYE=1: the right eye of the top screen in 3D is not
-/// drawn, for frontends that show no 3D.
-fn skip_right_eye() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZAKURO_SKIP_RIGHT_EYE").is_ok_and(|v| v == "1"))
+/// drawn, for frontends that show no 3D (ZAKURO_SKIP_RIGHT_EYE=0 forces it on).
+fn env_skip_right_eye() -> Option<bool> {
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("ZAKURO_SKIP_RIGHT_EYE")
+            .ok()
+            .map(|v| v.trim() != "0")
+    })
 }
 

@@ -39,10 +39,17 @@ pub struct Keyboard {
     fire: bool,
     /// Shift, which pushes the circle pad halfway, to walk.
     walk: bool,
-    /// buttons the mouse holds while aiming: the middle button, and a wheel
-    /// notch, which presses for a few frames.
+    /// buttons the mouse holds while aiming: e.g. right-click camera view, and a
+    /// wheel notch, which presses for a few frames.
     mouse_buttons: PadState,
     wheel: Option<(PadState, u8)>,
+    /// rising-edge / hold trackers for KIU camera recenter & Z-target (`R`, `Middle Click`, `Y`).
+    recenter_held: bool,
+    recenter_pending: bool,
+    center_held: bool,
+    center_pending: bool,
+    reticle_center_held: bool,
+    reticle_center_pending: bool,
 }
 
 /// frames a wheel notch holds its button, enough for a game to see it.
@@ -79,13 +86,24 @@ enum Wrap {
 /// next two are the movement not yet taken, across and down, as f32 bottom
 /// screen pixels. a game override takes them and writes zeros back.
 pub const MOUSE_LOOK: u32 = u32::from_le_bytes(*b"MLK1");
+/// Z-target / quick turn + behind-Pit camera level (`R` tap on foot).
+pub const MOUSE_LOOK_RECENTER: u32 = u32::from_le_bytes(*b"MLKR");
+/// Keep tracking locked target while `R` is held on foot.
+pub const MOUSE_LOOK_HOLD: u32 = u32::from_le_bytes(*b"MLKH");
+/// Dedicated behind-Pit camera + reticle level & center (`Middle Click` on foot).
+pub const MOUSE_LOOK_CENTER: u32 = u32::from_le_bytes(*b"MLKC");
+/// Reticle-only center on foot (`T` / 3DS `Y`).
+pub const MOUSE_RETICLE_CENTER: u32 = u32::from_le_bytes(*b"MLRC");
 /// the same while flying with a game override that moves the reticle, "MAM1".
 pub const MOUSE_AIM: u32 = u32::from_le_bytes(*b"MAM1");
+/// Reticle recenter while flying ("MAMR").
+pub const MOUSE_AIM_RECENTER: u32 = u32::from_le_bytes(*b"MAMR");
 
 /// the host mailbox's fourth word, which game overrides set every tick to the
 /// kind of play going on, and the frontend reads and clears every frame.
-pub const GAME_ON_FOOT: u32 = 1;
-pub const GAME_FLYING: u32 = 2;
+pub const GAME_ON_FOOT: u32 = kiu_common::GAME_ON_FOOT;
+pub const GAME_FLYING: u32 = kiu_common::GAME_FLYING;
+pub const GAME_VEHICLE: u32 = kiu_common::GAME_VEHICLE;
 
 /// frames with no word from the game before aim goes off, as in a menu. the
 /// overrides say it once per tick, every second frame for Kid Icarus.
@@ -142,6 +160,12 @@ impl Keyboard {
         self.quiet = 0;
         self.mouse_buttons = PadState::default();
         self.wheel = None;
+        self.recenter_held = false;
+        self.recenter_pending = false;
+        self.center_held = false;
+        self.center_pending = false;
+        self.reticle_center_held = false;
+        self.reticle_center_pending = false;
     }
 
     /// turns mouse aim on in a mode, the stylus down in the middle, or off.
@@ -153,11 +177,25 @@ impl Keyboard {
         self.fire = false;
         self.held = false;
         self.look = (0.0, 0.0);
+        if mode.is_none() {
+            self.recenter_held = false;
+            self.recenter_pending = false;
+            self.center_held = false;
+            self.center_pending = false;
+            self.reticle_center_held = false;
+            self.reticle_center_pending = false;
+        }
     }
 
     /// the movement saved for mouse look since it was last taken.
     pub fn take_look(&mut self) -> (f32, f32) {
         std::mem::take(&mut self.look)
+    }
+
+    /// clears the game's reported play mode (e.g. when the in-battle pause menu opens).
+    pub fn clear_game(&mut self) {
+        self.game = None;
+        self.quiet = 0;
     }
 
     /// the aim mode to change to, when what the game says it is doing (a
@@ -166,7 +204,7 @@ impl Keyboard {
     /// until the game changes.
     pub fn game_mode(&mut self, said: u32) -> Option<Option<AimMode>> {
         let mode = match said {
-            GAME_ON_FOOT => Some(AimMode::Land),
+            GAME_ON_FOOT | GAME_VEHICLE => Some(AimMode::Land),
             GAME_FLYING => Some(AimMode::Air),
             _ => None,
         };
@@ -186,26 +224,82 @@ impl Keyboard {
     }
 
     /// fills the host mailbox for mouse look: on foot, the movement since the
-    /// last frame added to what the game has not taken; otherwise zeros. the
-    /// game's mode word is left alone.
+    /// last frame added to what the game has not taken, plus `R` Z-target/level,
+    /// `Middle Click` behind-Pit level/center, and `T`/`Y` reticle center;
+    /// otherwise zeros. the game's mode word is left alone.
     pub fn feed_mailbox(&mut self, mailbox: &mut [u32]) {
+        let r_now = self.buttons.contains(PadState::R);
+        let y_now = self.buttons.contains(PadState::Y);
+        if r_now && !self.recenter_held {
+            self.recenter_pending = true;
+        }
+        if y_now && !self.reticle_center_held {
+            self.reticle_center_pending = true;
+        }
+        self.recenter_held = r_now;
+        self.reticle_center_held = y_now;
+
         let mark = match self.aim_mode() {
-            Some(AimMode::Land) => MOUSE_LOOK,
-            Some(AimMode::Air) if self.flying() => MOUSE_AIM,
+            Some(AimMode::Land) => {
+                if std::mem::take(&mut self.recenter_pending) {
+                    MOUSE_LOOK_RECENTER
+                } else if std::mem::take(&mut self.center_pending) {
+                    MOUSE_LOOK_CENTER
+                } else if std::mem::take(&mut self.reticle_center_pending) {
+                    MOUSE_RETICLE_CENTER
+                } else if self.recenter_held {
+                    MOUSE_LOOK_HOLD
+                } else {
+                    MOUSE_LOOK
+                }
+            }
+            Some(AimMode::Air) if self.flying() => {
+                if std::mem::take(&mut self.recenter_pending)
+                    || std::mem::take(&mut self.center_pending)
+                    || std::mem::take(&mut self.reticle_center_pending)
+                {
+                    MOUSE_AIM_RECENTER
+                } else {
+                    MOUSE_AIM
+                }
+            }
             _ => {
+                self.recenter_pending = false;
+                self.center_pending = false;
+                self.reticle_center_pending = false;
                 mailbox[..3].fill(0);
                 return;
             }
         };
         let (dx, dy) = self.take_look();
         let (dx, dy) = eased(dx, dy);
-        let waiting = mailbox[0] == mark && (mailbox[1] != 0 || mailbox[2] != 0);
+        let same_family = |a: u32, b: u32| {
+            let is_air = |m: u32| matches!(m, MOUSE_AIM | MOUSE_AIM_RECENTER);
+            let is_land = |m: u32| {
+                matches!(
+                    m,
+                    MOUSE_LOOK | MOUSE_LOOK_RECENTER | MOUSE_LOOK_HOLD | MOUSE_LOOK_CENTER | MOUSE_RETICLE_CENTER
+                )
+            };
+            (is_air(a) && is_air(b)) || (is_land(a) && is_land(b))
+        };
+        let waiting = same_family(mailbox[0], mark) && (mailbox[1] != 0 || mailbox[2] != 0);
         self.untaken = if waiting { self.untaken.saturating_add(1) } else { 0 };
         let keep = waiting && self.untaken <= STALE_FRAMES;
         let carried = |word: u32| if keep { f32::from_bits(word) } else { 0.0 };
         let across = carried(mailbox[1]) + dx;
         let down = carried(mailbox[2]) + dy;
-        mailbox[..3].copy_from_slice(&[mark, across.to_bits(), down.to_bits()]);
+        // Preserve a pending one-shot recenter/center mark until the 30 Hz guest tick consumes it.
+        let write_mark = if matches!(
+            mailbox[0],
+            MOUSE_LOOK_RECENTER | MOUSE_LOOK_CENTER | MOUSE_RETICLE_CENTER | MOUSE_AIM_RECENTER
+        ) && matches!(mark, MOUSE_LOOK | MOUSE_LOOK_HOLD | MOUSE_AIM)
+        {
+            mailbox[0]
+        } else {
+            mark
+        };
+        mailbox[..3].copy_from_slice(&[write_mark, across.to_bits(), down.to_bits()]);
     }
 
     /// flying, as the game itself said, so an override moves the reticle and
@@ -287,9 +381,18 @@ impl Keyboard {
         self.fire = pressed && self.aiming();
     }
 
-    /// holds a button with the mouse while aiming, the middle button's.
+    /// holds a button with the mouse while aiming (e.g. RMB camera view).
     pub fn mouse_button(&mut self, button: PadState, pressed: bool) {
         self.mouse_buttons.set(button, pressed && self.aiming());
+    }
+
+    /// triggers a dedicated behind-Pit camera level & recenter (`MLKC` on foot / `MAMR` in air).
+    pub fn center_camera(&mut self, pressed: bool) {
+        let on = pressed && self.aiming();
+        if on && !self.center_held {
+            self.center_pending = true;
+        }
+        self.center_held = on;
     }
 
     /// a wheel notch while aiming, pressing a button for a few frames.
@@ -636,5 +739,50 @@ mod tests {
         assert_eq!(keyboard.state().circle_x, 0.0);
         keyboard.release();
         assert_eq!(keyboard.state().circle_x, 0.0);
+    }
+
+    #[test]
+    fn kbm_recenter_and_camera_level_write_mailbox_marks() {
+        let mut keyboard = Keyboard::new(Keys::default());
+        keyboard.game_mode(GAME_ON_FOOT);
+        keyboard.set_aim(Some(AimMode::Land));
+        let mut mailbox = [0u32; 4];
+
+        // R key: rising edge sends MLKR (Z-target / level behind Pit), held sends MLKH once guest consumes MLKR.
+        keyboard.key(PhysicalKey::Code(KeyCode::KeyR), true);
+        keyboard.feed_mailbox(&mut mailbox);
+        assert_eq!(mailbox[0], MOUSE_LOOK_RECENTER);
+        // Guest has not consumed MLKR yet: next host frame must preserve MLKR.
+        keyboard.feed_mailbox(&mut mailbox);
+        assert_eq!(mailbox[0], MOUSE_LOOK_RECENTER);
+        // Guest consumes MLKR -> writes MLKH; while still holding R, host keeps MLKH.
+        mailbox[0] = MOUSE_LOOK_HOLD;
+        keyboard.feed_mailbox(&mut mailbox);
+        assert_eq!(mailbox[0], MOUSE_LOOK_HOLD);
+        keyboard.key(PhysicalKey::Code(KeyCode::KeyR), false);
+        keyboard.feed_mailbox(&mut mailbox);
+        assert_eq!(mailbox[0], MOUSE_LOOK);
+
+        // Middle click: dedicated behind-Pit camera level & center (MLKC).
+        keyboard.center_camera(true);
+        keyboard.feed_mailbox(&mut mailbox);
+        assert_eq!(mailbox[0], MOUSE_LOOK_CENTER);
+        keyboard.center_camera(false);
+        mailbox[0] = MOUSE_LOOK;
+
+        // T key (3DS Y): reticle-only center on foot (MLRC).
+        keyboard.key(PhysicalKey::Code(KeyCode::KeyT), true);
+        keyboard.feed_mailbox(&mut mailbox);
+        assert_eq!(mailbox[0], MOUSE_RETICLE_CENTER);
+        keyboard.key(PhysicalKey::Code(KeyCode::KeyT), false);
+
+        // Air battle: middle-click / R / T all recenter the air reticle (MAMR).
+        keyboard.game_mode(GAME_FLYING);
+        keyboard.set_aim(Some(AimMode::Air));
+        mailbox = [0u32; 4];
+        keyboard.center_camera(true);
+        keyboard.feed_mailbox(&mut mailbox);
+        assert_eq!(mailbox[0], MOUSE_AIM_RECENTER);
+        keyboard.center_camera(false);
     }
 }

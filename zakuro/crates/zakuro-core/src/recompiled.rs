@@ -22,12 +22,12 @@ pub fn installed(program_id: u64) -> Option<std::path::PathBuf> {
 
 /// recompiled code, and how much of its work it handed back.
 pub struct Library {
-    backend: Backend,
+    pub(crate) backend: Backend,
     /// instructions the code handed to the interpreter one at a time.
     fallbacks: Cell<u64>,
 }
 
-enum Backend {
+pub(crate) enum Backend {
     Abi {
         code: recomp_abi::Library,
         /// the code found for addresses lately, each in a slot its address
@@ -36,6 +36,8 @@ enum Backend {
         found: Box<[Found]>,
     },
     Aot(zakuro_aot::LoadedAot),
+    /// Transient placeholder while updating owned `LoadedAot` state in place.
+    Empty,
 }
 
 /// a slot of Library::found, an address and the code found for it.
@@ -60,7 +62,7 @@ fn slot(address: u32) -> usize {
 /// guest's FPSCR while recompiled ARMv6 VFP code runs, restoring the host
 /// thread's FPCR on exit.
 #[cfg(target_arch = "aarch64")]
-struct FpcrGuard {
+pub(crate) struct FpcrGuard {
     saved: u64,
     current: u64,
 }
@@ -70,7 +72,7 @@ impl FpcrGuard {
     const MASK: u64 = 0x03C0_0000;
 
     #[inline(always)]
-    fn new(guest_fpscr: u32) -> Self {
+    pub(crate) fn new(guest_fpscr: u32) -> Self {
         let saved: u64;
         // SAFETY: FPCR is an unprivileged EL0 floating-point control register on AArch64.
         unsafe { core::arch::asm!("mrs {}, fpcr", out(reg) saved, options(nomem, nostack, preserves_flags)) };
@@ -80,7 +82,7 @@ impl FpcrGuard {
     }
 
     #[inline(always)]
-    fn sync(&mut self, guest_fpscr: u32) {
+    pub(crate) fn sync(&mut self, guest_fpscr: u32) {
         let wanted = (self.current & !Self::MASK) | ((guest_fpscr as u64) & Self::MASK);
         if wanted != self.current {
             // SAFETY: Only standard IEEE/ARMv6-compatible DN, FZ, and RMode bits [25:22] change.
@@ -101,7 +103,90 @@ impl Drop for FpcrGuard {
     }
 }
 
+/// Syncs x86_64 SSE MXCSR control bits (FTZ, DAZ, RC) with guest `FPSCR[25:22]`
+/// while recompiled ARMv6 VFP code runs, restoring the host thread's MXCSR on drop.
+#[cfg(target_arch = "x86_64")]
+pub(crate) struct MxcsrGuard {
+    saved: u32,
+    current: u32,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl MxcsrGuard {
+    // MXCSR FTZ (bit 15), RC (bits [14:13]), and DAZ (bit 6).
+    const MASK: u32 = (1 << 15) | (0b11 << 13) | (1 << 6);
+
+    #[inline(always)]
+    fn read_mxcsr() -> u32 {
+        let mut mxcsr: u32 = 0;
+        // SAFETY: SSE is baseline on x86_64; `stmxcsr` stores the 32-bit MXCSR to a stack local.
+        unsafe {
+            core::arch::asm!(
+                "stmxcsr [{ptr}]",
+                ptr = in(reg) &mut mxcsr,
+                options(nostack, preserves_flags),
+            );
+        }
+        mxcsr
+    }
+
+    #[inline(always)]
+    fn write_mxcsr(mxcsr: u32) {
+        // SAFETY: SSE is baseline on x86_64; `ldmxcsr` loads a valid 32-bit MXCSR from a stack local.
+        unsafe {
+            core::arch::asm!(
+                "ldmxcsr [{ptr}]",
+                ptr = in(reg) &mxcsr,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    /// Maps guest ARMv6 `FPSCR[25:22]` into x86_64 MXCSR FTZ/DAZ/RC bits.
+    #[inline(always)]
+    fn map_fpscr(guest_fpscr: u32) -> u32 {
+        let fz = (guest_fpscr >> 24) & 1;
+        let arm_rmode = (guest_fpscr >> 22) & 0b11;
+        // ARM FPSCR[23:22]: 00=RN, 01=+Inf, 10=-Inf, 11=RZ.
+        // x86 MXCSR[14:13]: 00=RN, 01=-Inf, 10=+Inf, 11=RZ (01 and 10 are swapped).
+        let x86_rc = match arm_rmode {
+            0b01 => 0b10,
+            0b10 => 0b01,
+            other => other,
+        };
+        (fz << 15) | (x86_rc << 13) | (fz << 6)
+    }
+
+    #[inline(always)]
+    pub(crate) fn new(guest_fpscr: u32) -> Self {
+        let saved = Self::read_mxcsr();
+        let mut guard = Self { saved, current: saved };
+        guard.sync(guest_fpscr);
+        guard
+    }
+
+    #[inline(always)]
+    pub(crate) fn sync(&mut self, guest_fpscr: u32) {
+        let wanted = (self.current & !Self::MASK) | Self::map_fpscr(guest_fpscr);
+        if wanted != self.current {
+            Self::write_mxcsr(wanted);
+            self.current = wanted;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for MxcsrGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.current != self.saved {
+            Self::write_mxcsr(self.saved);
+        }
+    }
+}
+
 /// why a run of recompiled code ended.
+#[derive(Debug)]
 pub enum Stop {
     /// an svc, the cpu is already past it.
     Svc(u32),
@@ -113,12 +198,12 @@ pub enum Stop {
 }
 
 /// what the callbacks reach through the context.
-struct Machine<'a> {
-    cpu: &'a mut Cpu,
-    memory: &'a mut Memory,
-    library: &'a Library,
+pub(crate) struct Machine<'a> {
+    pub cpu: &'a mut Cpu,
+    pub memory: &'a mut Memory,
+    pub library: &'a Library,
     /// what the interpreter stopped with inside a callback.
-    pending: Option<Exit>,
+    pub pending: Option<Exit>,
 }
 
 /// # Safety
@@ -159,12 +244,13 @@ unsafe extern "C" fn interpret(ctx: *mut Context, address: u32, _opcode: u32) {
         let machine = machine(ctx);
         machine.library.fallbacks.set(machine.library.fallbacks.get() + 1);
         let ctx = &mut *ctx;
+        let was_thumb = ctx.thumb != 0;
         load(ctx, machine.cpu);
         machine.cpu.regs[15] = address;
         let exit = machine.cpu.step(machine.memory);
         store(machine.cpu, ctx);
-        let step = if ctx.thumb != 0 { 2 } else { 4 };
-        if exit.is_some() || ctx.r[15] != address.wrapping_add(step) {
+        let step = if was_thumb { 2 } else { 4 };
+        if exit.is_some() || (ctx.thumb != 0) != was_thumb || ctx.r[15] != address.wrapping_add(step) {
             machine.pending = exit;
             ctx.exit = EXIT_UNWIND;
         }
@@ -175,9 +261,9 @@ unsafe extern "C" fn lookup(ctx: *mut Context, address: u32) -> Option<Code> {
     unsafe { machine(ctx).library.lookup(address) }
 }
 
-static HOST: Host = Host { read8, read16, read32, write8, write16, write32, interpret, lookup };
+pub(crate) static HOST: Host = Host { read8, read16, read32, write8, write16, write32, interpret, lookup };
 
-fn load(ctx: &Context, cpu: &mut Cpu) {
+pub(crate) fn load(ctx: &Context, cpu: &mut Cpu) {
     cpu.regs = ctx.r;
     cpu.cpsr.n = ctx.n != 0;
     cpu.cpsr.z = ctx.z != 0;
@@ -189,7 +275,7 @@ fn load(ctx: &Context, cpu: &mut Cpu) {
     cpu.exclusive_addr = (ctx.exclusive != 0).then_some(ctx.exclusive_address);
 }
 
-fn store(cpu: &Cpu, ctx: &mut Context) {
+pub(crate) fn store(cpu: &Cpu, ctx: &mut Context) {
     ctx.r = cpu.regs;
     ctx.n = cpu.cpsr.n as u8;
     ctx.z = cpu.cpsr.z as u8;
@@ -204,16 +290,16 @@ fn store(cpu: &Cpu, ctx: &mut Context) {
 }
 
 impl Library {
-    /// a library 3dsrecomp built, or a cached `UNXAOT01` AOT image.
+    /// a library 3dsrecomp built, or a cached `UNXAOT*` AOT image.
     pub fn open(path: &Path) -> Result<Library, String> {
-        #[cfg(all(unix, not(target_os = "horizon")))]
+        #[cfg(not(target_os = "horizon"))]
         if let Ok(mut file) = std::fs::File::open(path) {
             use std::io::{Read, Seek, SeekFrom};
             let mut magic = [0u8; 8];
             if file.read_exact(&mut magic).is_ok() && &magic == zakuro_aot::CACHE_MAGIC {
                 let _ = file.seek(SeekFrom::Start(0));
                 let reader = std::io::BufReader::new(file);
-                return zakuro_aot::LoadedAot::read_mmap(reader).map(Library::from_aot);
+                return zakuro_aot::LoadedAot::read_exec(reader).map(Library::from_aot);
             }
         }
         recomp_abi::Library::open(path).map(Library::new_abi)
@@ -224,9 +310,28 @@ impl Library {
         recomp_abi::Library::linked(linked).map(Library::new_abi)
     }
 
-    /// native AArch64 AOT code compiled by `zakuro-aot`.
+    /// native AArch64 / x86_64 AOT code compiled by `zakuro-aot`.
     pub fn from_aot(aot: zakuro_aot::LoadedAot) -> Library {
         Library { backend: Backend::Aot(aot), fallbacks: Cell::new(0) }
+    }
+
+    /// Attaches native override functions and optional plugin state to an AOT backend.
+    pub fn set_aot_overrides(
+        &mut self,
+        overrides: &[(u32, zakuro_aot::OverrideFn)],
+        plugin_state: Option<zakuro_aot::PluginState>,
+    ) {
+        if !matches!(self.backend, Backend::Aot(_)) {
+            return;
+        }
+        let Backend::Aot(mut aot) = std::mem::replace(&mut self.backend, Backend::Empty) else {
+            unreachable!();
+        };
+        aot.set_overrides(overrides);
+        if let Some(state) = plugin_state {
+            aot = aot.with_plugin_state(state);
+        }
+        self.backend = Backend::Aot(aot);
     }
 
     fn new_abi(code: recomp_abi::Library) -> Library {
@@ -246,7 +351,7 @@ impl Library {
     pub fn outdated(&self) -> bool {
         match &self.backend {
             Backend::Abi { code, .. } => code.generation() < recomp_abi::GENERATION,
-            Backend::Aot(_) => false,
+            Backend::Aot(_) | Backend::Empty => false,
         }
     }
 
@@ -256,6 +361,7 @@ impl Library {
         match &self.backend {
             Backend::Abi { code, .. } => code.origins(0).is_some(),
             Backend::Aot(_) => true,
+            Backend::Empty => false,
         }
     }
 
@@ -269,6 +375,7 @@ impl Library {
         match &self.backend {
             Backend::Abi { code, .. } => code.describe(),
             Backend::Aot(aot) => aot.describe(),
+            Backend::Empty => String::new(),
         }
     }
 
@@ -293,6 +400,7 @@ impl Library {
         match &self.backend {
             Backend::Abi { .. } => self.lookup(address).is_some(),
             Backend::Aot(aot) => aot.has_code(address),
+            Backend::Empty => false,
         }
     }
 
@@ -307,6 +415,7 @@ impl Library {
                 stale
             }
             Backend::Aot(aot) => aot.check(|address, bytes| memory.read_bytes(address, bytes)),
+            Backend::Empty => 0,
         }
     }
 
@@ -334,6 +443,20 @@ impl Library {
     /// runs recompiled code from the cpu's pc for about budget instructions,
     /// returning how many ran and why it stopped.
     pub fn run(&self, cpu: &mut Cpu, memory: &mut Memory, budget: u64) -> (u64, Stop) {
+        #[cfg(not(target_os = "horizon"))]
+        let stride = crate::lockstep::stride();
+        #[cfg(target_os = "horizon")]
+        let stride = 0u64;
+        self.run_with_stride(cpu, memory, budget, stride)
+    }
+
+    pub(crate) fn run_with_stride(
+        &self,
+        cpu: &mut Cpu,
+        memory: &mut Memory,
+        budget: u64,
+        stride: u64,
+    ) -> (u64, Stop) {
         let cycles = cpu.cycles;
         let (read_pages, write_pages) = memory.page_tables();
         let mut ctx = Context {
@@ -368,6 +491,8 @@ impl Library {
         ctx.user = &mut machine as *mut Machine as *mut c_void;
         #[cfg(target_arch = "aarch64")]
         let mut fpcr = FpcrGuard::new(unsafe { *ctx.fpscr });
+        #[cfg(target_arch = "x86_64")]
+        let mut mxcsr = MxcsrGuard::new(unsafe { *ctx.fpscr });
 
         let stop = match &self.backend {
             Backend::Abi { .. } => loop {
@@ -381,6 +506,8 @@ impl Library {
                 ctx.depth = 0;
                 #[cfg(target_arch = "aarch64")]
                 fpcr.sync(unsafe { *ctx.fpscr });
+                #[cfg(target_arch = "x86_64")]
+                mxcsr.sync(unsafe { *ctx.fpscr });
                 // SAFETY: the code came from the library and ctx is set up the
                 // way it expects, with user pointing at machine
                 unsafe { code(&mut ctx) };
@@ -393,28 +520,45 @@ impl Library {
                     _ => {}
                 }
             },
-            Backend::Aot(aot) => loop {
-                if ctx.budget <= 0 {
-                    break Stop::Left;
+            Backend::Aot(aot) => {
+                #[cfg(not(target_os = "horizon"))]
+                if stride != 0 {
+                    run_aot_lockstep(
+                        aot,
+                        &mut ctx,
+                        &mut machine,
+                        stride,
+                        #[cfg(target_arch = "aarch64")]
+                        &mut fpcr,
+                        #[cfg(target_arch = "x86_64")]
+                        &mut mxcsr,
+                    )
+                } else {
+                    run_aot_fast(
+                        aot,
+                        &mut ctx,
+                        &mut machine,
+                        #[cfg(target_arch = "aarch64")]
+                        &mut fpcr,
+                        #[cfg(target_arch = "x86_64")]
+                        &mut mxcsr,
+                    )
                 }
-                let Some(target_rx) = aot.lookup(ctx.r[15] | ctx.thumb as u32) else {
-                    break Stop::Left;
-                };
-                ctx.exit = 0;
-                ctx.depth = 0;
-                #[cfg(target_arch = "aarch64")]
-                fpcr.sync(unsafe { *ctx.fpscr });
-                // SAFETY: `target_rx` came from `aot.lookup`, and `ctx.user` points at `machine`.
-                unsafe { aot.enter(&mut ctx, target_rx) };
-                if let Some(exit) = machine.pending.take() {
-                    break Stop::Exit(exit);
+                #[cfg(target_os = "horizon")]
+                {
+                    let _ = stride;
+                    run_aot_fast(
+                        aot,
+                        &mut ctx,
+                        &mut machine,
+                        #[cfg(target_arch = "aarch64")]
+                        &mut fpcr,
+                        #[cfg(target_arch = "x86_64")]
+                        &mut mxcsr,
+                    )
                 }
-                match ctx.exit {
-                    EXIT_SVC => break Stop::Svc(ctx.svc),
-                    EXIT_BUDGET => break Stop::Left,
-                    _ => {}
-                }
-            },
+            }
+            Backend::Empty => Stop::Left,
         };
 
         load(&ctx, machine.cpu);
@@ -423,6 +567,90 @@ impl Library {
         // the budget already has
         machine.cpu.cycles = cycles + ran;
         (ran, stop)
+    }
+}
+
+#[inline(always)]
+fn run_aot_fast(
+    aot: &zakuro_aot::LoadedAot,
+    ctx: &mut Context,
+    machine: &mut Machine<'_>,
+    #[cfg(target_arch = "aarch64")] fpcr: &mut FpcrGuard,
+    #[cfg(target_arch = "x86_64")] mxcsr: &mut MxcsrGuard,
+) -> Stop {
+    ctx.vfp = machine.cpu.vfp.regs.as_mut_ptr();
+    ctx.fpscr = &mut machine.cpu.vfp.fpscr;
+    ctx.user = machine as *mut Machine<'_> as *mut c_void;
+    loop {
+        if ctx.budget <= 0 {
+            break Stop::Left;
+        }
+        let Some(target_rx) = aot.lookup(ctx.r[15] | ctx.thumb as u32) else {
+            break Stop::Left;
+        };
+        ctx.exit = 0;
+        ctx.depth = 0;
+        #[cfg(target_arch = "aarch64")]
+        fpcr.sync(unsafe { *ctx.fpscr });
+        #[cfg(target_arch = "x86_64")]
+        mxcsr.sync(unsafe { *ctx.fpscr });
+        // SAFETY: `target_rx` came from `aot.lookup`, and `ctx.user` points at `machine`.
+        unsafe { aot.enter(ctx, target_rx) };
+        if let Some(exit) = machine.pending.take() {
+            break Stop::Exit(exit);
+        }
+        match ctx.exit {
+            EXIT_SVC => break Stop::Svc(ctx.svc),
+            EXIT_BUDGET => break Stop::Left,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn run_aot_lockstep(
+    aot: &zakuro_aot::LoadedAot,
+    ctx: &mut Context,
+    machine: &mut Machine<'_>,
+    stride: u64,
+    #[cfg(target_arch = "aarch64")] fpcr: &mut FpcrGuard,
+    #[cfg(target_arch = "x86_64")] mxcsr: &mut MxcsrGuard,
+) -> Stop {
+    let verify_all = stride == 1;
+    let verify_first = !verify_all && crate::lockstep::take_invocation(stride);
+    if !verify_all && !verify_first {
+        return run_aot_fast(
+            aot,
+            ctx,
+            machine,
+            #[cfg(target_arch = "aarch64")]
+            fpcr,
+            #[cfg(target_arch = "x86_64")]
+            mxcsr,
+        );
+    }
+    loop {
+        if ctx.budget <= 0 {
+            break Stop::Left;
+        }
+        let Some(target_rx) = aot.lookup(ctx.r[15] | ctx.thumb as u32) else {
+            break Stop::Left;
+        };
+        let outcome = crate::lockstep::verify_block(aot, ctx, machine, target_rx);
+        if let Some(stop) = outcome.stop {
+            break stop;
+        }
+        if outcome.switch_to_fast || !verify_all {
+            break run_aot_fast(
+                aot,
+                ctx,
+                machine,
+                #[cfg(target_arch = "aarch64")]
+                fpcr,
+                #[cfg(target_arch = "x86_64")]
+                mxcsr,
+            );
+        }
     }
 }
 
@@ -436,5 +664,65 @@ mod tests {
         let thumb: std::collections::BTreeSet<usize> = (0..FOUND as u32).map(|i| slot(0x0010_0001 + 2 * i)).collect();
         assert!(arm.len() > FOUND * 3 / 4, "{} of {FOUND}", arm.len());
         assert!(thumb.len() > FOUND * 3 / 4, "{} of {FOUND}", thumb.len());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mxcsr_guard_maps_arm_rounding_and_fz_and_restores_host() {
+        // ARM 00=RN, 01=+Inf, 10=-Inf, 11=RZ; x86 00=RN, 01=-Inf, 10=+Inf, 11=RZ.
+        assert_eq!(MxcsrGuard::map_fpscr(0 << 22), 0 << 13);
+        assert_eq!(MxcsrGuard::map_fpscr(0b01 << 22), 0b10 << 13);
+        assert_eq!(MxcsrGuard::map_fpscr(0b10 << 22), 0b01 << 13);
+        assert_eq!(MxcsrGuard::map_fpscr(0b11 << 22), 0b11 << 13);
+        assert_eq!(
+            MxcsrGuard::map_fpscr((1 << 24) | (0b01 << 22)),
+            (1 << 15) | (0b10 << 13) | (1 << 6)
+        );
+
+        let before = MxcsrGuard::read_mxcsr();
+        {
+            let mut guard = MxcsrGuard::new((1 << 24) | (0b01 << 22));
+            let active = MxcsrGuard::read_mxcsr();
+            assert_eq!(active & MxcsrGuard::MASK, (1 << 15) | (0b10 << 13) | (1 << 6));
+            guard.sync(0b10 << 22);
+            let updated = MxcsrGuard::read_mxcsr();
+            assert_eq!(updated & MxcsrGuard::MASK, 0b01 << 13);
+        }
+        let after = MxcsrGuard::read_mxcsr();
+        assert_eq!(after, before);
+    }
+
+    #[cfg(not(target_os = "horizon"))]
+    #[test]
+    fn library_open_reads_aot_cache_and_attaches_overrides() {
+        let image = zakuro_aot::AotImage {
+            program_id: 0x0004_0000_0003_0100,
+            text_hash: 0xD6E0_28C6_175A_2B07,
+            enter_offset: 0,
+            code: vec![0xC3; 16],
+            entries: vec![(0x0010_0000, 0)],
+            origins: zakuro_aot::discover::OriginData {
+                owners: vec![recomp_abi::NO_ORIGIN],
+                ..Default::default()
+            },
+        };
+        let path = std::env::temp_dir().join(format!("zakuro-recompiled-open-{}.aot", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        image.write_to(file).unwrap();
+
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "sysv64" fn dummy_override(_: *mut zakuro_aot::AotExecContext, _: *const u8) {}
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "C" fn dummy_override(_: *mut zakuro_aot::AotExecContext, _: *const u8) {}
+
+        let mut lib = Library::open(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert!(lib.checks_itself());
+        assert!(!lib.outdated());
+        assert!(lib.has_code(0x0010_0000));
+        lib.set_aot_overrides(
+            &[(0x0010_0000, dummy_override)],
+            Some(zakuro_aot::PluginState([1, 2, 3, 4])),
+        );
     }
 }
