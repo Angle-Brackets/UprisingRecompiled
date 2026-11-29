@@ -153,6 +153,9 @@ pub struct Gamepads {
     vehicle_a_held: bool,
     vehicle_b_held: bool,
     vehicle_tap: Option<((u16, u16), u8)>,
+    /// Buttons still physically held right after closing an overlay menu; ignored by
+    /// gameplay input until the player releases them.
+    suppress_until_released: Vec<Button>,
 }
 
 impl Gamepads {
@@ -181,6 +184,7 @@ impl Gamepads {
             vehicle_a_held: false,
             vehicle_b_held: false,
             vehicle_tap: None,
+            suppress_until_released: Vec::new(),
         }
     }
 
@@ -313,6 +317,80 @@ impl Gamepads {
             return false;
         }
         self.gilrs.as_ref().is_some_and(|gilrs| gilrs.gamepads().any(|(_, pad)| holding_on(pad, button)))
+    }
+
+    /// Reads combined D-pad + Left Stick menu navigation directions `(up, down, left, right)`
+    /// without disturbing gameplay input state.
+    pub fn nav_directions(&self) -> (bool, bool, bool, bool) {
+        let Some(gilrs) = &self.gilrs else {
+            return (false, false, false, false);
+        };
+        let mut up = false;
+        let mut down = false;
+        let mut left = false;
+        let mut right = false;
+        let mut stick = (0.0f32, 0.0f32);
+        for (_, pad) in gilrs.gamepads() {
+            if !pad.is_connected() {
+                continue;
+            }
+            let lower = pad.name().to_ascii_lowercase();
+            if lower.contains("system control") || lower.contains("consumer control") {
+                continue;
+            }
+            up |= holding_on(pad, Button::DPadUp)
+                || holding_on(pad, self.buttons.up)
+                || pad.value(Axis::DPadY) > 0.5;
+            down |= holding_on(pad, Button::DPadDown)
+                || holding_on(pad, self.buttons.down)
+                || pad.value(Axis::DPadY) < -0.5;
+            left |= holding_on(pad, Button::DPadLeft)
+                || holding_on(pad, self.buttons.left)
+                || pad.value(Axis::DPadX) < -0.5;
+            right |= holding_on(pad, Button::DPadRight)
+                || holding_on(pad, self.buttons.right)
+                || pad.value(Axis::DPadX) > 0.5;
+
+            let (lx, ly) = (
+                pad.value(Axis::LeftStickX).clamp(-1.0, 1.0),
+                pad.value(Axis::LeftStickY).clamp(-1.0, 1.0),
+            );
+            if lx.hypot(ly) > stick.0.hypot(stick.1) {
+                stick = (lx, ly);
+            }
+        }
+        crate::pad_nav::stick_and_dpad_to_dirs((up, down, left, right), stick)
+    }
+
+    /// Records any currently held controller buttons so they are suppressed from gameplay
+    /// until released (prevents menu-closing A/B/Select presses from leaking into the game).
+    pub fn suppress_held_until_released(&mut self) {
+        let mut held = Vec::new();
+        for (_, bound) in self.buttons.map() {
+            if bound != Button::Unknown && self.holding(bound) && !held.contains(&bound) {
+                held.push(bound);
+            }
+        }
+        for extra in [Button::Select, Button::Mode] {
+            if self.holding(extra) && !held.contains(&extra) {
+                held.push(extra);
+            }
+        }
+        self.suppress_until_released = held;
+    }
+
+    /// Clears suppressed buttons once the player has released them.
+    pub fn refresh_suppressed(&mut self) {
+        if self.suppress_until_released.is_empty() {
+            return;
+        }
+        let still_held: Vec<Button> = self
+            .suppress_until_released
+            .iter()
+            .copied()
+            .filter(|&btn| self.holding(btn))
+            .collect();
+        self.suppress_until_released = still_held;
     }
 
     /// raw right-stick axes `(x, y)` (up positive) from the first deflected controller.
@@ -493,11 +571,24 @@ impl Gamepads {
     }
 
     /// what the controllers hold down, over what the keyboard does.
-    pub fn apply(&self, mut state: InputState) -> InputState {
+    #[cfg(test)]
+    pub fn apply(&self, state: InputState) -> InputState {
+        self.apply_filtered(state, false)
+    }
+
+    /// Applies controller buttons and sticks to `state`, optionally suppressing the physical
+    /// `Button::Select` (Minus / View / Share) button when it is reserved for the KIU menu.
+    pub fn apply_filtered(&self, mut state: InputState, suppress_select_button: bool) -> InputState {
         let Some(gilrs) = &self.gilrs else { return state };
         let dz = self.deadzone.max(0.05);
         for (_, pad) in gilrs.gamepads() {
             for (button, bound) in self.buttons.map() {
+                if suppress_select_button && bound == Button::Select {
+                    continue;
+                }
+                if self.suppress_until_released.contains(&bound) {
+                    continue;
+                }
                 if holding_on(pad, bound) {
                     state.buttons.set(button, true);
                 }

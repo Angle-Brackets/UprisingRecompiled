@@ -11,6 +11,7 @@ use zakuro_gpu::{Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
 pub struct Gui {
     pub ctx: egui::Context,
     state: egui_winit::State,
+    pad_focus: crate::pad_nav::PadFocusState,
 }
 
 impl Gui {
@@ -25,12 +26,53 @@ impl Gui {
             None,
             Some(8192),
         );
-        Gui { ctx, state }
+        Gui { ctx, state, pad_focus: crate::pad_nav::PadFocusState::default() }
     }
 
     /// hands egui an event, true when it wants it for itself.
     pub fn event(&mut self, window: &Window, event: &WindowEvent) -> bool {
+        if matches!(
+            event,
+            WindowEvent::MouseInput { state: winit::event::ElementState::Pressed, .. }
+        ) {
+            self.pad_focus.set_focus_visible(false);
+        }
         self.state.on_window_event(window, event).consumed
+    }
+
+    /// whether any egui popup (such as a ComboBox dropdown) is currently open.
+    pub fn any_popup_open(&self) -> bool {
+        egui::Popup::is_any_open(&self.ctx)
+    }
+
+    /// queues synthetic navigation events from the controller navigator for the next frame.
+    pub fn queue_pad_events(&mut self, events: impl IntoIterator<Item = egui::Event>) {
+        self.pad_focus.queue_events(events);
+    }
+
+    /// toggles visibility of the controller focus highlight ring.
+    pub fn set_pad_focus_visible(&mut self, visible: bool) {
+        self.pad_focus.set_focus_visible(visible);
+    }
+
+    /// whether controller navigation focus feedback is currently active.
+    pub fn pad_focus_visible(&self) -> bool {
+        self.pad_focus.is_focus_visible()
+    }
+
+    /// informs focus auto-scrolling which KIU Settings tab is currently active (if Settings is open).
+    pub fn set_active_settings_tab(&mut self, tab_index: Option<usize>) {
+        self.pad_focus.set_active_settings_tab(tab_index);
+    }
+
+    /// clears stale widget focus and auto-focuses the first focusable widget once interactable.
+    pub fn request_initial_focus(&mut self) {
+        self.pad_focus.request_initial_focus(&self.ctx);
+    }
+
+    /// resets controller navigation focus state and closes open popups when overlays close.
+    pub fn clear_pad_nav(&mut self) {
+        self.pad_focus.clear(&self.ctx);
     }
 
     /// whether egui is using the keyboard or the pointer, in which case the
@@ -44,9 +86,14 @@ impl Gui {
     }
 
     /// runs the interface for a frame and returns what to draw.
-    pub fn frame(&mut self, window: &Window, ui: impl FnMut(&mut egui::Ui)) -> Overlay {
-        let input = self.state.take_egui_input(window);
-        let mut output = self.ctx.run_ui(input, ui);
+    pub fn frame(&mut self, window: &Window, mut ui: impl FnMut(&mut egui::Ui)) -> Overlay {
+        let mut input = self.state.take_egui_input(window);
+        self.pad_focus.inject_into_raw_input(&self.ctx, &mut input);
+        let pad_focus = &mut self.pad_focus;
+        let mut output = self.ctx.run_ui(input, |frame_ui| {
+            ui(frame_ui);
+            pad_focus.post_frame(frame_ui.ctx());
+        });
         self.state.handle_platform_output(window, output.platform_output);
         let pixels_per_point = output.pixels_per_point;
         let size = window.inner_size();

@@ -13,6 +13,7 @@ mod input;
 mod kiu_options;
 mod library;
 mod menus;
+mod pad_nav;
 mod present;
 mod recompile;
 mod report;
@@ -221,6 +222,7 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
             pads.set_deadzone(settings.pad_deadzone);
             pads
         },
+        pad_nav: pad_nav::PadNavigator::new(),
         scale: options.scale.unwrap_or(settings.scale).max(1),
         layout: settings.layout,
         top_shape: settings.top_shape,
@@ -1048,6 +1050,8 @@ struct App {
     storage_leftover_rx: Option<std::sync::mpsc::Receiver<Option<u64>>>,
     /// Background worker for standalone leftover Standard folder cleanup.
     storage_leftover_cleanup_rx: Option<std::sync::mpsc::Receiver<Result<storage::CleanupReport, String>>>,
+    /// Full controller menu navigation state machine for Pause & Settings UI.
+    pad_nav: pad_nav::PadNavigator,
 }
 
 enum PendingDialogKind {
@@ -2526,27 +2530,168 @@ impl App {
     }
 
     /// takes in the controllers' buttons, a binding waiting for one takes
-    /// it, and Home opens and closes the menu over the game.
+    /// it, `Select` (Minus / View / Share in KIU mode) or `Mode` (Home) toggles
+    /// the Pause/Settings overlay, and `PadNavigator` drives full UI navigation
+    /// while any menu or settings overlay is open.
     fn poll_gamepads(&mut self) {
-        for button in self.gamepads.poll() {
-            if let Some(index) = self.menus.rebinding_pad.take() {
-                if let Some((_, bound)) = self.settings.pad.all_mut().into_iter().nth(index) {
-                    *bound = button;
+        let pressed = self.gamepads.poll();
+        self.gamepads.refresh_suppressed();
+
+        // While rebinding a controller button, pause PadNavigator completely so
+        // the next button press binds cleanly to the selected slot.
+        if self.menus.rebinding_pad.is_some() {
+            self.pad_nav.reset_repeaters();
+            if let Some(button) = pressed.into_iter().next() {
+                if let Some(index) = self.menus.rebinding_pad.take() {
+                    if let Some((_, bound)) = self.settings.pad.all_mut().into_iter().nth(index) {
+                        *bound = button;
+                    }
+                    self.apply_settings();
                 }
-                self.apply_settings();
-            } else if button == gilrs::Button::Mode && self.game.is_some() {
-                self.menus.menu_open = !self.menus.menu_open;
-                self.menus.options_open = false;
-                if self.kiu_mode {
-                    self.menus.settings_open = false;
+            }
+            return;
+        }
+
+        let overlay_open = self.menus.menu_open
+            || self.menus.settings_open
+            || self.menus.options_open
+            || self.menus.cheats_open
+            || self.menus.multiplayer_open;
+        let confirm_btn = if self.settings.pad.a != gilrs::Button::Unknown {
+            self.settings.pad.a
+        } else {
+            gilrs::Button::East
+        };
+        let cancel_btn = if self.settings.pad.b != gilrs::Button::Unknown {
+            self.settings.pad.b
+        } else {
+            gilrs::Button::South
+        };
+
+        let (up, down, left, right) = if overlay_open {
+            self.gamepads.nav_directions()
+        } else {
+            (false, false, false, false)
+        };
+        let mut nav_input = pad_nav::PadNavInput {
+            up,
+            down,
+            left,
+            right,
+            ..Default::default()
+        };
+
+        for button in pressed {
+            if button == gilrs::Button::Mode
+                || (self.kiu_mode && button == gilrs::Button::Select && (self.game.is_some() || overlay_open))
+            {
+                nav_input.toggle_menu = true;
+            } else if overlay_open {
+                if button == gilrs::Button::LeftTrigger {
+                    nav_input.prev_tab = true;
+                } else if button == gilrs::Button::RightTrigger {
+                    nav_input.next_tab = true;
+                } else if button == confirm_btn {
+                    nav_input.confirm = true;
+                } else if button == cancel_btn {
+                    nav_input.cancel = true;
                 }
-                self.set_mouse_aim(None);
-                self.keyboard.release();
             } else if button == gilrs::Button::RightThumb {
                 if let Some(game) = &mut self.game {
                     if game.is_kiu && self.layout == Screens::Auto {
                         game.toggle_bottom_pressed = true;
                     }
+                }
+            }
+        }
+
+        let nav_ctx = pad_nav::PadNavContext {
+            game_running: self.game.is_some(),
+            kiu_mode: self.kiu_mode,
+            menu_open: self.menus.menu_open,
+            settings_open: self.menus.settings_open,
+            options_open: self.menus.options_open,
+            subwindow_open: self.menus.cheats_open || self.menus.multiplayer_open,
+            popup_open: self.gui.as_ref().is_some_and(Gui::any_popup_open),
+            rebinding_pad: false,
+            rebinding_key: self.menus.rebinding.is_some(),
+            current_tab: self.menus.settings_tab,
+        };
+        let nav_out = self.pad_nav.update(nav_input, nav_ctx, Instant::now());
+
+        for command in nav_out.commands {
+            match command {
+                pad_nav::PadNavCommand::OpenMenu => {
+                    self.menus.menu_open = true;
+                    self.menus.options_open = false;
+                    if self.kiu_mode {
+                        self.menus.settings_open = false;
+                    }
+                    self.set_mouse_aim(None);
+                    self.keyboard.release();
+                }
+                pad_nav::PadNavCommand::CloseAll => {
+                    self.menus.menu_open = false;
+                    self.menus.options_open = false;
+                    self.menus.settings_open = false;
+                    self.menus.cheats_open = false;
+                    self.menus.multiplayer_open = false;
+                    self.menus.rebinding = None;
+                    self.menus.rebinding_pad = None;
+                    self.set_mouse_aim(None);
+                    self.keyboard.release();
+                    self.gamepads.suppress_held_until_released();
+                }
+                pad_nav::PadNavCommand::CloseSettings => {
+                    self.menus.options_open = false;
+                    self.menus.settings_open = false;
+                    self.menus.rebinding = None;
+                    self.menus.rebinding_pad = None;
+                }
+                pad_nav::PadNavCommand::CloseSubwindow => {
+                    self.menus.cheats_open = false;
+                    self.menus.multiplayer_open = false;
+                }
+                pad_nav::PadNavCommand::CancelKeyRebind => {
+                    self.menus.rebinding = None;
+                }
+                pad_nav::PadNavCommand::OpenSettings(tab) => {
+                    self.menus.settings_tab = tab;
+                    self.menus.tab_anim = 1.0;
+                    if self.kiu_mode {
+                        self.menus.settings_open = true;
+                    } else {
+                        self.menus.options_open = true;
+                    }
+                    self.menus.rebinding = None;
+                    self.menus.rebinding_pad = None;
+                }
+                pad_nav::PadNavCommand::SelectTab { tab, dir } => {
+                    self.menus.tab_dir = dir;
+                    self.menus.settings_tab = tab;
+                    self.menus.tab_anim = 0.0;
+                    self.menus.rebinding = None;
+                    self.menus.rebinding_pad = None;
+                }
+            }
+        }
+
+        if let Some(gui) = &mut self.gui {
+            let now_open = self.menus.menu_open
+                || self.menus.settings_open
+                || self.menus.options_open
+                || self.menus.cheats_open
+                || self.menus.multiplayer_open;
+            if !now_open {
+                gui.clear_pad_nav();
+            } else {
+                if nav_out.reset_focus {
+                    gui.request_initial_focus();
+                } else if nav_out.engaged {
+                    gui.set_pad_focus_visible(true);
+                }
+                if !nav_out.events.is_empty() {
+                    gui.queue_pad_events(nav_out.events);
                 }
             }
         }
@@ -3852,9 +3997,13 @@ impl App {
                     }
                 }
             }
+            let menu_blocks_pad = (self.menus.menu_open || self.menus.settings_open || self.menus.options_open)
+                && self.menus.rebinding_pad.is_none();
+            let suppress_select = self.kiu_mode && self.menus.rebinding_pad.is_none();
             let mut input = match &mut game.replay {
                 Some(replay) => replay.input(game.frame),
-                None => self.gamepads.apply(self.keyboard.state()),
+                None if menu_blocks_pad => zakuro_core::services::hid::InputState::default(),
+                None => self.gamepads.apply_filtered(self.keyboard.state(), suppress_select),
             };
             if kiu_pre.is_some_and(|pre| pre.on_title) && (!input.buttons.is_empty() || self.mouse_down) {
                 input.buttons |= PadState::A;
@@ -3873,6 +4022,7 @@ impl App {
             }
             let pad_drove_mailbox = is_kiu
                 && !kiu_paused
+                && !menu_blocks_pad
                 && game.replay.is_none()
                 && self.gamepads.feed_kiu_mailbox(
                     said,
@@ -4262,6 +4412,16 @@ impl App {
             _ => (None, false),
         };
         let kiu_mode = self.kiu_mode;
+        let was_overlay_open = self.menus.menu_open
+            || self.menus.settings_open
+            || self.menus.options_open
+            || self.menus.cheats_open
+            || self.menus.multiplayer_open;
+        let was_settings_view = self.menus.settings_open || self.menus.options_open;
+        gui.set_active_settings_tab(
+            (self.menus.options_open || (kiu_mode && self.menus.settings_open))
+                .then_some(self.menus.settings_tab.index()),
+        );
         let pad_snapshot = self.gamepads.snapshot();
         let (menus, library, settings, jobs) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs);
         let mut actions = Vec::new();
@@ -4323,6 +4483,24 @@ impl App {
         self.library.changed = false;
         for action in actions {
             self.act(action, event_loop);
+        }
+        let now_overlay_open = self.menus.menu_open
+            || self.menus.settings_open
+            || self.menus.options_open
+            || self.menus.cheats_open
+            || self.menus.multiplayer_open;
+        let now_settings_view = self.menus.settings_open || self.menus.options_open;
+        if was_overlay_open && !now_overlay_open {
+            self.gamepads.suppress_held_until_released();
+            if let Some(gui) = &mut self.gui {
+                gui.clear_pad_nav();
+            }
+        } else if now_overlay_open && was_settings_view != now_settings_view {
+            if let Some(gui) = &mut self.gui {
+                if gui.pad_focus_visible() {
+                    gui.request_initial_focus();
+                }
+            }
         }
         overlay
     }
