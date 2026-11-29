@@ -1620,12 +1620,13 @@ fn controls_sections(k: &Keys) -> Vec<(&'static str, Vec<ControlRow>)> {
         ("MOVE", vec![
             row(vec![n(k.circle_up), n(k.circle_left), n(k.circle_down), n(k.circle_right)], "Move, twice to dash"),
             row(vec![text("Shift")], "Walk"),
-            row(vec![n(k.r)], "Reset camera"),
+            row(vec![n(k.r), text("Middle click")], "Level / Z-target camera"),
+            row(vec![text("Right click"), n(k.up)], "Hold: change camera view"),
         ]),
         ("ATTACK", vec![row(vec![n(k.l), text("Left click")], "Fire, hold for more")]),
         ("POWERS", vec![
             row(vec![n(k.left), n(k.right), text("Wheel")], "Pick a power"),
-            row(vec![n(k.down), text("Right click")], "Use it"),
+            row(vec![n(k.down)], "Use power"),
         ]),
         ("AIM", vec![
             row(vec![text("1"), text("2"), text("3")], "Off, air, land"),

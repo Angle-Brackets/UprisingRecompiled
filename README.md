@@ -132,10 +132,11 @@ Every build embeds **493 driver-independent *Kid Icarus: Uprising* PICA200 pipel
 | **Move / Dash** | `W` `A` `S` `D` *(double-tap to dash)* | Left Stick *(flick to dash)* |
 | **Aim / Camera** | Mouse *(direct 1:1 aim)* | Right Stick + Native HID Gyro |
 | **Fire / Melee** | `Left Click` *(or `Space`)* | `LB`/`L1`/`L`, `LT`/`L2`/`ZL`, or `RT`/`R2`/`ZR` |
-| **Z-Target / Quick Turn** | `R` | `RB` / `R1` / `R` |
-| **Center Reticle / Camera** | `T` *(reticle)* | `Y`/`△`/`X` *(reticle)* · `L3` *(camera + reticle)* |
-| **Activate Power** | `Right Click` / `Middle Click` / `F` | D-Pad Down |
-| **Cycle Powers** | `Mouse Wheel` / `Q` `E` | D-Pad Left / Right |
+| **Z-Target / Level Camera** | `R` *(Z-target / quick turn)* · `Middle Click` *(level behind Pit)* | `RB` / `R1` / `R` *(Z-target)* · `L3` *(level behind Pit)* |
+| **Change Camera View** | `Hold Right Click` *(or `C`)* | D-Pad Up |
+| **Center Reticle** | `T` | `Y` / `△` / `X` |
+| **Activate Power** | `F` | D-Pad Down |
+| **Cycle Powers** | `Q` `E` / `Mouse Wheel` | D-Pad Left / Right |
 | **Pause / Settings Menu** | `Esc` *(Pause & Settings)* · `P` *(3DS Start)* | `Start`/`Options`/`+` *(3DS Start)* · `Back`/`Share`/`-` *(Select)* |
 | **Display / Mouse Hotkeys** | `F11` *(Fullscreen)* · `F1` *(Toggle mouse capture)* | — |
 

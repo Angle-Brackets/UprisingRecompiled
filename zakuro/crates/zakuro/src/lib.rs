@@ -1263,21 +1263,26 @@ impl ApplicationHandler for App {
                     self.mouse_down = pressed && !self.pointer_taken(consumed);
                     self.touch();
                 }
-                // while aiming, middle click activates power (D-pad down)
+                // While aiming in KIU:
+                // - Middle click levels & recenters the camera behind Pit (same as L3 on controller).
+                // - Hold Right click changes the camera view (3DS D-Pad Up, same as C).
+                // Neither mouse button activates powers (use F for deliberate power activation).
                 if button == MouseButton::Middle {
-                    self.keyboard.mouse_button(PadState::DOWN, pressed);
+                    if is_kiu {
+                        self.keyboard.center_camera(pressed);
+                    } else {
+                        self.keyboard.mouse_button(PadState::DOWN, pressed);
+                    }
                 }
                 if button == MouseButton::Right && self.keyboard.aiming() {
                     if is_kiu {
-                        // Direct PC KBM controls: RMB activates the selected Power (D-pad down)
-                        // instead of holding the virtual stylus.
-                        self.keyboard.mouse_button(PadState::DOWN, pressed);
+                        self.keyboard.mouse_button(PadState::UP, pressed);
                     } else {
                         self.keyboard.stylus(pressed);
                     }
                 } else if button == MouseButton::Right {
                     if is_kiu && !pressed {
-                        self.keyboard.mouse_button(PadState::DOWN, false);
+                        self.keyboard.mouse_button(PadState::UP, false);
                     }
                     let tilt_pressed = pressed && !self.pointer_taken(consumed);
                     self.tilting_from = tilt_pressed.then_some(self.cursor);
@@ -3080,11 +3085,16 @@ impl App {
                     &mut input,
                     &mut game.system.memory.host_mailbox,
                 );
-            game.system.set_input(input);
             if !pad_drove_mailbox {
+                if is_kiu && self.keyboard.aiming() {
+                    // R (Z-target / level camera) and Y (reticle center) are driven through the
+                    // host mailbox so native KIU button handlers do not fight them.
+                    input.buttons.remove(PadState::R | PadState::Y);
+                }
                 // mouse look on foot / mouse aim in air, see input::MOUSE_LOOK / MOUSE_AIM
                 self.keyboard.feed_mailbox(&mut game.system.memory.host_mailbox);
             }
+            game.system.set_input(input);
             let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
             let before = interpreted(&game.system);
             let faults = warm::page_faults();

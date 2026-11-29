@@ -116,14 +116,15 @@
   <polyline points="376,128 446,128" class="ld"/>
   <rect x="372.5" y="124.5" width="7" height="7" fill="#15171C" stroke="#F2F0EA" stroke-width="1.5"/>
   <rect x="454" y="117" width="48" height="22" class="kc"/><text x="478" y="131.8" class="kt">WHEEL</text>
-  <text x="512" y="132.5" class="tp">Cycle powers</text>
+  <text x="512" y="128.5" class="tp">Cycle powers</text>
+  <text x="512" y="144.5" class="ts">Click: Level camera</text>
 
-  <!-- RMB / MMB -->
-  <polyline points="396,150 422,174 446,174" class="ld"/>
+  <!-- RMB -->
+  <polyline points="396,150 422,176 446,176" class="ld"/>
   <rect x="392.5" y="146.5" width="7" height="7" fill="#15171C" stroke="#F2F0EA" stroke-width="1.5"/>
-  <rect x="454" y="163" width="36" height="22" class="kc"/><text x="472" y="177.8" class="kt">RMB</text>
-  <text x="500" y="178.5" class="tp">Activate power</text>
-  <text x="500" y="195.5" class="ts">MMB also activates</text>
+  <rect x="454" y="165" width="36" height="22" class="kc"/><text x="472" y="179.8" class="kt">RMB</text>
+  <text x="500" y="180.5" class="tp">Camera view (hold)</text>
+  <text x="500" y="197.5" class="ts">Hold to shift view · C</text>
 
   <!-- MOVE MOUSE -->
   <polyline points="384,218 424,234 446,234" class="ld"/>
