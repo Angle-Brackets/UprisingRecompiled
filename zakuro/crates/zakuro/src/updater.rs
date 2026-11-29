@@ -818,6 +818,28 @@ fn install_downloaded_asset(tarball: &Path, info: &UpdateInfo) -> Result<Install
         return Err("Extracted binary is not a valid Linux ELF executable.".to_owned());
     }
 
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(&extracted, fs::Permissions::from_mode(0o755));
+
+    // Pre-flight shared-library / GLIBC compatibility check before touching the live binary.
+    if let Ok(ldd_out) = new_command("ldd").arg(&extracted).output() {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&ldd_out.stdout),
+            String::from_utf8_lossy(&ldd_out.stderr)
+        );
+        if let Some(missing) = combined
+            .lines()
+            .map(str::trim)
+            .find(|l| l.contains("not found"))
+        {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(format!(
+                "Downloaded Linux build is incompatible with this system ({missing}). Keeping current binary."
+            ));
+        }
+    }
+
     let new_in_place = exe_dir.join(".uprising-recompiled.new");
     let old_backup = old_backup_path(&exe);
     if let Err(err) = fs::copy(&extracted, &new_in_place) {
@@ -829,7 +851,6 @@ fn install_downloaded_asset(tarball: &Path, info: &UpdateInfo) -> Result<Install
     }
     let _ = fs::remove_dir_all(&stage_dir);
 
-    use std::os::unix::fs::PermissionsExt;
     let _ = fs::set_permissions(&new_in_place, fs::Permissions::from_mode(0o755));
 
     let _ = fs::remove_file(&old_backup);
