@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use gilrs::Button;
-use serde::{Deserialize, Serialize};
+use serde::de::IntoDeserializer;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 use zakuro_core::services::hid::PadState;
 use zakuro_gpu::ScreenLayout;
@@ -404,36 +406,122 @@ impl SprintMode {
     }
 }
 
-/// the keys the console's buttons, circle pad and C-stick are on.
+/// A bindable mouse button or scroll wheel notch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseBind {
+    Left,
+    Right,
+    Middle,
+    Back,       // Mouse 4 (side thumb back)
+    Forward,    // Mouse 5 (side thumb forward)
+    Other(u16), // Extra buttons (Mouse 6, 7, ...)
+    WheelUp,
+    WheelDown,
+}
+
+impl MouseBind {
+    pub fn from_winit(button: MouseButton) -> Self {
+        match button {
+            MouseButton::Left => MouseBind::Left,
+            MouseButton::Right => MouseBind::Right,
+            MouseButton::Middle => MouseBind::Middle,
+            MouseButton::Back => MouseBind::Back,
+            MouseButton::Forward => MouseBind::Forward,
+            MouseButton::Other(n) => MouseBind::Other(n),
+        }
+    }
+}
+
+/// A keyboard key or mouse button / scroll wheel binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyBind {
+    Key(KeyCode),
+    Mouse(MouseBind),
+}
+
+impl From<KeyCode> for KeyBind {
+    fn from(code: KeyCode) -> Self {
+        KeyBind::Key(code)
+    }
+}
+
+impl From<MouseBind> for KeyBind {
+    fn from(mouse: MouseBind) -> Self {
+        KeyBind::Mouse(mouse)
+    }
+}
+
+impl Serialize for KeyBind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            KeyBind::Key(code) => code.serialize(serializer),
+            KeyBind::Mouse(MouseBind::Left) => serializer.serialize_str("MouseLeft"),
+            KeyBind::Mouse(MouseBind::Right) => serializer.serialize_str("MouseRight"),
+            KeyBind::Mouse(MouseBind::Middle) => serializer.serialize_str("MouseMiddle"),
+            KeyBind::Mouse(MouseBind::Back) => serializer.serialize_str("MouseBack"),
+            KeyBind::Mouse(MouseBind::Forward) => serializer.serialize_str("MouseForward"),
+            KeyBind::Mouse(MouseBind::WheelUp) => serializer.serialize_str("MouseWheelUp"),
+            KeyBind::Mouse(MouseBind::WheelDown) => serializer.serialize_str("MouseWheelDown"),
+            KeyBind::Mouse(MouseBind::Other(n)) => serializer.serialize_str(&format!("MouseOther{n}")),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for KeyBind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        match s.as_str() {
+            "MouseLeft" => Ok(KeyBind::Mouse(MouseBind::Left)),
+            "MouseRight" => Ok(KeyBind::Mouse(MouseBind::Right)),
+            "MouseMiddle" => Ok(KeyBind::Mouse(MouseBind::Middle)),
+            "MouseBack" => Ok(KeyBind::Mouse(MouseBind::Back)),
+            "MouseForward" => Ok(KeyBind::Mouse(MouseBind::Forward)),
+            "MouseWheelUp" => Ok(KeyBind::Mouse(MouseBind::WheelUp)),
+            "MouseWheelDown" => Ok(KeyBind::Mouse(MouseBind::WheelDown)),
+            other => {
+                if let Some(rest) = other.strip_prefix("MouseOther") {
+                    let n = rest.parse::<u16>().map_err(|_| {
+                        serde::de::Error::custom(format!("invalid mouse button binding `{other}`"))
+                    })?;
+                    return Ok(KeyBind::Mouse(MouseBind::Other(n)));
+                }
+                KeyCode::deserialize(other.into_deserializer()).map(KeyBind::Key)
+            }
+        }
+    }
+}
+
+/// the keys (or mouse buttons / scroll wheel notches) the console's buttons,
+/// circle pad and C-stick are on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Keys {
-    pub a: KeyCode,
-    pub b: KeyCode,
-    pub x: KeyCode,
-    pub y: KeyCode,
-    pub l: KeyCode,
-    pub r: KeyCode,
-    pub start: KeyCode,
-    pub select: KeyCode,
-    pub up: KeyCode,
-    pub down: KeyCode,
-    pub left: KeyCode,
-    pub right: KeyCode,
-    pub circle_up: KeyCode,
-    pub circle_down: KeyCode,
-    pub circle_left: KeyCode,
-    pub circle_right: KeyCode,
-    pub zl: KeyCode,
-    pub zr: KeyCode,
-    pub c_up: KeyCode,
-    pub c_down: KeyCode,
-    pub c_left: KeyCode,
-    pub c_right: KeyCode,
+    pub a: KeyBind,
+    pub b: KeyBind,
+    pub x: KeyBind,
+    pub y: KeyBind,
+    pub l: KeyBind,
+    pub r: KeyBind,
+    pub start: KeyBind,
+    pub select: KeyBind,
+    pub up: KeyBind,
+    pub down: KeyBind,
+    pub left: KeyBind,
+    pub right: KeyBind,
+    pub circle_up: KeyBind,
+    pub circle_down: KeyBind,
+    pub circle_left: KeyBind,
+    pub circle_right: KeyBind,
+    pub zl: KeyBind,
+    pub zr: KeyBind,
+    pub c_up: KeyBind,
+    pub c_down: KeyBind,
+    pub c_left: KeyBind,
+    pub c_right: KeyBind,
     /// Toggle the classic 3DS bottom screen overlay (default F2).
-    pub toggle_bottom: KeyCode,
-    /// Dedicated on-foot Sprint / Dodge key when `sprint_mode` is Hold or Toggle (default Left Shift).
-    pub sprint: KeyCode,
+    pub toggle_bottom: KeyBind,
+    /// Dedicated on-foot Sprint / Dodge binding when `sprint_mode` is Hold or Toggle (default Left Shift).
+    pub sprint: KeyBind,
 }
 
 impl Default for Keys {
@@ -442,42 +530,69 @@ impl Default for Keys {
         // on WASD with the powers and the camera around it, the right on the
         // mouse, which fires and aims; 1, 2 and 3 pick how the mouse aims
         Keys {
-            a: KeyCode::Enter,
-            b: KeyCode::Backspace,
-            x: KeyCode::KeyX,
-            y: KeyCode::KeyT,
-            l: KeyCode::Space,
-            r: KeyCode::KeyR,
-            start: KeyCode::KeyP,
-            select: KeyCode::KeyM,
-            up: KeyCode::KeyC,
-            down: KeyCode::KeyF,
-            left: KeyCode::KeyQ,
-            right: KeyCode::KeyE,
-            circle_up: KeyCode::KeyW,
-            circle_down: KeyCode::KeyS,
-            circle_left: KeyCode::KeyA,
-            circle_right: KeyCode::KeyD,
-            zl: KeyCode::KeyN,
-            zr: KeyCode::KeyB,
-            c_up: KeyCode::Numpad8,
-            c_down: KeyCode::Numpad2,
-            c_left: KeyCode::Numpad4,
-            c_right: KeyCode::Numpad6,
-            toggle_bottom: KeyCode::F2,
-            sprint: KeyCode::ShiftLeft,
+            a: KeyBind::Key(KeyCode::Enter),
+            b: KeyBind::Key(KeyCode::Backspace),
+            x: KeyBind::Key(KeyCode::KeyX),
+            y: KeyBind::Key(KeyCode::KeyT),
+            l: KeyBind::Key(KeyCode::Space),
+            r: KeyBind::Key(KeyCode::KeyR),
+            start: KeyBind::Key(KeyCode::KeyP),
+            select: KeyBind::Key(KeyCode::KeyM),
+            up: KeyBind::Key(KeyCode::KeyC),
+            down: KeyBind::Key(KeyCode::KeyF),
+            left: KeyBind::Key(KeyCode::KeyQ),
+            right: KeyBind::Key(KeyCode::KeyE),
+            circle_up: KeyBind::Key(KeyCode::KeyW),
+            circle_down: KeyBind::Key(KeyCode::KeyS),
+            circle_left: KeyBind::Key(KeyCode::KeyA),
+            circle_right: KeyBind::Key(KeyCode::KeyD),
+            zl: KeyBind::Key(KeyCode::KeyN),
+            zr: KeyBind::Key(KeyCode::KeyB),
+            c_up: KeyBind::Key(KeyCode::Numpad8),
+            c_down: KeyBind::Key(KeyCode::Numpad2),
+            c_left: KeyBind::Key(KeyCode::Numpad4),
+            c_right: KeyBind::Key(KeyCode::Numpad6),
+            toggle_bottom: KeyBind::Key(KeyCode::F2),
+            sprint: KeyBind::Key(KeyCode::ShiftLeft),
         }
     }
 }
 
 impl Keys {
-    /// whether a console button is on key.
-    pub fn binds(&self, key: KeyCode) -> bool {
-        self.clone().all_mut().into_iter().any(|(_, bound)| *bound == key)
+    /// whether any console action is bound to `bind` (a keyboard key or mouse button/wheel).
+    pub fn binds(&self, bind: impl Into<KeyBind>) -> bool {
+        let target = bind.into();
+        [
+            self.a,
+            self.b,
+            self.x,
+            self.y,
+            self.l,
+            self.r,
+            self.start,
+            self.select,
+            self.up,
+            self.down,
+            self.left,
+            self.right,
+            self.circle_up,
+            self.circle_down,
+            self.circle_left,
+            self.circle_right,
+            self.zl,
+            self.zr,
+            self.c_up,
+            self.c_down,
+            self.c_left,
+            self.c_right,
+            self.toggle_bottom,
+            self.sprint,
+        ]
+        .contains(&target)
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyCode); 24] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyBind); 24] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -1012,7 +1127,7 @@ mod tests {
     fn settings_come_back_as_they_were_saved() {
         let mut settings =
             Settings { games: Some("/games".into()), show_fps: true, layout: Screens::TopOnly, language: Language::German, ..Settings::default() };
-        settings.keys.a = KeyCode::KeyK;
+        settings.keys.a = KeyBind::Key(KeyCode::KeyK);
         settings.pad.a = Button::South;
         let text = toml::to_string_pretty(&settings).unwrap();
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), settings);
@@ -1030,7 +1145,7 @@ mod tests {
     fn missing_fields_take_their_defaults() {
         let settings: Settings = toml::from_str("show_fps = true\n[keys]\na = \"KeyK\"\n").unwrap();
         assert!(settings.show_fps);
-        assert_eq!(settings.keys.a, KeyCode::KeyK);
+        assert_eq!(settings.keys.a, KeyBind::Key(KeyCode::KeyK));
         assert_eq!(settings.keys.b, Keys::default().b);
         assert_eq!(settings.scale, 3);
         assert_eq!(settings.layout, Screens::Auto);
@@ -1075,7 +1190,7 @@ mod tests {
     #[test]
     fn kiu_keyboard_action_groups_cover_all_bindings() {
         let mut keys = Keys::default();
-        assert_eq!(keys.toggle_bottom, KeyCode::F2);
+        assert_eq!(keys.toggle_bottom, KeyBind::Key(KeyCode::F2));
         let total = keys.all_mut().len();
         let mut seen = vec![false; total];
         for &(idx, _) in Keys::KIU_COMBAT_ACTIONS
@@ -1132,7 +1247,7 @@ mod tests {
         let legacy = Settings::from_toml_str("show_fps = true\n[keys]\na = \"Enter\"\n[pad]\na = \"East\"\n").unwrap();
         assert_eq!(legacy.sprint_mode, SprintMode::Classic);
         assert!(!legacy.sprint_mode.is_dedicated());
-        assert_eq!(legacy.keys.sprint, KeyCode::ShiftLeft);
+        assert_eq!(legacy.keys.sprint, KeyBind::Key(KeyCode::ShiftLeft));
         assert_eq!(legacy.pad.sprint, Button::LeftThumb);
 
         // Unknown future sprint_mode value falls back cleanly to Classic.
@@ -1142,12 +1257,12 @@ mod tests {
         // All SprintMode variants and custom sprint bindings roundtrip through TOML.
         for mode in SprintMode::ALL {
             let mut s = Settings { sprint_mode: mode, ..Settings::default() };
-            s.keys.sprint = KeyCode::KeyV;
+            s.keys.sprint = KeyBind::Key(KeyCode::KeyV);
             s.pad.sprint = Button::LeftTrigger;
             let text = toml::to_string_pretty(&s).unwrap();
             let loaded = Settings::from_toml_str(&text).unwrap();
             assert_eq!(loaded.sprint_mode, mode);
-            assert_eq!(loaded.keys.sprint, KeyCode::KeyV);
+            assert_eq!(loaded.keys.sprint, KeyBind::Key(KeyCode::KeyV));
             assert_eq!(loaded.pad.sprint, Button::LeftTrigger);
         }
 
@@ -1160,5 +1275,64 @@ mod tests {
             seen[idx] = true;
         }
         assert!(seen.into_iter().all(|v| v), "every PadButtons::all_mut() entry should appear in KIU_ACTIONS");
+    }
+
+    #[test]
+    fn keybind_legacy_toml_compatibility_and_mouse_bind_roundtrip() {
+        // Legacy settings.toml with raw KeyCode names deserializes cleanly into KeyBind::Key(...)
+        let legacy_toml = r#"
+[keys]
+a = "Enter"
+b = "Backspace"
+circle_up = "KeyW"
+sprint = "ShiftLeft"
+toggle_bottom = "F2"
+"#;
+        let legacy = Settings::from_toml_str(legacy_toml).unwrap();
+        assert_eq!(legacy.keys.a, KeyBind::Key(KeyCode::Enter));
+        assert_eq!(legacy.keys.b, KeyBind::Key(KeyCode::Backspace));
+        assert_eq!(legacy.keys.circle_up, KeyBind::Key(KeyCode::KeyW));
+        assert_eq!(legacy.keys.sprint, KeyBind::Key(KeyCode::ShiftLeft));
+        assert_eq!(legacy.keys.toggle_bottom, KeyBind::Key(KeyCode::F2));
+
+        // Serializing KeyBind::Key produces raw KeyCode strings (100% backwards-compatible format).
+        let default_toml = toml::to_string_pretty(&Settings::default()).unwrap();
+        assert!(default_toml.contains("circle_up = \"KeyW\""));
+        assert!(default_toml.contains("sprint = \"ShiftLeft\""));
+        assert!(default_toml.contains("a = \"Enter\""));
+
+        // Every MouseBind variant serializes cleanly and round-trips through TOML.
+        let mut s = Settings::default();
+        s.keys.l = KeyBind::Mouse(MouseBind::Left);
+        s.keys.up = KeyBind::Mouse(MouseBind::Right);
+        s.keys.y = KeyBind::Mouse(MouseBind::Middle);
+        s.keys.left = KeyBind::Mouse(MouseBind::Back);
+        s.keys.right = KeyBind::Mouse(MouseBind::Forward);
+        s.keys.down = KeyBind::Mouse(MouseBind::WheelDown);
+        s.keys.r = KeyBind::Mouse(MouseBind::WheelUp);
+        s.keys.sprint = KeyBind::Mouse(MouseBind::Other(6));
+
+        assert!(s.keys.binds(MouseBind::Back));
+        assert!(s.keys.binds(MouseBind::Forward));
+        assert!(s.keys.binds(MouseBind::WheelUp));
+        assert!(s.keys.binds(MouseBind::WheelDown));
+        assert!(s.keys.binds(MouseBind::Other(6)));
+        assert!(!s.keys.binds(MouseBind::Other(7)));
+
+        let saved = toml::to_string_pretty(&s).unwrap();
+        assert!(saved.contains("l = \"MouseLeft\""));
+        assert!(saved.contains("up = \"MouseRight\""));
+        assert!(saved.contains("y = \"MouseMiddle\""));
+        assert!(saved.contains("left = \"MouseBack\""));
+        assert!(saved.contains("right = \"MouseForward\""));
+        assert!(saved.contains("down = \"MouseWheelDown\""));
+        assert!(saved.contains("r = \"MouseWheelUp\""));
+        assert!(saved.contains("sprint = \"MouseOther6\""));
+
+        let loaded = Settings::from_toml_str(&saved).unwrap();
+        assert_eq!(loaded.keys, s.keys);
+
+        // Invalid MouseOther suffix is rejected cleanly.
+        assert!(Settings::from_toml_str("[keys]\nleft = \"MouseOtherXYZ\"\n").is_err());
     }
 }

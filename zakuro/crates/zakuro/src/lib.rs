@@ -44,7 +44,7 @@ use library::Library;
 use menus::{Action, Menus};
 use present::Backend;
 use recompile::{Job, Stage, Toolchain};
-use settings::{CameraSource, FpsLimit, Renderer, Screens, Settings, WindowMode};
+use settings::{CameraSource, FpsLimit, KeyBind, MouseBind, Renderer, Screens, Settings, WindowMode};
 
 pub use zakuro_core::recompiled::Linked;
 
@@ -265,6 +265,10 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         mouse_down: false,
         tilting_from: None,
         cursor: (0.0, 0.0),
+        cursor_inside: false,
+        has_cursor: false,
+        manual_aim_off: false,
+        aim_untaken: 0,
         last_title_update: Instant::now(),
         last_emulated: None,
         next_frame: Instant::now(),
@@ -962,6 +966,14 @@ struct App {
     /// the console while held.
     tilting_from: Option<(f32, f32)>,
     cursor: (f32, f32),
+    /// whether the mouse pointer is currently inside the window (avoids grabbing cursor
+    /// for windowed gamepad players when moving the mouse outside the window).
+    cursor_inside: bool,
+    has_cursor: bool,
+    /// true when the player manually turned mouse aim off with `1` until `2`/`3` or mode change.
+    manual_aim_off: bool,
+    /// frames in a row merged KBM+gamepad aim deltas sat untaken in `host_mailbox`.
+    aim_untaken: u8,
     last_title_update: Instant,
     /// when the last frame was emulated, to tell hitches from the frames' spacing.
     last_emulated: Option<Instant>,
@@ -1430,8 +1442,27 @@ impl ApplicationHandler for App {
         let in_game = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_none())
             && !self.menus.menu_open
             && !self.menus.settings_open;
-        // a Tab held down keeps repeating over a message too
-        let withheld = tab && (in_game || (repeat && self.game.is_some()));
+        // a Tab held down keeps repeating over a message too; also withhold
+        // keyboard / non-left mouse / scroll events from egui while actively listening
+        // for a new key or mouse binding so scrolling or pressing Space/Enter/Mouse4
+        // binds cleanly without activating or scrolling UI widgets.
+        let rebind_withheld = (self.menus.rebinding.is_some()
+            && matches!(
+                &event,
+                WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        button: MouseButton::Right
+                            | MouseButton::Middle
+                            | MouseButton::Back
+                            | MouseButton::Forward
+                            | MouseButton::Other(_),
+                        ..
+                    }
+            ))
+            || (self.menus.rebinding_pad.is_some() && matches!(&event, WindowEvent::KeyboardInput { .. }));
+        let withheld = (tab && (in_game || (repeat && self.game.is_some()))) || rebind_withheld;
         let consumed = match (&mut self.gui, &self.window) {
             (Some(gui), Some(window)) if !withheld => gui.event(window, &event),
             _ => false,
@@ -1441,6 +1472,8 @@ impl ApplicationHandler for App {
             // keys let go while another window has the keyboard never come
             WindowEvent::Focused(false) => {
                 self.focused = false;
+                self.cursor_inside = false;
+                self.has_cursor = false;
                 // a room's others keep playing, so it never pauses there
                 let pause = self.settings.pause_unfocused && self.game.is_some() && self.room.is_none();
                 // the aim in use, read before release() forgets it
@@ -1515,17 +1548,62 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
-                if pressed {
-                    self.gamepads.set_inactive();
+                // Rebinding: any non-left mouse button (Right, Middle, Mouse 4/5, extra buttons)
+                // binds immediately; Left Click is handled safely by egui on the active button
+                // itself so clicking Reset or another action never accidentally binds Left Click.
+                if pressed && button != MouseButton::Left && self.menus.rebinding.is_some() {
+                    if let Some(index) = self.menus.rebinding.take() {
+                        let mb = MouseBind::from_winit(button);
+                        if let Some((_, key)) = self.settings.keys.all_mut().into_iter().nth(index) {
+                            *key = KeyBind::Mouse(mb);
+                        }
+                        self.apply_settings();
+                    }
+                    return;
+                }
+                // In KIU battle, clicking the mouse/trackpad seamlessly engages mouse aim
+                // WITHOUT disabling gamepad sticks/gyro/triggers (simultaneous hybrid play!).
+                if pressed && !self.pointer_taken(consumed) {
+                    self.maybe_engage_battle_mouse_aim();
                 }
                 let is_kiu = self.game.as_ref().is_some_and(|game| game.is_kiu);
+                let mb = MouseBind::from_winit(button);
+                let to_game = self.game.is_some()
+                    && !self.menus_blocking_game()
+                    && (self.keyboard.aiming() || !self.pointer_taken(consumed));
+
+                // Explicit mouse button bindings take full precedence over default mouse shortcuts
+                // with zero double-triggering. Keep bottom-screen menu clicks working for Left Click
+                // when not aiming.
+                if self.settings.keys.binds(mb) {
+                    if button == MouseButton::Left && !self.keyboard.aiming() {
+                        if !pressed {
+                            self.keyboard.mouse_bind(mb, false);
+                        }
+                        self.mouse_down = pressed && !self.pointer_taken(consumed);
+                        self.touch();
+                    } else {
+                        if pressed && to_game && self.settings.keys.toggle_bottom == KeyBind::Mouse(mb) {
+                            if let Some(game) = &mut self.game {
+                                if game.is_kiu {
+                                    game.toggle_bottom_pressed = true;
+                                }
+                            }
+                        }
+                        if to_game || !pressed {
+                            self.keyboard.mouse_bind(mb, pressed);
+                        }
+                    }
+                    return;
+                }
+
                 if button == MouseButton::Left && self.keyboard.aiming() {
                     self.keyboard.fire(pressed);
                 } else if button == MouseButton::Left {
                     self.mouse_down = pressed && !self.pointer_taken(consumed);
                     self.touch();
                 }
-                // While aiming in KIU:
+                // While aiming in KIU (when not explicitly rebound):
                 // - Middle click levels & recenters the camera behind Pit (same as L3 on controller).
                 // - Hold Right click changes the camera view (3DS D-Pad Up, same as C).
                 // Neither mouse button activates powers (use F for deliberate power activation).
@@ -1551,16 +1629,59 @@ impl ApplicationHandler for App {
                     self.tilt();
                 }
             }
-            // while aiming the wheel steps through powers, the D-pad's left and right
+            // Scroll wheel: binds when rebinding, triggers explicit Keys bindings when bound,
+            // otherwise cycles powers (D-Left / D-Right) while aiming.
             WindowEvent::MouseWheel { delta, .. } => {
-                let up = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y > 0.0,
-                    MouseScrollDelta::PixelDelta(position) => position.y > 0.0,
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(position) => position.y as f32,
                 };
-                self.keyboard.wheel(if up { PadState::LEFT } else { PadState::RIGHT });
+                if dy == 0.0 {
+                    return;
+                }
+                let mb = if dy > 0.0 { MouseBind::WheelUp } else { MouseBind::WheelDown };
+                if let Some(index) = self.menus.rebinding.take() {
+                    if let Some((_, key)) = self.settings.keys.all_mut().into_iter().nth(index) {
+                        *key = KeyBind::Mouse(mb);
+                    }
+                    self.apply_settings();
+                    return;
+                }
+                let to_game = self.game.is_some()
+                    && !self.menus_blocking_game()
+                    && (self.keyboard.aiming() || !self.pointer_taken(consumed));
+                if !to_game {
+                    return;
+                }
+                if self.settings.keys.binds(mb) {
+                    if self.settings.keys.toggle_bottom == KeyBind::Mouse(mb) {
+                        if let Some(game) = &mut self.game {
+                            if game.is_kiu {
+                                game.toggle_bottom_pressed = true;
+                            }
+                        }
+                    }
+                    self.keyboard.mouse_wheel_bind(mb);
+                } else {
+                    self.keyboard.wheel(if dy > 0.0 { PadState::LEFT } else { PadState::RIGHT });
+                }
+            }
+            WindowEvent::CursorEntered { .. } => {
+                self.cursor_inside = true;
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor_inside = false;
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor = (position.x as f32, position.y as f32);
+                let next = (position.x as f32, position.y as f32);
+                let moved = self.has_cursor
+                    && ((next.0 - self.cursor.0).abs() > 0.0 || (next.1 - self.cursor.1).abs() > 0.0);
+                self.cursor = next;
+                self.has_cursor = true;
+                self.cursor_inside = true;
+                if moved && !self.pointer_taken(consumed) {
+                    self.maybe_engage_battle_mouse_aim();
+                }
                 self.touch();
                 self.tilt();
             }
@@ -1587,8 +1708,10 @@ impl ApplicationHandler for App {
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _device: DeviceId, event: DeviceEvent) {
         // raw movement, which keeps coming with the pointer locked in place
         if let DeviceEvent::MouseMotion { delta } = event {
-            if self.keyboard.aiming() && (delta.0 != 0.0 || delta.1 != 0.0) {
-                self.gamepads.set_inactive();
+            if (delta.0 != 0.0 || delta.1 != 0.0)
+                && (self.cursor_inside || self.active_window_mode.is_fullscreen_like())
+            {
+                self.maybe_engage_battle_mouse_aim();
             }
             let speed = match self.keyboard.aim_mode() {
                 Some(AimMode::Air) => self.settings.air_aim_speed,
@@ -2451,7 +2574,7 @@ impl App {
             self.menus.rebinding = None;
             if code != KeyCode::Escape {
                 if let Some((_, key)) = self.settings.keys.all_mut().into_iter().nth(index) {
-                    *key = code;
+                    *key = KeyBind::Key(code);
                 }
                 self.apply_settings();
             }
@@ -2481,7 +2604,7 @@ impl App {
                     self.paused = !self.paused;
                     log::info!("{}", if self.paused { "paused" } else { "resumed" });
                 }
-                code if code == self.settings.keys.toggle_bottom
+                code if KeyBind::Key(code) == self.settings.keys.toggle_bottom
                     && !self.menus.menu_open
                     && !self.menus.settings_open
                     && !consumed
@@ -2524,6 +2647,7 @@ impl App {
                         KeyCode::Digit3 => Some(AimMode::Land),
                         _ => None,
                     };
+                    self.manual_aim_off = mode.is_none();
                     self.pick_aim(mode);
                 }
                 KeyCode::F5 if self.game.is_some() => self.save_state(),
@@ -2710,9 +2834,35 @@ impl App {
         }
     }
 
+    /// whether an overlay menu/settings/HUD-editor page is currently blocking gameplay input.
+    fn menus_blocking_game(&self) -> bool {
+        self.menus.menu_open
+            || self.menus.settings_open
+            || self.menus.options_open
+            || self.menus.hud_editor_open
+    }
+
+    /// Engages mouse/trackpad aim on-demand when in KIU battle (e.g. a Steam Deck or
+    /// windowed gamepad user touches the trackpad or clicks the mouse mid-battle)
+    /// without disabling controller sticks, gyro, triggers, or buttons.
+    fn maybe_engage_battle_mouse_aim(&mut self) {
+        if self.keyboard.aiming()
+            || self.manual_aim_off
+            || !self.focused
+            || self.paused
+            || self.menus_blocking_game()
+            || !self.game.as_ref().is_some_and(|g| g.is_kiu)
+        {
+            return;
+        }
+        if let Some(battle_mode) = self.keyboard.game_aim_mode() {
+            self.set_mouse_aim(Some(battle_mode));
+        }
+    }
+
     /// whether the pointer is busy with something other than the game.
     fn pointer_taken(&self, consumed: bool) -> bool {
-        consumed || self.game.is_none() || self.menus.menu_open || self.gui.as_ref().is_some_and(Gui::wants_pointer)
+        consumed || self.game.is_none() || self.menus_blocking_game() || self.gui.as_ref().is_some_and(Gui::wants_pointer)
     }
 
     /// changes the mouse aim mode and says so.
@@ -3992,16 +4142,37 @@ impl App {
             self.keyboard.clear_game();
             self.gamepads.clear_kiu_game();
             self.sprint.reset();
+            self.manual_aim_off = false;
             if self.keyboard.aiming() {
                 self.set_mouse_aim(None);
             }
-        } else if is_kiu && self.gamepads.is_active() {
+        } else if self.menus_blocking_game() {
             if self.keyboard.aiming() {
                 self.set_mouse_aim(None);
             }
-        } else if self.focused && !self.menus.menu_open {
+        } else if self.focused {
+            // Always keep `self.keyboard.game_mode(said)` updated during KIU battle regardless
+            // of whether a controller is active, so mouse/trackpad and controller work
+            // seamlessly together on the exact same frame.
             if let Some(mode) = self.keyboard.game_mode(said) {
-                self.pick_aim(mode);
+                match mode {
+                    Some(aim_mode) => {
+                        self.manual_aim_off = false;
+                        // Stay courteous to pure-gamepad windowed users: don't force-grab the
+                        // cursor on battle entry while a controller is active until the player
+                        // moves/clicks the mouse or trackpad; if mouse aim is already engaged,
+                        // keep it in sync across Air <-> Land transitions.
+                        if !is_kiu || !self.gamepads.is_active() || self.keyboard.aiming() {
+                            self.pick_aim(Some(aim_mode));
+                        }
+                    }
+                    None => {
+                        self.manual_aim_off = false;
+                        if self.keyboard.aiming() {
+                            self.pick_aim(None);
+                        }
+                    }
+                }
             }
         }
 
@@ -4053,23 +4224,20 @@ impl App {
             if kiu_pre.is_some_and(|pre| pre.on_title) && (!input.buttons.is_empty() || self.mouse_down) {
                 input.buttons |= PadState::A;
             }
-            self.keyboard.frame_done();
             game.frame += 1;
             if let Some(recorder) = &mut game.recorder {
                 recorder.record(input);
             }
-            // Gamepad right-stick / Z-target aiming for KIU, falling back to KBM mouse-look.
+            // Simultaneous gamepad (right-stick + gyro) AND mouse/trackpad aiming for KIU:
+            // both sources contribute to the same MLK1/MAM1 mailbox write on every battle frame.
             if is_kiu && game.replay.is_none() {
                 // Consume the 3DS Circle Pad Pro C-stick even outside battle so KIU's
                 // left-handed Circle Pad Pro handler never moves Pit on right-stick input.
                 input.c_stick_x = 0.0;
                 input.c_stick_y = 0.0;
             }
-            let pad_drove_mailbox = is_kiu
-                && !kiu_paused
-                && !menu_blocks_pad
-                && game.replay.is_none()
-                && self.gamepads.feed_kiu_mailbox(
+            let pad_contrib = if is_kiu && !kiu_paused && !menu_blocks_pad && game.replay.is_none() {
+                self.gamepads.take_kiu_aim_contribution(
                     said,
                     gamepad::PadAimSettings {
                         air_speed: self.settings.pad_air_speed,
@@ -4082,17 +4250,26 @@ impl App {
                         sprint_mode: self.settings.sprint_mode,
                     },
                     &mut input,
-                    &mut game.system.memory.host_mailbox,
-                );
-            if !pad_drove_mailbox {
-                if is_kiu && self.keyboard.aiming() {
-                    // R (Z-target / level camera) and Y (reticle center) are driven through the
-                    // host mailbox so native KIU button handlers do not fight them.
-                    input.buttons.remove(PadState::R | PadState::Y);
-                }
-                // mouse look on foot / mouse aim in air, see input::MOUSE_LOOK / MOUSE_AIM
-                self.keyboard.feed_mailbox(&mut game.system.memory.host_mailbox);
+                )
+            } else {
+                None
+            };
+            let kb_contrib = if !menu_blocks_pad && game.replay.is_none() {
+                self.keyboard.take_aim_contribution()
+            } else {
+                None
+            };
+            if is_kiu && (pad_contrib.is_some() || kb_contrib.is_some()) {
+                // R (Z-target / level camera) and Y (reticle center) are driven through the
+                // host mailbox so native KIU button handlers do not fight them.
+                input.buttons.remove(PadState::R | PadState::Y);
             }
+            let merged_aim = input::merge_aim_contributions(kb_contrib, pad_contrib);
+            input::write_aim_mailbox(
+                &mut game.system.memory.host_mailbox,
+                &mut self.aim_untaken,
+                merged_aim,
+            );
             let sprint_button_held = self.keyboard.sprint_held() || self.gamepads.sprint_held();
             let moving = input.circle_x.hypot(input.circle_y) >= 0.2;
             self.sprint.step(
@@ -4102,6 +4279,7 @@ impl App {
                 moving,
                 &mut game.system.memory.host_mailbox[kiu_common::MAILBOX_SPRINT_WORD],
             );
+            self.keyboard.frame_done();
             game.system.set_input(input);
             let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
             let before = interpreted(&game.system);
@@ -4222,8 +4400,11 @@ impl App {
             outcome
         };
 
-        if post_paused && self.keyboard.aiming() {
-            self.set_mouse_aim(None);
+        if post_paused {
+            self.keyboard.clear_game();
+            if self.keyboard.aiming() {
+                self.set_mouse_aim(None);
+            }
         }
 
         match outcome {

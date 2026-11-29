@@ -5,12 +5,12 @@ use egui::{pos2, vec2, Color32, CornerRadius, FontId, Margin, RichText, Sense, S
 
 use crate::gamepad::{button_label, GamepadSnapshot};
 use crate::menus::{
-    heavy_title, key_name, parchment_button, parchment_frame, smootherstep, vine, Action, Menus, SettingsTab,
+    bind_name, heavy_title, parchment_button, parchment_frame, smootherstep, vine, Action, Menus, SettingsTab,
     CONTROLS_HINT_ENABLED, INK, PAPER, PAPER_LINE, PAPER_SHADOW, RED,
 };
 use crate::settings::{
-    ButtonLabels, CameraSource, Filter, FpsLimit, Keys, Language, PadButtons, Renderer, Screens, Settings, SprintMode,
-    Stereo3d, TopShape, WindowMode,
+    ButtonLabels, CameraSource, Filter, FpsLimit, KeyBind, Keys, Language, MouseBind, PadButtons, Renderer, Screens,
+    Settings, SprintMode, Stereo3d, TopShape, WindowMode,
 };
 
 /// Parchment inner margin around the unified settings page.
@@ -452,7 +452,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             let move_tip = if settings.sprint_mode.is_dedicated() {
                 format!(
                     "{} = Sprint / Dodge (On Foot) · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · F9 = Cycle Layout · F11 = Fullscreen · Esc = Menu",
-                    key_name(settings.keys.sprint)
+                    bind_name(settings.keys.sprint)
                 )
             } else {
                 "Shift = Walk · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · F9 = Cycle Layout · F11 = Fullscreen · Esc = Menu".to_owned()
@@ -516,10 +516,15 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                 for &(idx, action_name) in actions {
                     ui.label(action_name);
                     let active = menus.rebinding == Some(idx);
-                    let text = if active { "Press a key...".to_owned() } else { key_name(*all[idx].1) };
-                    if parchment_button(ui, &text, vec2(138.0, 26.0), active).clicked() {
-                        menus.rebinding = Some(idx);
-                        menus.rebinding_pad = None;
+                    let text = if active { "Press key / button...".to_owned() } else { bind_name(*all[idx].1) };
+                    if parchment_button(ui, &text, vec2(150.0, 26.0), active).clicked() {
+                        if active {
+                            *all[idx].1 = KeyBind::Mouse(MouseBind::Left);
+                            menus.rebinding = None;
+                        } else {
+                            menus.rebinding = Some(idx);
+                            menus.rebinding_pad = None;
+                        }
                     }
                     ui.end_row();
                 }
@@ -550,7 +555,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
     }
     ui.add_space(4.0);
     ui.label(
-        RichText::new("Press Esc while rebinding to cancel. Click any action button above to bind a new key.")
+        RichText::new("Press Esc to cancel. Press any key, mouse button (including Mouse 4/5), or scroll wheel to bind.")
             .small()
             .color(MUTED_INK),
     );

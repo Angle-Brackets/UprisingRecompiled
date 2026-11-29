@@ -3,6 +3,11 @@
 use gilrs::{Axis, Button, EventType, Gamepad, Gilrs};
 use zakuro_core::services::hid::{InputState, PadState};
 
+use crate::gyro::GyroDelta;
+use crate::input::{
+    AimContribution, MOUSE_AIM, MOUSE_AIM_RECENTER, MOUSE_LOOK, MOUSE_LOOK_CENTER,
+    MOUSE_LOOK_HOLD, MOUSE_LOOK_RECENTER, MOUSE_RETICLE_CENTER,
+};
 use crate::settings::{ButtonLabels, PadButtons, SprintMode};
 
 /// Analog trigger press threshold so digital and analog triggers behave identically.
@@ -19,16 +24,7 @@ const AIR_GYRO_PX_PER_TURN_RATE: f32 = 50.0;
 const LAND_GYRO_X_PX_PER_TURN_RATE: f32 = 64.0;
 const LAND_GYRO_Y_PX_PER_TURN_RATE: f32 = 44.0;
 const RECENTER_GRACE_FRAMES: u8 = 4;
-const STALE_FRAMES: u8 = 4;
 const QUIET_FRAMES: u8 = 10;
-
-const MOUSE_LOOK: u32 = u32::from_le_bytes(*b"MLK1");
-const MOUSE_LOOK_RECENTER: u32 = u32::from_le_bytes(*b"MLKR");
-const MOUSE_LOOK_HOLD: u32 = u32::from_le_bytes(*b"MLKH");
-const MOUSE_LOOK_CENTER: u32 = u32::from_le_bytes(*b"MLKC");
-const MOUSE_RETICLE_CENTER: u32 = u32::from_le_bytes(*b"MLRC");
-const MOUSE_AIM: u32 = u32::from_le_bytes(*b"MAM1");
-const MOUSE_AIM_RECENTER: u32 = u32::from_le_bytes(*b"MAMR");
 
 const VEHICLE_SPECIAL_TOUCH: (u16, u16) = (28, 212);
 const VEHICLE_DISMOUNT_TOUCH: (u16, u16) = (86, 218);
@@ -137,10 +133,12 @@ pub struct Gamepads {
     gyro: Option<crate::gyro::GyroReader>,
     buttons: PadButtons,
     deadzone: f32,
-    /// whether the player last aimed/played with a controller rather than KBM.
+    /// whether a controller has been touched/used (buttons or sticks past deadzone).
+    /// Stays true during hybrid mouse/trackpad + controller play so both work simultaneously.
     active: bool,
     game: u32,
     quiet: u8,
+    #[cfg(test)]
     untaken: u8,
     recenter_grace: u8,
     /// Edge-tracking for analog triggers so `poll()` reports trigger pulls cleanly for rebinding.
@@ -173,6 +171,7 @@ impl Gamepads {
             active: false,
             game: 0,
             quiet: 0,
+            #[cfg(test)]
             untaken: 0,
             recenter_grace: 0,
             lt_analog_held: false,
@@ -214,10 +213,6 @@ impl Gamepads {
 
     pub fn is_active(&self) -> bool {
         self.active
-    }
-
-    pub fn set_inactive(&mut self) {
-        self.active = false;
     }
 
     pub fn clear_kiu_game(&mut self) {
@@ -404,6 +399,18 @@ impl Gamepads {
         self.suppress_until_released = still_held;
     }
 
+    /// raw left-stick axes `(x, y)` (up positive) from the first deflected controller.
+    pub fn left_stick(&self, deadzone: f32) -> (f32, f32) {
+        let Some(gilrs) = &self.gilrs else { return (0.0, 0.0) };
+        for (_, pad) in gilrs.gamepads() {
+            let (x, y) = (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY));
+            if x.hypot(y) > deadzone {
+                return (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0));
+            }
+        }
+        (0.0, 0.0)
+    }
+
     /// raw right-stick axes `(x, y)` (up positive) from the first deflected controller.
     pub fn right_stick(&self, deadzone: f32) -> (f32, f32) {
         let Some(gilrs) = &self.gilrs else { return (0.0, 0.0) };
@@ -416,15 +423,33 @@ impl Gamepads {
         (0.0, 0.0)
     }
 
-    /// Drives KIU's `MLK1`/`MAM1` mailbox and Z-targeting from a connected controller.
-    /// Returns `true` when the controller owns the mailbox this frame.
-    pub fn feed_kiu_mailbox(
+    /// Computes this frame's controller aim contribution (`MLK1`/`MAM1` + right-stick/gyro delta
+    /// + Z-target/center marks + `ZL`/`ZR`→`L` fire + vehicle `A`/`B` touch pulses) for KIU.
+    ///
+    /// Returns `None` when no controller has been touched yet or when KIU is out of battle,
+    /// keeping pure-KBM users with an idle plugged-in controller free of stick/gyro drift.
+    pub fn take_kiu_aim_contribution(
         &mut self,
         said: u32,
         aim: PadAimSettings,
         input: &mut InputState,
-        mailbox: &mut [u32],
-    ) -> bool {
+    ) -> Option<AimContribution> {
+        let gyro_delta = self.gyro.as_ref().map(|g| g.take_delta()).unwrap_or_default();
+        let dz = aim.deadzone.clamp(0.03, 0.30);
+        let left_stick = self.left_stick(dz);
+        let right_stick = self.right_stick(dz);
+        self.take_kiu_aim_contribution_with(said, aim, input, left_stick, right_stick, gyro_delta)
+    }
+
+    fn take_kiu_aim_contribution_with(
+        &mut self,
+        said: u32,
+        aim: PadAimSettings,
+        input: &mut InputState,
+        left_stick: (f32, f32),
+        right_stick: (f32, f32),
+        gyro_delta: GyroDelta,
+    ) -> Option<AimContribution> {
         // Always consume the 3DS C-stick (`ir:USER` / `ir:rst`) in KIU so the game's
         // built-in Circle Pad Pro left-handed movement never moves Pit when aiming.
         input.c_stick_x = 0.0;
@@ -441,15 +466,15 @@ impl Gamepads {
             }
         }
 
-        let gyro_delta = self.gyro.as_ref().map(|g| g.take_delta()).unwrap_or_default();
         let dz = aim.deadzone.clamp(0.03, 0.30);
-        let (rx, ry) = self.right_stick(dz);
-        if rx != 0.0 || ry != 0.0 {
+        let (lx, ly) = left_stick;
+        let (rx, ry) = right_stick;
+        if lx != 0.0 || ly != 0.0 || rx != 0.0 || ry != 0.0 {
             self.active = true;
         }
-        if aim.gyro && (gyro_delta.yaw_right_turns.abs() > 1e-4 || gyro_delta.pitch_up_turns.abs() > 1e-4) {
-            self.active = true;
-        }
+        // Only contribute controller gyro/stick when the player has actually touched the
+        // controller (buttons or sticks past deadzone), so an idle plugged-in controller
+        // on a desk never drifts a pure-KBM player's aim.
         if !self.active || self.game == 0 {
             self.recenter_held = false;
             self.center_held = false;
@@ -458,7 +483,7 @@ impl Gamepads {
             self.vehicle_a_held = false;
             self.vehicle_b_held = false;
             self.vehicle_tap = None;
-            return false;
+            return None;
         }
 
         let sprint_owns = self.game == kiu_common::GAME_ON_FOOT
@@ -558,30 +583,23 @@ impl Gamepads {
             (dx, dy, mark)
         };
 
-        let same_family = |a: u32, b: u32| {
-            let is_air = |m: u32| matches!(m, MOUSE_AIM | MOUSE_AIM_RECENTER);
-            let is_land = |m: u32| {
-                matches!(
-                    m,
-                    MOUSE_LOOK | MOUSE_LOOK_RECENTER | MOUSE_LOOK_HOLD | MOUSE_LOOK_CENTER | MOUSE_RETICLE_CENTER
-                )
-            };
-            (is_air(a) && is_air(b)) || (is_land(a) && is_land(b))
+        Some(AimContribution { mark, dx, dy })
+    }
+
+    /// Drives KIU's `MLK1`/`MAM1` mailbox and Z-targeting from a connected controller (test helper).
+    /// Returns `true` when the controller contributed to the mailbox this frame.
+    #[cfg(test)]
+    pub fn feed_kiu_mailbox(
+        &mut self,
+        said: u32,
+        aim: PadAimSettings,
+        input: &mut InputState,
+        mailbox: &mut [u32],
+    ) -> bool {
+        let Some(contrib) = self.take_kiu_aim_contribution(said, aim, input) else {
+            return false;
         };
-        let waiting = same_family(mailbox[0], mark) && (mailbox[1] != 0 || mailbox[2] != 0);
-        self.untaken = if waiting { self.untaken.saturating_add(1) } else { 0 };
-        let keep = waiting && self.untaken <= STALE_FRAMES;
-        let carried = |word: u32| if keep { f32::from_bits(word) } else { 0.0 };
-        let across = carried(mailbox[1]) + dx;
-        let down = carried(mailbox[2]) + dy;
-        let write_mark = if matches!(mailbox[0], MOUSE_LOOK_RECENTER | MOUSE_LOOK_CENTER | MOUSE_RETICLE_CENTER | MOUSE_AIM_RECENTER)
-            && matches!(mark, MOUSE_LOOK | MOUSE_LOOK_HOLD | MOUSE_AIM)
-        {
-            mailbox[0]
-        } else {
-            mark
-        };
-        mailbox[..3].copy_from_slice(&[write_mark, across.to_bits(), down.to_bits()]);
+        crate::input::write_aim_mailbox(mailbox, &mut self.untaken, Some(contrib));
         true
     }
 
@@ -798,5 +816,105 @@ mod tests {
             assert!(input.buttons.contains(PadState::L), "{trigger:?} should fire via PadState::L");
             assert!(!input.buttons.intersects(PadState::ZL | PadState::ZR | PadState::R | PadState::Y));
         }
+    }
+
+    #[test]
+    fn simultaneous_mouse_trackpad_and_gamepad_stick_gyro_merge_into_mailbox() {
+        use crate::input::{merge_aim_contributions, write_aim_mailbox, AimMode, Keyboard};
+        use crate::settings::Keys;
+
+        let mut kb = Keyboard::new(Keys::default());
+        let mut pads = Gamepads::new(PadButtons::default());
+        let mut mailbox = [0u32; 4];
+        let mut untaken = 0u8;
+
+        // Enter Land battle: keep keyboard.game_mode updated even while gamepad is active.
+        assert_eq!(kb.game_mode(kiu_common::GAME_ON_FOOT), Some(Some(AimMode::Land)));
+        assert_eq!(kb.game_aim_mode(), Some(AimMode::Land));
+
+        // Player engages trackpad/mouse aim in battle while steering with Left Stick and turning
+        // camera with Right Stick + Gyro, AND clicking trackpad (LMB) to fire!
+        kb.set_aim(Some(AimMode::Land));
+        kb.aim_by(12.0, -4.0); // past AIM_KNEE -> exact (12.0, -4.0)
+        kb.fire(true);
+
+        let mut input = kb.state();
+        // Simulate gamepad left stick actively steering Pit simultaneously.
+        input.circle_x = 0.8;
+        input.circle_y = 0.6;
+        assert!(input.buttons.contains(PadState::L), "trackpad click fires PadState::L");
+        assert_eq!(input.touch, None, "trackpad click in battle must NOT emit bottom-screen touch");
+
+        let gyro = GyroDelta { yaw_right_turns: 0.002, pitch_up_turns: 0.001 };
+        let pad_contrib = pads.take_kiu_aim_contribution_with(
+            kiu_common::GAME_ON_FOOT,
+            PadAimSettings::default(),
+            &mut input,
+            (0.8, 0.6),
+            (1.0, 0.0), // full right on right stick -> +LAND_X_PX_PER_FRAME
+            gyro,
+        );
+        let kb_contrib = kb.take_aim_contribution();
+
+        assert!(pads.is_active(), "gamepad stays active during hybrid mouse/trackpad play");
+        assert!(input.buttons.contains(PadState::L), "PadState::L fire preserved alongside active gamepad");
+        assert_eq!((input.circle_x, input.circle_y), (0.8, 0.6));
+
+        let pad_c = pad_contrib.expect("pad should contribute right-stick + gyro");
+        let kb_c = kb_contrib.expect("keyboard should contribute trackpad aim");
+        let expected_pad_dx = LAND_X_PX_PER_FRAME + (0.002 * 60.0) * LAND_GYRO_X_PX_PER_TURN_RATE;
+        let expected_pad_dy = (0.001 * 60.0) * (-1.0) * LAND_GYRO_Y_PX_PER_TURN_RATE;
+        assert!((pad_c.dx - expected_pad_dx).abs() < 1e-4);
+        assert!((pad_c.dy - expected_pad_dy).abs() < 1e-4);
+
+        let merged = merge_aim_contributions(Some(kb_c), Some(pad_c));
+        write_aim_mailbox(&mut mailbox, &mut untaken, merged);
+        assert_eq!(mailbox[0], MOUSE_LOOK);
+        assert!((f32::from_bits(mailbox[1]) - (12.0 + expected_pad_dx)).abs() < 1e-4);
+        assert!((f32::from_bits(mailbox[2]) - (-4.0 + expected_pad_dy)).abs() < 1e-4);
+
+        // Air battle simultaneous merge + one-shot recenter from mouse Middle Click.
+        assert_eq!(kb.game_mode(kiu_common::GAME_FLYING), Some(Some(AimMode::Air)));
+        kb.set_aim(Some(AimMode::Air));
+        kb.aim_by(-10.0, 6.0);
+        kb.center_camera(true);
+        mailbox = [0u32; 4];
+        untaken = 0;
+
+        let mut air_input = kb.state();
+        let pad_air = pads.take_kiu_aim_contribution_with(
+            kiu_common::GAME_FLYING,
+            PadAimSettings::default(),
+            &mut air_input,
+            (0.0, 0.0),
+            (0.0, 1.0), // full up on right stick -> -AIR_PX_PER_FRAME
+            GyroDelta::default(),
+        );
+        let kb_air = kb.take_aim_contribution();
+        let merged_air = merge_aim_contributions(kb_air, pad_air);
+        write_aim_mailbox(&mut mailbox, &mut untaken, merged_air);
+        assert_eq!(mailbox[0], MOUSE_AIM_RECENTER);
+        assert!((f32::from_bits(mailbox[1]) - -10.0).abs() < 1e-4);
+        assert!((f32::from_bits(mailbox[2]) - (6.0 - AIR_PX_PER_FRAME)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn idle_plugged_in_controller_does_not_drift_pure_kbm_aim() {
+        let mut pads = Gamepads::new(PadButtons::default());
+        assert!(!pads.is_active());
+        let mut input = InputState::default();
+        // Desk vibration / gyro noise while controller has never been touched must NOT activate
+        // the controller or inject gyro drift into KBM aim.
+        let noise = GyroDelta { yaw_right_turns: 0.005, pitch_up_turns: -0.004 };
+        let contrib = pads.take_kiu_aim_contribution_with(
+            kiu_common::GAME_ON_FOOT,
+            PadAimSettings::default(),
+            &mut input,
+            (0.0, 0.0),
+            (0.0, 0.0),
+            noise,
+        );
+        assert!(contrib.is_none(), "untouched idle controller must not drift KBM aim");
+        assert!(!pads.is_active());
     }
 }

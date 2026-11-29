@@ -11,7 +11,7 @@ use zakuro_core::services::keyboard::Request;
 use crate::library::{Library, ICON_SIZE};
 use crate::recompile::{Job, Stage};
 use crate::gamepad::button_name;
-use crate::settings::{CameraSource, Filter, FpsLimit, Keys, Language, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape};
+use crate::settings::{CameraSource, Filter, FpsLimit, KeyBind, Keys, Language, MouseBind, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape};
 
 /// what the user asked for.
 #[derive(Debug, Clone, PartialEq)]
@@ -1537,10 +1537,16 @@ impl Menus {
                 egui::Grid::new("controls").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
                     for (i, (name, key)) in settings.keys.all_mut().into_iter().enumerate() {
                         ui.label(name);
-                        let text = if self.rebinding == Some(i) { "press a key…".to_owned() } else { key_name(*key) };
+                        let active = self.rebinding == Some(i);
+                        let text = if active { "press key / btn…".to_owned() } else { bind_name(*key) };
                         if ui.add_sized([110.0, 20.0], egui::Button::new(text)).clicked() {
-                            self.rebinding = Some(i);
-                            self.rebinding_pad = None;
+                            if active {
+                                *key = KeyBind::Mouse(MouseBind::Left);
+                                self.rebinding = None;
+                            } else {
+                                self.rebinding = Some(i);
+                                self.rebinding_pad = None;
+                            }
                         }
                         if i % 2 == 1 {
                             ui.end_row();
@@ -1708,7 +1714,7 @@ struct ControlRow {
 /// whose port this is, from the keys bound now.
 fn controls_sections(k: &Keys) -> Vec<(&'static str, Vec<ControlRow>)> {
     let row = |keys: Vec<String>, does| ControlRow { keys, does };
-    let n = key_name;
+    let n = bind_name;
     let text = |name: &str| name.to_owned();
     vec![
         ("MOVE", vec![
@@ -2039,6 +2045,21 @@ pub fn key_name(key: KeyCode) -> String {
     name
 }
 
+/// Human-readable label for a keyboard or mouse/scroll binding.
+pub fn bind_name(bind: KeyBind) -> String {
+    match bind {
+        KeyBind::Key(code) => key_name(code),
+        KeyBind::Mouse(MouseBind::Left) => "Left Click".to_owned(),
+        KeyBind::Mouse(MouseBind::Right) => "Right Click".to_owned(),
+        KeyBind::Mouse(MouseBind::Middle) => "Middle Click".to_owned(),
+        KeyBind::Mouse(MouseBind::Back) => "Mouse 4".to_owned(),
+        KeyBind::Mouse(MouseBind::Forward) => "Mouse 5".to_owned(),
+        KeyBind::Mouse(MouseBind::WheelUp) => "Scroll Up".to_owned(),
+        KeyBind::Mouse(MouseBind::WheelDown) => "Scroll Down".to_owned(),
+        KeyBind::Mouse(MouseBind::Other(n)) => format!("Mouse {n}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2092,6 +2113,15 @@ mod tests {
         assert_eq!(key_name(KeyCode::ArrowUp), "Up");
         assert_eq!(key_name(KeyCode::Digit1), "1");
         assert_eq!(key_name(KeyCode::Enter), "Enter");
+        assert_eq!(bind_name(KeyBind::Key(KeyCode::KeyW)), "W");
+        assert_eq!(bind_name(KeyBind::Mouse(MouseBind::Left)), "Left Click");
+        assert_eq!(bind_name(KeyBind::Mouse(MouseBind::Right)), "Right Click");
+        assert_eq!(bind_name(KeyBind::Mouse(MouseBind::Middle)), "Middle Click");
+        assert_eq!(bind_name(KeyBind::Mouse(MouseBind::Back)), "Mouse 4");
+        assert_eq!(bind_name(KeyBind::Mouse(MouseBind::Forward)), "Mouse 5");
+        assert_eq!(bind_name(KeyBind::Mouse(MouseBind::WheelUp)), "Scroll Up");
+        assert_eq!(bind_name(KeyBind::Mouse(MouseBind::WheelDown)), "Scroll Down");
+        assert_eq!(bind_name(KeyBind::Mouse(MouseBind::Other(6))), "Mouse 6");
     }
 
     #[test]

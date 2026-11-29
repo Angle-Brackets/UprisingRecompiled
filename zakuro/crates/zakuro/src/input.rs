@@ -3,7 +3,7 @@
 use winit::keyboard::{KeyCode, PhysicalKey};
 use zakuro_core::services::hid::{InputState, PadState};
 
-use crate::settings::{Keys, SprintMode};
+use crate::settings::{KeyBind, Keys, MouseBind, SprintMode};
 
 /// Frames (at 60 Hz) a dedicated Sprint / Dodge button press stays buffered waiting
 /// for KIU's 30 Hz input tick (or for the player to start moving right after pressing).
@@ -34,6 +34,7 @@ impl SprintController {
         *self = Self::default();
     }
 
+    #[cfg(test)]
     pub fn is_toggled(&self) -> bool {
         self.toggled
     }
@@ -159,7 +160,8 @@ pub struct Keyboard {
     /// land aim's movement while the stylus is up, in bottom screen pixels,
     /// for a game override that turns the camera with it, see take_look.
     look: (f32, f32),
-    /// frames in a row the mailbox still held movement the game had not taken.
+    /// frames in a row the mailbox still held movement the game had not taken (test helper).
+    #[cfg(test)]
     untaken: u8,
     /// the kind of play the game last said it was in, and frames since.
     game: Option<AimMode>,
@@ -170,6 +172,11 @@ pub struct Keyboard {
     walk: bool,
     /// Dedicated on-foot Sprint / Dodge key currently held.
     sprint_held: bool,
+    /// Remaining frames for a scroll-wheel-bound Sprint / Dodge pulse.
+    wheel_sprint: u8,
+    /// Remaining frames for scroll-wheel-bound circle pad / C-stick pulses.
+    wheel_circle: [u8; 4],
+    wheel_c_stick: [u8; 4],
     /// buttons the mouse holds while aiming: e.g. right-click camera view, and a
     /// wheel notch, which presses for a few frames.
     mouse_buttons: PadState,
@@ -230,6 +237,97 @@ pub const MOUSE_AIM: u32 = u32::from_le_bytes(*b"MAM1");
 /// Reticle recenter while flying ("MAMR").
 pub const MOUSE_AIM_RECENTER: u32 = u32::from_le_bytes(*b"MAMR");
 
+/// One frame's aim delta and KIU mailbox command mark from a single input source
+/// (mouse/keyboard or gamepad stick+gyro).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AimContribution {
+    pub mark: u32,
+    pub dx: f32,
+    pub dy: f32,
+}
+
+/// Whether two KIU mailbox marks belong to the same battle mode family (Air vs Land).
+pub fn same_aim_family(a: u32, b: u32) -> bool {
+    let is_air = |m: u32| matches!(m, MOUSE_AIM | MOUSE_AIM_RECENTER);
+    let is_land = |m: u32| {
+        matches!(
+            m,
+            MOUSE_LOOK | MOUSE_LOOK_RECENTER | MOUSE_LOOK_HOLD | MOUSE_LOOK_CENTER | MOUSE_RETICLE_CENTER
+        )
+    };
+    (is_air(a) && is_air(b)) || (is_land(a) && is_land(b))
+}
+
+/// Precedence of KIU mailbox marks so one-shot recenter/center commands beat hold/look marks.
+pub fn aim_mark_priority(mark: u32) -> u8 {
+    match mark {
+        MOUSE_LOOK_RECENTER | MOUSE_AIM_RECENTER => 4,
+        MOUSE_LOOK_CENTER => 3,
+        MOUSE_RETICLE_CENTER => 2,
+        MOUSE_LOOK_HOLD => 1,
+        MOUSE_LOOK | MOUSE_AIM => 0,
+        _ => 0,
+    }
+}
+
+/// Combines simultaneous mouse/keyboard and gamepad aim contributions on the same frame:
+/// sums their `(dx, dy)` deltas and selects the highest-priority mark.
+pub fn merge_aim_contributions(
+    a: Option<AimContribution>,
+    b: Option<AimContribution>,
+) -> Option<AimContribution> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (Some(a), Some(b)) => {
+            if same_aim_family(a.mark, b.mark) {
+                let mark = if aim_mark_priority(a.mark) >= aim_mark_priority(b.mark) {
+                    a.mark
+                } else {
+                    b.mark
+                };
+                Some(AimContribution { mark, dx: a.dx + b.dx, dy: a.dy + b.dy })
+            } else if a.dx != 0.0 || a.dy != 0.0 || aim_mark_priority(a.mark) > aim_mark_priority(b.mark) {
+                Some(a)
+            } else {
+                Some(b)
+            }
+        }
+    }
+}
+
+/// Writes a merged `AimContribution` into `host_mailbox[..3]`, carrying over untaken
+/// movement up to `STALE_FRAMES` and preserving unconsumed one-shot recenter/center marks
+/// until the 30 Hz guest tick reads them. Leaves `mailbox[3]` untouched.
+pub fn write_aim_mailbox(
+    mailbox: &mut [u32],
+    untaken: &mut u8,
+    contrib: Option<AimContribution>,
+) {
+    let Some(AimContribution { mark, dx, dy }) = contrib else {
+        *untaken = 0;
+        mailbox[..3].fill(0);
+        return;
+    };
+    let waiting = same_aim_family(mailbox[0], mark) && (mailbox[1] != 0 || mailbox[2] != 0);
+    *untaken = if waiting { untaken.saturating_add(1) } else { 0 };
+    let keep = waiting && *untaken <= STALE_FRAMES;
+    let carried = |word: u32| if keep { f32::from_bits(word) } else { 0.0 };
+    let across = carried(mailbox[1]) + dx;
+    let down = carried(mailbox[2]) + dy;
+    // Preserve a pending one-shot recenter/center mark until the 30 Hz guest tick consumes it.
+    let write_mark = if matches!(
+        mailbox[0],
+        MOUSE_LOOK_RECENTER | MOUSE_LOOK_CENTER | MOUSE_RETICLE_CENTER | MOUSE_AIM_RECENTER
+    ) && matches!(mark, MOUSE_LOOK | MOUSE_LOOK_HOLD | MOUSE_AIM)
+    {
+        mailbox[0]
+    } else {
+        mark
+    };
+    mailbox[..3].copy_from_slice(&[write_mark, across.to_bits(), down.to_bits()]);
+}
+
 /// the host mailbox's fourth word, which game overrides set every tick to the
 /// kind of play going on, and the frontend reads and clears every frame.
 pub const GAME_ON_FOOT: u32 = kiu_common::GAME_ON_FOOT;
@@ -279,14 +377,22 @@ impl Keyboard {
     pub fn set_sprint_mode(&mut self, mode: SprintMode) {
         if self.sprint_mode != mode {
             self.sprint_mode = mode;
-            if mode.is_dedicated() && matches!(self.keys.sprint, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
+            if mode.is_dedicated()
+                && matches!(self.keys.sprint, KeyBind::Key(KeyCode::ShiftLeft | KeyCode::ShiftRight))
+            {
                 self.walk = false;
             }
         }
     }
 
     pub fn sprint_held(&self) -> bool {
-        self.sprint_held
+        self.sprint_held || self.wheel_sprint > 0
+    }
+
+    /// The live KIU battle aim mode reported by the game overrides, even when mouse aim
+    /// has not yet been engaged (e.g. while playing with a gamepad).
+    pub fn game_aim_mode(&self) -> Option<AimMode> {
+        self.game
     }
 
     /// lets go of everything, when the game stops seeing the keyboard.
@@ -300,6 +406,9 @@ impl Keyboard {
         self.held = false;
         self.walk = false;
         self.sprint_held = false;
+        self.wheel_sprint = 0;
+        self.wheel_circle = [0; 4];
+        self.wheel_c_stick = [0; 4];
         // the game's mode is told again once the keyboard is back
         self.game = None;
         self.quiet = 0;
@@ -368,13 +477,13 @@ impl Keyboard {
         })
     }
 
-    /// fills the host mailbox for mouse look: on foot, the movement since the
-    /// last frame added to what the game has not taken, plus `R` Z-target/level,
-    /// `Middle Click` behind-Pit level/center, and `T`/`Y` reticle center;
-    /// otherwise zeros. the game's mode word is left alone.
-    pub fn feed_mailbox(&mut self, mailbox: &mut [u32]) {
-        let r_now = self.buttons.contains(PadState::R);
-        let y_now = self.buttons.contains(PadState::Y);
+    /// Computes this frame's mouse/keyboard KIU aim delta and camera/reticle mark
+    /// (`MLK1`/`MLKR`/`MLKH`/`MLKC`/`MLRC` on foot, `MAM1`/`MAMR` in air), or `None`
+    /// when mouse aim is inactive.
+    pub fn take_aim_contribution(&mut self) -> Option<AimContribution> {
+        let active_buttons = self.buttons | self.wheel.map_or(PadState::default(), |(b, _)| b);
+        let r_now = active_buttons.contains(PadState::R);
+        let y_now = active_buttons.contains(PadState::Y);
         if r_now && !self.recenter_held {
             self.recenter_pending = true;
         }
@@ -412,39 +521,22 @@ impl Keyboard {
                 self.recenter_pending = false;
                 self.center_pending = false;
                 self.reticle_center_pending = false;
-                mailbox[..3].fill(0);
-                return;
+                return None;
             }
         };
         let (dx, dy) = self.take_look();
         let (dx, dy) = eased(dx, dy);
-        let same_family = |a: u32, b: u32| {
-            let is_air = |m: u32| matches!(m, MOUSE_AIM | MOUSE_AIM_RECENTER);
-            let is_land = |m: u32| {
-                matches!(
-                    m,
-                    MOUSE_LOOK | MOUSE_LOOK_RECENTER | MOUSE_LOOK_HOLD | MOUSE_LOOK_CENTER | MOUSE_RETICLE_CENTER
-                )
-            };
-            (is_air(a) && is_air(b)) || (is_land(a) && is_land(b))
-        };
-        let waiting = same_family(mailbox[0], mark) && (mailbox[1] != 0 || mailbox[2] != 0);
-        self.untaken = if waiting { self.untaken.saturating_add(1) } else { 0 };
-        let keep = waiting && self.untaken <= STALE_FRAMES;
-        let carried = |word: u32| if keep { f32::from_bits(word) } else { 0.0 };
-        let across = carried(mailbox[1]) + dx;
-        let down = carried(mailbox[2]) + dy;
-        // Preserve a pending one-shot recenter/center mark until the 30 Hz guest tick consumes it.
-        let write_mark = if matches!(
-            mailbox[0],
-            MOUSE_LOOK_RECENTER | MOUSE_LOOK_CENTER | MOUSE_RETICLE_CENTER | MOUSE_AIM_RECENTER
-        ) && matches!(mark, MOUSE_LOOK | MOUSE_LOOK_HOLD | MOUSE_AIM)
-        {
-            mailbox[0]
-        } else {
-            mark
-        };
-        mailbox[..3].copy_from_slice(&[write_mark, across.to_bits(), down.to_bits()]);
+        Some(AimContribution { mark, dx, dy })
+    }
+
+    /// fills the host mailbox for mouse look: on foot, the movement since the
+    /// last frame added to what the game has not taken, plus `R` Z-target/level,
+    /// `Middle Click` behind-Pit level/center, and `T`/`Y` reticle center;
+    /// otherwise zeros. the game's mode word is left alone.
+    #[cfg(test)]
+    pub fn feed_mailbox(&mut self, mailbox: &mut [u32]) {
+        let contrib = self.take_aim_contribution();
+        write_aim_mailbox(mailbox, &mut self.untaken, contrib);
     }
 
     /// flying, as the game itself said, so an override moves the reticle and
@@ -567,11 +659,16 @@ impl Keyboard {
             None => None,
         };
         self.wheel = self.wheel.and_then(|(button, frames)| (frames > 1).then_some((button, frames - 1)));
+        self.wheel_sprint = self.wheel_sprint.saturating_sub(1);
+        for rem in self.wheel_circle.iter_mut().chain(self.wheel_c_stick.iter_mut()) {
+            *rem = rem.saturating_sub(1);
+        }
     }
 
-    fn button_for(&self, key: KeyCode) -> Option<PadState> {
+    fn buttons_matching(&self, bind: KeyBind) -> PadState {
         let keys = &self.keys;
-        [
+        let mut mask = PadState::default();
+        for (bound, button) in [
             (keys.a, PadState::A),
             (keys.b, PadState::B),
             (keys.x, PadState::X),
@@ -586,34 +683,83 @@ impl Keyboard {
             (keys.right, PadState::RIGHT),
             (keys.zl, PadState::ZL),
             (keys.zr, PadState::ZR),
-        ]
-        .into_iter()
-        .find(|&(bound, _)| bound == key)
-        .map(|(_, button)| button)
+        ] {
+            if bound == bind {
+                mask.insert(button);
+            }
+        }
+        mask
+    }
+
+    fn apply_bind(&mut self, bind: KeyBind, pressed: bool) {
+        if self.keys.sprint == bind {
+            self.sprint_held = pressed;
+        }
+        let matched = self.buttons_matching(bind);
+        if !matched.is_empty() {
+            self.buttons.set(matched, pressed);
+        }
+        let circle = [self.keys.circle_up, self.keys.circle_down, self.keys.circle_left, self.keys.circle_right];
+        let c_stick = [self.keys.c_up, self.keys.c_down, self.keys.c_left, self.keys.c_right];
+        for (held, bound) in self.circle.iter_mut().zip(circle).chain(self.c_stick.iter_mut().zip(c_stick)) {
+            if bound == bind {
+                *held = pressed;
+            }
+        }
+    }
+
+    /// Dispatches a mouse button press/release against explicit `Keys` bindings.
+    /// Returns `true` when `bind` is explicitly bound in `Keys` (so callers must not
+    /// also fire default mouse shortcuts for this button).
+    pub fn mouse_bind(&mut self, bind: MouseBind, pressed: bool) -> bool {
+        let kb = KeyBind::Mouse(bind);
+        if !self.keys.binds(kb) {
+            return false;
+        }
+        self.apply_bind(kb, pressed);
+        true
+    }
+
+    /// Dispatches a scroll wheel notch (`WheelUp` / `WheelDown`) against explicit `Keys`
+    /// bindings, holding the bound action for `WHEEL_FRAMES` ticks so KIU reliably sees it.
+    /// Returns `true` when `bind` is explicitly bound in `Keys` (suppressing the default
+    /// power-cycling wheel shortcut).
+    pub fn mouse_wheel_bind(&mut self, bind: MouseBind) -> bool {
+        let kb = KeyBind::Mouse(bind);
+        if !self.keys.binds(kb) {
+            return false;
+        }
+        if self.keys.sprint == kb {
+            self.wheel_sprint = WHEEL_FRAMES;
+        }
+        let matched = self.buttons_matching(kb);
+        if !matched.is_empty() {
+            self.wheel = Some((matched, WHEEL_FRAMES));
+        }
+        let circle = [self.keys.circle_up, self.keys.circle_down, self.keys.circle_left, self.keys.circle_right];
+        let c_stick = [self.keys.c_up, self.keys.c_down, self.keys.c_left, self.keys.c_right];
+        for (rem, bound) in self.wheel_circle.iter_mut().zip(circle).chain(self.wheel_c_stick.iter_mut().zip(c_stick)) {
+            if bound == kb {
+                *rem = WHEEL_FRAMES;
+            }
+        }
+        true
     }
 
     pub fn key(&mut self, key: PhysicalKey, pressed: bool) {
         let PhysicalKey::Code(code) = key else {
             return;
         };
-        let is_sprint_key = code == self.keys.sprint;
-        if is_sprint_key {
-            self.sprint_held = pressed;
-        }
-        if let Some(button) = self.button_for(code) {
-            self.buttons.set(button, pressed);
-        } else if matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight)
+        let bind = KeyBind::Key(code);
+        let is_sprint_key = bind == self.keys.sprint;
+        let matched = self.buttons_matching(bind);
+        if matched.is_empty()
+            && matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight)
             && !(self.sprint_mode.is_dedicated() && is_sprint_key)
         {
             self.walk = pressed;
         }
-        let circle = [self.keys.circle_up, self.keys.circle_down, self.keys.circle_left, self.keys.circle_right];
-        let c_stick = [self.keys.c_up, self.keys.c_down, self.keys.c_left, self.keys.c_right];
-        for (held, bound) in self.circle.iter_mut().zip(circle).chain(self.c_stick.iter_mut().zip(c_stick)) {
-            if bound == code {
-                *held = pressed;
-            }
-        }
+        self.apply_bind(bind, pressed);
     }
 
     /// records a click on the bottom screen, in screen pixels, or its release.
@@ -626,31 +772,37 @@ impl Keyboard {
         self.tilt = tilt;
     }
 
+    #[cfg(test)]
     pub fn state(&self) -> InputState {
         self.state_for(false)
     }
 
     /// Returns the keyboard's current 3DS input state. When `suppress_sprint_overlap` is
     /// true (dedicated Sprint/Dodge mode active on foot), any 3DS button sharing the same
-    /// physical key as `keys.sprint` is suppressed so sprinting does not double-trigger it.
+    /// physical binding as `keys.sprint` is suppressed so sprinting does not double-trigger it.
     pub fn state_for(&self, suppress_sprint_overlap: bool) -> InputState {
         // holding two opposite keys cancels out, which is what a real stick
         // would do
         let axis = |plus: bool, minus: bool| plus as i8 as f32 - minus as i8 as f32;
         let pace = if self.walk { 0.5 } else { 1.0 };
-        let [up, down, left, right] = self.circle;
-        let [c_up, c_down, c_left, c_right] = self.c_stick;
+        let up = self.circle[0] || self.wheel_circle[0] > 0;
+        let down = self.circle[1] || self.wheel_circle[1] > 0;
+        let left = self.circle[2] || self.wheel_circle[2] > 0;
+        let right = self.circle[3] || self.wheel_circle[3] > 0;
+        let c_up = self.c_stick[0] || self.wheel_c_stick[0] > 0;
+        let c_down = self.c_stick[1] || self.wheel_c_stick[1] > 0;
+        let c_left = self.c_stick[2] || self.wheel_c_stick[2] > 0;
+        let c_right = self.c_stick[3] || self.wheel_c_stick[3] > 0;
         let mut buttons = self.buttons | self.mouse_buttons;
-        if suppress_sprint_overlap && self.sprint_held {
-            if let Some(overlap) = self.button_for(self.keys.sprint) {
-                buttons.remove(overlap);
-            }
+        if let Some((button, _)) = self.wheel {
+            buttons.insert(button);
+        }
+        if suppress_sprint_overlap && self.sprint_held() {
+            let overlap = self.buttons_matching(self.keys.sprint);
+            buttons.remove(overlap);
         }
         if self.fire {
             buttons.set(PadState::L, true);
-        }
-        if let Some((button, _)) = self.wheel {
-            buttons.set(button, true);
         }
         let touch = match self.aim {
             Some(_) if matches!(self.wrap, Some(Wrap::Lifted(_))) => None,
@@ -676,7 +828,7 @@ mod tests {
 
     #[test]
     fn keys_press_the_buttons_they_are_bound_to() {
-        let mut keyboard = Keyboard::new(Keys { a: KeyCode::KeyK, ..Keys::default() });
+        let mut keyboard = Keyboard::new(Keys { a: KeyBind::Key(KeyCode::KeyK), ..Keys::default() });
         keyboard.key(PhysicalKey::Code(KeyCode::KeyK), true);
         assert!(keyboard.state().buttons.contains(PadState::A));
         keyboard.key(PhysicalKey::Code(KeyCode::Enter), true);
@@ -1062,5 +1214,130 @@ mod tests {
         kb.set_sprint_mode(SprintMode::Classic);
         kb.key(PhysicalKey::Code(KeyCode::ShiftLeft), true);
         assert_eq!(kb.state().circle_y, 0.5);
+    }
+
+    #[test]
+    fn extra_mouse_buttons_and_wheel_trigger_bound_actions_and_override_defaults() {
+        let keys = Keys {
+            left: KeyBind::Mouse(MouseBind::Back),
+            right: KeyBind::Mouse(MouseBind::Forward),
+            down: KeyBind::Mouse(MouseBind::WheelDown),
+            sprint: KeyBind::Mouse(MouseBind::WheelUp),
+            up: KeyBind::Mouse(MouseBind::Middle),
+            r: KeyBind::Mouse(MouseBind::Right),
+            ..Keys::default()
+        };
+        let mut kb = Keyboard::new(keys);
+        kb.set_sprint_mode(SprintMode::HoldButton);
+        kb.game_mode(GAME_ON_FOOT);
+        kb.set_aim(Some(AimMode::Land));
+
+        // Mouse 4 (Back) & Mouse 5 (Forward) press Previous / Next Power cleanly.
+        assert!(kb.mouse_bind(MouseBind::Back, true));
+        assert!(kb.state().buttons.contains(PadState::LEFT));
+        assert!(!kb.state().buttons.contains(PadState::RIGHT));
+        assert!(kb.mouse_bind(MouseBind::Back, false));
+        assert!(!kb.state().buttons.contains(PadState::LEFT));
+
+        assert!(kb.mouse_bind(MouseBind::Forward, true));
+        assert!(kb.state().buttons.contains(PadState::RIGHT));
+        assert!(kb.mouse_bind(MouseBind::Forward, false));
+        assert!(!kb.state().buttons.contains(PadState::RIGHT));
+
+        // Unbound extra mouse button returns false (not claimed).
+        assert!(!kb.mouse_bind(MouseBind::Other(7), true));
+        assert!(!kb.mouse_bind(MouseBind::Left, true));
+
+        // Middle Click bound to Change Camera View (D-Up): claims Middle Click so default
+        // center_camera (MLKC) must NOT also trigger.
+        assert!(kb.mouse_bind(MouseBind::Middle, true));
+        assert!(kb.state().buttons.contains(PadState::UP));
+        let contrib = kb.take_aim_contribution().unwrap();
+        assert_eq!(contrib.mark, MOUSE_LOOK, "bound Middle Click must not trigger default MLKC");
+        assert!(kb.mouse_bind(MouseBind::Middle, false));
+
+        // Right Click bound to Z-Target (R): triggers MLKR via mailbox and does NOT trigger D-Up.
+        assert!(kb.mouse_bind(MouseBind::Right, true));
+        assert!(kb.state().buttons.contains(PadState::R));
+        assert!(!kb.state().buttons.contains(PadState::UP));
+        let contrib = kb.take_aim_contribution().unwrap();
+        assert_eq!(contrib.mark, MOUSE_LOOK_RECENTER);
+        assert!(kb.mouse_bind(MouseBind::Right, false));
+        let _ = kb.take_aim_contribution();
+
+        // Scroll Down bound to Use Power (D-Down): holds D-Down for WHEEL_FRAMES ticks and
+        // returns true so default D-Right power cycling does NOT double-trigger!
+        assert!(kb.mouse_wheel_bind(MouseBind::WheelDown));
+        for _ in 0..WHEEL_FRAMES {
+            let btns = kb.state().buttons;
+            assert!(btns.contains(PadState::DOWN));
+            assert!(!btns.contains(PadState::RIGHT), "default WheelDown D-Right must not fire");
+            kb.frame_done();
+        }
+        assert!(!kb.state().buttons.contains(PadState::DOWN));
+
+        // Scroll Up bound to Sprint / Dodge: pulses sprint_held() for WHEEL_FRAMES ticks and
+        // returns true so default D-Left does NOT fire!
+        assert!(kb.mouse_wheel_bind(MouseBind::WheelUp));
+        for _ in 0..WHEEL_FRAMES {
+            assert!(kb.sprint_held());
+            assert!(!kb.state().buttons.contains(PadState::LEFT));
+            kb.frame_done();
+        }
+        assert!(!kb.sprint_held());
+    }
+
+    #[test]
+    fn merge_aim_contributions_sums_deltas_and_preserves_highest_priority_mark() {
+        // Mouse look + controller right-stick land look sum cleanly on the same frame.
+        let mouse = Some(AimContribution { mark: MOUSE_LOOK, dx: 4.5, dy: -2.0 });
+        let pad = Some(AimContribution { mark: MOUSE_LOOK_HOLD, dx: 3.0, dy: 1.5 });
+        let merged = merge_aim_contributions(mouse, pad).unwrap();
+        assert_eq!(merged.mark, MOUSE_LOOK_HOLD);
+        assert!((merged.dx - 7.5).abs() < 1e-6);
+        assert!((merged.dy - -0.5).abs() < 1e-6);
+
+        // One-shot recenter from either source beats hold / plain look.
+        let m_recenter = Some(AimContribution { mark: MOUSE_LOOK_RECENTER, dx: 1.0, dy: 0.0 });
+        let p_hold = Some(AimContribution { mark: MOUSE_LOOK_HOLD, dx: 2.0, dy: 3.0 });
+        let merged = merge_aim_contributions(m_recenter, p_hold).unwrap();
+        assert_eq!(merged.mark, MOUSE_LOOK_RECENTER);
+        assert_eq!((merged.dx, merged.dy), (3.0, 3.0));
+
+        let m_look = Some(AimContribution { mark: MOUSE_LOOK, dx: -1.5, dy: 0.5 });
+        let p_center = Some(AimContribution { mark: MOUSE_LOOK_CENTER, dx: 0.0, dy: 0.0 });
+        let merged = merge_aim_contributions(m_look, p_center).unwrap();
+        assert_eq!(merged.mark, MOUSE_LOOK_CENTER);
+        assert_eq!((merged.dx, merged.dy), (-1.5, 0.5));
+
+        // Air battle: MAMR beats MAM1 and sums reticle deltas.
+        let m_air = Some(AimContribution { mark: MOUSE_AIM, dx: 5.0, dy: -3.0 });
+        let p_air = Some(AimContribution { mark: MOUSE_AIM_RECENTER, dx: -1.0, dy: 2.0 });
+        let merged = merge_aim_contributions(m_air, p_air).unwrap();
+        assert_eq!(merged.mark, MOUSE_AIM_RECENTER);
+        assert_eq!((merged.dx, merged.dy), (4.0, -1.0));
+
+        // Writing merged contributions into mailbox accumulates untaken deltas and preserves
+        // pending one-shot marks until consumed by the guest.
+        let mut mailbox = [0u32; 4];
+        let mut untaken = 0u8;
+        write_aim_mailbox(
+            &mut mailbox,
+            &mut untaken,
+            Some(AimContribution { mark: MOUSE_LOOK_RECENTER, dx: 4.0, dy: -1.0 }),
+        );
+        assert_eq!(mailbox[0], MOUSE_LOOK_RECENTER);
+        assert_eq!(f32::from_bits(mailbox[1]), 4.0);
+        assert_eq!(f32::from_bits(mailbox[2]), -1.0);
+
+        // Next host frame before guest consumes: MLKR is preserved and deltas add up.
+        write_aim_mailbox(
+            &mut mailbox,
+            &mut untaken,
+            Some(AimContribution { mark: MOUSE_LOOK, dx: 2.5, dy: 3.5 }),
+        );
+        assert_eq!(mailbox[0], MOUSE_LOOK_RECENTER);
+        assert_eq!(f32::from_bits(mailbox[1]), 6.5);
+        assert_eq!(f32::from_bits(mailbox[2]), 2.5);
     }
 }
