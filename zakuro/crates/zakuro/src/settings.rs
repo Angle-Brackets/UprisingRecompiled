@@ -368,6 +368,8 @@ pub struct Keys {
     pub c_down: KeyCode,
     pub c_left: KeyCode,
     pub c_right: KeyCode,
+    /// Toggle the classic 3DS bottom screen overlay (default F2).
+    pub toggle_bottom: KeyCode,
 }
 
 impl Default for Keys {
@@ -398,6 +400,7 @@ impl Default for Keys {
             c_down: KeyCode::Numpad2,
             c_left: KeyCode::Numpad4,
             c_right: KeyCode::Numpad6,
+            toggle_bottom: KeyCode::F2,
         }
     }
 }
@@ -409,7 +412,7 @@ impl Keys {
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyCode); 22] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyCode); 23] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -433,8 +436,44 @@ impl Keys {
             ("C-stick down", &mut self.c_down),
             ("C-stick left", &mut self.c_left),
             ("C-stick right", &mut self.c_right),
+            ("Toggle bottom screen", &mut self.toggle_bottom),
         ]
     }
+
+    /// Action-first Kid Icarus movement & combat keyboard bindings `(index_in_all_mut, label)`.
+    pub const KIU_COMBAT_ACTIONS: [(usize, &'static str); 11] = [
+        (12, "Move Forward (Circle Up)"),
+        (13, "Move Backward (Circle Down)"),
+        (14, "Move Left (Circle Left)"),
+        (15, "Move Right (Circle Right)"),
+        (4, "Fire / Attack (L)"),
+        (5, "Z-Target / Level Camera (R)"),
+        (3, "Center Reticle (Y)"),
+        (8, "Change Camera View (D-Up)"),
+        (9, "Use Power (D-Down)"),
+        (10, "Previous Power (D-Left)"),
+        (11, "Next Power (D-Right)"),
+    ];
+
+    /// Action-first Kid Icarus menu & screen keyboard bindings `(index_in_all_mut, label)`.
+    pub const KIU_MENU_ACTIONS: [(usize, &'static str); 6] = [
+        (22, "Toggle Bottom Screen"),
+        (0, "Confirm / Special (A)"),
+        (1, "Cancel / Dismount (B)"),
+        (2, "Menu / Dodge (X)"),
+        (6, "Pause (Start)"),
+        (7, "Select"),
+    ];
+
+    /// Extra 3DS buttons (ZL/ZR and New 3DS C-stick) kept in a secondary section.
+    pub const KIU_EXTRA_ACTIONS: [(usize, &'static str); 6] = [
+        (16, "Fire / Attack Alt (ZL)"),
+        (17, "Fire / Attack Alt (ZR)"),
+        (18, "C-Stick Up"),
+        (19, "C-Stick Down"),
+        (20, "C-Stick Left"),
+        (21, "C-Stick Right"),
+    ];
 }
 
 /// Glyph / button-name style shown in the Controller settings UI.
@@ -565,7 +604,7 @@ impl PadButtons {
         (10, "Power Left (D-Left)", false),
         (11, "Power Right (D-Right)", false),
         (9, "Use Power (D-Down)", false),
-        (8, "D-Pad Up", false),
+        (8, "Change Camera View (D-Up)", false),
         (6, "Pause (Start)", false),
         (7, "Select", false),
     ];
@@ -910,5 +949,22 @@ mod tests {
         }
         let unknown: Settings = toml::from_str("fps_limit = \"fps999\"\n").unwrap();
         assert_eq!(unknown.fps_limit, FpsLimit::Fps60);
+    }
+
+    #[test]
+    fn kiu_keyboard_action_groups_cover_all_bindings() {
+        let mut keys = Keys::default();
+        assert_eq!(keys.toggle_bottom, KeyCode::F2);
+        let total = keys.all_mut().len();
+        let mut seen = vec![false; total];
+        for &(idx, _) in Keys::KIU_COMBAT_ACTIONS
+            .iter()
+            .chain(&Keys::KIU_MENU_ACTIONS)
+            .chain(&Keys::KIU_EXTRA_ACTIONS)
+        {
+            assert!(!seen[idx], "duplicate KIU keyboard action index {idx}");
+            seen[idx] = true;
+        }
+        assert!(seen.into_iter().all(|v| v), "every Keys::all_mut() entry should appear in a KIU group");
     }
 }

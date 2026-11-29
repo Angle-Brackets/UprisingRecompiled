@@ -408,16 +408,39 @@ fn tab_audio_window(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Acti
 fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
     let col_w = label_col_width(ui);
 
+    // Quick-reference banner for fixed mouse & utility shortcuts (mirrors Controller tab's top banner).
+    egui::Frame::new()
+        .fill(PAPER_LINE)
+        .stroke(Stroke::new(1.2, PAPER_SHADOW))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Mouse & Fixed Shortcuts").strong().color(INK));
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Mouse Move = Aim / Turn · Left Click = Fire · Hold Right Click = Camera View · Middle Click = Center Camera · Scroll = Cycle Powers")
+                    .small()
+                    .color(MUTED_INK),
+            );
+            ui.label(
+                RichText::new("Shift = Walk · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · F9 = Cycle Layout · F11 = Fullscreen · Esc = Menu")
+                    .small()
+                    .color(MUTED_INK),
+            );
+        });
+
+    ui.add_space(10.0);
     plate(ui, "MOUSE AIM");
     egui::Grid::new("kiu_mouse_aim")
         .num_columns(2)
         .min_col_width(col_w)
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
-            row(ui, "Aim speed, flying (2)", "Reticle sensitivity in air battles.", |ui| {
+            row(ui, "Aim speed (Air battles)", "Reticle sensitivity in air battles.", |ui| {
                 ui.add(egui::Slider::new(&mut settings.air_aim_speed, 0.1..=3.0))
             });
-            row(ui, "Aim speed, on foot (3)", "Camera turn sensitivity in land battles.", |ui| {
+            row(ui, "Aim speed (Land battles)", "Camera turn sensitivity in land battles.", |ui| {
                 ui.add(egui::Slider::new(&mut settings.land_aim_speed, 0.1..=5.0))
             });
             row(ui, "Invert vertical aim", "Move aim up when pulling the mouse down.", |ui| {
@@ -425,36 +448,51 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             });
         });
 
-    ui.add_space(12.0);
-    plate(ui, "KEYBOARD BINDINGS");
-    let wide_enough = ui.available_width() >= 470.0;
-    let btn_w = if wide_enough { 112.0 } else { 126.0 };
-    egui::Grid::new("kiu_kb_grid")
-        .num_columns(if wide_enough { 4 } else { 2 })
-        .spacing([12.0, 6.0])
-        .show(ui, |ui| {
-            for (i, (name, key)) in settings.keys.all_mut().into_iter().enumerate() {
-                ui.label(name);
-                let active = menus.rebinding == Some(i);
-                let text = if active { "Press a key...".to_owned() } else { key_name(*key) };
-                if parchment_button(ui, &text, vec2(btn_w, 26.0), active).clicked() {
-                    menus.rebinding = Some(i);
-                    menus.rebinding_pad = None;
-                }
-                if !wide_enough || i % 2 == 1 {
+    let all = settings.keys.all_mut();
+    let mut draw_action_grid = |ui: &mut Ui, id: &str, actions: &[(usize, &str)]| {
+        egui::Grid::new(id)
+            .num_columns(2)
+            .min_col_width(col_w)
+            .spacing([16.0, 6.0])
+            .show(ui, |ui| {
+                for &(idx, action_name) in actions {
+                    ui.label(action_name);
+                    let active = menus.rebinding == Some(idx);
+                    let text = if active { "Press a key...".to_owned() } else { key_name(*all[idx].1) };
+                    if parchment_button(ui, &text, vec2(138.0, 26.0), active).clicked() {
+                        menus.rebinding = Some(idx);
+                        menus.rebinding_pad = None;
+                    }
                     ui.end_row();
                 }
-            }
+            });
+    };
+
+    ui.add_space(12.0);
+    plate(ui, "MOVEMENT & COMBAT");
+    draw_action_grid(ui, "kiu_kb_combat", &Keys::KIU_COMBAT_ACTIONS);
+
+    ui.add_space(12.0);
+    plate(ui, "MENUS & SCREENS");
+    draw_action_grid(ui, "kiu_kb_menus", &Keys::KIU_MENU_ACTIONS);
+
+    ui.add_space(10.0);
+    egui::CollapsingHeader::new(RichText::new("Extra 3DS Buttons (ZL / ZR / C-Stick)").strong().color(INK))
+        .id_salt("kiu_kb_extra_header")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.add_space(4.0);
+            draw_action_grid(ui, "kiu_kb_extra", &Keys::KIU_EXTRA_ACTIONS);
         });
 
-    ui.add_space(8.0);
+    ui.add_space(10.0);
     if parchment_button(ui, "Reset Default Keys", vec2(160.0, 28.0), false).clicked() {
         settings.keys = Keys::default();
         menus.rebinding = None;
     }
     ui.add_space(4.0);
     ui.label(
-        RichText::new("Press Esc while rebinding to cancel. Right-drag tilts the motion sensor.")
+        RichText::new("Press Esc while rebinding to cancel. Click any action button above to bind a new key.")
             .small()
             .color(MUTED_INK),
     );

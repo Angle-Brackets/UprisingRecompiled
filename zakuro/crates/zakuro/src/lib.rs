@@ -2272,7 +2272,12 @@ impl App {
                     self.paused = !self.paused;
                     log::info!("{}", if self.paused { "paused" } else { "resumed" });
                 }
-                KeyCode::F2 => {
+                code if code == self.settings.keys.toggle_bottom
+                    && !self.menus.menu_open
+                    && !self.menus.settings_open
+                    && !consumed
+                    && !self.gui.as_ref().is_some_and(Gui::wants_keyboard) =>
+                {
                     if let Some(game) = &mut self.game {
                         if game.is_kiu {
                             game.toggle_bottom_pressed = true;
