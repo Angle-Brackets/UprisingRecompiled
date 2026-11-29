@@ -186,6 +186,7 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         modifiers: ModifiersState::empty(),
         fresh_kiu_defaults,
         window_icon,
+        pending_dialog: None,
     };
 
     if let Some(frames) = app.options.headless {
@@ -908,6 +909,47 @@ struct App {
     fresh_kiu_defaults: bool,
     /// Optional embedded icon image bytes (JPG/PNG/ICO) for the desktop window.
     window_icon: Option<&'static [u8]>,
+    /// Active (non-blocking) or deferred native OS file/folder dialog.
+    pending_dialog: Option<PendingFileDialog>,
+}
+
+enum PendingDialogKind {
+    ImportSaveFiles,
+    ImportSaveFolder,
+    ExportSave,
+    SelectKiuRom,
+    ChangeRom,
+    ChooseFolder,
+    ChooseCameraPicture,
+    ChooseBackground,
+}
+
+enum DialogMode {
+    PickFile,
+    PickFiles,
+    PickFolder,
+}
+
+enum DialogOutcome {
+    File(Option<PathBuf>),
+    Files(Option<Vec<PathBuf>>),
+}
+
+enum PendingFileDialog {
+    /// Background worker running the native picker (Linux xdg-portal / Windows IFileDialog)
+    /// so the winit event loop never freezes or misses Wayland compositor pings.
+    #[cfg(not(target_os = "macos"))]
+    Worker {
+        kind: PendingDialogKind,
+        rx: std::sync::mpsc::Receiver<DialogOutcome>,
+    },
+    /// Deferred main-thread modal picker on macOS (executed in `step()` outside `RedrawRequested`).
+    #[cfg(target_os = "macos")]
+    Deferred {
+        kind: PendingDialogKind,
+        dialog: rfd::FileDialog,
+        mode: DialogMode,
+    },
 }
 
 /// Clamps an anisotropy limit to the highest discrete level supported by the UI (`1, 2, 4, 8, 16`).
@@ -1664,12 +1706,192 @@ impl App {
         }
     }
 
+    fn open_file_dialog(&mut self, kind: PendingDialogKind, mut dialog: rfd::FileDialog, mode: DialogMode) {
+        if self.pending_dialog.is_some() {
+            return;
+        }
+        self.keyboard.release();
+        if let Some(window) = &self.window {
+            dialog = dialog.set_parent(window);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.pending_dialog = Some(PendingFileDialog::Deferred { kind, dialog, mode });
+            self.menus.dialog_open = true;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawn = std::thread::Builder::new()
+                .name("kiu-file-dialog".to_owned())
+                .spawn(move || {
+                    let outcome = match mode {
+                        DialogMode::PickFile => DialogOutcome::File(dialog.pick_file()),
+                        DialogMode::PickFiles => DialogOutcome::Files(dialog.pick_files()),
+                        DialogMode::PickFolder => DialogOutcome::File(dialog.pick_folder()),
+                    };
+                    let _ = tx.send(outcome);
+                });
+            match spawn {
+                Ok(_) => {
+                    self.pending_dialog = Some(PendingFileDialog::Worker { kind, rx });
+                    self.menus.dialog_open = true;
+                }
+                Err(err) => {
+                    log::warn!("could not spawn file dialog worker: {err}");
+                    self.menus.save_notice = Some((true, format!("Could not open file picker: {err}")));
+                }
+            }
+        }
+    }
+
+    fn poll_file_dialog(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(PendingFileDialog::Deferred { kind, dialog, mode }) = self.pending_dialog.take() else {
+                self.menus.dialog_open = false;
+                return;
+            };
+            self.menus.dialog_open = false;
+            let outcome = match mode {
+                DialogMode::PickFile => DialogOutcome::File(dialog.pick_file()),
+                DialogMode::PickFiles => DialogOutcome::Files(dialog.pick_files()),
+                DialogMode::PickFolder => DialogOutcome::File(dialog.pick_folder()),
+            };
+            self.next_frame = Instant::now();
+            self.finish_file_dialog(kind, outcome);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let outcome = match &self.pending_dialog {
+                Some(PendingFileDialog::Worker { rx, .. }) => match rx.try_recv() {
+                    Ok(outcome) => Some(Ok(outcome)),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
+                },
+                None => {
+                    self.menus.dialog_open = false;
+                    return;
+                }
+            };
+            let Some(outcome) = outcome else {
+                self.menus.dialog_open = true;
+                return;
+            };
+            let Some(PendingFileDialog::Worker { kind, .. }) = self.pending_dialog.take() else {
+                return;
+            };
+            self.menus.dialog_open = false;
+            self.next_frame = Instant::now();
+            if let Ok(outcome) = outcome {
+                self.finish_file_dialog(kind, outcome);
+            }
+        }
+    }
+
+    fn finish_file_dialog(&mut self, kind: PendingDialogKind, outcome: DialogOutcome) {
+        match (kind, outcome) {
+            (PendingDialogKind::ImportSaveFiles, DialogOutcome::Files(Some(files))) => {
+                self.import_kiu_saves(&files);
+            }
+            (PendingDialogKind::ImportSaveFolder, DialogOutcome::File(Some(folder))) => {
+                self.import_kiu_saves(&[folder]);
+            }
+            (PendingDialogKind::ExportSave, DialogOutcome::File(Some(dest))) => {
+                self.export_kiu_saves(&dest);
+            }
+            (PendingDialogKind::SelectKiuRom, DialogOutcome::File(Some(path))) => {
+                self.launch_kiu_path(path, false, true);
+            }
+            (PendingDialogKind::ChangeRom, DialogOutcome::File(Some(path))) => {
+                match prepare_kiu_rom(&path, self.data_dir.as_deref()) {
+                    Ok((title, code_bytes, modded, text_hash)) => {
+                        self.stop_active_game();
+                        self.menus.settings_open = false;
+                        self.launch_kiu_prepared(
+                            path,
+                            title,
+                            code_bytes,
+                            modded,
+                            text_hash,
+                            false,
+                            true,
+                        );
+                    }
+                    Err(notice) if self.game.is_some() => {
+                        self.menus.message = Some(format!(
+                            "{}\n\n{}",
+                            notice.heading,
+                            notice.paragraphs.join("\n")
+                        ));
+                    }
+                    Err(notice) => {
+                        self.kiu_launcher = KiuLauncher::NeedsRom {
+                            notice: Some(notice),
+                            hovered_file: false,
+                        };
+                    }
+                }
+            }
+            (PendingDialogKind::ChooseFolder, DialogOutcome::File(Some(folder))) => {
+                self.settings.games = Some(folder.clone());
+                self.settings.save();
+                self.library.scan(&folder);
+            }
+            (PendingDialogKind::ChooseCameraPicture, DialogOutcome::File(Some(file))) => {
+                self.settings.camera = CameraSource::Picture;
+                self.settings.camera_picture = Some(file);
+                self.apply_settings();
+            }
+            (PendingDialogKind::ChooseBackground, DialogOutcome::File(Some(file))) => {
+                self.settings.background = Some(file);
+                self.settings.save();
+            }
+            _ => {}
+        }
+    }
+
+    fn export_kiu_saves(&mut self, dest: &Path) {
+        let Some(data_dir) = self.data_dir.clone() else {
+            self.menus.save_notice = Some((true, "No data directory configured.".to_owned()));
+            return;
+        };
+        match saves::export_to_dir(&data_dir, dest) {
+            Ok(files) => {
+                let n = files.len();
+                let s = if n == 1 { "" } else { "s" };
+                log::info!("kiu: exported {n} save file{s} to {}", dest.display());
+                self.menus.save_notice = Some((
+                    false,
+                    format!("Exported {n} save file{s} ({}) to {}", files.join(", "), dest.display()),
+                ));
+            }
+            Err(err) => {
+                self.menus.save_notice = Some((true, err));
+            }
+        }
+    }
+
     fn import_kiu_saves(&mut self, inputs: &[PathBuf]) {
         let Some(data_dir) = self.data_dir.clone() else {
             self.menus.save_notice = Some((true, "No data directory configured.".to_owned()));
             return;
         };
-        match saves::import_from_paths(&data_dir, inputs) {
+        // Validate BEFORE stopping the active game so an invalid selection never interrupts play.
+        let source_files = match saves::collect_import_files(&data_dir, inputs) {
+            Ok(files) => files,
+            Err(err) => {
+                log::warn!("kiu: save import validation failed: {err}");
+                self.menus.save_notice = Some((true, err));
+                return;
+            }
+        };
+        let active_rom = self.game.as_ref().map(|g| g.path.clone());
+        if active_rom.is_some() {
+            // Stop the running game first so no save handle is held open while replacing live files.
+            self.stop_active_game();
+        }
+        match saves::install_import_files(&data_dir, &source_files) {
             Ok(report) => {
                 let n = report.files.len();
                 let s = if n == 1 { "" } else { "s" };
@@ -1683,9 +1905,7 @@ impl App {
                     report.files,
                     report.backup_dir
                 );
-                let active_rom = self.game.as_ref().map(|g| g.path.clone());
                 if let Some(rom_path) = active_rom {
-                    self.stop_active_game();
                     self.menus.settings_open = false;
                     self.menus.menu_open = false;
                     self.menus.save_notice = Some((
@@ -1707,6 +1927,9 @@ impl App {
             Err(err) => {
                 log::warn!("kiu: save import failed: {err}");
                 self.menus.save_notice = Some((true, err));
+                if let Some(rom_path) = active_rom {
+                    self.launch_kiu_path(rom_path, false, false);
+                }
             }
         }
     }
@@ -2415,11 +2638,11 @@ impl App {
                 }
             }
             Action::ChooseFolder => {
-                if let Some(folder) = rfd::FileDialog::new().set_title("Where your games are").pick_folder() {
-                    self.settings.games = Some(folder.clone());
-                    self.settings.save();
-                    self.library.scan(&folder);
-                }
+                self.open_file_dialog(
+                    PendingDialogKind::ChooseFolder,
+                    rfd::FileDialog::new().set_title("Where your games are"),
+                    DialogMode::PickFolder,
+                );
             }
             Action::SaveState => self.save_state(),
             Action::LoadState => self.load_state(),
@@ -2437,25 +2660,22 @@ impl App {
                 self.dlp_own = None;
             }
             Action::ChooseCameraPicture => {
-                let picked = rfd::FileDialog::new()
-                    .set_title("A picture for the cameras")
-                    .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"])
-                    .pick_file();
-                if let Some(file) = picked {
-                    self.settings.camera = CameraSource::Picture;
-                    self.settings.camera_picture = Some(file);
-                    self.apply_settings();
-                }
+                self.open_file_dialog(
+                    PendingDialogKind::ChooseCameraPicture,
+                    rfd::FileDialog::new()
+                        .set_title("A picture for the cameras")
+                        .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"]),
+                    DialogMode::PickFile,
+                );
             }
             Action::ChooseBackground => {
-                let picked = rfd::FileDialog::new()
-                    .set_title("A picture for the library")
-                    .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"])
-                    .pick_file();
-                if let Some(file) = picked {
-                    self.settings.background = Some(file);
-                    self.settings.save();
-                }
+                self.open_file_dialog(
+                    PendingDialogKind::ChooseBackground,
+                    rfd::FileDialog::new()
+                        .set_title("A picture for the library")
+                        .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"]),
+                    DialogMode::PickFile,
+                );
             }
             Action::Rescan => {
                 if let Some(folder) = self.settings.games.clone() {
@@ -2480,51 +2700,22 @@ impl App {
             Action::Library => self.back_to_library(),
             Action::Fullscreen => self.toggle_fullscreen(),
             Action::SelectKiuRom => {
-                let picked = rfd::FileDialog::new()
-                    .set_title("Select Decrypted USA ROM (.3ds / .cci / .cia)")
-                    .add_filter("Nintendo 3DS ROMs (.3ds, .cci, .cia)", &["3ds", "cci", "cia", "cxi"])
-                    .pick_file();
-                self.next_frame = Instant::now();
-                if let Some(path) = picked {
-                    self.launch_kiu_path(path, false, true);
-                }
+                self.open_file_dialog(
+                    PendingDialogKind::SelectKiuRom,
+                    rfd::FileDialog::new()
+                        .set_title("Select Decrypted USA ROM (.3ds / .cci / .cia)")
+                        .add_filter("Nintendo 3DS ROMs (.3ds, .cci, .cia)", &["3ds", "cci", "cia", "cxi"]),
+                    DialogMode::PickFile,
+                );
             }
             Action::ChangeRom => {
-                let picked = rfd::FileDialog::new()
-                    .set_title("Select Decrypted USA ROM (.3ds / .cci / .cia)")
-                    .add_filter("Nintendo 3DS ROMs (.3ds, .cci, .cia)", &["3ds", "cci", "cia", "cxi"])
-                    .pick_file();
-                self.next_frame = Instant::now();
-                if let Some(path) = picked {
-                    match prepare_kiu_rom(&path, self.data_dir.as_deref()) {
-                        Ok((title, code_bytes, modded, text_hash)) => {
-                            self.stop_active_game();
-                            self.menus.settings_open = false;
-                            self.launch_kiu_prepared(
-                                path,
-                                title,
-                                code_bytes,
-                                modded,
-                                text_hash,
-                                false,
-                                true,
-                            );
-                        }
-                        Err(notice) if self.game.is_some() => {
-                            self.menus.message = Some(format!(
-                                "{}\n\n{}",
-                                notice.heading,
-                                notice.paragraphs.join("\n")
-                            ));
-                        }
-                        Err(notice) => {
-                            self.kiu_launcher = KiuLauncher::NeedsRom {
-                                notice: Some(notice),
-                                hovered_file: false,
-                            };
-                        }
-                    }
-                }
+                self.open_file_dialog(
+                    PendingDialogKind::ChangeRom,
+                    rfd::FileDialog::new()
+                        .set_title("Select Decrypted USA ROM (.3ds / .cci / .cia)")
+                        .add_filter("Nintendo 3DS ROMs (.3ds, .cci, .cia)", &["3ds", "cci", "cia", "cxi"]),
+                    DialogMode::PickFile,
+                );
             }
             Action::RebuildAotCache => {
                 let rom_path = self
@@ -2543,49 +2734,32 @@ impl App {
                 }
             }
             Action::ImportSaveFiles => {
-                let picked = rfd::FileDialog::new()
-                    .set_title("Select Decrypted 3DS Save Files (.SAV)")
-                    .add_filter("3DS Save Files (.SAV)", &["sav", "SAV"])
-                    .pick_files();
-                self.next_frame = Instant::now();
-                if let Some(files) = picked {
-                    self.import_kiu_saves(&files);
-                }
+                self.open_file_dialog(
+                    PendingDialogKind::ImportSaveFiles,
+                    rfd::FileDialog::new()
+                        .set_title("Select Decrypted 3DS Save Files (.SAV)")
+                        .add_filter("3DS Save Files (.SAV)", &["sav", "SAV"]),
+                    DialogMode::PickFiles,
+                );
             }
             Action::ImportSaveFolder => {
-                let picked = rfd::FileDialog::new()
-                    .set_title("Select 3DS / Checkpoint / Citra / Switch Save Folder")
-                    .pick_folder();
-                self.next_frame = Instant::now();
-                if let Some(folder) = picked {
-                    self.import_kiu_saves(&[folder]);
-                }
+                self.open_file_dialog(
+                    PendingDialogKind::ImportSaveFolder,
+                    rfd::FileDialog::new()
+                        .set_title("Select 3DS / Checkpoint / Citra / Switch Save Folder"),
+                    DialogMode::PickFolder,
+                );
             }
             Action::ExportSave => {
-                let Some(data_dir) = self.data_dir.clone() else {
+                if self.data_dir.is_none() {
                     self.menus.save_notice = Some((true, "No data directory configured.".to_owned()));
                     return;
-                };
-                let picked = rfd::FileDialog::new()
-                    .set_title("Choose Folder for 3DS Save Backup Export")
-                    .pick_folder();
-                self.next_frame = Instant::now();
-                if let Some(dest) = picked {
-                    match saves::export_to_dir(&data_dir, &dest) {
-                        Ok(files) => {
-                            let n = files.len();
-                            let s = if n == 1 { "" } else { "s" };
-                            log::info!("kiu: exported {n} save file{s} to {}", dest.display());
-                            self.menus.save_notice = Some((
-                                false,
-                                format!("Exported {n} save file{s} ({}) to {}", files.join(", "), dest.display()),
-                            ));
-                        }
-                        Err(err) => {
-                            self.menus.save_notice = Some((true, err));
-                        }
-                    }
                 }
+                self.open_file_dialog(
+                    PendingDialogKind::ExportSave,
+                    rfd::FileDialog::new().set_title("Choose Folder for 3DS Save Backup Export"),
+                    DialogMode::PickFolder,
+                );
             }
             Action::OpenSaveFolder => {
                 if let Some(data_dir) = &self.data_dir {
@@ -2677,6 +2851,7 @@ impl App {
         } else {
             self.library.poll();
         }
+        self.poll_file_dialog();
         self.poll_jobs();
         self.poll_gamepads();
         // a room that went away takes the game's local wireless with it

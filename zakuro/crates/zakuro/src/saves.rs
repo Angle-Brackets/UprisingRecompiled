@@ -146,9 +146,9 @@ fn backup_live_saves(data_dir: &Path) -> Result<Option<PathBuf>, String> {
     Ok(Some(backup_dir))
 }
 
-/// Imports one or more `.SAV` files (or a Checkpoint / JKSM / Citra / Azahar save folder)
-/// into `<data_dir>/user/savedata/0004000000030100/`, backing up any existing live save first.
-pub fn import_from_paths(data_dir: &Path, inputs: &[PathBuf]) -> Result<SaveOpReport, String> {
+/// Validates and collects `.SAV` files from user-selected paths or folders
+/// WITHOUT touching the live save directory yet.
+pub fn collect_import_files(data_dir: &Path, inputs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut source_files: Vec<PathBuf> = Vec::new();
     for path in inputs {
         if path.is_dir() {
@@ -166,6 +166,18 @@ pub fn import_from_paths(data_dir: &Path, inputs: &[PathBuf]) -> Result<SaveOpRe
         );
     }
 
+    let has_index = source_files.iter().any(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("00.SAV"))
+    });
+    if !has_index {
+        return Err(
+            "Missing 00.SAV — Kid Icarus: Uprising stores save slot headers in 00.SAV. Select 00.SAV together with 01.SAV–03.SAV, or use Import Folder."
+                .to_owned(),
+        );
+    }
+
     let live_dir = live_save_dir(data_dir);
     // Avoid overwriting files onto themselves if the user picked the live save directory.
     if let (Ok(live_canon), Some(first_parent)) = (fs::canonicalize(&live_dir), source_files[0].parent()) {
@@ -176,6 +188,13 @@ pub fn import_from_paths(data_dir: &Path, inputs: &[PathBuf]) -> Result<SaveOpRe
         }
     }
 
+    Ok(source_files)
+}
+
+/// Backs up any existing live save and installs already-validated `source_files`
+/// into `<data_dir>/user/savedata/0004000000030100/`.
+pub fn install_import_files(data_dir: &Path, source_files: &[PathBuf]) -> Result<SaveOpReport, String> {
+    let live_dir = live_save_dir(data_dir);
     let backup_dir = backup_live_saves(data_dir)?;
 
     fs::create_dir_all(&live_dir).map_err(|e| format!("Could not create save folder: {e}"))?;
@@ -184,7 +203,7 @@ pub fn import_from_paths(data_dir: &Path, inputs: &[PathBuf]) -> Result<SaveOpRe
     }
 
     let mut imported_names = Vec::with_capacity(source_files.len());
-    for src in &source_files {
+    for src in source_files {
         let name = src
             .file_name()
             .and_then(|n| n.to_str())
@@ -206,6 +225,14 @@ pub fn import_from_paths(data_dir: &Path, inputs: &[PathBuf]) -> Result<SaveOpRe
         files: imported_names,
         backup_dir,
     })
+}
+
+/// Imports one or more `.SAV` files (or a Checkpoint / JKSM / Citra / Azahar save folder)
+/// into `<data_dir>/user/savedata/0004000000030100/`, backing up any existing live save first.
+#[cfg(test)]
+pub fn import_from_paths(data_dir: &Path, inputs: &[PathBuf]) -> Result<SaveOpReport, String> {
+    let source_files = collect_import_files(data_dir, inputs)?;
+    install_import_files(data_dir, &source_files)
 }
 
 /// Exports all live `.SAV` files into `dest_dir` (compatible with Checkpoint, Citra, Azahar, and Switch).
@@ -288,6 +315,27 @@ mod tests {
         fs::write(src.join("01.SAV"), vec![0u8; (MAX_SAV_FILE_BYTES + 1) as usize]).unwrap();
 
         assert!(import_from_paths(&data, &[src.clone()]).is_err());
+
+        let _ = fs::remove_dir_all(&data);
+        let _ = fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn rejects_slot_only_import_without_00_sav_and_leaves_live_save_intact() {
+        let data = temp_dir("missing-00-data");
+        let src = temp_dir("missing-00-src");
+        let live = live_save_dir(&data);
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("00.SAV"), b"original-00").unwrap();
+        fs::write(live.join("01.SAV"), b"original-01").unwrap();
+
+        fs::write(src.join("01.SAV"), b"only-slot-1").unwrap();
+
+        let err = import_from_paths(&data, &[src.join("01.SAV")]).unwrap_err();
+        assert!(err.contains("00.SAV"), "unexpected error: {err}");
+        // Existing live save must be completely untouched.
+        assert_eq!(fs::read(live.join("00.SAV")).unwrap(), b"original-00");
+        assert_eq!(fs::read(live.join("01.SAV")).unwrap(), b"original-01");
 
         let _ = fs::remove_dir_all(&data);
         let _ = fs::remove_dir_all(&src);

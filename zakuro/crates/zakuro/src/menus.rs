@@ -119,6 +119,8 @@ pub struct Menus {
     pub kiu_mode: bool,
     /// transient status banner shown under 3DS Save Data in Settings -> System `(is_error, msg)`.
     pub save_notice: Option<(bool, String)>,
+    /// true while a native OS file/folder picker is open in the background.
+    pub dialog_open: bool,
     /// the menu over a running game.
     pub menu_open: bool,
     /// the cheats window, and the cheat being written in it.

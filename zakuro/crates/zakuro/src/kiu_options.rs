@@ -751,15 +751,17 @@ fn tab_system(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &mut
                 row(
                     ui,
                     "Import 3DS save",
-                    "Import decrypted 00.SAV–03.SAV files or a Checkpoint / JKSM / Citra / Azahar / Switch save folder. Existing saves are backed up automatically.",
+                    "Import decrypted 00.SAV–03.SAV files or a Checkpoint / JKSM / Citra / Azahar / Switch save folder. Replaces active save after backing it up to save_backups/.",
                     |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if parchment_button(ui, "Import .SAV Files...", vec2(148.0, 28.0), true).clicked() {
-                                actions.push(Action::ImportSaveFiles);
-                            }
-                            if parchment_button(ui, "Import Folder...", vec2(126.0, 28.0), false).clicked() {
-                                actions.push(Action::ImportSaveFolder);
-                            }
+                        ui.add_enabled_ui(!menus.dialog_open, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if parchment_button(ui, "Import .SAV Files...", vec2(148.0, 28.0), true).clicked() {
+                                    actions.push(Action::ImportSaveFiles);
+                                }
+                                if parchment_button(ui, "Import Folder...", vec2(126.0, 28.0), false).clicked() {
+                                    actions.push(Action::ImportSaveFolder);
+                                }
+                            });
                         })
                         .response
                     },
@@ -770,9 +772,11 @@ fn tab_system(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &mut
                     "Export a 3DS/Switch-compatible backup or open the live save folder.",
                     |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            if parchment_button(ui, "Export Backup...", vec2(134.0, 28.0), false).clicked() {
-                                actions.push(Action::ExportSave);
-                            }
+                            ui.add_enabled_ui(!menus.dialog_open, |ui| {
+                                if parchment_button(ui, "Export Backup...", vec2(134.0, 28.0), false).clicked() {
+                                    actions.push(Action::ExportSave);
+                                }
+                            });
                             if parchment_button(ui, "Open Save Folder", vec2(134.0, 28.0), false).clicked() {
                                 actions.push(Action::OpenSaveFolder);
                             }
@@ -781,7 +785,10 @@ fn tab_system(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &mut
                     },
                 );
             });
-        if let Some((is_err, msg)) = &menus.save_notice {
+        if menus.dialog_open {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Waiting for system file picker...").small().italics().color(MUTED_INK));
+        } else if let Some((is_err, msg)) = &menus.save_notice {
             ui.add_space(4.0);
             let color = if *is_err { RED } else { Color32::from_rgb(0x1E, 0x6B, 0x3A) };
             ui.label(RichText::new(msg).small().strong().color(color));
