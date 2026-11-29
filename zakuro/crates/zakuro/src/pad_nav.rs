@@ -278,13 +278,13 @@ impl PadNavigator {
             self.reset_repeaters();
         }
 
-        // L / R bumpers: cycle Settings tabs when Settings is open, or jump straight into
-        // Settings from the Pause menu.
+        // L / R bumpers: cycle Settings tabs when Settings is open (not behind a sub-window
+        // like the HUD Layout Designer), or jump straight into Settings from the Pause menu.
         if input.prev_tab ^ input.next_tab {
             self.reset_repeaters();
             out.engaged = true;
             out.reset_focus = true;
-            if ctx.settings_open || ctx.options_open {
+            if (ctx.settings_open || ctx.options_open) && !ctx.subwindow_open {
                 if ctx.popup_open {
                     out.events.extend(key_tap_events(Key::Escape, Modifiers::NONE));
                 }
@@ -1089,6 +1089,28 @@ mod tests {
             settings.resolution,
             initial_resolution,
             "ArrowLeft should decrement focused Internal resolution slider back to initial"
+        );
+    }
+
+    #[test]
+    fn bumpers_do_not_switch_settings_tabs_behind_open_subwindow() {
+        let mut nav = PadNavigator::new();
+        let ctx = PadNavContext {
+            game_running: true,
+            kiu_mode: true,
+            menu_open: false,
+            settings_open: true,
+            options_open: false,
+            subwindow_open: true, // e.g. HUD Layout Designer open
+            popup_open: false,
+            rebinding_pad: false,
+            rebinding_key: false,
+            current_tab: SettingsTab::Hud,
+        };
+        let out = nav.update(PadNavInput { next_tab: true, ..Default::default() }, ctx, Instant::now());
+        assert!(
+            out.commands.is_empty(),
+            "LB/RB must not switch Settings tabs behind an open HUD Layout Designer sub-window"
         );
     }
 }

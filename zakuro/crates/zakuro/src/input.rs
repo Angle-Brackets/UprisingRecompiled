@@ -480,8 +480,11 @@ impl Keyboard {
     /// Computes this frame's mouse/keyboard KIU aim delta and camera/reticle mark
     /// (`MLK1`/`MLKR`/`MLKH`/`MLKC`/`MLRC` on foot, `MAM1`/`MAMR` in air), or `None`
     /// when mouse aim is inactive.
-    pub fn take_aim_contribution(&mut self) -> Option<AimContribution> {
-        let active_buttons = self.buttons | self.wheel.map_or(PadState::default(), |(b, _)| b);
+    pub fn take_aim_contribution(&mut self, suppress_sprint_overlap: bool) -> Option<AimContribution> {
+        let mut active_buttons = self.buttons | self.wheel.map_or(PadState::default(), |(b, _)| b);
+        if suppress_sprint_overlap {
+            active_buttons.remove(self.buttons_matching(self.keys.sprint));
+        }
         let r_now = active_buttons.contains(PadState::R);
         let y_now = active_buttons.contains(PadState::Y);
         if r_now && !self.recenter_held {
@@ -535,7 +538,7 @@ impl Keyboard {
     /// otherwise zeros. the game's mode word is left alone.
     #[cfg(test)]
     pub fn feed_mailbox(&mut self, mailbox: &mut [u32]) {
-        let contrib = self.take_aim_contribution();
+        let contrib = self.take_aim_contribution(false);
         write_aim_mailbox(mailbox, &mut self.untaken, contrib);
     }
 
@@ -1227,7 +1230,7 @@ mod tests {
             r: KeyBind::Mouse(MouseBind::Right),
             ..Keys::default()
         };
-        let mut kb = Keyboard::new(keys);
+        let mut kb = Keyboard::new(keys.clone());
         kb.set_sprint_mode(SprintMode::HoldButton);
         kb.game_mode(GAME_ON_FOOT);
         kb.set_aim(Some(AimMode::Land));
@@ -1252,7 +1255,7 @@ mod tests {
         // center_camera (MLKC) must NOT also trigger.
         assert!(kb.mouse_bind(MouseBind::Middle, true));
         assert!(kb.state().buttons.contains(PadState::UP));
-        let contrib = kb.take_aim_contribution().unwrap();
+        let contrib = kb.take_aim_contribution(false).unwrap();
         assert_eq!(contrib.mark, MOUSE_LOOK, "bound Middle Click must not trigger default MLKC");
         assert!(kb.mouse_bind(MouseBind::Middle, false));
 
@@ -1260,10 +1263,21 @@ mod tests {
         assert!(kb.mouse_bind(MouseBind::Right, true));
         assert!(kb.state().buttons.contains(PadState::R));
         assert!(!kb.state().buttons.contains(PadState::UP));
-        let contrib = kb.take_aim_contribution().unwrap();
+        let contrib = kb.take_aim_contribution(false).unwrap();
         assert_eq!(contrib.mark, MOUSE_LOOK_RECENTER);
         assert!(kb.mouse_bind(MouseBind::Right, false));
-        let _ = kb.take_aim_contribution();
+        let _ = kb.take_aim_contribution(false);
+
+        // Dedicated Sprint bound to same key as R must NOT fire MLKR when suppress_sprint_overlap is true.
+        let mut keys_sprint_r = Keys::default();
+        keys_sprint_r.sprint = KeyBind::Key(KeyCode::KeyR);
+        keys_sprint_r.r = KeyBind::Key(KeyCode::KeyR);
+        kb.set_keys(keys_sprint_r);
+        kb.key(PhysicalKey::Code(KeyCode::KeyR), true);
+        let suppressed_contrib = kb.take_aim_contribution(true).unwrap();
+        assert_eq!(suppressed_contrib.mark, MOUSE_LOOK, "dedicated sprint overlapping R must not recenter");
+        kb.key(PhysicalKey::Code(KeyCode::KeyR), false);
+        kb.set_keys(keys);
 
         // Scroll Down bound to Use Power (D-Down): holds D-Down for WHEEL_FRAMES ticks and
         // returns true so default D-Right power cycling does NOT double-trigger!

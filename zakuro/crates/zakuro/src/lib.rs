@@ -1423,6 +1423,7 @@ impl ApplicationHandler for App {
                 // the window exists so Windows Gaming Input attaches cleanly to the live HWND.
                 self.gamepads.ensure_initialized();
                 self.gamepads.start_gyro();
+                self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
                 if self.settings.window_mode != WindowMode::Windowed {
                     // Window launched straight into fullscreen/borderless without a prior
                     // windowed configure; force a proper size when later returning to Windowed.
@@ -1494,9 +1495,13 @@ impl ApplicationHandler for App {
                 self.fast_forward_key = false;
                 self.set_mouse_aim(None);
                 self.keyboard.release();
+                self.pad_nav.reset_repeaters();
+                self.sprint.reset();
+                self.gamepads.discard_gyro_delta();
             }
             WindowEvent::Focused(true) => {
                 self.focused = true;
+                self.gamepads.discard_gyro_delta();
                 let away = std::mem::take(&mut self.away);
                 if away.paused {
                     self.paused = false;
@@ -2723,6 +2728,14 @@ impl App {
         let pressed = self.gamepads.poll();
         self.gamepads.refresh_suppressed();
 
+        // Raw HID / gilrs reads bypass OS window focus; silently drain events & discard gyro
+        // while unfocused so controller presses in another app/overlay never navigate our menus.
+        if !self.focused {
+            self.gamepads.discard_gyro_delta();
+            self.pad_nav.reset_repeaters();
+            return;
+        }
+
         // While rebinding a controller button, pause PadNavigator completely so
         // the next button press binds cleanly to the selected slot.
         if self.menus.rebinding_pad.is_some() {
@@ -2827,6 +2840,7 @@ impl App {
                     self.set_mouse_aim(None);
                     self.keyboard.release();
                     self.gamepads.suppress_held_until_released();
+                    self.gamepads.discard_gyro_delta();
                 }
                 pad_nav::PadNavCommand::CloseSettings => {
                     self.menus.options_open = false;
@@ -3430,6 +3444,7 @@ impl App {
         self.sprint.reset();
         self.gamepads.set_buttons(self.settings.pad.clone());
         self.gamepads.set_deadzone(self.settings.pad_deadzone);
+        self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
         self.apply_volume();
         self.apply_layout();
     }
@@ -3975,8 +3990,15 @@ impl App {
 
         // a game waiting on its keyboard waits for the user, not running
         let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
-        let playing =
-            self.game.is_some() && !self.paused && !self.menus.menu_open && !self.menus.settings_open && !typing;
+        let playing = self.game.is_some()
+            && !self.paused
+            && !self.menus.menu_open
+            && !self.menus.settings_open
+            && !self.menus.options_open
+            && !typing;
+        if !playing {
+            self.gamepads.discard_gyro_delta();
+        }
         // Tab or a controller's right trigger, or the right stick's click
         // while ZR has the trigger, whichever no button of the console's is on
         let is_kiu = self.game.as_ref().is_some_and(|game| game.is_kiu);
@@ -4263,7 +4285,7 @@ impl App {
             let sprint_dedicated_on_foot = on_foot && self.settings.sprint_mode.is_dedicated();
             let mut input = match &mut game.replay {
                 Some(replay) => replay.input(game.frame),
-                None if menu_blocks_pad => zakuro_core::services::hid::InputState::default(),
+                None if menu_blocks_pad || !self.focused => zakuro_core::services::hid::InputState::default(),
                 None => self.gamepads.apply_filtered(
                     self.keyboard.state_for(sprint_dedicated_on_foot),
                     suppress_select,
@@ -4285,7 +4307,7 @@ impl App {
                 input.c_stick_x = 0.0;
                 input.c_stick_y = 0.0;
             }
-            let pad_contrib = if is_kiu && !kiu_paused && !menu_blocks_pad && game.replay.is_none() {
+            let pad_contrib = if is_kiu && self.focused && !kiu_paused && !menu_blocks_pad && game.replay.is_none() {
                 self.gamepads.take_kiu_aim_contribution(
                     said,
                     gamepad::PadAimSettings {
@@ -4301,10 +4323,13 @@ impl App {
                     &mut input,
                 )
             } else {
+                // Drain any integrated gyro turns while paused, in menus, or unfocused so
+                // resuming never snaps the camera with accumulated motion.
+                self.gamepads.discard_gyro_delta();
                 None
             };
-            let kb_contrib = if !menu_blocks_pad && game.replay.is_none() {
-                self.keyboard.take_aim_contribution()
+            let kb_contrib = if self.focused && !menu_blocks_pad && game.replay.is_none() {
+                self.keyboard.take_aim_contribution(sprint_dedicated_on_foot)
             } else {
                 None
             };
@@ -4803,6 +4828,7 @@ impl App {
         let now_settings_view = self.menus.settings_open || self.menus.options_open;
         if was_overlay_open && !now_overlay_open {
             self.gamepads.suppress_held_until_released();
+            self.gamepads.discard_gyro_delta();
             if let Some(gui) = &mut self.gui {
                 gui.clear_pad_nav();
             }

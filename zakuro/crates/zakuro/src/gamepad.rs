@@ -23,9 +23,38 @@ fn default_use_hid_gamepad() -> bool {
 }
 
 #[inline]
-fn matches_hid_vid_pid(pad_vid: Option<u16>, pad_pid: Option<u16>, hid: Option<&HidGamepadState>) -> bool {
+fn matches_hid_shadow(
+    pad_vid: Option<u16>,
+    pad_pid: Option<u16>,
+    pad_name: &str,
+    hid: Option<&HidGamepadState>,
+) -> bool {
     let Some(h) = hid else { return false };
-    pad_vid == Some(h.vid) && pad_pid == Some(h.pid)
+    if pad_vid == Some(h.vid) && pad_pid == Some(h.pid) {
+        return true;
+    }
+    let lower = pad_name.to_ascii_lowercase();
+    // Steam Input virtual gamepad wraps the same physical controller already decoded via HID.
+    if lower.contains("steam virtual") {
+        return true;
+    }
+    // Fallback when Windows WGI omits VID/PID (None or 0): match controller family by name so
+    // garbled Switch Pro / DualSense WGI readings cannot overwrite or double-fire native HID.
+    if matches!(pad_vid, None | Some(0)) {
+        match h.vid {
+            0x057E => lower.contains("pro controller") || lower.contains("nintendo") || lower.contains("switch"),
+            0x054C => lower.contains("dualsense") || lower.contains("dualshock") || lower.contains("wireless controller"),
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn is_system_control_device(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("system control") || lower.contains("consumer control")
 }
 
 /// Analog trigger press threshold so digital and analog triggers behave identically.
@@ -230,14 +259,24 @@ impl Gamepads {
     }
 
     /// Initializes `gilrs` once (idempotent). Safe to call right after creating the window.
+    /// Wrapped in `catch_unwind` because `gilrs-core`'s Windows WGI backend can panic on
+    /// `HRESULT E_NOTIMPL` under Wine/Proton or exotic virtual HID drivers; native HID still works.
     pub fn ensure_initialized(&mut self) {
         if self.gilrs_initialized {
             return;
         }
         self.gilrs_initialized = true;
-        self.gilrs = Gilrs::new()
-            .inspect_err(|error| log::warn!("controllers are not available, {error}"))
-            .ok();
+        self.gilrs = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(Gilrs::new)) {
+            Ok(Ok(gilrs)) => Some(gilrs),
+            Ok(Err(error)) => {
+                log::warn!("controllers are not available, {error}");
+                None
+            }
+            Err(_) => {
+                log::warn!("gilrs controller backend panicked during init; continuing with native HID");
+                None
+            }
+        };
     }
 
     /// Returns the active native HID gamepad snapshot when native HID gamepad mode is enabled
@@ -253,16 +292,33 @@ impl Gamepads {
         self.gyro.as_ref().and_then(|g| g.gamepad_state())
     }
 
-    /// True if `pad` is the WGI duplicate of an already-decoded native HID controller
-    /// (prevents double-firing and filters out Windows WGI's garbled Switch Pro `0x30` reading).
-    fn is_shadowed_by_hid(pad: Gamepad<'_>, hid: Option<&HidGamepadState>) -> bool {
-        matches_hid_vid_pid(pad.vendor_id(), pad.product_id(), hid)
+    /// True if `pad` is a connected, non-system-control `gilrs` gamepad that is NOT already
+    /// handled by our native HID decoder (prevents stuck disconnected state & WGI duplicates).
+    fn is_usable_gilrs_pad(pad: Gamepad<'_>, hid: Option<&HidGamepadState>) -> bool {
+        pad.is_connected()
+            && !is_system_control_device(pad.name())
+            && !matches_hid_shadow(pad.vendor_id(), pad.product_id(), pad.name(), hid)
     }
 
     /// Starts the background HID gyro reader for DualSense / DualShock 4 / Switch Pro / Steam Deck.
     pub fn start_gyro(&mut self) {
         if self.gyro.is_none() {
             self.gyro = Some(crate::gyro::GyroReader::start());
+        }
+    }
+
+    /// Informs the background HID reader whether gyro aiming is enabled by the user.
+    pub fn set_gyro_enabled(&self, enabled: bool) {
+        if let Some(gyro) = &self.gyro {
+            gyro.set_enabled(enabled);
+        }
+    }
+
+    /// Discards any gyro rotation integrated while paused, in menus, or unfocused so resuming
+    /// never causes a sudden camera whiplash snap.
+    pub fn discard_gyro_delta(&self) {
+        if let Some(gyro) = &self.gyro {
+            let _ = gyro.take_delta();
         }
     }
 
@@ -308,11 +364,7 @@ impl Gamepads {
         }
         if let Some(gilrs) = &self.gilrs {
             for (_, pad) in gilrs.gamepads() {
-                if !pad.is_connected() || Self::is_shadowed_by_hid(pad, hid.as_ref()) {
-                    continue;
-                }
-                let lower = pad.name().to_ascii_lowercase();
-                if lower.contains("system control") || lower.contains("consumer control") {
+                if !Self::is_usable_gilrs_pad(pad, hid.as_ref()) {
                     continue;
                 }
                 connected.push(pad.name().to_owned());
@@ -349,54 +401,71 @@ impl Gamepads {
         } else {
             self.hid_prev_buttons = HidButtons::default();
         }
-        let Some(gilrs) = &mut self.gilrs else { return pressed };
-        while let Some(event) = gilrs.next_event() {
-            let shadowed = Self::is_shadowed_by_hid(gilrs.gamepad(event.id), hid.as_ref());
-            match event.event {
-                EventType::ButtonPressed(button, _) if !shadowed => {
-                    if button != Button::Unknown {
-                        self.active = true;
-                        if button == Button::LeftTrigger2 {
-                            self.lt_analog_held = true;
-                        } else if button == Button::RightTrigger2 {
-                            self.rt_analog_held = true;
-                        }
-                        if !pressed.contains(&button) {
-                            pressed.push(button);
+        if let Some(gilrs) = &mut self.gilrs {
+            while let Some(event) = gilrs.next_event() {
+                let pad = gilrs.gamepad(event.id);
+                let usable = !is_system_control_device(pad.name())
+                    && !matches_hid_shadow(pad.vendor_id(), pad.product_id(), pad.name(), hid.as_ref());
+                match event.event {
+                    EventType::ButtonPressed(button, _) if usable => {
+                        if button != Button::Unknown {
+                            self.active = true;
+                            if button == Button::LeftTrigger2 {
+                                self.lt_analog_held = true;
+                            } else if button == Button::RightTrigger2 {
+                                self.rt_analog_held = true;
+                            }
+                            if !pressed.contains(&button) {
+                                pressed.push(button);
+                            }
                         }
                     }
-                }
-                EventType::ButtonReleased(button, _) if !shadowed => {
-                    if button == Button::LeftTrigger2 {
+                    EventType::ButtonReleased(button, _) if usable => {
+                        if button == Button::LeftTrigger2 {
+                            self.lt_analog_held = false;
+                        } else if button == Button::RightTrigger2 {
+                            self.rt_analog_held = false;
+                        }
+                    }
+                    EventType::ButtonChanged(button @ (Button::LeftTrigger2 | Button::RightTrigger2), val, _)
+                        if usable =>
+                    {
+                        let held = if button == Button::LeftTrigger2 {
+                            &mut self.lt_analog_held
+                        } else {
+                            &mut self.rt_analog_held
+                        };
+                        if val >= TRIGGER_THRESHOLD && !*held {
+                            *held = true;
+                            self.active = true;
+                            if !pressed.contains(&button) {
+                                pressed.push(button);
+                            }
+                        } else if val < TRIGGER_THRESHOLD * 0.6 {
+                            *held = false;
+                        }
+                    }
+                    EventType::Connected => {
+                        log::info!("controller connected, {}", pad.name());
+                    }
+                    EventType::Disconnected => {
+                        log::info!("controller disconnected");
                         self.lt_analog_held = false;
-                    } else if button == Button::RightTrigger2 {
                         self.rt_analog_held = false;
                     }
+                    _ => {}
                 }
-                EventType::ButtonChanged(button @ (Button::LeftTrigger2 | Button::RightTrigger2), val, _)
-                    if !shadowed =>
-                {
-                    let held = if button == Button::LeftTrigger2 {
-                        &mut self.lt_analog_held
-                    } else {
-                        &mut self.rt_analog_held
-                    };
-                    if val >= TRIGGER_THRESHOLD && !*held {
-                        *held = true;
-                        self.active = true;
-                        if !pressed.contains(&button) {
-                            pressed.push(button);
-                        }
-                    } else if val < TRIGGER_THRESHOLD * 0.6 {
-                        *held = false;
-                    }
-                }
-                EventType::Connected => {
-                    log::info!("controller connected, {}", gilrs.gamepad(event.id).name());
-                }
-                EventType::Disconnected => log::info!("controller disconnected"),
-                _ => {}
             }
+        }
+        let any_connected = hid.is_some()
+            || self
+                .gilrs
+                .as_ref()
+                .is_some_and(|g| g.gamepads().any(|(_, pad)| Self::is_usable_gilrs_pad(pad, hid.as_ref())));
+        if !any_connected {
+            self.active = false;
+            self.lt_analog_held = false;
+            self.rt_analog_held = false;
         }
         pressed
     }
@@ -413,8 +482,15 @@ impl Gamepads {
         self.gilrs.as_ref().is_some_and(|gilrs| {
             gilrs
                 .gamepads()
-                .any(|(_, pad)| !Self::is_shadowed_by_hid(pad, hid.as_ref()) && holding_on(pad, button))
+                .any(|(_, pad)| Self::is_usable_gilrs_pad(pad, hid.as_ref()) && holding_on(pad, button))
         })
+    }
+
+    /// Like [`Self::holding`], but respects post-menu-close `suppress_until_released` so closing
+    /// a menu with B/A/R/Y/L3 never leaks a gameplay action (e.g. ejecting Pit from a vehicle).
+    #[inline]
+    fn holding_gameplay(&self, button: Button) -> bool {
+        button != Button::Unknown && !self.suppress_until_released.contains(&button) && self.holding(button)
     }
 
     /// Reads combined D-pad + Left Stick menu navigation directions `(up, down, left, right)`
@@ -435,11 +511,7 @@ impl Gamepads {
         }
         if let Some(gilrs) = &self.gilrs {
             for (_, pad) in gilrs.gamepads() {
-                if !pad.is_connected() || Self::is_shadowed_by_hid(pad, hid.as_ref()) {
-                    continue;
-                }
-                let lower = pad.name().to_ascii_lowercase();
-                if lower.contains("system control") || lower.contains("consumer control") {
+                if !Self::is_usable_gilrs_pad(pad, hid.as_ref()) {
                     continue;
                 }
                 up |= holding_on(pad, Button::DPadUp)
@@ -476,7 +548,7 @@ impl Gamepads {
                 held.push(bound);
             }
         }
-        for extra in [Button::Select, Button::Mode, self.buttons.sprint] {
+        for extra in [Button::Select, Button::Mode, Button::LeftThumb, self.buttons.sprint] {
             if extra != Button::Unknown && self.holding(extra) && !held.contains(&extra) {
                 held.push(extra);
             }
@@ -487,10 +559,7 @@ impl Gamepads {
     /// Whether the bound controller Sprint / Dodge button is currently held (and not
     /// suppressed after closing a menu).
     pub fn sprint_held(&self) -> bool {
-        let btn = self.buttons.sprint;
-        btn != Button::Unknown
-            && !self.suppress_until_released.contains(&btn)
-            && self.holding(btn)
+        self.holding_gameplay(self.buttons.sprint)
     }
 
     /// Clears suppressed buttons once the player has released them.
@@ -507,48 +576,68 @@ impl Gamepads {
         self.suppress_until_released = still_held;
     }
 
-    /// raw left-stick axes `(x, y)` (up positive) from the first deflected controller.
+    /// raw left-stick axes `(x, y)` (up positive) from the controller with largest deflection.
     pub fn left_stick(&self, deadzone: f32) -> (f32, f32) {
         let hid = self.active_hid_gamepad();
+        let mut best = (0.0f32, 0.0f32);
+        let mut best_mag = deadzone;
         if let Some(h) = &hid {
-            let (x, y) = h.left_stick;
-            if x.hypot(y) > deadzone {
-                return (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0));
+            let (x, y) = (h.left_stick.0.clamp(-1.0, 1.0), h.left_stick.1.clamp(-1.0, 1.0));
+            let mag = x.hypot(y);
+            if mag > best_mag {
+                best = (x, y);
+                best_mag = mag;
             }
         }
-        let Some(gilrs) = &self.gilrs else { return (0.0, 0.0) };
-        for (_, pad) in gilrs.gamepads() {
-            if Self::is_shadowed_by_hid(pad, hid.as_ref()) {
-                continue;
-            }
-            let (x, y) = (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY));
-            if x.hypot(y) > deadzone {
-                return (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0));
+        if let Some(gilrs) = &self.gilrs {
+            for (_, pad) in gilrs.gamepads() {
+                if !Self::is_usable_gilrs_pad(pad, hid.as_ref()) {
+                    continue;
+                }
+                let (x, y) = (
+                    pad.value(Axis::LeftStickX).clamp(-1.0, 1.0),
+                    pad.value(Axis::LeftStickY).clamp(-1.0, 1.0),
+                );
+                let mag = x.hypot(y);
+                if mag > best_mag {
+                    best = (x, y);
+                    best_mag = mag;
+                }
             }
         }
-        (0.0, 0.0)
+        best
     }
 
-    /// raw right-stick axes `(x, y)` (up positive) from the first deflected controller.
+    /// raw right-stick axes `(x, y)` (up positive) from the controller with largest deflection.
     pub fn right_stick(&self, deadzone: f32) -> (f32, f32) {
         let hid = self.active_hid_gamepad();
+        let mut best = (0.0f32, 0.0f32);
+        let mut best_mag = deadzone;
         if let Some(h) = &hid {
-            let (x, y) = h.right_stick;
-            if x.hypot(y) > deadzone {
-                return (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0));
+            let (x, y) = (h.right_stick.0.clamp(-1.0, 1.0), h.right_stick.1.clamp(-1.0, 1.0));
+            let mag = x.hypot(y);
+            if mag > best_mag {
+                best = (x, y);
+                best_mag = mag;
             }
         }
-        let Some(gilrs) = &self.gilrs else { return (0.0, 0.0) };
-        for (_, pad) in gilrs.gamepads() {
-            if Self::is_shadowed_by_hid(pad, hid.as_ref()) {
-                continue;
-            }
-            let (x, y) = (pad.value(Axis::RightStickX), pad.value(Axis::RightStickY));
-            if x.hypot(y) > deadzone {
-                return (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0));
+        if let Some(gilrs) = &self.gilrs {
+            for (_, pad) in gilrs.gamepads() {
+                if !Self::is_usable_gilrs_pad(pad, hid.as_ref()) {
+                    continue;
+                }
+                let (x, y) = (
+                    pad.value(Axis::RightStickX).clamp(-1.0, 1.0),
+                    pad.value(Axis::RightStickY).clamp(-1.0, 1.0),
+                );
+                let mag = x.hypot(y);
+                if mag > best_mag {
+                    best = (x, y);
+                    best_mag = mag;
+                }
             }
         }
-        (0.0, 0.0)
+        best
     }
 
     /// Computes this frame's controller aim contribution (`MLK1`/`MAM1` + right-stick/gyro delta
@@ -618,9 +707,9 @@ impl Gamepads {
             && aim.sprint_mode.is_dedicated()
             && self.buttons.sprint != Button::Unknown;
         let sprint_btn = self.buttons.sprint;
-        let r_now = !(sprint_owns && sprint_btn == self.buttons.r) && self.holding(self.buttons.r);
-        let l3_now = !(sprint_owns && sprint_btn == Button::LeftThumb) && self.holding(Button::LeftThumb);
-        let y_now = !(sprint_owns && sprint_btn == self.buttons.y) && self.holding(self.buttons.y);
+        let r_now = !(sprint_owns && sprint_btn == self.buttons.r) && self.holding_gameplay(self.buttons.r);
+        let l3_now = !(sprint_owns && sprint_btn == Button::LeftThumb) && self.holding_gameplay(Button::LeftThumb);
+        let y_now = !(sprint_owns && sprint_btn == self.buttons.y) && self.holding_gameplay(self.buttons.y);
         input.buttons.remove(PadState::R | PadState::Y);
         if r_now && !self.recenter_held {
             self.recenter_pending = true;
@@ -648,8 +737,8 @@ impl Gamepads {
 
         // Vehicle Special Action (A) and Dismount (B) HUD touch pulses.
         if self.game == kiu_common::GAME_VEHICLE {
-            let a_now = self.holding(self.buttons.a);
-            let b_now = self.holding(self.buttons.b);
+            let a_now = self.holding_gameplay(self.buttons.a);
+            let b_now = self.holding_gameplay(self.buttons.b);
             input.buttons.remove(PadState::A | PadState::B);
             if a_now && !self.vehicle_a_held {
                 self.vehicle_tap = Some((VEHICLE_SPECIAL_TOUCH, VEHICLE_TAP_FRAMES));
@@ -749,6 +838,10 @@ impl Gamepads {
     ) -> InputState {
         let dz = self.deadzone.max(0.05);
         let hid = self.active_hid_gamepad();
+        let mut best_l = (state.circle_x, state.circle_y);
+        let mut best_l_mag = best_l.0.hypot(best_l.1).max(dz);
+        let mut best_r = (state.c_stick_x, state.c_stick_y);
+        let mut best_r_mag = best_r.0.hypot(best_r.1).max(dz);
         if let Some(h) = &hid {
             for (button, bound) in self.buttons.map() {
                 if suppress_select_button && bound == Button::Select {
@@ -767,64 +860,79 @@ impl Gamepads {
                     state.buttons.set(button, true);
                 }
             }
-            let (lx, ly) = h.left_stick;
-            if lx.hypot(ly) > dz {
-                state.circle_x = lx.clamp(-1.0, 1.0);
-                state.circle_y = ly.clamp(-1.0, 1.0);
+            let (lx, ly) = (h.left_stick.0.clamp(-1.0, 1.0), h.left_stick.1.clamp(-1.0, 1.0));
+            let l_mag = lx.hypot(ly);
+            if l_mag > best_l_mag {
+                best_l = (lx, ly);
+                best_l_mag = l_mag;
             }
-            let (rx, ry) = h.right_stick;
-            if rx.hypot(ry) > dz {
-                state.c_stick_x = rx.clamp(-1.0, 1.0);
-                state.c_stick_y = ry.clamp(-1.0, 1.0);
-            }
-        }
-        let Some(gilrs) = &self.gilrs else { return state };
-        for (_, pad) in gilrs.gamepads() {
-            if Self::is_shadowed_by_hid(pad, hid.as_ref()) {
-                continue;
-            }
-            for (button, bound) in self.buttons.map() {
-                if suppress_select_button && bound == Button::Select {
-                    continue;
-                }
-                if suppress_sprint_button
-                    && self.buttons.sprint != Button::Unknown
-                    && bound == self.buttons.sprint
-                {
-                    continue;
-                }
-                if self.suppress_until_released.contains(&bound) {
-                    continue;
-                }
-                if holding_on(pad, bound) {
-                    state.buttons.set(button, true);
-                }
-            }
-            // the d-pad of some controllers is a pair of axes
-            let dpad = [
-                (PadState::RIGHT, pad.value(Axis::DPadX) > 0.5),
-                (PadState::LEFT, pad.value(Axis::DPadX) < -0.5),
-                (PadState::UP, pad.value(Axis::DPadY) > 0.5),
-                (PadState::DOWN, pad.value(Axis::DPadY) < -0.5),
-            ];
-            for (button, held) in dpad {
-                if held {
-                    state.buttons.set(button, true);
-                }
-            }
-            // the left stick is the circle pad and the right one the
-            // C-stick, up positive as the console has it
-            let (x, y) = (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY));
-            if x.hypot(y) > dz {
-                state.circle_x = x.clamp(-1.0, 1.0);
-                state.circle_y = y.clamp(-1.0, 1.0);
-            }
-            let (x, y) = (pad.value(Axis::RightStickX), pad.value(Axis::RightStickY));
-            if x.hypot(y) > dz {
-                state.c_stick_x = x.clamp(-1.0, 1.0);
-                state.c_stick_y = y.clamp(-1.0, 1.0);
+            let (rx, ry) = (h.right_stick.0.clamp(-1.0, 1.0), h.right_stick.1.clamp(-1.0, 1.0));
+            let r_mag = rx.hypot(ry);
+            if r_mag > best_r_mag {
+                best_r = (rx, ry);
+                best_r_mag = r_mag;
             }
         }
+        if let Some(gilrs) = &self.gilrs {
+            for (_, pad) in gilrs.gamepads() {
+                if !Self::is_usable_gilrs_pad(pad, hid.as_ref()) {
+                    continue;
+                }
+                for (button, bound) in self.buttons.map() {
+                    if suppress_select_button && bound == Button::Select {
+                        continue;
+                    }
+                    if suppress_sprint_button
+                        && self.buttons.sprint != Button::Unknown
+                        && bound == self.buttons.sprint
+                    {
+                        continue;
+                    }
+                    if self.suppress_until_released.contains(&bound) {
+                        continue;
+                    }
+                    if holding_on(pad, bound) {
+                        state.buttons.set(button, true);
+                    }
+                }
+                // the d-pad of some controllers is a pair of axes; respect suppression & bindings
+                let dpad = [
+                    (PadState::RIGHT, Button::DPadRight, pad.value(Axis::DPadX) > 0.5),
+                    (PadState::LEFT, Button::DPadLeft, pad.value(Axis::DPadX) < -0.5),
+                    (PadState::UP, Button::DPadUp, pad.value(Axis::DPadY) > 0.5),
+                    (PadState::DOWN, Button::DPadDown, pad.value(Axis::DPadY) < -0.5),
+                ];
+                for (button, dpad_btn, held) in dpad {
+                    if held && !self.suppress_until_released.contains(&dpad_btn) {
+                        state.buttons.set(button, true);
+                    }
+                }
+                // the left stick is the circle pad and the right one the
+                // C-stick, up positive as the console has it
+                let (x, y) = (
+                    pad.value(Axis::LeftStickX).clamp(-1.0, 1.0),
+                    pad.value(Axis::LeftStickY).clamp(-1.0, 1.0),
+                );
+                let l_mag = x.hypot(y);
+                if l_mag > best_l_mag {
+                    best_l = (x, y);
+                    best_l_mag = l_mag;
+                }
+                let (x, y) = (
+                    pad.value(Axis::RightStickX).clamp(-1.0, 1.0),
+                    pad.value(Axis::RightStickY).clamp(-1.0, 1.0),
+                );
+                let r_mag = x.hypot(y);
+                if r_mag > best_r_mag {
+                    best_r = (x, y);
+                    best_r_mag = r_mag;
+                }
+            }
+        }
+        state.circle_x = best_l.0;
+        state.circle_y = best_l.1;
+        state.c_stick_x = best_r.0;
+        state.c_stick_y = best_r.1;
         state
     }
 }
@@ -1015,7 +1123,7 @@ mod tests {
             (1.0, 0.0), // full right on right stick -> +LAND_X_PX_PER_FRAME
             gyro,
         );
-        let kb_contrib = kb.take_aim_contribution();
+        let kb_contrib = kb.take_aim_contribution(false);
 
         assert!(pads.is_active(), "gamepad stays active during hybrid mouse/trackpad play");
         assert!(input.buttons.contains(PadState::L), "PadState::L fire preserved alongside active gamepad");
@@ -1051,7 +1159,7 @@ mod tests {
             (0.0, 1.0), // full up on right stick -> -AIR_PX_PER_FRAME
             GyroDelta::default(),
         );
-        let kb_air = kb.take_aim_contribution();
+        let kb_air = kb.take_aim_contribution(false);
         let merged_air = merge_aim_contributions(kb_air, pad_air);
         write_aim_mailbox(&mut mailbox, &mut untaken, merged_air);
         assert_eq!(mailbox[0], MOUSE_AIM_RECENTER);
@@ -1089,7 +1197,7 @@ mod tests {
         btns.set(Button::RightTrigger2, true); // ZR -> fires L in KIU battle
         btns.set(Button::South, true); // B / Cross
         btns.set(Button::DPadUp, true);
-        let state = HidGamepadState {
+        let mut state = HidGamepadState {
             vid: 0x054C,
             pid: 0x0CE6,
             name: "DualSense Wireless Controller".to_owned(),
@@ -1132,9 +1240,50 @@ mod tests {
         assert!(contrib.dx < 0.0, "right_stick.x < 0 aims left");
         assert!(contrib.dy < 0.0, "right_stick.y > 0 (up) pitches camera up (negative screen dy)");
 
-        // WGI shadowing matches exact VID/PID and leaves Xbox controllers untouched.
-        assert!(matches_hid_vid_pid(Some(0x054C), Some(0x0CE6), Some(&state)));
-        assert!(!matches_hid_vid_pid(Some(0x045E), Some(0x02EA), Some(&state)));
+        // WGI duplicate shadowing matches exact (vid, pid), Steam Virtual Gamepad, and missing-VID
+        // family names, while leaving genuine second Xbox controllers untouched.
+        assert!(matches_hid_shadow(Some(0x054C), Some(0x0CE6), "DualSense", Some(&state)));
+        assert!(matches_hid_shadow(None, None, "Wireless Controller", Some(&state)));
+        assert!(matches_hid_shadow(Some(0x045E), Some(0x028E), "Steam Virtual Gamepad", Some(&state)));
+        assert!(!matches_hid_shadow(Some(0x045E), Some(0x02EA), "Xbox Wireless Controller", Some(&state)));
+
+        // Closing Pause with B held while in a KIU vehicle must NOT eject Pit until B is released.
+        let mut b_held = HidButtons::default();
+        b_held.set(Button::South, true); // default PadButtons::b = Button::South
+        state.buttons = b_held;
+        pads.test_hid_state = Some(state.clone());
+        pads.suppress_held_until_released();
+        let mut veh_input = InputState::default();
+        let _ = pads.take_kiu_aim_contribution_with(
+            kiu_common::GAME_VEHICLE,
+            PadAimSettings::default(),
+            &mut veh_input,
+            (0.0, 0.0),
+            (0.0, 0.0),
+            GyroDelta::default(),
+        );
+        assert!(veh_input.touch.is_none(), "suppressed B from closing Pause must not eject Pit from vehicle");
+        // Once released and pressed intentionally in gameplay, dismount touch fires cleanly.
+        state.buttons = HidButtons::default();
+        pads.test_hid_state = Some(state.clone());
+        pads.refresh_suppressed();
+        state.buttons = b_held;
+        pads.test_hid_state = Some(state);
+        let mut veh_input2 = InputState::default();
+        let _ = pads.take_kiu_aim_contribution_with(
+            kiu_common::GAME_VEHICLE,
+            PadAimSettings::default(),
+            &mut veh_input2,
+            (0.0, 0.0),
+            (0.0, 0.0),
+            GyroDelta::default(),
+        );
+        assert_eq!(veh_input2.touch, Some(VEHICLE_DISMOUNT_TOUCH));
+
+        // Disconnecting all controllers clears `active` so KBM auto-mouse-aim resumes cleanly.
+        pads.test_hid_state = None;
+        let _ = pads.poll();
+        assert!(!pads.is_active(), "disconnecting last controller must clear active flag");
     }
 
     #[cfg(target_os = "linux")]
