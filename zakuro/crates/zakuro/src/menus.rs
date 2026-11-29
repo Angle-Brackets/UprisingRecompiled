@@ -11,7 +11,7 @@ use zakuro_core::services::keyboard::Request;
 use crate::library::{Library, ICON_SIZE};
 use crate::recompile::{Job, Stage};
 use crate::gamepad::button_name;
-use crate::settings::{CameraSource, Filter, Keys, Language, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape};
+use crate::settings::{CameraSource, Filter, FpsLimit, Keys, Language, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape};
 
 /// what the user asked for.
 #[derive(Debug, Clone, PartialEq)]
@@ -1336,13 +1336,22 @@ impl Menus {
                             }
                         });
                 });
+                egui::ComboBox::from_label("FPS limit")
+                    .selected_text(settings.fps_limit.name())
+                    .show_ui(ui, |ui| {
+                        for limit in FpsLimit::ALL {
+                            ui.selectable_value(&mut settings.fps_limit, limit, limit.name());
+                        }
+                    })
+                    .response
+                    .on_hover_text("Target display frame rate. Emulation stays at 1x speed; above 60 FPS, Frame interpolation renders smooth intermediate 3D frames.");
                 ui.checkbox(&mut settings.vsync, "VSync")
-                    .on_hover_text("Waits for the display refresh. Uncheck for minimum input lag on high-refresh monitors.");
+                    .on_hover_text("Waits for the display refresh. Uncheck for minimum input lag or uncapped FPS above monitor refresh.");
                 ui.add_enabled(settings.hardware_rasterizer, egui::Checkbox::new(&mut settings.texture_packs, "Texture packs"))
                     .on_hover_text("Draw a game's texture pack, made for Citra or Azahar, put in the textures folder of the game's mods folder.");
-                let interpolates = settings.hardware_rasterizer && settings.renderer == Renderer::Vulkan;
+                let interpolates = settings.hardware_rasterizer && settings.renderer == Renderer::Vulkan && settings.fps_limit != FpsLimit::Fps30;
                 ui.add_enabled(interpolates, egui::Checkbox::new(&mut settings.frame_interpolation, "Frame interpolation"))
-                    .on_hover_text("A game at 30 frames a second gets a picture drawn in between each two of its own, with everything halfway between where it was in both, so it moves at 60. The screens show a 60th of a second late. It takes the 3D drawn on the GPU and the Vulkan presenter.");
+                    .on_hover_text("Interpolates 3D motion between 30 fps frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). Requires GPU + Vulkan.");
                 ui.add(egui::Slider::new(&mut settings.scale, 1..=9).text("Window scale"));
                 egui::ComboBox::from_label("Screens").selected_text(settings.layout.name()).show_ui(ui, |ui| {
                     for layout in Screens::ALL {

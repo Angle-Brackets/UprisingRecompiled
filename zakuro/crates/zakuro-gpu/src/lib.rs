@@ -820,6 +820,7 @@ impl Gpu {
         let on = on && self.shows_directly();
         if !on {
             self.set_twins(false);
+            self.set_interpolation_replay(false);
         }
         self.interpolation = on.then(Default::default);
         on
@@ -963,6 +964,69 @@ impl Gpu {
             match hardware.between_image(screen) {
                 Ok(image) => return image,
                 Err(error) => log::error!("the GPU could not show a picture in between, {error}"),
+            }
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = screen;
+        None
+    }
+
+    /// enables or disables arbitrary-t (> 60 FPS) twin replay interpolation.
+    pub fn set_interpolation_replay(&mut self, on: bool) {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.set_replay_mode(on && self.interpolation.is_some());
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = on;
+    }
+
+    /// whether arbitrary-t (> 60 FPS) twin replay interpolation is active.
+    pub fn interpolation_replay(&self) -> bool {
+        self.interpolation.is_some() && self.resources.replay_mode()
+    }
+
+    /// promotes the just-completed 30 Hz frame's twin replay tape to active.
+    pub fn commit_replay_frame(&mut self) -> bool {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            return hardware.commit_replay_frame();
+        }
+        false
+    }
+
+    /// discards any active/building replay tape (across scene cuts or menus).
+    pub fn discard_replay_frame(&mut self) {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.discard_replay_frame();
+        }
+    }
+
+    /// renders the active 30 Hz frame's replay tape at interpolation fraction `t` (`0.0..=1.0`).
+    pub fn replay_between(&mut self, t: f32) -> bool {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            match hardware.replay_between(t) {
+                Ok(ok) => return ok,
+                Err(error) => {
+                    log::error!("the GPU could not replay an interpolated frame, {error}");
+                    hardware.discard_replay_frame();
+                }
+            }
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = t;
+        false
+    }
+
+    /// returns the upright GPU screen produced by the latest `replay_between` call.
+    pub fn replay_image(&mut self, screen: ScreenRef) -> Option<GpuScreen> {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            match hardware.replay_image(screen) {
+                Ok(image) => return image,
+                Err(error) => log::error!("the GPU could not fetch a replayed frame, {error}"),
             }
         }
         #[cfg(not(feature = "vulkan"))]
@@ -1394,6 +1458,27 @@ impl Gpu {
         // frame interpolation draws it again in between, where it moved
         let geometry = self.internal[REG_GEOSTAGE_CONFIG] & 0x3 == 2;
         let twins = self.resources.twins();
+        if self.resources.replay_mode() {
+            let delta = match self.interpolation.as_mut() {
+                Some(interpolation) => interpolation.draw_delta(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), twins),
+                None => None,
+            };
+            self.resources.set_replay_delta(delta);
+            self.resources.set_pass(raster::Pass::Real);
+            let vertices = raster::draw(
+                &self.internal,
+                &self.vertex_shader,
+                &self.geometry_shader,
+                &self.fixed_attributes,
+                memory,
+                &mut self.resources,
+                indexed,
+                false,
+            );
+            self.resources.set_replay_delta(None);
+            self.vertices_drawn += vertices as u64;
+            return;
+        }
         let between = match self.interpolation.as_mut() {
             Some(interpolation) => interpolation.draw(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), twins),
             None => None,

@@ -213,6 +213,12 @@ struct Pacing {
     /// the screens show the pictures in between at this refresh, and the
     /// title's own at the next.
     between: bool,
+    /// arbitrary-t replay tape is committed and ready for > 60 FPS presents.
+    replay_ready: bool,
+    /// incremented every time a new smooth 30 Hz replay tape commits.
+    replay_epoch: u64,
+    /// true for the duration of a present after `prepare_replay(t)` succeeded.
+    replay_showing: bool,
     /// the refreshes that showed pictures in between so far.
     shown: u64,
 }
@@ -937,6 +943,7 @@ impl System {
     /// a refresh each. a title at the full rate, or slower, shows its own
     /// at once, and draws nothing in between.
     fn pace(&mut self) {
+        let replay = self.gpu.interpolation_replay();
         let pacing = &mut self.pacing;
         pacing.refreshes += 1;
         pacing.between = false;
@@ -946,6 +953,8 @@ impl System {
             if pacing.refreshes - pacing.new_at > 2 {
                 // the title slowed down or stopped, the pictures in between
                 // of its next frame would be shown too late
+                pacing.replay_ready = false;
+                pacing.replay_showing = false;
                 self.gpu.set_twins(false);
             }
             return;
@@ -955,15 +964,35 @@ impl System {
         pacing.new_at = pacing.refreshes;
         pacing.last = top;
         let matches = self.gpu.frame_done();
-        let pacing = &mut self.pacing;
-        pacing.matches = matches;
-        pacing.between = gap == 2 && matches.is_some_and(|matches| matches.smooth());
-        pacing.shown += pacing.between as u64;
-        // the next frame is drawn in between too while the title keeps to
-        // every other refresh, or right after a single [3, 1] catch-up so the
-        // normal gap == 2 frame after it is not left without twins.
+        let smooth = gap == 2 && matches.is_some_and(|matches| matches.smooth());
         let keep_twins = gap == 2 || (gap == 1 && prev_gap == 3);
-        self.gpu.set_twins(keep_twins);
+        if replay {
+            let committed = smooth && self.gpu.commit_replay_frame();
+            if !committed {
+                self.gpu.discard_replay_frame();
+            }
+            let pacing = &mut self.pacing;
+            pacing.matches = matches;
+            pacing.replay_ready = committed;
+            if committed {
+                pacing.replay_epoch = pacing.replay_epoch.wrapping_add(1);
+                pacing.shown += 1;
+            } else {
+                pacing.replay_showing = false;
+            }
+            self.gpu.set_twins(keep_twins);
+        } else {
+            let pacing = &mut self.pacing;
+            pacing.matches = matches;
+            pacing.replay_ready = false;
+            pacing.replay_showing = false;
+            pacing.between = smooth;
+            pacing.shown += pacing.between as u64;
+            // the next frame is drawn in between too while the title keeps to
+            // every other refresh, or right after a single [3, 1] catch-up so the
+            // normal gap == 2 frame after it is not left without twins.
+            self.gpu.set_twins(keep_twins);
+        }
     }
 
     /// draws a picture in between each two of the title's own from now on,
@@ -974,6 +1003,38 @@ impl System {
         let on = self.gpu.set_interpolation(on);
         self.gpu.set_interpolating(self.gpu.interpolates());
         on
+    }
+
+    /// enables or disables arbitrary-t (> 60 FPS) twin replay interpolation.
+    pub fn set_interpolation_replay(&mut self, on: bool) {
+        if self.gpu.interpolation_replay() != (on && self.gpu.interpolates()) {
+            self.pacing.replay_ready = false;
+            self.pacing.replay_showing = false;
+            self.gpu.set_interpolation_replay(on);
+        }
+    }
+
+    /// whether an arbitrary-t interpolated replay frame is ready to render.
+    pub fn replay_ready(&self) -> bool {
+        self.pacing.replay_ready
+    }
+
+    /// monotonically incremented each time a new smooth 30 Hz replay tape commits.
+    pub fn replay_epoch(&self) -> u64 {
+        self.pacing.replay_epoch
+    }
+
+    /// renders the active 30 Hz frame's replay tape at fraction `t` (`0.0..=1.0`)
+    /// so the subsequent `gpu_screen` / `gpu_right_eye` calls return it.
+    pub fn prepare_replay(&mut self, t: f32) -> bool {
+        let ok = self.pacing.replay_ready && self.gpu.replay_between(t);
+        self.pacing.replay_showing = ok;
+        ok
+    }
+
+    /// ensures subsequent `gpu_screen` calls use normal non-replayed frames.
+    pub fn clear_replay_showing(&mut self) {
+        self.pacing.replay_showing = false;
     }
 
     /// resets frame interpolation pacing and draw-matching state across a scene
@@ -1305,6 +1366,11 @@ impl System {
             return None;
         }
         let now = self.screen_ref(screen, right)?;
+        if self.pacing.replay_showing {
+            if let Some(replayed) = self.gpu.replay_image(now) {
+                return Some(replayed);
+            }
+        }
         // frame interpolation's picture in between, where the screen has one
         if self.pacing.between {
             if let Some(between) = self.gpu.between_image(now) {

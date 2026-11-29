@@ -17,6 +17,70 @@ pub enum Renderer {
     OpenGl,
 }
 
+/// Target frame rate cap for the desktop presenter.
+/// Guest emulation always runs at 1x console speed (~59.83 Hz VBlank, audio synced);
+/// above 60 FPS with Frame Interpolation + Vulkan GPU enabled, smooth intermediate
+/// 3D frames are rendered on the fly at each present timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FpsLimit {
+    Fps30,
+    #[default]
+    Fps60,
+    Fps90,
+    Fps120,
+    Fps144,
+    Fps165,
+    Fps240,
+    Uncapped,
+}
+
+impl FpsLimit {
+    pub const ALL: [FpsLimit; 8] = [
+        FpsLimit::Fps30,
+        FpsLimit::Fps60,
+        FpsLimit::Fps90,
+        FpsLimit::Fps120,
+        FpsLimit::Fps144,
+        FpsLimit::Fps165,
+        FpsLimit::Fps240,
+        FpsLimit::Uncapped,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FpsLimit::Fps30 => "30 FPS",
+            FpsLimit::Fps60 => "60 FPS",
+            FpsLimit::Fps90 => "90 FPS",
+            FpsLimit::Fps120 => "120 FPS",
+            FpsLimit::Fps144 => "144 FPS",
+            FpsLimit::Fps165 => "165 FPS",
+            FpsLimit::Fps240 => "240 FPS",
+            FpsLimit::Uncapped => "Uncapped",
+        }
+    }
+
+    /// Target frame rate in Hz, or `None` when uncapped.
+    pub fn hz(self) -> Option<u32> {
+        match self {
+            FpsLimit::Fps30 => Some(30),
+            FpsLimit::Fps60 => Some(60),
+            FpsLimit::Fps90 => Some(90),
+            FpsLimit::Fps120 => Some(120),
+            FpsLimit::Fps144 => Some(144),
+            FpsLimit::Fps165 => Some(165),
+            FpsLimit::Fps240 => Some(240),
+            FpsLimit::Uncapped => None,
+        }
+    }
+
+    /// Whether this cap exceeds the 3DS's native 60 Hz VBlank rate and should
+    /// use arbitrary-t replay interpolation when Frame Interpolation is enabled.
+    pub fn is_high_fps(self) -> bool {
+        !matches!(self, FpsLimit::Fps30 | FpsLimit::Fps60)
+    }
+}
+
 /// how the screens are arranged in the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -549,6 +613,9 @@ pub struct Settings {
     pub anisotropy: u32,
     /// wait for display vertical sync (FIFO / Mailbox) or unlock immediately.
     pub vsync: bool,
+    /// target display frame rate cap (30, 60, 90, 120, 144, 165, 240, or Uncapped).
+    #[serde(deserialize_with = "or_default")]
+    pub fps_limit: FpsLimit,
     /// draw the texture packs put in games' mods folders.
     pub texture_packs: bool,
     /// draw a picture in between each two of a game at 30 frames a second.
@@ -649,6 +716,7 @@ impl Default for Settings {
             resolution: 3,
             anisotropy: 16,
             vsync: true,
+            fps_limit: FpsLimit::Fps60,
             texture_packs: true,
             frame_interpolation: false,
             recompiled: true,
@@ -829,5 +897,18 @@ mod tests {
         let text = toml::to_string_pretty(&settings).unwrap();
         let loaded: Settings = toml::from_str(&text).unwrap();
         assert_eq!(loaded.rom_path, Some(PathBuf::from("/roms/kiu_usa.cci")));
+    }
+
+    #[test]
+    fn fps_limit_roundtrips_and_falls_back_on_unknown() {
+        for limit in FpsLimit::ALL {
+            let settings = Settings { fps_limit: limit, ..Settings::default() };
+            let text = toml::to_string_pretty(&settings).unwrap();
+            let loaded: Settings = toml::from_str(&text).unwrap();
+            assert_eq!(loaded.fps_limit, limit);
+            assert_eq!(limit.hz().is_none(), limit == FpsLimit::Uncapped);
+        }
+        let unknown: Settings = toml::from_str("fps_limit = \"fps999\"\n").unwrap();
+        assert_eq!(unknown.fps_limit, FpsLimit::Fps60);
     }
 }

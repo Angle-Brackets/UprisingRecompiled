@@ -9,7 +9,7 @@ use crate::menus::{
     CONTROLS_HINT_ENABLED, INK, PAPER, PAPER_LINE, PAPER_SHADOW, RED,
 };
 use crate::settings::{
-    ButtonLabels, CameraSource, Filter, Keys, Language, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape,
+    ButtonLabels, CameraSource, Filter, FpsLimit, Keys, Language, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape,
 };
 
 /// Parchment inner margin around the unified settings page.
@@ -244,11 +244,22 @@ fn tab_graphics(ui: &mut Ui, settings: &mut Settings) {
                 })
                 .response
             });
-            let interpolates = gpu && settings.renderer == Renderer::Vulkan;
-            row(ui, "Smoother motion (60 fps)", "Draws an interpolated frame between each pair of 30 fps frames (requires GPU + Vulkan).", |ui| {
+            row(ui, "FPS limit", "Target frame rate. Game speed & audio stay 1x; above 60 FPS, Frame interpolation renders smooth intermediate 3D frames (disable VSync to exceed monitor Hz).", |ui| {
+                egui::ComboBox::from_id_salt("kiu_fps_limit")
+                    .width(cw)
+                    .selected_text(settings.fps_limit.name())
+                    .show_ui(ui, |ui| {
+                        for limit in FpsLimit::ALL {
+                            ui.selectable_value(&mut settings.fps_limit, limit, limit.name());
+                        }
+                    })
+                    .response
+            });
+            let interpolates = gpu && settings.renderer == Renderer::Vulkan && settings.fps_limit != FpsLimit::Fps30;
+            row(ui, "Frame interpolation", "Interpolates 3D motion between Kid Icarus's 30 fps frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). Requires GPU + Vulkan.", |ui| {
                 ui.add_enabled(interpolates, egui::Checkbox::without_text(&mut settings.frame_interpolation))
             });
-            row(ui, "VSync", "Syncs frames to display refresh. Disable for lowest mouse-aim latency on high-Hz monitors.", |ui| {
+            row(ui, "VSync", "Syncs frames to display refresh. Disable for lowest mouse-aim latency or uncapped FPS above your monitor's refresh rate.", |ui| {
                 ui.checkbox(&mut settings.vsync, "")
             });
             row(ui, "Texture packs", "Load custom texture packs placed in the game's mods/textures folder.", |ui| {

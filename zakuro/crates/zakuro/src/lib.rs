@@ -42,7 +42,7 @@ use library::Library;
 use menus::{Action, Menus};
 use present::Backend;
 use recompile::{Job, Stage, Toolchain};
-use settings::{CameraSource, Renderer, Screens, Settings};
+use settings::{CameraSource, FpsLimit, Renderer, Screens, Settings};
 
 pub use zakuro_core::recompiled::Linked;
 
@@ -165,8 +165,12 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         last_title_update: Instant::now(),
         last_emulated: None,
         next_frame: Instant::now(),
+        next_present: Instant::now(),
         skipped: 0,
         shown: 0,
+        shown_fps: 0.0,
+        replay_epoch: 0,
+        replay_start: Instant::now(),
         spent: Spent::default(),
         paused: false,
         away: Away::default(),
@@ -862,10 +866,18 @@ struct App {
     /// after another, so that a slow one is made up by those after it and
     /// the sound, made as the console runs, keeps up.
     next_frame: Instant,
+    /// when the next presented frame is due when `fps_limit` differs from 60 FPS.
+    next_present: Instant,
     /// frames in a row not shown while catching up.
     skipped: u32,
     /// frames shown since the title was last updated.
     shown: u32,
+    /// most recently measured display presentation rate (FPS) for the FPS overlay.
+    shown_fps: f32,
+    /// last observed arbitrary-t replay tape epoch from `System::replay_epoch()`.
+    replay_epoch: u64,
+    /// wall-clock instant when the active 30 Hz replay tape committed (`t = 0.0`).
+    replay_start: Instant,
     /// how long emulating and showing frames took since the title was last
     /// updated, for the frame rate's log.
     spent: Spent,
@@ -1052,6 +1064,45 @@ const FRAME_TIME: Duration =
 const CATCH_UP_LIMIT: Duration = Duration::from_millis(200);
 /// frames that may go unshown in a row while catching up.
 const MAX_SKIPPED: u32 = 4;
+
+/// Target interval between presented frames for a given `FpsLimit`, or `None`
+/// when running uncapped during gameplay.
+fn present_interval_for(limit: FpsLimit, playing: bool) -> Option<Duration> {
+    match limit {
+        FpsLimit::Fps30 => Some(FRAME_TIME * 2),
+        FpsLimit::Fps60 => Some(FRAME_TIME),
+        FpsLimit::Uncapped => {
+            if playing {
+                None
+            } else {
+                // Keep menus and setup responsive at 120 Hz without pinning CPU at 100% while idle.
+                Some(Duration::from_nanos(1_000_000_000 / 120))
+            }
+        }
+        other => other.hz().map(|hz| Duration::from_nanos(1_000_000_000 / hz as u64)),
+    }
+}
+
+/// Sleeps until `deadline`, using a hybrid coarse-sleep + short spin tail at
+/// high frame rates (> 60 FPS) so OS timer jitter does not cap 144/240 FPS short.
+fn sleep_until_precise(deadline: Instant, high_fps: bool) {
+    let now = Instant::now();
+    if now >= deadline {
+        return;
+    }
+    let remaining = deadline - now;
+    if high_fps {
+        const SPIN_HEADROOM: Duration = Duration::from_micros(1200);
+        if remaining > SPIN_HEADROOM {
+            std::thread::sleep(remaining - SPIN_HEADROOM);
+        }
+        while Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+    } else {
+        std::thread::sleep(remaining);
+    }
+}
 
 /// the window's rectangles no screen covers, beside, above and below each
 /// screen as far as the next screen or the window's edge, in window pixels, as
@@ -2069,7 +2120,16 @@ impl App {
             // Keep frame interpolation off in KIU menus; emulate() enables it automatically
             // during active TopOnly battles so 16:9 merged hubs never flicker.
             game.system.set_interpolation(false);
+        } else if !game.is_kiu {
+            let want_interp = self.settings.frame_interpolation && self.settings.fps_limit != FpsLimit::Fps30;
+            if game.system.gpu.interpolates() != want_interp {
+                game.system.set_interpolation(want_interp);
+            }
+            game.system.set_interpolation_replay(want_interp && self.settings.fps_limit.is_high_fps());
         }
+        self.replay_epoch = game.system.replay_epoch();
+        self.replay_start = Instant::now();
+        self.next_present = Instant::now();
         game.replay = replay;
         if let Some(record) = record {
             match zakuro_core::replay::Recorder::create(&record, clock) {
@@ -2430,21 +2490,30 @@ impl App {
         let wanted_res = self.settings.resolution.clamp(1, zakuro_gpu::MAX_SCALE);
         let cli_res_pinned = self.options.resolution.is_some();
         let slider = self.settings.slider_3d();
-        let interp = self.settings.frame_interpolation;
+        let interp = self.settings.frame_interpolation && self.settings.fps_limit != FpsLimit::Fps30;
+        let want_replay = interp && self.settings.fps_limit.is_high_fps();
         if let Some(game) = &mut self.game {
             if !cli_res_pinned && game.system.gpu.scale() != wanted_res {
                 let actual = game.system.set_resolution(wanted_res);
                 log::info!("internal resolution -> {actual}x");
             }
-            if !game.is_kiu && game.system.gpu.interpolates() != interp {
-                let on = game.system.set_interpolation(interp);
-                log::info!("frame interpolation {}", if on { "on" } else { "off" });
+            if !game.is_kiu {
+                if game.system.gpu.interpolates() != interp {
+                    let on = game.system.set_interpolation(interp);
+                    log::info!("frame interpolation {}", if on { "on" } else { "off" });
+                }
+                game.system.set_interpolation_replay(want_replay);
+            } else if !interp && game.system.gpu.interpolates() {
+                game.system.set_interpolation(false);
+            } else if game.system.gpu.interpolates() {
+                game.system.set_interpolation_replay(want_replay);
             }
             // games read the 3D slider every frame
             if game.system.config.slider_3d != slider {
                 game.system.set_slider_3d(slider);
             }
         }
+        self.next_present = Instant::now();
         self.sync_gpu_flags();
         self.apply_camera();
         self.keyboard.set_keys(self.settings.keys.clone());
@@ -2944,43 +3013,92 @@ impl App {
                 self.next_frame = Instant::now();
             }
         }
-        if playing {
-            let start = Instant::now();
-            self.emulate();
-            self.spent.emulating.add(start.elapsed());
-        } else {
-            // a pause is no hitch, the next frame's spacing starts afresh
-            self.last_emulated = None;
-            if let Some(audio) = &self.audio {
-                // the sound stops with the game, which is not falling behind
-                audio.hold();
-            }
-        }
+        let fps_limit = self.settings.fps_limit;
+        let coupled_60 = !fast && fps_limit == FpsLimit::Fps60;
 
-        self.next_frame += FRAME_TIME;
-        if fast {
-            // nothing to wait for
-            self.next_frame = Instant::now();
-        }
-        // behind the schedule, showing the frame would wait on the display,
-        // so it goes unshown, a few at most. a presenter that does not wait,
-        // in mailbox mode, shows them all, a game that could not keep up
-        // showed a fifth of its frames. fast forward shows them at the
-        // console's frame rate, waiting on the display for no more
-        let behind = Instant::now() > self.next_frame;
-        let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
-        let unshown = if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
-        if unshown {
-            self.skipped += 1;
+        if fast || coupled_60 {
+            if playing {
+                let start = Instant::now();
+                self.emulate();
+                self.spent.emulating.add(start.elapsed());
+            } else {
+                // a pause is no hitch, the next frame's spacing starts afresh
+                self.last_emulated = None;
+                if let Some(audio) = &self.audio {
+                    // the sound stops with the game, which is not falling behind
+                    audio.hold();
+                }
+            }
+
+            self.next_frame += FRAME_TIME;
+            if fast {
+                // nothing to wait for
+                self.next_frame = Instant::now();
+            }
+            // behind the schedule, showing the frame would wait on the display,
+            // so it goes unshown, a few at most. a presenter that does not wait,
+            // in mailbox mode, shows them all, a game that could not keep up
+            // showed a fifth of its frames. fast forward shows them at the
+            // console's frame rate, waiting on the display for no more
+            let behind = Instant::now() > self.next_frame;
+            let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
+            let unshown = if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
+            if unshown {
+                self.skipped += 1;
+            } else {
+                self.skipped = 0;
+                let start = Instant::now();
+                self.present(event_loop, false);
+                // the next one a frame later, or right away after falling
+                // behind, at the console's rate on average
+                self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
+                self.spent.showing.add(start.elapsed());
+                self.shown += 1;
+            }
         } else {
-            self.skipped = 0;
-            let start = Instant::now();
-            self.present(event_loop);
-            // the next one a frame later, or right away after falling
-            // behind, at the console's rate on average
-            self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
-            self.spent.showing.add(start.elapsed());
-            self.shown += 1;
+            // Decoupled emulation (locked to 1x 3DS VBlank rate ~59.83 Hz) and presentation
+            // (30, 90, 120, 144, 165, 240 FPS, or Uncapped).
+            if playing {
+                if Instant::now() >= self.next_frame {
+                    let start = Instant::now();
+                    self.emulate();
+                    self.spent.emulating.add(start.elapsed());
+                    self.next_frame += FRAME_TIME;
+                    if let Some(game) = &self.game {
+                        let epoch = game.system.replay_epoch();
+                        if epoch != self.replay_epoch {
+                            self.replay_epoch = epoch;
+                            self.replay_start = Instant::now();
+                        }
+                    }
+                }
+            } else {
+                self.last_emulated = None;
+                self.next_frame = Instant::now();
+                if let Some(audio) = &self.audio {
+                    audio.hold();
+                }
+            }
+
+            let interval = present_interval_for(fps_limit, playing);
+            let now = Instant::now();
+            let present_due = interval.is_none_or(|_| now >= self.next_present);
+            let behind = playing && now > self.next_frame;
+            let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
+            if present_due {
+                if skips_showing(playing, behind, waits, self.skipped) {
+                    self.skipped += 1;
+                } else {
+                    self.skipped = 0;
+                    let start = Instant::now();
+                    self.present(event_loop, playing && fps_limit.is_high_fps());
+                    if let Some(iv) = interval {
+                        self.next_present = (self.next_present + iv).max(Instant::now() - iv);
+                    }
+                    self.spent.showing.add(start.elapsed());
+                    self.shown += 1;
+                }
+            }
         }
 
         if !self.stop {
@@ -2998,6 +3116,7 @@ impl App {
 
         if self.last_title_update.elapsed() >= Duration::from_millis(500) {
             let shown = self.shown as f32 / self.last_title_update.elapsed().as_secs_f32();
+            self.shown_fps = shown;
             self.shown = 0;
             self.last_title_update = Instant::now();
             if let Some(game) = &self.game {
@@ -3027,9 +3146,16 @@ impl App {
             }
         }
 
-        let now = Instant::now();
-        if now < self.next_frame {
-            std::thread::sleep(self.next_frame - now);
+        if !fast {
+            if coupled_60 {
+                let now = Instant::now();
+                if now < self.next_frame {
+                    std::thread::sleep(self.next_frame - now);
+                }
+            } else if let Some(_) = present_interval_for(fps_limit, playing) {
+                let wake = if playing { self.next_frame.min(self.next_present) } else { self.next_present };
+                sleep_until_precise(wake, fps_limit.is_high_fps());
+            }
         }
     }
 
@@ -3216,6 +3342,7 @@ impl App {
                     }
                 }
                 let want_smooth = self.settings.frame_interpolation
+                    && self.settings.fps_limit != FpsLimit::Fps30
                     && pre.res_battle
                     && game.kiu.out_of_play <= 2
                     && !post.on_pause
@@ -3223,6 +3350,7 @@ impl App {
                 if game.system.gpu.interpolates() != want_smooth {
                     game.system.set_interpolation(want_smooth);
                 }
+                game.system.set_interpolation_replay(want_smooth && self.settings.fps_limit.is_high_fps());
             }
             game.count_frame();
             let sound = game.system.take_audio();
@@ -3456,7 +3584,8 @@ impl App {
         let screens = self.screens();
         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
         let show_fps = self.settings.show_fps;
-        let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
+        let display_fps = if self.shown_fps > 0.0 { self.shown_fps } else { self.game.as_ref().map_or(0.0, |g| g.fps) };
+        let game = self.game.as_ref().map(|game| (game.name.clone(), display_fps, game.system.recompiled.is_some()));
         let fast = self.fast_forwarding;
         let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
         let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
@@ -3561,17 +3690,27 @@ impl App {
         overlay
     }
 
-    fn present(&mut self, event_loop: &ActiveEventLoop) {
+    fn present(&mut self, event_loop: &ActiveEventLoop, high_fps_replay: bool) {
         let overlay = self.interface(event_loop);
         let blank = |screen: Screen| ((std::sync::Arc::new(Vec::new()), screen.width(), screen.height()), None);
         // the right eye's picture only while the 3D shows
         let stereo = self.settings.stereo != settings::Stereo3d::Off;
+        let replay_start = self.replay_start;
         let (top, bottom, right) = match &mut self.game {
-            Some(game) => (
-                shown(&mut game.system, Screen::Top),
-                shown(&mut game.system, Screen::Bottom),
-                stereo.then(|| shown_right(&mut game.system)).flatten(),
-            ),
+            Some(game) => {
+                if high_fps_replay && game.system.replay_ready() {
+                    let span = (FRAME_TIME * 2).as_secs_f32();
+                    let t = (Instant::now().saturating_duration_since(replay_start).as_secs_f32() / span).clamp(0.0, 1.0);
+                    game.system.prepare_replay(t);
+                } else {
+                    game.system.clear_replay_showing();
+                }
+                (
+                    shown(&mut game.system, Screen::Top),
+                    shown(&mut game.system, Screen::Bottom),
+                    stereo.then(|| shown_right(&mut game.system)).flatten(),
+                )
+            }
             None => (blank(Screen::Top), blank(Screen::Bottom), None),
         };
         let right = right.unwrap_or_else(|| blank(Screen::Top));

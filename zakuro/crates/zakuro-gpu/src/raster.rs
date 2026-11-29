@@ -6336,6 +6336,25 @@ impl Resources {
         }
         false
     }
+
+    /// whether arbitrary-t (> 60 FPS) twin replay mode is active.
+    pub(crate) fn replay_mode(&self) -> bool {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.hardware.as_ref() {
+            return hardware.replay_mode();
+        }
+        false
+    }
+
+    /// attaches the sparse uniform interpolation delta for the next draw in replay mode.
+    pub(crate) fn set_replay_delta(&mut self, delta: Option<crate::interpolation::UniformDelta>) {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.hardware.as_mut() {
+            hardware.pending_delta = delta;
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = delta;
+    }
 }
 
 /// the buffers a draw fills, kept from one draw to the next. allocating
@@ -12646,6 +12665,107 @@ mod tests {
         assert_eq!(twin_2x.len(), (SIZE * 2 * SIZE * 2 * 4) as usize);
         assert_eq!(own_3x, ref_3x, "3x real frame is full 3x sharpness");
         assert_eq!(twin_2x, ref_2x, "2x twin frame matches 2x reference");
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn replay_mode_interpolates_at_arbitrary_t() {
+        use crate::format::ColorFormat::Rgba8;
+        const SIZE: u32 = 32;
+        const OUTPUT: u32 = 0x10_0000;
+        const IDENTITY: u32 = 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
+        // o0 = v0 + c0 (translation in clip space), o1 = c1 (solid color)
+        let mut unit = ShaderUnit::new();
+        unit.descriptors[0] = 0xF | IDENTITY;
+        let add_o0_v0_c0 = (0x00 << 26) | (0 << 21) | (0x00 << 12) | (0x20 << 7);
+        let mov_o1_c1 = (0x13 << 26) | (1 << 21) | (0x21 << 12);
+        unit.program[..3].copy_from_slice(&[add_o0_v0_c0, mov_o1_c1, 0x22 << 26]);
+        unit.prepare();
+
+        let mut registers = target_registers();
+        registers[REG_VIEWPORT_WIDTH] = float24(SIZE as f32 / 2.0);
+        registers[REG_VIEWPORT_HEIGHT] = float24(SIZE as f32 / 2.0);
+        registers[REG_FRAMEBUFFER_DIMENSIONS] = SIZE | ((SIZE - 1) << 12);
+        registers[REG_SHADER_OUTPUT_TOTAL] = 2;
+        registers[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
+        registers[REG_SHADER_OUTPUT_MAP + 1] = 0x0B0A_0908;
+        registers[REG_VS_OUTPUT_MASK] = 0b11;
+
+        let transfer = hardware::Transfer {
+            input: COLOR,
+            output: OUTPUT,
+            input_width: SIZE,
+            output_width: SIZE,
+            output_height: SIZE,
+            copy: (SIZE, SIZE),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: false,
+            input_format: Rgba8,
+            output_format: Rgba8,
+        };
+
+        let band_inputs = || {
+            let mut inputs = vec![[shader::ZERO; shader::INPUT_REGISTERS]; 6];
+            for (input, &[x, y]) in inputs.iter_mut().zip(&[[0.0, -1.0], [0.5, -1.0], [0.0, 1.0], [0.5, -1.0], [0.5, 1.0], [0.0, 1.0]]) {
+                input[0] = [x, y, 0.0, 1.0];
+            }
+            inputs
+        };
+        let order: Vec<usize> = (0..6).collect();
+        let inputs = band_inputs();
+
+        // Reference renderer drawing the band at an exact offset x.
+        let reference = |offset_x: f32| -> Option<Vec<u8>> {
+            let device = hardware::own_device().ok()?;
+            let hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).unwrap();
+            let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+            let mut memory = ConsoleMemory::default();
+            rasterize_shaded(&registers, &mut memory, &mut resources, &cover(0.0, BLUE));
+            let mut u = unit.clone();
+            u.float_uniforms[0] = [offset_x, 0.0, 0.0, 0.0];
+            u.float_uniforms[1] = RED;
+            u.sync_wide_uniforms();
+            let verts = Vertices::Unshaded { vertex_shader: &u, geometry_shader: &u, inputs: &inputs, order: Some(&order) };
+            assert!(rasterize(&registers, &mut memory, &mut resources, verts).is_some());
+            let hardware = resources.hardware.as_mut().unwrap();
+            assert!(hardware.display_transfer(&mut memory, &transfer).unwrap());
+            let screen = hardware.screen(OUTPUT, (SIZE, SIZE), SIZE, Rgba8, &[]).expect("drawn on GPU");
+            Some(hardware.upright_pixels(screen, false).unwrap().0)
+        };
+
+        let Ok(device) = hardware::own_device() else { return };
+        let mut hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).unwrap();
+        hardware.set_replay_mode(true);
+        hardware.set_twins(true);
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        let mut memory = ConsoleMemory::default();
+
+        // Background + moving red band (from x = -1.0 to x = 0.0) recorded in replay mode.
+        rasterize_shaded(&registers, &mut memory, &mut resources, &cover(0.0, BLUE));
+        let mut u = unit.clone();
+        u.float_uniforms[0] = [0.0, 0.0, 0.0, 0.0];
+        u.float_uniforms[1] = RED;
+        u.sync_wide_uniforms();
+        resources.set_replay_delta(Some(crate::interpolation::UniformDelta {
+            entries: vec![(0, [-1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0])],
+        }));
+        let verts = Vertices::Unshaded { vertex_shader: &u, geometry_shader: &u, inputs: &inputs, order: Some(&order) };
+        assert!(rasterize(&registers, &mut memory, &mut resources, verts).is_some());
+        let hardware = resources.hardware.as_mut().unwrap();
+        assert!(hardware.display_transfer(&mut memory, &transfer).unwrap());
+        let screen = hardware.screen(OUTPUT, (SIZE, SIZE), SIZE, Rgba8, &[]).expect("drawn on GPU");
+        assert!(hardware.commit_replay_frame(), "replay frame should commit");
+
+        // Replay the same committed 30 Hz tape at multiple arbitrary timestamps t!
+        for t in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            assert!(hardware.replay_between(t).unwrap(), "replay_between({t}) failed");
+            assert!(hardware.replay_image(screen).unwrap().is_some(), "replay_image missing at t={t}");
+            let (actual, _) = hardware.replay_pixels(screen).unwrap();
+            let expected = reference(-1.0 + t).unwrap();
+            assert_eq!(actual, expected, "GPU replay pixel mismatch at t={t}");
+        }
     }
 
     /// a quad covering x from `x.0` to `x.1` and y from `y.0` to `y.1` in
