@@ -1936,31 +1936,113 @@ fn centered_subtitle(vertices: &[Vertex], lines: &[TextLine]) -> Option<Vec<Vert
         return None;
     }
     shown.sort_by(|a, b| a.bottom.total_cmp(&b.bottom));
+    let du = u1 - u0;
+    let dv = v1 - v0;
+    if du.abs() < 1e-5 || dv.abs() < 1e-5 {
+        return None;
+    }
     // each line's slide, in clip-space units of the top screen's 400 across,
     // which a vertex's clip y holds: its middle goes to the screen's middle
     let ndc_y = |vertex: &Vertex| vertex.clip[1] / vertex.clip[3];
-    let slides: Vec<f32> = shown
+    let y0 = ndc_y(&first[0][0]);
+    let y1 = ndc_y(&first[1][0]);
+    let dy = y1 - y0;
+    const MARGIN_U: f32 = 2.0 / 512.0;
+    const MAX_NDC_Y: f32 = 0.98;
+    let slices: Vec<(f32, f32, f32)> = shown
         .iter()
         .map(|line| {
-            let middle = ((line.left + line.right) / 2.0 - u0) / (u1 - u0);
-            let low = ndc_y(&first[0][0]) + (ndc_y(&first[1][0]) - ndc_y(&first[0][0])) * middle;
-            -low
+            let u_mid = (line.left + line.right) / 2.0;
+            let middle = (u_mid - u0) / du;
+            let low = y0 + dy * middle;
+            let slide = -low;
+            // Expand the quad horizontally if KIU wrote glyphs into the 512x128
+            // text buffer past [u0, u1], keeping exact texel-to-pixel density and
+            // staying within screen bounds so long lines never clip at the edge.
+            let mut slice_u0 = u0;
+            let mut slice_u1 = u1;
+            if line.left < u0 && line.right > u0 {
+                slice_u0 = (line.left - MARGIN_U).max(0.0).min(u0);
+            }
+            if line.right > u1 && line.left < u1 {
+                slice_u1 = (line.right + MARGIN_U).min(1.0).max(u1);
+            }
+            let mut t_u0 = (slice_u0 - u0) / du;
+            let mut t_u1 = (slice_u1 - u0) / du;
+            if dy.abs() > 1e-5 {
+                let clamp_t = |t: f32| {
+                    let y = y0 + dy * t + slide;
+                    if y.abs() > MAX_NDC_Y {
+                        (y.signum() * MAX_NDC_Y - y0 - slide) / dy
+                    } else {
+                        t
+                    }
+                };
+                if t_u0 < 0.0 {
+                    t_u0 = clamp_t(t_u0).min(0.0);
+                }
+                if t_u1 > 1.0 {
+                    t_u1 = clamp_t(t_u1).max(1.0);
+                }
+            }
+            (slide, t_u0, t_u1)
         })
         .collect();
     // where each slice starts and ends in v: the quad's ends, and halfway
-    // between one line and the next
-    let mut cuts = vec![v0];
+    // between one line and the next. Trim only if an adjacent packed row
+    // outside (v0, v1) actually encroaches on the quad's empty margin, without
+    // ever cutting into shown glyphs' descenders or ascenders.
+    let mut bottom_cut = v0;
+    let mut top_cut = v1;
+    let first_shown = shown[0];
+    let last_shown = *shown.last().unwrap();
+    let last_h = (last_shown.top - last_shown.bottom).max(0.0);
+    for line in lines {
+        let bottom = line.bottom / 128.0;
+        let top = line.top / 128.0;
+        let mid = (bottom + top) * 0.5;
+        if mid <= v0 && top > bottom_cut && top <= first_shown.bottom {
+            bottom_cut = top;
+        } else if mid >= v1
+            && bottom < top_cut
+            && bottom >= last_shown.bottom + last_h * 0.85
+        {
+            top_cut = bottom;
+        }
+    }
+    let mut cuts = vec![bottom_cut];
     cuts.extend(shown.windows(2).map(|pair| (pair[0].top + pair[1].bottom) / 2.0));
-    cuts.push(v1);
+    cuts.push(top_cut);
     let mut out = Vec::with_capacity(vertices.len() * shown.len());
     for quad in vertices.chunks_exact(6) {
         let edges = corners(quad)?;
-        for (slice, slide) in slides.iter().enumerate() {
-            let (from, to) = ((cuts[slice] - v0) / (v1 - v0), (cuts[slice + 1] - v0) / (v1 - v0));
+        for (slice, &(slide, t_u0, t_u1)) in slices.iter().enumerate() {
+            let (from, to) = ((cuts[slice] - v0) / dv, (cuts[slice + 1] - v0) / dv);
+            let lo_u_lo_v = edges[0][0].lerp(&edges[0][1], from);
+            let lo_u_hi_v = edges[0][0].lerp(&edges[0][1], to);
+            let hi_u_lo_v = edges[1][0].lerp(&edges[1][1], from);
+            let hi_u_hi_v = edges[1][0].lerp(&edges[1][1], to);
             for vertex in quad {
-                let side = &edges[!near(vertex.texcoords[0][0], edges[0][0].texcoords[0][0]) as usize];
-                let high = !near(vertex.texcoords[0][1], side[0].texcoords[0][1]);
-                let mut moved = side[0].lerp(&side[1], if high { to } else { from });
+                let is_hi_u = !near(vertex.texcoords[0][0], edges[0][0].texcoords[0][0]);
+                let side = &edges[is_hi_u as usize];
+                let is_hi_v = !near(vertex.texcoords[0][1], side[0].texcoords[0][1]);
+                let (row_lo_u, row_hi_u) = if is_hi_v {
+                    (&lo_u_hi_v, &hi_u_hi_v)
+                } else {
+                    (&lo_u_lo_v, &hi_u_lo_v)
+                };
+                let t_u = if is_hi_u { t_u1 } else { t_u0 };
+                let mut moved = if (t_u - 0.0).abs() < 1e-6 {
+                    *row_lo_u
+                } else if (t_u - 1.0).abs() < 1e-6 {
+                    *row_hi_u
+                } else {
+                    let mut v = row_lo_u.lerp(row_hi_u, t_u);
+                    for c in &mut v.color {
+                        *c = c.clamp(0.0, 1.0);
+                    }
+                    v
+                };
                 moved.clip[1] += slide * moved.clip[3];
                 out.push(moved);
             }
@@ -5613,27 +5695,6 @@ fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[
     let buf_lines = resources.portraits.text_lines_for(tex_addr);
     if let Some(centered) = centered_subtitle(&moved, &buf_lines) {
         moved = centered;
-    }
-    // Trim the padded bottom 23% of the text quad so ascenders from an adjacent
-    // packed row in the 512x128 scratch buffer (e.g. Practice Range stats) never
-    // poke into the bottom edge below g/p/y descenders.
-    let quad_h = (high[0] - low[0]) * SCALE;
-    if quad_h >= 12.0 && moved.len().is_multiple_of(3) {
-        let cut_x = target_low_x + quad_h * 0.23;
-        let split = split_triangles(&moved, |v| (cut_x / 120.0 - 1.0) * v.clip[3] - v.clip[0]);
-        moved = split
-            .chunks_exact(3)
-            .filter(|tri| {
-                let mean_x: f32 = tri
-                    .iter()
-                    .map(|v| (v.clip[0] / v.clip[3] * 0.5 + 0.5) * 240.0)
-                    .sum::<f32>()
-                    / 3.0;
-                mean_x >= cut_x - 0.02
-            })
-            .flatten()
-            .copied()
-            .collect();
     }
     let mut registers = onto_top(registers, top, 1.0, 0.0, 0.0);
     registers[REG_VIEWPORT_HEIGHT] = float24(200.0);
@@ -13357,6 +13418,137 @@ mod tests {
         ]);
         assert!(!is_top_subtitle_quad(&batched_rows), "batched multi-UV rows must not be treated as a single subtitle");
         assert!(centered_subtitle(&batched_rows, &lines).is_none());
+    }
+
+    /// When a dialogue line or power name written into KIU's 512x128 scratch text
+    /// buffer extends past the quad's horizontal `[u0..u1]` bounds, `centered_subtitle`
+    /// expands the slice's UVs and clip coordinates at identical texel density so the
+    /// overhanging characters are never clipped, while keeping screen bounds intact.
+    /// Adjacent packed rows outside `(v0, v1)` trim only the encroaching margin
+    /// without cutting into shown glyphs' descenders.
+    #[test]
+    fn centered_subtitle_expands_overflowing_lines_and_preserves_descenders() {
+        let size = (240.0, 400.0);
+        let corner = |x: f32, y: f32, u: f32, v: f32| at(x, y, size, [u, v]);
+        // Standard 1-line subtitle quad covering u = 4..267 px (0.008..0.522)
+        let (u0, u1, v0, v1) = (4.0 / 512.0, 267.0 / 512.0, 31.25 / 128.0, 57.0 / 128.0);
+        let (a, b, c, d) = (
+            corner(56.0, 361.0, u0, v1),
+            corner(56.0, 98.0, u1, v1),
+            corner(30.25, 361.0, u0, v0),
+            corner(30.25, 98.0, u1, v0),
+        );
+        let quad = [a, b, c, b, d, c];
+        let orig_density = (u1 - u0) / ((b.clip[1] / b.clip[3]) - (a.clip[1] / a.clip[3])).abs();
+
+        // Long line overhanging past u1 = 267 px out to 295 px
+        let long_line = [TextLine { bottom: 34.875, top: 50.0, left: 16.0, right: 295.0 }];
+        let centered = centered_subtitle(&quad, &long_line).expect("expanded and centered");
+        assert_eq!(centered.len(), 6);
+        let min_u = centered.iter().map(|v| v.texcoords[0][0]).fold(f32::MAX, f32::min);
+        let max_u = centered.iter().map(|v| v.texcoords[0][0]).fold(f32::MIN, f32::max);
+        assert!((min_u - u0).abs() < 1e-4, "left UV stays at u0 when line fits on left");
+        assert!(
+            max_u >= 295.0 / 512.0 && max_u <= 1.0,
+            "right UV {max_u} must expand to cover overhanging right edge {}",
+            295.0 / 512.0
+        );
+        let min_y = centered.iter().map(|v| v.clip[1] / v.clip[3]).fold(f32::MAX, f32::min);
+        let max_y = centered.iter().map(|v| v.clip[1] / v.clip[3]).fold(f32::MIN, f32::max);
+        let new_density = (max_u - min_u) / (max_y - min_y);
+        assert!(
+            (new_density - orig_density).abs() < 1e-3,
+            "texel-to-pixel density must stay constant ({orig_density} vs {new_density})"
+        );
+        assert!(max_y <= 0.985 && min_y >= -0.985, "expanded slice stays within screen bounds");
+
+        // Line center must still land on screen center (ndc_y == 0)
+        let low_v = centered.iter().find(|v| (v.texcoords[0][0] - min_u).abs() < 1e-4).unwrap();
+        let high_v = centered.iter().find(|v| (v.texcoords[0][0] - max_u).abs() < 1e-4).unwrap();
+        let u_mid = (16.0 + 295.0) * 0.5 / 512.0;
+        let t_mid = (u_mid - min_u) / (max_u - min_u);
+        let y_mid = low_v.clip[1] + (high_v.clip[1] - low_v.clip[1]) * t_mid;
+        assert!(y_mid.abs() < 1e-4, "expanded line centered at {y_mid}");
+
+        // Practice Range adjacent packed row above power label (y = 93.5625..107.0)
+        // overlapping top of power quad (y = 82.5..95.0) must trim top to 93.5625
+        // while keeping bottom intact at 82.5 so g/j/p/q/y descenders at 83.0 never clip.
+        let (pu0, pu1, pv0, pv1) = (6.0 / 512.0, 91.5 / 512.0, 82.5 / 128.0, 95.0 / 128.0);
+        let pquad = [
+            corner(22.4, 255.0, pu0, pv1),
+            corner(22.4, 145.0, pu1, pv1),
+            corner(6.4, 255.0, pu0, pv0),
+            corner(22.4, 145.0, pu1, pv1),
+            corner(6.4, 145.0, pu1, pv0),
+            corner(6.4, 255.0, pu0, pv0),
+        ];
+        let practice_lines = [
+            TextLine { bottom: 93.5625, top: 107.0, left: 1.0, right: 222.4375 },
+            TextLine { bottom: 83.0, top: 95.0, left: 9.0, right: 91.0 },
+        ];
+        let pcentered = centered_subtitle(&pquad, &practice_lines).expect("power label centered");
+        let pmin_v = pcentered.iter().map(|v| v.texcoords[0][1] * 128.0).fold(f32::MAX, f32::min);
+        let pmax_v = pcentered.iter().map(|v| v.texcoords[0][1] * 128.0).fold(f32::MIN, f32::max);
+        assert!(
+            pmin_v <= 83.0 + 1e-3,
+            "bottom of power quad ({pmin_v}) must not clip descenders at 83.0"
+        );
+        assert!(
+            (pmax_v - 93.5625).abs() < 1e-2,
+            "top of power quad ({pmax_v}) should trim encroaching adjacent row at 93.5625"
+        );
+    }
+
+    /// `mirror_power_label` must preserve the full bottom of the power-name quad
+    /// (never amputating `g/j/p/q/y` descenders like "Health Recovery" -> "Recoverv")
+    /// and expand horizontally if a long power name overhangs the quad's right UV.
+    #[test]
+    fn mirror_power_label_preserves_descenders_and_expands_overflowing_name() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        set_power_label_mode(PowerLabelMode::Bottom);
+        let mut registers = target_registers();
+        sized(&mut registers, 240, 320);
+        let tex_base = TEXTURE_UNIT_BASES[0];
+        let tex_addr = 0x1810_0000u32;
+        registers[REG_TEXTURE_CONFIG] = 1;
+        registers[tex_base + 1] = (512 << 16) | 128;
+        registers[tex_base + 4] = tex_addr >> 3;
+        registers[tex_base + 13] = 0; // Rgba8
+        let mut resources = Resources::default();
+        resources.portraits.top = Some([0x1F08_0000 >> 3, 0, 256 | (511 << 12)]);
+        resources.portraits.text_lines.push(TextLine {
+            bottom: 83.0,
+            top: 95.0,
+            left: 9.0,
+            right: 98.0,
+        });
+        resources.portraits.text_line_addrs.push(tex_addr);
+
+        let bsize = (240.0, 320.0);
+        let bc = |x: f32, y: f32, u: f32, v: f32| at(x, y, bsize, [u, v]);
+        let (u0, u1, v0, v1) = (6.0 / 512.0, 91.5 / 512.0, 82.5 / 128.0, 95.0 / 128.0);
+        let pquad = [
+            bc(58.0, 298.0, u0, v1),
+            bc(58.0, 212.5, u1, v1),
+            bc(45.5, 298.0, u0, v0),
+            bc(58.0, 212.5, u1, v1),
+            bc(45.5, 212.5, u1, v0),
+            bc(45.5, 298.0, u0, v0),
+        ];
+        mirror_power_label(&registers, &mut resources, &pquad);
+        let [draw] = &resources.portraits.power_label[..] else {
+            panic!("expected 1 mirrored power label draw");
+        };
+        let min_v = draw.vertices.iter().map(|v| v.texcoords[0][1] * 128.0).fold(f32::MAX, f32::min);
+        let max_u = draw.vertices.iter().map(|v| v.texcoords[0][0] * 512.0).fold(f32::MIN, f32::max);
+        assert!(
+            min_v <= 83.0 + 1e-3,
+            "power label bottom UV ({min_v}) must preserve descenders at 83.0 (no 23% bottom chop)"
+        );
+        assert!(
+            max_u >= 98.0,
+            "power label right UV ({max_u}) must expand past 91.5 to cover overflowing name at 98.0"
+        );
     }
 
     /// a portrait fades in over 8 frames, the next picture fades in over it

@@ -39,9 +39,13 @@ const GLYPH_SCALE: u16 = 3;
 const CHARACTER_WIDTH: u8 = 21;
 
 /// the host's font at this many pixels an em, with its baseline on this
-/// row of the cell, which leaves room below for descenders.
-const EM: f32 = 22.0;
-const HOST_BASELINE: u8 = 20;
+/// row of the cell. Real 3DS `cbf_std.bcfnt` has `EM / FINF.height ≈ 0.68..0.73`
+/// (`EM ≈ 20..21` inside a 30-px tall cell); `17.5 / 24 = 0.729` matches those
+/// proportions so KIU's fixed-width `nw::lyt::TextBox` dialogue lines and
+/// power-name bubbles never overflow, while `HOST_BASELINE = 18` leaves 6 px
+/// below the baseline so Latin/CJK descenders (`g, j, p, q, y`) never clip.
+const EM: f32 = 17.5;
+const HOST_BASELINE: u8 = 18;
 
 /// one character, its image in its cell and how wide it is.
 #[derive(Clone)]
@@ -385,6 +389,18 @@ fn open_font_for<'a>(data: &'a [u8], probe: Option<char>) -> Option<ab_glyph::Fo
     Some(first)
 }
 
+/// Computes BCFNT `CWDH` `(left, glyph_width)` from `ab_glyph`'s `px_bounds`
+/// horizontal span, flooring `min_x` and ceiling `max_x` so negative bearings
+/// align with the rasterized pixel grid and the rightmost pixel column of a
+/// glyph is never truncated off.
+fn glyph_horizontal_span(min_x: f32, max_x: f32) -> (i8, u8) {
+    let left_px = min_x.floor();
+    let right_px = max_x.ceil();
+    let left = left_px.clamp(-128.0, 127.0) as i8;
+    let drawn = (right_px - left_px).clamp(0.0, CELL_WIDTH as f32) as u8;
+    (left, drawn)
+}
+
 fn rasterize_with_fallbacks(data: &[u8], fallbacks: &[&[u8]]) -> Option<Face> {
     use ab_glyph::{point, Font, FontRef, PxScale};
 
@@ -427,10 +443,10 @@ fn rasterize_with_fallbacks(data: &[u8], fallbacks: &[&[u8]]) -> Option<Face> {
         let (mut left, mut drawn) = (0, 0);
         if let Some(outline) = font.outline_glyph(id.with_scale_and_position(scale, point(0.0, HOST_BASELINE as f32))) {
             let bounds = outline.px_bounds();
-            left = bounds.min.x.clamp(-128.0, 127.0) as i8;
-            drawn = (bounds.max.x - bounds.min.x).clamp(0.0, CELL_WIDTH as f32) as u8;
+            (left, drawn) = glyph_horizontal_span(bounds.min.x, bounds.max.x);
+            let min_y = bounds.min.y.floor() as i32;
             outline.draw(|x, y, coverage| {
-                let (x, y) = (x as usize, bounds.min.y as i32 + y as i32);
+                let (x, y) = (x as usize, min_y + y as i32);
                 if x < width && (0..height as i32).contains(&y) {
                     let pixel = &mut alpha[y as usize * width + x];
                     *pixel = (*pixel).max((coverage * 15.0).round().clamp(0.0, 15.0) as u8);
@@ -953,6 +969,86 @@ mod tests {
                     assert!(lit > 4, "{ch} has only {lit} pixels drawn");
                 }
             }
+        }
+    }
+
+    /// Verifies stand-in font proportions match 3DS `cbf_std.bcfnt`, `glyph_horizontal_span`
+    /// floors `min_x` and ceils `max_x` (never truncating the rightmost pixel column),
+    /// and Latin/Latin-1/CJK glyphs have zero ascender/descender/width clipping while
+    /// keeping the full block within `BLOCK_LIMIT`.
+    #[test]
+    fn host_font_metrics_match_3ds_proportions_without_glyph_clipping() {
+        let ratio = EM / CELL_HEIGHT as f32;
+        assert!(
+            (0.68..=0.75).contains(&ratio),
+            "EM / CELL_HEIGHT ({ratio:.3}) should match real 3DS cbf_std.bcfnt (~0.68..0.73)"
+        );
+        assert!(
+            CELL_HEIGHT - HOST_BASELINE >= 5,
+            "need >= 5 px below baseline for Latin descenders (got {})",
+            CELL_HEIGHT - HOST_BASELINE
+        );
+
+        // Negative min_x floors instead of truncating toward zero; drawn rounds up via ceil - floor.
+        assert_eq!(glyph_horizontal_span(-0.4, 12.1), (-1, 14));
+        assert_eq!(glyph_horizontal_span(-1.2, 8.0), (-2, 10));
+        assert_eq!(glyph_horizontal_span(0.2, 10.3), (0, 11));
+        assert_eq!(glyph_horizontal_span(0.0, 30.0), (0, CELL_WIDTH));
+
+        use ab_glyph::{point, Font, FontRef, PxScale};
+        let Some((_, data, _)) = host_font() else {
+            return;
+        };
+        let font_ref = FontRef::try_from_slice_and_index(&data, 0).unwrap();
+        let per_unit = EM / font_ref.units_per_em().unwrap();
+        let scale = PxScale::from(font_ref.height_unscaled() * per_unit);
+        for ch in [
+            'A', 'g', 'j', 'p', 'q', 'y', 'M', 'W', 'À', 'Å', 'É', 'ç', 'あ', 'ア', '漢', '字',
+        ] {
+            let id = font_ref.glyph_id(ch);
+            if id.0 == 0 {
+                continue;
+            }
+            let outline = font_ref
+                .outline_glyph(id.with_scale_and_position(scale, point(0.0, HOST_BASELINE as f32)))
+                .unwrap_or_else(|| panic!("expected outline for '{ch}'"));
+            let b = outline.px_bounds();
+            assert!(
+                b.min.y.floor() >= 0.0,
+                "glyph '{ch}' ascender clipped above cell: min.y={}",
+                b.min.y
+            );
+            assert!(
+                b.max.y.ceil() <= CELL_HEIGHT as f32,
+                "glyph '{ch}' descender clipped below cell: max.y={} > {CELL_HEIGHT}",
+                b.max.y
+            );
+            let span_w = b.max.x.ceil() - b.min.x.floor();
+            assert!(
+                span_w <= CELL_WIDTH as f32,
+                "glyph '{ch}' width clipped past cell: width={span_w} > {CELL_WIDTH}"
+            );
+        }
+
+        let face = host_face().expect("host_face available");
+        let font = write(BASE, face);
+        assert!(
+            font.len() as u32 <= BLOCK_LIMIT,
+            "shared font block 0x{:X} exceeds BLOCK_LIMIT 0x{:X}",
+            font.len(),
+            BLOCK_LIMIT
+        );
+        // Confirm Latin descenders actually draw pixels below HOST_BASELINE.
+        for ch in ['g', 'j', 'p', 'q', 'y'] {
+            let glyph = glyph_of(&font, ch as u16).unwrap_or_else(|| panic!("missing '{ch}'"));
+            let descender_lit = (HOST_BASELINE as u16..CELL_HEIGHT as u16)
+                .flat_map(|y| (0..CELL_WIDTH as u16).map(move |x| (x, y)))
+                .filter(|&(x, y)| pixel(&font, glyph, x, y) != 0)
+                .count();
+            assert!(
+                descender_lit >= 4,
+                "descender '{ch}' should have >= 4 lit pixels below baseline {HOST_BASELINE}, got {descender_lit}"
+            );
         }
     }
 }
