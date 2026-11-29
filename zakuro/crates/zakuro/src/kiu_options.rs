@@ -9,7 +9,8 @@ use crate::menus::{
     CONTROLS_HINT_ENABLED, INK, PAPER, PAPER_LINE, PAPER_SHADOW, RED,
 };
 use crate::settings::{
-    ButtonLabels, CameraSource, Filter, FpsLimit, Keys, Language, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape, WindowMode,
+    ButtonLabels, CameraSource, Filter, FpsLimit, Keys, Language, PadButtons, Renderer, Screens, Settings, SprintMode,
+    Stereo3d, TopShape, WindowMode,
 };
 
 /// Parchment inner margin around the unified settings page.
@@ -431,6 +432,7 @@ fn tab_audio_window(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Acti
 
 fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
     let col_w = label_col_width(ui);
+    let cw = combo_width(ui);
 
     // Quick-reference banner for fixed mouse & utility shortcuts (mirrors Controller tab's top banner).
     egui::Frame::new()
@@ -447,11 +449,15 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                     .small()
                     .color(MUTED_INK),
             );
-            ui.label(
-                RichText::new("Shift = Walk · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · F9 = Cycle Layout · F11 = Fullscreen · Esc = Menu")
-                    .small()
-                    .color(MUTED_INK),
-            );
+            let move_tip = if settings.sprint_mode.is_dedicated() {
+                format!(
+                    "{} = Sprint / Dodge (On Foot) · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · F9 = Cycle Layout · F11 = Fullscreen · Esc = Menu",
+                    key_name(settings.keys.sprint)
+                )
+            } else {
+                "Shift = Walk · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · F9 = Cycle Layout · F11 = Fullscreen · Esc = Menu".to_owned()
+            };
+            ui.label(RichText::new(move_tip).small().color(MUTED_INK));
         });
 
     ui.add_space(10.0);
@@ -473,6 +479,31 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             row(ui, "Invert vertical aim", "Move aim up when pulling the mouse down.", |ui| {
                 ui.checkbox(&mut settings.invert_aim_y, "")
             });
+        });
+
+    ui.add_space(12.0);
+    plate(ui, "SPRINT & DODGE (ON FOOT)");
+    egui::Grid::new("kiu_kb_sprint_mode")
+        .num_columns(2)
+        .min_col_width(col_w)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            row(
+                ui,
+                "Sprint / Dodge mode",
+                "Classic uses the original 3DS stick-flick / WASD snap. Dedicated Button disables accidental stick-flick dashes on foot and maps dashing & sprinting to the Sprint / Dodge binding below.",
+                |ui| {
+                    egui::ComboBox::from_id_salt("kiu_kb_sprint_mode_combo")
+                        .width(cw)
+                        .selected_text(settings.sprint_mode.name())
+                        .show_ui(ui, |ui| {
+                            for mode in SprintMode::ALL {
+                                ui.selectable_value(&mut settings.sprint_mode, mode, mode.name());
+                            }
+                        })
+                        .response
+                },
+            );
         });
 
     let all = settings.keys.all_mut();
@@ -670,6 +701,22 @@ fn tab_controller(
                     })
                     .response
             });
+            row(
+                ui,
+                "Sprint / Dodge mode",
+                "Classic triggers dashes when flicking the Left Stick. Dedicated Button disables accidental stick-flick dashes on foot and maps dashing & sprinting to the Sprint / Dodge button below (default L3; rebindable to LB / RB / B / etc.).",
+                |ui| {
+                    egui::ComboBox::from_id_salt("kiu_pad_sprint_mode_combo")
+                        .width(cw)
+                        .selected_text(settings.sprint_mode.name())
+                        .show_ui(ui, |ui| {
+                            for mode in SprintMode::ALL {
+                                ui.selectable_value(&mut settings.sprint_mode, mode, mode.name());
+                            }
+                        })
+                        .response
+                },
+            );
         });
 
     ui.add_space(12.0);
@@ -762,11 +809,12 @@ fn tab_controller(
         });
 
     ui.add_space(8.0);
-    ui.label(
-        RichText::new("Press Esc to cancel rebinding, or Backspace to unbind. Fixed sticks: Left = Move, Right = Aim, L3 = Center camera, R3 = Bottom screen, Home = Pause.")
-            .small()
-            .color(MUTED_INK),
-    );
+    let pad_hint = if settings.sprint_mode.is_dedicated() && settings.pad.sprint == gilrs::Button::LeftThumb {
+        "Press Esc to cancel rebinding, or Backspace to unbind. Fixed sticks: Left = Move, Right = Aim, L3 = Sprint / Dodge (On Foot), R3 = Bottom screen, Home = Pause."
+    } else {
+        "Press Esc to cancel rebinding, or Backspace to unbind. Fixed sticks: Left = Move, Right = Aim, L3 = Center camera, R3 = Bottom screen, Home = Pause."
+    };
+    ui.label(RichText::new(pad_hint).small().color(MUTED_INK));
 }
 
 fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: &mut Vec<Action>) {

@@ -188,7 +188,7 @@ pub fn compile_program(
 
     // Map override addresses -> override index (0..8).
     let mut override_map: BTreeMap<u32, usize> = BTreeMap::new();
-    for (idx, &addr) in override_addrs.iter().take(8).enumerate() {
+    for (idx, &addr) in override_addrs.iter().take(crate::runtime::MAX_OVERRIDES).enumerate() {
         override_map.insert(addr, idx);
     }
 

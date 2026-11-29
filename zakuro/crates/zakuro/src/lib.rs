@@ -216,7 +216,12 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
     #[cfg(windows)]
     let _high_res_timer = HighResTimerGuard::acquire();
     let mut app = App {
-        keyboard: Keyboard::new(settings.keys.clone()),
+        keyboard: {
+            let mut kb = Keyboard::new(settings.keys.clone());
+            kb.set_sprint_mode(settings.sprint_mode);
+            kb
+        },
+        sprint: input::SprintController::default(),
         gamepads: {
             let mut pads = gamepad::Gamepads::new(settings.pad.clone());
             pads.set_deadzone(settings.pad_deadzone);
@@ -510,6 +515,8 @@ struct Running {
     out_of_play: u32,
     /// the game override last said the player is flying, not on foot.
     flying: bool,
+    /// most recent non-zero `GAME_*` mode reported by KIU overrides (`0` when out of play).
+    game_mode: u32,
     /// true when running Kid Icarus: Uprising (USA), enabling the shared 16:9 single-screen UI.
     is_kiu: bool,
     /// shared KIU 16:9 merged-hub & pause state machine.
@@ -538,6 +545,7 @@ impl Running {
             fps: 0.0,
             out_of_play: u32::MAX,
             flying: false,
+            game_mode: 0,
             is_kiu,
             kiu: kiu_common::KiuUiState::new(),
             toggle_bottom_pressed: false,
@@ -939,6 +947,7 @@ struct App {
     backend: Option<Backend>,
     window: Option<Window>,
     keyboard: Keyboard,
+    sprint: input::SprintController,
     gamepads: gamepad::Gamepads,
     audio: Option<audio::Audio>,
     /// the window's size, times the console's.
@@ -3218,6 +3227,8 @@ impl App {
         self.sync_gpu_flags();
         self.apply_camera();
         self.keyboard.set_keys(self.settings.keys.clone());
+        self.keyboard.set_sprint_mode(self.settings.sprint_mode);
+        self.sprint.reset();
         self.gamepads.set_buttons(self.settings.pad.clone());
         self.gamepads.set_deadzone(self.settings.pad_deadzone);
         self.apply_volume();
@@ -3980,6 +3991,7 @@ impl App {
         if kiu_paused {
             self.keyboard.clear_game();
             self.gamepads.clear_kiu_game();
+            self.sprint.reset();
             if self.keyboard.aiming() {
                 self.set_mouse_aim(None);
             }
@@ -4004,6 +4016,9 @@ impl App {
             game.out_of_play = if said != 0 { 0 } else { game.out_of_play.saturating_add(1) };
             if said != 0 {
                 game.flying = said == input::GAME_FLYING;
+                game.game_mode = said;
+            } else if game.out_of_play > IN_PLAY_QUIET || kiu_paused {
+                game.game_mode = 0;
             }
             if kiu_pre.is_none() {
                 let in_play = game.out_of_play <= IN_PLAY_QUIET;
@@ -4019,10 +4034,21 @@ impl App {
             let menu_blocks_pad = (self.menus.menu_open || self.menus.settings_open || self.menus.options_open)
                 && self.menus.rebinding_pad.is_none();
             let suppress_select = self.kiu_mode && self.menus.rebinding_pad.is_none();
+            let on_foot = is_kiu
+                && !kiu_paused
+                && !menu_blocks_pad
+                && game.replay.is_none()
+                && game.out_of_play <= IN_PLAY_QUIET
+                && game.game_mode == input::GAME_ON_FOOT;
+            let sprint_dedicated_on_foot = on_foot && self.settings.sprint_mode.is_dedicated();
             let mut input = match &mut game.replay {
                 Some(replay) => replay.input(game.frame),
                 None if menu_blocks_pad => zakuro_core::services::hid::InputState::default(),
-                None => self.gamepads.apply_filtered(self.keyboard.state(), suppress_select),
+                None => self.gamepads.apply_filtered(
+                    self.keyboard.state_for(sprint_dedicated_on_foot),
+                    suppress_select,
+                    sprint_dedicated_on_foot,
+                ),
             };
             if kiu_pre.is_some_and(|pre| pre.on_title) && (!input.buttons.is_empty() || self.mouse_down) {
                 input.buttons |= PadState::A;
@@ -4053,6 +4079,7 @@ impl App {
                         invert_y: self.settings.pad_invert_y,
                         gyro: self.settings.pad_gyro,
                         gyro_speed: self.settings.pad_gyro_speed,
+                        sprint_mode: self.settings.sprint_mode,
                     },
                     &mut input,
                     &mut game.system.memory.host_mailbox,
@@ -4066,6 +4093,15 @@ impl App {
                 // mouse look on foot / mouse aim in air, see input::MOUSE_LOOK / MOUSE_AIM
                 self.keyboard.feed_mailbox(&mut game.system.memory.host_mailbox);
             }
+            let sprint_button_held = self.keyboard.sprint_held() || self.gamepads.sprint_held();
+            let moving = input.circle_x.hypot(input.circle_y) >= 0.2;
+            self.sprint.step(
+                self.settings.sprint_mode,
+                on_foot,
+                sprint_button_held,
+                moving,
+                &mut game.system.memory.host_mailbox[kiu_common::MAILBOX_SPRINT_WORD],
+            );
             game.system.set_input(input);
             let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
             let before = interpreted(&game.system);
@@ -4371,6 +4407,8 @@ impl App {
             Ok(()) => {
                 log::info!("loaded the state from {}", path.display());
                 game.kiu.on_state_loaded();
+                game.game_mode = 0;
+                self.sprint.reset();
                 self.menus.toast = Some((format!("Loaded slot {slot}"), Instant::now()));
                 self.menus.menu_open = false;
                 if let Some(audio) = &self.audio {

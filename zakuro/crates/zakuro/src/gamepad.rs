@@ -3,7 +3,7 @@
 use gilrs::{Axis, Button, EventType, Gamepad, Gilrs};
 use zakuro_core::services::hid::{InputState, PadState};
 
-use crate::settings::{ButtonLabels, PadButtons};
+use crate::settings::{ButtonLabels, PadButtons, SprintMode};
 
 /// Analog trigger press threshold so digital and analog triggers behave identically.
 const TRIGGER_THRESHOLD: f32 = 0.40;
@@ -44,6 +44,7 @@ pub struct PadAimSettings {
     pub invert_y: bool,
     pub gyro: bool,
     pub gyro_speed: f32,
+    pub sprint_mode: SprintMode,
 }
 
 impl Default for PadAimSettings {
@@ -56,6 +57,7 @@ impl Default for PadAimSettings {
             invert_y: false,
             gyro: true,
             gyro_speed: 1.0,
+            sprint_mode: SprintMode::Classic,
         }
     }
 }
@@ -371,12 +373,21 @@ impl Gamepads {
                 held.push(bound);
             }
         }
-        for extra in [Button::Select, Button::Mode] {
-            if self.holding(extra) && !held.contains(&extra) {
+        for extra in [Button::Select, Button::Mode, self.buttons.sprint] {
+            if extra != Button::Unknown && self.holding(extra) && !held.contains(&extra) {
                 held.push(extra);
             }
         }
         self.suppress_until_released = held;
+    }
+
+    /// Whether the bound controller Sprint / Dodge button is currently held (and not
+    /// suppressed after closing a menu).
+    pub fn sprint_held(&self) -> bool {
+        let btn = self.buttons.sprint;
+        btn != Button::Unknown
+            && !self.suppress_until_released.contains(&btn)
+            && self.holding(btn)
     }
 
     /// Clears suppressed buttons once the player has released them.
@@ -450,9 +461,13 @@ impl Gamepads {
             return false;
         }
 
-        let r_now = self.holding(self.buttons.r);
-        let l3_now = self.holding(Button::LeftThumb);
-        let y_now = self.holding(self.buttons.y);
+        let sprint_owns = self.game == kiu_common::GAME_ON_FOOT
+            && aim.sprint_mode.is_dedicated()
+            && self.buttons.sprint != Button::Unknown;
+        let sprint_btn = self.buttons.sprint;
+        let r_now = !(sprint_owns && sprint_btn == self.buttons.r) && self.holding(self.buttons.r);
+        let l3_now = !(sprint_owns && sprint_btn == Button::LeftThumb) && self.holding(Button::LeftThumb);
+        let y_now = !(sprint_owns && sprint_btn == self.buttons.y) && self.holding(self.buttons.y);
         input.buttons.remove(PadState::R | PadState::Y);
         if r_now && !self.recenter_held {
             self.recenter_pending = true;
@@ -573,17 +588,30 @@ impl Gamepads {
     /// what the controllers hold down, over what the keyboard does.
     #[cfg(test)]
     pub fn apply(&self, state: InputState) -> InputState {
-        self.apply_filtered(state, false)
+        self.apply_filtered(state, false, false)
     }
 
     /// Applies controller buttons and sticks to `state`, optionally suppressing the physical
-    /// `Button::Select` (Minus / View / Share) button when it is reserved for the KIU menu.
-    pub fn apply_filtered(&self, mut state: InputState, suppress_select_button: bool) -> InputState {
+    /// `Button::Select` (Minus / View / Share) button when it is reserved for the KIU menu,
+    /// and optionally suppressing `buttons.sprint` when dedicated Sprint / Dodge mode is active
+    /// on foot so rebinding Sprint to LB / RB / B does not simultaneously fire or cancel.
+    pub fn apply_filtered(
+        &self,
+        mut state: InputState,
+        suppress_select_button: bool,
+        suppress_sprint_button: bool,
+    ) -> InputState {
         let Some(gilrs) = &self.gilrs else { return state };
         let dz = self.deadzone.max(0.05);
         for (_, pad) in gilrs.gamepads() {
             for (button, bound) in self.buttons.map() {
                 if suppress_select_button && bound == Button::Select {
+                    continue;
+                }
+                if suppress_sprint_button
+                    && self.buttons.sprint != Button::Unknown
+                    && bound == self.buttons.sprint
+                {
                     continue;
                 }
                 if self.suppress_until_released.contains(&bound) {

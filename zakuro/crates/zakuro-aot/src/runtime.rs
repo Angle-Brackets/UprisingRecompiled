@@ -26,7 +26,8 @@ pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOTA2";
 pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOTX2";
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOT00";
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
+pub const MAX_OVERRIDES: usize = 16;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CompileOptions {
@@ -78,9 +79,9 @@ pub struct AotExecContext {
     pub fn_media_parallel: usize,    // 256
     pub fn_vfp_vector: usize,        // 264
     pub fn_vfp_to_int: usize,        // 272
-    pub overrides: [usize; 8],       // 280..344
-    pub plugin_state: PluginState,   // 344..376
-    pub stale_ptr: *const u8,        // 376..384
+    pub overrides: [usize; MAX_OVERRIDES], // 280..408
+    pub plugin_state: PluginState,         // 408..440
+    pub stale_ptr: *const u8,              // 440..448
 }
 
 pub mod offsets {
@@ -122,7 +123,7 @@ pub mod offsets {
     pub const FN_VFP_VECTOR: u16 = 264;
     pub const FN_VFP_TO_INT: u16 = 272;
     pub const OVERRIDES_BASE: u16 = 280;
-    pub const STALE_PTR: u16 = 376;
+    pub const STALE_PTR: u16 = 440;
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -964,7 +965,7 @@ pub struct LoadedAot {
     stale: Vec<u8>,
     any_stale: bool,
     icache: UnsafeCell<Box<[ICacheSlot]>>,
-    overrides: [usize; 8],
+    overrides: [usize; MAX_OVERRIDES],
     plugin_state: UnsafeCell<PluginState>,
 }
 
@@ -992,14 +993,14 @@ impl LoadedAot {
             stale,
             any_stale: false,
             icache: UnsafeCell::new(icache),
-            overrides: [0usize; 8],
+            overrides: [0usize; MAX_OVERRIDES],
             plugin_state: UnsafeCell::new(PluginState::default()),
         }
     }
 
     pub fn set_overrides(&mut self, overrides: &[(u32, OverrideFn)]) {
-        self.overrides = [0usize; 8];
-        for (i, &(_, func)) in overrides.iter().take(8).enumerate() {
+        self.overrides = [0usize; MAX_OVERRIDES];
+        for (i, &(_, func)) in overrides.iter().take(MAX_OVERRIDES).enumerate() {
             self.overrides[i] = func as usize;
         }
     }

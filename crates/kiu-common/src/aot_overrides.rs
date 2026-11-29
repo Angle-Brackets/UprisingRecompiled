@@ -1,7 +1,7 @@
 //! Built-in native guest function overrides for Kid Icarus: Uprising (USA 1.0,
 //! `0004000000030100`, `.text` hash `0xD6E028C6175A2B07`).
 //!
-//! Tracks all KIU control, camera, and native widescreen patches directly in git:
+//! Tracks all 5 KIU control, camera, widescreen, and sprint/dodge patches directly in git:
 //! 1. `0x006EA040` & `0x00A3EDCC` — On-foot vs air-battle mode reporting (`MAILBOX + 12`).
 //! 2. `0x006D269C` & `0x006D2ABC` — Air-battle right-stick / gyro reticle delta, rail-center
 //!    recenter, and reticle/camera-pan widescreen aspect sync (`cam_mgr + 0x2BC`).
@@ -11,6 +11,9 @@
 //!    frustum culling, and camera aspect sync (`nw::gfx::Camera::GetProjectionMatrix`,
 //!    `GetFrustum`, `GetAspectRatio`), updating `PerspectiveProjection.aspect` (`+0x14`) live
 //!    for top-screen cameras while leaving bottom-screen (`4:3`) and shadow-map (`1:1`) cameras untouched.
+//! 5. `0x0060F94C` & `0x004BBF34` — Optional dedicated Sprint / Dodge button mode (`MAILBOX + 16`):
+//!    suppresses accidental Circle Pad stick-flick dashes while walking and triggers / releases
+//!    Pit's native KIU dash + sprint state cleanly on button press / release.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -20,6 +23,9 @@ use zakuro_aot::runtime::{mem_read32, mem_read8, mem_write32, mem_write8};
 use zakuro_aot::{AotExecContext, CompileOptions, OverrideFn, PluginState};
 
 use crate::hints::{KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH};
+use crate::{
+    SPRINT_FLAG_ACTIVE, SPRINT_FLAG_CONSUMED, SPRINT_FLAG_SUPPRESS_FLICK, SPRINT_FLAG_TRIGGER_DASH,
+};
 
 /// Original 3DS top-screen aspect ratio (`400 / 240 = 5:3`).
 pub const CONSOLE_ASPECT: f32 = 400.0 / 240.0;
@@ -53,7 +59,7 @@ pub fn target_aspect() -> f32 {
     }
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 8] = [
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 10] = [
     0x006E_A040,
     0x00A3_EDCC,
     0x006D_269C,
@@ -62,6 +68,8 @@ pub const KIU_USA_OVERRIDE_ADDRS: [u32; 8] = [
     0x0039_01C4,
     0x0056_488C,
     0x0090_DD44,
+    0x0060_F94C,
+    0x004B_BF34,
 ];
 
 pub fn default_plugin_state() -> PluginState {
@@ -92,6 +100,8 @@ pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, Overrid
         (0x0039_01C4, override_003901c4),
         (0x0056_488C, override_0056488c),
         (0x0090_DD44, override_0090dd44),
+        (0x0060_F94C, override_0060f94c),
+        (0x004B_BF34, override_004bbf34),
     ]
 }
 
@@ -99,8 +109,15 @@ const RECOMP_DEPTH_LIMIT: u32 = 2048;
 
 const MAILBOX: u32 = 0x0700_0000;
 const GAME_MODE: u32 = MAILBOX + 12;
+const SPRINT_CTRL: u32 = MAILBOX + 16;
 const GAME_ON_FOOT: u32 = 1;
 const GAME_FLYING: u32 = 2;
+
+/// Native bit 11 (`0x800`) returned by `f_0060F94C` to signal a Circle Pad flick / dash trigger.
+const KIU_FLICK_BIT: u32 = 0x800;
+/// Minimum squared stick deflection (`0.2^2 = 0.04`) required to dash when the dedicated Sprint /
+/// Dodge button is pressed so KIU always receives a well-defined dash direction.
+const SPRINT_MIN_STICK_SQ: f32 = 0.04;
 
 const MOUSE_AIM: u32 = 0x314D_414D; // "MAM1"
 const MOUSE_AIM_RECENTER: u32 = 0x524D_414D; // "MAMR"
@@ -452,6 +469,11 @@ unsafe fn read_f32(ctx: &mut Context, addr: u32) -> f32 {
 #[inline]
 fn valid_heap_ptr(p: u32) -> bool {
     (0x0800_0000..0x1800_0000).contains(&p) && (p & 3) == 0
+}
+
+#[inline]
+fn valid_data_ptr(p: u32) -> bool {
+    (0x0010_0000..0x1800_0000).contains(&p) && (p & 3) == 0
 }
 
 #[inline]
@@ -1467,6 +1489,123 @@ def_override!(fn override_0090dd44(aot_ctx: *mut AotExecContext, orig_body: *con
     }
 });
 
+// ---------------------------------------------------------------------------
+// 5. Dedicated Sprint / Dodge Button Overrides (`0x0060F94C`, `0x004BBF34`)
+// ---------------------------------------------------------------------------
+
+/// Evaluates the return value (`r0`) and updated mailbox word for `f_0060F94C`
+/// (KIU's human-player Circle Pad flick detector) given the host sprint control
+/// flags and current stick deflection `(stick_x, stick_y)`.
+///
+/// Returns `None` in Classic mode (`SPRINT_FLAG_SUPPRESS_FLICK == 0`), leaving
+/// KIU's native stick-flick result completely untouched.
+#[inline]
+pub fn sprint_flick_override_result(ctrl: u32, stick_x: f32, stick_y: f32) -> Option<(u32, u32)> {
+    if (ctrl & SPRINT_FLAG_SUPPRESS_FLICK) == 0 {
+        return None;
+    }
+    let len_sq = if stick_x.is_finite() && stick_y.is_finite() {
+        stick_x * stick_x + stick_y * stick_y
+    } else {
+        0.0
+    };
+    if (ctrl & SPRINT_FLAG_TRIGGER_DASH) != 0 && len_sq >= SPRINT_MIN_STICK_SQ {
+        Some((KIU_FLICK_BIT, ctrl | SPRINT_FLAG_CONSUMED))
+    } else {
+        Some((0, ctrl))
+    }
+}
+
+/// Whether `f_004BBF34` (`StDash` continuous sprint update) should transition Pit
+/// cleanly back to `StWalk` because dedicated Sprint / Dodge mode is active and
+/// the player has released Sprint (Hold) or toggled Sprint OFF (Toggle).
+#[inline]
+pub fn should_exit_dash_to_walk(ctrl: u32) -> bool {
+    (ctrl & SPRINT_FLAG_SUPPRESS_FLICK) != 0 && (ctrl & SPRINT_FLAG_ACTIVE) == 0
+}
+
+#[inline]
+unsafe fn read_pit_fighter_entity(ctx: &mut Context) -> u32 {
+    if (unsafe { mem_read32(ctx, FIGHTER_LIST_GUARD) } & 1) == 0 {
+        return 0;
+    }
+    let node = unsafe { mem_read32(ctx, FIGHTER_LIST_HEAD + 4) };
+    if !valid_heap_ptr(node) {
+        return 0;
+    }
+    let ent = unsafe { mem_read32(ctx, node) };
+    if valid_heap_ptr(ent) { ent } else { 0 }
+}
+
+def_override!(fn override_0060f94c(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let ctrl_state = (*aot_ctx).ctx.r[0];
+        let stick_ptr = (*aot_ctx).ctx.r[1];
+        // Always run KIU's original flick detector so `ControllerState`'s
+        // 15-sample stick history ages normally if the user switches back to
+        // Classic mode mid-battle.
+        if !call_original(aot_ctx, orig_body, 0x0060_F94C) {
+            return;
+        }
+        let ctx = &mut (*aot_ctx).ctx;
+        let ctrl = mem_read32(ctx, SPRINT_CTRL);
+        if (ctrl & SPRINT_FLAG_SUPPRESS_FLICK) == 0 {
+            return;
+        }
+        let (sx, sy) = if valid_data_ptr(stick_ptr) {
+            (read_f32(ctx, stick_ptr), read_f32(ctx, stick_ptr + 4))
+        } else {
+            (0.0, 0.0)
+        };
+        if let Some((ret_bits, next_ctrl)) = sprint_flick_override_result(ctrl, sx, sy) {
+            if ret_bits != 0 && valid_data_ptr(ctrl_state) {
+                // Clear previous-sample bit 11 (`[ctrl_state + 0x18]`) so every
+                // 60 Hz HID sample within this 30 Hz KIU tick produces a clean
+                // rising edge in `trig_bits` (`[ctrl_state + 0x1C]`), ensuring
+                // `StWalk` always receives `[StickInput + 0x12] = 1`.
+                let prev_held = mem_read32(ctx, ctrl_state + 0x18);
+                mem_write32(ctx, ctrl_state + 0x18, prev_held & !KIU_FLICK_BIT);
+            }
+            if next_ctrl != ctrl {
+                mem_write32(ctx, SPRINT_CTRL, next_ctrl);
+            }
+            ctx.r[0] = ret_bits;
+        }
+    }
+});
+
+def_override!(fn override_004bbf34(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        {
+            let ctx = &mut (*aot_ctx).ctx;
+            let ctrl = mem_read32(ctx, SPRINT_CTRL);
+            if should_exit_dash_to_walk(ctrl) {
+                let move_comp = ctx.r[0];
+                let st_dash = ctx.r[1];
+                if valid_heap_ptr(move_comp) && valid_heap_ptr(st_dash) {
+                    let entity = mem_read32(ctx, move_comp + 0x30);
+                    let pit_entity = read_pit_fighter_entity(ctx);
+                    if pit_entity != 0 && entity == pit_entity {
+                        // In `f_004BBF34` (`StDash`, continuous sprint):
+                        // - `[st_dash + 0x24]` (`r5 + 36`) is compared against
+                        //   `weapon_dash_speed` at `0x004BC0BC..0x004BC0D4`; setting it
+                        //   to `0.0f` clears `r9 = 0` so `0x004BC158` branches to
+                        //   `0x004BC940` (native sprint exit).
+                        // - `[st_dash + 0xB4]` (`r5 + 180`) is the sprint-release grace
+                        //   timer compared against `0.1f`; priming it to `0.15f` exits
+                        //   `StDash` smoothly on the very next tick back into `StWalk`
+                        //   while leaving `StDashStart` dodge bursts completely untouched.
+                        mem_write32(ctx, st_dash + 0x24, 0);
+                        mem_write32(ctx, st_dash + 0xB4, 0.15_f32.to_bits());
+                    }
+                }
+            }
+        }
+
+        let _ = call_original(aot_ctx, orig_body, 0x004B_BF34);
+    }
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1506,6 +1645,61 @@ mod tests {
     fn ztarget_state_abi_size_is_16_bytes() {
         assert_eq!(std::mem::size_of::<ZTargetState>(), 16);
         assert_eq!(ZTargetState::default().locked_part, ZTARGET_NO_PART);
+    }
+
+    #[test]
+    fn sprint_flick_override_classic_vs_dedicated_mode() {
+        // Classic mode leaves native flick detection untouched.
+        assert_eq!(sprint_flick_override_result(0, 1.0, 0.0), None);
+        assert_eq!(sprint_flick_override_result(SPRINT_FLAG_TRIGGER_DASH, 1.0, 0.0), None);
+
+        // Dedicated mode without trigger suppresses all flicks, even full stick deflection.
+        assert_eq!(
+            sprint_flick_override_result(SPRINT_FLAG_SUPPRESS_FLICK, 1.0, 0.0),
+            Some((0, SPRINT_FLAG_SUPPRESS_FLICK))
+        );
+        assert_eq!(
+            sprint_flick_override_result(SPRINT_FLAG_SUPPRESS_FLICK | SPRINT_FLAG_ACTIVE, 0.0, 1.0),
+            Some((0, SPRINT_FLAG_SUPPRESS_FLICK | SPRINT_FLAG_ACTIVE))
+        );
+
+        // Dedicated mode with trigger + deflected stick emits native KIU flick bit (0x800)
+        // and marks SPRINT_FLAG_CONSUMED while keeping TRIGGER_DASH set for all 60 Hz samples
+        // within the current 30 Hz KIU tick.
+        let ctrl = SPRINT_FLAG_SUPPRESS_FLICK | SPRINT_FLAG_TRIGGER_DASH | SPRINT_FLAG_ACTIVE;
+        assert_eq!(
+            sprint_flick_override_result(ctrl, 0.0, 1.0),
+            Some((KIU_FLICK_BIT, ctrl | SPRINT_FLAG_CONSUMED))
+        );
+
+        // Dedicated mode with trigger while stick is neutral does NOT trigger or consume yet
+        // (allows brief pre-move button press buffer to fire as soon as movement starts).
+        assert_eq!(
+            sprint_flick_override_result(ctrl, 0.05, 0.05),
+            Some((0, ctrl))
+        );
+    }
+
+    #[test]
+    fn should_exit_dash_to_walk_only_in_dedicated_mode_when_inactive() {
+        assert!(!should_exit_dash_to_walk(0));
+        assert!(!should_exit_dash_to_walk(SPRINT_FLAG_ACTIVE));
+        assert!(should_exit_dash_to_walk(SPRINT_FLAG_SUPPRESS_FLICK));
+        assert!(!should_exit_dash_to_walk(SPRINT_FLAG_SUPPRESS_FLICK | SPRINT_FLAG_ACTIVE));
+    }
+
+    #[test]
+    fn override_tables_stay_in_sync_and_within_aot_slot_limit() {
+        let ovrs = overrides_for(KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH);
+        assert_eq!(ovrs.len(), KIU_USA_OVERRIDE_ADDRS.len());
+        assert!(
+            ovrs.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
+            "zakuro-aot runtime supports at most {} override slots",
+            zakuro_aot::runtime::MAX_OVERRIDES
+        );
+        for (i, &(addr, _)) in ovrs.iter().enumerate() {
+            assert_eq!(addr, KIU_USA_OVERRIDE_ADDRS[i]);
+        }
     }
 
     #[test]

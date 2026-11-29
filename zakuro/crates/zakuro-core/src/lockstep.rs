@@ -663,7 +663,8 @@ mod tests {
             Permission::RW,
             MemoryState::Private,
         );
-        memory.host_mailbox = [0x1122_3344, 0x5566_7788, 0, 0];
+        memory.host_mailbox[0] = 0x1122_3344;
+        memory.host_mailbox[1] = 0x5566_7788;
         memory
     }
 

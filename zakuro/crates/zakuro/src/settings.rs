@@ -371,6 +371,39 @@ impl CameraSource {
     }
 }
 
+/// How on-foot dashing, dodging, and sprinting are triggered in Kid Icarus: Uprising.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SprintMode {
+    /// Original 3DS behavior: snapping the Circle Pad / WASD triggers a dash and sprint.
+    #[default]
+    Classic,
+    /// Disables stick-flick dash; hold the dedicated Sprint / Dodge button to dash & sprint.
+    HoldButton,
+    /// Disables stick-flick dash; tap the dedicated Sprint / Dodge button to toggle sprint & dodge.
+    ToggleButton,
+}
+
+impl SprintMode {
+    pub const ALL: [SprintMode; 3] = [
+        SprintMode::Classic,
+        SprintMode::HoldButton,
+        SprintMode::ToggleButton,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SprintMode::Classic => "Classic (Stick Flick)",
+            SprintMode::HoldButton => "Dedicated Button (Hold)",
+            SprintMode::ToggleButton => "Dedicated Button (Toggle)",
+        }
+    }
+
+    pub fn is_dedicated(self) -> bool {
+        !matches!(self, SprintMode::Classic)
+    }
+}
+
 /// the keys the console's buttons, circle pad and C-stick are on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -399,6 +432,8 @@ pub struct Keys {
     pub c_right: KeyCode,
     /// Toggle the classic 3DS bottom screen overlay (default F2).
     pub toggle_bottom: KeyCode,
+    /// Dedicated on-foot Sprint / Dodge key when `sprint_mode` is Hold or Toggle (default Left Shift).
+    pub sprint: KeyCode,
 }
 
 impl Default for Keys {
@@ -430,6 +465,7 @@ impl Default for Keys {
             c_left: KeyCode::Numpad4,
             c_right: KeyCode::Numpad6,
             toggle_bottom: KeyCode::F2,
+            sprint: KeyCode::ShiftLeft,
         }
     }
 }
@@ -441,7 +477,7 @@ impl Keys {
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyCode); 23] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyCode); 24] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -466,15 +502,17 @@ impl Keys {
             ("C-stick left", &mut self.c_left),
             ("C-stick right", &mut self.c_right),
             ("Toggle bottom screen", &mut self.toggle_bottom),
+            ("Sprint / Dodge", &mut self.sprint),
         ]
     }
 
     /// Action-first Kid Icarus movement & combat keyboard bindings `(index_in_all_mut, label)`.
-    pub const KIU_COMBAT_ACTIONS: [(usize, &'static str); 11] = [
+    pub const KIU_COMBAT_ACTIONS: [(usize, &'static str); 12] = [
         (12, "Move Forward (Circle Up)"),
         (13, "Move Backward (Circle Down)"),
         (14, "Move Left (Circle Left)"),
         (15, "Move Right (Circle Right)"),
+        (23, "Sprint / Dodge"),
         (4, "Fire / Attack (L)"),
         (5, "Z-Target / Level Camera (R)"),
         (3, "Center Reticle (Y)"),
@@ -558,6 +596,8 @@ pub struct PadButtons {
     pub right: Button,
     pub zl: Button,
     pub zr: Button,
+    /// Dedicated on-foot Sprint / Dodge button when `sprint_mode` is Hold or Toggle (default L3).
+    pub sprint: Button,
 }
 
 impl Default for PadButtons {
@@ -577,6 +617,7 @@ impl Default for PadButtons {
             right: Button::DPadRight,
             zl: Button::LeftTrigger2,
             zr: Button::RightTrigger2,
+            sprint: Button::LeftThumb,
         }
     }
 }
@@ -601,7 +642,7 @@ impl PadButtons {
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 14] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 15] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -617,11 +658,13 @@ impl PadButtons {
             ("D-pad right", &mut self.right),
             ("ZL", &mut self.zl),
             ("ZR", &mut self.zr),
+            ("Sprint / Dodge", &mut self.sprint),
         ]
     }
 
     /// Action-first Kid Icarus labels with `(index_in_all_mut, label, optional)` for the parchment UI.
-    pub const KIU_ACTIONS: [(usize, &'static str, bool); 14] = [
+    pub const KIU_ACTIONS: [(usize, &'static str, bool); 15] = [
+        (14, "Sprint / Dodge", true),
         (4, "Fire / Attack (L)", false),
         (12, "Fire / Attack Alt (ZL)", true),
         (13, "Fire / Attack Alt (ZR)", true),
@@ -744,6 +787,9 @@ pub struct Settings {
     pub background_opacity: f32,
     pub keys: Keys,
     pub pad: PadButtons,
+    /// On-foot sprint / dodge mode: Classic stick-flick, dedicated Hold button, or Toggle button.
+    #[serde(default, deserialize_with = "or_default")]
+    pub sprint_mode: SprintMode,
     /// Glyph / label style for controller button names.
     #[serde(deserialize_with = "or_default")]
     pub pad_labels: ButtonLabels,
@@ -823,6 +869,7 @@ impl Default for Settings {
             background_opacity: 0.35,
             keys: Keys::default(),
             pad: PadButtons::default(),
+            sprint_mode: SprintMode::Classic,
             pad_labels: ButtonLabels::Auto,
             pad_air_speed: 1.0,
             pad_land_speed: 1.0,
@@ -1058,5 +1105,60 @@ mod tests {
 
         let unknown = Settings::from_toml_str("window_mode = \"vr_dome\"\n").unwrap();
         assert_eq!(unknown.window_mode, WindowMode::Windowed);
+    }
+
+    #[test]
+    fn top_shape_widescreen_names_widths_and_serde() {
+        assert_eq!(Settings::default().top_shape, TopShape::Wide16x9);
+        assert_eq!(TopShape::Console.name(), "5:3 (Original 3DS)");
+        assert_eq!(TopShape::Wide16x9.name(), "16:9 Widescreen");
+        assert_eq!(TopShape::Wide21x9.name(), "21:9 Ultrawide");
+        assert!((TopShape::Console.width() - 400.0).abs() < 1e-4);
+        assert!((TopShape::Wide16x9.width() - (240.0 * 16.0 / 9.0)).abs() < 1e-4);
+        assert!((TopShape::Wide21x9.width() - 560.0).abs() < 1e-4);
+
+        for shape in TopShape::ALL {
+            let mut s = Settings::default();
+            s.top_shape = shape;
+            let text = toml::to_string_pretty(&s).unwrap();
+            let loaded = Settings::from_toml_str(&text).unwrap();
+            assert_eq!(loaded.top_shape, shape);
+        }
+    }
+
+    #[test]
+    fn sprint_mode_and_bindings_roundtrip_and_default_backwards_compatibly() {
+        // Legacy settings.toml without sprint_mode / keys.sprint / pad.sprint loads cleanly.
+        let legacy = Settings::from_toml_str("show_fps = true\n[keys]\na = \"Enter\"\n[pad]\na = \"East\"\n").unwrap();
+        assert_eq!(legacy.sprint_mode, SprintMode::Classic);
+        assert!(!legacy.sprint_mode.is_dedicated());
+        assert_eq!(legacy.keys.sprint, KeyCode::ShiftLeft);
+        assert_eq!(legacy.pad.sprint, Button::LeftThumb);
+
+        // Unknown future sprint_mode value falls back cleanly to Classic.
+        let unknown = Settings::from_toml_str("sprint_mode = \"turbo_dash\"\n").unwrap();
+        assert_eq!(unknown.sprint_mode, SprintMode::Classic);
+
+        // All SprintMode variants and custom sprint bindings roundtrip through TOML.
+        for mode in SprintMode::ALL {
+            let mut s = Settings { sprint_mode: mode, ..Settings::default() };
+            s.keys.sprint = KeyCode::KeyV;
+            s.pad.sprint = Button::LeftTrigger;
+            let text = toml::to_string_pretty(&s).unwrap();
+            let loaded = Settings::from_toml_str(&text).unwrap();
+            assert_eq!(loaded.sprint_mode, mode);
+            assert_eq!(loaded.keys.sprint, KeyCode::KeyV);
+            assert_eq!(loaded.pad.sprint, Button::LeftTrigger);
+        }
+
+        // PadButtons::KIU_ACTIONS covers every PadButtons::all_mut() entry without duplicates.
+        let mut pad = PadButtons::default();
+        let total = pad.all_mut().len();
+        let mut seen = vec![false; total];
+        for &(idx, _, _) in &PadButtons::KIU_ACTIONS {
+            assert!(!seen[idx], "duplicate KIU gamepad action index {idx}");
+            seen[idx] = true;
+        }
+        assert!(seen.into_iter().all(|v| v), "every PadButtons::all_mut() entry should appear in KIU_ACTIONS");
     }
 }

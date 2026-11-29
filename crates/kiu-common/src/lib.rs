@@ -60,6 +60,26 @@ pub const GAME_ON_FOOT: u32 = 1;
 pub const GAME_FLYING: u32 = 2;
 pub const GAME_VEHICLE: u32 = 3;
 
+/// Host mailbox fifth word (`HOST_MAILBOX_VADDR + 16`) bitflags for dedicated
+/// on-foot Sprint / Dodge button mode (Issue #7).
+pub const MAILBOX_SPRINT_WORD: usize = 4;
+/// Suppress KIU's native Circle Pad stick-flick dash detector (`f_0060F94C`)
+/// while on foot so normal movement gives instant full-speed walking with zero
+/// accidental dashes or sprint attacks.
+pub const SPRINT_FLAG_SUPPRESS_FLICK: u32 = 1 << 0;
+/// One-shot dash / dodge trigger requested by the dedicated Sprint / Dodge
+/// button. Cleared by `override_0060f94c` once injected into KIU's
+/// `ControllerState` so a single button press triggers a crisp native dash.
+pub const SPRINT_FLAG_TRIGGER_DASH: u32 = 1 << 1;
+/// Sprint is currently active (held in Hold mode, or toggled ON in Toggle mode).
+/// When `SPRINT_FLAG_SUPPRESS_FLICK` is set and `SPRINT_FLAG_ACTIVE` is clear,
+/// continuous sprint (`f_004BBF34`, `StDash`) transitions cleanly back to walking.
+pub const SPRINT_FLAG_ACTIVE: u32 = 1 << 2;
+/// Set by `override_0060f94c` when `SPRINT_FLAG_TRIGGER_DASH` has been injected
+/// into the current 30 Hz KIU tick so all 60 Hz HID samples within that same
+/// tick receive the dash trigger while the host clears it before the next tick.
+pub const SPRINT_FLAG_CONSUMED: u32 = 1 << 3;
+
 /// Reads KIU (USA 1.0) in-battle PauseMenu state from guest RAM.
 ///
 /// Returns `Some(sub)` strictly while the in-battle Pause menu is open

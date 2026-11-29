@@ -3,12 +3,141 @@
 use winit::keyboard::{KeyCode, PhysicalKey};
 use zakuro_core::services::hid::{InputState, PadState};
 
-use crate::settings::Keys;
+use crate::settings::{Keys, SprintMode};
+
+/// Frames (at 60 Hz) a dedicated Sprint / Dodge button press stays buffered waiting
+/// for KIU's 30 Hz input tick (or for the player to start moving right after pressing).
+const SPRINT_TRIGGER_BUFFER_FRAMES: u8 = 6;
+/// Consecutive non-moving frames (at 60 Hz, ~133 ms) before Toggle Sprint turns itself
+/// off automatically — short enough to stop cleanly, long enough that WASD direction
+/// swaps (`W -> D`) don't drop toggle sprint.
+const SPRINT_TOGGLE_STOP_FRAMES: u8 = 8;
+
+/// Drives the dedicated on-foot Sprint / Dodge mailbox word (`host_mailbox[4]`) for
+/// both keyboard and controller inputs.
+///
+/// Only active while KIU is in `GAME_ON_FOOT` and `SprintMode != Classic`; in Classic
+/// mode or in Menus / Air Battles / Vehicles it resets cleanly and writes `0`.
+#[derive(Debug, Default)]
+pub struct SprintController {
+    prev_held: bool,
+    toggled: bool,
+    toggle_saw_move: bool,
+    idle_frames: u8,
+    was_moving: bool,
+    trigger_ttl: u8,
+    trigger_sent: bool,
+}
+
+impl SprintController {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_toggled(&self) -> bool {
+        self.toggled
+    }
+
+    /// Updates the sprint state machine for one host frame and writes the guest control
+    /// bitmask into `mailbox_word` (`host_mailbox[kiu_common::MAILBOX_SPRINT_WORD]`).
+    pub fn step(
+        &mut self,
+        mode: SprintMode,
+        on_foot: bool,
+        button_held: bool,
+        moving: bool,
+        mailbox_word: &mut u32,
+    ) {
+        if !on_foot || !mode.is_dedicated() {
+            self.toggled = false;
+            self.toggle_saw_move = false;
+            self.idle_frames = 0;
+            self.was_moving = false;
+            self.trigger_ttl = 0;
+            self.trigger_sent = false;
+            self.prev_held = button_held;
+            *mailbox_word = 0;
+            return;
+        }
+
+        // If `override_0060f94c` marked our pending dash trigger as consumed during the
+        // previous 30 Hz KIU tick, stop resending immediately so a single press never
+        // double-triggers across consecutive ticks.
+        if self.trigger_sent && (*mailbox_word & kiu_common::SPRINT_FLAG_CONSUMED) != 0 {
+            self.trigger_ttl = 0;
+            self.trigger_sent = false;
+        }
+
+        let pressed_edge = button_held && !self.prev_held;
+        let started_moving = moving && !self.was_moving;
+
+        let active = match mode {
+            SprintMode::Classic => false,
+            SprintMode::HoldButton => {
+                self.toggled = false;
+                self.toggle_saw_move = false;
+                self.idle_frames = 0;
+                if pressed_edge || (button_held && started_moving) {
+                    self.trigger_ttl = SPRINT_TRIGGER_BUFFER_FRAMES;
+                }
+                button_held
+            }
+            SprintMode::ToggleButton => {
+                if pressed_edge {
+                    self.toggled = !self.toggled;
+                    if self.toggled {
+                        self.toggle_saw_move = moving;
+                        self.idle_frames = 0;
+                        self.trigger_ttl = SPRINT_TRIGGER_BUFFER_FRAMES;
+                    } else {
+                        self.toggle_saw_move = false;
+                        self.idle_frames = 0;
+                        self.trigger_ttl = 0;
+                    }
+                } else if self.toggled {
+                    if moving {
+                        if !self.was_moving {
+                            self.trigger_ttl = SPRINT_TRIGGER_BUFFER_FRAMES;
+                        }
+                        self.toggle_saw_move = true;
+                        self.idle_frames = 0;
+                    } else if self.toggle_saw_move {
+                        self.idle_frames = self.idle_frames.saturating_add(1);
+                        if self.idle_frames >= SPRINT_TOGGLE_STOP_FRAMES {
+                            self.toggled = false;
+                            self.toggle_saw_move = false;
+                            self.idle_frames = 0;
+                            self.trigger_ttl = 0;
+                        }
+                    }
+                }
+                self.toggled
+            }
+        };
+
+        self.prev_held = button_held;
+        self.was_moving = moving;
+
+        let mut flags = kiu_common::SPRINT_FLAG_SUPPRESS_FLICK;
+        if active {
+            flags |= kiu_common::SPRINT_FLAG_ACTIVE;
+        }
+        if self.trigger_ttl > 0 {
+            flags |= kiu_common::SPRINT_FLAG_TRIGGER_DASH;
+            self.trigger_ttl -= 1;
+            self.trigger_sent = true;
+        } else {
+            self.trigger_sent = false;
+        }
+        *mailbox_word = flags;
+    }
+}
 
 /// accumulates key state between frames.
 #[derive(Default)]
 pub struct Keyboard {
     keys: Keys,
+    sprint_mode: SprintMode,
     buttons: PadState,
     /// the circle pad keys held, up, down, left, right.
     circle: [bool; 4],
@@ -37,8 +166,10 @@ pub struct Keyboard {
     quiet: u8,
     /// the left button, which fires (L) while aiming.
     fire: bool,
-    /// Shift, which pushes the circle pad halfway, to walk.
+    /// Shift, which pushes the circle pad halfway, to walk (Classic mode, or unbound Shift).
     walk: bool,
+    /// Dedicated on-foot Sprint / Dodge key currently held.
+    sprint_held: bool,
     /// buttons the mouse holds while aiming: e.g. right-click camera view, and a
     /// wheel notch, which presses for a few frames.
     mouse_buttons: PadState,
@@ -145,6 +276,19 @@ impl Keyboard {
         self.release();
     }
 
+    pub fn set_sprint_mode(&mut self, mode: SprintMode) {
+        if self.sprint_mode != mode {
+            self.sprint_mode = mode;
+            if mode.is_dedicated() && matches!(self.keys.sprint, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
+                self.walk = false;
+            }
+        }
+    }
+
+    pub fn sprint_held(&self) -> bool {
+        self.sprint_held
+    }
+
     /// lets go of everything, when the game stops seeing the keyboard.
     pub fn release(&mut self) {
         self.buttons = PadState::default();
@@ -155,6 +299,7 @@ impl Keyboard {
         self.fire = false;
         self.held = false;
         self.walk = false;
+        self.sprint_held = false;
         // the game's mode is told again once the keyboard is back
         self.game = None;
         self.quiet = 0;
@@ -451,9 +596,15 @@ impl Keyboard {
         let PhysicalKey::Code(code) = key else {
             return;
         };
+        let is_sprint_key = code == self.keys.sprint;
+        if is_sprint_key {
+            self.sprint_held = pressed;
+        }
         if let Some(button) = self.button_for(code) {
             self.buttons.set(button, pressed);
-        } else if matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
+        } else if matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight)
+            && !(self.sprint_mode.is_dedicated() && is_sprint_key)
+        {
             self.walk = pressed;
         }
         let circle = [self.keys.circle_up, self.keys.circle_down, self.keys.circle_left, self.keys.circle_right];
@@ -476,6 +627,13 @@ impl Keyboard {
     }
 
     pub fn state(&self) -> InputState {
+        self.state_for(false)
+    }
+
+    /// Returns the keyboard's current 3DS input state. When `suppress_sprint_overlap` is
+    /// true (dedicated Sprint/Dodge mode active on foot), any 3DS button sharing the same
+    /// physical key as `keys.sprint` is suppressed so sprinting does not double-trigger it.
+    pub fn state_for(&self, suppress_sprint_overlap: bool) -> InputState {
         // holding two opposite keys cancels out, which is what a real stick
         // would do
         let axis = |plus: bool, minus: bool| plus as i8 as f32 - minus as i8 as f32;
@@ -483,6 +641,11 @@ impl Keyboard {
         let [up, down, left, right] = self.circle;
         let [c_up, c_down, c_left, c_right] = self.c_stick;
         let mut buttons = self.buttons | self.mouse_buttons;
+        if suppress_sprint_overlap && self.sprint_held {
+            if let Some(overlap) = self.button_for(self.keys.sprint) {
+                buttons.remove(overlap);
+            }
+        }
         if self.fire {
             buttons.set(PadState::L, true);
         }
@@ -784,5 +947,120 @@ mod tests {
         keyboard.feed_mailbox(&mut mailbox);
         assert_eq!(mailbox[0], MOUSE_AIM_RECENTER);
         keyboard.center_camera(false);
+    }
+
+    #[test]
+    fn sprint_controller_classic_and_off_foot_leave_mailbox_zero() {
+        let mut sc = SprintController::default();
+        let mut word = 0u32;
+
+        sc.step(SprintMode::Classic, true, true, true, &mut word);
+        assert_eq!(word, 0);
+        // Release before switching modes so next press is a clean rising edge.
+        sc.step(SprintMode::Classic, true, false, true, &mut word);
+        assert_eq!(word, 0);
+
+        // Even in Hold / Toggle modes, Menus / Air Battles / Vehicles write 0 and reset toggle.
+        sc.step(SprintMode::ToggleButton, true, true, true, &mut word);
+        assert!(sc.is_toggled());
+        assert_ne!(word, 0);
+        sc.step(SprintMode::ToggleButton, false, false, true, &mut word);
+        assert_eq!(word, 0);
+        assert!(!sc.is_toggled());
+    }
+
+    #[test]
+    fn sprint_controller_hold_mode_triggers_once_and_releases_cleanly() {
+        use kiu_common::{
+            SPRINT_FLAG_ACTIVE, SPRINT_FLAG_CONSUMED, SPRINT_FLAG_SUPPRESS_FLICK, SPRINT_FLAG_TRIGGER_DASH,
+        };
+        let mut sc = SprintController::default();
+        let mut word = 0u32;
+
+        // Walking without holding Sprint: flick suppressed, no trigger, not active.
+        sc.step(SprintMode::HoldButton, true, false, true, &mut word);
+        assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK);
+
+        // Press Sprint while moving -> sets SUPPRESS | ACTIVE | TRIGGER_DASH.
+        sc.step(SprintMode::HoldButton, true, true, true, &mut word);
+        assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK | SPRINT_FLAG_ACTIVE | SPRINT_FLAG_TRIGGER_DASH);
+
+        // Guest marks CONSUMED; next host frame clears TRIGGER_DASH and keeps SUPPRESS | ACTIVE.
+        word |= SPRINT_FLAG_CONSUMED;
+        sc.step(SprintMode::HoldButton, true, true, true, &mut word);
+        assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK | SPRINT_FLAG_ACTIVE);
+
+        // Releasing Sprint clears ACTIVE so `override_004e3774` drops smoothly back to walking.
+        sc.step(SprintMode::HoldButton, true, false, true, &mut word);
+        assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK);
+
+        // Holding Sprint across stop -> start moving re-triggers a dash seamlessly.
+        sc.step(SprintMode::HoldButton, true, true, false, &mut word);
+        word |= SPRINT_FLAG_CONSUMED;
+        sc.step(SprintMode::HoldButton, true, true, true, &mut word);
+        assert_ne!(word & SPRINT_FLAG_TRIGGER_DASH, 0);
+    }
+
+    #[test]
+    fn sprint_controller_toggle_mode_toggles_and_auto_cancels_on_stop() {
+        use kiu_common::{
+            SPRINT_FLAG_ACTIVE, SPRINT_FLAG_CONSUMED, SPRINT_FLAG_SUPPRESS_FLICK, SPRINT_FLAG_TRIGGER_DASH,
+        };
+        let mut sc = SprintController::default();
+        let mut word = 0u32;
+
+        // Tap Sprint while moving -> toggles ON and fires dash trigger.
+        sc.step(SprintMode::ToggleButton, true, true, true, &mut word);
+        assert!(sc.is_toggled());
+        assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK | SPRINT_FLAG_ACTIVE | SPRINT_FLAG_TRIGGER_DASH);
+
+        // Release button after guest marks CONSUMED -> stays sprinting without re-triggering.
+        word |= SPRINT_FLAG_CONSUMED;
+        sc.step(SprintMode::ToggleButton, true, false, true, &mut word);
+        assert!(sc.is_toggled());
+        assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK | SPRINT_FLAG_ACTIVE);
+
+        // Brief 2-frame direction swap gap does NOT cancel toggle sprint.
+        for _ in 0..2 {
+            sc.step(SprintMode::ToggleButton, true, false, false, &mut word);
+            assert!(sc.is_toggled());
+        }
+        sc.step(SprintMode::ToggleButton, true, false, true, &mut word);
+        assert!(sc.is_toggled());
+
+        // Stopping movement for SPRINT_TOGGLE_STOP_FRAMES cancels toggle sprint automatically.
+        for _ in 0..SPRINT_TOGGLE_STOP_FRAMES {
+            sc.step(SprintMode::ToggleButton, true, false, false, &mut word);
+        }
+        assert!(!sc.is_toggled());
+        assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK);
+
+        // Tapping again turns ON, tapping a second time turns OFF immediately.
+        sc.step(SprintMode::ToggleButton, true, true, true, &mut word);
+        assert!(sc.is_toggled());
+        sc.step(SprintMode::ToggleButton, true, false, true, &mut word);
+        sc.step(SprintMode::ToggleButton, true, true, true, &mut word);
+        assert!(!sc.is_toggled());
+        assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK);
+    }
+
+    #[test]
+    fn keyboard_shift_acts_as_sprint_in_dedicated_mode_without_slow_walking() {
+        let mut kb = Keyboard::new(Keys::default());
+        kb.set_sprint_mode(SprintMode::HoldButton);
+        kb.key(PhysicalKey::Code(KeyCode::KeyW), true);
+        kb.key(PhysicalKey::Code(KeyCode::ShiftLeft), true);
+        assert!(kb.sprint_held());
+        assert_eq!(kb.state().circle_y, 1.0, "Left Shift should not halve speed in dedicated sprint mode");
+
+        // Unbound Right Shift still slow-walks when held.
+        kb.key(PhysicalKey::Code(KeyCode::ShiftRight), true);
+        assert_eq!(kb.state().circle_y, 0.5);
+        kb.key(PhysicalKey::Code(KeyCode::ShiftRight), false);
+
+        // Switching back to Classic restores Left Shift slow-walk.
+        kb.set_sprint_mode(SprintMode::Classic);
+        kb.key(PhysicalKey::Code(KeyCode::ShiftLeft), true);
+        assert_eq!(kb.state().circle_y, 0.5);
     }
 }
