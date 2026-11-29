@@ -2786,8 +2786,12 @@ impl App {
                 self.menus.update_state = self.updater.state().clone();
             }
             Action::RestartToUpdate => {
+                let target = match self.updater.state() {
+                    updater::UpdateState::ReadyToRestart { relaunch_target, .. } => relaunch_target.clone(),
+                    _ => None,
+                };
                 self.stop_active_game();
-                match updater::relaunch_updated_app() {
+                match updater::relaunch_updated_app(target.as_deref()) {
                     Ok(()) => {
                         self.stop = true;
                         event_loop.exit();

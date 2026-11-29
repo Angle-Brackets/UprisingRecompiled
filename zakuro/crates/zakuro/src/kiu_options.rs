@@ -833,7 +833,7 @@ fn tab_system(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &mut
                                             actions.push(Action::InstallUpdate);
                                         }
                                     }
-                                    crate::updater::UpdateState::ReadyToRestart { can_relaunch: true, .. } => {
+                                    crate::updater::UpdateState::ReadyToRestart { relaunch_target: Some(_), .. } => {
                                         if parchment_button(ui, "Restart Now", vec2(120.0, 28.0), true).clicked() {
                                             actions.push(Action::RestartToUpdate);
                                         }

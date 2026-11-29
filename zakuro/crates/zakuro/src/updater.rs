@@ -60,7 +60,7 @@ pub enum UpdateState {
     ReadyToRestart {
         tag: String,
         message: String,
-        can_relaunch: bool,
+        relaunch_target: Option<PathBuf>,
     },
     Failed(String),
 }
@@ -109,7 +109,7 @@ enum CheckOutcome {
 struct InstallOutcome {
     tag: String,
     message: String,
-    can_relaunch: bool,
+    relaunch_target: Option<PathBuf>,
 }
 
 pub struct Updater {
@@ -282,11 +282,15 @@ impl Updater {
                 None
             }
             Ok(WorkerMsg::Installed(Ok(outcome))) => {
-                log::info!("updater: installed {} (can_relaunch={})", outcome.tag, outcome.can_relaunch);
+                log::info!(
+                    "updater: installed {} (relaunch_target={:?})",
+                    outcome.tag,
+                    outcome.relaunch_target
+                );
                 self.state = UpdateState::ReadyToRestart {
                     tag: outcome.tag,
                     message: outcome.message,
-                    can_relaunch: outcome.can_relaunch,
+                    relaunch_target: outcome.relaunch_target,
                 };
                 None
             }
@@ -324,11 +328,23 @@ pub fn platform_asset_name() -> Option<&'static str> {
     }
 }
 
-/// Launches the updated binary/app bundle so the caller can exit cleanly.
-pub fn relaunch_updated_app() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Could not locate executable: {e}"))?;
+/// Launches the updated binary/app bundle (captured BEFORE the swap, since on
+/// Linux `/proc/self/exe` follows the renamed/deleted old inode after rename).
+pub fn relaunch_updated_app(target: Option<&Path>) -> Result<(), String> {
+    let exe = match target {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_exe().map_err(|e| format!("Could not locate executable: {e}"))?,
+    };
     #[cfg(target_os = "macos")]
     {
+        if exe.extension().and_then(|e| e.to_str()) == Some("app") {
+            Command::new("open")
+                .args(["-n", "-a"])
+                .arg(&exe)
+                .spawn()
+                .map_err(|e| format!("Could not relaunch {}: {e}", exe.display()))?;
+            return Ok(());
+        }
         if let Some(app_bundle) = find_enclosing_app_bundle(&exe) {
             Command::new("open")
                 .args(["-n", "-a"])
@@ -831,7 +847,7 @@ fn install_downloaded_asset(tarball: &Path, info: &UpdateInfo) -> Result<Install
     Ok(InstallOutcome {
         tag: info.tag.clone(),
         message: format!("Installed {} — click Restart Now to launch the new build.", info.tag),
-        can_relaunch: true,
+        relaunch_target: Some(exe),
     })
 }
 
@@ -870,7 +886,7 @@ fn install_downloaded_asset(downloaded_exe: &Path, info: &UpdateInfo) -> Result<
     Ok(InstallOutcome {
         tag: info.tag.clone(),
         message: format!("Installed {} — click Restart Now to launch the new build.", info.tag),
-        can_relaunch: true,
+        relaunch_target: Some(exe),
     })
 }
 
@@ -883,7 +899,7 @@ fn install_downloaded_asset(dmg_path: &Path, info: &UpdateInfo) -> Result<Instal
         return Ok(InstallOutcome {
             tag: info.tag.clone(),
             message: format!("Downloaded {} and opened the .dmg installer.", info.tag),
-            can_relaunch: false,
+            relaunch_target: None,
         });
     };
     let Some(app_parent) = current_app.parent() else {
@@ -891,7 +907,7 @@ fn install_downloaded_asset(dmg_path: &Path, info: &UpdateInfo) -> Result<Instal
         return Ok(InstallOutcome {
             tag: info.tag.clone(),
             message: format!("Downloaded {} and opened the .dmg installer.", info.tag),
-            can_relaunch: false,
+            relaunch_target: None,
         });
     };
 
@@ -945,7 +961,7 @@ fn install_downloaded_asset(dmg_path: &Path, info: &UpdateInfo) -> Result<Instal
                     "Downloaded {} — drag the new app into Applications from the opened DMG.",
                     info.tag
                 ),
-                can_relaunch: false,
+                relaunch_target: None,
             });
         }
 
@@ -964,7 +980,7 @@ fn install_downloaded_asset(dmg_path: &Path, info: &UpdateInfo) -> Result<Instal
         Ok(InstallOutcome {
             tag: info.tag.clone(),
             message: format!("Installed {} — click Restart Now to launch the new build.", info.tag),
-            can_relaunch: true,
+            relaunch_target: Some(current_app),
         })
     })();
 
