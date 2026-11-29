@@ -802,6 +802,19 @@ fn tab_system(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &mut
         .min_col_width(col_w)
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
+            row(
+                ui,
+                "Player nickname",
+                "Console & default Mii nickname (up to 10 characters). Applies on next launch or Reset.",
+                |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut settings.nickname)
+                            .char_limit(10)
+                            .desired_width(cw)
+                            .hint_text("Player"),
+                    )
+                },
+            );
             row(ui, "System language", "Console language used for in-game text and voices. Applies on next launch or Reset.", |ui| {
                 egui::ComboBox::from_id_salt("kiu_lang")
                     .width(cw)

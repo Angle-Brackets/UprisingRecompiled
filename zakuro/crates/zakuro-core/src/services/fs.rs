@@ -328,8 +328,11 @@ fn open_host_archive(system: &System, archive_id: u32, path: &[u8]) -> Result<Ho
         return Ok(archive);
     }
     let id = path.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
-    if archive_id == ARCHIVE_SHARED_EXTDATA && id == PLAY_COINS && !archive.exists() {
-        make_play_coins(&archive)?;
+    if archive_id == ARCHIVE_SHARED_EXTDATA && id == PLAY_COINS {
+        if !archive.exists() {
+            make_play_coins(&archive)?;
+        }
+        ensure_mii_database(&archive, &system.config.username);
     }
     if archive.exists() {
         return Ok(archive);
@@ -357,6 +360,48 @@ fn make_play_coins(archive: &HostArchive) -> Result<(), ResultCode> {
     coins.extend_from_slice(&[12, 29]);
     let file = archive.resolve("gamecoin.dat")?;
     std::fs::write(file, coins).map_err(|_| errors::FS_NOT_FORMATTED)
+}
+
+/// Ensures Shared Extdata `0xF000000B` has a valid `CFL_DB.dat` (and backup
+/// `CFL_OldDB.dat`) containing at least one owned console Mii so games using
+/// Nintendo's `CFL` library never softlock new save creation. Existing databases
+/// with one or more Miis are left untouched.
+fn ensure_mii_database(archive: &HostArchive, username: &str) {
+    let Ok(db_path) = archive.resolve("CFL_DB.dat") else {
+        return;
+    };
+    let seeded = match std::fs::read(&db_path) {
+        Ok(mut existing) => {
+            if super::mii_selector::seed_cfl_db_if_empty(&mut existing, username) {
+                if std::fs::write(&db_path, &existing).is_ok() {
+                    log::info!("fs: seeded default console Mii into empty CFL_DB.dat");
+                    Some(existing)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        Err(_) => {
+            let fresh = super::mii_selector::build_cfl_db(username);
+            if std::fs::write(&db_path, &fresh).is_ok() {
+                log::info!("fs: created CFL_DB.dat with default console Mii");
+                Some(fresh)
+            } else {
+                None
+            }
+        }
+    };
+    if let (Some(bytes), Ok(old_path)) = (seeded, archive.resolve("CFL_OldDB.dat")) {
+        let should_update = match std::fs::read(&old_path) {
+            Ok(mut old) => super::mii_selector::seed_cfl_db_if_empty(&mut old, username),
+            Err(_) => true,
+        };
+        if should_update {
+            let _ = std::fs::write(old_path, &bytes);
+        }
+    }
 }
 
 /// the writable archive an archive handle refers to.
