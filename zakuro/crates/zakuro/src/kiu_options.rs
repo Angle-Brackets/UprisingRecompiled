@@ -9,7 +9,7 @@ use crate::menus::{
     CONTROLS_HINT_ENABLED, INK, PAPER, PAPER_LINE, PAPER_SHADOW, RED,
 };
 use crate::settings::{
-    ButtonLabels, CameraSource, Filter, FpsLimit, Keys, Language, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape,
+    ButtonLabels, CameraSource, Filter, FpsLimit, Keys, Language, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape, WindowMode,
 };
 
 /// Parchment inner margin around the unified settings page.
@@ -274,8 +274,18 @@ fn tab_graphics(ui: &mut Ui, settings: &mut Settings) {
         .min_col_width(col_w)
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
-            row(ui, "Fullscreen", "Run in borderless fullscreen (F11 or Alt+Enter toggles anytime).", |ui| {
-                ui.checkbox(&mut settings.fullscreen, "")
+            row(ui, "Window mode", "Windowed, Windowed Borderless (instant Alt+Tab), or Fullscreen. Press F11 or Alt+Enter anytime to toggle.", |ui| {
+                egui::ComboBox::from_id_salt("kiu_window_mode")
+                    .width(cw)
+                    .selected_text(settings.window_mode.name())
+                    .show_ui(ui, |ui| {
+                        for mode in WindowMode::ALL {
+                            if ui.selectable_value(&mut settings.window_mode, mode, mode.name()).clicked() {
+                                settings.fullscreen = mode.is_fullscreen_like();
+                            }
+                        }
+                    })
+                    .response
             });
             row(ui, "Screen layout", "How the dual screens are arranged. Press F9 while playing to cycle, F10 to swap.", |ui| {
                 egui::ComboBox::from_id_salt("kiu_screens")
@@ -355,6 +365,7 @@ fn tab_graphics(ui: &mut Ui, settings: &mut Settings) {
 
 fn tab_audio_window(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>) {
     let col_w = label_col_width(ui);
+    let cw = combo_width(ui);
 
     plate(ui, "SOUND");
     egui::Grid::new("kiu_sound")
@@ -378,12 +389,25 @@ fn tab_audio_window(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Acti
         .min_col_width(col_w)
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
-            row(ui, "Fullscreen", "Toggle fullscreen window mode (F11 also toggles it anytime).", |ui| {
-                let response = parchment_button(ui, "Toggle Fullscreen", vec2(150.0, 28.0), false);
-                if response.clicked() {
-                    actions.push(Action::Fullscreen);
-                }
-                response
+            row(ui, "Window mode", "Choose Windowed, Windowed Borderless, or Fullscreen (F11 / Alt+Enter toggles anytime).", |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    egui::ComboBox::from_id_salt("kiu_audio_window_mode")
+                        .width((cw - 96.0).max(130.0))
+                        .selected_text(settings.window_mode.name())
+                        .show_ui(ui, |ui| {
+                            for mode in WindowMode::ALL {
+                                if ui.selectable_value(&mut settings.window_mode, mode, mode.name()).clicked() {
+                                    settings.fullscreen = mode.is_fullscreen_like();
+                                }
+                            }
+                        });
+                    let toggle_label = if settings.window_mode.is_fullscreen_like() { "Windowed" } else { "Fullscreen" };
+                    if parchment_button(ui, toggle_label, vec2(88.0, 26.0), false).clicked() {
+                        actions.push(Action::Fullscreen);
+                    }
+                })
+                .response
             });
             row(ui, "Pause in background", "Pause automatically when another window takes focus (disabled in multiplayer).", |ui| {
                 ui.checkbox(&mut settings.pause_unfocused, "")

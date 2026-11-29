@@ -42,7 +42,7 @@ use library::Library;
 use menus::{Action, Menus};
 use present::Backend;
 use recompile::{Job, Stage, Toolchain};
-use settings::{CameraSource, FpsLimit, Renderer, Screens, Settings};
+use settings::{CameraSource, FpsLimit, Renderer, Screens, Settings, WindowMode};
 
 pub use zakuro_core::recompiled::Linked;
 
@@ -126,6 +126,12 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         bring_saves(dir);
     }
 
+    let initial_fullscreen_mode = if settings.window_mode.is_fullscreen_like() {
+        settings.window_mode
+    } else {
+        WindowMode::Borderless
+    };
+
     let mut app = App {
         keyboard: Keyboard::new(settings.keys.clone()),
         gamepads: {
@@ -188,6 +194,11 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         wireless_reboot: None,
         maximized_before_full_screen: false,
         resize_after_full_screen: false,
+        active_window_mode: WindowMode::Windowed,
+        last_fullscreen_mode: initial_fullscreen_mode,
+        saved_windowed_size: None,
+        saved_windowed_pos: None,
+        pending_windowed_restore: None,
         modifiers: ModifiersState::empty(),
         fresh_kiu_defaults,
         window_icon,
@@ -917,6 +928,17 @@ struct App {
     /// the layout or the scale changed while the window was full screen,
     /// which kept its size, so leaving full screen fits the window to them.
     resize_after_full_screen: bool,
+    /// window mode currently applied to the active `winit::Window`.
+    active_window_mode: WindowMode,
+    /// preferred fullscreen-like mode (`Borderless` or `Fullscreen`) toggled by F11 / Alt+Enter.
+    last_fullscreen_mode: WindowMode,
+    /// last non-maximized windowed physical size so returning from fullscreen restores cleanly.
+    saved_windowed_size: Option<winit::dpi::PhysicalSize<u32>>,
+    /// last windowed outer position before entering fullscreen / borderless.
+    saved_windowed_pos: Option<winit::dpi::PhysicalPosition<i32>>,
+    /// target windowed size requested when leaving fullscreen/borderless (guards against
+    /// Wayland `0x0` configure events collapsing the window on un-fullscreen).
+    pending_windowed_restore: Option<winit::dpi::Size>,
     /// active keyboard modifiers (for Alt+Enter / Cmd+Ctrl+F fullscreen).
     modifiers: ModifiersState,
     /// true on first launch before hardware-aware KIU quality defaults have been selected.
@@ -1214,8 +1236,8 @@ impl ApplicationHandler for App {
                     self.settings.save();
                     if self.options.scale.is_none() && self.settings.scale != self.scale {
                         self.scale = self.settings.scale;
-                        if !self.settings.fullscreen && !window.is_maximized() {
-                            let _ = window.request_inner_size(self.window_size());
+                        if !self.settings.window_mode.is_fullscreen_like() && !window.is_maximized() {
+                            let _ = window.request_inner_size(self.clamped_window_size(&window));
                         }
                     }
                     log::info!(
@@ -1231,9 +1253,6 @@ impl ApplicationHandler for App {
                         self.settings.frame_interpolation,
                     );
                 }
-                if self.settings.fullscreen {
-                    window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-                }
                 backend.set_layout(self.screens());
                 backend.set_top_width(self.settings.top_shape.width());
                 backend.set_scaling(self.settings.filter.screens(), self.settings.integer_scale);
@@ -1242,6 +1261,12 @@ impl ApplicationHandler for App {
                 self.gui = Some(Gui::new(&window));
                 self.window = Some(window);
                 self.backend = Some(backend);
+                if self.settings.window_mode != WindowMode::Windowed {
+                    // Window launched straight into fullscreen/borderless without a prior
+                    // windowed configure; force a proper size when later returning to Windowed.
+                    self.resize_after_full_screen = true;
+                    self.apply_window_mode(self.settings.window_mode);
+                }
                 // the game the command line names starts on the device the
                 // presenter may lend the renderer, once there is one
                 if self.kiu_mode && !self.options.test_pattern {
@@ -1298,6 +1323,46 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Resized(size) => {
+                if size.width == 0 || size.height == 0 {
+                    // Wayland compositors commonly send 0x0 on un-fullscreen when the client
+                    // should supply its own windowed size. Never shrink the swapchain to 1x1.
+                    if let (Some(restore), Some(window)) = (self.pending_windowed_restore, &self.window) {
+                        let _ = window.request_inner_size(restore);
+                        window.set_visible(true);
+                        window.request_redraw();
+                    }
+                    return;
+                }
+                // Detect external OS/WM un-fullscreen (e.g. clicking a titlebar/compositor shrink action).
+                let externally_unfullscreened = self.active_window_mode.is_fullscreen_like()
+                    && !(cfg!(target_os = "macos") && self.active_window_mode == WindowMode::Borderless)
+                    && self.window.as_ref().is_some_and(|w| w.fullscreen().is_none());
+                if externally_unfullscreened {
+                    self.active_window_mode = WindowMode::Windowed;
+                    self.settings.window_mode = WindowMode::Windowed;
+                    self.settings.fullscreen = false;
+                    self.settings.save();
+                    if let Some(window) = &self.window {
+                        window.set_decorations(true);
+                        if size.width < 200 || size.height < 150 {
+                            let restore = self.clamped_window_size(window);
+                            self.pending_windowed_restore = Some(restore);
+                            let _ = window.request_inner_size(restore);
+                            window.set_visible(true);
+                            window.focus_window();
+                            window.request_redraw();
+                            return;
+                        }
+                    }
+                }
+                if size.width >= 200 && size.height >= 150 {
+                    self.pending_windowed_restore = None;
+                    if self.active_window_mode == WindowMode::Windowed
+                        && self.window.as_ref().is_some_and(|w| !w.is_maximized())
+                    {
+                        self.saved_windowed_size = Some(size);
+                    }
+                }
                 if let Some(backend) = &mut self.backend {
                     backend.resize(size.width, size.height);
                 }
@@ -2444,30 +2509,150 @@ impl App {
         self.keyboard.tilt(tilt);
     }
 
-    fn set_fullscreen(&mut self, want_full: bool) {
-        if let Some(window) = &self.window {
-            let full = window.fullscreen().is_some();
-            if full == want_full {
-                return;
+    /// Picks the highest-refresh native video mode on the current monitor for exclusive fullscreen.
+    #[cfg(not(target_os = "macos"))]
+    fn best_exclusive_mode(window: &Window) -> Option<winit::monitor::VideoModeHandle> {
+        let monitor = window.current_monitor().or_else(|| window.primary_monitor())?;
+        let mon_size = monitor.size();
+        monitor.video_modes().max_by_key(|m| {
+            let s = m.size();
+            let native = u8::from(s == mon_size);
+            let pixels = (s.width as u64) * (s.height as u64);
+            (native, pixels, m.refresh_rate_millihertz(), m.bit_depth())
+        })
+    }
+
+    /// Computes a windowed inner size that fits comfortably within the current monitor,
+    /// preventing oversized or zero-sized windows when returning from fullscreen.
+    fn clamped_window_size(&self, window: &Window) -> winit::dpi::Size {
+        let sf = window.scale_factor().max(1.0);
+        let desired = self.window_size().to_logical::<f64>(sf);
+        let mut w = desired.width.max(400.0);
+        let mut h = desired.height.max(240.0);
+        if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
+            let mon = monitor.size().to_logical::<f64>(monitor.scale_factor().max(1.0));
+            let max_w = (mon.width * 0.90).max(400.0);
+            let max_h = (mon.height * 0.88).max(240.0);
+            let shrink = (max_w / w).min(max_h / h).min(1.0);
+            w = (w * shrink).round().max(400.0);
+            h = (h * shrink).round().max(240.0);
+        }
+        winit::dpi::LogicalSize::new(w, h).into()
+    }
+
+    fn apply_window_mode(&mut self, mode: WindowMode) {
+        if self.active_window_mode == mode {
+            return;
+        }
+        let Some(window) = &self.window else { return };
+        let prev = self.active_window_mode;
+
+        // Snapshot current windowed geometry when leaving Windowed mode.
+        if prev == WindowMode::Windowed && mode.is_fullscreen_like() {
+            self.maximized_before_full_screen = window.is_maximized();
+            if !self.maximized_before_full_screen {
+                let inner = window.inner_size();
+                if inner.width >= 200 && inner.height >= 150 {
+                    self.saved_windowed_size = Some(inner);
+                }
+                if let Ok(pos) = window.outer_position() {
+                    self.saved_windowed_pos = Some(pos);
+                }
             }
-            if want_full {
-                self.maximized_before_full_screen = window.is_maximized();
+            self.resize_after_full_screen = false;
+            self.pending_windowed_restore = None;
+        }
+        if mode.is_fullscreen_like() {
+            self.last_fullscreen_mode = mode;
+        }
+
+        match mode {
+            WindowMode::Windowed => {
+                window.set_fullscreen(None);
+                window.set_decorations(true);
+                window.set_minimized(false);
+                if self.maximized_before_full_screen {
+                    window.set_maximized(true);
+                    self.pending_windowed_restore = None;
+                } else {
+                    window.set_maximized(false);
+                    let target = if !self.resize_after_full_screen {
+                        self.saved_windowed_size
+                            .map(winit::dpi::Size::Physical)
+                            .unwrap_or_else(|| self.clamped_window_size(window))
+                    } else {
+                        self.clamped_window_size(window)
+                    };
+                    self.pending_windowed_restore = Some(target);
+                    let _ = window.request_inner_size(target);
+                    if let Some(pos) = self.saved_windowed_pos {
+                        window.set_outer_position(pos);
+                    } else if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
+                        let mon_pos = monitor.position();
+                        let mon_size = monitor.size();
+                        let phys = target.to_physical::<u32>(window.scale_factor().max(1.0));
+                        let x = mon_pos.x + (mon_size.width.saturating_sub(phys.width) / 2) as i32;
+                        let y = mon_pos.y + (mon_size.height.saturating_sub(phys.height) / 2) as i32;
+                        window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+                    }
+                }
                 self.resize_after_full_screen = false;
+                window.set_visible(true);
+                window.focus_window();
+                window.request_redraw();
             }
-            window.set_fullscreen(want_full.then_some(Fullscreen::Borderless(None)));
-            // the layout may have changed meanwhile, which full screen kept
-            // the window's size through. a window maximized before comes
-            // back maximized, resizing it would take it out of that
-            if !want_full && self.resize_after_full_screen && !self.maximized_before_full_screen {
-                let _ = window.request_inner_size(self.window_size());
+            WindowMode::Borderless => {
+                self.pending_windowed_restore = None;
+                #[cfg(target_os = "macos")]
+                {
+                    // True Windowed Borderless on the current macOS Space (instant Cmd+Tab).
+                    window.set_fullscreen(None);
+                    window.set_decorations(false);
+                    if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
+                        window.set_outer_position(monitor.position());
+                        let _ = window.request_inner_size(monitor.size());
+                    }
+                    window.set_visible(true);
+                    window.focus_window();
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let monitor = window.current_monitor().or_else(|| window.primary_monitor());
+                    window.set_decorations(false);
+                    window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                }
+            }
+            WindowMode::Fullscreen => {
+                self.pending_windowed_restore = None;
+                #[cfg(target_os = "macos")]
+                {
+                    window.set_decorations(true);
+                    window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    window.set_decorations(false);
+                    if let Some(exclusive) = Self::best_exclusive_mode(window) {
+                        window.set_fullscreen(Some(Fullscreen::Exclusive(exclusive)));
+                    } else {
+                        let monitor = window.current_monitor().or_else(|| window.primary_monitor());
+                        window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                    }
+                }
             }
         }
+        self.active_window_mode = mode;
     }
 
     fn toggle_fullscreen(&mut self) {
-        let want_full = self.window.as_ref().is_none_or(|w| w.fullscreen().is_none());
-        self.set_fullscreen(want_full);
-        self.settings.fullscreen = want_full;
+        let next = if self.active_window_mode.is_fullscreen_like() {
+            WindowMode::Windowed
+        } else {
+            self.last_fullscreen_mode
+        };
+        self.apply_window_mode(next);
+        self.settings.window_mode = next;
+        self.settings.fullscreen = next.is_fullscreen_like();
         self.settings.save();
     }
 
@@ -2574,8 +2759,8 @@ impl App {
             backend.set_stereo(self.settings.stereo());
             backend.set_vsync(self.settings.vsync);
         }
-        if self.window.as_ref().is_some_and(|w| w.fullscreen().is_some() != self.settings.fullscreen) {
-            self.set_fullscreen(self.settings.fullscreen);
+        if self.active_window_mode != self.settings.window_mode {
+            self.apply_window_mode(self.settings.window_mode);
         }
         let scale = if self.options.scale.is_none() { self.settings.scale.max(1) } else { self.scale };
         if scale != self.scale || self.settings.layout != self.layout || self.settings.top_shape != self.top_shape {
@@ -2588,12 +2773,12 @@ impl App {
             }
             // a full screen or maximized window keeps its size, resizing
             // it would take it out of that, full screen fits it on leaving
-            match &self.window {
-                Some(window) if window.fullscreen().is_some() => self.resize_after_full_screen = true,
-                Some(window) if !window.is_maximized() => {
-                    let _ = window.request_inner_size(self.window_size());
+            if self.active_window_mode.is_fullscreen_like() {
+                self.resize_after_full_screen = true;
+            } else if let Some(window) = &self.window {
+                if !window.is_maximized() {
+                    let _ = window.request_inner_size(self.clamped_window_size(window));
                 }
-                _ => {}
             }
         }
     }

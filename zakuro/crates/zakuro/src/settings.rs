@@ -17,6 +17,35 @@ pub enum Renderer {
     OpenGl,
 }
 
+/// How the desktop window is presented on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowMode {
+    /// Standard resizable window with title bar and borders.
+    #[default]
+    Windowed,
+    /// Borderless window filling the monitor with instant Alt+Tab / Cmd+Tab and no display mode switch.
+    Borderless,
+    /// True fullscreen (exclusive video mode on Windows/X11, native Fullscreen Space on macOS).
+    Fullscreen,
+}
+
+impl WindowMode {
+    pub const ALL: [WindowMode; 3] = [WindowMode::Windowed, WindowMode::Borderless, WindowMode::Fullscreen];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            WindowMode::Windowed => "Windowed",
+            WindowMode::Borderless => "Windowed Borderless",
+            WindowMode::Fullscreen => "Fullscreen",
+        }
+    }
+
+    pub fn is_fullscreen_like(self) -> bool {
+        matches!(self, WindowMode::Borderless | WindowMode::Fullscreen)
+    }
+}
+
 /// Target frame rate cap for the desktop presenter.
 /// Guest emulation always runs at 1x console speed (~59.83 Hz VBlank, audio synced);
 /// above 60 FPS with Frame Interpolation + Vulkan GPU enabled, smooth intermediate
@@ -664,7 +693,10 @@ pub struct Settings {
     pub recompiled: bool,
     /// window size, times the console's.
     pub scale: u32,
-    /// launch and run in borderless fullscreen.
+    /// presentation window mode (Windowed, Windowed Borderless, or Fullscreen).
+    #[serde(deserialize_with = "or_default")]
+    pub window_mode: WindowMode,
+    /// legacy fullscreen flag kept in sync for backwards compatibility with older configs.
     pub fullscreen: bool,
     /// whether first-launch KIU hardware/layout defaults have already been applied.
     pub kiu_defaults_applied: bool,
@@ -760,6 +792,7 @@ impl Default for Settings {
             frame_interpolation: false,
             recompiled: true,
             scale: 3,
+            window_mode: WindowMode::Windowed,
             fullscreen: false,
             kiu_defaults_applied: false,
             layout: Screens::Auto,
@@ -832,11 +865,26 @@ impl Settings {
         zakuro_gpu::Stereo { mode: self.stereo.mode(), swap: self.swap_eyes }
     }
 
+    /// Parses saved settings TOML, migrating legacy `fullscreen = true` when
+    /// `window_mode` was not yet written.
+    pub fn from_toml_str(text: &str) -> Result<Settings, toml::de::Error> {
+        let has_window_mode = toml::from_str::<toml::Value>(text)
+            .ok()
+            .and_then(|v| v.as_table().map(|t| t.contains_key("window_mode")))
+            .unwrap_or(false);
+        let mut settings: Settings = toml::from_str(text)?;
+        if !has_window_mode && settings.fullscreen {
+            settings.window_mode = WindowMode::Borderless;
+        }
+        settings.fullscreen = settings.window_mode.is_fullscreen_like();
+        Ok(settings)
+    }
+
     /// the saved settings, or the defaults when there are none.
     pub fn load() -> Settings {
         let Some(path) = path() else { return Settings::default() };
         match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_else(|error| {
+            Ok(text) => Settings::from_toml_str(&text).unwrap_or_else(|error| {
                 // kept aside, the next save would write over it
                 let aside = path.with_extension("toml.bad");
                 let _ = std::fs::copy(&path, &aside);
@@ -966,5 +1014,23 @@ mod tests {
             seen[idx] = true;
         }
         assert!(seen.into_iter().all(|v| v), "every Keys::all_mut() entry should appear in a KIU group");
+    }
+
+    #[test]
+    fn window_mode_roundtrips_and_migrates_legacy_fullscreen() {
+        for mode in WindowMode::ALL {
+            let mut s = Settings { window_mode: mode, ..Settings::default() };
+            s.fullscreen = mode.is_fullscreen_like();
+            let text = toml::to_string_pretty(&s).unwrap();
+            let loaded = Settings::from_toml_str(&text).unwrap();
+            assert_eq!(loaded.window_mode, mode);
+            assert_eq!(loaded.fullscreen, mode.is_fullscreen_like());
+        }
+        let legacy = Settings::from_toml_str("fullscreen = true\n").unwrap();
+        assert_eq!(legacy.window_mode, WindowMode::Borderless);
+        assert!(legacy.fullscreen);
+
+        let unknown = Settings::from_toml_str("window_mode = \"vr_dome\"\n").unwrap();
+        assert_eq!(unknown.window_mode, WindowMode::Windowed);
     }
 }
