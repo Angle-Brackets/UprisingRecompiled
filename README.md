@@ -317,4 +317,4 @@ This project is an independent, clean-room reimplementation and ahead-of-time re
 
 ## AI Disclosure
 
-This project was developed with the help of AI tools. Like PaperBoat, this repository follows the HarbourMasters [AI Policy](https://github.com/HarbourMasters/code-of-conduct/blob/main/AI_POLICY.md), and accepts pull requests that use AI within its guidelines.
+This project was developed with the help of AI tools. Pull requests that use AI assistance are welcome as long as they follow our [AI Policy](AI_POLICY.md).
