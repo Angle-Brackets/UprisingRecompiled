@@ -287,6 +287,17 @@ fn tab_graphics(ui: &mut Ui, settings: &mut Settings) {
                     })
                     .response
             });
+            row(ui, "Aspect ratio", "Native 3D widescreen projection with crisp unstretched HUD, reticles, and portraits. Updates live without restarting.", |ui| {
+                egui::ComboBox::from_id_salt("kiu_top_shape")
+                    .width(cw)
+                    .selected_text(settings.top_shape.name())
+                    .show_ui(ui, |ui| {
+                        for shape in TopShape::ALL {
+                            ui.selectable_value(&mut settings.top_shape, shape, shape.name());
+                        }
+                    })
+                    .response
+            });
             row(ui, "Screen layout", "How the dual screens are arranged. Press F9 while playing to cycle, F10 to swap.", |ui| {
                 egui::ComboBox::from_id_salt("kiu_screens")
                     .width(cw)
@@ -314,17 +325,6 @@ fn tab_graphics(ui: &mut Ui, settings: &mut Settings) {
             });
             row(ui, "Whole pixels only", "Scale by integer multiples only, adding clean borders when needed.", |ui| {
                 ui.checkbox(&mut settings.integer_scale, "")
-            });
-            row(ui, "Top screen shape", "Aspect ratio for the top screen (use widescreen with a matching widescreen patch).", |ui| {
-                egui::ComboBox::from_id_salt("kiu_top_shape")
-                    .width(cw)
-                    .selected_text(settings.top_shape.name())
-                    .show_ui(ui, |ui| {
-                        for shape in TopShape::ALL {
-                            ui.selectable_value(&mut settings.top_shape, shape, shape.name());
-                        }
-                    })
-                    .response
             });
         });
 

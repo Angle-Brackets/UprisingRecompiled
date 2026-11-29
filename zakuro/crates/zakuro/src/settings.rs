@@ -222,9 +222,9 @@ impl TopShape {
 
     pub fn name(self) -> &'static str {
         match self {
-            TopShape::Console => "The console's, 5:3",
-            TopShape::Wide16x9 => "16:9",
-            TopShape::Wide21x9 => "21:9",
+            TopShape::Console => "5:3 (Original 3DS)",
+            TopShape::Wide16x9 => "16:9 Widescreen",
+            TopShape::Wide21x9 => "21:9 Ultrawide",
         }
     }
 
@@ -804,7 +804,7 @@ impl Default for Settings {
             layout: Screens::Auto,
             filter: Filter::Smooth,
             integer_scale: false,
-            top_shape: TopShape::Console,
+            top_shape: TopShape::Wide16x9,
             stereo: Stereo3d::Off,
             depth_3d: 50,
             swap_eyes: false,

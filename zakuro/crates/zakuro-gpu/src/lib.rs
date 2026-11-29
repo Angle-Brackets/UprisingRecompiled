@@ -61,6 +61,31 @@ pub use raster::{power_label_mode, set_power_label_mode, PowerLabelMode};
 #[cfg(feature = "vulkan")]
 pub use device::SharedDevice;
 
+/// Native 3DS top screen aspect ratio (`400 / 240 = 5:3`).
+pub const CONSOLE_ASPECT: f32 = 400.0 / 240.0;
+
+static TOP_ASPECT_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(CONSOLE_ASPECT.to_bits());
+
+/// Sets the active top-screen display aspect ratio (e.g. `5/3`, `16/9`, `21/9`).
+/// When wider than `5:3`, 2D battle HUD & portraits horizontally scale by
+/// `CONSOLE_ASPECT / aspect` so they render unstretched in widescreen / ultrawide.
+pub fn set_top_aspect(aspect: f32) {
+    let clamped = if aspect.is_finite() { aspect.clamp(CONSOLE_ASPECT, 2.5) } else { CONSOLE_ASPECT };
+    TOP_ASPECT_BITS.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Active top-screen display aspect ratio (`>= 5/3`).
+pub fn top_aspect() -> f32 {
+    f32::from_bits(TOP_ASPECT_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Horizontal 2D aspect-compensation scale (`<= 1.0`) for top-screen HUD elements:
+/// `1.0` at 5:3, `0.9375` at 16:9, `~0.714` at 21:9.
+pub fn widescreen_scale_x() -> f32 {
+    (CONSOLE_ASPECT / top_aspect()).clamp(0.4, 1.0)
+}
+
 /// Maximum internal 3D resolution scale factor supported (`16x` = 6400x3840).
 pub const MAX_SCALE: u32 = 16;
 

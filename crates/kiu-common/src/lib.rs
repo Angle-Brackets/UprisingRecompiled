@@ -8,7 +8,7 @@
 use std::sync::atomic::Ordering;
 
 use zakuro_core::memory::Memory;
-use zakuro_gpu::backend::TOP_WIDTH;
+use zakuro_gpu::backend::{FUSE_DECK_WIDTH, TOP_WIDTH};
 use zakuro_gpu::{Flags, ScreenLayout};
 
 pub mod aot_overrides;
@@ -16,10 +16,44 @@ pub mod hints;
 pub mod rom;
 
 pub use aot_overrides::{
-    aot_compile_options, default_plugin_state, overrides_for, KIU_USA_OVERRIDE_ADDRS,
+    aot_compile_options, default_plugin_state, overrides_for, set_target_aspect, target_aspect,
+    CONSOLE_ASPECT, KIU_USA_OVERRIDE_ADDRS, WIDE_16X9_ASPECT, WIDE_21X9_ASPECT,
 };
 pub use hints::{builtin_hints, parse_hints_text, KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH};
 pub use rom::{validate_kiu_usa_rom, RomNotice};
+
+/// Returns the effective top-screen logical width (at 240p console height) for
+/// the active KIU layout and title state.
+///
+/// - At `5:3` (`400.0`) and `16:9` (`426.67`), returns `preferred_top_width` as-is.
+/// - At `21:9` (`560.0`), battles and cutscenes expand to the full `21:9` width,
+///   while scripted / merged menus and the title screen cap cleanly to `16:9`
+///   (`FUSE_DECK_WIDTH`) so menus remain centered and well-proportioned without
+///   horizontal stretch.
+pub fn effective_top_width(preferred_top_width: f32, layout: ScreenLayout, on_title: bool) -> f32 {
+    let clamped = if preferred_top_width.is_finite() {
+        preferred_top_width.max(TOP_WIDTH)
+    } else {
+        TOP_WIDTH
+    };
+    let is_scripted_menu = on_title
+        || matches!(
+            layout,
+            ScreenLayout::FuseSplitDeck
+                | ScreenLayout::FiendsCauldron
+                | ScreenLayout::ChapterSelect
+                | ScreenLayout::ModeSelect
+                | ScreenLayout::SoloHub
+                | ScreenLayout::FileSelect
+                | ScreenLayout::WeaponSelect
+                | ScreenLayout::Pause
+        );
+    if is_scripted_menu && clamped > FUSE_DECK_WIDTH {
+        FUSE_DECK_WIDTH
+    } else {
+        clamped
+    }
+}
 
 /// Host mailbox fourth word (`HOST_MAILBOX_VADDR + 12`) values written by KIU overrides.
 pub const GAME_ON_FOOT: u32 = 1;
@@ -825,5 +859,29 @@ mod tests {
         assert!(pre_b.in_battle);
         let post_b = ui.post_frame(&flags, &mut mem, pre_b, false, true);
         assert_eq!(post_b.layout, ScreenLayout::TopOnly);
+    }
+
+    #[test]
+    fn effective_top_width_expands_battles_and_caps_21x9_menus_to_16x9() {
+        let w16x9 = 240.0 * 16.0 / 9.0;
+        let w21x9 = 560.0;
+        // Battles expand to full 5:3 / 16:9 / 21:9
+        assert!((effective_top_width(TOP_WIDTH, ScreenLayout::TopOnly, false) - TOP_WIDTH).abs() < 1e-4);
+        assert!((effective_top_width(w16x9, ScreenLayout::TopOnly, false) - w16x9).abs() < 1e-4);
+        assert!((effective_top_width(w21x9, ScreenLayout::TopOnly, false) - w21x9).abs() < 1e-4);
+        // 16:9 fills menus cleanly; 21:9 caps scripted/merged menus & title to 16:9
+        for menu in [
+            ScreenLayout::SoloHub,
+            ScreenLayout::ChapterSelect,
+            ScreenLayout::FiendsCauldron,
+            ScreenLayout::WeaponSelect,
+            ScreenLayout::Pause,
+            ScreenLayout::FuseSplitDeck,
+        ] {
+            assert!((effective_top_width(TOP_WIDTH, menu, false) - TOP_WIDTH).abs() < 1e-4);
+            assert!((effective_top_width(w16x9, menu, false) - w16x9).abs() < 1e-4);
+            assert!((effective_top_width(w21x9, menu, false) - FUSE_DECK_WIDTH).abs() < 1e-4);
+        }
+        assert!((effective_top_width(w21x9, ScreenLayout::TopOnly, true) - FUSE_DECK_WIDTH).abs() < 1e-4);
     }
 }

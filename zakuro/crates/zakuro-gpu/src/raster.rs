@@ -5104,20 +5104,34 @@ fn bottom_box(vertices: &[Vertex]) -> Option<([f32; 2], [f32; 2])> {
 }
 
 /// a bottom-screen draw's registers pointed at the top screen's buffer, the
-/// whole bottom screen scaled by scale with its corner at x, y there, and
-/// no depth, the top screen's buffer has none of the bottom one's.
-fn onto_top(registers: &[u32], [address, format, dimensions]: [u32; 3], scale: f32, x: f32, y: f32) -> Vec<u32> {
+/// whole bottom screen scaled by `scale_v` vertically (buffer X) and `scale_h`
+/// horizontally (buffer Y) with its corner at `x, y` there, and no depth.
+fn onto_top_xy(
+    registers: &[u32],
+    [address, format, dimensions]: [u32; 3],
+    scale_v: f32,
+    scale_h: f32,
+    x: f32,
+    y: f32,
+) -> Vec<u32> {
     let mut patched = registers.to_vec();
     patched[REG_COLOR_BUFFER_ADDRESS] = address;
     patched[REG_COLOR_BUFFER_FORMAT] = format;
     patched[REG_FRAMEBUFFER_DIMENSIONS] = dimensions;
-    patched[REG_VIEWPORT_WIDTH] = float24(120.0 * scale);
-    patched[REG_VIEWPORT_HEIGHT] = float24(160.0 * scale);
+    patched[REG_VIEWPORT_WIDTH] = float24(120.0 * scale_v);
+    patched[REG_VIEWPORT_HEIGHT] = float24(160.0 * scale_h);
     patched[REG_VIEWPORT_XY] = (x.round() as i32 as u32 & 0x3FF) | ((y.round() as i32 as u32 & 0x3FF) << 16);
     patched[REG_DEPTH_COLOR_MASK] &= !(1 | 1 << 12);
     patched[REG_DEPTH_STENCIL_WRITE] = 0;
     patched[REG_DEPTH_BUFFER_FORMAT] &= !3;
     patched
+}
+
+/// a bottom-screen draw's registers pointed at the top screen's buffer, the
+/// whole bottom screen scaled by scale with its corner at x, y there, and
+/// no depth, the top screen's buffer has none of the bottom one's.
+fn onto_top(registers: &[u32], top: [u32; 3], scale: f32, x: f32, y: f32) -> Vec<u32> {
+    onto_top_xy(registers, top, scale, scale, x, y)
 }
 
 /// notes a portrait that fills much of the bottom screen, as a character's
@@ -5213,14 +5227,16 @@ fn mirror_portrait(registers: &[u32], resources: &mut Resources, vertices: Verti
     // bottom screen (the default on a fresh save file).
     let tutorial_mode = resources.portraits.tutorial_dialogue_hold > 0 && !resources.portraits.active_battle;
     let scale = if tutorial_mode { TUT_SCALE } else { SCALE };
+    let scale_x = crate::widescreen_scale_x();
+    let scale_h = scale * scale_x;
     let right = (low[1] + high[1]) / 2.0 < 160.0;
     let x = -low[0] * scale;
     let y = match (tutorial_mode, right) {
-        (true, true) => 155.0 - low[1] * scale,
-        (false, true) => MARGIN - low[1] * scale,
-        (_, false) => 400.0 - MARGIN - high[1] * scale,
+        (true, true) => 400.0 - 245.0 * scale_x - low[1] * scale_h,
+        (false, true) => MARGIN * scale_x - low[1] * scale_h,
+        (_, false) => 400.0 - MARGIN * scale_x - high[1] * scale_h,
     };
-    let mut registers = onto_top(registers, top, scale, x, y);
+    let mut registers = onto_top_xy(registers, top, scale, scale_h, x, y);
     registers[TEXTURE_UNIT_BASES[0] + 2] |= 0x6;
     if registers[0x0CA] == 0x0002_0001 && registers[0x0D2] == 0x0009_0001 {
         // clean_portrait_texels decodes the Etc1 portrait's alpha into A and
@@ -5396,6 +5412,157 @@ pub fn power_label_mode() -> PowerLabelMode {
     }
 }
 
+/// Native 2D battle HUD bounding rects on the 400×240 top screen for widescreen unstretching.
+const TOP_HEALTH_RECT: [f32; 4] = [-4.0, -2.0, 198.0, 44.0];
+const TOP_SCORE_RECT: [f32; 4] = [302.0, -4.0, 404.0, 52.0];
+const TOP_HUD_MAX_DZ: f32 = 0.025;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopHudRegion {
+    Health,
+    Score,
+}
+
+fn may_be_top_battle_hud_draw(registers: &[u32], vertex_count: usize) -> bool {
+    if !(3..=512).contains(&vertex_count) {
+        return false;
+    }
+    if is_subtitle(registers) {
+        return false;
+    }
+    let fog_mode = registers[REG_FOG_MODE] & 7;
+    if fog_mode != 0 {
+        return false;
+    }
+    if registers[REG_LIGHTING_ENABLE] & 1 != 0 {
+        return false;
+    }
+    if registers[REG_GS_MODE] & 0xF != 0 {
+        return false;
+    }
+    true
+}
+
+fn classify_top_hud_rect(left: f32, upper: f32, right: f32, lower: f32) -> Option<TopHudRegion> {
+    let fits = |[x0, y0, x1, y1]: [f32; 4]| left >= x0 && upper >= y0 && right <= x1 && lower <= y1;
+    if fits(TOP_HEALTH_RECT) {
+        Some(TopHudRegion::Health)
+    } else if fits(TOP_SCORE_RECT) {
+        Some(TopHudRegion::Score)
+    } else {
+        None
+    }
+}
+
+/// Horizontally aspect-compensates orthographic 2D triangles on the top screen during
+/// active battles so Health, Score, Reticle, boss bars, and 2D icons stay crisp and
+/// unstretched at 16:9 and 21:9 while full-screen fades span the full width.
+fn unstretch_top_battle_hud_triangles(shaded: &[Vertex], topology: u32, scale_x: f32) -> Option<Vec<Vertex>> {
+    let scale_x = if scale_x.is_finite() { scale_x.clamp(0.4, 1.0) } else { 1.0 };
+    if scale_x >= 0.9999 || shaded.len() < 3 {
+        return None;
+    }
+    for v in shaded {
+        let w = v.clip[3];
+        if !w.is_finite() || (w - 1.0).abs() > 0.02 {
+            return None;
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum TriRole {
+        Untouched,
+        Health,
+        Score,
+        Other,
+    }
+
+    let mut items: Vec<([Vertex; 3], TriRole)> = Vec::new();
+    let mut other_l = f32::MAX;
+    let mut other_r = f32::MIN;
+    let mut has_other = false;
+
+    for (a, b, c) in assemble(topology, shaded.len()) {
+        let tri = [shaded[a], shaded[b], shaded[c]];
+        let (mut tl, mut tu, mut tr, mut td) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let (mut z_min, mut z_max) = (f32::MAX, f32::MIN);
+        for v in &tri {
+            let w = v.clip[3];
+            let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+            let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
+            let sx = 400.0 - by;
+            let sy = 240.0 - bx;
+            let z = v.clip[2] / w;
+            tl = tl.min(sx);
+            tr = tr.max(sx);
+            tu = tu.min(sy);
+            td = td.max(sy);
+            z_min = z_min.min(z);
+            z_max = z_max.max(z);
+        }
+        if (z_max - z_min) > TOP_HUD_MAX_DZ {
+            items.push((tri, TriRole::Untouched));
+            continue;
+        }
+        match classify_top_hud_rect(tl, tu, tr, td) {
+            Some(TopHudRegion::Health) => items.push((tri, TriRole::Health)),
+            Some(TopHudRegion::Score) => items.push((tri, TriRole::Score)),
+            None => {
+                if (tr - tl) >= 350.0 || (tl <= 4.0 && tr >= 396.0) {
+                    items.push((tri, TriRole::Untouched));
+                } else {
+                    other_l = other_l.min(tl);
+                    other_r = other_r.max(tr);
+                    has_other = true;
+                    items.push((tri, TriRole::Other));
+                }
+            }
+        }
+    }
+
+    if items.is_empty() {
+        return None;
+    }
+
+    let other_is_fullscreen = has_other && ((other_r - other_l) >= 350.0 || (other_l <= 4.0 && other_r >= 396.0));
+    let other_pivot_sx = if has_other && !other_is_fullscreen {
+        let cx = (other_l + other_r) * 0.5;
+        let width = other_r - other_l;
+        if (cx - 200.0).abs() <= 24.0 && width >= 60.0 { 200.0 } else { cx }
+    } else {
+        200.0
+    };
+
+    let mut modified = false;
+    let mut kept = Vec::with_capacity(items.len() * 3);
+    let scale_around = |v: &mut Vertex, pivot_sx: f32| {
+        let w = v.clip[3];
+        let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
+        let sx = 400.0 - by;
+        let sx_new = pivot_sx + (sx - pivot_sx) * scale_x;
+        let by_new = 400.0 - sx_new;
+        v.clip[1] = (by_new / 200.0 - 1.0) * w;
+    };
+
+    for (mut tri, role) in items {
+        let pivot = match role {
+            TriRole::Health => Some(0.0),
+            TriRole::Score => Some(400.0),
+            TriRole::Other if !other_is_fullscreen => Some(other_pivot_sx),
+            TriRole::Other | TriRole::Untouched => None,
+        };
+        if let Some(pivot_sx) = pivot {
+            for v in &mut tri {
+                scale_around(v, pivot_sx);
+            }
+            modified = true;
+        }
+        kept.extend_from_slice(&tri);
+    }
+
+    modified.then_some(kept)
+}
+
 /// whether a bottom-screen draw from KIU's 512x128 RGBA8 text buffer is the
 /// top-of-bottom-screen dialogue box (used in How to Play) rather than a
 /// battle HUD label (power name callout or item pickup card text).
@@ -5420,6 +5587,7 @@ fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[
     let Some(top) = resources.portraits.top else { return };
     let Some((low, high)) = bottom_box(vertices) else { return };
     const SCALE: f32 = 1.28;
+    let scale_x = crate::widescreen_scale_x();
     let pop_slide = ((low[0] - 61.5) * 0.35).clamp(-6.0, 2.0);
     let target_low_x = 12.0 + pop_slide;
     let mid_y = (low[1] + high[1]) * 0.5;
@@ -5431,7 +5599,7 @@ fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[
             let below = [(vertex.clip[0] / w * 0.5 + 0.5) * 240.0, (vertex.clip[1] / w * 0.5 + 0.5) * 320.0];
             let above = [
                 target_low_x + (below[0] - low[0]) * SCALE,
-                200.0 + (below[1] - mid_y) * SCALE,
+                200.0 + (below[1] - mid_y) * (SCALE * scale_x),
             ];
             vertex.clip[0] = (above[0] / 120.0 - 1.0) * w;
             vertex.clip[1] = (above[1] / 200.0 - 1.0) * w;
@@ -5624,18 +5792,29 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
     // the island's top left on the bottom screen lands on its place on the
     // top screen; in buffer terms x runs up from the screen's bottom edge
     // and y leftward from its right edge, 320 wide below and 400 above
+    let scale_x = crate::widescreen_scale_x();
+    let scale_v = island.scale;
+    let scale_h = island.scale * scale_x;
     let [x0, y0, x1, y1] = island.from;
-    let [to_x, to_y] = island.to;
-    let (width, height) = ((x1 - x0) * island.scale, (y1 - y0) * island.scale);
-    let x = (240.0 - to_y - height) - (240.0 - y1) * island.scale;
-    let y = (400.0 - to_x - width) - (320.0 - x1) * island.scale;
+    let base_w = (x1 - x0) * island.scale;
+    let (width, height) = ((x1 - x0) * scale_h, (y1 - y0) * scale_v);
+    let to_x = match kind {
+        HudKind::Counters | HudKind::Buffs | HudKind::ItemCard => {
+            let right_margin = (400.0 - (island.to[0] + base_w)) * scale_x;
+            (400.0 - right_margin) - width
+        }
+        HudKind::Powers => island.to[0] * scale_x,
+    };
+    let to_y = island.to[1];
+    let x = (240.0 - to_y - height) - (240.0 - y1) * scale_v;
+    let y = (400.0 - to_x - width) - (320.0 - x1) * scale_h;
     // the vertices move rather than the viewport, which would reach past
     // the top screen's buffer for an island moved up from the bottom, and
     // the GPU draws such a viewport wrong; it covers the whole top screen
     for vertex in &mut vertices {
         let w = vertex.clip[3];
         let below = [(vertex.clip[0] / w * 0.5 + 0.5) * 240.0, (vertex.clip[1] / w * 0.5 + 0.5) * 320.0];
-        let above = [x + below[0] * island.scale, y + below[1] * island.scale];
+        let above = [x + below[0] * scale_v, y + below[1] * scale_h];
         vertex.clip[0] = (above[0] / 120.0 - 1.0) * w;
         vertex.clip[1] = (above[1] / 200.0 - 1.0) * w;
     }
@@ -5680,13 +5859,20 @@ fn mirror_dialogue(registers: &[u32], resources: &mut Resources, vertices: Verti
     //   defaults to bottom-screen subtitles), center full-width (`0.72x`) at
     //   `y_buf = 200.0` cleanly between the full-width left and right portraits.
     const ABOVE_BOTTOM: f32 = 8.0;
+    let scale_x = crate::widescreen_scale_x();
     let (scale, target_center, min_y, max_y) = if tutorial {
-        (0.50f32, 277.0f32, 205.0f32, 349.0f32)
+        (
+            0.50f32,
+            400.0 - 123.0 * scale_x,
+            400.0 - 195.0 * scale_x,
+            400.0 - 51.0 * scale_x,
+        )
     } else {
-        (0.72f32, 200.0f32, 86.0f32, 314.0f32)
+        (0.72f32, 200.0f32, 86.0 * scale_x, 400.0 - 86.0 * scale_x)
     };
+    let scale_h = scale * scale_x;
     let mid_y = (low[1] + high[1]) * 0.5;
-    let half_w = (high[1] - low[1]) * 0.5 * scale;
+    let half_w = (high[1] - low[1]) * 0.5 * scale_h;
     let center_y_buf = target_center.clamp((min_y + half_w).min(target_center), (max_y - half_w).max(target_center));
     let mut vertices = vertices;
     for vertex in &mut vertices {
@@ -5694,7 +5880,7 @@ fn mirror_dialogue(registers: &[u32], resources: &mut Resources, vertices: Verti
         let below = [(vertex.clip[0] / w * 0.5 + 0.5) * 240.0, (vertex.clip[1] / w * 0.5 + 0.5) * 320.0];
         let above = [
             ABOVE_BOTTOM + (below[0] - low[0]) * scale,
-            center_y_buf + (below[1] - mid_y) * scale,
+            center_y_buf + (below[1] - mid_y) * scale_h,
         ];
         vertex.clip[0] = (above[0] / 120.0 - 1.0) * w;
         vertex.clip[1] = (above[1] / 200.0 - 1.0) * w;
@@ -5733,12 +5919,21 @@ fn mirror_title(registers: &[u32], resources: &mut Resources, vertices: Vertices
     if !is_logo && !is_copyright {
         return;
     }
+    let scale_x = crate::widescreen_scale_x();
     let (dx, dy) = if is_copyright { (0.0, 80.0) } else { (-32.0, 40.0) };
     let mut vertices = vertices;
     for vertex in &mut vertices {
         let w = vertex.clip[3];
         let below = [(vertex.clip[0] / w * 0.5 + 0.5) * 240.0, (vertex.clip[1] / w * 0.5 + 0.5) * 320.0];
-        let above = [below[0] + dx, below[1] + dy];
+        let raw_y = below[1] + dy;
+        let scaled_y = if is_copyright {
+            // Anchor copyright notice to left edge (`by = 400.0`).
+            400.0 - (400.0 - raw_y) * scale_x
+        } else {
+            // Center title logo horizontally around `by = 200.0`.
+            200.0 + (raw_y - 200.0) * scale_x
+        };
+        let above = [below[0] + dx, scaled_y];
         vertex.clip[0] = (above[0] / 120.0 - 1.0) * w;
         vertex.clip[1] = (above[1] / 200.0 - 1.0) * w;
     }
@@ -8734,7 +8929,18 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     }
                     let tex_addr = loc_register(registers, TEXTURE_UNIT_BASES[0] + 4);
                     let buf_lines = resources.portraits.text_lines_for(tex_addr);
-                    let centered = shaded.as_deref().and_then(|v| centered_subtitle(v, &buf_lines));
+                    let scale_x = crate::widescreen_scale_x();
+                    let mut centered = shaded.as_deref().and_then(|v| centered_subtitle(v, &buf_lines));
+                    if scale_x < 0.9999 {
+                        if centered.is_none() {
+                            centered = shaded;
+                        }
+                        if let Some(ref mut verts) = centered {
+                            for v in verts.iter_mut() {
+                                v.clip[1] *= scale_x;
+                            }
+                        }
+                    }
                     let draw_vertices = match &centered {
                         Some(v) => Vertices::Shaded(v),
                         None => vertices,
@@ -8743,6 +8949,32 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     rasterize(registers, memory, resources, draw_vertices);
                     resources.portraits.adding = false;
                     return Some(0);
+                }
+            }
+            let scale_x = crate::widescreen_scale_x();
+            if scale_x < 0.9999
+                && resources.portraits.in_play
+                && resources.portraits.in_battle
+                && !resources.portraits.pause_active
+                && !resources.portraits.menu_override
+                && registers[REG_VIEWPORT_XY] == 0
+                && resources.portraits.top.is_some_and(|[addr, ..]| addr == registers[REG_COLOR_BUFFER_ADDRESS])
+                && may_be_top_battle_hud_draw(registers, vertices.len())
+            {
+                #[cfg(feature = "vulkan")]
+                if matches!(vertices, Vertices::Raw { .. }) {
+                    return None;
+                }
+                if let Some(shaded) = shaded_in_order(registers, vertices) {
+                    let topology = registers[REG_PRIMITIVE_CONFIG] >> 8 & 3;
+                    if let Some(scaled) = unstretch_top_battle_hud_triangles(&shaded, topology, scale_x) {
+                        let mut patched = registers.to_vec();
+                        patched[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
+                        resources.portraits.adding = true;
+                        rasterize(&patched, memory, resources, Vertices::Shaded(&scaled));
+                        resources.portraits.adding = false;
+                        return Some(0);
+                    }
                 }
             }
         } else if is_text_buffer(registers) {

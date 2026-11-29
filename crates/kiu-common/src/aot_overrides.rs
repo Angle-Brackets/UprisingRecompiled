@@ -1,11 +1,18 @@
 //! Built-in native guest function overrides for Kid Icarus: Uprising (USA 1.0,
 //! `0004000000030100`, `.text` hash `0xD6E028C6175A2B07`).
 //!
-//! Tracks all 3 KIU control & camera patches directly in git:
+//! Tracks all KIU control, camera, and native widescreen patches directly in git:
 //! 1. `0x006EA040` & `0x00A3EDCC` — On-foot vs air-battle mode reporting (`MAILBOX + 12`).
-//! 2. `0x006D269C` & `0x006D2ABC` — Air-battle right-stick / gyro reticle delta & rail-center recenter.
+//! 2. `0x006D269C` & `0x006D2ABC` — Air-battle right-stick / gyro reticle delta, rail-center
+//!    recenter, and reticle/camera-pan widescreen aspect sync (`cam_mgr + 0x2BC`).
 //! 3. `0x007462A4` — On-foot / vehicle camera right-stick + gyro look, Z-target closest enemy
 //!    on `R` / `L3` (tap to snap, hold to track + gyro ratchet), and behind-Pit recenter fallback.
+//! 4. `0x003901C4`, `0x0056488C`, `0x0090DD44` — Native 16:9 / 21:9 widescreen 3D projection,
+//!    frustum culling, and camera aspect sync (`nw::gfx::Camera::GetProjectionMatrix`,
+//!    `GetFrustum`, `GetAspectRatio`), updating `PerspectiveProjection.aspect` (`+0x14`) live
+//!    for top-screen cameras while leaving bottom-screen (`4:3`) and shadow-map (`1:1`) cameras untouched.
+
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use recomp_abi::{Context, EXIT_UNWIND};
 
@@ -14,12 +21,47 @@ use zakuro_aot::{AotExecContext, CompileOptions, OverrideFn, PluginState};
 
 use crate::hints::{KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH};
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 5] = [
+/// Original 3DS top-screen aspect ratio (`400 / 240 = 5:3`).
+pub const CONSOLE_ASPECT: f32 = 400.0 / 240.0;
+/// Native 16:9 widescreen aspect ratio.
+pub const WIDE_16X9_ASPECT: f32 = 16.0 / 9.0;
+/// Native 21:9 ultrawide aspect ratio.
+pub const WIDE_21X9_ASPECT: f32 = 21.0 / 9.0;
+
+static TARGET_ASPECT_BITS: AtomicU32 = AtomicU32::new(CONSOLE_ASPECT.to_bits());
+
+/// Sets the live target 3D camera aspect ratio for KIU top-screen cameras
+/// (`5/3` for Console, `16/9` for Widescreen, `21/9` for Ultrawide).
+/// Takes effect on the very next rendered frame without restarting.
+pub fn set_target_aspect(aspect: f32) {
+    let clamped = if aspect.is_finite() && aspect >= CONSOLE_ASPECT {
+        aspect.clamp(CONSOLE_ASPECT, 3.0)
+    } else {
+        CONSOLE_ASPECT
+    };
+    TARGET_ASPECT_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Returns the active target 3D camera aspect ratio for KIU top-screen cameras.
+#[inline]
+pub fn target_aspect() -> f32 {
+    let val = f32::from_bits(TARGET_ASPECT_BITS.load(Ordering::Relaxed));
+    if val.is_finite() && val >= CONSOLE_ASPECT {
+        val
+    } else {
+        CONSOLE_ASPECT
+    }
+}
+
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 8] = [
     0x006E_A040,
     0x00A3_EDCC,
     0x006D_269C,
     0x006D_2ABC,
     0x0074_62A4,
+    0x0039_01C4,
+    0x0056_488C,
+    0x0090_DD44,
 ];
 
 pub fn default_plugin_state() -> PluginState {
@@ -47,6 +89,9 @@ pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, Overrid
         (0x006D_269C, override_006d269c),
         (0x006D_2ABC, override_006d2abc),
         (0x0074_62A4, override_007462a4),
+        (0x0039_01C4, override_003901c4),
+        (0x0056_488C, override_0056488c),
+        (0x0090_DD44, override_0090dd44),
     ]
 }
 
@@ -280,6 +325,19 @@ def_override!(fn override_006d2abc(aot_ctx: *mut AotExecContext, orig_body: *con
             let ctx = &(*aot_ctx).ctx;
             (ctx.r[0], ctx.r[1])
         };
+
+        // Keep KIU's battle camera/reticle horizontal FOV coupling (`cam_mgr + 0x2BC`,
+        // read by `f_006D2ABC` at `0x006D2B80` and `f_006D1FF0` at `0x006D24D0`) synced
+        // to the live widescreen target aspect so reticle projection & camera-pan
+        // overflow stay locked to the widened 3D horizontal FOV.
+        if valid_guest_ptr(cam_mgr) {
+            let ctx = &mut (*aot_ctx).ctx;
+            let cur_aspect = read_f32(ctx, cam_mgr + 0x2BC);
+            let want_aspect = target_aspect();
+            if is_top_screen_aspect(cur_aspect) && (cur_aspect - want_aspect).abs() > 1e-4 {
+                mem_write32(ctx, cam_mgr + 0x2BC, want_aspect.to_bits());
+            }
+        }
 
         // Run KIU's native `f_006D2ABC` FIRST (matching `v0.1.0`):
         // On foot (`reticle + 0x81 != 0`), any reticle position written beyond KIU's inner
@@ -1313,9 +1371,136 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
     }
 });
 
+// ---------------------------------------------------------------------------
+// 4. Native 16:9 / 21:9 Widescreen 3D Projection & Frustum Overrides
+// ---------------------------------------------------------------------------
+
+/// `PerspectiveProjection` vtable in KIU USA 1.0 (`CalculateMatrix` = `0x00B4F89C`,
+/// `CalculateFrustum` = `0x00B4F948`).
+const PERSPECTIVE_PROJ_VTABLE: u32 = 0x00D2_0080;
+
+/// Cache-valid bitmask on `nw::gfx::Camera + 0x08` covering cached projection
+/// matrix (`0x04`), frustum planes (`0x08`), near/far (`0x10`), aspect/tanHalfFov
+/// (`0x20`), and projection inverse/extra (`0x40`).
+const NW_CAM_PROJ_CACHE_MASK: u32 = 0x7C;
+
+/// Matches valid aligned guest RAM/data addresses (both static `.data`/`.bss`
+/// where `CameraSystem` lives at `0x00E1452C`, and the dynamic heap).
+#[inline]
+fn valid_guest_ptr(p: u32) -> bool {
+    (p & 3) == 0 && ((0x00D3_0000..0x0200_0000).contains(&p) || (0x0800_0000..0x1800_0000).contains(&p))
+}
+
+/// Returns true iff `aspect` belongs to a top-screen 3D camera (`5:3` original,
+/// `16:9` widescreen, `21:9` ultrawide, or the currently active target aspect),
+/// strictly excluding bottom-screen (`4:3 = 1.333`) and offscreen shadow/env-map
+/// (`1:1 = 1.0`) cameras.
+#[inline]
+fn is_top_screen_aspect(aspect: f32) -> bool {
+    if !aspect.is_finite() || aspect < 1.55 {
+        return false;
+    }
+    let want = target_aspect();
+    (aspect - CONSOLE_ASPECT).abs() < 0.02
+        || (aspect - WIDE_16X9_ASPECT).abs() < 0.02
+        || (aspect - WIDE_21X9_ASPECT).abs() < 0.02
+        || (aspect - want).abs() < 0.02
+}
+
+/// Updates `nw_cam`'s attached `PerspectiveProjection.aspect` (`[proj + 0x14]`)
+/// to `target_aspect()` and invalidates its cached projection matrix, frustum
+/// planes, and aspect cache (`[nw_cam + 0x08] &= !0x7C`) whenever the active
+/// aspect setting changes (including live mid-battle switches and 5:3 savestates).
+#[inline]
+unsafe fn sync_camera_aspect(ctx: &mut Context, nw_cam: u32) {
+    if !valid_guest_ptr(nw_cam) {
+        return;
+    }
+    let proj = unsafe { mem_read32(ctx, nw_cam + 0x04) };
+    if !valid_guest_ptr(proj) {
+        return;
+    }
+    if unsafe { mem_read32(ctx, proj) } != PERSPECTIVE_PROJ_VTABLE {
+        return;
+    }
+    let cur = unsafe { read_f32(ctx, proj + 0x14) };
+    if !is_top_screen_aspect(cur) {
+        return;
+    }
+    let want = target_aspect();
+    if (cur - want).abs() > 1e-4 {
+        unsafe {
+            mem_write32(ctx, proj + 0x14, want.to_bits());
+            let flags = mem_read32(ctx, nw_cam + 0x08);
+            mem_write32(ctx, nw_cam + 0x08, flags & !NW_CAM_PROJ_CACHE_MASK);
+        }
+    }
+}
+
+// `nw::gfx::Camera::GetProjectionMatrix` (`0x003901C4`).
+def_override!(fn override_003901c4(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let ctx = &mut (*aot_ctx).ctx;
+        let nw_cam = ctx.r[0];
+        sync_camera_aspect(ctx, nw_cam);
+        call_original(aot_ctx, orig_body, 0x0039_01C4);
+    }
+});
+
+// `nw::gfx::Camera::GetFrustum` (`0x0056488C`).
+def_override!(fn override_0056488c(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let ctx = &mut (*aot_ctx).ctx;
+        let nw_cam = ctx.r[0];
+        sync_camera_aspect(ctx, nw_cam);
+        call_original(aot_ctx, orig_body, 0x0056_488C);
+    }
+});
+
+// `nw::gfx::Camera::GetAspectRatio` (`0x0090DD44`).
+def_override!(fn override_0090dd44(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let ctx = &mut (*aot_ctx).ctx;
+        let nw_cam = ctx.r[0];
+        sync_camera_aspect(ctx, nw_cam);
+        call_original(aot_ctx, orig_body, 0x0090_DD44);
+    }
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_aspect_clamps_and_identifies_top_screen_only() {
+        set_target_aspect(WIDE_16X9_ASPECT);
+        assert!((target_aspect() - WIDE_16X9_ASPECT).abs() < 1e-6);
+        assert!(is_top_screen_aspect(CONSOLE_ASPECT));
+        assert!(is_top_screen_aspect(WIDE_16X9_ASPECT));
+        assert!(is_top_screen_aspect(WIDE_21X9_ASPECT));
+        assert!(!is_top_screen_aspect(1.0), "1:1 shadow maps must never be widened");
+        assert!(!is_top_screen_aspect(4.0 / 3.0), "4:3 bottom screen must never be widened");
+        assert!(!is_top_screen_aspect(f32::NAN));
+        assert!(!is_top_screen_aspect(0.0));
+
+        set_target_aspect(0.5);
+        assert!((target_aspect() - CONSOLE_ASPECT).abs() < 1e-6);
+        set_target_aspect(f32::NAN);
+        assert!((target_aspect() - CONSOLE_ASPECT).abs() < 1e-6);
+        set_target_aspect(WIDE_21X9_ASPECT);
+        assert!((target_aspect() - WIDE_21X9_ASPECT).abs() < 1e-6);
+        // Restore default so other tests in the process stay isolated.
+        set_target_aspect(CONSOLE_ASPECT);
+    }
+
+    #[test]
+    fn valid_guest_ptr_accepts_camera_system_bss_and_heap() {
+        assert!(valid_guest_ptr(0x00E1_452C), "CameraSystem in .bss must be accepted");
+        assert!(valid_guest_ptr(0x0812_3450), "Heap pointer must be accepted");
+        assert!(!valid_guest_ptr(0));
+        assert!(!valid_guest_ptr(0x0010_0000), ".text is not mutable camera RAM");
+        assert!(!valid_guest_ptr(0x0812_3452), "Unaligned pointer must be rejected");
+    }
 
     #[test]
     fn ztarget_state_abi_size_is_16_bytes() {

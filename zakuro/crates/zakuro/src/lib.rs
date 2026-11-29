@@ -1379,7 +1379,11 @@ impl ApplicationHandler for App {
                     );
                 }
                 backend.set_layout(self.screens());
-                backend.set_top_width(self.settings.top_shape.width());
+                let eff_width = self.effective_top_width();
+                backend.set_top_width(eff_width);
+                let eff_aspect = eff_width / 240.0;
+                zakuro_gpu::set_top_aspect(eff_aspect);
+                kiu_common::set_target_aspect(eff_aspect);
                 backend.set_scaling(self.settings.filter.screens(), self.settings.integer_scale);
                 backend.set_stereo(self.settings.stereo());
                 backend.set_vsync(self.settings.vsync);
@@ -2732,13 +2736,14 @@ impl App {
     fn touch(&mut self) {
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
+        let eff_w = self.effective_top_width();
         if let Some(game) = &self.game {
             if game.is_kiu && self.layout == Screens::Auto {
                 let hit = self.mouse_down.then(|| {
                     game.kiu.touch(
                         size.width,
                         size.height,
-                        self.top_shape.width(),
+                        eff_w,
                         self.settings.integer_scale,
                         self.cursor.0,
                         self.cursor.1,
@@ -2748,7 +2753,7 @@ impl App {
                 return;
             }
         }
-        let (_, bottom) = layout(size.width, size.height, self.screens(), self.top_shape.width(), self.settings.integer_scale);
+        let (_, bottom) = layout(size.width, size.height, self.screens(), eff_w, self.settings.integer_scale);
         // with the top screen alone there is nothing to touch
         let Some(bottom) = bottom else {
             self.keyboard.touch(None);
@@ -3258,9 +3263,22 @@ impl App {
         self.layout.screens_in(false)
     }
 
+    /// Effective top-screen logical width (at 240p height), expanding battles
+    /// to 16:9 / 21:9 while keeping scripted / merged menus and the title screen
+    /// cleanly proportioned at <= 16:9.
+    fn effective_top_width(&self) -> f32 {
+        let screens = self.screens();
+        let on_title = self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.on_title);
+        kiu_common::effective_top_width(self.settings.top_shape.width(), screens, on_title)
+    }
+
     fn apply_layout(&mut self) {
+        let eff_width = self.effective_top_width();
+        let eff_aspect = eff_width / 240.0;
+        zakuro_gpu::set_top_aspect(eff_aspect);
+        kiu_common::set_target_aspect(eff_aspect);
         if let Some(backend) = &mut self.backend {
-            backend.set_top_width(self.settings.top_shape.width());
+            backend.set_top_width(eff_width);
             backend.set_scaling(self.settings.filter.screens(), self.settings.integer_scale);
             backend.set_stereo(self.settings.stereo());
             backend.set_vsync(self.settings.vsync);
@@ -3297,10 +3315,11 @@ impl App {
                 || self.game.as_ref().is_some_and(|game| game.is_kiu));
         let (width, height) = if kiu_16x9 {
             let h = 240 * self.scale;
-            let w = (zakuro_gpu::backend::FUSE_DECK_WIDTH * self.scale as f32).round() as u32;
+            let logical_w = self.top_shape.width().max(zakuro_gpu::backend::FUSE_DECK_WIDTH);
+            let w = (logical_w * self.scale as f32).round() as u32;
             if let (true, Some(window)) = (self.settings.integer_scale, &self.window) {
                 let times = (self.scale as f64 * window.scale_factor()).round().max(1.0) as u32;
-                let pw = (zakuro_gpu::backend::FUSE_DECK_WIDTH * times as f32).round() as u32;
+                let pw = (logical_w * times as f32).round() as u32;
                 return winit::dpi::PhysicalSize::new(pw, 240 * times).into();
             }
             return winit::dpi::LogicalSize::new(w, h).into();
@@ -4086,13 +4105,23 @@ impl App {
                 );
             }
             if let Some(pre) = kiu_pre {
+                let cur_screens = if self.layout == Screens::Auto {
+                    game.kiu.layout
+                } else {
+                    self.layout.screens_in(game.out_of_play <= IN_PLAY_QUIET)
+                };
+                let cauldron_top_w = kiu_common::effective_top_width(
+                    self.settings.top_shape.width(),
+                    cur_screens,
+                    game.kiu.on_title,
+                );
                 let touching_slider = self.mouse_down
                     && !self.menus.menu_open
                     && win_size.is_some_and(|size| {
                         kiu_common::is_touching_cauldron_slider(
                             size.width,
                             size.height,
-                            self.top_shape.width(),
+                            cauldron_top_w,
                             self.settings.integer_scale,
                             self.cursor.0,
                             self.cursor.1,
@@ -4110,7 +4139,16 @@ impl App {
                 if post.reset_interpolation {
                     game.system.reset_interpolation();
                 }
+                let eff_width = kiu_common::effective_top_width(
+                    self.settings.top_shape.width(),
+                    post.layout,
+                    game.kiu.on_title,
+                );
+                let eff_aspect = eff_width / 240.0;
+                zakuro_gpu::set_top_aspect(eff_aspect);
+                kiu_common::set_target_aspect(eff_aspect);
                 if let Some(backend) = &mut self.backend {
+                    backend.set_top_width(eff_width);
                     if let Some(sub) = post.pause_state {
                         backend.set_pause_state(sub);
                     }
@@ -4389,11 +4427,16 @@ impl App {
         });
         // where the controls can go, the window's pixels no screen covers, while
         // a game runs without the 3D, which places the screens otherwise
+        let eff_top_width = kiu_common::effective_top_width(
+            self.settings.top_shape.width(),
+            screens,
+            self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.on_title),
+        );
         let free = (menus::CONTROLS_HINT_ENABLED && self.game.is_some() && self.settings.show_controls &&self.settings.stereo == settings::Stereo3d::Off)
             .then(|| {
                 let size = window.inner_size();
                 let (top, bottom) =
-                    layout(size.width, size.height, screens, self.top_shape.width(), self.settings.integer_scale);
+                    layout(size.width, size.height, screens, eff_top_width, self.settings.integer_scale);
                 free_regions(size.width as f32, size.height as f32, &[top, bottom].into_iter().flatten().collect::<Vec<_>>())
             })
             .unwrap_or_default();
