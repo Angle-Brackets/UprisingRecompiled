@@ -86,7 +86,7 @@ sdmc:/switch/uprisingnx/
 
 ### Unified 16:9 Single-Screen UI & Up to 16× HD Upscaling
 
-Every major screen—Title Screen, Mode Select, Solo Hub, Chapter Select, Fiend's Cauldron, Arms Altar, Gear, Weapon Fusion, and the in-battle HUD & dialogue portraits—has been reworked for a single 16:9 display instead of cramped side-by-side 3DS screens. On PC & macOS, internal resolution scales up to **16× (6400×3840)** with **16× anisotropic filtering**, hardware-aware first-launch presets, and **Smooth Mode** (up to 60 fps frame interpolation).
+Every major screen—Title Screen, Mode Select, Solo Hub, Chapter Select, Fiend's Cauldron, Arms Altar, Gear, Weapon Fusion, and the in-battle HUD & dialogue portraits—has been reworked for a single 16:9 display instead of cramped side-by-side 3DS screens. On PC & macOS, internal resolution scales up to **16× (6400×3840)** with **16× anisotropic filtering**, hardware-aware first-launch presets, **Windowed / Windowed Borderless / Fullscreen** modes, and **selectable FPS limits (`30`, `60`, `90`, `120`, `144`, `165`, `240`, or `Uncapped`)** backed by arbitrary-`t` GPU 3D frame interpolation (1× game speed & audio).
 
 | Solo Hub | Chapter Select |
 | :---: | :---: |
@@ -100,7 +100,7 @@ Every major screen—Title Screen, Mode Select, Solo Hub, Chapter Select, Fiend'
 
 ### Keyboard + Mouse, Twin-Stick, Native HID Gyro & Zelda-Style Z-Targeting
 
-- **Direct Mouse + Keyboard (PC/macOS):** Play naturally with `WASD` movement, raw 1:1 mouse aiming, left-click fire, right-click / middle-click power activation, and mouse-wheel power cycling.
+- **Direct Mouse + Keyboard (PC/macOS):** Play naturally with `WASD` movement, raw 1:1 mouse aiming, left-click fire, hold right-click camera view, middle-click camera level, `R` Z-target / quick turn, `F` power activation, and mouse-wheel power cycling.
 - **Twin-Stick & Native HID Gyro Aiming:** Full analog camera and reticle control with Switch-parity `L`/`ZL`/`ZR` firing (`LB`/`LT`/`RT`, `L1`/`L2`/`R2`), plus direct HID gyroscope aiming on **DualSense**, **DualShock 4**, **Switch Pro**, **Steam Deck**, and **Nintendo Switch**—complete with independent sensitivity tuning, separate Air and Ground Y-axis inversion, live stick/deadzone scopes, and auto-detected button glyph styles (`Xbox` / `PlayStation` / `Nintendo`).
 - **Z-Targeting (`R` / `RB`) & Reticle Center (`Y` / `L3`):** Tap or hold **R / RB** on foot to quick-turn / lock directly onto visible enemies up to `160` units away (`±65°` forward cone prioritizing your crosshair, with a `360°` fallback within `80` units if a boss dashes past you) while centering the reticle. Holding **R / RB** maintains a tight 1:1 lock for circle-strafing and flicking the right stick switches targets. Press **Y / △** (`T` on keyboard) on foot to center **only the reticle** (without moving the camera) or click **Left Stick (`L3`)** to center both camera and reticle behind Pit. In Air Battles, **R**, **Y**, and **L3** all recenter the reticle.
 
@@ -112,12 +112,12 @@ Every build embeds **493 driver-independent *Kid Icarus: Uprising* PICA200 pipel
 
 <br>
 
-### 3DS Save Compatibility & Switch OTA Auto-Updater
+### 3DS Save Compatibility & Cross-Platform Auto-Updater
 
-- **3DS Save Import & Export:** Decrypted US saves (`00.SAV`, `01.SAV`, etc.) from Checkpoint, JKSM, Citra, and Azahar work directly across all platforms.
-  - **PC / macOS / Steam Deck:** `<data_dir>/user/savedata/0004000000030100/`
+- **3DS Save Import & Export:** Decrypted US saves (`00.SAV`, `01.SAV`, etc.) from Checkpoint, JKSM, Citra, and Azahar work directly across all platforms — with automatic backup before replacing an existing save.
+  - **PC / macOS / Steam Deck:** Use **Settings → System → Save Data** (`Import Save Files`, `Import Save Folder`, `Export Save`) or place files in `<data_dir>/user/savedata/0004000000030100/`.
   - **Nintendo Switch:** Drop `.SAV` files (or a Checkpoint folder) into `sdmc:/switch/uprisingnx/save/import/` for automatic backup + import, or manage imports/exports in **Settings → Save & System**.
-- **Switch In-App Auto-Updater:** When Wi-Fi is connected, the Switch build quietly checks `versions.json` / GitHub Releases on the Title Screen and supports one-click updates and version rollbacks from **Settings → Save & System → Software update / Version history**.
+- **In-App Auto-Updater (Windows, macOS, Linux & Switch):** Quietly checks GitHub Releases on startup and supports one-click updates (plus an opt-in Pre-release / Snapshot test channel) right from **Settings → System → Updates** on desktop and **Settings → Save & System → Software update / Version history** on Switch.
 
 ---
 
