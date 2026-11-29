@@ -59,6 +59,16 @@ pub enum Action {
     ExportSave,
     /// open KIU's live save folder in the OS file manager.
     OpenSaveFolder,
+    /// toggle Portable / Local mode on the first-run setup screen before ROM import.
+    TogglePortableFirstRun(bool),
+    /// open the active data folder (Portable / Local or Standard AppData) in the OS file manager.
+    OpenDataFolder,
+    /// compute folder sizes lazily when opening the Storage switch confirmation panel.
+    PrepareStorageSwitch,
+    /// execute a background storage mode migration between Standard and Portable / Local mode.
+    ConfirmStorageSwitch { copy_existing: bool, cleanup_old: bool },
+    /// remove a leftover Standard AppData / System folder while Portable / Local mode is active.
+    CleanupLeftoverStandard,
     /// check GitHub Releases for a newer desktop build.
     CheckForUpdates,
     /// download & install the available desktop build update.
@@ -129,6 +139,8 @@ pub struct Menus {
     pub dialog_open: bool,
     /// live snapshot of the desktop GitHub Releases auto-updater state.
     pub update_state: crate::updater::UpdateState,
+    /// live state and inline UI controls for Portable / Local mode & storage migration.
+    pub storage: crate::storage::StorageUiState,
     /// the menu over a running game.
     pub menu_open: bool,
     /// the cheats window, and the cheat being written in it.
@@ -555,7 +567,72 @@ impl Menus {
                                     }
                                 });
 
-                                ui.add_space(18.0);
+                                ui.add_space(14.0);
+
+                                // Portable / Local mode toggle & resolved data folder preview.
+                                egui::Frame::new()
+                                    .fill(PAPER_LINE)
+                                    .stroke(egui::Stroke::new(1.0, PAPER_SHADOW))
+                                    .corner_radius(6)
+                                    .inner_margin(egui::Margin::symmetric(12, 9))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        let locked = self.storage.forced_by_cli
+                                            || self.storage.mode == crate::storage::StorageMode::Custom;
+                                        let mut portable_on = self.storage.mode.is_portable();
+                                        let check_resp = ui
+                                            .add_enabled_ui(!locked, |ui| {
+                                                ui.checkbox(
+                                                    &mut portable_on,
+                                                    RichText::new(
+                                                        "Portable / Local mode (keep game data & saves next to app)",
+                                                    )
+                                                    .strong()
+                                                    .color(INK),
+                                                )
+                                            })
+                                            .inner;
+                                        if check_resp.changed() {
+                                            actions.push(Action::TogglePortableFirstRun(portable_on));
+                                        }
+                                        if locked {
+                                            let reason = if self.storage.mode == crate::storage::StorageMode::Custom {
+                                                "Storage folder set via --data."
+                                            } else {
+                                                "Portable / Local mode enabled via --portable."
+                                            };
+                                            ui.label(
+                                                RichText::new(reason)
+                                                    .small()
+                                                    .italics()
+                                                    .color(Color32::from_rgb(84, 74, 66)),
+                                            );
+                                        }
+                                        if let Some(dir) = &self.storage.data_dir {
+                                            let full = dir.display().to_string();
+                                            ui.add_space(3.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!("Data folder: {full}"))
+                                                        .size(11.5)
+                                                        .color(Color32::from_rgb(84, 74, 66)),
+                                                )
+                                                .wrap(),
+                                            )
+                                            .on_hover_text(full);
+                                        }
+                                        if let Some(err) = &self.storage.first_run_error {
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(err).size(11.5).strong().color(RED),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    });
+
+                                ui.add_space(16.0);
                                 // Subtle parchment rule separating primary setup from bottom actions.
                                 let (rule_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), egui::Sense::hover());
                                 ui.painter().line_segment(

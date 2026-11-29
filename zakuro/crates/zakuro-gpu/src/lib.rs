@@ -22,6 +22,25 @@ pub mod shade_queue;
 /// so it can place them on cores.
 pub static THREAD_ROLE: std::sync::OnceLock<fn(&str, usize)> = std::sync::OnceLock::new();
 
+/// Optional directory override for GPU pipeline caches (used by Portable / Local mode
+/// and `--data <dir>` so zero cache bytes are written outside the chosen data directory).
+static PIPELINE_CACHE_DIR_OVERRIDE: std::sync::RwLock<Option<std::path::PathBuf>> =
+    std::sync::RwLock::new(None);
+
+/// Sets (or clears, with `None`) the directory where GPU pipeline cache files are stored.
+pub fn set_pipeline_cache_dir(dir: Option<std::path::PathBuf>) {
+    if let Ok(mut guard) = PIPELINE_CACHE_DIR_OVERRIDE.write() {
+        *guard = dir;
+    }
+}
+
+pub(crate) fn pipeline_cache_dir_override() -> Option<std::path::PathBuf> {
+    PIPELINE_CACHE_DIR_OVERRIDE
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
 /// tells the frontend's hook, if it has one, what this thread is for.
 pub fn thread_role(role: &str, index: usize) {
     if let Some(hook) = THREAD_ROLE.get() {

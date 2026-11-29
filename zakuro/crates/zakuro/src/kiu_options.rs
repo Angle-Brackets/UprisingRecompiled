@@ -769,7 +769,7 @@ fn tab_controller(
     );
 }
 
-fn tab_system(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &mut Vec<Action>) {
+fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: &mut Vec<Action>) {
     let kiu_mode = menus.kiu_mode;
     let col_w = label_col_width(ui);
     let cw = combo_width(ui);
@@ -818,6 +818,10 @@ fn tab_system(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &mut
                 });
             }
         });
+
+    ui.add_space(12.0);
+    plate(ui, "STORAGE");
+    draw_storage_section(ui, menus, col_w, actions);
 
     if kiu_mode {
         ui.add_space(12.0);
@@ -1088,6 +1092,321 @@ fn tab_system(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &mut
     );
 }
 
+fn draw_storage_section(ui: &mut Ui, menus: &mut Menus, col_w: f32, actions: &mut Vec<Action>) {
+    use crate::storage::{format_bytes, StorageMode};
+
+    let mode = menus.storage.mode;
+    let migrating = menus.storage.migration_progress.is_some();
+    let busy = migrating || menus.storage.cleaning_leftover;
+    let can_switch = !menus.storage.forced_by_cli && mode != StorageMode::Custom;
+
+    let folder_hint = match (&menus.storage.data_dir, &menus.storage.settings_path) {
+        (Some(data), Some(cfg)) => format!(
+            "Data folder: {}\nSettings file: {}",
+            data.display(),
+            cfg.display()
+        ),
+        (Some(data), None) => format!("Data folder: {}", data.display()),
+        _ => "Active storage location for game data, saves, cache, and settings.".to_owned(),
+    };
+
+    egui::Grid::new("kiu_sys_storage")
+        .num_columns(2)
+        .min_col_width(col_w)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            row(
+                ui,
+                "Storage mode",
+                "Portable / Local mode keeps all game data, saves, cache, and settings.toml in a portable/ folder next to the app.",
+                |ui| {
+                    let (fill, stroke_col, text_col) = if mode.is_portable() {
+                        (
+                            Color32::from_rgb(228, 243, 232),
+                            Color32::from_rgb(0x1E, 0x6B, 0x3A),
+                            Color32::from_rgb(0x18, 0x56, 0x2E),
+                        )
+                    } else {
+                        (PAPER_LINE, PAPER_SHADOW, INK)
+                    };
+                    egui::Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::new(1.1, stroke_col))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(9, 4))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(mode.label()).strong().size(12.0).color(text_col));
+                        })
+                        .response
+                },
+            );
+
+            row(ui, "Data folder", &folder_hint, |ui| {
+                ui.vertical(|ui| {
+                    let path_text = menus
+                        .storage
+                        .data_dir
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "Not configured".to_owned());
+                    ui.add(
+                        egui::Label::new(RichText::new(&path_text).size(12.0).color(INK)).wrap(),
+                    )
+                    .on_hover_text(&folder_hint);
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if parchment_button(ui, "Open Folder", vec2(106.0, 26.0), false).clicked() {
+                            actions.push(Action::OpenDataFolder);
+                        }
+                        if can_switch {
+                            ui.add_enabled_ui(!busy, |ui| {
+                                let (label, btn_w) = match mode {
+                                    StorageMode::Standard => ("Switch to Portable / Local Mode...", 228.0),
+                                    StorageMode::Portable => ("Switch to Standard Mode...", 192.0),
+                                    StorageMode::Custom => ("", 0.0),
+                                };
+                                if parchment_button(ui, label, vec2(btn_w, 26.0), false).clicked() {
+                                    let opening = !menus.storage.switch_panel_open;
+                                    menus.storage.switch_panel_open = opening;
+                                    if opening {
+                                        menus.storage.copy_existing = true;
+                                        menus.storage.cleanup_old = false;
+                                        menus.storage.confirm_leftover_cleanup = false;
+                                        menus.storage.notice = None;
+                                        actions.push(Action::PrepareStorageSwitch);
+                                    }
+                                }
+                            });
+                        } else if menus.storage.forced_by_cli {
+                            let reason = if mode == StorageMode::Custom {
+                                "Set via --data for this launch."
+                            } else {
+                                "Forced via --portable for this launch."
+                            };
+                            ui.label(RichText::new(reason).small().italics().color(MUTED_INK));
+                        }
+                    });
+                })
+                .response
+            });
+        });
+
+    if let Some(prog) = &menus.storage.migration_progress {
+        ui.add_space(8.0);
+        egui::Frame::new()
+            .fill(PAPER_LINE)
+            .stroke(Stroke::new(1.0, PAPER_SHADOW))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(&prog.phase_label).small().strong().color(INK));
+                ui.add_space(4.0);
+                let mut bar = egui::ProgressBar::new(prog.fraction())
+                    .desired_width(ui.available_width())
+                    .animate(true);
+                if prog.total_bytes > 0 {
+                    bar = bar.show_percentage();
+                }
+                ui.add(bar);
+            });
+        ui.ctx().request_repaint();
+    } else if menus.storage.switch_panel_open && can_switch {
+        ui.add_space(8.0);
+        egui::Frame::new()
+            .fill(PAPER_LINE)
+            .stroke(Stroke::new(1.2, PAPER_SHADOW))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let heading = match mode {
+                    StorageMode::Standard => "Switch to Portable / Local Mode",
+                    StorageMode::Portable => "Switch to Standard Mode",
+                    StorageMode::Custom => "",
+                };
+                ui.label(RichText::new(heading).strong().size(13.5).color(INK));
+                ui.add_space(3.0);
+
+                if let Some(dest) = menus.storage.destination_preview() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Destination: {}", dest.display()))
+                                .size(11.5)
+                                .color(MUTED_INK),
+                        )
+                        .wrap(),
+                    );
+                }
+
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut menus.storage.copy_existing,
+                    "Copy existing saves, ROM, settings & cache to new folder",
+                );
+
+                let cleanup_label = match mode {
+                    StorageMode::Standard => "Clean up old AppData / System folder after moving",
+                    StorageMode::Portable => "Clean up old Portable / Local folder after moving",
+                    StorageMode::Custom => "",
+                };
+                ui.checkbox(&mut menus.storage.cleanup_old, cleanup_label);
+
+                let old_path_str = menus
+                    .storage
+                    .data_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "Unknown".to_owned());
+                let size_str = if menus.storage.scanning_old_size {
+                    "calculating size...".to_owned()
+                } else if let Some(bytes) = menus.storage.old_folder_size {
+                    format!("~{}", format_bytes(bytes))
+                } else {
+                    "empty".to_owned()
+                };
+                ui.indent("storage_old_folder_detail", |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Old folder: {old_path_str} ({size_str})"))
+                                .size(11.5)
+                                .color(MUTED_INK),
+                        )
+                        .wrap(),
+                    );
+                    if menus.storage.cleanup_old {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Files are copied and verified first. Old folder is only removed after the move succeeds.",
+                                )
+                                .size(11.5)
+                                .italics()
+                                .color(MUTED_INK),
+                            )
+                            .wrap(),
+                        );
+                    } else if mode == StorageMode::Portable {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Old portable/ folder will be preserved as portable_backup/ so Standard mode stays active.",
+                                )
+                                .size(11.5)
+                                .italics()
+                                .color(MUTED_INK),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let confirm_label = if menus.storage.copy_existing {
+                        "Switch & Move"
+                    } else {
+                        "Switch Mode"
+                    };
+                    if parchment_button(ui, confirm_label, vec2(132.0, 28.0), true).clicked() {
+                        actions.push(Action::ConfirmStorageSwitch {
+                            copy_existing: menus.storage.copy_existing,
+                            cleanup_old: menus.storage.cleanup_old,
+                        });
+                    }
+                    ui.add_space(6.0);
+                    if parchment_button(ui, "Cancel", vec2(84.0, 28.0), false).clicked() {
+                        menus.storage.switch_panel_open = false;
+                    }
+                });
+            });
+    } else if mode == StorageMode::Portable {
+        if let Some(leftover_bytes) = menus.storage.leftover_standard_size {
+            let size_label = format_bytes(leftover_bytes);
+            let std_path = menus
+                .storage
+                .standard_data_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(PAPER_LINE)
+                .stroke(Stroke::new(1.0, PAPER_SHADOW))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if menus.storage.cleaning_leftover {
+                        ui.label(
+                            RichText::new("Cleaning up leftover AppData / System folder...")
+                                .small()
+                                .italics()
+                                .color(MUTED_INK),
+                        );
+                        ui.ctx().request_repaint();
+                    } else if !menus.storage.confirm_leftover_cleanup {
+                        ui.horizontal_wrapped(|ui| {
+                            if parchment_button(
+                                ui,
+                                &format!("Clean up leftover AppData folder (~{size_label})"),
+                                vec2(276.0, 26.0),
+                                false,
+                            )
+                            .on_hover_text(&std_path)
+                            .clicked()
+                            {
+                                menus.storage.confirm_leftover_cleanup = true;
+                                menus.storage.notice = None;
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&std_path).small().color(MUTED_INK),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "Delete leftover AppData / System folder (~{size_label})?"
+                            ))
+                            .small()
+                            .strong()
+                            .color(RED),
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(&std_path).small().color(MUTED_INK))
+                                .wrap(),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if parchment_button(ui, "Confirm Delete", vec2(128.0, 26.0), true).clicked() {
+                                menus.storage.confirm_leftover_cleanup = false;
+                                actions.push(Action::CleanupLeftoverStandard);
+                            }
+                            ui.add_space(6.0);
+                            if parchment_button(ui, "Cancel", vec2(80.0, 26.0), false).clicked() {
+                                menus.storage.confirm_leftover_cleanup = false;
+                            }
+                        });
+                    }
+                });
+        }
+    }
+
+    if let Some((is_err, msg)) = &menus.storage.notice {
+        ui.add_space(6.0);
+        let color = if *is_err {
+            RED
+        } else {
+            Color32::from_rgb(0x1E, 0x6B, 0x3A)
+        };
+        ui.add(egui::Label::new(RichText::new(msg).small().strong().color(color)).wrap());
+    }
+}
+
 /// A single settings row: label on the left, control on the right, both with hover explanation.
 fn row(ui: &mut Ui, name: &str, hint: &str, add: impl FnOnce(&mut Ui) -> egui::Response) {
     ui.label(name).on_hover_text(hint);
@@ -1266,5 +1585,297 @@ mod tests {
         }
         assert!(saw_back_mid, "expected smooth reverse animation frames");
         assert!(menus.settings_anim.abs() < 1e-4, "expected settled at 0.0, got {}", menus.settings_anim);
+    }
+
+    #[test]
+    fn storage_ui_states_render_cleanly_on_setup_and_system_tab() {
+        use crate::storage::{MigrationProgressView, StorageMode};
+        use egui::{Pos2, Rect};
+        use std::path::PathBuf;
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut settings = Settings::default();
+        settings.rom_path = Some(PathBuf::from("/home/player/.local/share/zakuro/game/kiu.3ds"));
+
+        // 1. First-run setup screen (Standard & Portable + error banner)
+        let mut menus = Menus::default();
+        menus.kiu_mode = true;
+        menus.storage.mode = StorageMode::Portable;
+        menus.storage.data_dir = Some(PathBuf::from("/home/player/Games/UprisingRecompiled/portable"));
+        menus.storage.first_run_error = Some("Cannot write to C:\\Program Files\\UprisingRecompiled".to_owned());
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let _ = menus.kiu_setup(ui, &crate::menus::KiuSetupStage::NeedsRom { notice: None, hovered_file: false });
+        })
+        .drop_without_applying_deltas();
+
+        // 2. Settings -> System tab across all STORAGE states
+        menus.settings_open = true;
+        menus.settings_anim = 1.0;
+        menus.settings_tab = SettingsTab::System;
+        menus.storage.first_run_error = None;
+        menus.storage.standard_data_dir = Some(PathBuf::from("/home/player/.local/share/zakuro"));
+        menus.storage.portable_dir = Some(PathBuf::from("/home/player/Games/UprisingRecompiled/portable"));
+
+        // 2a. Standard with expanded switch confirmation panel
+        menus.storage.mode = StorageMode::Standard;
+        menus.storage.data_dir = menus.storage.standard_data_dir.clone();
+        menus.storage.switch_panel_open = true;
+        menus.storage.copy_existing = true;
+        menus.storage.cleanup_old = true;
+        menus.storage.old_folder_size = Some(1_986_422_374);
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let _ = menus.options(ui.ctx(), &mut settings, None);
+        })
+        .drop_without_applying_deltas();
+
+        // 2b. Active migration progress bar
+        menus.storage.migration_progress = Some(MigrationProgressView {
+            phase_label: "Copying files... 640.0 MB / 1.85 GB".to_owned(),
+            copied_bytes: 671_088_640,
+            total_bytes: 1_986_422_374,
+        });
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let _ = menus.options(ui.ctx(), &mut settings, None);
+        })
+        .drop_without_applying_deltas();
+
+        // 2c. Portable mode with standalone leftover AppData cleanup (collapsed & 2-step confirm)
+        menus.storage.migration_progress = None;
+        menus.storage.switch_panel_open = false;
+        menus.storage.mode = StorageMode::Portable;
+        menus.storage.data_dir = menus.storage.portable_dir.clone();
+        menus.storage.leftover_standard_size = Some(1_986_422_374);
+        for confirm in [false, true] {
+            menus.storage.confirm_leftover_cleanup = confirm;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let _ = menus.options(ui.ctx(), &mut settings, None);
+            })
+            .drop_without_applying_deltas();
+        }
+    }
+
+    /// Headless 1280x720 PNG rasterizer for visually inspecting the Portable / Local mode UI
+    /// on both the first-run KIU setup screen (`KIU_PORTABLE_FIRST_RUN_OUT`) and Settings -> System
+    /// with the STORAGE confirmation panel expanded (`KIU_PORTABLE_SYSTEM_OUT`).
+    #[test]
+    #[ignore = "set KIU_PORTABLE_FIRST_RUN_OUT and KIU_PORTABLE_SYSTEM_OUT to render previews"]
+    fn render_portable_mode_ui_previews() {
+        use crate::storage::StorageMode;
+        use egui::{Pos2, Rect};
+        use std::collections::HashMap;
+        use std::path::{Path, PathBuf};
+
+        let first_run_out = PathBuf::from(
+            std::env::var("KIU_PORTABLE_FIRST_RUN_OUT")
+                .expect("set KIU_PORTABLE_FIRST_RUN_OUT to output PNG path"),
+        );
+        let system_out = PathBuf::from(
+            std::env::var("KIU_PORTABLE_SYSTEM_OUT")
+                .expect("set KIU_PORTABLE_SYSTEM_OUT to output PNG path"),
+        );
+
+        let rasterize = |save_to: &Path, mut draw: Box<dyn FnMut(&mut egui::Ui)>| {
+            const W: u32 = 1280;
+            const H: u32 = 720;
+            let ctx = egui::Context::default();
+            for candidate in [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ] {
+                if let Ok(bytes) = std::fs::read(candidate) {
+                    let mut fonts = egui::FontDefinitions::default();
+                    fonts
+                        .font_data
+                        .insert("sys_fallback".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                        fonts.families.entry(family).or_default().push("sys_fallback".to_owned());
+                    }
+                    ctx.set_fonts(fonts);
+                    break;
+                }
+            }
+
+            let mut textures: HashMap<egui::TextureId, (u32, u32, Vec<[u8; 4]>)> = HashMap::new();
+            let mut final_primitives = Vec::new();
+            for frame in 0..6 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W as f32, H as f32))),
+                        time: Some(frame as f64 * 0.15),
+                        ..Default::default()
+                    },
+                    |ui| draw(ui),
+                );
+                for (id, deltas) in std::mem::take(&mut out.textures_delta.set) {
+                    for delta in deltas {
+                        let egui::ImageData::Color(img) = delta.image;
+                        let (tw, th) = (img.width() as u32, img.height() as u32);
+                        if let Some([ox, oy]) = delta.pos {
+                            if let Some((ew, _eh, pix)) = textures.get_mut(&id) {
+                                for y in 0..th {
+                                    for x in 0..tw {
+                                        let dst = ((oy as u32 + y) * *ew + (ox as u32 + x)) as usize;
+                                        if dst < pix.len() {
+                                            pix[dst] = img.pixels[(y * tw + x) as usize].to_array();
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let pix = img.pixels.iter().map(|c| c.to_array()).collect();
+                            textures.insert(id, (tw, th, pix));
+                        }
+                    }
+                }
+                let _ = std::mem::take(&mut out.textures_delta.free);
+                if frame == 5 {
+                    final_primitives = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+                }
+            }
+
+            let mut fb = vec![[18u8, 16, 22, 255]; (W * H) as usize];
+            let sample_tex = |id: egui::TextureId, u: f32, v: f32| -> [f32; 4] {
+                let Some((tw, th, pix)) = textures.get(&id) else {
+                    return [1.0, 1.0, 1.0, 1.0];
+                };
+                let fx = (u.clamp(0.0, 1.0) * (*tw as f32) - 0.5).clamp(0.0, (*tw - 1) as f32);
+                let fy = (v.clamp(0.0, 1.0) * (*th as f32) - 0.5).clamp(0.0, (*th - 1) as f32);
+                let x0 = fx.floor() as u32;
+                let y0 = fy.floor() as u32;
+                let x1 = (x0 + 1).min(*tw - 1);
+                let y1 = (y0 + 1).min(*th - 1);
+                let tx = fx - x0 as f32;
+                let ty = fy - y0 as f32;
+                let p00 = pix[(y0 * *tw + x0) as usize];
+                let p10 = pix[(y0 * *tw + x1) as usize];
+                let p01 = pix[(y1 * *tw + x0) as usize];
+                let p11 = pix[(y1 * *tw + x1) as usize];
+                let mut out = [0.0f32; 4];
+                for c in 0..4 {
+                    let top = p00[c] as f32 * (1.0 - tx) + p10[c] as f32 * tx;
+                    let bot = p01[c] as f32 * (1.0 - tx) + p11[c] as f32 * tx;
+                    out[c] = (top * (1.0 - ty) + bot * ty) / 255.0;
+                }
+                out
+            };
+
+            for clipped in final_primitives {
+                let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive else {
+                    continue;
+                };
+                let cx0 = (clipped.clip_rect.min.x.floor() as i32).clamp(0, W as i32);
+                let cy0 = (clipped.clip_rect.min.y.floor() as i32).clamp(0, H as i32);
+                let cx1 = (clipped.clip_rect.max.x.ceil() as i32).clamp(0, W as i32);
+                let cy1 = (clipped.clip_rect.max.y.ceil() as i32).clamp(0, H as i32);
+                for tri in mesh.indices.chunks_exact(3) {
+                    let v0 = mesh.vertices[tri[0] as usize];
+                    let v1 = mesh.vertices[tri[1] as usize];
+                    let v2 = mesh.vertices[tri[2] as usize];
+                    let min_x = v0.pos.x.min(v1.pos.x).min(v2.pos.x).floor() as i32;
+                    let max_x = v0.pos.x.max(v1.pos.x).max(v2.pos.x).ceil() as i32;
+                    let min_y = v0.pos.y.min(v1.pos.y).min(v2.pos.y).floor() as i32;
+                    let max_y = v0.pos.y.max(v1.pos.y).max(v2.pos.y).ceil() as i32;
+                    let bx0 = min_x.max(cx0);
+                    let bx1 = max_x.min(cx1 - 1);
+                    let by0 = min_y.max(cy0);
+                    let by1 = max_y.min(cy1 - 1);
+                    if bx0 > bx1 || by0 > by1 {
+                        continue;
+                    }
+                    let area = (v1.pos.x - v0.pos.x) * (v2.pos.y - v0.pos.y)
+                        - (v2.pos.x - v0.pos.x) * (v1.pos.y - v0.pos.y);
+                    if area.abs() < 1e-5 {
+                        continue;
+                    }
+                    let inv_area = 1.0 / area;
+                    let c0 = v0.color.to_array();
+                    let c1 = v1.color.to_array();
+                    let c2 = v2.color.to_array();
+                    for py in by0..=by1 {
+                        let y = py as f32 + 0.5;
+                        for px in bx0..=bx1 {
+                            let x = px as f32 + 0.5;
+                            let w0 = ((v1.pos.x - x) * (v2.pos.y - y) - (v2.pos.x - x) * (v1.pos.y - y)) * inv_area;
+                            let w1 = ((v2.pos.x - x) * (v0.pos.y - y) - (v0.pos.x - x) * (v2.pos.y - y)) * inv_area;
+                            let w2 = 1.0 - w0 - w1;
+                            if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                                continue;
+                            }
+                            let u = w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x;
+                            let v = w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y;
+                            let tex = sample_tex(mesh.texture_id, u, v);
+                            let mut sr = [0.0f32; 4];
+                            for i in 0..4 {
+                                let vc = (w0 * c0[i] as f32 + w1 * c1[i] as f32 + w2 * c2[i] as f32) / 255.0;
+                                sr[i] = vc * tex[i];
+                            }
+                            let dst = &mut fb[(py as u32 * W + px as u32) as usize];
+                            let inv_a = (1.0 - sr[3]).clamp(0.0, 1.0);
+                            dst[0] = ((sr[0] + (dst[0] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[1] = ((sr[1] + (dst[1] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[2] = ((sr[2] + (dst[2] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[3] = 255;
+                        }
+                    }
+                }
+            }
+
+            if let Some(parent) = save_to.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let raw: Vec<u8> = fb.into_iter().flat_map(|p| p).collect();
+            let img = image::RgbaImage::from_raw(W, H, raw).expect("valid 1280x720 buffer");
+            img.save(save_to).expect("saved preview PNG");
+        };
+
+        // Scene 1: First-run KIU Setup screen showing Portable / Local mode checkbox
+        {
+            let mut menus = Menus::default();
+            menus.kiu_mode = true;
+            menus.storage.mode = StorageMode::Portable;
+            menus.storage.data_dir = Some(PathBuf::from("C:\\Games\\UprisingRecompiled\\portable"));
+            menus.storage.portable_dir = menus.storage.data_dir.clone();
+            menus.storage.standard_data_dir = Some(PathBuf::from("C:\\Users\\Pit\\AppData\\Roaming\\zakuro"));
+            rasterize(
+                &first_run_out,
+                Box::new(move |ui| {
+                    let _ = menus.kiu_setup(
+                        ui,
+                        &crate::menus::KiuSetupStage::NeedsRom {
+                            notice: None,
+                            hovered_file: false,
+                        },
+                    );
+                }),
+            );
+        }
+
+        // Scene 2: Settings -> System tab with STORAGE section & expanded migration / cleanup panel
+        {
+            let mut menus = Menus::default();
+            menus.kiu_mode = true;
+            menus.settings_open = true;
+            menus.settings_anim = 1.0;
+            menus.settings_tab = SettingsTab::System;
+            menus.storage.mode = StorageMode::Standard;
+            menus.storage.data_dir = Some(PathBuf::from("C:\\Users\\Pit\\AppData\\Roaming\\zakuro"));
+            menus.storage.settings_path = Some(PathBuf::from("C:\\Users\\Pit\\AppData\\Roaming\\zakuro\\settings.toml"));
+            menus.storage.standard_data_dir = menus.storage.data_dir.clone();
+            menus.storage.portable_dir = Some(PathBuf::from("D:\\Games\\UprisingRecompiled\\portable"));
+            menus.storage.switch_panel_open = true;
+            menus.storage.copy_existing = true;
+            menus.storage.cleanup_old = true;
+            menus.storage.old_folder_size = Some(1_986_422_374);
+            let mut settings = Settings::default();
+            settings.rom_path = Some(PathBuf::from("/home/pit/.local/share/zakuro/game/kiu.3ds"));
+                rasterize(
+                &system_out,
+                Box::new(move |ui| {
+                    let _ = menus.options(ui.ctx(), &mut settings, None);
+                }),
+            );
+        }
     }
 }

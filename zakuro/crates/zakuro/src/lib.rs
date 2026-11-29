@@ -18,6 +18,7 @@ mod recompile;
 mod report;
 mod saves;
 mod settings;
+mod storage;
 mod updater;
 mod warm;
 mod zig;
@@ -115,6 +116,26 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         }
         return;
     }
+    let exe_path = std::env::current_exe().ok();
+    let storage_paths = storage::resolve_storage_paths(
+        options.data.as_deref().map(Path::new),
+        options.portable,
+        exe_path.as_deref(),
+    );
+    storage::set_active_mode(storage_paths.mode);
+    settings::set_settings_path(storage_paths.settings_path.clone());
+    if storage_paths.mode.is_self_contained() {
+        zakuro_gpu::set_pipeline_cache_dir(
+            storage_paths
+                .data_dir
+                .as_ref()
+                .map(|d| d.join("cache").join("pipelines")),
+        );
+    } else {
+        zakuro_gpu::set_pipeline_cache_dir(None);
+    }
+    let data_dir = storage_paths.data_dir.clone();
+
     let mut settings = Settings::load();
     let fresh_kiu_defaults = (linked.is_some() || kiu_mode) && (!settings::exists() || !settings.kiu_defaults_applied);
     // A dedicated port (Kid Icarus: Uprising Recompiled) boots into the flagship
@@ -128,7 +149,6 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         settings.frame_interpolation = false;
         settings.show_controls = false;
     }
-    let data_dir = options.data.clone().map(PathBuf::from).or_else(default_data_dir);
     // the code and the game into memory before play reaches them
     let warm_rom = options.rom.clone().or_else(|| {
         kiu_mode
@@ -144,6 +164,18 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
             .flatten()
     });
     warm::start(warm_rom.as_deref());
+
+    // On a brand-new KIU first run (no ROM, no settings.toml, no existing data_dir yet),
+    // defer writing settings.toml and zakuro.log to AppData until the user imports a ROM or
+    // changes a setting, so toggling Portable / Local mode on the setup screen writes 0 bytes
+    // to AppData / System folders.
+    let defer_first_run_writes = kiu_mode
+        && options.headless.is_none()
+        && warm_rom.is_none()
+        && storage_paths.mode == storage::StorageMode::Standard
+        && !settings::exists()
+        && data_dir.as_ref().is_none_or(|d| !d.exists());
+
     // the console's own number, made the first time and kept, which tells
     // it apart from others over local wireless
     if settings.console_id == 0 {
@@ -151,13 +183,28 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
         hasher.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_nanos()));
         settings.console_id = hasher.finish() | 1;
-        settings.save();
+        if !defer_first_run_writes {
+            settings.save();
+        }
     }
 
-    if let Some(dir) = &data_dir {
-        report::to_file(dir);
-        bring_saves(dir);
+    let mut log_file_opened = false;
+    if !defer_first_run_writes {
+        if let Some(dir) = &data_dir {
+            report::to_file(dir);
+            bring_saves(dir);
+            log_file_opened = true;
+        }
     }
+    log::info!(
+        "storage mode: {} (data={}, settings={})",
+        storage_paths.mode.label(),
+        data_dir.as_ref().map_or_else(|| "none".into(), |p| p.display().to_string()),
+        storage_paths
+            .settings_path
+            .as_ref()
+            .map_or_else(|| "none".into(), |p| p.display().to_string()),
+    );
 
     let initial_fullscreen_mode = if settings.window_mode.is_fullscreen_like() {
         settings.window_mode
@@ -193,8 +240,16 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
             let mut menus = Menus::default();
             menus.slot = 1;
             menus.kiu_mode = kiu_mode;
+            menus.storage.sync_from_paths(&storage_paths);
             menus
         },
+        storage: storage_paths,
+        defer_first_run_writes,
+        log_file_opened,
+        storage_migration: None,
+        storage_size_rx: None,
+        storage_leftover_rx: None,
+        storage_leftover_cleanup_rx: None,
         jobs: Vec::new(),
         gui: None,
         backend: None,
@@ -241,6 +296,9 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         pending_dialog: None,
         updater: updater::Updater::new(),
     };
+    if app.storage.mode == storage::StorageMode::Portable {
+        app.start_leftover_standard_scan();
+    }
 
     if let Some(frames) = app.options.headless {
         if app.kiu_mode && !app.options.test_pattern {
@@ -287,19 +345,6 @@ fn show_folder(folder: &Path) {
         Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
         Err(error) => log::warn!("showing {}: {error}", folder.display()),
     }
-}
-
-/// the system's place for a program's data.
-fn default_data_dir() -> Option<PathBuf> {
-    let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
-    let dir = if cfg!(windows) {
-        var("APPDATA")
-    } else if cfg!(target_os = "macos") {
-        var("HOME").map(|home| home.join("Library/Application Support"))
-    } else {
-        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|home| home.join(".local/share")))
-    };
-    dir.map(|dir| dir.join("zakuro"))
 }
 
 /// how long ago a state was saved, as a person would say it.
@@ -988,6 +1033,21 @@ struct App {
     pending_dialog: Option<PendingFileDialog>,
     /// GitHub Releases desktop auto-updater.
     updater: updater::Updater,
+    /// Active storage paths and Portable / Local mode metadata.
+    storage: storage::StoragePaths,
+    /// True on a brand-new Standard first-run setup screen before any ROM is imported
+    /// so toggling Portable / Local mode writes 0 bytes to AppData.
+    defer_first_run_writes: bool,
+    /// True once `report::to_file` & `bring_saves` have been initialized for the active `data_dir`.
+    log_file_opened: bool,
+    /// Running background storage mode migration job, if any.
+    storage_migration: Option<storage::StorageMigrationJob>,
+    /// Background size scan for the current folder when opening the switch confirmation panel.
+    storage_size_rx: Option<std::sync::mpsc::Receiver<Option<u64>>>,
+    /// Background size scan for leftover Standard AppData/System folder when in Portable mode.
+    storage_leftover_rx: Option<std::sync::mpsc::Receiver<Option<u64>>>,
+    /// Background worker for standalone leftover Standard folder cleanup.
+    storage_leftover_cleanup_rx: Option<std::sync::mpsc::Receiver<Result<storage::CleanupReport, String>>>,
 }
 
 enum PendingDialogKind {
@@ -1292,7 +1352,9 @@ impl ApplicationHandler for App {
                         monitor_logical_height,
                     );
                     self.settings.kiu_defaults_applied = true;
-                    self.settings.save();
+                    if !self.defer_first_run_writes {
+                        self.settings.save();
+                    }
                     if self.options.scale.is_none() && self.settings.scale != self.scale {
                         self.scale = self.settings.scale;
                         if !self.settings.window_mode.is_fullscreen_like() && !window.is_maximized() {
@@ -1707,6 +1769,7 @@ impl App {
         force_rebuild: bool,
         persist_rom_path: bool,
     ) {
+        self.ensure_data_dir_initialized();
         let interpret = self.options.interpreter || !self.settings.recompiled;
         let use_aot = !interpret && self.options.recompiled.is_none();
         let import_dir = self
@@ -2761,7 +2824,218 @@ impl App {
     }
 
     /// saves the settings and puts to use what can change right away.
+    fn ensure_data_dir_initialized(&mut self) {
+        self.defer_first_run_writes = false;
+        if !self.log_file_opened {
+            if let Some(dir) = &self.data_dir {
+                report::to_file(dir);
+                bring_saves(dir);
+                self.log_file_opened = true;
+            }
+        }
+    }
+
+    fn apply_storage_paths(&mut self, paths: storage::StoragePaths, open_log: bool) {
+        let old_data_dir = self.data_dir.clone();
+        self.storage = paths;
+        self.data_dir = self.storage.data_dir.clone();
+        storage::set_active_mode(self.storage.mode);
+        settings::set_settings_path(self.storage.settings_path.clone());
+        if self.storage.mode.is_self_contained() {
+            zakuro_gpu::set_pipeline_cache_dir(
+                self.data_dir.as_ref().map(|d| d.join("cache").join("pipelines")),
+            );
+        } else {
+            zakuro_gpu::set_pipeline_cache_dir(None);
+        }
+        self.library = Library::new(self.data_dir.clone());
+        self.menus.storage.sync_from_paths(&self.storage);
+
+        if let Some(new_dir) = &self.data_dir {
+            if open_log {
+                self.defer_first_run_writes = false;
+                report::to_file(new_dir);
+                self.log_file_opened = true;
+            }
+            if let Some(game) = &mut self.game {
+                game.system.config.data_dir = Some(new_dir.clone());
+                game.system.services.fs.user_dir = new_dir.join("user");
+                if let Some(old_dir) = &old_data_dir {
+                    if let Ok(rel) = game.path.strip_prefix(old_dir) {
+                        let remapped = new_dir.join(rel);
+                        if remapped.is_file() {
+                            game.path = remapped;
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.storage.mode == storage::StorageMode::Portable {
+            self.start_leftover_standard_scan();
+        } else {
+            self.menus.storage.leftover_standard_size = None;
+            self.menus.storage.scanning_leftover = false;
+            self.menus.storage.confirm_leftover_cleanup = false;
+            self.storage_leftover_rx = None;
+        }
+    }
+
+    fn start_old_folder_size_scan(&mut self) {
+        let data_dir = self.storage.data_dir.clone();
+        let config_dir = if self.storage.mode == storage::StorageMode::Standard {
+            self.storage.standard_config_dir.clone()
+        } else {
+            None
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("zakuro-storage-size".into())
+            .spawn(move || {
+                let (exists, size) = storage::combined_storage_size(
+                    data_dir.as_deref(),
+                    config_dir.as_deref(),
+                );
+                let _ = tx.send(exists.then_some(size));
+            })
+            .expect("spawn storage size scan thread");
+        self.menus.storage.scanning_old_size = true;
+        self.menus.storage.old_folder_size = None;
+        self.storage_size_rx = Some(rx);
+    }
+
+    fn start_leftover_standard_scan(&mut self) {
+        if self.storage.mode != storage::StorageMode::Portable {
+            return;
+        }
+        let std_data = self.storage.standard_data_dir.clone();
+        let std_cfg = self.storage.standard_config_dir.clone();
+        let active_dir = self.storage.data_dir.clone();
+        // Never treat the active portable folder itself as a leftover standard folder.
+        if let (Some(sd), Some(ad)) = (&std_data, &active_dir) {
+            if storage::same_path(sd, ad) {
+                self.menus.storage.leftover_standard_size = None;
+                return;
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("zakuro-leftover-scan".into())
+            .spawn(move || {
+                let (exists, size) = storage::combined_storage_size(
+                    std_data.as_deref(),
+                    std_cfg.as_deref(),
+                );
+                let _ = tx.send(exists.then_some(size));
+            })
+            .expect("spawn leftover scan thread");
+        self.menus.storage.scanning_leftover = true;
+        self.storage_leftover_rx = Some(rx);
+    }
+
+    fn poll_storage_jobs(&mut self) {
+        if let Some(rx) = &self.storage_size_rx {
+            match rx.try_recv() {
+                Ok(size) => {
+                    self.menus.storage.old_folder_size = size;
+                    self.menus.storage.scanning_old_size = false;
+                    self.storage_size_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.menus.storage.scanning_old_size = false;
+                    self.storage_size_rx = None;
+                }
+            }
+        }
+
+        if let Some(rx) = &self.storage_leftover_rx {
+            match rx.try_recv() {
+                Ok(size) => {
+                    self.menus.storage.leftover_standard_size = size;
+                    self.menus.storage.scanning_leftover = false;
+                    self.storage_leftover_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.menus.storage.scanning_leftover = false;
+                    self.storage_leftover_rx = None;
+                }
+            }
+        }
+
+        if let Some(rx) = &self.storage_leftover_cleanup_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.menus.storage.cleaning_leftover = false;
+                    self.storage_leftover_cleanup_rx = None;
+                    match res {
+                        Ok(report) => {
+                            let msg = if report.skipped_files.is_empty() {
+                                if report.bytes_freed > 0 {
+                                    format!(
+                                        "Removed leftover AppData / System folder (freed {}).",
+                                        storage::format_bytes(report.bytes_freed)
+                                    )
+                                } else {
+                                    "Removed leftover AppData / System folder.".to_owned()
+                                }
+                            } else {
+                                format!(
+                                    "Cleaned up leftover AppData / System folder ({} in-use file(s) skipped: {}).",
+                                    report.skipped_files.len(),
+                                    report.skipped_files.join(", ")
+                                )
+                            };
+                            self.menus.storage.notice = Some((false, msg));
+                            self.start_leftover_standard_scan();
+                        }
+                        Err(err) => {
+                            self.menus.storage.notice = Some((true, err));
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.menus.storage.cleaning_leftover = false;
+                    self.storage_leftover_cleanup_rx = None;
+                }
+            }
+        }
+
+        if let Some(job) = &self.storage_migration {
+            if let Some(result) = job.try_finish() {
+                self.storage_migration = None;
+                self.menus.storage.migration_progress = None;
+                match result {
+                    Ok(done) => {
+                        log::info!(
+                            "storage migration finished: mode={:?}, copied={} B, freed={} B, skipped={}, backup={:?}",
+                            done.new_paths.mode,
+                            done.bytes_copied,
+                            done.cleanup.bytes_freed,
+                            done.cleanup.skipped_files.len(),
+                            done.preserved_backup_dir,
+                        );
+                        self.settings = done.updated_settings;
+                        self.menus.storage.switch_panel_open = false;
+                        self.menus.storage.old_folder_size = None;
+                        self.apply_storage_paths(done.new_paths, true);
+                        self.menus.storage.notice = Some((false, done.summary_message));
+                    }
+                    Err(err) => {
+                        log::warn!("storage migration failed: {err}");
+                        self.menus.storage.notice = Some((true, err));
+                    }
+                }
+            } else {
+                self.menus.storage.migration_progress = Some(job.snapshot());
+            }
+        }
+    }
+
     fn apply_settings(&mut self) {
+        self.ensure_data_dir_initialized();
         self.settings.save();
         let wanted_res = self.settings.resolution.clamp(1, zakuro_gpu::MAX_SCALE);
         let cli_res_pinned = self.options.resolution.is_some();
@@ -3123,6 +3397,69 @@ impl App {
                     show_folder(&dir);
                 }
             }
+            Action::TogglePortableFirstRun(enable) => {
+                match storage::toggle_portable_first_run(&self.storage, enable) {
+                    Ok(new_paths) => {
+                        self.menus.storage.first_run_error = None;
+                        self.menus.storage.notice = None;
+                        self.apply_storage_paths(new_paths, false);
+                        // If the newly selected folder already contains a saved settings.toml
+                        // (e.g. an existing portable/ folder), reload those settings immediately.
+                        if settings::exists() {
+                            self.settings = Settings::load();
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("portable toggle failed: {err}");
+                        self.menus.storage.first_run_error = Some(err);
+                    }
+                }
+            }
+            Action::OpenDataFolder => {
+                if let Some(dir) = &self.data_dir {
+                    let _ = std::fs::create_dir_all(dir);
+                    show_folder(dir);
+                }
+            }
+            Action::PrepareStorageSwitch => {
+                self.start_old_folder_size_scan();
+            }
+            Action::ConfirmStorageSwitch { copy_existing, cleanup_old } => {
+                if self.storage_migration.is_some() {
+                    return;
+                }
+                let Some((target_mode, _, _)) = self.storage.switch_destination() else {
+                    self.menus.storage.notice = Some((true, "Storage mode cannot be switched here.".to_owned()));
+                    return;
+                };
+                self.menus.storage.notice = None;
+                self.menus.storage.confirm_leftover_cleanup = false;
+                let job = storage::StorageMigrationJob::start(storage::MigrationRequest {
+                    current_paths: self.storage.clone(),
+                    target_mode,
+                    copy_data: copy_existing,
+                    cleanup_old,
+                    current_settings: self.settings.clone(),
+                });
+                self.menus.storage.migration_progress = Some(job.snapshot());
+                self.storage_migration = Some(job);
+            }
+            Action::CleanupLeftoverStandard => {
+                if self.storage_leftover_cleanup_rx.is_some() || self.storage_migration.is_some() {
+                    return;
+                }
+                let paths = self.storage.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::Builder::new()
+                    .name("zakuro-storage-cleanup".into())
+                    .spawn(move || {
+                        let _ = tx.send(storage::cleanup_leftover_standard(&paths));
+                    })
+                    .expect("spawn leftover cleanup thread");
+                self.menus.storage.cleaning_leftover = true;
+                self.menus.storage.notice = None;
+                self.storage_leftover_cleanup_rx = Some(rx);
+            }
             Action::CheckForUpdates => {
                 self.updater.start_check(self.settings.update_prereleases, self.data_dir.as_deref());
                 self.menus.update_state = self.updater.state().clone();
@@ -3243,6 +3580,7 @@ impl App {
             self.library.poll();
         }
         self.poll_file_dialog();
+        self.poll_storage_jobs();
         self.poll_jobs();
         self.poll_gamepads();
         // a room that went away takes the game's local wireless with it

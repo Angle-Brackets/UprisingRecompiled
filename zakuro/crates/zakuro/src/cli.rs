@@ -24,8 +24,10 @@ pub struct Options {
     /// draw on the host GPU rather than in software, the settings' choice
     /// when not given.
     pub hardware_rasterizer: Option<bool>,
-    /// where saves live, instead of the usual place.
+    /// where saves, cache, and settings live, instead of the usual place.
     pub data: Option<String>,
+    /// force Portable / Local mode (`<exe_dir>/portable/`) for this launch.
+    pub portable: bool,
     /// interpret everything, whatever recompiled code there is.
     pub interpreter: bool,
     /// play no sound.
@@ -65,9 +67,12 @@ options:
   --mute                           play no sound
   --save-icon <file.ico>           write the game's icon as a Windows icon
                                    file and quit, for a port to carry
-  --data <dir>                     where saves live (default: the system's
-                                   place for data, ~/.local/share/zakuro or
-                                   %APPDATA%\\zakuro)
+  --portable                       keep all game data, saves, cache, and
+                                   settings in a portable/ folder next to the
+                                   app (Portable / Local mode)
+  --data <dir>                     where saves, cache, and settings live
+                                   (default: the system's place for data,
+                                   ~/.local/share/zakuro or %APPDATA%\\zakuro)
   -h, --help                       show this message
 
 The system font cannot be generated: put a dump at sysdata/shared_font.bin, in
@@ -88,6 +93,7 @@ pub fn parse() -> Result<Options, String> {
         recompiled: None,
         hardware_rasterizer: None,
         data: None,
+        portable: false,
         interpreter: false,
         mute: false,
         save_icon: None,
@@ -138,6 +144,7 @@ pub fn parse() -> Result<Options, String> {
             "--data" => {
                 options.data = Some(args.next().ok_or("--data needs a directory")?);
             }
+            "--portable" => options.portable = true,
             "--save-icon" => {
                 options.save_icon = Some(args.next().ok_or("--save-icon needs a file")?);
             }
