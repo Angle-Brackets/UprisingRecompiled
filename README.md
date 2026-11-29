@@ -300,6 +300,21 @@ make -C platforms/nx/c KICKSTAND=0 -j$(nproc)
 
 ---
 
+## Contributing
+
+Bug reports, testing feedback, and pull requests are welcome!
+
+- **Reporting Bugs:** Please include **screenshots** (or a short clip) showing the issue, along with your platform (Windows / macOS / Linux / Steam Deck / Switch), app version, GPU/device, and steps to reproduce. Attaching your `zakuro.log` (from the data folder) or `sdmc:/switch/uprisingnx/crash.txt` on Switch is also super helpful for crashes or performance issues.
+- **Submitting Code Changes:** Please make sure your changes **compile cleanly for your target platform** and pass relevant tests (`cargo test`) before opening a pull request. Never commit copyrighted ROM files, keys, or game assets.
+
+---
+
 ## Disclaimer & Legal
 
 This project is an independent, clean-room reimplementation and ahead-of-time recompilation toolchain. It contains **no Nintendo 3DS system files, cryptographic keys, game binaries, or copyrighted assets**. Users must supply their own legally dumped, decrypted copy of *Kid Icarus: Uprising*. *Kid Icarus: Uprising* and *Nintendo 3DS* / *Nintendo Switch* are trademarks of Nintendo Co., Ltd.
+
+---
+
+## AI Disclosure
+
+This project was developed with the help of AI tools. Like PaperBoat, this repository follows the HarbourMasters [AI Policy](https://github.com/HarbourMasters/code-of-conduct/blob/main/AI_POLICY.md), and accepts pull requests that use AI within its guidelines.
