@@ -6203,11 +6203,6 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     // the dialogue box's text, over the portraits, with the subtitles' shadow
     let subtitle_up = resources.portraits.top_subtitle_quiet <= 12;
     resources.portraits.top_subtitle_quiet = resources.portraits.top_subtitle_quiet.saturating_add(1);
-    if !resources.portraits.in_battle || resources.portraits.active_battle {
-        resources.portraits.tutorial_dialogue_hold = 0;
-    } else {
-        resources.portraits.tutorial_dialogue_hold = resources.portraits.tutorial_dialogue_hold.saturating_sub(1);
-    }
     /// how many flushes the text must stay before it shows.
     const DIALOGUE_HOLD: u32 = 6;
     let dialogue = if bottom_seen || !resources.portraits.dialogue.is_empty() {
@@ -6231,6 +6226,13 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     } else {
         resources.portraits.last_dialogue.clone()
     };
+    let no_portraits = resources.portraits.sides.iter().all(|s| s.shown.is_none());
+    let no_dialogue = resources.portraits.dialogue_missing > 4 && resources.portraits.last_dialogue.is_empty();
+    if !resources.portraits.in_battle || resources.portraits.active_battle || (no_portraits && no_dialogue) {
+        resources.portraits.tutorial_dialogue_hold = 0;
+    } else {
+        resources.portraits.tutorial_dialogue_hold = resources.portraits.tutorial_dialogue_hold.saturating_sub(1);
+    }
     let dialogue = if resources.portraits.dialogue_held >= DIALOGUE_HOLD { dialogue } else { Vec::new() };
     let lift_power_label = subtitle_up || !dialogue.is_empty();
     if power_label_mode() == PowerLabelMode::Bottom {
@@ -12977,6 +12979,25 @@ mod tests {
             .sum::<f32>()
             / resources.portraits.dialogue[0].vertices.len() as f32;
         assert!((battle_y_avg - 200.0).abs() < 2.0, "active battle dialogue should center full-width, got y={battle_y_avg}");
+
+        // 5. Skipping a How-to-Play cutscene (portraits & dialogue stop drawing while
+        //    `active_battle` is still false) clears `tutorial_dialogue_hold` immediately
+        //    once the fade/missing window passes, instead of lingering for 120 frames.
+        resources.portraits.active_battle = false;
+        resources.portraits.in_battle = true;
+        resources.portraits.tutorial_dialogue_hold = 120;
+        resources.portraits.sides = Default::default();
+        resources.portraits.dialogue.clear();
+        resources.portraits.last_dialogue.clear();
+        resources.portraits.dialogue_missing = 0;
+        for _ in 0..6 {
+            resources.portraits.bottom_seen = true;
+            flush_portraits(&mut memory, &mut resources);
+        }
+        assert_eq!(
+            resources.portraits.tutorial_dialogue_hold, 0,
+            "skipping How-to-Play must clear tutorial_dialogue_hold immediately once portraits/dialogue vanish"
+        );
     }
 
     /// a vertex at x, y of a viewport w by h, with texture coordinates u, v.
