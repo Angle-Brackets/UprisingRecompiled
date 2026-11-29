@@ -1356,19 +1356,20 @@ pub(crate) struct DrawnTexture {
 }
 
 #[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
-fn feedback_loop_enabled(env: Option<&str>, is_test: bool, is_macos: bool) -> bool {
+fn feedback_loop_enabled(env: Option<&str>, is_test: bool, is_horizon: bool) -> bool {
     env.map(|v| v.trim() != "0")
-        .unwrap_or(!is_test && !is_macos)
+        .unwrap_or(!is_test && is_horizon)
 }
 
-/// whether a draw reading its own target samples it directly; on by default
-/// on non-macOS targets (off by default on macOS for Apple Silicon TBDR
-/// safety; override with `ZAKURO_FEEDBACK_LOOP=1` or `ZAKURO_FEEDBACK_LOOP=0`).
+/// whether a draw reading its own target samples it directly; off by default
+/// on desktop targets (prevents AMD RADV / Steam Deck DCC read-write hazards
+/// along 2-triangle self-sampling seams and Apple Silicon TBDR hazards; on by
+/// default on Switch Horizon; override with `ZAKURO_FEEDBACK_LOOP=1` or `0`).
 pub(crate) fn feedback_loop() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let env = std::env::var("ZAKURO_FEEDBACK_LOOP").ok();
-        feedback_loop_enabled(env.as_deref(), cfg!(test), cfg!(target_os = "macos"))
+        feedback_loop_enabled(env.as_deref(), cfg!(test), cfg!(target_os = "horizon"))
     })
 }
 
@@ -13294,15 +13295,16 @@ mod tests {
     }
 
     #[test]
-    fn feedback_loop_defaults_off_on_macos_and_respects_env_override() {
-        // Non-macOS runtime defaults to enabled; `0` disables it.
-        assert!(feedback_loop_enabled(None, false, false));
+    fn feedback_loop_defaults_off_on_desktop_and_respects_env_override() {
+        // Desktop runtimes (Windows, Linux/Steam Deck, macOS) default to disabled
+        // so self-sampling draws use spec-compliant Snapshot copies (preventing
+        // AMD RADV DCC diagonal seam corruption and Apple Silicon TBDR hazards).
+        assert!(!feedback_loop_enabled(None, false, false));
         assert!(!feedback_loop_enabled(Some("0"), false, false));
         assert!(feedback_loop_enabled(Some("1"), false, false));
 
-        // macOS runtime defaults to disabled for Apple Silicon TBDR safety;
-        // `ZAKURO_FEEDBACK_LOOP=1` re-enables it.
-        assert!(!feedback_loop_enabled(None, false, true));
+        // Switch Horizon runtime defaults to enabled; `0` disables it.
+        assert!(feedback_loop_enabled(None, false, true));
         assert!(feedback_loop_enabled(Some("1"), false, true));
         assert!(!feedback_loop_enabled(Some("0"), false, true));
 
