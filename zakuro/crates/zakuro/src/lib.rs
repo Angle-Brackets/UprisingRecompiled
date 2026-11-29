@@ -18,6 +18,7 @@ mod recompile;
 mod report;
 mod saves;
 mod settings;
+mod updater;
 mod warm;
 mod zig;
 
@@ -187,6 +188,7 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         fresh_kiu_defaults,
         window_icon,
         pending_dialog: None,
+        updater: updater::Updater::new(),
     };
 
     if let Some(frames) = app.options.headless {
@@ -911,6 +913,8 @@ struct App {
     window_icon: Option<&'static [u8]>,
     /// Active (non-blocking) or deferred native OS file/folder dialog.
     pending_dialog: Option<PendingFileDialog>,
+    /// GitHub Releases desktop auto-updater.
+    updater: updater::Updater,
 }
 
 enum PendingDialogKind {
@@ -2773,6 +2777,29 @@ impl App {
                     show_folder(&dir);
                 }
             }
+            Action::CheckForUpdates => {
+                self.updater.start_check(self.settings.update_prereleases, self.data_dir.as_deref());
+                self.menus.update_state = self.updater.state().clone();
+            }
+            Action::InstallUpdate => {
+                self.updater.start_install(self.data_dir.as_deref());
+                self.menus.update_state = self.updater.state().clone();
+            }
+            Action::RestartToUpdate => {
+                self.stop_active_game();
+                match updater::relaunch_updated_app() {
+                    Ok(()) => {
+                        self.stop = true;
+                        event_loop.exit();
+                    }
+                    Err(err) => {
+                        log::warn!("updater: relaunch failed: {err}");
+                        self.menus.message = Some(format!(
+                            "Update is installed, but automatic relaunch failed: {err}\n\nClose and reopen the app to use the new version."
+                        ));
+                    }
+                }
+            }
             Action::CalibrateGyro => {
                 self.gamepads.recalibrate_gyro();
                 self.menus.toast = Some(("Gyro calibrated — hold controller steady for a moment.".into(), Instant::now()));
@@ -2853,6 +2880,15 @@ impl App {
         }
         if self.kiu_mode {
             self.poll_kiu_compile();
+            self.updater.maybe_auto_check(
+                self.settings.check_updates_on_startup,
+                self.settings.update_prereleases,
+                self.data_dir.as_deref(),
+            );
+            if let Some(toast) = self.updater.poll() {
+                self.menus.toast = Some((toast, Instant::now()));
+            }
+            self.menus.update_state = self.updater.state().clone();
         } else {
             self.library.poll();
         }

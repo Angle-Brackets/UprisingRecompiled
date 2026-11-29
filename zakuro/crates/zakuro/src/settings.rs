@@ -632,6 +632,10 @@ pub struct Settings {
     pub room_address: String,
     pub room_name: String,
     pub room_port: u16,
+    /// check GitHub Releases automatically on startup (KIU desktop launcher).
+    pub check_updates_on_startup: bool,
+    /// include pre-release / snapshot test builds in the desktop auto-updater.
+    pub update_prereleases: bool,
 }
 
 impl Default for Settings {
@@ -687,6 +691,8 @@ impl Default for Settings {
             room_address: String::new(),
             room_name: String::new(),
             room_port: zakuro_core::room::DEFAULT_PORT,
+            check_updates_on_startup: true,
+            update_prereleases: false,
         }
     }
 }

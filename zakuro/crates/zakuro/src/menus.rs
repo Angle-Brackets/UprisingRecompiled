@@ -59,6 +59,12 @@ pub enum Action {
     ExportSave,
     /// open KIU's live save folder in the OS file manager.
     OpenSaveFolder,
+    /// check GitHub Releases for a newer desktop build.
+    CheckForUpdates,
+    /// download & install the available desktop build update.
+    InstallUpdate,
+    /// relaunch the app to apply a freshly installed desktop update.
+    RestartToUpdate,
     /// recalibrate the connected PC controller's gyro zero-drift bias.
     CalibrateGyro,
     /// copy what a report on the game wants.
@@ -121,6 +127,8 @@ pub struct Menus {
     pub save_notice: Option<(bool, String)>,
     /// true while a native OS file/folder picker is open in the background.
     pub dialog_open: bool,
+    /// live snapshot of the desktop GitHub Releases auto-updater state.
+    pub update_state: crate::updater::UpdateState,
     /// the menu over a running game.
     pub menu_open: bool,
     /// the cheats window, and the cheat being written in it.

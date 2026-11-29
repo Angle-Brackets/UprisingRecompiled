@@ -793,6 +793,145 @@ fn tab_system(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &mut
             let color = if *is_err { RED } else { Color32::from_rgb(0x1E, 0x6B, 0x3A) };
             ui.label(RichText::new(msg).small().strong().color(color));
         }
+
+        ui.add_space(12.0);
+        plate(ui, "UPDATES");
+        let cur_ver = crate::updater::current_version();
+        let update_state = menus.update_state.clone();
+        let busy = matches!(
+            update_state,
+            crate::updater::UpdateState::Checking
+                | crate::updater::UpdateState::Downloading { .. }
+                | crate::updater::UpdateState::Installing { .. }
+        );
+        egui::Grid::new("kiu_sys_updates")
+            .num_columns(2)
+            .min_col_width(col_w)
+            .spacing([16.0, 8.0])
+            .show(ui, |ui| {
+                row(
+                    ui,
+                    "App updates",
+                    "Check GitHub Releases (Angle-Brackets/UprisingNX) and self-update in place.",
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("v{cur_ver}"))
+                                        .strong()
+                                        .color(INK),
+                                );
+                                ui.add_space(6.0);
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    if parchment_button(ui, "Check for Updates", vec2(142.0, 28.0), false).clicked() {
+                                        actions.push(Action::CheckForUpdates);
+                                    }
+                                });
+                                match &update_state {
+                                    crate::updater::UpdateState::Available(_) => {
+                                        if parchment_button(ui, "Download & Install", vec2(148.0, 28.0), true).clicked() {
+                                            actions.push(Action::InstallUpdate);
+                                        }
+                                    }
+                                    crate::updater::UpdateState::ReadyToRestart { can_relaunch: true, .. } => {
+                                        if parchment_button(ui, "Restart Now", vec2(120.0, 28.0), true).clicked() {
+                                            actions.push(Action::RestartToUpdate);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            match &update_state {
+                                crate::updater::UpdateState::Idle => {
+                                    ui.label(RichText::new("Not checked yet.").small().color(MUTED_INK));
+                                }
+                                crate::updater::UpdateState::Checking => {
+                                    ui.label(RichText::new("Checking GitHub Releases...").small().italics().color(MUTED_INK));
+                                }
+                                crate::updater::UpdateState::UpToDate { checked_label } => {
+                                    ui.label(
+                                        RichText::new(checked_label)
+                                            .small()
+                                            .strong()
+                                            .color(Color32::from_rgb(0x1E, 0x6B, 0x3A)),
+                                    );
+                                }
+                                crate::updater::UpdateState::Available(info) => {
+                                    let size_mb = info.asset_size as f64 / (1024.0 * 1024.0);
+                                    let kind = if info.prerelease { "Test build" } else { "Release" };
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{kind} available: {} ({size_mb:.1} MiB)",
+                                            info.title
+                                        ))
+                                        .small()
+                                        .strong()
+                                        .color(Color32::from_rgb(0x9A, 0x4E, 0x00)),
+                                    );
+                                    if !info.notes_summary.is_empty() {
+                                        ui.label(RichText::new(&info.notes_summary).small().color(MUTED_INK));
+                                    }
+                                }
+                                crate::updater::UpdateState::Downloading { info, downloaded, total } => {
+                                    let frac = if *total > 0 {
+                                        (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let dl_mb = *downloaded as f64 / (1024.0 * 1024.0);
+                                    let tot_mb = *total as f64 / (1024.0 * 1024.0);
+                                    let text = if *total > 0 {
+                                        format!("Downloading {} — {dl_mb:.1} / {tot_mb:.1} MiB ({:.0}%)", info.tag, frac * 100.0)
+                                    } else {
+                                        format!("Downloading {} — {dl_mb:.1} MiB", info.tag)
+                                    };
+                                    ui.add(egui::ProgressBar::new(frac).desired_width(280.0).text(text));
+                                }
+                                crate::updater::UpdateState::Installing { tag } => {
+                                    ui.label(
+                                        RichText::new(format!("Installing {tag}..."))
+                                            .small()
+                                            .strong()
+                                            .color(INK),
+                                    );
+                                }
+                                crate::updater::UpdateState::ReadyToRestart { message, .. } => {
+                                    ui.label(
+                                        RichText::new(message)
+                                            .small()
+                                            .strong()
+                                            .color(Color32::from_rgb(0x1E, 0x6B, 0x3A)),
+                                    );
+                                }
+                                crate::updater::UpdateState::Failed(err) => {
+                                    ui.label(RichText::new(err).small().strong().color(RED));
+                                }
+                            }
+                        })
+                        .response
+                    },
+                );
+                row(
+                    ui,
+                    "Check on startup",
+                    "Silently check GitHub Releases a few seconds after launching.",
+                    |ui| ui.checkbox(&mut settings.check_updates_on_startup, ""),
+                );
+                row(
+                    ui,
+                    "Include pre-release test builds",
+                    "Also check snapshot / pre-release builds uploaded during testing.",
+                    |ui| {
+                        let resp = ui.checkbox(&mut settings.update_prereleases, "");
+                        if resp.changed() && !busy {
+                            actions.push(Action::CheckForUpdates);
+                        }
+                        resp
+                    },
+                );
+            });
     }
 
     ui.add_space(12.0);
