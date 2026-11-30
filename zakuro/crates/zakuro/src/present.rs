@@ -211,20 +211,19 @@ fn create_opengl(
     event_loop: &ActiveEventLoop,
     attributes: WindowAttributes,
 ) -> Result<(Window, Backend), String> {
-    let template = ConfigTemplateBuilder::new().with_alpha_size(8);
+    let template = ConfigTemplateBuilder::new();
     let (window, config) = DisplayBuilder::new()
         .with_window_attributes(Some(attributes))
         .build(event_loop, template, |configs| {
-            // any config will do, prefer more color bits if offered.
+            // Prefer 8-bit alpha & higher sample counts when offered, without requiring alpha=8
+            // (Gamescope / some Wayland & X11 EGL configs expose only 24-bit RGB surfaces).
             configs
                 .reduce(|best, candidate| {
-                    if candidate.num_samples() > best.num_samples() {
-                        candidate
-                    } else {
-                        best
-                    }
+                    let best_key = (best.alpha_size() >= 8, best.num_samples());
+                    let cand_key = (candidate.alpha_size() >= 8, candidate.num_samples());
+                    if cand_key > best_key { candidate } else { best }
                 })
-                .expect("at least one GL config")
+                .expect("glutin only invokes config picker when at least one config exists")
         })
         .map_err(|e| format!("no OpenGL configuration: {e}"))?;
 
