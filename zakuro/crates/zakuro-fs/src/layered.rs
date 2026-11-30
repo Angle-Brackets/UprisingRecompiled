@@ -64,40 +64,61 @@ impl Layered {
     /// romfs, a RomFS in image, with the mod in dir over it. None when the
     /// mod changes nothing in it.
     pub fn new(romfs: &RomFs, image: &[u8], dir: &Path) -> Result<Option<Layered>, FsError> {
-        Self::new_with(romfs, &|at, out| {
+        Self::new_many(romfs, image, &[dir.to_path_buf()])
+    }
+
+    /// romfs, a RomFS in image, with multiple mod directories laid over it in
+    /// priority order (`dirs[0]` has highest priority). None when the mods
+    /// change nothing in it.
+    pub fn new_many(romfs: &RomFs, image: &[u8], dirs: &[PathBuf]) -> Result<Option<Layered>, FsError> {
+        Self::new_many_with(romfs, &|at, out| {
             let start = at as usize;
             let bytes = image.get(start..start + out.len()).ok_or(FsError::BadRomFs("a file runs past the end of the image"))?;
             out.copy_from_slice(bytes);
             Ok(())
-        }, dir)
+        }, dirs)
     }
 
     /// romfs, a RomFS in image, with the mod in dir over it, reading uncached
     /// ROM file data through `RomImage::read_at` on Horizon.
     pub fn new_image(romfs: &RomFs, image: &crate::RomImage, dir: &Path) -> Result<Option<Layered>, FsError> {
-        Self::new_with(romfs, &|at, out| {
+        Self::new_many_image(romfs, image, &[dir.to_path_buf()])
+    }
+
+    /// romfs, a RomFS in image, with multiple mod directories laid over it in
+    /// priority order (`dirs[0]` has highest priority), reading uncached ROM
+    /// file data through `RomImage::read_at` on Horizon.
+    pub fn new_many_image(romfs: &RomFs, image: &crate::RomImage, dirs: &[PathBuf]) -> Result<Option<Layered>, FsError> {
+        Self::new_many_with(romfs, &|at, out| {
             if image.read_at(at, out) != out.len() {
                 return Err(FsError::BadRomFs("a file runs past the end of the image"));
             }
             Ok(())
-        }, dir)
+        }, dirs)
     }
 
-    fn new_with(
+    fn new_many_with(
         romfs: &RomFs,
         read_rom: &dyn Fn(u64, &mut [u8]) -> Result<(), FsError>,
-        dir: &Path,
+        dirs: &[PathBuf],
     ) -> Result<Option<Layered>, FsError> {
+        if !dirs.iter().any(|dir| dir.join("romfs").is_dir() || dir.join("romfs_ext").is_dir()) {
+            return Ok(None);
+        }
         let mut tree = Tree::read(romfs)?;
         let content = tree.content();
         let mut changes = Changes::default();
-        let files = dir.join("romfs");
-        if files.is_dir() {
-            tree.lay(&files, content, &mut changes)?;
-        }
-        let patches = dir.join("romfs_ext");
-        if patches.is_dir() {
-            tree.patch(&patches, content, (romfs, read_rom), &mut changes)?;
+        // dirs[0] has highest priority, so apply from lowest to highest so
+        // higher-priority mods cleanly override lower-priority ones.
+        for dir in dirs.iter().rev() {
+            let files = dir.join("romfs");
+            if files.is_dir() {
+                tree.lay(&files, content, &mut changes)?;
+            }
+            let patches = dir.join("romfs_ext");
+            if patches.is_dir() {
+                tree.patch(&patches, content, (romfs, read_rom), &mut changes)?;
+            }
         }
         if !changes.any() {
             return Ok(None);
@@ -214,6 +235,13 @@ impl Layered {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeafChange {
+    Replaced,
+    Added,
+    Patched,
+}
+
 /// a file of the tree being put together.
 struct Leaf {
     name: String,
@@ -225,6 +253,9 @@ struct Leaf {
     game: Option<u64>,
     /// what the mod puts in its place.
     modded: Option<Source>,
+    /// how this leaf is currently counted in `Changes`, preventing double-counting
+    /// when a higher-priority mod overrides a lower-priority mod's file.
+    change: Option<LeafChange>,
 }
 
 /// the game's tree, with the mod's changes made to it.
@@ -249,6 +280,7 @@ impl Tree {
                     game_size: file.data_size,
                     game: Some(file.data_offset),
                     modded: None,
+                    change: None,
                 });
                 tree.dirs[index].files.push(tree.leaves.len() - 1);
             }
@@ -310,13 +342,34 @@ impl Tree {
             };
             match self.find_file(at, &name) {
                 Some(leaf) => {
-                    self.leaves[leaf].size = size;
-                    self.leaves[leaf].modded = Some(source);
-                    changes.replaced += 1;
+                    let entry = &mut self.leaves[leaf];
+                    entry.size = size;
+                    entry.modded = Some(source);
+                    if entry.game.is_some() {
+                        match entry.change {
+                            None => {
+                                entry.change = Some(LeafChange::Replaced);
+                                changes.replaced += 1;
+                            }
+                            Some(LeafChange::Patched) => {
+                                changes.patched -= 1;
+                                entry.change = Some(LeafChange::Replaced);
+                                changes.replaced += 1;
+                            }
+                            Some(LeafChange::Replaced) | Some(LeafChange::Added) => {}
+                        }
+                    }
                 }
                 None => {
                     let leaf = self.leaves.len();
-                    self.leaves.push(Leaf { name, size, game_size: 0, game: None, modded: Some(source) });
+                    self.leaves.push(Leaf {
+                        name,
+                        size,
+                        game_size: 0,
+                        game: None,
+                        modded: Some(source),
+                        change: Some(LeafChange::Added),
+                    });
                     self.dirs[at].files.push(leaf);
                     changes.added += 1;
                 }
@@ -356,7 +409,16 @@ impl Tree {
             };
             if kind == "stub" {
                 self.dirs[at].files.retain(|&other| other != leaf);
-                changes.removed += 1;
+                let entry = &mut self.leaves[leaf];
+                match entry.change.take() {
+                    Some(LeafChange::Replaced) => changes.replaced -= 1,
+                    Some(LeafChange::Patched) => changes.patched -= 1,
+                    Some(LeafChange::Added) => changes.added -= 1,
+                    None => {}
+                }
+                if entry.game.is_some() {
+                    changes.removed += 1;
+                }
                 continue;
             }
             let patch = std::fs::read(&path)?;
@@ -364,9 +426,23 @@ impl Tree {
             let patched = if kind == "ips" { patch::ips(&patch, &data) } else { patch::bps(&patch, &data) };
             match patched {
                 Ok(patched) => {
-                    self.leaves[leaf].size = patched.len() as u64;
-                    self.leaves[leaf].modded = Some(Source::Memory(patched));
-                    changes.patched += 1;
+                    let entry = &mut self.leaves[leaf];
+                    entry.size = patched.len() as u64;
+                    entry.modded = Some(Source::Memory(patched));
+                    if entry.game.is_some() {
+                        match entry.change {
+                            None => {
+                                entry.change = Some(LeafChange::Patched);
+                                changes.patched += 1;
+                            }
+                            Some(LeafChange::Replaced) => {
+                                changes.replaced -= 1;
+                                entry.change = Some(LeafChange::Patched);
+                                changes.patched += 1;
+                            }
+                            Some(LeafChange::Patched) | Some(LeafChange::Added) => {}
+                        }
+                    }
                 }
                 Err(error) => log::warn!("mods: {}: {error}", path.display()),
             }
@@ -690,6 +766,74 @@ mod tests {
         let mods = folder("empty");
         std::fs::create_dir_all(mods.join("romfs")).unwrap();
         assert!(Layered::new(&romfs, &image, &mods).unwrap().is_none());
+        assert!(Layered::new_many(&romfs, &image, &[]).unwrap().is_none());
         std::fs::remove_dir_all(mods).unwrap();
+    }
+
+    #[test]
+    fn many_mods_stack_with_highest_priority_first_and_no_double_counting() {
+        let image = game(&[
+            ("Data/shared.bin", b"original_len14"),
+            ("Data/shrunk.bin", b"original_len14"),
+            ("Data/low_only.bin", b"game_low"),
+            ("Data/high_only.bin", b"game_high"),
+            ("Data/untouched.bin", b"game_same"),
+            ("Data/text.bin", b"hello"),
+        ]);
+        let romfs = RomFs::parse_level3(&image, 0).unwrap();
+        let high = folder("many-high");
+        let low = folder("many-low");
+
+        // Low-priority mod replaces shared (bigger), replaces shrunk (bigger),
+        // replaces low_only, adds extra_shared + extra_low, and patches text.bin.
+        put(&low, "romfs/Data/shared.bin", b"low_shared_file_much_longer");
+        put(&low, "romfs/Data/shrunk.bin", b"low_shrunk_file_much_longer");
+        put(&low, "romfs/Data/low_only.bin", b"from_low");
+        put(&low, "romfs/Data/extra_shared.bin", b"extra_from_low");
+        put(&low, "romfs/Data/extra_low.bin", b"only_low");
+        let mut ips_low = b"PATCH".to_vec();
+        ips_low.extend_from_slice(&[0, 0, 0, 0, 1, b'J']);
+        ips_low.extend_from_slice(b"EOF");
+        put(&low, "romfs_ext/Data/text.bin.ips", &ips_low);
+
+        // High-priority mod overrides shared (bigger), overrides shrunk (smaller than original!),
+        // replaces high_only, overrides extra_shared, adds extra_high, and patches text.bin byte 1.
+        put(&high, "romfs/Data/shared.bin", b"high_shared_wins_over_low_mod");
+        put(&high, "romfs/Data/shrunk.bin", b"tiny");
+        put(&high, "romfs/Data/high_only.bin", b"from_high");
+        put(&high, "romfs/Data/extra_shared.bin", b"extra_from_high");
+        put(&high, "romfs/Data/extra_high.bin", b"only_high");
+        let mut ips_high = b"PATCH".to_vec();
+        ips_high.extend_from_slice(&[0, 0, 1, 0, 1, b'a']);
+        ips_high.extend_from_slice(b"EOF");
+        put(&high, "romfs_ext/Data/text.bin.ips", &ips_high);
+
+        // dirs[0] = high priority, dirs[1] = low priority
+        let layered = Layered::new_many(&romfs, &image, &[high.clone(), low.clone()])
+            .unwrap()
+            .expect("mods should layer");
+
+        // replaced: shared, shrunk, low_only, high_only (4 — NOT 6!)
+        // added: extra_shared, extra_low, extra_high (3 — NOT 4!)
+        // patched: text.bin (1 — NOT 2!)
+        assert_eq!(
+            layered.changes,
+            Changes { replaced: 4, added: 3, patched: 1, removed: 0 }
+        );
+
+        let layered_image = whole(&layered, &image);
+        assert_eq!(file(&layered_image, "Data/shared.bin").unwrap(), b"high_shared_wins_over_low_mod");
+        assert_eq!(file(&layered_image, "Data/shrunk.bin").unwrap(), b"tiny");
+        assert_eq!(file(&layered_image, "Data/low_only.bin").unwrap(), b"from_low");
+        assert_eq!(file(&layered_image, "Data/high_only.bin").unwrap(), b"from_high");
+        assert_eq!(file(&layered_image, "Data/untouched.bin").unwrap(), b"game_same");
+        assert_eq!(file(&layered_image, "Data/extra_shared.bin").unwrap(), b"extra_from_high");
+        assert_eq!(file(&layered_image, "Data/extra_low.bin").unwrap(), b"only_low");
+        assert_eq!(file(&layered_image, "Data/extra_high.bin").unwrap(), b"only_high");
+        // Both IPS patches compose cleanly: 'h'->'J' (low), 'e'->'a' (high) => "Jallo"
+        assert_eq!(file(&layered_image, "Data/text.bin").unwrap(), b"Jallo");
+
+        std::fs::remove_dir_all(high).unwrap();
+        std::fs::remove_dir_all(low).unwrap();
     }
 }

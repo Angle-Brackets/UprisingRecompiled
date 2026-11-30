@@ -1,8 +1,20 @@
 # Kid Icarus: Uprising Recompiled
 
-Play *Kid Icarus: Uprising* natively in **16:9 Widescreen & 21:9 Ultrawide HD**—with **crisp 4× HD vector text**, **mouse & keyboard**, **modern twin-stick + gyro controllers (DualSense, Switch Pro, Joy-Con, Wii Remote + Nunchuk, Steam Deck)**, **Zelda-style Z-targeting**, **Portable mode**, **Rich Discord Presence**, and **smooth high-FPS playback up to 240+ FPS**—on **Windows**, **macOS (Apple Silicon)**, **Linux / Steam Deck / SteamOS**, and **Nintendo Switch** *(formerly **UprisingNX**)*.
+<p>
+  <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="28"></picture></a>
+  &nbsp;
+  <a href="https://playported.com/ports/2603-kid-icarus-uprising/"><img alt="Listed on PlayPorted" src="https://playported.com/badge.svg" height="28"></a>
+</p>
 
-No emulator setup, no shader pack hunting, and no copyrighted game files shipped. Just drop in your own decrypted USA copy of the game on first launch—the app compiles it directly into native machine code for your device in seconds and remembers it for instant launches afterward.
+A native static recompilation of *Kid Icarus: Uprising* for **Windows**, **macOS (Apple Silicon)**, **Linux / Steam Deck / SteamOS**, and **Nintendo Switch** *(formerly **UprisingNX**)*.
+
+No emulator setup, no external C compiler, and no copyrighted game files shipped—just drop in your own decrypted USA ROM on first launch and it compiles to native machine code in seconds.
+
+- **Widescreen & Ultra HD:** Native **16:9 Widescreen** & **21:9 Ultrawide**, single-screen menus/HUD, **4× vector HD fonts**, and up to **16× resolution (6400×3840)** with **16× AF**
+- **High-FPS Playback:** Smooth GPU frame interpolation up to **240+ FPS / Uncapped** with authentic 1× game physics and audio
+- **Modern Controls:** Native **mouse & keyboard**, twin-stick + hardware **HID gyro** (**DualSense, DS4, Switch Pro, Joy-Con L/R, Wii Remote + Nunchuk, Steam Deck**), **Z-targeting**, and independent KB+M/controller sprint modes
+- **Built-In Mod & Texture Pack Manager:** Drag-and-drop `.zip`/folder import, priority load order, **live Vulkan texture pack hot-reload**, and a built-in **GameBanana** browser
+- **Quality of Life:** **RecompLauncher** Easy Setup, **Portable / Local Mode**, **3DS save import/export**, **Rich Discord Presence**, and one-click auto-updates
 
 ---
 
@@ -45,21 +57,21 @@ No emulator setup, no shader pack hunting, and no copyrighted game files shipped
 
 ### Windows, macOS & Linux / Steam Deck
 
-1. **Download the latest release** from **[GitHub Releases](https://github.com/Angle-Brackets/UprisingRecompiled/releases)**:
+1. **Download the latest release** from **[GitHub Releases](https://github.com/Angle-Brackets/UprisingRecompiled/releases)** *(or install directly through **[RecompLauncher](https://recomplauncher.com)** with Easy Setup, synced settings, and automatic updates)*:
 
    | Platform | File to Download | How to Run |
    | --- | --- | --- |
-   | **Windows (64-bit)** | `uprising-recompiled-windows-x64.exe` | Double-click to run *(needs an up-to-date Vulkan 1.3 GPU driver)* |
+   | **Windows (64-bit)** | `uprising-recompiled-windows-x64.exe` *(or `.zip` with `recomplauncher.json`)* | Double-click to run *(needs an up-to-date Vulkan 1.3 GPU driver)* |
    | **macOS (Apple Silicon M1/M2/M3/M4)** | `uprising-recompiled-macos-arm64.dmg` | Open the `.dmg`, drag **Kid Icarus Uprising Recompiled.app** to **Applications**, and launch |
    | **Linux / Steam Deck / SteamOS (64-bit)** | `uprising-recompiled-linux-x64.tar.gz` | Extract the archive and run `./uprising-recompiled` *(built for `GLIBC <= 2.31`; works natively on SteamOS 3.4+ & Steam Linux Runtime)* |
 
 2. **Drop in your ROM (one-time setup):** On first launch, click **Select Decrypted USA ROM**—or just drag and drop your `.3ds`, `.cci`, or `.cia` file right onto the window. Want everything kept in one folder? Toggle **Portable / Local Mode** right on the setup screen before importing.
 3. **Play!** Resolution and graphics presets are automatically tuned for your GPU on first launch, with **16:9 Widescreen** enabled by default.
-   - Press **`Esc`** (or controller **`Select` / `Minus` / `Home`**) at any time to open **Pause & Settings** (graphics, widescreen, FPS limit, window mode, controls, saves, portable storage, and updates).
+   - Press **`Esc`** (or controller **`Select` / `Minus` / `Home`**) at any time to open **Pause & Settings** (graphics, widescreen, FPS limit, window mode, controls, **Mods & Texture Packs**, saves, portable storage, and updates).
    - Press **`F11`** to toggle fullscreen, **`F2`** to peek at the 3DS bottom screen, and **`P`** (or controller **`Start`**) to pause or skip cutscenes.
 
 <details>
-<summary>Where are desktop saves, settings, and cached data stored? (Standard & Portable Mode)</summary>
+<summary>Where are desktop saves, settings, and cached data stored? (Standard, Portable & RecompLauncher Mode)</summary>
 
 **Standard Mode (default):**
 - **Windows:** `%APPDATA%\zakuro\`
@@ -69,6 +81,9 @@ No emulator setup, no shader pack hunting, and no copyrighted game files shipped
 **Portable / Local Mode (zero AppData writes):**
 - Enable via the **first-run setup toggle**, **Settings → System → Storage** (with safe one-click migration & optional AppData cleanup), by placing a `portable.txt` file or `portable/` folder next to the executable, or by launching with `--portable`.
 - Keeps your ROM, saves, AOT & shader caches, logs, and `settings.toml` self-contained inside `<app_folder>/portable/`.
+
+**RecompLauncher Mode:**
+- When started through **[RecompLauncher](https://recomplauncher.com)**, all saves, settings, mods, caches, and logs automatically stay in the launcher's managed data folder (`RECOMPLAUNCHER_DATA`), your ROM is read directly in place (Easy Setup), and updates are handled cleanly by the launcher.
 
 </details>
 
@@ -141,6 +156,12 @@ No more hand cramps from stylus controls!
   - Plug in an **Xbox**, **DualSense**, **DualShock 4**, **Switch Pro / 8BitDo (Switch mode)**, **Switch Joy-Con (L & R)**, or play on **Steam Deck / Switch** for full right-stick camera & reticle control, direct hardware gyro aiming, auto-detected button glyphs, live stick/deadzone scopes, full controller menu navigation, and separate **Air & Land** sensitivity and aim inversion toggles.
   - **Wii Remote / Wii Remote Plus + Nunchuk (*Sin & Punishment* style):** Supports absolute pointer aiming (**Mayflash DolphinBar Mode 1/2**, `xwiimote`, Steam Input "Mouse Region", lightguns) plus native Linux `hid-wiimote` IR + MotionPlus and raw HID, with automatic docked Steam Deck IMU handoff whenever an external controller connects.
 - **Zelda-Style Z-Targeting (`R` / `RB` / `R1`):** Tap on foot to snap the camera and crosshair onto nearby enemies; hold to stay locked on while circle-strafing and flick the right stick to switch targets. Press `T` / `Y` / `△` to center only the reticle, or `Middle Click` / `L3` to center both camera and reticle behind Pit.
+
+### Built-In Mod & HD Texture Pack Manager (GameBanana + Live Hot-Reload)
+Open **Settings → Mods** to install and organize RomFS mods, ExeFS/IPS/BPS patches, and Citra/Azahar HD PNG texture packs without touching any folders by hand:
+- **Drag & Drop or One-Click Import:** Drop `.zip`, `.7z`, `.tar.gz`, `.ips`/`.bps`, or extracted mod folders straight onto the game window—nested archives and Luma3DS/Citra folder layouts unwrap automatically.
+- **GameBanana Browser & Quick URL Importer:** Browse downloadable *Kid Icarus: Uprising* mods right from GameBanana or paste any GameBanana, GitHub Releases, or direct archive URL to download and install in one click.
+- **Priority Load Order & Live Hot-Reload:** Each mod lives in its own isolated folder (`mods/<title_id>/library/`) with independent enable/disable toggles and priority arrows. Texture pack changes hot-reload live in Vulkan with clean portrait transparency (no restart needed).
 
 ### Rich Discord Presence & Runtime ROM Icons
 - **Rich Discord Presence (Desktop):** Enable in **Settings → Audio & Window** to display live Solo chapter titles (all 25 chapters), active battle phases (*Air Battle*, *Land Battle*, *Vehicle*, *Paused*), and menu hubs (*Fiend's Cauldron*, *Weapon Fusion*, *Chapter Select*, etc.) with native, Flatpak, and Snap Discord support plus a clickable GitHub link.

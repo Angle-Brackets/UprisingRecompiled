@@ -25,17 +25,23 @@ pub enum Hashing {
     Rows,
 }
 
+/// Distinct hash salt for top-screen mirrored portrait variants whose opaque
+/// ETC1 pedestal background has been converted to true alpha, so they never
+/// collide in the GPU texture cache with the bottom screen's original draw.
+const PORTRAIT_HASH_SALT: u64 = 0x504F_5254_5241_4954;
+
 /// a texture pack, its pictures by the hash of the texture each replaces.
 pub struct Pack {
     hashing: Hashing,
     materials: HashMap<u64, Arc<Material>>,
+    portrait_materials: Mutex<HashMap<u64, Arc<Material>>>,
 }
 
 /// Where a replacement [`Material`]'s pixels come from: either a PNG on disk
 /// from a user texture pack, or a lazy in-memory generator (e.g. 4× HD vector
 /// shared-font sheets).
 enum MaterialSource {
-    File { path: PathBuf, flipped: bool },
+    File { path: PathBuf, flipped: bool, clean_portrait: bool },
     Generated(Arc<dyn Fn() -> Result<(u32, u32, Vec<u8>), String> + Send + Sync>),
 }
 
@@ -80,63 +86,93 @@ const MAX_SIZE: u32 = 8192;
 impl Pack {
     /// the pack in dir, none when it holds no picture.
     pub fn open(dir: &Path) -> Option<Pack> {
-        if !dir.is_dir() {
-            return None;
-        }
-        let mut files = Vec::new();
-        let mut scanned = HashSet::from_iter(dir.canonicalize().ok());
-        scan(dir, 0, &mut scanned, &mut files);
-        // the pack.json at the top, or for a pack put in with the folders
-        // around it, such as its title id's, the one nearest the top
-        let top = dir.join("pack.json");
-        let nested = files.iter().filter(|path| path.file_name().is_some_and(|name| name == "pack.json")).min_by_key(|path| path.components().count());
-        let config = match nested {
-            Some(nested) if !top.is_file() => {
-                log::info!("the texture pack's pack.json is {}", nested.display());
-                Config::read(nested)
-            }
-            _ => Config::read(&top),
-        };
+        Self::open_many(&[dir.to_path_buf()])
+    }
+
+    /// multiple texture packs stacked in priority order (`dirs[0]` has highest
+    /// priority). Each directory reads its own `pack.json`, and higher-priority
+    /// packs win on hash collisions. Returns `None` when no pictures are found.
+    pub fn open_many(dirs: &[PathBuf]) -> Option<Pack> {
         let mut materials: HashMap<u64, Arc<Material>> = HashMap::new();
-        let (mut duplicates, mut other_formats) = (0, 0);
-        for path in files {
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
-            let Some(hashes) = config.hashes(name, &mut other_formats) else { continue };
-            for hash in hashes {
-                // the first file in the order Windows lists them wins, as
-                // in Citra, and packs do hold the same picture twice
-                match materials.entry(hash) {
-                    std::collections::hash_map::Entry::Occupied(_) => duplicates += 1,
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(Arc::new(Material {
-                            hash,
-                            source: MaterialSource::File {
-                                path: path.clone(),
-                                flipped: !config.upright,
-                            },
-                            state: Mutex::new(State::OnDisk),
-                        }));
+        let mut hashing: Option<Hashing> = None;
+        let mut packs_loaded = 0usize;
+        let mut duplicates = 0usize;
+
+        for dir in dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            let mut files = Vec::new();
+            let mut scanned = HashSet::from_iter(dir.canonicalize().ok());
+            scan(dir, 0, &mut scanned, &mut files);
+            // the pack.json at the top, or for a pack put in with the folders
+            // around it, such as its title id's, the one nearest the top
+            let top = dir.join("pack.json");
+            let nested = files
+                .iter()
+                .filter(|path| path.file_name().is_some_and(|name| name == "pack.json"))
+                .min_by_key(|path| path.components().count());
+            let config = match nested {
+                Some(nested) if !top.is_file() => {
+                    log::info!("the texture pack's pack.json is {}", nested.display());
+                    Config::read(nested)
+                }
+                _ => Config::read(&top),
+            };
+            let mut other_formats = 0usize;
+            let mut added_from_dir = 0usize;
+            for path in files {
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
+                let Some(hashes) = config.hashes(name, &mut other_formats) else { continue };
+                for hash in hashes {
+                    // higher-priority dirs are scanned first, and within a dir
+                    // the first file in Windows listing order wins, as in Citra
+                    match materials.entry(hash) {
+                        std::collections::hash_map::Entry::Occupied(_) => duplicates += 1,
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(Arc::new(Material {
+                                hash,
+                                source: MaterialSource::File {
+                                    path: path.clone(),
+                                    flipped: !config.upright,
+                                    clean_portrait: false,
+                                },
+                                state: Mutex::new(State::OnDisk),
+                            }));
+                            added_from_dir += 1;
+                        }
                     }
                 }
             }
+            if other_formats > 0 {
+                log::warn!("{other_formats} pictures of the texture pack in {} are DDS or KTX, which Zakuro does not read, only PNG", dir.display());
+            }
+            if added_from_dir > 0 {
+                packs_loaded += 1;
+                hashing.get_or_insert(config.hashing);
+            }
         }
-        if other_formats > 0 {
-            log::warn!("{other_formats} pictures of the texture pack in {} are DDS or KTX, which Zakuro does not read, only PNG", dir.display());
-        }
+
         if materials.is_empty() {
             return None;
         }
-        let hashing = match config.hashing {
+        let hashing = hashing.unwrap_or(Hashing::Rows);
+        let hashing_desc = match hashing {
             Hashing::Bytes => "by their bytes",
             Hashing::Rows => "as Citra uploaded them",
         };
         log::info!(
-            "texture pack in {}, {} pictures, textures hashed {hashing}{}",
-            dir.display(),
+            "texture packs: {packs_loaded} pack{}, {} pictures, textures hashed {hashing_desc}{}",
+            if packs_loaded == 1 { "" } else { "s" },
             materials.len(),
             if duplicates > 0 { format!(", {duplicates} files left out for another of the same hash") } else { String::new() }
         );
-        Some(Pack { hashing: config.hashing, materials })
+        Some(Pack { hashing, materials, portrait_materials: Mutex::new(HashMap::new()) })
+    }
+
+    /// Number of replacement pictures indexed in this texture pack.
+    pub fn picture_count(&self) -> usize {
+        self.materials.len()
     }
 
     /// the picture replacing a texture of these bytes, format and size,
@@ -150,6 +186,34 @@ impl Pack {
             Hashing::Rows => Hashing::Bytes,
         };
         [self.hashing, other].into_iter().find_map(|hashing| self.materials.get(&hash(hashing, data, format, width, height, rows)?).cloned())
+    }
+
+    /// Like [`Pack::find`], but returns a top-screen portrait variant that
+    /// decodes Kid Icarus: Uprising's opaque ETC1 pedestal transparency into
+    /// true alpha when the replacement PNG is fully opaque.
+    pub fn find_portrait(&self, data: &[u8], format: TextureFormat, width: u32, height: u32, rows: &mut Vec<u8>) -> Option<Arc<Material>> {
+        let base = self.find(data, format, width, height, rows)?;
+        let MaterialSource::File { path, flipped, .. } = &base.source else {
+            return Some(base);
+        };
+        let cleaned_hash = base.hash ^ PORTRAIT_HASH_SALT;
+        let mut cache = self.portrait_materials.lock().unwrap_or_else(|p| p.into_inner());
+        Some(
+            cache
+                .entry(cleaned_hash)
+                .or_insert_with(|| {
+                    Arc::new(Material {
+                        hash: cleaned_hash,
+                        source: MaterialSource::File {
+                            path: path.clone(),
+                            flipped: *flipped,
+                            clean_portrait: true,
+                        },
+                        state: Mutex::new(State::OnDisk),
+                    })
+                })
+                .clone(),
+        )
     }
 }
 
@@ -187,7 +251,7 @@ impl Material {
 
     fn read(&self, kept: u32) {
         let read = match &self.source {
-            MaterialSource::File { path, flipped } => read_png(path, *flipped, kept),
+            MaterialSource::File { path, flipped, clean_portrait } => read_png(path, *flipped, *clean_portrait, kept),
             MaterialSource::Generated(generator) => {
                 generator().map(|(w, h, rgba)| build_picture(w, h, rgba, kept))
             }
@@ -582,7 +646,7 @@ fn etc1_colors(block: u64) -> [[[u8; 3]; 4]; 2] {
 
 /// a PNG as RGBA8 rows from the top, turned over when stored from the
 /// bottom, halved down to kept, with its smaller sizes after it.
-fn read_png(path: &Path, flipped: bool, kept: u32) -> Result<Picture, String> {
+fn read_png(path: &Path, flipped: bool, clean_portrait: bool, kept: u32) -> Result<Picture, String> {
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut decoder = png::Decoder::new_with_limits(std::io::BufReader::new(file), png::Limits { bytes: 1 << 30 });
     decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -603,7 +667,7 @@ fn read_png(path: &Path, flipped: bool, kept: u32) -> Result<Picture, String> {
         png::ColorType::Indexed => return Err("its palette was not expanded".to_owned()),
     };
     let (w, h) = (width as usize, height as usize);
-    let texels = if channels == 4 && !flipped && info.line_size == w * 4 {
+    let mut texels = if channels == 4 && !flipped && info.line_size == w * 4 {
         buffer.truncate(w * h * 4);
         buffer
     } else {
@@ -620,6 +684,9 @@ fn read_png(path: &Path, flipped: bool, kept: u32) -> Result<Picture, String> {
         }
         texels
     };
+    if clean_portrait && texels.chunks_exact(4).all(|px| px[3] == 255) {
+        crate::raster::clean_portrait_texels(texels.as_chunks_mut::<4>().0, width, height);
+    }
     Ok(build_picture(width, height, texels, kept))
 }
 
@@ -974,13 +1041,17 @@ mod tests {
         let material = |hash| {
             Arc::new(Material {
                 hash,
-                source: MaterialSource::File { path: PathBuf::new(), flipped: false },
+                source: MaterialSource::File { path: PathBuf::new(), flipped: false, clean_portrait: false },
                 state: Mutex::new(State::OnDisk),
             })
         };
         for hashing in [Hashing::Bytes, Hashing::Rows] {
             for named in [bytes, laid_out] {
-                let pack = Pack { hashing, materials: HashMap::from([(named, material(named))]) };
+                let pack = Pack {
+                    hashing,
+                    materials: HashMap::from([(named, material(named))]),
+                    portrait_materials: Mutex::new(HashMap::new()),
+                };
                 assert_eq!(pack.find(&data, format, 8, 8, &mut rows).map(|found| found.hash), Some(named));
             }
         }
@@ -994,7 +1065,7 @@ mod tests {
         write_png(&path, 1, 1, &[1, 2, 3, 255]);
         let material = Material {
             hash: 1,
-            source: MaterialSource::File { path: path.clone(), flipped: false },
+            source: MaterialSource::File { path: path.clone(), flipped: false, clean_portrait: false },
             state: Mutex::new(State::Reading { wanted: true }),
         };
         material.release();
@@ -1020,13 +1091,13 @@ mod tests {
             }
         }
         write_png(&path, 3, 2, &texels);
-        let upright = read_png(&path, false, 4096).unwrap();
+        let upright = read_png(&path, false, false, 4096).unwrap();
         assert_eq!((upright.width, upright.height), (3, 2));
         assert_eq!(&upright.texels[..4], &[255, 0, 0, 255]);
         assert_eq!(upright.levels, vec![Level { offset: 0, width: 3, height: 2 }, Level { offset: 24, width: 1, height: 1 }]);
         assert_eq!(&upright.texels[24..28], &[128, 0, 128, 255]);
         assert_eq!(upright.texels.len(), 28);
-        let flipped = read_png(&path, true, 4096).unwrap();
+        let flipped = read_png(&path, true, false, 4096).unwrap();
         assert_eq!(&flipped.texels[..4], &[0, 0, 255, 255]);
         std::fs::remove_file(&path).unwrap();
     }
@@ -1047,11 +1118,119 @@ mod tests {
     fn a_huge_picture_is_halved_to_the_size_kept() {
         let path = std::env::temp_dir().join(format!("zakuro-huge-{}.png", std::process::id()));
         write_png(&path, 8192, 2, &vec![200; 8192 * 2 * 4]);
-        let picture = read_png(&path, false, 4096).unwrap();
+        let picture = read_png(&path, false, false, 4096).unwrap();
         assert_eq!((picture.width, picture.height), (4096, 1));
         assert_eq!(picture.levels[0], Level { offset: 0, width: 4096, height: 1 });
         assert_eq!(picture.levels.last().map(|level| (level.width, level.height)), Some((1, 1)));
         assert_eq!(&picture.texels[..4], &[200; 4]);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn portrait_pack_pictures_decode_pedestal_alpha_without_touching_existing_alpha() {
+        let opaque_path = std::env::temp_dir().join(format!("zakuro-portrait-opaque-{}.png", std::process::id()));
+        let alpha_path = std::env::temp_dir().join(format!("zakuro-portrait-alpha-{}.png", std::process::id()));
+        // 4x4 opaque ETC1-style portrait: black background, pedestal-shifted center
+        let mut opaque = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                if (1..=2).contains(&x) && (1..=2).contains(&y) {
+                    opaque.extend_from_slice(&[120, 120, 140, 255]);
+                } else {
+                    opaque.extend_from_slice(&[1, 1, 0, 255]);
+                }
+            }
+        }
+        write_png(&opaque_path, 4, 4, &opaque);
+        let cleaned = read_png(&opaque_path, false, true, 4096).unwrap();
+        assert_eq!(cleaned.texels[3], 0, "opaque black portrait corner must become transparent");
+        let center_idx = (1 * 4 + 1) * 4;
+        assert_eq!(cleaned.texels[center_idx + 3], 255, "pedestal-shifted portrait body must stay opaque");
+
+        // Pack PNG that already carries custom transparency keeps its alpha untouched.
+        let mut with_alpha = opaque.clone();
+        with_alpha[3] = 0;
+        with_alpha[center_idx + 3] = 180;
+        write_png(&alpha_path, 4, 4, &with_alpha);
+        let preserved = read_png(&alpha_path, false, true, 4096).unwrap();
+        assert_eq!(preserved.texels[3], 0);
+        assert_eq!(preserved.texels[center_idx + 3], 180);
+
+        // find_portrait uses a distinct cache hash from find so GPU uploads never collide.
+        let data = vec![0x5Au8; 32];
+        let mut rows = Vec::new();
+        let h = hash(Hashing::Bytes, &data, TextureFormat::Etc1, 8, 8, &mut rows).unwrap();
+        let pack = Pack {
+            hashing: Hashing::Bytes,
+            materials: HashMap::from([(
+                h,
+                Arc::new(Material {
+                    hash: h,
+                    source: MaterialSource::File { path: opaque_path.clone(), flipped: false, clean_portrait: false },
+                    state: Mutex::new(State::OnDisk),
+                }),
+            )]),
+            portrait_materials: Mutex::new(HashMap::new()),
+        };
+        let regular = pack.find(&data, TextureFormat::Etc1, 8, 8, &mut rows).unwrap();
+        let portrait = pack.find_portrait(&data, TextureFormat::Etc1, 8, 8, &mut rows).unwrap();
+        assert_ne!(regular.hash(), portrait.hash());
+        assert!(Arc::ptr_eq(&portrait, &pack.find_portrait(&data, TextureFormat::Etc1, 8, 8, &mut rows).unwrap()));
+
+        std::fs::remove_file(&opaque_path).unwrap();
+        std::fs::remove_file(&alpha_path).unwrap();
+    }
+
+    #[test]
+    fn open_many_stacks_by_priority_and_honors_per_pack_flip_option() {
+        let base = std::env::temp_dir().join(format!("zakuro-pack-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let high = base.join("high");
+        let low = base.join("low");
+        let missing = base.join("does-not-exist");
+        std::fs::create_dir_all(&high).unwrap();
+        std::fs::create_dir_all(&low).unwrap();
+
+        // High pack: flip_png_files = false (so flipped = true), provides 0xAA and 0xBB.
+        std::fs::write(
+            high.join("pack.json"),
+            "{\"options\": {\"use_new_hash\": true, \"flip_png_files\": false}}",
+        )
+        .unwrap();
+        write_png(&high.join("tex1_8x8_00000000000000AA_13.png"), 1, 1, &[255, 0, 0, 255]);
+        write_png(&high.join("tex1_8x8_00000000000000BB_13.png"), 1, 1, &[0, 255, 0, 255]);
+
+        // Low pack: flip_png_files = true (so flipped = false), provides 0xAA (collides!) and 0xCC.
+        std::fs::write(
+            low.join("pack.json"),
+            "{\"options\": {\"use_new_hash\": false, \"flip_png_files\": true}}",
+        )
+        .unwrap();
+        write_png(&low.join("tex1_8x8_00000000000000AA_13.png"), 1, 1, &[0, 0, 255, 255]);
+        write_png(&low.join("tex1_8x8_00000000000000CC_13.png"), 1, 1, &[255, 255, 0, 255]);
+
+        let pack = Pack::open_many(&[missing.clone(), high.clone(), low.clone()]).unwrap();
+        assert_eq!(pack.picture_count(), 3);
+        assert_eq!(pack.hashing, Hashing::Bytes);
+
+        // 0xAA comes from high pack (flipped = true)
+        assert!(matches!(
+            &pack.materials[&0xAA].source,
+            MaterialSource::File { path, flipped: true, .. } if path.starts_with(&high)
+        ));
+        // 0xBB comes from high pack (flipped = true)
+        assert!(matches!(
+            &pack.materials[&0xBB].source,
+            MaterialSource::File { path, flipped: true, .. } if path.starts_with(&high)
+        ));
+        // 0xCC comes from low pack (flipped = false)
+        assert!(matches!(
+            &pack.materials[&0xCC].source,
+            MaterialSource::File { path, flipped: false, .. } if path.starts_with(&low)
+        ));
+
+        assert!(Pack::open_many(&[]).is_none());
+        assert!(Pack::open_many(&[missing]).is_none());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -236,6 +236,7 @@ pub struct System {
     /// the title's cheats, from its file in the data folder.
     pub cheats: Vec<cheats::Cheat>,
     pub config: Config,
+    pub(crate) active_texture_pack_count: usize,
 
     pub exited: bool,
     pub broke: bool,
@@ -365,6 +366,7 @@ impl System {
             dlc: Vec::new(),
             cheats: Vec::new(),
             config,
+            active_texture_pack_count: 0,
             exited: false,
             broke: false,
             debug_output: String::new(),
@@ -1335,6 +1337,38 @@ impl System {
             self.pacing = Pacing::default();
         }
         now
+    }
+
+    /// Reloads active texture packs for the loaded title (or unloads them when
+    /// `enabled` is `false`), returning the number of active replacement
+    /// pictures loaded on the GPU (0 when disabled, empty, or in software).
+    pub fn reload_texture_packs(&mut self, enabled: bool) -> usize {
+        self.config.texture_packs = enabled;
+        self.gpu.wait_idle();
+        self.pacing.replay_ready = false;
+        self.pacing.replay_showing = false;
+        let pack = if enabled {
+            let program_id = self.title.as_ref().map(|title| title.program_id());
+            match (self.config.data_dir.as_deref(), program_id) {
+                (Some(data_dir), Some(program_id)) => {
+                    let dirs = crate::mods::active_texture_dirs(data_dir, program_id);
+                    zakuro_gpu::pack::Pack::open_many(&dirs).map(std::sync::Arc::new)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let count = pack.as_ref().map_or(0, |p| p.picture_count());
+        let active = if self.gpu.set_texture_pack(pack) { count } else { 0 };
+        self.active_texture_pack_count = active;
+        active
+    }
+
+    /// Number of replacement pictures currently active in the loaded texture
+    /// packs (0 when disabled, no packs found, or running in software).
+    pub fn active_texture_pack_count(&self) -> usize {
+        self.active_texture_pack_count
     }
 
     /// where a screen's picture is on the host's GPU, for a presenter sharing

@@ -341,7 +341,8 @@ jobs:
             echo "ERROR: Linux binary requires GLIBC >= 2.32 ($MAX_GLIBC), which breaks SteamOS / Steam Linux Runtime 3.0 (sniper)!" >&2
             exit 1
           fi
-          tar -czf uprising-recompiled-linux-x64.tar.gz -C build/pc uprising-recompiled
+          cp -f recomplauncher.json build/pc/recomplauncher.json
+          tar -czf uprising-recompiled-linux-x64.tar.gz -C build/pc uprising-recompiled recomplauncher.json
           ls -lh uprising-recompiled-linux-x64.tar.gz
 
       - name: Build static-CRT stripped Windows x64 binary
@@ -353,7 +354,11 @@ jobs:
         run: |
           cargo build --release -p uprising-recompiled
           Copy-Item target/release/uprising-recompiled.exe uprising-recompiled-windows-x64.exe
-          Get-Item uprising-recompiled-windows-x64.exe | Format-List Name, Length
+          New-Item -ItemType Directory -Force win-pack | Out-Null
+          Copy-Item target/release/uprising-recompiled.exe win-pack/uprising-recompiled.exe
+          Copy-Item recomplauncher.json win-pack/recomplauncher.json
+          Compress-Archive -Path win-pack/* -DestinationPath uprising-recompiled-windows-x64.zip -Force
+          Get-Item uprising-recompiled-windows-x64.exe, uprising-recompiled-windows-x64.zip | Format-List Name, Length
 
       - name: Build signed macOS arm64 app bundle and DMG
         if: matrix.target_name == 'macos-arm64'
@@ -383,6 +388,13 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
 
+      - name: Upload Windows zip artifact (RecompLauncher)
+        if: matrix.target_name == 'windows-x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: uprising-recompiled-windows-x64.zip
+          path: uprising-recompiled-windows-x64.zip
+
       - name: Attach artifact to GitHub Release (if present)
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release' || inputs.publish_snapshot || inputs.release_tag != ''
         env:
@@ -393,6 +405,9 @@ jobs:
         run: |
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" "$ARTIFACT" --clobber
+            if [[ -f "uprising-recompiled-windows-x64.zip" ]]; then
+              gh release upload "$TAG_NAME" "uprising-recompiled-windows-x64.zip" --clobber
+            fi
           else
             echo "No GitHub Release object yet for $TAG_NAME; artifact uploaded to workflow run."
           fi

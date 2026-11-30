@@ -19,7 +19,8 @@ OUT_DIR="${OUT_DIR:-$ROOT/build/pc}"
 STRIPPED_BIN="$OUT_DIR/uprising-recompiled${EXE}"
 
 mkdir -p "$OUT_DIR"
-cp -f "$RAW_BIN" "$STRIPPED_BIN"
+TMP_BIN="${STRIPPED_BIN}.new.$$"
+cp -f "$RAW_BIN" "$TMP_BIN"
 
 STRIP_BIN="${STRIP:-}"
 if [[ -z "$STRIP_BIN" ]]; then
@@ -31,10 +32,11 @@ if [[ -z "$STRIP_BIN" ]]; then
 fi
 
 if [[ -n "$STRIP_BIN" ]]; then
-  "$STRIP_BIN" "$STRIPPED_BIN"
+  "$STRIP_BIN" "$TMP_BIN"
 else
   echo "warning: neither strip nor llvm-strip found; leaving copy unstripped" >&2
 fi
+mv -f "$TMP_BIN" "$STRIPPED_BIN"
 
 size_bytes() {
   if stat -c%s "$1" >/dev/null 2>&1; then

@@ -279,6 +279,8 @@ pub struct Gpu {
     pub busy: std::time::Duration,
     /// decoded textures and the lighting tables, kept across draws.
     resources: raster::Resources,
+    /// number of replacement pictures currently active in the loaded texture pack.
+    active_texture_pack_count: usize,
     /// frame interpolation's record of the draws, none while it is off.
     interpolation: Option<interpolation::Interpolation>,
 }
@@ -326,6 +328,7 @@ impl Gpu {
             vertices_drawn: 0,
             busy: std::time::Duration::ZERO,
             resources: raster::Resources::default(),
+            active_texture_pack_count: 0,
             interpolation: None,
         }
     }
@@ -826,9 +829,20 @@ impl Gpu {
         let pack = pack.filter(|_| self.resources.hardware.is_some());
         #[cfg(not(feature = "vulkan"))]
         let pack = pack.filter(|_| false);
+        let count = pack.as_ref().map_or(0, |p| p.picture_count());
         let drawn = pack.is_some();
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.clear_replaced();
+        }
         self.resources.textures.set_pack(pack);
+        self.active_texture_pack_count = count;
         drawn
+    }
+
+    /// Number of replacement pictures currently active in the loaded texture pack.
+    pub fn active_texture_pack_count(&self) -> usize {
+        self.active_texture_pack_count
     }
 
     /// whether the screens the host's GPU draws are shown straight from it,

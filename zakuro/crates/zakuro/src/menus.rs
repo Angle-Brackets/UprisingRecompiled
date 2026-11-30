@@ -92,6 +92,46 @@ pub enum Action {
     ReloadCheats,
     /// show the cheats folder.
     CheatsFolder,
+    /// Open native file picker to import a mod/texture pack archive (.zip/.7z/.tar.gz/.ips/.bps).
+    ImportModArchive,
+    /// Open native folder picker to import an extracted mod or texture pack folder.
+    ImportModFolder,
+    /// Fetch and install a mod from a GameBanana, GitHub Releases, or direct archive URL.
+    ImportModUrl(String),
+    /// Install a chosen file from a multi-file remote mod (index in `ResolvedRemoteMod::files`).
+    InstallRemoteModFile(usize),
+    /// Cancel the active remote file selection or ongoing download/import.
+    CancelModImport,
+    /// Fetch or refresh the live Kid Icarus: Uprising catalog from GameBanana.
+    RefreshGameBananaCatalog,
+    /// Open the active game's mods folder in the OS file manager.
+    OpenModsFolder,
+    /// Open a specific installed mod's folder in the OS file manager.
+    OpenModEntryFolder(String),
+    /// Toggle an installed mod on/off (`id`, `enabled`).
+    ToggleMod(String, bool),
+    /// Move an installed mod's priority up (`-1`) or down (`+1`).
+    MoveModPriority(String, isize),
+    /// Permanently uninstall a mod from the library.
+    RemoveMod(String),
+    /// Migrate legacy loose `textures/` or `romfs/` files into the managed mod library.
+    MigrateLooseMods,
+    /// Jump straight to Settings -> Mods (e.g. from Graphics -> Texture packs).
+    OpenModsTab,
+}
+
+/// Live UI state for Settings -> Mods (managed mod library, importer worker, and GameBanana browser).
+#[derive(Default)]
+pub struct ModsUiState {
+    pub manifest: zakuro_core::mods::ModManifest,
+    pub loose_textures: bool,
+    pub loose_romfs: bool,
+    pub active_texture_count: usize,
+    pub active_romfs_summary: zakuro_core::mods::LaySummary,
+    pub worker: crate::mod_manager::ModManagerWorker,
+    /// Transient feedback banner shown in Settings -> Mods `(is_error, msg)`.
+    pub notice: Option<(bool, String)>,
+    pub catalog_open: bool,
 }
 
 /// Category tabs for the unified Kid Icarus parchment settings page.
@@ -102,15 +142,17 @@ pub enum SettingsTab {
     AudioWindow,
     Controls,
     Controller,
+    Mods,
     System,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 5] = [
+    pub const ALL: [SettingsTab; 6] = [
         SettingsTab::Graphics,
         SettingsTab::AudioWindow,
         SettingsTab::Controls,
         SettingsTab::Controller,
+        SettingsTab::Mods,
         SettingsTab::System,
     ];
 
@@ -120,6 +162,7 @@ impl SettingsTab {
             SettingsTab::AudioWindow => "Audio & Window",
             SettingsTab::Controls => "Controls",
             SettingsTab::Controller => "Controller",
+            SettingsTab::Mods => "Mods",
             SettingsTab::System => "System",
         }
     }
@@ -141,6 +184,8 @@ pub struct Menus {
     pub update_state: crate::updater::UpdateState,
     /// live state and inline UI controls for Portable / Local mode & storage migration.
     pub storage: crate::storage::StorageUiState,
+    /// live state and worker for the per-mod manager, texture pack stacking & GameBanana importer.
+    pub mods: ModsUiState,
     /// the menu over a running game.
     pub menu_open: bool,
     /// the cheats window, and the cheat being written in it.

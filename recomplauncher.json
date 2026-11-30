@@ -1,0 +1,254 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Kid Icarus: Uprising Recompiled",
+  "repo": "Angle-Brackets/UprisingRecompiled",
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Your decrypted USA 1.0 Kid Icarus: Uprising ROM (.3ds, .cci, or .cia — Title ID 0004000000030100).",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": ["3ds", "cci", "cia", "cxi"]
+        }
+      ]
+    }
+  ],
+  "start": {
+    "program": [
+      "uprising-recompiled.exe",
+      "uprising-recompiled",
+      "Kid Icarus Uprising Recompiled.app/Contents/MacOS/uprising-recompiled"
+    ],
+    "args": ["{input:game}"]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "toml",
+      "file": [{ "path": "{data}/settings.toml" }]
+    }
+  ],
+  "saves": ["{data}/user", "{data}/states"],
+  "folders": {
+    "saves": [{ "path": "{data}/user" }],
+    "mods": [{ "path": "{data}/mods" }],
+    "logs": [{ "path": "{data}" }]
+  },
+  "looks": {
+    "graphics_key": "renderer",
+    "in": "main"
+  },
+  "settings": [
+    {
+      "id": "top_shape",
+      "label": "Aspect Ratio",
+      "group": "Graphics",
+      "help": "Native widescreen 3D projection with unstretched HUD, reticles, and dialogue portraits.",
+      "choices": [
+        { "label": "16:9 Widescreen", "set": { "top_shape": "\"wide16x9\"" } },
+        { "label": "21:9 Ultrawide", "set": { "top_shape": "\"wide21x9\"" } },
+        { "label": "5:3 (Original 3DS)", "set": { "top_shape": "\"console\"" } }
+      ],
+      "defaults": { "top_shape": "\"wide16x9\"" }
+    },
+    {
+      "id": "resolution",
+      "label": "Internal Resolution",
+      "group": "Graphics",
+      "help": "3D rendering resolution scale (1x is original 240p; up to 16x = 6400x3840).",
+      "choices": [
+        { "label": "1x (240p)", "set": { "resolution": "1" } },
+        { "label": "2x (480p)", "set": { "resolution": "2" } },
+        { "label": "3x (720p)", "set": { "resolution": "3" } },
+        { "label": "4x (960p)", "set": { "resolution": "4" } },
+        { "label": "6x (1440p)", "set": { "resolution": "6" } },
+        { "label": "8x (1920p)", "set": { "resolution": "8" } },
+        { "label": "12x (2880p)", "set": { "resolution": "12" } },
+        { "label": "16x (3840p)", "set": { "resolution": "16" } }
+      ],
+      "defaults": { "resolution": "4" }
+    },
+    {
+      "id": "fps_limit",
+      "label": "FPS Limit",
+      "group": "Graphics",
+      "help": "Target display frame rate. Physics and audio stay at 1x speed while 3D motion interpolates smoothly.",
+      "choices": [
+        { "label": "30 FPS", "set": { "fps_limit": "\"fps30\"" } },
+        { "label": "60 FPS", "set": { "fps_limit": "\"fps60\"" } },
+        { "label": "90 FPS", "set": { "fps_limit": "\"fps90\"" } },
+        { "label": "120 FPS", "set": { "fps_limit": "\"fps120\"" } },
+        { "label": "144 FPS", "set": { "fps_limit": "\"fps144\"" } },
+        { "label": "165 FPS", "set": { "fps_limit": "\"fps165\"" } },
+        { "label": "240 FPS", "set": { "fps_limit": "\"fps240\"" } },
+        { "label": "Uncapped", "set": { "fps_limit": "\"uncapped\"" } }
+      ],
+      "defaults": { "fps_limit": "\"fps60\"" }
+    },
+    {
+      "id": "frame_interpolation",
+      "label": "Frame Interpolation",
+      "group": "Graphics",
+      "help": "Smoothly interpolates 3D motion between 30 FPS game frames to match your FPS limit.",
+      "choices": [
+        { "label": "On", "set": { "frame_interpolation": "true" } },
+        { "label": "Off", "set": { "frame_interpolation": "false" } }
+      ],
+      "defaults": { "frame_interpolation": "true" }
+    },
+    {
+      "id": "window_mode",
+      "label": "Window Mode",
+      "group": "Graphics",
+      "help": "Windowed, Windowed Borderless (instant Alt+Tab), or Fullscreen.",
+      "choices": [
+        { "label": "Windowed", "set": { "window_mode": "\"windowed\"", "fullscreen": "false" } },
+        { "label": "Windowed Borderless", "set": { "window_mode": "\"borderless\"", "fullscreen": "true" } },
+        { "label": "Fullscreen", "set": { "window_mode": "\"fullscreen\"", "fullscreen": "true" } }
+      ],
+      "defaults": { "window_mode": "\"windowed\"", "fullscreen": "false" }
+    },
+    {
+      "id": "vsync",
+      "label": "VSync",
+      "group": "Graphics",
+      "help": "Syncs frames to display refresh. Turn off for lowest mouse-aim latency or uncapped FPS.",
+      "choices": [
+        { "label": "On", "set": { "vsync": "true" } },
+        { "label": "Off", "set": { "vsync": "false" } }
+      ],
+      "defaults": { "vsync": "true" }
+    },
+    {
+      "id": "texture_packs",
+      "label": "HD Texture Packs",
+      "group": "Graphics",
+      "help": "Load custom Citra/Azahar HD PNG texture packs managed in Settings -> Mods.",
+      "choices": [
+        { "label": "On", "set": { "texture_packs": "true" } },
+        { "label": "Off", "set": { "texture_packs": "false" } }
+      ],
+      "defaults": { "texture_packs": "true" }
+    },
+    {
+      "id": "sprint_mode",
+      "label": "KB+M Sprint / Dodge",
+      "group": "Controls",
+      "help": "On-foot dash trigger for Keyboard & Mouse: double-tap WASD, hold Shift, or toggle Shift.",
+      "choices": [
+        { "label": "Classic (Double-Tap)", "set": { "sprint_mode": "\"classic\"" } },
+        { "label": "Hold Button", "set": { "sprint_mode": "\"hold\"" } },
+        { "label": "Toggle Button", "set": { "sprint_mode": "\"toggle\"" } }
+      ],
+      "defaults": { "sprint_mode": "\"classic\"" }
+    },
+    {
+      "id": "pad_sprint_mode",
+      "label": "Controller Sprint / Dodge",
+      "group": "Controls",
+      "help": "On-foot dash trigger for controllers: stick flick, hold button, or toggle button.",
+      "choices": [
+        { "label": "Classic (Stick Flick)", "set": { "pad_sprint_mode": "\"classic\"" } },
+        { "label": "Hold Button", "set": { "pad_sprint_mode": "\"hold\"" } },
+        { "label": "Toggle Button", "set": { "pad_sprint_mode": "\"toggle\"" } }
+      ],
+      "defaults": { "pad_sprint_mode": "\"classic\"" }
+    },
+    {
+      "id": "pad_gyro",
+      "label": "Controller Gyro Aim",
+      "group": "Controls",
+      "help": "Native HID gyro aiming on DualSense, DS4, Switch Pro, Joy-Con, Steam Deck, and Wii Remote Plus.",
+      "choices": [
+        { "label": "On", "set": { "pad_gyro": "true" } },
+        { "label": "Off", "set": { "pad_gyro": "false" } }
+      ],
+      "defaults": { "pad_gyro": "true" }
+    },
+    {
+      "id": "mute",
+      "label": "Sound",
+      "group": "Audio & Misc",
+      "help": "Play the game with or without sound.",
+      "choices": [
+        { "label": "On", "set": { "mute": "false" } },
+        { "label": "Off", "set": { "mute": "true" } }
+      ],
+      "defaults": { "mute": "false" }
+    },
+    {
+      "id": "show_fps",
+      "label": "FPS Counter",
+      "group": "Audio & Misc",
+      "help": "Show the live frame rate counter in the corner of the screen.",
+      "choices": [
+        { "label": "Off", "set": { "show_fps": "false" } },
+        { "label": "On", "set": { "show_fps": "true" } }
+      ],
+      "defaults": { "show_fps": "false" }
+    },
+    {
+      "id": "discord_presence",
+      "label": "Discord Rich Presence",
+      "group": "Audio & Misc",
+      "help": "Display your active chapter, battle phase, or menu hub on Discord.",
+      "choices": [
+        { "label": "Off", "set": { "discord_presence": "false" } },
+        { "label": "On", "set": { "discord_presence": "true" } }
+      ],
+      "defaults": { "discord_presence": "false" }
+    },
+    {
+      "id": "renderer",
+      "label": "Graphics Backend",
+      "group": "Advanced",
+      "advanced": true,
+      "help": "Vulkan is the default; OpenGL is a fallback for GPUs where Vulkan cannot start.",
+      "choices": [
+        { "label": "Vulkan", "set": { "renderer": "\"vulkan\"" } },
+        { "label": "OpenGL", "set": { "renderer": "\"opengl\"" } }
+      ],
+      "defaults": { "renderer": "\"vulkan\"" }
+    },
+    {
+      "id": "anisotropy",
+      "label": "Anisotropic Filtering",
+      "group": "Advanced",
+      "advanced": true,
+      "help": "Sharpens 3D textures viewed at shallow angles on Vulkan.",
+      "choices": [
+        { "label": "Off", "set": { "anisotropy": "1" } },
+        { "label": "2x", "set": { "anisotropy": "2" } },
+        { "label": "4x", "set": { "anisotropy": "4" } },
+        { "label": "8x", "set": { "anisotropy": "8" } },
+        { "label": "16x", "set": { "anisotropy": "16" } }
+      ],
+      "defaults": { "anisotropy": "8" }
+    }
+  ],
+  "groups": [
+    { "id": "Advanced", "advanced": true }
+  ],
+  "actions": [
+    { "id": "saves", "label": "Saves", "help": "Your 3DS save data.", "open": "saves" },
+    { "id": "mods", "label": "Mods & Texture Packs", "help": "Your installed RomFS mods and HD texture packs.", "open": "mods" },
+    { "id": "logs", "label": "Logs", "help": "Log files (zakuro.log) for troubleshooting.", "open": "logs" }
+  ],
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": { "vulkan": "1.3" }
+    },
+    "linux": {
+      "glibc": "2.31",
+      "graphics": { "vulkan": "1.3" }
+    },
+    "macos": {
+      "version": "13",
+      "graphics": { "metal": "3.0" }
+    }
+  }
+}
