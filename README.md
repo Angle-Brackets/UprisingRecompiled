@@ -1,14 +1,20 @@
 # Kid Icarus: Uprising Recompiled
 
 <p>
-  <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="36"></picture></a>
+  <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="28"></picture></a>
   &nbsp;
-  <a href="https://playported.com/ports/2603-kid-icarus-uprising/"><img alt="Listed on PlayPorted" src="https://playported.com/badge.svg" height="36"></a>
+  <a href="https://playported.com/ports/2603-kid-icarus-uprising/"><img alt="Listed on PlayPorted" src="https://playported.com/badge.svg" height="28"></a>
 </p>
 
-Play *Kid Icarus: Uprising* natively in **16:9 Widescreen & 21:9 Ultrawide HD**—with **crisp 4× HD vector text**, **built-in Mod & Texture Pack Manager (with GameBanana browser & live hot-reload)**, **mouse & keyboard**, **modern twin-stick + gyro controllers (DualSense, Switch Pro, Joy-Con, Wii Remote + Nunchuk, Steam Deck)**, **Zelda-style Z-targeting**, **Portable mode**, **RecompLauncher Easy Setup**, **Rich Discord Presence**, and **smooth high-FPS playback up to 240+ FPS**—on **Windows**, **macOS (Apple Silicon)**, **Linux / Steam Deck / SteamOS**, and **Nintendo Switch** *(formerly **UprisingNX**)*.
+A native static recompilation of *Kid Icarus: Uprising* for **Windows**, **macOS (Apple Silicon)**, **Linux / Steam Deck / SteamOS**, and **Nintendo Switch** *(formerly **UprisingNX**)*.
 
-No emulator setup, no shader pack hunting, and no copyrighted game files shipped. Just drop in your own decrypted USA copy of the game on first launch—the app compiles it directly into native machine code for your device in seconds and remembers it for instant launches afterward.
+No emulator setup, no external C compiler, and no copyrighted game files shipped—just drop in your own decrypted USA ROM on first launch and it compiles to native machine code in seconds.
+
+- **Widescreen & Ultra HD:** Native **16:9 Widescreen** & **21:9 Ultrawide**, single-screen menus/HUD, **4× vector HD fonts**, and up to **16× resolution (6400×3840)** with **16× AF**
+- **High-FPS Playback:** Smooth GPU frame interpolation up to **240+ FPS / Uncapped** with authentic 1× game physics and audio
+- **Modern Controls:** Native **mouse & keyboard**, twin-stick + hardware **HID gyro** (**DualSense, DS4, Switch Pro, Joy-Con L/R, Wii Remote + Nunchuk, Steam Deck**), **Z-targeting**, and independent KB+M/controller sprint modes
+- **Built-In Mod & Texture Pack Manager:** Drag-and-drop `.zip`/folder import, priority load order, **live Vulkan texture pack hot-reload**, and a built-in **GameBanana** browser
+- **Quality of Life:** **RecompLauncher** Easy Setup, **Portable / Local Mode**, **3DS save import/export**, **Rich Discord Presence**, and one-click auto-updates
 
 ---
 
