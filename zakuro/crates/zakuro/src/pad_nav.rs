@@ -1115,4 +1115,51 @@ mod tests {
             "LB/RB must not switch Settings tabs behind an open HUD Layout Designer sub-window"
         );
     }
+
+    #[test]
+    fn idle_pad_focus_state_preserves_keyboard_text_edit_focus_and_typing() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut focus_state = PadFocusState::default();
+        let mut text = String::new();
+        let mut time = 0.0;
+
+        let mut step = |events: Vec<Event>, text: &mut String, focus: &mut PadFocusState| {
+            time += 0.02;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            focus.inject_into_raw_input(&ctx, &mut raw);
+            let mut field_id = None;
+            ctx.run_ui(raw, |ui| {
+                egui::Window::new("Keyboard").show(ui.ctx(), |ui| {
+                    let field = ui.add(egui::TextEdit::singleline(text));
+                    field_id = Some(field.id);
+                    if time <= 0.03 {
+                        field.request_focus();
+                    }
+                });
+                focus.post_frame(ui.ctx());
+            })
+            .drop_without_applying_deltas();
+            field_id.unwrap()
+        };
+
+        let field_id = step(Vec::new(), &mut text, &mut focus_state);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(field_id));
+
+        // Idle frames with PadFocusState::default() (overlays closed) must preserve TextEdit focus.
+        for _ in 0..3 {
+            step(Vec::new(), &mut text, &mut focus_state);
+            assert_eq!(ctx.memory(|m| m.focused()), Some(field_id));
+            assert!(ctx.egui_wants_keyboard_input());
+        }
+
+        // Typed text reaches the TextEdit across frames.
+        step(vec![Event::Text("Pit".to_owned())], &mut text, &mut focus_state);
+        assert_eq!(text, "Pit");
+    }
 }

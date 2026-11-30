@@ -232,6 +232,7 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
             pads
         },
         pad_nav: pad_nav::PadNavigator::new(),
+        overlay_was_open: false,
         scale: options.scale.unwrap_or(settings.scale).max(1),
         layout: settings.layout,
         top_shape: settings.top_shape,
@@ -1149,6 +1150,9 @@ struct App {
     storage_leftover_cleanup_rx: Option<std::sync::mpsc::Receiver<Result<storage::CleanupReport, String>>>,
     /// Full controller menu navigation state machine for Pause & Settings UI.
     pad_nav: pad_nav::PadNavigator,
+    /// Tracks whether any pause/settings/sub-window overlay was open on the previous tick
+    /// so `clear_pad_nav` runs only on overlay close transitions (not every frame over `Keyboard`).
+    overlay_was_open: bool,
 }
 
 enum PendingDialogKind {
@@ -2830,9 +2834,10 @@ impl App {
             }
             return;
         }
+        let keyboard_open = self.keyboard_open();
         if code == KeyCode::Tab && !event.repeat && !self.settings.keys.binds(KeyCode::Tab) {
-            // fast forward while it is held
-            self.fast_forward_key = pressed && self.game.is_some();
+            // fast forward while it is held (never during 3DS software keyboard typing)
+            self.fast_forward_key = pressed && self.game.is_some() && !keyboard_open;
         }
         if pressed && !event.repeat {
             match code {
@@ -2844,19 +2849,20 @@ impl App {
                     self.menus.rebinding_pad = None;
                     return;
                 }
-                KeyCode::Escape if self.game.is_some() => {
+                KeyCode::Escape if self.game.is_some() && !keyboard_open => {
                     self.menus.menu_open = !self.menus.menu_open;
                     self.set_mouse_aim(None);
                     self.keyboard.release();
                     return;
                 }
-                KeyCode::F1 => {
+                KeyCode::F1 if !keyboard_open => {
                     self.paused = !self.paused;
                     log::info!("{}", if self.paused { "paused" } else { "resumed" });
                 }
                 code if KeyBind::Key(code) == self.settings.keys.toggle_bottom
                     && !self.menus.menu_open
                     && !self.menus.settings_open
+                    && !keyboard_open
                     && !consumed
                     && !self.gui.as_ref().is_some_and(Gui::wants_keyboard) =>
                 {
@@ -2866,12 +2872,12 @@ impl App {
                         }
                     }
                 }
-                KeyCode::F9 => {
+                KeyCode::F9 if !keyboard_open => {
                     self.settings.layout = self.settings.layout.next();
                     self.settings.save();
                     self.apply_layout();
                 }
-                KeyCode::F10 if self.settings.layout.other_screen() != self.settings.layout => {
+                KeyCode::F10 if !keyboard_open && self.settings.layout.other_screen() != self.settings.layout => {
                     self.settings.layout = self.settings.layout.other_screen();
                     self.settings.save();
                     self.apply_layout();
@@ -2890,7 +2896,7 @@ impl App {
                 }
                 // mouse aim: 1 off, for menus, 2 for flying, 3 on foot
                 KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3
-                    if self.game.is_some() && !self.menus.menu_open && !self.settings.keys.binds(code) =>
+                    if self.game.is_some() && !keyboard_open && !self.menus.menu_open && !self.settings.keys.binds(code) =>
                 {
                     let mode = match code {
                         KeyCode::Digit2 => Some(AimMode::Air),
@@ -2900,14 +2906,15 @@ impl App {
                     self.manual_aim_off = mode.is_none();
                     self.pick_aim(mode);
                 }
-                KeyCode::F5 if self.game.is_some() => self.save_state(),
-                KeyCode::F8 if self.game.is_some() => self.load_state(),
+                KeyCode::F5 if self.game.is_some() && !keyboard_open => self.save_state(),
+                KeyCode::F8 if self.game.is_some() && !keyboard_open => self.load_state(),
                 _ => {}
             }
         }
         let to_game = self.game.is_some()
             && !self.menus.menu_open
             && !self.menus.settings_open
+            && !keyboard_open
             && !consumed
             && !self.gui.as_ref().is_some_and(Gui::wants_keyboard);
         // letting go always gets through, so that no button stays held
@@ -2947,11 +2954,8 @@ impl App {
             return;
         }
 
-        let overlay_open = self.menus.menu_open
-            || self.menus.settings_open
-            || self.menus.options_open
-            || self.menus.cheats_open
-            || self.menus.multiplayer_open;
+        let overlay_open = self.overlay_open();
+        let keyboard_open = self.keyboard_open();
         let confirm_btn = if self.settings.pad.a != gilrs::Button::Unknown {
             self.settings.pad.a
         } else {
@@ -2977,8 +2981,9 @@ impl App {
         };
 
         for button in pressed {
-            if button == gilrs::Button::Mode
-                || (self.kiu_mode && button == gilrs::Button::Select && (self.game.is_some() || overlay_open))
+            if (!keyboard_open || overlay_open)
+                && (button == gilrs::Button::Mode
+                    || (self.kiu_mode && button == gilrs::Button::Select && (self.game.is_some() || overlay_open)))
             {
                 nav_input.toggle_menu = true;
             } else if overlay_open {
@@ -3072,14 +3077,12 @@ impl App {
             }
         }
 
+        let now_open = self.overlay_open();
         if let Some(gui) = &mut self.gui {
-            let now_open = self.menus.menu_open
-                || self.menus.settings_open
-                || self.menus.options_open
-                || self.menus.cheats_open
-                || self.menus.multiplayer_open;
             if !now_open {
-                gui.clear_pad_nav();
+                if (self.overlay_was_open || overlay_open) && !keyboard_open {
+                    gui.clear_pad_nav();
+                }
             } else {
                 if nav_out.reset_focus {
                     gui.request_initial_focus();
@@ -3091,13 +3094,27 @@ impl App {
                 }
             }
         }
+        self.overlay_was_open = now_open;
     }
 
-    /// whether an overlay menu/settings page is currently blocking gameplay input.
+    fn overlay_open(&self) -> bool {
+        self.menus.menu_open
+            || self.menus.settings_open
+            || self.menus.options_open
+            || self.menus.cheats_open
+            || self.menus.multiplayer_open
+    }
+
+    fn keyboard_open(&self) -> bool {
+        self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some())
+    }
+
+    /// whether an overlay menu/settings page or active 3DS software keyboard is currently blocking gameplay input.
     fn menus_blocking_game(&self) -> bool {
         self.menus.menu_open
             || self.menus.settings_open
             || self.menus.options_open
+            || self.keyboard_open()
     }
 
     /// Engages mouse/trackpad aim on-demand when in KIU battle (e.g. a Steam Deck or
@@ -5246,6 +5263,7 @@ impl App {
             .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
             .map(ago);
         let screens = self.screens();
+        let was_overlay_open = self.overlay_open();
         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
         let show_fps = self.settings.show_fps;
         let display_fps = if self.shown_fps > 0.0 { self.shown_fps } else { self.game.as_ref().map_or(0.0, |g| g.fps) };
@@ -5294,11 +5312,6 @@ impl App {
             _ => (None, false),
         };
         let kiu_mode = self.kiu_mode;
-        let was_overlay_open = self.menus.menu_open
-            || self.menus.settings_open
-            || self.menus.options_open
-            || self.menus.cheats_open
-            || self.menus.multiplayer_open;
         let was_settings_view = self.menus.settings_open || self.menus.options_open;
         gui.set_active_settings_tab(
             (self.menus.options_open || (kiu_mode && self.menus.settings_open))
@@ -5366,17 +5379,15 @@ impl App {
         for action in actions {
             self.act(action, event_loop);
         }
-        let now_overlay_open = self.menus.menu_open
-            || self.menus.settings_open
-            || self.menus.options_open
-            || self.menus.cheats_open
-            || self.menus.multiplayer_open;
+        let now_overlay_open = self.overlay_open();
         let now_settings_view = self.menus.settings_open || self.menus.options_open;
-        if was_overlay_open && !now_overlay_open {
+        if (was_overlay_open || self.overlay_was_open) && !now_overlay_open {
             self.gamepads.suppress_held_until_released();
             self.gamepads.discard_gyro_delta();
-            if let Some(gui) = &mut self.gui {
-                gui.clear_pad_nav();
+            if !self.keyboard_open() {
+                if let Some(gui) = &mut self.gui {
+                    gui.clear_pad_nav();
+                }
             }
         } else if now_overlay_open && was_settings_view != now_settings_view {
             if let Some(gui) = &mut self.gui {
@@ -5385,6 +5396,7 @@ impl App {
                 }
             }
         }
+        self.overlay_was_open = now_overlay_open;
         overlay
     }
 

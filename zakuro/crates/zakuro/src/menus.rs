@@ -1671,9 +1671,11 @@ impl Menus {
                         }
                     }
                 });
-                // enter confirms, when the text will do
+                // enter confirms, when the text will do; escape cancels when there is a cancel button
                 if valid && field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                     action = Some(Action::Keyboard(text.clone(), confirm));
+                } else if request.buttons.len() >= 2 && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    action = Some(Action::Keyboard(text.clone(), 0));
                 }
             });
         if action.is_some() {
@@ -2200,5 +2202,79 @@ mod tests {
             assert!(compiling_actions.is_empty());
         })
         .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn kiu_nickname_keyboard_accepts_typing_enter_confirm_and_escape_cancel() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let mut menus = Menus { kiu_mode: true, ..Menus::default() };
+        let mut pad_focus = crate::pad_nav::PadFocusState::default();
+        let request = Request {
+            text: String::new(),
+            hint: "Enter nickname".to_owned(),
+            max_length: 10,
+            buttons: vec!["Cancel".to_owned(), "OK".to_owned()],
+            valid: zakuro_core::services::keyboard::Valid::NotEmptyNotBlank,
+        };
+        let mut time = 0.0;
+        let mut run_frame = |events: Vec<egui::Event>, menus: &mut Menus, focus: &mut crate::pad_nav::PadFocusState| {
+            time += 0.02;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            focus.inject_into_raw_input(&ctx, &mut raw);
+            let mut action = None;
+            ctx.run_ui(raw, |ui| {
+                action = menus.keyboard(ui.ctx(), &request);
+                focus.post_frame(ui.ctx());
+            })
+            .drop_without_applying_deltas();
+            action
+        };
+
+        // Frame 1 opens Keyboard dialog and focuses TextEdit; idle frames must keep focus.
+        assert!(run_frame(Vec::new(), &mut menus, &mut pad_focus).is_none());
+        assert!(ctx.egui_wants_keyboard_input());
+        assert!(run_frame(Vec::new(), &mut menus, &mut pad_focus).is_none());
+        assert!(ctx.egui_wants_keyboard_input());
+
+        // Typing characters across frames enters nickname cleanly.
+        assert!(run_frame(vec![egui::Event::Text("Pi".to_owned())], &mut menus, &mut pad_focus).is_none());
+        assert!(run_frame(vec![egui::Event::Text("t".to_owned())], &mut menus, &mut pad_focus).is_none());
+        assert_eq!(menus.typing.as_ref().map(|(_, s)| s.as_str()), Some("Pit"));
+
+        // Pressing Enter confirms button 1 ("OK") with the typed nickname.
+        let confirmed = run_frame(
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut menus,
+            &mut pad_focus,
+        );
+        assert!(matches!(confirmed, Some(Action::Keyboard(ref s, 1)) if s == "Pit"));
+        assert!(menus.typing.is_none());
+
+        // Re-opening and pressing Escape cancels with button 0 ("Cancel").
+        assert!(run_frame(Vec::new(), &mut menus, &mut pad_focus).is_none());
+        let cancelled = run_frame(
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut menus,
+            &mut pad_focus,
+        );
+        assert!(matches!(cancelled, Some(Action::Keyboard(_, 0))));
     }
 }

@@ -98,10 +98,14 @@ pub fn start(system: &mut System, mut config: Vec<u8>, memory: Option<ObjectId>)
         _ => &["Cancel", "I Forgot", "OK"],
     };
     let label = |slot: usize| utf16(&config[BUTTON_TEXT + slot * BUTTON_TEXT_UNITS * 2..], BUTTON_TEXT_UNITS);
-    // two buttons can be labeled in the left and right slots, the middle
-    // one left empty
+    // Button labels sit in fixed slots: slot 0 = Left (Cancel), slot 1 = Middle
+    // (I Forgot, 3-button mode only), slot 2 = Right (Confirm). Some titles
+    // (such as Kid Icarus: Uprising) leave placeholder text like "DUMMY" in
+    // unused middle/left slots, so slot selection depends strictly on `buttons`.
     let slots: &[usize] = match buttons {
-        2 if label(1).is_empty() => &[0, 2],
+        1 if !label(2).is_empty() => &[2],
+        1 => &[0],
+        2 => &[0, 2],
         _ => &[0, 1, 2],
     };
     let labels = (0..buttons)
@@ -266,5 +270,21 @@ mod tests {
     fn labels_read_up_to_their_end() {
         let bytes: Vec<u8> = "OK".encode_utf16().chain([0, 0x41]).flat_map(u16::to_le_bytes).collect();
         assert_eq!(utf16(&bytes, 17), "OK");
+    }
+
+    /// Two-button Applets (like Kid Icarus: Uprising) place "DUMMY" in the unused
+    /// middle slot 1 and expect slots 0 (Cancel) and 2 (OK) to be used.
+    #[test]
+    fn two_button_keyboard_ignores_middle_slot_placeholder() {
+        let mut system = System::new(crate::Config::default());
+        let mut config = vec![0u8; CONFIG_SIZE];
+        config[BUTTON_COUNT] = 1; // 2 buttons: Left + Right
+        let dummy: Vec<u8> = "DUMMY".encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        let mid_off = BUTTON_TEXT + BUTTON_TEXT_UNITS * 2;
+        config[mid_off..mid_off + dummy.len()].copy_from_slice(&dummy);
+
+        start(&mut system, config, None);
+        let asked = request(&system).unwrap();
+        assert_eq!(asked.buttons, ["Cancel", "OK"]);
     }
 }
