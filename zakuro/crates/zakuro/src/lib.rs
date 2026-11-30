@@ -15,6 +15,7 @@ mod input;
 mod kiu_options;
 mod library;
 mod menus;
+pub mod mod_manager;
 mod pad_nav;
 mod present;
 mod recompile;
@@ -251,6 +252,13 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
             menus.slot = 1;
             menus.kiu_mode = kiu_mode;
             menus.storage.sync_from_paths(&storage_paths);
+            if let Some(dir) = &storage_paths.data_dir {
+                let kiu_pid = 0x0004_0000_0003_0100;
+                menus.mods.manifest = zakuro_core::mods::load_manifest(dir, kiu_pid);
+                let (loose_tex, loose_rom) = zakuro_core::mods::loose_mods_status(dir, kiu_pid);
+                menus.mods.loose_textures = loose_tex;
+                menus.mods.loose_romfs = loose_rom;
+            }
             menus
         },
         storage: storage_paths,
@@ -1147,6 +1155,8 @@ enum PendingDialogKind {
     ImportSaveFiles,
     ImportSaveFolder,
     ExportSave,
+    ImportModArchive,
+    ImportModFolder,
     SelectKiuRom,
     ChangeRom,
     ChooseFolder,
@@ -1509,6 +1519,10 @@ impl ApplicationHandler for App {
                         monitor_height,
                         monitor_logical_height,
                     );
+                    if std::env::var("RECOMPLAUNCHER_MODE").ok().as_deref() == Some("bigpicture") {
+                        self.settings.window_mode = WindowMode::Borderless;
+                        self.settings.fullscreen = true;
+                    }
                     self.settings.kiu_defaults_applied = true;
                     if !self.defer_first_run_writes {
                         self.settings.save();
@@ -1864,6 +1878,17 @@ impl ApplicationHandler for App {
             WindowEvent::DroppedFile(path) => {
                 if self.kiu_mode && matches!(self.kiu_launcher, KiuLauncher::NeedsRom { .. }) {
                     self.launch_kiu_path(path, false, true);
+                } else if self.game.is_some()
+                    && (path.is_dir() || mod_manager::is_supported_mod_archive(&path))
+                {
+                    if let Some(data_dir) = self.data_dir.clone() {
+                        let program_id = self.active_mod_program_id();
+                        self.refresh_mods_ui();
+                        self.menus.settings_open = true;
+                        self.menus.settings_tab = menus::SettingsTab::Mods;
+                        self.menus.mods.notice = None;
+                        self.menus.mods.worker.start_local_import(data_dir, program_id, path);
+                    }
                 }
             }
             WindowEvent::RedrawRequested => self.step(event_loop),
@@ -2083,10 +2108,16 @@ impl App {
         self.ensure_data_dir_initialized();
         let interpret = self.options.interpreter || !self.settings.recompiled;
         let use_aot = !interpret && self.options.recompiled.is_none();
-        let import_dir = self
-            .data_dir
-            .clone()
-            .filter(|dir| !same_file_path(&rom_path, &kiu_imported_rom_path(dir, &rom_path)));
+        let under_recomplauncher = updater::is_managed_by_recomplauncher();
+        let import_dir = if under_recomplauncher && self.options.rom.is_some() {
+            // RecompLauncher passes the player's ROM via `{input:game}` on every launch;
+            // read it in place instead of duplicating 1.6 GB into `{data}/game/`.
+            None
+        } else {
+            self.data_dir
+                .clone()
+                .filter(|dir| !same_file_path(&rom_path, &kiu_imported_rom_path(dir, &rom_path)))
+        };
         let needs_import = import_dir.is_some();
 
         let program_id = title.program_id();
@@ -2361,6 +2392,14 @@ impl App {
             }
             (PendingDialogKind::ExportSave, DialogOutcome::File(Some(dest))) => {
                 self.export_kiu_saves(&dest);
+            }
+            (PendingDialogKind::ImportModArchive, DialogOutcome::File(Some(path)))
+            | (PendingDialogKind::ImportModFolder, DialogOutcome::File(Some(path))) => {
+                if let Some(data_dir) = self.data_dir.clone() {
+                    let program_id = self.active_mod_program_id();
+                    self.menus.mods.notice = None;
+                    self.menus.mods.worker.start_local_import(data_dir, program_id, path);
+                }
             }
             (PendingDialogKind::SelectKiuRom, DialogOutcome::File(Some(path))) => {
                 self.launch_kiu_path(path, false, true);
@@ -2688,6 +2727,8 @@ impl App {
             ));
         }
         self.game = Some(game);
+        self.menus.mods.worker.romfs_restart_needed = false;
+        self.refresh_mods_ui();
         self.sync_gpu_flags();
         let screens = self.screens();
         if let Some(backend) = &mut self.backend {
@@ -3414,6 +3455,7 @@ impl App {
         }
         self.library = Library::new(self.data_dir.clone());
         self.menus.storage.sync_from_paths(&self.storage);
+        self.refresh_mods_ui();
 
         if let Some(new_dir) = &self.data_dir {
             if open_log {
@@ -3625,6 +3667,14 @@ impl App {
             // games read the 3D slider every frame
             if game.system.config.slider_3d != slider {
                 game.system.set_slider_3d(slider);
+            }
+            if game.system.config.texture_packs != self.settings.texture_packs {
+                let count = game.system.reload_texture_packs(self.settings.texture_packs);
+                self.menus.mods.active_texture_count = count;
+                log::info!(
+                    "texture packs {} ({count} textures)",
+                    if self.settings.texture_packs { "on" } else { "off" }
+                );
             }
         }
         self.next_present = Instant::now();
@@ -3898,6 +3948,7 @@ impl App {
             }
             Action::Reset => {
                 if let Some(path) = self.game.as_ref().map(|game| game.path.clone()) {
+                    self.menus.mods.worker.romfs_restart_needed = false;
                     if self.kiu_mode {
                         self.stop_active_game();
                         self.menus.settings_open = false;
@@ -4127,11 +4178,265 @@ impl App {
                     }
                 }
             }
+            Action::ImportModArchive => {
+                self.open_file_dialog(
+                    PendingDialogKind::ImportModArchive,
+                    rfd::FileDialog::new()
+                        .set_title("Import Mod or Texture Pack Archive")
+                        .add_filter("Mod Archives & Patches", &["zip", "7z", "tar", "gz", "tgz", "xz", "rar", "ips", "bps"]),
+                    DialogMode::PickFile,
+                );
+            }
+            Action::ImportModFolder => {
+                self.open_file_dialog(
+                    PendingDialogKind::ImportModFolder,
+                    rfd::FileDialog::new().set_title("Select Extracted Mod or Texture Pack Folder"),
+                    DialogMode::PickFolder,
+                );
+            }
+            Action::ImportModUrl(url) => {
+                if let Some(data_dir) = self.data_dir.clone() {
+                    let program_id = self.active_mod_program_id();
+                    self.menus.mods.notice = None;
+                    self.menus.mods.worker.start_url_fetch(data_dir, program_id, url);
+                } else {
+                    self.menus.mods.notice = Some((true, "No data directory configured.".to_owned()));
+                }
+            }
+            Action::InstallRemoteModFile(idx) => {
+                if let Some(data_dir) = self.data_dir.clone() {
+                    let program_id = self.active_mod_program_id();
+                    if let mod_manager::ModWorkerState::ChooseRemoteFile(meta) = self.menus.mods.worker.state.clone() {
+                        self.menus.mods.notice = None;
+                        self.menus.mods.worker.start_remote_file_install(data_dir, program_id, meta, idx);
+                    }
+                }
+            }
+            Action::CancelModImport => {
+                if matches!(self.menus.mods.worker.state, mod_manager::ModWorkerState::ChooseRemoteFile(_)) {
+                    self.menus.mods.worker.state = mod_manager::ModWorkerState::Idle;
+                } else {
+                    self.menus.mods.worker.cancel();
+                }
+            }
+            Action::RefreshGameBananaCatalog => {
+                self.menus.mods.worker.start_catalog_fetch();
+            }
+            Action::OpenModsFolder => {
+                if let Some(data_dir) = &self.data_dir {
+                    let folder = zakuro_core::mods::dir(data_dir, self.active_mod_program_id());
+                    let made = std::fs::create_dir_all(folder.join("library"))
+                        .and_then(|()| std::fs::create_dir_all(folder.join("romfs")))
+                        .and_then(|()| std::fs::create_dir_all(folder.join("textures")));
+                    match made {
+                        Ok(()) => show_folder(&folder),
+                        Err(error) => self.menus.mods.notice = Some((true, format!("Could not open mods folder: {error}"))),
+                    }
+                }
+            }
+            Action::OpenModEntryFolder(id) => {
+                if let Some(data_dir) = &self.data_dir {
+                    let folder = zakuro_core::mods::entry_dir(data_dir, self.active_mod_program_id(), &id);
+                    if folder.is_dir() {
+                        show_folder(&folder);
+                    } else {
+                        self.menus.mods.notice = Some((true, "Mod folder no longer exists on disk.".to_owned()));
+                        self.refresh_mods_ui();
+                    }
+                }
+            }
+            Action::ToggleMod(id, enabled) => {
+                if let Some(data_dir) = self.data_dir.clone() {
+                    let program_id = self.active_mod_program_id();
+                    match mod_manager::set_mod_enabled(&data_dir, program_id, &id, enabled) {
+                        Ok(entry) => {
+                            if entry.has_romfs || entry.has_exefs {
+                                self.menus.mods.worker.romfs_restart_needed = true;
+                            }
+                            if entry.has_textures {
+                                self.hot_reload_texture_packs();
+                            }
+                            let state_word = if enabled { "Enabled" } else { "Disabled" };
+                            self.menus.mods.notice = Some((false, format!("{state_word} '{}'.", entry.name)));
+                            self.refresh_mods_ui();
+                        }
+                        Err(err) => {
+                            self.menus.mods.notice = Some((true, err));
+                            self.refresh_mods_ui();
+                        }
+                    }
+                }
+            }
+            Action::MoveModPriority(id, delta) => {
+                if let Some(data_dir) = self.data_dir.clone() {
+                    let program_id = self.active_mod_program_id();
+                    let moved_entry = self.menus.mods.manifest.mods.iter().find(|m| m.id == id).cloned();
+                    match mod_manager::move_mod_priority(&data_dir, program_id, &id, delta) {
+                        Ok(true) => {
+                            if let Some(entry) = moved_entry {
+                                if entry.has_romfs || entry.has_exefs {
+                                    self.menus.mods.worker.romfs_restart_needed = true;
+                                }
+                                if entry.has_textures {
+                                    self.hot_reload_texture_packs();
+                                }
+                            }
+                            self.refresh_mods_ui();
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            self.menus.mods.notice = Some((true, err));
+                        }
+                    }
+                }
+            }
+            Action::RemoveMod(id) => {
+                if let Some(data_dir) = self.data_dir.clone() {
+                    let program_id = self.active_mod_program_id();
+                    match mod_manager::remove_mod(&data_dir, program_id, &id) {
+                        Ok(entry) => {
+                            if entry.has_romfs || entry.has_exefs {
+                                self.menus.mods.worker.romfs_restart_needed = true;
+                            }
+                            if entry.has_textures {
+                                self.hot_reload_texture_packs();
+                            }
+                            self.menus.mods.notice = Some((false, format!("Removed '{}'.", entry.name)));
+                            self.refresh_mods_ui();
+                        }
+                        Err(err) => {
+                            self.menus.mods.notice = Some((true, err));
+                            self.refresh_mods_ui();
+                        }
+                    }
+                }
+            }
+            Action::MigrateLooseMods => {
+                if let Some(data_dir) = self.data_dir.clone() {
+                    let program_id = self.active_mod_program_id();
+                    match mod_manager::migrate_loose_mods(&data_dir, program_id) {
+                        Ok(entries) => {
+                            let has_tex = entries.iter().any(|e| e.has_textures);
+                            let has_rom = entries.iter().any(|e| e.has_romfs || e.has_exefs);
+                            if has_tex {
+                                self.hot_reload_texture_packs();
+                            }
+                            if has_rom {
+                                self.menus.mods.worker.romfs_restart_needed = true;
+                            }
+                            let msg = if entries.is_empty() {
+                                "No loose mod files found to migrate.".to_owned()
+                            } else {
+                                let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+                                format!("Moved into Mod Library: {}.", names.join(", "))
+                            };
+                            self.menus.mods.notice = Some((false, msg));
+                            self.refresh_mods_ui();
+                        }
+                        Err(err) => {
+                            self.menus.mods.notice = Some((true, err));
+                        }
+                    }
+                }
+            }
+            Action::OpenModsTab => {
+                self.refresh_mods_ui();
+                self.menus.tab_dir = if menus::SettingsTab::Mods.index() >= self.menus.settings_tab.index() {
+                    1.0
+                } else {
+                    -1.0
+                };
+                self.menus.settings_tab = menus::SettingsTab::Mods;
+                self.menus.tab_anim = 0.0;
+                self.menus.rebinding = None;
+                self.menus.rebinding_pad = None;
+            }
             Action::Quit => event_loop.exit(),
             Action::Settings => self.apply_settings(),
             Action::Keyboard(text, button) => {
                 if let Some(game) = &mut self.game {
                     game.system.answer_keyboard(&text, button);
+                }
+            }
+        }
+    }
+
+    fn active_mod_program_id(&self) -> u64 {
+        if let Some(pid) = self
+            .game
+            .as_ref()
+            .and_then(|g| g.system.title.as_ref())
+            .map(|t| t.program_id())
+        {
+            return pid;
+        }
+        0x0004_0000_0003_0100
+    }
+
+    fn refresh_mods_ui(&mut self) {
+        let program_id = self.active_mod_program_id();
+        if let Some(data_dir) = &self.data_dir {
+            self.menus.mods.manifest = zakuro_core::mods::load_manifest(data_dir, program_id);
+            let (loose_tex, loose_rom) = zakuro_core::mods::loose_mods_status(data_dir, program_id);
+            self.menus.mods.loose_textures = loose_tex;
+            self.menus.mods.loose_romfs = loose_rom;
+        }
+        if let Some(game) = &self.game {
+            self.menus.mods.active_texture_count = game.system.active_texture_pack_count();
+            self.menus.mods.active_romfs_summary = game
+                .system
+                .title
+                .as_ref()
+                .and_then(|t| t.layered_changes())
+                .map(|c| zakuro_core::mods::LaySummary {
+                    replaced: c.replaced,
+                    added: c.added,
+                    patched: c.patched,
+                    removed: c.removed,
+                })
+                .unwrap_or_default();
+        }
+    }
+
+    fn hot_reload_texture_packs(&mut self) {
+        if let Some(game) = &mut self.game {
+            let count = game.system.reload_texture_packs(self.settings.texture_packs);
+            self.menus.mods.active_texture_count = count;
+            log::info!("mods: live-reloaded texture packs ({count} textures active)");
+        }
+    }
+
+    fn poll_mod_worker(&mut self) {
+        let events = self.menus.mods.worker.poll();
+        if events.is_empty() {
+            return;
+        }
+        for event in events {
+            match event {
+                mod_manager::ModWorkerEvent::Installed(entry) => {
+                    self.menus.mods.worker.url_input.clear();
+                    if entry.has_textures {
+                        self.hot_reload_texture_packs();
+                    }
+                    let mut note = format!("Installed '{}' ({} files).", entry.name, entry.file_count);
+                    if entry.has_textures && !entry.has_romfs && !entry.has_exefs {
+                        note.push_str(" Applied live!");
+                    } else if entry.has_romfs || entry.has_exefs {
+                        note.push_str(" Click 'Apply & Reset Game' to load RomFS/code changes.");
+                    }
+                    self.menus.mods.notice = Some((false, note.clone()));
+                    self.menus.toast = Some((format!("Mod installed: {}", entry.name), Instant::now()));
+                    self.refresh_mods_ui();
+                }
+                mod_manager::ModWorkerEvent::CatalogLoaded(_) => {}
+                mod_manager::ModWorkerEvent::CatalogError(err) => {
+                    self.menus.mods.notice = Some((true, format!("GameBanana catalog failed: {err}")));
+                }
+                mod_manager::ModWorkerEvent::Notice(msg) => {
+                    self.menus.mods.notice = Some((false, msg));
+                }
+                mod_manager::ModWorkerEvent::Error(err) => {
+                    self.menus.mods.notice = Some((true, err));
                 }
             }
         }
@@ -4162,6 +4467,7 @@ impl App {
         }
         self.poll_file_dialog();
         self.poll_storage_jobs();
+        self.poll_mod_worker();
         self.poll_jobs();
         self.poll_gamepads();
         // a room that went away takes the game's local wireless with it

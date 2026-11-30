@@ -90,10 +90,11 @@ impl Menus {
                             ui.vertical(|ui| {
                                 ui.set_width((content_w - tab_shift.abs()).max(220.0));
                                 match self.settings_tab {
-                                    SettingsTab::Graphics => tab_graphics(ui, settings),
+                                    SettingsTab::Graphics => tab_graphics(ui, self, settings, &mut actions),
                                     SettingsTab::AudioWindow => tab_audio_window(ui, settings, &mut actions),
                                     SettingsTab::Controls => tab_controls(ui, self, settings),
                                     SettingsTab::Controller => tab_controller(ui, self, settings, pad_snapshot, &mut actions),
+                                    SettingsTab::Mods => tab_mods(ui, self, settings, &mut actions),
                                     SettingsTab::System => tab_system(ui, self, settings, &mut actions),
                                 }
                                 ui.add_space(6.0);
@@ -145,7 +146,7 @@ impl Menus {
 
     fn draw_tab_bar(&mut self, ui: &mut Ui) {
         let gap = 8.0_f32;
-        let widths = [96.0_f32, 134.0, 96.0, 106.0, 90.0];
+        let widths = [88.0_f32, 126.0, 88.0, 98.0, 74.0, 82.0];
         let total_row_w: f32 = widths.iter().sum::<f32>() + gap * (widths.len() as f32 - 1.0);
         let avail = ui.available_width();
 
@@ -195,7 +196,7 @@ fn combo_width(ui: &Ui) -> f32 {
     (ui.available_width() - label_col_width(ui) - 24.0).clamp(150.0, 320.0)
 }
 
-fn tab_graphics(ui: &mut Ui, settings: &mut Settings) {
+fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &mut Vec<Action>) {
     let col_w = label_col_width(ui);
     let cw = combo_width(ui);
 
@@ -263,8 +264,21 @@ fn tab_graphics(ui: &mut Ui, settings: &mut Settings) {
             row(ui, "VSync", "Syncs frames to display refresh. Disable for lowest mouse-aim latency or uncapped FPS above your monitor's refresh rate.", |ui| {
                 ui.checkbox(&mut settings.vsync, "")
             });
-            row(ui, "Texture packs", "Load custom texture packs placed in the game's mods/textures folder.", |ui| {
-                ui.add_enabled(gpu, egui::Checkbox::without_text(&mut settings.texture_packs))
+            row(ui, "Texture packs", "Load custom HD texture packs (updates live). Manage packs & RomFS mods in Settings -> Mods.", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled(gpu, egui::Checkbox::without_text(&mut settings.texture_packs));
+                    if parchment_button(ui, "Manage Mods ->", vec2(126.0, 24.0), false).clicked() {
+                        actions.push(Action::OpenModsTab);
+                    }
+                    if settings.texture_packs && menus.mods.active_texture_count > 0 {
+                        ui.label(
+                            RichText::new(format!("{} textures", menus.mods.active_texture_count))
+                                .small()
+                                .color(MUTED_INK),
+                        );
+                    }
+                })
+                .response
             });
         });
 
@@ -855,6 +869,523 @@ fn tab_controller(
     ui.label(RichText::new(pad_hint).small().color(MUTED_INK));
 }
 
+fn format_mod_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn mod_badge(ui: &mut Ui, label: &str, fill: Color32, text_color: Color32) {
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).small().strong().color(text_color));
+        });
+}
+
+fn tab_mods(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: &mut Vec<Action>) {
+    use crate::mod_manager::ModWorkerState;
+
+    let busy = menus.mods.worker.is_busy();
+    if busy || menus.mods.worker.catalog_loading {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    // --- Section 1: Import Mods & Texture Packs ---
+    plate(ui, "IMPORT MODS & TEXTURE PACKS");
+
+    ui.horizontal_wrapped(|ui| {
+        ui.add_enabled_ui(!busy && !menus.dialog_open, |ui| {
+            if parchment_button(ui, "Import Archive...", vec2(142.0, 28.0), true)
+                .on_hover_text("Import a .zip, .7z, .tar.gz, .rar, .ips, or .bps mod or texture pack.")
+                .clicked()
+            {
+                actions.push(Action::ImportModArchive);
+            }
+            if parchment_button(ui, "Import Folder...", vec2(126.0, 28.0), false)
+                .on_hover_text("Import an extracted texture pack or RomFS/ExeFS mod folder.")
+                .clicked()
+            {
+                actions.push(Action::ImportModFolder);
+            }
+        });
+        if parchment_button(ui, "Open Mods Folder", vec2(138.0, 28.0), false)
+            .on_hover_text("Open the game's mods folder in your system file manager.")
+            .clicked()
+        {
+            actions.push(Action::OpenModsFolder);
+        }
+    });
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("Tip: Drag & drop a .zip archive or mod folder straight onto the window to import it.")
+            .small()
+            .color(MUTED_INK),
+    );
+
+    ui.add_space(8.0);
+    // Quick URL importer (GameBanana / GitHub Releases / direct archive URL).
+    let avail_w = ui.available_width();
+    let btn_w = 122.0_f32;
+    let edit_w = (avail_w - btn_w - 10.0).max(140.0);
+    let mut trigger_fetch = false;
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(!busy, |ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut menus.mods.worker.url_input)
+                    .desired_width(edit_w)
+                    .hint_text("GameBanana URL (e.g. gamebanana.com/mods/734332), GitHub, or .zip link..."),
+            );
+            let url_nonempty = !menus.mods.worker.url_input.trim().is_empty();
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && url_nonempty {
+                trigger_fetch = true;
+            }
+            if ui
+                .add_enabled_ui(url_nonempty, |ui| {
+                    parchment_button(ui, "Fetch & Install", vec2(btn_w, 26.0), false)
+                })
+                .inner
+                .clicked()
+            {
+                trigger_fetch = true;
+            }
+        });
+    });
+    if trigger_fetch {
+        let url = menus.mods.worker.url_input.trim().to_owned();
+        if !url.is_empty() {
+            actions.push(Action::ImportModUrl(url));
+        }
+    }
+
+    // Active progress or multi-file remote chooser card.
+    match &menus.mods.worker.state {
+        ModWorkerState::Idle => {}
+        ModWorkerState::Busy(prog) => {
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(PAPER_LINE)
+                .stroke(Stroke::new(1.0, PAPER_SHADOW))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&prog.phase).strong().color(INK));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if parchment_button(ui, "Cancel", vec2(74.0, 22.0), false).clicked() {
+                                actions.push(Action::CancelModImport);
+                            }
+                        });
+                    });
+                    if !prog.detail.is_empty() {
+                        ui.label(RichText::new(&prog.detail).small().color(MUTED_INK));
+                    }
+                    ui.add_space(4.0);
+                    if let Some(frac) = prog.fraction {
+                        let clamped = frac.clamp(0.0, 1.0);
+                        let label = if let Some(total) = prog.total_bytes {
+                            format!(
+                                "{} / {} ({:.0}%)",
+                                format_mod_size(prog.done_bytes),
+                                format_mod_size(total),
+                                clamped * 100.0
+                            )
+                        } else {
+                            format!("{:.0}%", clamped * 100.0)
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(clamped)
+                                .desired_width(ui.available_width())
+                                .text(label),
+                        );
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            let label = if prog.done_bytes > 0 {
+                                format!("{} processed...", format_mod_size(prog.done_bytes))
+                            } else {
+                                "Working...".to_owned()
+                            };
+                            ui.label(RichText::new(label).small().color(MUTED_INK));
+                        });
+                    }
+                });
+        }
+        ModWorkerState::ChooseRemoteFile(meta) => {
+            ui.add_space(8.0);
+            let meta = meta.clone();
+            egui::Frame::new()
+                .fill(PAPER_LINE)
+                .stroke(Stroke::new(1.2, RED))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Choose a file to install: {}", meta.name)).strong().color(INK));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if parchment_button(ui, "Cancel", vec2(74.0, 22.0), false).clicked() {
+                                actions.push(Action::CancelModImport);
+                            }
+                        });
+                    });
+                    let mut byline = Vec::new();
+                    if !meta.author.is_empty() {
+                        byline.push(format!("by {}", meta.author));
+                    }
+                    if !meta.version.is_empty() {
+                        byline.push(format!("v{}", meta.version));
+                    }
+                    if !meta.category.is_empty() {
+                        byline.push(meta.category.clone());
+                    }
+                    if !byline.is_empty() {
+                        ui.label(RichText::new(byline.join(" · ")).small().color(MUTED_INK));
+                    }
+                    if !meta.is_kiu_game && !meta.game_name.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Note: Listed under '{}' (not Kid Icarus: Uprising). Install only if you are sure.",
+                                meta.game_name
+                            ))
+                            .small()
+                            .strong()
+                            .color(Color32::from_rgb(0x9A, 0x4E, 0x00)),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    for (idx, file) in meta.files.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                let size = file
+                                    .size_bytes
+                                    .map(|s| format!(" ({})", format_mod_size(s)))
+                                    .unwrap_or_default();
+                                ui.label(RichText::new(format!("{}{size}", file.filename)).color(INK));
+                                if let Some(desc) = &file.description {
+                                    if !desc.trim().is_empty() {
+                                        ui.label(RichText::new(desc).small().color(MUTED_INK));
+                                    }
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if parchment_button(ui, "Install", vec2(74.0, 24.0), true).clicked() {
+                                    actions.push(Action::InstallRemoteModFile(idx));
+                                }
+                            });
+                        });
+                        ui.add_space(3.0);
+                    }
+                });
+        }
+    }
+
+    // Built-in GameBanana Kid Icarus: Uprising browser.
+    ui.add_space(8.0);
+    let was_open = menus.mods.catalog_open;
+    let header = egui::CollapsingHeader::new(
+        RichText::new("Browse GameBanana (Kid Icarus: Uprising)").strong().color(INK),
+    )
+    .id_salt("kiu_mods_gb_browser")
+    .default_open(false)
+    .show(ui, |ui| {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!menus.mods.worker.catalog_loading, |ui| {
+                if parchment_button(ui, "Refresh", vec2(84.0, 24.0), false).clicked() {
+                    actions.push(Action::RefreshGameBananaCatalog);
+                }
+            });
+            if menus.mods.worker.catalog_loading {
+                ui.spinner();
+                ui.label(RichText::new("Loading GameBanana mods...").small().color(MUTED_INK));
+            } else if let Some(err) = &menus.mods.worker.catalog_error {
+                ui.label(RichText::new(err).small().color(RED));
+            } else if let Some(list) = &menus.mods.worker.catalog {
+                ui.label(
+                    RichText::new(format!("{} downloadable mod(s) found", list.len()))
+                        .small()
+                        .color(MUTED_INK),
+                );
+            }
+        });
+        if let Some(list) = menus.mods.worker.catalog.clone() {
+            ui.add_space(4.0);
+            if list.is_empty() {
+                ui.label(RichText::new("No downloadable mods returned.").small().color(MUTED_INK));
+            } else {
+                for item in &list {
+                    egui::Frame::new()
+                        .fill(PAPER_LINE)
+                        .stroke(Stroke::new(0.8, PAPER_SHADOW))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(&item.name).strong().color(INK));
+                                    let mut sub = format!("by {}", item.author);
+                                    if !item.category.is_empty() {
+                                        sub.push_str(&format!(" · {}", item.category));
+                                    }
+                                    if item.likes > 0 {
+                                        sub.push_str(&format!(" · {} likes", item.likes));
+                                    }
+                                    ui.label(RichText::new(sub).small().color(MUTED_INK));
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.add_enabled_ui(!busy, |ui| {
+                                        if parchment_button(ui, "Install", vec2(74.0, 24.0), false).clicked() {
+                                            actions.push(Action::ImportModUrl(item.profile_url.clone()));
+                                        }
+                                    });
+                                });
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+            }
+        }
+    });
+    menus.mods.catalog_open = header.openness > 0.5;
+    if menus.mods.catalog_open
+        && !was_open
+        && menus.mods.worker.catalog.is_none()
+        && !menus.mods.worker.catalog_loading
+    {
+        actions.push(Action::RefreshGameBananaCatalog);
+    }
+
+    if let Some((is_err, msg)) = &menus.mods.notice {
+        ui.add_space(6.0);
+        let color = if *is_err { RED } else { Color32::from_rgb(0x1E, 0x6B, 0x3A) };
+        ui.label(RichText::new(msg).small().strong().color(color));
+    }
+
+    // --- Section 2: Installed Mods & Packs ---
+    ui.add_space(12.0);
+    plate(ui, "INSTALLED MODS & PACKS");
+
+    // Master texture packs switch + active counts.
+    ui.horizontal_wrapped(|ui| {
+        ui.add_enabled(
+            settings.hardware_rasterizer,
+            egui::Checkbox::new(&mut settings.texture_packs, "Enable texture packs (live hot-reload)"),
+        );
+        if menus.mods.active_texture_count > 0 && settings.texture_packs {
+            mod_badge(
+                ui,
+                &format!("{} textures active", menus.mods.active_texture_count),
+                Color32::from_rgb(0xDF, 0xEE, 0xE2),
+                Color32::from_rgb(0x1E, 0x5B, 0x32),
+            );
+        }
+        let r = menus.mods.active_romfs_summary;
+        let romfs_total = r.replaced + r.added + r.patched + r.removed;
+        if romfs_total > 0 {
+            mod_badge(
+                ui,
+                &format!("RomFS: {romfs_total} active"),
+                Color32::from_rgb(0xDE, 0xE7, 0xF5),
+                Color32::from_rgb(0x1D, 0x45, 0x7A),
+            );
+        }
+    });
+
+    // RomFS / Code pending reset banner.
+    if menus.mods.worker.romfs_restart_needed {
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(Color32::from_rgb(0xFB, 0xEE, 0xD7))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(0xC9, 0x8A, 0x2C)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("RomFS or code mods changed — reset the game to apply.")
+                            .small()
+                            .strong()
+                            .color(Color32::from_rgb(0x7A, 0x43, 0x00)),
+                    );
+                    if parchment_button(ui, "Apply & Reset Game", vec2(150.0, 24.0), true).clicked() {
+                        actions.push(Action::Reset);
+                    }
+                });
+            });
+    }
+
+    // Legacy loose folder banner (backwards compatibility + 1-click migration).
+    if menus.mods.loose_textures || menus.mods.loose_romfs {
+        ui.add_space(6.0);
+        let mut kinds = Vec::new();
+        if menus.mods.loose_textures {
+            kinds.push("textures/");
+        }
+        if menus.mods.loose_romfs {
+            kinds.push("romfs/ or exefs/");
+        }
+        egui::Frame::new()
+            .fill(PAPER_LINE)
+            .stroke(Stroke::new(1.0, PAPER_SHADOW))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Loose files detected in {} (still active at lowest priority).",
+                            kinds.join(" & ")
+                        ))
+                        .small()
+                        .color(INK),
+                    );
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if parchment_button(ui, "Move to Mod Library", vec2(154.0, 24.0), false).clicked() {
+                            actions.push(Action::MigrateLooseMods);
+                        }
+                    });
+                });
+            });
+    }
+
+    ui.add_space(8.0);
+    let mods_snapshot = menus.mods.manifest.mods.clone();
+    if mods_snapshot.is_empty() {
+        ui.label(
+            RichText::new(
+                "No managed mods installed yet. Import a .zip or folder above, paste a GameBanana link, or browse GameBanana mods.",
+            )
+            .small()
+            .italics()
+            .color(MUTED_INK),
+        );
+    } else {
+        ui.label(
+            RichText::new("Top entry has highest priority when two mods replace the same file or texture.")
+                .small()
+                .color(MUTED_INK),
+        );
+        ui.add_space(4.0);
+        let count = mods_snapshot.len();
+        for (idx, entry) in mods_snapshot.iter().enumerate() {
+            let confirming_delete = menus.mods.worker.pending_delete_id.as_deref() == Some(entry.id.as_str());
+            egui::Frame::new()
+                .fill(if entry.enabled { PAPER } else { PAPER_LINE })
+                .stroke(Stroke::new(1.0, PAPER_SHADOW))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut enabled = entry.enabled;
+                        if ui.checkbox(&mut enabled, "").changed() {
+                            actions.push(Action::ToggleMod(entry.id.clone(), enabled));
+                        }
+                        ui.vertical(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let name_color = if entry.enabled { INK } else { MUTED_INK };
+                                ui.label(RichText::new(&entry.name).strong().color(name_color));
+                                if entry.has_textures {
+                                    mod_badge(
+                                        ui,
+                                        "Textures",
+                                        Color32::from_rgb(0xDF, 0xEE, 0xE2),
+                                        Color32::from_rgb(0x1E, 0x5B, 0x32),
+                                    );
+                                }
+                                if entry.has_romfs {
+                                    mod_badge(
+                                        ui,
+                                        "RomFS",
+                                        Color32::from_rgb(0xDE, 0xE7, 0xF5),
+                                        Color32::from_rgb(0x1D, 0x45, 0x7A),
+                                    );
+                                }
+                                if entry.has_exefs {
+                                    mod_badge(
+                                        ui,
+                                        "Code",
+                                        Color32::from_rgb(0xF5, 0xDF, 0xE2),
+                                        Color32::from_rgb(0x88, 0x20, 0x2C),
+                                    );
+                                }
+                            });
+                            let mut meta_parts = Vec::new();
+                            if !entry.version.is_empty() {
+                                meta_parts.push(format!("v{}", entry.version));
+                            }
+                            if !entry.author.is_empty() {
+                                meta_parts.push(format!("by {}", entry.author));
+                            }
+                            if entry.file_count > 0 {
+                                meta_parts.push(format!("{} files", entry.file_count));
+                            }
+                            if entry.size_bytes > 0 {
+                                meta_parts.push(format_mod_size(entry.size_bytes));
+                            }
+                            if !meta_parts.is_empty() {
+                                ui.label(RichText::new(meta_parts.join(" · ")).small().color(MUTED_INK));
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if confirming_delete {
+                                if parchment_button(ui, "Confirm", vec2(66.0, 22.0), true).clicked() {
+                                    menus.mods.worker.pending_delete_id = None;
+                                    actions.push(Action::RemoveMod(entry.id.clone()));
+                                }
+                                if parchment_button(ui, "Keep", vec2(46.0, 22.0), false).clicked() {
+                                    menus.mods.worker.pending_delete_id = None;
+                                }
+                            } else {
+                                if parchment_button(ui, "X", vec2(26.0, 22.0), false)
+                                    .on_hover_text("Remove this mod")
+                                    .clicked()
+                                {
+                                    menus.mods.worker.pending_delete_id = Some(entry.id.clone());
+                                }
+                                if parchment_button(ui, "Dir", vec2(34.0, 22.0), false)
+                                    .on_hover_text("Open this mod's folder")
+                                    .clicked()
+                                {
+                                    actions.push(Action::OpenModEntryFolder(entry.id.clone()));
+                                }
+                                ui.add_enabled_ui(idx + 1 < count, |ui| {
+                                    if parchment_button(ui, "v", vec2(24.0, 22.0), false)
+                                        .on_hover_text("Lower priority")
+                                        .clicked()
+                                    {
+                                        actions.push(Action::MoveModPriority(entry.id.clone(), 1));
+                                    }
+                                });
+                                ui.add_enabled_ui(idx > 0, |ui| {
+                                    if parchment_button(ui, "^", vec2(24.0, 22.0), false)
+                                        .on_hover_text("Raise priority")
+                                        .clicked()
+                                    {
+                                        actions.push(Action::MoveModPriority(entry.id.clone(), -1));
+                                    }
+                                });
+                            }
+                        });
+                    });
+                });
+            ui.add_space(5.0);
+        }
+    }
+}
+
 fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: &mut Vec<Action>) {
     let kiu_mode = menus.kiu_mode;
     let col_w = label_col_width(ui);
@@ -966,6 +1497,16 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
         ui.add_space(12.0);
         plate(ui, "UPDATES");
         let cur_ver = crate::updater::current_version();
+        if crate::updater::is_managed_by_recomplauncher() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("v{cur_ver}")).strong().color(INK));
+                ui.label(
+                    RichText::new("— RecompLauncher keeps this app up to date.")
+                        .small()
+                        .color(MUTED_INK),
+                );
+            });
+        } else {
         let update_state = menus.update_state.clone();
         let busy = matches!(
             update_state,
@@ -1101,6 +1642,7 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                     },
                 );
             });
+        }
     }
 
     ui.add_space(12.0);

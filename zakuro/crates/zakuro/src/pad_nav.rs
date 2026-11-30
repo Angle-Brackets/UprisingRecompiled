@@ -678,6 +678,7 @@ mod tests {
             SettingsTab::AudioWindow,
             SettingsTab::Controls,
             SettingsTab::Controller,
+            SettingsTab::Mods,
             SettingsTab::System,
             SettingsTab::Graphics,
         ];
@@ -702,6 +703,7 @@ mod tests {
         // Backward cycle from Graphics wraps directly to System, then walks backwards.
         let expected_back = [
             SettingsTab::System,
+            SettingsTab::Mods,
             SettingsTab::Controller,
             SettingsTab::Controls,
             SettingsTab::AudioWindow,
