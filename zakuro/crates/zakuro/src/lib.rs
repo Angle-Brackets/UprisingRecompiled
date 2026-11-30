@@ -4732,6 +4732,7 @@ impl App {
 
     /// loads the running game's state from the slot chosen.
     fn load_state(&mut self) {
+        zakuro_core::services::shared_font::ensure_hd_sheets_registered();
         let slot = self.menus.slot;
         let Some(path) = self.state_path(slot) else { return };
         let Some(game) = &mut self.game else { return };

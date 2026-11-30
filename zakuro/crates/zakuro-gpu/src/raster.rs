@@ -7182,7 +7182,10 @@ fn picture_for(
     if crate::pack::recording() {
         crate::pack::record(data, texels, format, width, height);
     }
-    pack?.find(data, format, width, height, rows)
+    if let Some(material) = pack.and_then(|p| p.find(data, format, width, height, rows)) {
+        return Some(material);
+    }
+    crate::pack::find_builtin(data, format, width, height, rows)
 }
 
 /// a quick hash of a texture's bytes, to notice when they change. four

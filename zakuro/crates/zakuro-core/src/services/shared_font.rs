@@ -60,12 +60,31 @@ struct Glyph {
     advance: u8,
 }
 
+/// Vector font bytes retained so the GPU can lazily rasterize 4× HD (1024×1024)
+/// replacement font sheets on demand with sub-pixel alignment to the 1× BCFNT UVs.
+struct HdFontSource {
+    primary: Vec<u8>,
+    fallbacks: Vec<Vec<u8>>,
+}
+
 /// a font's glyphs in the order of their characters, the row its baseline
 /// is on, and how far its widest characters move the pen.
 struct Face {
     glyphs: Vec<Glyph>,
     baseline: u8,
     advance: u8,
+    hd_font: Option<std::sync::Arc<HdFontSource>>,
+}
+
+/// Ensures the 4× HD vector font sheet replacements are registered in `zakuro-gpu`
+/// (idempotent; useful when loading a savestate directly before `apt::get_shared_font`).
+pub fn ensure_hd_sheets_registered() {
+    static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    DONE.get_or_init(|| {
+        if let Some(face) = host_face() {
+            let _ = write(1, face);
+        }
+    });
 }
 
 /// builds the font block, laid out for being mapped at base.
@@ -164,6 +183,40 @@ fn write(base: u32, face: &Face) -> Vec<u8> {
     for (index, glyph) in glyphs.iter().enumerate() {
         let (sheet, cell) = (index as u32 / per_sheet, index as u32 % per_sheet);
         draw_glyph(&mut out[(sheet_at + sheet * sheet_size) as usize..][..sheet_size as usize], cell as u16, glyph);
+    }
+    // Register lazy 4× native-vector (1024×1024) HD font sheets with zakuro-gpu when
+    // building the real mapped font (`base != 0`). Only sheets actually drawn by the
+    // game are ever rasterized, giving crisp vector text at 1080p/1440p/4K with zero
+    // startup overhead and full compatibility with user texture packs.
+    if base != 0 {
+        if let Some(hd_font) = face.hd_font.as_ref() {
+            let mut scratch_rows = Vec::new();
+            for sheet in 0..sheets {
+                let sheet_slice = &out[(sheet_at + sheet * sheet_size) as usize..][..sheet_size as usize];
+                let Some(sheet_hash) = zakuro_gpu::pack::hash(
+                    zakuro_gpu::pack::Hashing::Bytes,
+                    sheet_slice,
+                    zakuro_gpu::texture::TextureFormat::A4,
+                    SHEET_WIDTH as u32,
+                    SHEET_HEIGHT as u32,
+                    &mut scratch_rows,
+                ) else {
+                    continue;
+                };
+                let first = (sheet * per_sheet) as usize;
+                let end = (first + per_sheet as usize).min(glyphs.len());
+                let entries: Vec<(u16, u16, i8)> = glyphs[first..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(cell, g)| (cell as u16, g.code, g.left))
+                    .collect();
+                let font_src = std::sync::Arc::clone(hd_font);
+                zakuro_gpu::pack::register_builtin(
+                    sheet_hash,
+                    std::sync::Arc::new(move || render_hd_sheet(&font_src, &entries)),
+                );
+            }
+        }
     }
 
     // CWDH, how wide each glyph is.
@@ -289,7 +342,7 @@ fn bitmap_face() -> Face {
             Glyph { code: 0x20 + index as u16, alpha, left: 0, width: CELL_WIDTH, advance: CHARACTER_WIDTH }
         })
         .collect();
-    Face { glyphs, baseline: CELL_HEIGHT - GLYPH_SCALE as u8, advance: CHARACTER_WIDTH }
+    Face { glyphs, baseline: CELL_HEIGHT - GLYPH_SCALE as u8, advance: CHARACTER_WIDTH, hd_font: None }
 }
 
 /// the characters the console's font has, near enough: JIS X 0208's, with
@@ -351,12 +404,13 @@ fn host_face() -> Option<&'static Face> {
     FACE.get_or_init(|| {
         let (path, data, fallbacks) = host_font()?;
         let fb_slices: Vec<&[u8]> = fallbacks.iter().map(Vec::as_slice).collect();
-        let face = rasterize_with_fallbacks(&data, &fb_slices)?;
+        let mut face = rasterize_with_fallbacks(&data, &fb_slices)?;
+        let glyph_count = face.glyphs.len();
+        let fb_count = fb_slices.len();
+        face.hd_font = Some(std::sync::Arc::new(HdFontSource { primary: data, fallbacks }));
         log::info!(
-            "the shared font's stand-in draws {} characters from {} (+{} fallback font(s))",
-            face.glyphs.len(),
+            "the shared font's stand-in draws {glyph_count} characters from {} (+{fb_count} fallback font(s), 4x HD vector sheets enabled)",
             path.display(),
-            fb_slices.len()
         );
         Some(face)
     })
@@ -491,7 +545,104 @@ fn rasterize_with_fallbacks(data: &[u8], fallbacks: &[&[u8]]) -> Option<Face> {
         EM
     };
     let advance = wide_ref.clamp(0.0, 255.0) as u8;
-    Some(Face { glyphs, baseline: HOST_BASELINE, advance })
+    Some(Face { glyphs, baseline: HOST_BASELINE, advance, hd_font: None })
+}
+
+/// Native 4× HD vector rasterizer for a single shared-font sheet (`1024×1024` RGBA8).
+/// Mirrors the exact cell layout, baseline, and per-glyph `left` bearing of the 1× `A4`
+/// sheet so guest 3DS UVs land on crisp 8-bit anti-aliased vector curves with 0 px shift.
+fn render_hd_sheet(
+    font_src: &HdFontSource,
+    entries: &[(u16, u16, i8)],
+) -> Result<(u32, u32, Vec<u8>), String> {
+    use ab_glyph::{point, Font, FontRef, PxScale};
+
+    const HD_SCALE: u32 = 4;
+    const HD_SHEET_W: u32 = SHEET_WIDTH as u32 * HD_SCALE;
+    const HD_SHEET_H: u32 = SHEET_HEIGHT as u32 * HD_SCALE;
+    const HD_CELL_W: i32 = CELL_WIDTH as i32 * HD_SCALE as i32;
+    const HD_CELL_H: i32 = CELL_HEIGHT as i32 * HD_SCALE as i32;
+    let em_hd = EM * HD_SCALE as f32;
+
+    let primary = FontRef::try_from_slice_and_index(&font_src.primary, 0)
+        .map_err(|e| format!("primary HD font: {e}"))?;
+    let primary_upem = primary.units_per_em().ok_or("primary HD font missing upem")?;
+    let primary_scale = PxScale::from(primary.height_unscaled() * (em_hd / primary_upem));
+
+    let mut fb_faces: Vec<(FontRef<'_>, PxScale)> = Vec::new();
+    if primary.glyph_id('进').0 == 0 {
+        for idx in 1..8u32 {
+            let Ok(sc) = FontRef::try_from_slice_and_index(&font_src.primary, idx) else { break };
+            if sc.glyph_id('进').0 != 0 {
+                if let Some(upem) = sc.units_per_em() {
+                    let s = PxScale::from(sc.height_unscaled() * (em_hd / upem));
+                    fb_faces.push((sc, s));
+                    break;
+                }
+            }
+        }
+    }
+    for bytes in &font_src.fallbacks {
+        if let Some(f) = open_font_for(bytes, Some('进')) {
+            if let Some(upem) = f.units_per_em() {
+                let s = PxScale::from(f.height_unscaled() * (em_hd / upem));
+                fb_faces.push((f, s));
+            }
+        }
+    }
+
+    let mut rgba = vec![0u8; (HD_SHEET_W * HD_SHEET_H * 4) as usize];
+    let baseline_hd = HOST_BASELINE as f32 * HD_SCALE as f32;
+
+    let draw_with_font = |font: &FontRef<'_>, scale: PxScale, ch: char, cell: u16, left_1x: i8, rgba: &mut [u8]| -> bool {
+        let id = font.glyph_id(ch);
+        if id.0 == 0 {
+            return false;
+        }
+        let cell_x_hd = (((cell % COLUMNS) * CELL_STRIDE_X + 1) as i32) * HD_SCALE as i32;
+        let cell_y_hd = (((cell / COLUMNS) * CELL_STRIDE_Y + 1) as i32) * HD_SCALE as i32;
+        let pen = point(-(left_1x as f32) * HD_SCALE as f32, baseline_hd);
+        if let Some(outline) = font.outline_glyph(id.with_scale_and_position(scale, pen)) {
+            let bounds = outline.px_bounds();
+            let min_x = bounds.min.x.floor() as i32;
+            let min_y = bounds.min.y.floor() as i32;
+            outline.draw(|x, y, coverage| {
+                let gx = min_x + x as i32;
+                let gy = min_y + y as i32;
+                if (0..HD_CELL_W).contains(&gx) && (0..HD_CELL_H).contains(&gy) {
+                    let dst_x = (cell_x_hd + gx) as usize;
+                    let dst_y = (cell_y_hd + gy) as usize;
+                    let a = (coverage * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let slot = &mut rgba[(dst_y * HD_SHEET_W as usize + dst_x) * 4 + 3];
+                    *slot = (*slot).max(a);
+                }
+            });
+        }
+        true
+    };
+
+    let draw_chain = |ch: char, cell: u16, left_1x: i8, rgba: &mut [u8]| -> bool {
+        if draw_with_font(&primary, primary_scale, ch, cell, left_1x, rgba) {
+            return true;
+        }
+        for &(ref f, s) in &fb_faces {
+            if draw_with_font(f, s, ch, cell, left_1x, rgba) {
+                return true;
+            }
+        }
+        false
+    };
+
+    for &(cell, code, left_1x) in entries {
+        let Some(ch) = char::from_u32(code as u32) else { continue };
+        if !draw_chain(ch, cell, left_1x, &mut rgba) {
+            if let Some(stand_in) = pua_stand_in(ch) {
+                let _ = draw_chain(stand_in, cell, left_1x, &mut rgba);
+            }
+        }
+    }
+
+    Ok((HD_SHEET_W, HD_SHEET_H, rgba))
 }
 
 /// a font the embedding frontend hands over (the Switch's own system font,
@@ -836,7 +987,7 @@ mod tests {
                 Glyph { code, alpha, left: -1, width: 20, advance: (code % 23) as u8 }
             })
             .collect();
-        Face { glyphs, baseline: 20, advance: 22 }
+        Face { glyphs, baseline: 20, advance: 22, hd_font: None }
     }
 
     /// walks the block the way a title's font loader does, check the status,
@@ -1050,5 +1201,46 @@ mod tests {
                 "descender '{ch}' should have >= 4 lit pixels below baseline {HOST_BASELINE}, got {descender_lit}"
             );
         }
+
+        // Verify 4× HD vector font sheet generation produces crisp 1024×1024 RGBA8 glyphs.
+        let hd_src = face.hd_font.as_ref().expect("host_face retains vector font source");
+        let per_sheet = (COLUMNS * ROWS) as usize;
+        let first_sheet_entries: Vec<(u16, u16, i8)> = face.glyphs[..per_sheet.min(face.glyphs.len())]
+            .iter()
+            .enumerate()
+            .map(|(cell, g)| (cell as u16, g.code, g.left))
+            .collect();
+        let (hd_w, hd_h, hd_rgba) = render_hd_sheet(hd_src, &first_sheet_entries).expect("HD sheet renders");
+        assert_eq!((hd_w, hd_h), (1024, 1024));
+        assert_eq!(hd_rgba.len(), 1024 * 1024 * 4);
+        let lit_hd = hd_rgba.chunks_exact(4).filter(|p| p[3] >= 128).count();
+        assert!(lit_hd > 5_000, "expected crisp 4× HD glyph pixels, got {lit_hd}");
+        // All RGB channels must stay 0 (matching A4 alpha-only texture format).
+        assert!(hd_rgba.chunks_exact(4).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0));
+
+        // Verify end-to-end built-in GPU texture replacement lookup matches the 1× A4 sheet bytes.
+        let sheet_start = align_up(FONT_OFFSET + 0x14 + 0x20 + 0x20, SHEET_ALIGN) as usize;
+        let sheet_len = (SHEET_WIDTH as usize * SHEET_HEIGHT as usize) / 2;
+        let mut rows = Vec::new();
+        let mat = zakuro_gpu::pack::find_builtin_for_test(
+            &font[sheet_start..sheet_start + sheet_len],
+            zakuro_gpu::texture::TextureFormat::A4,
+            SHEET_WIDTH as u32,
+            SHEET_HEIGHT as u32,
+            &mut rows,
+        )
+        .expect("sheet 0 must resolve to built-in 4× HD replacement Material");
+        let _ = mat.picture(4096);
+        let mut got = None;
+        for _ in 0..100 {
+            if let Some(pic) = mat.picture(4096) {
+                got = Some(pic);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let pic = got.expect("4× HD font sheet should finish rasterizing asynchronously");
+        assert_eq!((pic.width, pic.height), (1024, 1024));
+        assert!(pic.levels.len() >= 10, "expected full mipmap chain down to 1x1");
     }
 }

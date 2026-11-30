@@ -31,14 +31,19 @@ pub struct Pack {
     materials: HashMap<u64, Arc<Material>>,
 }
 
-/// one picture of a pack, read from disk once a texture it replaces is
-/// drawn with, and let go of once the GPU has it.
+/// Where a replacement [`Material`]'s pixels come from: either a PNG on disk
+/// from a user texture pack, or a lazy in-memory generator (e.g. 4× HD vector
+/// shared-font sheets).
+enum MaterialSource {
+    File { path: PathBuf, flipped: bool },
+    Generated(Arc<dyn Fn() -> Result<(u32, u32, Vec<u8>), String> + Send + Sync>),
+}
+
+/// one picture of a pack, read from disk (or generated lazily) once a texture
+/// it replaces is drawn with, and let go of once the GPU has it.
 pub struct Material {
     hash: u64,
-    path: PathBuf,
-    /// whether the rows are stored from the bottom up, so they get turned
-    /// over on reading.
-    flipped: bool,
+    source: MaterialSource,
     state: Mutex<State>,
 }
 
@@ -105,8 +110,10 @@ impl Pack {
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         entry.insert(Arc::new(Material {
                             hash,
-                            path: path.clone(),
-                            flipped: !config.upright,
+                            source: MaterialSource::File {
+                                path: path.clone(),
+                                flipped: !config.upright,
+                            },
                             state: Mutex::new(State::OnDisk),
                         }));
                     }
@@ -179,12 +186,24 @@ impl Material {
     }
 
     fn read(&self, kept: u32) {
-        let read = read_png(&self.path, self.flipped, kept);
+        let read = match &self.source {
+            MaterialSource::File { path, flipped } => read_png(path, *flipped, kept),
+            MaterialSource::Generated(generator) => {
+                generator().map(|(w, h, rgba)| build_picture(w, h, rgba, kept))
+            }
+        };
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *state = match (&*state, read) {
             (State::Broken, _) => return,
             (_, Err(error)) => {
-                log::warn!("could not read the texture pack's {}, {error}", self.path.display());
+                match &self.source {
+                    MaterialSource::File { path, .. } => {
+                        log::warn!("could not read the texture pack's {}, {error}", path.display());
+                    }
+                    MaterialSource::Generated(_) => {
+                        log::warn!("could not build HD replacement texture {:016X}, {error}", self.hash);
+                    }
+                }
                 State::Broken
             }
             (State::Reading { wanted: true }, Ok(picture)) => State::Read(Arc::new(picture)),
@@ -584,7 +603,7 @@ fn read_png(path: &Path, flipped: bool, kept: u32) -> Result<Picture, String> {
         png::ColorType::Indexed => return Err("its palette was not expanded".to_owned()),
     };
     let (w, h) = (width as usize, height as usize);
-    let mut texels = if channels == 4 && !flipped && info.line_size == w * 4 {
+    let texels = if channels == 4 && !flipped && info.line_size == w * 4 {
         buffer.truncate(w * h * 4);
         buffer
     } else {
@@ -601,6 +620,10 @@ fn read_png(path: &Path, flipped: bool, kept: u32) -> Result<Picture, String> {
         }
         texels
     };
+    Ok(build_picture(width, height, texels, kept))
+}
+
+fn build_picture(width: u32, height: u32, mut texels: Vec<u8>, kept: u32) -> Picture {
     let mut top = Level { offset: 0, width, height };
     while top.width > kept || top.height > kept {
         let smaller = halve(&mut texels, top);
@@ -612,7 +635,53 @@ fn read_png(path: &Path, flipped: bool, kept: u32) -> Result<Picture, String> {
     while let Some(&above) = levels.last().filter(|level| level.width > 1 || level.height > 1) {
         levels.push(halve(&mut texels, above));
     }
-    Ok(Picture { width: top.width, height: top.height, texels, levels })
+    Picture { width: top.width, height: top.height, texels, levels }
+}
+
+static BUILTIN_REPLACEMENTS: OnceLock<Mutex<HashMap<u64, Arc<Material>>>> = OnceLock::new();
+
+/// Registers a lazy in-memory HD replacement texture keyed by its `Hashing::Bytes` hash
+/// (used for 4× native-vector shared-font sheets). User texture packs still take priority.
+pub fn register_builtin(
+    hash: u64,
+    generator: Arc<dyn Fn() -> Result<(u32, u32, Vec<u8>), String> + Send + Sync>,
+) {
+    let map = BUILTIN_REPLACEMENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    guard.entry(hash).or_insert_with(|| {
+        Arc::new(Material {
+            hash,
+            source: MaterialSource::Generated(generator),
+            state: Mutex::new(State::OnDisk),
+        })
+    });
+}
+
+/// Looks up a built-in HD replacement (currently 256×256 `A4` shared-font sheets).
+pub(crate) fn find_builtin(
+    data: &[u8],
+    format: TextureFormat,
+    width: u32,
+    height: u32,
+    rows: &mut Vec<u8>,
+) -> Option<Arc<Material>> {
+    if format != TextureFormat::A4 || width != 256 || height != 256 {
+        return None;
+    }
+    let map = BUILTIN_REPLACEMENTS.get()?;
+    let h = hash(Hashing::Bytes, data, format, width, height, rows)?;
+    map.lock().unwrap_or_else(|p| p.into_inner()).get(&h).cloned()
+}
+
+/// Public lookup helper for cross-crate unit tests verifying built-in HD replacements.
+pub fn find_builtin_for_test(
+    data: &[u8],
+    format: TextureFormat,
+    width: u32,
+    height: u32,
+    rows: &mut Vec<u8>,
+) -> Option<Arc<Material>> {
+    find_builtin(data, format, width, height, rows)
 }
 
 /// adds the level half the size of above to texels, each of its texels the
@@ -866,7 +935,10 @@ mod tests {
         let mut hashes: Vec<u64> = pack.materials.keys().copied().collect();
         hashes.sort();
         assert_eq!(hashes, vec![0xAA, 0xCC, 0xEE]);
-        assert!(pack.materials[&0xAA].path.ends_with("UI/PAL/tex1_8x8_00000000000000AA_13.png"));
+        assert!(matches!(
+            &pack.materials[&0xAA].source,
+            MaterialSource::File { path, .. } if path.ends_with("UI/PAL/tex1_8x8_00000000000000AA_13.png")
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(Pack::open(&dir).is_none());
     }
@@ -885,7 +957,7 @@ mod tests {
         std::os::unix::fs::symlink(&dir, inner.join("UI/up")).unwrap();
         let pack = Pack::open(&dir).unwrap();
         assert_eq!(pack.hashing, Hashing::Bytes);
-        assert!(pack.materials[&0xAA].flipped);
+        assert!(matches!(pack.materials[&0xAA].source, MaterialSource::File { flipped: true, .. }));
         assert_eq!(pack.materials.len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -899,7 +971,13 @@ mod tests {
         let format = TextureFormat::Rgba8;
         let bytes = hash(Hashing::Bytes, &data, format, 8, 8, &mut rows).unwrap();
         let laid_out = hash(Hashing::Rows, &data, format, 8, 8, &mut rows).unwrap();
-        let material = |hash| Arc::new(Material { hash, path: PathBuf::new(), flipped: false, state: Mutex::new(State::OnDisk) });
+        let material = |hash| {
+            Arc::new(Material {
+                hash,
+                source: MaterialSource::File { path: PathBuf::new(), flipped: false },
+                state: Mutex::new(State::OnDisk),
+            })
+        };
         for hashing in [Hashing::Bytes, Hashing::Rows] {
             for named in [bytes, laid_out] {
                 let pack = Pack { hashing, materials: HashMap::from([(named, material(named))]) };
@@ -914,7 +992,11 @@ mod tests {
     fn a_picture_let_go_of_while_read_is_not_kept() {
         let path = std::env::temp_dir().join(format!("zakuro-material-{}.png", std::process::id()));
         write_png(&path, 1, 1, &[1, 2, 3, 255]);
-        let material = Material { hash: 1, path: path.clone(), flipped: false, state: Mutex::new(State::Reading { wanted: true }) };
+        let material = Material {
+            hash: 1,
+            source: MaterialSource::File { path: path.clone(), flipped: false },
+            state: Mutex::new(State::Reading { wanted: true }),
+        };
         material.release();
         material.read(4096);
         assert!(matches!(*material.state.lock().unwrap(), State::OnDisk));
