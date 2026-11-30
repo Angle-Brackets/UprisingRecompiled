@@ -218,6 +218,10 @@ pub struct FsState {
     /// reusable scratch buffer for RomFS / host file reads to avoid
     /// allocating and zeroing a fresh multi-MiB Vec on every File::Read.
     pub read_buf: Vec<u8>,
+    /// recent RomFS-relative byte offsets read by the guest (drained by the host
+    /// to detect chapter/stage loads for rich presence with zero runtime overhead).
+    #[serde(skip)]
+    pub romfs_read_offsets: Vec<u64>,
 }
 
 impl Default for FsState {
@@ -233,11 +237,16 @@ impl Default for FsState {
             busy_until: [0; 2],
             priority: 0,
             read_buf: Vec::new(),
+            romfs_read_offsets: Vec::new(),
         }
     }
 }
 
 impl FsState {
+    /// Drains RomFS-relative byte offsets read since the last frame.
+    pub fn take_romfs_read_offsets(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.romfs_read_offsets)
+    }
     fn add_archive(&mut self, archive: OpenArchive) -> u64 {
         self.next_archive += 1;
         let handle = self.next_archive;
@@ -1236,9 +1245,18 @@ fn read_delay(length: u32) -> u64 {
 }
 
 fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u32) -> u32 {
-    let Some(backing) = system.services.fs.files.get(&file_id).map(|f| f.backing.clone()) else {
+    let Some((backing, is_romfs)) = system
+        .services
+        .fs
+        .files
+        .get(&file_id)
+        .map(|f| (f.backing.clone(), f.path == "romfs:/" || f.path == "patch:/"))
+    else {
         return 0;
     };
+    if is_romfs && system.services.fs.romfs_read_offsets.len() < 64 {
+        system.services.fs.romfs_read_offsets.push(offset);
+    }
 
     const MAX_KEPT_READ_BUF: usize = 4 * 1024 * 1024;
     let take_buf = |system: &mut System, len: usize| -> Vec<u8> {

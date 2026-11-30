@@ -416,7 +416,7 @@ fn tab_audio_window(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Acti
             row(ui, "Recapture mouse", "Restore active mouse-aim mode when returning focus to the game window.", |ui| {
                 ui.checkbox(&mut settings.recapture_mouse, "")
             });
-            row(ui, "Discord status", "Show whether you're in menus, flying, or on foot on your Discord profile.", |ui| {
+            row(ui, "Discord status", "Show your live chapter, battle phase (Air / Land / Vehicle), or menu activity on Discord.", |ui| {
                 ui.checkbox(&mut settings.discord_presence, "")
             });
             row(ui, "Show frame rate", "Display the live FPS counter in the top-left corner.", |ui| {

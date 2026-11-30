@@ -527,6 +527,10 @@ struct Running {
     is_kiu: bool,
     /// shared KIU 16:9 merged-hub & pause state machine.
     kiu: kiu_common::KiuUiState,
+    /// RomFS byte-range index for live KIU chapter/multiplayer detection (Discord Rich Presence).
+    chapter_index: discord::RomChapterIndex,
+    /// Most recently loaded KIU chapter or multiplayer stage (cleared when returning to menus).
+    detected_stage: Option<discord::DetectedStage>,
     /// one-shot trigger to toggle classic LargeTop vs merged 16:9 hub (F2 / R3).
     toggle_bottom_pressed: bool,
     /// when the game started, in seconds since 1970, for Discord.
@@ -539,6 +543,15 @@ impl Running {
             .title
             .as_ref()
             .is_some_and(|title| title.program_id() == kiu_common::KIU_USA_PROGRAM_ID);
+        let chapter_index = if is_kiu {
+            system
+                .title
+                .as_ref()
+                .map(discord::RomChapterIndex::from_title)
+                .unwrap_or_default()
+        } else {
+            discord::RomChapterIndex::default()
+        };
         Running {
             system,
             path,
@@ -554,6 +567,8 @@ impl Running {
             game_mode: 0,
             is_kiu,
             kiu: kiu_common::KiuUiState::new(),
+            chapter_index,
+            detected_stage: None,
             toggle_bottom_pressed: false,
             started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs()),
         }
@@ -4012,13 +4027,29 @@ impl App {
             self.menus.message = Some("The room closed, or the connection to it was lost.".into());
         }
         self.download_play();
-        let activity = self.game.as_ref().filter(|_| self.settings.discord_presence).map(|game| discord::Activity {
-            doing: match (game.out_of_play <= IN_PLAY_QUIET, game.flying) {
-                (false, _) => discord::Doing::Menus,
-                (true, false) => discord::Doing::OnFoot,
-                (true, true) => discord::Doing::Flying,
-            },
-            since: game.started,
+        let activity = self.game.as_ref().filter(|_| self.settings.discord_presence).map(|game| {
+            if game.is_kiu {
+                discord::build_kiu_activity(
+                    game.kiu.on_title,
+                    game.kiu.layout,
+                    game.out_of_play <= IN_PLAY_QUIET,
+                    self.paused || self.menus.menu_open || self.menus.settings_open || self.menus.options_open,
+                    game.game_mode,
+                    game.detected_stage,
+                    self.room.is_some(),
+                    game.started,
+                )
+            } else {
+                discord::Activity {
+                    details: if game.name.is_empty() {
+                        "In Game".to_owned()
+                    } else {
+                        format!("Playing {}", game.name)
+                    },
+                    state: self.room.as_ref().map(|_| "Online Room".to_owned()),
+                    since: game.started,
+                }
+            }
         });
         self.presence.show(activity);
 
@@ -4295,6 +4326,22 @@ impl App {
                 game.game_mode = said;
             } else if game.out_of_play > IN_PLAY_QUIET || kiu_paused {
                 game.game_mode = 0;
+            }
+            if kiu_pre.is_some() {
+                let offsets = game.system.services.fs.take_romfs_read_offsets();
+                if let Some(stage) = game.chapter_index.detect_from_offsets(&offsets) {
+                    game.detected_stage = Some(stage);
+                } else if game.kiu.on_title
+                    || matches!(
+                        game.kiu.layout,
+                        zakuro_gpu::ScreenLayout::FileSelect
+                            | zakuro_gpu::ScreenLayout::ModeSelect
+                            | zakuro_gpu::ScreenLayout::SoloHub
+                            | zakuro_gpu::ScreenLayout::ChapterSelect
+                    )
+                {
+                    game.detected_stage = None;
+                }
             }
             if kiu_pre.is_none() {
                 let in_play = game.out_of_play <= IN_PLAY_QUIET;
