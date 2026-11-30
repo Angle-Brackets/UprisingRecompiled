@@ -1467,7 +1467,7 @@ mod tests {
     #[ignore = "requires local KIU ROM to verify runtime 256x256 ROM icon composition"]
     fn compose_kiu_rom_icon_from_real_rom() {
         let rom_path = std::env::var("KIU_VERIFY_ROM").expect("set KIU_VERIFY_ROM");
-        let title = Title::load(Path::new(&rom_path)).expect("load KIU ROM");
+        let title = Title::load(std::path::Path::new(&rom_path)).expect("load KIU ROM");
         let started = std::time::Instant::now();
         let (rgba, w, h) = compose_kiu_rom_icon_from_title(&title).expect("compose KIU ROM icon");
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;

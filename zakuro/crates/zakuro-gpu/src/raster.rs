@@ -5512,14 +5512,13 @@ fn may_be_top_battle_hud_draw(registers: &[u32], vertex_count: usize) -> bool {
     if is_subtitle(registers) {
         return false;
     }
-    let fog_mode = registers[REG_FOG_MODE] & 7;
-    if fog_mode != 0 {
+    if (registers[crate::lighting::REG_ENABLE] & 1) != 0 {
         return false;
     }
-    if registers[REG_LIGHTING_ENABLE] & 1 != 0 {
+    if (registers[crate::fog::REG_MODE] & 7) == 5 {
         return false;
     }
-    if registers[REG_GS_MODE] & 0xF != 0 {
+    if (registers[REG_GEOSTAGE_CONFIG] & 0x3) == 2 {
         return false;
     }
     true
@@ -13507,7 +13506,7 @@ mod tests {
     /// and expand horizontally if a long power name overhangs the quad's right UV.
     #[test]
     fn mirror_power_label_preserves_descenders_and_expands_overflowing_name() {
-        let _guard = crate::hud::HudTestGuard::lock();
+        let _prev_mode = power_label_mode();
         set_power_label_mode(PowerLabelMode::Bottom);
         let mut registers = target_registers();
         sized(&mut registers, 240, 320);

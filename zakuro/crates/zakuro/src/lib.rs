@@ -3010,12 +3010,11 @@ impl App {
         }
     }
 
-    /// whether an overlay menu/settings/HUD-editor page is currently blocking gameplay input.
+    /// whether an overlay menu/settings page is currently blocking gameplay input.
     fn menus_blocking_game(&self) -> bool {
         self.menus.menu_open
             || self.menus.settings_open
             || self.menus.options_open
-            || self.menus.hud_editor_open
     }
 
     /// Engages mouse/trackpad aim on-demand when in KIU battle (e.g. a Steam Deck or

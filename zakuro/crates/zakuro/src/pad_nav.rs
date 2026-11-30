@@ -1049,8 +1049,8 @@ mod tests {
         }
         assert!(ctx.memory(|m| m.focused()).is_some());
 
-        // Walk Tab past the 6 tab buttons onto the first Graphics ComboBox ("Backend").
-        for _ in 0..6 {
+        // Walk Tab past the Settings tab buttons onto the first Graphics ComboBox ("Backend").
+        for _ in 0..SettingsTab::ALL.len() {
             focus_state.queue_events(key_tap_events(Key::Tab, Modifiers::NONE));
             step(&mut menus, &mut settings, &mut focus_state);
         }
@@ -1105,7 +1105,7 @@ mod tests {
             popup_open: false,
             rebinding_pad: false,
             rebinding_key: false,
-            current_tab: SettingsTab::Hud,
+            current_tab: SettingsTab::Graphics,
         };
         let out = nav.update(PadNavInput { next_tab: true, ..Default::default() }, ctx, Instant::now());
         assert!(
