@@ -3319,20 +3319,36 @@ impl App {
                 }
                 #[cfg(target_os = "linux")]
                 {
-                    if let Some(exclusive) = Self::best_exclusive_mode(window) {
+                    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+                    let is_wayland = matches!(
+                        window.display_handle().map(|d| d.as_raw()),
+                        Ok(RawDisplayHandle::Wayland(_))
+                    );
+                    let monitor = window.current_monitor().or_else(|| window.primary_monitor());
+                    if is_wayland {
+                        // Wayland has no exclusive RandR mode switch (`Fullscreen::Exclusive` is a
+                        // no-op in winit's Wayland backend); `xdg_toplevel::set_fullscreen`
+                        // (`Fullscreen::Borderless`) is native Wayland fullscreen with direct scanout.
+                        window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                    } else if let Some(exclusive) = Self::best_exclusive_mode(window) {
                         window.set_fullscreen(Some(Fullscreen::Exclusive(exclusive)));
+                        if window.fullscreen().is_none() {
+                            window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                        }
                     } else {
-                        let monitor = window.current_monitor().or_else(|| window.primary_monitor());
                         window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
                     }
                 }
                 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 {
                     window.set_decorations(false);
+                    let monitor = window.current_monitor().or_else(|| window.primary_monitor());
                     if let Some(exclusive) = Self::best_exclusive_mode(window) {
                         window.set_fullscreen(Some(Fullscreen::Exclusive(exclusive)));
+                        if window.fullscreen().is_none() {
+                            window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                        }
                     } else {
-                        let monitor = window.current_monitor().or_else(|| window.primary_monitor());
                         window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
                     }
                 }
