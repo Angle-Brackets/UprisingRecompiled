@@ -321,7 +321,12 @@ jobs:
             -e HOST_GID="$(id -g)" \
             rust:1.95-bullseye \
             bash -euo pipefail -c '
-              apt-get update
+              cat > /etc/apt/sources.list <<EOF
+deb http://archive.debian.org/debian bullseye main
+deb http://archive.debian.org/debian-security bullseye-security main
+deb http://archive.debian.org/debian bullseye-updates main
+EOF
+              apt-get -o Acquire::Check-Valid-Until=false update
               apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libclang-dev binutils
               ./scripts/pc/build-pc.sh
               chown -R "$HOST_UID:$HOST_GID" target build/pc /usr/local/cargo/registry /usr/local/cargo/git || true
