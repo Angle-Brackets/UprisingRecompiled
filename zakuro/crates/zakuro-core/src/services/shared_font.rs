@@ -478,14 +478,14 @@ fn glyph_horizontal_span(min_x: f32, max_x: f32) -> (i8, u8) {
 fn rasterize_with_fallbacks(data: &[u8], fallbacks: &[&[u8]]) -> Option<Face> {
     use ab_glyph::{point, Font, FontRef, PxScale};
 
-    let font = FontRef::try_from_slice_and_index(data, 0).ok()?;
+    let font = open_font_for(data, Some('\u{3042}'))?;
     let per_unit = EM / font.units_per_em()?;
     let scale = PxScale::from(font.height_unscaled() * per_unit);
     let mut fb_faces: Vec<(FontRef<'_>, f32, PxScale)> = Vec::new();
     // If the primary file itself is a multi-face TTC (e.g. NotoSansCJK), also
-    // check whether a later subfont carries Simplified Chinese ('进') that index 0 lacks.
+    // check whether another subfont carries Simplified Chinese ('进') that the primary face lacks.
     if font.glyph_id('进').0 == 0 {
-        for idx in 1..8u32 {
+        for idx in 0..8u32 {
             let Ok(sc) = FontRef::try_from_slice_and_index(data, idx) else { break };
             if sc.glyph_id('进').0 != 0 {
                 if let Some(upem) = sc.units_per_em() {
@@ -591,14 +591,14 @@ fn render_hd_sheet(
     const HD_CELL_H: i32 = CELL_HEIGHT as i32 * HD_SCALE as i32;
     let em_hd = EM * HD_SCALE as f32;
 
-    let primary = FontRef::try_from_slice_and_index(&font_src.primary, 0)
-        .map_err(|e| format!("primary HD font: {e}"))?;
+    let primary = open_font_for(&font_src.primary, Some('\u{3042}'))
+        .ok_or_else(|| "primary HD font could not be parsed".to_owned())?;
     let primary_upem = primary.units_per_em().ok_or("primary HD font missing upem")?;
     let primary_scale = PxScale::from(primary.height_unscaled() * (em_hd / primary_upem));
 
     let mut fb_faces: Vec<(FontRef<'_>, PxScale)> = Vec::new();
     if primary.glyph_id('进').0 == 0 {
-        for idx in 1..8u32 {
+        for idx in 0..8u32 {
             let Ok(sc) = FontRef::try_from_slice_and_index(&font_src.primary, idx) else { break };
             if sc.glyph_id('进').0 != 0 {
                 if let Some(upem) = sc.units_per_em() {
@@ -739,7 +739,8 @@ fn host_font() -> Option<(std::path::PathBuf, Vec<u8>, Vec<Vec<u8>>)> {
     }
     let system_files = font_candidates().into_iter().find_map(|path| {
         let data = std::fs::read(&path).ok()?;
-        if !usable(&data) {
+        let has_kana = usable(&data);
+        if !has_kana && !(cfg!(target_os = "android") && usable_latin(&data)) {
             return None;
         }
         let mut fallbacks = Vec::new();
@@ -762,10 +763,28 @@ fn host_font() -> Option<(std::path::PathBuf, Vec<u8>, Vec<Vec<u8>>)> {
     })
 }
 
-/// whether a font file is one the stand-in can use standalone (has kana).
+/// System font paths searched on Android for the Japanese/CJK-capable vector font.
+#[cfg(any(target_os = "android", test))]
+const ANDROID_FONT_CANDIDATES: &[&str] = &[
+    "/system/fonts/NotoSansCJK-Medium.ttc",
+    "/system/fonts/NotoSansCJK-Regular.ttc",
+    "/system/fonts/NotoSansCJK-Bold.ttc",
+    "/system/fonts/NotoSerifCJK-Regular.ttc",
+    "/system/fonts/DroidSansFallback.ttf",
+];
+
+/// Latin fallback system fonts on Android when a stripped ROM omits `NotoSansCJK`.
+#[cfg(target_os = "android")]
+const ANDROID_LATIN_FALLBACKS: &[&str] = &[
+    "/system/fonts/RobotoStatic-Regular.ttf",
+    "/system/fonts/Roboto-Regular.ttf",
+    "/system/fonts/SourceSansPro-Regular.ttf",
+];
+
+/// whether a font file is one the stand-in can use standalone (has kana in any TTC face).
 fn usable(data: &[u8]) -> bool {
-    use ab_glyph::{Font, FontRef};
-    FontRef::try_from_slice_and_index(data, 0).is_ok_and(|font| font.glyph_id('\u{3042}').0 != 0)
+    use ab_glyph::Font;
+    open_font_for(data, Some('\u{3042}')).is_some_and(|font| font.glyph_id('\u{3042}').0 != 0)
 }
 
 /// whether a font file (any face in a TTC) covers Simplified Chinese glyphs.
@@ -817,9 +836,25 @@ fn cjk_fallback_candidates() -> Vec<std::path::PathBuf> {
     .collect()
 }
 
+/// where Android stores system fonts (AOSP `/system/fonts/`).
+#[cfg(target_os = "android")]
+fn font_candidates() -> Vec<std::path::PathBuf> {
+    ANDROID_FONT_CANDIDATES
+        .iter()
+        .chain(ANDROID_LATIN_FALLBACKS.iter())
+        .map(std::path::PathBuf::from)
+        .collect()
+}
+
+/// where Android keeps Simplified Chinese fallback fonts.
+#[cfg(target_os = "android")]
+fn cjk_fallback_candidates() -> Vec<std::path::PathBuf> {
+    ANDROID_FONT_CANDIDATES.iter().map(std::path::PathBuf::from).collect()
+}
+
 /// where Linux distributions put Noto's fonts for Japanese, the medium
 /// weight nearest the console's, or else the font fontconfig picks.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 fn font_candidates() -> Vec<std::path::PathBuf> {
     let folders = ["/usr/share/fonts/noto-cjk", "/usr/share/fonts/opentype/noto", "/usr/share/fonts/google-noto-cjk", "/usr/share/fonts/noto"];
     let mut paths: Vec<std::path::PathBuf> = ["NotoSansCJK-Medium.ttc", "NotoSansCJK-Regular.ttc", "NotoSansCJK-Bold.ttc"]
@@ -836,7 +871,7 @@ fn font_candidates() -> Vec<std::path::PathBuf> {
 }
 
 /// where Linux distributions keep Simplified Chinese fallback fonts.
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "horizon")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "horizon")))]
 fn cjk_fallback_candidates() -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
     let matched = std::process::Command::new("fc-match").args(["--format=%{file}", ":lang=zh-cn"]).output();
@@ -1278,5 +1313,11 @@ mod tests {
             assert_eq!((pic.width, pic.height), (1024, 1024));
             assert!(pic.levels.len() >= 10, "expected full mipmap chain down to 1x1");
         }
+    }
+
+    #[test]
+    fn android_system_font_candidates_include_aosp_cjk() {
+        assert!(ANDROID_FONT_CANDIDATES.contains(&"/system/fonts/NotoSansCJK-Regular.ttc"));
+        assert!(ANDROID_FONT_CANDIDATES.contains(&"/system/fonts/NotoSerifCJK-Regular.ttc"));
     }
 }
