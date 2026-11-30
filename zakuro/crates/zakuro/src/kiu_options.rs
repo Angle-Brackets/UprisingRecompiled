@@ -313,6 +313,18 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                     })
                     .response
             });
+            row(ui, "HUD scale", "Scales health bar, score, powers, and pickup cards in battle (50%-150%).", |ui| {
+                ui.add(
+                    egui::Slider::new(&mut settings.hud_scale, 0.5..=1.5)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                )
+            });
+            row(ui, "Reticle scale", "Scales targeting reticle size in battle (50%-150%).", |ui| {
+                ui.add(
+                    egui::Slider::new(&mut settings.reticle_scale, 0.5..=1.5)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                )
+            });
             row(ui, "Screen layout", "How the dual screens are arranged. Press F9 while playing to cycle, F10 to swap.", |ui| {
                 egui::ComboBox::from_id_salt("kiu_screens")
                     .width(cw)
@@ -504,6 +516,9 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                     r1.union(r2)
                 })
                 .inner
+            });
+            row(ui, "Expanded vertical look (Land)", "Allow looking +10 deg higher and lower on foot (vs original 3DS stylus box limits).", |ui| {
+                ui.checkbox(&mut settings.expand_land_pitch, "")
             });
         });
 
@@ -779,6 +794,9 @@ fn tab_controller(
             });
             row(ui, "Gyro aiming", "Enable motion / IR aiming on DualSense, DualShock 4, Switch Pro, Joy-Con, Wii Remote, and Steam Deck.", |ui| {
                 ui.checkbox(&mut settings.pad_gyro, "")
+            });
+            row(ui, "Expanded vertical look (Land)", "Allow looking +10 deg higher and lower on foot (vs original 3DS stylus box limits).", |ui| {
+                ui.checkbox(&mut settings.expand_land_pitch, "")
             });
             row(ui, "Gyro sensitivity", "Motion-aim sensitivity multiplier.", |ui| {
                 ui.add_enabled(

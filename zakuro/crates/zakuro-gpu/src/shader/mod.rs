@@ -415,6 +415,12 @@ impl ShaderState {
     fn reset(&mut self) {
         self.output = [ZERO; OUTPUT_REGISTERS];
         self.temp = [TEMP_START; TEMP_REGISTERS];
+        self.restart();
+    }
+
+    /// Resets per-invocation control flow state while preserving temporaries and
+    /// outputs across invocations (used by fixed-primitive geometry strips).
+    fn restart(&mut self) {
         self.address = [0; 3];
         self.condition = [false; 2];
         self.blocks.clear();
@@ -657,6 +663,46 @@ impl Program {
             }
         }
         reached
+    }
+
+    /// Whether this geometry program reads boolean uniform `b15` (non-first
+    /// invocation flag in fixed-primitive strip mode) or completes a primitive
+    /// before populating all three emitter vertex slots across invocations.
+    pub(crate) fn carries_across_invocations(&self, entry: u32) -> bool {
+        let reached = self.reached(entry);
+        for (op, &is_reached) in self.ops.iter().zip(&reached) {
+            if !is_reached {
+                continue;
+            }
+            if matches!(op.opcode, OpCode::IfU | OpCode::JmpU | OpCode::CallU)
+                && op.instruction.bool_index() == 15
+            {
+                return true;
+            }
+        }
+        let mut emitted_slots = 0u8;
+        let mut completing = false;
+        let mut cur_slot = 0usize;
+        for op in self.ops.iter().skip(entry as usize) {
+            match op.opcode {
+                OpCode::End => break,
+                OpCode::SetEmit => {
+                    cur_slot = op.instruction.emit_vertex().min(2);
+                    completing = op.instruction.emit_primitive();
+                }
+                OpCode::Emit => {
+                    emitted_slots |= 1 << cur_slot;
+                    if completing && emitted_slots != 0b111 {
+                        return true;
+                    }
+                    if emitted_slots == 0b111 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 }
 
@@ -938,8 +984,31 @@ pub fn run_geometry(unit: &ShaderUnit, state: &mut ShaderState, emitter: &mut Em
     }
 }
 
-fn execute(unit: &ShaderUnit, program: &Program, state: &mut ShaderState, mut emitter: Option<&mut Emitter>) {
+/// Runs a fixed-primitive geometry shader's next invocation in a draw, keeping
+/// temporaries, outputs, and emitted vertices across invocations so strips can
+/// join vertices left by earlier primitives.
+pub fn continue_geometry(unit: &ShaderUnit, state: &mut ShaderState, emitter: &mut Emitter) {
+    state.restart();
+    match &unit.decoded {
+        Some(program) => execute_kept(unit, program, state, Some(emitter)),
+        None => execute_kept(unit, &Program::decode(unit), state, Some(emitter)),
+    }
+}
+
+/// Whether `unit` carries temporaries/outputs/vertices across invocations.
+pub(crate) fn fixed_carries_across_invocations(unit: &ShaderUnit) -> bool {
+    match &unit.decoded {
+        Some(program) => program.carries_across_invocations(unit.entry_point),
+        None => Program::decode(unit).carries_across_invocations(unit.entry_point),
+    }
+}
+
+fn execute(unit: &ShaderUnit, program: &Program, state: &mut ShaderState, emitter: Option<&mut Emitter>) {
     state.reset();
+    execute_kept(unit, program, state, emitter);
+}
+
+fn execute_kept(unit: &ShaderUnit, program: &Program, state: &mut ShaderState, mut emitter: Option<&mut Emitter>) {
     // debugging aid, RUST_LOG=zakuro_gpu::shader::nan=trace reports the
     // first instruction of each run whose result is NaN, with its operands.
     let trace_nan = log::log_enabled!(target: "zakuro_gpu::shader::nan", log::Level::Trace);
@@ -2117,5 +2186,67 @@ mod tests {
                 assert_eq!(got[vertex][..2], want[vertex][..2]);
             }
         }
+    }
+
+    #[test]
+    fn fixed_geometry_strip_carries_emitter_and_b15_across_invocations() {
+        let mov = |dest: u32, source: u32| (0x13 << 26) | (dest << 21) | (source << 12);
+        let setemit = |slot: u32, primitive: bool| (0x2B << 26) | (slot << 24) | ((primitive as u32) << 23);
+        let emit = 0x2A << 26;
+        let ifu_b15 = |else_pc: u32, else_count: u32| (0x27 << 26) | (15 << 22) | (else_pc << 10) | else_count;
+        // Normal independent shader does NOT carry across invocations.
+        let regular_prog = [
+            setemit(0, false),
+            mov(0, 0x24),
+            emit,
+            setemit(1, false),
+            mov(0, 0x25),
+            emit,
+            setemit(2, true),
+            mov(0, 0x26),
+            emit,
+            0x22 << 26,
+        ];
+        let regular = unit_with(&regular_prog, &[IDENTITY]);
+        assert!(!fixed_carries_across_invocations(&regular));
+
+        // Strip shader (bow trail pattern): emits slot 2 (completing if b15), then slots 0 and 1.
+        let strip_prog = [
+            ifu_b15(4, 0),
+            setemit(2, true),
+            mov(0, 0x24),
+            emit,
+            setemit(0, false),
+            mov(0, 0x24),
+            emit,
+            setemit(1, false),
+            mov(0, 0x25),
+            emit,
+            0x22 << 26,
+        ];
+        let mut strip = unit_with(&strip_prog, &[IDENTITY]);
+        strip.prepare();
+        assert!(fixed_carries_across_invocations(&strip));
+
+        strip.bool_uniforms &= !(1 << 15);
+        let mut state = ShaderState::new();
+        let mut emitter = Emitter::default();
+
+        // Invocation 0: populates slots 0 and 1 (b15 = 0 -> skips completing slot 2).
+        strip.float_uniforms[4] = [1.0, 0.0, 0.0, 1.0];
+        strip.float_uniforms[5] = [1.0, 1.0, 0.0, 1.0];
+        continue_geometry(&strip, &mut state, &mut emitter);
+        strip.bool_uniforms |= 1 << 15;
+        assert_eq!(emitter.triangles.len(), 0);
+
+        // Invocation 1: completes triangle using slots 0 & 1 from invocation 0 + new c4 in slot 2!
+        strip.float_uniforms[4] = [2.0, 0.0, 0.0, 1.0];
+        strip.float_uniforms[5] = [2.0, 1.0, 0.0, 1.0];
+        continue_geometry(&strip, &mut state, &mut emitter);
+        assert_eq!(emitter.triangles.len(), 1);
+        let [v0, v1, v2] = emitter.triangles[0];
+        assert_eq!(v0[0], [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(v1[0], [1.0, 1.0, 0.0, 1.0]);
+        assert_eq!(v2[0], [2.0, 0.0, 0.0, 1.0]);
     }
 }

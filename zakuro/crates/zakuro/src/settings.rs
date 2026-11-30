@@ -214,17 +214,19 @@ impl Filter {
 #[serde(rename_all = "snake_case")]
 pub enum TopShape {
     Console,
+    Wide16x10,
     #[default]
     Wide16x9,
     Wide21x9,
 }
 
 impl TopShape {
-    pub const ALL: [TopShape; 3] = [TopShape::Console, TopShape::Wide16x9, TopShape::Wide21x9];
+    pub const ALL: [TopShape; 4] = [TopShape::Console, TopShape::Wide16x10, TopShape::Wide16x9, TopShape::Wide21x9];
 
     pub fn name(self) -> &'static str {
         match self {
             TopShape::Console => "5:3 (Original 3DS)",
+            TopShape::Wide16x10 => "16:10 (Steam Deck / Widescreen)",
             TopShape::Wide16x9 => "16:9 Widescreen",
             TopShape::Wide21x9 => "21:9 Ultrawide",
         }
@@ -234,6 +236,7 @@ impl TopShape {
     pub fn width(self) -> f32 {
         match self {
             TopShape::Console => 400.0,
+            TopShape::Wide16x10 => 240.0 * 16.0 / 10.0,
             TopShape::Wide16x9 => 240.0 * 16.0 / 9.0,
             TopShape::Wide21x9 => 560.0,
         }
@@ -868,6 +871,12 @@ pub struct Settings {
     /// how wide the top screen shows.
     #[serde(deserialize_with = "or_default")]
     pub top_shape: TopShape,
+    /// Battle HUD scale factor (`0.50..=1.50`).
+    #[serde(default = "default_unit_scale")]
+    pub hud_scale: f32,
+    /// Battle reticle scale factor (`0.50..=1.50`).
+    #[serde(default = "default_unit_scale")]
+    pub reticle_scale: f32,
     /// One-time migration flag so existing v0.2.x installs upgrade from 5:3 to 16:9 Widescreen
     /// default while preserving any subsequent manual choice of 5:3.
     #[serde(default)]
@@ -904,6 +913,9 @@ pub struct Settings {
     pub invert_land_aim_x: bool,
     #[serde(default)]
     pub invert_land_aim_y: bool,
+    /// Expand ground-battle vertical look limits by +10 deg each way (`-25..+22` deg).
+    #[serde(default = "default_true")]
+    pub expand_land_pitch: bool,
     /// the game stops while another window has the focus.
     pub pause_unfocused: bool,
     /// mouse aim comes back as it was when the window gets the focus back.
@@ -993,6 +1005,8 @@ impl Default for Settings {
             filter: Filter::Smooth,
             integer_scale: false,
             top_shape: TopShape::Wide16x9,
+            hud_scale: 1.0,
+            reticle_scale: 1.0,
             widescreen_default_migrated: true,
             stereo: Stereo3d::Off,
             depth_3d: 50,
@@ -1009,6 +1023,7 @@ impl Default for Settings {
             invert_air_aim_y: false,
             invert_land_aim_x: false,
             invert_land_aim_y: false,
+            expand_land_pitch: true,
             pause_unfocused: true,
             recapture_mouse: true,
             discord_presence: false,
@@ -1047,6 +1062,14 @@ impl Default for Settings {
 /// a setting's value, or its default when the file holds one this build
 /// does not know, a newer Zakuro's say, so that one value does not lose all
 /// the others.
+fn default_unit_scale() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
 fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1293,10 +1316,15 @@ mod tests {
         assert_eq!(TopShape::default(), TopShape::Wide16x9);
         assert_eq!(Settings::default().top_shape, TopShape::Wide16x9);
         assert!(Settings::default().widescreen_default_migrated);
+        assert_eq!(Settings::default().hud_scale, 1.0);
+        assert_eq!(Settings::default().reticle_scale, 1.0);
+        assert!(Settings::default().expand_land_pitch);
         assert_eq!(TopShape::Console.name(), "5:3 (Original 3DS)");
+        assert_eq!(TopShape::Wide16x10.name(), "16:10 (Steam Deck / Widescreen)");
         assert_eq!(TopShape::Wide16x9.name(), "16:9 Widescreen");
         assert_eq!(TopShape::Wide21x9.name(), "21:9 Ultrawide");
         assert!((TopShape::Console.width() - 400.0).abs() < 1e-4);
+        assert!((TopShape::Wide16x10.width() - (240.0 * 16.0 / 10.0)).abs() < 1e-4);
         assert!((TopShape::Wide16x9.width() - (240.0 * 16.0 / 9.0)).abs() < 1e-4);
         assert!((TopShape::Wide21x9.width() - 560.0).abs() < 1e-4);
 
@@ -1304,15 +1332,27 @@ mod tests {
         let legacy = Settings::from_toml_str("top_shape = \"console\"\n").unwrap();
         assert_eq!(legacy.top_shape, TopShape::Wide16x9);
         assert!(legacy.widescreen_default_migrated);
+        assert_eq!(legacy.hud_scale, 1.0);
+        assert_eq!(legacy.reticle_scale, 1.0);
+        assert!(legacy.expand_land_pitch);
 
-        // Explicit choice of 5:3 (or 16:9 / 21:9) after migration roundtrips and stays preserved.
+        // Explicit choice of 5:3 / 16:10 / 16:9 / 21:9 after migration roundtrips and stays preserved.
         for shape in TopShape::ALL {
             let mut s = Settings::default();
             s.top_shape = shape;
+            s.hud_scale = 0.85;
+            s.reticle_scale = 1.25;
+            s.expand_land_pitch = false;
             let text = toml::to_string_pretty(&s).unwrap();
             let loaded = Settings::from_toml_str(&text).unwrap();
             assert_eq!(loaded.top_shape, shape);
+            assert!((loaded.hud_scale - 0.85).abs() < 1e-6);
+            assert!((loaded.reticle_scale - 1.25).abs() < 1e-6);
+            assert!(!loaded.expand_land_pitch);
         }
+        // RecompLauncher TOML literal `top_shape = "wide16x10"` parses directly to Wide16x10.
+        let deck = Settings::from_toml_str("top_shape = \"wide16x10\"\n").unwrap();
+        assert_eq!(deck.top_shape, TopShape::Wide16x10);
     }
 
     #[test]

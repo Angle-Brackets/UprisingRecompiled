@@ -89,6 +89,7 @@ pub fn dispatch(system: &mut System, number: u32) {
         0x3A => get_resource_limit_current_values(system),
         0x3C => svc_break(system),
         0x3D => output_debug_string(system),
+        0x70 => control_process_memory(system),
         // cache maintenance.
         0x54..=0x56 => {
             system.cpu.regs[0] = 0;
@@ -242,6 +243,29 @@ fn control_memory(system: &mut System) {
             system.cpu.regs[0] = errors::INVALID_ENUM_VALUE.0;
         }
     }
+}
+
+/// svcControlProcessMemory, r0 = process, r1 = addr0, r2 = addr1, r3 = size,
+/// r4 = operation, r5 = permission.
+/// Modloaders use this with MEMOP_PROTECT to mark code-cave pages RWX before jumping there.
+fn control_process_memory(system: &mut System) {
+    let [process, addr0, addr1, size, operation, permission] =
+        system.cpu.regs[..6].try_into().unwrap();
+    let is_process = system
+        .kernel
+        .resolve(process)
+        .is_some_and(|object| matches!(system.kernel.objects.get(object), Some(KObject::Process)));
+    if !is_process {
+        system.cpu.regs[0] = invalid_handle(system, process, "svcControlProcessMemory");
+        return;
+    }
+    if !matches!(operation & MEMOP_OP_MASK, MEMOP_MAP | MEMOP_UNMAP | MEMOP_PROTECT) {
+        log::warn!("svcControlProcessMemory with unknown operation 0x{operation:X}");
+        system.cpu.regs[0] = errors::INVALID_ENUM_VALUE.0;
+        return;
+    }
+    system.cpu.regs[..5].copy_from_slice(&[operation, addr0, addr1, size, permission]);
+    control_memory(system);
 }
 
 /// svcQueryMemory, r2 = address.
@@ -1220,5 +1244,24 @@ mod tests {
         // what went back is what the top gives next
         assert_eq!(control(&mut system, MEMOP_ALLOC, HEAP_VADDR + 0x2000, 0x2000).0, 0);
         assert_eq!(system.memory.mapping_at(HEAP_VADDR + 0x2000).unwrap().paddr, heap + 0x2000);
+    }
+
+    #[test]
+    fn svc_control_process_memory_protects_mod_pages_executable() {
+        let mut system = System::new(crate::Config::default());
+        system.cpu.regs[1] = CURRENT_PROCESS;
+        dispatch(&mut system, 0x27); // svcDuplicateHandle
+        assert_eq!(system.cpu.regs[0], 0);
+        let proc_handle = system.cpu.regs[1];
+
+        system.cpu.regs[..6].copy_from_slice(&[proc_handle, 0x00F3_6000, 0, 0x20000, MEMOP_PROTECT, 7]);
+        dispatch(&mut system, 0x70);
+        assert_eq!(system.cpu.regs[0], 0);
+        assert_eq!(system.cpu.regs[1], 0x00F3_6000);
+
+        // Invalid process handle is rejected cleanly.
+        system.cpu.regs[..6].copy_from_slice(&[0xDEAD_BEEF, 0x00F3_6000, 0, 0x1000, MEMOP_PROTECT, 7]);
+        dispatch(&mut system, 0x70);
+        assert_eq!(system.cpu.regs[0], errors::INVALID_HANDLE.0);
     }
 }

@@ -63,6 +63,12 @@ pub fn run_kiu() {
     run_with_mode(None, true, None);
 }
 
+/// Returns `true` when the primary monitor's physical aspect ratio is ~16:10 (e.g. Steam Deck
+/// or 16:10 laptops), within `[1.54, 1.64]`.
+fn prefer_wide16x10(width: u32, height: u32) -> bool {
+    height > 0 && (1.54..=1.64).contains(&(f64::from(width) / f64::from(height)))
+}
+
 /// runs Kid Icarus: Uprising Recompiled with an embedded window icon (PNG/JPG/ICO bytes).
 pub fn run_kiu_with_icon(window_icon: Option<&'static [u8]>) {
     run_with_mode(None, true, window_icon);
@@ -1523,6 +1529,13 @@ impl ApplicationHandler for App {
                         monitor_height,
                         monitor_logical_height,
                     );
+                    if self.settings.top_shape == crate::settings::TopShape::Wide16x9
+                        && monitor
+                            .as_ref()
+                            .is_some_and(|m| prefer_wide16x10(m.size().width, m.size().height))
+                    {
+                        self.settings.top_shape = crate::settings::TopShape::Wide16x10;
+                    }
                     if std::env::var("RECOMPLAUNCHER_MODE").ok().as_deref() == Some("bigpicture") {
                         self.settings.window_mode = WindowMode::Borderless;
                         self.settings.fullscreen = true;
@@ -1556,6 +1569,9 @@ impl ApplicationHandler for App {
                 let eff_aspect = eff_width / 240.0;
                 zakuro_gpu::set_top_aspect(eff_aspect);
                 kiu_common::set_target_aspect(eff_aspect);
+                zakuro_gpu::set_hud_scale(self.settings.hud_scale);
+                zakuro_gpu::set_reticle_scale(self.settings.reticle_scale);
+                kiu_common::set_expand_land_pitch(self.settings.expand_land_pitch);
                 backend.set_scaling(self.settings.filter.screens(), self.settings.integer_scale);
                 backend.set_stereo(self.settings.stereo());
                 backend.set_vsync(self.settings.vsync);
@@ -1781,12 +1797,24 @@ impl ApplicationHandler for App {
                         self.keyboard.stylus(pressed);
                     }
                 } else if button == MouseButton::Right {
-                    if is_kiu && !pressed {
-                        self.keyboard.mouse_button(PadState::UP, false);
+                    if is_kiu {
+                        if !pressed {
+                            self.keyboard.mouse_button(PadState::UP, false);
+                        }
+                        if to_game || !pressed {
+                            self.keyboard.set_menu_button(PadState::B, pressed && to_game);
+                        }
+                    } else {
+                        let tilt_pressed = pressed && !self.pointer_taken(consumed);
+                        self.tilting_from = tilt_pressed.then_some(self.cursor);
+                        self.tilt();
                     }
-                    let tilt_pressed = pressed && !self.pointer_taken(consumed);
-                    self.tilting_from = tilt_pressed.then_some(self.cursor);
-                    self.tilt();
+                } else if button == MouseButton::Back && is_kiu {
+                    if !self.keyboard.aiming() && (to_game || !pressed) {
+                        self.keyboard.set_menu_button(PadState::B, pressed && to_game);
+                    } else if !pressed {
+                        self.keyboard.set_menu_button(PadState::B, false);
+                    }
                 }
             }
             // Scroll wheel: binds when rebinding, triggers explicit Keys bindings when bound,
@@ -1822,8 +1850,22 @@ impl ApplicationHandler for App {
                         }
                     }
                     self.keyboard.mouse_wheel_bind(mb);
-                } else {
+                } else if self.keyboard.aiming() || !self.game.as_ref().is_some_and(|g| g.is_kiu) {
                     self.keyboard.wheel(if dy > 0.0 { PadState::LEFT } else { PadState::RIGHT });
+                } else {
+                    let dir = match self.game.as_ref().map(|g| g.kiu.layout) {
+                        Some(
+                            zakuro_gpu::ScreenLayout::ChapterSelect
+                            | zakuro_gpu::ScreenLayout::FiendsCauldron
+                            | zakuro_gpu::ScreenLayout::FileSelect,
+                        ) => {
+                            if dy > 0.0 { PadState::LEFT } else { PadState::RIGHT }
+                        }
+                        _ => {
+                            if dy > 0.0 { PadState::UP } else { PadState::DOWN }
+                        }
+                    };
+                    self.keyboard.menu_wheel(dir);
                 }
             }
             WindowEvent::CursorEntered { .. } => {
@@ -2917,6 +2959,25 @@ impl App {
             && !keyboard_open
             && !consumed
             && !self.gui.as_ref().is_some_and(Gui::wants_keyboard);
+        if self.game.as_ref().is_some_and(|g| g.is_kiu) {
+            if let PhysicalKey::Code(code) = event.physical_key {
+                if !self.settings.keys.binds(code) {
+                    let btn = match code {
+                        KeyCode::ArrowUp => Some(PadState::UP),
+                        KeyCode::ArrowDown => Some(PadState::DOWN),
+                        KeyCode::ArrowLeft => Some(PadState::LEFT),
+                        KeyCode::ArrowRight => Some(PadState::RIGHT),
+                        KeyCode::NumpadEnter => Some(PadState::A),
+                        _ => None,
+                    };
+                    if let Some(btn) = btn {
+                        if to_game || !pressed {
+                            self.keyboard.set_menu_button(btn, pressed && to_game);
+                        }
+                    }
+                }
+            }
+        }
         // letting go always gets through, so that no button stays held
         if to_game || !pressed {
             self.keyboard.key(event.physical_key, pressed);
@@ -3704,6 +3765,9 @@ impl App {
         self.gamepads.set_buttons(self.settings.pad.clone());
         self.gamepads.set_deadzone(self.settings.pad_deadzone);
         self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
+        zakuro_gpu::set_hud_scale(self.settings.hud_scale);
+        zakuro_gpu::set_reticle_scale(self.settings.reticle_scale);
+        kiu_common::set_expand_land_pitch(self.settings.expand_land_pitch);
         self.apply_volume();
         self.apply_layout();
     }
@@ -4853,9 +4917,10 @@ impl App {
             }
             // Simultaneous gamepad (right-stick + gyro) AND mouse/trackpad aiming for KIU:
             // both sources contribute to the same MLK1/MAM1 mailbox write on every battle frame.
-            if is_kiu && game.replay.is_none() {
-                // Consume the 3DS Circle Pad Pro C-stick even outside battle so KIU's
-                // left-handed Circle Pad Pro handler never moves Pit on right-stick input.
+            if is_kiu && game.replay.is_none() && kiu_pre.is_none_or(|pre| pre.in_battle) {
+                // Consume the 3DS Circle Pad Pro C-stick in battle so KIU's
+                // left-handed Circle Pad Pro handler never moves Pit on right-stick input,
+                // while keeping right-stick C-stick free for Idol/Weapon orbit in menus.
                 input.c_stick_x = 0.0;
                 input.c_stick_y = 0.0;
             }
@@ -5838,5 +5903,17 @@ mod tests {
             (SprintMode::HoldButton, true)
         );
         assert_eq!(src, MoveSource::Gamepad);
+    }
+
+    #[test]
+    fn prefer_wide16x10_matches_steam_deck_and_laptop_16_by_10_monitors() {
+        assert!(prefer_wide16x10(1280, 800));
+        assert!(prefer_wide16x10(1920, 1200));
+        assert!(prefer_wide16x10(2560, 1600));
+        assert!(prefer_wide16x10(2880, 1800));
+        assert!(!prefer_wide16x10(1920, 1080));
+        assert!(!prefer_wide16x10(2560, 1080));
+        assert!(!prefer_wide16x10(400, 240));
+        assert!(!prefer_wide16x10(1280, 0));
     }
 }

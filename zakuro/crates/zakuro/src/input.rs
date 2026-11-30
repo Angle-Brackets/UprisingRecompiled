@@ -180,6 +180,9 @@ pub struct Keyboard {
     /// buttons the mouse holds while aiming: e.g. right-click camera view, and a
     /// wheel notch, which presses for a few frames.
     mouse_buttons: PadState,
+    /// Temporary menu navigation buttons (Arrows, NumpadEnter, Right-click/Back = B)
+    /// active strictly when battle aiming is off (`!self.aiming()`).
+    menu_buttons: PadState,
     wheel: Option<(PadState, u8)>,
     /// rising-edge / hold trackers for KIU camera recenter & Z-target (`R`, `Middle Click`, `Y`).
     recenter_held: bool,
@@ -413,6 +416,7 @@ impl Keyboard {
         self.game = None;
         self.quiet = 0;
         self.mouse_buttons = PadState::default();
+        self.menu_buttons = PadState::default();
         self.wheel = None;
         self.recenter_held = false;
         self.recenter_pending = false;
@@ -642,6 +646,22 @@ impl Keyboard {
         }
     }
 
+    /// Pulses a menu navigation button from a scroll wheel notch while not aiming.
+    pub fn menu_wheel(&mut self, button: PadState) {
+        if !self.aiming() {
+            self.wheel = Some((button, WHEEL_FRAMES));
+        }
+    }
+
+    /// Holds or releases a keyboard/mouse menu navigation button (active only when not aiming).
+    pub fn set_menu_button(&mut self, button: PadState, pressed: bool) {
+        if !pressed {
+            self.menu_buttons.remove(button);
+        } else if !self.aiming() {
+            self.menu_buttons.insert(button);
+        }
+    }
+
     /// ends a frame the game has seen, putting a lifted stylus down again.
     pub fn frame_done(&mut self) {
         self.wrap = match self.wrap {
@@ -797,6 +817,9 @@ impl Keyboard {
         let c_left = self.c_stick[2] || self.wheel_c_stick[2] > 0;
         let c_right = self.c_stick[3] || self.wheel_c_stick[3] > 0;
         let mut buttons = self.buttons | self.mouse_buttons;
+        if !self.aiming() {
+            buttons |= self.menu_buttons;
+        }
         if let Some((button, _)) = self.wheel {
             buttons.insert(button);
         }
@@ -1353,5 +1376,36 @@ mod tests {
         assert_eq!(mailbox[0], MOUSE_LOOK_RECENTER);
         assert_eq!(f32::from_bits(mailbox[1]), 6.5);
         assert_eq!(f32::from_bits(mailbox[2]), 2.5);
+    }
+
+    #[test]
+    fn menu_buttons_and_wheel_work_in_menus_and_do_not_bleed_into_aiming() {
+        let mut kb = Keyboard::new(Keys::default());
+        kb.set_aim(None);
+
+        kb.set_menu_button(PadState::B, true);
+        kb.set_menu_button(PadState::UP, true);
+        let btns = kb.state().buttons;
+        assert!(btns.contains(PadState::B));
+        assert!(btns.contains(PadState::UP));
+
+        // Entering aim mode suppresses menu_buttons so arrows/right-click/Back don't bleed into battle.
+        kb.set_aim(Some(AimMode::Land));
+        assert!(!kb.state().buttons.contains(PadState::B));
+        assert!(!kb.state().buttons.contains(PadState::UP));
+
+        // release() clears any latched menu_buttons before returning to menus.
+        kb.release();
+        kb.set_aim(None);
+        assert!(!kb.state().buttons.contains(PadState::B));
+        assert!(!kb.state().buttons.contains(PadState::UP));
+
+        // Wheel scroll in menus pulses the requested navigation button for WHEEL_FRAMES ticks.
+        kb.menu_wheel(PadState::DOWN);
+        for _ in 0..WHEEL_FRAMES {
+            assert!(kb.state().buttons.contains(PadState::DOWN));
+            kb.frame_done();
+        }
+        assert!(!kb.state().buttons.contains(PadState::DOWN));
     }
 }

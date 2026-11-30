@@ -15,7 +15,7 @@
 //!    suppresses accidental Circle Pad stick-flick dashes while walking and triggers / releases
 //!    Pit's native KIU dash + sprint state cleanly on button press / release.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use recomp_abi::{Context, EXIT_UNWIND};
 
@@ -27,6 +27,8 @@ use crate::{
     SPRINT_FLAG_ACTIVE, SPRINT_FLAG_CONSUMED, SPRINT_FLAG_SUPPRESS_FLICK, SPRINT_FLAG_TRIGGER_DASH,
 };
 
+/// Native 16:10 widescreen aspect ratio (Steam Deck / 16:10 laptops).
+pub const WIDE_16X10_ASPECT: f32 = 16.0 / 10.0;
 /// Original 3DS top-screen aspect ratio (`400 / 240 = 5:3`).
 pub const CONSOLE_ASPECT: f32 = 400.0 / 240.0;
 /// Native 16:9 widescreen aspect ratio.
@@ -35,13 +37,25 @@ pub const WIDE_16X9_ASPECT: f32 = 16.0 / 9.0;
 pub const WIDE_21X9_ASPECT: f32 = 21.0 / 9.0;
 
 static TARGET_ASPECT_BITS: AtomicU32 = AtomicU32::new(CONSOLE_ASPECT.to_bits());
+static EXPAND_LAND_PITCH: AtomicBool = AtomicBool::new(true);
+
+/// Enables or disables the +10 deg vertical look pitch expansion on foot (`f_007462A4`).
+pub fn set_expand_land_pitch(enabled: bool) {
+    EXPAND_LAND_PITCH.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether +10 deg vertical look pitch expansion on foot is active.
+#[inline]
+pub fn expand_land_pitch() -> bool {
+    EXPAND_LAND_PITCH.load(Ordering::Relaxed)
+}
 
 /// Sets the live target 3D camera aspect ratio for KIU top-screen cameras
-/// (`5/3` for Console, `16/9` for Widescreen, `21/9` for Ultrawide).
+/// (`16/10` for Steam Deck, `5/3` for Console, `16/9` for Widescreen, `21/9` for Ultrawide).
 /// Takes effect on the very next rendered frame without restarting.
 pub fn set_target_aspect(aspect: f32) {
-    let clamped = if aspect.is_finite() && aspect >= CONSOLE_ASPECT {
-        aspect.clamp(CONSOLE_ASPECT, 3.0)
+    let clamped = if aspect.is_finite() && aspect >= WIDE_16X10_ASPECT - 1e-4 {
+        aspect.clamp(WIDE_16X10_ASPECT, 3.0)
     } else {
         CONSOLE_ASPECT
     };
@@ -52,7 +66,7 @@ pub fn set_target_aspect(aspect: f32) {
 #[inline]
 pub fn target_aspect() -> f32 {
     let val = f32::from_bits(TARGET_ASPECT_BITS.load(Ordering::Relaxed));
-    if val.is_finite() && val >= CONSOLE_ASPECT {
+    if val.is_finite() && val >= WIDE_16X10_ASPECT - 1e-4 {
         val
     } else {
         CONSOLE_ASPECT
@@ -164,6 +178,10 @@ const ZTARGET_TIGHT_LOCK_RAD: f32 = 0.32;
 const ZTARGET_FLICKER_GRACE: u8 = 15;
 const ZTARGET_DONE_EPS: f32 = 0.005;
 const ZTARGET_PITCH_LIMIT: f32 = 0.75;
+/// Extra vertical pitch reach (+10 deg each way, expanding native ~12/15 deg to ~22/25 deg)
+/// on foot since the center reticle no longer uses KIU's vertical drag box headroom.
+const EXPANDED_PITCH_REACH: f32 = 10.0 * PI_F / 180.0;
+const EXPANDED_PITCH_CLAMP: f32 = 1.35;
 const ZTARGET_CANCEL_STICK_PX: f32 = 1.5;
 /// Horizontal right-stick flick threshold (bottom-screen px/tick) to cycle
 /// locked targets left/right while holding R/L3.
@@ -1379,7 +1397,37 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
             *zstate(&mut ec.plugin_state) = ZTargetState::default();
         }
 
-        if call_original(aot_ctx, orig_body, 0x0074_62A4) {
+        let mut pitch_restore: Option<(u32, u32, u32)> = None;
+        if !in_vehicle && cam_ok && direct_angles.is_none() && expand_land_pitch() {
+            let sp = ec.ctx.r[13];
+            let arg0 = mem_read32(&mut ec.ctx, sp);
+            if valid_guest_ptr(arg0) {
+                let limits = mem_read32(&mut ec.ctx, arg0);
+                if valid_guest_ptr(limits) {
+                    let orig_down = read_f32(&mut ec.ctx, limits + 0x08);
+                    let orig_up = read_f32(&mut ec.ctx, limits + 0x14);
+                    if orig_down.is_finite()
+                        && orig_up.is_finite()
+                        && (0.01..1.25).contains(&orig_down)
+                        && (-1.25..-0.01).contains(&orig_up)
+                    {
+                        let wide_down = (orig_down + EXPANDED_PITCH_REACH).min(EXPANDED_PITCH_CLAMP);
+                        let wide_up = (orig_up - EXPANDED_PITCH_REACH).max(-EXPANDED_PITCH_CLAMP);
+                        mem_write32(&mut ec.ctx, limits + 0x08, wide_down.to_bits());
+                        mem_write32(&mut ec.ctx, limits + 0x14, wide_up.to_bits());
+                        pitch_restore = Some((limits, orig_down.to_bits(), orig_up.to_bits()));
+                    }
+                }
+            }
+        }
+
+        let completed = call_original(aot_ctx, orig_body, 0x0074_62A4);
+        if let Some((limits, orig_down_bits, orig_up_bits)) = pitch_restore {
+            let ctx = &mut (*aot_ctx).ctx;
+            mem_write32(ctx, limits + 0x08, orig_down_bits);
+            mem_write32(ctx, limits + 0x14, orig_up_bits);
+        }
+        if completed {
             if let Some((new_yaw, new_pitch)) = direct_angles {
                 let ec = &mut *aot_ctx;
                 if valid_heap_ptr(ctrl) {
@@ -1424,6 +1472,7 @@ fn is_top_screen_aspect(aspect: f32) -> bool {
     }
     let want = target_aspect();
     (aspect - CONSOLE_ASPECT).abs() < 0.02
+        || (aspect - WIDE_16X10_ASPECT).abs() < 0.02
         || (aspect - WIDE_16X9_ASPECT).abs() < 0.02
         || (aspect - WIDE_21X9_ASPECT).abs() < 0.02
         || (aspect - want).abs() < 0.02
@@ -1612,8 +1661,11 @@ mod tests {
 
     #[test]
     fn target_aspect_clamps_and_identifies_top_screen_only() {
+        set_target_aspect(WIDE_16X10_ASPECT);
+        assert!((target_aspect() - WIDE_16X10_ASPECT).abs() < 1e-6);
         set_target_aspect(WIDE_16X9_ASPECT);
         assert!((target_aspect() - WIDE_16X9_ASPECT).abs() < 1e-6);
+        assert!(is_top_screen_aspect(WIDE_16X10_ASPECT));
         assert!(is_top_screen_aspect(CONSOLE_ASPECT));
         assert!(is_top_screen_aspect(WIDE_16X9_ASPECT));
         assert!(is_top_screen_aspect(WIDE_21X9_ASPECT));
