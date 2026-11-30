@@ -1,8 +1,10 @@
-//! Native PC controller gyro (IMU) and Windows HID gamepad input via `hidapi`.
+//! Native PC controller gyro (IMU), Wii Remote IR/MotionPlus, and Windows HID gamepad input via `hidapi`.
 //!
 //! Supports Sony DualSense / DualSense Edge, DualShock 4, Nintendo Switch Pro
-//! Controller (including 8BitDo controllers in Switch mode), and Valve Steam Deck
-//! on Windows, Linux (`hidraw`), and macOS.
+//! Controller (including 8BitDo controllers in Switch mode), Nintendo Switch
+//! Joy-Con (L & R), Nintendo Wii Remote / Wii Remote Plus (IR camera + MotionPlus
+//! via Linux `hid-wiimote` `evdev` and raw HID), and Valve Steam Deck
+//! on Windows, Linux (`hidraw` / `evdev`), and macOS.
 //! Runs on a lightweight background thread so high-rate HID/IMU packets (60–1000 Hz)
 //! are cleanly integrated with zero dropped motion and zero frame-time stalls.
 
@@ -197,8 +199,22 @@ impl SwitchStickCalib {
 
 /// Standard Bosch BMI055 / BMI270 ±2000 deg/s sensitivity (DS4, DualSense, Steam Deck).
 const SONY_DPS_PER_LSB: f32 = 2000.0 / 32768.0;
-/// Nintendo Switch Pro LSM6DS3 ±2000 deg/s sensitivity (70 mdps / LSB).
+/// Nintendo Switch Pro / Joy-Con LSM6DS3 ±2000 deg/s sensitivity (70 mdps / LSB).
 const SWITCH_PRO_DPS_PER_LSB: f32 = 0.070;
+/// Wii MotionPlus raw 14-bit ADC sensitivity (centered at 8192):
+/// slow mode = ±440 deg/s (`440 / 8192`), fast mode = ±2000 deg/s (`2000 / 8192`).
+const WIIMOTE_MP_SLOW_DPS_PER_COUNT: f32 = 440.0 / 8192.0;
+const WIIMOTE_MP_FAST_DPS_PER_COUNT: f32 = 2000.0 / 8192.0;
+/// Linux `hid-wiimote` (`wiimod_mp_in_mp`) multiplies slow-mode raw counts by 9 and scales
+/// fast-mode counts to the same linear unit (`8192 * 9 = 73,728` = `440 deg/s`).
+#[cfg(any(target_os = "linux", test))]
+const WIIMOTE_MP_EVDEV_DPS_PER_UNIT: f32 = 440.0 / (8192.0 * 9.0);
+/// Wii Remote IR camera (`1024×768`) delta-to-turns conversion: sweeping across the
+/// comfortable ~600 px TV sensor-bar span moves the full 320 px KIU Air reticle cleanly.
+const WIIMOTE_IR_TURNS_PER_PX: f32 = 0.00018;
+/// Maximum single-frame IR midpoint delta (in 1024×768 camera pixels) accepted before
+/// treating the jump as a dot occlusion/re-acquisition transition.
+const WIIMOTE_IR_MAX_STEP_PX: f32 = 160.0;
 
 /// Player-space roll-to-yaw blend so aiming stays intuitive whether holding the pad flat or tilted.
 const ROLL_BLEND: f32 = 0.35;
@@ -220,6 +236,9 @@ pub enum GyroKind {
     DualSense,
     DualShock4,
     SwitchPro,
+    JoyConRight,
+    JoyConLeft,
+    Wiimote,
     SteamDeck,
 }
 
@@ -229,7 +248,31 @@ impl GyroKind {
             GyroKind::DualSense => "DualSense",
             GyroKind::DualShock4 => "DualShock 4",
             GyroKind::SwitchPro => "Switch Pro Controller",
+            GyroKind::JoyConRight => "Nintendo Joy-Con (R)",
+            GyroKind::JoyConLeft => "Nintendo Joy-Con (L)",
+            GyroKind::Wiimote => "Nintendo Wii Remote",
             GyroKind::SteamDeck => "Steam Deck",
+        }
+    }
+
+    #[inline]
+    pub fn is_switch_family(self) -> bool {
+        matches!(self, GyroKind::SwitchPro | GyroKind::JoyConRight | GyroKind::JoyConLeft)
+    }
+
+    /// Selection priority across simultaneously connected controllers:
+    /// - External controllers always outrank the built-in Steam Deck IMU so docked
+    ///   Steam Deck players automatically aim with their external pad/Joy-Con/Wiimote.
+    /// - Right Joy-Con outranks Left Joy-Con so an L+R pair aims with the Right Joy-Con
+    ///   (matching Nintendo Switch & Sin and Punishment ergonomics).
+    #[inline]
+    pub fn device_rank(self) -> u8 {
+        match self {
+            GyroKind::DualSense | GyroKind::DualShock4 | GyroKind::SwitchPro => 40,
+            GyroKind::JoyConRight => 35,
+            GyroKind::Wiimote => 32,
+            GyroKind::JoyConLeft => 30,
+            GyroKind::SteamDeck => 10,
         }
     }
 }
@@ -239,6 +282,9 @@ pub fn identify_device(vid: u16, pid: u16) -> Option<GyroKind> {
         (SONY_VID, 0x0CE6 | 0x0DF2) => Some(GyroKind::DualSense),
         (SONY_VID, 0x05C4 | 0x09CC | 0x0BA0) => Some(GyroKind::DualShock4),
         (NINTENDO_VID, 0x2009) => Some(GyroKind::SwitchPro),
+        (NINTENDO_VID, 0x2007) => Some(GyroKind::JoyConRight),
+        (NINTENDO_VID, 0x2006) => Some(GyroKind::JoyConLeft),
+        (NINTENDO_VID, 0x0306 | 0x0330) => Some(GyroKind::Wiimote),
         (VALVE_VID, 0x1205 | 0x12FE) => Some(GyroKind::SteamDeck),
         _ => None,
     }
@@ -432,11 +478,13 @@ pub fn parse_gamepad_report(
             )),
             _ => None,
         },
-        GyroKind::SwitchPro => {
+        GyroKind::SwitchPro | GyroKind::JoyConRight | GyroKind::JoyConLeft => {
             if id != 0x30 || buf.len() < 12 {
                 return None;
             }
-            let (b3, b4, b5) = (buf[3], buf[4], buf[5]);
+            let b3 = if kind == GyroKind::JoyConLeft { 0 } else { buf[3] };
+            let b4 = buf[4];
+            let b5 = if kind == GyroKind::JoyConRight { 0 } else { buf[5] };
             let mut buttons = HidButtons::default();
             // Right byte (buf[3]): Y, X, B, A, SR, SL, R, ZR
             buttons.set(Button::West, (b3 & 0x01) != 0); // Y
@@ -464,10 +512,183 @@ pub fn parse_gamepad_report(
             let ly = ((buf[7] >> 4) as u16) | ((buf[8] as u16) << 4);
             let rx = (buf[9] as u16) | (((buf[10] & 0x0F) as u16) << 8);
             let ry = ((buf[10] >> 4) as u16) | ((buf[11] as u16) << 4);
-            let (left, right) = switch_calib.normalize(lx, ly, rx, ry);
+            let (mut left, mut right) = switch_calib.normalize(lx, ly, rx, ry);
+            if kind == GyroKind::JoyConRight {
+                left = (0.0, 0.0);
+            } else if kind == GyroKind::JoyConLeft {
+                right = (0.0, 0.0);
+            }
             Some((buttons, left, right))
         }
+        GyroKind::Wiimote => parse_wiimote_gamepad_report(buf),
         GyroKind::SteamDeck => None,
+    }
+}
+
+/// Decodes raw HID Wii Remote core buttons + Nunchuk passthrough (`0x30`..`0x37`).
+fn parse_wiimote_gamepad_report(buf: &[u8]) -> Option<(HidButtons, (f32, f32), (f32, f32))> {
+    let id = *buf.first()?;
+    if !(0x30..=0x37).contains(&id) || buf.len() < 3 {
+        return None;
+    }
+    let (b1, b2) = (buf[1], buf[2]);
+    let mut buttons = HidButtons::default();
+    buttons.set(Button::DPadLeft, (b1 & 0x01) != 0);
+    buttons.set(Button::DPadRight, (b1 & 0x02) != 0);
+    buttons.set(Button::DPadDown, (b1 & 0x04) != 0);
+    buttons.set(Button::DPadUp, (b1 & 0x08) != 0);
+    buttons.set(Button::Start, (b1 & 0x10) != 0); // Plus (+)
+    buttons.set(Button::South, (b2 & 0x01) != 0); // 2
+    buttons.set(Button::West, (b2 & 0x02) != 0); // 1
+    buttons.set(Button::RightTrigger2, (b2 & 0x04) != 0); // B trigger -> Fire (Sin & Punishment style)
+    buttons.set(Button::East, (b2 & 0x08) != 0); // A
+    buttons.set(Button::Select, (b2 & 0x10) != 0); // Minus (-)
+    buttons.set(Button::Mode, (b2 & 0x80) != 0); // Home
+
+    // Decode Nunchuk analog stick + C/Z buttons when present in MotionPlus passthrough (`ext[5] & 0x02 == 0`).
+    let ext: Option<&[u8]> = match id {
+        0x35 if buf.len() >= 12 => Some(&buf[6..12]),
+        0x36 if buf.len() >= 19 => Some(&buf[13..19]),
+        0x37 if buf.len() >= 22 => Some(&buf[16..22]),
+        _ => None,
+    };
+    let mut left = (0.0f32, 0.0f32);
+    if let Some(ext) = ext {
+        let all_same = ext.iter().all(|&b| b == 0x00) || ext.iter().all(|&b| b == 0xFF);
+        if !all_same && (ext[5] & 0x02) == 0 {
+            // In MotionPlus Nunchuk passthrough (`0x05`), stick X/Y sit in ext[0]/ext[1] (centered ~128,
+            // span ~±100) and Z/C buttons are active-low in ext[5] bits 2 & 3.
+            let nx = ((ext[0] as f32 - 128.0) / 100.0).clamp(-1.0, 1.0);
+            let ny = ((ext[1] as f32 - 128.0) / 100.0).clamp(-1.0, 1.0);
+            left = (nx, ny);
+            buttons.set(Button::LeftTrigger2, (ext[5] & 0x04) == 0); // Nunchuk Z -> ZL
+            buttons.set(Button::LeftTrigger, (ext[5] & 0x08) == 0); // Nunchuk C -> L
+        }
+    }
+    Some((buttons, left, (0.0, 0.0)))
+}
+
+/// Decodes a 6-byte Wii MotionPlus extension packet into raw `(yaw_right_dps, pitch_up_dps)`.
+/// Returns `None` for non-MotionPlus packets (e.g. Nunchuk passthrough where `ext[5] & 0x02 == 0`).
+pub fn parse_wiimote_motionplus_ext(ext: &[u8]) -> Option<(f32, f32)> {
+    if ext.len() < 6 {
+        return None;
+    }
+    if ext.iter().all(|&b| b == 0x00) || ext.iter().all(|&b| b == 0xFF) {
+        return None;
+    }
+    // Bit 1 of byte 5 is 1 for MotionPlus gyro frames and 0 for passthrough extension frames.
+    if (ext[5] & 0x02) == 0 {
+        return None;
+    }
+    let yaw_raw = (ext[0] as u16) | (((ext[3] & 0xFC) as u16) << 6);
+    let roll_raw = (ext[1] as u16) | (((ext[4] & 0xFC) as u16) << 6);
+    let pitch_raw = (ext[2] as u16) | (((ext[5] & 0xFC) as u16) << 6);
+
+    let yaw_scale = if (ext[3] & 0x02) != 0 { WIIMOTE_MP_SLOW_DPS_PER_COUNT } else { WIIMOTE_MP_FAST_DPS_PER_COUNT };
+    let roll_scale = if (ext[4] & 0x02) != 0 { WIIMOTE_MP_SLOW_DPS_PER_COUNT } else { WIIMOTE_MP_FAST_DPS_PER_COUNT };
+    let pitch_scale = if (ext[3] & 0x01) != 0 { WIIMOTE_MP_SLOW_DPS_PER_COUNT } else { WIIMOTE_MP_FAST_DPS_PER_COUNT };
+
+    // Positive yaw_raw = turning left (CCW), positive roll_raw = rolling right (CW), positive pitch_raw = pitching down.
+    let yaw_left_dps = (yaw_raw as f32 - 8192.0) * yaw_scale;
+    let roll_cw_dps = (roll_raw as f32 - 8192.0) * roll_scale;
+    let pitch_down_dps = (pitch_raw as f32 - 8192.0) * pitch_scale;
+    Some((-yaw_left_dps + ROLL_BLEND * roll_cw_dps, -pitch_down_dps))
+}
+
+/// Decodes up to 4 Wii Remote IR camera points (`1024×768`; `(1023, 1023)` = hidden) from
+/// raw HID report modes `0x33` (12-byte Extended IR), `0x36` (10-byte Basic IR), and `0x37` (10-byte Basic IR).
+pub fn parse_wiimote_ir_report(buf: &[u8]) -> Option<[(u16, u16); 4]> {
+    let id = *buf.first()?;
+    let mut dots = [(1023u16, 1023u16); 4];
+    match id {
+        0x33 if buf.len() >= 18 => {
+            let ir = &buf[6..18];
+            for (slot, chunk) in ir.chunks_exact(3).enumerate() {
+                if chunk == [0xFF, 0xFF, 0xFF] {
+                    continue;
+                }
+                let x = (chunk[0] as u16) | (((chunk[2] & 0x30) as u16) << 4);
+                let y = (chunk[1] as u16) | (((chunk[2] & 0xC0) as u16) << 2);
+                dots[slot] = (x, y);
+            }
+            Some(dots)
+        }
+        0x36 | 0x37 => {
+            let off = if id == 0x36 { 3 } else { 6 };
+            if buf.len() < off + 10 {
+                return None;
+            }
+            let ir = &buf[off..off + 10];
+            for pair in 0..2 {
+                let p = &ir[pair * 5..pair * 5 + 5];
+                if !(p[0] == 0xFF && p[1] == 0xFF && (p[2] & 0xF0) == 0xF0) {
+                    let x1 = (p[0] as u16) | (((p[2] & 0x30) as u16) << 4);
+                    let y1 = (p[1] as u16) | (((p[2] & 0xC0) as u16) << 2);
+                    dots[pair * 2] = (x1, y1);
+                }
+                if !(p[3] == 0xFF && p[4] == 0xFF && (p[2] & 0x0F) == 0x0F) {
+                    let x2 = (p[3] as u16) | (((p[2] & 0x03) as u16) << 8);
+                    let y2 = (p[4] as u16) | (((p[2] & 0x0C) as u16) << 6);
+                    dots[pair * 2 + 1] = (x2, y2);
+                }
+            }
+            Some(dots)
+        }
+        _ => None,
+    }
+}
+
+/// Converts Wii Remote IR camera (`1024×768`) sensor-bar LED positions into smooth,
+/// jump-guarded `(yaw_right_turns, pitch_up_turns)` deltas for KIU reticle/camera aiming.
+#[derive(Default)]
+pub struct WiimoteIrTracker {
+    prev_mid: Option<(f32, f32)>,
+    prev_visible: usize,
+}
+
+impl WiimoteIrTracker {
+    pub fn reset(&mut self) {
+        self.prev_mid = None;
+        self.prev_visible = 0;
+    }
+
+    /// Updates with the latest 4 IR dot slots (`(x, y)` in `0..1023 × 0..767`; `>= 1023` or `>= 767` = hidden).
+    /// Returns `Some((yaw_right_turns, pitch_up_turns))` when 1+ dots are visible, or `None` when
+    /// no sensor bar is visible (allowing seamless fallback to MotionPlus gyro).
+    pub fn update(&mut self, dots: &[(u16, u16); 4]) -> Option<(f32, f32)> {
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        let mut count = 0usize;
+        for &(x, y) in dots {
+            if x < 1023 && y < 767 {
+                sx += x as f32;
+                sy += y as f32;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            self.reset();
+            return None;
+        }
+        let mid = (sx / count as f32, sy / count as f32);
+        let delta = match self.prev_mid {
+            Some((px, py)) if count == self.prev_visible => {
+                let dx = mid.0 - px;
+                let dy = mid.1 - py;
+                if dx.hypot(dy) <= WIIMOTE_IR_MAX_STEP_PX {
+                    // Pointing Wiimote RIGHT moves sensor-bar image LEFT (-dx);
+                    // pointing UP moves sensor-bar image DOWN (-dy in Wii camera where y=0 is bottom).
+                    (-dx * WIIMOTE_IR_TURNS_PER_PX, -dy * WIIMOTE_IR_TURNS_PER_PX)
+                } else {
+                    (0.0, 0.0)
+                }
+            }
+            _ => (0.0, 0.0),
+        };
+        self.prev_mid = Some(mid);
+        self.prev_visible = count;
+        Some(delta)
     }
 }
 
@@ -531,7 +752,7 @@ pub fn parse_report_dps(kind: GyroKind, buf: &[u8], is_bluetooth: bool) -> Optio
             let roll = i16_le(base + 4)? * SONY_DPS_PER_LSB;
             Some((-(yaw + ROLL_BLEND * roll), pitch))
         }
-        GyroKind::SwitchPro => {
+        GyroKind::SwitchPro | GyroKind::JoyConLeft | GyroKind::JoyConRight => {
             // Standard 60 Hz full input report `0x30`: 3 IMU frames starting at byte 13 (12 B each).
             if *buf.first()? != 0x30 || buf.len() < 49 {
                 return None;
@@ -541,22 +762,34 @@ pub fn parse_report_dps(kind: GyroKind, buf: &[u8], is_bluetooth: bool) -> Optio
             if buf[13..49].iter().all(|&b| b == 0) {
                 return None;
             }
-            // LSM6DS3 orientation on Switch Pro (`SDL_hidapi_switch.c` `SendSensorUpdate` /
-            // Linux `hid-nintendo.c`): +X forward (USB-C), +Y left, +Z up.
+            // LSM6DS3 orientation on Switch Pro & Left Joy-Con (`SDL_hidapi_switch.c` /
+            // Linux `hid-nintendo.c`): +X forward (triggers/USB-C), +Y left, +Z up.
+            // On Right Joy-Con (`0x2007`), physical PCB placement negates raw Y and Z relative
+            // to Left Joy-Con & Pro Controller (`hid-nintendo.c` negates Y & Z to normalize).
             // Mapping to standard player/SDL space (+pitch up, +yaw left, +roll CCW):
             //   pitch = -gy, yaw = +gz, roll = -gx
             //   => (-(yaw + ROLL_BLEND * roll), pitch) = (-gz + ROLL_BLEND * gx, -gy).
+            let yz_sign = if kind == GyroKind::JoyConRight { -1.0f32 } else { 1.0f32 };
             let mut sum_yaw = 0.0f32;
             let mut sum_pitch = 0.0f32;
             for sample in 0..3 {
                 let off = 13 + sample * 12 + 6;
                 let gx = i16_le(off)? * SWITCH_PRO_DPS_PER_LSB;
-                let gy = i16_le(off + 2)? * SWITCH_PRO_DPS_PER_LSB;
-                let gz = i16_le(off + 4)? * SWITCH_PRO_DPS_PER_LSB;
+                let gy = i16_le(off + 2)? * SWITCH_PRO_DPS_PER_LSB * yz_sign;
+                let gz = i16_le(off + 4)? * SWITCH_PRO_DPS_PER_LSB * yz_sign;
                 sum_yaw += -gz + ROLL_BLEND * gx;
                 sum_pitch += -gy;
             }
             Some((sum_yaw / 3.0, sum_pitch / 3.0))
+        }
+        GyroKind::Wiimote => {
+            let ext = match *buf.first()? {
+                0x35 if buf.len() >= 12 => &buf[6..12],
+                0x36 if buf.len() >= 19 => &buf[13..19],
+                0x37 if buf.len() >= 22 => &buf[16..22],
+                _ => return None,
+            };
+            parse_wiimote_motionplus_ext(ext)
         }
         GyroKind::SteamDeck => {
             // Valve `ID_CONTROLLER_DECK_STATE` (`0x09`) 64-byte HID report:
@@ -704,6 +937,303 @@ fn send_steam_deck_enable_imu(dev: &hidapi::HidDevice) {
     let _ = dev.send_feature_report(&feat);
 }
 
+/// Writes a small Wii Remote register block via HID Output Report `0x16`.
+fn send_wiimote_write_reg(dev: &hidapi::HidDevice, addr: u32, data: &[u8]) {
+    let mut pkt = [0u8; 22];
+    pkt[0] = 0x16; // Write Memory / Registers
+    pkt[1] = 0x04; // Register space bit (0x04)
+    pkt[2] = ((addr >> 16) & 0xFF) as u8;
+    pkt[3] = ((addr >> 8) & 0xFF) as u8;
+    pkt[4] = (addr & 0xFF) as u8;
+    let len = data.len().min(16);
+    pkt[5] = len as u8;
+    pkt[6..6 + len].copy_from_slice(&data[..len]);
+    let _ = dev.write(&pkt);
+}
+
+/// Initializes a raw-HID Wii Remote / Wii Remote Plus (Windows, macOS, or DolphinBar Mode 4):
+/// activates the IR camera (Basic 10-byte mode), wakes MotionPlus in Nunchuk passthrough (`0x05`,
+/// falling back gracefully if no Nunchuk is attached), and selects Data Reporting Mode `0x37`
+/// (Core Buttons + Accel + 10-byte IR + 6-byte Extension).
+fn init_wiimote(dev: &hidapi::HidDevice) {
+    // 1. Enable IR pixel clock (0x13) and IR logic (0x1A).
+    let _ = dev.write(&[0x13, 0x04]);
+    thread::sleep(Duration::from_millis(15));
+    let _ = dev.write(&[0x1A, 0x04]);
+    thread::sleep(Duration::from_millis(15));
+    // 2. Standard WiiBrew IR camera init + Wii sensitivity level 3 + Basic IR mode (0x01).
+    send_wiimote_write_reg(dev, 0xB00030, &[0x08]);
+    thread::sleep(Duration::from_millis(15));
+    send_wiimote_write_reg(dev, 0xB00000, &[0x02, 0x00, 0x00, 0x71, 0x01, 0x00, 0xAA, 0x00, 0x64]);
+    thread::sleep(Duration::from_millis(15));
+    send_wiimote_write_reg(dev, 0xB0001A, &[0x63, 0x03]);
+    thread::sleep(Duration::from_millis(15));
+    send_wiimote_write_reg(dev, 0xB00033, &[0x01]);
+    thread::sleep(Duration::from_millis(15));
+    send_wiimote_write_reg(dev, 0xB00030, &[0x08]);
+    thread::sleep(Duration::from_millis(15));
+    // 3. Activate MotionPlus in Nunchuk passthrough mode (`0x05` -> interleaved MotionPlus + Nunchuk).
+    send_wiimote_write_reg(dev, 0xA600FE, &[0x05]);
+    thread::sleep(Duration::from_millis(25));
+    // 4. Request continuous Data Reporting Mode `0x37` (Core + Accel + 10 B IR + 6 B Extension).
+    let _ = dev.write(&[0x12, 0x04, 0x37]);
+}
+
+/// Converts Linux `hid-wiimote` `evdev` MotionPlus `ABS_RX`/`ABS_RY`/`ABS_RZ` units into
+/// raw `(yaw_right_dps, pitch_up_dps)` for `BiasFilter`.
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_wiimote_evdev_mp_dps(abs_rx_yaw: i32, abs_ry_roll: i32, abs_rz_pitch: i32) -> (f32, f32) {
+    let yaw_left_dps = abs_rx_yaw as f32 * WIIMOTE_MP_EVDEV_DPS_PER_UNIT;
+    let roll_cw_dps = abs_ry_roll as f32 * WIIMOTE_MP_EVDEV_DPS_PER_UNIT;
+    let pitch_down_dps = abs_rz_pitch as f32 * WIIMOTE_MP_EVDEV_DPS_PER_UNIT;
+    (-yaw_left_dps + ROLL_BLEND * roll_cw_dps, -pitch_down_dps)
+}
+
+#[cfg(target_os = "linux")]
+mod linux_wiimote_evdev {
+    use super::*;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::PathBuf;
+
+    const O_NONBLOCK: i32 = 0o4000;
+    const EV_SYN: u16 = 0x00;
+    const EV_ABS: u16 = 0x03;
+    const SYN_REPORT: u16 = 0x00;
+    const ABS_RX: u16 = 0x03;
+    const ABS_RY: u16 = 0x04;
+    const ABS_RZ: u16 = 0x05;
+    const ABS_HAT0X: u16 = 0x10;
+    const ABS_HAT0Y: u16 = 0x11;
+    const ABS_HAT1X: u16 = 0x12;
+    const ABS_HAT1Y: u16 = 0x13;
+    const ABS_HAT2X: u16 = 0x14;
+    const ABS_HAT2Y: u16 = 0x15;
+    const ABS_HAT3X: u16 = 0x16;
+    const ABS_HAT3Y: u16 = 0x17;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct InputEvent {
+        tv_sec: isize,
+        tv_usec: isize,
+        kind: u16,
+        code: u16,
+        value: i32,
+    }
+
+    pub struct WiimoteEvdevPaths {
+        pub ir: Option<PathBuf>,
+        pub mp: Option<PathBuf>,
+    }
+
+    /// Scans `/sys/class/input/event*/device/name` for Linux `hid-wiimote` IR and MotionPlus nodes.
+    pub fn find_devices() -> Option<WiimoteEvdevPaths> {
+        let entries = fs::read_dir("/sys/class/input").ok()?;
+        let mut ir = None;
+        let mut mp = None;
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(name_str) = fname.to_str() else { continue };
+            if !name_str.starts_with("event") {
+                continue;
+            }
+            let dev_name_path = entry.path().join("device/name");
+            let Ok(dev_name) = fs::read_to_string(&dev_name_path) else { continue };
+            let trimmed = dev_name.trim();
+            let dev_node = PathBuf::from("/dev/input").join(name_str);
+            if trimmed == "Nintendo Wii Remote IR" && ir.is_none() {
+                ir = Some(dev_node);
+            } else if trimmed == "Nintendo Wii Remote Motion Plus" && mp.is_none() {
+                mp = Some(dev_node);
+            }
+        }
+        if ir.is_some() || mp.is_some() {
+            Some(WiimoteEvdevPaths { ir, mp })
+        } else {
+            None
+        }
+    }
+
+    fn open_nonblocking(path: &PathBuf) -> Option<File> {
+        OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path).ok()
+    }
+
+    fn drain_events(file: &mut File, out: &mut Vec<InputEvent>) -> Result<(), ()> {
+        const EV_SIZE: usize = std::mem::size_of::<InputEvent>();
+        let mut raw = [0u8; EV_SIZE * 32];
+        loop {
+            match file.read(&mut raw) {
+                Ok(0) => return Err(()),
+                Ok(n) => {
+                    for chunk in raw[..n].chunks_exact(EV_SIZE) {
+                        let ev = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const InputEvent) };
+                        out.push(ev);
+                    }
+                    if n < raw.len() {
+                        return Ok(());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(_) => return Err(()),
+            }
+        }
+    }
+
+    /// Streams Linux `hid-wiimote` IR camera + MotionPlus gyro into `shared` until disconnect,
+    /// shutdown, or a higher-priority external controller appears.
+    pub fn run_loop(
+        paths: WiimoteEvdevPaths,
+        shared: &Arc<Mutex<SharedState>>,
+        stop: &Arc<AtomicBool>,
+        gyro_enabled: &Arc<AtomicBool>,
+    ) {
+        let mut ir_file = paths.ir.as_ref().and_then(open_nonblocking);
+        let mut mp_file = paths.mp.as_ref().and_then(open_nonblocking);
+        if ir_file.is_none() && mp_file.is_none() {
+            return;
+        }
+        let label = match (ir_file.is_some(), mp_file.is_some()) {
+            (true, true) => "Nintendo Wii Remote (IR + MotionPlus)",
+            (true, false) => "Nintendo Wii Remote (IR)",
+            (false, true) => "Nintendo Wii Remote (MotionPlus)",
+            (false, false) => return,
+        };
+        log::info!("gyro: connected {label} via Linux hid-wiimote evdev");
+        if let Ok(mut s) = shared.lock() {
+            s.device_name = Some(label.to_owned());
+            s.recalibrate = false;
+        }
+
+        let mut ir_dots = [(1023u16, 1023u16); 4];
+        let mut ir_tracker = WiimoteIrTracker::default();
+        let mut last_ir_visible: Option<Instant> = None;
+        let mut mp_axes = [0i32; 3];
+        let mut mp_dirty = false;
+        let mut filter = BiasFilter::new();
+        let mut last_mp_sample: Option<Instant> = None;
+        let mut events = Vec::with_capacity(64);
+        let mut last_presence_check = Instant::now();
+
+        while !stop.load(Ordering::Relaxed) {
+            if let Ok(mut s) = shared.lock() {
+                if s.recalibrate {
+                    s.recalibrate = false;
+                    filter.reset();
+                    ir_tracker.reset();
+                }
+            }
+
+            let want_gyro = gyro_enabled.load(Ordering::Relaxed);
+            let now = Instant::now();
+            let mut dyaw_total = 0.0f32;
+            let mut dpitch_total = 0.0f32;
+
+            if let Some(f) = ir_file.as_mut() {
+                events.clear();
+                if drain_events(f, &mut events).is_err() {
+                    log::info!("gyro: Wii Remote IR evdev disconnected");
+                    ir_file = None;
+                } else {
+                    for &ev in &events {
+                        if ev.kind == EV_ABS {
+                            let val = ev.value.clamp(0, 1023) as u16;
+                            match ev.code {
+                                ABS_HAT0X => ir_dots[0].0 = val,
+                                ABS_HAT0Y => ir_dots[0].1 = val,
+                                ABS_HAT1X => ir_dots[1].0 = val,
+                                ABS_HAT1Y => ir_dots[1].1 = val,
+                                ABS_HAT2X => ir_dots[2].0 = val,
+                                ABS_HAT2Y => ir_dots[2].1 = val,
+                                ABS_HAT3X => ir_dots[3].0 = val,
+                                ABS_HAT3Y => ir_dots[3].1 = val,
+                                _ => {}
+                            }
+                        } else if ev.kind == EV_SYN && ev.code == SYN_REPORT {
+                            if let Some((dy, dp)) = ir_tracker.update(&ir_dots) {
+                                last_ir_visible = Some(now);
+                                if want_gyro {
+                                    dyaw_total += dy;
+                                    dpitch_total += dp;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(f) = mp_file.as_mut() {
+                events.clear();
+                if drain_events(f, &mut events).is_err() {
+                    log::info!("gyro: Wii Remote MotionPlus evdev disconnected");
+                    mp_file = None;
+                } else {
+                    let ir_active = last_ir_visible.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(120));
+                    for &ev in &events {
+                        if ev.kind == EV_ABS {
+                            match ev.code {
+                                ABS_RX => {
+                                    mp_axes[0] = ev.value;
+                                    mp_dirty = true;
+                                }
+                                ABS_RY => {
+                                    mp_axes[1] = ev.value;
+                                    mp_dirty = true;
+                                }
+                                ABS_RZ => {
+                                    mp_axes[2] = ev.value;
+                                    mp_dirty = true;
+                                }
+                                _ => {}
+                            }
+                        } else if ev.kind == EV_SYN && ev.code == SYN_REPORT && mp_dirty {
+                            mp_dirty = false;
+                            let dt = last_mp_sample
+                                .map(|prev| now.saturating_duration_since(prev).as_secs_f32().clamp(0.0005, 0.05))
+                                .unwrap_or(1.0 / 100.0);
+                            last_mp_sample = Some(now);
+                            let (raw_yaw, raw_pitch) = parse_wiimote_evdev_mp_dps(mp_axes[0], mp_axes[1], mp_axes[2]);
+                            let (yaw_tps, pitch_tps) = filter.filter_turns_per_sec(raw_yaw, raw_pitch, dt);
+                            if want_gyro && !ir_active {
+                                dyaw_total += yaw_tps * dt;
+                                dpitch_total += pitch_tps * dt;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (dyaw_total != 0.0 || dpitch_total != 0.0) && want_gyro {
+                if let Ok(mut s) = shared.lock() {
+                    s.yaw_turns = (s.yaw_turns + dyaw_total).clamp(-1.0, 1.0);
+                    s.pitch_turns = (s.pitch_turns + dpitch_total).clamp(-1.0, 1.0);
+                }
+            }
+
+            if ir_file.is_none() && mp_file.is_none() {
+                break;
+            }
+            // Periodically verify the sysfs node still exists (handles silent BT sleep/disconnect).
+            if last_presence_check.elapsed() >= Duration::from_secs(2) {
+                last_presence_check = now;
+                let ir_gone = paths.ir.as_ref().is_some_and(|p| !p.exists());
+                let mp_gone = paths.mp.as_ref().is_some_and(|p| !p.exists());
+                if (paths.ir.is_none() || ir_gone) && (paths.mp.is_none() || mp_gone) {
+                    log::info!("gyro: Wii Remote evdev disconnected");
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+
+        if let Ok(mut s) = shared.lock() {
+            s.device_name = None;
+            s.gamepad = None;
+        }
+    }
+}
+
 fn init_device(
     kind: GyroKind,
     dev: &hidapi::HidDevice,
@@ -712,13 +1242,13 @@ fn init_device(
     subcmd_counter: &mut u8,
 ) {
     match kind {
-        GyroKind::SwitchPro => {
+        GyroKind::SwitchPro | GyroKind::JoyConRight | GyroKind::JoyConLeft => {
             // Check if 0x30 full reports + live IMU are already streaming (e.g. Linux `hid_nintendo`);
             // if so, avoid redundant subcommands that could disturb the OS driver.
             let mut probe = [0u8; 64];
             match dev.read_timeout(&mut probe, 30) {
                 Ok(n) if n >= 49 && probe[0] == 0x30 => {
-                    if parse_report_dps(GyroKind::SwitchPro, &probe[..n], is_bluetooth).is_some() {
+                    if parse_report_dps(kind, &probe[..n], is_bluetooth).is_some() {
                         return;
                     }
                     // Already in 0x30 full mode; only enable IMU when gyro is desired.
@@ -729,7 +1259,7 @@ fn init_device(
                 }
                 _ => {}
             }
-            if !is_bluetooth {
+            if !is_bluetooth && kind == GyroKind::SwitchPro {
                 send_switch_pro_usb_cmd(dev, 0x02); // USB handshake
                 thread::sleep(Duration::from_millis(20));
                 send_switch_pro_usb_cmd(dev, 0x04); // Force USB HID-only reporting
@@ -739,6 +1269,9 @@ fn init_device(
             send_switch_pro_subcmd(dev, subcmd_counter, 0x03, 0x30);
             thread::sleep(Duration::from_millis(20));
             send_switch_pro_subcmd(dev, subcmd_counter, 0x40, 0x01);
+        }
+        GyroKind::Wiimote => {
+            init_wiimote(dev);
         }
         GyroKind::DualSense | GyroKind::DualShock4 => {
             request_sony_calibration_feature(kind, dev, is_bluetooth);
@@ -763,47 +1296,66 @@ fn init_device(
 
 fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, gyro_enabled: Arc<AtomicBool>) {
     let mut api = match hidapi::HidApi::new() {
-        Ok(api) => api,
+        Ok(api) => Some(api),
         Err(err) => {
-            log::debug!("gyro: hidapi unavailable ({err}); PC gyro aiming disabled");
-            return;
+            log::debug!("gyro: hidapi unavailable ({err})");
+            None
         }
     };
 
     let mut buf = [0u8; 128];
     while !stop.load(Ordering::Relaxed) {
-        let _ = api.refresh_devices();
-        let mut candidates: Vec<_> = api
-            .device_list()
-            .filter_map(|info| {
-                let vid = info.vendor_id();
-                let pid = info.product_id();
-                let kind = identify_device(vid, pid)?;
-                let iface = info.interface_number();
-                let prio = hid_interface_priority(kind, info.usage_page(), info.usage(), iface)?;
-                let is_bluetooth = matches!(info.bus_type(), hidapi::BusType::Bluetooth);
-                let path = info.path().to_owned();
-                let name = info
-                    .product_string()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| kind.display_name().to_owned());
-                Some((prio, kind, vid, pid, is_bluetooth, path, name))
-            })
-            .collect();
-        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut candidates = Vec::new();
+        if let Some(api) = api.as_mut() {
+            let _ = api.refresh_devices();
+            candidates = api
+                .device_list()
+                .filter_map(|info| {
+                    let vid = info.vendor_id();
+                    let pid = info.product_id();
+                    let kind = identify_device(vid, pid)?;
+                    let iface = info.interface_number();
+                    let prio = hid_interface_priority(kind, info.usage_page(), info.usage(), iface)?;
+                    let is_bluetooth = matches!(info.bus_type(), hidapi::BusType::Bluetooth);
+                    let path = info.path().to_owned();
+                    let name = info
+                        .product_string()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| kind.display_name().to_owned());
+                    Some(((kind.device_rank(), prio), kind, vid, pid, is_bluetooth, path, name))
+                })
+                .collect();
+            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        }
+
+        // On Linux/SteamOS, if `hid-wiimote` exposed evdev IR/MotionPlus nodes and no higher-ranked
+        // external controller (DualSense/DS4/Switch Pro/Joy-Con R) is present, use Linux evdev directly
+        // so we never fight the kernel `hid-wiimote` driver over raw hidraw.
+        #[cfg(target_os = "linux")]
+        {
+            let best_hid_rank = candidates.first().map_or(0, |c| c.0 .0);
+            if best_hid_rank <= GyroKind::Wiimote.device_rank() {
+                if let Some(evdev_paths) = linux_wiimote_evdev::find_devices() {
+                    linux_wiimote_evdev::run_loop(evdev_paths, &shared, &stop, &gyro_enabled);
+                    continue;
+                }
+            }
+        }
 
         // Try matching HID interfaces in descending priority order so a root-only or busy
         // secondary interface can never block an accessible controller/IMU interface.
         let mut opened = None;
-        for (_, kind, vid, pid, is_bluetooth, path, name) in candidates {
-            match api.open_path(&path) {
-                Ok(dev) => {
-                    opened = Some((dev, kind, vid, pid, is_bluetooth, name));
-                    break;
-                }
-                Err(err) => {
-                    log::debug!("gyro: could not open {name} ({:04X}:{:04X}): {err}", vid, pid);
+        if let Some(api) = api.as_ref() {
+            for (_, kind, vid, pid, is_bluetooth, path, name) in candidates {
+                match api.open_path(&path) {
+                    Ok(dev) => {
+                        opened = Some((dev, kind, vid, pid, is_bluetooth, name));
+                        break;
+                    }
+                    Err(err) => {
+                        log::debug!("gyro: could not open {name} ({:04X}:{:04X}): {err}", vid, pid);
+                    }
                 }
             }
         }
@@ -840,7 +1392,10 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, gyro_enable
 
         let mut filter = BiasFilter::new();
         let mut switch_calib = SwitchStickCalib::default();
+        let mut wiimote_ir = WiimoteIrTracker::default();
+        let mut last_wiimote_ir_visible: Option<Instant> = None;
         let mut last_gyro_sample: Option<Instant> = None;
+        let mut last_external_scan = Instant::now();
         let mut empty_reads = 0u32;
         let mut zero_imu_reads = 0u32;
         let mut wake_attempts = 0u32;
@@ -849,6 +1404,39 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, gyro_enable
         let mut bt_retry_attempts = 0u32;
 
         while !stop.load(Ordering::Relaxed) {
+            // While connected to a built-in Steam Deck IMU (always present even when TV-docked),
+            // periodically check whether an external gyro/IR controller (DualSense, Switch Pro,
+            // Joy-Con, or Wii Remote) was connected and yield to it automatically.
+            if kind == GyroKind::SteamDeck && last_external_scan.elapsed() >= Duration::from_secs(2) {
+                last_external_scan = Instant::now();
+                let mut found_external = false;
+                #[cfg(target_os = "linux")]
+                if linux_wiimote_evdev::find_devices().is_some() {
+                    found_external = true;
+                }
+                if !found_external {
+                    if let Some(api) = api.as_mut() {
+                        let _ = api.refresh_devices();
+                        found_external = api.device_list().any(|info| {
+                            identify_device(info.vendor_id(), info.product_id()).is_some_and(|k| {
+                                k.device_rank() > GyroKind::SteamDeck.device_rank()
+                                    && hid_interface_priority(
+                                        k,
+                                        info.usage_page(),
+                                        info.usage(),
+                                        info.interface_number(),
+                                    )
+                                    .is_some()
+                            })
+                        });
+                    }
+                }
+                if found_external {
+                    log::info!("gyro: external controller detected; yielding built-in Steam Deck IMU");
+                    break;
+                }
+            }
+
             let want_gyro = gyro_enabled.load(Ordering::Relaxed);
             if want_gyro && !prev_gyro_enabled {
                 // Player re-enabled gyro in settings: reset backoff so Steam Deck / Switch Pro IMU wakes promptly.
@@ -865,6 +1453,7 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, gyro_enable
                 if s.recalibrate {
                     s.recalibrate = false;
                     filter.reset();
+                    wiimote_ir.reset();
                 }
             }
 
@@ -889,8 +1478,18 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, gyro_enable
 
                     let parsed_pad = parse_gamepad_report(kind, &buf[..n], is_bluetooth, &mut switch_calib);
                     let parsed_gyro = parse_report_dps(kind, &buf[..n], is_bluetooth);
+                    let parsed_ir = if kind == GyroKind::Wiimote {
+                        parse_wiimote_ir_report(&buf[..n]).and_then(|dots| wiimote_ir.update(&dots))
+                    } else {
+                        None
+                    };
+                    if parsed_ir.is_some() {
+                        last_wiimote_ir_visible = Some(now);
+                    }
 
-                    if parsed_pad.is_some() || parsed_gyro.is_some() {
+                    if parsed_pad.is_some() || parsed_gyro.is_some() || parsed_ir.is_some() {
+                        let ir_active = last_wiimote_ir_visible
+                            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(120));
                         let gyro_integration = parsed_gyro.map(|(raw_yaw_dps, raw_pitch_dps)| {
                             zero_imu_reads = 0;
                             wake_attempts = 0;
@@ -915,9 +1514,14 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, gyro_enable
                                     right_stick,
                                 });
                             }
-                            if let Some((dyaw, dpitch)) = gyro_integration {
+                            if let Some((dyaw, dpitch)) = parsed_ir {
                                 s.yaw_turns = (s.yaw_turns + dyaw).clamp(-1.0, 1.0);
                                 s.pitch_turns = (s.pitch_turns + dpitch).clamp(-1.0, 1.0);
+                            } else if !ir_active {
+                                if let Some((dyaw, dpitch)) = gyro_integration {
+                                    s.yaw_turns = (s.yaw_turns + dyaw).clamp(-1.0, 1.0);
+                                    s.pitch_turns = (s.pitch_turns + dpitch).clamp(-1.0, 1.0);
+                                }
                             }
                         }
                     }
@@ -925,7 +1529,7 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, gyro_enable
                     // Rate-limited, capped IMU wake-up with exponential backoff (never spams HID writes).
                     if parsed_gyro.is_none() && want_gyro && wake_attempts < 5 {
                         let threshold = 15u32.saturating_mul(3u32.saturating_pow(wake_attempts));
-                        if kind == GyroKind::SwitchPro && n >= 49 && buf[0] == 0x30 {
+                        if kind.is_switch_family() && n >= 49 && buf[0] == 0x30 {
                             zero_imu_reads = zero_imu_reads.saturating_add(1);
                             if zero_imu_reads >= threshold {
                                 zero_imu_reads = 0;
@@ -960,8 +1564,8 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, gyro_enable
                             bt_retry_attempts += 1;
                             request_sony_calibration_feature(kind, &dev, true);
                         }
-                    } else if kind == GyroKind::SwitchPro && n > 0 && buf[0] == 0x3F {
-                        // Switch Pro / 8BitDo Switch controller still in Simple HID mode (e.g. Bluetooth);
+                    } else if kind.is_switch_family() && n > 0 && buf[0] == 0x3F {
+                        // Switch Pro / Joy-Con / 8BitDo Switch controller still in Simple HID mode (e.g. Bluetooth);
                         // re-request 0x30 full report mode + IMU enable so buttons, sticks & gyro stream cleanly.
                         simple_hid_reads = simple_hid_reads.saturating_add(1);
                         if simple_hid_reads >= 5 {
@@ -1252,5 +1856,105 @@ mod tests {
         let (yaw65, pitch65) = parse_report_dps(GyroKind::SteamDeck, &pkt65, false).unwrap();
         assert!((yaw65 - yaw).abs() < 1e-4);
         assert!((pitch65 - pitch).abs() < 1e-4);
+    }
+
+    #[test]
+    fn identifies_joycons_and_wiimotes_with_docked_steam_deck_priority() {
+        assert_eq!(identify_device(0x057E, 0x2006), Some(GyroKind::JoyConLeft));
+        assert_eq!(identify_device(0x057E, 0x2007), Some(GyroKind::JoyConRight));
+        assert_eq!(identify_device(0x057E, 0x0306), Some(GyroKind::Wiimote));
+        assert_eq!(identify_device(0x057E, 0x0330), Some(GyroKind::Wiimote));
+
+        // Right Joy-Con outranks Left Joy-Con (so L+R pair aims with Right Joy-Con like Switch),
+        // and all external controllers outrank the built-in Steam Deck IMU (docked Deck support).
+        assert!(GyroKind::JoyConRight.device_rank() > GyroKind::JoyConLeft.device_rank());
+        assert!(GyroKind::JoyConLeft.device_rank() > GyroKind::SteamDeck.device_rank());
+        assert!(GyroKind::Wiimote.device_rank() > GyroKind::SteamDeck.device_rank());
+        assert!(GyroKind::SwitchPro.device_rank() > GyroKind::SteamDeck.device_rank());
+    }
+
+    #[test]
+    fn parses_joycon_left_and_right_imu_orientation_and_half_isolation() {
+        // Right Joy-Con negates raw Y & Z relative to Left Joy-Con / Pro Controller (hid-nintendo.c).
+        let mut pkt = [0u8; 49];
+        pkt[0] = 0x30;
+        for s in 0..3 {
+            let off = 13 + s * 12 + 6;
+            pkt[off..off + 2].copy_from_slice(&0i16.to_le_bytes());
+            pkt[off + 2..off + 4].copy_from_slice(&(-1000i16).to_le_bytes()); // raw gy
+            pkt[off + 4..off + 6].copy_from_slice(&(-1000i16).to_le_bytes()); // raw gz
+        }
+        let (l_yaw, l_pitch) = parse_report_dps(GyroKind::JoyConLeft, &pkt, true).unwrap();
+        let (r_yaw, r_pitch) = parse_report_dps(GyroKind::JoyConRight, &pkt, true).unwrap();
+        assert!((l_yaw - 70.0).abs() < 0.1 && (l_pitch - 70.0).abs() < 0.1);
+        assert!((r_yaw - (-70.0)).abs() < 0.1 && (r_pitch - (-70.0)).abs() < 0.1);
+
+        // Joy-Con (R) must ignore unused left-half bytes/stick and Joy-Con (L) must ignore right-half.
+        let mut pad_pkt = [0u8; 49];
+        pad_pkt[0] = 0x30;
+        pad_pkt[3] = 0x80; // ZR
+        pad_pkt[5] = 0x80; // ZL
+        let mut calib = SwitchStickCalib::default();
+        let (r_btns, r_left, _) = parse_gamepad_report(GyroKind::JoyConRight, &pad_pkt, true, &mut calib).unwrap();
+        assert!(r_btns.contains(Button::RightTrigger2) && !r_btns.contains(Button::LeftTrigger2));
+        assert_eq!(r_left, (0.0, 0.0));
+        let (l_btns, _, l_right) = parse_gamepad_report(GyroKind::JoyConLeft, &pad_pkt, true, &mut calib).unwrap();
+        assert!(l_btns.contains(Button::LeftTrigger2) && !l_btns.contains(Button::RightTrigger2));
+        assert_eq!(l_right, (0.0, 0.0));
+    }
+
+    #[test]
+    fn parses_wiimote_motionplus_ir_and_nunchuk_passthrough() {
+        // MotionPlus slow-mode gyro packet (ext[5] & 0x02 != 0, slow bits set in ext[3]&0x03 & ext[4]&0x02):
+        // yaw_raw = 8192 - 1862 (~-100 dps left -> +100 dps right), roll_raw = 8192, pitch_raw = 8192 - 1862 (~+100 dps up).
+        let pack_mp = |yaw: u16, roll: u16, pitch: u16, slow: bool| -> [u8; 6] {
+            let s3 = if slow { 0x03 } else { 0x00 };
+            let s4 = if slow { 0x02 } else { 0x00 };
+            [
+                (yaw & 0xFF) as u8,
+                (roll & 0xFF) as u8,
+                (pitch & 0xFF) as u8,
+                (((yaw >> 8) as u8) << 2) | s3,
+                (((roll >> 8) as u8) << 2) | s4,
+                (((pitch >> 8) as u8) << 2) | 0x02, // bit 1 = MotionPlus frame
+            ]
+        };
+        let mut rpt = [0u8; 22];
+        rpt[0] = 0x37;
+        rpt[16..22].copy_from_slice(&pack_mp(8192 - 1862, 8192, 8192 - 1862, true));
+        let (yaw, pitch) = parse_report_dps(GyroKind::Wiimote, &rpt, true).unwrap();
+        assert!((yaw - 100.0).abs() < 0.5, "wiimote yaw={yaw}");
+        assert!((pitch - 100.0).abs() < 0.5, "wiimote pitch={pitch}");
+
+        // Linux hid-wiimote evdev MotionPlus units scale identically to raw slow mode * 9.
+        let (ev_yaw, ev_pitch) = parse_wiimote_evdev_mp_dps(-1862 * 9, 0, -1862 * 9);
+        assert!((ev_yaw - 100.0).abs() < 0.5, "evdev yaw={ev_yaw}");
+        assert!((ev_pitch - 100.0).abs() < 0.5, "evdev pitch={ev_pitch}");
+
+        // Nunchuk passthrough packet (ext[5] & 0x02 == 0) must NOT parse as gyro, and MUST decode stick + B/Z/C!
+        let mut nun = [0u8; 22];
+        nun[0] = 0x37;
+        nun[2] = 0x04; // Wiimote B trigger -> RightTrigger2
+        nun[16] = 228; // Nunchuk stick right (+1.0)
+        nun[17] = 28;  // Nunchuk stick down (-1.0)
+        nun[21] = 0x00; // bit 1 = 0 (passthrough), bit 2 = 0 (Z pressed), bit 3 = 0 (C pressed)
+        assert!(parse_report_dps(GyroKind::Wiimote, &nun, true).is_none());
+        let mut calib = SwitchStickCalib::default();
+        let (btns, left, _) = parse_gamepad_report(GyroKind::Wiimote, &nun, true, &mut calib).unwrap();
+        assert!(btns.contains(Button::RightTrigger2)); // Wiimote B
+        assert!(btns.contains(Button::LeftTrigger2));  // Nunchuk Z
+        assert!(btns.contains(Button::LeftTrigger));   // Nunchuk C
+        assert!(left.0 > 0.95 && left.1 < -0.95, "nunchuk stick={left:?}");
+
+        // Wiimote IR tracker: pointing right moves sensor-bar dots left (-dx -> +yaw_right),
+        // and losing 1 of 2 dots absorbs the midpoint shift with zero snap!
+        let mut ir = WiimoteIrTracker::default();
+        assert_eq!(ir.update(&[(500, 380), (600, 380), (1023, 1023), (1023, 1023)]), Some((0.0, 0.0)));
+        let (dy, dp) = ir.update(&[(480, 370), (580, 370), (1023, 1023), (1023, 1023)]).unwrap();
+        assert!(dy > 0.003 && dp > 0.001, "IR right+up expected +yaw,+pitch, got ({dy}, {dp})");
+        // Dot 1 momentarily occluded -> visible count changes 2 -> 1 -> zero snap!
+        assert_eq!(ir.update(&[(480, 370), (1023, 1023), (1023, 1023), (1023, 1023)]), Some((0.0, 0.0)));
+        // No dots visible -> returns None so MotionPlus gyro seamlessly takes over.
+        assert_eq!(ir.update(&[(1023, 1023); 4]), None);
     }
 }

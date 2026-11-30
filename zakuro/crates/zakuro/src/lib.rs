@@ -269,6 +269,8 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         cursor: (0.0, 0.0),
         cursor_inside: false,
         has_cursor: false,
+        last_relative_motion: None,
+        absolute_pointer_aim: false,
         manual_aim_off: false,
         aim_untaken: 0,
         last_title_update: Instant::now(),
@@ -987,6 +989,13 @@ struct App {
     /// for windowed gamepad players when moving the mouse outside the window).
     cursor_inside: bool,
     has_cursor: bool,
+    /// Last timestamp a raw relative `DeviceEvent::MouseMotion` arrived; used to distinguish
+    /// regular mice from absolute pointing devices (Wii Remote IR / DolphinBar, `xwiimote`,
+    /// Steam Input Mouse Region, lightguns, tablets) that only emit `WindowEvent::CursorMoved`.
+    last_relative_motion: Option<Instant>,
+    /// True when the active pointing device is an absolute pointer (do not lock cursor grab
+    /// so X11/Wayland/Gamescope keep delivering `CursorMoved` events across the screen).
+    absolute_pointer_aim: bool,
     /// true when the player manually turned mouse aim off with `1` until `2`/`3` or mode change.
     manual_aim_off: bool,
     /// frames in a row merged KBM+gamepad aim deltas sat untaken in `host_mailbox`.
@@ -1318,6 +1327,40 @@ fn window_title(port: bool, game: Option<(&str, &str)>) -> String {
         Some((name, status)) => format!("Zakuro - {name} - {status}"),
         None => "Zakuro".to_owned(),
     }
+}
+
+/// Window within which a `WindowEvent::CursorMoved` is treated as paired with a real
+/// relative `DeviceEvent::MouseMotion` (preventing double movement on standard mice).
+const RELATIVE_MOTION_FRESH: Duration = Duration::from_millis(60);
+/// Maximum single-event cursor jump (in physical pixels) accepted as absolute-pointer aim
+/// so window focus/resize warps never flick the reticle.
+const MAX_ABSOLUTE_POINTER_STEP_PX: f32 = 400.0;
+
+/// Returns `Some((dx, dy))` when a `CursorMoved` transition came from an absolute pointer
+/// (DolphinBar / Wii Remote IR / `xwiimote` / Steam Input Mouse Region / lightgun / tablet)
+/// rather than a standard relative mouse whose `DeviceEvent::MouseMotion` already drove aim.
+fn absolute_pointer_delta(
+    prev: (f32, f32),
+    next: (f32, f32),
+    has_cursor: bool,
+    last_relative_motion: Option<Instant>,
+    now: Instant,
+) -> Option<(f64, f64)> {
+    if !has_cursor {
+        return None;
+    }
+    if last_relative_motion.is_some_and(|t| now.saturating_duration_since(t) < RELATIVE_MOTION_FRESH) {
+        return None;
+    }
+    let dx = next.0 - prev.0;
+    let dy = next.1 - prev.1;
+    if dx == 0.0 && dy == 0.0 {
+        return None;
+    }
+    if dx.hypot(dy) > MAX_ABSOLUTE_POINTER_STEP_PX {
+        return None;
+    }
+    Some((dx as f64, dy as f64))
 }
 
 /// the mouse's raw movement as aim, at a speed, with optional axis inversion.
@@ -1730,14 +1773,38 @@ impl ApplicationHandler for App {
                 self.cursor_inside = false;
             }
             WindowEvent::CursorMoved { position, .. } => {
+                let prev = self.cursor;
+                let had_cursor = self.has_cursor;
                 let next = (position.x as f32, position.y as f32);
-                let moved = self.has_cursor
-                    && ((next.0 - self.cursor.0).abs() > 0.0 || (next.1 - self.cursor.1).abs() > 0.0);
+                let moved = had_cursor
+                    && ((next.0 - prev.0).abs() > 0.0 || (next.1 - prev.1).abs() > 0.0);
                 self.cursor = next;
                 self.has_cursor = true;
                 self.cursor_inside = true;
+                let abs_delta = absolute_pointer_delta(
+                    prev,
+                    next,
+                    had_cursor,
+                    self.last_relative_motion,
+                    Instant::now(),
+                );
+                if abs_delta.is_some() && !self.absolute_pointer_aim {
+                    self.absolute_pointer_aim = true;
+                    // If aim is already active with a locked grab, switch to unlocked hidden cursor
+                    // immediately so X11/Wayland/Gamescope stop clamping absolute pointer updates.
+                    if let Some(mode) = self.keyboard.aim_mode() {
+                        self.set_mouse_aim(Some(mode));
+                    }
+                }
                 if moved && !self.pointer_taken(consumed) {
                     self.maybe_engage_battle_mouse_aim();
+                    if let Some(delta) = abs_delta {
+                        if self.keyboard.aiming() {
+                            let (speed, inv_x, inv_y) = self.mouse_aim_params();
+                            let (x, y) = aim_delta(delta, speed, inv_x, inv_y);
+                            self.keyboard.aim_by(x, y);
+                        }
+                    }
                 }
                 self.touch();
                 self.tilt();
@@ -1765,23 +1832,20 @@ impl ApplicationHandler for App {
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _device: DeviceId, event: DeviceEvent) {
         // raw movement, which keeps coming with the pointer locked in place
         if let DeviceEvent::MouseMotion { delta } = event {
-            if (delta.0 != 0.0 || delta.1 != 0.0)
-                && (self.cursor_inside || self.active_window_mode.is_fullscreen_like())
-            {
-                self.maybe_engage_battle_mouse_aim();
+            if delta.0 != 0.0 || delta.1 != 0.0 {
+                self.last_relative_motion = Some(Instant::now());
+                if self.absolute_pointer_aim {
+                    self.absolute_pointer_aim = false;
+                    // Upgrade back to locked cursor grab once a standard relative mouse moves.
+                    if let Some(mode) = self.keyboard.aim_mode() {
+                        self.set_mouse_aim(Some(mode));
+                    }
+                }
+                if self.cursor_inside || self.active_window_mode.is_fullscreen_like() {
+                    self.maybe_engage_battle_mouse_aim();
+                }
             }
-            let (speed, inv_x, inv_y) = match self.keyboard.aim_mode() {
-                Some(AimMode::Air) => (
-                    self.settings.air_aim_speed,
-                    self.settings.invert_air_aim_x,
-                    self.settings.invert_air_aim_y,
-                ),
-                _ => (
-                    self.settings.land_aim_speed,
-                    self.settings.invert_land_aim_x,
-                    self.settings.invert_land_aim_y,
-                ),
-            };
+            let (speed, inv_x, inv_y) = self.mouse_aim_params();
             let (x, y) = aim_delta(delta, speed, inv_x, inv_y);
             self.keyboard.aim_by(x, y);
         }
@@ -2988,15 +3052,37 @@ impl App {
         self.menus.toast = Some((said.to_owned(), Instant::now()));
     }
 
+    /// Active mouse/pointer aim sensitivity and axis inversion for the current Air/Land mode.
+    fn mouse_aim_params(&self) -> (f32, bool, bool) {
+        match self.keyboard.aim_mode() {
+            Some(AimMode::Air) => (
+                self.settings.air_aim_speed,
+                self.settings.invert_air_aim_x,
+                self.settings.invert_air_aim_y,
+            ),
+            _ => (
+                self.settings.land_aim_speed,
+                self.settings.invert_land_aim_x,
+                self.settings.invert_land_aim_y,
+            ),
+        }
+    }
+
     /// mouse aim: the mouse drags the stylus with the pointer hidden and held
-    /// in the window, the left button fires.
+    /// in the window, the left button fires. Absolute pointers (Wii Remote IR /
+    /// DolphinBar, Steam Input Mouse Region, tablets) keep `CursorGrabMode::None`
+    /// with the cursor hidden so X11/Wayland/Gamescope never freeze `CursorMoved`.
     fn set_mouse_aim(&mut self, mode: Option<AimMode>) {
         let on = mode.is_some();
         self.keyboard.set_aim(mode);
         if let Some(window) = &self.window {
-            let grab = if on { CursorGrabMode::Locked } else { CursorGrabMode::None };
+            let grab = if on && !self.absolute_pointer_aim {
+                CursorGrabMode::Locked
+            } else {
+                CursorGrabMode::None
+            };
             // Windows has no locked mode, confined does there
-            if window.set_cursor_grab(grab).is_err() && on {
+            if window.set_cursor_grab(grab).is_err() && on && !self.absolute_pointer_aim {
                 let _ = window.set_cursor_grab(CursorGrabMode::Confined);
             }
             window.set_cursor_visible(!on);
@@ -5314,5 +5400,30 @@ mod tests {
             Some(1080),
         );
         assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (2, 1, false));
+    }
+
+    #[test]
+    fn absolute_pointer_delta_deduplicates_relative_mice_and_guards_warps() {
+        let now = Instant::now();
+        // Pure absolute pointer (Wiimote IR / DolphinBar / Mouse Region) with no relative mouse motion:
+        assert_eq!(
+            absolute_pointer_delta((100.0, 100.0), (118.0, 92.0), true, None, now),
+            Some((18.0, -8.0))
+        );
+        // Standard relative mouse fired 5ms ago -> suppress CursorMoved delta so mouse never double-moves:
+        let recent = now.checked_sub(Duration::from_millis(5)).unwrap_or(now);
+        assert_eq!(
+            absolute_pointer_delta((100.0, 100.0), (118.0, 92.0), true, Some(recent), now),
+            None
+        );
+        // After relative motion expires (>60ms), absolute pointer resumes smoothly:
+        let stale = now.checked_sub(Duration::from_millis(100)).unwrap_or(now);
+        assert_eq!(
+            absolute_pointer_delta((100.0, 100.0), (118.0, 92.0), true, Some(stale), now),
+            Some((18.0, -8.0))
+        );
+        // First cursor event after focus (has_cursor = false) or huge warp (>400px) ignored:
+        assert_eq!(absolute_pointer_delta((0.0, 0.0), (120.0, 80.0), false, None, now), None);
+        assert_eq!(absolute_pointer_delta((10.0, 10.0), (600.0, 400.0), true, None, now), None);
     }
 }

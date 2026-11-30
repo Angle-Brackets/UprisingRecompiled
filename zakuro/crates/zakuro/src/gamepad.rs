@@ -34,16 +34,28 @@ fn matches_hid_shadow(
         return true;
     }
     let lower = pad_name.to_ascii_lowercase();
-    // Steam Input virtual gamepad wraps the same physical controller already decoded via HID.
-    if lower.contains("steam virtual") {
+    // Single Joy-Cons (0x2006 / 0x2007) and Wii Remotes (0x0306 / 0x0330) are often paired
+    // alongside a companion half (opposite Joy-Con or Nunchuk) or merged by Steam Input into
+    // a Steam Virtual Gamepad. Never shadow Steam Virtual or the opposite half for split pads!
+    let is_split_nintendo = h.vid == 0x057E && matches!(h.pid, 0x2006 | 0x2007 | 0x0306 | 0x0330);
+    if !is_split_nintendo && lower.contains("steam virtual") {
         return true;
     }
     // Fallback when Windows WGI omits VID/PID (None or 0): match controller family by name so
     // garbled Switch Pro / DualSense WGI readings cannot overwrite or double-fire native HID.
     if matches!(pad_vid, None | Some(0)) {
-        match h.vid {
-            0x057E => lower.contains("pro controller") || lower.contains("nintendo") || lower.contains("switch"),
-            0x054C => lower.contains("dualsense") || lower.contains("dualshock") || lower.contains("wireless controller"),
+        match (h.vid, h.pid) {
+            (0x057E, 0x2006) => lower.contains("joy-con (l)") || lower.contains("joy-con left"),
+            (0x057E, 0x2007) => lower.contains("joy-con (r)") || lower.contains("joy-con right"),
+            (0x057E, 0x0306 | 0x0330) => {
+                (lower.contains("wii remote") || lower.contains("wiimote")) && !lower.contains("nunchuk")
+            }
+            (0x057E, _) => {
+                (lower.contains("pro controller") || lower.contains("nintendo") || lower.contains("switch"))
+                    && !lower.contains("joy-con")
+                    && !lower.contains("wii")
+            }
+            (0x054C, _) => lower.contains("dualsense") || lower.contains("dualshock") || lower.contains("wireless controller"),
             _ => false,
         }
     } else {
@@ -163,6 +175,8 @@ pub fn detect_button_style(name: &str) -> ButtonLabels {
         || lower.contains("pro controller")
         || lower.contains("joy-con")
         || lower.contains("joycon")
+        || lower.contains("wiimote")
+        || lower.contains("wii remote")
     {
         ButtonLabels::Nintendo
     } else if lower.contains("xbox")
@@ -1056,6 +1070,21 @@ mod tests {
         assert_eq!(detect_button_style("Xbox Wireless Controller"), ButtonLabels::Xbox);
         assert_eq!(detect_button_style("Valve Steam Deck"), ButtonLabels::Xbox);
         assert_eq!(detect_button_style("8BitDo SN30"), ButtonLabels::Generic);
+        assert_eq!(detect_button_style("Nintendo Wii Remote Nunchuk"), ButtonLabels::Nintendo);
+        assert_eq!(detect_button_style("Joy-Con (R)"), ButtonLabels::Nintendo);
+    }
+
+    #[test]
+    fn split_nintendo_hid_shadow_never_blocks_companion_half_or_nunchuk() {
+        let jc_r = HidGamepadState { vid: 0x057E, pid: 0x2007, name: "Joy-Con (R)".into(), ..Default::default() };
+        assert!(matches_hid_shadow(Some(0x057E), Some(0x2007), "Joy-Con (R)", Some(&jc_r)));
+        assert!(!matches_hid_shadow(Some(0x057E), Some(0x2006), "Joy-Con (L)", Some(&jc_r)));
+        assert!(!matches_hid_shadow(None, None, "Joy-Con (L)", Some(&jc_r)));
+        assert!(!matches_hid_shadow(None, None, "Steam Virtual Gamepad", Some(&jc_r)));
+
+        let wii = HidGamepadState { vid: 0x057E, pid: 0x0330, name: "Nintendo Wii Remote".into(), ..Default::default() };
+        assert!(matches_hid_shadow(None, None, "Nintendo Wii Remote", Some(&wii)));
+        assert!(!matches_hid_shadow(None, None, "Nintendo Wii Remote Nunchuk", Some(&wii)));
     }
 
     #[test]
