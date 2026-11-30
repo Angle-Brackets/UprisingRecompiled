@@ -131,13 +131,32 @@ fn open(n: u32) -> io::Result<Box<dyn Pipe>> {
 }
 
 #[cfg(unix)]
-fn open(n: u32) -> io::Result<Box<dyn Pipe>> {
-    let dir = ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"]
+fn unix_ipc_candidates(n: u32) -> Vec<std::path::PathBuf> {
+    let base = ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"]
         .iter()
         .find_map(std::env::var_os)
         .unwrap_or_else(|| "/tmp".into());
-    let socket = std::os::unix::net::UnixStream::connect(std::path::Path::new(&dir).join(format!("discord-ipc-{n}")))?;
-    Ok(Box::new(socket))
+    let base = std::path::PathBuf::from(base);
+    let sock = format!("discord-ipc-{n}");
+    vec![
+        base.join(&sock),
+        // Flatpak Discord (common on Linux desktops and SteamOS)
+        base.join("app/com.discordapp.Discord").join(&sock),
+        // Snap Discord (Ubuntu)
+        base.join("snap.discord").join(&sock),
+    ]
+}
+
+#[cfg(unix)]
+fn open(n: u32) -> io::Result<Box<dyn Pipe>> {
+    let mut last = io::Error::from(io::ErrorKind::NotFound);
+    for path in unix_ipc_candidates(n) {
+        match std::os::unix::net::UnixStream::connect(&path) {
+            Ok(socket) => return Ok(Box::new(socket)),
+            Err(err) => last = err,
+        }
+    }
+    Err(last)
 }
 
 fn set_activity(pipe: &mut impl Pipe, activity: Option<Activity>, pid: u32) -> io::Result<()> {
@@ -213,5 +232,18 @@ mod tests {
         let mut pipe = Fake { answers: io::Cursor::new(frame(CLOSE, r#"{"code":4000}"#)), written: Vec::new() };
         assert!(set_activity(&mut pipe, None, 42).is_err());
         assert!(String::from_utf8_lossy(&pipe.written).contains(r#""activity":null"#));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_ipc_candidates_cover_native_flatpak_and_snap() {
+        let paths: Vec<String> = unix_ipc_candidates(0)
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(paths.len(), 3);
+        assert!(paths[0].ends_with("/discord-ipc-0"));
+        assert!(paths[1].ends_with("/app/com.discordapp.Discord/discord-ipc-0"));
+        assert!(paths[2].ends_with("/snap.discord/discord-ipc-0"));
     }
 }

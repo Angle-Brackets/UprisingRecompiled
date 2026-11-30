@@ -28,7 +28,7 @@ pub fn load_cached_rom_icon(data_dir: &Path) -> Option<(Vec<u8>, u32, u32)> {
     Some((img.into_raw(), w, h))
 }
 
-/// Saves the upscaled ROM icon atomically to `<data_dir>/cache/rom_icon.png`.
+/// Saves the upscaled ROM icon atomically to `<data_dir>/cache/rom_icon_v2.png`.
 pub fn save_cached_rom_icon(data_dir: &Path, rgba: &[u8], w: u32, h: u32) {
     let dest = cached_rom_icon_path(data_dir);
     if let Some(parent) = dest.parent() {
@@ -46,6 +46,71 @@ pub fn save_cached_rom_icon(data_dir: &Path, rgba: &[u8], w: u32, h: u32) {
         let _ = std::fs::remove_file(&tmp);
     }
 }
+
+/// Wayland `app_id` / X11 `WM_CLASS` used for Kid Icarus: Uprising Recompiled on Linux so
+/// Wayland docks/taskbars and Alt-Tab match our `.desktop` entry icon.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub const LINUX_DESKTOP_APP_ID: &str = "uprising-recompiled";
+
+/// Persists the clean-room fallback icon PNG under `<data_dir>/cache/fallback_icon.png` on Linux
+/// so Wayland has a real on-disk icon path even before the user loads their ROM.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn ensure_linux_fallback_icon_path(data_dir: &Path, encoded_bytes: &[u8]) -> Option<PathBuf> {
+    let dest = data_dir.join("cache").join("fallback_icon.png");
+    if dest.is_file() {
+        return Some(dest);
+    }
+    let parent = dest.parent()?;
+    std::fs::create_dir_all(parent).ok()?;
+    let img = image::load_from_memory(encoded_bytes).ok()?.into_rgba8();
+    let tmp = dest.with_extension("png.tmp");
+    if img.save_with_format(&tmp, image::ImageFormat::Png).is_ok() && std::fs::rename(&tmp, &dest).is_ok() {
+        Some(dest)
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        None
+    }
+}
+
+/// Registers/updates `~/.local/share/applications/uprising-recompiled.desktop` (`NoDisplay=true`)
+/// pointing `Icon=` at `icon_path` so Linux Wayland compositors (GNOME, KDE, SteamOS Desktop)
+/// display our runtime window icon on the dock/taskbar and Alt-Tab switcher.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn sync_linux_desktop_icon(icon_path: &Path) {
+    let apps_dir = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .map(|base| base.join("applications"));
+    let Some(apps_dir) = apps_dir else {
+        return;
+    };
+    if std::fs::create_dir_all(&apps_dir).is_err() {
+        return;
+    }
+    let dest = apps_dir.join(format!("{LINUX_DESKTOP_APP_ID}.desktop"));
+    let content = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Kid Icarus: Uprising Recompiled\n\
+         Icon={}\n\
+         StartupWMClass={LINUX_DESKTOP_APP_ID}\n\
+         NoDisplay=true\n",
+        icon_path.display()
+    );
+    if std::fs::read_to_string(&dest).ok().as_deref() == Some(content.as_str()) {
+        return;
+    }
+    let tmp = dest.with_extension("desktop.tmp");
+    if std::fs::write(&tmp, content).is_ok() {
+        let _ = std::fs::rename(&tmp, &dest);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+pub fn sync_linux_desktop_icon(_icon_path: &Path) {}
 
 /// Upscales a square `src_side x src_side` RGBA icon (typically 48x48 from 3DS SMDH)
 /// to `UPSCALED_ICON_SIZE x UPSCALED_ICON_SIZE` (256x256) using perceptual edge-directed

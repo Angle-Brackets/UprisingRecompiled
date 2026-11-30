@@ -1338,6 +1338,31 @@ impl ApplicationHandler for App {
             .with_title(title)
             .with_inner_size(size)
             .with_min_inner_size(winit::dpi::LogicalSize::new(320.0, 240.0));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if self.kiu_mode {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            attributes = WindowAttributesExtWayland::with_name(
+                attributes,
+                icon_upscale::LINUX_DESKTOP_APP_ID,
+                icon_upscale::LINUX_DESKTOP_APP_ID,
+            );
+            attributes = WindowAttributesExtX11::with_name(
+                attributes,
+                icon_upscale::LINUX_DESKTOP_APP_ID,
+                icon_upscale::LINUX_DESKTOP_APP_ID,
+            );
+            if let Some(dir) = self.data_dir.as_deref() {
+                let rom_icon = icon_upscale::cached_rom_icon_path(dir);
+                if rom_icon.is_file() {
+                    icon_upscale::sync_linux_desktop_icon(&rom_icon);
+                } else if let Some(bytes) = self.window_icon {
+                    if let Some(fallback) = icon_upscale::ensure_linux_fallback_icon_path(dir, bytes) {
+                        icon_upscale::sync_linux_desktop_icon(&fallback);
+                    }
+                }
+            }
+        }
         let cached_icon = self
             .data_dir
             .as_deref()
@@ -2488,6 +2513,7 @@ impl App {
                         });
                     if let (Some(dir), Some((rgba, w, h))) = (self.data_dir.as_deref(), composed.as_ref()) {
                         icon_upscale::save_cached_rom_icon(dir, rgba, *w, *h);
+                        icon_upscale::sync_linux_desktop_icon(&icon_upscale::cached_rom_icon_path(dir));
                     }
                     composed
                 });
