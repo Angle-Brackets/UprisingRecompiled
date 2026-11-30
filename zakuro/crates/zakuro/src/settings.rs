@@ -213,8 +213,8 @@ impl Filter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TopShape {
-    #[default]
     Console,
+    #[default]
     Wide16x9,
     Wide21x9,
 }
@@ -868,6 +868,10 @@ pub struct Settings {
     /// how wide the top screen shows.
     #[serde(deserialize_with = "or_default")]
     pub top_shape: TopShape,
+    /// One-time migration flag so existing v0.2.x installs upgrade from 5:3 to 16:9 Widescreen
+    /// default while preserving any subsequent manual choice of 5:3.
+    #[serde(default)]
+    pub widescreen_default_migrated: bool,
     /// how the 3D shows.
     #[serde(deserialize_with = "or_default")]
     pub stereo: Stereo3d,
@@ -912,9 +916,12 @@ pub struct Settings {
     pub background_opacity: f32,
     pub keys: Keys,
     pub pad: PadButtons,
-    /// On-foot sprint / dodge mode: Classic stick-flick, dedicated Hold button, or Toggle button.
+    /// Keyboard & Mouse on-foot sprint / dodge mode: Classic, dedicated Hold button, or Toggle button.
     #[serde(default, deserialize_with = "or_default")]
     pub sprint_mode: SprintMode,
+    /// Controller on-foot sprint / dodge mode (independent of Keyboard & Mouse): Classic, Hold, or Toggle.
+    #[serde(default, deserialize_with = "or_default")]
+    pub pad_sprint_mode: SprintMode,
     /// Glyph / label style for controller button names.
     #[serde(deserialize_with = "or_default")]
     pub pad_labels: ButtonLabels,
@@ -986,6 +993,7 @@ impl Default for Settings {
             filter: Filter::Smooth,
             integer_scale: false,
             top_shape: TopShape::Wide16x9,
+            widescreen_default_migrated: true,
             stereo: Stereo3d::Off,
             depth_3d: 50,
             swap_eyes: false,
@@ -1009,6 +1017,7 @@ impl Default for Settings {
             keys: Keys::default(),
             pad: PadButtons::default(),
             sprint_mode: SprintMode::Classic,
+            pad_sprint_mode: SprintMode::Classic,
             pad_labels: ButtonLabels::Auto,
             pad_air_speed: 1.0,
             pad_land_speed: 1.0,
@@ -1079,6 +1088,14 @@ impl Settings {
             settings.window_mode = WindowMode::Borderless;
         }
         settings.fullscreen = settings.window_mode.is_fullscreen_like();
+        // One-time upgrade for existing v0.2.x configs where 5:3 Console was the only default:
+        // switch to 16:9 Widescreen once, while respecting any explicit future choice of 5:3.
+        if !has_key("widescreen_default_migrated") {
+            if settings.top_shape == TopShape::Console {
+                settings.top_shape = TopShape::Wide16x9;
+            }
+            settings.widescreen_default_migrated = true;
+        }
         // Migrate legacy combined aim-inversion flags when separate Air/Land keys are absent.
         if settings.invert_aim_x && !has_key("invert_air_aim_x") && !has_key("invert_land_aim_x") {
             settings.invert_air_aim_x = true;
@@ -1273,7 +1290,9 @@ mod tests {
 
     #[test]
     fn top_shape_widescreen_names_widths_and_serde() {
+        assert_eq!(TopShape::default(), TopShape::Wide16x9);
         assert_eq!(Settings::default().top_shape, TopShape::Wide16x9);
+        assert!(Settings::default().widescreen_default_migrated);
         assert_eq!(TopShape::Console.name(), "5:3 (Original 3DS)");
         assert_eq!(TopShape::Wide16x9.name(), "16:9 Widescreen");
         assert_eq!(TopShape::Wide21x9.name(), "21:9 Ultrawide");
@@ -1281,6 +1300,12 @@ mod tests {
         assert!((TopShape::Wide16x9.width() - (240.0 * 16.0 / 9.0)).abs() < 1e-4);
         assert!((TopShape::Wide21x9.width() - 560.0).abs() < 1e-4);
 
+        // Legacy v0.2.x settings.toml with `top_shape = "console"` and no migration flag upgrades once to 16:9.
+        let legacy = Settings::from_toml_str("top_shape = \"console\"\n").unwrap();
+        assert_eq!(legacy.top_shape, TopShape::Wide16x9);
+        assert!(legacy.widescreen_default_migrated);
+
+        // Explicit choice of 5:3 (or 16:9 / 21:9) after migration roundtrips and stays preserved.
         for shape in TopShape::ALL {
             let mut s = Settings::default();
             s.top_shape = shape;
@@ -1292,25 +1317,33 @@ mod tests {
 
     #[test]
     fn sprint_mode_and_bindings_roundtrip_and_default_backwards_compatibly() {
-        // Legacy settings.toml without sprint_mode / keys.sprint / pad.sprint loads cleanly.
+        // Legacy settings.toml without sprint_mode / pad_sprint_mode / keys.sprint / pad.sprint loads cleanly.
         let legacy = Settings::from_toml_str("show_fps = true\n[keys]\na = \"Enter\"\n[pad]\na = \"East\"\n").unwrap();
         assert_eq!(legacy.sprint_mode, SprintMode::Classic);
+        assert_eq!(legacy.pad_sprint_mode, SprintMode::Classic);
         assert!(!legacy.sprint_mode.is_dedicated());
         assert_eq!(legacy.keys.sprint, KeyBind::Key(KeyCode::ShiftLeft));
         assert_eq!(legacy.pad.sprint, Button::LeftThumb);
 
-        // Unknown future sprint_mode value falls back cleanly to Classic.
-        let unknown = Settings::from_toml_str("sprint_mode = \"turbo_dash\"\n").unwrap();
+        // Unknown future sprint_mode / pad_sprint_mode values fall back cleanly to Classic.
+        let unknown = Settings::from_toml_str("sprint_mode = \"turbo_dash\"\npad_sprint_mode = \"warp\"\n").unwrap();
         assert_eq!(unknown.sprint_mode, SprintMode::Classic);
+        assert_eq!(unknown.pad_sprint_mode, SprintMode::Classic);
 
-        // All SprintMode variants and custom sprint bindings roundtrip through TOML.
+        // Keyboard & Controller sprint modes roundtrip independently through TOML.
         for mode in SprintMode::ALL {
-            let mut s = Settings { sprint_mode: mode, ..Settings::default() };
+            let other = match mode {
+                SprintMode::Classic => SprintMode::ToggleButton,
+                SprintMode::HoldButton => SprintMode::Classic,
+                SprintMode::ToggleButton => SprintMode::HoldButton,
+            };
+            let mut s = Settings { sprint_mode: mode, pad_sprint_mode: other, ..Settings::default() };
             s.keys.sprint = KeyBind::Key(KeyCode::KeyV);
             s.pad.sprint = Button::LeftTrigger;
             let text = toml::to_string_pretty(&s).unwrap();
             let loaded = Settings::from_toml_str(&text).unwrap();
             assert_eq!(loaded.sprint_mode, mode);
+            assert_eq!(loaded.pad_sprint_mode, other);
             assert_eq!(loaded.keys.sprint, KeyBind::Key(KeyCode::KeyV));
             assert_eq!(loaded.pad.sprint, Button::LeftTrigger);
         }

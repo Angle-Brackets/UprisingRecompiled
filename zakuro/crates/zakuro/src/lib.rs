@@ -224,6 +224,7 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
             kb
         },
         sprint: input::SprintController::default(),
+        last_move_source: MoveSource::Keyboard,
         gamepads: {
             let mut pads = gamepad::Gamepads::new_deferred(settings.pad.clone());
             pads.set_deadzone(settings.pad_deadzone);
@@ -951,6 +952,46 @@ fn compile_and_cache_kiu_aot(
     Ok(attach_kiu_overrides(loaded, program_id, text_hash))
 }
 
+/// Which input source most recently drove Pit's movement so Keyboard & Mouse and
+/// Controller can use completely independent on-foot Sprint / Dodge modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoveSource {
+    Keyboard,
+    Gamepad,
+}
+
+/// Resolves the active on-foot Sprint / Dodge mode and whether its dedicated sprint
+/// button is currently held, keeping Keyboard & Mouse (`kb_mode`) and Controller
+/// (`pad_mode`) completely independent.
+fn resolve_active_sprint(
+    kb_mode: settings::SprintMode,
+    pad_mode: settings::SprintMode,
+    kb_moving: bool,
+    pad_moving: bool,
+    kb_sprint_held: bool,
+    pad_sprint_held: bool,
+    last_move_source: &mut MoveSource,
+) -> (settings::SprintMode, bool) {
+    let kb_dedicated_held = kb_mode.is_dedicated() && kb_sprint_held;
+    let pad_dedicated_held = pad_mode.is_dedicated() && pad_sprint_held;
+    if pad_dedicated_held || (pad_moving && !kb_moving && !kb_dedicated_held) {
+        *last_move_source = MoveSource::Gamepad;
+    } else if kb_dedicated_held || kb_moving {
+        *last_move_source = MoveSource::Keyboard;
+    }
+    if kb_dedicated_held {
+        (kb_mode, true)
+    } else if pad_dedicated_held {
+        (pad_mode, true)
+    } else {
+        let mode = match *last_move_source {
+            MoveSource::Keyboard => kb_mode,
+            MoveSource::Gamepad => pad_mode,
+        };
+        (mode, false)
+    }
+}
+
 struct App {
     options: cli::Options,
     settings: Settings,
@@ -971,6 +1012,7 @@ struct App {
     window: Option<Window>,
     keyboard: Keyboard,
     sprint: input::SprintController,
+    last_move_source: MoveSource,
     gamepads: gamepad::Gamepads,
     audio: Option<audio::Audio>,
     /// the window's size, times the console's.
@@ -4448,14 +4490,19 @@ impl App {
                 && game.replay.is_none()
                 && game.out_of_play <= IN_PLAY_QUIET
                 && game.game_mode == input::GAME_ON_FOOT;
-            let sprint_dedicated_on_foot = on_foot && self.settings.sprint_mode.is_dedicated();
+            let kb_sprint_dedicated = on_foot && self.settings.sprint_mode.is_dedicated();
+            let pad_sprint_dedicated = on_foot && self.settings.pad_sprint_mode.is_dedicated();
+            let kb_state = self.keyboard.state_for(kb_sprint_dedicated);
+            let kb_moving = kb_state.circle_x.hypot(kb_state.circle_y) >= 0.2;
+            let (plx, ply) = self.gamepads.left_stick(self.settings.pad_deadzone);
+            let pad_moving = plx.hypot(ply) >= self.settings.pad_deadzone.max(0.15);
             let mut input = match &mut game.replay {
                 Some(replay) => replay.input(game.frame),
                 None if menu_blocks_pad || !self.focused => zakuro_core::services::hid::InputState::default(),
                 None => self.gamepads.apply_filtered(
-                    self.keyboard.state_for(sprint_dedicated_on_foot),
+                    kb_state,
                     suppress_select,
-                    sprint_dedicated_on_foot,
+                    pad_sprint_dedicated,
                 ),
             };
             if kiu_pre.is_some_and(|pre| pre.on_title) && (!input.buttons.is_empty() || self.mouse_down) {
@@ -4486,7 +4533,7 @@ impl App {
                         invert_land_y: self.settings.pad_invert_land_y,
                         gyro: self.settings.pad_gyro,
                         gyro_speed: self.settings.pad_gyro_speed,
-                        sprint_mode: self.settings.sprint_mode,
+                        sprint_mode: self.settings.pad_sprint_mode,
                     },
                     &mut input,
                 )
@@ -4497,7 +4544,7 @@ impl App {
                 None
             };
             let kb_contrib = if self.focused && !menu_blocks_pad && game.replay.is_none() {
-                self.keyboard.take_aim_contribution(sprint_dedicated_on_foot)
+                self.keyboard.take_aim_contribution(kb_sprint_dedicated)
             } else {
                 None
             };
@@ -4512,10 +4559,18 @@ impl App {
                 &mut self.aim_untaken,
                 merged_aim,
             );
-            let sprint_button_held = self.keyboard.sprint_held() || self.gamepads.sprint_held();
+            let (active_sprint_mode, sprint_button_held) = resolve_active_sprint(
+                self.settings.sprint_mode,
+                self.settings.pad_sprint_mode,
+                kb_moving,
+                pad_moving,
+                self.keyboard.sprint_held(),
+                self.gamepads.sprint_held(),
+                &mut self.last_move_source,
+            );
             let moving = input.circle_x.hypot(input.circle_y) >= 0.2;
             self.sprint.step(
-                self.settings.sprint_mode,
+                active_sprint_mode,
                 on_foot,
                 sprint_button_held,
                 moving,
@@ -5424,5 +5479,30 @@ mod tests {
         // First cursor event after focus (has_cursor = false) or huge warp (>400px) ignored:
         assert_eq!(absolute_pointer_delta((0.0, 0.0), (120.0, 80.0), false, None, now), None);
         assert_eq!(absolute_pointer_delta((10.0, 10.0), (600.0, 400.0), true, None, now), None);
+    }
+
+    #[test]
+    fn keyboard_and_controller_sprint_modes_operate_independently() {
+        use settings::SprintMode;
+        let mut src = MoveSource::Keyboard;
+        // KB in Toggle mode, Controller in Classic mode:
+        // Moving on KB + tapping Shift -> Toggle mode + held.
+        assert_eq!(
+            resolve_active_sprint(SprintMode::ToggleButton, SprintMode::Classic, true, false, true, false, &mut src),
+            (SprintMode::ToggleButton, true)
+        );
+        assert_eq!(src, MoveSource::Keyboard);
+        // Switching to Controller left stick -> Classic mode (no stick-flick suppression!), button not held.
+        assert_eq!(
+            resolve_active_sprint(SprintMode::ToggleButton, SprintMode::Classic, false, true, false, false, &mut src),
+            (SprintMode::Classic, false)
+        );
+        assert_eq!(src, MoveSource::Gamepad);
+        // Controller in Hold mode, KB in Classic: clicking L3 engages Hold mode even while standing still.
+        assert_eq!(
+            resolve_active_sprint(SprintMode::Classic, SprintMode::HoldButton, false, false, false, true, &mut src),
+            (SprintMode::HoldButton, true)
+        );
+        assert_eq!(src, MoveSource::Gamepad);
     }
 }
