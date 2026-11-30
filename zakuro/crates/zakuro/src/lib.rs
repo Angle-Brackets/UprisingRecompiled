@@ -4843,7 +4843,7 @@ impl App {
         }
 
         let win_size = self.window.as_ref().map(|w| w.inner_size());
-        let supports_merged = self.backend.as_ref().is_some_and(Backend::is_vulkan);
+        let supports_merged = self.backend.as_ref().is_some_and(Backend::supports_merged_hubs);
         let mut post_paused = false;
 
         let outcome = {

@@ -4,7 +4,59 @@ use std::collections::HashMap;
 
 use glow::HasContext;
 
-use super::{place, Overlay, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport};
+use super::{fuse_backdrops, layout, place_slices, Overlay, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport};
+
+/// Converts a Vulkan GLSL 450 single-screen menu fragment shader into GLSL 330 core
+/// without duplicating shader logic.
+pub fn vulkan_frag_to_gl330(src: &str, crop_struct: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let push_constant_header = format!("layout(push_constant) uniform {crop_struct} {{");
+    let struct_header = format!("struct {crop_struct} {{\n");
+    let uniform_decl = format!("}};\nuniform {crop_struct} crop;\n");
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed == "#version 450" {
+            out.push_str("#version 330 core\n");
+            continue;
+        }
+        if trimmed == "layout(location = 0) in vec2 uv;" {
+            out.push_str("in vec2 uv;\n");
+            continue;
+        }
+        if trimmed == "layout(location = 0) out vec4 colour;" {
+            out.push_str("out vec4 colour;\n");
+            continue;
+        }
+        if trimmed == "layout(set = 0, binding = 0) uniform texture2D top_screen;" {
+            out.push_str("uniform sampler2D top_screen;\n");
+            continue;
+        }
+        if trimmed == "layout(set = 0, binding = 1) uniform texture2D bot_screen;" {
+            out.push_str("uniform sampler2D bot_screen;\n");
+            continue;
+        }
+        if trimmed == "layout(set = 0, binding = 2) uniform sampler screen_sampler;" {
+            continue;
+        }
+        if trimmed == push_constant_header {
+            out.push_str(&struct_header);
+            continue;
+        }
+        if trimmed == "} crop;" {
+            out.push_str(&uniform_decl);
+            continue;
+        }
+        let rewritten = line
+            .replace("sampler2D(top_screen, screen_sampler)", "top_screen")
+            .replace("sampler2D(bot_screen, screen_sampler)", "bot_screen");
+        out.push_str(&rewritten);
+        out.push('\n');
+    }
+    out
+}
 
 const VERTEX_SHADER: &str = r#"#version 330 core
 // a single oversized triangle covers the viewport with no vertex buffer.
@@ -27,12 +79,17 @@ uniform sampler2D screen;
 // how a screen drawn bigger than its pixels is filtered: 0 smooth, 1
 // pixels, 2 sharp, as in the Vulkan presenter's shader.
 uniform int mode;
+uniform vec4 uv_rect = vec4(0.0, 0.0, 1.0, 1.0);
 vec3 shown(sampler2D image) {
+    vec2 sample_uv = uv_rect.xy + uv * uv_rect.zw;
     vec2 size = vec2(textureSize(image, 0));
-    vec2 covered = fwidth(uv) * size;
+    vec2 covered = fwidth(sample_uv) * size;
+    vec2 half_texel = 0.5 / size;
+    vec2 uv_min = uv_rect.xy + half_texel;
+    vec2 uv_max = uv_rect.xy + uv_rect.zw - half_texel;
     if (max(covered.x, covered.y) <= 1.001) {
-        vec2 texel = uv * size;
-        vec2 at = uv;
+        vec2 texel = sample_uv * size;
+        vec2 at = sample_uv;
         if (mode == 1) {
             at = (floor(texel) + 0.5) / size;
         } else if (mode == 2) {
@@ -41,14 +98,14 @@ vec3 shown(sampler2D image) {
             vec2 blend = clamp((fract(centred) - 0.5) * scale + 0.5, 0.0, 1.0);
             at = (floor(centred) + 0.5 + blend) / size;
         }
-        return texture(image, at).rgb;
+        return texture(image, clamp(at, uv_min, uv_max)).rgb;
     }
     ivec2 taps = ivec2(clamp(ceil(covered), 1.0, 4.0));
     vec3 sum = vec3(0.0);
     for (int y = 0; y < taps.y; y++) {
         for (int x = 0; x < taps.x; x++) {
             vec2 offset = ((vec2(x, y) + 0.5) / vec2(taps) - 0.5) * covered / size;
-            sum += texture(image, uv + offset).rgb;
+            sum += texture(image, clamp(sample_uv + offset, uv_min, uv_max)).rgb;
         }
     }
     return sum / float(taps.x * taps.y);
@@ -127,6 +184,9 @@ pub struct GlPresenter {
     program: glow::Program,
     /// what draws the top screen's two pictures in one, for 3D.
     stereo_program: glow::Program,
+    cauldron_program: glow::Program,
+    chapter_program: glow::Program,
+    hub_program: glow::Program,
     vertex_array: glow::VertexArray,
     overlay: GlOverlay,
     /// index 0 is the top screen, 1 the bottom, 2 the top one's picture
@@ -141,6 +201,11 @@ pub struct GlPresenter {
     filter: ScreenFilter,
     integer: bool,
     stereo: Stereo,
+    safe_area: f32,
+    cauldron_state: (f32, f32, u32),
+    chapter_title_right: f32,
+    weapon_sub: u8,
+    pause_sub: u8,
 }
 
 impl GlPresenter {
@@ -162,6 +227,21 @@ impl GlPresenter {
 
         let program = unsafe { link_program(&gl, VERTEX_SHADER, &format!("{SAMPLE}{SCREEN_MAIN}"))? };
         let stereo_program = unsafe { link_program(&gl, VERTEX_SHADER, &format!("{SAMPLE}{STEREO_MAIN}"))? };
+        let cauldron_frag = vulkan_frag_to_gl330(
+            include_str!("../../shaders/present_cauldron.frag"),
+            "CauldronCrop",
+        );
+        let chapter_frag = vulkan_frag_to_gl330(
+            include_str!("../../shaders/present_chapter.frag"),
+            "ChapterCrop",
+        );
+        let hub_frag = vulkan_frag_to_gl330(
+            include_str!("../../shaders/present_hub.frag"),
+            "HubCrop",
+        );
+        let cauldron_program = unsafe { link_program(&gl, VERTEX_SHADER, &cauldron_frag)? };
+        let chapter_program = unsafe { link_program(&gl, VERTEX_SHADER, &chapter_frag)? };
+        let hub_program = unsafe { link_program(&gl, VERTEX_SHADER, &hub_frag)? };
         let vertex_array = unsafe { gl.create_vertex_array() }
             .map_err(PresentError::Backend)?;
 
@@ -201,6 +281,9 @@ impl GlPresenter {
             gl,
             program,
             stereo_program,
+            cauldron_program,
+            chapter_program,
+            hub_program,
             vertex_array,
             overlay,
             textures: [textures[0], textures[1], textures[2]],
@@ -211,10 +294,35 @@ impl GlPresenter {
             filter: ScreenFilter::default(),
             integer: false,
             stereo: Stereo::default(),
+            safe_area: 1.0,
+            cauldron_state: (237.4, 0.48, 1),
+            chapter_title_right: 302.0,
+            weapon_sub: 1,
+            pause_sub: 2,
         })
     }
 
+    /// active safe-area rectangle `(x, y, width, height)` inside `self.window`,
+    /// centered inside black borders when `safe_area < 1.0` for TVs with overscan.
+    pub fn safe_rect(&self) -> (u32, u32, u32, u32) {
+        let f = self.safe_area.clamp(0.80, 1.0);
+        if (f - 1.0).abs() < 1e-4 || self.window.0 == 0 || self.window.1 == 0 {
+            return (0, 0, self.window.0, self.window.1);
+        }
+        let w = (((self.window.0 as f32 * f).round() as u32) & !1).clamp(1, self.window.0);
+        let h = (((self.window.1 as f32 * f).round() as u32) & !1).clamp(1, self.window.1);
+        let ox = (self.window.0 - w) / 2;
+        let oy = (self.window.1 - h) / 2;
+        (ox, oy, w, h)
+    }
+
     fn upload(&mut self, index: usize, image: &ScreenImage<'_>) {
+        if image.width == 0
+            || image.height == 0
+            || image.pixels.len() < (image.width * image.height * 4) as usize
+        {
+            return;
+        }
         let gl = &self.gl;
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[index]));
@@ -248,16 +356,12 @@ impl GlPresenter {
     }
 
     /// the program, and the uniforms the two programs share.
-    fn use_program(&self, program: glow::Program) {
+    fn use_program(&self, program: glow::Program, uv: [f32; 4]) {
         let gl = &self.gl;
         unsafe {
-            gl.use_program(Some(program));
-            if let Some(location) = gl.get_uniform_location(program, "screen") {
-                gl.uniform_1_i32(Some(&location), 0);
-            }
-            if let Some(location) = gl.get_uniform_location(program, "mode") {
-                gl.uniform_1_i32(Some(&location), self.filter.mode());
-            }
+            set_uniform_i32(gl, program, "screen", 0);
+            set_uniform_i32(gl, program, "mode", self.filter.mode());
+            set_uniform_vec4(gl, program, "uv_rect", uv);
         }
     }
 
@@ -267,9 +371,10 @@ impl GlPresenter {
         unsafe { self.gl.viewport(viewport.x as i32, y as i32, viewport.width as i32, viewport.height as i32) };
     }
 
-    fn draw_screen(&self, index: usize, viewport: Viewport) {
+    fn draw_screen(&self, index: usize, viewport: Viewport, uv: [f32; 4]) {
         let gl = &self.gl;
-        self.use_program(self.program);
+        unsafe { gl.use_program(Some(self.program)) };
+        self.use_program(self.program, uv);
         self.set_viewport(viewport);
         unsafe {
             gl.active_texture(glow::TEXTURE0);
@@ -279,25 +384,49 @@ impl GlPresenter {
     }
 
     /// the top screen's two pictures in one, as the stereo mode mixes them.
-    fn draw_both(&self, viewport: Viewport) {
+    fn draw_both(&self, viewport: Viewport, uv: [f32; 4]) {
         let gl = &self.gl;
         let program = self.stereo_program;
-        self.use_program(program);
+        unsafe { gl.use_program(Some(program)) };
+        self.use_program(program, uv);
         self.set_viewport(viewport);
         unsafe {
-            let set = |name: &str, value: i32| {
-                if let Some(location) = gl.get_uniform_location(program, name) {
-                    gl.uniform_1_i32(Some(&location), value);
-                }
-            };
-            set("right_eye", 1);
-            set("stereo", if self.stereo.mode == StereoMode::Anaglyph { 1 } else { 2 });
-            set("swap", self.stereo.swap as i32);
-            if let Some(location) = gl.get_uniform_location(program, "height") {
-                gl.uniform_1_f32(Some(&location), self.window.1 as f32);
-            }
+            set_uniform_i32(gl, program, "right_eye", 1);
+            set_uniform_i32(gl, program, "stereo", if self.stereo.mode == StereoMode::Anaglyph { 1 } else { 2 });
+            set_uniform_i32(gl, program, "swap", self.stereo.swap as i32);
+            set_uniform_f32(gl, program, "height", self.window.1 as f32);
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[2]));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[0]));
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        }
+    }
+
+    fn draw_merged(
+        &self,
+        program: glow::Program,
+        stage_vp: Viewport,
+        set_extra: impl FnOnce(&glow::Context, glow::Program),
+    ) {
+        let (tw, th) = (self.sizes[0].0 as f32, self.sizes[0].1 as f32);
+        let (bw, bh) = (self.sizes[1].0 as f32, self.sizes[1].1 as f32);
+        let top_bounds = [0.5 / tw, 0.5 / th, 1.0 - 0.5 / tw, 1.0 - 0.5 / th];
+        let bot_bounds = [0.5 / bw, 0.5 / bh, 1.0 - 0.5 / bw, 1.0 - 0.5 / bh];
+        let gl = &self.gl;
+        self.set_viewport(stage_vp);
+        unsafe {
+            gl.use_program(Some(program));
+            set_uniform_i32(gl, program, "top_screen", 0);
+            set_uniform_i32(gl, program, "bot_screen", 1);
+            set_uniform_vec4(gl, program, "crop.top_area", [0.0, 0.0, 1.0, 1.0]);
+            set_uniform_vec4(gl, program, "crop.top_bounds", top_bounds);
+            set_uniform_vec4(gl, program, "crop.bot_area", [0.0, 0.0, 1.0, 1.0]);
+            set_uniform_vec4(gl, program, "crop.bot_bounds", bot_bounds);
+            set_uniform_i32(gl, program, "crop.mode", self.filter.mode());
+            set_extra(gl, program);
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[1]));
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[0]));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
@@ -336,13 +465,116 @@ impl Presenter for GlPresenter {
             gl.bind_vertex_array(Some(self.vertex_array));
         }
 
-        for (viewport, shown) in place(self.window.0, self.window.1, self.arrangement, self.top_width, self.integer, self.stereo, has_right) {
-            match shown {
-                Shown::Top if !top.is_empty() => self.draw_screen(0, viewport),
-                Shown::Bottom if !bottom.is_empty() => self.draw_screen(1, viewport),
-                Shown::Right => self.draw_screen(2, viewport),
-                Shown::Both if !top.is_empty() => self.draw_both(viewport),
-                _ => {}
+        let (ox, oy, safe_w, safe_h) = self.safe_rect();
+        let shift = |vp: Viewport| Viewport {
+            x: vp.x + ox as f32,
+            y: vp.y + oy as f32,
+            ..vp
+        };
+        if self.arrangement == ScreenLayout::FuseSplitDeck {
+            unsafe { gl.enable(glow::SCISSOR_TEST) };
+            for (vp, [r, g, b, a]) in fuse_backdrops(safe_w, safe_h, self.integer) {
+                let vp = shift(vp);
+                let x0 = vp.x.max(0.0) as i32;
+                let y0 = vp.y.max(0.0) as i32;
+                let x1 = (vp.x + vp.width).max(0.0).min(self.window.0 as f32) as i32;
+                let y1 = (vp.y + vp.height).max(0.0).min(self.window.1 as f32) as i32;
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                let y0_gl = self.window.1 as i32 - y1;
+                unsafe {
+                    gl.scissor(x0, y0_gl, x1 - x0, y1 - y0);
+                    gl.clear_color(r, g, b, a);
+                    gl.clear(glow::COLOR_BUFFER_BIT);
+                }
+            }
+            unsafe { gl.disable(glow::SCISSOR_TEST) };
+        }
+
+        let both_ready = !top.is_empty()
+            && !bottom.is_empty()
+            && self.sizes[0].0 > 0
+            && self.sizes[0].1 > 0
+            && self.sizes[1].0 > 0
+            && self.sizes[1].1 > 0;
+
+        if self.arrangement == ScreenLayout::FiendsCauldron {
+            if both_ready {
+                if let (Some(stage_vp), _) = layout(safe_w, safe_h, ScreenLayout::FiendsCauldron, self.top_width, self.integer) {
+                    let (cursor_x, opacity, hud_flags) = self.cauldron_state;
+                    self.draw_merged(self.cauldron_program, shift(stage_vp), |gl, program| unsafe {
+                        set_uniform_f32(gl, program, "crop.cursor_x", cursor_x);
+                        set_uniform_f32(gl, program, "crop.cursor_opacity", opacity);
+                        set_uniform_i32(gl, program, "crop.hud_visible", hud_flags as i32);
+                    });
+                }
+            }
+        } else if self.arrangement == ScreenLayout::ChapterSelect {
+            if both_ready {
+                if let (Some(stage_vp), _) = layout(safe_w, safe_h, ScreenLayout::ChapterSelect, self.top_width, self.integer) {
+                    let title_right = self.chapter_title_right;
+                    self.draw_merged(self.chapter_program, shift(stage_vp), |gl, program| unsafe {
+                        set_uniform_f32(gl, program, "crop.title_right", title_right);
+                        set_uniform_f32(gl, program, "crop.pad0", 0.0);
+                        set_uniform_i32(gl, program, "crop.pad1", 0);
+                    });
+                }
+            }
+        } else if matches!(
+            self.arrangement,
+            ScreenLayout::ModeSelect
+                | ScreenLayout::SoloHub
+                | ScreenLayout::FileSelect
+                | ScreenLayout::WeaponSelect
+                | ScreenLayout::Pause
+        ) {
+            if both_ready {
+                if let (Some(stage_vp), _) = layout(safe_w, safe_h, self.arrangement, self.top_width, self.integer) {
+                    let kind: i32 = match self.arrangement {
+                        ScreenLayout::SoloHub => 1,
+                        ScreenLayout::FileSelect => 2,
+                        ScreenLayout::WeaponSelect => 3,
+                        ScreenLayout::Pause => 4,
+                        _ => 0,
+                    };
+                    let (pad0, pad1): (f32, f32) = if self.arrangement == ScreenLayout::WeaponSelect {
+                        match self.weapon_sub {
+                            2 => (0.0, 0.78),
+                            3 => (4.0, 0.78),
+                            4 => (4.0, -0.80),
+                            _ => (4.0, 0.77),
+                        }
+                    } else if self.arrangement == ScreenLayout::Pause {
+                        (self.pause_sub as f32, 0.0)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    self.draw_merged(self.hub_program, shift(stage_vp), |gl, program| unsafe {
+                        set_uniform_f32(gl, program, "crop.pad0", pad0);
+                        set_uniform_f32(gl, program, "crop.pad1", pad1);
+                        set_uniform_i32(gl, program, "crop.layout_kind", kind);
+                    });
+                }
+            }
+        } else {
+            for slice in place_slices(safe_w, safe_h, self.arrangement, self.top_width, self.integer, self.stereo, has_right) {
+                let vp = shift(slice.viewport);
+                match slice.shown {
+                    Shown::Top if !top.is_empty() && self.sizes[0].0 > 0 && self.sizes[0].1 > 0 => {
+                        self.draw_screen(0, vp, slice.uv);
+                    }
+                    Shown::Bottom if !bottom.is_empty() && self.sizes[1].0 > 0 && self.sizes[1].1 > 0 => {
+                        self.draw_screen(1, vp, slice.uv);
+                    }
+                    Shown::Right if has_right && self.sizes[2].0 > 0 && self.sizes[2].1 > 0 => {
+                        self.draw_screen(2, vp, slice.uv);
+                    }
+                    Shown::Both if !top.is_empty() && self.sizes[0].0 > 0 && self.sizes[0].1 > 0 && has_right && self.sizes[2].0 > 0 && self.sizes[2].1 > 0 => {
+                        self.draw_both(vp, slice.uv);
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -373,6 +605,26 @@ impl Presenter for GlPresenter {
     fn set_stereo(&mut self, stereo: Stereo) {
         self.stereo = stereo;
     }
+
+    fn set_cauldron_state(&mut self, cursor_x: f32, opacity: f32, hud_flags: u32) {
+        self.cauldron_state = (cursor_x, opacity, hud_flags);
+    }
+
+    fn set_chapter_state(&mut self, title_right: f32) {
+        self.chapter_title_right = title_right;
+    }
+
+    fn set_weapon_state(&mut self, sub: u8) {
+        self.weapon_sub = sub;
+    }
+
+    fn set_pause_state(&mut self, sub: u8) {
+        self.pause_sub = sub;
+    }
+
+    fn set_safe_area(&mut self, factor: f32) {
+        self.safe_area = factor.clamp(0.80, 1.0);
+    }
 }
 
 impl Drop for GlPresenter {
@@ -380,6 +632,9 @@ impl Drop for GlPresenter {
         unsafe {
             self.gl.delete_program(self.program);
             self.gl.delete_program(self.stereo_program);
+            self.gl.delete_program(self.cauldron_program);
+            self.gl.delete_program(self.chapter_program);
+            self.gl.delete_program(self.hub_program);
             self.gl.delete_vertex_array(self.vertex_array);
             self.gl.delete_program(self.overlay.program);
             self.gl.delete_vertex_array(self.overlay.vertex_array);
@@ -565,4 +820,457 @@ unsafe fn link_program(
         }
     }
     Ok(program)
+}
+
+unsafe fn set_uniform_i32(gl: &glow::Context, program: glow::Program, name: &str, value: i32) {
+    if let Some(location) = unsafe { gl.get_uniform_location(program, name) } {
+        unsafe { gl.uniform_1_i32(Some(&location), value) };
+    }
+}
+
+unsafe fn set_uniform_f32(gl: &glow::Context, program: glow::Program, name: &str, value: f32) {
+    if let Some(location) = unsafe { gl.get_uniform_location(program, name) } {
+        unsafe { gl.uniform_1_f32(Some(&location), value) };
+    }
+}
+
+unsafe fn set_uniform_vec4(gl: &glow::Context, program: glow::Program, name: &str, value: [f32; 4]) {
+    if let Some(location) = unsafe { gl.get_uniform_location(program, name) } {
+        unsafe { gl.uniform_4_f32(Some(&location), value[0], value[1], value[2], value[3]) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_common_gl330(gl330: &str, crop_struct: &str) {
+        assert!(gl330.starts_with("#version 330 core\n"), "must start with #version 330 core");
+        assert!(!gl330.contains("#version 450"));
+        assert!(!gl330.contains("push_constant"));
+        assert!(!gl330.contains("screen_sampler"));
+        assert!(!gl330.contains("layout("));
+        assert!(!gl330.contains("gl_FragCoord"));
+        assert!(gl330.contains("in vec2 uv;"));
+        assert!(gl330.contains("out vec4 colour;"));
+        assert!(gl330.contains("uniform sampler2D top_screen;"));
+        assert!(gl330.contains("uniform sampler2D bot_screen;"));
+        assert!(gl330.contains(&format!("struct {crop_struct} {{")));
+        assert!(gl330.contains(&format!("}};\nuniform {crop_struct} crop;")));
+        assert!(gl330.contains("vec4 top_area;"));
+        assert!(gl330.contains("vec4 top_bounds;"));
+        assert!(gl330.contains("vec4 bot_area;"));
+        assert!(gl330.contains("vec4 bot_bounds;"));
+        assert!(gl330.contains("int mode;"));
+    }
+
+    #[test]
+    fn vulkan_frag_to_gl330_transforms_all_menu_shaders() {
+        let cauldron = vulkan_frag_to_gl330(
+            include_str!("../../shaders/present_cauldron.frag"),
+            "CauldronCrop",
+        );
+        assert_common_gl330(&cauldron, "CauldronCrop");
+        assert!(cauldron.contains("float cursor_x;"));
+        assert!(cauldron.contains("float cursor_opacity;"));
+        assert!(cauldron.contains("int hud_visible;"));
+
+        let chapter = vulkan_frag_to_gl330(
+            include_str!("../../shaders/present_chapter.frag"),
+            "ChapterCrop",
+        );
+        assert_common_gl330(&chapter, "ChapterCrop");
+        assert!(chapter.contains("float title_right;"));
+        assert!(chapter.contains("float pad0;"));
+        assert!(chapter.contains("int pad1;"));
+
+        let hub = vulkan_frag_to_gl330(
+            include_str!("../../shaders/present_hub.frag"),
+            "HubCrop",
+        );
+        assert_common_gl330(&hub, "HubCrop");
+        assert!(hub.contains("float pad0;"));
+        assert!(hub.contains("float pad1;"));
+        assert!(hub.contains("int layout_kind;"));
+    }
+
+    #[test]
+    fn sample_shader_supports_uv_rect_clamping() {
+        assert!(SAMPLE.contains("uniform vec4 uv_rect"));
+        assert!(SAMPLE.contains("vec2 sample_uv = uv_rect.xy + uv * uv_rect.zw;"));
+        assert!(SAMPLE.contains("fwidth(sample_uv)"));
+        assert!(SAMPLE.contains("clamp(at, uv_min, uv_max)"));
+    }
+
+    #[test]
+    fn glslang_validates_transformed_shaders_when_installed() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        if Command::new("glslangValidator").arg("--version").output().is_err() {
+            return;
+        }
+        for (src, crop) in [
+            (include_str!("../../shaders/present_cauldron.frag"), "CauldronCrop"),
+            (include_str!("../../shaders/present_chapter.frag"), "ChapterCrop"),
+            (include_str!("../../shaders/present_hub.frag"), "HubCrop"),
+        ] {
+            let gl330 = vulkan_frag_to_gl330(src, crop);
+            let mut child = Command::new("glslangValidator")
+                .args(["-S", "frag", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn glslangValidator");
+            child.stdin.as_mut().unwrap().write_all(gl330.as_bytes()).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "glslangValidator failed for {crop}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_surfaceless_gl33_compiles_shaders_and_presents_all_layouts() {
+        use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+
+        type EglDisplay = *mut c_void;
+        type EglContext = *mut c_void;
+        type EglSurface = *mut c_void;
+        type EglConfig = *mut c_void;
+
+        const RTLD_LAZY: c_int = 1;
+        const EGL_PLATFORM_SURFACELESS_MESA: c_uint = 0x31DD;
+        const EGL_OPENGL_API: c_uint = 0x30A2;
+        const EGL_NONE: c_int = 0x3038;
+        const EGL_SURFACE_TYPE: c_int = 0x3033;
+        const EGL_PBUFFER_BIT: c_int = 0x0001;
+        const EGL_RENDERABLE_TYPE: c_int = 0x3040;
+        const EGL_OPENGL_BIT: c_int = 0x0008;
+        const EGL_CONTEXT_MAJOR_VERSION: c_int = 0x3098;
+        const EGL_CONTEXT_MINOR_VERSION: c_int = 0x30FB;
+        const EGL_CONTEXT_OPENGL_PROFILE_MASK: c_int = 0x30FD;
+        const EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT: c_int = 0x00000001;
+
+        unsafe extern "C" {
+            fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        }
+
+        let lib = unsafe { dlopen(c"libEGL.so.1".as_ptr(), RTLD_LAZY) };
+        if lib.is_null() {
+            return;
+        }
+
+        unsafe {
+            let get_proc: extern "C" fn(*const c_char) -> *const c_void = {
+                let p = dlsym(lib, c"eglGetProcAddress".as_ptr());
+                if p.is_null() {
+                    return;
+                }
+                std::mem::transmute(p)
+            };
+            let egl_initialize: extern "C" fn(EglDisplay, *mut c_int, *mut c_int) -> c_uint = {
+                let p = dlsym(lib, c"eglInitialize".as_ptr());
+                if p.is_null() {
+                    return;
+                }
+                std::mem::transmute(p)
+            };
+            let egl_terminate: extern "C" fn(EglDisplay) -> c_uint = {
+                let p = dlsym(lib, c"eglTerminate".as_ptr());
+                if p.is_null() {
+                    return;
+                }
+                std::mem::transmute(p)
+            };
+            let egl_bind_api: extern "C" fn(c_uint) -> c_uint = {
+                let p = dlsym(lib, c"eglBindAPI".as_ptr());
+                if p.is_null() {
+                    return;
+                }
+                std::mem::transmute(p)
+            };
+            let egl_choose_config: extern "C" fn(EglDisplay, *const c_int, *mut EglConfig, c_int, *mut c_int) -> c_uint = {
+                let p = dlsym(lib, c"eglChooseConfig".as_ptr());
+                if p.is_null() {
+                    return;
+                }
+                std::mem::transmute(p)
+            };
+            let egl_create_context: extern "C" fn(EglDisplay, EglConfig, EglContext, *const c_int) -> EglContext = {
+                let p = dlsym(lib, c"eglCreateContext".as_ptr());
+                if p.is_null() {
+                    return;
+                }
+                std::mem::transmute(p)
+            };
+            let egl_destroy_context: extern "C" fn(EglDisplay, EglContext) -> c_uint = {
+                let p = dlsym(lib, c"eglDestroyContext".as_ptr());
+                if p.is_null() {
+                    return;
+                }
+                std::mem::transmute(p)
+            };
+            let egl_make_current: extern "C" fn(EglDisplay, EglSurface, EglSurface, EglContext) -> c_uint = {
+                let p = dlsym(lib, c"eglMakeCurrent".as_ptr());
+                if p.is_null() {
+                    return;
+                }
+                std::mem::transmute(p)
+            };
+            let egl_get_platform_display_ext_ptr = get_proc(c"eglGetPlatformDisplayEXT".as_ptr());
+            if egl_get_platform_display_ext_ptr.is_null() {
+                return;
+            }
+            let egl_get_platform_display_ext: extern "C" fn(c_uint, *mut c_void, *const c_int) -> EglDisplay =
+                std::mem::transmute(egl_get_platform_display_ext_ptr);
+
+            let dpy = egl_get_platform_display_ext(EGL_PLATFORM_SURFACELESS_MESA, std::ptr::null_mut(), std::ptr::null());
+            if dpy.is_null() || egl_initialize(dpy, std::ptr::null_mut(), std::ptr::null_mut()) == 0 {
+                return;
+            }
+            if egl_bind_api(EGL_OPENGL_API) == 0 {
+                egl_terminate(dpy);
+                return;
+            }
+            let cfg_attrs = [
+                EGL_SURFACE_TYPE,
+                EGL_PBUFFER_BIT,
+                EGL_RENDERABLE_TYPE,
+                EGL_OPENGL_BIT,
+                EGL_NONE,
+            ];
+            let mut cfg: EglConfig = std::ptr::null_mut();
+            let mut n_cfg: c_int = 0;
+            if egl_choose_config(dpy, cfg_attrs.as_ptr(), &mut cfg, 1, &mut n_cfg) == 0 || n_cfg == 0 {
+                eprintln!("skipping headless EGL test: eglChooseConfig returned n_cfg={n_cfg}");
+                egl_terminate(dpy);
+                return;
+            }
+            let ctx_attrs = [
+                EGL_CONTEXT_MAJOR_VERSION,
+                3,
+                EGL_CONTEXT_MINOR_VERSION,
+                3,
+                EGL_CONTEXT_OPENGL_PROFILE_MASK,
+                EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+                EGL_NONE,
+            ];
+            let ctx = egl_create_context(dpy, cfg, std::ptr::null_mut(), ctx_attrs.as_ptr());
+            if ctx.is_null() || egl_make_current(dpy, std::ptr::null_mut(), std::ptr::null_mut(), ctx) == 0 {
+                if !ctx.is_null() {
+                    egl_destroy_context(dpy, ctx);
+                }
+                egl_terminate(dpy);
+                return;
+            }
+
+            let loader = |name: &str| {
+                let cname = CString::new(name).unwrap();
+                let addr = get_proc(cname.as_ptr());
+                if !addr.is_null() {
+                    return addr;
+                }
+                let raw = CStr::from_bytes_with_nul(cname.as_bytes_with_nul()).unwrap();
+                dlsym(lib, raw.as_ptr())
+            };
+
+            let gl = glow::Context::from_loader_function(loader);
+            let ver = gl.get_parameter_string(glow::VERSION);
+            let ren = gl.get_parameter_string(glow::RENDERER);
+            eprintln!("headless EGL OpenGL context: {ver} on {ren}");
+            let win = (1280u32, 720u32);
+            let fbo = gl.create_framebuffer().unwrap();
+            let rbo_tex = gl.create_texture().unwrap();
+            gl.bind_texture(glow::TEXTURE_2D, Some(rbo_tex));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                win.0 as i32,
+                win.1 as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(rbo_tex), 0);
+            assert_eq!(gl.check_framebuffer_status(glow::FRAMEBUFFER), glow::FRAMEBUFFER_COMPLETE);
+
+            let mut presenter = GlPresenter::new(loader, win).expect("GlPresenter::new must link all shaders");
+            // Drain any pre-existing error state before testing draws.
+            while gl.get_error() != glow::NO_ERROR {}
+
+            // Verify every expected uniform resolved on each shader program.
+            for name in ["screen", "mode", "uv_rect"] {
+                assert!(gl.get_uniform_location(presenter.program, name).is_some(), "missing program uniform {name}");
+                assert!(gl.get_uniform_location(presenter.stereo_program, name).is_some(), "missing stereo uniform {name}");
+            }
+            for name in [
+                "top_screen", "bot_screen", "crop.top_area", "crop.top_bounds",
+                "crop.bot_area", "crop.bot_bounds", "crop.cursor_x", "crop.cursor_opacity",
+                "crop.hud_visible", "crop.mode",
+            ] {
+                assert!(gl.get_uniform_location(presenter.cauldron_program, name).is_some(), "missing cauldron uniform {name}");
+            }
+            for name in [
+                "top_screen", "bot_screen", "crop.top_area", "crop.top_bounds",
+                "crop.bot_area", "crop.bot_bounds", "crop.title_right", "crop.mode",
+            ] {
+                assert!(gl.get_uniform_location(presenter.chapter_program, name).is_some(), "missing chapter uniform {name}");
+            }
+            for name in [
+                "top_screen", "bot_screen", "crop.top_area", "crop.top_bounds",
+                "crop.bot_area", "crop.bot_bounds", "crop.pad0", "crop.pad1",
+                "crop.layout_kind", "crop.mode",
+            ] {
+                assert!(gl.get_uniform_location(presenter.hub_program, name).is_some(), "missing hub uniform {name}");
+            }
+
+            let top_pixels = vec![160u8; 400 * 240 * 4];
+            let bot_pixels = vec![96u8; 320 * 240 * 4];
+            let right_pixels = vec![128u8; 400 * 240 * 4];
+            let top = ScreenImage { width: 400, height: 240, pixels: &top_pixels, gpu: None };
+            let bot = ScreenImage { width: 320, height: 240, pixels: &bot_pixels, gpu: None };
+            let right = ScreenImage { width: 400, height: 240, pixels: &right_pixels, gpu: None };
+            let empty = ScreenImage { width: 0, height: 0, pixels: &[], gpu: None };
+            let overlay = Overlay::default();
+
+            presenter.set_safe_area(0.85);
+            let (_, _, safe_w, safe_h) = presenter.safe_rect();
+            assert!(safe_w < win.0 && safe_h < win.1);
+
+            for layout_mode in [
+                ScreenLayout::Stacked,
+                ScreenLayout::FuseSplitDeck,
+                ScreenLayout::FiendsCauldron,
+                ScreenLayout::ChapterSelect,
+                ScreenLayout::ModeSelect,
+                ScreenLayout::SoloHub,
+                ScreenLayout::FileSelect,
+                ScreenLayout::WeaponSelect,
+                ScreenLayout::Pause,
+            ] {
+                presenter.set_layout(layout_mode);
+                presenter.set_cauldron_state(210.0, 0.85, 1 | (0x201010 << 8));
+                presenter.set_chapter_state(290.0);
+                presenter.set_weapon_state(3);
+                presenter.set_pause_state(3);
+                for filter in [ScreenFilter::Smooth, ScreenFilter::Pixels, ScreenFilter::Sharp] {
+                    presenter.set_scaling(filter, false);
+                    presenter.present(
+                        ScreenImage { ..top },
+                        ScreenImage { ..bot },
+                        ScreenImage { ..empty },
+                        &overlay,
+                    ).unwrap();
+                    assert_eq!(gl.get_error(), glow::NO_ERROR, "GL error in {layout_mode:?} / {filter:?}");
+                }
+            }
+
+            // Exercise WeaponSelect & Pause sub-states and Cauldron launch state
+            presenter.set_layout(ScreenLayout::WeaponSelect);
+            for sub in [1, 2, 3, 4] {
+                presenter.set_weapon_state(sub);
+                presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
+            presenter.set_layout(ScreenLayout::Pause);
+            for sub in [1, 3, 5, 9] {
+                presenter.set_pause_state(sub);
+                presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
+            presenter.set_layout(ScreenLayout::FiendsCauldron);
+            presenter.set_cauldron_state(160.0, 0.48, 0);
+            presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+
+            // Safe area keeps outer overscan border black while inner stage draws non-black
+            let mut border_px = [0u8; 4];
+            gl.read_pixels(2, 2, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut border_px)));
+            assert_eq!(&border_px[..3], &[0, 0, 0], "expected black overscan border, got {border_px:?}");
+            let mut center_px = [0u8; 4];
+            gl.read_pixels((win.0 / 2) as i32, (win.1 / 2) as i32, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut center_px)));
+            assert!(center_px[0] > 0 || center_px[1] > 0 || center_px[2] > 0, "expected rendered stage at center");
+
+            // FuseSplitDeck: verify obsidian backdrop AND that sub-crop uv_rect clamping prevents bleeding
+            // across row 211 (top=red rows 0..211, guard=green row 211, banner=blue rows 212..240)
+            let mut seam_top = vec![0u8; 400 * 240 * 4];
+            for y in 0..240usize {
+                let rgb = if y < 211 { [255, 0, 0, 255] } else if y == 211 { [0, 255, 0, 255] } else { [0, 0, 255, 255] };
+                for x in 0..400usize {
+                    let i = (y * 400 + x) * 4;
+                    seam_top[i..i + 4].copy_from_slice(&rgb);
+                }
+            }
+            presenter.set_safe_area(1.0);
+            presenter.set_layout(ScreenLayout::FuseSplitDeck);
+            presenter.set_scaling(ScreenFilter::Smooth, false);
+            presenter.set_stereo(Stereo::default());
+            presenter.present(
+                ScreenImage { width: 400, height: 240, pixels: &seam_top, gpu: None },
+                ScreenImage { ..bot },
+                ScreenImage { ..empty },
+                &overlay,
+            ).unwrap();
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+
+            let slices = place_slices(win.0, win.1, ScreenLayout::FuseSplitDeck, super::super::TOP_WIDTH, false, Stereo::default(), false);
+            // Sample just inside bottom edge of L1 (should be pure red, zero green bleed from row 211)
+            let l1 = slices[0].viewport;
+            let l1_x = (l1.x + l1.width * 0.5) as i32;
+            let l1_y_gl = win.1 as i32 - (l1.y + l1.height) as i32 + 1;
+            let mut l1_px = [0u8; 4];
+            gl.read_pixels(l1_x, l1_y_gl, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut l1_px)));
+            assert!(l1_px[0] > 200 && l1_px[1] < 5 && l1_px[2] < 5, "L1 leaked across seam: {l1_px:?}");
+
+            // Sample just inside top edge of R0 (should be pure blue, zero green bleed from row 211)
+            let r0 = slices[1].viewport;
+            let r0_x = (r0.x + r0.width * 0.5) as i32;
+            let r0_y_gl = win.1 as i32 - r0.y as i32 - 2;
+            let mut r0_px = [0u8; 4];
+            gl.read_pixels(r0_x, r0_y_gl, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut r0_px)));
+            assert!(r0_px[2] > 200 && r0_px[1] < 5 && r0_px[0] < 5, "R0 leaked across seam: {r0_px:?}");
+
+            // Backdrop pixel at (20, 20) from bottom-left is inside obsidian canvas
+            let mut px = [0u8; 4];
+            gl.read_pixels(20, 20, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
+            assert!(px[0] > 0 || px[1] > 0 || px[2] > 0, "expected obsidian FuseSplitDeck backdrop, got {px:?}");
+
+            // Exercise stereo anaglyph on FuseSplitDeck
+            presenter.set_stereo(Stereo { mode: StereoMode::Anaglyph, swap: false });
+            presenter.present(
+                ScreenImage { ..top },
+                ScreenImage { ..bot },
+                ScreenImage { ..right },
+                &overlay,
+            ).unwrap();
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+
+            // Guard check: empty screens must not error or divide by zero
+            presenter.set_layout(ScreenLayout::FiendsCauldron);
+            presenter.present(
+                ScreenImage { ..empty },
+                ScreenImage { ..empty },
+                ScreenImage { ..empty },
+                &overlay,
+            ).unwrap();
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+
+            drop(presenter);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.delete_framebuffer(fbo);
+            gl.delete_texture(rbo_tex);
+            egl_make_current(dpy, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            egl_destroy_context(dpy, ctx);
+            egl_terminate(dpy);
+        }
+    }
 }
