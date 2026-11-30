@@ -1,7 +1,7 @@
 # Kid Icarus: Uprising Recompiled
 
 <p>
-  <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="28"></picture></a>
+  <a href="https://recomplauncher.com/game/uprisingrecompiled"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="28"></picture></a>
   &nbsp;
   <a href="https://playported.com/ports/2603-kid-icarus-uprising/"><img alt="Listed on PlayPorted" src="https://playported.com/badge.svg" height="28"></a>
 </p>
@@ -57,7 +57,7 @@ No emulator setup, no external C compiler, and no copyrighted game files shipped
 
 ### Windows, macOS & Linux / Steam Deck
 
-1. **Download the latest release** from **[GitHub Releases](https://github.com/Angle-Brackets/UprisingRecompiled/releases)** *(or install directly through **[RecompLauncher](https://recomplauncher.com)** with Easy Setup, synced settings, and automatic updates)*:
+1. **Download the latest release** from **[GitHub Releases](https://github.com/Angle-Brackets/UprisingRecompiled/releases)** *(or install directly through **[RecompLauncher](https://recomplauncher.com/game/uprisingrecompiled)** with Easy Setup, synced settings, and automatic updates)*:
 
    | Platform | File to Download | How to Run |
    | --- | --- | --- |
@@ -83,7 +83,7 @@ No emulator setup, no external C compiler, and no copyrighted game files shipped
 - Keeps your ROM, saves, AOT & shader caches, logs, and `settings.toml` self-contained inside `<app_folder>/portable/`.
 
 **RecompLauncher Mode:**
-- When started through **[RecompLauncher](https://recomplauncher.com)**, all saves, settings, mods, caches, and logs automatically stay in the launcher's managed data folder (`RECOMPLAUNCHER_DATA`), your ROM is read directly in place (Easy Setup), and updates are handled cleanly by the launcher.
+- When started through **[RecompLauncher](https://recomplauncher.com/game/uprisingrecompiled)**, all saves, settings, mods, caches, and logs automatically stay in the launcher's managed data folder (`RECOMPLAUNCHER_DATA`), your ROM is read directly in place (Easy Setup), and updates are handled cleanly by the launcher.
 
 </details>
 
