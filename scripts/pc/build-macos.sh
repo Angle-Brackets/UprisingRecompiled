@@ -326,6 +326,9 @@ fi
 DMG_STAGE="$WORK_TMP/dmg-staging"
 mkdir -p "$DMG_STAGE"
 cp -a "$APP_DIR" "$DMG_STAGE/"
+if [[ -f "$ROOT/recomplauncher.json" ]]; then
+  cp -f "$ROOT/recomplauncher.json" "$DMG_STAGE/recomplauncher.json"
+fi
 ln -s /Applications "$DMG_STAGE/Applications"
 
 rm -f "$DMG_PATH"
