@@ -11,6 +11,7 @@ use zakuro_gpu::ScreenLayout;
 /// the Discord application the presence shows as, its name the "Playing"
 /// line, made at https://discord.com/developers/applications
 const APP_ID: &str = "1564029962808463410";
+const REPO_URL: &str = "https://github.com/Angle-Brackets/UprisingRecompiled";
 
 /// Official Kid Icarus: Uprising Solo Mode chapter titles (Chapters 1–25).
 pub const KIU_CHAPTER_TITLES: [&str; 25] = [
@@ -330,15 +331,19 @@ fn set_activity(pipe: &mut impl Pipe, activity: Option<&Activity>, pid: u32) -> 
     let activity = match activity {
         Some(activity) => {
             let details = escape_json(&activity.details);
+            let buttons = format!(r#""buttons":[{{"label":"View on GitHub","url":"{REPO_URL}"}}]"#);
             match &activity.state {
                 Some(state) if !state.is_empty() => {
                     let state = escape_json(state);
                     format!(
-                        r#"{{"details":"{details}","state":"{state}","timestamps":{{"start":{}}}}}"#,
+                        r#"{{"details":"{details}","state":"{state}","timestamps":{{"start":{}}},{buttons}}}"#,
                         activity.since
                     )
                 }
-                _ => format!(r#"{{"details":"{details}","timestamps":{{"start":{}}}}}"#, activity.since),
+                _ => format!(
+                    r#"{{"details":"{details}","timestamps":{{"start":{}}},{buttons}}}"#,
+                    activity.since
+                ),
             }
         }
         None => "null".to_owned(),
@@ -410,9 +415,10 @@ mod tests {
         );
         let mut pipe = Fake { answers: io::Cursor::new(frame(FRAME, r#"{"evt":null}"#)), written: Vec::new() };
         set_activity(&mut pipe, Some(&flying), 42).unwrap();
-        let json = r#"{"cmd":"SET_ACTIVITY","args":{"pid":42,"activity":{"details":"Chapter 9: Medusa's Final Battle","state":"Air Battle","timestamps":{"start":1700000000}}},"nonce":"42"}"#;
+        let json = r#"{"cmd":"SET_ACTIVITY","args":{"pid":42,"activity":{"details":"Chapter 9: Medusa's Final Battle","state":"Air Battle","timestamps":{"start":1700000000},"buttons":[{"label":"View on GitHub","url":"https://github.com/Angle-Brackets/UprisingRecompiled"}]}},"nonce":"42"}"#;
         assert_eq!(pipe.written, frame(FRAME, json));
-        assert_eq!(&pipe.written[..8], &[1, 0, 0, 0, json.len() as u8, 0, 0, 0]);
+        let len_bytes = (json.len() as u32).to_le_bytes();
+        assert_eq!(&pipe.written[..8], &[1, 0, 0, 0, len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
 
         let cauldron = build_kiu_activity(
             false,
