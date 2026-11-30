@@ -2,6 +2,51 @@
 
 All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
 
+## [0.3.0] - 2026-11-29
+
+### Added
+- **Native 16:9 Widescreen & 21:9 Ultrawide Support (Default 16:9):**
+  - Expanded 3D perspective rendering for 16:9 and 21:9 with aspect-compensated 2D battle HUD, reticles, portraits, subtitles, and title logo so nothing stretches on widescreen/ultrawide displays (`5:3 (Original 3DS)` remains selectable in **Settings → Graphics**).
+  - Automatically migrates existing `v0.2.x` configs once to `16:9 Widescreen` while preserving any subsequent manual choice of `5:3`.
+- **Portable / Local Storage Mode (Closes #11, #12):**
+  - Auto-detects Portable mode via `portable.txt`, `portable/`, or `--portable`, keeping saves, ROM, caches, logs, and `settings.toml` self-contained beside the executable with zero writes to AppData/System folders.
+  - Added a first-run Portable toggle on the KIU setup screen and a **Settings → System → STORAGE** switcher with background migration, copy-before-delete safety guards, and optional AppData cleanup.
+- **Dedicated On-Foot Sprint / Dodge Modes — Independent for KB+M & Controller (Closes #7):**
+  - Added separate **Classic / Hold Button / Toggle Button** Sprint & Dodge modes in **Settings → Controls** (KB+M) and **Settings → Controller** (Gamepad), disabling accidental stick-flick / WASD snap dashes on foot when a dedicated button is selected.
+  - Clarified stick-click labels (`L3 (Click Stick)` / `LS (Click)` / `L3 (Click)`) across all button label styles.
+- **Simultaneous Mouse/Trackpad + Controller Input & Bindable Extra Mouse Buttons (Closes #8):**
+  - Moving or aiming with a mouse, Steam Deck trackpad, or absolute pointer now merges seamlessly with controller sticks, gyro, triggers, and buttons on the same frame without canceling each other.
+  - Added bindable `Mouse 4`, `Mouse 5`, `Middle Click`, `Right Click`, `Scroll Up`, and `Scroll Down` bindings in **Settings → Controls**.
+- **Full Controller Menu Navigation:**
+  - Open and navigate Pause & Settings menus completely with a controller (`Select` / `Minus` / `Home`, D-pad/left stick, `LB`/`RB` tab switching, ComboBox popups, and sliders).
+- **Nintendo Switch Joy-Con (L/R), Wii Remote / Wii Remote Plus, & Absolute Pointer Aiming (#14):**
+  - Added **absolute pointer aiming** (`WindowEvent::CursorMoved` with unlocked hidden cursor) so **Mayflash DolphinBar (Mode 1/2), `xwiimote`, Steam Input "Mouse Region", lightguns, and drawing tablets** aim smoothly alongside Nunchuk movement.
+  - Added **PC Joy-Con (`057E:2006` Left & `057E:2007` Right)** `0x30` gyro + HID support with proper Right Joy-Con axis normalization and Right-over-Left priority.
+  - Added native **Wii Remote / Wii Remote Plus (`057E:0306` / `0330`)** IR camera & MotionPlus support via both Linux `hid-wiimote` `evdev` and raw HID, plus automatic docked Steam Deck IMU yielding whenever an external gyro/IR controller connects.
+- **Separate Air & Land Aim Inversion:**
+  - Independent Horizontal & Vertical aim inversion toggles for **Air** and **Land** battles across mouse, controller stick, and gyro (with automatic migration of legacy invert settings).
+- **Crisp 4× Native-Vector HD Shared Font Sheets (PC):**
+  - Lazily rasterizes `1024×1024` 8-bit anti-aliased vector font sheets on desktop for razor-sharp text at 1080p/1440p/4K (behind user texture packs; gated off on Nintendo Switch to keep Switch RAM & threading untouched).
+- **Rich Discord Presence & Clickable GitHub Link:**
+  - Live chapter titles across all 25 Solo chapters (USA/EUR/JPN), Air / Land / Vehicle / Paused battle phases, menu hub states, Flatpak/Snap Discord IPC socket detection, and a clickable **View on GitHub** button.
+- **Clean-Room Wing Icons & Runtime ROM Icon:**
+  - Replaced repository box-art icons with a clean-room wing SVG and runtime 256×256 Pit-on-Angel-Land icon extracted from the user's own ROM, plus automatic Linux Wayland dock/taskbar `.desktop` icon registration.
+
+### Fixed
+- **SteamOS / ROG Ally Launch Compatibility & Linux `GLIBC <= 2.31` (#9):**
+  - Built Linux releases inside `rust:1.95-bullseye` (`GLIBC_2.30`, compatible with SteamOS 3.4–3.8 native, forced Steam Linux Runtime 3.0 `sniper`, Ubuntu 20.04+, Debian 11+, Bazzite, and Arch).
+  - Fixed hardcoded Vulkan `CompositeAlphaFlagsKHR::OPAQUE` (now selects a surface-supported composite alpha mode) and relaxed OpenGL fallback configs for Gamescope/Wayland surfaces.
+- **Steam Deck / AMD Diagonal Line Artifact (Closes #8):**
+  - Disabled desktop self-sampling `feedback_loop` on AMD RADV / desktop Vulkan GPUs, eliminating the diagonal line across the viewport.
+- **Windows DualSense, 8BitDo Switch Mode, & Steam Deck Linux Gyro (Closes #13):**
+  - Deferred `Gilrs::new()` until window creation (wrapped in `catch_unwind` for Wine/Proton) and decoded DualSense, DualShock 4, and Switch Pro / 8BitDo Switch-mode buttons & 12-bit sticks directly via native HID on Windows.
+  - Fixed Steam Deck Linux gyro by selecting USB HID interface `2`, correcting `0x09` report gyro byte offsets, and waking sleeping Deck IMUs via `0x87`.
+  - Hardened cross-platform controller & gyro handling (Switch Pro pitch/roll-to-yaw parity, DS4 BT IMU init, Windows BT DualSense `0x01` disambiguation, gyro delta discard while paused/unfocused, BT disconnect release, and time-based bias calibration).
+- **Dialogue & Power Text Cutoff:**
+  - Adjusted shared font metrics (`EM = 17.5`, `HOST_BASELINE = 18`, `.floor()`/`.ceil()` horizontal spans) and power-label / subtitle quads so descenders (`g, j, p, q, y`) and long power names never clip.
+- **Wayland Fullscreen Mode:**
+  - Fixed **Fullscreen** mode on Wayland using native `xdg_toplevel::set_fullscreen` (`Fullscreen::Borderless`) instead of `winit`'s no-op `Fullscreen::Exclusive`, with automatic fallback on X11/Windows if exclusive mode is rejected.
+
 ## [0.2.2] - 2026-11-29
 
 ### Fixed
