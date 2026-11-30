@@ -527,13 +527,25 @@ impl Title {
     /// lays the mod in dir over the RomFS. what it changed, when it changed
     /// anything.
     pub fn lay_mods(&mut self, dir: &Path) -> Result<Option<layered::Changes>, FsError> {
+        self.lay_mods_many(&[dir.to_path_buf()])
+    }
+
+    /// lays multiple mod directories over the RomFS in priority order
+    /// (`dirs[0]` has highest priority). what they changed, when anything
+    /// changed.
+    pub fn lay_mods_many(&mut self, dirs: &[PathBuf]) -> Result<Option<layered::Changes>, FsError> {
         let Some(romfs) = &self.romfs else {
             return Ok(None);
         };
-        let layered = layered::Layered::new_image(romfs, &self.image, dir)?;
+        let layered = layered::Layered::new_many_image(romfs, &self.image, dirs)?;
         let changes = layered.as_ref().map(|layered| layered.changes);
         self.layered = layered.map(std::sync::Arc::new);
         Ok(changes)
+    }
+
+    /// Summary of active RomFS mod changes overlaid on this title, if any.
+    pub fn layered_changes(&self) -> Option<layered::Changes> {
+        self.layered.as_ref().map(|l| l.changes)
     }
 
     pub fn image(&self) -> &RomImage {

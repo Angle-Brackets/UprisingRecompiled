@@ -7956,6 +7956,43 @@ impl Hardware {
         Ok(())
     }
 
+    /// Drops all uploaded replacement texture pack images and pending pack
+    /// material reads, waiting for in-flight GPU work first so no command
+    /// buffer or cached replay draw can reference a destroyed image.
+    pub(crate) fn clear_replaced(&mut self) {
+        for (_, (material, _)) in self.waiting.drain() {
+            material.release();
+        }
+        self.replacing_from = 0;
+        if self.replaced.is_empty() {
+            self.replaced_bytes = 0;
+            return;
+        }
+        let _ = self.submit();
+        let _ = self.wait();
+        let _queue = self.queue_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // SAFETY: queue_lock is held, so neither thread is submitting to the queue.
+        let idle = unsafe { self.device.device_wait_idle() };
+        drop(_queue);
+        if let Err(error) = idle {
+            log::warn!("clear_replaced: device_wait_idle failed ({error}), skipping image destruction");
+            return;
+        }
+        self.twin_draws.clear();
+        self.twinned_inputs = None;
+        self.pending_delta = None;
+        self.replay_active = None;
+        self.replay_batch = None;
+        for slot in &mut self.replay_slots {
+            slot.reset_recording();
+            slot.last_batch = None;
+        }
+        for (_, replaced) in std::mem::take(&mut self.replaced) {
+            self.destroy_image(&replaced.image);
+        }
+        self.replaced_bytes = 0;
+    }
+
     /// whether the pictures take most of the room they may, in bytes or in
     /// how many there are.
     fn crowded(&self) -> bool {

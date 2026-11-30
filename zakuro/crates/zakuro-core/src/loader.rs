@@ -275,13 +275,19 @@ pub fn load_preloaded(
         }
     }
     if let Some(data_dir) = system.config.data_dir.as_deref().filter(|_| system.config.texture_packs) {
-        let dir = crate::mods::textures(data_dir, title.program_id());
+        let dirs = crate::mods::active_texture_dirs(data_dir, title.program_id());
         if !on_gpu {
-            if std::fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_some()) {
-                log::warn!("the texture pack in {} needs the 3D drawn on the GPU, it is left out", dir.display());
+            let has_any = dirs
+                .iter()
+                .any(|dir| std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()));
+            if has_any {
+                log::warn!("texture packs need the 3D drawn on the GPU, they are left out");
             }
-        } else if let Some(pack) = zakuro_gpu::pack::Pack::open(&dir) {
-            system.gpu.set_texture_pack(Some(std::sync::Arc::new(pack)));
+        } else if let Some(pack) = zakuro_gpu::pack::Pack::open_many(&dirs) {
+            let count = pack.picture_count();
+            if system.gpu.set_texture_pack(Some(std::sync::Arc::new(pack))) {
+                system.active_texture_pack_count = count;
+            }
         }
     }
 

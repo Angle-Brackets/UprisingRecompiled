@@ -7119,7 +7119,7 @@ fn upscale_title_texels(base: &[[u8; 4]], width: u32, height: u32) -> Vec<[u8; 4
 /// with the outer edge anti-aliased against black. Unpremultiplying boundary
 /// texels and writing true alpha into A keeps the dark border from showing
 /// when scaled and filtered over the bright top screen.
-fn clean_portrait_texels(texels: &mut [[u8; 4]], width: u32, height: u32) {
+pub(crate) fn clean_portrait_texels(texels: &mut [[u8; 4]], width: u32, height: u32) {
     let (w, h) = (width as usize, height as usize);
     let raw = texels.to_vec();
     for y in 0..h {
@@ -7176,12 +7176,19 @@ fn picture_for(
     key: TextureKey,
     rows: &mut Vec<u8>,
 ) -> Option<Arc<crate::pack::Material>> {
-    let (_, format, width, height) = key;
+    let (addr, format, width, height) = key;
     let height = height & 0xFFFF;
+    let portrait = addr & 1 != 0;
     if crate::pack::recording() {
         crate::pack::record(data, texels, format, width, height);
     }
-    if let Some(material) = pack.and_then(|p| p.find(data, format, width, height, rows)) {
+    if let Some(material) = pack.and_then(|p| {
+        if portrait {
+            p.find_portrait(data, format, width, height, rows)
+        } else {
+            p.find(data, format, width, height, rows)
+        }
+    }) {
         return Some(material);
     }
     crate::pack::find_builtin(data, format, width, height, rows)
