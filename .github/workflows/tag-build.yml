@@ -308,14 +308,28 @@ jobs:
             echo "APPLE_NOTARY_KEY_PATH=$NOTARY_KEY_PATH" >> "$GITHUB_ENV"
           fi
 
-      - name: Build stripped Linux x64 binary
+      - name: Build stripped Linux x64 binary (Debian 11 / GLIBC <= 2.31 for SteamOS & Sniper)
         if: matrix.target_name == 'linux-x64'
         run: |
-          ./scripts/pc/build-pc.sh
+          mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git" build/pc
+          docker run --rm \
+            -v "$PWD:/work" \
+            -v "$HOME/.cargo/registry:/usr/local/cargo/registry" \
+            -v "$HOME/.cargo/git:/usr/local/cargo/git" \
+            -w /work \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            rust:1.95-bullseye \
+            bash -euo pipefail -c '
+              apt-get update
+              apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libclang-dev binutils
+              ./scripts/pc/build-pc.sh
+              chown -R "$HOST_UID:$HOST_GID" target build/pc /usr/local/cargo/registry /usr/local/cargo/git || true
+            '
           MAX_GLIBC="$(objdump -T build/pc/uprising-recompiled | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
           echo "Max required GLIBC symbol: ${MAX_GLIBC:-none}"
-          if objdump -T build/pc/uprising-recompiled | grep -qE 'GLIBC_(2\.4[0-9]|2\.[5-9][0-9]|[3-9]\.)'; then
-            echo "ERROR: Linux binary requires GLIBC >= 2.40 ($MAX_GLIBC), which breaks Ubuntu 24.04 / SteamOS!" >&2
+          if objdump -T build/pc/uprising-recompiled | grep -qE 'GLIBC_(2\.3[2-9]|2\.[4-9][0-9]|[3-9]\.)'; then
+            echo "ERROR: Linux binary requires GLIBC >= 2.32 ($MAX_GLIBC), which breaks SteamOS / Steam Linux Runtime 3.0 (sniper)!" >&2
             exit 1
           fi
           tar -czf uprising-recompiled-linux-x64.tar.gz -C build/pc uprising-recompiled

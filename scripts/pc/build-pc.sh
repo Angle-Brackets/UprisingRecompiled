@@ -8,12 +8,13 @@ cd "$ROOT"
 
 cargo build --release -p uprising-recompiled "$@"
 
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 EXE=""
-if [[ -f "$ROOT/target/release/uprising-recompiled.exe" ]]; then
+if [[ -f "$TARGET_DIR/release/uprising-recompiled.exe" ]]; then
   EXE=".exe"
 fi
 
-RAW_BIN="$ROOT/target/release/uprising-recompiled${EXE}"
+RAW_BIN="$TARGET_DIR/release/uprising-recompiled${EXE}"
 OUT_DIR="${OUT_DIR:-$ROOT/build/pc}"
 STRIPPED_BIN="$OUT_DIR/uprising-recompiled${EXE}"
 
