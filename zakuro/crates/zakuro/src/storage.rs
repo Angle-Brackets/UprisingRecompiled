@@ -17,6 +17,15 @@ pub const PORTABLE_MARKER_FILE: &str = "portable.txt";
 pub const PORTABLE_DIR_NAME: &str = "portable";
 /// Name of the TOML settings file.
 pub const SETTINGS_FILE_NAME: &str = "settings.toml";
+/// Environment variable set by RecompLauncher pointing to its managed `{data}` folder.
+pub const RECOMPLAUNCHER_DATA_ENV: &str = "RECOMPLAUNCHER_DATA";
+
+/// Returns the non-empty `RECOMPLAUNCHER_DATA` directory when launched via RecompLauncher.
+pub fn recomplauncher_data_dir() -> Option<PathBuf> {
+    std::env::var_os(RECOMPLAUNCHER_DATA_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
 
 const PORTABLE_MARKER_CONTENTS: &str = "\
 Kid Icarus: Uprising Recompiled — Portable / Local mode marker.\n\
@@ -206,15 +215,17 @@ fn macos_app_bundle_parent(exe_path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Resolves active storage paths from CLI arguments and executable location using
-/// the host OS's standard data/config directories.
+/// Resolves active storage paths from CLI arguments, `RECOMPLAUNCHER_DATA`, and
+/// executable location using the host OS's standard data/config directories.
 pub fn resolve_storage_paths(
     cli_data: Option<&Path>,
     cli_portable: bool,
     exe_path: Option<&Path>,
 ) -> StoragePaths {
-    resolve_storage_paths_with_defaults(
+    let launcher_data = recomplauncher_data_dir();
+    resolve_storage_paths_full(
         cli_data,
+        launcher_data.as_deref(),
         cli_portable,
         exe_path,
         default_data_dir(),
@@ -224,8 +235,29 @@ pub fn resolve_storage_paths(
 
 /// Fully deterministic storage resolution accepting explicit standard data/config
 /// defaults so unit tests can exercise every platform layout inside temp directories.
+#[cfg(test)]
 pub fn resolve_storage_paths_with_defaults(
     cli_data: Option<&Path>,
+    cli_portable: bool,
+    exe_path: Option<&Path>,
+    standard_data_dir: Option<PathBuf>,
+    standard_config_dir: Option<PathBuf>,
+) -> StoragePaths {
+    resolve_storage_paths_full(
+        cli_data,
+        None,
+        cli_portable,
+        exe_path,
+        standard_data_dir,
+        standard_config_dir,
+    )
+}
+
+/// Fully deterministic storage resolution including optional `RECOMPLAUNCHER_DATA`.
+/// Precedence: `--data` > `RECOMPLAUNCHER_DATA` > `--portable` / `portable.txt` / `portable/` > Standard OS.
+pub fn resolve_storage_paths_full(
+    cli_data: Option<&Path>,
+    launcher_data: Option<&Path>,
     cli_portable: bool,
     exe_path: Option<&Path>,
     standard_data_dir: Option<PathBuf>,
@@ -235,7 +267,7 @@ pub fn resolve_storage_paths_with_defaults(
     let portable_dir = exe_dir.as_ref().map(|d| d.join(PORTABLE_DIR_NAME));
     let marker_path = exe_dir.as_ref().map(|d| d.join(PORTABLE_MARKER_FILE));
 
-    if let Some(custom) = cli_data {
+    if let Some(custom) = cli_data.or(launcher_data) {
         let custom_dir = custom.to_path_buf();
         let settings_path = custom_dir.join(SETTINGS_FILE_NAME);
         return StoragePaths {
@@ -1851,5 +1883,46 @@ mod tests {
         assert!(done.bytes_copied >= 1024 * 1024);
         assert!(!std_data.exists());
         assert!(exe.parent().unwrap().join(PORTABLE_MARKER_FILE).is_file());
+    }
+
+    #[test]
+    fn recomplauncher_data_overrides_portable_but_loses_to_cli_data() {
+        let tmp = TempDir::new("recomp-launcher-data");
+        let (exe, std_data, std_cfg) = make_fake_env(&tmp.path);
+        // Place portable.txt beside the exe to prove RECOMPLAUNCHER_DATA wins over portable mode.
+        fs::write(exe.parent().unwrap().join(PORTABLE_MARKER_FILE), b"portable").unwrap();
+
+        let rl_data = tmp.path.join("recompdata");
+        let cli_data = tmp.path.join("cli-custom");
+
+        // RECOMPLAUNCHER_DATA wins over portable.txt and Standard.
+        let p_rl = resolve_storage_paths_full(
+            None,
+            Some(&rl_data),
+            true,
+            Some(&exe),
+            Some(std_data.clone()),
+            Some(std_cfg.clone()),
+        );
+        assert_eq!(p_rl.mode, StorageMode::Custom);
+        assert_eq!(p_rl.data_dir.as_deref(), Some(rl_data.as_path()));
+        assert_eq!(
+            p_rl.settings_path.as_deref(),
+            Some(rl_data.join(SETTINGS_FILE_NAME).as_path())
+        );
+        assert!(p_rl.forced_by_cli);
+        assert!(p_rl.switch_destination().is_none());
+
+        // Explicit --data still wins over RECOMPLAUNCHER_DATA.
+        let p_cli = resolve_storage_paths_full(
+            Some(&cli_data),
+            Some(&rl_data),
+            false,
+            Some(&exe),
+            Some(std_data),
+            Some(std_cfg),
+        );
+        assert_eq!(p_cli.mode, StorageMode::Custom);
+        assert_eq!(p_cli.data_dir.as_deref(), Some(cli_data.as_path()));
     }
 }

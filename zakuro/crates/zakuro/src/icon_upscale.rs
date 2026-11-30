@@ -77,6 +77,9 @@ pub fn ensure_linux_fallback_icon_path(data_dir: &Path, encoded_bytes: &[u8]) ->
 /// display our runtime window icon on the dock/taskbar and Alt-Tab switcher.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn sync_linux_desktop_icon(icon_path: &Path) {
+    if crate::updater::is_managed_by_recomplauncher() {
+        return;
+    }
     let apps_dir = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

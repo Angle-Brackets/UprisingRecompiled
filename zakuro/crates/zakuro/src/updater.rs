@@ -121,6 +121,17 @@ pub struct Updater {
     download_progress: Option<(UpdateInfo, Arc<AtomicU64>)>,
 }
 
+/// Environment variable set to `"1"` by RecompLauncher when managing installs & updates.
+pub const RECOMPLAUNCHER_ENV: &str = "RECOMPLAUNCHER";
+
+/// Returns true when running under RecompLauncher (`RECOMPLAUNCHER=1`), in which case
+/// all in-app self-update checks, downloads, and replacements must stay disabled.
+pub fn is_managed_by_recomplauncher() -> bool {
+    std::env::var(RECOMPLAUNCHER_ENV)
+        .ok()
+        .is_some_and(|v| v.trim() == "1")
+}
+
 impl Default for Updater {
     fn default() -> Self {
         Self::new()
@@ -129,7 +140,9 @@ impl Default for Updater {
 
 impl Updater {
     pub fn new() -> Self {
-        cleanup_old_binary();
+        if !is_managed_by_recomplauncher() {
+            cleanup_old_binary();
+        }
         Self {
             state: UpdateState::Idle,
             started_at: Instant::now(),
@@ -153,7 +166,7 @@ impl Updater {
 
     /// Triggers the silent startup check once after `AUTO_CHECK_DELAY`.
     pub fn maybe_auto_check(&mut self, enabled: bool, include_prereleases: bool, data_dir: Option<&Path>) {
-        if self.auto_checked || !enabled || self.is_busy() {
+        if is_managed_by_recomplauncher() || self.auto_checked || !enabled || self.is_busy() {
             return;
         }
         if self.started_at.elapsed() >= AUTO_CHECK_DELAY {
@@ -164,7 +177,7 @@ impl Updater {
 
     /// Starts an asynchronous GitHub Releases check on a background thread.
     pub fn start_check(&mut self, include_prereleases: bool, data_dir: Option<&Path>) {
-        if self.is_busy() {
+        if is_managed_by_recomplauncher() || self.is_busy() {
             return;
         }
         let Some(asset_name) = platform_asset_name() else {
@@ -194,6 +207,9 @@ impl Updater {
 
     /// Starts downloading & installing the currently available update in the background.
     pub fn start_install(&mut self, data_dir: Option<&Path>) {
+        if is_managed_by_recomplauncher() {
+            return;
+        }
         let UpdateState::Available(info) = self.state.clone() else {
             return;
         };
