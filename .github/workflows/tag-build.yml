@@ -18,6 +18,10 @@ on:
         description: "Upload desktop builds to the 'snapshots' pre-release for live auto-updater testing"
         type: boolean
         default: false
+      release_tag:
+        description: "Optional GitHub Release tag (e.g. v0.3.0) to attach built desktop artifacts to"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -321,11 +325,11 @@ jobs:
             -e HOST_GID="$(id -g)" \
             rust:1.95-bullseye \
             bash -euo pipefail -c '
-              cat > /etc/apt/sources.list <<EOF
-deb http://archive.debian.org/debian bullseye main
-deb http://archive.debian.org/debian-security bullseye-security main
-deb http://archive.debian.org/debian bullseye-updates main
-EOF
+              printf "%s\n" \
+                "deb http://archive.debian.org/debian bullseye main" \
+                "deb http://archive.debian.org/debian-security bullseye-security main" \
+                "deb http://archive.debian.org/debian bullseye-updates main" \
+                > /etc/apt/sources.list
               apt-get -o Acquire::Check-Valid-Until=false update
               apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libclang-dev binutils
               ./scripts/pc/build-pc.sh
@@ -380,10 +384,10 @@ EOF
           path: ${{ matrix.artifact }}
 
       - name: Attach artifact to GitHub Release (if present)
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release' || inputs.publish_snapshot
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release' || inputs.publish_snapshot || inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ inputs.publish_snapshot && 'snapshots' || github.event.release.tag_name || github.ref_name }}
+          TAG_NAME: ${{ inputs.release_tag != '' && inputs.release_tag || (inputs.publish_snapshot && 'snapshots' || github.event.release.tag_name || github.ref_name) }}
           ARTIFACT: ${{ matrix.artifact }}
         shell: bash
         run: |
