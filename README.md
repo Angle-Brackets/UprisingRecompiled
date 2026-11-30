@@ -1,6 +1,6 @@
 # Kid Icarus: Uprising Recompiled
 
-Play *Kid Icarus: Uprising* natively in widescreen HD—with **mouse & keyboard**, **modern twin-stick + gyro controllers**, **Zelda-style Z-targeting**, and **smooth high-FPS playback up to 240+ FPS**—on **Windows**, **macOS (Apple Silicon)**, **Linux / Steam Deck**, and **Nintendo Switch** *(formerly **UprisingNX**)*.
+Play *Kid Icarus: Uprising* natively in **16:9 Widescreen & 21:9 Ultrawide HD**—with **crisp 4× HD vector text**, **mouse & keyboard**, **modern twin-stick + gyro controllers (DualSense, Switch Pro, Joy-Con, Wii Remote + Nunchuk, Steam Deck)**, **Zelda-style Z-targeting**, **Portable mode**, **Rich Discord Presence**, and **smooth high-FPS playback up to 240+ FPS**—on **Windows**, **macOS (Apple Silicon)**, **Linux / Steam Deck / SteamOS**, and **Nintendo Switch** *(formerly **UprisingNX**)*.
 
 No emulator setup, no shader pack hunting, and no copyrighted game files shipped. Just drop in your own decrypted USA copy of the game on first launch—the app compiles it directly into native machine code for your device in seconds and remembers it for instant launches afterward.
 
@@ -51,19 +51,24 @@ No emulator setup, no shader pack hunting, and no copyrighted game files shipped
    | --- | --- | --- |
    | **Windows (64-bit)** | `uprising-recompiled-windows-x64.exe` | Double-click to run *(needs an up-to-date Vulkan 1.3 GPU driver)* |
    | **macOS (Apple Silicon M1/M2/M3/M4)** | `uprising-recompiled-macos-arm64.dmg` | Open the `.dmg`, drag **Kid Icarus Uprising Recompiled.app** to **Applications**, and launch |
-   | **Linux / Steam Deck (64-bit)** | `uprising-recompiled-linux-x64.tar.gz` | Extract the archive and run `./uprising-recompiled` |
+   | **Linux / Steam Deck / SteamOS (64-bit)** | `uprising-recompiled-linux-x64.tar.gz` | Extract the archive and run `./uprising-recompiled` *(built for `GLIBC <= 2.31`; works natively on SteamOS 3.4+ & Steam Linux Runtime)* |
 
-2. **Drop in your ROM (one-time setup):** On first launch, click **Select Decrypted USA ROM**—or just drag and drop your `.3ds`, `.cci`, or `.cia` file right onto the window. The app imports it, compiles it into native code for your CPU in a few seconds, and boots straight into the game.
-3. **Play!** Resolution and graphics presets are automatically tuned for your GPU on first launch.
-   - Press **`Esc`** at any time to open **Pause & Settings** (graphics, FPS limit, window mode, controls, saves, and updates).
+2. **Drop in your ROM (one-time setup):** On first launch, click **Select Decrypted USA ROM**—or just drag and drop your `.3ds`, `.cci`, or `.cia` file right onto the window. Want everything kept in one folder? Toggle **Portable / Local Mode** right on the setup screen before importing.
+3. **Play!** Resolution and graphics presets are automatically tuned for your GPU on first launch, with **16:9 Widescreen** enabled by default.
+   - Press **`Esc`** (or controller **`Select` / `Minus` / `Home`**) at any time to open **Pause & Settings** (graphics, widescreen, FPS limit, window mode, controls, saves, portable storage, and updates).
    - Press **`F11`** to toggle fullscreen, **`F2`** to peek at the 3DS bottom screen, and **`P`** (or controller **`Start`**) to pause or skip cutscenes.
 
 <details>
-<summary>Where are desktop saves, settings, and cached data stored?</summary>
+<summary>Where are desktop saves, settings, and cached data stored? (Standard & Portable Mode)</summary>
 
+**Standard Mode (default):**
 - **Windows:** `%APPDATA%\zakuro\`
 - **macOS:** `~/Library/Application Support/zakuro/`
 - **Linux / Steam Deck:** `~/.local/share/zakuro/` *(settings in `~/.config/zakuro/settings.toml`)*
+
+**Portable / Local Mode (zero AppData writes):**
+- Enable via the **first-run setup toggle**, **Settings → System → Storage** (with safe one-click migration & optional AppData cleanup), by placing a `portable.txt` file or `portable/` folder next to the executable, or by launching with `--portable`.
+- Keeps your ROM, saves, AOT & shader caches, logs, and `settings.toml` self-contained inside `<app_folder>/portable/`.
 
 </details>
 
@@ -108,10 +113,12 @@ sdmc:/switch/uprisingnx/
 
 ## Cool Features
 
-### Full 16:9 Single-Screen Redesign & Up to 16× Ultra HD
-Every major screen—Title Screen, Mode Select, Solo Hub, Chapter Select, Fiend's Cauldron, Arms Altar, Gear, Weapon Fusion, and the in-battle HUD & dialogue portraits—has been rebuilt for a single 16:9 screen instead of cramped dual 3DS displays.
+### Native 16:9 Widescreen, 21:9 Ultrawide, 4× HD Vector Text & Up to 16× Ultra HD
+Every major screen—Title Screen, Mode Select, Solo Hub, Chapter Select, Fiend's Cauldron, Arms Altar, Gear, Weapon Fusion, and the in-battle HUD & dialogue portraits—has been rebuilt for a single widescreen display instead of cramped dual 3DS displays.
+- **Native 16:9 Widescreen (default) & 21:9 Ultrawide:** True expanded 3D field of view with aspect-compensated 2D battle HUD, reticles, portraits, subtitles, and title logo so nothing stretches (`5:3 (Original 3DS)` remains selectable in **Settings → Graphics**).
+- **4× Native-Vector HD Fonts (Desktop):** Lazily renders crisp `1024×1024` anti-aliased vector font sheets at 1080p/1440p/4K (while keeping user texture packs higher priority).
 - **Scale up to 16× (6400×3840)** with **16× anisotropic filtering** on PC & macOS.
-- **Windowed, Windowed Borderless, and Fullscreen** display modes with smart hardware-aware first-launch presets.
+- **Windowed, Windowed Borderless, and Fullscreen** display modes (including native Wayland fullscreen) with smart hardware-aware first-launch presets.
 - Need the classic bottom screen? Press **`F2`** (PC/macOS) or click **Right Stick (`R3`)** (controller/Switch) to toggle it anytime.
 
 | Solo Hub | Chapter Select |
@@ -125,13 +132,22 @@ Every major screen—Title Screen, Mode Select, Solo Hub, Chapter Select, Fiend'
 ### Smooth High-FPS Play (30 / 60 / 90 / 120 / 144 / 165 / 240 / Uncapped)
 *Kid Icarus: Uprising* originally ran at 30 FPS on 3DS. With **Frame Interpolation** enabled, the GPU smoothly interpolates 3D motion to your monitor's refresh rate—**60, 90, 120, 144, 165, 240 FPS, or Uncapped** on desktop (and up to **60 FPS** on Switch)—while keeping game logic, physics, and audio locked at authentic 1× speed.
 
-### Mouse + Keyboard, Twin-Stick, Native Gyro & Zelda-Style Z-Targeting
+### Mouse + Keyboard, Twin-Stick, Gyro, Joy-Con, Wii Remote & Z-Targeting
 No more hand cramps from stylus controls!
-- **Mouse & Keyboard (PC / macOS):** Play like a native PC shooter with `WASD` movement, direct 1:1 mouse aiming, left-click fire, hold right-click camera view, `R` Z-target / quick-turn, `F` power activation, and mouse-wheel power cycling. Every action is clearly labeled and rebindable in **Settings → Controls**.
-- **Twin-Stick + Native HID Gyro:** Plug in an **Xbox**, **DualSense**, **DualShock 4**, **Switch Pro**, or play on **Steam Deck / Switch** for full right-stick camera & reticle control plus direct hardware gyroscope aiming, auto-detected button glyphs, live stick/deadzone scopes, and separate Air & Ground sensitivity sliders.
+- **Mouse & Keyboard (PC / macOS):** Play like a native PC shooter with `WASD` movement, direct 1:1 mouse aiming, left-click fire, hold right-click camera view, `R` Z-target / quick-turn, `F` power activation, and bindable extra mouse buttons (`Mouse 4/5`, `Middle/Right Click`, `Scroll Up/Down`). Every action is clearly labeled and rebindable in **Settings → Controls**.
+- **Simultaneous Mouse/Trackpad + Controller:** Aim seamlessly with a mouse, Steam Deck trackpad, or IR pointer alongside controller sticks, gyro, triggers, and buttons on the exact same frame—ideal for Steam Deck trackpad aiming or Wiimote + Nunchuk play.
+- **Dedicated On-Foot Sprint / Dodge Button (Independent for KB+M & Controller):** Prefer not to dash accidentally by flicking the stick or double-tapping WASD? Switch **Sprint / Dodge mode** to **Hold Button** or **Toggle Button** independently in **Settings → Controls** and **Settings → Controller** (default `Shift` on KB, `L3 (Click Stick)` on controller—rebindable to any button).
+- **Twin-Stick, Native HID Gyro, Joy-Con & Wii Remote Support:**
+  - Plug in an **Xbox**, **DualSense**, **DualShock 4**, **Switch Pro / 8BitDo (Switch mode)**, **Switch Joy-Con (L & R)**, or play on **Steam Deck / Switch** for full right-stick camera & reticle control, direct hardware gyro aiming, auto-detected button glyphs, live stick/deadzone scopes, full controller menu navigation, and separate **Air & Land** sensitivity and aim inversion toggles.
+  - **Wii Remote / Wii Remote Plus + Nunchuk (*Sin & Punishment* style):** Supports absolute pointer aiming (**Mayflash DolphinBar Mode 1/2**, `xwiimote`, Steam Input "Mouse Region", lightguns) plus native Linux `hid-wiimote` IR + MotionPlus and raw HID, with automatic docked Steam Deck IMU handoff whenever an external controller connects.
 - **Zelda-Style Z-Targeting (`R` / `RB` / `R1`):** Tap on foot to snap the camera and crosshair onto nearby enemies; hold to stay locked on while circle-strafing and flick the right stick to switch targets. Press `T` / `Y` / `△` to center only the reticle, or `Middle Click` / `L3` to center both camera and reticle behind Pit.
 
-### Bring Your 3DS Saves & Update With One Click
+### Rich Discord Presence & Runtime ROM Icons
+- **Rich Discord Presence (Desktop):** Enable in **Settings → Audio & Window** to display live Solo chapter titles (all 25 chapters), active battle phases (*Air Battle*, *Land Battle*, *Vehicle*, *Paused*), and menu hubs (*Fiend's Cauldron*, *Weapon Fusion*, *Chapter Select*, etc.) with native, Flatpak, and Snap Discord support plus a clickable GitHub link.
+- **Clean-Room Icons & Runtime ROM Icon:** Ships with clean-room wing icons and automatically composes a crisp 256×256 Pit-on-Angel-Land window/taskbar icon at runtime from your own ROM (including automatic Linux Wayland dock integration).
+
+### Portable Mode, 3DS Saves & One-Click Updates
+- **Portable / Local Storage Mode (Desktop):** Keep everything (ROM, saves, caches, logs, and settings) in a single portable folder with zero AppData writes—toggleable on first launch, via **Settings → System → Storage** (with safe background migration and optional AppData cleanup), or via `portable.txt` / `--portable`.
 - **3DS Save Import & Export:** Decrypted USA saves (`00.SAV`, `01.SAV`, etc.) from **Checkpoint**, **JKSM**, **Citra**, and **Azahar** work directly on all platforms—with automatic backups before overwriting anything.
   - **PC / macOS / Steam Deck:** Open **Settings → System → Save Data** (`Import Save Files`, `Import Save Folder`, or `Export Save`).
   - **Nintendo Switch:** Drop `.SAV` files (or a Checkpoint folder) into `sdmc:/switch/uprisingnx/save/import/` or manage them in **Settings → Save & System**.
@@ -150,17 +166,17 @@ On Nintendo Switch, Handheld and Docked settings are stored separately and switc
 
 | Action | Keyboard + Mouse | Gamepad (`Xbox` / `PlayStation` / `Nintendo`) |
 | --- | --- | --- |
-| **Move / Dash** | `W` `A` `S` `D` *(double-tap to dash)* | Left Stick *(flick to dash)* |
-| **Aim / Camera** | Mouse *(direct 1:1 aim)* | Right Stick + Native HID Gyro |
+| **Move / Dash** | `W` `A` `S` `D` *(double-tap, or optional Hold/Toggle `Shift`)* | Left Stick *(flick, or optional Hold/Toggle `L3 Click`)* |
+| **Aim / Camera** | Mouse / Trackpad / Wiimote IR *(direct 1:1 aim)* | Right Stick + Native HID Gyro / Joy-Con / Wiimote |
 | **Fire / Melee** | `Left Click` *(or `Space`)* | `LB`/`L1`/`L`, `LT`/`L2`/`ZL`, or `RT`/`R2`/`ZR` |
-| **Z-Target / Level Camera** | `R` *(Z-target / quick turn)* · `Middle Click` *(level behind Pit)* | `RB` / `R1` / `R` *(Z-target)* · `L3` *(level behind Pit)* |
+| **Z-Target / Level Camera** | `R` *(Z-target / quick turn)* · `Middle Click` *(level behind Pit)* | `RB` / `R1` / `R` *(Z-target)* · `L3 (Click)` *(level behind Pit)* |
 | **Change Camera View** | `Hold Right Click` *(or `C`)* | D-Pad Up |
 | **Center Reticle** | `T` | `Y` / `△` / `X` |
 | **Activate Power** | `F` | D-Pad Down |
 | **Cycle Powers** | `Q` `E` / `Mouse Wheel` | D-Pad Left / Right |
-| **Toggle Bottom Screen** | `F2` *(rebindable)* | `R3` *(Right Stick Click)* |
+| **Toggle Bottom Screen** | `F2` *(rebindable)* | `R3 (Click)` |
 | **Skip Cutscenes / 3DS Start** | `P` | `Start` / `Options` / `+` |
-| **App Pause & Settings** | `Esc` | `Esc` *(or in-game menu)* |
+| **App Pause & Settings** | `Esc` | `View` / `Create` / `Minus` (`-`) or `Home` *(full pad nav)* |
 | **Window / Mouse Hotkeys** | `F11` *(Fullscreen)* · `F1` *(Toggle mouse capture)* | — |
 
 ### Nintendo Switch
@@ -195,7 +211,7 @@ On Nintendo Switch, Handheld and Docked settings are stored separately and switc
 
 ---
 
-## Good to Know (v0.2 Limitations)
+## Good to Know (v0.3 Limitations)
 
 - **USA 1.0 ROM only:** Only decrypted USA 1.0 (`0004000000030100`) dumps are supported right now.
 - **Vulkan 1.3 required on PC:** Windows and Linux need a Vulkan 1.3-capable GPU driver (macOS Apple Silicon bundles MoltenVK over Metal automatically).
