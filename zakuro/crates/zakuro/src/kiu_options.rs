@@ -473,11 +473,23 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             row(ui, "Aim speed (Land battles)", "Camera turn sensitivity in land battles.", |ui| {
                 ui.add(egui::Slider::new(&mut settings.land_aim_speed, 0.1..=5.0))
             });
-            row(ui, "Invert horizontal aim", "Move aim left when moving the mouse right.", |ui| {
-                ui.checkbox(&mut settings.invert_aim_x, "")
+            row(ui, "Invert Air aim", "Invert horizontal or vertical mouse aim in air battles.", |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let r1 = ui.checkbox(&mut settings.invert_air_aim_x, "Horizontal");
+                    let r2 = ui.checkbox(&mut settings.invert_air_aim_y, "Vertical");
+                    r1.union(r2)
+                })
+                .inner
             });
-            row(ui, "Invert vertical aim", "Move aim up when pulling the mouse down.", |ui| {
-                ui.checkbox(&mut settings.invert_aim_y, "")
+            row(ui, "Invert Land aim", "Invert horizontal or vertical mouse aim in land battles.", |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let r1 = ui.checkbox(&mut settings.invert_land_aim_x, "Horizontal");
+                    let r2 = ui.checkbox(&mut settings.invert_land_aim_y, "Vertical");
+                    r1.union(r2)
+                })
+                .inner
             });
         });
 
@@ -749,11 +761,23 @@ fn tab_controller(
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                 )
             });
-            row(ui, "Invert horizontal aim", "Turn left when pushing the right stick or tilting right.", |ui| {
-                ui.checkbox(&mut settings.pad_invert_x, "")
+            row(ui, "Invert Air aim", "Invert horizontal or vertical stick & gyro aiming in air battles.", |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let r1 = ui.checkbox(&mut settings.pad_invert_air_x, "Horizontal");
+                    let r2 = ui.checkbox(&mut settings.pad_invert_air_y, "Vertical");
+                    r1.union(r2)
+                })
+                .inner
             });
-            row(ui, "Invert vertical aim", "Aim up when pulling the right stick or tilting down.", |ui| {
-                ui.checkbox(&mut settings.pad_invert_y, "")
+            row(ui, "Invert Land aim", "Invert horizontal or vertical stick & gyro aiming in land battles.", |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let r1 = ui.checkbox(&mut settings.pad_invert_land_x, "Horizontal");
+                    let r2 = ui.checkbox(&mut settings.pad_invert_land_y, "Vertical");
+                    r1.union(r2)
+                })
+                .inner
             });
             row(ui, "Gyro aiming", "Enable motion aiming on DualSense, DualShock 4, Switch Pro, and Steam Deck.", |ui| {
                 ui.checkbox(&mut settings.pad_gyro, "")

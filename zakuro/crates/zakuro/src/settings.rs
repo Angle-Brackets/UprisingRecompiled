@@ -885,11 +885,21 @@ pub struct Settings {
     /// mouse's, flying and on foot.
     pub air_aim_speed: f32,
     pub land_aim_speed: f32,
-    /// mouse aim moves left for the mouse moved right.
-    #[serde(default)]
+    /// Legacy combined mouse invert flags (migrated into Air/Land fields on load).
+    #[serde(default, skip_serializing)]
     pub invert_aim_x: bool,
-    /// mouse aim moves up for the mouse moved down, as in flight games.
+    #[serde(default, skip_serializing)]
     pub invert_aim_y: bool,
+    /// Invert horizontal / vertical mouse aim in Air battles.
+    #[serde(default)]
+    pub invert_air_aim_x: bool,
+    #[serde(default)]
+    pub invert_air_aim_y: bool,
+    /// Invert horizontal / vertical mouse aim in Land battles (and vehicles).
+    #[serde(default)]
+    pub invert_land_aim_x: bool,
+    #[serde(default)]
+    pub invert_land_aim_y: bool,
     /// the game stops while another window has the focus.
     pub pause_unfocused: bool,
     /// mouse aim comes back as it was when the window gets the focus back.
@@ -913,11 +923,21 @@ pub struct Settings {
     pub pad_land_speed: f32,
     /// Gamepad stick deadzone (0.03..=0.30).
     pub pad_deadzone: f32,
-    /// Invert horizontal right-stick and gyro aiming.
-    #[serde(default)]
+    /// Legacy combined gamepad invert flags (migrated into Air/Land fields on load).
+    #[serde(default, skip_serializing)]
     pub pad_invert_x: bool,
-    /// Invert vertical right-stick aiming.
+    #[serde(default, skip_serializing)]
     pub pad_invert_y: bool,
+    /// Invert horizontal / vertical right-stick & gyro aiming in Air battles.
+    #[serde(default)]
+    pub pad_invert_air_x: bool,
+    #[serde(default)]
+    pub pad_invert_air_y: bool,
+    /// Invert horizontal / vertical right-stick & gyro aiming in Land battles (and vehicles).
+    #[serde(default)]
+    pub pad_invert_land_x: bool,
+    #[serde(default)]
+    pub pad_invert_land_y: bool,
     /// Enable native HID gyro aiming on DualSense / DualShock 4 / Switch Pro / Steam Deck.
     pub pad_gyro: bool,
     /// Gyro aim sensitivity multiplier (0.2..=3.0).
@@ -977,6 +997,10 @@ impl Default for Settings {
             land_aim_speed: 0.3,
             invert_aim_x: false,
             invert_aim_y: false,
+            invert_air_aim_x: false,
+            invert_air_aim_y: false,
+            invert_land_aim_x: false,
+            invert_land_aim_y: false,
             pause_unfocused: true,
             recapture_mouse: true,
             discord_presence: false,
@@ -991,6 +1015,10 @@ impl Default for Settings {
             pad_deadzone: 0.10,
             pad_invert_x: false,
             pad_invert_y: false,
+            pad_invert_air_x: false,
+            pad_invert_air_y: false,
+            pad_invert_land_x: false,
+            pad_invert_land_y: false,
             pad_gyro: true,
             pad_gyro_speed: 1.0,
             enhancements: std::collections::BTreeMap::new(),
@@ -1036,17 +1064,38 @@ impl Settings {
     }
 
     /// Parses saved settings TOML, migrating legacy `fullscreen = true` when
-    /// `window_mode` was not yet written.
+    /// `window_mode` was not yet written and legacy combined `invert_aim_*` / `pad_invert_*`
+    /// flags into separate Air / Land invert fields.
     pub fn from_toml_str(text: &str) -> Result<Settings, toml::de::Error> {
-        let has_window_mode = toml::from_str::<toml::Value>(text)
-            .ok()
-            .and_then(|v| v.as_table().map(|t| t.contains_key("window_mode")))
-            .unwrap_or(false);
+        let parsed_val = toml::from_str::<toml::Value>(text).ok();
+        let has_key = |k: &str| {
+            parsed_val
+                .as_ref()
+                .and_then(|v| v.as_table().map(|t| t.contains_key(k)))
+                .unwrap_or(false)
+        };
         let mut settings: Settings = toml::from_str(text)?;
-        if !has_window_mode && settings.fullscreen {
+        if !has_key("window_mode") && settings.fullscreen {
             settings.window_mode = WindowMode::Borderless;
         }
         settings.fullscreen = settings.window_mode.is_fullscreen_like();
+        // Migrate legacy combined aim-inversion flags when separate Air/Land keys are absent.
+        if settings.invert_aim_x && !has_key("invert_air_aim_x") && !has_key("invert_land_aim_x") {
+            settings.invert_air_aim_x = true;
+            settings.invert_land_aim_x = true;
+        }
+        if settings.invert_aim_y && !has_key("invert_air_aim_y") && !has_key("invert_land_aim_y") {
+            settings.invert_air_aim_y = true;
+            settings.invert_land_aim_y = true;
+        }
+        if settings.pad_invert_x && !has_key("pad_invert_air_x") && !has_key("pad_invert_land_x") {
+            settings.pad_invert_air_x = true;
+            settings.pad_invert_land_x = true;
+        }
+        if settings.pad_invert_y && !has_key("pad_invert_air_y") && !has_key("pad_invert_land_y") {
+            settings.pad_invert_air_y = true;
+            settings.pad_invert_land_y = true;
+        }
         Ok(settings)
     }
 
@@ -1334,5 +1383,30 @@ toggle_bottom = "F2"
 
         // Invalid MouseOther suffix is rejected cleanly.
         assert!(Settings::from_toml_str("[keys]\nleft = \"MouseOtherXYZ\"\n").is_err());
+    }
+
+    #[test]
+    fn air_and_land_invert_settings_roundtrip_and_migrate_legacy_flags() {
+        // Legacy combined invert flags migrate to both Air and Land when split keys are absent.
+        let legacy = Settings::from_toml_str("invert_aim_y = true\npad_invert_x = true\n").unwrap();
+        assert!(!legacy.invert_air_aim_x && !legacy.invert_land_aim_x);
+        assert!(legacy.invert_air_aim_y && legacy.invert_land_aim_y);
+        assert!(legacy.pad_invert_air_x && legacy.pad_invert_land_x);
+        assert!(!legacy.pad_invert_air_y && !legacy.pad_invert_land_y);
+
+        // Independent Air vs Land invert flags roundtrip cleanly without re-writing legacy keys.
+        let mut s = Settings::default();
+        s.invert_air_aim_y = true;
+        s.invert_land_aim_x = true;
+        s.pad_invert_air_y = true;
+        s.pad_invert_land_x = true;
+        let saved = toml::to_string_pretty(&s).unwrap();
+        assert!(!saved.contains("invert_aim_y"));
+        assert!(!saved.contains("pad_invert_x"));
+        let loaded = Settings::from_toml_str(&saved).unwrap();
+        assert!(loaded.invert_air_aim_y && !loaded.invert_land_aim_y);
+        assert!(!loaded.invert_air_aim_x && loaded.invert_land_aim_x);
+        assert!(loaded.pad_invert_air_y && !loaded.pad_invert_land_y);
+        assert!(!loaded.pad_invert_air_x && loaded.pad_invert_land_x);
     }
 }

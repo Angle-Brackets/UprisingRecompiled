@@ -1730,11 +1730,19 @@ impl ApplicationHandler for App {
             {
                 self.maybe_engage_battle_mouse_aim();
             }
-            let speed = match self.keyboard.aim_mode() {
-                Some(AimMode::Air) => self.settings.air_aim_speed,
-                _ => self.settings.land_aim_speed,
+            let (speed, inv_x, inv_y) = match self.keyboard.aim_mode() {
+                Some(AimMode::Air) => (
+                    self.settings.air_aim_speed,
+                    self.settings.invert_air_aim_x,
+                    self.settings.invert_air_aim_y,
+                ),
+                _ => (
+                    self.settings.land_aim_speed,
+                    self.settings.invert_land_aim_x,
+                    self.settings.invert_land_aim_y,
+                ),
             };
-            let (x, y) = aim_delta(delta, speed, self.settings.invert_aim_x, self.settings.invert_aim_y);
+            let (x, y) = aim_delta(delta, speed, inv_x, inv_y);
             self.keyboard.aim_by(x, y);
         }
     }
@@ -4314,8 +4322,10 @@ impl App {
                         air_speed: self.settings.pad_air_speed,
                         land_speed: self.settings.pad_land_speed,
                         deadzone: self.settings.pad_deadzone,
-                        invert_x: self.settings.pad_invert_x,
-                        invert_y: self.settings.pad_invert_y,
+                        invert_air_x: self.settings.pad_invert_air_x,
+                        invert_air_y: self.settings.pad_invert_air_y,
+                        invert_land_x: self.settings.pad_invert_land_x,
+                        invert_land_y: self.settings.pad_invert_land_y,
                         gyro: self.settings.pad_gyro,
                         gyro_speed: self.settings.pad_gyro_speed,
                         sprint_mode: self.settings.sprint_mode,

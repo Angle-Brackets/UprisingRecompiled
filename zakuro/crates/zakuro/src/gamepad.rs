@@ -83,8 +83,10 @@ pub struct PadAimSettings {
     pub air_speed: f32,
     pub land_speed: f32,
     pub deadzone: f32,
-    pub invert_x: bool,
-    pub invert_y: bool,
+    pub invert_air_x: bool,
+    pub invert_air_y: bool,
+    pub invert_land_x: bool,
+    pub invert_land_y: bool,
     pub gyro: bool,
     pub gyro_speed: f32,
     pub sprint_mode: SprintMode,
@@ -96,8 +98,10 @@ impl Default for PadAimSettings {
             air_speed: 1.0,
             land_speed: 1.0,
             deadzone: DEFAULT_DEADZONE,
-            invert_x: false,
-            invert_y: false,
+            invert_air_x: false,
+            invert_air_y: false,
+            invert_land_x: false,
+            invert_land_y: false,
             gyro: true,
             gyro_speed: 1.0,
             sprint_mode: SprintMode::Classic,
@@ -758,8 +762,14 @@ impl Gamepads {
         }
 
         let (cx, cy) = stick_curve(rx, ry, dz);
-        let sign_x = if aim.invert_x { -1.0 } else { 1.0 };
-        let sign_y = if aim.invert_y { 1.0 } else { -1.0 };
+        let is_air = self.game == kiu_common::GAME_FLYING;
+        let (invert_x, invert_y) = if is_air {
+            (aim.invert_air_x, aim.invert_air_y)
+        } else {
+            (aim.invert_land_x, aim.invert_land_y)
+        };
+        let sign_x = if invert_x { -1.0 } else { 1.0 };
+        let sign_y = if invert_y { 1.0 } else { -1.0 };
         let air_mult = aim.air_speed.clamp(0.2, 3.0);
         let land_mult = aim.land_speed.clamp(0.2, 3.0);
         let gyro_mult = aim.gyro_speed.clamp(0.2, 3.0);
@@ -767,7 +777,7 @@ impl Gamepads {
         let use_gyro = aim.gyro && self.recenter_grace == 0;
         let gyro_yaw_rate = if use_gyro { gyro_delta.yaw_right_turns * 60.0 } else { 0.0 };
         let gyro_pitch_rate = if use_gyro { gyro_delta.pitch_up_turns * 60.0 } else { 0.0 };
-        let (dx, dy, mark) = if self.game == kiu_common::GAME_FLYING {
+        let (dx, dy, mark) = if is_air {
             let dx = cx * sign_x * AIR_PX_PER_FRAME * air_mult
                 + gyro_yaw_rate * sign_x * AIR_GYRO_PX_PER_TURN_RATE * gyro_mult;
             let dy = cy * sign_y * AIR_PX_PER_FRAME * air_mult
@@ -1328,5 +1338,75 @@ mod tests {
             "resting 0x30 right stick must auto-center cleanly: {:?}",
             win_hid_snap.right_stick
         );
+    }
+
+    #[test]
+    fn air_and_land_invert_independently_for_both_stick_and_gyro() {
+        let mut pads = Gamepads::new_deferred(PadButtons::default());
+        pads.active = true;
+        let aim = PadAimSettings {
+            invert_air_x: false,
+            invert_air_y: true,
+            invert_land_x: true,
+            invert_land_y: false,
+            ..Default::default()
+        };
+        let gyro = GyroDelta { yaw_right_turns: 0.002, pitch_up_turns: 0.002 };
+
+        // Air battle: Y inverted (+up stick/gyro -> positive screen dy), X normal (+right -> positive dx).
+        let mut input_air = InputState::default();
+        let air = pads
+            .take_kiu_aim_contribution_with(
+                kiu_common::GAME_FLYING,
+                aim,
+                &mut input_air,
+                (0.0, 0.0),
+                (0.5, 0.5),
+                gyro,
+            )
+            .expect("air contribution");
+        assert!(air.dx > 0.0, "air X not inverted: dx={}", air.dx);
+        assert!(air.dy > 0.0, "air Y inverted (+up -> +dy): dy={}", air.dy);
+
+        // Land battle: X inverted (+right -> negative dx), Y normal (+up -> negative screen dy).
+        let mut input_land = InputState::default();
+        let land = pads
+            .take_kiu_aim_contribution_with(
+                kiu_common::GAME_ON_FOOT,
+                aim,
+                &mut input_land,
+                (0.0, 0.0),
+                (0.5, 0.5),
+                gyro,
+            )
+            .expect("land contribution");
+        assert!(land.dx < 0.0, "land X inverted: dx={}", land.dx);
+        assert!(land.dy < 0.0, "land Y not inverted (+up -> -dy): dy={}", land.dy);
+
+        // Verify gyro alone also follows Air vs Land inversion identically.
+        let mut input_gyro_air = InputState::default();
+        let g_air = pads
+            .take_kiu_aim_contribution_with(
+                kiu_common::GAME_FLYING,
+                aim,
+                &mut input_gyro_air,
+                (0.0, 0.0),
+                (0.0, 0.0),
+                gyro,
+            )
+            .expect("gyro air");
+        let mut input_gyro_land = InputState::default();
+        let g_land = pads
+            .take_kiu_aim_contribution_with(
+                kiu_common::GAME_ON_FOOT,
+                aim,
+                &mut input_gyro_land,
+                (0.0, 0.0),
+                (0.0, 0.0),
+                gyro,
+            )
+            .expect("gyro land");
+        assert!(g_air.dx > 0.0 && g_air.dy > 0.0, "gyro air={g_air:?}");
+        assert!(g_land.dx < 0.0 && g_land.dy < 0.0, "gyro land={g_land:?}");
     }
 }
