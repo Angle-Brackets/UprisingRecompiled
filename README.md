@@ -1,10 +1,10 @@
 # Kid Icarus: Uprising Recompiled
 
 <p>
-  <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+  <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="36"></picture></a>
+  &nbsp;
+  <a href="https://playported.com/ports/2603-kid-icarus-uprising/"><img alt="Listed on PlayPorted" src="https://playported.com/badge.svg" height="36"></a>
 </p>
-
-[![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/2603-kid-icarus-uprising/)
 
 Play *Kid Icarus: Uprising* natively in **16:9 Widescreen & 21:9 Ultrawide HD**—with **crisp 4× HD vector text**, **built-in Mod & Texture Pack Manager (with GameBanana browser & live hot-reload)**, **mouse & keyboard**, **modern twin-stick + gyro controllers (DualSense, Switch Pro, Joy-Con, Wii Remote + Nunchuk, Steam Deck)**, **Zelda-style Z-targeting**, **Portable mode**, **RecompLauncher Easy Setup**, **Rich Discord Presence**, and **smooth high-FPS playback up to 240+ FPS**—on **Windows**, **macOS (Apple Silicon)**, **Linux / Steam Deck / SteamOS**, and **Nintendo Switch** *(formerly **UprisingNX**)*.
 
