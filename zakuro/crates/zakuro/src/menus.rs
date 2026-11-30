@@ -118,6 +118,16 @@ pub enum Action {
     MigrateLooseMods,
     /// Jump straight to Settings -> Mods (e.g. from Graphics -> Texture packs).
     OpenModsTab,
+    /// Pick a custom Vulkan driver `.zip` or `.so` (e.g. Turnip on Android).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    PickCustomVulkanDriver,
+    /// Revert to the Android system `libvulkan.so` driver.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    ResetCustomVulkanDriver,
+    /// Share/export `zakuro.log` via Android Share Sheet (or open logs folder).
+    ShareDiagnosticLog,
+    /// Copy diagnostic summary + recent log tail to the system clipboard.
+    CopyDiagnosticReport,
 }
 
 /// Live UI state for Settings -> Mods (managed mod library, importer worker, and GameBanana browser).
@@ -180,6 +190,10 @@ pub struct Menus {
     pub save_notice: Option<(bool, String)>,
     /// true while a native OS file/folder picker is open in the background.
     pub dialog_open: bool,
+    /// active GPU adapter name for diagnostics / Graphics status display.
+    pub gpu_name: String,
+    /// Vulkan loader/compatibility details (`api_version`, fallback status, custom driver).
+    pub vulkan_compat: Option<zakuro_gpu::VulkanCompatInfo>,
     /// live snapshot of the desktop GitHub Releases auto-updater state.
     pub update_state: crate::updater::UpdateState,
     /// live state and inline UI controls for Portable / Local mode & storage migration.
@@ -983,10 +997,15 @@ impl Menus {
                     let (title_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 42.0), egui::Sense::hover());
                     heavy_title(ui.painter(), "PAUSED", title_rect.center().x, title_rect.min.y, 1.0);
                     ui.vertical_centered(|ui| {
-                        let subtitle = if recompiled {
+                        let base = if recompiled {
                             format!("{name} · Native AOT")
                         } else {
                             format!("{name} · Interpreter")
+                        };
+                        let subtitle = if cfg!(target_os = "android") {
+                            format!("{base} · Android Beta")
+                        } else {
+                            base
                         };
                         ui.label(RichText::new(subtitle).small().color(Color32::from_rgb(84, 74, 66)));
                     });
@@ -1102,6 +1121,12 @@ impl Menus {
                     }
                     if quit_clicked {
                         actions.push(Action::Quit);
+                    }
+                    if cfg!(target_os = "android") {
+                        ui.add_space(6.0);
+                        if parchment_button(ui, "Share / Export Log", Vec2::new(inner_w, 28.0), false).clicked() {
+                            actions.push(Action::ShareDiagnosticLog);
+                        }
                     }
                     ui.add_space(10.0);
 
@@ -1435,6 +1460,7 @@ impl Menus {
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut settings.renderer, Renderer::Vulkan, "Vulkan");
+                        #[cfg(not(target_os = "android"))]
                         ui.selectable_value(&mut settings.renderer, Renderer::OpenGl, "OpenGL");
                     });
                 ui.checkbox(&mut settings.hardware_rasterizer, "Draw the 3D on the GPU");
@@ -1721,6 +1747,7 @@ impl Menus {
                     if let Some((_, report)) = self.report.as_ref().filter(|(about, _)| *about == text) {
                         if ui.button("Copy info for a report").clicked() {
                             ui.ctx().copy_text(report.clone());
+                            let _ = crate::android_bridge::copy_to_clipboard(report);
                         }
                     }
                     if ui.button("OK").clicked() {

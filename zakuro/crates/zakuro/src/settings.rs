@@ -671,6 +671,29 @@ pub enum ButtonLabels {
     Generic,
 }
 
+/// Visibility mode for the on-screen multi-touch battle overlay (Android).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchOverlayMode {
+    /// Show during KIU battles automatically when no physical controller is active.
+    #[default]
+    Auto,
+    /// Always show during KIU battles even when a controller is connected.
+    AlwaysOn,
+    /// Hide the virtual touch overlay.
+    Off,
+}
+
+impl TouchOverlayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            TouchOverlayMode::Auto => "Auto (Hide with Controller)",
+            TouchOverlayMode::AlwaysOn => "Always On",
+            TouchOverlayMode::Off => "Off",
+        }
+    }
+}
+
 impl ButtonLabels {
     pub const ALL: [ButtonLabels; 5] = [
         ButtonLabels::Auto,
@@ -968,6 +991,15 @@ pub struct Settings {
     pub check_updates_on_startup: bool,
     /// include pre-release / snapshot test builds in the desktop auto-updater.
     pub update_prereleases: bool,
+    /// Android multi-touch battle overlay visibility mode.
+    #[serde(deserialize_with = "or_default")]
+    pub touch_overlay: TouchOverlayMode,
+    /// Whether dragging on the right aim zone also fires pit's weapon automatically.
+    pub touch_fire_while_aiming: bool,
+    /// User-selected Android custom Vulkan driver `.so` path (e.g. extracted Turnip).
+    pub android_custom_driver_path: Option<PathBuf>,
+    /// Friendly name of the selected Android custom Vulkan driver.
+    pub android_custom_driver_name: Option<String>,
 }
 
 impl Default for Settings {
@@ -1040,6 +1072,10 @@ impl Default for Settings {
             room_port: zakuro_core::room::DEFAULT_PORT,
             check_updates_on_startup: true,
             update_prereleases: false,
+            touch_overlay: TouchOverlayMode::Auto,
+            touch_fire_while_aiming: true,
+            android_custom_driver_path: None,
+            android_custom_driver_name: None,
         }
     }
 }

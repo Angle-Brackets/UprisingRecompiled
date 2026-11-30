@@ -10,7 +10,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "android"))]
 use std::thread::{self, JoinHandle};
+#[cfg(not(target_os = "android"))]
 use std::time::{Duration, Instant};
 
 use gilrs::Button;
@@ -308,11 +310,14 @@ struct SharedState {
     recalibrate: bool,
 }
 
-/// Manages background HID gyro (and on Windows, native HID gamepad) polling for supported PC controllers.
+/// Manages background HID gyro (and on Windows, native HID gamepad) polling for supported PC controllers,
+/// or Android's built-in gyroscope sensor via [`crate::android_bridge`].
 pub struct GyroReader {
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     shared: Arc<Mutex<SharedState>>,
     stop: Arc<AtomicBool>,
     gyro_enabled: Arc<AtomicBool>,
+    #[cfg(not(target_os = "android"))]
     thread: Option<JoinHandle<()>>,
 }
 
@@ -321,34 +326,62 @@ impl GyroReader {
         let shared = Arc::new(Mutex::new(SharedState::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let gyro_enabled = Arc::new(AtomicBool::new(true));
-        let shared_bg = Arc::clone(&shared);
-        let stop_bg = Arc::clone(&stop);
-        let enabled_bg = Arc::clone(&gyro_enabled);
-        let thread = thread::Builder::new()
-            .name("zakuro-gyro".into())
-            .spawn(move || poll_loop(shared_bg, stop_bg, enabled_bg))
-            .ok();
-        Self { shared, stop, gyro_enabled, thread }
+        #[cfg(not(target_os = "android"))]
+        let thread = {
+            let shared_bg = Arc::clone(&shared);
+            let stop_bg = Arc::clone(&stop);
+            let enabled_bg = Arc::clone(&gyro_enabled);
+            thread::Builder::new()
+                .name("zakuro-gyro".into())
+                .spawn(move || poll_loop(shared_bg, stop_bg, enabled_bg))
+                .ok()
+        };
+        #[cfg(target_os = "android")]
+        crate::android_bridge::set_gyro_enabled(true);
+        Self {
+            shared,
+            stop,
+            gyro_enabled,
+            #[cfg(not(target_os = "android"))]
+            thread,
+        }
     }
 
     /// Updates whether the user has gyro aiming enabled (prevents Steam Deck IMU wake-up
     /// feature reports from firing when the player explicitly turned gyro off).
     pub fn set_enabled(&self, enabled: bool) {
         self.gyro_enabled.store(enabled, Ordering::Relaxed);
+        #[cfg(target_os = "android")]
+        crate::android_bridge::set_gyro_enabled(enabled);
     }
 
-    /// Name of the active gyro-capable HID controller, if one is connected and streaming.
+    /// Name of the active gyro-capable controller/sensor, if streaming.
     pub fn active_device(&self) -> Option<String> {
+        #[cfg(target_os = "android")]
+        {
+            if self.gyro_enabled.load(Ordering::Relaxed) {
+                return Some("Android Device Gyro".to_owned());
+            }
+            return None;
+        }
+        #[cfg(not(target_os = "android"))]
         self.shared.lock().ok().and_then(|s| s.device_name.clone())
     }
 
     /// Latest buttons & stick axes decoded from the connected HID controller, if streaming.
     pub fn gamepad_state(&self) -> Option<HidGamepadState> {
+        #[cfg(target_os = "android")]
+        {
+            return crate::android_bridge::gamepad_state();
+        }
+        #[cfg(not(target_os = "android"))]
         self.shared.lock().ok().and_then(|s| s.gamepad.clone())
     }
 
     /// Requests immediate zero-bias recalibration (call when user clicks "Calibrate Gyro").
     pub fn recalibrate(&self) {
+        #[cfg(target_os = "android")]
+        crate::android_bridge::recalibrate_gyro();
         if let Ok(mut s) = self.shared.lock() {
             s.recalibrate = true;
             s.yaw_turns = 0.0;
@@ -358,22 +391,32 @@ impl GyroReader {
 
     /// Drains accumulated gyro turns since the previous frame.
     pub fn take_delta(&self) -> GyroDelta {
-        let Ok(mut s) = self.shared.lock() else {
-            return GyroDelta::default();
-        };
-        let delta = GyroDelta {
-            yaw_right_turns: s.yaw_turns,
-            pitch_up_turns: s.pitch_turns,
-        };
-        s.yaw_turns = 0.0;
-        s.pitch_turns = 0.0;
-        delta
+        #[cfg(target_os = "android")]
+        {
+            return crate::android_bridge::take_gyro_delta();
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let Ok(mut s) = self.shared.lock() else {
+                return GyroDelta::default();
+            };
+            let delta = GyroDelta {
+                yaw_right_turns: s.yaw_turns,
+                pitch_up_turns: s.pitch_turns,
+            };
+            s.yaw_turns = 0.0;
+            s.pitch_turns = 0.0;
+            delta
+        }
     }
 }
 
 impl Drop for GyroReader {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        #[cfg(target_os = "android")]
+        crate::android_bridge::set_gyro_enabled(false);
+        #[cfg(not(target_os = "android"))]
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -818,7 +861,7 @@ pub fn parse_report_dps(kind: GyroKind, buf: &[u8], is_bluetooth: bool) -> Optio
     }
 }
 
-struct BiasFilter {
+pub(crate) struct BiasFilter {
     bias_yaw: f32,
     bias_pitch: f32,
     sum_yaw: f32,
@@ -828,7 +871,7 @@ struct BiasFilter {
 }
 
 impl BiasFilter {
-    fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             bias_yaw: 0.0,
             bias_pitch: 0.0,
@@ -839,14 +882,14 @@ impl BiasFilter {
         }
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         *self = Self::new();
     }
 
     /// Removes resting MEMS bias and applies radial deadband, returning `(yaw_right, pitch_up)` in turns/sec.
     /// Uses elapsed `dt` so calibration duration and drift tracking behave consistently across
     /// 60 Hz (Switch Pro), 250 Hz (Steam Deck / USB DS4), and 500–1000 Hz (DualSense).
-    fn filter_turns_per_sec(&mut self, raw_yaw_dps: f32, raw_pitch_dps: f32, dt: f32) -> (f32, f32) {
+    pub(crate) fn filter_turns_per_sec(&mut self, raw_yaw_dps: f32, raw_pitch_dps: f32, dt: f32) -> (f32, f32) {
         if !raw_yaw_dps.is_finite() || !raw_pitch_dps.is_finite() {
             return (0.0, 0.0);
         }
@@ -880,7 +923,11 @@ impl BiasFilter {
     }
 }
 
-const SWITCH_PRO_NEUTRAL_RUMBLE: [u8; 8] = [0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40];
+#[cfg(not(target_os = "android"))]
+mod desktop_hid {
+    use super::*;
+
+    const SWITCH_PRO_NEUTRAL_RUMBLE: [u8; 8] = [0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40];
 
 fn send_switch_pro_subcmd(dev: &hidapi::HidDevice, counter: &mut u8, subcmd: u8, arg: u8) {
     let mut pkt = [0u8; 49];
@@ -1294,7 +1341,7 @@ fn init_device(
     }
 }
 
-fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, gyro_enabled: Arc<AtomicBool>) {
+pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, gyro_enabled: Arc<AtomicBool>) {
     let mut api = match hidapi::HidApi::new() {
         Ok(api) => Some(api),
         Err(err) => {
@@ -1590,6 +1637,12 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, gyro_enable
         }
     }
 }
+}
+
+#[cfg(all(not(target_os = "android"), test))]
+pub use desktop_hid::parse_wiimote_evdev_mp_dps;
+#[cfg(not(target_os = "android"))]
+use desktop_hid::poll_loop;
 
 #[cfg(test)]
 mod tests {
@@ -1927,9 +1980,12 @@ mod tests {
         assert!((pitch - 100.0).abs() < 0.5, "wiimote pitch={pitch}");
 
         // Linux hid-wiimote evdev MotionPlus units scale identically to raw slow mode * 9.
-        let (ev_yaw, ev_pitch) = parse_wiimote_evdev_mp_dps(-1862 * 9, 0, -1862 * 9);
-        assert!((ev_yaw - 100.0).abs() < 0.5, "evdev yaw={ev_yaw}");
-        assert!((ev_pitch - 100.0).abs() < 0.5, "evdev pitch={ev_pitch}");
+        #[cfg(not(target_os = "android"))]
+        {
+            let (ev_yaw, ev_pitch) = parse_wiimote_evdev_mp_dps(-1862 * 9, 0, -1862 * 9);
+            assert!((ev_yaw - 100.0).abs() < 0.5, "evdev yaw={ev_yaw}");
+            assert!((ev_pitch - 100.0).abs() < 0.5, "evdev pitch={ev_pitch}");
+        }
 
         // Nunchuk passthrough packet (ext[5] & 0x02 == 0) must NOT parse as gyro, and MUST decode stick + B/Z/C!
         let mut nun = [0u8; 22];

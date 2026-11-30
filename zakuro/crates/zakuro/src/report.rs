@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
@@ -38,18 +38,31 @@ static SINK: Mutex<Sink> = Mutex::new(Sink { file: None, recent: VecDeque::new()
 /// report as well.
 struct Logger {
     terminal: env_logger::Logger,
+    #[cfg(target_os = "android")]
+    android: android_logger::AndroidLogger,
     started: Instant,
 }
 
 impl log::Log for Logger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
+        #[cfg(target_os = "android")]
+        if self.android.enabled(metadata) {
+            return true;
+        }
         self.terminal.enabled(metadata)
     }
 
     fn log(&self, record: &log::Record) {
-        if !self.terminal.matches(record) {
+        #[cfg(target_os = "android")]
+        let matched = self.android.enabled(record.metadata()) || self.terminal.matches(record);
+        #[cfg(not(target_os = "android"))]
+        let matched = self.terminal.matches(record);
+        if !matched {
             return;
         }
+        #[cfg(target_os = "android")]
+        self.android.log(record);
+        #[cfg(not(target_os = "android"))]
         self.terminal.log(record);
         let elapsed = self.started.elapsed().as_secs_f64();
         let line = format!("[{elapsed:9.3} {:<5} {}] {}", record.level(), record.target(), record.args());
@@ -77,8 +90,22 @@ impl log::Log for Logger {
 pub fn init() {
     let terminal = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build();
     let level = terminal.filter();
+    #[cfg(target_os = "android")]
+    let level = level.max(log::LevelFilter::Info);
+    #[cfg(target_os = "android")]
+    let android = android_logger::AndroidLogger::new(
+        android_logger::Config::default()
+            .with_max_level(level)
+            .with_tag("zakuro"),
+    );
     let started = Instant::now();
-    if log::set_boxed_logger(Box::new(Logger { terminal, started })).is_ok() {
+    let logger = Logger {
+        terminal,
+        #[cfg(target_os = "android")]
+        android,
+        started,
+    };
+    if log::set_boxed_logger(Box::new(logger)).is_ok() {
         log::set_max_level(level);
     }
     let shown = std::panic::take_hook();
@@ -115,10 +142,14 @@ fn device(message: &str) -> Option<String> {
     Some(format!("{renderer} (OpenGL)"))
 }
 
+pub fn log_file_path(dir: &Path) -> PathBuf {
+    dir.join("zakuro.log")
+}
+
 /// writes the log to zakuro.log in the data folder from now on, starting
 /// with what was logged before. the last run's stays as zakuro.previous.log.
 pub fn to_file(dir: &Path) {
-    let path = dir.join("zakuro.log");
+    let path = log_file_path(dir);
     let _ = std::fs::create_dir_all(dir);
     let _ = std::fs::rename(&path, dir.join("zakuro.previous.log"));
     let Ok(mut file) = File::create(&path) else { return };
@@ -127,6 +158,45 @@ pub fn to_file(dir: &Path) {
         let _ = writeln!(file, "{line}");
     }
     sink.file = Some(file);
+}
+
+/// Formats a copy-pasteable diagnostic report covering platform, Vulkan compat status,
+/// optional running title state, and the recent log tail.
+pub fn diagnostic_summary(game: Option<(&str, &System)>, compat_summary: Option<&str>, gpu_name: &str) -> String {
+    if let Some((name, system)) = game {
+        let mut report = text(name, system);
+        if let Some(compat) = compat_summary {
+            report = format!("Vulkan status: {compat}\n{report}");
+        }
+        return report;
+    }
+    let (recent, sink_gpu) = {
+        let sink = SINK.lock().unwrap_or_else(PoisonError::into_inner);
+        (
+            sink.recent.iter().cloned().collect::<Vec<_>>(),
+            sink.gpu.clone(),
+        )
+    };
+    let gpu = if !gpu_name.is_empty() {
+        gpu_name.to_owned()
+    } else {
+        sink_gpu.unwrap_or_else(|| "unknown".into())
+    };
+    let mut out = String::new();
+    out.push_str(&format!("Platform: {}\n", os()));
+    out.push_str(&format!("CPU: {}\n", cpu()));
+    out.push_str(&format!("GPU: {gpu}\n"));
+    if let Some(compat) = compat_summary {
+        out.push_str(&format!("Vulkan: {compat}\n"));
+    }
+    out.push_str(&format!("Zakuro version: v{}\n", env!("CARGO_PKG_VERSION")));
+    out.push_str("\n```\n");
+    for line in &recent[recent.len().saturating_sub(REPORT_LINES)..] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str("```\n");
+    out
 }
 
 /// a report on a game, the fields the report channel asks for, those only
@@ -182,6 +252,7 @@ fn os() -> String {
     });
     match (std::env::consts::OS, pretty) {
         ("linux", Some(name)) => format!("Linux ({name})"),
+        ("android", _) => "Android".into(),
         ("windows", _) => "Windows".into(),
         ("macos", _) => "macOS".into(),
         (os, _) => os.into(),
@@ -204,6 +275,11 @@ fn cpu() -> String {
             return name;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return "ARM64 (AArch64)".into();
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     "unknown".into()
 }
 

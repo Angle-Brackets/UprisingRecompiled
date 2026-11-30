@@ -2,7 +2,7 @@
 
 use zakuro_gpu::RendererKind;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Options {
     /// the game to start, none to open the library.
     pub rom: Option<String>,

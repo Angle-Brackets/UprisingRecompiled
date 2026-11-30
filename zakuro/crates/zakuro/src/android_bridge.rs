@@ -1,0 +1,631 @@
+//! Android JNI bridge, virtual/external controller state, device gyro integration,
+//! SAF document picker coordination, and share/clipboard helpers.
+//!
+//! Only the JNI entrypoints and `JavaVM` calls are `cfg(target_os = "android")`; the
+//! pure-Rust state/input/gyro mapping logic compiles everywhere so it can be unit-tested
+//! directly on the host with `cargo test`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+#[cfg(not(target_os = "android"))]
+#[allow(unused_imports)]
+use std::path::Path;
+use std::sync::Mutex;
+
+use gilrs::Button;
+
+use crate::gyro::{BiasFilter, GyroDelta, HidButtons, HidGamepadState};
+
+pub const PICK_ROM: i32 = 1;
+pub const PICK_MOD_ZIP: i32 = 2;
+pub const PICK_TEXTURE_ZIP: i32 = 3;
+pub const PICK_IMAGE: i32 = 4;
+pub const PICK_BACKGROUND: i32 = 5;
+pub const PICK_SAVE_FILES: i32 = 6;
+pub const PICK_MOD_FOLDER: i32 = 7;
+
+const TRIGGER_AXIS_THRESHOLD: f32 = 0.40;
+const AXIS_WAKE_THRESHOLD: f32 = 0.15;
+const ANDROID_ROLL_BLEND: f32 = 0.35;
+
+/// Android `KeyEvent` keycodes needed for physical controller mapping.
+pub mod keycode {
+    pub const BACK: i32 = 4;
+    pub const DPAD_UP: i32 = 19;
+    pub const DPAD_DOWN: i32 = 20;
+    pub const DPAD_LEFT: i32 = 21;
+    pub const DPAD_RIGHT: i32 = 22;
+    pub const DPAD_CENTER: i32 = 23;
+    pub const BUTTON_A: i32 = 96;
+    pub const BUTTON_B: i32 = 97;
+    pub const BUTTON_X: i32 = 99;
+    pub const BUTTON_Y: i32 = 100;
+    pub const BUTTON_L1: i32 = 102;
+    pub const BUTTON_R1: i32 = 103;
+    pub const BUTTON_L2: i32 = 104;
+    pub const BUTTON_R2: i32 = 105;
+    pub const BUTTON_THUMBL: i32 = 106;
+    pub const BUTTON_THUMBR: i32 = 107;
+    pub const BUTTON_START: i32 = 108;
+    pub const BUTTON_SELECT: i32 = 109;
+    pub const BUTTON_MODE: i32 = 110;
+}
+
+#[derive(Debug)]
+struct AndroidGamepadState {
+    connected: bool,
+    device_name: String,
+    digital_buttons: HidButtons,
+    hat_buttons: HidButtons,
+    analog_trigger_buttons: HidButtons,
+    left_stick: (f32, f32),
+    right_stick: (f32, f32),
+}
+
+impl AndroidGamepadState {
+    const fn new() -> Self {
+        Self {
+            connected: false,
+            device_name: String::new(),
+            digital_buttons: HidButtons(0),
+            hat_buttons: HidButtons(0),
+            analog_trigger_buttons: HidButtons(0),
+            left_stick: (0.0, 0.0),
+            right_stick: (0.0, 0.0),
+        }
+    }
+
+    fn effective_buttons(&self) -> HidButtons {
+        HidButtons(self.digital_buttons.0 | self.hat_buttons.0 | self.analog_trigger_buttons.0)
+    }
+
+    fn snapshot(&self) -> Option<HidGamepadState> {
+        if !self.connected {
+            return None;
+        }
+        Some(HidGamepadState {
+            vid: 0,
+            pid: 0,
+            name: if self.device_name.is_empty() {
+                "Android Controller".to_owned()
+            } else {
+                self.device_name.clone()
+            },
+            buttons: self.effective_buttons(),
+            left_stick: self.left_stick,
+            right_stick: self.right_stick,
+        })
+    }
+}
+
+struct AndroidGyroState {
+    filter: BiasFilter,
+    yaw_turns: f32,
+    pitch_turns: f32,
+}
+
+impl AndroidGyroState {
+    const fn new() -> Self {
+        Self {
+            filter: BiasFilter::new(),
+            yaw_turns: 0.0,
+            pitch_turns: 0.0,
+        }
+    }
+}
+
+struct BridgeState {
+    data_dir: Option<PathBuf>,
+    back_pressed: bool,
+    picked_files: HashMap<i32, Option<PathBuf>>,
+    custom_driver_result: Option<(Option<PathBuf>, Option<String>)>,
+    gamepad: AndroidGamepadState,
+    gyro: AndroidGyroState,
+}
+
+impl BridgeState {
+    fn new() -> Self {
+        Self {
+            data_dir: None,
+            back_pressed: false,
+            picked_files: HashMap::new(),
+            custom_driver_result: None,
+            gamepad: AndroidGamepadState::new(),
+            gyro: AndroidGyroState::new(),
+        }
+    }
+}
+
+static BRIDGE: Mutex<Option<BridgeState>> = Mutex::new(None);
+
+fn with_state<R>(f: impl FnOnce(&mut BridgeState) -> R) -> R {
+    let mut guard = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.get_or_insert_with(BridgeState::new);
+    f(state)
+}
+
+/// Maps an Android `KeyEvent` button/dpad keycode into a normalized `gilrs::Button`.
+pub fn map_android_button(keycode: i32) -> Option<Button> {
+    match keycode {
+        keycode::BUTTON_A | keycode::DPAD_CENTER => Some(Button::South),
+        keycode::BUTTON_B => Some(Button::East),
+        keycode::BUTTON_X => Some(Button::West),
+        keycode::BUTTON_Y => Some(Button::North),
+        keycode::BUTTON_L1 => Some(Button::LeftTrigger),
+        keycode::BUTTON_R1 => Some(Button::RightTrigger),
+        keycode::BUTTON_L2 => Some(Button::LeftTrigger2),
+        keycode::BUTTON_R2 => Some(Button::RightTrigger2),
+        keycode::BUTTON_THUMBL => Some(Button::LeftThumb),
+        keycode::BUTTON_THUMBR => Some(Button::RightThumb),
+        keycode::BUTTON_START => Some(Button::Start),
+        keycode::BUTTON_SELECT => Some(Button::Select),
+        keycode::BUTTON_MODE => Some(Button::Mode),
+        keycode::DPAD_UP => Some(Button::DPadUp),
+        keycode::DPAD_DOWN => Some(Button::DPadDown),
+        keycode::DPAD_LEFT => Some(Button::DPadLeft),
+        keycode::DPAD_RIGHT => Some(Button::DPadRight),
+        _ => None,
+    }
+}
+
+pub fn set_data_dir(path: PathBuf) {
+    with_state(|s| s.data_dir = Some(path));
+}
+
+pub fn data_dir() -> Option<PathBuf> {
+    with_state(|s| s.data_dir.clone())
+}
+
+pub fn poll_back_pressed() -> bool {
+    with_state(|s| std::mem::take(&mut s.back_pressed))
+}
+
+pub fn set_gamepad_connection(connected: bool, name: Option<&str>) {
+    with_state(|s| {
+        s.gamepad.connected = connected;
+        if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+            s.gamepad.device_name = name.to_owned();
+        }
+        if !connected {
+            s.gamepad.digital_buttons = HidButtons(0);
+            s.gamepad.hat_buttons = HidButtons(0);
+            s.gamepad.analog_trigger_buttons = HidButtons(0);
+            s.gamepad.left_stick = (0.0, 0.0);
+            s.gamepad.right_stick = (0.0, 0.0);
+        }
+    });
+}
+
+pub fn on_gamepad_button(code: i32, down: bool) {
+    with_state(|s| {
+        if code == keycode::BACK {
+            if down {
+                s.back_pressed = true;
+            }
+            return;
+        }
+        if let Some(btn) = map_android_button(code) {
+            s.gamepad.connected = true;
+            s.gamepad.digital_buttons.set(btn, down);
+        }
+    });
+}
+
+/// Applies Android `MotionEvent` controller axes:
+/// `ly` and `ry` follow Android's `+1.0 = down` / `-1.0 = up` convention and are inverted
+/// to `HidGamepadState`'s `+y = up` convention. `hat_y` also uses `+1.0 = down`.
+pub fn on_gamepad_axes(lx: f32, ly: f32, rx: f32, ry: f32, l2: f32, r2: f32, hat_x: f32, hat_y: f32) {
+    with_state(|s| {
+        let moving = lx.abs() > AXIS_WAKE_THRESHOLD
+            || ly.abs() > AXIS_WAKE_THRESHOLD
+            || rx.abs() > AXIS_WAKE_THRESHOLD
+            || ry.abs() > AXIS_WAKE_THRESHOLD
+            || l2 > AXIS_WAKE_THRESHOLD
+            || r2 > AXIS_WAKE_THRESHOLD
+            || hat_x.abs() > 0.5
+            || hat_y.abs() > 0.5;
+        if moving {
+            s.gamepad.connected = true;
+        }
+        if !s.gamepad.connected {
+            return;
+        }
+        s.gamepad.left_stick = (lx.clamp(-1.0, 1.0), (-ly).clamp(-1.0, 1.0));
+        s.gamepad.right_stick = (rx.clamp(-1.0, 1.0), (-ry).clamp(-1.0, 1.0));
+
+        let mut hat = HidButtons::default();
+        hat.set(Button::DPadLeft, hat_x <= -0.5);
+        hat.set(Button::DPadRight, hat_x >= 0.5);
+        hat.set(Button::DPadUp, hat_y <= -0.5);
+        hat.set(Button::DPadDown, hat_y >= 0.5);
+        s.gamepad.hat_buttons = hat;
+
+        let mut trig = HidButtons::default();
+        trig.set(Button::LeftTrigger2, l2 >= TRIGGER_AXIS_THRESHOLD);
+        trig.set(Button::RightTrigger2, r2 >= TRIGGER_AXIS_THRESHOLD);
+        s.gamepad.analog_trigger_buttons = trig;
+    });
+}
+
+pub fn gamepad_state() -> Option<HidGamepadState> {
+    with_state(|s| s.gamepad.snapshot())
+}
+
+/// Integrates a display-aligned Android gyro sample (`rad/s`) into accumulated turns:
+/// - `gx`: pitch up (`rad/s`, `+` aims reticle up)
+/// - `gy`: yaw right (`rad/s`, `+` aims reticle right)
+/// - `gz`: roll clockwise (`rad/s`, blended slightly into yaw)
+/// - `dt_sec`: sample interval in seconds
+pub fn on_gyro_sample(gx: f32, gy: f32, gz: f32, dt_sec: f32) {
+    if !gx.is_finite() || !gy.is_finite() || !gz.is_finite() || !dt_sec.is_finite() || dt_sec <= 0.0 {
+        return;
+    }
+    let dt = dt_sec.clamp(0.0005, 0.05);
+    let raw_yaw_dps = (gy + ANDROID_ROLL_BLEND * gz).to_degrees();
+    let raw_pitch_dps = gx.to_degrees();
+    with_state(|s| {
+        let (yaw_tps, pitch_tps) = s.gyro.filter.filter_turns_per_sec(raw_yaw_dps, raw_pitch_dps, dt);
+        s.gyro.yaw_turns += yaw_tps * dt;
+        s.gyro.pitch_turns += pitch_tps * dt;
+    });
+}
+
+pub fn take_gyro_delta() -> GyroDelta {
+    with_state(|s| {
+        let delta = GyroDelta {
+            yaw_right_turns: s.gyro.yaw_turns,
+            pitch_up_turns: s.gyro.pitch_turns,
+        };
+        s.gyro.yaw_turns = 0.0;
+        s.gyro.pitch_turns = 0.0;
+        delta
+    })
+}
+
+pub fn recalibrate_gyro() {
+    with_state(|s| {
+        s.gyro.filter.reset();
+        s.gyro.yaw_turns = 0.0;
+        s.gyro.pitch_turns = 0.0;
+    });
+}
+
+pub fn record_picked_file(request_id: i32, path: Option<PathBuf>) {
+    with_state(|s| {
+        s.picked_files.insert(request_id, path);
+    });
+}
+
+pub fn take_picked_file(request_id: i32) -> Option<Option<PathBuf>> {
+    with_state(|s| s.picked_files.remove(&request_id))
+}
+
+pub fn record_custom_driver_result(path: Option<PathBuf>, name: Option<String>) {
+    with_state(|s| {
+        s.custom_driver_result = Some((path, name));
+    });
+}
+
+pub fn take_custom_driver_result() -> Option<(Option<PathBuf>, Option<String>)> {
+    with_state(|s| s.custom_driver_result.take())
+}
+
+#[cfg(target_os = "android")]
+mod imp {
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_int};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    use jni::objects::{GlobalRef, JObject, JString, JValue};
+    use jni::sys::{jboolean, jfloat, jint, JNI_TRUE};
+    use jni::{JNIEnv, JavaVM};
+
+    use super::{
+        on_gamepad_axes, on_gamepad_button, on_gyro_sample, record_custom_driver_result, record_picked_file, set_data_dir,
+        set_gamepad_connection,
+    };
+
+    struct JvmHandle {
+        vm: JavaVM,
+        activity: Mutex<Option<GlobalRef>>,
+    }
+
+    // `JavaVM` is thread-safe (`Send + Sync`); `GlobalRef` is thread-safe across JNI attachments.
+    unsafe impl Send for JvmHandle {}
+    unsafe impl Sync for JvmHandle {}
+
+    static JVM: OnceLock<JvmHandle> = OnceLock::new();
+
+    unsafe extern "C" {
+        fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
+    }
+
+    pub fn system_property(name: &str) -> Option<String> {
+        let cname = CString::new(name).ok()?;
+        let mut buf = [0u8; 92];
+        // SAFETY: `cname` is nul-terminated and `buf` is at least `PROP_VALUE_MAX` (92) bytes.
+        let len = unsafe { __system_property_get(cname.as_ptr(), buf.as_mut_ptr().cast()) };
+        if len <= 0 {
+            return None;
+        }
+        let len = (len as usize).min(buf.len() - 1);
+        let cstr = CStr::from_bytes_until_nul(&buf[..=len]).ok()?;
+        cstr.to_str().ok().map(ToOwned::to_owned)
+    }
+
+    fn register_activity(env: &mut JNIEnv<'_>, thiz: &JObject<'_>) {
+        if let Ok(vm) = env.get_java_vm() {
+            let handle = JVM.get_or_init(|| JvmHandle {
+                vm,
+                activity: Mutex::new(None),
+            });
+            if !thiz.is_null() {
+                if let Ok(global) = env.new_global_ref(thiz) {
+                    if let Ok(mut guard) = handle.activity.lock() {
+                        *guard = Some(global);
+                    }
+                }
+            }
+        }
+    }
+
+    fn with_activity<F>(f: F) -> bool
+    where
+        F: FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<(), jni::errors::Error>,
+    {
+        let Some(handle) = JVM.get() else {
+            return false;
+        };
+        let activity = match handle.activity.lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(r) => r.clone(),
+                None => return false,
+            },
+            Err(_) => return false,
+        };
+        let Ok(mut env) = handle.vm.attach_current_thread() else {
+            return false;
+        };
+        f(&mut env, activity.as_obj()).is_ok()
+    }
+
+    fn jstring_opt(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Option<String> {
+        if s.is_null() {
+            return None;
+        }
+        env.get_string(s).ok().and_then(|js| {
+            let val: String = js.into();
+            if val.is_empty() { None } else { Some(val) }
+        })
+    }
+
+    pub fn open_saf_document(request_id: i32, mime_filter: &str, subdir_hint: &str) -> bool {
+        with_activity(|env, act| {
+            let mime = env.new_string(mime_filter)?;
+            let hint = env.new_string(subdir_hint)?;
+            env.call_method(
+                act,
+                "openSafDocument",
+                "(ILjava/lang/String;Ljava/lang/String;)V",
+                &[
+                    JValue::Int(request_id as jint),
+                    JValue::Object(&mime),
+                    JValue::Object(&hint),
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn open_custom_driver_picker() -> bool {
+        with_activity(|env, act| {
+            env.call_method(act, "pickCustomDriver", "()V", &[])?;
+            Ok(())
+        })
+    }
+
+    pub fn share_log_file(path: &Path) -> bool {
+        with_activity(|env, act| {
+            let p = env.new_string(path.to_string_lossy().as_ref())?;
+            env.call_method(act, "shareLogFile", "(Ljava/lang/String;)V", &[JValue::Object(&p)])?;
+            Ok(())
+        })
+    }
+
+    pub fn copy_to_clipboard(text: &str) -> bool {
+        with_activity(|env, act| {
+            let jtext = env.new_string(text)?;
+            env.call_method(act, "copyToClipboard", "(Ljava/lang/String;)V", &[JValue::Object(&jtext)])?;
+            Ok(())
+        })
+    }
+
+    pub fn set_gyro_enabled(enabled: bool) {
+        let _ = with_activity(|env, act| {
+            env.call_method(
+                act,
+                "setGyroEnabled",
+                "(Z)V",
+                &[JValue::Bool(if enabled { 1 } else { 0 })],
+            )?;
+            Ok(())
+        });
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetDataDir(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+        path: JString<'_>,
+    ) {
+        register_activity(&mut env, &thiz);
+        if let Some(dir) = jstring_opt(&mut env, &path) {
+            set_data_dir(PathBuf::from(dir));
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetGamepadConnected(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+        connected: jboolean,
+        name: JString<'_>,
+    ) {
+        register_activity(&mut env, &thiz);
+        let dev_name = jstring_opt(&mut env, &name);
+        set_gamepad_connection(connected == JNI_TRUE, dev_name.as_deref());
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeOnGamepadButton(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+        keycode: jint,
+        down: jboolean,
+    ) {
+        register_activity(&mut env, &thiz);
+        on_gamepad_button(keycode, down == JNI_TRUE);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeOnGamepadAxes(
+        _env: JNIEnv<'_>,
+        _thiz: JObject<'_>,
+        lx: jfloat,
+        ly: jfloat,
+        rx: jfloat,
+        ry: jfloat,
+        l2: jfloat,
+        r2: jfloat,
+        hat_x: jfloat,
+        hat_y: jfloat,
+    ) {
+        on_gamepad_axes(lx, ly, rx, ry, l2, r2, hat_x, hat_y);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeOnGyroSample(
+        _env: JNIEnv<'_>,
+        _thiz: JObject<'_>,
+        gx: jfloat,
+        gy: jfloat,
+        gz: jfloat,
+        dt_sec: jfloat,
+    ) {
+        on_gyro_sample(gx, gy, gz, dt_sec);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeOnFilePicked(
+        mut env: JNIEnv<'_>,
+        _thiz: JObject<'_>,
+        request_id: jint,
+        path: JString<'_>,
+    ) {
+        let picked = jstring_opt(&mut env, &path).map(PathBuf::from);
+        record_picked_file(request_id, picked);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetCustomDriverResult(
+        mut env: JNIEnv<'_>,
+        _thiz: JObject<'_>,
+        path: JString<'_>,
+        name: JString<'_>,
+    ) {
+        let drv_path = jstring_opt(&mut env, &path).map(PathBuf::from);
+        let drv_name = jstring_opt(&mut env, &name);
+        record_custom_driver_result(drv_path, drv_name);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+mod imp {
+    use std::path::Path;
+
+    pub fn system_property(_name: &str) -> Option<String> {
+        None
+    }
+
+    pub fn open_saf_document(_request_id: i32, _mime_filter: &str, _subdir_hint: &str) -> bool {
+        false
+    }
+
+    pub fn open_custom_driver_picker() -> bool {
+        false
+    }
+
+    pub fn share_log_file(_path: &Path) -> bool {
+        false
+    }
+
+    pub fn copy_to_clipboard(_text: &str) -> bool {
+        false
+    }
+
+    pub fn set_gyro_enabled(_enabled: bool) {}
+}
+
+pub use imp::{
+    copy_to_clipboard, open_custom_driver_picker, open_saf_document, set_gyro_enabled, share_log_file, system_property,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_android_controller_buttons_and_back() {
+        set_gamepad_connection(false, None);
+        let _ = poll_back_pressed();
+
+        // Phone Back sets `back_pressed` without marking a physical controller active.
+        on_gamepad_button(keycode::BACK, true);
+        on_gamepad_button(keycode::BACK, false);
+        assert!(poll_back_pressed());
+        assert!(!poll_back_pressed());
+        assert!(gamepad_state().is_none());
+
+        // Real controller buttons mark physical controller active and preserve simultaneous presses.
+        on_gamepad_button(keycode::BUTTON_A, true);
+        on_gamepad_button(keycode::DPAD_UP, true);
+        let state = gamepad_state().expect("physical gamepad should be active");
+        assert!(state.buttons.contains(Button::South));
+        assert!(state.buttons.contains(Button::DPadUp));
+
+        on_gamepad_button(keycode::BUTTON_A, false);
+        let state = gamepad_state().expect("gamepad remains active");
+        assert!(!state.buttons.contains(Button::South));
+        assert!(state.buttons.contains(Button::DPadUp));
+
+        // Analog triggers and inverted Android Y sticks map cleanly into `HidGamepadState`.
+        on_gamepad_axes(0.8, -0.6, -0.4, -0.5, 0.0, 0.9, 1.0, 0.0);
+        let state = gamepad_state().expect("gamepad axes updated");
+        assert!((state.left_stick.0 - 0.8).abs() < 1e-4);
+        assert!((state.left_stick.1 - 0.6).abs() < 1e-4, "+y must point up");
+        assert!((state.right_stick.1 - 0.5).abs() < 1e-4, "+y must point up");
+        assert!(state.buttons.contains(Button::RightTrigger2));
+        assert!(state.buttons.contains(Button::DPadRight));
+
+        set_gamepad_connection(false, None);
+    }
+
+    #[test]
+    fn android_gyro_integrates_after_calibration() {
+        recalibrate_gyro();
+        // Complete static calibration (>= 0.45 s and >= 30 samples).
+        for _ in 0..35 {
+            on_gyro_sample(0.01, -0.01, 0.0, 1.0 / 60.0);
+        }
+        let d0 = take_gyro_delta();
+        assert_eq!(d0.yaw_right_turns, 0.0);
+        assert_eq!(d0.pitch_up_turns, 0.0);
+
+        // Rotate right (+1.0 rad/s ~ 57.3 deg/s) and pitch up (+0.5 rad/s) for 0.02 s.
+        on_gyro_sample(0.5, 1.0, 0.0, 0.02);
+        let d1 = take_gyro_delta();
+        assert!(d1.yaw_right_turns > 0.0, "yaw={}", d1.yaw_right_turns);
+        assert!(d1.pitch_up_turns > 0.0, "pitch={}", d1.pitch_up_turns);
+    }
+}

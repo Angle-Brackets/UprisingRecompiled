@@ -211,16 +211,20 @@ fn font_candidates() -> Vec<(char, Vec<std::path::PathBuf>)> {
 /// Japanese.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn font_candidates() -> Vec<(char, Vec<std::path::PathBuf>)> {
+    #[cfg_attr(target_os = "android", allow(unused_mut))]
     let mut paths: Vec<std::path::PathBuf> = [
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/system/fonts/NotoSansCJK-Regular.ttc",
+        "/system/fonts/NotoSerifCJK-Regular.ttc",
     ]
     .iter()
     .map(std::path::PathBuf::from)
     .collect();
+    #[cfg(not(target_os = "android"))]
     if !paths.iter().any(|path| path.exists()) {
         let matched = std::process::Command::new("fc-match").args(["--format=%{file}", ":lang=ja"]).output();
         if let Some(output) = matched.ok().filter(|output| output.status.success()) {

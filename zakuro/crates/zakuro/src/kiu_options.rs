@@ -10,7 +10,7 @@ use crate::menus::{
 };
 use crate::settings::{
     ButtonLabels, CameraSource, Filter, FpsLimit, KeyBind, Keys, Language, MouseBind, PadButtons, Renderer, Screens,
-    Settings, SprintMode, Stereo3d, TopShape, WindowMode,
+    Settings, SprintMode, Stereo3d, TopShape, TouchOverlayMode, WindowMode,
 };
 
 /// Parchment inner margin around the unified settings page.
@@ -207,6 +207,12 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
             row(ui, "Backend", "Graphics API used to present frames. Takes effect on next launch.", |ui| {
+                #[cfg(target_os = "android")]
+                {
+                    settings.renderer = Renderer::Vulkan;
+                    ui.label(RichText::new("Vulkan (Android)").strong().color(INK))
+                }
+                #[cfg(not(target_os = "android"))]
                 egui::ComboBox::from_id_salt("kiu_renderer")
                     .width(cw)
                     .selected_text(match settings.renderer {
@@ -219,6 +225,65 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                     })
                     .response
             });
+            if let Some(compat) = &menus.vulkan_compat {
+                let compat_desc = if compat.using_compat_fallback {
+                    "Active Vulkan path. Compatibility fallback mode uses Vulkan 1.1/1.2 extensions automatically for older mobile GPUs."
+                } else {
+                    "Active Vulkan device and API capabilities."
+                };
+                row(ui, "Vulkan status", compat_desc, |ui| {
+                    ui.vertical(|ui| {
+                        let gpu_prefix = if menus.gpu_name.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{} · ", menus.gpu_name)
+                        };
+                        ui.label(RichText::new(format!("{gpu_prefix}{}", compat.summary())).strong().color(INK));
+                        if compat.using_compat_fallback {
+                            ui.label(
+                                RichText::new("Running compatibility fallback (dynamic rendering / sync2 / descriptor pool extensions).")
+                                    .small()
+                                    .color(MUTED_INK),
+                            );
+                        }
+                    })
+                    .response
+                });
+            }
+            #[cfg(target_os = "android")]
+            row(
+                ui,
+                "Custom Vulkan driver",
+                "Optional Adreno Turnip driver (.zip or .so) loaded via libvulkan hook. Takes effect on next launch.",
+                |ui| {
+                    ui.vertical(|ui| {
+                        let active_label = settings
+                            .android_custom_driver_name
+                            .as_deref()
+                            .or_else(|| {
+                                settings
+                                    .android_custom_driver_path
+                                    .as_ref()
+                                    .and_then(|p| p.file_name())
+                                    .and_then(|n| n.to_str())
+                            })
+                            .unwrap_or("System Vulkan driver");
+                        ui.label(RichText::new(active_label).strong().color(INK));
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if parchment_button(ui, "Pick Custom Driver (.zip/.so)...", vec2(210.0, 26.0), false).clicked() {
+                                actions.push(Action::PickCustomVulkanDriver);
+                            }
+                            if settings.android_custom_driver_path.is_some()
+                                && parchment_button(ui, "Reset", vec2(74.0, 26.0), false).clicked()
+                            {
+                                actions.push(Action::ResetCustomVulkanDriver);
+                            }
+                        });
+                    })
+                    .response
+                },
+            );
             row(ui, "Hardware 3D rasterizer", "Draw 3D scenes on your desktop GPU instead of the software rasterizer.", |ui| {
                 ui.checkbox(&mut settings.hardware_rasterizer, "")
             });
@@ -475,6 +540,42 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
         });
 
     ui.add_space(10.0);
+    let draw_touch_section = |ui: &mut Ui, settings: &mut Settings| {
+        plate(ui, "TOUCH OVERLAY");
+        egui::Grid::new("kiu_touch_overlay")
+            .num_columns(2)
+            .min_col_width(col_w)
+            .spacing([16.0, 8.0])
+            .show(ui, |ui| {
+                row(
+                    ui,
+                    "Battle touch controls",
+                    "Virtual multi-touch left stick, Fire+Aim ring, and power pills during KIU battles. Always hides automatically in menus.",
+                    |ui| {
+                        egui::ComboBox::from_id_salt("kiu_touch_overlay_mode")
+                            .width(cw)
+                            .selected_text(settings.touch_overlay.label())
+                            .show_ui(ui, |ui| {
+                                for mode in [TouchOverlayMode::Auto, TouchOverlayMode::AlwaysOn, TouchOverlayMode::Off] {
+                                    ui.selectable_value(&mut settings.touch_overlay, mode, mode.label());
+                                }
+                            })
+                            .response
+                    },
+                );
+                row(
+                    ui,
+                    "Touch drag fires while aiming",
+                    "Dragging across the right aim area fires Pit's weapon automatically; quick-tapping still fires melee/confirm.",
+                    |ui| ui.checkbox(&mut settings.touch_fire_while_aiming, ""),
+                );
+            });
+    };
+    #[cfg(target_os = "android")]
+    {
+        draw_touch_section(ui, settings);
+        ui.add_space(12.0);
+    }
     plate(ui, "MOUSE AIM");
     egui::Grid::new("kiu_mouse_aim")
         .num_columns(2)
@@ -573,6 +674,12 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             ui.add_space(4.0);
             draw_action_grid(ui, "kiu_kb_extra", &Keys::KIU_EXTRA_ACTIONS);
         });
+
+    #[cfg(not(target_os = "android"))]
+    {
+        ui.add_space(12.0);
+        draw_touch_section(ui, settings);
+    }
 
     ui.add_space(10.0);
     if parchment_button(ui, "Reset Default Keys", vec2(160.0, 28.0), false).clicked() {
@@ -1497,7 +1604,16 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
         ui.add_space(12.0);
         plate(ui, "UPDATES");
         let cur_ver = crate::updater::current_version();
-        if crate::updater::is_managed_by_recomplauncher() {
+        if cfg!(target_os = "android") {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("v{cur_ver} · Android Beta")).strong().color(INK));
+                ui.label(
+                    RichText::new("— Update by installing a newer APK.")
+                        .small()
+                        .color(MUTED_INK),
+                );
+            });
+        } else if crate::updater::is_managed_by_recomplauncher() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("v{cur_ver}")).strong().color(INK));
                 ui.label(
@@ -1644,6 +1760,35 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
             });
         }
     }
+
+    ui.add_space(12.0);
+    plate(ui, "DIAGNOSTICS & SUPPORT");
+    egui::Grid::new("kiu_sys_diag")
+        .num_columns(2)
+        .min_col_width(col_w)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            let platform = if cfg!(target_os = "android") { "Android Beta" } else { "Desktop" };
+            let vk_line = menus
+                .vulkan_compat
+                .as_ref()
+                .map(|c| c.summary())
+                .unwrap_or_else(|| "Not initialized".to_owned());
+            row(ui, "Runtime & Vulkan", "Build target and active Vulkan compatibility path.", |ui| {
+                ui.label(RichText::new(format!("{platform} · {vk_line}")).strong().color(INK))
+            });
+            row(ui, "Logs & report", "Export zakuro.log or copy diagnostic details for bug reports.", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if parchment_button(ui, "Share / Export Log", vec2(150.0, 28.0), false).clicked() {
+                        actions.push(Action::ShareDiagnosticLog);
+                    }
+                    if parchment_button(ui, "Copy Diagnostic Report", vec2(174.0, 28.0), false).clicked() {
+                        actions.push(Action::CopyDiagnosticReport);
+                    }
+                })
+                .response
+            });
+        });
 
     ui.add_space(12.0);
     plate(ui, "EMULATION");
