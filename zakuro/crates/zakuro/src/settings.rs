@@ -325,12 +325,52 @@ impl Language {
         Language::Spanish,
     ];
 
+    /// Languages included in the Kid Icarus: Uprising European ROM (`0004000000030200`).
+    pub const KIU_EUR: [Language; 5] = [
+        Language::English,
+        Language::French,
+        Language::German,
+        Language::Italian,
+        Language::Spanish,
+    ];
+
     /// Clamps any language unsupported by the USA release back to English so
     /// voiceovers and subtitles stay working.
     pub fn clamp_for_kiu_usa(self) -> Self {
         match self {
             Language::English | Language::French | Language::Spanish => self,
             _ => Language::English,
+        }
+    }
+
+    /// Clamps any language unsupported by the European release back to English.
+    pub fn clamp_for_kiu_eur(self) -> Self {
+        match self {
+            Language::English
+            | Language::French
+            | Language::German
+            | Language::Italian
+            | Language::Spanish => self,
+            _ => Language::English,
+        }
+    }
+
+    /// Clamps `self` according to the active KIU Title ID (3 languages for USA,
+    /// 5 languages for Europe).
+    pub fn clamp_for_kiu_program(self, program_id: u64) -> Self {
+        if program_id == kiu_common::KIU_USA_PROGRAM_ID {
+            self.clamp_for_kiu_usa()
+        } else {
+            self.clamp_for_kiu_eur()
+        }
+    }
+
+    /// Returns the selectable language list for the active KIU Title ID (or the
+    /// full 5-language EU set before a ROM is identified).
+    pub fn kiu_supported_for_program(program_id: Option<u64>) -> &'static [Language] {
+        match program_id {
+            Some(pid) if pid == kiu_common::KIU_USA_PROGRAM_ID => &Self::KIU_USA,
+            _ => &Self::KIU_EUR,
         }
     }
 
@@ -2074,5 +2114,48 @@ toggle_bottom = "F2"
         assert_eq!(Language::German.clamp_for_kiu_usa(), Language::English);
         assert_eq!(Language::Italian.clamp_for_kiu_usa(), Language::English);
         assert_eq!(Language::Japanese.clamp_for_kiu_usa(), Language::English);
+    }
+
+    #[test]
+    fn kiu_eur_language_clamp_and_program_dispatch() {
+        for lang in Language::KIU_EUR {
+            assert_eq!(lang.clamp_for_kiu_eur(), lang);
+            assert_eq!(
+                lang.clamp_for_kiu_program(kiu_common::KIU_EUR_PROGRAM_ID),
+                lang
+            );
+        }
+        for unsupported in [
+            Language::Japanese,
+            Language::ChineseSimplified,
+            Language::Korean,
+            Language::Dutch,
+            Language::Portuguese,
+            Language::Russian,
+            Language::ChineseTraditional,
+        ] {
+            assert_eq!(unsupported.clamp_for_kiu_eur(), Language::English);
+            assert_eq!(
+                unsupported.clamp_for_kiu_program(kiu_common::KIU_EUR_PROGRAM_ID),
+                Language::English
+            );
+            assert_eq!(
+                unsupported.clamp_for_kiu_program(kiu_common::KIU_USA_PROGRAM_ID),
+                Language::English
+            );
+        }
+        assert_eq!(
+            Language::German.clamp_for_kiu_program(kiu_common::KIU_USA_PROGRAM_ID),
+            Language::English
+        );
+        assert_eq!(
+            Language::kiu_supported_for_program(Some(kiu_common::KIU_USA_PROGRAM_ID)),
+            &Language::KIU_USA
+        );
+        assert_eq!(
+            Language::kiu_supported_for_program(Some(kiu_common::KIU_EUR_PROGRAM_ID)),
+            &Language::KIU_EUR
+        );
+        assert_eq!(Language::kiu_supported_for_program(None), &Language::KIU_EUR);
     }
 }

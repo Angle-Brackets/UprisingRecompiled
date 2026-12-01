@@ -1,11 +1,12 @@
-//! Shared Kid Icarus: Uprising (USA 1.0) ROM discovery and validation
-//! shared by both Switch (`uprising_nx`) and PC (`uprising-recompiled`).
+//! Shared Kid Icarus: Uprising (USA `0004000000030100` & Europe
+//! `0004000000030200`) ROM discovery and validation shared by both Switch
+//! (`uprising_nx`) and PC (`uprising-recompiled`).
 
 use std::path::Path;
 
 use zakuro_fs::{FsError, Title};
 
-use crate::KIU_USA_PROGRAM_ID;
+use crate::is_kiu_program_id;
 
 #[derive(Debug, Clone)]
 pub struct RomNotice {
@@ -18,7 +19,7 @@ impl RomNotice {
         Self {
             heading: "ROM Required".to_owned(),
             paragraphs: vec![
-                "Select or provide a decrypted USA copy of Kid Icarus: Uprising (.cia, .3ds, .cci, or .zcci):".to_owned(),
+                "Select or provide a decrypted USA or European copy of Kid Icarus: Uprising (.cia, .3ds, .cci, or .zcci):".to_owned(),
                 dir_hint.to_owned(),
                 String::new(),
                 "Any filename works (for example: baserom.cia, baserom.3ds, baserom.cci, or baserom.zcci).".to_owned(),
@@ -41,7 +42,6 @@ impl RomNotice {
 
     pub fn wrong_title(name: &str, found_id: u64, dir_hint: &str) -> Self {
         let region_hint = match found_id {
-            0x0004_0000_0003_0200 => " (this is the European release)",
             0x0004_0000_0003_0000 => " (this is the Japanese release)",
             _ => "",
         };
@@ -50,7 +50,7 @@ impl RomNotice {
             paragraphs: vec![
                 format!("Found '{name}' with Title ID {found_id:016X}{region_hint}."),
                 String::new(),
-                "This port requires the USA release of Kid Icarus: Uprising (Title ID 0004000000030100, CTR-P-AKDE).".to_owned(),
+                "This port supports the USA (0004000000030100, CTR-P-AKDE) and European (0004000000030200, CTR-P-AKDP) releases of Kid Icarus: Uprising.".to_owned(),
                 dir_hint.to_owned(),
             ],
         }
@@ -68,8 +68,9 @@ impl RomNotice {
     }
 }
 
-/// Validates that `path` is a decrypted USA Kid Icarus: Uprising ROM (`0004000000030100`).
-pub fn validate_kiu_usa_rom(path: &Path, dir_hint: &str) -> Result<Title, RomNotice> {
+/// Validates that `path` is a decrypted Kid Icarus: Uprising ROM (USA `0004000000030100`
+/// or Europe `0004000000030200`).
+pub fn validate_kiu_rom(path: &Path, dir_hint: &str) -> Result<Title, RomNotice> {
     if !path.is_file() {
         return Err(RomNotice::missing_rom(dir_hint));
     }
@@ -79,7 +80,7 @@ pub fn validate_kiu_usa_rom(path: &Path, dir_hint: &str) -> Result<Title, RomNot
         .unwrap_or("rom")
         .to_owned();
     match Title::load(path) {
-        Ok(title) if title.program_id() == KIU_USA_PROGRAM_ID => Ok(title),
+        Ok(title) if is_kiu_program_id(title.program_id()) => Ok(title),
         Ok(title) => Err(RomNotice::wrong_title(&name, title.program_id(), dir_hint)),
         Err(FsError::Encrypted(_) | FsError::EncryptedCia) => {
             Err(RomNotice::encrypted_rom(&name, dir_hint))
@@ -88,14 +89,20 @@ pub fn validate_kiu_usa_rom(path: &Path, dir_hint: &str) -> Result<Title, RomNot
     }
 }
 
+/// Backwards-compatible alias for [`validate_kiu_rom`].
+pub fn validate_kiu_usa_rom(path: &Path, dir_hint: &str) -> Result<Title, RomNotice> {
+    validate_kiu_rom(path, dir_hint)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn missing_rom_notice_mentions_title_id_hint() {
-        let wrong = RomNotice::wrong_title("test.3ds", 0x0004_0000_0003_0200, "/roms");
-        assert!(wrong.paragraphs[0].contains("European release"));
+    fn wrong_title_notice_mentions_supported_title_ids_and_jp_hint() {
+        let wrong = RomNotice::wrong_title("test.3ds", 0x0004_0000_0003_0000, "/roms");
+        assert!(wrong.paragraphs[0].contains("Japanese release"));
         assert!(wrong.paragraphs[2].contains("0004000000030100"));
+        assert!(wrong.paragraphs[2].contains("0004000000030200"));
     }
 }

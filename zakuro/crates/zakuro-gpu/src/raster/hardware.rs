@@ -1443,7 +1443,8 @@ fn key_from_bytes(bytes: &[u8]) -> Option<PipelineKey> {
 }
 
 /// Portable GPU-independent PICA200 fixed-function pipeline keys pre-recorded
-/// for Kid Icarus: Uprising (USA `0004000000030100`, `VertexStage::Placed`).
+/// for Kid Icarus: Uprising (USA `0004000000030100` & Europe `0004000000030200`,
+/// `VertexStage::Placed`).
 /// Contains zero Nintendo shader code — only numeric PICA200 combiner state so
 /// the background Vulkan compiler warms up the Switch NVK pipeline cache at boot.
 const KIU_USA_BAKED_KEYS: &[u8] = include_bytes!("../kiu_usa_pipelines.keys32");
@@ -1459,7 +1460,11 @@ fn read_keys(cache: &std::path::Path, use_baked: bool) -> Vec<PipelineKey> {
     let bytes = std::fs::read(keys_path(cache)).unwrap_or_default();
     // the list from before the lighting's constants, its keys without them
     let old = std::fs::read(cache.with_extension("keys")).unwrap_or_default();
-    let baked: &[u8] = if use_baked && cache.file_name().and_then(|n| n.to_str()) == Some("0004000000030100.bin") {
+    let is_kiu_cache = matches!(
+        cache.file_name().and_then(|n| n.to_str()),
+        Some("0004000000030100.bin" | "0004000000030200.bin")
+    );
+    let baked: &[u8] = if use_baked && is_kiu_cache {
         KIU_USA_BAKED_KEYS
     } else {
         &[]
@@ -9374,8 +9379,11 @@ mod tests {
         let decoded = read_keys(std::path::Path::new("/nonexistent/0004000000030100.bin"), true);
         assert_eq!(decoded.len(), expected);
         assert!(decoded.iter().all(|k| k.vertex == VertexStage::Placed));
+        let decoded_eur = read_keys(std::path::Path::new("/nonexistent/0004000000030200.bin"), true);
+        assert_eq!(decoded_eur.len(), expected);
         // Drivers without dynamic blend (e.g. macOS MoltenVK) skip baked dynamic-blend keys.
         assert!(read_keys(std::path::Path::new("/nonexistent/0004000000030100.bin"), false).is_empty());
+        assert!(read_keys(std::path::Path::new("/nonexistent/0004000000030200.bin"), false).is_empty());
         // Non-KIU title should not receive KIU baked keys.
         assert!(read_keys(std::path::Path::new("/nonexistent/0004000000053F00.bin"), true).is_empty());
     }

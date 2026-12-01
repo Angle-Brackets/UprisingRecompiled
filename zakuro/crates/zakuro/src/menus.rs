@@ -179,6 +179,9 @@ impl SettingsTab {
 pub struct Menus {
     /// true when running in KIU-first PC launcher mode (`uprising-recompiled`).
     pub kiu_mode: bool,
+    /// Active Kid Icarus: Uprising Title ID (`0004000000030100` USA or `0004000000030200` Europe),
+    /// once loaded.
+    pub kiu_program_id: Option<u64>,
     /// transient status banner shown under 3DS Save Data in Settings -> System `(is_error, msg)`.
     pub save_notice: Option<(bool, String)>,
     /// true while a native OS file/folder picker is open in the background.
@@ -552,7 +555,7 @@ impl Menus {
                             KiuSetupStage::NeedsRom { notice, hovered_file } => {
                                 ui.label(
                                     RichText::new(
-                                        "Provide a decrypted USA copy of Kid Icarus: Uprising (.3ds, .cci, or .cia) to import and launch.",
+                                        "Provide a decrypted USA or European copy of Kid Icarus: Uprising (.3ds, .cci, .zcci, or .cia) to import and launch.",
                                     )
                                     .color(INK),
                                 );
@@ -607,7 +610,7 @@ impl Menus {
                                     ui.add_space(lead);
                                     if parchment_button(
                                         ui,
-                                        "Select Decrypted USA ROM (.3ds / .cci / .cia)...",
+                                        "Select Decrypted ROM (.3ds / .cci / .zcci / .cia)...",
                                         Vec2::new(btn_width, 38.0),
                                         true,
                                     )
@@ -2196,7 +2199,7 @@ mod tests {
     fn kiu_setup_and_esc_menu_render_cleanly() {
         let ctx = egui::Context::default();
         let mut menus = Menus { kiu_mode: true, menu_open: true, ..Menus::default() };
-        let notice = kiu_common::RomNotice::wrong_title("eur.cci", 0x0004_0000_0003_0200, "Drop ROM here");
+        let notice = kiu_common::RomNotice::wrong_title("jp.cci", 0x0004_0000_0003_0000, "Drop ROM here");
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 720.0));
         let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         ctx.run_ui(input.clone(), |ui| {
