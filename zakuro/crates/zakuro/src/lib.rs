@@ -2,6 +2,7 @@
 //! a menu over it, and the loop that drives the emulated console one frame
 //! at a time.
 
+pub mod android_bridge;
 mod audio;
 mod camera;
 mod cli;
@@ -24,6 +25,7 @@ mod report;
 mod saves;
 mod settings;
 mod storage;
+mod touch_overlay;
 mod updater;
 mod warm;
 mod zig;
@@ -32,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
@@ -48,7 +50,7 @@ use library::Library;
 use menus::{Action, Menus};
 use present::Backend;
 use recompile::{Job, Stage, Toolchain};
-use settings::{CameraSource, FpsLimit, KeyBind, MouseBind, Renderer, Screens, Settings, WindowMode};
+use settings::{CameraSource, FpsLimit, KeyBind, MouseBind, Renderer, Screens, Settings, TouchOverlayMode, WindowMode};
 
 pub use zakuro_core::recompiled::Linked;
 
@@ -73,6 +75,38 @@ fn prefer_wide16x10(width: u32, height: u32) -> bool {
 /// runs Kid Icarus: Uprising Recompiled with an embedded window icon (PNG/JPG/ICO bytes).
 pub fn run_kiu_with_icon(window_icon: Option<&'static [u8]>) {
     run_with_mode(None, true, window_icon);
+}
+
+/// Runs Kid Icarus: Uprising Recompiled on Android using `GameActivity`.
+#[cfg(target_os = "android")]
+pub fn run_android(app: winit::platform::android::activity::AndroidApp) {
+    use winit::platform::android::EventLoopBuilderExtAndroid;
+
+    report::init();
+    if let Some(prop) = android_bridge::system_property("debug.zakuro.force_vk11") {
+        if matches!(prop.trim(), "1" | "true" | "yes" | "TRUE") {
+            zakuro_gpu::set_force_vk11_fallback(true);
+        }
+    }
+    if android_bridge::data_dir().is_none() {
+        if let Some(dir) = app.external_data_path().or_else(|| app.internal_data_path()) {
+            android_bridge::set_data_dir(dir);
+        }
+    }
+    let options = cli::Options::default();
+    let mut state = init_app(None, true, None, options);
+    state.audio = audio::Audio::open(zakuro_core::AUDIO_SAMPLE_RATE)
+        .inspect_err(|error| log::warn!("no sound, {error}"))
+        .ok();
+    state.apply_volume();
+
+    let mut builder = EventLoop::builder();
+    builder.with_android_app(app);
+    let event_loop = builder.build().expect("create Android event loop");
+    event_loop.set_control_flow(ControlFlow::Poll);
+    if let Err(error) = event_loop.run_app(&mut state) {
+        log::error!("zakuro android event loop exited with error: {error}");
+    }
 }
 
 /// RAII guard enabling 1 ms Windows system timer resolution (`timeBeginPeriod(1)`)
@@ -127,6 +161,48 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         }
         return;
     }
+
+    #[cfg(windows)]
+    let _high_res_timer = HighResTimerGuard::acquire();
+    let mut app = init_app(linked, kiu_mode, window_icon, options);
+
+    if let Some(frames) = app.options.headless {
+        if app.kiu_mode && !app.options.test_pattern {
+            app.start_kiu_headless();
+        } else {
+            app.start();
+        }
+        if let Some(game) = &mut app.game {
+            run_headless(game, frames);
+        }
+        return;
+    }
+
+    if !kiu_mode {
+        if let Some(folder) = app.settings.games.clone() {
+            app.library.scan(&folder);
+        }
+    }
+    app.audio = if app.options.mute {
+        None
+    } else {
+        audio::Audio::open(zakuro_core::AUDIO_SAMPLE_RATE).inspect_err(|error| log::warn!("no sound, {error}")).ok()
+    };
+    app.apply_volume();
+
+    let event_loop = EventLoop::new().expect("create an event loop");
+    event_loop.set_control_flow(ControlFlow::Poll);
+    if let Err(error) = event_loop.run_app(&mut app) {
+        eprintln!("zakuro: {error}");
+    }
+}
+
+fn init_app(
+    linked: Option<Linked>,
+    kiu_mode: bool,
+    window_icon: Option<&'static [u8]>,
+    options: cli::Options,
+) -> App {
     let exe_path = std::env::current_exe().ok();
     let storage_paths = storage::resolve_storage_paths(
         options.data.as_deref().map(Path::new),
@@ -135,7 +211,7 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
     );
     storage::set_active_mode(storage_paths.mode);
     settings::set_settings_path(storage_paths.settings_path.clone());
-    if storage_paths.mode.is_self_contained() {
+    if cfg!(target_os = "android") || storage_paths.mode.is_self_contained() {
         zakuro_gpu::set_pipeline_cache_dir(
             storage_paths
                 .data_dir
@@ -150,6 +226,14 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
     let mut settings = Settings::load();
     if kiu_mode {
         settings.language = settings.language.clamp_for_kiu_eur();
+    }
+    #[cfg(target_os = "android")]
+    {
+        settings.renderer = Renderer::Vulkan;
+        zakuro_gpu::set_custom_vulkan_driver_with_name(
+            settings.android_custom_driver_path.clone(),
+            settings.android_custom_driver_name.clone(),
+        );
     }
     let fresh_kiu_defaults = (linked.is_some() || kiu_mode) && (!settings::exists() || !settings.kiu_defaults_applied);
     // A dedicated port (Kid Icarus: Uprising Recompiled) boots into the flagship
@@ -183,7 +267,8 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
     // defer writing settings.toml and zakuro.log to AppData until the user imports a ROM or
     // changes a setting, so toggling Portable / Local mode on the setup screen writes 0 bytes
     // to AppData / System folders.
-    let defer_first_run_writes = kiu_mode
+    let defer_first_run_writes = !cfg!(target_os = "android")
+        && kiu_mode
         && options.headless.is_none()
         && warm_rom.is_none()
         && storage_paths.mode == storage::StorageMode::Standard
@@ -226,8 +311,6 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         WindowMode::Borderless
     };
 
-    #[cfg(windows)]
-    let _high_res_timer = HighResTimerGuard::acquire();
     let mut app = App {
         keyboard: {
             let mut kb = Keyboard::new(settings.keys.clone());
@@ -287,6 +370,8 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         gui: None,
         backend: None,
         window: None,
+        surface_suspended: false,
+        touch_overlay: touch_overlay::TouchOverlay::default(),
         audio: None,
         mouse_down: false,
         tilting_from: None,
@@ -339,51 +424,30 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
     if app.storage.mode == storage::StorageMode::Portable {
         app.start_leftover_standard_scan();
     }
-
-    if let Some(frames) = app.options.headless {
-        if app.kiu_mode && !app.options.test_pattern {
-            app.start_kiu_headless();
-        } else {
-            app.start();
-        }
-        if let Some(game) = &mut app.game {
-            run_headless(game, frames);
-        }
-        return;
-    }
-
-    if !kiu_mode {
-        if let Some(folder) = app.settings.games.clone() {
-            app.library.scan(&folder);
-        }
-    }
-    app.audio = if app.options.mute {
-        None
-    } else {
-        audio::Audio::open(zakuro_core::AUDIO_SAMPLE_RATE).inspect_err(|error| log::warn!("no sound, {error}")).ok()
-    };
-    app.apply_volume();
-
-    let event_loop = EventLoop::new().expect("create an event loop");
-    event_loop.set_control_flow(ControlFlow::Poll);
-    if let Err(error) = event_loop.run_app(&mut app) {
-        eprintln!("zakuro: {error}");
-    }
+    app
 }
 
 /// opens a folder in the system's file manager.
 fn show_folder(folder: &Path) {
-    let program = if cfg!(windows) {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    match std::process::Command::new(program).arg(folder).spawn() {
-        // waited for so it leaves nothing behind when it closes
-        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-        Err(error) => log::warn!("showing {}: {error}", folder.display()),
+    #[cfg(target_os = "android")]
+    {
+        log::info!("android storage path: {}", folder.display());
+        return;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let program = if cfg!(windows) {
+            "explorer"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        match std::process::Command::new(program).arg(folder).spawn() {
+            // waited for so it leaves nothing behind when it closes
+            Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+            Err(error) => log::warn!("showing {}: {error}", folder.display()),
+        }
     }
 }
 
@@ -1033,7 +1097,12 @@ struct App {
     // calls eglDestroySurface, which on Wayland does a protocol round-trip
     // against the window's wl_surface.
     backend: Option<Backend>,
+    /// Active window (`None` until first `resumed()`).
     window: Option<Window>,
+    /// True after Android `suspended()` until next `resumed()` restores Vulkan surface.
+    surface_suspended: bool,
+    /// Multi-touch battle overlay (Android virtual left stick, Fire+Aim ring, power pills).
+    touch_overlay: touch_overlay::TouchOverlay,
     keyboard: Keyboard,
     sprint: input::SprintController,
     last_move_source: MoveSource,
@@ -1203,7 +1272,7 @@ enum DialogOutcome {
 enum PendingFileDialog {
     /// Background worker running the native picker (Linux xdg-portal / Windows IFileDialog)
     /// so the winit event loop never freezes or misses Wayland compositor pings.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     Worker {
         kind: PendingDialogKind,
         rx: std::sync::mpsc::Receiver<DialogOutcome>,
@@ -1214,6 +1283,12 @@ enum PendingFileDialog {
         kind: PendingDialogKind,
         dialog: rfd::FileDialog,
         mode: DialogMode,
+    },
+    /// Android Storage Access Framework activity picker coordinated via JNI.
+    #[cfg(target_os = "android")]
+    AndroidSaf {
+        kind: PendingDialogKind,
+        request_id: i32,
     },
 }
 
@@ -1242,6 +1317,18 @@ fn apply_hardware_kiu_defaults(
     settings.layout = Screens::Auto;
     settings.scale = window_scale;
     settings.show_controls = false;
+    let lower = profile.name.to_ascii_lowercase();
+    let is_mobile_gpu = cfg!(target_os = "android")
+        || lower.contains("adreno")
+        || lower.contains("mali")
+        || lower.contains("xclipse")
+        || lower.contains("powervr");
+    if is_mobile_gpu {
+        settings.resolution = 2;
+        settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(4));
+        settings.frame_interpolation = false;
+        return;
+    }
     match profile.tier {
         zakuro_gpu::GpuTier::Discrete if profile.device_local_mb >= 8192 => {
             settings.resolution = display_scale.clamp(4, 9);
@@ -1643,18 +1730,64 @@ fn leave(pause: bool, already_paused: bool, aim: Option<AimMode>, recapture: boo
 }
 
 impl ApplicationHandler for App {
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        log::info!("android lifecycle: suspended — tearing down Vulkan surface and pausing audio");
+        self.surface_suspended = true;
+        self.focused = false;
+        self.cursor_inside = false;
+        self.has_cursor = false;
+        self.touch_overlay.reset();
+        self.keyboard.release();
+        self.sprint.reset();
+        self.gamepads.discard_gyro_delta();
+        if let Some(audio) = &self.audio {
+            audio.hold();
+            audio.clear();
+        }
+        if self.game.is_some() && self.room.is_none() && !self.paused {
+            self.away.paused = true;
+            self.paused = true;
+        }
+        if let Some(backend) = &mut self.backend {
+            backend.suspend_surface();
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
+            if self.surface_suspended {
+                self.surface_suspended = false;
+                if let (Some(window), Some(backend)) = (&self.window, &mut self.backend) {
+                    let size = window.inner_size();
+                    if let Err(err) = backend.resume_surface(window, (size.width.max(1), size.height.max(1))) {
+                        log::error!("android lifecycle: could not resume Vulkan surface: {err}");
+                    } else {
+                        log::info!("android lifecycle: resumed Vulkan surface");
+                    }
+                    window.request_redraw();
+                }
+            }
+            if let Some(audio) = &self.audio {
+                audio.clear();
+            }
+            self.focused = true;
+            self.gamepads.discard_gyro_delta();
+            if std::mem::take(&mut self.away.paused) {
+                self.paused = false;
+            }
+            self.next_frame = Instant::now();
+            self.next_present = Instant::now();
             return;
         }
 
         let size = self.window_size();
         let title = if self.kiu_mode { KIU_WINDOW_TITLE } else { "Zakuro" };
+        #[cfg_attr(target_os = "android", allow(unused_mut))]
         let mut attributes = Window::default_attributes()
             .with_title(title)
             .with_inner_size(size)
             .with_min_inner_size(winit::dpi::LogicalSize::new(320.0, 240.0));
-        #[cfg(all(unix, not(target_os = "macos")))]
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
         if self.kiu_mode {
             use winit::platform::wayland::WindowAttributesExtWayland;
             use winit::platform::x11::WindowAttributesExtX11;
@@ -1679,30 +1812,43 @@ impl ApplicationHandler for App {
                 }
             }
         }
-        let cached_icon = self
-            .data_dir
-            .as_deref()
-            .and_then(icon_upscale::load_cached_rom_icon)
-            .and_then(|(rgba, w, h)| winit::window::Icon::from_rgba(rgba, w, h).ok());
-        if let Some(icon) = cached_icon {
-            attributes = attributes.with_window_icon(Some(icon));
-        } else if let Some(bytes) = self.window_icon {
-            if let Ok(img) = image::load_from_memory(bytes) {
-                let rgba = img.into_rgba8();
-                let (w, h) = rgba.dimensions();
-                if let Ok(icon) = winit::window::Icon::from_rgba(rgba.into_raw(), w, h) {
-                    attributes = attributes.with_window_icon(Some(icon));
+        #[cfg(not(target_os = "android"))]
+        {
+            let cached_icon = self
+                .data_dir
+                .as_deref()
+                .and_then(icon_upscale::load_cached_rom_icon)
+                .and_then(|(rgba, w, h)| winit::window::Icon::from_rgba(rgba, w, h).ok());
+            if let Some(icon) = cached_icon {
+                attributes = attributes.with_window_icon(Some(icon));
+            } else if let Some(bytes) = self.window_icon {
+                if let Ok(img) = image::load_from_memory(bytes) {
+                    let rgba = img.into_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    if let Ok(icon) = winit::window::Icon::from_rgba(rgba.into_raw(), w, h) {
+                        attributes = attributes.with_window_icon(Some(icon));
+                    }
                 }
             }
         }
         let renderer = self.options.renderer.unwrap_or(match self.settings.renderer {
             Renderer::Vulkan => RendererKind::Vulkan,
-            Renderer::OpenGl => RendererKind::OpenGl,
+            Renderer::OpenGl => {
+                if cfg!(target_os = "android") {
+                    RendererKind::Vulkan
+                } else {
+                    RendererKind::OpenGl
+                }
+            }
         });
 
         let backend = Backend::create(event_loop, attributes.clone(), renderer).or_else(|error| {
             if renderer != RendererKind::Vulkan {
                 return Err(error);
+            }
+            if cfg!(target_os = "android") {
+                log::warn!("Vulkan initialization failed on Android ({error}); falling back to headless software presenter");
+                return Backend::create(event_loop, attributes, RendererKind::Software);
             }
             // a machine without a working Vulkan driver still gets a window
             log::warn!("could not start the Vulkan backend, {error}, presenting with OpenGL instead");
@@ -1711,9 +1857,18 @@ impl ApplicationHandler for App {
         match backend {
             Ok((window, mut backend)) => {
                 log::info!("presenting with the {} backend", backend.name());
+                let profile = backend.gpu_profile();
+                self.menus.gpu_name = profile.name.clone();
+                self.menus.vulkan_compat = Some(profile.compat.clone());
+                log::info!(
+                    "GPU adapter: {} ({:?}, {} MiB VRAM) — {}",
+                    profile.name,
+                    profile.tier,
+                    profile.device_local_mb,
+                    profile.compat.summary()
+                );
                 if self.fresh_kiu_defaults {
                     self.fresh_kiu_defaults = false;
-                    let profile = backend.gpu_profile();
                     let monitor = window.current_monitor().or_else(|| window.primary_monitor());
                     let monitor_height = monitor.as_ref().map(|m| m.size().height);
                     let monitor_logical_height = monitor
@@ -1830,12 +1985,26 @@ impl ApplicationHandler for App {
                     }
             ))
             || (self.menus.rebinding_pad.is_some() && matches!(&event, WindowEvent::KeyboardInput { .. }));
-        let withheld = (tab && (in_game || (repeat && self.game.is_some()))) || rebind_withheld;
+        let overlay_touch_withheld = self.touch_overlay.is_visible() && matches!(&event, WindowEvent::Touch(_));
+        let withheld = (tab && (in_game || (repeat && self.game.is_some()))) || rebind_withheld || overlay_touch_withheld;
         let consumed = match (&mut self.gui, &self.window) {
             (Some(gui), Some(window)) if !withheld => gui.event(window, &event),
             _ => false,
         };
         match event {
+            WindowEvent::Touch(touch) => {
+                if self.touch_overlay.is_visible() {
+                    let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor() as f32);
+                    let _ = self.touch_overlay.handle_winit_touch(touch, scale);
+                } else {
+                    self.cursor = (touch.location.x as f32, touch.location.y as f32);
+                    self.cursor_inside = true;
+                    let down = matches!(touch.phase, TouchPhase::Started | TouchPhase::Moved)
+                        && !self.pointer_taken(consumed);
+                    self.mouse_down = down;
+                    self.touch();
+                }
+            }
             WindowEvent::CloseRequested => event_loop.exit(),
             // keys let go while another window has the keyboard never come
             WindowEvent::Focused(false) => {
@@ -1866,6 +2035,14 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Resized(size) => {
+                if cfg!(target_os = "android") {
+                    if size.width > 0 && size.height > 0 {
+                        if let Some(backend) = &mut self.backend {
+                            backend.resize(size.width, size.height);
+                        }
+                    }
+                    return;
+                }
                 // Expire any stale post-fullscreen restore window once its 500ms guard elapses.
                 if self.pending_windowed_restore.is_some_and(|(_, until)| Instant::now() >= until) {
                     self.pending_windowed_restore = None;
@@ -2539,6 +2716,106 @@ impl App {
         }
     }
 
+    fn open_picker(&mut self, kind: PendingDialogKind) {
+        if self.pending_dialog.is_some() {
+            return;
+        }
+        self.keyboard.release();
+        #[cfg(target_os = "android")]
+        {
+            let (request_id, mime, hint) = match kind {
+                PendingDialogKind::SelectKiuRom | PendingDialogKind::ChangeRom => {
+                    (android_bridge::PICK_ROM, "*/*", "rom")
+                }
+                PendingDialogKind::ImportModArchive | PendingDialogKind::ImportModFolder => {
+                    (android_bridge::PICK_MOD_ZIP, "application/zip", "mod")
+                }
+                PendingDialogKind::ChooseCameraPicture => {
+                    (android_bridge::PICK_IMAGE, "image/*", "image")
+                }
+                PendingDialogKind::ChooseBackground => {
+                    (android_bridge::PICK_BACKGROUND, "image/*", "background")
+                }
+                PendingDialogKind::ImportSaveFiles => {
+                    (android_bridge::PICK_SAVE_FILES, "*/*", "save")
+                }
+                PendingDialogKind::ImportSaveFolder
+                | PendingDialogKind::ExportSave
+                | PendingDialogKind::ChooseFolder => {
+                    self.menus.save_notice = Some((
+                        true,
+                        "Select individual files (.SAV / .zip) on Android instead of folders.".to_owned(),
+                    ));
+                    return;
+                }
+            };
+            if android_bridge::open_saf_document(request_id, mime, hint) {
+                self.pending_dialog = Some(PendingFileDialog::AndroidSaf { kind, request_id });
+                self.menus.dialog_open = true;
+            } else {
+                self.menus.message = Some("Could not open Android file picker.".to_owned());
+            }
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let (dialog, mode) = match kind {
+                PendingDialogKind::ImportSaveFiles => (
+                    rfd::FileDialog::new()
+                        .set_title("Select Decrypted 3DS Save Files (.SAV)")
+                        .add_filter("3DS Save Files (.SAV)", &["sav", "SAV"]),
+                    DialogMode::PickFiles,
+                ),
+                PendingDialogKind::ImportSaveFolder => (
+                    rfd::FileDialog::new()
+                        .set_title("Select 3DS / Checkpoint / Citra / Switch Save Folder"),
+                    DialogMode::PickFolder,
+                ),
+                PendingDialogKind::ExportSave => (
+                    rfd::FileDialog::new().set_title("Choose Folder for 3DS Save Backup Export"),
+                    DialogMode::PickFolder,
+                ),
+                PendingDialogKind::ImportModArchive => (
+                    rfd::FileDialog::new()
+                        .set_title("Import Mod or Texture Pack Archive")
+                        .add_filter("Mod Archives & Patches", &["zip", "7z", "tar", "gz", "tgz", "xz", "rar", "ips", "bps"]),
+                    DialogMode::PickFile,
+                ),
+                PendingDialogKind::ImportModFolder => (
+                    rfd::FileDialog::new().set_title("Select Extracted Mod or Texture Pack Folder"),
+                    DialogMode::PickFolder,
+                ),
+                PendingDialogKind::SelectKiuRom | PendingDialogKind::ChangeRom => (
+                    rfd::FileDialog::new()
+                        .set_title("Select Decrypted ROM (.3ds / .cci / .zcci / .cia)")
+                        .add_filter(
+                            "Nintendo 3DS ROMs (.3ds, .cci, .zcci, .cia)",
+                            &["3ds", "cci", "zcci", "cia", "cxi", "zcxi", "zcia"],
+                        ),
+                    DialogMode::PickFile,
+                ),
+                PendingDialogKind::ChooseFolder => (
+                    rfd::FileDialog::new().set_title("Where your games are"),
+                    DialogMode::PickFolder,
+                ),
+                PendingDialogKind::ChooseCameraPicture => (
+                    rfd::FileDialog::new()
+                        .set_title("A picture for the cameras")
+                        .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"]),
+                    DialogMode::PickFile,
+                ),
+                PendingDialogKind::ChooseBackground => (
+                    rfd::FileDialog::new()
+                        .set_title("A picture for the library")
+                        .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"]),
+                    DialogMode::PickFile,
+                ),
+            };
+            self.open_file_dialog(kind, dialog, mode);
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn open_file_dialog(&mut self, kind: PendingDialogKind, mut dialog: rfd::FileDialog, mode: DialogMode) {
         if self.pending_dialog.is_some() {
             return;
@@ -2579,6 +2856,49 @@ impl App {
     }
 
     fn poll_file_dialog(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            if let Some((path, name)) = android_bridge::take_custom_driver_result() {
+                if let Some(drv_path) = path {
+                    let display = name.clone().or_else(|| {
+                        drv_path.file_name().and_then(|n| n.to_str()).map(ToOwned::to_owned)
+                    });
+                    self.settings.android_custom_driver_path = Some(drv_path.clone());
+                    self.settings.android_custom_driver_name = display;
+                    self.settings.save();
+                    zakuro_gpu::set_custom_vulkan_driver_with_name(
+                        Some(drv_path),
+                        self.settings.android_custom_driver_name.clone(),
+                    );
+                    self.menus.toast = Some((
+                        "Custom Vulkan driver saved. Restart app to apply.".to_owned(),
+                        Instant::now(),
+                    ));
+                } else if let Some(err) = name {
+                    self.menus.message = Some(format!("Could not install custom Vulkan driver: {err}"));
+                }
+            }
+            let Some(PendingFileDialog::AndroidSaf { kind: _, request_id }) = &self.pending_dialog else {
+                self.menus.dialog_open = false;
+                return;
+            };
+            let req = *request_id;
+            let Some(picked) = android_bridge::take_picked_file(req) else {
+                self.menus.dialog_open = true;
+                return;
+            };
+            let Some(PendingFileDialog::AndroidSaf { kind, .. }) = self.pending_dialog.take() else {
+                return;
+            };
+            self.menus.dialog_open = false;
+            self.next_frame = Instant::now();
+            let outcome = match kind {
+                PendingDialogKind::ImportSaveFiles => DialogOutcome::Files(picked.map(|p| vec![p])),
+                _ => DialogOutcome::File(picked),
+            };
+            self.finish_file_dialog(kind, outcome);
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             let Some(PendingFileDialog::Deferred { kind, dialog, mode }) = self.pending_dialog.take() else {
@@ -2594,7 +2914,7 @@ impl App {
             self.next_frame = Instant::now();
             self.finish_file_dialog(kind, outcome);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         {
             let outcome = match &self.pending_dialog {
                 Some(PendingFileDialog::Worker { rx, .. }) => match rx.try_recv() {
@@ -3542,7 +3862,7 @@ impl App {
     }
 
     /// Picks the highest-refresh native video mode on the current monitor for exclusive fullscreen.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     fn best_exclusive_mode(window: &Window) -> Option<winit::monitor::VideoModeHandle> {
         let monitor = window.current_monitor().or_else(|| window.primary_monitor())?;
         let mon_size = monitor.size();
@@ -3576,7 +3896,13 @@ impl App {
         if self.active_window_mode == mode {
             return;
         }
-        let Some(window) = &self.window else { return };
+        #[cfg(target_os = "android")]
+        {
+            self.active_window_mode = mode;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let Some(window) = &self.window else { return };
         let prev = self.active_window_mode;
 
         // Snapshot current windowed geometry when leaving Windowed mode.
@@ -3712,6 +4038,7 @@ impl App {
             }
         }
         self.active_window_mode = mode;
+        }
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -4305,11 +4632,7 @@ impl App {
                 }
             }
             Action::ChooseFolder => {
-                self.open_file_dialog(
-                    PendingDialogKind::ChooseFolder,
-                    rfd::FileDialog::new().set_title("Where your games are"),
-                    DialogMode::PickFolder,
-                );
+                self.open_picker(PendingDialogKind::ChooseFolder);
             }
             Action::SaveState => self.save_state(),
             Action::LoadState => self.load_state(),
@@ -4327,22 +4650,10 @@ impl App {
                 self.dlp_own = None;
             }
             Action::ChooseCameraPicture => {
-                self.open_file_dialog(
-                    PendingDialogKind::ChooseCameraPicture,
-                    rfd::FileDialog::new()
-                        .set_title("A picture for the cameras")
-                        .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"]),
-                    DialogMode::PickFile,
-                );
+                self.open_picker(PendingDialogKind::ChooseCameraPicture);
             }
             Action::ChooseBackground => {
-                self.open_file_dialog(
-                    PendingDialogKind::ChooseBackground,
-                    rfd::FileDialog::new()
-                        .set_title("A picture for the library")
-                        .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"]),
-                    DialogMode::PickFile,
-                );
+                self.open_picker(PendingDialogKind::ChooseBackground);
             }
             Action::Rescan => {
                 if let Some(folder) = self.settings.games.clone() {
@@ -4368,22 +4679,10 @@ impl App {
             Action::Library => self.back_to_library(),
             Action::Fullscreen => self.toggle_fullscreen(),
             Action::SelectKiuRom => {
-                self.open_file_dialog(
-                    PendingDialogKind::SelectKiuRom,
-                    rfd::FileDialog::new()
-                        .set_title("Select Decrypted USA ROM (.3ds / .cci / .zcci / .cia)")
-                        .add_filter("Nintendo 3DS ROMs (.3ds, .cci, .zcci, .cia)", &["3ds", "cci", "zcci", "cia", "cxi", "zcxi", "zcia"]),
-                    DialogMode::PickFile,
-                );
+                self.open_picker(PendingDialogKind::SelectKiuRom);
             }
             Action::ChangeRom => {
-                self.open_file_dialog(
-                    PendingDialogKind::ChangeRom,
-                    rfd::FileDialog::new()
-                        .set_title("Select Decrypted USA ROM (.3ds / .cci / .zcci / .cia)")
-                        .add_filter("Nintendo 3DS ROMs (.3ds, .cci, .zcci, .cia)", &["3ds", "cci", "zcci", "cia", "cxi", "zcxi", "zcia"]),
-                    DialogMode::PickFile,
-                );
+                self.open_picker(PendingDialogKind::ChangeRom);
             }
             Action::RebuildAotCache => {
                 let rom_path = self
@@ -4402,32 +4701,17 @@ impl App {
                 }
             }
             Action::ImportSaveFiles => {
-                self.open_file_dialog(
-                    PendingDialogKind::ImportSaveFiles,
-                    rfd::FileDialog::new()
-                        .set_title("Select Decrypted 3DS Save Files (.SAV)")
-                        .add_filter("3DS Save Files (.SAV)", &["sav", "SAV"]),
-                    DialogMode::PickFiles,
-                );
+                self.open_picker(PendingDialogKind::ImportSaveFiles);
             }
             Action::ImportSaveFolder => {
-                self.open_file_dialog(
-                    PendingDialogKind::ImportSaveFolder,
-                    rfd::FileDialog::new()
-                        .set_title("Select 3DS / Checkpoint / Citra / Switch Save Folder"),
-                    DialogMode::PickFolder,
-                );
+                self.open_picker(PendingDialogKind::ImportSaveFolder);
             }
             Action::ExportSave => {
                 if self.data_dir.is_none() {
                     self.menus.save_notice = Some((true, "No data directory configured.".to_owned()));
                     return;
                 }
-                self.open_file_dialog(
-                    PendingDialogKind::ExportSave,
-                    rfd::FileDialog::new().set_title("Choose Folder for 3DS Save Backup Export"),
-                    DialogMode::PickFolder,
-                );
+                self.open_picker(PendingDialogKind::ExportSave);
             }
             Action::OpenSaveFolder => {
                 if let Some(data_dir) = &self.data_dir {
@@ -4535,9 +4819,56 @@ impl App {
             }
             Action::CopyReport => {
                 if let (Some(game), Some(gui)) = (&self.game, &self.gui) {
-                    gui.ctx.copy_text(report::text(&game.name, &game.system));
+                    let compat = self.menus.vulkan_compat.as_ref().map(|c| c.summary());
+                    let text = report::diagnostic_summary(
+                        Some((&game.name, &game.system)),
+                        compat.as_deref(),
+                        &self.menus.gpu_name,
+                    );
+                    gui.ctx.copy_text(text.clone());
+                    let _ = android_bridge::copy_to_clipboard(&text);
                     self.menus.message = Some("The game's details and the end of the log are copied. Paste them in your report and fill in what happens.".into());
                 }
+            }
+            Action::CopyDiagnosticReport => {
+                let compat = self.menus.vulkan_compat.as_ref().map(|c| c.summary());
+                let text = report::diagnostic_summary(
+                    self.game.as_ref().map(|g| (g.name.as_str(), &g.system)),
+                    compat.as_deref(),
+                    &self.menus.gpu_name,
+                );
+                if let Some(gui) = &self.gui {
+                    gui.ctx.copy_text(text.clone());
+                }
+                let _ = android_bridge::copy_to_clipboard(&text);
+                self.menus.toast = Some(("Diagnostic report copied to clipboard.".into(), Instant::now()));
+            }
+            Action::ShareDiagnosticLog => {
+                if let Some(dir) = &self.data_dir {
+                    let log_path = report::log_file_path(dir);
+                    if !log_path.is_file() {
+                        report::to_file(dir);
+                    }
+                    if android_bridge::share_log_file(&log_path) {
+                        self.menus.toast = Some(("Opened Android share sheet for zakuro.log.".into(), Instant::now()));
+                    } else {
+                        show_folder(dir);
+                    }
+                } else {
+                    self.menus.message = Some("No data directory available for zakuro.log.".into());
+                }
+            }
+            Action::PickCustomVulkanDriver => {
+                if !android_bridge::open_custom_driver_picker() {
+                    self.menus.toast = Some(("Custom Vulkan driver picker is only available on Android.".into(), Instant::now()));
+                }
+            }
+            Action::ResetCustomVulkanDriver => {
+                self.settings.android_custom_driver_path = None;
+                self.settings.android_custom_driver_name = None;
+                self.settings.save();
+                zakuro_gpu::set_custom_vulkan_driver_with_name(None, None);
+                self.menus.toast = Some(("Reset to system Vulkan driver. Restart app to apply.".into(), Instant::now()));
             }
             Action::Cheat(index, on) => {
                 let Some(game) = &mut self.game else { return };
@@ -4589,20 +4920,10 @@ impl App {
                 }
             }
             Action::ImportModArchive => {
-                self.open_file_dialog(
-                    PendingDialogKind::ImportModArchive,
-                    rfd::FileDialog::new()
-                        .set_title("Import Mod or Texture Pack Archive")
-                        .add_filter("Mod Archives & Patches", &["zip", "7z", "tar", "gz", "tgz", "xz", "rar", "ips", "bps"]),
-                    DialogMode::PickFile,
-                );
+                self.open_picker(PendingDialogKind::ImportModArchive);
             }
             Action::ImportModFolder => {
-                self.open_file_dialog(
-                    PendingDialogKind::ImportModFolder,
-                    rfd::FileDialog::new().set_title("Select Extracted Mod or Texture Pack Folder"),
-                    DialogMode::PickFolder,
-                );
+                self.open_picker(PendingDialogKind::ImportModFolder);
             }
             Action::ImportModUrl(url) => {
                 if let Some(data_dir) = self.data_dir.clone() {
@@ -4854,9 +5175,47 @@ impl App {
         }
     }
 
+    fn sync_touch_overlay(&mut self) {
+        let overlay_blocking = self.menus_blocking_game()
+            || self.menus.message.is_some()
+            || self.menus.compiler_offer.is_some()
+            || self.game.as_ref().is_some_and(|g| g.system.keyboard_request().is_some());
+        let (in_battle, game_mode) = match &self.game {
+            Some(game) => {
+                let battle = game.is_kiu
+                    && game.replay.is_none()
+                    && !self.paused
+                    && game.out_of_play <= IN_PLAY_QUIET
+                    && game.game_mode != 0;
+                (battle, if battle { game.game_mode } else { 0 })
+            }
+            None => (false, 0),
+        };
+        let allow_overlay = cfg!(target_os = "android") || self.settings.touch_overlay == TouchOverlayMode::AlwaysOn;
+        let visible = allow_overlay
+            && touch_overlay::TouchOverlay::should_show(
+                self.settings.touch_overlay,
+                in_battle,
+                self.gamepads.is_active(),
+                overlay_blocking,
+            );
+        let logical_size = match &self.window {
+            Some(w) => {
+                let s = w.inner_size();
+                let sf = w.scale_factor().max(0.25) as f32;
+                (s.width as f32 / sf, s.height as f32 / sf)
+            }
+            None => (960.0, 540.0),
+        };
+        self.touch_overlay.sync_state(visible, logical_size, game_mode);
+    }
+
     fn step(&mut self, event_loop: &ActiveEventLoop) {
         if self.stop {
             event_loop.exit();
+            return;
+        }
+        if self.surface_suspended {
             return;
         }
         let now = Instant::now();
@@ -4865,15 +5224,17 @@ impl App {
         }
         if self.kiu_mode {
             self.poll_kiu_compile();
-            self.updater.maybe_auto_check(
-                self.settings.check_updates_on_startup,
-                self.settings.update_prereleases,
-                self.data_dir.as_deref(),
-            );
-            if let Some(toast) = self.updater.poll() {
-                self.menus.toast = Some((toast, Instant::now()));
+            if !cfg!(target_os = "android") {
+                self.updater.maybe_auto_check(
+                    self.settings.check_updates_on_startup,
+                    self.settings.update_prereleases,
+                    self.data_dir.as_deref(),
+                );
+                if let Some(toast) = self.updater.poll() {
+                    self.menus.toast = Some((toast, Instant::now()));
+                }
+                self.menus.update_state = self.updater.state().clone();
             }
-            self.menus.update_state = self.updater.state().clone();
         } else {
             self.library.poll();
         }
@@ -4882,37 +5243,58 @@ impl App {
         self.poll_mod_worker();
         self.poll_jobs();
         self.poll_gamepads();
+        if android_bridge::poll_back_pressed() {
+            if self.menus.message.is_some() {
+                self.menus.message = None;
+                self.menus.report = None;
+            } else if self.menus.options_open {
+                self.menus.options_open = false;
+            } else if self.menus.settings_open {
+                self.menus.settings_open = false;
+            } else if self.menus.cheats_open {
+                self.menus.cheats_open = false;
+            } else if self.menus.multiplayer_open {
+                self.menus.multiplayer_open = false;
+            } else if self.game.is_some() {
+                self.menus.menu_open = !self.menus.menu_open;
+                self.keyboard.release();
+                self.touch_overlay.reset();
+            }
+        }
+        self.sync_touch_overlay();
         // a room that went away takes the game's local wireless with it
         if self.room.as_ref().is_some_and(|room| !room.open()) {
             self.leave_room();
             self.menus.message = Some("The room closed, or the connection to it was lost.".into());
         }
         self.download_play();
-        let activity = self.game.as_ref().filter(|_| self.settings.discord_presence).map(|game| {
-            if game.is_kiu {
-                discord::build_kiu_activity(
-                    game.kiu.on_title,
-                    game.kiu.layout,
-                    game.out_of_play <= IN_PLAY_QUIET,
-                    self.paused || self.menus.menu_open || self.menus.settings_open || self.menus.options_open,
-                    game.game_mode,
-                    game.detected_stage,
-                    self.room.is_some(),
-                    game.started,
-                )
-            } else {
-                discord::Activity {
-                    details: if game.name.is_empty() {
-                        "In Game".to_owned()
-                    } else {
-                        format!("Playing {}", game.name)
-                    },
-                    state: self.room.as_ref().map(|_| "Online Room".to_owned()),
-                    since: game.started,
+        if !cfg!(target_os = "android") {
+            let activity = self.game.as_ref().filter(|_| self.settings.discord_presence).map(|game| {
+                if game.is_kiu {
+                    discord::build_kiu_activity(
+                        game.kiu.on_title,
+                        game.kiu.layout,
+                        game.out_of_play <= IN_PLAY_QUIET,
+                        self.paused || self.menus.menu_open || self.menus.settings_open || self.menus.options_open,
+                        game.game_mode,
+                        game.detected_stage,
+                        self.room.is_some(),
+                        game.started,
+                    )
+                } else {
+                    discord::Activity {
+                        details: if game.name.is_empty() {
+                            "In Game".to_owned()
+                        } else {
+                            format!("Playing {}", game.name)
+                        },
+                        state: self.room.as_ref().map(|_| "Online Room".to_owned()),
+                        since: game.started,
+                    }
                 }
-            }
-        });
-        self.presence.show(activity);
+            });
+            self.presence.show(activity);
+        }
 
         // a game waiting on its keyboard waits for the user, not running
         let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
@@ -5282,7 +5664,32 @@ impl App {
             } else {
                 None
             };
-            if is_kiu && (pad_contrib.is_some() || kb_contrib.is_some()) {
+            let touch_out = if is_kiu && self.focused && !kiu_paused && !menu_blocks_pad && game.replay.is_none() {
+                self.touch_overlay.apply_frame(
+                    game.game_mode,
+                    &touch_overlay::TouchAimSettings {
+                        fire_while_aiming: self.settings.touch_fire_while_aiming,
+                        air_speed: self.settings.air_aim_speed,
+                        land_speed: self.settings.land_aim_speed,
+                        invert_air_x: self.settings.invert_air_aim_x,
+                        invert_air_y: self.settings.invert_air_aim_y,
+                        invert_land_x: self.settings.invert_land_aim_x,
+                        invert_land_y: self.settings.invert_land_aim_y,
+                    },
+                    &mut input,
+                )
+            } else {
+                touch_overlay::TouchFrameOutput::default()
+            };
+            if touch_out.bottom_peek_pressed {
+                game.toggle_bottom_pressed = true;
+            }
+            if touch_out.pause_pressed {
+                self.menus.menu_open = true;
+                self.keyboard.release();
+                self.touch_overlay.reset();
+            }
+            if is_kiu && (pad_contrib.is_some() || kb_contrib.is_some() || touch_out.aim.is_some()) {
                 // R (Z-target / level camera) and Y (reticle center) are driven through the
                 // host mailbox so native KIU button handlers do not fight them.
                 input.buttons.remove(PadState::R | PadState::Y);
@@ -5292,7 +5699,10 @@ impl App {
                     input.buttons.insert(PadState::L);
                 }
             }
-            let merged_aim = input::merge_aim_contributions(kb_contrib, pad_contrib);
+            let merged_aim = input::merge_aim_contributions(
+                input::merge_aim_contributions(kb_contrib, pad_contrib),
+                touch_out.aim,
+            );
             input::write_aim_mailbox(
                 &mut game.system.memory.host_mailbox,
                 &mut self.aim_untaken,
@@ -5307,6 +5717,7 @@ impl App {
                 self.gamepads.sprint_held(),
                 &mut self.last_move_source,
             );
+            let sprint_button_held = sprint_button_held || touch_out.sprint_held;
             let moving = input.circle_x.hypot(input.circle_y) >= 0.2;
             self.sprint.step(
                 active_sprint_mode,
@@ -5783,6 +6194,12 @@ impl App {
             }
         }
         let preview_cache_dir = self.data_dir.as_deref().map(hud_preview::cache_dir);
+        let draw_game_mode = self.game.as_ref().map_or(0, |g| g.game_mode);
+        let bottom_peeking = self
+            .game
+            .as_ref()
+            .is_some_and(|g| matches!(g.kiu.layout, zakuro_gpu::ScreenLayout::BottomOverTop | zakuro_gpu::ScreenLayout::BottomOnly));
+        let touch_overlay = &self.touch_overlay;
         let (menus, library, settings, jobs, hud_preview) =
             (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &mut self.hud_preview);
         let captures = zakuro_gpu::take_hud_preview_captures();
@@ -5800,6 +6217,7 @@ impl App {
         }
         let mut actions = Vec::new();
         let overlay = gui.frame(window, |ui| {
+            touch_overlay.draw(ui.ctx(), draw_game_mode, bottom_peeking);
             // the code still coming in from disk, which can hitch until it is
             if let Some(percent) = warming {
                 egui::Area::new(egui::Id::new("warming"))
@@ -6201,13 +6619,14 @@ mod tests {
 
     #[test]
     fn hardware_kiu_defaults_scale_by_gpu_tier_and_display() {
-        use zakuro_gpu::{GpuProfile, GpuTier};
+        use zakuro_gpu::{GpuProfile, GpuTier, VulkanCompatInfo};
+        let compat = VulkanCompatInfo::default();
 
         // High-VRAM discrete GPU on 4K monitor -> 9x (2160p), 16x AF, 60fps interp, 6x window.
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
-            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into() },
+            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into(), compat: compat.clone() },
             Some(2160),
             Some(2160),
         );
@@ -6217,7 +6636,7 @@ mod tests {
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
-            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into() },
+            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into(), compat: compat.clone() },
             Some(1440),
             Some(1440),
         );
@@ -6227,7 +6646,7 @@ mod tests {
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
-            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into() },
+            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into(), compat: compat.clone() },
             Some(1080),
             Some(1080),
         );
@@ -6237,7 +6656,7 @@ mod tests {
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
-            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 2048, max_anisotropy: 16, name: "GT 1030".into() },
+            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 2048, max_anisotropy: 16, name: "GT 1030".into(), compat: compat.clone() },
             Some(1440),
             Some(1440),
         );
@@ -6247,7 +6666,7 @@ mod tests {
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M2 Pro".into() },
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M2 Pro".into(), compat: compat.clone() },
             Some(1800),
             Some(900),
         );
@@ -6257,7 +6676,7 @@ mod tests {
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 8192, max_anisotropy: 16, name: "Apple M1".into() },
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 8192, max_anisotropy: 16, name: "Apple M1".into(), compat: compat.clone() },
             Some(1600),
             Some(800),
         );
@@ -6268,7 +6687,7 @@ mod tests {
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 15360, max_anisotropy: 16, name: "AMD Radeon(TM) Graphics".into() },
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 15360, max_anisotropy: 16, name: "AMD Radeon(TM) Graphics".into(), compat: compat.clone() },
             Some(1080),
             Some(1080),
         );
@@ -6278,7 +6697,7 @@ mod tests {
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "AMD Radeon 780M Graphics".into() },
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "AMD Radeon 780M Graphics".into(), compat: compat.clone() },
             Some(1080),
             Some(1080),
         );
@@ -6288,7 +6707,7 @@ mod tests {
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 1024, max_anisotropy: 16, name: "RADV VANGOGH".into() },
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 1024, max_anisotropy: 16, name: "RADV VANGOGH".into(), compat: compat.clone() },
             Some(800),
             Some(800),
         );
@@ -6298,7 +6717,7 @@ mod tests {
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 256, max_anisotropy: 4, name: "Intel UHD".into() },
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 256, max_anisotropy: 4, name: "Intel UHD".into(), compat: compat.clone() },
             Some(1080),
             Some(1080),
         );
@@ -6308,7 +6727,7 @@ mod tests {
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
-            &GpuProfile { tier: GpuTier::Software, device_local_mb: 0, max_anisotropy: 1, name: "llvmpipe".into() },
+            &GpuProfile { tier: GpuTier::Software, device_local_mb: 0, max_anisotropy: 1, name: "llvmpipe".into(), compat },
             Some(1080),
             Some(1080),
         );

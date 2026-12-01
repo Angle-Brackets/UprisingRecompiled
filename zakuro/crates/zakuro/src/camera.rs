@@ -36,16 +36,23 @@ impl Camera for Webcam {
     fn capturing(&mut self, on: bool) {
         match (on, &self.running) {
             (true, None) => {
-                let running = Arc::new(AtomicBool::new(true));
-                let (latest, keep) = (self.latest.clone(), running.clone());
-                let started = std::thread::Builder::new().name("camera".into()).spawn(move || {
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&latest, &keep))).is_err() {
-                        log::warn!("the camera backend panicked; falling back to no camera");
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+                {
+                    let running = Arc::new(AtomicBool::new(true));
+                    let (latest, keep) = (self.latest.clone(), running.clone());
+                    let started = std::thread::Builder::new().name("camera".into()).spawn(move || {
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&latest, &keep))).is_err() {
+                            log::warn!("the camera backend panicked; falling back to no camera");
+                        }
+                    });
+                    match started {
+                        Ok(_) => self.running = Some(running),
+                        Err(error) => log::warn!("could not start reading the camera, {error}"),
                     }
-                });
-                match started {
-                    Ok(_) => self.running = Some(running),
-                    Err(error) => log::warn!("could not start reading the camera, {error}"),
+                }
+                #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+                {
+                    log::debug!("webcam capture is not enabled on this platform");
                 }
             }
             (false, Some(running)) => {

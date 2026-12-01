@@ -179,11 +179,16 @@ fn system_fonts() -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// the first of fonts with a glyph for character. fontconfig names a font
-/// even when the system has none for the language asked for.
+/// the first of fonts with a glyph for character (checking TTC subfont faces too).
+/// fontconfig names a font even when the system has none for the language asked for.
 fn first_drawing(character: char, fonts: impl IntoIterator<Item = Vec<u8>>) -> Option<Vec<u8>> {
     use ab_glyph::Font;
-    fonts.into_iter().find(|font| ab_glyph::FontRef::try_from_slice_and_index(font, 0).is_ok_and(|font| font.glyph_id(character).0 != 0))
+    fonts.into_iter().find(|font| {
+        (0..8u32).any(|idx| {
+            ab_glyph::FontRef::try_from_slice_and_index(font, idx)
+                .is_ok_and(|face| face.glyph_id(character).0 != 0)
+        })
+    })
 }
 
 /// where Windows keeps fonts for Japanese, Korean and Chinese, each kind
@@ -211,16 +216,22 @@ fn font_candidates() -> Vec<(char, Vec<std::path::PathBuf>)> {
 /// Japanese.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn font_candidates() -> Vec<(char, Vec<std::path::PathBuf>)> {
-    let mut paths: Vec<std::path::PathBuf> = [
+    let paths: Vec<std::path::PathBuf> = [
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/system/fonts/NotoSansCJK-Regular.ttc",
+        "/system/fonts/NotoSerifCJK-Regular.ttc",
+        "/system/fonts/DroidSansFallback.ttf",
     ]
     .iter()
     .map(std::path::PathBuf::from)
     .collect();
+    #[cfg(not(target_os = "android"))]
+    let mut paths = paths;
+    #[cfg(not(target_os = "android"))]
     if !paths.iter().any(|path| path.exists()) {
         let matched = std::process::Command::new("fc-match").args(["--format=%{file}", ":lang=ja"]).output();
         if let Some(output) = matched.ok().filter(|output| output.status.success()) {

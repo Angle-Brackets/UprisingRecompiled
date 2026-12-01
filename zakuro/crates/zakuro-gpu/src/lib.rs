@@ -56,7 +56,7 @@ pub mod texture;
 use format::ColorFormat;
 pub use interpolation::Matches;
 use registers::*;
-pub use backend::{layout, place, GpuProfile, GpuScreen, GpuTier, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport};
+pub use backend::{layout, place, GpuProfile, GpuScreen, GpuTier, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport, VulkanCompatInfo};
 pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
 pub use hud::{
     capture_top_screen_preview, hud_config, hud_preview_capture_mask, power_label_mode,
@@ -65,7 +65,7 @@ pub use hud::{
     PowerLabelMode,
 };
 #[cfg(feature = "vulkan")]
-pub use device::SharedDevice;
+pub use device::{set_custom_vulkan_driver, set_custom_vulkan_driver_with_name, set_force_vk11_fallback, SharedDevice};
 
 /// Native 3DS top screen aspect ratio (`400 / 240 = 5:3`).
 pub const CONSOLE_ASPECT: f32 = 400.0 / 240.0;

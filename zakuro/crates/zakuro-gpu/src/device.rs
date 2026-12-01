@@ -2,7 +2,64 @@
 //! pick the same GPU, so the screens the renderer draws are shown straight
 //! from its images rather than copied out to the host and up again.
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::RwLock;
+
 use ash::vk;
+
+pub use crate::backend::VulkanCompatInfo;
+
+static CUSTOM_DRIVER: RwLock<(Option<PathBuf>, Option<String>)> = RwLock::new((None, None));
+static ACTIVE_CUSTOM_DRIVER_NAME: RwLock<Option<String>> = RwLock::new(None);
+static FORCE_VK11_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+/// Configures an optional custom Vulkan driver `.so` path (e.g. Adreno Turnip on Android).
+pub fn set_custom_vulkan_driver(path: Option<PathBuf>) {
+    set_custom_vulkan_driver_with_name(path, None);
+}
+
+/// Configures an optional custom Vulkan driver `.so` path together with a friendly display name.
+pub fn set_custom_vulkan_driver_with_name(path: Option<PathBuf>, name: Option<String>) {
+    if let Ok(mut guard) = CUSTOM_DRIVER.write() {
+        *guard = (path, name);
+    }
+}
+
+/// Forces the Vulkan 1.1 compatibility fallback path (`VK_KHR_dynamic_rendering` +
+/// `VK_KHR_synchronization2` + descriptor pool allocation) for testing or driver workarounds.
+pub fn set_force_vk11_fallback(force: bool) {
+    FORCE_VK11_FALLBACK.store(force, Ordering::Relaxed);
+}
+
+pub(crate) fn force_vk11_fallback() -> bool {
+    FORCE_VK11_FALLBACK.load(Ordering::Relaxed)
+        || std::env::var("ZAKURO_FORCE_VK11_FALLBACK")
+            .ok()
+            .as_deref()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+}
+
+pub(crate) fn active_custom_driver_name() -> Option<String> {
+    ACTIVE_CUSTOM_DRIVER_NAME.read().ok().and_then(|g| g.clone())
+}
+
+fn configured_custom_driver() -> Option<(PathBuf, Option<String>)> {
+    if let Ok(guard) = CUSTOM_DRIVER.read() {
+        if let Some(path) = &guard.0 {
+            return Some((path.clone(), guard.1.clone()));
+        }
+    }
+    std::env::var_os("ZAKURO_VK_DRIVER")
+        .filter(|v| !v.is_empty())
+        .map(|v| (PathBuf::from(v), None))
+}
+
+fn set_active_custom_driver_name(name: Option<String>) {
+    if let Ok(mut guard) = ACTIVE_CUSTOM_DRIVER_NAME.write() {
+        *guard = name;
+    }
+}
 
 /// a device, the instance it came from and its one queue, gone once the
 /// last of the renderer and the presenter lets go of it. the queue is shared,
@@ -28,6 +85,18 @@ pub struct SharedDevice {
     pub(crate) dynamic: crate::raster::hardware::Dynamic,
     /// maximum supported sampler anisotropy (`1.0` when unsupported).
     pub(crate) max_anisotropy: f32,
+    /// Active Vulkan compatibility & custom driver status.
+    pub(crate) compat: VulkanCompatInfo,
+    /// Whether `VK_KHR_dynamic_rendering` extension dispatch is used instead of core 1.3.
+    pub(crate) use_khr_dynamic_rendering: bool,
+    /// Whether `VK_KHR_synchronization2` extension dispatch is used instead of core 1.3.
+    pub(crate) use_khr_synchronization2: bool,
+    /// Whether `VK_EXT_extended_dynamic_state` extension dispatch is used instead of core 1.3.
+    pub(crate) use_ext_extended_dynamic_state: bool,
+    /// Whether `FAIL_ON_PIPELINE_COMPILE_REQUIRED` is supported (core 1.3 or `VK_EXT_pipeline_creation_cache_control`).
+    pub(crate) cache_control: bool,
+    /// Whether `VK_KHR_push_descriptor` is active (false uses rotating `DescriptorPool` fallback).
+    pub(crate) use_push_descriptor: bool,
 }
 
 impl SharedDevice {
@@ -35,6 +104,11 @@ impl SharedDevice {
     /// time showing the screens straight from the GPU without a window.
     pub fn new() -> Result<SharedDevice, String> {
         crate::raster::hardware::own_device()
+    }
+
+    /// Returns the Vulkan API / compatibility status for this shared device.
+    pub fn compat_info(&self) -> &VulkanCompatInfo {
+        &self.compat
     }
 }
 
@@ -96,41 +170,121 @@ fn load_vulkan_from_candidates(candidates: &[std::path::PathBuf]) -> Result<ash:
     Ok(entry)
 }
 
-/// Loads the Vulkan entry points: static linked driver on Horizon, bundled
-/// MoltenVK / Vulkan loader discovery on macOS, or the system loader elsewhere.
+/// Loads the Vulkan entry points: static linked driver on Horizon, optional custom
+/// Vulkan driver (`set_custom_vulkan_driver` / `ZAKURO_VK_DRIVER`), bundled MoltenVK
+/// discovery on macOS, or the system loader elsewhere.
 pub(crate) fn load_vulkan_entry() -> Result<ash::Entry, String> {
+    set_active_custom_driver_name(None);
     #[cfg(target_os = "horizon")]
     {
         log::info!("loaded linked Horizon Vulkan driver");
         Ok(ash::Entry::linked())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "horizon"))]
     {
-        // Configure MoltenVK performance defaults before loading libMoltenVK.dylib
-        // unless the user explicitly set them in the environment.
-        for (key, value) in [
-            ("MVK_CONFIG_FAST_MATH_ENABLED", "1"),
-            ("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1"),
-            ("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0"),
-            ("MVK_CONFIG_RESUME_LOST_DEVICE", "1"),
-        ] {
-            if std::env::var_os(key).is_none() {
-                // SAFETY: called once on the main thread before Vulkan/MoltenVK initialization.
-                unsafe { std::env::set_var(key, value) };
+        if let Some((path, friendly_name)) = configured_custom_driver() {
+            // SAFETY: attempting to load user-specified Vulkan ICD / driver `.so` (e.g. Turnip on Android).
+            match unsafe { ash::Entry::load_from(&path) } {
+                Ok(entry) => {
+                    let display_name = friendly_name.unwrap_or_else(|| {
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    });
+                    set_active_custom_driver_name(Some(display_name.clone()));
+                    log::info!(
+                        "loaded custom Vulkan driver '{}' from {}",
+                        display_name,
+                        path.display()
+                    );
+                    return Ok(entry);
+                }
+                Err(error) => {
+                    log::warn!(
+                        "custom Vulkan driver {} failed to load ({error}); falling back to system Vulkan loader",
+                        path.display()
+                    );
+                }
             }
         }
-        let exe = std::env::current_exe().ok();
-        let exe_dir = exe.as_deref().and_then(std::path::Path::parent);
-        let candidates = macos_loader_candidates(exe_dir);
-        load_vulkan_from_candidates(&candidates)
+        #[cfg(target_os = "macos")]
+        {
+            // Configure MoltenVK performance defaults before loading libMoltenVK.dylib
+            // unless the user explicitly set them in the environment.
+            for (key, value) in [
+                ("MVK_CONFIG_FAST_MATH_ENABLED", "1"),
+                ("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1"),
+                ("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0"),
+                ("MVK_CONFIG_RESUME_LOST_DEVICE", "1"),
+            ] {
+                if std::env::var_os(key).is_none() {
+                    // SAFETY: called once on the main thread before Vulkan/MoltenVK initialization.
+                    unsafe { std::env::set_var(key, value) };
+                }
+            }
+            let exe = std::env::current_exe().ok();
+            let exe_dir = exe.as_deref().and_then(std::path::Path::parent);
+            let candidates = macos_loader_candidates(exe_dir);
+            return load_vulkan_from_candidates(&candidates);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // SAFETY: loads the system's Vulkan library (`libvulkan.so` on Android / Linux).
+            let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("no Vulkan loader, {e}"))?;
+            log::info!("loaded Vulkan library via system loader");
+            Ok(entry)
+        }
     }
-    #[cfg(all(not(target_os = "horizon"), not(target_os = "macos")))]
-    {
-        // SAFETY: loads the system's Vulkan library, which has no other
-        // requirements.
-        let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("no Vulkan loader, {e}"))?;
-        log::info!("loaded Vulkan library via system loader");
-        Ok(entry)
+}
+
+/// Queries the loader's Vulkan instance API version, clamped to `[1.1, 1.3]`
+/// (or forced to Vulkan 1.1 when `ZAKURO_FORCE_VK11_FALLBACK=1` / `set_force_vk11_fallback(true)`).
+pub(crate) fn query_instance_api_version(entry: &ash::Entry) -> u32 {
+    if force_vk11_fallback() {
+        log::info!("Vulkan 1.1 compatibility fallback forced");
+        return vk::API_VERSION_1_1;
+    }
+    // SAFETY: `try_enumerate_instance_version` safely queries loader API version before instance creation.
+    let loader_ver = unsafe { entry.try_enumerate_instance_version() }
+        .ok()
+        .flatten()
+        .unwrap_or(vk::API_VERSION_1_1);
+    let major = vk::api_version_major(loader_ver);
+    let minor = vk::api_version_minor(loader_ver);
+    if major > 1 || (major == 1 && minor >= 3) {
+        vk::API_VERSION_1_3
+    } else if major == 1 && minor == 2 {
+        vk::API_VERSION_1_2
+    } else {
+        vk::API_VERSION_1_1
+    }
+}
+
+/// Returns `VK_LAYER_KHRONOS_validation` if debug assertions or `ZAKURO_VK_VALIDATION=1`
+/// are active and the layer is present on the system.
+pub(crate) fn validation_layers(entry: &ash::Entry) -> Vec<*const std::ffi::c_char> {
+    let env = std::env::var("ZAKURO_VK_VALIDATION").ok();
+    if matches!(env.as_deref().map(str::trim), Some("0" | "false" | "no")) {
+        return Vec::new();
+    }
+    let env_on = matches!(env.as_deref().map(str::trim), Some("1" | "true" | "yes"));
+    if !cfg!(debug_assertions) && !env_on {
+        return Vec::new();
+    }
+    let layer = c"VK_LAYER_KHRONOS_validation";
+    // SAFETY: queries instance layer properties from the loaded Vulkan entry.
+    let available = unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
+    let has_layer = available
+        .iter()
+        .any(|props| props.layer_name_as_c_str() == Ok(layer));
+    if has_layer {
+        log::info!("enabling VK_LAYER_KHRONOS_validation");
+        vec![layer.as_ptr()]
+    } else {
+        if env_on {
+            log::warn!("ZAKURO_VK_VALIDATION=1 requested, but VK_LAYER_KHRONOS_validation is unavailable");
+        }
+        Vec::new()
     }
 }
 
@@ -220,5 +374,35 @@ mod tests {
         {
             let _probe: fn(&[PathBuf]) -> Result<ash::Entry, String> = super::load_vulkan_from_candidates;
         }
+    }
+
+    #[test]
+    fn vulkan_compat_info_summary_formats_clearly() {
+        use super::VulkanCompatInfo;
+
+        assert_eq!(
+            VulkanCompatInfo::default().summary(),
+            "Vulkan 1.3 (native)"
+        );
+        assert_eq!(
+            VulkanCompatInfo {
+                api_version: (1, 1),
+                using_compat_fallback: true,
+                using_descriptor_pool_fallback: true,
+                custom_driver_name: None,
+            }
+            .summary(),
+            "Vulkan 1.1 (compatibility fallback)"
+        );
+        assert_eq!(
+            VulkanCompatInfo {
+                api_version: (1, 3),
+                using_compat_fallback: false,
+                using_descriptor_pool_fallback: false,
+                custom_driver_name: Some("Turnip".into()),
+            }
+            .summary(),
+            "Custom driver: Turnip (Vulkan 1.3)"
+        );
     }
 }

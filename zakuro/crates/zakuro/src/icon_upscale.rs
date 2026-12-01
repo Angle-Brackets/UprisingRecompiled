@@ -49,12 +49,12 @@ pub fn save_cached_rom_icon(data_dir: &Path, rgba: &[u8], w: u32, h: u32) {
 
 /// Wayland `app_id` / X11 `WM_CLASS` used for Kid Icarus: Uprising Recompiled on Linux so
 /// Wayland docks/taskbars and Alt-Tab match our `.desktop` entry icon.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 pub const LINUX_DESKTOP_APP_ID: &str = "uprising-recompiled";
 
 /// Persists the clean-room fallback icon PNG under `<data_dir>/cache/fallback_icon.png` on Linux
 /// so Wayland has a real on-disk icon path even before the user loads their ROM.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 pub fn ensure_linux_fallback_icon_path(data_dir: &Path, encoded_bytes: &[u8]) -> Option<PathBuf> {
     let dest = data_dir.join("cache").join("fallback_icon.png");
     if dest.is_file() {
@@ -75,7 +75,7 @@ pub fn ensure_linux_fallback_icon_path(data_dir: &Path, encoded_bytes: &[u8]) ->
 /// Registers/updates `~/.local/share/applications/uprising-recompiled.desktop` (`NoDisplay=true`)
 /// pointing `Icon=` at `icon_path` so Linux Wayland compositors (GNOME, KDE, SteamOS Desktop)
 /// display our runtime window icon on the dock/taskbar and Alt-Tab switcher.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 pub fn sync_linux_desktop_icon(icon_path: &Path) {
     if crate::updater::is_managed_by_recomplauncher() {
         return;
@@ -112,7 +112,7 @@ pub fn sync_linux_desktop_icon(icon_path: &Path) {
     }
 }
 
-#[cfg(not(all(unix, not(target_os = "macos"))))]
+#[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"))))]
 pub fn sync_linux_desktop_icon(_icon_path: &Path) {}
 
 /// Upscales a square `src_side x src_side` RGBA icon (typically 48x48 from 3DS SMDH)

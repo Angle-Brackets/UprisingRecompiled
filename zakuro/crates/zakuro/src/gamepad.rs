@@ -19,7 +19,7 @@ fn default_use_hid_gamepad() -> bool {
     match std::env::var("ZAKURO_HID_GAMEPAD").ok().as_deref() {
         Some("1" | "true" | "yes") => true,
         Some("0" | "false" | "no") => false,
-        _ => cfg!(target_os = "windows"),
+        _ => cfg!(any(target_os = "windows", target_os = "android")),
     }
 }
 
@@ -529,28 +529,37 @@ impl Gamepads {
             return;
         }
         self.gilrs_initialized = true;
-        // Disable gilrs' default Jitter and hardcoded 10% deadzone filters so fine right-stick
-        // deflections reach our single configurable `pad_deadzone` without double-deadzoning.
-        self.gilrs = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            GilrsBuilder::new()
-                .with_default_filters(false)
-                .set_update_state(false)
-                .build()
-        })) {
-            Ok(Ok(gilrs)) => Some(gilrs),
-            Ok(Err(error)) => {
-                log::warn!("controllers are not available, {error}");
-                None
-            }
-            Err(_) => {
-                log::warn!("gilrs controller backend panicked during init; continuing with native HID");
-                None
-            }
-        };
+        #[cfg(target_os = "android")]
+        {
+            // Android receives physical controllers directly through UprisingActivity JNI events
+            // (`crate::android_bridge::gamepad_state`), avoiding Linux `evdev` scanning.
+            self.gilrs = None;
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            // Disable gilrs' default Jitter and hardcoded 10% deadzone filters so fine right-stick
+            // deflections reach our single configurable `pad_deadzone` without double-deadzoning.
+            self.gilrs = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                GilrsBuilder::new()
+                    .with_default_filters(false)
+                    .set_update_state(false)
+                    .build()
+            })) {
+                Ok(Ok(gilrs)) => Some(gilrs),
+                Ok(Err(error)) => {
+                    log::warn!("controllers are not available, {error}");
+                    None
+                }
+                Err(_) => {
+                    log::warn!("gilrs controller backend panicked during init; continuing with native HID");
+                    None
+                }
+            };
+        }
     }
 
-    /// Returns the active native HID gamepad snapshot when native HID gamepad mode is enabled
-    /// (Windows by default; always `None` on Linux unless `ZAKURO_HID_GAMEPAD=1`).
+    /// Returns the active native HID gamepad snapshot (or Android JNI controller snapshot).
     fn active_hid_gamepad(&self) -> Option<HidGamepadState> {
         if !self.use_hid_gamepad {
             return None;
@@ -559,6 +568,11 @@ impl Gamepads {
         if let Some(state) = &self.test_hid_state {
             return Some(state.clone());
         }
+        #[cfg(target_os = "android")]
+        {
+            return crate::android_bridge::gamepad_state();
+        }
+        #[cfg(not(target_os = "android"))]
         self.gyro.as_ref().and_then(|g| g.gamepad_state())
     }
 
@@ -719,8 +733,13 @@ impl Gamepads {
         if let Some(h) = &hid {
             let rising = h.buttons.rising_edges(self.hid_prev_buttons);
             self.hid_prev_buttons = h.buttons;
-            if !rising.is_empty() {
+            if !rising.is_empty()
+                || h.left_stick.0.hypot(h.left_stick.1) > self.deadzone
+                || h.right_stick.0.hypot(h.right_stick.1) > self.deadzone
+            {
                 self.active = true;
+            }
+            if !rising.is_empty() {
                 pressed.extend(rising);
             }
         } else {
@@ -1061,6 +1080,8 @@ impl Gamepads {
         // Only contribute controller gyro/stick when the player has actually touched the
         // controller (buttons or sticks past deadzone), so an idle plugged-in controller
         // on a desk never drifts a pure-KBM player's aim.
+        // Exception: on Android, the device's built-in gyroscope can aim alongside touch
+        // controls even when no physical controller is connected.
         if !self.active || self.game == 0 {
             self.recenter_held = false;
             self.center_held = false;
@@ -1071,6 +1092,38 @@ impl Gamepads {
             self.vehicle_a_held = false;
             self.vehicle_b_held = false;
             self.vehicle_tap = None;
+            #[cfg(target_os = "android")]
+            if self.game != 0 && aim.gyro && (gyro_delta.yaw_right_turns != 0.0 || gyro_delta.pitch_up_turns != 0.0) {
+                let is_air = self.game == kiu_common::GAME_FLYING;
+                let (invert_x, invert_y) = if is_air {
+                    (aim.invert_air_x, aim.invert_air_y)
+                } else {
+                    (aim.invert_land_x, aim.invert_land_y)
+                };
+                let sign_x = if invert_x { -1.0 } else { 1.0 };
+                let sign_y = if invert_y { 1.0 } else { -1.0 };
+                let gyro_mult = aim.gyro_speed.clamp(0.2, 3.0);
+                let gyro_yaw_rate = gyro_delta.yaw_right_turns * 60.0;
+                let gyro_pitch_rate = gyro_delta.pitch_up_turns * 60.0;
+                let (dx, dy, cam_dx, cam_dy, mark) = if is_air {
+                    (
+                        gyro_yaw_rate * sign_x * AIR_GYRO_PX_PER_TURN_RATE * gyro_mult,
+                        gyro_pitch_rate * sign_y * AIR_GYRO_PX_PER_TURN_RATE * gyro_mult,
+                        0.0,
+                        0.0,
+                        MOUSE_AIM,
+                    )
+                } else {
+                    let gx = gyro_yaw_rate * sign_x * LAND_GYRO_X_PX_PER_TURN_RATE * gyro_mult;
+                    let gy = gyro_pitch_rate * sign_y * LAND_GYRO_Y_PX_PER_TURN_RATE * gyro_mult;
+                    if aim.gyro_camera_mode == CameraPanMode::AlwaysOn {
+                        (0.0, 0.0, gx, gy, MOUSE_LOOK_FREE)
+                    } else {
+                        (gx, gy, 0.0, 0.0, MOUSE_LOOK)
+                    }
+                };
+                return Some(AimContribution { mark, dx, dy, cam_dx, cam_dy });
+            }
             return None;
         }
 
