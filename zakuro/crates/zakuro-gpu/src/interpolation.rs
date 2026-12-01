@@ -81,6 +81,48 @@ impl UniformDelta {
     }
 }
 
+/// Extracts the world-space origin offset `P = -R^T * (T / s)` and mean scale `s`
+/// from three consecutive placing uniform rows if they form a 3x4 rigid / uniform-scale
+/// transform matrix `M = [s * R | T]` with mutually orthogonal rows.
+///
+/// Rotating a camera far from the world origin (`||P|| ~ 2000` in KIU) swings raw
+/// view-space translation `T = -R * P` by `||P|| * dtheta` (`±20..400` units) even on
+/// a tiny 0.5–3° turn or walk bob, whereas `P` is strictly invariant to camera rotation.
+fn rigid_matrix_origin(rows: [Vec4; 3]) -> Option<([f32; 3], f32)> {
+    let dot3 = |a: Vec4, b: Vec4| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let s0 = dot3(rows[0], rows[0]).sqrt();
+    let s1 = dot3(rows[1], rows[1]).sqrt();
+    let s2 = dot3(rows[2], rows[2]).sqrt();
+    if !(s0 > 1e-3 && s1 > 1e-3 && s2 > 1e-3 && s0.is_finite() && s1.is_finite() && s2.is_finite()) {
+        return None;
+    }
+    let s_min = s0.min(s1).min(s2);
+    let s_max = s0.max(s1).max(s2);
+    if s_max > s_min * 1.25 {
+        return None;
+    }
+    if dot3(rows[0], rows[1]).abs() > 0.1 * s0 * s1
+        || dot3(rows[0], rows[2]).abs() > 0.1 * s0 * s2
+        || dot3(rows[1], rows[2]).abs() > 0.1 * s1 * s2
+    {
+        return None;
+    }
+    let t = [rows[0][3] / s0, rows[1][3] / s1, rows[2][3] / s2];
+    if !t.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut p = [0.0f32; 3];
+    for col in 0..3 {
+        p[col] = -((rows[0][col] / s0) * t[0] + (rows[1][col] / s1) * t[1] + (rows[2][col] / s2) * t[2]);
+    }
+    Some((p, (s0 + s1 + s2) / 3.0))
+}
+
+/// Euclidean length of a 3D vector.
+fn norm3(v: [f32; 3]) -> f32 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
 /// how much a component's move from one frame to the next may differ from
 /// its move the frame before, before the draw counts as a different one, a
 /// jump rather than a move, which is drawn as it is. a model in the distance
@@ -267,7 +309,8 @@ impl Interpolation {
             moved_now[uniform] = std::array::from_fn(|i| now[uniform][i] - before[uniform][i]);
         }
         self.matched += 1;
-        let shared = |uniform: usize| shared & (1 << uniform) != 0;
+        let shared_mask = shared;
+        let shared = |uniform: usize| shared_mask & (1 << uniform) != 0;
         // what moves, the components that changed of the uniforms placing
         // the vertices, but for steps of those the coordinates may read
         let moves = |uniform: usize, before: f32, now: f32| before != now && !(shared(uniform) && steps(before, now));
@@ -277,6 +320,55 @@ impl Interpolation {
         }
         let mut entries = Vec::new();
         let mut jumped = false;
+
+        // Detect 3x4 rigid/uniform-scale transform matrices (such as view and model-view
+        // matrices) in non-shared placing uniforms. For these matrices, validate translation
+        // continuity in rotation-compensated world space (`P = -R^T * T/s`) instead of raw
+        // view-space `T`, so normal camera turns/strafes far from the world origin do not
+        // false-trigger jumps while true camera cuts / teleports are still caught.
+        let pure_placing = placing & !shared_mask;
+        let mut rigid_w_mask = 0u128;
+        let mut u = 0usize;
+        while u + 2 < FLOAT_UNIFORMS {
+            let triple = 0b111u128 << u;
+            if (pure_placing & triple) == triple {
+                let b_rows = [before[u], before[u + 1], before[u + 2]];
+                let n_rows = [now[u], now[u + 1], now[u + 2]];
+                if let (Some((p_b, s_b)), Some((p_n, s_n))) = (rigid_matrix_origin(b_rows), rigid_matrix_origin(n_rows)) {
+                    if s_n >= s_b * 0.5 && s_n <= s_b * 2.0 {
+                        let now_phys = [p_n[0] - p_b[0], p_n[1] - p_b[1], p_n[2] - p_b[2]];
+                        let prev_rows: [Vec4; 3] = std::array::from_fn(|k| {
+                            std::array::from_fn(|i| before[u + k][i] - moved_before[u + k][i])
+                        });
+                        let (accel, prev_speed) = match rigid_matrix_origin(prev_rows) {
+                            Some((p_prev, s_prev)) if s_b >= s_prev * 0.5 && s_b <= s_prev * 2.0 => {
+                                let prev_phys = [p_b[0] - p_prev[0], p_b[1] - p_prev[1], p_b[2] - p_prev[2]];
+                                let diff = [
+                                    now_phys[0] - prev_phys[0],
+                                    now_phys[1] - prev_phys[1],
+                                    now_phys[2] - prev_phys[2],
+                                ];
+                                (norm3(diff), norm3(prev_phys))
+                            }
+                            _ => (norm3(now_phys), 0.0),
+                        };
+                        let origin_dist = norm3(p_b).max(norm3(p_n));
+                        let phys_ok = accel <= 25.0
+                            || accel <= JUMP_PART * origin_dist
+                            || accel <= 0.5 * prev_speed;
+                        if !phys_ok {
+                            jumped = true;
+                            break;
+                        }
+                        rigid_w_mask |= triple;
+                        u += 3;
+                        continue;
+                    }
+                }
+            }
+            u += 1;
+        }
+
         // a component jumps when its move differs from its move the frame
         // before by more than JUMP says. NaN and infinity compare false,
         // and jump
@@ -284,26 +376,31 @@ impl Interpolation {
             let change = (now - before - moved_before).abs();
             !(change <= JUMP || change <= JUMP_PART * before.abs().max(now.abs()))
         };
-        for uniform in bits() {
-            let (before, now, moved_before) = (&before[uniform], &now[uniform], &moved_before[uniform]);
-            let moving: [bool; 4] = std::array::from_fn(|i| moves(uniform, before[i], now[i]));
-            if !moving.contains(&true) {
-                continue;
-            }
-            let jumping: [bool; 4] = std::array::from_fn(|i| moving[i] && jumps(before[i], now[i], moved_before[i]));
-            if jumping.contains(&true) {
-                // one the coordinates may read too is as the frame has it,
-                // whatever it is, one that only places the vertices says
-                // the draw is another than the one before
-                if !shared(uniform) {
-                    jumped = true;
-                    break;
+        if !jumped {
+            for uniform in bits() {
+                let (before, now, moved_before) = (&before[uniform], &now[uniform], &moved_before[uniform]);
+                let moving: [bool; 4] = std::array::from_fn(|i| moves(uniform, before[i], now[i]));
+                if !moving.contains(&true) {
+                    continue;
                 }
-                continue;
+                let rigid_w = (rigid_w_mask & (1u128 << uniform)) != 0;
+                let jumping: [bool; 4] = std::array::from_fn(|i| {
+                    moving[i] && !(rigid_w && i == 3) && jumps(before[i], now[i], moved_before[i])
+                });
+                if jumping.contains(&true) {
+                    // one the coordinates may read too is as the frame has it,
+                    // whatever it is, one that only places the vertices says
+                    // the draw is another than the one before
+                    if !shared(uniform) {
+                        jumped = true;
+                        break;
+                    }
+                    continue;
+                }
+                let base: Vec4 = std::array::from_fn(|i| if moving[i] { before[i] } else { now[i] });
+                let delta: Vec4 = std::array::from_fn(|i| if moving[i] { now[i] - before[i] } else { 0.0 });
+                entries.push((uniform as u8, base, delta));
             }
-            let base: Vec4 = std::array::from_fn(|i| if moving[i] { before[i] } else { now[i] });
-            let delta: Vec4 = std::array::from_fn(|i| if moving[i] { now[i] - before[i] } else { 0.0 });
-            entries.push((uniform as u8, base, delta));
         }
         if jumped {
             match restless {
@@ -374,13 +471,18 @@ fn key(registers: &[u32], vertex: &ShaderUnit, geometry: Option<&ShaderUnit>) ->
         hash = mix(hash, registers[register] as u64);
     }
     hash = mix(hash, (registers[REG_INDEX_ARRAY] >> 31) as u64);
+    // Key by framebuffer dimensions & formats rather than raw VRAM addresses so
+    // double-buffered 3D color/depth render targets (e.g. KIU's 0x18000000 / 0x18080000
+    // swap) keep matching cleanly from frame to frame while distinct offscreen passes
+    // (shadow maps, bloom, bottom screen) stay separate.
     let others = [
         REG_VERTEX_COUNT,
         REG_VERTEX_OFFSET,
         REG_PRIMITIVE_CONFIG,
         REG_GEOSTAGE_CONFIG,
-        REG_COLOR_BUFFER_ADDRESS,
-        REG_DEPTH_BUFFER_ADDRESS,
+        REG_FRAMEBUFFER_DIMENSIONS,
+        REG_COLOR_BUFFER_FORMAT,
+        REG_DEPTH_BUFFER_FORMAT,
         REG_TEXTURE0_ADDRESS,
     ];
     for register in others {
@@ -714,5 +816,73 @@ mod tests {
         // Frame 4: sudden 120-degree camera cut must still jump and suppress interpolation.
         assert!(interpolation.draw(&registers(3), &rot_unit(165.0), None, true).is_none());
         assert_eq!(interpolation.frame_done().jumped, 1, "120 deg camera cut must jump");
+    }
+
+    #[test]
+    fn rigid_view_matrix_rotation_far_from_origin_does_not_false_jump() {
+        let mut interpolation = Interpolation::default();
+        // Build a 3x4 view matrix `M = [R(yaw) | -R(yaw) * P]` at world position `P` (~2000 units from origin).
+        let view_unit = |yaw_deg: f32, pos: [f32; 3]| {
+            let r = yaw_deg.to_radians();
+            let (c, s) = (r.cos(), r.sin());
+            let r0 = [c, 0.0, s];
+            let r1 = [0.0, 1.0, 0.0];
+            let r2 = [-s, 0.0, c];
+            let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            let mut u = ShaderUnit::new();
+            u.float_uniforms[0] = [r0[0], r0[1], r0[2], -dot(r0, pos)];
+            u.float_uniforms[1] = [r1[0], r1[1], r1[2], -dot(r1, pos)];
+            u.float_uniforms[2] = [r2[0], r2[1], r2[2], -dot(r2, pos)];
+            u
+        };
+
+        let regs = registers(3);
+        interpolation.draw(&regs, &view_unit(0.0, [2000.0, 20.0, 1500.0]), None, true);
+        interpolation.frame_done();
+
+        // Small 3-degree turn swings Tx/Tz by >100 world units, yet world position only stepped 4 units:
+        // must interpolate smoothly with zero false jumps!
+        let turned = interpolation
+            .draw(&regs, &view_unit(3.0, [2004.0, 20.0, 1500.0]), None, true)
+            .expect("3 deg turn far from origin must interpolate");
+        interpolation.give_back(turned);
+        assert!(interpolation.frame_done().smooth());
+
+        // Reversing turn direction (-3 deg -> +2 deg) swings Tx/Tz by >150 units in the opposite sign:
+        // must STILL stay smooth!
+        let reversed = interpolation
+            .draw(&regs, &view_unit(-2.0, [2006.0, 20.0, 1502.0]), None, true)
+            .expect("reversing turn far from origin must interpolate");
+        interpolation.give_back(reversed);
+        assert!(interpolation.frame_done().smooth());
+
+        // Real camera cut (teleport 1500 units away with same orientation) must still jump.
+        assert!(
+            interpolation.draw(&regs, &view_unit(-2.0, [500.0, 20.0, 200.0]), None, true).is_none(),
+            "real world-space camera teleport must jump"
+        );
+        assert_eq!(interpolation.frame_done().jumped, 1);
+    }
+
+    #[test]
+    fn double_buffered_color_and_depth_addresses_still_match_draws() {
+        let mut interpolation = Interpolation::default();
+        let mut buf_a = registers(150);
+        buf_a[REG_FRAMEBUFFER_DIMENSIONS] = (399 << 12) | 240;
+        buf_a[REG_COLOR_BUFFER_FORMAT] = 0;
+        buf_a[REG_COLOR_BUFFER_ADDRESS] = 0x300_0000;
+        buf_a[REG_DEPTH_BUFFER_ADDRESS] = 0x306_0000;
+
+        let mut buf_b = buf_a.clone();
+        buf_b[REG_COLOR_BUFFER_ADDRESS] = 0x301_0000;
+        buf_b[REG_DEPTH_BUFFER_ADDRESS] = 0x307_0000;
+
+        interpolation.draw(&buf_a, &unit(1.0), None, true);
+        interpolation.frame_done();
+        let between = interpolation
+            .draw(&buf_b, &unit(1.4), None, true)
+            .expect("double-buffered render target swap must keep matching");
+        interpolation.give_back(between);
+        assert!(interpolation.frame_done().smooth());
     }
 }
