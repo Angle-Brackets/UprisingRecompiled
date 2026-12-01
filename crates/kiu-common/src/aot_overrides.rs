@@ -130,6 +130,8 @@ const RECOMP_DEPTH_LIMIT: u32 = 2048;
 const MAILBOX: u32 = 0x0700_0000;
 const GAME_MODE: u32 = MAILBOX + 12;
 const SPRINT_CTRL: u32 = MAILBOX + 16;
+const FREE_CAM_DX: u32 = MAILBOX + (crate::MAILBOX_FREE_CAM_DX_WORD as u32) * 4;
+const FREE_CAM_DY: u32 = MAILBOX + (crate::MAILBOX_FREE_CAM_DY_WORD as u32) * 4;
 const GAME_ON_FOOT: u32 = 1;
 const GAME_FLYING: u32 = 2;
 
@@ -368,10 +370,7 @@ def_override!(fn override_006d2abc(aot_ctx: *mut AotExecContext, orig_body: *con
             (ctx.r[0], ctx.r[1])
         };
 
-        // Keep KIU's battle camera/reticle horizontal FOV coupling (`cam_mgr + 0x2BC`,
-        // read by `f_006D2ABC` at `0x006D2B80` and `f_006D1FF0` at `0x006D24D0`) synced
-        // to the live widescreen target aspect so reticle projection & camera-pan
-        // overflow stay locked to the widened 3D horizontal FOV.
+        // Sync `cam_mgr + 0x2BC` FOV coupling before `f_006D2ABC`.
         if valid_guest_ptr(cam_mgr) {
             let ctx = &mut (*aot_ctx).ctx;
             let cur_aspect = read_f32(ctx, cam_mgr + 0x2BC);
@@ -381,109 +380,108 @@ def_override!(fn override_006d2abc(aot_ctx: *mut AotExecContext, orig_body: *con
             }
         }
 
-        // Run KIU's native `f_006D2ABC` FIRST (matching `v0.1.0`):
-        // On foot (`reticle + 0x81 != 0`), any reticle position written beyond KIU's inner
-        // box (`140..260 x 48..168`) on the previous tick is clamped back to the box edge
-        // and its exact overflow is written to `[cam_mgr + 0xD38, 0xD3C]` to smoothly turn
-        // the camera, while movements inside the box give jitter-free pointer-style aiming.
+        // Apply reticle deltas / snaps BEFORE `f_006D2ABC` runs (matching `f_006D1FF0` timing):
+        // previously we added `(dx, dy)` *after* `call_original`, leaving any downward move past
+        // `y = 168` sitting in `[reticle + 0xA8]` until the next tick. On that next tick,
+        // `f_006D14F0` (`0x006D1744`) executes `y_max = max(y_max, reticle.y)`, widening the box
+        // floor to `reticle.y` so `f_006D2ABC` saw 0 downward overflow and could never pan down.
+        // Applying `(dx, dy)` first makes `f_006D2ABC` clamp to `140..260 x 48..168` on the very
+        // same tick and feed symmetric up/down camera pan overflow into `[cam_mgr + 0xD38, 0xD3C]`.
+        if valid_heap_ptr(reticle) {
+            let ctx = &mut (*aot_ctx).ctx;
+            // Report `GAME_FLYING` for full-screen Air/Orbit modes (`0x81 == 0`) without
+            // clobbering `GAME_ON_FOOT` / `GAME_VEHICLE` when `0x81 != 0`.
+            if mem_read8(ctx, reticle + 0x81) == 0 {
+                mem_write32(ctx, MAILBOX + 12, GAME_FLYING);
+            }
+
+            if mem_read8(ctx, reticle + 0xD5) == 0 {
+                // Keep KIU's aiming reticle active/visible even while the touchscreen stylus is up.
+                let flags84 = mem_read32(ctx, reticle + 0x84);
+                mem_write32(ctx, reticle + 0x84, flags84 | 2);
+
+                let mark = mem_read32(ctx, MAILBOX);
+                if mark == MOUSE_LOOK_RECENTER
+                    || mark == MOUSE_LOOK_HOLD
+                    || mark == MOUSE_LOOK_CENTER
+                    || mark == MOUSE_RETICLE_CENTER
+                {
+                    if mark == MOUSE_RETICLE_CENTER {
+                        mem_write32(ctx, MAILBOX, MOUSE_LOOK);
+                        mem_write32(ctx, MAILBOX + 4, 0);
+                        mem_write32(ctx, MAILBOX + 8, 0);
+                    }
+                    let cx_raw = read_f32(ctx, reticle + 0xE4);
+                    let cy_base = read_f32(ctx, reticle + 0xEC);
+                    let cx = if cx_raw.is_finite() && cx_raw > 0.0 && cx_raw < 400.0 {
+                        cx_raw
+                    } else {
+                        200.0
+                    };
+                    let base_y = if cy_base.is_finite() && cy_base > 0.0 && cy_base < 240.0 {
+                        cy_base
+                    } else {
+                        120.0
+                    };
+                    let ratio = read_crosshair_ratio(ctx, cam_mgr);
+                    let cy = (base_y * (1.0 - ratio)).clamp(0.0, 240.0);
+                    mem_write32(ctx, reticle + 0xA4, cx.to_bits());
+                    mem_write32(ctx, reticle + 0xA8, cy.to_bits());
+                    mem_write32(ctx, reticle + 0x208, 0);
+                    mem_write32(ctx, reticle + 0x20C, 0);
+                } else if mark == MOUSE_AIM_RECENTER {
+                    mem_write32(ctx, MAILBOX, MOUSE_AIM);
+                    mem_write32(ctx, MAILBOX + 4, 0);
+                    mem_write32(ctx, MAILBOX + 8, 0);
+                    let cx = f32::from_bits(mem_read32(ctx, reticle + 0x2EC));
+                    let cy = f32::from_bits(mem_read32(ctx, reticle + 0x2F0));
+                    let x = if cx.is_finite() && cx > 0.0 && cx < 400.0 { cx } else { 200.0 };
+                    let y = if cy.is_finite() && cy > 0.0 && cy < 240.0 { cy } else { 120.5 };
+                    mem_write32(ctx, reticle + 0xA4, x.to_bits());
+                    mem_write32(ctx, reticle + 0xA8, y.to_bits());
+                    mem_write32(ctx, reticle + 0x208, 0);
+                    mem_write32(ctx, reticle + 0x20C, 0);
+                } else if mark == MOUSE_LOOK || mark == MOUSE_AIM || mark == MOUSE_LOOK_FREE {
+                    let dx = f32::from_bits(mem_read32(ctx, MAILBOX + 4));
+                    let dy = f32::from_bits(mem_read32(ctx, MAILBOX + 8));
+                    if dx != 0.0 || dy != 0.0 {
+                        mem_write32(ctx, MAILBOX + 4, 0);
+                        mem_write32(ctx, MAILBOX + 8, 0);
+                    }
+                    // When purely free-panning (`MLKF`) with 0 reticle delta, keep reticle as-is.
+                    if mark != MOUSE_LOOK_FREE || dx != 0.0 || dy != 0.0 {
+                        let mut x = f32::from_bits(mem_read32(ctx, reticle + 0xA4));
+                        let mut y = f32::from_bits(mem_read32(ctx, reticle + 0xA8));
+                        if !x.is_finite() {
+                            x = 200.0;
+                        }
+                        if !y.is_finite() {
+                            y = 120.5;
+                        }
+                        if dx.is_finite() && dy.is_finite() {
+                            x += dx;
+                            y += dy;
+                        }
+                        x = x.clamp(0.0, 400.0);
+                        y = y.clamp(0.0, 240.0);
+                        mem_write32(ctx, reticle + 0xA4, x.to_bits());
+                        mem_write32(ctx, reticle + 0xA8, y.to_bits());
+                    }
+                }
+            }
+        }
+
         if !call_original(aot_ctx, orig_body, 0x006D_2ABC) {
             return;
         }
 
-        if !valid_heap_ptr(reticle) {
-            return;
-        }
-
-        let ctx = &mut (*aot_ctx).ctx;
-        // Report `GAME_FLYING` for full-screen Air/Orbit modes (`0x81 == 0`) without
-        // clobbering `GAME_ON_FOOT` / `GAME_VEHICLE` when `0x81 != 0`.
-        if mem_read8(ctx, reticle + 0x81) == 0 {
-            mem_write32(ctx, MAILBOX + 12, GAME_FLYING);
-        }
-
-        if mem_read8(ctx, reticle + 0xD5) != 0 {
-            return;
-        }
-
-        // Keep KIU's aiming reticle active/visible even while the touchscreen stylus is up.
-        let flags84 = mem_read32(ctx, reticle + 0x84);
-        mem_write32(ctx, reticle + 0x84, flags84 | 2);
-
-        let mark = mem_read32(ctx, MAILBOX);
-        // Free camera pan/tilt (`RMB` hold on foot): keep the reticle right where it is and
-        // pass mouse deltas straight through to `override_007462a4` without recentering.
-        if mark == MOUSE_LOOK_FREE {
-            return;
-        }
-        // During active Z-target (`R` press/hold), behind-Pit center (`L3`), or
-        // reticle-only center (`Y`):
-        // - Snap the on-foot reticle cleanly back to KIU's exact neutral crosshair center
-        //   (`f_00575F3C`: `(200, 120 * (1 - ratio))`) so gyro/reticle re-centers cleanly
-        //   and Z-target locks land dead-center on the target.
-        // - For `MOUSE_RETICLE_CENTER` (`Y`), reset `MAILBOX` back to `MOUSE_LOOK` so
-        //   `override_007462a4` leaves the camera angle completely untouched.
-        // - For `R` / `L3`, leave `MAILBOX + 4/8` untouched so `override_007462a4` receives
-        //   right-stick flicks to switch locked targets while holding `R`.
-        if mark == MOUSE_LOOK_RECENTER
-            || mark == MOUSE_LOOK_HOLD
-            || mark == MOUSE_LOOK_CENTER
-            || mark == MOUSE_RETICLE_CENTER
-        {
-            if mark == MOUSE_RETICLE_CENTER {
-                mem_write32(ctx, MAILBOX, MOUSE_LOOK);
-                mem_write32(ctx, MAILBOX + 4, 0);
-                mem_write32(ctx, MAILBOX + 8, 0);
+        if valid_heap_ptr(reticle) {
+            let ctx = &mut (*aot_ctx).ctx;
+            if mem_read8(ctx, reticle + 0xD5) == 0 {
+                let flags84 = mem_read32(ctx, reticle + 0x84);
+                mem_write32(ctx, reticle + 0x84, flags84 | 2);
             }
-            let cx_raw = read_f32(ctx, reticle + 0xE4);
-            let cy_base = read_f32(ctx, reticle + 0xEC);
-            let cx = if cx_raw.is_finite() && cx_raw > 0.0 && cx_raw < 400.0 { cx_raw } else { 200.0 };
-            let base_y = if cy_base.is_finite() && cy_base > 0.0 && cy_base < 240.0 { cy_base } else { 120.0 };
-            let ratio = read_crosshair_ratio(ctx, cam_mgr);
-            let cy = (base_y * (1.0 - ratio)).clamp(0.0, 240.0);
-            mem_write32(ctx, reticle + 0xA4, cx.to_bits());
-            mem_write32(ctx, reticle + 0xA8, cy.to_bits());
-            mem_write32(ctx, reticle + 0x208, 0);
-            mem_write32(ctx, reticle + 0x20C, 0);
-            return;
         }
-
-        let dx = f32::from_bits(mem_read32(ctx, MAILBOX + 4));
-        let dy = f32::from_bits(mem_read32(ctx, MAILBOX + 8));
-        if dx != 0.0 || dy != 0.0 {
-            mem_write32(ctx, MAILBOX + 4, 0);
-            mem_write32(ctx, MAILBOX + 8, 0);
-        }
-
-        let mut x = f32::from_bits(mem_read32(ctx, reticle + 0xA4));
-        let mut y = f32::from_bits(mem_read32(ctx, reticle + 0xA8));
-        if !x.is_finite() {
-            x = 200.0;
-        }
-        if !y.is_finite() {
-            y = 120.5;
-        }
-
-        if mark == MOUSE_AIM_RECENTER {
-            mem_write32(ctx, MAILBOX, MOUSE_AIM);
-            let cx = f32::from_bits(mem_read32(ctx, reticle + 0x2EC));
-            let cy = f32::from_bits(mem_read32(ctx, reticle + 0x2F0));
-            x = if cx.is_finite() && cx > 0.0 && cx < 400.0 { cx } else { 200.0 };
-            y = if cy.is_finite() && cy > 0.0 && cy < 240.0 { cy } else { 120.5 };
-            mem_write32(ctx, reticle + 0x208, 0);
-            mem_write32(ctx, reticle + 0x20C, 0);
-        } else if dx.is_finite() && dy.is_finite() {
-            x += dx;
-            y += dy;
-        }
-
-        // Always clamp to the FULL top screen (`0..400 x 0..240`), NEVER to KIU's inner
-        // camera-pan box (`140..260 x 48..168`)—otherwise `f_006D2ABC` on the next tick
-        // sees zero overflow and never turns the Land camera, while trapping gyro range.
-        x = x.clamp(0.0, 400.0);
-        y = y.clamp(0.0, 240.0);
-
-        mem_write32(ctx, reticle + 0xA4, x.to_bits());
-        mem_write32(ctx, reticle + 0xA8, y.to_bits());
     }
 });
 
@@ -1052,11 +1050,29 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
 
         let mut direct_angles: Option<(f32, f32)> = None;
         let mark = mem_read32(&mut ec.ctx, MAILBOX);
+        let mut free_dx = f32::from_bits(mem_read32(&mut ec.ctx, FREE_CAM_DX));
+        let mut free_dy = f32::from_bits(mem_read32(&mut ec.ctx, FREE_CAM_DY));
+        mem_write32(&mut ec.ctx, FREE_CAM_DX, 0);
+        mem_write32(&mut ec.ctx, FREE_CAM_DY, 0);
+        if !free_dx.is_finite() {
+            free_dx = 0.0;
+        }
+        if !free_dy.is_finite() {
+            free_dy = 0.0;
+        }
+
         if mark == MOUSE_RETICLE_CENTER {
-            // `Y` centers only the on-foot reticle (`override_006d2abc`); leave camera untouched.
+            // `Y` centers only the on-foot reticle (`override_006d2abc`); leave camera untouched,
+            // except any concurrent direct free-camera pan delta (`FREE_CAM_DX/DY`).
             *zstate(&mut ec.plugin_state) = ZTargetState::default();
+            if free_dx != 0.0 || free_dy != 0.0 {
+                let s0 = vfp_s(&ec.ctx, 0);
+                let s1 = vfp_s(&ec.ctx, 1);
+                vfp_set_s(&mut ec.ctx, 0, s0 + free_dx * YAW_PER_PIXEL);
+                vfp_set_s(&mut ec.ctx, 1, s1 + free_dy * PITCH_PER_PIXEL);
+            }
         } else if mark == MOUSE_LOOK_FREE {
-            // `RMB` hold: pure direct camera pan/tilt (yaw + pitch) without centering,
+            // Direct free camera pan/tilt (yaw + pitch) without centering,
             // swinging behind Pit, Z-targeting, or firing.
             *zstate(&mut ec.plugin_state) = ZTargetState::default();
             let mut across = f32::from_bits(mem_read32(&mut ec.ctx, MAILBOX + 4));
@@ -1069,6 +1085,8 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
             if !down.is_finite() {
                 down = 0.0;
             }
+            across += free_dx;
+            down += free_dy;
             let s0 = vfp_s(&ec.ctx, 0);
             let s1 = vfp_s(&ec.ctx, 1);
             vfp_set_s(&mut ec.ctx, 0, s0 + across * YAW_PER_PIXEL);
@@ -1088,6 +1106,8 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
             if !down.is_finite() {
                 down = 0.0;
             }
+            across += free_dx;
+            down += free_dy;
 
             if !cam_ok {
                 *zstate(&mut ec.plugin_state) = ZTargetState::default();

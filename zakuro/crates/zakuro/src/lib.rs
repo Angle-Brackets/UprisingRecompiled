@@ -147,6 +147,9 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
     let data_dir = storage_paths.data_dir.clone();
 
     let mut settings = Settings::load();
+    if kiu_mode {
+        settings.language = settings.language.clamp_for_kiu_usa();
+    }
     let fresh_kiu_defaults = (linked.is_some() || kiu_mode) && (!settings::exists() || !settings.kiu_defaults_applied);
     // A dedicated port (Kid Icarus: Uprising Recompiled) boots into the flagship
     // 16:9 single-screen Auto merged layout at 1280x720; exact GPU/display quality
@@ -605,9 +608,9 @@ impl Running {
 }
 
 const KIU_WINDOW_TITLE: &str = "Kid Icarus: Uprising Recompiled";
-const KIU_ROM_HINT: &str = "Select or drag and drop a decrypted .3ds, .cci, or .cia dump onto this window. It will be copied into app data once.";
+const KIU_ROM_HINT: &str = "Select or drag and drop a decrypted .3ds, .cci, .zcci, or .cia dump onto this window. It will be copied into app data once.";
 const KIU_IMPORTED_STEM: &str = "kid_icarus_uprising";
-const KIU_ROM_EXTS: &[&str] = &["cci", "3ds", "cia", "cxi"];
+const KIU_ROM_EXTS: &[&str] = &["cci", "3ds", "zcci", "cia", "cxi", "zcxi", "zcia"];
 
 const KIU_STAGE_IMPORTING: u8 = 0;
 const KIU_STAGE_COMPILING: u8 = 1;
@@ -2196,10 +2199,15 @@ impl App {
         } else {
             (Vec::new(), None, Vec::new())
         };
+        let effective_language = if self.kiu_mode {
+            self.settings.language.clamp_for_kiu_usa()
+        } else {
+            self.settings.language
+        };
         Config {
             new3ds: self.options.new3ds,
             data_dir: self.data_dir.clone(),
-            language: self.settings.language.code(),
+            language: effective_language.code(),
             recompiled: self.options.recompiled.clone().filter(|_| !interpret).map(Into::into),
             linked: self.linked.filter(|_| !interpret),
             find_recompiled: !interpret && !self.kiu_mode,
@@ -4252,8 +4260,8 @@ impl App {
                 self.open_file_dialog(
                     PendingDialogKind::SelectKiuRom,
                     rfd::FileDialog::new()
-                        .set_title("Select Decrypted USA ROM (.3ds / .cci / .cia)")
-                        .add_filter("Nintendo 3DS ROMs (.3ds, .cci, .cia)", &["3ds", "cci", "cia", "cxi"]),
+                        .set_title("Select Decrypted USA ROM (.3ds / .cci / .zcci / .cia)")
+                        .add_filter("Nintendo 3DS ROMs (.3ds, .cci, .zcci, .cia)", &["3ds", "cci", "zcci", "cia", "cxi", "zcxi", "zcia"]),
                     DialogMode::PickFile,
                 );
             }
@@ -4261,8 +4269,8 @@ impl App {
                 self.open_file_dialog(
                     PendingDialogKind::ChangeRom,
                     rfd::FileDialog::new()
-                        .set_title("Select Decrypted USA ROM (.3ds / .cci / .cia)")
-                        .add_filter("Nintendo 3DS ROMs (.3ds, .cci, .cia)", &["3ds", "cci", "cia", "cxi"]),
+                        .set_title("Select Decrypted USA ROM (.3ds / .cci / .zcci / .cia)")
+                        .add_filter("Nintendo 3DS ROMs (.3ds, .cci, .zcci, .cia)", &["3ds", "cci", "zcci", "cia", "cxi", "zcxi", "zcia"]),
                     DialogMode::PickFile,
                 );
             }
@@ -4327,6 +4335,9 @@ impl App {
                         // (e.g. an existing portable/ folder), reload those settings immediately.
                         if settings::exists() {
                             self.settings = Settings::load();
+                            if self.kiu_mode {
+                                self.settings.language = self.settings.language.clamp_for_kiu_usa();
+                            }
                         }
                     }
                     Err(err) => {
@@ -5142,6 +5153,8 @@ impl App {
                         gyro: self.settings.pad_gyro,
                         gyro_speed: self.settings.pad_gyro_speed,
                         sprint_mode: self.settings.pad_sprint_mode,
+                        stick_camera_mode: self.settings.pad_stick_camera_mode,
+                        gyro_camera_mode: self.settings.pad_gyro_camera_mode,
                     },
                     &mut input,
                 )
@@ -5152,7 +5165,7 @@ impl App {
                 None
             };
             let kb_contrib = if self.focused && !menu_blocks_pad && game.replay.is_none() {
-                self.keyboard.take_aim_contribution(kb_sprint_dedicated)
+                self.keyboard.take_aim_contribution(kb_sprint_dedicated, self.settings.land_camera_mode)
             } else {
                 None
             };
