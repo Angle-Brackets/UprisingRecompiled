@@ -3100,6 +3100,24 @@ impl App {
                         }
                     }
                 }
+                KeyCode::KeyH
+                    if !self.menus.menu_open
+                        && !self.menus.settings_open
+                        && !self.menus.options_open
+                        && !keyboard_open
+                        && !consumed
+                        && !self.settings.keys.binds(KeyCode::KeyH)
+                        && !self.gui.as_ref().is_some_and(Gui::wants_keyboard) =>
+                {
+                    if let Some(game) = &mut self.game {
+                        if game.is_kiu && game.kiu.toggle_pause_bottom() {
+                            if let Some(backend) = &mut self.backend {
+                                backend.set_pause_state(game.kiu.effective_pause_sub());
+                            }
+                            return;
+                        }
+                    }
+                }
                 KeyCode::F9 if !keyboard_open => {
                     self.settings.layout = self.settings.layout.next();
                     self.settings.save();
@@ -5606,6 +5624,15 @@ impl App {
             _ => (None, false),
         };
         let kiu_mode = self.kiu_mode;
+        let show_pause_hide_hint = self.game.as_ref().is_some_and(|g| {
+            g.is_kiu
+                && g.kiu.layout == zakuro_gpu::ScreenLayout::Pause
+                && !g.kiu.pause_hidden
+                && g.kiu.pause_sub < 9
+        }) && !self.menus.menu_open
+            && !self.menus.settings_open
+            && !self.menus.options_open
+            && !self.settings.keys.binds(KeyCode::KeyH);
         let was_settings_view = self.menus.settings_open || self.menus.options_open;
         gui.set_active_settings_tab(
             (self.menus.options_open || (kiu_mode && self.menus.settings_open))
@@ -5626,6 +5653,25 @@ impl App {
                         });
                     });
                 ui.ctx().request_repaint();
+            }
+            if show_pause_hide_hint {
+                egui::Area::new(egui::Id::new("pause_hide_hint"))
+                    .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -10.0))
+                    .interactable(false)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgba_unmultiplied(20, 15, 12, 188))
+                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(228, 198, 114, 175)))
+                            .corner_radius(5)
+                            .inner_margin(egui::Margin::symmetric(9, 4))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new("H · Hide bottom screen")
+                                        .small()
+                                        .color(egui::Color32::from_rgb(243, 235, 221)),
+                                );
+                            });
+                    });
             }
             if !free.is_empty() && !menus.menu_open {
                 let points = ui.ctx().pixels_per_point();

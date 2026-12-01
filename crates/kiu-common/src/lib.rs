@@ -122,10 +122,14 @@ pub fn read_guest_pause_state(memory: &mut Memory) -> Option<u8> {
     Some(2)
 }
 
+/// Presenter pause sub-state value indicating the user hid the composited pause
+/// bottom screen (`H` key on PC) to inspect the unobstructed 16:9 top screen.
+pub const PAUSE_SUB_HIDDEN: u8 = 10;
+
 /// Collapses raw guest pause sub-state IDs into the presenter's distinct card modes.
 pub fn pause_sub_mode(sub: u8) -> u8 {
     match sub {
-        3 => 3,
+        10.. => PAUSE_SUB_HIDDEN,
         9 => 9,
         5..=7 => 5,
         _ => 2,
@@ -161,6 +165,9 @@ pub fn touch_on_bottom(
         }
         let wx = u * 426.66666;
         let wy = v * 240.0;
+        if pause_sub >= PAUSE_SUB_HIDDEN {
+            return None;
+        }
         if pause_sub >= 9 {
             // Remove Display photo mode: only the bottom-right `DISPLAY` tab (`bx=222..320, by=207..240`).
             let tab_x = 426.66666 - 88.0;
@@ -175,19 +182,17 @@ pub fn touch_on_bottom(
             }
             return None;
         }
-        let (src_x0, src_y0, src_w, src_h, card_w, card_h, card_y0) = if pause_sub == 3 {
-            (16.5, 18.5, 287.0, 203.0, 246.0, 174.0, (240.0 - 174.0) * 0.5)
-        } else if pause_sub >= 5 {
-            (0.0, 0.0, 320.0, 240.0, 224.0, 168.0, 10.0)
+        let (card_w, card_h, card_y0) = if pause_sub >= 5 {
+            (224.0, 168.0, 10.0)
         } else {
-            (0.0, 42.0, 320.0, 198.0, 256.0, 158.4, 50.0)
+            (256.0, 192.0, (240.0 - 192.0) * 0.5)
         };
         let card_x0 = (426.66666 - card_w) * 0.5;
         let lx = (wx - card_x0) / card_w;
         let ly = (wy - card_y0) / card_h;
         if (0.0..1.0).contains(&lx) && (0.0..1.0).contains(&ly) {
-            let bx = (src_x0 + lx * src_w).clamp(0.0, 319.0) as u16;
-            let by = (src_y0 + ly * src_h).clamp(0.0, 239.0) as u16;
+            let bx = (lx * 320.0).clamp(0.0, 319.0) as u16;
+            let by = (ly * 240.0).clamp(0.0, 239.0) as u16;
             return Some((bx, by));
         }
         return None;
@@ -479,6 +484,8 @@ pub struct KiuUiState {
     pub file_modal: bool,
     pub weapon_sub: u8,
     pub pause_sub: u8,
+    /// Whether the user hid the composited pause bottom screen (`H` key) during the current pause.
+    pub pause_hidden: bool,
     pub cauldron_cursor_x: f32,
     pub cauldron_opacity: f32,
     pub cauldron_hold: u8,
@@ -501,9 +508,29 @@ impl KiuUiState {
             file_modal: false,
             weapon_sub: 0,
             pause_sub: 0,
+            pause_hidden: false,
             cauldron_cursor_x: 0.0,
             cauldron_opacity: 0.48,
             cauldron_hold: 0,
+        }
+    }
+
+    /// Toggles visibility of the composited pause bottom screen while paused.
+    pub fn toggle_pause_bottom(&mut self) -> bool {
+        if self.layout == ScreenLayout::Pause {
+            self.pause_hidden = !self.pause_hidden;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Presenter sub-state for `ScreenLayout::Pause`, accounting for the user hide toggle (`H`).
+    pub fn effective_pause_sub(&self) -> u8 {
+        if self.pause_hidden {
+            PAUSE_SUB_HIDDEN
+        } else {
+            self.pause_sub
         }
     }
 
@@ -695,7 +722,9 @@ impl KiuUiState {
                 reset_interpolation = true;
             }
             self.pause_sub = sub;
-            pause_state = Some(sub);
+            pause_state = Some(self.effective_pause_sub());
+        } else if !on_pause_post {
+            self.pause_hidden = false;
         }
 
         let chapter_title_right = if on_chapter_post {
@@ -797,7 +826,7 @@ impl KiuUiState {
             integer,
             self.layout,
             self.weapon_sub,
-            self.pause_sub,
+            self.effective_pause_sub(),
             x,
             y,
         )
@@ -954,5 +983,31 @@ mod tests {
         // Bottom Confirm/Cancel band (`sy = 220` -> `wy = 229`) remains inside 240p and hits cleanly!
         let bottom_btn = ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 640.0, 229.0 * 3.0);
         assert_eq!(bottom_btn, Some((160, 220)));
+    }
+
+    #[test]
+    fn pause_bottom_screen_is_uncropped_and_hideable() {
+        let mut ui = KiuUiState::new();
+        ui.layout = ScreenLayout::Pause;
+        ui.pause_sub = 2;
+
+        // Top-left corner of the 256x192 card (card_x0 = 85.333, card_y0 = 24.0 at 240p -> 3x at 720p)
+        // maps cleanly into the top strip (y < 42) so Training Mode's exit arrow is fully clickable!
+        let top_left = ui.touch(1280, 720, FUSE_DECK_WIDTH, false, (85.333 + 12.0) * 3.0, (24.0 + 12.0) * 3.0);
+        let (bx, by) = top_left.expect("top-left pause strip must be clickable");
+        assert!(bx < 25 && by < 25, "expected top-left corner hit, got ({bx}, {by})");
+
+        // Bottom-right corner of the 256x192 card maps cleanly near (319, 239).
+        let bot_right = ui.touch(1280, 720, FUSE_DECK_WIDTH, false, (85.333 + 248.0) * 3.0, (24.0 + 186.0) * 3.0);
+        let (bx, by) = bot_right.expect("bottom-right pause corner must be clickable");
+        assert!(bx > 300 && by > 225, "expected bottom-right corner hit, got ({bx}, {by})");
+
+        // Pressing H hides the pause bottom screen and suppresses touch hits until shown again.
+        assert!(ui.toggle_pause_bottom());
+        assert_eq!(ui.effective_pause_sub(), PAUSE_SUB_HIDDEN);
+        assert_eq!(ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 640.0, 360.0), None);
+        assert!(ui.toggle_pause_bottom());
+        assert_eq!(ui.effective_pause_sub(), 2);
+        assert!(ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 640.0, 360.0).is_some());
     }
 }

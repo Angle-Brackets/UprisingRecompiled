@@ -1793,6 +1793,7 @@ fn controls_sections(k: &Keys) -> Vec<(&'static str, Vec<ControlRow>)> {
             row(vec![text("1"), text("2"), text("3")], "Off, air, land"),
             row(vec![text("Mouse")], "Aim in air, turn camera on land"),
             row(vec![n(k.toggle_bottom)], "Toggle classic bottom screen"),
+            row(vec![text("H")], "Hide/show bottom screen on pause"),
         ]),
         ("MENUS", vec![
             row(vec![n(k.a), n(k.b)], "A, B"),
