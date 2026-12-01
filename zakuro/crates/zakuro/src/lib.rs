@@ -1244,20 +1244,40 @@ fn apply_hardware_kiu_defaults(
             settings.frame_interpolation = true;
         }
         zakuro_gpu::GpuTier::Integrated if profile.device_local_mb >= 8192 => {
-            // Base Apple M1 / M2 (7-10 GPU cores over MoltenVK) run far smoother at
-            // 4x (960p) + 8x AF than 6x (1440p) + 16x AF; Pro/Max/Ultra & M3+ scale higher.
+            // Only scale high-RAM integrated GPUs above 3x on known high-throughput
+            // unified-memory / modern iGPUs. 32 GB Windows laptops with older Vega or
+            // Intel UHD iGPUs frequently expose >=8 GiB of shared memory as DEVICE_LOCAL
+            // via WDDM, and pushing them to 5x-6x + 16x AF makes them fillrate-bound.
             let lower = profile.name.to_ascii_lowercase();
+            let is_apple_silicon = lower.contains("apple m");
             let base_apple_m1_m2 = (lower.contains("apple m1") || lower.contains("apple m2"))
                 && !lower.contains("pro")
                 && !lower.contains("max")
                 && !lower.contains("ultra");
-            if base_apple_m1_m2 {
+            let high_end_igpu = (is_apple_silicon && !base_apple_m1_m2)
+                || lower.contains("780m")
+                || lower.contains("880m")
+                || lower.contains("890m")
+                || lower.contains("8050s")
+                || lower.contains("8060s")
+                || lower.contains("intel(r) arc")
+                || lower.contains("intel arc");
+            let mid_igpu = base_apple_m1_m2
+                || lower.contains("680m")
+                || lower.contains("760m")
+                || lower.contains("740m")
+                || lower.contains("660m");
+            if high_end_igpu {
+                settings.resolution = display_scale.clamp(3, 6);
+                settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(16));
+                settings.frame_interpolation = true;
+            } else if mid_igpu {
                 settings.resolution = display_scale.clamp(3, 4);
                 settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(8));
                 settings.frame_interpolation = true;
             } else {
-                settings.resolution = display_scale.clamp(3, 6);
-                settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(16));
+                settings.resolution = display_scale.clamp(2, 3);
+                settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(8));
                 settings.frame_interpolation = true;
             }
         }
@@ -5823,6 +5843,27 @@ mod tests {
             Some(800),
         );
         assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
+
+        // High-RAM Windows laptop with older generic Radeon Vega iGPU exposing >=8 GiB WDDM memory
+        // must stay at 3x (720p) + 8x AF instead of getting pushed to 5x-6x + 16x AF.
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 15360, max_anisotropy: 16, name: "AMD Radeon(TM) Graphics".into() },
+            Some(1080),
+            Some(1080),
+        );
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
+
+        // Modern RDNA3 iGPU (780M) with >=8 GiB unified memory scales to 5x on 1080p, 16x AF.
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "AMD Radeon 780M Graphics".into() },
+            Some(1080),
+            Some(1080),
+        );
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (5, 16, true));
 
         // Integrated GPU (e.g. Steam Deck 800p / Ryzen iGPU) -> 3x (720p), 8x AF, interp on.
         let mut s = Settings::default();
