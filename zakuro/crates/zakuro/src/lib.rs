@@ -3190,9 +3190,7 @@ impl App {
             self.pad_nav.reset_repeaters();
             if let Some(button) = pressed.into_iter().next() {
                 if let Some(index) = self.menus.rebinding_pad.take() {
-                    if let Some((_, bound)) = self.settings.pad.all_mut().into_iter().nth(index) {
-                        *bound = button;
-                    }
+                    self.settings.pad.rebind(index, button);
                     self.apply_settings();
                 }
             }

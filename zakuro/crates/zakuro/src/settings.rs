@@ -818,6 +818,39 @@ impl PadButtons {
             (PadState::ZR, self.zr),
         ]
     }
+
+    /// Rebinds action `index` (matching [`Self::all_mut`]) to `button`, resolving any
+    /// duplicate binding so another action (such as `Z-Target / Recenter (R)` or
+    /// `Recenter Reticle (Y)`) never stays stuck on the newly assigned trigger or bumper.
+    pub fn rebind(&mut self, index: usize, button: Button) {
+        let mut all = self.all_mut();
+        if index >= all.len() {
+            return;
+        }
+        let old = *all[index].1;
+        if old == button {
+            return;
+        }
+        if button != Button::Unknown {
+            // Track whether we already gave `old` to a displaced non-optional binding so
+            // we never duplicate `old` across two slots either.
+            let mut old_placed = old == Button::Unknown
+                || all.iter().enumerate().any(|(i, (_, b))| i != index && **b == old);
+            for (i, (_, bound)) in all.iter_mut().enumerate() {
+                if i == index || **bound != button {
+                    continue;
+                }
+                let is_optional = matches!(i, 12 | 13 | 14);
+                if !is_optional && !old_placed {
+                    **bound = old;
+                    old_placed = true;
+                } else {
+                    **bound = Button::Unknown;
+                }
+            }
+        }
+        *all[index].1 = button;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1481,5 +1514,25 @@ toggle_bottom = "F2"
         assert!(!loaded.invert_air_aim_x && loaded.invert_land_aim_x);
         assert!(loaded.pad_invert_air_y && !loaded.pad_invert_land_y);
         assert!(!loaded.pad_invert_air_x && loaded.pad_invert_land_x);
+    }
+
+    #[test]
+    fn pad_rebind_swaps_non_optional_and_clears_optional_duplicates() {
+        // Default: L = LB (LeftTrigger), R = RB (RightTrigger), ZL = LT, ZR = RT.
+        let mut pad = PadButtons::default();
+        // Rebinding Fire (L, index 4) to RB swaps Z-Target (R, index 5) to LB so RB no longer sticks to camera recenter.
+        pad.rebind(4, Button::RightTrigger);
+        assert_eq!(pad.l, Button::RightTrigger);
+        assert_eq!(pad.r, Button::LeftTrigger);
+
+        // Rebinding Fire (L, index 4) to RT clears optional Fire Alt (ZR, index 13) instead of leaving duplicates.
+        pad.rebind(4, Button::RightTrigger2);
+        assert_eq!(pad.l, Button::RightTrigger2);
+        assert_eq!(pad.zr, Button::Unknown);
+
+        // Rebinding unbound Fire Alt (ZR, index 13) onto R's current button clears R so R never sticks to that trigger.
+        pad.rebind(13, Button::LeftTrigger);
+        assert_eq!(pad.zr, Button::LeftTrigger);
+        assert_eq!(pad.r, Button::Unknown);
     }
 }

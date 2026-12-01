@@ -446,6 +446,11 @@ pub struct Gamepads {
     /// Edge-tracking for analog triggers so `poll()` reports trigger pulls cleanly for rebinding.
     lt_analog_held: bool,
     rt_analog_held: bool,
+    /// Live held button bitmask mirrored directly from usable `gilrs` events in `poll()`.
+    /// Ensures any button or analog trigger that registers during rebinding also registers
+    /// identically in-game, even on controllers whose `gilrs` mapping has dual digital+axis
+    /// trigger codes where `Gamepad::button_data` / `is_pressed` (`map_rev`) checks the other code.
+    gilrs_held: HidButtons,
     recenter_held: bool,
     center_held: bool,
     reticle_center_held: bool,
@@ -494,6 +499,7 @@ impl Gamepads {
             recenter_grace: 0,
             lt_analog_held: false,
             rt_analog_held: false,
+            gilrs_held: HidButtons::default(),
             recenter_held: false,
             center_held: false,
             reticle_center_held: false,
@@ -730,6 +736,7 @@ impl Gamepads {
                     EventType::ButtonPressed(button, _) if usable => {
                         if button != Button::Unknown {
                             self.active = true;
+                            self.gilrs_held.set(button, true);
                             if button == Button::LeftTrigger2 {
                                 self.lt_analog_held = true;
                             } else if button == Button::RightTrigger2 {
@@ -741,6 +748,9 @@ impl Gamepads {
                         }
                     }
                     EventType::ButtonReleased(button, _) if usable => {
+                        if button != Button::Unknown {
+                            self.gilrs_held.set(button, false);
+                        }
                         if button == Button::LeftTrigger2 {
                             self.lt_analog_held = false;
                         } else if button == Button::RightTrigger2 {
@@ -757,12 +767,14 @@ impl Gamepads {
                         };
                         if val >= TRIGGER_THRESHOLD && !*held {
                             *held = true;
+                            self.gilrs_held.set(button, true);
                             self.active = true;
                             if !pressed.contains(&button) {
                                 pressed.push(button);
                             }
                         } else if val < TRIGGER_THRESHOLD * 0.6 {
                             *held = false;
+                            self.gilrs_held.set(button, false);
                         }
                     }
                     EventType::Connected => {
@@ -773,6 +785,7 @@ impl Gamepads {
                         log::info!("controller disconnected");
                         self.lt_analog_held = false;
                         self.rt_analog_held = false;
+                        self.gilrs_held = HidButtons::default();
                     }
                     _ => {}
                 }
@@ -799,16 +812,18 @@ impl Gamepads {
                 *prev_buttons = HidButtons::default();
             }
         }
-        let any_connected = hid.is_some()
-            || xinput_active
-            || self.gilrs.as_ref().is_some_and(|g| {
-                g.gamepads()
-                    .any(|(_, pad)| Self::is_usable_gilrs_pad(pad, hid.as_ref(), xinput_active))
-            });
-        if !any_connected {
-            self.active = false;
+        let any_usable_gilrs = self.gilrs.as_ref().is_some_and(|g| {
+            g.gamepads()
+                .any(|(_, pad)| Self::is_usable_gilrs_pad(pad, hid.as_ref(), xinput_active))
+        });
+        if !any_usable_gilrs {
             self.lt_analog_held = false;
             self.rt_analog_held = false;
+            self.gilrs_held = HidButtons::default();
+        }
+        let any_connected = hid.is_some() || xinput_active || any_usable_gilrs;
+        if !any_connected {
+            self.active = false;
         }
         pressed
     }
@@ -827,6 +842,14 @@ impl Gamepads {
             return true;
         }
         let xinput_active = xinput_slots.iter().any(Option::is_some);
+        let any_usable_gilrs = self.gilrs.as_ref().is_some_and(|gilrs| {
+            gilrs
+                .gamepads()
+                .any(|(_, pad)| Self::is_usable_gilrs_pad(pad, hid.as_ref(), xinput_active))
+        });
+        if any_usable_gilrs && self.gilrs_held.contains(button) {
+            return true;
+        }
         self.gilrs.as_ref().is_some_and(|gilrs| {
             gilrs
                 .gamepads()
@@ -1043,9 +1066,22 @@ impl Gamepads {
             && aim.sprint_mode.is_dedicated()
             && self.buttons.sprint != Button::Unknown;
         let sprint_btn = self.buttons.sprint;
-        let r_now = !(sprint_owns && sprint_btn == self.buttons.r) && self.holding_gameplay(self.buttons.r);
-        let l3_now = !(sprint_owns && sprint_btn == Button::LeftThumb) && self.holding_gameplay(Button::LeftThumb);
-        let y_now = !(sprint_owns && sprint_btn == self.buttons.y) && self.holding_gameplay(self.buttons.y);
+        // If an older saved config bound a fire trigger/bumper (L / ZL / ZR) to the same
+        // physical button as R (Z-target) or Y (reticle center), fire takes priority so
+        // the trigger/bumper never gets stuck on camera recenter instead of firing.
+        let fire_owns = |btn: Button| {
+            btn != Button::Unknown
+                && (btn == self.buttons.l || btn == self.buttons.zl || btn == self.buttons.zr)
+        };
+        let r_now = !(sprint_owns && sprint_btn == self.buttons.r)
+            && !fire_owns(self.buttons.r)
+            && self.holding_gameplay(self.buttons.r);
+        let l3_now = !(sprint_owns && sprint_btn == Button::LeftThumb)
+            && !fire_owns(Button::LeftThumb)
+            && self.holding_gameplay(Button::LeftThumb);
+        let y_now = !(sprint_owns && sprint_btn == self.buttons.y)
+            && !fire_owns(self.buttons.y)
+            && self.holding_gameplay(self.buttons.y);
         input.buttons.remove(PadState::R | PadState::Y);
         if r_now && !self.recenter_held {
             self.recenter_pending = true;
@@ -1229,7 +1265,7 @@ impl Gamepads {
                     if self.suppress_until_released.contains(&bound) {
                         continue;
                     }
-                    if holding_on(pad, bound) {
+                    if holding_on(pad, bound) || self.gilrs_held.contains(bound) {
                         state.buttons.set(button, true);
                     }
                 }
@@ -1852,5 +1888,41 @@ mod tests {
         pads.xinput.slots[0] = None;
         let _ = pads.poll();
         assert!(!pads.is_active());
+    }
+
+    #[test]
+    fn fire_binding_takes_priority_over_duplicate_camera_binding() {
+        // Simulate an older saved config where both Fire (L / ZR) and Z-Target (R) or
+        // Recenter Reticle (Y) ended up on RT / RB.
+        let buttons = PadButtons {
+            l: Button::RightTrigger,
+            r: Button::RightTrigger,
+            zr: Button::RightTrigger2,
+            y: Button::RightTrigger2,
+            ..PadButtons::default()
+        };
+        let mut pads = Gamepads::new_deferred(buttons);
+        pads.use_xinput = true;
+        pads.use_hid_gamepad = false;
+
+        let mut xbtns = HidButtons::default();
+        xbtns.set(Button::RightTrigger, true);
+        xbtns.set(Button::RightTrigger2, true);
+        pads.xinput.slots[0] = Some(XInputPadState {
+            buttons: xbtns,
+            left_stick: (0.0, 0.0),
+            right_stick: (0.0, 0.0),
+        });
+        let _ = pads.poll();
+
+        let mut input = pads.apply_filtered(InputState::default(), false, false);
+        let contrib = pads
+            .take_kiu_aim_contribution(kiu_common::GAME_ON_FOOT, PadAimSettings::default(), &mut input)
+            .expect("active gamepad in battle");
+        assert!(input.buttons.contains(PadState::L), "RT/RB fire must produce PadState::L");
+        assert_eq!(
+            contrib.mark, MOUSE_LOOK,
+            "duplicate R/Y camera bindings must yield to fire instead of triggering recenter"
+        );
     }
 }
