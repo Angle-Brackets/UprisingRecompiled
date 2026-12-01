@@ -1143,7 +1143,9 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
                 z.lost_ticks = 0;
                 z.switch_cd = 0;
                 z.snap_ticks = ZTARGET_TAP_TICKS;
-            } else if !holding && zstate(&mut ec.plugin_state).active != 0 {
+            } else if (!holding || zstate(&mut ec.plugin_state).locked_entity == 0)
+                && zstate(&mut ec.plugin_state).active != 0
+            {
                 if across.abs() > ZTARGET_CANCEL_STICK_PX || down.abs() > ZTARGET_CANCEL_STICK_PX {
                     *zstate(&mut ec.plugin_state) = ZTargetState::default();
                 }
