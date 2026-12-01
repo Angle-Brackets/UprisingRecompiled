@@ -1515,7 +1515,7 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
             if kiu_mode {
-                row(ui, "Imported ROM", "Your decrypted USA Kid Icarus: Uprising ROM copied into app data.", |ui| {
+                row(ui, "Imported ROM", "Your decrypted USA or European Kid Icarus: Uprising ROM copied into app data.", |ui| {
                     ui.vertical(|ui| {
                         match &settings.rom_path {
                             Some(path) => {
@@ -1782,23 +1782,34 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                     )
                 },
             );
-            row(
-                ui,
-                "System language",
-                "In-game text and subtitles (USA ROM supports English, French, and Spanish with English voiceovers; German and Italian require the European release). Applies on next launch or Reset.",
-                |ui| {
-                    let shown = settings.language.clamp_for_kiu_usa();
-                    egui::ComboBox::from_id_salt("kiu_lang")
-                        .width(cw)
-                        .selected_text(shown.name())
-                        .show_ui(ui, |ui| {
-                            for language in Language::KIU_USA {
-                                ui.selectable_value(&mut settings.language, language, language.name());
-                            }
-                        })
-                        .response
-                },
-            );
+            let (lang_desc, supported_langs, shown_lang) = match menus.kiu_program_id {
+                Some(pid) if pid == kiu_common::KIU_USA_PROGRAM_ID => (
+                    "In-game text and subtitles (USA ROM supports English, French, and Spanish with English voiceovers; German and Italian require the European release). Applies on next launch or Reset.",
+                    Language::kiu_supported_for_program(Some(pid)),
+                    settings.language.clamp_for_kiu_program(pid),
+                ),
+                Some(pid) => (
+                    "In-game text and subtitles (European ROM supports English, French, German, Italian, and Spanish). Applies on next launch or Reset.",
+                    Language::kiu_supported_for_program(Some(pid)),
+                    settings.language.clamp_for_kiu_program(pid),
+                ),
+                None => (
+                    "In-game text and subtitles (USA ROM supports EN/FR/ES; European ROM supports EN/FR/DE/IT/ES). Applies on next launch or Reset.",
+                    Language::kiu_supported_for_program(None),
+                    settings.language.clamp_for_kiu_eur(),
+                ),
+            };
+            row(ui, "System language", lang_desc, |ui| {
+                egui::ComboBox::from_id_salt("kiu_lang")
+                    .width(cw)
+                    .selected_text(shown_lang.name())
+                    .show_ui(ui, |ui| {
+                        for &language in supported_langs {
+                            ui.selectable_value(&mut settings.language, language, language.name());
+                        }
+                    })
+                    .response
+            });
             row(ui, "Camera source", "What the virtual camera sees (useful for AR Idol Cards).", |ui| {
                 egui::ComboBox::from_id_salt("kiu_cam")
                     .width(cw)

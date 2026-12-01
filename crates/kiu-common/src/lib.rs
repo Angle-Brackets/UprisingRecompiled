@@ -1,5 +1,6 @@
-//! Shared Kid Icarus: Uprising (USA 1.0) single-screen 16:9 UI state machine,
-//! guest pause-menu inspection, and screen-to-3DS touch coordinate mapping.
+//! Shared Kid Icarus: Uprising (USA `0004000000030100` & Europe
+//! `0004000000030200`) single-screen 16:9 UI state machine, guest pause-menu
+//! inspection, and screen-to-3DS touch coordinate mapping.
 //!
 //! Used by both the Nintendo Switch frontend (`uprising_nx`) and the desktop PC
 //! frontend (`zakuro`) so all 10 merged 16:9 hubs, touch hitboxes, and battle
@@ -18,10 +19,14 @@ pub mod rom;
 pub use aot_overrides::{
     aot_compile_options, default_plugin_state, expand_land_pitch, overrides_for,
     set_expand_land_pitch, set_target_aspect, target_aspect, CONSOLE_ASPECT,
-    KIU_USA_OVERRIDE_ADDRS, WIDE_16X10_ASPECT, WIDE_16X9_ASPECT, WIDE_21X9_ASPECT,
+    KIU_EUR_OVERRIDE_ADDRS, KIU_USA_OVERRIDE_ADDRS, WIDE_16X10_ASPECT, WIDE_16X9_ASPECT,
+    WIDE_21X9_ASPECT,
 };
-pub use hints::{builtin_hints, parse_hints_text, KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH};
-pub use rom::{validate_kiu_usa_rom, RomNotice};
+pub use hints::{
+    builtin_hints, default_text_hash, is_kiu_program_id, parse_hints_text, KIU_EUR_PROGRAM_ID,
+    KIU_EUR_TEXT_HASH, KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH,
+};
+pub use rom::{validate_kiu_rom, validate_kiu_usa_rom, RomNotice};
 
 /// Logical top-screen width at 240p for `16:10` (`384.0`).
 pub const WIDE_16X10_WIDTH: f32 = 240.0 * WIDE_16X10_ASPECT;
@@ -102,7 +107,10 @@ pub const SPRINT_FLAG_CONSUMED: u32 = 1 << 3;
 pub const MAILBOX_FREE_CAM_DX_WORD: usize = 5;
 pub const MAILBOX_FREE_CAM_DY_WORD: usize = 6;
 
-/// Reads KIU (USA 1.0) in-battle PauseMenu state from guest RAM.
+/// Reads KIU in-battle PauseMenu state from guest RAM.
+///
+/// Addresses (`0x00D6_36C0`, `0x00EE_3158`, `0x00EE_31D8`) are identical across
+/// both USA (`0004000000030100`) and Europe (`0004000000030200`) releases.
 ///
 /// Returns `Some(sub)` strictly while the in-battle Pause menu is open
 /// (`InfoManager+0xC0` bit 16):

@@ -1,4 +1,5 @@
-//! 3DS save file import & export for Kid Icarus: Uprising (USA `0004000000030100`).
+//! 3DS save file import & export for Kid Icarus: Uprising (USA `0004000000030100`
+//! & Europe `0004000000030200`).
 //!
 //! Decrypted 3DS saves dumped with Checkpoint, JKSM, Citra, Azahar, or exported
 //! from Switch UprisingNX (`00.SAV`, `01.SAV`, `02.SAV`, `03.SAV`) are binary-compatible
@@ -9,7 +10,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[allow(dead_code)]
 pub const KIU_TITLE_ID_HEX: &str = "0004000000030100";
+
+/// Returns the 16-digit uppercase hex Title ID directory name for `program_id`.
+pub fn title_id_hex(program_id: u64) -> String {
+    format!("{program_id:016X}")
+}
 
 /// Exact 16-byte archive format metadata expected by Kid Icarus: Uprising
 /// (`total_size = 0x0004_0000` / 256 KiB, `directories = 1`, `files = 4`,
@@ -30,15 +37,25 @@ pub struct SaveOpReport {
     pub backup_dir: Option<PathBuf>,
 }
 
-pub fn live_save_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("user").join("savedata").join(KIU_TITLE_ID_HEX)
+pub fn live_save_dir_for(data_dir: &Path, program_id: u64) -> PathBuf {
+    data_dir.join("user").join("savedata").join(title_id_hex(program_id))
 }
 
-pub fn live_format_file(data_dir: &Path) -> PathBuf {
+pub fn live_format_file_for(data_dir: &Path, program_id: u64) -> PathBuf {
     data_dir
         .join("user")
         .join("savedata")
-        .join(format!("{KIU_TITLE_ID_HEX}.format"))
+        .join(format!("{}.format", title_id_hex(program_id)))
+}
+
+#[allow(dead_code)]
+pub fn live_save_dir(data_dir: &Path) -> PathBuf {
+    live_save_dir_for(data_dir, kiu_common::KIU_USA_PROGRAM_ID)
+}
+
+#[allow(dead_code)]
+pub fn live_format_file(data_dir: &Path) -> PathBuf {
+    live_format_file_for(data_dir, kiu_common::KIU_USA_PROGRAM_ID)
 }
 
 fn is_valid_sav_file(path: &Path) -> bool {
@@ -122,8 +139,8 @@ fn unique_stamped_dir(parent: &Path, prefix: &str) -> PathBuf {
     base
 }
 
-fn backup_live_saves(data_dir: &Path) -> Result<Option<PathBuf>, String> {
-    let live_dir = live_save_dir(data_dir);
+fn backup_live_saves_for(data_dir: &Path, program_id: u64) -> Result<Option<PathBuf>, String> {
+    let live_dir = live_save_dir_for(data_dir, program_id);
     let existing = direct_sav_files(&live_dir);
     if existing.is_empty() {
         return Ok(None);
@@ -139,16 +156,20 @@ fn backup_live_saves(data_dir: &Path) -> Result<Option<PathBuf>, String> {
         let dst = backup_dir.join(name.to_ascii_uppercase());
         fs::copy(src, &dst).map_err(|e| format!("Backup failed for {name}: {e}"))?;
     }
-    let fmt = live_format_file(data_dir);
+    let fmt = live_format_file_for(data_dir, program_id);
     if fmt.is_file() {
-        let _ = fs::copy(&fmt, backup_dir.join(format!("{KIU_TITLE_ID_HEX}.format")));
+        let _ = fs::copy(&fmt, backup_dir.join(format!("{}.format", title_id_hex(program_id))));
     }
     Ok(Some(backup_dir))
 }
 
 /// Validates and collects `.SAV` files from user-selected paths or folders
 /// WITHOUT touching the live save directory yet.
-pub fn collect_import_files(data_dir: &Path, inputs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+pub fn collect_import_files_for(
+    data_dir: &Path,
+    program_id: u64,
+    inputs: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
     let mut source_files: Vec<PathBuf> = Vec::new();
     for path in inputs {
         if path.is_dir() {
@@ -178,7 +199,7 @@ pub fn collect_import_files(data_dir: &Path, inputs: &[PathBuf]) -> Result<Vec<P
         );
     }
 
-    let live_dir = live_save_dir(data_dir);
+    let live_dir = live_save_dir_for(data_dir, program_id);
     // Avoid overwriting files onto themselves if the user picked the live save directory.
     if let (Ok(live_canon), Some(first_parent)) = (fs::canonicalize(&live_dir), source_files[0].parent()) {
         if let Ok(src_canon) = fs::canonicalize(first_parent) {
@@ -191,11 +212,20 @@ pub fn collect_import_files(data_dir: &Path, inputs: &[PathBuf]) -> Result<Vec<P
     Ok(source_files)
 }
 
+#[allow(dead_code)]
+pub fn collect_import_files(data_dir: &Path, inputs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    collect_import_files_for(data_dir, kiu_common::KIU_USA_PROGRAM_ID, inputs)
+}
+
 /// Backs up any existing live save and installs already-validated `source_files`
-/// into `<data_dir>/user/savedata/0004000000030100/`.
-pub fn install_import_files(data_dir: &Path, source_files: &[PathBuf]) -> Result<SaveOpReport, String> {
-    let live_dir = live_save_dir(data_dir);
-    let backup_dir = backup_live_saves(data_dir)?;
+/// into `<data_dir>/user/savedata/<program_id:016X>/`.
+pub fn install_import_files_for(
+    data_dir: &Path,
+    program_id: u64,
+    source_files: &[PathBuf],
+) -> Result<SaveOpReport, String> {
+    let live_dir = live_save_dir_for(data_dir, program_id);
+    let backup_dir = backup_live_saves_for(data_dir, program_id)?;
 
     fs::create_dir_all(&live_dir).map_err(|e| format!("Could not create save folder: {e}"))?;
     for old in direct_sav_files(&live_dir) {
@@ -214,7 +244,7 @@ pub fn install_import_files(data_dir: &Path, source_files: &[PathBuf]) -> Result
         imported_names.push(name);
     }
 
-    let fmt_path = live_format_file(data_dir);
+    let fmt_path = live_format_file_for(data_dir, program_id);
     if let Some(parent) = fmt_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -227,17 +257,35 @@ pub fn install_import_files(data_dir: &Path, source_files: &[PathBuf]) -> Result
     })
 }
 
+#[allow(dead_code)]
+pub fn install_import_files(data_dir: &Path, source_files: &[PathBuf]) -> Result<SaveOpReport, String> {
+    install_import_files_for(data_dir, kiu_common::KIU_USA_PROGRAM_ID, source_files)
+}
+
 /// Imports one or more `.SAV` files (or a Checkpoint / JKSM / Citra / Azahar save folder)
-/// into `<data_dir>/user/savedata/0004000000030100/`, backing up any existing live save first.
+/// into `<data_dir>/user/savedata/<program_id:016X>/`, backing up any existing live save first.
+#[cfg(test)]
+pub fn import_from_paths_for(
+    data_dir: &Path,
+    program_id: u64,
+    inputs: &[PathBuf],
+) -> Result<SaveOpReport, String> {
+    let source_files = collect_import_files_for(data_dir, program_id, inputs)?;
+    install_import_files_for(data_dir, program_id, &source_files)
+}
+
 #[cfg(test)]
 pub fn import_from_paths(data_dir: &Path, inputs: &[PathBuf]) -> Result<SaveOpReport, String> {
-    let source_files = collect_import_files(data_dir, inputs)?;
-    install_import_files(data_dir, &source_files)
+    import_from_paths_for(data_dir, kiu_common::KIU_USA_PROGRAM_ID, inputs)
 }
 
 /// Exports all live `.SAV` files into `dest_dir` (compatible with Checkpoint, Citra, Azahar, and Switch).
-pub fn export_to_dir(data_dir: &Path, dest_dir: &Path) -> Result<Vec<String>, String> {
-    let live_dir = live_save_dir(data_dir);
+pub fn export_to_dir_for(
+    data_dir: &Path,
+    program_id: u64,
+    dest_dir: &Path,
+) -> Result<Vec<String>, String> {
+    let live_dir = live_save_dir_for(data_dir, program_id);
     let live_files = direct_sav_files(&live_dir);
     if live_files.is_empty() {
         return Err("No live save files found yet — start the game once to create a save.".to_owned());
@@ -255,6 +303,11 @@ pub fn export_to_dir(data_dir: &Path, dest_dir: &Path) -> Result<Vec<String>, St
         exported.push(name);
     }
     Ok(exported)
+}
+
+#[allow(dead_code)]
+pub fn export_to_dir(data_dir: &Path, dest_dir: &Path) -> Result<Vec<String>, String> {
+    export_to_dir_for(data_dir, kiu_common::KIU_USA_PROGRAM_ID, dest_dir)
 }
 
 #[cfg(test)]
@@ -339,5 +392,36 @@ mod tests {
 
         let _ = fs::remove_dir_all(&data);
         let _ = fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn eur_title_id_uses_eu_savedata_and_format_path() {
+        let data = temp_dir("eur-data");
+        let src = temp_dir("eur-src");
+        fs::write(src.join("00.SAV"), b"eur-slot-0").unwrap();
+        fs::write(src.join("01.SAV"), b"eur-slot-1").unwrap();
+
+        let eur_pid = kiu_common::KIU_EUR_PROGRAM_ID;
+        let report = import_from_paths_for(&data, eur_pid, &[src.clone()]).unwrap();
+        assert_eq!(report.files, vec!["00.SAV", "01.SAV"]);
+
+        let eur_live = live_save_dir_for(&data, eur_pid);
+        assert!(eur_live.ends_with("0004000000030200"));
+        assert_eq!(fs::read(eur_live.join("00.SAV")).unwrap(), b"eur-slot-0");
+        assert_eq!(
+            fs::read(live_format_file_for(&data, eur_pid)).unwrap(),
+            KIU_SAVE_FORMAT_BYTES
+        );
+        // USA folder must not be touched.
+        assert!(!live_save_dir(&data).exists());
+
+        let export_dir = temp_dir("eur-export");
+        let exported = export_to_dir_for(&data, eur_pid, &export_dir).unwrap();
+        assert_eq!(exported, vec!["00.SAV", "01.SAV"]);
+        assert_eq!(fs::read(export_dir.join("01.SAV")).unwrap(), b"eur-slot-1");
+
+        let _ = fs::remove_dir_all(&data);
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&export_dir);
     }
 }

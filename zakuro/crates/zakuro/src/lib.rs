@@ -148,7 +148,7 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
 
     let mut settings = Settings::load();
     if kiu_mode {
-        settings.language = settings.language.clamp_for_kiu_usa();
+        settings.language = settings.language.clamp_for_kiu_eur();
     }
     let fresh_kiu_defaults = (linked.is_some() || kiu_mode) && (!settings::exists() || !settings.kiu_defaults_applied);
     // A dedicated port (Kid Icarus: Uprising Recompiled) boots into the flagship
@@ -545,7 +545,7 @@ struct Running {
     flying: bool,
     /// most recent non-zero `GAME_*` mode reported by KIU overrides (`0` when out of play).
     game_mode: u32,
-    /// true when running Kid Icarus: Uprising (USA), enabling the shared 16:9 single-screen UI.
+    /// true when running Kid Icarus: Uprising (USA or Europe), enabling the shared 16:9 single-screen UI.
     is_kiu: bool,
     /// shared KIU 16:9 merged-hub & pause state machine.
     kiu: kiu_common::KiuUiState,
@@ -564,7 +564,7 @@ impl Running {
         let is_kiu = system
             .title
             .as_ref()
-            .is_some_and(|title| title.program_id() == kiu_common::KIU_USA_PROGRAM_ID);
+            .is_some_and(|title| kiu_common::is_kiu_program_id(title.program_id()));
         let chapter_index = if is_kiu {
             system
                 .title
@@ -827,7 +827,7 @@ fn prepare_kiu_rom(
     rom_path: &Path,
     data_dir: Option<&Path>,
 ) -> Result<(zakuro_fs::Title, Vec<u8>, bool, u64), kiu_common::RomNotice> {
-    let mut title = kiu_common::validate_kiu_usa_rom(rom_path, KIU_ROM_HINT)?;
+    let mut title = kiu_common::validate_kiu_rom(rom_path, KIU_ROM_HINT)?;
     zakuro_core::mods::lay(&mut title, data_dir);
     let (code_bytes, modded) = zakuro_core::mods::code(&title, data_dir).map_err(|err| {
         let name = rom_path
@@ -2169,38 +2169,27 @@ impl App {
         let interpret = self.options.interpreter || !self.settings.recompiled;
         let hardware_renderer = self.options.hardware_rasterizer.unwrap_or(self.settings.hardware_rasterizer);
         let (aot_overrides, aot_plugin_state, aot_hints) = if self.kiu_mode && !interpret {
+            let pid = self.active_mod_program_id();
+            let hash = kiu_common::default_text_hash(pid);
             #[cfg(not(target_os = "horizon"))]
             let skip_overrides = zakuro_core::lockstep::is_enabled();
             #[cfg(target_os = "horizon")]
             let skip_overrides = false;
             if skip_overrides {
-                (
-                    Vec::new(),
-                    None,
-                    kiu_common::builtin_hints(
-                        kiu_common::KIU_USA_PROGRAM_ID,
-                        kiu_common::KIU_USA_TEXT_HASH,
-                    ),
-                )
+                (Vec::new(), None, kiu_common::builtin_hints(pid, hash))
             } else {
                 (
-                    kiu_common::overrides_for(
-                        kiu_common::KIU_USA_PROGRAM_ID,
-                        kiu_common::KIU_USA_TEXT_HASH,
-                    )
-                    .to_vec(),
+                    kiu_common::overrides_for(pid, hash).to_vec(),
                     Some(kiu_common::default_plugin_state()),
-                    kiu_common::builtin_hints(
-                        kiu_common::KIU_USA_PROGRAM_ID,
-                        kiu_common::KIU_USA_TEXT_HASH,
-                    ),
+                    kiu_common::builtin_hints(pid, hash),
                 )
             }
         } else {
             (Vec::new(), None, Vec::new())
         };
         let effective_language = if self.kiu_mode {
-            self.settings.language.clamp_for_kiu_usa()
+            let pid = self.active_mod_program_id();
+            self.settings.language.clamp_for_kiu_program(pid)
         } else {
             self.settings.language
         };
@@ -2699,7 +2688,8 @@ impl App {
             self.menus.save_notice = Some((true, "No data directory configured.".to_owned()));
             return;
         };
-        match saves::export_to_dir(&data_dir, dest) {
+        let program_id = self.active_mod_program_id();
+        match saves::export_to_dir_for(&data_dir, program_id, dest) {
             Ok(files) => {
                 let n = files.len();
                 let s = if n == 1 { "" } else { "s" };
@@ -2720,8 +2710,9 @@ impl App {
             self.menus.save_notice = Some((true, "No data directory configured.".to_owned()));
             return;
         };
+        let program_id = self.active_mod_program_id();
         // Validate BEFORE stopping the active game so an invalid selection never interrupts play.
-        let source_files = match saves::collect_import_files(&data_dir, inputs) {
+        let source_files = match saves::collect_import_files_for(&data_dir, program_id, inputs) {
             Ok(files) => files,
             Err(err) => {
                 log::warn!("kiu: save import validation failed: {err}");
@@ -2734,7 +2725,7 @@ impl App {
             // Stop the running game first so no save handle is held open while replacing live files.
             self.stop_active_game();
         }
-        match saves::install_import_files(&data_dir, &source_files) {
+        match saves::install_import_files_for(&data_dir, program_id, &source_files) {
             Ok(report) => {
                 let n = report.files.len();
                 let s = if n == 1 { "" } else { "s" };
@@ -2811,9 +2802,12 @@ impl App {
         let text_hash = preloaded_code
             .as_ref()
             .map(|(bytes, _)| zakuro_core::zakuro_aot::discover::Image::text_hash(&title.exheader, bytes))
-            .unwrap_or(kiu_common::KIU_USA_TEXT_HASH);
+            .unwrap_or_else(|| kiu_common::default_text_hash(program_id));
         let mut config = self.config();
         config.wireless_reboot = self.wireless_reboot.take();
+        if self.kiu_mode {
+            config.language = self.settings.language.clamp_for_kiu_program(program_id).code();
+        }
         if !self.options.interpreter && self.settings.recompiled {
             #[cfg(not(target_os = "horizon"))]
             let skip_overrides = zakuro_core::lockstep::is_enabled();
@@ -2839,6 +2833,8 @@ impl App {
             system.set_aot(aot);
         }
         self.finish_starting_game(path, system, replay, record, clock)?;
+        self.menus.kiu_program_id = Some(program_id);
+        self.refresh_mods_ui();
         if self.options.profile {
             if let Some(game) = &mut self.game {
                 game.system.enable_profiler();
@@ -4320,7 +4316,7 @@ impl App {
             }
             Action::OpenSaveFolder => {
                 if let Some(data_dir) = &self.data_dir {
-                    let dir = saves::live_save_dir(data_dir);
+                    let dir = saves::live_save_dir_for(data_dir, self.active_mod_program_id());
                     let _ = std::fs::create_dir_all(&dir);
                     show_folder(&dir);
                 }
@@ -4336,7 +4332,7 @@ impl App {
                         if settings::exists() {
                             self.settings = Settings::load();
                             if self.kiu_mode {
-                                self.settings.language = self.settings.language.clamp_for_kiu_usa();
+                                self.settings.language = self.settings.language.clamp_for_kiu_eur();
                             }
                         }
                     }
@@ -4669,7 +4665,9 @@ impl App {
         {
             return pid;
         }
-        0x0004_0000_0003_0100
+        self.menus
+            .kiu_program_id
+            .unwrap_or(kiu_common::KIU_USA_PROGRAM_ID)
     }
 
     fn refresh_mods_ui(&mut self) {

@@ -1,26 +1,43 @@
 //! Built-in indirect-branch control-flow hints (pure integer word deltas, zero
-//! ROM code) for Kid Icarus: Uprising (USA, 0004000000030100), plus optional
-//! external `.hints` text parsing.
+//! ROM code) for Kid Icarus: Uprising (USA `0004000000030100` & Europe
+//! `0004000000030200`), plus optional external `.hints` text parsing.
 
 pub const KIU_USA_PROGRAM_ID: u64 = 0x0004_0000_0003_0100;
 pub const KIU_USA_TEXT_HASH: u64 = 0xD6E0_28C6_175A_2B07;
 pub const KIU_USA_TEXT_BASE: u32 = 0x0010_0000;
 
-static KIU_USA_DELTAS: &[u8] = include_bytes!("hints_kiu_usa.bin");
+pub const KIU_EUR_PROGRAM_ID: u64 = 0x0004_0000_0003_0200;
+pub const KIU_EUR_TEXT_HASH: u64 = 0xE637_090B_0A67_D52D;
+pub const KIU_EUR_TEXT_BASE: u32 = 0x0010_0000;
 
-/// Decodes the built-in hint addresses for `(program_id, text_hash)`, if known.
-pub fn builtin_hints(program_id: u64, text_hash: u64) -> Vec<u32> {
-    if program_id != KIU_USA_PROGRAM_ID || text_hash != KIU_USA_TEXT_HASH {
-        return Vec::new();
+static KIU_USA_DELTAS: &[u8] = include_bytes!("hints_kiu_usa.bin");
+static KIU_EUR_DELTAS: &[u8] = include_bytes!("hints_kiu_eur.bin");
+
+/// Returns `true` if `program_id` is a supported Kid Icarus: Uprising release
+/// (USA `0004000000030100` or Europe `0004000000030200`).
+#[inline]
+pub const fn is_kiu_program_id(program_id: u64) -> bool {
+    matches!(program_id, KIU_USA_PROGRAM_ID | KIU_EUR_PROGRAM_ID)
+}
+
+/// Returns the default `.text` FNV-1a hash associated with `program_id`.
+#[inline]
+pub const fn default_text_hash(program_id: u64) -> u64 {
+    match program_id {
+        KIU_EUR_PROGRAM_ID => KIU_EUR_TEXT_HASH,
+        _ => KIU_USA_TEXT_HASH,
     }
-    let mut out = Vec::with_capacity(37_100);
-    let mut word = KIU_USA_TEXT_BASE / 4;
+}
+
+fn decode_word_deltas(text_base: u32, deltas: &[u8], capacity: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(capacity);
+    let mut word = text_base / 4;
     let mut i = 0;
-    while i < KIU_USA_DELTAS.len() {
+    while i < deltas.len() {
         let mut delta = 0u32;
         let mut shift = 0u32;
         loop {
-            let b = KIU_USA_DELTAS[i];
+            let b = deltas[i];
             i += 1;
             delta |= ((b & 0x7F) as u32) << shift;
             if b & 0x80 == 0 {
@@ -32,6 +49,19 @@ pub fn builtin_hints(program_id: u64, text_hash: u64) -> Vec<u32> {
         out.push(word * 4);
     }
     out
+}
+
+/// Decodes the built-in hint addresses for `(program_id, text_hash)`, if known.
+pub fn builtin_hints(program_id: u64, text_hash: u64) -> Vec<u32> {
+    match (program_id, text_hash) {
+        (KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH) => {
+            decode_word_deltas(KIU_USA_TEXT_BASE, KIU_USA_DELTAS, 37_100)
+        }
+        (KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH) => {
+            decode_word_deltas(KIU_EUR_TEXT_BASE, KIU_EUR_DELTAS, 37_100)
+        }
+        _ => Vec::new(),
+    }
 }
 
 pub fn builtin_hints_for(program_id: u64, text_hash: u64) -> Vec<u32> {
@@ -58,5 +88,26 @@ mod tests {
         assert_eq!(hints.first().copied(), Some(0x0010_004C));
         assert_eq!(hints.last().copied(), Some(0x00C9_3804));
         assert!(hints.windows(2).all(|w| w[0] < w[1] && w[0] & 3 == 0));
+    }
+
+    #[test]
+    fn decodes_kiu_eur_hints() {
+        let hints = builtin_hints(KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH);
+        assert_eq!(hints.len(), 37_004);
+        assert_eq!(hints.first().copied(), Some(0x0010_004C));
+        assert_eq!(hints.last().copied(), Some(0x00C9_3A84));
+        assert!(hints
+            .iter()
+            .all(|&a| a >= KIU_EUR_TEXT_BASE && a < 0x00C9_5370));
+        assert!(hints.windows(2).all(|w| w[0] < w[1] && w[0] & 3 == 0));
+    }
+
+    #[test]
+    fn region_helpers_identify_usa_and_eur() {
+        assert!(is_kiu_program_id(KIU_USA_PROGRAM_ID));
+        assert!(is_kiu_program_id(KIU_EUR_PROGRAM_ID));
+        assert!(!is_kiu_program_id(0x0004_0000_0003_0000));
+        assert_eq!(default_text_hash(KIU_USA_PROGRAM_ID), KIU_USA_TEXT_HASH);
+        assert_eq!(default_text_hash(KIU_EUR_PROGRAM_ID), KIU_EUR_TEXT_HASH);
     }
 }
