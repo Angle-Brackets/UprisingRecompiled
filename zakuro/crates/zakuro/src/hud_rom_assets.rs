@@ -1,12 +1,101 @@
-//! Deterministic, copyright-safe runtime ROM icon composer for Kid Icarus: Uprising.
-#![allow(dead_code)]
+//! Deterministic, copyright-safe runtime extractor for official Kid Icarus: Uprising
+//! HUD & dialogue portrait preview sprites from the user's own loaded ROM.
+//!
+//! No game artwork is ever committed to this repository. Instead, when the user
+//! provides their own decrypted Kid Icarus: Uprising ROM (`.cci`/`.3ds`/`.cia`/`.cxi`),
+//! [`ensure_official_hud_preview_assets`] opens its RomFS via `zakuro_fs`, decompresses
+//! the standard CTR LZ11 / `darc` / `CGFX` (`TXOB`) UI containers, decodes the PICA200
+//! textures via `zakuro_gpu::texture::decode_texture`, composites the canonical battle
+//! HUD elements into crisp transparent RGBA8 PNGs under `<cache_dir>/`, and writes a
+//! versioned stamp (`rom_extracted_v1.stamp`) so subsequent launches return in `<1 ms`.
 
 use std::collections::VecDeque;
+use std::path::Path;
+
 use zakuro_fs::{RomFs, RomImage, Title};
 use zakuro_gpu::texture::{decode_texture, TextureFormat};
 
+use crate::hud_preview::PreviewAssetKind;
+
+/// Versioned stamp written once all official ROM HUD preview sprites are cached.
+pub const STAMP_FILENAME: &str = "rom_extracted_v2.stamp";
+const STAMP_CONTENTS: &str = "kiu-official-hud-preview-v2\n";
+
 /// Safety cap on LZ11 decompression output (32 MiB).
 const MAX_LZ11_OUTPUT: usize = 32 * 1024 * 1024;
+
+/// Ensures that the canonical official Kid Icarus: Uprising HUD & portrait preview
+/// PNGs exist under `cache_dir`, extracting them deterministically from `rom_path`
+/// only when the versioned stamp or any expected PNG is missing.
+///
+/// Returns the number of official HUD preview sprites present/extracted (`0..=9`).
+pub fn ensure_official_hud_preview_assets(rom_path: &Path, cache_dir: &Path) -> Result<usize, String> {
+    if is_cache_populated(cache_dir) {
+        return Ok(PreviewAssetKind::COUNT);
+    }
+
+    let started = std::time::Instant::now();
+    let title = Title::load(rom_path)
+        .map_err(|err| format!("failed to open ROM {}: {err}", rom_path.display()))?;
+    let romfs = title
+        .romfs
+        .as_ref()
+        .ok_or_else(|| format!("ROM {} has no RomFS", rom_path.display()))?;
+    let image = title.image();
+
+    let count = extract_from_romfs(image, romfs, cache_dir)?;
+    if count == PreviewAssetKind::COUNT {
+        write_stamp_atomic(cache_dir)?;
+    }
+
+    log::info!(
+        "hud_rom_assets: prepared {count}/{} official KIU HUD preview sprites in {:.0} ms ({})",
+        PreviewAssetKind::COUNT,
+        started.elapsed().as_secs_f64() * 1000.0,
+        cache_dir.display(),
+    );
+    Ok(count)
+}
+
+/// Fast `<1 ms` check for whether the versioned stamp and all 9 expected PNGs exist.
+pub fn is_cache_populated(cache_dir: &Path) -> bool {
+    let stamp = cache_dir.join(STAMP_FILENAME);
+    if !stamp.is_file() {
+        return false;
+    }
+    PreviewAssetKind::ALL
+        .iter()
+        .all(|kind| cache_dir.join(kind.filename()).is_file())
+}
+
+fn write_stamp_atomic(cache_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
+    let final_path = cache_dir.join(STAMP_FILENAME);
+    let tmp_path = cache_dir.join(format!("{STAMP_FILENAME}.tmp"));
+    std::fs::write(&tmp_path, STAMP_CONTENTS).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        e.to_string()
+    })
+}
+
+fn save_canvas_atomic(cache_dir: &Path, kind: PreviewAssetKind, canvas: &RgbaCanvas) -> Result<(), String> {
+    std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
+    let img = image::RgbaImage::from_raw(canvas.width, canvas.height, canvas.pixels.clone())
+        .ok_or_else(|| format!("invalid RGBA buffer for {:?}", kind))?;
+    let final_path = cache_dir.join(kind.filename());
+    let tmp_path = cache_dir.join(format!("{}.png.tmp", kind.file_stem()));
+    img.save_with_format(&tmp_path, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        e.to_string()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// RomFS region detection & reading
+// ---------------------------------------------------------------------------
 
 fn detect_region_prefix(romfs: &RomFs) -> Option<String> {
     for candidate in ["us", "eu_en", "eu", "jp", "us_en"] {
@@ -62,6 +151,88 @@ fn load_romfs_archive(image: &RomImage, romfs: &RomFs, path: &str) -> Result<Vec
 // ---------------------------------------------------------------------------
 // Core extraction pipeline
 // ---------------------------------------------------------------------------
+
+fn extract_from_romfs(image: &RomImage, romfs: &RomFs, cache_dir: &Path) -> Result<usize, String> {
+    let region = detect_region_prefix(romfs)
+        .ok_or_else(|| "could not locate Kid Icarus: Uprising info/common.zrc in RomFS".to_owned())?;
+
+    // 1. Common Battle HUD archive (`<region>/info/common.zrc` -> `info/00.bcres`).
+    let common_path = format!("{region}/info/common.zrc");
+    let common_arc = load_romfs_archive(image, romfs, &common_path)?;
+    let common_bcres = darc_find_entry(&common_arc, "info/00.bcres")
+        .ok_or_else(|| format!("missing info/00.bcres inside {common_path}"))?;
+
+    let gc_00 = cgfx_decode_texture(common_bcres, "gc_00")?;
+    let gm_00 = cgfx_decode_texture(common_bcres, "gm_00")?;
+    let gm_01 = cgfx_decode_texture(common_bcres, "gm_01")?;
+    let gm_02 = cgfx_decode_texture(common_bcres, "gm_02")?;
+    let mr = cgfx_decode_texture(common_bcres, "mr")?;
+    let ie_00 = cgfx_decode_texture(common_bcres, "ie_00")?;
+    let tgt = cgfx_decode_texture(common_bcres, "tgt").ok();
+
+    // 2. Chapter 1 Dialogue Portraits (`<region>/info/a010.zrc` -> `info/00.bcres`).
+    let a010_path = format!("{region}/info/a010.zrc");
+    let a010_arc = load_romfs_archive(image, romfs, &a010_path)?;
+    let a010_bcres = darc_find_entry(&a010_arc, "info/00.bcres")
+        .ok_or_else(|| format!("missing info/00.bcres inside {a010_path}"))?;
+
+    let pit_raw = cgfx_decode_texture(a010_bcres, "FB_000")
+        .or_else(|_| cgfx_decode_texture(a010_bcres, "FB_001"))
+        .or_else(|_| cgfx_decode_texture(a010_bcres, "FB_004"))?;
+    let palutena_raw = cgfx_decode_texture(a010_bcres, "FB_030")
+        .or_else(|_| cgfx_decode_texture(a010_bcres, "FB_031"))
+        .or_else(|_| cgfx_decode_texture(a010_bcres, "FB_033"))?;
+
+    // 3. Official First Blade artwork (`<region>/menu/wpn/001.bctex`, optional fallback to `tgt`).
+    let wpn_path = format!("{region}/menu/wpn/001.bctex");
+    let first_blade = read_romfs_file(image, romfs, &wpn_path)
+        .ok()
+        .and_then(|bytes| cgfx_decode_first_texture(&bytes).ok());
+
+    // 4. Official Chapter 1 Angel Land skybox & clouds (`<region>/stage/a0101.zrc`, optional).
+    let sky_textures = load_chapter1_sky(image, romfs, &region);
+
+    let mut written = 0usize;
+
+    // Build and save all 9 canonical official HUD preview assets.
+    let portrait_left = build_portrait_sprite(&pit_raw, true, true);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::PortraitLeft, &portrait_left)?;
+    written += 1;
+
+    let portrait_right = build_portrait_sprite(&palutena_raw, true, false);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::PortraitRight, &portrait_right)?;
+    written += 1;
+
+    let health = build_health_sprite(&gc_00, &gm_00, &gm_02);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::Health, &health)?;
+    written += 1;
+
+    let score = build_score_sprite(&gm_00);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::Score, &score)?;
+    written += 1;
+
+    let counters = build_counters_sprite(&gc_00, &gm_00, &gm_01);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::Counters, &counters)?;
+    written += 1;
+
+    let powers = build_powers_sprite(&mr, &gc_00, &gm_01);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::Powers, &powers)?;
+    written += 1;
+
+    let buffs = build_buffs_sprite(&ie_00);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::Buffs, &buffs)?;
+    written += 1;
+
+    let item_card = build_item_card_sprite(first_blade.as_ref(), tgt.as_ref(), &gm_00, &gm_01, &gm_02);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::ItemCard, &item_card)?;
+    written += 1;
+
+    let backdrop = build_backdrop_sprite(sky_textures.as_ref(), &gc_00);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::Backdrop, &backdrop)?;
+    written += 1;
+
+    Ok(written)
+}
 
 struct SkyTextures {
     sky_bg: RgbaCanvas,
@@ -254,67 +425,58 @@ fn clean_portrait_alpha(src: &RgbaCanvas) -> RgbaCanvas {
     out
 }
 
-/// Official Pit Wing Health Bar (`240x48`, matches `layout.health` `[0, 0, 198, 40]`).
-fn build_health_sprite(gc_00: &RgbaCanvas, gm_00: &RgbaCanvas, gm_02: &RgbaCanvas) -> RgbaCanvas {
-    let mut canvas = RgbaCanvas::new(240, 48);
+/// Official Pit Wing Health Bar (`292x60`, matches sleek in-game laurel-leaf winged HP bar).
+fn build_health_sprite(gc_00: &RgbaCanvas, gm_00: &RgbaCanvas, _gm_02: &RgbaCanvas) -> RgbaCanvas {
+    let mut canvas = RgbaCanvas::new(292, 60);
 
-    // 1. Official dark filigree wing health frame from `gm_00 (96, 8, 86, 23)`.
-    let frame_raw = gm_00.crop(96, 8, 86, 23);
-    let frame_scaled = frame_raw.resize_bilinear(214, 42);
-    canvas.composite_over(&frame_scaled, 22, 3, [255, 255, 255, 248]);
+    // 1. Official Pit laurel-leaf spearhead health frame from `gm_00 (6, 7, 80, 24)`.
+    let frame_raw = gm_00.crop(6, 7, 80, 24);
+    let frame_scaled = frame_raw.resize_bilinear(252, 54);
+    canvas.composite_over(&frame_scaled, 34, 3, [46, 50, 58, 242]);
 
-    // 2. Official interior bar mask from `gm_00 (2, 146, 90, 32)` tinted dark backing
-    //    for the empty ~15% tail, plus bright Pit emerald-green health gradient for ~85%.
-    let mask = gm_00.crop(4, 152, 86, 20).resize_bilinear(180, 18);
-    // Dark recessed track across full bar.
-    canvas.composite_over(&mask, 42, 15, [22, 32, 26, 210]);
+    // 2. Slim tapered spearhead channel aligned dead-center inside `gm_00`'s body (`y = 26..39`),
+    //    matching Kid Icarus: Uprising's real pointed-tip HP bar proportions.
+    let bar_x0 = 60i32;
+    let bar_y0 = 26i32;
+    let bar_w = 194i32;
+    let bar_h = 13i32;
+    let tip_len = 11i32;
+    let half_h = bar_h as f32 * 0.5;
+    let fill_end_x = (bar_w as f32 * 0.84).round() as i32;
 
-    // Luminous emerald-green KIU health fill across 86% of the mask width with a soft tapered right cap.
-    let fill_w = 156u32;
-    let mut fill = RgbaCanvas::new(fill_w, mask.height);
-    for y in 0..mask.height {
-        let ty = y as f32 / (mask.height.saturating_sub(1).max(1)) as f32;
-        // Bright highlight on top ridge -> vibrant emerald mid -> deep forest bottom.
-        let (r, g, b) = if ty < 0.45 {
-            let k = ty / 0.45;
-            (
-                lerp_u8(162, 54, k),
-                lerp_u8(255, 228, k),
-                lerp_u8(122, 68, k),
-            )
+    let mut bar = RgbaCanvas::new(bar_w as u32, bar_h as u32);
+    for dy in 0..bar_h {
+        let cy = (dy as f32 + 0.5 - half_h).abs() / half_h;
+        let max_dx = bar_w - (cy * tip_len as f32).round() as i32;
+        let ty = dy as f32 / (bar_h - 1).max(1) as f32;
+        // Smooth, clean KIU emerald-green glossy fill gradient (no polka-dot status pattern).
+        let (fr, fg, fb) = if ty < 0.42 {
+            let k = ty / 0.42;
+            (lerp_u8(152, 52, k), lerp_u8(252, 224, k), lerp_u8(118, 74, k))
         } else {
-            let k = (ty - 0.45) / 0.55;
-            (
-                lerp_u8(54, 18, k),
-                lerp_u8(228, 154, k),
-                lerp_u8(68, 36, k),
-            )
+            let k = (ty - 0.42) / 0.58;
+            (lerp_u8(52, 20, k), lerp_u8(224, 158, k), lerp_u8(74, 46, k))
         };
-        for x in 0..fill_w {
-            let m = mask.pixel(x, y);
-            // Smooth bevelled right cap over final 4 px so the fill doesn't look hard-sliced.
-            let right_taper = if x + 4 >= fill_w {
-                ((fill_w - x) as f32 / 4.0).clamp(0.0, 1.0)
+        for dx in 0..max_dx {
+            let on_outer_border = dy == 0 || dy == bar_h - 1 || dx + 2 >= max_dx;
+            let color = if on_outer_border {
+                // Crisp subtle dark-silver rim framing the tapered channel.
+                [176, 184, 192, 220]
+            } else if dx < fill_end_x {
+                [fr, fg, fb, 255]
             } else {
-                1.0
+                // Smooth recessed dark track for the empty tail.
+                [50, 56, 64, 228]
             };
-            let a = (((m[0] as u32 * m[3] as u32) as f32 / 255.0) * right_taper)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            fill.set_pixel(x, y, [r, g, b, a]);
+            bar.set_pixel(dx as u32, dy as u32, color);
         }
     }
-    canvas.composite_over(&fill, 42, 15, [255, 255, 255, 255]);
+    canvas.composite_over(&bar, bar_x0, bar_y0, [255, 255, 255, 255]);
 
-    // 3. Subtle official segmented ticks overlay from `gm_02 (1, 130, 149, 24)` along top.
-    let segs = gm_02.crop(1, 130, 149, 24).resize_bilinear(154, 12);
-    canvas.composite_over(&segs, 44, 17, [230, 255, 220, 72]);
-
-    // 4. Official White Angel Wing emblem from `gc_00 (2, 4, 29, 21)` crowning the left side.
-    let wing = gc_00.crop(2, 4, 29, 21).resize_bilinear(48, 35);
-    // Soft dark drop shadow behind the wing so it pops cleanly over bright Angel Land sky.
-    canvas.composite_over(&wing, 4, 9, [16, 22, 34, 170]);
-    canvas.composite_over(&wing, 2, 7, [255, 255, 255, 255]);
+    // 3. Official White Angel Wing emblem from `gc_00 (2, 4, 32, 21)` crowning the left side.
+    let wing = gc_00.crop(2, 4, 32, 21).resize_bilinear(66, 44);
+    canvas.composite_over(&wing, 4, 12, [18, 24, 36, 175]);
+    canvas.composite_over(&wing, 2, 10, [255, 255, 255, 255]);
 
     canvas
 }
@@ -348,17 +510,17 @@ fn build_counters_sprite(gc_00: &RgbaCanvas, gm_00: &RgbaCanvas, gm_01: &RgbaCan
     canvas.composite_over(&pill, 3, 2, [255, 255, 255, 236]);
     canvas.composite_over(&pill, 3, 30, [255, 255, 255, 236]);
 
-    // Row 1: Official Fiend's Cauldron icon (`gc_00 (78, 64, 21, 29)`) with subtle lavender glow + `5.0`.
-    let cauldron = gc_00.crop(78, 64, 21, 29).resize_bilinear(18, 24);
+    // Row 1: Official Fiend's Cauldron icon (`gc_00 (79, 73, 20, 21)`, strictly below row-3 bar strips) + `5.0`.
+    let cauldron = gc_00.crop(79, 73, 20, 21).resize_bilinear(20, 21);
     canvas.fill_rounded_rect(10, 4, 22, 22, 11, [168, 118, 255, 92]);
-    canvas.composite_over(&cauldron, 12, 3, [255, 240, 255, 255]);
+    canvas.composite_over(&cauldron, 11, 4, [255, 240, 255, 255]);
     let intensity_digits = render_gm00_bold_digits(gm_00, "5.0", [255, 226, 118, 255]);
     let intensity_scaled = intensity_digits.resize_bilinear(46, 19);
     canvas.composite_over(&intensity_scaled, 78, 6, [255, 255, 255, 255]);
 
-    // Row 2: Official Red Heart icon (`gc_00 (210, 32, 21, 22)`) + `1250` in crisp white bold digits.
-    let heart = gc_00.crop(210, 32, 21, 22).resize_bilinear(20, 21);
-    canvas.composite_over(&heart, 11, 33, [255, 255, 255, 255]);
+    // Row 2: Official Red Heart icon (`gc_00 (215, 33, 17, 19)`, strictly clear of blue droplets) + `1250`.
+    let heart = gc_00.crop(215, 33, 17, 19).resize_bilinear(19, 20);
+    canvas.composite_over(&heart, 12, 33, [255, 255, 255, 255]);
     let hearts_digits = render_gm00_bold_digits(gm_00, "1250", [255, 252, 242, 255]);
     let hearts_scaled = hearts_digits.resize_bilinear(68, 19);
     canvas.composite_over(&hearts_scaled, 56, 34, [255, 255, 255, 255]);
@@ -374,11 +536,11 @@ fn build_powers_sprite(mr: &RgbaCanvas, gc_00: &RgbaCanvas, gm_01: &RgbaCanvas) 
     let bar = gm_01.crop(14, 179, 102, 33).resize_bilinear(194, 42);
     canvas.composite_over(&bar, 2, 3, [255, 255, 255, 236]);
 
-    // 2. Official left & right gold selector arrows from `gc_00 (40, 90, 14, 21)` and `(54, 90, 14, 21)`.
-    let arrow_l = gc_00.crop(40, 90, 14, 21).resize_bilinear(12, 18);
-    let arrow_r = gc_00.crop(54, 90, 14, 21).resize_bilinear(12, 18);
-    canvas.composite_over(&arrow_l, 5, 15, [255, 255, 255, 245]);
-    canvas.composite_over(&arrow_r, 181, 15, [255, 255, 255, 245]);
+    // 2. Official left & right gold selector arrows from `gc_00 (44, 95, 11, 15)` and `(57, 95, 11, 15)`.
+    let arrow_l = gc_00.crop(44, 95, 11, 15).resize_bilinear(11, 15);
+    let arrow_r = gc_00.crop(57, 95, 11, 15).resize_bilinear(11, 15);
+    canvas.composite_over(&arrow_l, 6, 16, [255, 255, 255, 245]);
+    canvas.composite_over(&arrow_r, 181, 16, [255, 255, 255, 245]);
 
     // 3. Four iconic official 32x32 battle power tiles from `mr`:
     //    Aries Armor (0,0), Auto Reticle (64,0) [selected], Health Recovery (160,0), Mega Laser (0,64).
@@ -1464,10 +1626,31 @@ mod tests {
     }
 
     #[test]
+    fn stamp_cache_check_short_circuits_when_all_assets_exist() {
+        let dir = temp_dir("stamp_fast_path");
+        assert!(!is_cache_populated(&dir));
+
+        for kind in PreviewAssetKind::ALL {
+            std::fs::write(dir.join(kind.filename()), b"stub").unwrap();
+        }
+        assert!(!is_cache_populated(&dir), "missing stamp must require extraction");
+
+        write_stamp_atomic(&dir).unwrap();
+        assert!(is_cache_populated(&dir));
+
+        // Even with a non-existent ROM path, populated cache short-circuits in <1 ms!
+        let fake_rom = dir.join("does_not_exist.cci");
+        let count = ensure_official_hud_preview_assets(&fake_rom, &dir).unwrap();
+        assert_eq!(count, PreviewAssetKind::COUNT);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[ignore = "requires local KIU ROM to verify runtime 256x256 ROM icon composition"]
     fn compose_kiu_rom_icon_from_real_rom() {
         let rom_path = std::env::var("KIU_VERIFY_ROM").expect("set KIU_VERIFY_ROM");
-        let title = Title::load(std::path::Path::new(&rom_path)).expect("load KIU ROM");
+        let title = Title::load(Path::new(&rom_path)).expect("load KIU ROM");
         let started = std::time::Instant::now();
         let (rgba, w, h) = compose_kiu_rom_icon_from_title(&title).expect("compose KIU ROM icon");
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;

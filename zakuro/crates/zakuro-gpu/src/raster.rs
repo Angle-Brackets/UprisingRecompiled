@@ -1525,6 +1525,10 @@ pub(crate) struct Portraits {
     /// the last battle display draws flushed, reused if a subtitle flush
     /// follows an end-of-frame transfer flush before the bottom screen runs.
     last_hud: Vec<PortraitDraw>,
+    /// passive one-shot HUD preview capture draws collected during the current
+    /// frame (populated ONLY when the corresponding bit is set in
+    /// `hud_preview_capture_mask()`), indexed by `HudPreviewKind as usize`.
+    preview_captures: [Vec<PortraitDraw>; 9],
     /// the selected land-battle power's name when shown centered at the bottom
     /// of the top screen (`PowerLabelMode::Bottom`), drawn with subtitle shadow.
     power_label: Vec<PortraitDraw>,
@@ -1532,6 +1536,9 @@ pub(crate) struct Portraits {
     /// vertical bottom-screen bounds (`[low_x, high_x]` in buffer x) of the
     /// active speech bubble above the power bar on this frame, if drawn.
     power_bubble_x: Option<[f32; 2]>,
+    /// bottom-screen bounds (`[left, upper, right, lower]`, y-down) of the
+    /// active item/weapon/power pickup toast card backing drawn on this frame.
+    item_card_box: Option<[f32; 4]>,
     /// the dialogue box's text the bottom screen drew this frame, for the
     /// top screen when the title draws no subtitles there itself (How to
     /// Play), and the last of it, as with the battle display.
@@ -5367,27 +5374,58 @@ fn mirror_portrait(registers: &[u32], resources: &mut Resources, vertices: Verti
     // use the normal full-width left/right corners even if subtitles come from the
     // bottom screen (the default on a fresh save file).
     let tutorial_mode = resources.portraits.tutorial_dialogue_hold > 0 && !resources.portraits.active_battle;
-    let scale = if tutorial_mode { TUT_SCALE } else { SCALE };
+    let cfg = hud_config();
+    let right = (low[1] + high[1]) / 2.0 < 160.0;
+    let preview_kind = if right {
+        HudPreviewKind::PortraitRight
+    } else {
+        HudPreviewKind::PortraitLeft
+    };
+    let want_capture = (hud_preview_capture_mask() & preview_kind.bit()) != 0;
+    let visible = cfg.show_portraits || tutorial_mode;
+    if !visible && !want_capture {
+        return;
+    }
+    let scale = if tutorial_mode {
+        TUT_SCALE
+    } else {
+        SCALE * cfg.portrait_scale.clamp(crate::hud::PORTRAIT_SCALE_MIN, crate::hud::PORTRAIT_SCALE_MAX)
+    };
     let scale_x = crate::widescreen_scale_x();
     let scale_h = scale * scale_x;
-    let right = (low[1] + high[1]) / 2.0 < 160.0;
     let x = -low[0] * scale;
     let y = match (tutorial_mode, right) {
         (true, true) => 400.0 - 245.0 * scale_x - low[1] * scale_h,
         (false, true) => MARGIN * scale_x - low[1] * scale_h,
         (_, false) => 400.0 - MARGIN * scale_x - high[1] * scale_h,
     };
-    let mut registers = onto_top_xy(registers, top, scale, scale_h, x, y);
-    registers[TEXTURE_UNIT_BASES[0] + 2] |= 0x6;
-    if registers[0x0CA] == 0x0002_0001 && registers[0x0D2] == 0x0009_0001 {
+    let mut top_registers = onto_top_xy(registers, top, scale, scale_h, x, y);
+    top_registers[TEXTURE_UNIT_BASES[0] + 2] |= 0x6;
+    if top_registers[0x0CA] == 0x0002_0001 && top_registers[0x0D2] == 0x0009_0001 {
         // clean_portrait_texels decodes the Etc1 portrait's alpha into A and
         // unpremultiplies its dark border, so stage 2 modulates by tex0.a.
-        registers[0x0D0] = (registers[0x0D0] & 0xFFFF) | 0x0F03_0000;
-        registers[0x0D2] = (registers[0x0D2] & 0xFFFF) | 0x0001_0000;
+        top_registers[0x0D0] = (top_registers[0x0D0] & 0xFFFF) | 0x0F03_0000;
+        top_registers[0x0D2] = (top_registers[0x0D2] & 0xFFFF) | 0x0001_0000;
     }
     // the title's pictures stop at the bottom screen's top edge, some cut
     // there, Medusa's snakes; on the top screen that edge fades out
     let mut vertices = faded_top(registers[REG_PRIMITIVE_CONFIG] >> 8 & 3, &vertices);
+    if want_capture {
+        let mut cap_regs = registers.to_vec();
+        cap_regs[TEXTURE_UNIT_BASES[0] + 2] |= 0x6;
+        if cap_regs[0x0CA] == 0x0002_0001 && cap_regs[0x0D2] == 0x0009_0001 {
+            cap_regs[0x0D0] = (cap_regs[0x0D0] & 0xFFFF) | 0x0F03_0000;
+            cap_regs[0x0D2] = (cap_regs[0x0D2] & 0xFFFF) | 0x0001_0000;
+        }
+        cap_regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
+        resources.portraits.preview_captures[preview_kind as usize].push(PortraitDraw {
+            registers: cap_regs,
+            vertices: vertices.clone(),
+        });
+    }
+    if !visible {
+        return;
+    }
     if tutorial_mode && right && low[1] <= 4.0 {
         const WING_FADE: f32 = 20.0;
         let cut_y = low[1] + WING_FADE;
@@ -5397,8 +5435,8 @@ fn mirror_portrait(registers: &[u32], resources: &mut Resources, vertices: Verti
             vertex.color[3] *= ((col - low[1]) / WING_FADE).clamp(0.0, 1.0);
         }
     }
-    registers[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
-    resources.portraits.sides[!right as usize].incoming.push(PortraitDraw { registers, vertices });
+    top_registers[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
+    resources.portraits.sides[!right as usize].incoming.push(PortraitDraw { registers: top_registers, vertices });
 }
 
 /// how many of the bottom screen's rows below its top edge a portrait fades
@@ -5494,6 +5532,17 @@ enum HudKind {
     Powers,
 }
 
+impl HudKind {
+    const fn preview_kind(self) -> HudPreviewKind {
+        match self {
+            Self::Counters => HudPreviewKind::Counters,
+            Self::ItemCard => HudPreviewKind::ItemCard,
+            Self::Buffs => HudPreviewKind::Buffs,
+            Self::Powers => HudPreviewKind::Powers,
+        }
+    }
+}
+
 /// Kid Icarus Uprising's persistent battle display islands: the counters
 /// (intensity, monsters defeated, hearts) beside SCORE on the top bar, and the
 /// powers (air-battle orbs, land-battle power selector bar & callout) below
@@ -5505,12 +5554,22 @@ const ISLANDS: [Island; 2] = [
     Island { from: [0.0, 135.0, 215.0, 240.0], to: [8.0, 24.0], scale: 0.46 },
 ];
 
-/// Land-battle item collection toast card (9-slice La4 backing, 64x64 item icon,
-/// crimson title + black description), placed compactly along the mid-right edge
-/// well clear of SCORE above and character portraits/subtitles below.
+/// Land-battle item collection toast card (9-slice La4 backing, item/weapon/power
+/// icon, crimson title + black description), placed compactly along the mid-right
+/// edge well clear of SCORE above and character portraits/subtitles below.
 const ITEM_CARD_ISLAND: Island = Island {
     from: [23.0, 106.0, 301.0, 203.0],
     to: [269.0, 74.0],
+    scale: 0.44,
+};
+
+/// Compact icon-only item/weapon/power pickup island (`item_card_condensed == true`).
+/// Tightly frames the left-side pickup icon box (`[32..104, 117..189]`, 72x72 centered
+/// at `(68, 153)`) and docks right-aligned beneath SCORE & active Buffs, clear of
+/// SCORE above and character portraits below.
+const ITEM_CARD_CONDENSED_ISLAND: Island = Island {
+    from: [32.0, 117.0, 104.0, 189.0],
+    to: [360.0, 64.0],
     scale: 0.44,
 };
 
@@ -5522,40 +5581,140 @@ const BUFFS_ISLAND: Island = Island {
     scale: 0.50,
 };
 
-/// Where the selected land-battle power's name is displayed on the top screen.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PowerLabelMode {
-    /// Centered near the bottom of the top screen in crisp white shadowed text.
-    Bottom = 0,
-    /// Inside the speech bubble directly above the power selector bar.
-    AboveBar = 1,
-    /// Hidden (power icons only).
-    Off = 2,
+pub use crate::hud::{
+    capture_top_screen_preview, hud_config, hud_preview_capture_mask, power_label_mode,
+    set_hud_config, set_hud_preview_capture_mask, set_power_label_mode, take_hud_preview_captures,
+    HudAnchor, HudConfig, HudPreviewCapture, HudPreviewKind, PowerLabelMode,
+};
+
+/// Resolves the top-screen scale and `[to_x, to_y]` origin (in `400x240` screen
+/// coordinates, origin top-left) for a mirrored Battle HUD island.
+///
+/// - For [`HudAnchor::Default`]: preserves the exact default alignment while
+///   keeping right-edge elements (`Counters`, `Buffs`, `ItemCard`) right-anchored
+///   so scaling up never clips past `x = 400`, and `Powers` left-anchored
+///   beneath Pit's health bar.
+/// - For corner anchors (`TopLeft`, `TopRight`, `BottomLeft`, `BottomRight`):
+///   places the island with an 8px margin and clamps `[to_x, to_x + w]` inside
+///   `[4.0..=396.0]` and `[to_y, to_y + h]` inside `[4.0..=236.0]`.
+/// - For [`HudAnchor::Custom`]: places the island at `custom_pos` clamped
+///   strictly so `[to_x, to_x + w]` fits inside `[4.0..=396.0]` and
+///   `[to_y, to_y + h]` fits inside `[4.0..=236.0]`.
+fn resolve_island_placement(
+    kind: HudKind,
+    base: Island,
+    anchor: HudAnchor,
+    custom_pos: [f32; 2],
+    hud_scale: f32,
+    label_mode: PowerLabelMode,
+) -> (f32, [f32; 2]) {
+    resolve_island_placement_scaled(
+        kind,
+        base,
+        anchor,
+        custom_pos,
+        hud_scale,
+        label_mode,
+        crate::widescreen_scale_x(),
+    )
 }
 
-static POWER_LABEL_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
+/// Pure widescreen-aware island placement solver parameterized by `scale_x`
+/// (`1.0` at 5:3, `0.9375` at 16:9, `5/7` at 21:9) so left-side islands stay
+/// left-anchored, right-side islands stay right-anchored, and widths shrink
+/// horizontally by `scale_x` in the `400x240` top framebuffer.
+fn resolve_island_placement_scaled(
+    kind: HudKind,
+    base: Island,
+    anchor: HudAnchor,
+    custom_pos: [f32; 2],
+    hud_scale: f32,
+    label_mode: PowerLabelMode,
+    scale_x: f32,
+) -> (f32, [f32; 2]) {
+    let hud_scale = if hud_scale.is_finite() {
+        hud_scale.clamp(crate::hud::HUD_SCALE_MIN, crate::hud::HUD_SCALE_MAX)
+    } else {
+        1.0
+    };
+    let scale_x = if scale_x.is_finite() { scale_x.clamp(0.4, 1.0) } else { 1.0 };
+    let [x0, y0, x1, y1] = base.from;
+    let (src_w, src_h) = (x1 - x0, y1 - y0);
+    let base_w = src_w * base.scale;
+    let scale = base.scale * hud_scale;
+    let (w, h) = (src_w * scale * scale_x, src_h * scale);
 
-pub fn set_power_label_mode(mode: PowerLabelMode) {
-    POWER_LABEL_MODE.store(mode as u8, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn power_label_mode() -> PowerLabelMode {
-    match POWER_LABEL_MODE.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => PowerLabelMode::Bottom,
-        1 => PowerLabelMode::AboveBar,
-        2 => PowerLabelMode::Off,
-        _ => match std::env::var("ZAKURO_POWER_LABEL").ok().as_deref().map(str::trim) {
-            Some("bar" | "above" | "above_bar") => PowerLabelMode::AboveBar,
-            Some("off" | "0" | "none") => PowerLabelMode::Off,
-            _ => PowerLabelMode::Bottom,
-        },
+    match anchor {
+        HudAnchor::Default => {
+            let to_x = match kind {
+                HudKind::Counters | HudKind::Buffs | HudKind::ItemCard => {
+                    let right_margin = (400.0 - (base.to[0] + base_w)) * scale_x;
+                    (400.0 - right_margin) - w
+                }
+                HudKind::Powers => base.to[0] * scale_x,
+            };
+            let to_y = if kind == HudKind::Powers && label_mode != PowerLabelMode::AboveBar {
+                // without the speech bubble above the slots, dock the power bar
+                // snugly right beneath Pit's HP wing
+                12.0
+            } else {
+                base.to[1]
+            };
+            (
+                scale,
+                [
+                    to_x.clamp(0.0, (400.0 - w).max(0.0)),
+                    to_y.clamp(0.0, (240.0 - h).max(0.0)),
+                ],
+            )
+        }
+        HudAnchor::TopLeft | HudAnchor::TopRight | HudAnchor::BottomLeft | HudAnchor::BottomRight => {
+            const MARGIN_X: f32 = 8.0;
+            const MARGIN_Y: f32 = 8.0;
+            let margin_x = MARGIN_X * scale_x;
+            let clamp_min_x = 4.0 * scale_x;
+            let clamp_max_x = (400.0 - 4.0 * scale_x - w).max(clamp_min_x);
+            let (raw_x, raw_y) = match anchor {
+                HudAnchor::TopLeft => (margin_x, MARGIN_Y),
+                HudAnchor::TopRight => (400.0 - margin_x - w, MARGIN_Y),
+                HudAnchor::BottomLeft => (margin_x, 240.0 - MARGIN_Y - h),
+                HudAnchor::BottomRight => (400.0 - margin_x - w, 240.0 - MARGIN_Y - h),
+                HudAnchor::Default | HudAnchor::Custom => unreachable!(),
+            };
+            let clamped_x = raw_x.clamp(clamp_min_x, clamp_max_x);
+            let clamped_y = raw_y.clamp(4.0, (236.0 - h).max(4.0));
+            (scale, [clamped_x, clamped_y])
+        }
+        HudAnchor::Custom => {
+            let clamp_min_x = 4.0 * scale_x;
+            let clamp_max_x = (400.0 - 4.0 * scale_x - w).max(clamp_min_x);
+            let raw_x = if custom_pos[0].is_finite() { custom_pos[0] } else { base.to[0] };
+            let raw_y = if custom_pos[1].is_finite() { custom_pos[1] } else { base.to[1] };
+            let clamped_x = raw_x.clamp(clamp_min_x, clamp_max_x);
+            let clamped_y = raw_y.clamp(4.0, (236.0 - h).max(4.0));
+            (scale, [clamped_x, clamped_y])
+        }
     }
 }
 
-/// Native 2D battle HUD bounding rects on the 400×240 top screen for widescreen unstretching.
+/// Screen-space (`400x240`, origin top-left, `+x` right, `+y` down) bounds of
+/// Kid Icarus: Uprising's native top-screen battle HUD elements.
+///
+/// - **Health (`[-4.0..=198.0, -2.0..=40.0]`)**: Pit's top-left wing icon
+///   (`x ≈ 0..30, y ≈ 10..34`), ornate filigree frame (`x ≈ 20..145`, extending
+///   rightward up to `~195` with Health+ weapon modifiers / Crisis Recovery),
+///   and red/grey fill bar (`x ≈ 31..185, y ≈ 17..24`). Stays strictly clear of
+///   mirrored Counters (`x >= 232`), screen center, and subtitles (`y >= 180`).
+/// - **Score (`[302.0..=404.0, -4.0..=44.0]`)**: Top-right `SCORE` header
+///   (`x ≈ 348..380, y ≈ 3..12`), dark corner flourish (`x ≈ 308..400,
+///   y ≈ 0..42`), 3DS battery badge (`x ≈ 382..400, y ≈ 0..13`), and score
+///   digits (`x ≈ 315..394, y ≈ 15..31`). Stays strictly right of mirrored
+///   Counters (`x <= 301.44`) and above Buffs/ItemCard.
 const TOP_HEALTH_RECT: [f32; 4] = [-4.0, -2.0, 198.0, 44.0];
 const TOP_SCORE_RECT: [f32; 4] = [302.0, -4.0, 404.0, 52.0];
+/// Maximum per-triangle Z spread allowed for orthographic 2D battle HUD quads.
+/// KIU slightly tilts Pit's Health bar (`dz ≈ 0.002..0.009`) and Score badge
+/// (`dz ≈ 0.0014`) in depth for 3DS stereoscopic pop-out while keeping `w == 1.0`.
 const TOP_HUD_MAX_DZ: f32 = 0.025;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5564,6 +5723,32 @@ enum TopHudRegion {
     Score,
 }
 
+enum TopHudFilter {
+    KeepAll,
+    CullAll,
+    KeepSubset(Vec<Vertex>),
+}
+
+/// Whether top-screen native battle HUD culling (Health / Score) is allowed:
+/// strictly during an active battle, never in Pause, menus, title, tutorials
+/// (`active_battle == false`), or Chapter End results (`in_battle == false`).
+fn can_cull_top_battle_hud(portraits: &Portraits) -> bool {
+    portraits.in_battle
+        && portraits.active_battle
+        && !portraits.pause_active
+        && !portraits.title_sky_active
+        && !portraits.fuse_active
+        && !portraits.cauldron_active
+        && !portraits.chapter_active
+        && !portraits.mode_active
+        && !portraits.solo_active
+        && !portraits.file_active
+        && !portraits.weapon_active
+}
+
+/// Register-only fast pre-filter for native top-screen 2D battle HUD draws so
+/// 3D lit/fogged/large/geometry-shader meshes and subtitles never pay CPU
+/// vertex-shading overhead.
 fn may_be_top_battle_hud_draw(registers: &[u32], vertex_count: usize) -> bool {
     if !(3..=512).contains(&vertex_count) {
         return false;
@@ -5583,34 +5768,91 @@ fn may_be_top_battle_hud_draw(registers: &[u32], vertex_count: usize) -> bool {
     true
 }
 
+/// Classifies a 2D screen-space bounding box (`400x240`, origin top-left,
+/// `+x` right, `+y` down) into KIU's native top-screen Health or Score region.
 fn classify_top_hud_rect(left: f32, upper: f32, right: f32, lower: f32) -> Option<TopHudRegion> {
-    let fits = |[x0, y0, x1, y1]: [f32; 4]| left >= x0 && upper >= y0 && right <= x1 && lower <= y1;
-    if fits(TOP_HEALTH_RECT) {
-        Some(TopHudRegion::Health)
-    } else if fits(TOP_SCORE_RECT) {
-        Some(TopHudRegion::Score)
-    } else {
-        None
+    if !(left.is_finite() && upper.is_finite() && right.is_finite() && lower.is_finite()) {
+        return None;
     }
+    if right <= left || lower <= upper {
+        return None;
+    }
+    let [hx0, hy0, hx1, hy1] = TOP_HEALTH_RECT;
+    if left >= hx0 && upper >= hy0 && right <= hx1 && lower <= hy1 {
+        return Some(TopHudRegion::Health);
+    }
+    let [sx0, sy0, sx1, sy1] = TOP_SCORE_RECT;
+    if left >= sx0 && upper >= sy0 && right <= sx1 && lower <= sy1 {
+        return Some(TopHudRegion::Score);
+    }
+    None
 }
 
-/// Horizontally aspect-compensates orthographic 2D triangles on the top screen during
-/// active battles so Health, Score, Reticle, boss bars, and 2D icons stay crisp and
-/// unstretched at 16:9 and 21:9 while full-screen fades span the full width.
-fn unstretch_top_battle_hud_triangles(shaded: &[Vertex], topology: u32, scale_x: f32) -> Option<Vec<Vertex>> {
+/// Filters orthographic 2D triangles belonging to Pit's top-left Health bar
+/// and/or top-right Score readout.
+///
+/// Safety guarantees:
+/// - Rejects any draw whose vertices are not strictly orthographic (`|w - 1| <= 1e-3`),
+///   preserving all perspective 3D scene geometry, projectiles, and 3D reticles.
+/// - Rejects any triangle that is not flat in Z (`|z_max - z_min| <= 1e-3`).
+/// - Only culls triangles completely contained within [`TOP_HEALTH_RECT`] (when
+///   `!show_health`) or [`TOP_SCORE_RECT`] (when `!show_score`), preserving
+///   screen-wide fades, centered reticles, boss bars, and subtitles.
+/// - Supports both standalone HUD draws (`CullAll`) and batched multi-widget
+///   UI atlas draws (`KeepSubset`).
+#[cfg(test)]
+fn filter_top_battle_hud_triangles(
+    shaded: &[Vertex],
+    topology: u32,
+    show_health: bool,
+    show_score: bool,
+) -> TopHudFilter {
+    transform_top_battle_hud_triangles(shaded, topology, show_health, show_score, 1.0)
+}
+
+/// Filters and/or horizontally aspect-compensates orthographic 2D triangles on
+/// the top screen during active battles so native 2D HUD (`Health`, `Score`,
+/// `Reticle`, boss bars, and 2D icons) stay 100% crisp and unstretched at 16:9
+/// and 21:9 while full-screen fades and sky backdrops continue spanning the
+/// full `400` buffer width.
+fn transform_top_battle_hud_triangles(
+    shaded: &[Vertex],
+    topology: u32,
+    show_health: bool,
+    show_score: bool,
+    scale_x: f32,
+) -> TopHudFilter {
     let scale_x = if scale_x.is_finite() { scale_x.clamp(0.4, 1.15) } else { 1.0 };
     let hud_s = crate::hud_scale();
     let ret_s = crate::reticle_scale();
-    if ((scale_x - 1.0).abs() < 1e-4 && (hud_s - 1.0).abs() < 1e-4 && (ret_s - 1.0).abs() < 1e-4)
-        || shaded.len() < 3
-    {
-        return None;
+    let need_scale =
+        (scale_x - 1.0).abs() > 1e-4 || (hud_s - 1.0).abs() > 1e-4 || (ret_s - 1.0).abs() > 1e-4;
+    let need_cull = !show_health || !show_score;
+    if (!need_cull && !need_scale) || shaded.len() < 3 {
+        return TopHudFilter::KeepAll;
     }
+    let (mut draw_l, mut draw_u, mut draw_r, mut draw_d) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for v in shaded {
         let w = v.clip[3];
-        if !w.is_finite() || (w - 1.0).abs() > 0.02 {
-            return None;
+        if !w.is_finite() || (w - 1.0).abs() > 0.02 || !v.clip[2].is_finite() {
+            return TopHudFilter::KeepAll;
         }
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+        let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
+        let (sx, sy) = (400.0 - by, 240.0 - bx);
+        if !(sx.is_finite() && sy.is_finite()) {
+            return TopHudFilter::KeepAll;
+        }
+        draw_l = draw_l.min(sx);
+        draw_u = draw_u.min(sy);
+        draw_r = draw_r.max(sx);
+        draw_d = draw_d.max(sy);
+    }
+    let overlaps = |[x0, y0, x1, y1]: [f32; 4]| draw_r >= x0 && draw_l <= x1 && draw_d >= y0 && draw_u <= y1;
+    let hits_health = !show_health && overlaps(TOP_HEALTH_RECT);
+    let hits_score = !show_score && overlaps(TOP_SCORE_RECT);
+    if !need_scale && !hits_health && !hits_score {
+        return TopHudFilter::KeepAll;
     }
 
     #[derive(Clone, Copy)]
@@ -5622,6 +5864,8 @@ fn unstretch_top_battle_hud_triangles(shaded: &[Vertex], topology: u32, scale_x:
     }
 
     let mut items: Vec<([Vertex; 3], TriRole)> = Vec::new();
+    let mut culled = 0usize;
+    let mut total = 0usize;
     let mut other_l = f32::MAX;
     let mut other_r = f32::MIN;
     let mut other_u = f32::MAX;
@@ -5629,6 +5873,7 @@ fn unstretch_top_battle_hud_triangles(shaded: &[Vertex], topology: u32, scale_x:
     let mut has_other = false;
 
     for (a, b, c) in assemble(topology, shaded.len()) {
+        total += 1;
         let tri = [shaded[a], shaded[b], shaded[c]];
         let (mut tl, mut tu, mut tr, mut td) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         let (mut z_min, mut z_max) = (f32::MAX, f32::MIN);
@@ -5636,24 +5881,38 @@ fn unstretch_top_battle_hud_triangles(shaded: &[Vertex], topology: u32, scale_x:
             let w = v.clip[3];
             let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
             let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
-            let sx = 400.0 - by;
-            let sy = 240.0 - bx;
+            let (sx, sy) = (400.0 - by, 240.0 - bx);
             let z = v.clip[2] / w;
             tl = tl.min(sx);
-            tr = tr.max(sx);
             tu = tu.min(sy);
+            tr = tr.max(sx);
             td = td.max(sy);
             z_min = z_min.min(z);
             z_max = z_max.max(z);
         }
-        if (z_max - z_min) > TOP_HUD_MAX_DZ {
+        let flat_z = (z_max - z_min) <= TOP_HUD_MAX_DZ;
+        if !flat_z {
             items.push((tri, TriRole::Untouched));
             continue;
         }
         match classify_top_hud_rect(tl, tu, tr, td) {
-            Some(TopHudRegion::Health) => items.push((tri, TriRole::Health)),
-            Some(TopHudRegion::Score) => items.push((tri, TriRole::Score)),
+            Some(TopHudRegion::Health) => {
+                if !show_health {
+                    culled += 1;
+                } else {
+                    items.push((tri, TriRole::Health));
+                }
+            }
+            Some(TopHudRegion::Score) => {
+                if !show_score {
+                    culled += 1;
+                } else {
+                    items.push((tri, TriRole::Score));
+                }
+            }
             None => {
+                // Keep full-width fades / sky backdrops / letterbox bars spanning
+                // the full 400-px top buffer width (never shrunk).
                 if (tr - tl) >= 350.0 || (tl <= 4.0 && tr >= 396.0) {
                     items.push((tri, TriRole::Untouched));
                 } else {
@@ -5668,15 +5927,25 @@ fn unstretch_top_battle_hud_triangles(shaded: &[Vertex], topology: u32, scale_x:
         }
     }
 
+    if total == 0 {
+        return TopHudFilter::KeepAll;
+    }
     if items.is_empty() {
-        return None;
+        return TopHudFilter::CullAll;
     }
 
+    // If the non-Health/Score triangles collectively span nearly the full
+    // screen width (e.g., a tiled full-screen fade or vignette), leave them
+    // untouched so fades never leave gaps at the sides.
     let other_is_fullscreen = has_other && ((other_r - other_l) >= 350.0 || (other_l <= 4.0 && other_r >= 396.0));
     let other_pivot_sx = if has_other && !other_is_fullscreen {
         let cx = (other_l + other_r) * 0.5;
         let width = other_r - other_l;
-        if (cx - 200.0).abs() <= 24.0 && width >= 60.0 { 200.0 } else { cx }
+        if (cx - 200.0).abs() <= 24.0 && width >= 60.0 {
+            200.0
+        } else {
+            cx
+        }
     } else {
         200.0
     };
@@ -5688,7 +5957,7 @@ fn unstretch_top_battle_hud_triangles(shaded: &[Vertex], topology: u32, scale_x:
     let other_is_reticle =
         has_other && !other_is_fullscreen && (other_r - other_l) <= 100.0 && (other_d - other_u) <= 100.0;
 
-    let mut modified = false;
+    let mut modified = culled > 0;
     let mut kept = Vec::with_capacity(items.len() * 3);
     let scale_around = |v: &mut Vertex, pivot_sx: f32, pivot_sy: f32, sx_fac: f32, sy_fac: f32| {
         let w = v.clip[3];
@@ -5705,27 +5974,589 @@ fn unstretch_top_battle_hud_triangles(shaded: &[Vertex], topology: u32, scale_x:
     };
 
     for (mut tri, role) in items {
-        let params = match role {
-            TriRole::Health => Some((0.0, 0.0, scale_x * hud_s, hud_s)),
-            TriRole::Score => Some((400.0, 0.0, scale_x * hud_s, hud_s)),
-            TriRole::Other if !other_is_fullscreen => {
-                let s = if other_is_reticle { ret_s } else { hud_s };
-                Some((other_pivot_sx, other_pivot_sy, scale_x * s, s))
-            }
-            TriRole::Other | TriRole::Untouched => None,
-        };
-        if let Some((px, py, sx_fac, sy_fac)) = params {
-            if (sx_fac - 1.0).abs() > 1e-4 || (sy_fac - 1.0).abs() > 1e-4 {
-                for v in &mut tri {
-                    scale_around(v, px, py, sx_fac, sy_fac);
+        if need_scale {
+            let params = match role {
+                TriRole::Health => Some((0.0, 0.0, scale_x * hud_s, hud_s)),
+                TriRole::Score => Some((400.0, 0.0, scale_x * hud_s, hud_s)),
+                TriRole::Other if !other_is_fullscreen => {
+                    let s = if other_is_reticle { ret_s } else { hud_s };
+                    Some((other_pivot_sx, other_pivot_sy, scale_x * s, s))
                 }
-                modified = true;
+                TriRole::Other | TriRole::Untouched => None,
+            };
+            if let Some((px, py, sx_fac, sy_fac)) = params {
+                if (sx_fac - 1.0).abs() > 1e-4 || (sy_fac - 1.0).abs() > 1e-4 {
+                    for v in &mut tri {
+                        scale_around(v, px, py, sx_fac, sy_fac);
+                    }
+                    modified = true;
+                }
             }
         }
         kept.extend_from_slice(&tri);
     }
 
-    modified.then_some(kept)
+    if !modified {
+        TopHudFilter::KeepAll
+    } else {
+        TopHudFilter::KeepSubset(kept)
+    }
+}
+
+/// Whether the current top-screen battle frame is eligible for capturing a
+/// clean battle backdrop snapshot.
+pub(crate) fn can_capture_battle_backdrop(portraits: &Portraits) -> bool {
+    can_cull_top_battle_hud(portraits)
+}
+
+/// Collects orthographic 2D triangles belonging to KIU's native top-screen
+/// Health and/or Score regions for passive one-shot HUD preview capture.
+fn collect_top_hud_preview_draws(
+    registers: &[u32],
+    shaded: &[Vertex],
+    topology: u32,
+    capture_health: bool,
+    capture_score: bool,
+    portraits: &mut Portraits,
+) {
+    if (!capture_health && !capture_score) || shaded.len() < 3 {
+        return;
+    }
+    let (mut draw_l, mut draw_u, mut draw_r, mut draw_d) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for v in shaded {
+        let w = v.clip[3];
+        if !w.is_finite() || (w - 1.0).abs() > 1e-3 || !v.clip[2].is_finite() {
+            return;
+        }
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+        let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
+        let (sx, sy) = (400.0 - by, 240.0 - bx);
+        if !(sx.is_finite() && sy.is_finite()) {
+            return;
+        }
+        draw_l = draw_l.min(sx);
+        draw_u = draw_u.min(sy);
+        draw_r = draw_r.max(sx);
+        draw_d = draw_d.max(sy);
+    }
+    let overlaps = |[x0, y0, x1, y1]: [f32; 4]| draw_r >= x0 && draw_l <= x1 && draw_d >= y0 && draw_u <= y1;
+    let hits_health = capture_health && overlaps(TOP_HEALTH_RECT);
+    let hits_score = capture_score && overlaps(TOP_SCORE_RECT);
+    if !hits_health && !hits_score {
+        return;
+    }
+
+    let mut health_tris = Vec::new();
+    let mut score_tris = Vec::new();
+    for (a, b, c) in assemble(topology, shaded.len()) {
+        let tri = [shaded[a], shaded[b], shaded[c]];
+        let (mut tl, mut tu, mut tr, mut td) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let (mut z_min, mut z_max) = (f32::MAX, f32::MIN);
+        for v in &tri {
+            let w = v.clip[3];
+            let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+            let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
+            let (sx, sy) = (400.0 - by, 240.0 - bx);
+            let z = v.clip[2] / w;
+            tl = tl.min(sx);
+            tu = tu.min(sy);
+            tr = tr.max(sx);
+            td = td.max(sy);
+            z_min = z_min.min(z);
+            z_max = z_max.max(z);
+        }
+        if (z_max - z_min) > TOP_HUD_MAX_DZ {
+            continue;
+        }
+        match classify_top_hud_rect(tl, tu, tr, td) {
+            Some(TopHudRegion::Health) if hits_health => health_tris.extend_from_slice(&tri),
+            Some(TopHudRegion::Score) if hits_score => score_tris.extend_from_slice(&tri),
+            _ => {}
+        }
+    }
+
+    if !health_tris.is_empty() {
+        let mut cap_regs = registers.to_vec();
+        cap_regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
+        portraits.preview_captures[HudPreviewKind::Health as usize].push(PortraitDraw {
+            registers: cap_regs,
+            vertices: health_tris,
+        });
+    }
+    if !score_tris.is_empty() {
+        let mut cap_regs = registers.to_vec();
+        cap_regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
+        portraits.preview_captures[HudPreviewKind::Score as usize].push(PortraitDraw {
+            registers: cap_regs,
+            vertices: score_tris,
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CaptureSpace {
+    /// Native 320x240 upright bottom-screen pixels (`~2x` top-screen HUD/portrait size).
+    Bottom1x,
+    /// 2x 400x240 (`800x480`) upright top-screen pixels for native Health/Score sprites.
+    Top2x,
+}
+
+impl CaptureSpace {
+    const fn max_bounds(self) -> (i32, i32) {
+        match self {
+            Self::Bottom1x => (320, 240),
+            Self::Top2x => (800, 480),
+        }
+    }
+
+    #[inline]
+    fn to_upright(self, s: Screen) -> Screen {
+        let (ux, uy) = match self {
+            Self::Bottom1x => (320.0 - s.y, 240.0 - s.x),
+            Self::Top2x => ((400.0 - s.y) * 2.0, (240.0 - s.x) * 2.0),
+        };
+        Screen { x: ux, y: uy, ..s }
+    }
+}
+
+/// Premultiplied Porter-Duff compositing of a single shaded fragment onto a
+/// transparent RGBA preview canvas (`canvas_px` stored premultiplied in `0.0..=1.0`).
+#[inline]
+fn composite_preview_pixel(
+    dst: &mut [f32; 4],
+    src: [f32; 4],
+    blend_enabled: bool,
+    blend_func: u32,
+    const_alpha: f32,
+) {
+    let [sr, sg, sb, sa] = src.map(|c| c.clamp(0.0, 1.0));
+    if !blend_enabled {
+        *dst = [sr, sg, sb, 1.0];
+        return;
+    }
+    let rgb_eq = blend_func & 0x7;
+    let rgb_src = (blend_func >> 16) & 0xF;
+    let rgb_dst = (blend_func >> 20) & 0xF;
+    if rgb_eq == 0 && rgb_src == 0 && rgb_dst == 1 {
+        return;
+    }
+    if rgb_eq == 0 && rgb_dst == 1 {
+        // Additive glow / highlight blend.
+        let sf = match rgb_src {
+            1 => 1.0,
+            6 => sa,
+            12 => const_alpha,
+            _ => sa,
+        };
+        dst[0] = (dst[0] + sr * sf).min(1.0);
+        dst[1] = (dst[1] + sg * sf).min(1.0);
+        dst[2] = (dst[2] + sb * sf).min(1.0);
+        let eff_a = if rgb_src == 1 { sa.max(sr.max(sg).max(sb)) } else { sf };
+        dst[3] = (dst[3] + eff_a * (1.0 - dst[3])).clamp(0.0, 1.0);
+    } else if rgb_eq == 0 && rgb_src == 1 && rgb_dst == 7 {
+        // Premultiplied source-over.
+        let inv = 1.0 - sa;
+        dst[0] = (sr + dst[0] * inv).clamp(0.0, 1.0);
+        dst[1] = (sg + dst[1] * inv).clamp(0.0, 1.0);
+        dst[2] = (sb + dst[2] * inv).clamp(0.0, 1.0);
+        dst[3] = (sa + dst[3] * inv).clamp(0.0, 1.0);
+    } else if rgb_eq == 0 && rgb_src == 12 && rgb_dst == 13 {
+        // Constant-alpha source-over.
+        let a = const_alpha.clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        dst[0] = (sr * a + dst[0] * inv).clamp(0.0, 1.0);
+        dst[1] = (sg * a + dst[1] * inv).clamp(0.0, 1.0);
+        dst[2] = (sb * a + dst[2] * inv).clamp(0.0, 1.0);
+        dst[3] = (a + dst[3] * inv).clamp(0.0, 1.0);
+    } else {
+        // Standard straight-alpha source-over (`SourceAlpha`, `OneMinusSourceAlpha`).
+        let inv = 1.0 - sa;
+        dst[0] = (sr * sa + dst[0] * inv).clamp(0.0, 1.0);
+        dst[1] = (sg * sa + dst[1] * inv).clamp(0.0, 1.0);
+        dst[2] = (sb * sa + dst[2] * inv).clamp(0.0, 1.0);
+        dst[3] = (sa + dst[3] * inv).clamp(0.0, 1.0);
+    }
+}
+
+/// Software-rasterizes a single widget's collected PICA200 draws onto a tight
+/// transparent RGBA8 canvas, crops tightly to non-transparent bounds, and pushes
+/// a one-shot [`HudPreviewCapture`] (atomically clearing `kind.bit()`).
+fn capture_preview_draws<M: GpuMemory>(
+    kind: HudPreviewKind,
+    space: CaptureSpace,
+    draws: &[PortraitDraw],
+    memory: &mut M,
+    resources: &mut Resources,
+) {
+    if draws.is_empty() || (hud_preview_capture_mask() & kind.bit()) == 0 {
+        return;
+    }
+
+    let (max_w, max_h) = space.max_bounds();
+    let signed10 = |value: u32| (((value & 0x3FF) << 22) as i32 >> 22) as f32;
+    let mut prepared: Vec<(usize, Vec<[Screen; 3]>)> = Vec::with_capacity(draws.len());
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (max_w, max_h, 0i32, 0i32);
+
+    for (draw_idx, draw) in draws.iter().enumerate() {
+        let registers = &draw.registers;
+        if registers[REG_COLOR_BUFFER_WRITE] == 0
+            || ((registers[REG_DEPTH_COLOR_MASK] >> 8) & 0x7) == 0
+        {
+            continue;
+        }
+        let viewport_x = signed10(registers[REG_VIEWPORT_XY]);
+        let viewport_y = signed10(registers[REG_VIEWPORT_XY] >> 16);
+        let viewport_width = read_float24(registers, REG_VIEWPORT_WIDTH) * 2.0;
+        let viewport_height = read_float24(registers, REG_VIEWPORT_HEIGHT) * 2.0;
+        if viewport_width <= 0.0 || viewport_height <= 0.0 {
+            continue;
+        }
+        let viewport = (viewport_x, viewport_y, viewport_width, viewport_height);
+        let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 0x3;
+        let cull_mode = registers[REG_FACE_CULLING] & 0x3;
+        let culls = |p: &Screen, q: &Screen, r: &Screen| {
+            if cull_mode == 0 {
+                return false;
+            }
+            let counter_clockwise = (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x) > 0.0;
+            counter_clockwise == (cull_mode == 1)
+        };
+
+        let mut tris: Vec<[Screen; 3]> = Vec::new();
+        for (ia, ib, ic) in assemble(topology, draw.vertices.len()) {
+            let tri = [draw.vertices[ia], draw.vertices[ib], draw.vertices[ic]];
+            if tri.iter().all(inside) {
+                let (Some(sa), Some(sb), Some(sc)) = (
+                    to_screen(&tri[0], viewport),
+                    to_screen(&tri[1], viewport),
+                    to_screen(&tri[2], viewport),
+                ) else {
+                    continue;
+                };
+                if culls(&sa, &sb, &sc) {
+                    continue;
+                }
+                tris.push([space.to_upright(sa), space.to_upright(sb), space.to_upright(sc)]);
+            } else {
+                let polygon = clip_triangle(tri);
+                let poly_slice = polygon.as_slice();
+                let mut screen = [Screen::default(); 16];
+                let mut screen_len = 0;
+                for v in poly_slice {
+                    if let Some(s) = to_screen(v, viewport) {
+                        screen[screen_len] = s;
+                        screen_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if screen_len < 3 || screen_len != poly_slice.len() {
+                    continue;
+                }
+                if culls(&screen[0], &screen[1], &screen[2]) {
+                    continue;
+                }
+                for i in 1..screen_len - 1 {
+                    tris.push([
+                        space.to_upright(screen[0]),
+                        space.to_upright(screen[i]),
+                        space.to_upright(screen[i + 1]),
+                    ]);
+                }
+            }
+        }
+        if tris.is_empty() {
+            continue;
+        }
+        for tri in &tris {
+            for v in tri {
+                min_x = min_x.min(v.x.floor() as i32);
+                min_y = min_y.min(v.y.floor() as i32);
+                max_x = max_x.max(v.x.ceil() as i32);
+                max_y = max_y.max(v.y.ceil() as i32);
+            }
+        }
+        prepared.push((draw_idx, tris));
+    }
+
+    let origin_x = min_x.clamp(0, max_w);
+    let origin_y = min_y.clamp(0, max_h);
+    let end_x = max_x.clamp(0, max_w);
+    let end_y = max_y.clamp(0, max_h);
+    if origin_x >= end_x || origin_y >= end_y || prepared.is_empty() {
+        return;
+    }
+
+    let canvas_w = (end_x - origin_x) as usize;
+    let canvas_h = (end_y - origin_y) as usize;
+    let mut canvas = vec![[0.0f32; 4]; canvas_w * canvas_h];
+
+    for (draw_idx, tris) in prepared {
+        let registers = &draws[draw_idx].registers;
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = resources.hardware.as_mut() {
+            for unit in 0..3 {
+                if let Some(tex) = drawn_texture(registers, memory, unit) {
+                    if hardware.holds_in(memory, &tex) {
+                        if let Some((addr, len)) = texture_range(registers, memory, unit) {
+                            if let Err(error) = hardware.prepare_read(memory, addr, len) {
+                                log::error!("hud preview capture texture sync failed: {error}");
+                            } else {
+                                resources.textures.wrote(addr, len);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let textures: [Option<BoundTexture>; 3] = std::array::from_fn(|unit| {
+            bind_texture(registers, memory, &mut resources.textures, unit, None, false)
+        });
+        let tex_env = resources.tex_env.read(registers);
+        let lighting = if tex_env.reads_lighting() {
+            resources.lighting.read(registers)
+        } else {
+            None
+        };
+        let alpha_test = AlphaTest::read(registers);
+        let depth_map = DepthMap::read(registers);
+        let proctex = crate::proctex::ProcTex::read(registers, &resources.proctex_tables);
+        let fog = crate::fog::Fog::read(registers, &resources.fog_table);
+        let texture0_projection = (registers[TEXTURE_UNIT_BASES[0] + 2] >> 28) & 0x7 == 3;
+        let texture2_uses_coord1 = registers[REG_TEXTURE_CONFIG] & (1 << 13) != 0;
+        let any_texture = textures.iter().any(Option::is_some) || proctex.is_some();
+        let blend_enabled = (registers[REG_COLOR_OPERATION] & 0x100) != 0;
+        let blend_func = registers[REG_BLEND_FUNC];
+        let const_alpha = ((registers[REG_BLEND_COLOR] >> 24) & 0xFF) as f32 / 255.0;
+
+        for [a, b, c] in tris {
+            let tri_min_x = (a.x.min(b.x).min(c.x).floor() as i32).max(origin_x);
+            let tri_max_x = (a.x.max(b.x).max(c.x).ceil() as i32).min(end_x);
+            let tri_min_y = (a.y.min(b.y).min(c.y).floor() as i32).max(origin_y);
+            let tri_max_y = (a.y.max(b.y).max(c.y).ceil() as i32).min(end_y);
+            if tri_min_x >= tri_max_x || tri_min_y >= tri_max_y {
+                continue;
+            }
+
+            let flip = |mut vertex: Screen| {
+                let q = vertex.quaternion;
+                if (0..4).map(|i| q[i] * a.quaternion[i]).sum::<f32>() < 0.0 {
+                    vertex.quaternion = q.map(|v| -v);
+                }
+                vertex
+            };
+            let (b, c) = (flip(b), flip(c));
+            let mut area = Edge::new(&a, &b).at(fixed(c.x), fixed(c.y));
+            let (b, c) = if area < 0 {
+                area = -area;
+                (c, b)
+            } else {
+                (b, c)
+            };
+            if area == 0 {
+                continue;
+            }
+            let inverse_area = 1.0 / area as f32;
+            let edges = [Edge::new(&b, &c), Edge::new(&c, &a), Edge::new(&a, &b)];
+
+            for y in tri_min_y..tri_max_y {
+                let row_off = (y - origin_y) as usize * canvas_w;
+                for x in tri_min_x..tri_max_x {
+                    let (px, py) = (x as i64 * 16 + 8, y as i64 * 16 + 8);
+                    let values = edges.map(|edge| edge.at(px, py));
+                    if !edges.iter().zip(values).all(|(edge, value)| edge.covers(value)) {
+                        continue;
+                    }
+                    let [w0, w1, w2] = values.map(|value| value as f32 * inverse_area);
+                    let inv_w = w0 * a.inv_w + w1 * b.inv_w + w2 * c.inv_w;
+                    if inv_w.abs() < 1e-8 {
+                        continue;
+                    }
+                    let w = 1.0 / inv_w;
+                    let (aw, bw, cw) = (w0 * a.inv_w, w1 * b.inv_w, w2 * c.inv_w);
+                    let interpolate = |va: f32, vb: f32, vc: f32| (aw * va + bw * vb + cw * vc) * w;
+                    let color: Vec4 = std::array::from_fn(|i| {
+                        interpolate(a.color[i], b.color[i], c.color[i]).clamp(0.0, 1.0)
+                    });
+
+                    let mut samples = [[0.0f32, 0.0, 0.0, 1.0]; 4];
+                    if any_texture {
+                        let mut uv0 = [
+                            interpolate(a.texcoords[0][0], b.texcoords[0][0], c.texcoords[0][0]),
+                            interpolate(a.texcoords[0][1], b.texcoords[0][1], c.texcoords[0][1]),
+                        ];
+                        if texture0_projection {
+                            let tw = interpolate(a.texcoord0_w, b.texcoord0_w, c.texcoord0_w);
+                            if tw != 0.0 {
+                                uv0 = [uv0[0] / tw, uv0[1] / tw];
+                            }
+                        }
+                        for (unit, texture) in textures.iter().enumerate() {
+                            let Some(texture) = texture else { continue };
+                            let set = match unit {
+                                2 if texture2_uses_coord1 => 1,
+                                unit => unit,
+                            };
+                            let [u, v] = if set == 0 {
+                                uv0
+                            } else {
+                                [
+                                    interpolate(a.texcoords[set][0], b.texcoords[set][0], c.texcoords[set][0]),
+                                    interpolate(a.texcoords[set][1], b.texcoords[set][1], c.texcoords[set][1]),
+                                ]
+                            };
+                            samples[unit] = texture.sample(u, v);
+                        }
+                        if let Some(pt) = &proctex {
+                            let set = pt.coordinates;
+                            let [u, v] = if set == 0 {
+                                uv0
+                            } else {
+                                [
+                                    interpolate(a.texcoords[set][0], b.texcoords[set][0], c.texcoords[set][0]),
+                                    interpolate(a.texcoords[set][1], b.texcoords[set][1], c.texcoords[set][1]),
+                                ]
+                            };
+                            samples[3] = pt.sample(u, v);
+                        }
+                    }
+
+                    let fragment = lighting.as_ref().map(|light| {
+                        let quaternion = std::array::from_fn(|i| {
+                            interpolate(a.quaternion[i], b.quaternion[i], c.quaternion[i])
+                        });
+                        let view = std::array::from_fn(|i| {
+                            interpolate(a.view[i], b.view[i], c.view[i])
+                        });
+                        light.shade(&resources.light_tables, quaternion, view, &samples)
+                    });
+                    let mut combined = tex_env.apply(color, samples, fragment);
+                    let a_u8 = (combined[3].clamp(0.0, 1.0) * 255.0) as u8;
+                    if let Some(test) = alpha_test {
+                        if !test.passes(a_u8) {
+                            continue;
+                        }
+                    }
+                    if let Some(fg) = &fog {
+                        let mut depth = (w0 * a.z + w1 * b.z + w2 * c.z) * depth_map.scale
+                            + depth_map.offset;
+                        if depth_map.w_buffer {
+                            depth *= w;
+                        }
+                        let mut rgba_u8 = combined.map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8);
+                        fg.apply(&mut rgba_u8, depth.clamp(0.0, 1.0));
+                        combined = rgba_u8.map(|v| v as f32 / 255.0);
+                    }
+                    let dst = &mut canvas[row_off + (x - origin_x) as usize];
+                    composite_preview_pixel(dst, combined, blend_enabled, blend_func, const_alpha);
+                }
+            }
+        }
+    }
+
+    // Tightly crop to non-transparent bounds and unpremultiply to straight RGBA8.
+    let (mut crop_x0, mut crop_y0, mut crop_x1, mut crop_y1) = (canvas_w, canvas_h, 0usize, 0usize);
+    for y in 0..canvas_h {
+        let row = &canvas[y * canvas_w..(y + 1) * canvas_w];
+        for (x, px) in row.iter().enumerate() {
+            if (px[3].clamp(0.0, 1.0) * 255.0).round() as u8 > 0 {
+                crop_x0 = crop_x0.min(x);
+                crop_y0 = crop_y0.min(y);
+                crop_x1 = crop_x1.max(x + 1);
+                crop_y1 = crop_y1.max(y + 1);
+            }
+        }
+    }
+    if crop_x0 >= crop_x1 || crop_y0 >= crop_y1 {
+        return;
+    }
+
+    let crop_w = crop_x1 - crop_x0;
+    let crop_h = crop_y1 - crop_y0;
+    // Reject partial / Practice-Range captures (e.g., a lone 34x24 3DS battery icon
+    // in the top-right where SCORE normally sits, or Hearts-only Counters) so only
+    // genuine full battle HUD sprites populate the persistent preview cache.
+    if !preview_capture_meets_quality(kind, crop_w, crop_h) {
+        return;
+    }
+    let mut rgba = vec![0u8; crop_w * crop_h * 4];
+    for y in 0..crop_h {
+        let src_row = &canvas[(crop_y0 + y) * canvas_w + crop_x0..(crop_y0 + y) * canvas_w + crop_x1];
+        let dst_row = &mut rgba[y * crop_w * 4..(y + 1) * crop_w * 4];
+        for (px, out) in src_row.iter().zip(dst_row.chunks_exact_mut(4)) {
+            let a = px[3].clamp(0.0, 1.0);
+            let a_u8 = (a * 255.0).round() as u8;
+            if a_u8 == 0 {
+                out.copy_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let inv_a = 1.0 / a;
+                out[0] = ((px[0] * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[1] = ((px[1] * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[2] = ((px[2] * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[3] = a_u8;
+            }
+        }
+    }
+
+    crate::hud::push_hud_preview_capture(HudPreviewCapture {
+        kind,
+        width: crop_w as u32,
+        height: crop_h as u32,
+        rgba,
+    });
+}
+
+/// Minimum cropped pixel dimensions for a live battle capture to be accepted as a
+/// genuine full-battle HUD sprite (rejecting Practice Range battery-only `Score`,
+/// Hearts-only `Counters`, or partial fade-in portrait slivers).
+fn preview_capture_meets_quality(kind: HudPreviewKind, w: usize, h: usize) -> bool {
+    match kind {
+        HudPreviewKind::Backdrop => w >= 200 && h >= 120,
+        // Top2x space (800x480): real Wing+Health bar is ~260x56; real SCORE+digits is ~160x56
+        // (whereas Practice Range's lone 3DS battery icon is ~34x24).
+        HudPreviewKind::Health => w >= 160 && h >= 22,
+        HudPreviewKind::Score => w >= 110 && h >= 24,
+        // Bottom1x space (320x240): real Counters (Intensity+Kills+Hearts) is ~115x48
+        // (Practice Range Hearts-only is ~83x32).
+        HudPreviewKind::Counters => w >= 96 && h >= 38,
+        HudPreviewKind::Powers => w >= 56 && h >= 24,
+        HudPreviewKind::Buffs => w >= 14 && h >= 14,
+        HudPreviewKind::ItemCard => w >= 110 && h >= 40,
+        HudPreviewKind::PortraitLeft | HudPreviewKind::PortraitRight => w >= 64 && h >= 64,
+    }
+}
+
+/// Flushes passive one-shot captures for mirrored bottom-screen HUD islands and
+/// dialogue portraits at `flush_portraits` time.
+fn flush_bottom_hud_preview_captures<M: GpuMemory>(memory: &mut M, resources: &mut Resources) {
+    const KINDS: [HudPreviewKind; 6] = [
+        HudPreviewKind::Counters,
+        HudPreviewKind::Powers,
+        HudPreviewKind::Buffs,
+        HudPreviewKind::ItemCard,
+        HudPreviewKind::PortraitLeft,
+        HudPreviewKind::PortraitRight,
+    ];
+    for kind in KINDS {
+        let draws = std::mem::take(&mut resources.portraits.preview_captures[kind as usize]);
+        if !draws.is_empty() {
+            capture_preview_draws(kind, CaptureSpace::Bottom1x, &draws, memory, resources);
+        }
+    }
+}
+
+/// Flushes passive one-shot captures for native top-screen Health and Score
+/// sprites once all top-screen draws for the frame have completed.
+pub(crate) fn flush_top_hud_preview_captures<M: GpuMemory>(
+    memory: &mut M,
+    resources: &mut Resources,
+) {
+    for kind in [HudPreviewKind::Health, HudPreviewKind::Score] {
+        let draws = std::mem::take(&mut resources.portraits.preview_captures[kind as usize]);
+        if !draws.is_empty() {
+            capture_preview_draws(kind, CaptureSpace::Top2x, &draws, memory, resources);
+        }
+    }
 }
 
 /// whether a bottom-screen draw from KIU's 512x128 RGBA8 text buffer is the
@@ -5749,11 +6580,16 @@ fn is_power_label_text(portraits: &Portraits, vertices: &[Vertex]) -> bool {
 /// redirects the selected power's name onto the bottom center of the top screen
 /// at full readable scale in white shadowed text (`PowerLabelMode::Bottom`).
 fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[Vertex]) {
+    let cfg = hud_config();
+    if !cfg.show_powers || cfg.power_label != PowerLabelMode::Bottom {
+        return;
+    }
     let Some(top) = resources.portraits.top else { return };
     let Some((low, high)) = bottom_box(vertices) else { return };
     const BASE_SCALE: f32 = 1.28;
     let scale = BASE_SCALE * crate::hud_scale();
     let scale_x = crate::widescreen_scale_x();
+    let hud_opacity = cfg.hud_opacity.clamp(crate::hud::HUD_OPACITY_MIN, crate::hud::HUD_OPACITY_MAX);
     let pop_slide = ((low[0] - 61.5) * 0.35).clamp(-6.0, 2.0);
     let target_low_x = 12.0 + pop_slide;
     let mid_y = (low[1] + high[1]) * 0.5;
@@ -5771,7 +6607,7 @@ fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[
             vertex.clip[1] = (above[1] / 200.0 - 1.0) * w;
             // KIU tints the bottom-screen speech-bubble text black; on the top
             // screen's open scene it draws crisp white over draw_subtitle_shadow.
-            vertex.color = [1.0, 1.0, 1.0, (vertex.color[3] * 0.92).clamp(0.0, 1.0)];
+            vertex.color = [1.0, 1.0, 1.0, (vertex.color[3] * 0.92 * hud_opacity).clamp(0.0, 1.0)];
             vertex
         })
         .collect();
@@ -5801,21 +6637,51 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
     };
     let tex_base = TEXTURE_UNIT_BASES[0];
     let tex_fmt = TextureFormat::from_raw(registers[tex_base + 13]);
-    let tex_dims = registers[tex_base + 1];
-    let label_mode = power_label_mode();
-    let is_item_card = left >= 20.0 - SLACK
+    let cfg = hud_config();
+    let label_mode = cfg.power_label;
+    let in_item_card_region = left >= 20.0 - SLACK
         && upper >= 96.0 - SLACK
         && right <= 306.0 + SLACK
-        && lower <= 208.0 + SLACK
-        && (right >= 230.0
+        && lower <= 208.0 + SLACK;
+    let is_item_card_backing = in_item_card_region
+        && tex_fmt == TextureFormat::La4
+        && vertices.len() >= 36
+        && left <= 60.0
+        && right >= 230.0;
+    if is_item_card_backing {
+        resources.portraits.item_card_box = Some([left, upper, right, lower]);
+    }
+    let inside_active_item_card = resources.portraits.item_card_box.is_some_and(
+        |[cl, cu, cr, cb]| {
+            left >= cl - SLACK
+                && upper >= cu - SLACK
+                && right <= cr + SLACK
+                && lower <= cb + SLACK
+        },
+    );
+    let is_item_card = in_item_card_region
+        && !is_power_label_text(&resources.portraits, &vertices)
+        && (is_item_card_backing
+            || inside_active_item_card
+            || right >= 230.0
             || (is_subtitle(registers) && left >= 90.0 && upper < 155.0)
-            || (matches!(tex_fmt, TextureFormat::Etc1 | TextureFormat::Etc1A4)
-                && tex_dims == (64 << 16 | 64)
-                && upper <= 150.0));
+            || (matches!(
+                tex_fmt,
+                TextureFormat::Etc1 | TextureFormat::Etc1A4 | TextureFormat::Rgba8
+            ) && !is_subtitle(registers)
+                && left >= 24.0
+                && right <= 140.0
+                && upper <= 165.0
+                && lower <= 204.0));
     let (kind, mut island) = if within(ISLANDS[0].from) {
         (HudKind::Counters, ISLANDS[0])
     } else if is_item_card {
-        (HudKind::ItemCard, ITEM_CARD_ISLAND)
+        let base_island = if cfg.item_card_condensed {
+            ITEM_CARD_CONDENSED_ISLAND
+        } else {
+            ITEM_CARD_ISLAND
+        };
+        (HudKind::ItemCard, base_island)
     } else if within(BUFFS_ISLAND.from) {
         (HudKind::Buffs, BUFFS_ISLAND)
     } else if within(ISLANDS[1].from)
@@ -5825,11 +6691,33 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
     } else {
         return;
     };
-    if kind == HudKind::Powers && label_mode != PowerLabelMode::AboveBar {
-        // without the speech bubble above the slots, dock the power bar snugly
-        // right beneath Pit's HP wing
-        island.to[1] = 12.0;
+    let (visible, anchor, custom_pos) = match kind {
+        HudKind::Counters => (cfg.show_counters, cfg.counters_anchor, cfg.counters_pos),
+        HudKind::Powers => (cfg.show_powers, cfg.powers_anchor, cfg.powers_pos),
+        HudKind::Buffs => (cfg.show_buffs, cfg.buffs_anchor, cfg.buffs_pos),
+        HudKind::ItemCard => (cfg.show_item_cards, cfg.item_card_anchor, cfg.item_card_pos),
+    };
+    let keep_for_display = if kind == HudKind::ItemCard && cfg.item_card_condensed {
+        // In condensed mode show ONLY the picked-up item/weapon/power icon draw(s)
+        // on the left side of the card; drop the 9-slice card backing, subtitle
+        // text, and right-column weapon value/star labels.
+        !is_item_card_backing
+            && !is_subtitle(registers)
+            && (right - left) < 150.0
+            && left < 120.0
+            && right <= 135.0
+    } else {
+        true
+    };
+    let preview_kind = kind.preview_kind();
+    let want_capture = (hud_preview_capture_mask() & preview_kind.bit()) != 0;
+    if (!visible || !keep_for_display) && !want_capture {
+        return;
     }
+    let (resolved_scale, resolved_to) =
+        resolve_island_placement(kind, island, anchor, custom_pos, cfg.hud_scale, label_mode);
+    island.scale = resolved_scale;
+    island.to = resolved_to;
 
     let topology = registers[REG_PRIMITIVE_CONFIG] >> 8 & 3;
     let mut triangulated = false;
@@ -5934,24 +6822,30 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
         }
     }
 
+    if want_capture {
+        let mut cap_regs = registers.to_vec();
+        cap_regs[tex_base + 2] |= 0x6;
+        if triangulated {
+            cap_regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
+        }
+        resources.portraits.preview_captures[preview_kind as usize].push(PortraitDraw {
+            registers: cap_regs,
+            vertices: vertices.clone(),
+        });
+    }
+    if !visible || !keep_for_display {
+        return;
+    }
+
     // the island's top left on the bottom screen lands on its place on the
     // top screen; in buffer terms x runs up from the screen's bottom edge
     // and y leftward from its right edge, 320 wide below and 400 above
-    let hud_s = crate::hud_scale();
     let scale_x = crate::widescreen_scale_x();
-    let scale_v = island.scale * hud_s;
-    let scale_h = scale_v * scale_x;
+    let scale_v = island.scale;
+    let scale_h = island.scale * scale_x;
     let [x0, y0, x1, y1] = island.from;
-    let base_w = (x1 - x0) * scale_v;
+    let [to_x, to_y] = island.to;
     let (width, height) = ((x1 - x0) * scale_h, (y1 - y0) * scale_v);
-    let to_x = match kind {
-        HudKind::Counters | HudKind::Buffs | HudKind::ItemCard => {
-            let right_margin = (400.0 - (island.to[0] + base_w)) * scale_x;
-            (400.0 - right_margin) - width
-        }
-        HudKind::Powers => island.to[0] * scale_x,
-    };
-    let to_y = island.to[1];
     let x = (240.0 - to_y - height) - (240.0 - y1) * scale_v;
     let y = (400.0 - to_x - width) - (320.0 - x1) * scale_h;
     // the vertices move rather than the viewport, which would reach past
@@ -5970,11 +6864,13 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
     if triangulated {
         registers[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
     }
-    let hud_alpha: f32 = match kind {
+    let base_alpha: f32 = match kind {
         HudKind::Counters | HudKind::Powers => 0.88,
         HudKind::Buffs => 0.86,
         HudKind::ItemCard => 0.92,
     };
+    let hud_opacity = cfg.hud_opacity.clamp(crate::hud::HUD_OPACITY_MIN, crate::hud::HUD_OPACITY_MAX);
+    let hud_alpha = (base_alpha * hud_opacity).clamp(0.0, 1.0);
     if (registers[0x0F8] & 0x000F_000F) == 0x000F_000F && registers[0x0FA] == 0 {
         if registers[REG_COLOR_OPERATION] & 0x100 == 0 {
             registers[REG_COLOR_OPERATION] = (registers[REG_COLOR_OPERATION] & !0xFF) | 0x00E4_0100;
@@ -5985,6 +6881,10 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
         registers[0x0FA] = 0x0001_0000;
         registers[0x0FB] = ((hud_alpha * 255.0).round() as u32) << 24;
         registers[0x0FC] = 0x0000_0000;
+    } else if hud_opacity < 0.999 {
+        for vertex in &mut vertices {
+            vertex.color[3] *= hud_opacity;
+        }
     }
     resources.portraits.hud.push(PortraitDraw { registers, vertices });
 }
@@ -6162,6 +7062,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     let bottom_seen = std::mem::take(&mut resources.portraits.bottom_seen);
     if bottom_seen {
         resources.portraits.power_bubble_x = None;
+        resources.portraits.item_card_box = None;
     }
     if std::mem::take(&mut resources.portraits.bottom_tex_seen) {
         resources.portraits.bottom_tex_missed = 0;
@@ -6478,9 +7379,13 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         resources.portraits.power_label.clear();
         resources.portraits.last_power_label.clear();
         resources.portraits.power_bubble_x = None;
+        resources.portraits.item_card_box = None;
         resources.portraits.dialogue.clear();
         resources.portraits.last_dialogue.clear();
         resources.portraits.tutorial_dialogue_hold = 0;
+        for draws in &mut resources.portraits.preview_captures {
+            draws.clear();
+        }
         return drew_title;
     }
     let mut sides = std::mem::take(&mut resources.portraits.sides);
@@ -6520,9 +7425,18 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         }
     }
     resources.portraits.sides = sides;
+    let hud_cfg = hud_config();
+    let any_hud_visible = hud_cfg.show_counters
+        || hud_cfg.show_powers
+        || hud_cfg.show_buffs
+        || hud_cfg.show_item_cards;
     // the battle display as the bottom screen had it, no fading, it is
     // there whenever the game draws it
-    let hud = if bottom_seen || !resources.portraits.hud.is_empty() {
+    let hud = if !any_hud_visible {
+        resources.portraits.hud.clear();
+        resources.portraits.last_hud.clear();
+        Vec::new()
+    } else if bottom_seen || !resources.portraits.hud.is_empty() {
         let taken = std::mem::take(&mut resources.portraits.hud);
         resources.portraits.last_hud = taken.clone();
         taken
@@ -6582,7 +7496,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     }
     let dialogue = if resources.portraits.dialogue_held >= DIALOGUE_HOLD { dialogue } else { Vec::new() };
     let lift_power_label = subtitle_up || !dialogue.is_empty();
-    if power_label_mode() == PowerLabelMode::Bottom {
+    if hud_cfg.show_powers && hud_cfg.power_label == PowerLabelMode::Bottom {
         for mut draw in power_label {
             if let Some([address, format, dimensions]) = top_target {
                 draw.registers[REG_COLOR_BUFFER_ADDRESS] = address;
@@ -6610,6 +7524,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         drew = true;
     }
     resources.portraits.adding = false;
+    flush_bottom_hud_preview_captures(memory, resources);
     drew
 }
 
@@ -9123,13 +10038,20 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     return Some(0);
                 }
             }
+            let hud_cfg = hud_config();
+            let capture_mask = hud_preview_capture_mask();
+            let capture_health = (capture_mask & HudPreviewKind::Health.bit()) != 0;
+            let capture_score = (capture_mask & HudPreviewKind::Score.bit()) != 0;
             let scale_x = crate::widescreen_scale_x();
-            let hud_scaled = (crate::hud_scale() - 1.0).abs() > 1e-4 || (crate::reticle_scale() - 1.0).abs() > 1e-4;
-            if ((scale_x - 1.0).abs() > 1e-4 || hud_scaled)
-                && resources.portraits.in_play
-                && resources.portraits.in_battle
-                && !resources.portraits.pause_active
-                && !resources.portraits.menu_override
+            let hud_scaled =
+                (crate::hud_scale() - 1.0).abs() > 1e-4 || (crate::reticle_scale() - 1.0).abs() > 1e-4;
+            let need_top_transform = (scale_x - 1.0).abs() > 1e-4 || hud_scaled;
+            if (!hud_cfg.show_health
+                || !hud_cfg.show_score
+                || capture_health
+                || capture_score
+                || need_top_transform)
+                && can_cull_top_battle_hud(&resources.portraits)
                 && registers[REG_VIEWPORT_XY] == 0
                 && resources.portraits.top.is_some_and(|[addr, ..]| addr == registers[REG_COLOR_BUFFER_ADDRESS])
                 && may_be_top_battle_hud_draw(registers, vertices.len())
@@ -9139,14 +10061,37 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     return None;
                 }
                 if let Some(shaded) = shaded_in_order(registers, vertices) {
-                    let topology = registers[REG_PRIMITIVE_CONFIG] >> 8 & 3;
-                    if let Some(scaled) = unstretch_top_battle_hud_triangles(&shaded, topology, scale_x) {
-                        let mut patched = registers.to_vec();
-                        patched[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
-                        resources.portraits.adding = true;
-                        rasterize(&patched, memory, resources, Vertices::Shaded(&scaled));
-                        resources.portraits.adding = false;
-                        return Some(0);
+                    let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 3;
+                    if capture_health || capture_score {
+                        collect_top_hud_preview_draws(
+                            registers,
+                            &shaded,
+                            topology,
+                            capture_health,
+                            capture_score,
+                            &mut resources.portraits,
+                        );
+                    }
+                    if !hud_cfg.show_health || !hud_cfg.show_score || need_top_transform {
+                        match transform_top_battle_hud_triangles(
+                            &shaded,
+                            topology,
+                            hud_cfg.show_health,
+                            hud_cfg.show_score,
+                            scale_x,
+                        ) {
+                            TopHudFilter::KeepAll => {}
+                            TopHudFilter::CullAll => return Some(0),
+                            TopHudFilter::KeepSubset(kept) => {
+                                let mut regs_buf = copy_regs(registers);
+                                let regs = &mut regs_buf[..registers.len()];
+                                regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
+                                resources.portraits.adding = true;
+                                let res = rasterize(regs, memory, resources, Vertices::Shaded(&kept));
+                                resources.portraits.adding = false;
+                                return res;
+                            }
+                        }
                     }
                 }
             }
@@ -9310,14 +10255,17 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                             } else if (resources.portraits.in_battle || resources.portraits.active_battle)
                                 && is_power_label_text(&resources.portraits, &shaded)
                             {
-                                match power_label_mode() {
-                                    PowerLabelMode::Bottom => {
-                                        mirror_power_label(registers, resources, &shaded);
+                                let cfg = hud_config();
+                                if cfg.show_powers {
+                                    match cfg.power_label {
+                                        PowerLabelMode::Bottom => {
+                                            mirror_power_label(registers, resources, &shaded);
+                                        }
+                                        PowerLabelMode::AboveBar => {
+                                            mirror_hud(registers, resources, Vertices::Shaded(&shaded));
+                                        }
+                                        PowerLabelMode::Off => {}
                                     }
-                                    PowerLabelMode::AboveBar => {
-                                        mirror_hud(registers, resources, Vertices::Shaded(&shaded));
-                                    }
-                                    PowerLabelMode::Off => {}
                                 }
                             } else if resources.portraits.in_battle || resources.portraits.active_battle {
                                 mirror_hud(registers, resources, Vertices::Shaded(&shaded));
@@ -13315,6 +14263,7 @@ mod tests {
     /// edge on both screens, so a low y is the right side.
     #[test]
     fn a_portrait_goes_to_the_bottom_corner_of_its_side() {
+        let _guard = crate::hud::HudTestGuard::lock();
         let mut registers = target_registers();
         sized(&mut registers, 240, 320);
         let mut resources = Resources::default();
@@ -13346,6 +14295,7 @@ mod tests {
     /// the top screen, so where the picture is cut does not show as a line.
     #[test]
     fn a_portrait_fades_out_at_the_bottom_screens_top_edge() {
+        let _guard = crate::hud::HudTestGuard::lock();
         let mut registers = target_registers();
         sized(&mut registers, 240, 320);
         let mut resources = Resources::default();
@@ -13382,6 +14332,7 @@ mod tests {
     /// screen; one over the whole bottom screen, a background, stays there.
     #[test]
     fn the_battle_display_goes_to_its_island_on_the_top_screen() {
+        let _guard = crate::hud::HudTestGuard::lock();
         let mut registers = target_registers();
         sized(&mut registers, 240, 320);
         let mut resources = Resources::default();
@@ -13408,6 +14359,7 @@ mod tests {
     /// item pickup cards stay in their respective HUD islands.
     #[test]
     fn bottom_text_and_item_pickup_card_route_to_hud_islands() {
+        let _guard = crate::hud::HudTestGuard::lock();
         let mut registers = target_registers();
         sized(&mut registers, 240, 320);
         let base = TEXTURE_UNIT_BASES[0];
@@ -13724,7 +14676,7 @@ mod tests {
     /// and expand horizontally if a long power name overhangs the quad's right UV.
     #[test]
     fn mirror_power_label_preserves_descenders_and_expands_overflowing_name() {
-        let _prev_mode = power_label_mode();
+        let _guard = crate::hud::HudTestGuard::lock();
         set_power_label_mode(PowerLabelMode::Bottom);
         let mut registers = target_registers();
         sized(&mut registers, 240, 320);
@@ -13956,5 +14908,953 @@ mod tests {
         assert!(!feedback_loop_enabled(None, true, false));
         assert!(!feedback_loop_enabled(None, true, true));
         assert!(feedback_loop_enabled(Some("1"), true, true));
+    }
+
+    #[test]
+    fn resolve_island_placement_covers_all_kinds_anchors_and_extreme_scales() {
+        let islands = [
+            (HudKind::Counters, ISLANDS[0]),
+            (HudKind::Powers, ISLANDS[1]),
+            (HudKind::Buffs, BUFFS_ISLAND),
+            (HudKind::ItemCard, ITEM_CARD_ISLAND),
+        ];
+        let anchors = [
+            HudAnchor::Default,
+            HudAnchor::TopLeft,
+            HudAnchor::TopRight,
+            HudAnchor::BottomLeft,
+            HudAnchor::BottomRight,
+        ];
+        let scales = [0.60_f32, 1.00, 1.40];
+        let label_modes = [PowerLabelMode::Bottom, PowerLabelMode::AboveBar, PowerLabelMode::Off];
+
+        for (kind, base) in islands {
+            let [x0, y0, x1, y1] = base.from;
+            let (src_w, src_h) = (x1 - x0, y1 - y0);
+            let default_right = base.to[0] + src_w * base.scale;
+            for &anchor in &anchors {
+                for &hud_scale in &scales {
+                    for &label_mode in &label_modes {
+                        let (scale, [to_x, to_y]) = resolve_island_placement(
+                            kind,
+                            base,
+                            anchor,
+                            base.to,
+                            hud_scale,
+                            label_mode,
+                        );
+                        let expected_scale = base.scale * hud_scale;
+                        assert!(
+                            (scale - expected_scale).abs() < 1e-5,
+                            "{kind:?} {anchor:?} scale {hud_scale}: got {scale}, expected {expected_scale}"
+                        );
+                        let (w, h) = (src_w * scale, src_h * scale);
+
+                        match anchor {
+                            HudAnchor::Default => {
+                                assert!(
+                                    to_x >= 0.0 && to_x + w <= 400.0 + 1e-4,
+                                    "{kind:?} Default x out of bounds at {hud_scale}: [{to_x}, {}]",
+                                    to_x + w
+                                );
+                                assert!(
+                                    to_y >= 0.0 && to_y + h <= 240.0 + 1e-4,
+                                    "{kind:?} Default y out of bounds at {hud_scale}: [{to_y}, {}]",
+                                    to_y + h
+                                );
+                                match kind {
+                                    HudKind::Counters | HudKind::Buffs | HudKind::ItemCard => {
+                                        assert!(
+                                            ((to_x + w) - default_right).abs() < 1e-3,
+                                            "{kind:?} Default must stay right-anchored at {default_right}, got {}",
+                                            to_x + w
+                                        );
+                                        if (hud_scale - 1.0).abs() < 1e-6 {
+                                            assert!((to_x - base.to[0]).abs() < 1e-4);
+                                            assert!((to_y - base.to[1]).abs() < 1e-4);
+                                        }
+                                    }
+                                    HudKind::Powers => {
+                                        assert!((to_x - base.to[0]).abs() < 1e-4, "Powers stays left-anchored");
+                                        let expected_y = if label_mode == PowerLabelMode::AboveBar {
+                                            base.to[1]
+                                        } else {
+                                            12.0
+                                        };
+                                        assert!((to_y - expected_y).abs() < 1e-4);
+                                    }
+                                }
+                            }
+                            HudAnchor::TopLeft
+                            | HudAnchor::TopRight
+                            | HudAnchor::BottomLeft
+                            | HudAnchor::BottomRight => {
+                                assert!(
+                                    to_x >= 4.0 - 1e-4 && to_x + w <= 396.0 + 1e-4,
+                                    "{kind:?} {anchor:?} x out of [4..396] at {hud_scale}: [{to_x}, {}]",
+                                    to_x + w
+                                );
+                                assert!(
+                                    to_y >= 4.0 - 1e-4 && to_y + h <= 236.0 + 1e-4,
+                                    "{kind:?} {anchor:?} y out of [4..236] at {hud_scale}: [{to_y}, {}]",
+                                    to_y + h
+                                );
+                                match anchor {
+                                    HudAnchor::TopLeft => {
+                                        assert!((to_x - 8.0).abs() < 1e-3 && (to_y - 8.0).abs() < 1e-3);
+                                    }
+                                    HudAnchor::TopRight => {
+                                        assert!(
+                                            ((to_x + w) - 392.0).abs() < 1e-3 && (to_y - 8.0).abs() < 1e-3
+                                        );
+                                    }
+                                    HudAnchor::BottomLeft => {
+                                        assert!(
+                                            (to_x - 8.0).abs() < 1e-3 && ((to_y + h) - 232.0).abs() < 1e-3
+                                        );
+                                    }
+                                    HudAnchor::BottomRight => {
+                                        assert!(
+                                            ((to_x + w) - 392.0).abs() < 1e-3
+                                                && ((to_y + h) - 232.0).abs() < 1e-3
+                                        );
+                                    }
+                                    HudAnchor::Default | HudAnchor::Custom => unreachable!(),
+                                }
+                            }
+                            HudAnchor::Custom => unreachable!(),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mirror_portrait_respects_visibility_scale_and_big_portrait_detection() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        let mut registers = target_registers();
+        sized(&mut registers, 240, 320);
+        let top = [0x1F08_0000 >> 3, 0, 256 | (511 << 12)];
+        // Large right-side portrait covering >25% of bottom screen (x: 0..200, y: 0..160)
+        let big_right = rect(0.0, 0.0, 200.0, 160.0, (240.0, 320.0));
+        // Large left-side portrait (x: 20..220, y: 180..320)
+        let big_left = rect(20.0, 180.0, 220.0, 320.0, (240.0, 320.0));
+
+        // 1. Hiding portraits still sets `big_portrait = true`, pushes zero draws in battle.
+        set_hud_config(HudConfig { show_portraits: false, portrait_scale: 1.40, ..HudConfig::default() });
+        let mut resources = Resources::default();
+        resources.portraits.top = Some(top);
+        resources.portraits.active_battle = true;
+        mirror_portrait(&registers, &mut resources, Vertices::Shaded(&big_right));
+        assert!(resources.portraits.big_portrait, "big_portrait detection must keep running when hidden");
+        assert!(resources.portraits.sides[0].incoming.is_empty());
+        assert!(resources.portraits.sides[1].incoming.is_empty());
+
+        // 2. Tutorial mode still shows portraits at TUT_SCALE (0.26) even when show_portraits is false.
+        resources.portraits.active_battle = false;
+        resources.portraits.tutorial_dialogue_hold = 60;
+        mirror_portrait(&registers, &mut resources, Vertices::Shaded(&big_right));
+        assert_eq!(resources.portraits.sides[0].incoming.len(), 1);
+        let tut_draw = &resources.portraits.sides[0].incoming[0];
+        assert!((read_float24(&tut_draw.registers, REG_VIEWPORT_WIDTH) - 120.0 * 0.26).abs() < 0.05);
+        assert!((read_float24(&tut_draw.registers, REG_VIEWPORT_HEIGHT) - 160.0 * 0.26).abs() < 0.05);
+
+        // 3. Scaled battle portraits (0.50x and 1.40x) stay flush with bottom-left & bottom-right corners.
+        let signed10 = |value: u32| ((value & 0x3FF) << 22) as i32 >> 22;
+        for portrait_scale in [0.50_f32, 1.40] {
+            set_hud_config(HudConfig { show_portraits: true, portrait_scale, ..HudConfig::default() });
+            let mut resources = Resources::default();
+            resources.portraits.top = Some(top);
+            resources.portraits.active_battle = true;
+            mirror_portrait(&registers, &mut resources, Vertices::Shaded(&big_right));
+            mirror_portrait(&registers, &mut resources, Vertices::Shaded(&big_left));
+
+            let scale = 0.4 * portrait_scale;
+            let right_draw = &resources.portraits.sides[0].incoming[0];
+            let left_draw = &resources.portraits.sides[1].incoming[0];
+
+            for draw in [right_draw, left_draw] {
+                assert!(
+                    (read_float24(&draw.registers, REG_VIEWPORT_WIDTH) - 120.0 * scale).abs() < 0.1,
+                    "viewport width mismatch at portrait_scale={portrait_scale}"
+                );
+                assert!(
+                    (read_float24(&draw.registers, REG_VIEWPORT_HEIGHT) - 160.0 * scale).abs() < 0.1,
+                    "viewport height mismatch at portrait_scale={portrait_scale}"
+                );
+            }
+
+            // Right portrait: low = (0, 0) -> bottom-right edge flush at (0, 0)
+            let rxy = right_draw.registers[REG_VIEWPORT_XY];
+            let (rx, ry) = (signed10(rxy) as f32, signed10(rxy >> 16) as f32);
+            assert!((rx - 0.0).abs() <= 1.0 && (ry - 0.0).abs() <= 1.0, "right corner ({rx}, {ry})");
+            assert!(rx + 240.0 * scale <= 240.0 && ry + 320.0 * scale <= 400.0);
+
+            // Left portrait: low[0]=20, high[1]=320 -> bottom edge flush at 0, left edge flush at 400
+            let lxy = left_draw.registers[REG_VIEWPORT_XY];
+            let (lx, ly) = (signed10(lxy) as f32, signed10(lxy >> 16) as f32);
+            let mapped_bottom = lx + 20.0 * scale;
+            let mapped_left = ly + 320.0 * scale;
+            assert!(mapped_bottom.abs() <= 1.0, "left portrait bottom flush: {mapped_bottom}");
+            assert!((mapped_left - 400.0).abs() <= 1.0, "left portrait left edge flush: {mapped_left}");
+            assert!(ly + 320.0 * scale <= 512.0, "viewport fits inside 512 buffer height");
+        }
+    }
+
+    #[test]
+    fn mirror_hud_respects_visibility_opacity_anchors_and_power_label_gating() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        let mut registers = target_registers();
+        sized(&mut registers, 240, 320);
+        let base = TEXTURE_UNIT_BASES[0];
+        registers[REG_TEXTURE_CONFIG] = 1;
+        registers[base + 1] = 64 << 16 | 64;
+        registers[base + 13] = 0; // Rgba8
+        // Leave TEV stage 5 as passthrough so mirror_hud encodes hud_alpha into 0x0FB.
+        registers[0x0F8] = 0x000F_000F;
+        registers[0x0FA] = 0;
+        let top = [0x1F08_0000 >> 3, 0, 256 | (511 << 12)];
+
+        let bottom_rect = |left: f32, upper: f32, right: f32, lower: f32| {
+            rect(240.0 - lower, 320.0 - right, 240.0 - upper, 320.0 - left, (240.0, 320.0))
+        };
+        let counters_q = bottom_rect(200.0, 5.0, 300.0, 40.0);
+        let powers_q = bottom_rect(10.0, 195.0, 140.0, 235.0);
+        let buffs_q = bottom_rect(285.0, 60.0, 315.0, 120.0);
+        let item_q = bottom_rect(36.0, 118.0, 280.0, 182.0);
+
+        // 1. Visibility toggles isolate each island independently.
+        set_hud_config(HudConfig {
+            show_counters: false,
+            show_powers: true,
+            show_buffs: false,
+            show_item_cards: true,
+            hud_opacity: 0.50,
+            item_card_anchor: HudAnchor::BottomLeft,
+            hud_scale: 1.40,
+            ..HudConfig::default()
+        });
+        let mut resources = Resources::default();
+        resources.portraits.top = Some(top);
+        mirror_hud(&registers, &mut resources, Vertices::Shaded(&counters_q));
+        mirror_hud(&registers, &mut resources, Vertices::Shaded(&buffs_q));
+        assert_eq!(resources.portraits.hud.len(), 0, "hidden counters & buffs must not push draws");
+
+        mirror_hud(&registers, &mut resources, Vertices::Shaded(&powers_q));
+        mirror_hud(&registers, &mut resources, Vertices::Shaded(&item_q));
+        assert_eq!(resources.portraits.hud.len(), 2, "visible powers & item card must push draws");
+
+        // Verify hud_opacity (0.50) multiplied into TEV stage 5 constant alpha:
+        // Powers base 0.88 * 0.50 = 0.44 -> ~112; ItemCard base 0.92 * 0.50 = 0.46 -> ~117.
+        let powers_alpha = (resources.portraits.hud[0].registers[0x0FB] >> 24) as i32;
+        let item_alpha = (resources.portraits.hud[1].registers[0x0FB] >> 24) as i32;
+        assert!((powers_alpha - 112).abs() <= 1, "powers alpha={powers_alpha}");
+        assert!((item_alpha - 117).abs() <= 1, "item card alpha={item_alpha}");
+
+        // Verify ItemCard anchored to BottomLeft lands in lower-left quadrant inside [4..396, 4..236].
+        for v in &resources.portraits.hud[1].vertices {
+            let s = to_screen(v, (0.0, 0.0, 240.0, 400.0)).unwrap();
+            let (sx, sy) = (400.0 - s.y, 240.0 - s.x);
+            assert!(sx >= 4.0 && sx <= 220.0, "BottomLeft item card sx={sx}");
+            assert!(sy >= 140.0 && sy <= 236.0, "BottomLeft item card sy={sy}");
+        }
+
+        // 2. Hiding powers also hides bottom power_label even in PowerLabelMode::Bottom.
+        let mut label_regs = registers.clone();
+        label_regs[base + 1] = 512 << 16 | 128;
+        label_regs[base + 13] = 0;
+        let mut memory = ConsoleMemory::default();
+        let mut res2 = Resources::default();
+        res2.portraits.in_play = true;
+        res2.portraits.in_battle = true;
+        res2.portraits.top = Some(top);
+        res2.portraits.power_bubble_x = Some([56.0, 78.0]);
+        set_hud_config(HudConfig {
+            show_powers: false,
+            power_label: PowerLabelMode::Bottom,
+            ..HudConfig::default()
+        });
+        rasterize(&label_regs, &mut memory, &mut res2, Vertices::Shaded(&bottom_rect(18.0, 166.0, 120.0, 179.0)));
+        assert!(res2.portraits.power_label.is_empty(), "power label must hide when show_powers=false");
+        assert!(res2.portraits.hud.is_empty());
+    }
+
+    #[test]
+    fn top_screen_health_and_score_classification_and_culling() {
+        let _guard = crate::hud::HudTestGuard::lock();
+
+        // 1. Rect classification checks
+        assert_eq!(classify_top_hud_rect(2.0, 12.0, 28.0, 34.0), Some(TopHudRegion::Health));
+        assert_eq!(classify_top_hud_rect(31.0, 18.0, 126.0, 23.0), Some(TopHudRegion::Health));
+        assert_eq!(classify_top_hud_rect(20.0, 10.0, 192.0, 34.0), Some(TopHudRegion::Health));
+        assert_eq!(classify_top_hud_rect(348.0, 3.0, 380.0, 12.0), Some(TopHudRegion::Score));
+        assert_eq!(classify_top_hud_rect(315.0, 15.0, 394.0, 31.0), Some(TopHudRegion::Score));
+        assert_eq!(classify_top_hud_rect(382.0, 0.0, 400.0, 13.0), Some(TopHudRegion::Score));
+        assert_eq!(classify_top_hud_rect(308.0, 0.0, 400.0, 42.0), Some(TopHudRegion::Score));
+
+        // Non-Health / non-Score UI elements must return None
+        assert_eq!(classify_top_hud_rect(232.0, 3.0, 301.4, 32.1), None, "Counters island");
+        assert_eq!(classify_top_hud_rect(184.0, 104.0, 216.0, 136.0), None, "Center aiming reticle");
+        assert_eq!(classify_top_hud_rect(39.0, 184.0, 302.0, 225.0), None, "Bottom subtitles");
+        assert_eq!(classify_top_hud_rect(90.0, 8.0, 310.0, 32.0), None, "Top-center boss health bar");
+        assert_eq!(classify_top_hud_rect(0.0, 0.0, 400.0, 240.0), None, "Full-screen fade");
+        assert_eq!(classify_top_hud_rect(50.0, 20.0, 50.0, 30.0), None, "Degenerate rect");
+
+        let top_rect = |left: f32, upper: f32, right: f32, lower: f32, z: f32, w: f32| -> Vec<Vertex> {
+            let v = |sx: f32, sy: f32| {
+                let bx = 240.0 - sy;
+                let by = 400.0 - sx;
+                Vertex {
+                    clip: [(bx / 120.0 - 1.0) * w, (by / 200.0 - 1.0) * w, z * w, w],
+                    color: RED,
+                    texcoords: [[0.0; 2]; 3],
+                    quaternion: [0.0, 0.0, 0.0, 1.0],
+                    view: [0.0; 3],
+                    ..Default::default()
+                }
+            };
+            vec![
+                v(left, upper),
+                v(right, upper),
+                v(right, lower),
+                v(left, upper),
+                v(right, lower),
+                v(left, lower),
+            ]
+        };
+
+        // 2. Triangle filter checks (ortho vs perspective 3D vs tilted Z vs batched HUD)
+        let health_quad = top_rect(20.0, 12.0, 140.0, 32.0, -0.5, 1.0);
+        let score_quad = top_rect(320.0, 4.0, 396.0, 34.0, -0.5, 1.0);
+        let reticle_quad = top_rect(188.0, 108.0, 212.0, 132.0, -0.5, 1.0);
+        let persp_3d_quad = top_rect(20.0, 12.0, 140.0, 32.0, -0.5, 18.0);
+        let mut tilted_z_quad = health_quad.clone();
+        tilted_z_quad[2].clip[2] = -0.8;
+        tilted_z_quad[4].clip[2] = -0.8;
+
+        assert!(matches!(filter_top_battle_hud_triangles(&health_quad, 0, true, true), TopHudFilter::KeepAll));
+        assert!(matches!(filter_top_battle_hud_triangles(&health_quad, 0, false, true), TopHudFilter::CullAll));
+        assert!(matches!(filter_top_battle_hud_triangles(&health_quad, 0, true, false), TopHudFilter::KeepAll));
+        assert!(matches!(filter_top_battle_hud_triangles(&score_quad, 0, true, false), TopHudFilter::CullAll));
+        assert!(matches!(filter_top_battle_hud_triangles(&score_quad, 0, false, true), TopHudFilter::KeepAll));
+        assert!(matches!(filter_top_battle_hud_triangles(&reticle_quad, 0, false, false), TopHudFilter::KeepAll));
+        assert!(matches!(filter_top_battle_hud_triangles(&persp_3d_quad, 0, false, false), TopHudFilter::KeepAll));
+        assert!(matches!(filter_top_battle_hud_triangles(&tilted_z_quad, 0, false, false), TopHudFilter::KeepAll));
+
+        // Batched draw combining Health + Score + Center Reticle
+        let mut batched = Vec::new();
+        batched.extend_from_slice(&health_quad);
+        batched.extend_from_slice(&score_quad);
+        batched.extend_from_slice(&reticle_quad);
+        match filter_top_battle_hud_triangles(&batched, 0, false, true) {
+            TopHudFilter::KeepSubset(kept) => {
+                assert_eq!(kept.len(), score_quad.len() + reticle_quad.len());
+            }
+            TopHudFilter::KeepAll => panic!("expected KeepSubset, got KeepAll"),
+            TopHudFilter::CullAll => panic!("expected KeepSubset, got CullAll"),
+        }
+
+        // 3. Context guards: only active battle without pause/menus/title/tutorial
+        let mut portraits = Portraits::default();
+        assert!(!can_cull_top_battle_hud(&portraits));
+        portraits.in_battle = true;
+        assert!(!can_cull_top_battle_hud(&portraits), "tutorial movie (!active_battle) must not cull");
+        portraits.active_battle = true;
+        assert!(can_cull_top_battle_hud(&portraits));
+        portraits.pause_active = true;
+        assert!(!can_cull_top_battle_hud(&portraits), "pause menu must not cull");
+        portraits.pause_active = false;
+        portraits.chapter_active = true;
+        assert!(!can_cull_top_battle_hud(&portraits), "menus must not cull");
+        portraits.chapter_active = false;
+        portraits.title_sky_active = true;
+        assert!(!can_cull_top_battle_hud(&portraits), "title screen must not cull");
+
+        // 4. Register pre-filter excludes subtitles, lit 3D, fogged 3D, and geometry shaders
+        let mut top_regs = target_registers();
+        sized(&mut top_regs, 240, 400);
+        top_regs[REG_COLOR_BUFFER_ADDRESS] = 0x1808_0000 >> 3;
+        assert!(may_be_top_battle_hud_draw(&top_regs, 6));
+        let mut lit_regs = top_regs.clone();
+        lit_regs[crate::lighting::REG_ENABLE] = 1;
+        assert!(!may_be_top_battle_hud_draw(&lit_regs, 6));
+        let mut fog_regs = top_regs.clone();
+        fog_regs[crate::fog::REG_MODE] = 5;
+        assert!(!may_be_top_battle_hud_draw(&fog_regs, 6));
+        let mut sub_regs = top_regs.clone();
+        sub_regs[REG_TEXTURE_CONFIG] = 1;
+        sub_regs[TEXTURE_UNIT_BASES[0] + 1] = 512 << 16 | 128;
+        sub_regs[TEXTURE_UNIT_BASES[0] + 13] = 0; // Rgba8
+        assert!(!may_be_top_battle_hud_draw(&sub_regs, 6));
+
+        // 5. End-to-end rasterize test: Health culled when show_health=false in active battle,
+        //    preserved in pause and when show_health=true.
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+        resources.portraits.in_battle = true;
+        resources.portraits.active_battle = true;
+        set_hud_config(HudConfig { show_health: false, show_score: true, ..HudConfig::default() });
+        let drawn_hidden = rasterize(&top_regs, &mut memory, &mut resources, Vertices::Shaded(&health_quad));
+        assert_eq!(drawn_hidden, Some(0), "health quad should be culled in active battle");
+
+        resources.portraits.pause_active = true;
+        let drawn_paused = rasterize(&top_regs, &mut memory, &mut resources, Vertices::Shaded(&health_quad));
+        assert_eq!(drawn_paused, Some(2400), "health quad must not be culled while paused");
+
+        resources.portraits.pause_active = false;
+        set_hud_config(HudConfig { show_health: true, show_score: true, ..HudConfig::default() });
+        let drawn_shown = rasterize(&top_regs, &mut memory, &mut resources, Vertices::Shaded(&health_quad));
+        assert_eq!(drawn_shown, Some(2400), "health quad should draw when show_health=true");
+
+        // End-to-end batched draw with Health hidden & Score shown draws only Score + Reticle pixels.
+        set_hud_config(HudConfig { show_health: false, show_score: true, ..HudConfig::default() });
+        let drawn_batched = rasterize(&top_regs, &mut memory, &mut resources, Vertices::Shaded(&batched));
+        // Score is 76x30 = 2280 px, reticle is 24x24 = 576 px -> 2856 px (Health's 2400 px culled).
+        assert_eq!(drawn_batched, Some(2856), "batched draw should cull only Health and draw Score+Reticle");
+    }
+
+    #[test]
+    fn resolve_island_placement_custom_anchor_and_clamping() {
+        let islands = [
+            (HudKind::Counters, ISLANDS[0]),
+            (HudKind::Powers, ISLANDS[1]),
+            (HudKind::Buffs, BUFFS_ISLAND),
+            (HudKind::ItemCard, ITEM_CARD_ISLAND),
+        ];
+        for (kind, base) in islands {
+            let [x0, y0, x1, y1] = base.from;
+            let (src_w, src_h) = (x1 - x0, y1 - y0);
+            for hud_scale in [0.60_f32, 1.00, 1.40] {
+                let expected_scale = base.scale * hud_scale;
+                let (w, h) = (src_w * expected_scale, src_h * expected_scale);
+
+                // In-bounds custom position is honored verbatim
+                let target_pos = [90.0_f32, 80.0_f32];
+                let (scale, [to_x, to_y]) = resolve_island_placement(
+                    kind,
+                    base,
+                    HudAnchor::Custom,
+                    target_pos,
+                    hud_scale,
+                    PowerLabelMode::Bottom,
+                );
+                assert!((scale - expected_scale).abs() < 1e-5);
+                assert!((to_x - target_pos[0]).abs() < 1e-4, "{kind:?} custom x={to_x}");
+                assert!((to_y - target_pos[1]).abs() < 1e-4, "{kind:?} custom y={to_y}");
+
+                // Extreme negative / positive coordinates clamp strictly inside [4..=396, 4..=236]
+                for extreme in [[-500.0, -500.0], [0.0, 0.0], [400.0, 240.0], [999.0, 999.0]] {
+                    let (_, [cx, cy]) = resolve_island_placement(
+                        kind,
+                        base,
+                        HudAnchor::Custom,
+                        extreme,
+                        hud_scale,
+                        PowerLabelMode::Bottom,
+                    );
+                    assert!(
+                        cx >= 4.0 - 1e-4 && cx + w <= 396.0 + 1e-4,
+                        "{kind:?} extreme {extreme:?} at scale {hud_scale}: x=[{cx}, {}]",
+                        cx + w
+                    );
+                    assert!(
+                        cy >= 4.0 - 1e-4 && cy + h <= 236.0 + 1e-4,
+                        "{kind:?} extreme {extreme:?} at scale {hud_scale}: y=[{cy}, {}]",
+                        cy + h
+                    );
+                }
+
+                // Non-finite custom coords fall back to base.to and clamp cleanly
+                let (_, [fx, fy]) = resolve_island_placement(
+                    kind,
+                    base,
+                    HudAnchor::Custom,
+                    [f32::NAN, f32::INFINITY],
+                    hud_scale,
+                    PowerLabelMode::Bottom,
+                );
+                assert!(fx >= 4.0 - 1e-4 && fx + w <= 396.0 + 1e-4);
+                assert!(fy >= 4.0 - 1e-4 && fy + h <= 236.0 + 1e-4);
+            }
+        }
+
+        // End-to-end mirror_hud honors HudAnchor::Custom + counters_pos
+        let _guard = crate::hud::HudTestGuard::lock();
+        let mut registers = target_registers();
+        sized(&mut registers, 240, 320);
+        let base = TEXTURE_UNIT_BASES[0];
+        registers[REG_TEXTURE_CONFIG] = 1;
+        registers[base + 1] = 64 << 16 | 64;
+        registers[base + 13] = 0; // Rgba8
+        let top = [0x1F08_0000 >> 3, 0, 256 | (511 << 12)];
+        let counters_q = rect(240.0 - 52.0, 320.0 - 320.0, 240.0 - 0.0, 320.0 - 196.0, (240.0, 320.0));
+        set_hud_config(HudConfig {
+            counters_anchor: HudAnchor::Custom,
+            counters_pos: [110.0, 64.0],
+            hud_scale: 1.0,
+            ..HudConfig::default()
+        });
+        let mut resources = Resources::default();
+        resources.portraits.top = Some(top);
+        mirror_hud(&registers, &mut resources, Vertices::Shaded(&counters_q));
+        assert_eq!(resources.portraits.hud.len(), 1);
+        let (mut min_sx, mut min_sy) = (f32::MAX, f32::MAX);
+        for v in &resources.portraits.hud[0].vertices {
+            let s = to_screen(v, (0.0, 0.0, 240.0, 400.0)).unwrap();
+            min_sx = min_sx.min(400.0 - s.y);
+            min_sy = min_sy.min(240.0 - s.x);
+        }
+        assert!((min_sx - 110.0).abs() < 1e-2, "custom counters min_sx={min_sx}");
+        assert!((min_sy - 64.0).abs() < 1e-2, "custom counters min_sy={min_sy}");
+    }
+
+    #[test]
+    fn hud_preview_capture_renders_transparent_islands_portraits_and_top_hud() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+        let top = [0x1F08_0000 >> 3, 0, 256 | (511 << 12)];
+        resources.portraits.top = Some(top);
+        resources.portraits.in_play = true;
+        resources.portraits.in_battle = true;
+        resources.portraits.active_battle = true;
+
+        // Bottom-screen untextured blended draws (vertex color alpha = 0.5 -> verifies
+        // straight-alpha unpremultiplication & tight cropping on transparent canvas).
+        let mut bot_regs = target_registers();
+        sized(&mut bot_regs, 240, 320);
+        bot_regs[REG_COLOR_OPERATION] |= 0x100; // enable blend
+        bot_regs[REG_BLEND_FUNC] = 0x0176_0000; // SrcAlpha, OneMinusSrcAlpha
+
+        let colored_bottom_rect = |left: f32, upper: f32, right: f32, lower: f32, color: Vec4| {
+            let mut verts = rect(240.0 - lower, 320.0 - right, 240.0 - upper, 320.0 - left, (240.0, 320.0));
+            for v in &mut verts {
+                v.color = color;
+            }
+            verts
+        };
+
+        // Request Counters, Powers, Buffs, ItemCard, PortraitLeft, PortraitRight, Health, Score
+        let req_mask = HudPreviewKind::Counters.bit()
+            | HudPreviewKind::Powers.bit()
+            | HudPreviewKind::Buffs.bit()
+            | HudPreviewKind::ItemCard.bit()
+            | HudPreviewKind::PortraitLeft.bit()
+            | HudPreviewKind::PortraitRight.bit()
+            | HudPreviewKind::Health.bit()
+            | HudPreviewKind::Score.bit();
+        set_hud_preview_capture_mask(req_mask);
+
+        // Hide Counters & Health in HudConfig to prove passive capture still works even when hidden
+        set_hud_config(HudConfig {
+            show_counters: false,
+            show_health: false,
+            ..HudConfig::default()
+        });
+
+        let counters_q = colored_bottom_rect(204.0, 4.0, 314.0, 48.0, [1.0, 0.2, 0.1, 0.5]);
+        let powers_q = colored_bottom_rect(10.0, 190.0, 90.0, 230.0, [0.1, 0.8, 1.0, 1.0]);
+        let buffs_q = colored_bottom_rect(290.0, 60.0, 314.0, 100.0, [0.2, 1.0, 0.3, 0.75]);
+        let item_q = colored_bottom_rect(40.0, 120.0, 260.0, 180.0, [1.0, 0.9, 0.2, 1.0]);
+        mirror_hud(&bot_regs, &mut resources, Vertices::Shaded(&counters_q));
+        mirror_hud(&bot_regs, &mut resources, Vertices::Shaded(&powers_q));
+        mirror_hud(&bot_regs, &mut resources, Vertices::Shaded(&buffs_q));
+        mirror_hud(&bot_regs, &mut resources, Vertices::Shaded(&item_q));
+
+        // Left & right portraits
+        let right_portrait = colored_bottom_rect(180.0, 60.0, 310.0, 230.0, [0.9, 0.4, 0.8, 1.0]);
+        let left_portrait = colored_bottom_rect(10.0, 60.0, 140.0, 230.0, [0.3, 0.5, 1.0, 1.0]);
+        mirror_portrait(&bot_regs, &mut resources, Vertices::Shaded(&right_portrait));
+        mirror_portrait(&bot_regs, &mut resources, Vertices::Shaded(&left_portrait));
+
+        // Flush bottom-screen captures (as display_transfer / subtitles do)
+        flush_portraits(&mut memory, &mut resources);
+
+        // Top-screen native Health & Score draws
+        let mut top_regs = target_registers();
+        sized(&mut top_regs, 240, 400);
+        top_regs[REG_COLOR_BUFFER_ADDRESS] = top[0];
+        top_regs[REG_COLOR_OPERATION] |= 0x100;
+        top_regs[REG_BLEND_FUNC] = 0x0176_0000;
+        let top_rect = |left: f32, upper: f32, right: f32, lower: f32, color: Vec4| -> Vec<Vertex> {
+            let v = |sx: f32, sy: f32| {
+                let bx = 240.0 - sy;
+                let by = 400.0 - sx;
+                Vertex {
+                    clip: [bx / 120.0 - 1.0, by / 200.0 - 1.0, -0.5, 1.0],
+                    color,
+                    texcoords: [[0.0; 2]; 3],
+                    quaternion: [0.0, 0.0, 0.0, 1.0],
+                    view: [0.0; 3],
+                    ..Default::default()
+                }
+            };
+            vec![
+                v(left, upper),
+                v(right, upper),
+                v(right, lower),
+                v(left, upper),
+                v(right, lower),
+                v(left, lower),
+            ]
+        };
+        let health_q = top_rect(20.0, 12.0, 120.0, 28.0, [0.9, 0.1, 0.1, 1.0]);
+        let score_q = top_rect(320.0, 6.0, 390.0, 30.0, [1.0, 0.8, 0.0, 1.0]);
+        rasterize(&top_regs, &mut memory, &mut resources, Vertices::Shaded(&health_q));
+        rasterize(&top_regs, &mut memory, &mut resources, Vertices::Shaded(&score_q));
+        flush_top_hud_preview_captures(&mut memory, &mut resources);
+
+        // All 8 requested bits must have cleared atomically!
+        assert_eq!(hud_preview_capture_mask(), 0, "all requested preview capture bits should clear");
+
+        let captures = take_hud_preview_captures();
+        assert_eq!(captures.len(), 8, "expected all 8 HUD/portrait captures");
+
+        let by_kind = |k: HudPreviewKind| {
+            captures
+                .iter()
+                .find(|c| c.kind == k)
+                .unwrap_or_else(|| panic!("missing capture for {k:?}"))
+        };
+
+        // Counters: 110x44 bottom-screen quad with alpha=0.5 -> straight RGB preserved cleanly!
+        let counters = by_kind(HudPreviewKind::Counters);
+        assert_eq!((counters.width, counters.height), (110, 44));
+        let mid = ((22 * 110 + 55) * 4) as usize;
+        assert!((counters.rgba[mid] as i32 - 255).abs() <= 2, "unpremul R={}", counters.rgba[mid]);
+        assert!((counters.rgba[mid + 1] as i32 - 51).abs() <= 2, "unpremul G={}", counters.rgba[mid + 1]);
+        assert!((counters.rgba[mid + 2] as i32 - 26).abs() <= 2, "unpremul B={}", counters.rgba[mid + 2]);
+        assert!((counters.rgba[mid + 3] as i32 - 128).abs() <= 2, "alpha={}", counters.rgba[mid + 3]);
+
+        // Powers (80x40), Buffs (24x40), ItemCard (220x60)
+        assert_eq!((by_kind(HudPreviewKind::Powers).width, by_kind(HudPreviewKind::Powers).height), (80, 40));
+        assert_eq!((by_kind(HudPreviewKind::Buffs).width, by_kind(HudPreviewKind::Buffs).height), (24, 40));
+        assert_eq!((by_kind(HudPreviewKind::ItemCard).width, by_kind(HudPreviewKind::ItemCard).height), (220, 60));
+
+        // Portraits (130x170)
+        assert_eq!((by_kind(HudPreviewKind::PortraitLeft).width, by_kind(HudPreviewKind::PortraitLeft).height), (130, 170));
+        assert_eq!((by_kind(HudPreviewKind::PortraitRight).width, by_kind(HudPreviewKind::PortraitRight).height), (130, 170));
+
+        // Native Top-screen Health (100x16 at 2x = 200x32) & Score (70x24 at 2x = 140x48)
+        assert_eq!((by_kind(HudPreviewKind::Health).width, by_kind(HudPreviewKind::Health).height), (200, 32));
+        assert_eq!((by_kind(HudPreviewKind::Score).width, by_kind(HudPreviewKind::Score).height), (140, 48));
+    }
+
+    #[test]
+    fn item_card_classifies_weapon_and_power_pickup_icons_without_swallowing_powers_bar() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        let top = [0x1F08_0000 >> 3, 0, 256 | (511 << 12)];
+        let base = TEXTURE_UNIT_BASES[0];
+
+        let make_regs = |fmt_raw: u32, w: u32, h: u32| {
+            let mut regs = target_registers();
+            sized(&mut regs, 240, 320);
+            regs[REG_TEXTURE_CONFIG] = 1;
+            regs[base + 1] = (w << 16) | h;
+            regs[base + 13] = fmt_raw;
+            regs[0x0F8] = 0x000F_000F;
+            regs[0x0FA] = 0;
+            regs
+        };
+        let bottom_rect = |left: f32, upper: f32, right: f32, lower: f32| {
+            rect(240.0 - lower, 320.0 - right, 240.0 - upper, 320.0 - left, (240.0, 320.0))
+        };
+        let top_bounds = |draw: &PortraitDraw| -> (f32, f32, f32, f32) {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for v in &draw.vertices {
+                let s = to_screen(v, (0.0, 0.0, 240.0, 400.0)).unwrap();
+                let (sx, sy) = (400.0 - s.y, 240.0 - s.x);
+                x0 = x0.min(sx);
+                y0 = y0.min(sy);
+                x1 = x1.max(sx);
+                y1 = y1.max(sy);
+            }
+            (x0, y0, x1, y1)
+        };
+
+        set_hud_config(HudConfig::default());
+        let mut resources = Resources::default();
+        resources.portraits.top = Some(top);
+
+        // 1. 9-slice La4 item/weapon/power card backing (54 verts -> 9 quads) drawn first.
+        const FMT_LA4: u32 = 9;
+        const FMT_ETC1A4: u32 = 13;
+        let backing_regs = make_regs(FMT_LA4, 256, 256);
+        let mut backing_verts = Vec::with_capacity(54);
+        for _ in 0..9 {
+            backing_verts.extend_from_slice(&bottom_rect(23.0, 118.0, 301.0, 191.0));
+        }
+        mirror_hud(&backing_regs, &mut resources, Vertices::Shaded(&backing_verts));
+        assert!(resources.portraits.item_card_box.is_some(), "card backing must activate item_card_box");
+
+        // 2. Power pickup icon from 256x256 Etc1A4 atlas (previously fell into Powers at [8, 12]!).
+        let power_icon_regs = make_regs(FMT_ETC1A4, 256, 256);
+        let power_icon_verts = bottom_rect(48.0, 138.0, 88.0, 178.0);
+        mirror_hud(&power_icon_regs, &mut resources, Vertices::Shaded(&power_icon_verts));
+
+        // 3. Weapon pickup icon from 128x128 Etc1A4 atlas + La4 border + right-side star badge.
+        let weapon_icon_regs = make_regs(FMT_ETC1A4, 128, 128);
+        let weapon_icon_verts = bottom_rect(36.0, 136.0, 100.0, 190.0);
+        mirror_hud(&weapon_icon_regs, &mut resources, Vertices::Shaded(&weapon_icon_verts));
+
+        let border_regs = make_regs(FMT_LA4, 256, 256);
+        let border_verts = bottom_rect(34.0, 134.0, 102.0, 190.0);
+        mirror_hud(&border_regs, &mut resources, Vertices::Shaded(&border_verts));
+
+        let stars_regs = make_regs(FMT_ETC1A4, 256, 256);
+        let stars_verts = bottom_rect(130.0, 158.0, 210.0, 184.0);
+        mirror_hud(&stars_regs, &mut resources, Vertices::Shaded(&stars_verts));
+
+        // 4. Pit's actual Power bar tray & icons drawn right after on the same frame (y = 198..240).
+        let powers_bar_regs = make_regs(FMT_ETC1A4, 256, 256);
+        let powers_bar_verts = bottom_rect(49.0, 203.0, 119.0, 235.0);
+        mirror_hud(&powers_bar_regs, &mut resources, Vertices::Shaded(&powers_bar_verts));
+
+        assert_eq!(resources.portraits.hud.len(), 6);
+        let (card_x0, card_y0, card_x1, card_y1) = top_bounds(&resources.portraits.hud[0]);
+        assert!(card_x0 >= 268.0 && card_x1 <= 393.0 && card_y0 >= 74.0 && card_y1 <= 120.0);
+
+        // Every pickup icon / border / star draw must land strictly INSIDE the top-screen card box!
+        for (idx, label) in [(1, "power icon"), (2, "weapon icon"), (3, "icon border"), (4, "weapon stars")] {
+            let (x0, y0, x1, y1) = top_bounds(&resources.portraits.hud[idx]);
+            assert!(
+                x0 >= card_x0 - 1.0 && x1 <= card_x1 + 1.0 && y0 >= card_y0 - 1.0 && y1 <= card_y1 + 1.0,
+                "{label} escaped item card: ({x0:.1}..{x1:.1}, {y0:.1}..{y1:.1}) vs card ({card_x0:.1}..{card_x1:.1}, {card_y0:.1}..{card_y1:.1})"
+            );
+        }
+
+        // Pit's actual Power bar icons must STILL land in the top-left Powers island (NOT swallowed!).
+        let (px0, py0, px1, py1) = top_bounds(&resources.portraits.hud[5]);
+        assert!(
+            px0 >= 8.0 && px1 <= 120.0 && py0 >= 12.0 && py1 <= 65.0,
+            "Pit's Power bar icon misplaced: ({px0:.1}..{px1:.1}, {py0:.1}..{py1:.1})"
+        );
+
+        // Flushing a frame where bottom_seen == true clears item_card_box for the next frame.
+        let mut memory = ConsoleMemory::default();
+        resources.portraits.in_battle = true;
+        resources.portraits.bottom_seen = true;
+        flush_portraits(&mut memory, &mut resources);
+        assert!(resources.portraits.item_card_box.is_none());
+    }
+
+    #[test]
+    fn item_card_condensed_keeps_only_pickup_icon_and_preserves_preview_capture() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        let top = [0x1F08_0000 >> 3, 0, 256 | (511 << 12)];
+        let base = TEXTURE_UNIT_BASES[0];
+
+        let make_regs = |fmt_raw: u32, w: u32, h: u32| {
+            let mut regs = target_registers();
+            sized(&mut regs, 240, 320);
+            regs[REG_TEXTURE_CONFIG] = 1;
+            regs[base + 1] = (w << 16) | h;
+            regs[base + 13] = fmt_raw;
+            regs[0x0F8] = 0x000F_000F;
+            regs[0x0FA] = 0;
+            regs
+        };
+        let bottom_rect = |left: f32, upper: f32, right: f32, lower: f32| {
+            rect(240.0 - lower, 320.0 - right, 240.0 - upper, 320.0 - left, (240.0, 320.0))
+        };
+        let top_bounds = |draw: &PortraitDraw| -> (f32, f32, f32, f32) {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for v in &draw.vertices {
+                let s = to_screen(v, (0.0, 0.0, 240.0, 400.0)).unwrap();
+                let (sx, sy) = (400.0 - s.y, 240.0 - s.x);
+                x0 = x0.min(sx);
+                y0 = y0.min(sy);
+                x1 = x1.max(sx);
+                y1 = y1.max(sy);
+            }
+            (x0, y0, x1, y1)
+        };
+
+        set_hud_config(HudConfig {
+            show_item_cards: true,
+            item_card_condensed: true,
+            hud_opacity: 0.75,
+            ..HudConfig::default()
+        });
+        set_hud_preview_capture_mask(HudPreviewKind::ItemCard.bit());
+
+        let mut resources = Resources::default();
+        resources.portraits.top = Some(top);
+
+        const FMT_RGBA8: u32 = 0;
+        const FMT_LA4: u32 = 9;
+        const FMT_ETC1: u32 = 12;
+        const FMT_ETC1A4: u32 = 13;
+
+        // Card backing (La4, 54 verts) -> skipped on display, still captured for preview.
+        let backing_regs = make_regs(FMT_LA4, 256, 256);
+        let mut backing_verts = Vec::with_capacity(54);
+        for _ in 0..9 {
+            backing_verts.extend_from_slice(&bottom_rect(23.0, 118.0, 301.0, 191.0));
+        }
+        mirror_hud(&backing_regs, &mut resources, Vertices::Shaded(&backing_verts));
+
+        // Picked-up icon (Etc1 64x64) -> KEPT on display + captured.
+        let icon_regs = make_regs(FMT_ETC1, 64, 64);
+        let icon_verts = bottom_rect(36.0, 121.0, 100.0, 185.0);
+        mirror_hud(&icon_regs, &mut resources, Vertices::Shaded(&icon_verts));
+
+        // Subtitle text (Rgba8 512x128) -> skipped on display, still captured.
+        let text_regs = make_regs(FMT_RGBA8, 512, 128);
+        let text_verts = bottom_rect(133.0, 121.7, 284.0, 166.7);
+        mirror_hud(&text_regs, &mut resources, Vertices::Shaded(&text_verts));
+
+        // Right-column weapon star/value badge -> skipped on display, still captured.
+        let badge_regs = make_regs(FMT_ETC1A4, 256, 256);
+        let badge_verts = bottom_rect(135.0, 160.0, 205.0, 182.0);
+        mirror_hud(&badge_regs, &mut resources, Vertices::Shaded(&badge_verts));
+
+        assert_eq!(resources.portraits.hud.len(), 1, "condensed mode must render ONLY the pickup icon");
+        assert_eq!(
+            resources.portraits.preview_captures[HudPreviewKind::ItemCard as usize].len(),
+            4,
+            "preview capture must still collect all full-card draws in condensed mode"
+        );
+
+        let (x0, y0, x1, y1) = top_bounds(&resources.portraits.hud[0]);
+        assert!(
+            x0 >= 358.0 && x1 <= 394.0 && y0 >= 62.0 && y1 <= 98.0,
+            "condensed icon should dock cleanly on right edge beneath SCORE/Buffs: ({x0:.1}..{x1:.1}, {y0:.1}..{y1:.1})"
+        );
+        let alpha = (resources.portraits.hud[0].registers[0x0FB] >> 24) as i32;
+        let expected_alpha = (0.92 * 0.75 * 255.0_f32).round() as i32;
+        assert!((alpha - expected_alpha).abs() <= 1, "opacity mismatch: {alpha} vs {expected_alpha}");
+
+        // Custom anchor & hud_scale must move/scale the condensed icon cleanly.
+        set_hud_config(HudConfig {
+            show_item_cards: true,
+            item_card_condensed: true,
+            item_card_anchor: HudAnchor::Custom,
+            item_card_pos: [120.0, 100.0],
+            hud_scale: 1.25,
+            ..HudConfig::default()
+        });
+        let mut res_custom = Resources::default();
+        res_custom.portraits.top = Some(top);
+        mirror_hud(&backing_regs, &mut res_custom, Vertices::Shaded(&backing_verts));
+        mirror_hud(&icon_regs, &mut res_custom, Vertices::Shaded(&icon_verts));
+        assert_eq!(res_custom.portraits.hud.len(), 1);
+        let (cx0, cy0, cx1, cy1) = top_bounds(&res_custom.portraits.hud[0]);
+        assert!(
+            cx0 >= 120.0 && cx1 <= 165.0 && cy0 >= 100.0 && cy1 <= 145.0,
+            "condensed custom icon bounds: ({cx0:.1}..{cx1:.1}, {cy0:.1}..{cy1:.1})"
+        );
+    }
+
+    #[test]
+    fn widescreen_hud_scaling_anchors_health_score_islands_and_reticle() {
+        let top_rect = |left: f32, upper: f32, right: f32, lower: f32, z0: f32, z1: f32, w: f32| -> Vec<Vertex> {
+            let v = |sx: f32, sy: f32, z: f32| {
+                let bx = 240.0 - sy;
+                let by = 400.0 - sx;
+                Vertex {
+                    clip: [(bx / 120.0 - 1.0) * w, (by / 200.0 - 1.0) * w, z * w, w],
+                    color: RED,
+                    texcoords: [[0.0; 2]; 3],
+                    quaternion: [0.0, 0.0, 0.0, 1.0],
+                    view: [0.0; 3],
+                    ..Default::default()
+                }
+            };
+            vec![
+                v(left, upper, z0),
+                v(right, upper, z1),
+                v(right, lower, z1),
+                v(left, upper, z0),
+                v(right, lower, z1),
+                v(left, lower, z0),
+            ]
+        };
+        let sx_range = |verts: &[Vertex]| -> (f32, f32) {
+            let mut l = f32::MAX;
+            let mut r = f32::MIN;
+            for v in verts {
+                let by = (v.clip[1] / v.clip[3] * 0.5 + 0.5) * 400.0;
+                let sx = 400.0 - by;
+                l = l.min(sx);
+                r = r.max(sx);
+            }
+            (l, r)
+        };
+
+        let scale_21x9 = (5.0 / 3.0) / (21.0 / 9.0);
+
+        // Slightly Z-tilted KIU Health filigree (dz = 0.0085, lower = 41) left-anchors at x = 0.
+        let health = top_rect(14.0, 0.0, 143.0, 41.0, -0.9535, -0.9450, 1.0);
+        match transform_top_battle_hud_triangles(&health, 0, true, true, scale_21x9) {
+            TopHudFilter::KeepSubset(out) => {
+                let (l, r) = sx_range(&out);
+                assert!((l - 14.0 * scale_21x9).abs() < 1e-2, "health left {l}");
+                assert!((r - 143.0 * scale_21x9).abs() < 1e-2, "health right {r}");
+            }
+            _ => panic!("expected widescreen KeepSubset for Health"),
+        }
+
+        // KIU Score flourish (dz = 0.0014, lower = 48) right-anchors at x = 400.
+        let score = top_rect(312.0, 0.0, 400.0, 48.0, -0.9538, -0.9524, 1.0);
+        match transform_top_battle_hud_triangles(&score, 0, true, true, scale_21x9) {
+            TopHudFilter::KeepSubset(out) => {
+                let (l, r) = sx_range(&out);
+                assert!((r - 400.0).abs() < 1e-2, "score right edge must stay anchored at 400, got {r}");
+                assert!((l - (400.0 - 88.0 * scale_21x9)).abs() < 1e-2, "score left {l}");
+            }
+            _ => panic!("expected widescreen KeepSubset for Score"),
+        }
+
+        // 2D aiming reticle scales around its center so circles never stretch into ovals.
+        let reticle = top_rect(184.0, 104.0, 216.0, 136.0, -0.5, -0.5, 1.0);
+        match transform_top_battle_hud_triangles(&reticle, 0, true, true, scale_21x9) {
+            TopHudFilter::KeepSubset(out) => {
+                let (l, r) = sx_range(&out);
+                assert!(((l + r) * 0.5 - 200.0).abs() < 1e-2, "reticle center must stay at 200");
+                assert!(((r - l) - 32.0 * scale_21x9).abs() < 1e-2, "reticle width must scale by scale_x");
+            }
+            _ => panic!("expected widescreen KeepSubset for Reticle"),
+        }
+
+        // Full-screen fade stays full 0..400 width (never shrunk).
+        let fade = top_rect(0.0, 0.0, 400.0, 240.0, 0.0, 0.0, 1.0);
+        assert!(matches!(
+            transform_top_battle_hud_triangles(&fade, 0, true, true, scale_21x9),
+            TopHudFilter::KeepAll
+        ));
+
+        // Perspective 3D geometry (w != 1) is never touched.
+        let persp = top_rect(14.0, 0.0, 143.0, 41.0, -0.5, -0.5, 25.0);
+        assert!(matches!(
+            transform_top_battle_hud_triangles(&persp, 0, true, true, scale_21x9),
+            TopHudFilter::KeepAll
+        ));
+
+        // Mirrored HUD islands: Powers left-anchored, Counters/Buffs right-anchored with scaled margins.
+        let (_, powers_pos) = resolve_island_placement_scaled(
+            HudKind::Powers,
+            ISLANDS[1],
+            HudAnchor::Default,
+            [0.0, 0.0],
+            1.0,
+            PowerLabelMode::Off,
+            scale_21x9,
+        );
+        assert!((powers_pos[0] - ISLANDS[1].to[0] * scale_21x9).abs() < 1e-2);
+
+        let (_, counters_pos) = resolve_island_placement_scaled(
+            HudKind::Counters,
+            ISLANDS[0],
+            HudAnchor::Default,
+            [0.0, 0.0],
+            1.0,
+            PowerLabelMode::Off,
+            scale_21x9,
+        );
+        let counters_w = (ISLANDS[0].from[2] - ISLANDS[0].from[0]) * ISLANDS[0].scale * scale_21x9;
+        let expected_right = 400.0 - (400.0 - (ISLANDS[0].to[0] + (ISLANDS[0].from[2] - ISLANDS[0].from[0]) * ISLANDS[0].scale)) * scale_21x9;
+        assert!(((counters_pos[0] + counters_w) - expected_right).abs() < 1e-2);
     }
 }

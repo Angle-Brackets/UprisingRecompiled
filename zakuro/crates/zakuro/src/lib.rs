@@ -9,6 +9,7 @@ mod discord;
 mod gamepad;
 mod gui;
 mod gyro;
+mod hud_preview;
 mod hud_rom_assets;
 mod icon_upscale;
 mod input;
@@ -253,6 +254,9 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
             KiuLauncher::Inactive
         },
         library: Library::new(data_dir.clone()),
+        hud_preview: hud_preview::HudPreviewCache::load_from_data_dir(data_dir.as_deref()),
+        hud_preview_extract_rx: None,
+        hud_preview_extracted_rom: None,
         data_dir,
         game: None,
         menus: {
@@ -328,6 +332,7 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         pending_dialog: None,
         updater: updater::Updater::new(),
     };
+    app.sync_hud_config();
     if app.storage.mode == storage::StorageMode::Portable {
         app.start_leftover_standard_scan();
     }
@@ -1162,6 +1167,10 @@ struct App {
     overlay_was_open: bool,
     /// Exponential-backoff GPU guard for PC frame interpolation (ported from Switch `Smooth`).
     smooth_guard: PcSmoothGuard,
+    /// Cached real/ROM-extracted HUD preview sprites for the interactive HUD Layout Designer.
+    hud_preview: hud_preview::HudPreviewCache,
+    hud_preview_extract_rx: Option<std::sync::mpsc::Receiver<PathBuf>>,
+    hud_preview_extracted_rom: Option<PathBuf>,
 }
 
 enum PendingDialogKind {
@@ -2929,6 +2938,9 @@ impl App {
         } else if let Some(window) = &self.window {
             window.set_window_icon(None);
         }
+        if game.is_kiu {
+            self.ensure_hud_preview_assets_for_rom(path);
+        }
         if game.is_kiu && game.system.gpu.interpolates() {
             // Keep frame interpolation off in KIU menus; emulate() enables it automatically
             // during active TopOnly battles so 16:9 merged hubs never flicker.
@@ -2964,6 +2976,7 @@ impl App {
         self.menus.mods.worker.romfs_restart_needed = false;
         self.refresh_mods_ui();
         self.sync_gpu_flags();
+        self.sync_hud_config();
         let screens = self.screens();
         if let Some(backend) = &mut self.backend {
             backend.set_layout(screens);
@@ -3069,10 +3082,16 @@ impl App {
         }
         if pressed && !event.repeat {
             match code {
+                // Escape inside the expanded interactive HUD editor returns to the HUD settings tab.
+                KeyCode::Escape if self.menus.hud_editor_open => {
+                    self.menus.hud_editor_open = false;
+                    return;
+                }
                 // the settings/options page goes back to the menu or setup page it came from
                 KeyCode::Escape if self.menus.options_open || (self.kiu_mode && self.menus.settings_open) => {
                     self.menus.options_open = false;
                     self.menus.settings_open = false;
+                    self.menus.hud_editor_open = false;
                     self.menus.rebinding = None;
                     self.menus.rebinding_pad = None;
                     return;
@@ -3278,7 +3297,7 @@ impl App {
             menu_open: self.menus.menu_open,
             settings_open: self.menus.settings_open,
             options_open: self.menus.options_open,
-            subwindow_open: self.menus.cheats_open || self.menus.multiplayer_open,
+            subwindow_open: self.menus.hud_editor_open || self.menus.cheats_open || self.menus.multiplayer_open,
             popup_open: self.gui.as_ref().is_some_and(Gui::any_popup_open),
             rebinding_pad: false,
             rebinding_key: self.menus.rebinding.is_some(),
@@ -3291,6 +3310,7 @@ impl App {
                 pad_nav::PadNavCommand::OpenMenu => {
                     self.menus.menu_open = true;
                     self.menus.options_open = false;
+                    self.menus.hud_editor_open = false;
                     if self.kiu_mode {
                         self.menus.settings_open = false;
                     }
@@ -3301,6 +3321,7 @@ impl App {
                     self.menus.menu_open = false;
                     self.menus.options_open = false;
                     self.menus.settings_open = false;
+                    self.menus.hud_editor_open = false;
                     self.menus.cheats_open = false;
                     self.menus.multiplayer_open = false;
                     self.menus.rebinding = None;
@@ -3313,12 +3334,17 @@ impl App {
                 pad_nav::PadNavCommand::CloseSettings => {
                     self.menus.options_open = false;
                     self.menus.settings_open = false;
+                    self.menus.hud_editor_open = false;
                     self.menus.rebinding = None;
                     self.menus.rebinding_pad = None;
                 }
                 pad_nav::PadNavCommand::CloseSubwindow => {
-                    self.menus.cheats_open = false;
-                    self.menus.multiplayer_open = false;
+                    if self.menus.hud_editor_open {
+                        self.menus.hud_editor_open = false;
+                    } else {
+                        self.menus.cheats_open = false;
+                        self.menus.multiplayer_open = false;
+                    }
                 }
                 pad_nav::PadNavCommand::CancelKeyRebind => {
                     self.menus.rebinding = None;
@@ -3368,6 +3394,7 @@ impl App {
         self.menus.menu_open
             || self.menus.settings_open
             || self.menus.options_open
+            || self.menus.hud_editor_open
             || self.menus.cheats_open
             || self.menus.multiplayer_open
     }
@@ -3381,6 +3408,7 @@ impl App {
         self.menus.menu_open
             || self.menus.settings_open
             || self.menus.options_open
+            || self.menus.hud_editor_open
             || self.keyboard_open()
     }
 
@@ -3712,6 +3740,92 @@ impl App {
         flags.self_chunks.store(if game.is_kiu { 8 } else { 1 }, Relaxed);
     }
 
+    /// pushes KIU battle HUD & dialogue portrait customization into `zakuro-gpu`.
+    fn sync_hud_config(&self) {
+        let hud = &self.settings.hud;
+        let anchor = |c: settings::HudCorner| match c {
+            settings::HudCorner::Default => zakuro_gpu::HudAnchor::Default,
+            settings::HudCorner::TopLeft => zakuro_gpu::HudAnchor::TopLeft,
+            settings::HudCorner::TopRight => zakuro_gpu::HudAnchor::TopRight,
+            settings::HudCorner::BottomLeft => zakuro_gpu::HudAnchor::BottomLeft,
+            settings::HudCorner::BottomRight => zakuro_gpu::HudAnchor::BottomRight,
+            settings::HudCorner::Custom => zakuro_gpu::HudAnchor::Custom,
+        };
+        let power_label = hud.power_label.gpu_mode();
+        zakuro_gpu::set_hud_config(zakuro_gpu::HudConfig {
+            show_portraits: hud.show_portraits,
+            show_counters: hud.show_counters,
+            show_powers: hud.show_powers,
+            show_buffs: hud.show_buffs,
+            show_item_cards: hud.show_item_cards,
+            item_card_condensed: hud.item_card_condensed,
+            show_health: hud.show_health,
+            show_score: hud.show_score,
+            power_label,
+            portrait_scale: hud.portrait_scale,
+            hud_scale: hud.hud_scale,
+            hud_opacity: hud.hud_opacity,
+            counters_anchor: anchor(hud.counters_anchor),
+            powers_anchor: anchor(hud.powers_anchor),
+            buffs_anchor: anchor(hud.buffs_anchor),
+            item_card_anchor: anchor(hud.item_card_anchor),
+            counters_pos: hud.counters_pos,
+            powers_pos: hud.powers_pos,
+            buffs_pos: hud.buffs_pos,
+            item_card_pos: hud.item_card_pos,
+        });
+        zakuro_gpu::set_hud_scale(hud.hud_scale);
+        zakuro_gpu::set_hud_preview_capture_mask(if self.hud_preview.is_rom_extracted() {
+            0
+        } else {
+            self.hud_preview.missing_mask()
+        });
+    }
+
+    /// Ensures the deterministic official Kid Icarus: Uprising HUD preview sprites
+    /// are extracted from the user's loaded ROM into `<data_dir>/cache/hud_preview/`
+    /// on a lightweight background thread so startup never hitches.
+    fn ensure_hud_preview_assets_for_rom(&mut self, rom_path: &Path) {
+        let Some(data_dir) = self.data_dir.as_deref() else {
+            return;
+        };
+        let cache_dir = hud_preview::cache_dir(data_dir);
+        if hud_rom_assets::is_cache_populated(&cache_dir) {
+            if !self.hud_preview.is_rom_extracted() {
+                self.hud_preview.reload_from_cache_dir(&cache_dir);
+                zakuro_gpu::set_hud_preview_capture_mask(0);
+            }
+            self.hud_preview_extracted_rom = Some(rom_path.to_path_buf());
+            return;
+        }
+        if self.hud_preview_extract_rx.is_some()
+            || self.hud_preview_extracted_rom.as_deref() == Some(rom_path)
+        {
+            return;
+        }
+        self.hud_preview_extracted_rom = Some(rom_path.to_path_buf());
+        let rom = rom_path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.hud_preview_extract_rx = Some(rx);
+        let spawn = std::thread::Builder::new()
+            .name("kiu-hud-assets".into())
+            .spawn(move || {
+                match hud_rom_assets::ensure_official_hud_preview_assets(&rom, &cache_dir) {
+                    Ok(count) if count > 0 => {
+                        let _ = tx.send(cache_dir);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        log::warn!("hud_rom_assets: extraction skipped ({err})");
+                    }
+                }
+            });
+        if let Err(err) = spawn {
+            log::warn!("hud_rom_assets: failed to spawn extractor thread: {err}");
+            self.hud_preview_extract_rx = None;
+        }
+    }
+
     /// saves the settings and puts to use what can change right away.
     fn ensure_data_dir_initialized(&mut self) {
         self.defer_first_run_writes = false;
@@ -3965,6 +4079,8 @@ impl App {
         self.next_present = Instant::now();
         self.last_replay_rendered = None;
         self.sync_gpu_flags();
+        self.settings.hud_scale = self.settings.hud.hud_scale;
+        self.sync_hud_config();
         self.apply_camera();
         self.keyboard.set_keys(self.settings.keys.clone());
         self.keyboard.set_sprint_mode(self.settings.sprint_mode);
@@ -3972,7 +4088,6 @@ impl App {
         self.gamepads.set_buttons(self.settings.pad.clone());
         self.gamepads.set_deadzone(self.settings.pad_deadzone);
         self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
-        zakuro_gpu::set_hud_scale(self.settings.hud_scale);
         zakuro_gpu::set_reticle_scale(self.settings.reticle_scale);
         kiu_common::set_expand_land_pitch(self.settings.expand_land_pitch);
         self.apply_volume();
@@ -5639,7 +5754,39 @@ impl App {
                 .then_some(self.menus.settings_tab.index()),
         );
         let pad_snapshot = self.gamepads.snapshot();
-        let (menus, library, settings, jobs) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs);
+        if let Some(rx) = &self.hud_preview_extract_rx {
+            match rx.try_recv() {
+                Ok(dir) => {
+                    self.hud_preview.reload_from_cache_dir(&dir);
+                    zakuro_gpu::set_hud_preview_capture_mask(if self.hud_preview.is_rom_extracted() {
+                        0
+                    } else {
+                        self.hud_preview.missing_mask()
+                    });
+                    self.hud_preview_extract_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.hud_preview_extract_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let preview_cache_dir = self.data_dir.as_deref().map(hud_preview::cache_dir);
+        let (menus, library, settings, jobs, hud_preview) =
+            (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &mut self.hud_preview);
+        let captures = zakuro_gpu::take_hud_preview_captures();
+        if !captures.is_empty() && !hud_preview.is_rom_extracted() {
+            for cap in captures {
+                hud_preview.ingest_rgba(
+                    hud_preview::PreviewAssetKind::from_gpu(cap.kind),
+                    cap.width,
+                    cap.height,
+                    cap.rgba,
+                    preview_cache_dir.as_deref(),
+                );
+            }
+            zakuro_gpu::set_hud_preview_capture_mask(hud_preview.missing_mask());
+        }
         let mut actions = Vec::new();
         let overlay = gui.frame(window, |ui| {
             // the code still coming in from disk, which can hitch until it is
@@ -5701,7 +5848,7 @@ impl App {
                 }
                 None => actions.extend(menus.library(ui, library, settings, jobs)),
             }
-            actions.extend(menus.options(ui.ctx(), settings, Some(&pad_snapshot)));
+            actions.extend(menus.options(ui.ctx(), settings, Some(&pad_snapshot), hud_preview));
             actions.extend(menus.settings(ui.ctx(), settings));
             if menus.multiplayer_open {
                 actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));

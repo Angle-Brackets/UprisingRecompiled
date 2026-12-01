@@ -918,6 +918,350 @@ impl PadButtons {
     }
 }
 
+/// Quick preset for Kid Icarus: Uprising's battle HUD & dialogue portraits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HudPreset {
+    #[default]
+    Full,
+    Clean,
+    Minimal,
+    Off,
+    Custom,
+}
+
+impl HudPreset {
+    pub const ALL: [HudPreset; 5] = [
+        HudPreset::Full,
+        HudPreset::Clean,
+        HudPreset::Minimal,
+        HudPreset::Off,
+        HudPreset::Custom,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            HudPreset::Full => "Full",
+            HudPreset::Clean => "Clean",
+            HudPreset::Minimal => "Minimal",
+            HudPreset::Off => "Off",
+            HudPreset::Custom => "Custom",
+        }
+    }
+}
+
+/// Corner anchor override for a movable battle HUD island on the 16:9 top screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HudCorner {
+    #[default]
+    Default,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Custom,
+}
+
+impl HudCorner {
+    pub const ALL: [HudCorner; 6] = [
+        HudCorner::Default,
+        HudCorner::TopLeft,
+        HudCorner::TopRight,
+        HudCorner::BottomLeft,
+        HudCorner::BottomRight,
+        HudCorner::Custom,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            HudCorner::Default => "Default",
+            HudCorner::TopLeft => "Top-Left",
+            HudCorner::TopRight => "Top-Right",
+            HudCorner::BottomLeft => "Bottom-Left",
+            HudCorner::BottomRight => "Bottom-Right",
+            HudCorner::Custom => "Custom",
+        }
+    }
+}
+
+/// Where the selected land-battle power's name is displayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HudPowerLabel {
+    #[default]
+    Bottom,
+    AboveBar,
+    Off,
+}
+
+impl HudPowerLabel {
+    pub const ALL: [HudPowerLabel; 3] = [
+        HudPowerLabel::Bottom,
+        HudPowerLabel::AboveBar,
+        HudPowerLabel::Off,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            HudPowerLabel::Bottom => "Bottom",
+            HudPowerLabel::AboveBar => "Above Bar",
+            HudPowerLabel::Off => "Off",
+        }
+    }
+
+    pub fn gpu_mode(self) -> zakuro_gpu::PowerLabelMode {
+        match self {
+            HudPowerLabel::Bottom => zakuro_gpu::PowerLabelMode::Bottom,
+            HudPowerLabel::AboveBar => zakuro_gpu::PowerLabelMode::AboveBar,
+            HudPowerLabel::Off => zakuro_gpu::PowerLabelMode::Off,
+        }
+    }
+}
+
+fn default_counters_pos() -> [f32; 2] {
+    HudSettings::DEFAULT_COUNTERS_POS
+}
+
+fn default_powers_pos() -> [f32; 2] {
+    HudSettings::DEFAULT_POWERS_POS
+}
+
+fn default_buffs_pos() -> [f32; 2] {
+    HudSettings::DEFAULT_BUFFS_POS
+}
+
+fn default_item_card_pos() -> [f32; 2] {
+    HudSettings::DEFAULT_ITEM_CARD_POS
+}
+
+/// Kid Icarus: Uprising battle HUD & dialogue portrait customization settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HudSettings {
+    #[serde(deserialize_with = "or_default")]
+    pub preset: HudPreset,
+    pub show_portraits: bool,
+    pub show_counters: bool,
+    pub show_powers: bool,
+    pub show_buffs: bool,
+    pub show_item_cards: bool,
+    #[serde(default)]
+    pub item_card_condensed: bool,
+    pub show_health: bool,
+    pub show_score: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub power_label: HudPowerLabel,
+    pub portrait_scale: f32,
+    pub hud_scale: f32,
+    pub hud_opacity: f32,
+    #[serde(deserialize_with = "or_default")]
+    pub counters_anchor: HudCorner,
+    #[serde(deserialize_with = "or_default")]
+    pub powers_anchor: HudCorner,
+    #[serde(deserialize_with = "or_default")]
+    pub buffs_anchor: HudCorner,
+    #[serde(deserialize_with = "or_default")]
+    pub item_card_anchor: HudCorner,
+    /// Custom top-screen coordinates (in `400×240` space) when the corresponding anchor is [`HudCorner::Custom`].
+    #[serde(default = "default_counters_pos")]
+    pub counters_pos: [f32; 2],
+    #[serde(default = "default_powers_pos")]
+    pub powers_pos: [f32; 2],
+    #[serde(default = "default_buffs_pos")]
+    pub buffs_pos: [f32; 2],
+    #[serde(default = "default_item_card_pos")]
+    pub item_card_pos: [f32; 2],
+}
+
+impl Default for HudSettings {
+    fn default() -> Self {
+        HudSettings {
+            preset: HudPreset::Full,
+            show_portraits: true,
+            show_counters: true,
+            show_powers: true,
+            show_buffs: true,
+            show_item_cards: true,
+            item_card_condensed: false,
+            show_health: true,
+            show_score: true,
+            power_label: HudPowerLabel::Bottom,
+            portrait_scale: 1.0,
+            hud_scale: 1.0,
+            hud_opacity: 1.0,
+            counters_anchor: HudCorner::Default,
+            powers_anchor: HudCorner::Default,
+            buffs_anchor: HudCorner::Default,
+            item_card_anchor: HudCorner::Default,
+            counters_pos: Self::DEFAULT_COUNTERS_POS,
+            powers_pos: Self::DEFAULT_POWERS_POS,
+            buffs_pos: Self::DEFAULT_BUFFS_POS,
+            item_card_pos: Self::DEFAULT_ITEM_CARD_POS,
+        }
+    }
+}
+
+impl HudSettings {
+    pub const PORTRAIT_SCALE_MIN: f32 = 0.50;
+    pub const PORTRAIT_SCALE_MAX: f32 = 1.40;
+    pub const HUD_SCALE_MIN: f32 = 0.60;
+    pub const HUD_SCALE_MAX: f32 = 1.40;
+    pub const HUD_OPACITY_MIN: f32 = 0.30;
+    pub const HUD_OPACITY_MAX: f32 = 1.00;
+
+    pub const DEFAULT_COUNTERS_POS: [f32; 2] = [232.0, 3.0];
+    pub const DEFAULT_POWERS_POS: [f32; 2] = [8.0, 12.0];
+    pub const DEFAULT_BUFFS_POS: [f32; 2] = [374.0, 40.0];
+    pub const DEFAULT_ITEM_CARD_POS: [f32; 2] = [269.0, 74.0];
+    pub const DEFAULT_ITEM_CARD_CONDENSED_POS: [f32; 2] = [360.0, 64.0];
+
+    /// Applies a named HUD preset, resetting toggles, scales, opacity, corner anchors,
+    /// and custom drag positions to that preset's canonical values. Selecting `Custom`
+    /// keeps all current values.
+    pub fn apply_preset(&mut self, preset: HudPreset) {
+        match preset {
+            HudPreset::Full => {
+                *self = HudSettings::default();
+            }
+            HudPreset::Clean => {
+                *self = HudSettings {
+                    preset: HudPreset::Clean,
+                    show_portraits: true,
+                    show_counters: false,
+                    show_powers: true,
+                    show_buffs: false,
+                    show_item_cards: false,
+                    show_health: true,
+                    show_score: true,
+                    power_label: HudPowerLabel::Bottom,
+                    portrait_scale: 1.0,
+                    hud_scale: 1.0,
+                    hud_opacity: 0.90,
+                    ..HudSettings::default()
+                };
+            }
+            HudPreset::Minimal => {
+                *self = HudSettings {
+                    preset: HudPreset::Minimal,
+                    show_portraits: false,
+                    show_counters: false,
+                    show_powers: true,
+                    show_buffs: false,
+                    show_item_cards: false,
+                    show_health: true,
+                    show_score: false,
+                    power_label: HudPowerLabel::Off,
+                    portrait_scale: 1.0,
+                    hud_scale: 0.85,
+                    hud_opacity: 0.85,
+                    ..HudSettings::default()
+                };
+            }
+            HudPreset::Off => {
+                *self = HudSettings {
+                    preset: HudPreset::Off,
+                    show_portraits: false,
+                    show_counters: false,
+                    show_powers: false,
+                    show_buffs: false,
+                    show_item_cards: false,
+                    show_health: false,
+                    show_score: false,
+                    power_label: HudPowerLabel::Off,
+                    ..HudSettings::default()
+                };
+            }
+            HudPreset::Custom => {
+                self.preset = HudPreset::Custom;
+            }
+        }
+    }
+
+    /// Detects whether the current toggles, scales, opacity, and anchors match a built-in
+    /// preset, returning `HudPreset::Custom` otherwise (including whenever any element uses
+    /// [`HudCorner::Custom`]).
+    pub fn detect_preset(&self) -> HudPreset {
+        let approx = |a: f32, b: f32| (a - b).abs() < 0.005;
+        let any_custom_anchor = matches!(self.counters_anchor, HudCorner::Custom)
+            || matches!(self.powers_anchor, HudCorner::Custom)
+            || matches!(self.buffs_anchor, HudCorner::Custom)
+            || matches!(self.item_card_anchor, HudCorner::Custom);
+        if any_custom_anchor {
+            return HudPreset::Custom;
+        }
+        let default_anchors = self.counters_anchor == HudCorner::Default
+            && self.powers_anchor == HudCorner::Default
+            && self.buffs_anchor == HudCorner::Default
+            && self.item_card_anchor == HudCorner::Default;
+
+        if !self.show_portraits
+            && !self.show_counters
+            && !self.show_powers
+            && !self.show_buffs
+            && !self.show_item_cards
+            && !self.show_health
+            && !self.show_score
+            && self.power_label == HudPowerLabel::Off
+        {
+            return HudPreset::Off;
+        }
+
+        if self.show_portraits
+            && self.show_counters
+            && self.show_powers
+            && self.show_buffs
+            && self.show_item_cards
+            && !self.item_card_condensed
+            && self.show_health
+            && self.show_score
+            && self.power_label == HudPowerLabel::Bottom
+            && approx(self.portrait_scale, 1.0)
+            && approx(self.hud_scale, 1.0)
+            && approx(self.hud_opacity, 1.0)
+            && default_anchors
+        {
+            return HudPreset::Full;
+        }
+
+        if self.show_portraits
+            && !self.show_counters
+            && self.show_powers
+            && !self.show_buffs
+            && !self.show_item_cards
+            && !self.item_card_condensed
+            && self.show_health
+            && self.show_score
+            && self.power_label == HudPowerLabel::Bottom
+            && approx(self.portrait_scale, 1.0)
+            && approx(self.hud_scale, 1.0)
+            && approx(self.hud_opacity, 0.90)
+            && default_anchors
+        {
+            return HudPreset::Clean;
+        }
+
+        if !self.show_portraits
+            && !self.show_counters
+            && self.show_powers
+            && !self.show_buffs
+            && !self.show_item_cards
+            && !self.item_card_condensed
+            && self.show_health
+            && !self.show_score
+            && self.power_label == HudPowerLabel::Off
+            && approx(self.portrait_scale, 1.0)
+            && approx(self.hud_scale, 0.85)
+            && approx(self.hud_opacity, 0.85)
+            && default_anchors
+        {
+            return HudPreset::Minimal;
+        }
+
+        HudPreset::Custom
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -1060,6 +1404,9 @@ pub struct Settings {
     /// Gyro aim sensitivity multiplier (0.2..=3.0).
     pub pad_gyro_speed: f32,
     /// the enhancements turned on, by name, for each game by its title id.
+    /// Customizable Kid Icarus: Uprising battle HUD & dialogue portrait layout.
+    #[serde(default)]
+    pub hud: HudSettings,
     pub enhancements: std::collections::BTreeMap<String, Vec<String>>,
     /// what the console's cameras see, and the picture when it is one.
     #[serde(deserialize_with = "or_default")]
@@ -1143,6 +1490,7 @@ impl Default for Settings {
             pad_invert_land_y: false,
             pad_gyro: true,
             pad_gyro_speed: 1.0,
+            hud: HudSettings::default(),
             enhancements: std::collections::BTreeMap::new(),
             camera: CameraSource::Webcam,
             camera_picture: None,
@@ -1233,6 +1581,12 @@ impl Settings {
         if settings.pad_invert_y && !has_key("pad_invert_air_y") && !has_key("pad_invert_land_y") {
             settings.pad_invert_air_y = true;
             settings.pad_invert_land_y = true;
+        }
+        // Carry over v0.3.3 top-level `hud_scale` into `[hud]` on first upgrade.
+        if !has_key("hud") && has_key("hud_scale") {
+            settings.hud.hud_scale = settings
+                .hud_scale
+                .clamp(HudSettings::HUD_SCALE_MIN, HudSettings::HUD_SCALE_MAX);
         }
         Ok(settings)
     }

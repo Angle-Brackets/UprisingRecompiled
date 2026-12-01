@@ -139,6 +139,7 @@ pub struct ModsUiState {
 pub enum SettingsTab {
     #[default]
     Graphics,
+    Hud,
     AudioWindow,
     Controls,
     Controller,
@@ -147,8 +148,9 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 6] = [
+    pub const ALL: [SettingsTab; 7] = [
         SettingsTab::Graphics,
+        SettingsTab::Hud,
         SettingsTab::AudioWindow,
         SettingsTab::Controls,
         SettingsTab::Controller,
@@ -159,6 +161,7 @@ impl SettingsTab {
     pub fn label(self) -> &'static str {
         match self {
             SettingsTab::Graphics => "Graphics",
+            SettingsTab::Hud => "HUD",
             SettingsTab::AudioWindow => "Audio & Window",
             SettingsTab::Controls => "Controls",
             SettingsTab::Controller => "Controller",
@@ -195,6 +198,8 @@ pub struct Menus {
     pub settings_open: bool,
     /// Kid Icarus' own options, over the menu of the running game.
     pub options_open: bool,
+    /// Full-window interactive 16:9 drag-and-drop HUD layout editor overlay.
+    pub hud_editor_open: bool,
     /// Active tab in the unified parchment settings page.
     pub settings_tab: SettingsTab,
     /// Page navigation animation progress: 0.0 = Setup/Pause, 1.0 = Settings page.
