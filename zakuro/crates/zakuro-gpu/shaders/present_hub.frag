@@ -230,15 +230,19 @@ void main() {
     }
 
     if (crop.layout_kind == 4) {
-        // Pause (In-Battle Pause Menu, Options/Controls/Sound, Quit Modal, & Remove Display):
+        // Pause (In-Battle Pause Menu, Training Mode Pause, Options/Controls/Sound, Quit Modal, & Photo Mode):
         //   pad0 = PauseMenu state:
-        //     1, 2, 4 -> Main Pause (centered card, faded top strip cropped: by=42..240)
-        //     3       -> Quit Confirmation modal (exact dialog box cropped: bx=16.5..303.5, by=18.5..221.5)
-        //     5, 6, 7 -> Options / Controls / Volume (centered full 4:3 card above 54px bottom help bar)
-        //     9       -> Remove Display / Photo Mode (clean 16:9 view + bottom-right DISPLAY tab only)
+        //     1, 2, 3, 4 -> Full uncropped 320x240 bottom screen centered (256x192, exact 4:3) with gilded border
+        //     5, 6, 7    -> Options / Controls / Volume (full uncropped 320x240 centered above 54px bottom help bar)
+        //     9          -> Remove Display / Photo Mode (clean 16:9 view + bottom-right DISPLAY tab only)
+        //     10+        -> Hidden via H key (clean 16:9 top screen only)
         vec3 col = sample_top(uv, duv);
 
-        bool is_quit = abs(crop.pad0 - 3.0) < 0.5;
+        if (crop.pad0 >= 9.5) {
+            colour = vec4(clamp(col, 0.0, 1.0), 1.0);
+            return;
+        }
+
         bool is_photo = crop.pad0 >= 8.5;
         bool is_options = !is_photo && crop.pad0 >= 4.5;
 
@@ -257,53 +261,49 @@ void main() {
             return;
         }
 
-        // Source UV sub-rect on the 320x240 bottom screen and destination rect in 426.67x240 space.
-        vec2 src_min = is_quit
-            ? vec2(16.5 / 320.0, 18.5 / 240.0)
-            : (is_options ? vec2(0.0, 0.0) : vec2(0.0, 42.0 / 240.0));
-        vec2 src_max = is_quit
-            ? vec2(303.5 / 320.0, 221.5 / 240.0)
-            : vec2(1.0, 1.0);
-
-        vec2 card_size = is_quit
-            ? vec2(246.0, 174.0)
-            : (is_options ? vec2(224.0, 168.0) : vec2(256.0, 158.4));
-        float card_y0 = is_quit
-            ? (H - 174.0) * 0.5
-            : (is_options ? 10.0 : 50.0);
+        // Composite the FULL uncropped 320x240 bottom screen (exact 4:3) so Training Mode's
+        // exit arrow and all edge buttons are always completely visible and clickable.
+        vec2 card_size = is_options ? vec2(224.0, 168.0) : vec2(256.0, 192.0);
+        float card_y0 = is_options ? 10.0 : (H - 192.0) * 0.5;
         vec2 card_min = vec2((W - card_size.x) * 0.5, card_y0);
         vec2 card_max = card_min + card_size;
-        float radius = is_quit ? 7.5 : (is_options ? 5.0 : 6.0);
+        float radius = 4.0;
 
-        // Signed distance to the rounded card rectangle (`<= 0` inside).
+        // Signed distance to the rounded screen rectangle (`<= 0` inside the 320x240 screen).
         vec2 card_center = 0.5 * (card_min + card_max);
         vec2 card_half = 0.5 * card_size;
         vec2 q = abs(p - card_center) - (card_half - vec2(radius));
         float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 
-        // Soft drop shadow behind the card (offset +2.5px downward).
-        vec2 qs = abs((p - vec2(0.0, 2.5)) - card_center) - (card_half - vec2(radius));
-        float sdist = length(max(qs, vec2(0.0))) + min(max(qs.x, qs.y), 0.0) - radius;
-        if (sdist > 0.0 && sdist < 11.0) {
-            float shadow = (1.0 - smoothstep(0.0, 11.0, sdist)) * 0.58;
+        // Soft drop shadow behind the bordered frame (offset +3px downward).
+        vec2 qs = abs((p - vec2(0.0, 3.0)) - card_center) - (card_half - vec2(radius));
+        float sdist = length(max(qs, vec2(0.0))) + min(max(qs.x, qs.y), 0.0) - radius - 3.0;
+        if (sdist > 0.0 && sdist < 12.0) {
+            float shadow = (1.0 - smoothstep(0.0, 12.0, sdist)) * 0.62;
             col *= (1.0 - shadow);
         }
 
-        // Anti-aliased rounded card + optional warm gold hairline frame (Quit dialog already has its own black border).
+        // Layered Kid Icarus frame wrapped outside `dist <= 0`:
+        // dark outer ink rim -> gilded warm-gold metallic border -> dark inner bezel -> full 320x240 screen.
         float aa = max(dp.x, dp.y) * 0.75;
-        if (!is_quit) {
-            float border_w = 1.4;
-            float border_mask = 1.0 - smoothstep(border_w - aa, border_w + aa, dist);
-            if (border_mask > 0.0) {
-                vec3 frame_col = vec3(0.88, 0.76, 0.42);
-                col = mix(col, frame_col, border_mask * 0.88);
-            }
+        float rim_mask = 1.0 - smoothstep(3.0 - aa, 3.0 + aa, dist);
+        if (rim_mask > 0.0) {
+            col = mix(col, vec3(0.09, 0.06, 0.05), rim_mask * 0.94);
+        }
+        float gold_mask = 1.0 - smoothstep(2.1 - aa, 2.1 + aa, dist);
+        if (gold_mask > 0.0) {
+            float sheen = clamp((p.y - card_min.y) / card_size.y, 0.0, 1.0);
+            vec3 gold_col = mix(vec3(0.96, 0.86, 0.54), vec3(0.74, 0.58, 0.25), sheen);
+            col = mix(col, gold_col, gold_mask);
+        }
+        float inset_mask = 1.0 - smoothstep(0.65 - aa, 0.65 + aa, dist);
+        if (inset_mask > 0.0) {
+            col = mix(col, vec3(0.11, 0.08, 0.06), inset_mask);
         }
         float card_mask = 1.0 - smoothstep(-aa, aa, dist);
         if (card_mask > 0.0) {
-            vec2 local_uv = clamp((p - card_min) / card_size, vec2(0.0), vec2(1.0));
-            vec2 buv = mix(src_min, src_max, local_uv);
-            vec2 bduv = (dp / card_size) * (src_max - src_min);
+            vec2 buv = clamp((p - card_min) / card_size, vec2(0.0), vec2(1.0));
+            vec2 bduv = dp / card_size;
             vec3 card_col = sample_bot(buv, bduv);
             col = mix(col, card_col, card_mask);
         }

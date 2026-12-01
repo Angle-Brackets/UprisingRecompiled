@@ -154,32 +154,45 @@ impl Backend {
         }
     }
 
-    /// whether this backend supports the merged 16:9 KIU Vulkan hub shaders.
+    /// whether this backend is Vulkan (used for GPU-shared `skip_screen_sync`).
     pub fn is_vulkan(&self) -> bool {
         matches!(self, Backend::Vulkan(_))
     }
 
+    /// whether this backend supports the merged 16:9 KIU single-screen hub shaders.
+    pub fn supports_merged_hubs(&self) -> bool {
+        matches!(self, Backend::Vulkan(_) | Backend::OpenGl { .. })
+    }
+
     pub fn set_cauldron_state(&mut self, cursor_x: f32, opacity: f32, hud_flags: u32) {
-        if let Backend::Vulkan(presenter) = self {
-            presenter.set_cauldron_state(cursor_x, opacity, hud_flags);
+        match self {
+            Backend::OpenGl { presenter, .. } => presenter.set_cauldron_state(cursor_x, opacity, hud_flags),
+            Backend::Vulkan(presenter) => presenter.set_cauldron_state(cursor_x, opacity, hud_flags),
+            Backend::None => {}
         }
     }
 
     pub fn set_chapter_state(&mut self, title_right: f32) {
-        if let Backend::Vulkan(presenter) = self {
-            presenter.set_chapter_state(title_right);
+        match self {
+            Backend::OpenGl { presenter, .. } => presenter.set_chapter_state(title_right),
+            Backend::Vulkan(presenter) => presenter.set_chapter_state(title_right),
+            Backend::None => {}
         }
     }
 
     pub fn set_weapon_state(&mut self, sub: u8) {
-        if let Backend::Vulkan(presenter) = self {
-            presenter.set_weapon_state(sub);
+        match self {
+            Backend::OpenGl { presenter, .. } => presenter.set_weapon_state(sub),
+            Backend::Vulkan(presenter) => presenter.set_weapon_state(sub),
+            Backend::None => {}
         }
     }
 
     pub fn set_pause_state(&mut self, sub: u8) {
-        if let Backend::Vulkan(presenter) = self {
-            presenter.set_pause_state(sub);
+        match self {
+            Backend::OpenGl { presenter, .. } => presenter.set_pause_state(sub),
+            Backend::Vulkan(presenter) => presenter.set_pause_state(sub),
+            Backend::None => {}
         }
     }
 

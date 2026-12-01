@@ -180,6 +180,9 @@ pub struct Keyboard {
     /// buttons the mouse holds while aiming: e.g. right-click camera view, and a
     /// wheel notch, which presses for a few frames.
     mouse_buttons: PadState,
+    /// Temporary menu navigation buttons (Arrows, NumpadEnter, Right-click/Back = B)
+    /// active strictly when battle aiming is off (`!self.aiming()`).
+    menu_buttons: PadState,
     wheel: Option<(PadState, u8)>,
     /// rising-edge / hold trackers for KIU camera recenter & Z-target (`R`, `Middle Click`, `Y`).
     recenter_held: bool,
@@ -188,6 +191,8 @@ pub struct Keyboard {
     center_pending: bool,
     reticle_center_held: bool,
     reticle_center_pending: bool,
+    /// holds pure free camera pan/tilt on foot (`RMB` hold -> `MLKF`) without recentering or firing.
+    free_camera_held: bool,
 }
 
 /// frames a wheel notch holds its button, enough for a game to see it.
@@ -232,6 +237,8 @@ pub const MOUSE_LOOK_HOLD: u32 = u32::from_le_bytes(*b"MLKH");
 pub const MOUSE_LOOK_CENTER: u32 = u32::from_le_bytes(*b"MLKC");
 /// Reticle-only center on foot (`T` / 3DS `Y`).
 pub const MOUSE_RETICLE_CENTER: u32 = u32::from_le_bytes(*b"MLRC");
+/// Pure free camera pan/tilt on foot (`RMB` hold): moves camera yaw + pitch directly with no snap or recenter.
+pub const MOUSE_LOOK_FREE: u32 = u32::from_le_bytes(*b"MLKF");
 /// the same while flying with a game override that moves the reticle, "MAM1".
 pub const MOUSE_AIM: u32 = u32::from_le_bytes(*b"MAM1");
 /// Reticle recenter while flying ("MAMR").
@@ -252,7 +259,12 @@ pub fn same_aim_family(a: u32, b: u32) -> bool {
     let is_land = |m: u32| {
         matches!(
             m,
-            MOUSE_LOOK | MOUSE_LOOK_RECENTER | MOUSE_LOOK_HOLD | MOUSE_LOOK_CENTER | MOUSE_RETICLE_CENTER
+            MOUSE_LOOK
+                | MOUSE_LOOK_RECENTER
+                | MOUSE_LOOK_HOLD
+                | MOUSE_LOOK_CENTER
+                | MOUSE_RETICLE_CENTER
+                | MOUSE_LOOK_FREE
         )
     };
     (is_air(a) && is_air(b)) || (is_land(a) && is_land(b))
@@ -264,7 +276,7 @@ pub fn aim_mark_priority(mark: u32) -> u8 {
         MOUSE_LOOK_RECENTER | MOUSE_AIM_RECENTER => 4,
         MOUSE_LOOK_CENTER => 3,
         MOUSE_RETICLE_CENTER => 2,
-        MOUSE_LOOK_HOLD => 1,
+        MOUSE_LOOK_HOLD | MOUSE_LOOK_FREE => 1,
         MOUSE_LOOK | MOUSE_AIM => 0,
         _ => 0,
     }
@@ -319,7 +331,7 @@ pub fn write_aim_mailbox(
     let write_mark = if matches!(
         mailbox[0],
         MOUSE_LOOK_RECENTER | MOUSE_LOOK_CENTER | MOUSE_RETICLE_CENTER | MOUSE_AIM_RECENTER
-    ) && matches!(mark, MOUSE_LOOK | MOUSE_LOOK_HOLD | MOUSE_AIM)
+    ) && matches!(mark, MOUSE_LOOK | MOUSE_LOOK_HOLD | MOUSE_LOOK_FREE | MOUSE_AIM)
     {
         mailbox[0]
     } else {
@@ -413,6 +425,7 @@ impl Keyboard {
         self.game = None;
         self.quiet = 0;
         self.mouse_buttons = PadState::default();
+        self.menu_buttons = PadState::default();
         self.wheel = None;
         self.recenter_held = false;
         self.recenter_pending = false;
@@ -420,6 +433,7 @@ impl Keyboard {
         self.center_pending = false;
         self.reticle_center_held = false;
         self.reticle_center_pending = false;
+        self.free_camera_held = false;
     }
 
     /// turns mouse aim on in a mode, the stylus down in the middle, or off.
@@ -438,6 +452,7 @@ impl Keyboard {
             self.center_pending = false;
             self.reticle_center_held = false;
             self.reticle_center_pending = false;
+            self.free_camera_held = false;
         }
     }
 
@@ -481,7 +496,8 @@ impl Keyboard {
     /// (`MLK1`/`MLKR`/`MLKH`/`MLKC`/`MLRC` on foot, `MAM1`/`MAMR` in air), or `None`
     /// when mouse aim is inactive.
     pub fn take_aim_contribution(&mut self, suppress_sprint_overlap: bool) -> Option<AimContribution> {
-        let mut active_buttons = self.buttons | self.wheel.map_or(PadState::default(), |(b, _)| b);
+        let mut active_buttons =
+            self.buttons | self.mouse_buttons | self.wheel.map_or(PadState::default(), |(b, _)| b);
         if suppress_sprint_overlap {
             active_buttons.remove(self.buttons_matching(self.keys.sprint));
         }
@@ -506,6 +522,8 @@ impl Keyboard {
                     MOUSE_RETICLE_CENTER
                 } else if self.recenter_held {
                     MOUSE_LOOK_HOLD
+                } else if self.free_camera_held {
+                    MOUSE_LOOK_FREE
                 } else {
                     MOUSE_LOOK
                 }
@@ -635,10 +653,32 @@ impl Keyboard {
         self.center_held = on;
     }
 
+    /// holds pure free camera pan/tilt on foot (`MLKF`) without centering, swinging behind Pit,
+    /// Z-targeting, or firing.
+    pub fn free_camera(&mut self, pressed: bool) {
+        self.free_camera_held = pressed && self.aiming();
+    }
+
     /// a wheel notch while aiming, pressing a button for a few frames.
     pub fn wheel(&mut self, button: PadState) {
         if self.aiming() {
             self.wheel = Some((button, WHEEL_FRAMES));
+        }
+    }
+
+    /// Pulses a menu navigation button from a scroll wheel notch while not aiming.
+    pub fn menu_wheel(&mut self, button: PadState) {
+        if !self.aiming() {
+            self.wheel = Some((button, WHEEL_FRAMES));
+        }
+    }
+
+    /// Holds or releases a keyboard/mouse menu navigation button (active only when not aiming).
+    pub fn set_menu_button(&mut self, button: PadState, pressed: bool) {
+        if !pressed {
+            self.menu_buttons.remove(button);
+        } else if !self.aiming() {
+            self.menu_buttons.insert(button);
         }
     }
 
@@ -669,6 +709,9 @@ impl Keyboard {
     }
 
     fn buttons_matching(&self, bind: KeyBind) -> PadState {
+        if bind == KeyBind::Unbound {
+            return PadState::default();
+        }
         let keys = &self.keys;
         let mut mask = PadState::default();
         for (bound, button) in [
@@ -695,7 +738,11 @@ impl Keyboard {
     }
 
     fn apply_bind(&mut self, bind: KeyBind, pressed: bool) {
-        if self.keys.sprint == bind {
+        if bind == KeyBind::Unbound {
+            return;
+        }
+        let is_sprint = self.keys.sprint == bind;
+        if is_sprint {
             self.sprint_held = pressed;
         }
         let matched = self.buttons_matching(bind);
@@ -704,10 +751,21 @@ impl Keyboard {
         }
         let circle = [self.keys.circle_up, self.keys.circle_down, self.keys.circle_left, self.keys.circle_right];
         let c_stick = [self.keys.c_up, self.keys.c_down, self.keys.c_left, self.keys.c_right];
+        let mut stick_matched = false;
         for (held, bound) in self.circle.iter_mut().zip(circle).chain(self.c_stick.iter_mut().zip(c_stick)) {
             if bound == bind {
                 *held = pressed;
+                stick_matched = true;
             }
+        }
+        // Only drive camera actions when no non-camera action shares the same physical binding
+        // (protects older configs that bound e.g. Right Click to R before `free_camera` existed).
+        let non_camera_owns = !matched.is_empty() || is_sprint || stick_matched;
+        if self.keys.free_camera == bind && (!pressed || !non_camera_owns) {
+            self.free_camera(pressed);
+        }
+        if self.keys.center_camera == bind && (!pressed || !non_camera_owns) {
+            self.center_camera(pressed);
         }
     }
 
@@ -732,7 +790,8 @@ impl Keyboard {
         if !self.keys.binds(kb) {
             return false;
         }
-        if self.keys.sprint == kb {
+        let is_sprint = self.keys.sprint == kb;
+        if is_sprint {
             self.wheel_sprint = WHEEL_FRAMES;
         }
         let matched = self.buttons_matching(kb);
@@ -741,10 +800,16 @@ impl Keyboard {
         }
         let circle = [self.keys.circle_up, self.keys.circle_down, self.keys.circle_left, self.keys.circle_right];
         let c_stick = [self.keys.c_up, self.keys.c_down, self.keys.c_left, self.keys.c_right];
+        let mut stick_matched = false;
         for (rem, bound) in self.wheel_circle.iter_mut().zip(circle).chain(self.wheel_c_stick.iter_mut().zip(c_stick)) {
             if bound == kb {
                 *rem = WHEEL_FRAMES;
+                stick_matched = true;
             }
+        }
+        if self.keys.center_camera == kb && matched.is_empty() && !is_sprint && !stick_matched {
+            self.center_camera(true);
+            self.center_camera(false);
         }
         true
     }
@@ -757,6 +822,8 @@ impl Keyboard {
         let is_sprint_key = bind == self.keys.sprint;
         let matched = self.buttons_matching(bind);
         if matched.is_empty()
+            && bind != self.keys.free_camera
+            && bind != self.keys.center_camera
             && matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight)
             && !(self.sprint_mode.is_dedicated() && is_sprint_key)
         {
@@ -797,6 +864,9 @@ impl Keyboard {
         let c_left = self.c_stick[2] || self.wheel_c_stick[2] > 0;
         let c_right = self.c_stick[3] || self.wheel_c_stick[3] > 0;
         let mut buttons = self.buttons | self.mouse_buttons;
+        if !self.aiming() {
+            buttons |= self.menu_buttons;
+        }
         if let Some((button, _)) = self.wheel {
             buttons.insert(button);
         }
@@ -915,7 +985,9 @@ mod tests {
         keyboard.aim_by(5.0, 0.0);
         assert_eq!(keyboard.state().touch, Some((165, 130)), "pressed again before lifting, the drag goes on");
         keyboard.key(PhysicalKey::Code(KeyCode::Space), true);
-        assert!(keyboard.state().buttons.contains(PadState::L), "Space fires");
+        assert!(keyboard.state().buttons.contains(PadState::ZL), "Space fires via alt fire ZL");
+        assert!(keyboard.mouse_bind(MouseBind::Left, true));
+        assert!(keyboard.state().buttons.contains(PadState::L), "Left Click fires via L");
     }
 
     #[test]
@@ -1247,9 +1319,11 @@ mod tests {
         assert!(kb.mouse_bind(MouseBind::Forward, false));
         assert!(!kb.state().buttons.contains(PadState::RIGHT));
 
-        // Unbound extra mouse button returns false (not claimed).
+        // Unbound extra mouse button returns false (not claimed); default Left Click is bound to L.
         assert!(!kb.mouse_bind(MouseBind::Other(7), true));
-        assert!(!kb.mouse_bind(MouseBind::Left, true));
+        assert!(kb.mouse_bind(MouseBind::Left, true));
+        assert!(kb.state().buttons.contains(PadState::L));
+        assert!(kb.mouse_bind(MouseBind::Left, false));
 
         // Middle Click bound to Change Camera View (D-Up): claims Middle Click so default
         // center_camera (MLKC) must NOT also trigger.
@@ -1353,5 +1427,84 @@ mod tests {
         assert_eq!(mailbox[0], MOUSE_LOOK_RECENTER);
         assert_eq!(f32::from_bits(mailbox[1]), 6.5);
         assert_eq!(f32::from_bits(mailbox[2]), 2.5);
+    }
+
+    #[test]
+    fn menu_buttons_and_wheel_work_in_menus_and_do_not_bleed_into_aiming() {
+        let mut kb = Keyboard::new(Keys::default());
+        kb.set_aim(None);
+
+        kb.set_menu_button(PadState::B, true);
+        kb.set_menu_button(PadState::UP, true);
+        let btns = kb.state().buttons;
+        assert!(btns.contains(PadState::B));
+        assert!(btns.contains(PadState::UP));
+
+        // Entering aim mode suppresses menu_buttons so arrows/right-click/Back don't bleed into battle.
+        kb.set_aim(Some(AimMode::Land));
+        assert!(!kb.state().buttons.contains(PadState::B));
+        assert!(!kb.state().buttons.contains(PadState::UP));
+
+        // release() clears any latched menu_buttons before returning to menus.
+        kb.release();
+        kb.set_aim(None);
+        assert!(!kb.state().buttons.contains(PadState::B));
+        assert!(!kb.state().buttons.contains(PadState::UP));
+
+        // Wheel scroll in menus pulses the requested navigation button for WHEEL_FRAMES ticks.
+        kb.menu_wheel(PadState::DOWN);
+        for _ in 0..WHEEL_FRAMES {
+            assert!(kb.state().buttons.contains(PadState::DOWN));
+            kb.frame_done();
+        }
+        assert!(!kb.state().buttons.contains(PadState::DOWN));
+    }
+
+    #[test]
+    fn right_click_default_drives_free_camera_pan_without_centering_or_firing() {
+        let mut kb = Keyboard::new(Keys::default());
+        kb.set_aim(Some(AimMode::Land));
+
+        // Holding default Right Click (`Keys::default().free_camera`) emits MLKF directly without
+        // centering, swinging behind Pit, Z-targeting, or firing.
+        assert!(kb.mouse_bind(MouseBind::Right, true));
+        assert!(!kb.state().buttons.intersects(PadState::L | PadState::R | PadState::UP));
+        kb.aim_by(8.0, -4.0);
+        let held = kb.take_aim_contribution(false).unwrap();
+        assert_eq!(held.mark, MOUSE_LOOK_FREE);
+        assert!(held.dx > 0.0 && held.dy < 0.0);
+
+        // Releasing returns cleanly to normal MOUSE_LOOK.
+        assert!(kb.mouse_bind(MouseBind::Right, false));
+        let released = kb.take_aim_contribution(false).unwrap();
+        assert_eq!(released.mark, MOUSE_LOOK);
+
+        // Default Middle Click drives Center Camera (`MLKC`).
+        assert!(kb.mouse_bind(MouseBind::Middle, true));
+        let centered = kb.take_aim_contribution(false).unwrap();
+        assert_eq!(centered.mark, MOUSE_LOOK_CENTER);
+        assert!(kb.mouse_bind(MouseBind::Middle, false));
+
+        // Rebinding Free Camera Pan to Left Alt & Center Camera to V works from keyboard keys,
+        // and Right Click is now unbound.
+        let mut custom = Keys::default();
+        custom.rebind(24, KeyBind::Key(KeyCode::AltLeft));
+        custom.rebind(25, KeyBind::Key(KeyCode::KeyV));
+        kb.set_keys(custom);
+        kb.set_aim(Some(AimMode::Land));
+        assert!(!kb.mouse_bind(MouseBind::Right, true));
+        kb.key(PhysicalKey::Code(KeyCode::AltLeft), true);
+        assert_eq!(kb.take_aim_contribution(false).unwrap().mark, MOUSE_LOOK_FREE);
+        kb.key(PhysicalKey::Code(KeyCode::AltLeft), false);
+        kb.key(PhysicalKey::Code(KeyCode::KeyV), true);
+        assert_eq!(kb.take_aim_contribution(false).unwrap().mark, MOUSE_LOOK_CENTER);
+        kb.key(PhysicalKey::Code(KeyCode::KeyV), false);
+
+        // In Air Battle, holding Free Camera Pan leaves normal MOUSE_AIM untouched (no recenter/fire).
+        kb.game_mode(GAME_FLYING);
+        kb.set_aim(Some(AimMode::Air));
+        kb.key(PhysicalKey::Code(KeyCode::AltLeft), true);
+        let air = kb.take_aim_contribution(false).unwrap();
+        assert_eq!(air.mark, MOUSE_AIM);
     }
 }

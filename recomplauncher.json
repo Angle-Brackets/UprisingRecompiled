@@ -19,6 +19,7 @@
   "start": {
     "program": [
       "uprising-recompiled.exe",
+      "uprising-recompiled-windows-x64.exe",
       "uprising-recompiled",
       "Kid Icarus Uprising Recompiled.app/Contents/MacOS/uprising-recompiled"
     ],
@@ -49,10 +50,39 @@
       "help": "Native widescreen 3D projection with unstretched HUD, reticles, and dialogue portraits.",
       "choices": [
         { "label": "16:9 Widescreen", "set": { "top_shape": "\"wide16x9\"" } },
+        { "label": "16:10 (Steam Deck / Widescreen)", "set": { "top_shape": "\"wide16x10\"" } },
         { "label": "21:9 Ultrawide", "set": { "top_shape": "\"wide21x9\"" } },
         { "label": "5:3 (Original 3DS)", "set": { "top_shape": "\"console\"" } }
       ],
       "defaults": { "top_shape": "\"wide16x9\"" }
+    },
+    {
+      "id": "hud_scale",
+      "label": "HUD Scale (Battle)",
+      "group": "Graphics",
+      "help": "Scales battle HUD elements cleanly in widescreen (16:9 / 16:10 / 21:9).",
+      "choices": [
+        { "label": "75%", "set": { "hud_scale": "0.75" } },
+        { "label": "85%", "set": { "hud_scale": "0.85" } },
+        { "label": "100% (Default)", "set": { "hud_scale": "1.0" } },
+        { "label": "115%", "set": { "hud_scale": "1.15" } },
+        { "label": "125%", "set": { "hud_scale": "1.25" } }
+      ],
+      "defaults": { "hud_scale": "1.0" }
+    },
+    {
+      "id": "reticle_scale",
+      "label": "Reticle Scale",
+      "group": "Graphics",
+      "help": "Scales the targeting reticle size during battle.",
+      "choices": [
+        { "label": "75%", "set": { "reticle_scale": "0.75" } },
+        { "label": "85%", "set": { "reticle_scale": "0.85" } },
+        { "label": "100% (Default)", "set": { "reticle_scale": "1.0" } },
+        { "label": "115%", "set": { "reticle_scale": "1.15" } },
+        { "label": "125%", "set": { "reticle_scale": "1.25" } }
+      ],
+      "defaults": { "reticle_scale": "1.0" }
     },
     {
       "id": "resolution",

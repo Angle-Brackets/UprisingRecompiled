@@ -2,6 +2,53 @@
 
 All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
 
+## [0.3.3] - 2026-12-01
+
+### Added
+- **Full Uncropped Pause Bottom Screen Overlay (Fixes #21, PC + NX):**
+  - When paused in single-screen mode, composites the full `320×240` bottom screen with a gilded border over the top screen so weapon-test / training-mode exit arrows and pause buttons are always visible and clickable (with an **`H`** hide toggle on PC).
+- **Rebindable Free Camera Pan & Center Camera Actions (PC):**
+  - Added pure `MLKF` free-camera pan and dedicated rebindable **Free Camera Pan** and **Center Camera** bindings for KB+M and optional controller bind.
+- **Display & Gameplay Options (PC + NX):**
+  - Added `16:10` aspect ratio support, HUD & reticle scaling, land pitch tuning, and menu/modal polish.
+- **OpenGL 3.3 Single-Screen Menu Shaders (PC):**
+  - Ported the 16:9 single-screen menu shaders to the OpenGL 3.3 backend for parity with Vulkan.
+- **Windows XInput Fast-Path & `.zip` Self-Updater (PC):**
+  - Added a direct Windows XInput fast-path for instant controller input and `.zip` archive self-update support on Windows.
+
+### Fixed
+- **True 60 / 120 / 144 / 240+ FPS Frame Interpolation Overhaul (Fixes #26, PC + NX):**
+  - Kept frame interpolation active in `LargeTop` gameplay and across synced self-sampling passes so high-FPS modes no longer feel capped at 30 FPS.
+  - Eliminated fast camera/cursor jitter and skeletal limb distortion during rapid mouse flicks and camera shake: raised flick jump thresholds, fixed false jump rejections on rigid view-matrix rotations far from origin and double-buffered targets, interpolated CPU-placed 16:9 reticles/HUD in >60 FPS replay, added column-orthogonal `3×4` matrix matching, atomic shared bone-palette validation, `bool_uniforms` reachability pruning, world-space skeletal coherence, and `before`+`now` leftover bone slot isolation.
+  - Added PC GPU smooth-backoff guard, precise 60+ FPS pacing, and gated high-res integrated GPU defaults to Apple Silicon and modern RDNA3/Arc iGPUs.
+- **Blue Reposition Dash Restored Under Mouse & Controller Look (Fixes #25, PC + NX):**
+  - Keeps Pit's ground reticle-active flag set during mouse/stick/gyro look so tapping movement triggers the blue reposition dash without needing Z-Targeting. Bumps AOT `FORMAT_VERSION` to `4` (one-time AOT cache rebuild on first launch).
+- **Default KIU Bindings, Rebinding & Camera Snap Polish (PC + NX):**
+  - Defaulted Fire (`L`) to **Left Click** (with `Space` as `ZL` alt fire) and **Right Click** to Z-Target / recenter camera instead of D-Up attack, made LMB rebinding discoverable, resolved controller rebind collisions, mirrored `gilrs` held state, and canceled behind-Pit snap immediately on look input.
+- **Bow Trails & Kernel `svc 0x70` (PC + NX):**
+  - Fixed missing bow trails and implemented `svc 0x70`.
+- **Windows Shared-Font Fallback (PC):**
+  - Added `segoeui.ttf` and `arial.ttf` fallbacks (and allowed standalone Latin system fonts) so Windows PCs without Japanese supplemental fonts render crisp 4× HD vector text instead of falling back to the blocky 8×8 bitmap font.
+
+## [0.3.2] - 2026-12-01
+
+### Fixed
+- **New File / Nickname Software Keyboard (`swkbd`) Softlock (Fixes #18):**
+  - Stopped per-frame pad-navigation focus clearing from stealing keyboard focus away from the active `Keyboard` text box.
+  - Fixed two-button `swkbd` button slot mapping so Kid Icarus: Uprising displays **`Cancel` / `Confirm`** instead of `"DUMMY"`.
+  - Blocked emulator hotkeys and gameplay input while `swkbd` is open, wiring `Enter` to confirm and `Esc` to cancel cleanly.
+
+## [0.3.1] - 2026-11-30
+
+### Added
+- **Built-In Mod & HD Texture Pack Manager (`Settings → Mods`):**
+  - Per-mod library with enable/disable checkboxes, priority load order, live Vulkan texture-pack hot-reload, drag-and-drop archive/folder auto-unwrapper, GameBanana browser & URL importer, and 1-click legacy migration.
+- **Full RecompLauncher Support:**
+  - Ships schema-validated `recomplauncher.json` inside Windows `.zip`, Linux `.tar.gz`, and macOS `.dmg` releases with Easy Setup, 15 live synced settings, ReShade Looks, and managed `saves`/`mods`/`logs` folders.
+
+### Fixed
+- **HD Dialogue Portrait Transparency:** Fixed dark rectangular backgrounds around mirrored top-screen dialogue portraits when using Citra/Azahar HD ETC1 texture packs.
+
 ## [0.3.0] - 2026-11-29
 
 ### Added

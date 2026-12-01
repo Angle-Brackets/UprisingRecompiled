@@ -1156,6 +1156,28 @@ fn fixed_primitives(
     let attributes: Vec<Vec4> = vertex_outputs.flat_map(|outputs| outputs.into_iter().take(per_vertex)).collect();
     let primitives: Vec<&[Vec4]> = attributes.chunks_exact(per_primitive).collect();
     let plan = VertexPlan::new(map, registers[REG_GS_BLOCK + SHADER_OUTPUT_MASK]);
+    // Fixed-primitive strip geometry shaders (e.g. KIU's bow charged-shot trail)
+    // carry b15, temporaries, outputs, and emitter slots across invocations in
+    // draw order; run them sequentially on a single preserved state/emitter.
+    if shader::fixed_carries_across_invocations(unit) {
+        let mut patched = unit.clone();
+        patched.prepare();
+        patched.bool_uniforms &= !(1 << 15);
+        let mut state = shader::ShaderState::new();
+        let mut emitter = shader::Emitter::default();
+        let mut vertices = Vec::with_capacity(primitives.len() * 6);
+        for primitive in primitives {
+            patched.float_uniforms[start..start + per_primitive].copy_from_slice(primitive);
+            shader::continue_geometry(&patched, &mut state, &mut emitter);
+            patched.bool_uniforms |= 1 << 15;
+            for triangle in emitter.triangles.drain(..) {
+                for outputs in triangle {
+                    vertices.push(plan.vertex(&outputs));
+                }
+            }
+        }
+        return vertices;
+    }
     // the compiled program runs a share of the primitives through one
     // context, with their vertices put in its uniforms, and the batched
     // runner the ones it can't, one run a primitive
@@ -1424,6 +1446,9 @@ pub(crate) enum Pass {
     Twinned,
     /// the draw in between, into the twins alone.
     Twin,
+    /// CPU-only `t = 0.0` vertex capture for a moving `Geometry::Placed` draw
+    /// (such as the 16:9 widescreen unstretched reticle/HUD) in replay mode.
+    ReplayPlacedBefore,
 }
 
 /// what draws keep from one to the next.
@@ -1654,6 +1679,12 @@ pub(crate) struct Portraits {
     pub(crate) file_active: bool,
     /// whether File Select's bottom `#00FFFF` chroma canvas has been painted this frame.
     pub(crate) file_bot_painted: bool,
+    /// whether the 3DS HOME sticker icon was drawn on File Select's bottom screen this pass.
+    pub(crate) file_bot_home_seen: bool,
+    /// whether a File Select sub-prompt modal/overlay appeared in the current bottom pass.
+    pub(crate) file_modal_seen: bool,
+    /// whether File Select is currently presenting a sub-prompt modal on the bottom screen.
+    pub(crate) file_modal_active: bool,
     /// state machine step (`0..=2`) matching Weapon Select / Category Select's top pass.
     weapon_step: u8,
     /// state machine step (`0..=2`) matching Gear Hub's top pass (`256x256 L4` -> `256x256 Etc1`).
@@ -3565,6 +3596,8 @@ fn draw_file_bot<M: GpuMemory>(
 ) -> Option<u32> {
     if !resources.portraits.file_bot_painted {
         resources.portraits.file_bot_painted = true;
+        resources.portraits.file_bot_home_seen = false;
+        resources.portraits.file_modal_seen = false;
         let mut clear_buf = copy_regs(registers);
         let clear_regs = &mut clear_buf[..registers.len()];
         clear_regs[REG_PRIMITIVE_CONFIG] &= !0x300;
@@ -3636,19 +3669,34 @@ fn draw_file_bot<M: GpuMemory>(
         lower = lower.max(sy);
     }
 
-    // 2. Pass full-screen untextured fade quads (`[0..320, 0..240]`) through unmodified so
-    //    `present_hub.frag` normalizes black/white transitions seamlessly.
+    // 2. Pass full-screen fade quads through unmodified so `present_hub.frag` normalizes
+    //    transitions seamlessly, and detect semi-transparent modal dimmers so subsequent
+    //    sub-prompt dialogs & buttons fit inside `[wy = 119..239]`.
     if !textured && shaded.len() == 6 && (right - left) >= 300.0 && (lower - upper) >= 220.0 {
+        let alpha = shaded[0].color[3];
+        if alpha > 0.05 && alpha < 0.90 {
+            resources.portraits.file_modal_seen = true;
+        }
         resources.portraits.adding = true;
         let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
         resources.portraits.adding = false;
         return res;
     }
 
-    // 3. Omit the obsolete 3DS `[•HOME go to HOME Menu]` sticker (`32x64 L4` pill + `A4` text).
+    // 3. Omit only the obsolete 3DS `[•HOME go to HOME Menu]` sticker (`32x64 L4` pill + `A4` text
+    //    beside it) so sub-prompt `Cancel` / `Confirm` / `Back` labels are preserved.
+    if textured && dims == (32 << 16 | 64) && fmt == TextureFormat::L4 {
+        resources.portraits.file_bot_home_seen = true;
+        return Some(0);
+    }
     if textured
-        && ((dims == (32 << 16 | 64) && fmt == TextureFormat::L4)
-            || (dims == (256 << 16 | 256) && fmt == TextureFormat::A4 && upper >= 188.0))
+        && dims == (256 << 16 | 256)
+        && fmt == TextureFormat::A4
+        && upper >= 188.0
+        && resources.portraits.file_bot_home_seen
+        && !resources.portraits.file_modal_seen
+        && left >= 60.0
+        && right <= 255.0
     {
         return Some(0);
     }
@@ -3656,6 +3704,27 @@ fn draw_file_bot<M: GpuMemory>(
     // 4. Omit draws parked off-screen (`upper > 350` or `right < -50`).
     if upper > 350.0 || right < -50.0 {
         return Some(0);
+    }
+
+    let triggers_modal = resources.portraits.file_modal_seen
+        || (textured && dims == (128 << 16 | 64) && fmt == TextureFormat::Etc1A4)
+        || (!resources.portraits.file_bot_home_seen
+            && upper >= 190.0
+            && left >= 52.0
+            && right <= 268.0
+            && !(textured && dims == (128 << 16 | 64) && fmt == TextureFormat::L4)
+            && !(textured && dims == (32 << 16 | 32) && fmt == TextureFormat::Rgba4));
+
+    if triggers_modal {
+        resources.portraits.file_modal_seen = true;
+        for v in &mut shaded {
+            let [sx, sy] = to_bot_xy(v);
+            set_wide_xy(v, 213.33333 + (sx - 160.0) * 0.50, 179.0 + (sy - 120.0) * 0.50);
+        }
+        resources.portraits.adding = true;
+        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
     }
 
     // 5. Bottom-left `Back` button (`64x32 La4`, `[3.2, 197.9 .. 50.7, 239.5]`).
@@ -3678,19 +3747,6 @@ fn draw_file_bot<M: GpuMemory>(
         for v in &mut shaded {
             let [sx, sy] = to_bot_xy(v);
             set_wide_xy(v, 370.0 + (sx - 258.0) * 0.78, 221.0 + (sy - 220.0) * 0.78);
-        }
-        resources.portraits.adding = true;
-        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
-        resources.portraits.adding = false;
-        return res;
-    }
-
-    // 7. Sub-prompt modal (`128x64 Etc1A4`, e.g. `YES / NO` confirmation): fit cleanly in
-    //    the lower half (`wy ≈ 123..235`) when active.
-    if textured && dims == (128 << 16 | 64) && fmt == TextureFormat::Etc1A4 {
-        for v in &mut shaded {
-            let [sx, sy] = to_bot_xy(v);
-            set_wide_xy(v, 213.33333 + (sx - 160.0) * 0.50, 179.0 + (sy - 120.0) * 0.50);
         }
         resources.portraits.adding = true;
         let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
@@ -4579,6 +4635,9 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
         portraits.file_top_step = 0;
         portraits.file_top_seen = false;
         portraits.file_active = false;
+        portraits.file_bot_home_seen = false;
+        portraits.file_modal_seen = false;
+        portraits.file_modal_active = false;
         portraits.file_missed = 0;
         portraits.weapon_step = 0;
         portraits.gear_step = 0;
@@ -5539,8 +5598,12 @@ fn classify_top_hud_rect(left: f32, upper: f32, right: f32, lower: f32) -> Optio
 /// active battles so Health, Score, Reticle, boss bars, and 2D icons stay crisp and
 /// unstretched at 16:9 and 21:9 while full-screen fades span the full width.
 fn unstretch_top_battle_hud_triangles(shaded: &[Vertex], topology: u32, scale_x: f32) -> Option<Vec<Vertex>> {
-    let scale_x = if scale_x.is_finite() { scale_x.clamp(0.4, 1.0) } else { 1.0 };
-    if scale_x >= 0.9999 || shaded.len() < 3 {
+    let scale_x = if scale_x.is_finite() { scale_x.clamp(0.4, 1.15) } else { 1.0 };
+    let hud_s = crate::hud_scale();
+    let ret_s = crate::reticle_scale();
+    if ((scale_x - 1.0).abs() < 1e-4 && (hud_s - 1.0).abs() < 1e-4 && (ret_s - 1.0).abs() < 1e-4)
+        || shaded.len() < 3
+    {
         return None;
     }
     for v in shaded {
@@ -5561,6 +5624,8 @@ fn unstretch_top_battle_hud_triangles(shaded: &[Vertex], topology: u32, scale_x:
     let mut items: Vec<([Vertex; 3], TriRole)> = Vec::new();
     let mut other_l = f32::MAX;
     let mut other_r = f32::MIN;
+    let mut other_u = f32::MAX;
+    let mut other_d = f32::MIN;
     let mut has_other = false;
 
     for (a, b, c) in assemble(topology, shaded.len()) {
@@ -5594,6 +5659,8 @@ fn unstretch_top_battle_hud_triangles(shaded: &[Vertex], topology: u32, scale_x:
                 } else {
                     other_l = other_l.min(tl);
                     other_r = other_r.max(tr);
+                    other_u = other_u.min(tu);
+                    other_d = other_d.max(td);
                     has_other = true;
                     items.push((tri, TriRole::Other));
                 }
@@ -5613,30 +5680,47 @@ fn unstretch_top_battle_hud_triangles(shaded: &[Vertex], topology: u32, scale_x:
     } else {
         200.0
     };
+    let other_pivot_sy = if has_other && !other_is_fullscreen {
+        (other_u + other_d) * 0.5
+    } else {
+        120.0
+    };
+    let other_is_reticle =
+        has_other && !other_is_fullscreen && (other_r - other_l) <= 100.0 && (other_d - other_u) <= 100.0;
 
     let mut modified = false;
     let mut kept = Vec::with_capacity(items.len() * 3);
-    let scale_around = |v: &mut Vertex, pivot_sx: f32| {
+    let scale_around = |v: &mut Vertex, pivot_sx: f32, pivot_sy: f32, sx_fac: f32, sy_fac: f32| {
         let w = v.clip[3];
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
         let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
         let sx = 400.0 - by;
-        let sx_new = pivot_sx + (sx - pivot_sx) * scale_x;
+        let sy = 240.0 - bx;
+        let sx_new = pivot_sx + (sx - pivot_sx) * sx_fac;
+        let sy_new = pivot_sy + (sy - pivot_sy) * sy_fac;
+        let bx_new = 240.0 - sy_new;
         let by_new = 400.0 - sx_new;
+        v.clip[0] = (bx_new / 120.0 - 1.0) * w;
         v.clip[1] = (by_new / 200.0 - 1.0) * w;
     };
 
     for (mut tri, role) in items {
-        let pivot = match role {
-            TriRole::Health => Some(0.0),
-            TriRole::Score => Some(400.0),
-            TriRole::Other if !other_is_fullscreen => Some(other_pivot_sx),
+        let params = match role {
+            TriRole::Health => Some((0.0, 0.0, scale_x * hud_s, hud_s)),
+            TriRole::Score => Some((400.0, 0.0, scale_x * hud_s, hud_s)),
+            TriRole::Other if !other_is_fullscreen => {
+                let s = if other_is_reticle { ret_s } else { hud_s };
+                Some((other_pivot_sx, other_pivot_sy, scale_x * s, s))
+            }
             TriRole::Other | TriRole::Untouched => None,
         };
-        if let Some(pivot_sx) = pivot {
-            for v in &mut tri {
-                scale_around(v, pivot_sx);
+        if let Some((px, py, sx_fac, sy_fac)) = params {
+            if (sx_fac - 1.0).abs() > 1e-4 || (sy_fac - 1.0).abs() > 1e-4 {
+                for v in &mut tri {
+                    scale_around(v, px, py, sx_fac, sy_fac);
+                }
+                modified = true;
             }
-            modified = true;
         }
         kept.extend_from_slice(&tri);
     }
@@ -5667,7 +5751,8 @@ fn is_power_label_text(portraits: &Portraits, vertices: &[Vertex]) -> bool {
 fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[Vertex]) {
     let Some(top) = resources.portraits.top else { return };
     let Some((low, high)) = bottom_box(vertices) else { return };
-    const SCALE: f32 = 1.28;
+    const BASE_SCALE: f32 = 1.28;
+    let scale = BASE_SCALE * crate::hud_scale();
     let scale_x = crate::widescreen_scale_x();
     let pop_slide = ((low[0] - 61.5) * 0.35).clamp(-6.0, 2.0);
     let target_low_x = 12.0 + pop_slide;
@@ -5679,8 +5764,8 @@ fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[
             let w = vertex.clip[3];
             let below = [(vertex.clip[0] / w * 0.5 + 0.5) * 240.0, (vertex.clip[1] / w * 0.5 + 0.5) * 320.0];
             let above = [
-                target_low_x + (below[0] - low[0]) * SCALE,
-                200.0 + (below[1] - mid_y) * (SCALE * scale_x),
+                target_low_x + (below[0] - low[0]) * scale,
+                200.0 + (below[1] - mid_y) * (scale * scale_x),
             ];
             vertex.clip[0] = (above[0] / 120.0 - 1.0) * w;
             vertex.clip[1] = (above[1] / 200.0 - 1.0) * w;
@@ -5852,11 +5937,12 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
     // the island's top left on the bottom screen lands on its place on the
     // top screen; in buffer terms x runs up from the screen's bottom edge
     // and y leftward from its right edge, 320 wide below and 400 above
+    let hud_s = crate::hud_scale();
     let scale_x = crate::widescreen_scale_x();
-    let scale_v = island.scale;
-    let scale_h = island.scale * scale_x;
+    let scale_v = island.scale * hud_s;
+    let scale_h = scale_v * scale_x;
     let [x0, y0, x1, y1] = island.from;
-    let base_w = (x1 - x0) * island.scale;
+    let base_w = (x1 - x0) * scale_v;
     let (width, height) = ((x1 - x0) * scale_h, (y1 - y0) * scale_v);
     let to_x = match kind {
         HudKind::Counters | HudKind::Buffs | HudKind::ItemCard => {
@@ -6239,16 +6325,21 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.solo_active
     {
         resources.portraits.file_active = false;
+        resources.portraits.file_modal_active = false;
         resources.portraits.file_missed = 0;
     } else if file_top {
         resources.portraits.file_active = true;
+        resources.portraits.file_modal_active = std::mem::take(&mut resources.portraits.file_modal_seen);
         resources.portraits.file_missed = 0;
     } else if resources.portraits.file_active {
         resources.portraits.file_missed = resources.portraits.file_missed.saturating_add(1);
         if resources.portraits.file_missed > 2 {
             resources.portraits.file_active = false;
+            resources.portraits.file_modal_active = false;
         }
     }
+    resources.portraits.file_bot_home_seen = false;
+    resources.portraits.file_modal_seen = false;
 
     resources.portraits.power_bot_etc1 = false;
     if resources.portraits.in_battle
@@ -6621,6 +6712,17 @@ impl Resources {
         }
         #[cfg(not(feature = "vulkan"))]
         let _ = delta;
+    }
+
+    /// returns the uniform delta of a just-recorded moving `Geometry::Placed` draw
+    /// in replay mode so the caller can capture its `t = 0.0` vertices for smooth
+    /// high-FPS interpolation (e.g. 16:9 unstretched battle reticle & HUD).
+    pub(crate) fn take_replay_placed_delta(&mut self) -> Option<crate::interpolation::UniformDelta> {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.hardware.as_mut() {
+            return hardware.take_replay_placed_delta();
+        }
+        None
     }
 }
 
@@ -9001,7 +9103,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     let buf_lines = resources.portraits.text_lines_for(tex_addr);
                     let scale_x = crate::widescreen_scale_x();
                     let mut centered = shaded.as_deref().and_then(|v| centered_subtitle(v, &buf_lines));
-                    if scale_x < 0.9999 {
+                    if (scale_x - 1.0).abs() > 1e-4 {
                         if centered.is_none() {
                             centered = shaded;
                         }
@@ -9022,7 +9124,8 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                 }
             }
             let scale_x = crate::widescreen_scale_x();
-            if scale_x < 0.9999
+            let hud_scaled = (crate::hud_scale() - 1.0).abs() > 1e-4 || (crate::reticle_scale() - 1.0).abs() > 1e-4;
+            if ((scale_x - 1.0).abs() > 1e-4 || hud_scaled)
                 && resources.portraits.in_play
                 && resources.portraits.in_battle
                 && !resources.portraits.pause_active
@@ -9292,7 +9395,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
     #[cfg(feature = "vulkan")]
     if let Some(hardware) = resources.hardware.as_mut() {
         for (unit, drawn) in drawn.iter_mut().enumerate() {
-            *drawn = drawn_texture(registers, memory, unit).filter(|texture| hardware.holds(texture));
+            *drawn = drawn_texture(registers, memory, unit).filter(|texture| hardware.holds_in(memory, texture));
             if let Some(texture) = drawn {
                 past[unit] = !hardware.covers(texture);
                 continue;
@@ -9399,7 +9502,12 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
         if let Vertices::Unshaded { vertex_shader, geometry_shader, inputs, order } = vertices {
             let gs_config = registers[REG_GS_CONFIG];
             let gs_mode = gs_config & 0xFF;
-            if gpu_geometry() && hardware.shades() && whole && registers[REG_GEOSTAGE_CONFIG] & 0x3 == 2 && (gs_mode == 0 || gs_mode == 2) {
+            if gpu_geometry()
+                && hardware.shades()
+                && whole
+                && registers[REG_GEOSTAGE_CONFIG] & 0x3 == 2
+                && (gs_mode == 0 || (gs_mode == 2 && !shader::fixed_carries_across_invocations(geometry_shader)))
+            {
                 let program_key = (geometry_shader.fingerprint(), geometry_shader.entry_point);
                 let slots = *resources.geometry_slots.entry(program_key).or_insert_with(|| {
                     geometry_shader.prepared().and_then(|program| crate::shader::glsl::geometry_slots(&program, geometry_shader.entry_point))
@@ -9685,7 +9793,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
         }
         // the draw in between goes into twins alone, which the software
         // path has none of
-        if hardware.pass == Pass::Twin {
+        if matches!(hardware.pass, Pass::Twin | Pass::ReplayPlacedBefore) {
             resources.placed = placed;
             resources.slots = slots;
             resources.shaded_indices = indices;
@@ -13089,6 +13197,109 @@ mod tests {
         for pair in rendered.windows(2) {
             assert_ne!(pair[0], pair[1], "adjacent timestamps must produce distinct interpolated frames");
         }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn replay_mode_interpolates_placed_hud_reticle_at_arbitrary_t() {
+        use crate::format::ColorFormat::Rgba8;
+        // Verify CPU-placed draws (such as KIU's 16:9 widescreen unstretched reticle/HUD)
+        // interpolate smoothly across arbitrary `t` in replay mode instead of freezing at 30 Hz.
+        const SIZE: u32 = 32;
+        const OUTPUT: u32 = 0x10_0000;
+        let mut registers = target_registers();
+        sized(&mut registers, SIZE, SIZE);
+        let transfer = hardware::Transfer {
+            input: COLOR,
+            output: OUTPUT,
+            input_width: SIZE,
+            output_width: SIZE,
+            output_height: SIZE,
+            copy: (SIZE, SIZE),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: false,
+            input_format: Rgba8,
+            output_format: Rgba8,
+        };
+        let quad_at = |x0: f32| -> [Vertex; 6] {
+            let x1 = x0 + 0.5;
+            let p = |x: f32, y: f32| Vertex { clip: [x, y, 0.0, 1.0], color: RED, ..Vertex::default() };
+            [p(x0, -0.5), p(x1, -0.5), p(x1, 0.5), p(x0, -0.5), p(x1, 0.5), p(x0, 0.5)]
+        };
+
+        let Ok(device) = hardware::own_device() else { return };
+        let mut hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).unwrap();
+        hardware.set_replay_mode(true);
+        hardware.set_twins(true);
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        let mut memory = ConsoleMemory::default();
+
+        // Background + moving CPU-placed red quad from x0 = -1.0 (`before`) to x0 = 0.0 (`now`).
+        rasterize_shaded(&registers, &mut memory, &mut resources, &cover(0.0, BLUE));
+        resources.set_replay_delta(Some(crate::interpolation::UniformDelta {
+            entries: vec![(0, [-1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0])],
+        }));
+        resources.set_pass(Pass::Real);
+        rasterize_shaded(&registers, &mut memory, &mut resources, &quad_at(0.0));
+        resources.set_replay_delta(None);
+        assert!(resources.take_replay_placed_delta().is_some(), "moving placed draw must request t=0 capture");
+        resources.set_pass(Pass::ReplayPlacedBefore);
+        rasterize_shaded(&registers, &mut memory, &mut resources, &quad_at(-1.0));
+        resources.set_pass(Pass::Real);
+
+        let hardware = resources.hardware.as_mut().unwrap();
+        assert!(hardware.display_transfer(&mut memory, &transfer).unwrap());
+        let screen = hardware.screen(OUTPUT, (SIZE, SIZE), SIZE, Rgba8, &[]).expect("drawn on GPU");
+        assert!(hardware.commit_replay_frame(), "replay frame should commit");
+
+        let mut rendered = Vec::new();
+        for t in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            assert!(hardware.replay_between(t).unwrap(), "replay_between({t}) failed");
+            let (actual, _) = hardware.replay_pixels(screen).unwrap();
+            rendered.push(actual);
+        }
+        for pair in rendered.windows(2) {
+            assert_ne!(pair[0], pair[1], "CPU-placed HUD/reticle draw must advance smoothly at every t");
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn holds_in_preserves_twinned_surface_after_sync_until_memory_changes() {
+        let Ok(device) = hardware::own_device() else { return };
+        let mut hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).unwrap();
+        hardware.set_replay_mode(true);
+        hardware.set_twins(true);
+        let mut registers = target_registers();
+        sized(&mut registers, 8, 8);
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        let mut memory = ConsoleMemory::default();
+
+        // Draw into COLOR while replay twinning is active, creating a live twin on the surface.
+        resources.set_replay_delta(Some(crate::interpolation::UniformDelta {
+            entries: vec![(0, [0.0; 4], [0.5, 0.0, 0.0, 0.0])],
+        }));
+        rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, RED));
+        let hardware = resources.hardware.as_mut().unwrap();
+        let texture = DrawnTexture { addr: COLOR, width: 8, height: 8, format: ColorFormat::Rgba8 };
+        assert!(hardware.holds(&texture));
+        assert!(hardware.holds_in(&mut memory, &texture));
+
+        // Syncing guest memory clears `dirty`, so plain `holds` turns false, but
+        // `holds_in` must still keep the GPU copy (and its interpolated twin) while
+        // guest memory matches the write-back shadow.
+        hardware.sync(&mut memory, COLOR, 8 * 8 * 4).unwrap();
+        assert!(!hardware.holds(&texture));
+        assert!(hardware.holds_in(&mut memory, &texture));
+
+        // Once the CPU/DMA actually modifies guest memory under those rows,
+        // `holds_in` must fall back to guest memory.
+        let mut green = [0u8; 4];
+        ColorFormat::Rgba8.encode([0, 255, 0, 255], &mut green);
+        memory.write(COLOR, &green);
+        assert!(!hardware.holds_in(&mut memory, &texture));
     }
 
     /// a quad covering x from `x.0` to `x.1` and y from `y.0` to `y.1` in

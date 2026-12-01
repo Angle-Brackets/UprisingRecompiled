@@ -1,7 +1,8 @@
 //! Built-in native guest function overrides for Kid Icarus: Uprising (USA 1.0,
 //! `0004000000030100`, `.text` hash `0xD6E028C6175A2B07`).
 //!
-//! Tracks all 5 KIU control, camera, widescreen, and sprint/dodge patches directly in git:
+//! Tracks all 6 KIU control, camera, widescreen, sprint/dodge, and reposition-dash
+//! patches directly in git:
 //! 1. `0x006EA040` & `0x00A3EDCC` — On-foot vs air-battle mode reporting (`MAILBOX + 12`).
 //! 2. `0x006D269C` & `0x006D2ABC` — Air-battle right-stick / gyro reticle delta, rail-center
 //!    recenter, and reticle/camera-pan widescreen aspect sync (`cam_mgr + 0x2BC`).
@@ -14,8 +15,11 @@
 //! 5. `0x0060F94C` & `0x004BBF34` — Optional dedicated Sprint / Dodge button mode (`MAILBOX + 16`):
 //!    suppresses accidental Circle Pad stick-flick dashes while walking and triggers / releases
 //!    Pit's native KIU dash + sprint state cleanly on button press / release.
+//! 6. `0x004ECC78` — Keeps Pit's ground reticle-active flag (`[fighter_state + 0x94] & 0x10`)
+//!    set while on-foot mouse/controller aiming (`MLK1` et al.) is active without physical
+//!    bottom-screen touch, restoring KIU's native close-range blue reposition dash (`StAround`).
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use recomp_abi::{Context, EXIT_UNWIND};
 
@@ -27,6 +31,8 @@ use crate::{
     SPRINT_FLAG_ACTIVE, SPRINT_FLAG_CONSUMED, SPRINT_FLAG_SUPPRESS_FLICK, SPRINT_FLAG_TRIGGER_DASH,
 };
 
+/// Native 16:10 widescreen aspect ratio (Steam Deck / 16:10 laptops).
+pub const WIDE_16X10_ASPECT: f32 = 16.0 / 10.0;
 /// Original 3DS top-screen aspect ratio (`400 / 240 = 5:3`).
 pub const CONSOLE_ASPECT: f32 = 400.0 / 240.0;
 /// Native 16:9 widescreen aspect ratio.
@@ -35,13 +41,25 @@ pub const WIDE_16X9_ASPECT: f32 = 16.0 / 9.0;
 pub const WIDE_21X9_ASPECT: f32 = 21.0 / 9.0;
 
 static TARGET_ASPECT_BITS: AtomicU32 = AtomicU32::new(CONSOLE_ASPECT.to_bits());
+static EXPAND_LAND_PITCH: AtomicBool = AtomicBool::new(true);
+
+/// Enables or disables the +10 deg vertical look pitch expansion on foot (`f_007462A4`).
+pub fn set_expand_land_pitch(enabled: bool) {
+    EXPAND_LAND_PITCH.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether +10 deg vertical look pitch expansion on foot is active.
+#[inline]
+pub fn expand_land_pitch() -> bool {
+    EXPAND_LAND_PITCH.load(Ordering::Relaxed)
+}
 
 /// Sets the live target 3D camera aspect ratio for KIU top-screen cameras
-/// (`5/3` for Console, `16/9` for Widescreen, `21/9` for Ultrawide).
+/// (`16/10` for Steam Deck, `5/3` for Console, `16/9` for Widescreen, `21/9` for Ultrawide).
 /// Takes effect on the very next rendered frame without restarting.
 pub fn set_target_aspect(aspect: f32) {
-    let clamped = if aspect.is_finite() && aspect >= CONSOLE_ASPECT {
-        aspect.clamp(CONSOLE_ASPECT, 3.0)
+    let clamped = if aspect.is_finite() && aspect >= WIDE_16X10_ASPECT - 1e-4 {
+        aspect.clamp(WIDE_16X10_ASPECT, 3.0)
     } else {
         CONSOLE_ASPECT
     };
@@ -52,14 +70,14 @@ pub fn set_target_aspect(aspect: f32) {
 #[inline]
 pub fn target_aspect() -> f32 {
     let val = f32::from_bits(TARGET_ASPECT_BITS.load(Ordering::Relaxed));
-    if val.is_finite() && val >= CONSOLE_ASPECT {
+    if val.is_finite() && val >= WIDE_16X10_ASPECT - 1e-4 {
         val
     } else {
         CONSOLE_ASPECT
     }
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 10] = [
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 11] = [
     0x006E_A040,
     0x00A3_EDCC,
     0x006D_269C,
@@ -70,6 +88,7 @@ pub const KIU_USA_OVERRIDE_ADDRS: [u32; 10] = [
     0x0090_DD44,
     0x0060_F94C,
     0x004B_BF34,
+    0x004E_CC78,
 ];
 
 pub fn default_plugin_state() -> PluginState {
@@ -102,6 +121,7 @@ pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, Overrid
         (0x0090_DD44, override_0090dd44),
         (0x0060_F94C, override_0060f94c),
         (0x004B_BF34, override_004bbf34),
+        (0x004E_CC78, override_004ecc78),
     ]
 }
 
@@ -127,6 +147,7 @@ const MOUSE_LOOK_RECENTER: u32 = 0x524B_4C4D; // "MLKR" (R: Quick Turn / Z-targe
 const MOUSE_LOOK_HOLD: u32 = 0x484B_4C4D; // "MLKH" (R held: keep tracking locked target)
 const MOUSE_LOOK_CENTER: u32 = 0x434B_4C4D; // "MLKC" (L3: dedicated camera + reticle center behind Pit)
 const MOUSE_RETICLE_CENTER: u32 = 0x4352_4C4D; // "MLRC" (Y: center on-foot reticle only, keep camera angle)
+const MOUSE_LOOK_FREE: u32 = 0x464B_4C4D; // "MLKF" (RMB hold: direct free camera pan/tilt, no snap/recenter)
 
 const YAW_PER_PIXEL: f32 = -0.00408;
 const PITCH_PER_PIXEL: f32 = 0.00442;
@@ -164,6 +185,10 @@ const ZTARGET_TIGHT_LOCK_RAD: f32 = 0.32;
 const ZTARGET_FLICKER_GRACE: u8 = 15;
 const ZTARGET_DONE_EPS: f32 = 0.005;
 const ZTARGET_PITCH_LIMIT: f32 = 0.75;
+/// Extra vertical pitch reach (+10 deg each way, expanding native ~12/15 deg to ~22/25 deg)
+/// on foot since the center reticle no longer uses KIU's vertical drag box headroom.
+const EXPANDED_PITCH_REACH: f32 = 10.0 * PI_F / 180.0;
+const EXPANDED_PITCH_CLAMP: f32 = 1.35;
 const ZTARGET_CANCEL_STICK_PX: f32 = 1.5;
 /// Horizontal right-stick flick threshold (bottom-screen px/tick) to cycle
 /// locked targets left/right while holding R/L3.
@@ -293,7 +318,7 @@ def_override!(fn override_006d269c(aot_ctx: *mut AotExecContext, orig_body: *con
         let mut preserve_pos: Option<(u32, u32)> = None;
         if valid_heap_ptr(reticle) && mem_read8(ctx, reticle + 0xD5) == 0 {
             let mark = mem_read32(ctx, MAILBOX);
-            if mark == MOUSE_AIM || mark == MOUSE_AIM_RECENTER || mark == MOUSE_LOOK {
+            if mark == MOUSE_AIM || mark == MOUSE_AIM_RECENTER || mark == MOUSE_LOOK || mark == MOUSE_LOOK_FREE {
                 // Unconditionally suppress KIU's 0.5s idle auto-centering (`f_006D1FF0`
                 // Mode 1) every tick—in both Air Battles and Land Battles—so KIU's
                 // auto-center spring never fights the player's gyro or pulls the
@@ -385,6 +410,11 @@ def_override!(fn override_006d2abc(aot_ctx: *mut AotExecContext, orig_body: *con
         mem_write32(ctx, reticle + 0x84, flags84 | 2);
 
         let mark = mem_read32(ctx, MAILBOX);
+        // Free camera pan/tilt (`RMB` hold on foot): keep the reticle right where it is and
+        // pass mouse deltas straight through to `override_007462a4` without recentering.
+        if mark == MOUSE_LOOK_FREE {
+            return;
+        }
         // During active Z-target (`R` press/hold), behind-Pit center (`L3`), or
         // reticle-only center (`Y`):
         // - Snap the on-foot reticle cleanly back to KIU's exact neutral crosshair center
@@ -1025,6 +1055,24 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
         if mark == MOUSE_RETICLE_CENTER {
             // `Y` centers only the on-foot reticle (`override_006d2abc`); leave camera untouched.
             *zstate(&mut ec.plugin_state) = ZTargetState::default();
+        } else if mark == MOUSE_LOOK_FREE {
+            // `RMB` hold: pure direct camera pan/tilt (yaw + pitch) without centering,
+            // swinging behind Pit, Z-targeting, or firing.
+            *zstate(&mut ec.plugin_state) = ZTargetState::default();
+            let mut across = f32::from_bits(mem_read32(&mut ec.ctx, MAILBOX + 4));
+            let mut down = f32::from_bits(mem_read32(&mut ec.ctx, MAILBOX + 8));
+            mem_write32(&mut ec.ctx, MAILBOX + 4, 0);
+            mem_write32(&mut ec.ctx, MAILBOX + 8, 0);
+            if !across.is_finite() {
+                across = 0.0;
+            }
+            if !down.is_finite() {
+                down = 0.0;
+            }
+            let s0 = vfp_s(&ec.ctx, 0);
+            let s1 = vfp_s(&ec.ctx, 1);
+            vfp_set_s(&mut ec.ctx, 0, s0 + across * YAW_PER_PIXEL);
+            vfp_set_s(&mut ec.ctx, 1, s1 + down * PITCH_PER_PIXEL);
         } else if mark == MOUSE_LOOK
             || mark == MOUSE_LOOK_RECENTER
             || mark == MOUSE_LOOK_HOLD
@@ -1125,7 +1173,9 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
                 z.lost_ticks = 0;
                 z.switch_cd = 0;
                 z.snap_ticks = ZTARGET_TAP_TICKS;
-            } else if !holding && zstate(&mut ec.plugin_state).active != 0 {
+            } else if (!holding || zstate(&mut ec.plugin_state).locked_entity == 0)
+                && zstate(&mut ec.plugin_state).active != 0
+            {
                 if across.abs() > ZTARGET_CANCEL_STICK_PX || down.abs() > ZTARGET_CANCEL_STICK_PX {
                     *zstate(&mut ec.plugin_state) = ZTargetState::default();
                 }
@@ -1379,7 +1429,37 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
             *zstate(&mut ec.plugin_state) = ZTargetState::default();
         }
 
-        if call_original(aot_ctx, orig_body, 0x0074_62A4) {
+        let mut pitch_restore: Option<(u32, u32, u32)> = None;
+        if !in_vehicle && cam_ok && direct_angles.is_none() && expand_land_pitch() {
+            let sp = ec.ctx.r[13];
+            let arg0 = mem_read32(&mut ec.ctx, sp);
+            if valid_guest_ptr(arg0) {
+                let limits = mem_read32(&mut ec.ctx, arg0);
+                if valid_guest_ptr(limits) {
+                    let orig_down = read_f32(&mut ec.ctx, limits + 0x08);
+                    let orig_up = read_f32(&mut ec.ctx, limits + 0x14);
+                    if orig_down.is_finite()
+                        && orig_up.is_finite()
+                        && (0.01..1.25).contains(&orig_down)
+                        && (-1.25..-0.01).contains(&orig_up)
+                    {
+                        let wide_down = (orig_down + EXPANDED_PITCH_REACH).min(EXPANDED_PITCH_CLAMP);
+                        let wide_up = (orig_up - EXPANDED_PITCH_REACH).max(-EXPANDED_PITCH_CLAMP);
+                        mem_write32(&mut ec.ctx, limits + 0x08, wide_down.to_bits());
+                        mem_write32(&mut ec.ctx, limits + 0x14, wide_up.to_bits());
+                        pitch_restore = Some((limits, orig_down.to_bits(), orig_up.to_bits()));
+                    }
+                }
+            }
+        }
+
+        let completed = call_original(aot_ctx, orig_body, 0x0074_62A4);
+        if let Some((limits, orig_down_bits, orig_up_bits)) = pitch_restore {
+            let ctx = &mut (*aot_ctx).ctx;
+            mem_write32(ctx, limits + 0x08, orig_down_bits);
+            mem_write32(ctx, limits + 0x14, orig_up_bits);
+        }
+        if completed {
             if let Some((new_yaw, new_pitch)) = direct_angles {
                 let ec = &mut *aot_ctx;
                 if valid_heap_ptr(ctrl) {
@@ -1424,6 +1504,7 @@ fn is_top_screen_aspect(aspect: f32) -> bool {
     }
     let want = target_aspect();
     (aspect - CONSOLE_ASPECT).abs() < 0.02
+        || (aspect - WIDE_16X10_ASPECT).abs() < 0.02
         || (aspect - WIDE_16X9_ASPECT).abs() < 0.02
         || (aspect - WIDE_21X9_ASPECT).abs() < 0.02
         || (aspect - want).abs() < 0.02
@@ -1606,14 +1687,116 @@ def_override!(fn override_004bbf34(aot_ctx: *mut AotExecContext, orig_body: *con
     }
 });
 
+// ---------------------------------------------------------------------------
+// 6. Ground Reposition Dash (`StAround`) Reticle-Active Override (`0x004ECC78`)
+// ---------------------------------------------------------------------------
+
+/// Fighter state flag bit 4 (`[fighter_state + 0x94] & 0x10`) set by KIU while
+/// the bottom-screen aiming reticle is held down on foot. Tested exclusively by
+/// `f_004E928C` (`TryStartDash`) to allow close-range sideways dashes aimed at
+/// a nearby enemy to enter `StAround` (the blue reposition dash).
+const FIGHTER_FLAG_RETICLE_ACTIVE: u32 = 0x10;
+/// Reticle flag bit 4 (`[reticle + 0x84] & 0x10`) set by KIU when ground
+/// reticle / touch input is explicitly suppressed.
+const RETICLE_FLAG_INPUT_SUPPRESSED: u32 = 0x10;
+
+/// Returns `true` iff `mark` is an active on-foot mouse/controller aim mailbox mark.
+#[inline]
+pub fn is_land_aim_mailbox(mark: u32) -> bool {
+    matches!(
+        mark,
+        MOUSE_LOOK
+            | MOUSE_LOOK_RECENTER
+            | MOUSE_LOOK_HOLD
+            | MOUSE_LOOK_CENTER
+            | MOUSE_RETICLE_CENTER
+            | MOUSE_LOOK_FREE
+    )
+}
+
+/// Returns whether `f_004ECC78(entity, mask, enable)` should preserve Pit's
+/// `FIGHTER_FLAG_RETICLE_ACTIVE` (`0x10`) flag while mouse/controller land look
+/// is active without physical bottom-screen stylus contact.
+#[inline]
+pub fn should_force_reticle_active_flag(
+    mask: u32,
+    enable: u32,
+    mailbox_mark: u32,
+    is_pit: bool,
+    reticle_disabled: bool,
+    reticle_input_suppressed: bool,
+) -> bool {
+    mask == FIGHTER_FLAG_RETICLE_ACTIVE
+        && enable == 0
+        && is_pit
+        && is_land_aim_mailbox(mailbox_mark)
+        && !reticle_disabled
+        && !reticle_input_suppressed
+}
+
+// `f_004ECC78(entity, mask, enable)` — sets or clears bits in `[fighter_state + 0x94]`.
+// Every 30 Hz ground logic tick, `f_004B91A0` -> `f_004D1EFC` updates Pit's bottom-screen
+// touch state and calls `f_004ECC78(pit, 0x10, stylus_down)` immediately BEFORE `StWalk` ->
+// `f_004E928C` tests `[fighter_state + 0x94] & 0x10` for `StAround` (blue reposition dash).
+// Under mouse/controller land look (`MLK1` et al.), the physical 3DS touchscreen is up
+// (`stylus_down == 0`), so KIU cleared bit 4 right before every dash check. Keeping bit 4
+// enabled for Pit whenever land aim is active and KIU has not disabled/suppressed the
+// reticle restores native `StAround` across KB+M, controller, Classic, and Dedicated Sprint
+// without synthesizing fake bottom-screen touches or affecting AI fighters / cutscenes.
+def_override!(fn override_004ecc78(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let ctx = &mut (*aot_ctx).ctx;
+        let entity = ctx.r[0];
+        let mask = ctx.r[1];
+        let enable = ctx.r[2];
+        if mask == FIGHTER_FLAG_RETICLE_ACTIVE && enable == 0 {
+            let mark = mem_read32(ctx, MAILBOX);
+            let pit = read_pit_fighter_entity(ctx);
+            if pit != 0 && entity == pit && is_land_aim_mailbox(mark) {
+                let (reticle_disabled, reticle_input_suppressed) = {
+                    let fs = mem_read32(ctx, pit + 0x1EC);
+                    if valid_heap_ptr(fs) {
+                        let reticle = mem_read32(ctx, fs + 0x28);
+                        if valid_heap_ptr(reticle) {
+                            let disabled = mem_read8(ctx, reticle + 0xD5) != 0;
+                            let suppressed =
+                                (mem_read32(ctx, reticle + 0x84) & RETICLE_FLAG_INPUT_SUPPRESSED)
+                                    != 0;
+                            (disabled, suppressed)
+                        } else {
+                            (true, false)
+                        }
+                    } else {
+                        (false, false)
+                    }
+                };
+                if should_force_reticle_active_flag(
+                    mask,
+                    enable,
+                    mark,
+                    true,
+                    reticle_disabled,
+                    reticle_input_suppressed,
+                ) {
+                    ctx.r[2] = 1;
+                }
+            }
+        }
+        let _ = call_original(aot_ctx, orig_body, 0x004E_CC78);
+    }
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn target_aspect_clamps_and_identifies_top_screen_only() {
+        set_target_aspect(WIDE_16X10_ASPECT);
+        assert!((target_aspect() - WIDE_16X10_ASPECT).abs() < 1e-6);
         set_target_aspect(WIDE_16X9_ASPECT);
         assert!((target_aspect() - WIDE_16X9_ASPECT).abs() < 1e-6);
+        assert!(is_top_screen_aspect(WIDE_16X10_ASPECT));
         assert!(is_top_screen_aspect(CONSOLE_ASPECT));
         assert!(is_top_screen_aspect(WIDE_16X9_ASPECT));
         assert!(is_top_screen_aspect(WIDE_21X9_ASPECT));
@@ -1733,5 +1916,104 @@ mod tests {
         let (rx2, rz2) = screen_right_vec(PI_F * 0.5);
         assert!(rx2.abs() < 1e-6);
         assert!((rz2 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn land_aim_mailbox_matches_only_on_foot_look_marks() {
+        for mark in [
+            MOUSE_LOOK,
+            MOUSE_LOOK_RECENTER,
+            MOUSE_LOOK_HOLD,
+            MOUSE_LOOK_CENTER,
+            MOUSE_RETICLE_CENTER,
+            MOUSE_LOOK_FREE,
+        ] {
+            assert!(is_land_aim_mailbox(mark), "expected land aim mark {mark:#010x} to match");
+        }
+        for mark in [0, MOUSE_AIM, MOUSE_AIM_RECENTER, 0xDEAD_BEEF] {
+            assert!(
+                !is_land_aim_mailbox(mark),
+                "non-land mark {mark:#010x} must not force ground reticle-active flag"
+            );
+        }
+    }
+
+    #[test]
+    fn force_reticle_active_flag_gates_on_mask_entity_mailbox_and_reticle_state() {
+        // Normal on-foot mouse/controller aim (`MLK1` et al.) keeps bit 4 (`0x10`) set
+        // when KIU attempts to clear it (`enable == 0`) because the touchscreen is up.
+        for mark in [
+            MOUSE_LOOK,
+            MOUSE_LOOK_RECENTER,
+            MOUSE_LOOK_HOLD,
+            MOUSE_LOOK_CENTER,
+            MOUSE_RETICLE_CENTER,
+            MOUSE_LOOK_FREE,
+        ] {
+            assert!(should_force_reticle_active_flag(
+                FIGHTER_FLAG_RETICLE_ACTIVE,
+                0,
+                mark,
+                true,
+                false,
+                false,
+            ));
+        }
+
+        // Already enabled (`enable != 0`): no rewrite needed.
+        assert!(!should_force_reticle_active_flag(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            1,
+            MOUSE_LOOK,
+            true,
+            false,
+            false,
+        ));
+        // Other fighter flag masks (`0x20`, `0x4000`) must never be altered.
+        assert!(!should_force_reticle_active_flag(0x20, 0, MOUSE_LOOK, true, false, false));
+        assert!(!should_force_reticle_active_flag(0x4000, 0, MOUSE_LOOK, true, false, false));
+        // Non-Pit entities (AI fighters / Dark Pit / bots) must never be altered.
+        assert!(!should_force_reticle_active_flag(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_LOOK,
+            false,
+            false,
+            false,
+        ));
+        // Native 3DS mode (`mark == 0`) and Air battles (`MAM1`) must not force the flag.
+        assert!(!should_force_reticle_active_flag(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            0,
+            true,
+            false,
+            false,
+        ));
+        assert!(!should_force_reticle_active_flag(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_AIM,
+            true,
+            false,
+            false,
+        ));
+        // Respect KIU's own reticle-disabled (`+0xD5 != 0`) and input-suppressed (`+0x84 & 0x10`) guards.
+        assert!(!should_force_reticle_active_flag(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_LOOK,
+            true,
+            true,
+            false,
+        ));
+        assert!(!should_force_reticle_active_flag(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_LOOK,
+            true,
+            false,
+            true,
+        ));
     }
 }

@@ -553,7 +553,7 @@ fn rasterize_with_fallbacks(data: &[u8], fallbacks: &[&[u8]]) -> Option<Face> {
     };
     // a font (plus any system fallback) that lacks kana and basic Latin is unusable
     let has_kana = glyphs.iter().any(|glyph| glyph.code == 0x3042);
-    let has_latin = !fb_faces.is_empty() && glyphs.iter().any(|glyph| glyph.code == b'A' as u16);
+    let has_latin = glyphs.iter().any(|glyph| glyph.code == b'A' as u16);
     if !has_kana && !has_latin {
         return None;
     }
@@ -737,8 +737,9 @@ fn host_font() -> Option<(std::path::PathBuf, Vec<u8>, Vec<Vec<u8>>)> {
             }
         }
     }
-    let system_files = font_candidates().into_iter().find_map(|path| {
-        let data = std::fs::read(&path).ok()?;
+    let candidates = font_candidates();
+    let system_files = candidates.iter().find_map(|path| {
+        let data = std::fs::read(path).ok()?;
         if !usable(&data) {
             return None;
         }
@@ -748,18 +749,32 @@ fn host_font() -> Option<(std::path::PathBuf, Vec<u8>, Vec<Vec<u8>>)> {
                 fallbacks.push(cjk);
             }
         }
-        Some((path, data, fallbacks))
+        Some((path.clone(), data, fallbacks))
     });
-    system_files.or_else(|| {
-        let data = frontend?;
-        let mut fallbacks = Vec::new();
-        if !usable_cjk_sc(&data) {
-            if let Some(cjk) = cjk_fallback {
-                fallbacks.push(cjk);
+    system_files
+        .or_else(|| {
+            let data = frontend?;
+            let mut fallbacks = Vec::new();
+            if !usable_cjk_sc(&data) {
+                if let Some(cjk) = cjk_fallback.clone() {
+                    fallbacks.push(cjk);
+                }
             }
-        }
-        Some(("the frontend's system font".into(), data, fallbacks))
-    })
+            Some(("the frontend's system font".into(), data, fallbacks))
+        })
+        .or_else(|| {
+            candidates.into_iter().find_map(|path| {
+                let data = std::fs::read(&path).ok()?;
+                if !usable_latin(&data) {
+                    return None;
+                }
+                let mut fallbacks = Vec::new();
+                if let Some(cjk) = cjk_fallback.clone() {
+                    fallbacks.push(cjk);
+                }
+                Some((path, data, fallbacks))
+            })
+        })
 }
 
 /// whether a font file is one the stand-in can use standalone (has kana).
@@ -781,11 +796,17 @@ fn usable_latin(data: &[u8]) -> bool {
     FontRef::try_from_slice_and_index(data, 0).is_ok_and(|font| font.glyph_id('A').0 != 0)
 }
 
-/// where Windows keeps its fonts for Japanese.
+/// where Windows keeps its system fonts (Japanese-capable first for full 3DS
+/// shared-font coverage, falling back to always-installed Latin fonts so
+/// English/EU Windows installs without Japanese supplemental fonts never drop
+/// to the blocky bitmap fallback).
 #[cfg(windows)]
 fn font_candidates() -> Vec<std::path::PathBuf> {
     let folder = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
-    ["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"].iter().map(|name| folder.join(name)).collect()
+    ["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc", "segoeui.ttf", "arial.ttf"]
+        .iter()
+        .map(|name| folder.join(name))
+        .collect()
 }
 
 /// where Windows keeps Simplified Chinese fallback fonts.
@@ -1105,18 +1126,24 @@ mod tests {
         }
     }
 
-    /// with a font for Japanese on the host, kana, kanji and the alphabet
-    /// all have glyphs with something drawn, and the block stays as small
-    /// as the console's.
+    /// with a host system font, Latin always has glyphs with something drawn,
+    /// kana/kanji draw when a Japanese-capable host font is installed, and the
+    /// block stays as small as the console's.
     #[test]
     fn the_host_font_draws_japanese() {
         let Some(face) = host_face() else {
-            eprintln!("no font for Japanese on this host");
+            eprintln!("no host system font on this host");
             return;
         };
         let font = write(BASE, face);
         assert!(font.len() as u32 <= BLOCK_LIMIT, "0x{:X} bytes", font.len());
-        for character in ['あ', 'ア', '漢', '字', 'A', 'z', 'é', '！', '・'] {
+        let chars: &[char] = if glyph_of(&font, 'あ' as u16).is_some() {
+            &['あ', 'ア', '漢', '字', 'A', 'z', 'é', '！', '・']
+        } else {
+            eprintln!("host font is Latin-only (no Japanese supplemental font installed)");
+            &['A', 'z', 'é']
+        };
+        for &character in chars {
             let glyph = glyph_of(&font, character as u16).unwrap_or_else(|| panic!("no glyph for {character}"));
             let lit = (0..CELL_HEIGHT as u16).flat_map(|y| (0..CELL_WIDTH as u16).map(move |x| (x, y))).filter(|&(x, y)| pixel(&font, glyph, x, y) != 0).count();
             assert!(lit > 4, "{character} has {lit} pixels drawn");

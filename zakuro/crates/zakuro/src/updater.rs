@@ -511,7 +511,15 @@ fn select_update_from_releases(
         if rel.prerelease && !include_prereleases {
             continue;
         }
-        let Some(asset) = rel.assets.iter().find(|a| a.name == asset_name) else {
+        let Some(asset) = rel.assets.iter().find(|a| a.name == asset_name).or_else(|| {
+            (asset_name == "uprising-recompiled-windows-x64.exe")
+                .then(|| {
+                    rel.assets
+                        .iter()
+                        .find(|a| a.name == "uprising-recompiled-windows-x64.zip")
+                })
+                .flatten()
+        }) else {
             continue;
         };
         let info = UpdateInfo {
@@ -889,11 +897,8 @@ fn install_downloaded_asset(tarball: &Path, info: &UpdateInfo) -> Result<Install
 }
 
 #[cfg(target_os = "windows")]
-fn install_downloaded_asset(downloaded_exe: &Path, info: &UpdateInfo) -> Result<InstallOutcome, String> {
-    let head = read_head::<2>(downloaded_exe)?;
-    if head != *b"MZ" {
-        return Err("Downloaded Windows update is not a valid .exe executable.".to_owned());
-    }
+fn install_downloaded_asset(downloaded_asset: &Path, info: &UpdateInfo) -> Result<InstallOutcome, String> {
+    let head = read_head::<2>(downloaded_asset)?;
     let exe = std::env::current_exe().map_err(|e| format!("Could not locate current binary: {e}"))?;
     let exe_dir = exe
         .parent()
@@ -901,12 +906,81 @@ fn install_downloaded_asset(downloaded_exe: &Path, info: &UpdateInfo) -> Result<
 
     let new_in_place = exe_dir.join("uprising-recompiled.new.exe");
     let old_backup = old_backup_path(&exe);
-    fs::copy(downloaded_exe, &new_in_place).map_err(|e| {
-        format!(
-            "Could not stage update next to {} ({e}). Try moving the app to a writable folder.",
-            exe.display()
-        )
-    })?;
+    if head == *b"MZ" {
+        fs::copy(downloaded_asset, &new_in_place).map_err(|e| {
+            format!(
+                "Could not stage update next to {} ({e}). Try moving the app to a writable folder.",
+                exe.display()
+            )
+        })?;
+    } else if head == *b"PK" {
+        let stage_dir = exe_dir.join(format!("uprising-recompiled-stage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&stage_dir);
+        fs::create_dir_all(&stage_dir).map_err(|e| {
+            format!(
+                "Could not create update staging directory {} ({e}). Try moving the app to a writable folder.",
+                stage_dir.display()
+            )
+        })?;
+        let stage_res = (|| -> Result<(), String> {
+            let tar_ok = new_command("tar")
+                .args(["-xf"])
+                .arg(downloaded_asset)
+                .arg("-C")
+                .arg(&stage_dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !tar_ok {
+                let staged_zip = stage_dir.join("update.zip");
+                fs::copy(downloaded_asset, &staged_zip)
+                    .map_err(|e| format!("Could not copy update archive for extraction: {e}"))?;
+                let ps_ok = new_command("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "Expand-Archive -LiteralPath $env:ZAKURO_ZIP -DestinationPath $env:ZAKURO_STAGE -Force",
+                    ])
+                    .env("ZAKURO_ZIP", &staged_zip)
+                    .env("ZAKURO_STAGE", &stage_dir)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                let _ = fs::remove_file(&staged_zip);
+                if !ps_ok {
+                    return Err("Could not extract Windows .zip update archive.".to_owned());
+                }
+            }
+            let extracted_exe = [
+                stage_dir.join("uprising-recompiled.exe"),
+                stage_dir.join("uprising-recompiled-windows-x64.exe"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| "Windows update archive did not contain uprising-recompiled.exe.".to_owned())?;
+            if read_head::<2>(&extracted_exe)? != *b"MZ" {
+                return Err("Extracted Windows update is not a valid .exe executable.".to_owned());
+            }
+            fs::copy(&extracted_exe, &new_in_place).map_err(|e| {
+                format!(
+                    "Could not stage update next to {} ({e}). Try moving the app to a writable folder.",
+                    exe.display()
+                )
+            })?;
+            let manifest = stage_dir.join("recomplauncher.json");
+            if manifest.is_file() {
+                let _ = fs::copy(&manifest, exe_dir.join("recomplauncher.json"));
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&stage_dir);
+        stage_res?;
+    } else {
+        return Err("Downloaded Windows update is not a valid .exe executable or .zip archive.".to_owned());
+    }
 
     let _ = fs::remove_file(&old_backup);
     // Windows permits renaming a running .exe even though overwriting it directly fails.
@@ -1111,6 +1185,17 @@ mod tests {
         assert!(matches!(
             select_update_from_releases(&releases, asset, "0.2.0", true, Some(&installed), Some(old_exe_ts)),
             CheckOutcome::UpToDate(_)
+        ));
+    }
+
+    #[test]
+    fn windows_selector_falls_back_to_zip_archive_when_standalone_exe_is_absent() {
+        let primary = "uprising-recompiled-windows-x64.exe";
+        let fallback_zip = "uprising-recompiled-windows-x64.zip";
+        let releases = vec![mk_release("v0.3.3", false, fallback_zip, "2026-11-30T12:00:00Z")];
+        assert!(matches!(
+            select_update_from_releases(&releases, primary, "0.3.2", false, None, Some(1_795_880_000)),
+            CheckOutcome::Available(info) if info.tag == "v0.3.3" && info.asset_name == fallback_zip
         ));
     }
 }

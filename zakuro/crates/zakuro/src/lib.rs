@@ -63,6 +63,12 @@ pub fn run_kiu() {
     run_with_mode(None, true, None);
 }
 
+/// Returns `true` when the primary monitor's physical aspect ratio is ~16:10 (e.g. Steam Deck
+/// or 16:10 laptops), within `[1.54, 1.64]`.
+fn prefer_wide16x10(width: u32, height: u32) -> bool {
+    height > 0 && (1.54..=1.64).contains(&(f64::from(width) / f64::from(height)))
+}
+
 /// runs Kid Icarus: Uprising Recompiled with an embedded window icon (PNG/JPG/ICO bytes).
 pub fn run_kiu_with_icon(window_icon: Option<&'static [u8]>) {
     run_with_mode(None, true, window_icon);
@@ -233,6 +239,7 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         },
         pad_nav: pad_nav::PadNavigator::new(),
         overlay_was_open: false,
+        smooth_guard: PcSmoothGuard::new(),
         scale: options.scale.unwrap_or(settings.scale).max(1),
         layout: settings.layout,
         top_shape: settings.top_shape,
@@ -1153,6 +1160,8 @@ struct App {
     /// Tracks whether any pause/settings/sub-window overlay was open on the previous tick
     /// so `clear_pad_nav` runs only on overlay close transitions (not every frame over `Keyboard`).
     overlay_was_open: bool,
+    /// Exponential-backoff GPU guard for PC frame interpolation (ported from Switch `Smooth`).
+    smooth_guard: PcSmoothGuard,
 }
 
 enum PendingDialogKind {
@@ -1238,20 +1247,40 @@ fn apply_hardware_kiu_defaults(
             settings.frame_interpolation = true;
         }
         zakuro_gpu::GpuTier::Integrated if profile.device_local_mb >= 8192 => {
-            // Base Apple M1 / M2 (7-10 GPU cores over MoltenVK) run far smoother at
-            // 4x (960p) + 8x AF than 6x (1440p) + 16x AF; Pro/Max/Ultra & M3+ scale higher.
+            // Only scale high-RAM integrated GPUs above 3x on known high-throughput
+            // unified-memory / modern iGPUs. 32 GB Windows laptops with older Vega or
+            // Intel UHD iGPUs frequently expose >=8 GiB of shared memory as DEVICE_LOCAL
+            // via WDDM, and pushing them to 5x-6x + 16x AF makes them fillrate-bound.
             let lower = profile.name.to_ascii_lowercase();
+            let is_apple_silicon = lower.contains("apple m");
             let base_apple_m1_m2 = (lower.contains("apple m1") || lower.contains("apple m2"))
                 && !lower.contains("pro")
                 && !lower.contains("max")
                 && !lower.contains("ultra");
-            if base_apple_m1_m2 {
+            let high_end_igpu = (is_apple_silicon && !base_apple_m1_m2)
+                || lower.contains("780m")
+                || lower.contains("880m")
+                || lower.contains("890m")
+                || lower.contains("8050s")
+                || lower.contains("8060s")
+                || lower.contains("intel(r) arc")
+                || lower.contains("intel arc");
+            let mid_igpu = base_apple_m1_m2
+                || lower.contains("680m")
+                || lower.contains("760m")
+                || lower.contains("740m")
+                || lower.contains("660m");
+            if high_end_igpu {
+                settings.resolution = display_scale.clamp(3, 6);
+                settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(16));
+                settings.frame_interpolation = true;
+            } else if mid_igpu {
                 settings.resolution = display_scale.clamp(3, 4);
                 settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(8));
                 settings.frame_interpolation = true;
             } else {
-                settings.resolution = display_scale.clamp(3, 6);
-                settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(16));
+                settings.resolution = display_scale.clamp(2, 3);
+                settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(8));
                 settings.frame_interpolation = true;
             }
         }
@@ -1324,15 +1353,176 @@ fn present_interval_for(limit: FpsLimit, playing: bool) -> Option<Duration> {
     }
 }
 
-/// Sleeps until `deadline`, using a hybrid coarse-sleep + short spin tail at
-/// high frame rates (> 60 FPS) so OS timer jitter does not cap 144/240 FPS short.
-fn sleep_until_precise(deadline: Instant, high_fps: bool) {
+/// Number of 60 Hz emulation refreshes sampled per PC smooth-guard check (~0.5 s).
+const PC_SMOOTH_CHECK: u32 = 30;
+/// Mean GPU-wait per refresh (ms) above which double/replay draws are starving the GPU.
+const PC_SMOOTH_WAIT_MS: f64 = 5.0;
+/// Individual refresh gap (ms) counted as slow (matched with `PC_SMOOTH_MEAN_MS`).
+const PC_SMOOTH_REFRESH_MS: f64 = 20.0;
+/// Mean refresh gap (ms) above which emulation is falling below ~52.6 Hz (<88% speed).
+const PC_SMOOTH_MEAN_MS: f64 = 19.0;
+/// Consecutive slow checks (~0.5 s each) required before pausing interpolation.
+const PC_SMOOTH_STRIKES: u32 = 2;
+/// Initial pause duration (in 60 Hz refreshes = 3 s) before retrying interpolation.
+const PC_SMOOTH_BACKOFF_FIRST: u64 = 3 * 60;
+/// Maximum exponential backoff pause (in 60 Hz refreshes = 12 s).
+const PC_SMOOTH_BACKOFF_MOST: u64 = 12 * 60;
+/// Consecutive clean checks (~10 s) before resetting backoff back to 3 s.
+const PC_SMOOTH_SETTLED: u32 = 20;
+/// Refreshes ignored after enabling/resuming interpolation or changing settings.
+const PC_SMOOTH_GRACE_FRAMES: u32 = 20;
+
+/// Exponential-backoff guard for PC frame interpolation, ported from Switch `Smooth`.
+/// When a weaker GPU or overloaded resolution cannot keep up with double/replay draws,
+/// cleanly pauses interpolation so the game holds a steady 30 fps and retries later.
+#[derive(Debug, Clone)]
+struct PcSmoothGuard {
+    paused_until: Option<u64>,
+    backoff: u64,
+    wait_ms: f64,
+    elapsed_ms: f64,
+    slow: u32,
+    frames: u32,
+    strikes: u32,
+    kept_up: u32,
+    grace: u32,
+    was_wanted: bool,
+}
+
+impl PcSmoothGuard {
+    fn new() -> Self {
+        Self {
+            paused_until: None,
+            backoff: PC_SMOOTH_BACKOFF_FIRST,
+            wait_ms: 0.0,
+            elapsed_ms: 0.0,
+            slow: 0,
+            frames: 0,
+            strikes: 0,
+            kept_up: 0,
+            grace: PC_SMOOTH_GRACE_FRAMES,
+            was_wanted: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.paused_until = None;
+        self.backoff = PC_SMOOTH_BACKOFF_FIRST;
+        self.wait_ms = 0.0;
+        self.elapsed_ms = 0.0;
+        self.slow = 0;
+        self.frames = 0;
+        self.strikes = 0;
+        self.kept_up = 0;
+        self.grace = PC_SMOOTH_GRACE_FRAMES;
+        self.was_wanted = false;
+    }
+
+    fn clear_window(&mut self) {
+        self.wait_ms = 0.0;
+        self.elapsed_ms = 0.0;
+        self.slow = 0;
+        self.frames = 0;
+    }
+
+    /// Evaluates one 60 Hz emulation refresh and returns whether frame interpolation
+    /// should remain active (`true`) or temporarily pause (`false`).
+    fn tick(
+        &mut self,
+        wanted: bool,
+        frame: u64,
+        gpu_wait_ms: f64,
+        refresh_gap_ms: f64,
+        unguarded: bool,
+    ) -> bool {
+        if !wanted {
+            if self.was_wanted {
+                // Scene exit / menu / pause: clear backoff so the next battle starts fresh.
+                self.reset();
+            }
+            return false;
+        }
+        if !self.was_wanted {
+            self.was_wanted = true;
+            self.clear_window();
+            self.strikes = 0;
+            self.grace = PC_SMOOTH_GRACE_FRAMES;
+        }
+        if unguarded {
+            self.paused_until = None;
+            return true;
+        }
+        if let Some(retry_at) = self.paused_until {
+            if frame >= retry_at {
+                self.paused_until = None;
+                self.clear_window();
+                self.strikes = 0;
+                self.grace = PC_SMOOTH_GRACE_FRAMES;
+                log::info!("kiu: frame interpolation guard retrying (frame {frame})");
+                return true;
+            }
+            return false;
+        }
+        if self.grace > 0 {
+            self.grace -= 1;
+            return true;
+        }
+        // Ignore single huge pauses/tab-switches (>150 ms) or first frame (0 ms)
+        if refresh_gap_ms <= 0.0 || refresh_gap_ms >= 150.0 {
+            return true;
+        }
+        self.wait_ms += gpu_wait_ms;
+        self.elapsed_ms += refresh_gap_ms;
+        self.slow += (refresh_gap_ms > PC_SMOOTH_REFRESH_MS) as u32;
+        self.frames += 1;
+        if self.frames < PC_SMOOTH_CHECK {
+            return true;
+        }
+        let frames = self.frames;
+        let wait_avg = self.wait_ms / frames as f64;
+        let refresh_avg = self.elapsed_ms / frames as f64;
+        let slow = self.slow;
+        self.clear_window();
+
+        // Odd/even 60 Hz interpolation naturally splits 33.33 ms pairs into ~20 ms + ~13 ms,
+        // so require both >50% slow refreshes AND mean refresh > 19.0 ms (<52.6 Hz) unless
+        // GPU wait itself exceeds PC_SMOOTH_WAIT_MS.
+        let kept_up = wait_avg <= PC_SMOOTH_WAIT_MS && (slow * 2 <= frames || refresh_avg <= PC_SMOOTH_MEAN_MS);
+        if kept_up {
+            self.strikes = 0;
+            self.kept_up += 1;
+            if self.kept_up >= PC_SMOOTH_SETTLED {
+                self.backoff = PC_SMOOTH_BACKOFF_FIRST;
+            }
+            return true;
+        }
+        self.kept_up = 0;
+        self.strikes += 1;
+        if self.strikes < PC_SMOOTH_STRIKES {
+            return true;
+        }
+        self.strikes = 0;
+        let backoff = self.backoff;
+        self.paused_until = Some(frame.saturating_add(backoff));
+        self.backoff = (backoff * 2).min(PC_SMOOTH_BACKOFF_MOST);
+        log::info!(
+            "kiu: frame interpolation paused by GPU guard (wait {wait_avg:.1} ms, refresh {refresh_avg:.1} ms, {slow}/{frames} slow); retrying in {}s (frame {frame})",
+            backoff / 60
+        );
+        false
+    }
+}
+
+/// Sleeps until `deadline`, using a hybrid coarse-sleep + short spin tail during
+/// active gameplay (both 60 FPS and high-FPS) so OS timer jitter does not introduce
+/// micro-stutter into interpolated frame cadence.
+fn sleep_until_precise(deadline: Instant, precise: bool) {
     let now = Instant::now();
     if now >= deadline {
         return;
     }
     let remaining = deadline - now;
-    if high_fps {
+    if precise {
         const SPIN_HEADROOM: Duration = if cfg!(windows) {
             Duration::from_micros(2500)
         } else {
@@ -1523,6 +1713,13 @@ impl ApplicationHandler for App {
                         monitor_height,
                         monitor_logical_height,
                     );
+                    if self.settings.top_shape == crate::settings::TopShape::Wide16x9
+                        && monitor
+                            .as_ref()
+                            .is_some_and(|m| prefer_wide16x10(m.size().width, m.size().height))
+                    {
+                        self.settings.top_shape = crate::settings::TopShape::Wide16x10;
+                    }
                     if std::env::var("RECOMPLAUNCHER_MODE").ok().as_deref() == Some("bigpicture") {
                         self.settings.window_mode = WindowMode::Borderless;
                         self.settings.fullscreen = true;
@@ -1556,6 +1753,9 @@ impl ApplicationHandler for App {
                 let eff_aspect = eff_width / 240.0;
                 zakuro_gpu::set_top_aspect(eff_aspect);
                 kiu_common::set_target_aspect(eff_aspect);
+                zakuro_gpu::set_hud_scale(self.settings.hud_scale);
+                zakuro_gpu::set_reticle_scale(self.settings.reticle_scale);
+                kiu_common::set_expand_land_pitch(self.settings.expand_land_pitch);
                 backend.set_scaling(self.settings.filter.screens(), self.settings.integer_scale);
                 backend.set_stereo(self.settings.stereo());
                 backend.set_vsync(self.settings.vsync);
@@ -1714,9 +1914,7 @@ impl ApplicationHandler for App {
                 if pressed && button != MouseButton::Left && self.menus.rebinding.is_some() {
                     if let Some(index) = self.menus.rebinding.take() {
                         let mb = MouseBind::from_winit(button);
-                        if let Some((_, key)) = self.settings.keys.all_mut().into_iter().nth(index) {
-                            *key = KeyBind::Mouse(mb);
-                        }
+                        self.settings.keys.rebind(index, KeyBind::Mouse(mb));
                         self.apply_settings();
                     }
                     return;
@@ -1734,14 +1932,32 @@ impl ApplicationHandler for App {
 
                 // Explicit mouse button bindings take full precedence over default mouse shortcuts
                 // with zero double-triggering. Keep bottom-screen menu clicks working for Left Click
-                // when not aiming.
-                if self.settings.keys.binds(mb) {
+                // and menu Cancel (B) working for Right Click (when only bound to camera pan) while
+                // not aiming.
+                let non_camera_bound = self.settings.keys.binds_non_camera(mb);
+                let handled_by_bind = if is_kiu {
+                    self.settings.keys.binds(mb)
+                } else {
+                    non_camera_bound
+                };
+                if handled_by_bind {
                     if button == MouseButton::Left && !self.keyboard.aiming() {
                         if !pressed {
                             self.keyboard.mouse_bind(mb, false);
                         }
                         self.mouse_down = pressed && !self.pointer_taken(consumed);
                         self.touch();
+                    } else if button == MouseButton::Right
+                        && is_kiu
+                        && !self.keyboard.aiming()
+                        && !non_camera_bound
+                    {
+                        if !pressed {
+                            self.keyboard.mouse_bind(mb, false);
+                        }
+                        if to_game || !pressed {
+                            self.keyboard.set_menu_button(PadState::B, pressed && to_game);
+                        }
                     } else {
                         if pressed && to_game && self.settings.keys.toggle_bottom == KeyBind::Mouse(mb) {
                             if let Some(game) = &mut self.game {
@@ -1763,30 +1979,32 @@ impl ApplicationHandler for App {
                     self.mouse_down = pressed && !self.pointer_taken(consumed);
                     self.touch();
                 }
-                // While aiming in KIU (when not explicitly rebound):
-                // - Middle click levels & recenters the camera behind Pit (same as L3 on controller).
-                // - Hold Right click changes the camera view (3DS D-Pad Up, same as C).
-                // Neither mouse button activates powers (use F for deliberate power activation).
-                if button == MouseButton::Middle {
-                    if is_kiu {
-                        self.keyboard.center_camera(pressed);
-                    } else {
-                        self.keyboard.mouse_button(PadState::DOWN, pressed);
-                    }
+                // Non-KIU fallbacks and KIU menu navigation when mouse buttons are unbound from Keys:
+                // (In KIU battle, Free Camera Pan and Center Camera are driven by `Keys::free_camera`
+                // and `Keys::center_camera` above so rebinding or unbinding them takes effect cleanly.)
+                if button == MouseButton::Middle && !is_kiu {
+                    self.keyboard.mouse_button(PadState::DOWN, pressed);
                 }
                 if button == MouseButton::Right && self.keyboard.aiming() {
-                    if is_kiu {
-                        self.keyboard.mouse_button(PadState::UP, pressed);
-                    } else {
+                    if !is_kiu {
                         self.keyboard.stylus(pressed);
                     }
                 } else if button == MouseButton::Right {
-                    if is_kiu && !pressed {
-                        self.keyboard.mouse_button(PadState::UP, false);
+                    if is_kiu {
+                        if to_game || !pressed {
+                            self.keyboard.set_menu_button(PadState::B, pressed && to_game);
+                        }
+                    } else {
+                        let tilt_pressed = pressed && !self.pointer_taken(consumed);
+                        self.tilting_from = tilt_pressed.then_some(self.cursor);
+                        self.tilt();
                     }
-                    let tilt_pressed = pressed && !self.pointer_taken(consumed);
-                    self.tilting_from = tilt_pressed.then_some(self.cursor);
-                    self.tilt();
+                } else if button == MouseButton::Back && is_kiu {
+                    if !self.keyboard.aiming() && (to_game || !pressed) {
+                        self.keyboard.set_menu_button(PadState::B, pressed && to_game);
+                    } else if !pressed {
+                        self.keyboard.set_menu_button(PadState::B, false);
+                    }
                 }
             }
             // Scroll wheel: binds when rebinding, triggers explicit Keys bindings when bound,
@@ -1801,9 +2019,7 @@ impl ApplicationHandler for App {
                 }
                 let mb = if dy > 0.0 { MouseBind::WheelUp } else { MouseBind::WheelDown };
                 if let Some(index) = self.menus.rebinding.take() {
-                    if let Some((_, key)) = self.settings.keys.all_mut().into_iter().nth(index) {
-                        *key = KeyBind::Mouse(mb);
-                    }
+                    self.settings.keys.rebind(index, KeyBind::Mouse(mb));
                     self.apply_settings();
                     return;
                 }
@@ -1822,8 +2038,22 @@ impl ApplicationHandler for App {
                         }
                     }
                     self.keyboard.mouse_wheel_bind(mb);
-                } else {
+                } else if self.keyboard.aiming() || !self.game.as_ref().is_some_and(|g| g.is_kiu) {
                     self.keyboard.wheel(if dy > 0.0 { PadState::LEFT } else { PadState::RIGHT });
+                } else {
+                    let dir = match self.game.as_ref().map(|g| g.kiu.layout) {
+                        Some(
+                            zakuro_gpu::ScreenLayout::ChapterSelect
+                            | zakuro_gpu::ScreenLayout::FiendsCauldron
+                            | zakuro_gpu::ScreenLayout::FileSelect,
+                        ) => {
+                            if dy > 0.0 { PadState::LEFT } else { PadState::RIGHT }
+                        }
+                        _ => {
+                            if dy > 0.0 { PadState::UP } else { PadState::DOWN }
+                        }
+                    };
+                    self.keyboard.menu_wheel(dir);
                 }
             }
             WindowEvent::CursorEntered { .. } => {
@@ -2827,9 +3057,7 @@ impl App {
         if let (true, Some(index)) = (pressed, self.menus.rebinding) {
             self.menus.rebinding = None;
             if code != KeyCode::Escape {
-                if let Some((_, key)) = self.settings.keys.all_mut().into_iter().nth(index) {
-                    *key = KeyBind::Key(code);
-                }
+                self.settings.keys.rebind(index, KeyBind::Key(code));
                 self.apply_settings();
             }
             return;
@@ -2869,6 +3097,24 @@ impl App {
                     if let Some(game) = &mut self.game {
                         if game.is_kiu {
                             game.toggle_bottom_pressed = true;
+                        }
+                    }
+                }
+                KeyCode::KeyH
+                    if !self.menus.menu_open
+                        && !self.menus.settings_open
+                        && !self.menus.options_open
+                        && !keyboard_open
+                        && !consumed
+                        && !self.settings.keys.binds(KeyCode::KeyH)
+                        && !self.gui.as_ref().is_some_and(Gui::wants_keyboard) =>
+                {
+                    if let Some(game) = &mut self.game {
+                        if game.is_kiu && game.kiu.toggle_pause_bottom() {
+                            if let Some(backend) = &mut self.backend {
+                                backend.set_pause_state(game.kiu.effective_pause_sub());
+                            }
+                            return;
                         }
                     }
                 }
@@ -2917,6 +3163,25 @@ impl App {
             && !keyboard_open
             && !consumed
             && !self.gui.as_ref().is_some_and(Gui::wants_keyboard);
+        if self.game.as_ref().is_some_and(|g| g.is_kiu) {
+            if let PhysicalKey::Code(code) = event.physical_key {
+                if !self.settings.keys.binds(code) {
+                    let btn = match code {
+                        KeyCode::ArrowUp => Some(PadState::UP),
+                        KeyCode::ArrowDown => Some(PadState::DOWN),
+                        KeyCode::ArrowLeft => Some(PadState::LEFT),
+                        KeyCode::ArrowRight => Some(PadState::RIGHT),
+                        KeyCode::NumpadEnter => Some(PadState::A),
+                        _ => None,
+                    };
+                    if let Some(btn) = btn {
+                        if to_game || !pressed {
+                            self.keyboard.set_menu_button(btn, pressed && to_game);
+                        }
+                    }
+                }
+            }
+        }
         // letting go always gets through, so that no button stays held
         if to_game || !pressed {
             self.keyboard.key(event.physical_key, pressed);
@@ -2945,9 +3210,7 @@ impl App {
             self.pad_nav.reset_repeaters();
             if let Some(button) = pressed.into_iter().next() {
                 if let Some(index) = self.menus.rebinding_pad.take() {
-                    if let Some((_, bound)) = self.settings.pad.all_mut().into_iter().nth(index) {
-                        *bound = button;
-                    }
+                    self.settings.pad.rebind(index, button);
                     self.apply_settings();
                 }
             }
@@ -2996,7 +3259,11 @@ impl App {
                 } else if button == cancel_btn {
                     nav_input.cancel = true;
                 }
-            } else if button == gilrs::Button::RightThumb {
+            } else if button == gilrs::Button::RightThumb
+                && self.settings.pad.free_camera != gilrs::Button::RightThumb
+                && !(self.settings.pad_sprint_mode.is_dedicated()
+                    && self.settings.pad.sprint == gilrs::Button::RightThumb)
+            {
                 if let Some(game) = &mut self.game {
                     if game.is_kiu && self.layout == Screens::Auto {
                         game.toggle_bottom_pressed = true;
@@ -3694,6 +3961,7 @@ impl App {
                 );
             }
         }
+        self.smooth_guard.reset();
         self.next_present = Instant::now();
         self.last_replay_rendered = None;
         self.sync_gpu_flags();
@@ -3704,6 +3972,9 @@ impl App {
         self.gamepads.set_buttons(self.settings.pad.clone());
         self.gamepads.set_deadzone(self.settings.pad_deadzone);
         self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
+        zakuro_gpu::set_hud_scale(self.settings.hud_scale);
+        zakuro_gpu::set_reticle_scale(self.settings.reticle_scale);
+        kiu_common::set_expand_land_pitch(self.settings.expand_land_pitch);
         self.apply_volume();
         self.apply_layout();
     }
@@ -4705,13 +4976,10 @@ impl App {
 
         if !fast {
             if coupled_60 {
-                let now = Instant::now();
-                if now < self.next_frame {
-                    std::thread::sleep(self.next_frame - now);
-                }
+                sleep_until_precise(self.next_frame, playing);
             } else if let Some(_) = present_interval_for(fps_limit, playing) {
                 let wake = if playing { self.next_frame.min(self.next_present) } else { self.next_present };
-                sleep_until_precise(wake, fps_limit.is_high_fps());
+                sleep_until_precise(wake, playing && (fps_limit.is_high_fps() || self.settings.frame_interpolation));
             }
         }
     }
@@ -4779,7 +5047,7 @@ impl App {
         }
 
         let win_size = self.window.as_ref().map(|w| w.inner_size());
-        let supports_merged = self.backend.as_ref().is_some_and(Backend::is_vulkan);
+        let supports_merged = self.backend.as_ref().is_some_and(Backend::supports_merged_hubs);
         let mut post_paused = false;
 
         let outcome = {
@@ -4853,9 +5121,10 @@ impl App {
             }
             // Simultaneous gamepad (right-stick + gyro) AND mouse/trackpad aiming for KIU:
             // both sources contribute to the same MLK1/MAM1 mailbox write on every battle frame.
-            if is_kiu && game.replay.is_none() {
-                // Consume the 3DS Circle Pad Pro C-stick even outside battle so KIU's
-                // left-handed Circle Pad Pro handler never moves Pit on right-stick input.
+            if is_kiu && game.replay.is_none() && kiu_pre.is_none_or(|pre| pre.in_battle) {
+                // Consume the 3DS Circle Pad Pro C-stick in battle so KIU's
+                // left-handed Circle Pad Pro handler never moves Pit on right-stick input,
+                // while keeping right-stick C-stick free for Idol/Weapon orbit in menus.
                 input.c_stick_x = 0.0;
                 input.c_stick_y = 0.0;
             }
@@ -4891,6 +5160,11 @@ impl App {
                 // R (Z-target / level camera) and Y (reticle center) are driven through the
                 // host mailbox so native KIU button handlers do not fight them.
                 input.buttons.remove(PadState::R | PadState::Y);
+                // Promote ZL / ZR (alt fire) to L on both KB+M and controller in KIU battle.
+                if input.buttons.intersects(PadState::ZL | PadState::ZR) {
+                    input.buttons.remove(PadState::ZL | PadState::ZR);
+                    input.buttons.insert(PadState::L);
+                }
             }
             let merged_aim = input::merge_aim_contributions(kb_contrib, pad_contrib);
             input::write_aim_mailbox(
@@ -5016,16 +5290,54 @@ impl App {
                         backend.set_layout(post.layout);
                     }
                 }
+                // Allow both TopOnly and LargeTop during active battle so toggling the
+                // bottom screen (F2) or playing sections/practice with bottom-screen UI
+                // never drops interpolation back to 30 fps. Also give `out_of_play`
+                // ~8 refreshes (~133 ms) of hysteresis so a single [3, 1] cadence slip
+                // never resets interpolation into a 6-refresh warmup dead zone.
                 let want_smooth = self.settings.frame_interpolation
                     && self.settings.fps_limit != FpsLimit::Fps30
                     && pre.res_battle
-                    && game.kiu.out_of_play <= 2
+                    && game.kiu.out_of_play <= 8
                     && !post.on_pause
-                    && post.layout == zakuro_gpu::ScreenLayout::TopOnly;
-                if game.system.gpu.interpolates() != want_smooth {
-                    game.system.set_interpolation(want_smooth);
+                    && matches!(
+                        post.layout,
+                        zakuro_gpu::ScreenLayout::TopOnly | zakuro_gpu::ScreenLayout::LargeTop
+                    );
+                static UNGUARDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let unguarded = self.fast_forwarding
+                    || *UNGUARDED.get_or_init(|| std::env::var("ZAKURO_SMOOTH_GUARD").is_ok_and(|v| v.trim() == "0"));
+                let effective_smooth = self.smooth_guard.tick(
+                    want_smooth,
+                    game.frame,
+                    gpu.waiting,
+                    since.as_secs_f64() * 1000.0,
+                    unguarded,
+                );
+                if game.system.gpu.interpolates() != effective_smooth {
+                    game.system.set_interpolation(effective_smooth);
                 }
-                game.system.set_interpolation_replay(want_smooth && self.settings.fps_limit.is_high_fps());
+                game.system.set_interpolation_replay(effective_smooth && self.settings.fps_limit.is_high_fps());
+            } else if game.is_kiu {
+                // Manual screen layout (non-Auto) on KIU still uses the smooth guard
+                // whenever battle aim overrides report active gameplay.
+                let want_smooth = self.settings.frame_interpolation
+                    && self.settings.fps_limit != FpsLimit::Fps30
+                    && game.out_of_play <= IN_PLAY_QUIET;
+                static UNGUARDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let unguarded = self.fast_forwarding
+                    || *UNGUARDED.get_or_init(|| std::env::var("ZAKURO_SMOOTH_GUARD").is_ok_and(|v| v.trim() == "0"));
+                let effective_smooth = self.smooth_guard.tick(
+                    want_smooth,
+                    game.frame,
+                    gpu.waiting,
+                    since.as_secs_f64() * 1000.0,
+                    unguarded,
+                );
+                if game.system.gpu.interpolates() != effective_smooth {
+                    game.system.set_interpolation(effective_smooth);
+                }
+                game.system.set_interpolation_replay(effective_smooth && self.settings.fps_limit.is_high_fps());
             }
             game.count_frame();
             let sound = game.system.take_audio();
@@ -5312,6 +5624,15 @@ impl App {
             _ => (None, false),
         };
         let kiu_mode = self.kiu_mode;
+        let show_pause_hide_hint = self.game.as_ref().is_some_and(|g| {
+            g.is_kiu
+                && g.kiu.layout == zakuro_gpu::ScreenLayout::Pause
+                && !g.kiu.pause_hidden
+                && g.kiu.pause_sub < 9
+        }) && !self.menus.menu_open
+            && !self.menus.settings_open
+            && !self.menus.options_open
+            && !self.settings.keys.binds(KeyCode::KeyH);
         let was_settings_view = self.menus.settings_open || self.menus.options_open;
         gui.set_active_settings_tab(
             (self.menus.options_open || (kiu_mode && self.menus.settings_open))
@@ -5332,6 +5653,25 @@ impl App {
                         });
                     });
                 ui.ctx().request_repaint();
+            }
+            if show_pause_hide_hint {
+                egui::Area::new(egui::Id::new("pause_hide_hint"))
+                    .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -10.0))
+                    .interactable(false)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgba_unmultiplied(20, 15, 12, 188))
+                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(228, 198, 114, 175)))
+                            .corner_radius(5)
+                            .inner_margin(egui::Margin::symmetric(9, 4))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new("H · Hide bottom screen")
+                                        .small()
+                                        .color(egui::Color32::from_rgb(243, 235, 221)),
+                                );
+                            });
+                    });
             }
             if !free.is_empty() && !menus.menu_open {
                 let points = ui.ctx().pixels_per_point();
@@ -5408,13 +5748,19 @@ impl App {
         let replay_start = self.replay_start;
         let replay_epoch = self.replay_epoch;
         let mut last_replay_rendered = self.last_replay_rendered;
+        let uncapped_nonblocking = self.settings.fps_limit == FpsLimit::Uncapped
+            && !self.backend.as_ref().is_some_and(Backend::waits_for_display);
         let (top, bottom, right) = match &mut self.game {
             Some(game) => {
                 if high_fps_replay && game.system.replay_ready() {
                     let span = (FRAME_TIME * 2).as_secs_f32();
                     let t = (Instant::now().saturating_duration_since(replay_start).as_secs_f32() / span).clamp(0.0, 1.0);
+                    // In Uncapped + MAILBOX mode the present loop can spin past 1000 Hz;
+                    // cap replay re-evaluation to ~500 Hz (dt >= 2 ms, well above 360 Hz
+                    // displays) so redundant 6x replay passes cannot flood the GPU queue.
+                    let min_step = if uncapped_nonblocking { 0.06 } else { 0.002 };
                     let reuse = last_replay_rendered
-                        .is_some_and(|(ep, prev_t)| ep == replay_epoch && (t - prev_t).abs() < 0.002);
+                        .is_some_and(|(ep, prev_t)| ep == replay_epoch && (t - prev_t).abs() < min_step);
                     if !reuse {
                         if game.system.prepare_replay(t) {
                             last_replay_rendered = Some((replay_epoch, t));
@@ -5759,6 +6105,27 @@ mod tests {
         );
         assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
 
+        // High-RAM Windows laptop with older generic Radeon Vega iGPU exposing >=8 GiB WDDM memory
+        // must stay at 3x (720p) + 8x AF instead of getting pushed to 5x-6x + 16x AF.
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 15360, max_anisotropy: 16, name: "AMD Radeon(TM) Graphics".into() },
+            Some(1080),
+            Some(1080),
+        );
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
+
+        // Modern RDNA3 iGPU (780M) with >=8 GiB unified memory scales to 5x on 1080p, 16x AF.
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "AMD Radeon 780M Graphics".into() },
+            Some(1080),
+            Some(1080),
+        );
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (5, 16, true));
+
         // Integrated GPU (e.g. Steam Deck 800p / Ryzen iGPU) -> 3x (720p), 8x AF, interp on.
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
@@ -5838,5 +6205,74 @@ mod tests {
             (SprintMode::HoldButton, true)
         );
         assert_eq!(src, MoveSource::Gamepad);
+    }
+
+    #[test]
+    fn prefer_wide16x10_matches_steam_deck_and_laptop_16_by_10_monitors() {
+        assert!(prefer_wide16x10(1280, 800));
+        assert!(prefer_wide16x10(1920, 1200));
+        assert!(prefer_wide16x10(2560, 1600));
+        assert!(prefer_wide16x10(2880, 1800));
+        assert!(!prefer_wide16x10(1920, 1080));
+        assert!(!prefer_wide16x10(2560, 1080));
+        assert!(!prefer_wide16x10(400, 240));
+        assert!(!prefer_wide16x10(1280, 0));
+    }
+
+    #[test]
+    fn pc_smooth_guard_tolerates_odd_even_60hz_and_backs_off_exponentially_when_overloaded() {
+        let mut guard = PcSmoothGuard::new();
+        let mut frame = 1u64;
+
+        // 1. Alternating 20.4 ms / 13.0 ms odd/even 60 Hz pairs (mean 16.7 ms) must NEVER trip.
+        for i in 0..300 {
+            let gap = if i % 2 == 0 { 20.4 } else { 13.0 };
+            assert!(guard.tick(true, frame, 1.2, gap, false), "locked 60 Hz must stay smooth");
+            frame += 1;
+        }
+
+        // 2. One slow check (30 frames) followed by a clean check must NOT trip (needs 2 strikes).
+        for _ in 0..PC_SMOOTH_CHECK {
+            assert!(guard.tick(true, frame, 1.0, 24.0, false));
+            frame += 1;
+        }
+        for _ in 0..PC_SMOOTH_CHECK {
+            assert!(guard.tick(true, frame, 1.0, 16.7, false));
+            frame += 1;
+        }
+
+        // 3. Two consecutive slow checks trip exponential backoff: 3s -> 6s -> 12s.
+        let mut paused_at = None;
+        for _ in 0..(PC_SMOOTH_CHECK * 2) {
+            let on = guard.tick(true, frame, 9.0, 25.0, false);
+            if !on {
+                paused_at = Some(frame);
+                break;
+            }
+            frame += 1;
+        }
+        let p1 = paused_at.expect("2 slow checks must pause interpolation");
+        assert!(!guard.tick(true, p1 + PC_SMOOTH_BACKOFF_FIRST - 1, 0.0, 16.7, false));
+        // Retries at 3s
+        frame = p1 + PC_SMOOTH_BACKOFF_FIRST;
+        assert!(guard.tick(true, frame, 0.0, 16.7, false), "should retry after 3s");
+        frame += 1;
+        // Grace frames + 2 slow checks -> pauses again for 6s (2x backoff)
+        let mut p2 = None;
+        for _ in 0..(PC_SMOOTH_GRACE_FRAMES + PC_SMOOTH_CHECK * 2 + 2) {
+            let on = guard.tick(true, frame, 9.0, 25.0, false);
+            if !on {
+                p2 = Some(frame);
+                break;
+            }
+            frame += 1;
+        }
+        let p2 = p2.expect("second overload must pause again");
+        assert!(!guard.tick(true, p2 + PC_SMOOTH_BACKOFF_FIRST, 0.0, 16.7, false), "backoff doubled to 6s");
+        assert!(guard.tick(true, p2 + PC_SMOOTH_BACKOFF_FIRST * 2, 0.0, 16.7, false), "retries after 6s");
+
+        // 4. Leaving battle (wanted = false) resets backoff back to 3s cleanly.
+        assert!(!guard.tick(false, p2 + PC_SMOOTH_BACKOFF_FIRST * 2 + 1, 0.0, 16.7, false));
+        assert_eq!(guard.backoff, PC_SMOOTH_BACKOFF_FIRST);
     }
 }

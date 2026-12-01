@@ -66,24 +66,52 @@ pub const CONSOLE_ASPECT: f32 = 400.0 / 240.0;
 
 static TOP_ASPECT_BITS: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(CONSOLE_ASPECT.to_bits());
+static HUD_SCALE_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static RETICLE_SCALE_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
 
-/// Sets the active top-screen display aspect ratio (e.g. `5/3`, `16/9`, `21/9`).
-/// When wider than `5:3`, 2D battle HUD & portraits horizontally scale by
-/// `CONSOLE_ASPECT / aspect` so they render unstretched in widescreen / ultrawide.
+/// Sets the active top-screen display aspect ratio (e.g. `16/10`, `5/3`, `16/9`, `21/9`).
+/// 2D battle HUD & portraits horizontally scale by `CONSOLE_ASPECT / aspect` so they
+/// render unstretched across widescreen and 16:10 aspect ratios.
 pub fn set_top_aspect(aspect: f32) {
-    let clamped = if aspect.is_finite() { aspect.clamp(CONSOLE_ASPECT, 2.5) } else { CONSOLE_ASPECT };
+    let clamped = if aspect.is_finite() { aspect.clamp(1.6, 2.5) } else { CONSOLE_ASPECT };
     TOP_ASPECT_BITS.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Active top-screen display aspect ratio (`>= 5/3`).
+/// Active top-screen display aspect ratio (`>= 1.6`).
 pub fn top_aspect() -> f32 {
     f32::from_bits(TOP_ASPECT_BITS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Horizontal 2D aspect-compensation scale (`<= 1.0`) for top-screen HUD elements:
-/// `1.0` at 5:3, `0.9375` at 16:9, `~0.714` at 21:9.
+/// Horizontal 2D aspect-compensation scale for top-screen HUD elements:
+/// `~1.0417` at 16:10, `1.0` at 5:3, `0.9375` at 16:9, `~0.714` at 21:9.
 pub fn widescreen_scale_x() -> f32 {
-    (CONSOLE_ASPECT / top_aspect()).clamp(0.4, 1.0)
+    (CONSOLE_ASPECT / top_aspect()).clamp(0.4, 1.15)
+}
+
+/// Sets the battle HUD element scale factor (`0.50..=1.50`).
+pub fn set_hud_scale(scale: f32) {
+    let clamped = if scale.is_finite() { scale.clamp(0.5, 1.5) } else { 1.0 };
+    HUD_SCALE_BITS.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Active battle HUD element scale factor (`0.50..=1.50`).
+pub fn hud_scale() -> f32 {
+    let v = f32::from_bits(HUD_SCALE_BITS.load(std::sync::atomic::Ordering::Relaxed));
+    if v.is_finite() { v.clamp(0.5, 1.5) } else { 1.0 }
+}
+
+/// Sets the battle reticle scale factor (`0.50..=1.50`).
+pub fn set_reticle_scale(scale: f32) {
+    let clamped = if scale.is_finite() { scale.clamp(0.5, 1.5) } else { 1.0 };
+    RETICLE_SCALE_BITS.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Active battle reticle scale factor (`0.50..=1.50`).
+pub fn reticle_scale() -> f32 {
+    let v = f32::from_bits(RETICLE_SCALE_BITS.load(std::sync::atomic::Ordering::Relaxed));
+    if v.is_finite() { v.clamp(0.5, 1.5) } else { 1.0 }
 }
 
 /// Maximum internal 3D resolution scale factor supported (`16x` = 6400x3840).
@@ -215,6 +243,7 @@ pub struct Flags {
     pub on_mode: std::sync::atomic::AtomicBool,
     pub on_solo: std::sync::atomic::AtomicBool,
     pub on_file_select: std::sync::atomic::AtomicBool,
+    pub on_file_modal: std::sync::atomic::AtomicBool,
     pub on_weapon: std::sync::atomic::AtomicBool,
     pub weapon_sub: std::sync::atomic::AtomicU8,
     pub on_pause: std::sync::atomic::AtomicBool,
@@ -531,6 +560,8 @@ impl Gpu {
             || (linear_screen_out && out_size == (240, 320));
         if bottom {
             self.resources.portraits.file_bot_painted = false;
+            self.resources.portraits.file_bot_home_seen = false;
+            self.resources.portraits.file_modal_seen = false;
             self.resources.portraits.weapon_bot_painted = false;
         }
         if (self.resources.portraits.in_play || raster::is_capturing_title(&self.resources.portraits))
@@ -948,6 +979,9 @@ impl Gpu {
         self.flags
             .on_file_select
             .store(self.resources.portraits.file_active, std::sync::atomic::Ordering::Relaxed);
+        self.flags
+            .on_file_modal
+            .store(self.resources.portraits.file_modal_active, std::sync::atomic::Ordering::Relaxed);
         self.flags
             .on_weapon
             .store(self.resources.portraits.weapon_active, std::sync::atomic::Ordering::Relaxed);
@@ -1534,6 +1568,31 @@ impl Gpu {
                 false,
             );
             self.resources.set_replay_delta(None);
+            if let Some(placed_delta) = self.resources.take_replay_placed_delta() {
+                if let Some(mut before_uniforms) = self
+                    .interpolation
+                    .as_mut()
+                    .map(|interp| interp.evaluate_spare(&placed_delta, &self.vertex_shader.float_uniforms, 0.0))
+                {
+                    self.swap_uniforms(&mut before_uniforms);
+                    self.resources.set_pass(raster::Pass::ReplayPlacedBefore);
+                    raster::draw(
+                        &self.internal,
+                        &self.vertex_shader,
+                        &self.geometry_shader,
+                        &self.fixed_attributes,
+                        memory,
+                        &mut self.resources,
+                        indexed,
+                        false,
+                    );
+                    self.swap_uniforms(&mut before_uniforms);
+                    self.resources.set_pass(raster::Pass::Real);
+                    if let Some(interpolation) = self.interpolation.as_mut() {
+                        interpolation.give_back(before_uniforms);
+                    }
+                }
+            }
             self.vertices_drawn += vertices as u64;
             return;
         }

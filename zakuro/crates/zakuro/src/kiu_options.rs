@@ -313,6 +313,18 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                     })
                     .response
             });
+            row(ui, "HUD scale", "Scales health bar, score, powers, and pickup cards in battle (50%-150%).", |ui| {
+                ui.add(
+                    egui::Slider::new(&mut settings.hud_scale, 0.5..=1.5)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                )
+            });
+            row(ui, "Reticle scale", "Scales targeting reticle size in battle (50%-150%).", |ui| {
+                ui.add(
+                    egui::Slider::new(&mut settings.reticle_scale, 0.5..=1.5)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                )
+            });
             row(ui, "Screen layout", "How the dual screens are arranged. Press F9 while playing to cycle, F10 to swap.", |ui| {
                 egui::ComboBox::from_id_salt("kiu_screens")
                     .width(cw)
@@ -459,17 +471,17 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             ui.label(RichText::new("Mouse & Fixed Shortcuts").strong().color(INK));
             ui.add_space(2.0);
             ui.label(
-                RichText::new("Mouse Move = Aim / Turn · Left Click = Fire · Hold Right Click = Camera View · Middle Click = Center Camera · Scroll = Cycle Powers")
+                RichText::new("Mouse Move = Aim / Turn · Scroll = Cycle Powers (all mouse buttons & scroll wheel are rebindable below)")
                     .small()
                     .color(MUTED_INK),
             );
             let move_tip = if settings.sprint_mode.is_dedicated() {
                 format!(
-                    "{} = Sprint / Dodge (On Foot) · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · F9 = Cycle Layout · F11 = Fullscreen · Esc = Menu",
+                    "{} = Sprint / Dodge (On Foot) · H = Hide Pause Bottom · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · F9 = Cycle Layout · F11 = Fullscreen · Esc = Menu",
                     bind_name(settings.keys.sprint)
                 )
             } else {
-                "Shift = Walk · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · F9 = Cycle Layout · F11 = Fullscreen · Esc = Menu".to_owned()
+                "Shift = Walk · H = Hide Pause Bottom · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · F9 = Cycle Layout · F11 = Fullscreen · Esc = Menu".to_owned()
             };
             ui.label(RichText::new(move_tip).small().color(MUTED_INK));
         });
@@ -505,6 +517,9 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                 })
                 .inner
             });
+            row(ui, "Expanded vertical look (Land)", "Allow looking +10 deg higher and lower on foot (vs original 3DS stylus box limits).", |ui| {
+                ui.checkbox(&mut settings.expand_land_pitch, "")
+            });
         });
 
     ui.add_space(12.0);
@@ -532,56 +547,104 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             );
         });
 
-    let all = settings.keys.all_mut();
-    let mut draw_action_grid = |ui: &mut Ui, id: &str, actions: &[(usize, &str)]| {
-        egui::Grid::new(id)
-            .num_columns(2)
-            .min_col_width(col_w)
-            .spacing([16.0, 6.0])
-            .show(ui, |ui| {
-                for &(idx, action_name) in actions {
-                    ui.label(action_name);
-                    let active = menus.rebinding == Some(idx);
-                    let text = if active { "Press key / button...".to_owned() } else { bind_name(*all[idx].1) };
-                    if parchment_button(ui, &text, vec2(150.0, 26.0), active).clicked() {
-                        if active {
-                            *all[idx].1 = KeyBind::Mouse(MouseBind::Left);
-                            menus.rebinding = None;
+    let was_rebinding = menus.rebinding;
+    let mut rebind_btn_clicked = false;
+    let mut pending_lmb_rebind: Option<usize> = None;
+    let mut pending_unbind: Option<usize> = None;
+    {
+        let all = settings.keys.all_mut();
+        let mut draw_action_grid = |ui: &mut Ui, id: &str, actions: &[(usize, &str)]| {
+            egui::Grid::new(id)
+                .num_columns(2)
+                .min_col_width(col_w)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    for &(idx, action_name) in actions {
+                        ui.label(action_name);
+                        let active = menus.rebinding == Some(idx);
+                        let bound = *all[idx].1;
+                        let text = if active {
+                            "Press any key / button...".to_owned()
                         } else {
-                            menus.rebinding = Some(idx);
-                            menus.rebinding_pad = None;
-                        }
+                            bind_name(bound)
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if parchment_button(ui, &text, vec2(168.0, 26.0), active).clicked() {
+                                rebind_btn_clicked = true;
+                                if active {
+                                    pending_lmb_rebind = Some(idx);
+                                    menus.rebinding = None;
+                                } else {
+                                    menus.rebinding = Some(idx);
+                                    menus.rebinding_pad = None;
+                                }
+                            }
+                            if Keys::is_optional(idx) && bound != KeyBind::Unbound {
+                                if parchment_button(ui, "×", vec2(28.0, 26.0), false)
+                                    .on_hover_text("Clear optional binding (leave unbound)")
+                                    .clicked()
+                                {
+                                    rebind_btn_clicked = true;
+                                    pending_unbind = Some(idx);
+                                    if menus.rebinding == Some(idx) {
+                                        menus.rebinding = None;
+                                    }
+                                }
+                            }
+                        });
+                        ui.end_row();
                     }
-                    ui.end_row();
-                }
+                });
+        };
+
+        ui.add_space(12.0);
+        plate(ui, "MOVEMENT & COMBAT");
+        draw_action_grid(ui, "kiu_kb_combat", &Keys::KIU_COMBAT_ACTIONS);
+
+        ui.add_space(12.0);
+        plate(ui, "MENUS & SCREENS");
+        draw_action_grid(ui, "kiu_kb_menus", &Keys::KIU_MENU_ACTIONS);
+
+        ui.add_space(10.0);
+        egui::CollapsingHeader::new(RichText::new("Extra 3DS Buttons (ZR / C-Stick)").strong().color(INK))
+            .id_salt("kiu_kb_extra_header")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                draw_action_grid(ui, "kiu_kb_extra", &Keys::KIU_EXTRA_ACTIONS);
             });
-    };
-
-    ui.add_space(12.0);
-    plate(ui, "MOVEMENT & COMBAT");
-    draw_action_grid(ui, "kiu_kb_combat", &Keys::KIU_COMBAT_ACTIONS);
-
-    ui.add_space(12.0);
-    plate(ui, "MENUS & SCREENS");
-    draw_action_grid(ui, "kiu_kb_menus", &Keys::KIU_MENU_ACTIONS);
+    }
+    if let Some(idx) = pending_lmb_rebind {
+        settings.keys.rebind(idx, KeyBind::Mouse(MouseBind::Left));
+    }
+    if let Some(idx) = pending_unbind {
+        settings.keys.rebind(idx, KeyBind::Unbound);
+    }
 
     ui.add_space(10.0);
-    egui::CollapsingHeader::new(RichText::new("Extra 3DS Buttons (ZL / ZR / C-Stick)").strong().color(INK))
-        .id_salt("kiu_kb_extra_header")
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.add_space(4.0);
-            draw_action_grid(ui, "kiu_kb_extra", &Keys::KIU_EXTRA_ACTIONS);
-        });
-
-    ui.add_space(10.0);
+    let mut reset_clicked = false;
     if parchment_button(ui, "Reset Default Keys", vec2(160.0, 28.0), false).clicked() {
+        reset_clicked = true;
         settings.keys = Keys::default();
         menus.rebinding = None;
     }
+    // Also bind Left Click if the user left-clicks outside the settings panel while listening,
+    // without interfering with sliders, checkboxes, tabs, Reset, or Back inside the panel.
+    if let Some(idx) = was_rebinding {
+        if menus.rebinding == Some(idx)
+            && !rebind_btn_clicked
+            && !reset_clicked
+            && ui.input(|i| i.pointer.primary_clicked())
+            && !ui.ctx().is_pointer_over_egui()
+        {
+            settings.keys.rebind(idx, KeyBind::Mouse(MouseBind::Left));
+            menus.rebinding = None;
+        }
+    }
     ui.add_space(4.0);
     ui.label(
-        RichText::new("Press Esc to cancel. Press any key, mouse button (including Mouse 4/5), or scroll wheel to bind.")
+        RichText::new("Press Esc to cancel. Press any key, mouse button (LMB, RMB, Middle, Mouse 4/5+), or scroll wheel to bind.")
             .small()
             .color(MUTED_INK),
     );
@@ -779,6 +842,9 @@ fn tab_controller(
             });
             row(ui, "Gyro aiming", "Enable motion / IR aiming on DualSense, DualShock 4, Switch Pro, Joy-Con, Wii Remote, and Steam Deck.", |ui| {
                 ui.checkbox(&mut settings.pad_gyro, "")
+            });
+            row(ui, "Expanded vertical look (Land)", "Allow looking +10 deg higher and lower on foot (vs original 3DS stylus box limits).", |ui| {
+                ui.checkbox(&mut settings.expand_land_pitch, "")
             });
             row(ui, "Gyro sensitivity", "Motion-aim sensitivity multiplier.", |ui| {
                 ui.add_enabled(

@@ -1,12 +1,13 @@
 //! game controllers, any the system knows, read through gilrs.
 
-use gilrs::{Axis, Button, EventType, Gamepad, Gilrs};
+use gilrs::ev::filter::{axis_dpad_to_button, Filter};
+use gilrs::{Axis, Button, EventType, Gamepad, Gilrs, GilrsBuilder};
 use zakuro_core::services::hid::{InputState, PadState};
 
 use crate::gyro::{GyroDelta, HidButtons, HidGamepadState};
 use crate::input::{
     AimContribution, MOUSE_AIM, MOUSE_AIM_RECENTER, MOUSE_LOOK, MOUSE_LOOK_CENTER,
-    MOUSE_LOOK_HOLD, MOUSE_LOOK_RECENTER, MOUSE_RETICLE_CENTER,
+    MOUSE_LOOK_FREE, MOUSE_LOOK_HOLD, MOUSE_LOOK_RECENTER, MOUSE_RETICLE_CENTER,
 };
 use crate::settings::{ButtonLabels, PadButtons, SprintMode};
 
@@ -19,6 +20,219 @@ fn default_use_hid_gamepad() -> bool {
         Some("1" | "true" | "yes") => true,
         Some("0" | "false" | "no") => false,
         _ => cfg!(target_os = "windows"),
+    }
+}
+
+/// On Windows, `gilrs` defaults to Windows Gaming Input (`wgi`), which polls controllers on
+/// an 8 ms background thread sleep (~125 Hz) and queues diffs over a channel. Polling XInput
+/// synchronously on every frame eliminates that 8 ms thread floor for Xbox / XInput controllers
+/// (overridable via `ZAKURO_XINPUT=1/0`).
+fn default_use_xinput() -> bool {
+    match std::env::var("ZAKURO_XINPUT").ok().as_deref() {
+        Some("1" | "true" | "yes") => true,
+        Some("0" | "false" | "no") => false,
+        _ => cfg!(target_os = "windows"),
+    }
+}
+
+#[cfg(any(windows, test))]
+const XINPUT_TRIGGER_THRESHOLD: u8 = 102; // ~40% pull, matching TRIGGER_THRESHOLD and gyro.rs
+
+/// Buttons and normalized sticks (`+x` right, `+y` up) decoded synchronously from XInput.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct XInputPadState {
+    pub buttons: HidButtons,
+    pub left_stick: (f32, f32),
+    pub right_stick: (f32, f32),
+}
+
+#[cfg(any(windows, test))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RawXInputGamepad {
+    pub w_buttons: u16,
+    pub b_left_trigger: u8,
+    pub b_right_trigger: u8,
+    pub s_thumb_lx: i16,
+    pub s_thumb_ly: i16,
+    pub s_thumb_rx: i16,
+    pub s_thumb_ry: i16,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct RawXInputState {
+    dw_packet_number: u32,
+    gamepad: RawXInputGamepad,
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+fn norm_i16_axis(v: i16) -> f32 {
+    if v < 0 {
+        (v as f32 / 32768.0).clamp(-1.0, 1.0)
+    } else {
+        (v as f32 / 32767.0).clamp(-1.0, 1.0)
+    }
+}
+
+/// Decodes raw XInput buttons, analog triggers, and raw un-deadzoned 16-bit thumbsticks.
+#[cfg(any(windows, test))]
+pub(crate) fn decode_xinput_gamepad(raw: RawXInputGamepad) -> XInputPadState {
+    let mut buttons = HidButtons::default();
+    let w = raw.w_buttons;
+    buttons.set(Button::DPadUp, (w & 0x0001) != 0);
+    buttons.set(Button::DPadDown, (w & 0x0002) != 0);
+    buttons.set(Button::DPadLeft, (w & 0x0004) != 0);
+    buttons.set(Button::DPadRight, (w & 0x0008) != 0);
+    buttons.set(Button::Start, (w & 0x0010) != 0);
+    buttons.set(Button::Select, (w & 0x0020) != 0);
+    buttons.set(Button::LeftThumb, (w & 0x0040) != 0);
+    buttons.set(Button::RightThumb, (w & 0x0080) != 0);
+    buttons.set(Button::LeftTrigger, (w & 0x0100) != 0);
+    buttons.set(Button::RightTrigger, (w & 0x0200) != 0);
+    buttons.set(Button::Mode, (w & 0x0400) != 0); // Xbox Guide (via XInputGetStateEx)
+    buttons.set(Button::South, (w & 0x1000) != 0);
+    buttons.set(Button::East, (w & 0x2000) != 0);
+    buttons.set(Button::West, (w & 0x4000) != 0);
+    buttons.set(Button::North, (w & 0x8000) != 0);
+    buttons.set(Button::LeftTrigger2, raw.b_left_trigger >= XINPUT_TRIGGER_THRESHOLD);
+    buttons.set(Button::RightTrigger2, raw.b_right_trigger >= XINPUT_TRIGGER_THRESHOLD);
+    XInputPadState {
+        buttons,
+        left_stick: (norm_i16_axis(raw.s_thumb_lx), norm_i16_axis(raw.s_thumb_ly)),
+        right_stick: (norm_i16_axis(raw.s_thumb_rx), norm_i16_axis(raw.s_thumb_ry)),
+    }
+}
+
+#[inline]
+fn is_split_nintendo_hid(h: &HidGamepadState) -> bool {
+    h.vid == 0x057E && matches!(h.pid, 0x2006 | 0x2007 | 0x0306 | 0x0330)
+}
+
+#[inline]
+fn matches_xinput_shadow(pad_uuid: [u8; 16], pad_name: &str, xinput_active: bool) -> bool {
+    if !xinput_active {
+        return false;
+    }
+    if pad_uuid == [0u8; 16] {
+        return true;
+    }
+    let lower = pad_name.to_ascii_lowercase();
+    lower.contains("xbox")
+        || lower.contains("xinput")
+        || lower.contains("x-box")
+        || lower.contains("steam virtual")
+}
+
+#[cfg(windows)]
+mod win_xinput {
+    use super::{decode_xinput_gamepad, RawXInputState, XInputPadState};
+
+    type XInputGetStateFn = unsafe extern "system" fn(u32, *mut RawXInputState) -> u32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut core::ffi::c_void;
+        fn GetProcAddress(
+            h_module: *mut core::ffi::c_void,
+            lp_proc_name: *const u8,
+        ) -> *const core::ffi::c_void;
+    }
+
+    pub struct XInputApi {
+        get_state: XInputGetStateFn,
+    }
+
+    impl XInputApi {
+        pub fn load() -> Option<Self> {
+            for dll in [
+                b"xinput1_4.dll\0".as_ptr(),
+                b"xinput1_3.dll\0".as_ptr(),
+                b"xinput9_1_0.dll\0".as_ptr(),
+            ] {
+                let module = unsafe { LoadLibraryA(dll) };
+                if module.is_null() {
+                    continue;
+                }
+                // Ordinal 100 (`XInputGetStateEx`) exposes the Guide bit (0x0400); fall back to
+                // documented `XInputGetState` on older XInput runtimes (`xinput9_1_0.dll`).
+                let mut proc = unsafe { GetProcAddress(module, 100usize as *const u8) };
+                if proc.is_null() {
+                    proc = unsafe { GetProcAddress(module, b"XInputGetState\0".as_ptr()) };
+                }
+                if !proc.is_null() {
+                    let get_state: XInputGetStateFn = unsafe { std::mem::transmute(proc) };
+                    return Some(Self { get_state });
+                }
+            }
+            None
+        }
+
+        #[inline]
+        pub fn poll_slot(&self, user_index: u32) -> Option<XInputPadState> {
+            let mut state = RawXInputState::default();
+            let res = unsafe { (self.get_state)(user_index, &mut state) };
+            if res == 0 {
+                Some(decode_xinput_gamepad(state.gamepad))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+struct XInputPoller {
+    #[cfg(windows)]
+    api: Option<win_xinput::XInputApi>,
+    slots: [Option<XInputPadState>; 4],
+    last_probe: Option<std::time::Instant>,
+}
+
+impl XInputPoller {
+    const DISCONNECTED_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+    fn new(enabled: bool) -> Self {
+        #[cfg(windows)]
+        let api = enabled.then(win_xinput::XInputApi::load).flatten();
+        #[cfg(not(windows))]
+        let _ = enabled;
+        Self {
+            #[cfg(windows)]
+            api,
+            slots: [None; 4],
+            last_probe: None,
+        }
+    }
+
+    fn refresh(&mut self, probe_disconnected: bool) {
+        let should_probe = probe_disconnected
+            || self
+                .last_probe
+                .is_none_or(|t| t.elapsed() >= Self::DISCONNECTED_PROBE_INTERVAL);
+        if should_probe {
+            self.last_probe = Some(std::time::Instant::now());
+        }
+        #[cfg(windows)]
+        if let Some(api) = &self.api {
+            for (idx, slot) in self.slots.iter_mut().enumerate() {
+                if slot.is_some() || should_probe {
+                    *slot = api.poll_slot(idx as u32);
+                }
+            }
+        }
+    }
+
+    fn refresh_connected_only(&mut self) {
+        #[cfg(windows)]
+        if let Some(api) = &self.api {
+            for (idx, slot) in self.slots.iter_mut().enumerate() {
+                if slot.is_some() {
+                    *slot = api.poll_slot(idx as u32);
+                }
+            }
+        }
     }
 }
 
@@ -37,8 +251,7 @@ fn matches_hid_shadow(
     // Single Joy-Cons (0x2006 / 0x2007) and Wii Remotes (0x0306 / 0x0330) are often paired
     // alongside a companion half (opposite Joy-Con or Nunchuk) or merged by Steam Input into
     // a Steam Virtual Gamepad. Never shadow Steam Virtual or the opposite half for split pads!
-    let is_split_nintendo = h.vid == 0x057E && matches!(h.pid, 0x2006 | 0x2007 | 0x0306 | 0x0330);
-    if !is_split_nintendo && lower.contains("steam virtual") {
+    if !is_split_nintendo_hid(h) && lower.contains("steam virtual") {
         return true;
     }
     // Fallback when Windows WGI omits VID/PID (None or 0): match controller family by name so
@@ -60,6 +273,16 @@ fn matches_hid_shadow(
         }
     } else {
         false
+    }
+}
+
+#[inline]
+fn fold_stick_max(best: &mut (f32, f32), best_mag: &mut f32, stick: (f32, f32)) {
+    let (x, y) = (stick.0.clamp(-1.0, 1.0), stick.1.clamp(-1.0, 1.0));
+    let mag = x.hypot(y);
+    if mag > *best_mag {
+        *best = (x, y);
+        *best_mag = mag;
     }
 }
 
@@ -206,6 +429,10 @@ pub struct Gamepads {
     hid_prev_buttons: HidButtons,
     #[cfg(test)]
     test_hid_state: Option<HidGamepadState>,
+    /// true on Windows (or `ZAKURO_XINPUT=1`) for zero-sleep synchronous `XInputGetStateEx` polling.
+    use_xinput: bool,
+    xinput: XInputPoller,
+    xinput_prev_buttons: [HidButtons; 4],
     buttons: PadButtons,
     deadzone: f32,
     /// whether a controller has been touched/used (buttons or sticks past deadzone).
@@ -219,6 +446,11 @@ pub struct Gamepads {
     /// Edge-tracking for analog triggers so `poll()` reports trigger pulls cleanly for rebinding.
     lt_analog_held: bool,
     rt_analog_held: bool,
+    /// Live held button bitmask mirrored directly from usable `gilrs` events in `poll()`.
+    /// Ensures any button or analog trigger that registers during rebinding also registers
+    /// identically in-game, even on controllers whose `gilrs` mapping has dual digital+axis
+    /// trigger codes where `Gamepad::button_data` / `is_pressed` (`map_rev`) checks the other code.
+    gilrs_held: HidButtons,
     recenter_held: bool,
     center_held: bool,
     reticle_center_held: bool,
@@ -245,6 +477,7 @@ impl Gamepads {
     /// Creates `Gamepads` without initializing `gilrs` yet; call [`Self::ensure_initialized`]
     /// right after the application window is created so Windows WGI attaches to the active HWND.
     pub fn new_deferred(buttons: PadButtons) -> Gamepads {
+        let use_xinput = default_use_xinput();
         Gamepads {
             gilrs: None,
             gilrs_initialized: false,
@@ -253,6 +486,9 @@ impl Gamepads {
             hid_prev_buttons: HidButtons::default(),
             #[cfg(test)]
             test_hid_state: None,
+            use_xinput,
+            xinput: XInputPoller::new(use_xinput),
+            xinput_prev_buttons: [HidButtons::default(); 4],
             buttons,
             deadzone: DEFAULT_DEADZONE,
             active: false,
@@ -263,6 +499,7 @@ impl Gamepads {
             recenter_grace: 0,
             lt_analog_held: false,
             rt_analog_held: false,
+            gilrs_held: HidButtons::default(),
             recenter_held: false,
             center_held: false,
             reticle_center_held: false,
@@ -284,7 +521,14 @@ impl Gamepads {
             return;
         }
         self.gilrs_initialized = true;
-        self.gilrs = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(Gilrs::new)) {
+        // Disable gilrs' default Jitter and hardcoded 10% deadzone filters so fine right-stick
+        // deflections reach our single configurable `pad_deadzone` without double-deadzoning.
+        self.gilrs = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            GilrsBuilder::new()
+                .with_default_filters(false)
+                .set_update_state(false)
+                .build()
+        })) {
             Ok(Ok(gilrs)) => Some(gilrs),
             Ok(Err(error)) => {
                 log::warn!("controllers are not available, {error}");
@@ -310,12 +554,48 @@ impl Gamepads {
         self.gyro.as_ref().and_then(|g| g.gamepad_state())
     }
 
+    /// Suppresses Steam Input's virtual XInput device when a full native HID controller is active
+    /// so DualSense / Switch Pro + Steam Input never double-fires alongside native HID.
+    fn xinput_suppressed_by_hid(&self, hid: Option<&HidGamepadState>) -> bool {
+        let Some(h) = hid else { return false };
+        if is_split_nintendo_hid(h) {
+            return false;
+        }
+        let Some(gilrs) = &self.gilrs else { return false };
+        let mut has_steam_virtual = false;
+        let mut has_non_virtual_wgi = false;
+        for (_, pad) in gilrs.gamepads() {
+            if !pad.is_connected() || pad.uuid() != [0u8; 16] {
+                continue;
+            }
+            if pad.name().to_ascii_lowercase().contains("steam virtual") {
+                has_steam_virtual = true;
+            } else {
+                has_non_virtual_wgi = true;
+            }
+        }
+        has_steam_virtual && !has_non_virtual_wgi
+    }
+
+    fn active_xinput_slots(&self, hid: Option<&HidGamepadState>) -> [Option<XInputPadState>; 4] {
+        if !self.use_xinput || self.xinput_suppressed_by_hid(hid) {
+            [None; 4]
+        } else {
+            self.xinput.slots
+        }
+    }
+
     /// True if `pad` is a connected, non-system-control `gilrs` gamepad that is NOT already
-    /// handled by our native HID decoder (prevents stuck disconnected state & WGI duplicates).
-    fn is_usable_gilrs_pad(pad: Gamepad<'_>, hid: Option<&HidGamepadState>) -> bool {
+    /// handled by our native HID decoder or synchronous XInput fast-path.
+    fn is_usable_gilrs_pad(
+        pad: Gamepad<'_>,
+        hid: Option<&HidGamepadState>,
+        xinput_active: bool,
+    ) -> bool {
         pad.is_connected()
             && !is_system_control_device(pad.name())
             && !matches_hid_shadow(pad.vendor_id(), pad.product_id(), pad.name(), hid)
+            && !matches_xinput_shadow(pad.uuid(), pad.name(), xinput_active)
     }
 
     /// Starts the background HID gyro reader for DualSense / DualShock 4 / Switch Pro / Steam Deck.
@@ -372,28 +652,45 @@ impl Gamepads {
     pub fn snapshot(&self) -> GamepadSnapshot {
         let gyro_device = self.gyro.as_ref().and_then(|g| g.active_device());
         let hid = self.active_hid_gamepad();
+        let xinput_slots = self.active_xinput_slots(hid.as_ref());
+        let xinput_active = xinput_slots.iter().any(Option::is_some);
         let mut connected = Vec::new();
         let mut left_stick = (0.0f32, 0.0f32);
         let mut right_stick = (0.0f32, 0.0f32);
+        let mut best_l_mag = 0.0f32;
+        let mut best_r_mag = 0.0f32;
         if let Some(h) = &hid {
             connected.push(h.name.clone());
-            left_stick = (h.left_stick.0.clamp(-1.0, 1.0), h.left_stick.1.clamp(-1.0, 1.0));
-            right_stick = (h.right_stick.0.clamp(-1.0, 1.0), h.right_stick.1.clamp(-1.0, 1.0));
+            fold_stick_max(&mut left_stick, &mut best_l_mag, h.left_stick);
+            fold_stick_max(&mut right_stick, &mut best_r_mag, h.right_stick);
+        }
+        let mut xinput_count = 0usize;
+        for slot in xinput_slots.iter().flatten() {
+            xinput_count += 1;
+            connected.push(if xinput_count == 1 {
+                "Xbox Controller (XInput)".to_owned()
+            } else {
+                format!("Xbox Controller (XInput #{xinput_count})")
+            });
+            fold_stick_max(&mut left_stick, &mut best_l_mag, slot.left_stick);
+            fold_stick_max(&mut right_stick, &mut best_r_mag, slot.right_stick);
         }
         if let Some(gilrs) = &self.gilrs {
             for (_, pad) in gilrs.gamepads() {
-                if !Self::is_usable_gilrs_pad(pad, hid.as_ref()) {
+                if !Self::is_usable_gilrs_pad(pad, hid.as_ref(), xinput_active) {
                     continue;
                 }
                 connected.push(pad.name().to_owned());
-                let (lx, ly) = (pad.value(Axis::LeftStickX).clamp(-1.0, 1.0), pad.value(Axis::LeftStickY).clamp(-1.0, 1.0));
-                if lx.hypot(ly) > left_stick.0.hypot(left_stick.1) {
-                    left_stick = (lx, ly);
-                }
-                let (rx, ry) = (pad.value(Axis::RightStickX).clamp(-1.0, 1.0), pad.value(Axis::RightStickY).clamp(-1.0, 1.0));
-                if rx.hypot(ry) > right_stick.0.hypot(right_stick.1) {
-                    right_stick = (rx, ry);
-                }
+                fold_stick_max(
+                    &mut left_stick,
+                    &mut best_l_mag,
+                    (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY)),
+                );
+                fold_stick_max(
+                    &mut right_stick,
+                    &mut best_r_mag,
+                    (pad.value(Axis::RightStickX), pad.value(Axis::RightStickY)),
+                );
             }
         }
         let detected_style = connected
@@ -419,15 +716,27 @@ impl Gamepads {
         } else {
             self.hid_prev_buttons = HidButtons::default();
         }
+        if self.use_xinput {
+            self.xinput.refresh(false);
+        }
+        let mut xinput_slots = self.active_xinput_slots(hid.as_ref());
+        let mut xinput_active = xinput_slots.iter().any(Option::is_some);
+        let mut saw_gilrs_connected = false;
         if let Some(gilrs) = &mut self.gilrs {
-            while let Some(event) = gilrs.next_event() {
+            while let Some(event) = gilrs.next_event().filter_ev(&axis_dpad_to_button, gilrs) {
+                if event.is_dropped() {
+                    continue;
+                }
+                gilrs.update(&event);
                 let pad = gilrs.gamepad(event.id);
                 let usable = !is_system_control_device(pad.name())
-                    && !matches_hid_shadow(pad.vendor_id(), pad.product_id(), pad.name(), hid.as_ref());
+                    && !matches_hid_shadow(pad.vendor_id(), pad.product_id(), pad.name(), hid.as_ref())
+                    && !matches_xinput_shadow(pad.uuid(), pad.name(), xinput_active);
                 match event.event {
                     EventType::ButtonPressed(button, _) if usable => {
                         if button != Button::Unknown {
                             self.active = true;
+                            self.gilrs_held.set(button, true);
                             if button == Button::LeftTrigger2 {
                                 self.lt_analog_held = true;
                             } else if button == Button::RightTrigger2 {
@@ -439,6 +748,9 @@ impl Gamepads {
                         }
                     }
                     EventType::ButtonReleased(button, _) if usable => {
+                        if button != Button::Unknown {
+                            self.gilrs_held.set(button, false);
+                        }
                         if button == Button::LeftTrigger2 {
                             self.lt_analog_held = false;
                         } else if button == Button::RightTrigger2 {
@@ -455,35 +767,63 @@ impl Gamepads {
                         };
                         if val >= TRIGGER_THRESHOLD && !*held {
                             *held = true;
+                            self.gilrs_held.set(button, true);
                             self.active = true;
                             if !pressed.contains(&button) {
                                 pressed.push(button);
                             }
                         } else if val < TRIGGER_THRESHOLD * 0.6 {
                             *held = false;
+                            self.gilrs_held.set(button, false);
                         }
                     }
                     EventType::Connected => {
                         log::info!("controller connected, {}", pad.name());
+                        saw_gilrs_connected = true;
                     }
                     EventType::Disconnected => {
                         log::info!("controller disconnected");
                         self.lt_analog_held = false;
                         self.rt_analog_held = false;
+                        self.gilrs_held = HidButtons::default();
                     }
                     _ => {}
                 }
             }
         }
-        let any_connected = hid.is_some()
-            || self
-                .gilrs
-                .as_ref()
-                .is_some_and(|g| g.gamepads().any(|(_, pad)| Self::is_usable_gilrs_pad(pad, hid.as_ref())));
-        if !any_connected {
-            self.active = false;
+        if saw_gilrs_connected && self.use_xinput {
+            self.xinput.refresh(true);
+            xinput_slots = self.active_xinput_slots(hid.as_ref());
+            xinput_active = xinput_slots.iter().any(Option::is_some);
+        }
+        for (slot, prev_buttons) in xinput_slots.iter().zip(self.xinput_prev_buttons.iter_mut()) {
+            if let Some(pad) = slot {
+                let rising = pad.buttons.rising_edges(*prev_buttons);
+                *prev_buttons = pad.buttons;
+                if !rising.is_empty() {
+                    self.active = true;
+                    for btn in rising {
+                        if !pressed.contains(&btn) {
+                            pressed.push(btn);
+                        }
+                    }
+                }
+            } else {
+                *prev_buttons = HidButtons::default();
+            }
+        }
+        let any_usable_gilrs = self.gilrs.as_ref().is_some_and(|g| {
+            g.gamepads()
+                .any(|(_, pad)| Self::is_usable_gilrs_pad(pad, hid.as_ref(), xinput_active))
+        });
+        if !any_usable_gilrs {
             self.lt_analog_held = false;
             self.rt_analog_held = false;
+            self.gilrs_held = HidButtons::default();
+        }
+        let any_connected = hid.is_some() || xinput_active || any_usable_gilrs;
+        if !any_connected {
+            self.active = false;
         }
         pressed
     }
@@ -497,10 +837,23 @@ impl Gamepads {
         if hid.as_ref().is_some_and(|h| h.buttons.contains(button)) {
             return true;
         }
+        let xinput_slots = self.active_xinput_slots(hid.as_ref());
+        if xinput_slots.iter().flatten().any(|slot| slot.buttons.contains(button)) {
+            return true;
+        }
+        let xinput_active = xinput_slots.iter().any(Option::is_some);
+        let any_usable_gilrs = self.gilrs.as_ref().is_some_and(|gilrs| {
+            gilrs
+                .gamepads()
+                .any(|(_, pad)| Self::is_usable_gilrs_pad(pad, hid.as_ref(), xinput_active))
+        });
+        if any_usable_gilrs && self.gilrs_held.contains(button) {
+            return true;
+        }
         self.gilrs.as_ref().is_some_and(|gilrs| {
             gilrs
                 .gamepads()
-                .any(|(_, pad)| Self::is_usable_gilrs_pad(pad, hid.as_ref()) && holding_on(pad, button))
+                .any(|(_, pad)| Self::is_usable_gilrs_pad(pad, hid.as_ref(), xinput_active) && holding_on(pad, button))
         })
     }
 
@@ -515,21 +868,28 @@ impl Gamepads {
     /// without disturbing gameplay input state.
     pub fn nav_directions(&self) -> (bool, bool, bool, bool) {
         let hid = self.active_hid_gamepad();
+        let xinput_slots = self.active_xinput_slots(hid.as_ref());
+        let xinput_active = xinput_slots.iter().any(Option::is_some);
         let mut up = false;
         let mut down = false;
         let mut left = false;
         let mut right = false;
         let mut stick = (0.0f32, 0.0f32);
-        if let Some(h) = &hid {
-            up |= h.buttons.contains(Button::DPadUp) || h.buttons.contains(self.buttons.up);
-            down |= h.buttons.contains(Button::DPadDown) || h.buttons.contains(self.buttons.down);
-            left |= h.buttons.contains(Button::DPadLeft) || h.buttons.contains(self.buttons.left);
-            right |= h.buttons.contains(Button::DPadRight) || h.buttons.contains(self.buttons.right);
-            stick = (h.left_stick.0.clamp(-1.0, 1.0), h.left_stick.1.clamp(-1.0, 1.0));
+        let mut stick_mag = 0.0f32;
+        for (btns, lstick) in hid
+            .iter()
+            .map(|h| (h.buttons, h.left_stick))
+            .chain(xinput_slots.iter().flatten().map(|s| (s.buttons, s.left_stick)))
+        {
+            up |= btns.contains(Button::DPadUp) || btns.contains(self.buttons.up);
+            down |= btns.contains(Button::DPadDown) || btns.contains(self.buttons.down);
+            left |= btns.contains(Button::DPadLeft) || btns.contains(self.buttons.left);
+            right |= btns.contains(Button::DPadRight) || btns.contains(self.buttons.right);
+            fold_stick_max(&mut stick, &mut stick_mag, lstick);
         }
         if let Some(gilrs) = &self.gilrs {
             for (_, pad) in gilrs.gamepads() {
-                if !Self::is_usable_gilrs_pad(pad, hid.as_ref()) {
+                if !Self::is_usable_gilrs_pad(pad, hid.as_ref(), xinput_active) {
                     continue;
                 }
                 up |= holding_on(pad, Button::DPadUp)
@@ -545,13 +905,7 @@ impl Gamepads {
                     || holding_on(pad, self.buttons.right)
                     || pad.value(Axis::DPadX) > 0.5;
 
-                let (lx, ly) = (
-                    pad.value(Axis::LeftStickX).clamp(-1.0, 1.0),
-                    pad.value(Axis::LeftStickY).clamp(-1.0, 1.0),
-                );
-                if lx.hypot(ly) > stick.0.hypot(stick.1) {
-                    stick = (lx, ly);
-                }
+                fold_stick_max(&mut stick, &mut stick_mag, (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY)));
             }
         }
         crate::pad_nav::stick_and_dpad_to_dirs((up, down, left, right), stick)
@@ -566,7 +920,7 @@ impl Gamepads {
                 held.push(bound);
             }
         }
-        for extra in [Button::Select, Button::Mode, Button::LeftThumb, self.buttons.sprint] {
+        for extra in [Button::Select, Button::Mode, Button::LeftThumb, self.buttons.sprint, self.buttons.free_camera] {
             if extra != Button::Unknown && self.holding(extra) && !held.contains(&extra) {
                 held.push(extra);
             }
@@ -597,30 +951,22 @@ impl Gamepads {
     /// raw left-stick axes `(x, y)` (up positive) from the controller with largest deflection.
     pub fn left_stick(&self, deadzone: f32) -> (f32, f32) {
         let hid = self.active_hid_gamepad();
+        let xinput_slots = self.active_xinput_slots(hid.as_ref());
+        let xinput_active = xinput_slots.iter().any(Option::is_some);
         let mut best = (0.0f32, 0.0f32);
         let mut best_mag = deadzone;
         if let Some(h) = &hid {
-            let (x, y) = (h.left_stick.0.clamp(-1.0, 1.0), h.left_stick.1.clamp(-1.0, 1.0));
-            let mag = x.hypot(y);
-            if mag > best_mag {
-                best = (x, y);
-                best_mag = mag;
-            }
+            fold_stick_max(&mut best, &mut best_mag, h.left_stick);
+        }
+        for slot in xinput_slots.iter().flatten() {
+            fold_stick_max(&mut best, &mut best_mag, slot.left_stick);
         }
         if let Some(gilrs) = &self.gilrs {
             for (_, pad) in gilrs.gamepads() {
-                if !Self::is_usable_gilrs_pad(pad, hid.as_ref()) {
+                if !Self::is_usable_gilrs_pad(pad, hid.as_ref(), xinput_active) {
                     continue;
                 }
-                let (x, y) = (
-                    pad.value(Axis::LeftStickX).clamp(-1.0, 1.0),
-                    pad.value(Axis::LeftStickY).clamp(-1.0, 1.0),
-                );
-                let mag = x.hypot(y);
-                if mag > best_mag {
-                    best = (x, y);
-                    best_mag = mag;
-                }
+                fold_stick_max(&mut best, &mut best_mag, (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY)));
             }
         }
         best
@@ -629,30 +975,22 @@ impl Gamepads {
     /// raw right-stick axes `(x, y)` (up positive) from the controller with largest deflection.
     pub fn right_stick(&self, deadzone: f32) -> (f32, f32) {
         let hid = self.active_hid_gamepad();
+        let xinput_slots = self.active_xinput_slots(hid.as_ref());
+        let xinput_active = xinput_slots.iter().any(Option::is_some);
         let mut best = (0.0f32, 0.0f32);
         let mut best_mag = deadzone;
         if let Some(h) = &hid {
-            let (x, y) = (h.right_stick.0.clamp(-1.0, 1.0), h.right_stick.1.clamp(-1.0, 1.0));
-            let mag = x.hypot(y);
-            if mag > best_mag {
-                best = (x, y);
-                best_mag = mag;
-            }
+            fold_stick_max(&mut best, &mut best_mag, h.right_stick);
+        }
+        for slot in xinput_slots.iter().flatten() {
+            fold_stick_max(&mut best, &mut best_mag, slot.right_stick);
         }
         if let Some(gilrs) = &self.gilrs {
             for (_, pad) in gilrs.gamepads() {
-                if !Self::is_usable_gilrs_pad(pad, hid.as_ref()) {
+                if !Self::is_usable_gilrs_pad(pad, hid.as_ref(), xinput_active) {
                     continue;
                 }
-                let (x, y) = (
-                    pad.value(Axis::RightStickX).clamp(-1.0, 1.0),
-                    pad.value(Axis::RightStickY).clamp(-1.0, 1.0),
-                );
-                let mag = x.hypot(y);
-                if mag > best_mag {
-                    best = (x, y);
-                    best_mag = mag;
-                }
+                fold_stick_max(&mut best, &mut best_mag, (pad.value(Axis::RightStickX), pad.value(Axis::RightStickY)));
             }
         }
         best
@@ -669,6 +1007,9 @@ impl Gamepads {
         aim: PadAimSettings,
         input: &mut InputState,
     ) -> Option<AimContribution> {
+        if self.use_xinput {
+            self.xinput.refresh_connected_only();
+        }
         let gyro_delta = self.gyro.as_ref().map(|g| g.take_delta()).unwrap_or_default();
         let dz = aim.deadzone.clamp(0.03, 0.30);
         let left_stick = self.left_stick(dz);
@@ -725,9 +1066,28 @@ impl Gamepads {
             && aim.sprint_mode.is_dedicated()
             && self.buttons.sprint != Button::Unknown;
         let sprint_btn = self.buttons.sprint;
-        let r_now = !(sprint_owns && sprint_btn == self.buttons.r) && self.holding_gameplay(self.buttons.r);
-        let l3_now = !(sprint_owns && sprint_btn == Button::LeftThumb) && self.holding_gameplay(Button::LeftThumb);
-        let y_now = !(sprint_owns && sprint_btn == self.buttons.y) && self.holding_gameplay(self.buttons.y);
+        // If an older saved config bound a fire trigger/bumper (L / ZL / ZR) to the same
+        // physical button as R (Z-target) or Y (reticle center), fire takes priority so
+        // the trigger/bumper never gets stuck on camera recenter instead of firing.
+        let fire_owns = |btn: Button| {
+            btn != Button::Unknown
+                && (btn == self.buttons.l || btn == self.buttons.zl || btn == self.buttons.zr)
+        };
+        let free_cam_btn = self.buttons.free_camera;
+        let free_cam_owns = free_cam_btn != Button::Unknown
+            && !(sprint_owns && sprint_btn == free_cam_btn)
+            && !fire_owns(free_cam_btn);
+        let free_cam_now = free_cam_owns && self.holding_gameplay(free_cam_btn);
+        let r_now = !(sprint_owns && sprint_btn == self.buttons.r)
+            && !fire_owns(self.buttons.r)
+            && self.holding_gameplay(self.buttons.r);
+        let l3_now = !(sprint_owns && sprint_btn == Button::LeftThumb)
+            && !(free_cam_owns && free_cam_btn == Button::LeftThumb)
+            && !fire_owns(Button::LeftThumb)
+            && self.holding_gameplay(Button::LeftThumb);
+        let y_now = !(sprint_owns && sprint_btn == self.buttons.y)
+            && !fire_owns(self.buttons.y)
+            && self.holding_gameplay(self.buttons.y);
         input.buttons.remove(PadState::R | PadState::Y);
         if r_now && !self.recenter_held {
             self.recenter_pending = true;
@@ -818,6 +1178,8 @@ impl Gamepads {
                 MOUSE_RETICLE_CENTER
             } else if self.recenter_held {
                 MOUSE_LOOK_HOLD
+            } else if free_cam_now {
+                MOUSE_LOOK_FREE
             } else {
                 MOUSE_LOOK
             };
@@ -862,11 +1224,17 @@ impl Gamepads {
     ) -> InputState {
         let dz = self.deadzone.max(0.05);
         let hid = self.active_hid_gamepad();
+        let xinput_slots = self.active_xinput_slots(hid.as_ref());
+        let xinput_active = xinput_slots.iter().any(Option::is_some);
         let mut best_l = (state.circle_x, state.circle_y);
         let mut best_l_mag = best_l.0.hypot(best_l.1).max(dz);
         let mut best_r = (state.c_stick_x, state.c_stick_y);
         let mut best_r_mag = best_r.0.hypot(best_r.1).max(dz);
-        if let Some(h) = &hid {
+        for (btns, lstick, rstick) in hid
+            .iter()
+            .map(|h| (h.buttons, h.left_stick, h.right_stick))
+            .chain(xinput_slots.iter().flatten().map(|s| (s.buttons, s.left_stick, s.right_stick)))
+        {
             for (button, bound) in self.buttons.map() {
                 if suppress_select_button && bound == Button::Select {
                     continue;
@@ -880,26 +1248,16 @@ impl Gamepads {
                 if self.suppress_until_released.contains(&bound) {
                     continue;
                 }
-                if h.buttons.contains(bound) {
+                if btns.contains(bound) {
                     state.buttons.set(button, true);
                 }
             }
-            let (lx, ly) = (h.left_stick.0.clamp(-1.0, 1.0), h.left_stick.1.clamp(-1.0, 1.0));
-            let l_mag = lx.hypot(ly);
-            if l_mag > best_l_mag {
-                best_l = (lx, ly);
-                best_l_mag = l_mag;
-            }
-            let (rx, ry) = (h.right_stick.0.clamp(-1.0, 1.0), h.right_stick.1.clamp(-1.0, 1.0));
-            let r_mag = rx.hypot(ry);
-            if r_mag > best_r_mag {
-                best_r = (rx, ry);
-                best_r_mag = r_mag;
-            }
+            fold_stick_max(&mut best_l, &mut best_l_mag, lstick);
+            fold_stick_max(&mut best_r, &mut best_r_mag, rstick);
         }
         if let Some(gilrs) = &self.gilrs {
             for (_, pad) in gilrs.gamepads() {
-                if !Self::is_usable_gilrs_pad(pad, hid.as_ref()) {
+                if !Self::is_usable_gilrs_pad(pad, hid.as_ref(), xinput_active) {
                     continue;
                 }
                 for (button, bound) in self.buttons.map() {
@@ -915,7 +1273,7 @@ impl Gamepads {
                     if self.suppress_until_released.contains(&bound) {
                         continue;
                     }
-                    if holding_on(pad, bound) {
+                    if holding_on(pad, bound) || self.gilrs_held.contains(bound) {
                         state.buttons.set(button, true);
                     }
                 }
@@ -933,24 +1291,8 @@ impl Gamepads {
                 }
                 // the left stick is the circle pad and the right one the
                 // C-stick, up positive as the console has it
-                let (x, y) = (
-                    pad.value(Axis::LeftStickX).clamp(-1.0, 1.0),
-                    pad.value(Axis::LeftStickY).clamp(-1.0, 1.0),
-                );
-                let l_mag = x.hypot(y);
-                if l_mag > best_l_mag {
-                    best_l = (x, y);
-                    best_l_mag = l_mag;
-                }
-                let (x, y) = (
-                    pad.value(Axis::RightStickX).clamp(-1.0, 1.0),
-                    pad.value(Axis::RightStickY).clamp(-1.0, 1.0),
-                );
-                let r_mag = x.hypot(y);
-                if r_mag > best_r_mag {
-                    best_r = (x, y);
-                    best_r_mag = r_mag;
-                }
+                fold_stick_max(&mut best_l, &mut best_l_mag, (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY)));
+                fold_stick_max(&mut best_r, &mut best_r_mag, (pad.value(Axis::RightStickX), pad.value(Axis::RightStickY)));
             }
         }
         state.circle_x = best_l.0;
@@ -1437,5 +1779,185 @@ mod tests {
             .expect("gyro land");
         assert!(g_air.dx > 0.0 && g_air.dy > 0.0, "gyro air={g_air:?}");
         assert!(g_land.dx < 0.0 && g_land.dy < 0.0, "gyro land={g_land:?}");
+    }
+
+    #[test]
+    fn decodes_xinput_buttons_triggers_and_sticks_with_zero_deadzone() {
+        let all_bits = decode_xinput_gamepad(RawXInputGamepad {
+            w_buttons: 0x0001
+                | 0x0002
+                | 0x0004
+                | 0x0008
+                | 0x0010
+                | 0x0020
+                | 0x0040
+                | 0x0080
+                | 0x0100
+                | 0x0200
+                | 0x0400
+                | 0x1000
+                | 0x2000
+                | 0x4000
+                | 0x8000,
+            b_left_trigger: XINPUT_TRIGGER_THRESHOLD - 1,
+            b_right_trigger: XINPUT_TRIGGER_THRESHOLD,
+            s_thumb_lx: i16::MIN,
+            s_thumb_ly: i16::MAX,
+            s_thumb_rx: 1638, // ~5% deflection: must NOT be swallowed by any built-in deadzone
+            s_thumb_ry: -1638,
+        });
+        for expected in [
+            Button::DPadUp,
+            Button::DPadDown,
+            Button::DPadLeft,
+            Button::DPadRight,
+            Button::Start,
+            Button::Select,
+            Button::LeftThumb,
+            Button::RightThumb,
+            Button::LeftTrigger,
+            Button::RightTrigger,
+            Button::Mode,
+            Button::South,
+            Button::East,
+            Button::West,
+            Button::North,
+            Button::RightTrigger2,
+        ] {
+            assert!(all_bits.buttons.contains(expected), "expected {expected:?} set");
+        }
+        assert!(!all_bits.buttons.contains(Button::LeftTrigger2), "101/255 < threshold 102");
+        assert!((all_bits.left_stick.0 - -1.0).abs() < 1e-6);
+        assert!((all_bits.left_stick.1 - 1.0).abs() < 1e-6);
+        assert!(all_bits.right_stick.0 > 0.049 && all_bits.right_stick.0 < 0.051);
+        assert!(all_bits.right_stick.1 < -0.049 && all_bits.right_stick.1 > -0.051);
+
+        let rest = decode_xinput_gamepad(RawXInputGamepad::default());
+        assert_eq!(rest.left_stick, (0.0, 0.0));
+        assert_eq!(rest.right_stick, (0.0, 0.0));
+        assert_eq!(rest.buttons, HidButtons::default());
+    }
+
+    #[test]
+    fn windows_xinput_fast_path_drives_aim_buttons_and_shadows_wgi_duplicates() {
+        let mut pads = Gamepads::new_deferred(PadButtons::default());
+        pads.use_xinput = true;
+
+        let decoded = decode_xinput_gamepad(RawXInputGamepad {
+            w_buttons: 0x0001 | 0x2000, // DPadUp + East (Xbox B -> default PadButtons::a)
+            b_left_trigger: 0,
+            b_right_trigger: XINPUT_TRIGGER_THRESHOLD,
+            s_thumb_lx: (0.85 * 32767.0) as i16,
+            s_thumb_ly: (0.25 * 32767.0) as i16,
+            s_thumb_rx: (-0.50 * 32768.0) as i16,
+            s_thumb_ry: (0.60 * 32767.0) as i16,
+        });
+        pads.xinput.slots[0] = Some(decoded);
+
+        let snap = pads.snapshot();
+        assert_eq!(snap.connected, vec!["Xbox Controller (XInput)"]);
+        assert_eq!(snap.detected_style, ButtonLabels::Xbox);
+        assert!((snap.left_stick.0 - 0.85).abs() < 1e-3);
+        assert!((snap.right_stick.0 - -0.50).abs() < 1e-3);
+
+        let pressed = pads.poll();
+        assert!(pressed.contains(&Button::DPadUp));
+        assert!(pressed.contains(&Button::East));
+        assert!(pressed.contains(&Button::RightTrigger2));
+        assert!(pads.is_active());
+        assert!(pads.poll().is_empty(), "held XInput buttons must not re-fire rising edges");
+
+        assert!(pads.holding(Button::RightTrigger2));
+        assert_eq!(pads.nav_directions(), (true, false, false, true)); // DPadUp + left stick right
+        assert!((pads.left_stick(0.10).0 - 0.85).abs() < 1e-3);
+        assert!((pads.right_stick(0.10).1 - 0.60).abs() < 1e-3);
+
+        let mut input = pads.apply_filtered(InputState::default(), false, false);
+        assert!(input.buttons.contains(PadState::ZR));
+        assert!(input.buttons.contains(PadState::A));
+        assert!((input.circle_x - 0.85).abs() < 1e-3);
+
+        let contrib = pads
+            .take_kiu_aim_contribution(kiu_common::GAME_ON_FOOT, PadAimSettings::default(), &mut input)
+            .expect("XInput fast-path should drive KIU battle aim");
+        assert!(input.buttons.contains(PadState::L), "ZR fires PadState::L in battle");
+        assert!(contrib.dx < 0.0, "right_stick.x < 0 aims left");
+        assert!(contrib.dy < 0.0, "right_stick.y > 0 pitches up (negative screen dy)");
+
+        // WGI nil-UUID Xbox gamepads and Steam Virtual Gamepad are shadowed when XInput is active,
+        // while non-XInput DirectInput devices (non-nil UUID + non-Xbox name) remain usable.
+        assert!(matches_xinput_shadow([0u8; 16], "Xbox Wireless Controller", true));
+        assert!(matches_xinput_shadow([1u8; 16], "Controller (Xbox One For Windows)", true));
+        assert!(matches_xinput_shadow([1u8; 16], "Steam Virtual Gamepad", true));
+        assert!(!matches_xinput_shadow([1u8; 16], "Mayflash GameCube Adapter", true));
+        assert!(!matches_xinput_shadow([0u8; 16], "Xbox Wireless Controller", false));
+
+        // Disconnecting XInput clears active flag cleanly.
+        pads.xinput.slots[0] = None;
+        let _ = pads.poll();
+        assert!(!pads.is_active());
+    }
+
+    #[test]
+    fn fire_binding_takes_priority_over_duplicate_camera_binding() {
+        // Simulate an older saved config where both Fire (L / ZR) and Z-Target (R) or
+        // Recenter Reticle (Y) ended up on RT / RB.
+        let buttons = PadButtons {
+            l: Button::RightTrigger,
+            r: Button::RightTrigger,
+            zr: Button::RightTrigger2,
+            y: Button::RightTrigger2,
+            ..PadButtons::default()
+        };
+        let mut pads = Gamepads::new_deferred(buttons);
+        pads.use_xinput = true;
+        pads.use_hid_gamepad = false;
+
+        let mut xbtns = HidButtons::default();
+        xbtns.set(Button::RightTrigger, true);
+        xbtns.set(Button::RightTrigger2, true);
+        pads.xinput.slots[0] = Some(XInputPadState {
+            buttons: xbtns,
+            left_stick: (0.0, 0.0),
+            right_stick: (0.0, 0.0),
+        });
+        let _ = pads.poll();
+
+        let mut input = pads.apply_filtered(InputState::default(), false, false);
+        let contrib = pads
+            .take_kiu_aim_contribution(kiu_common::GAME_ON_FOOT, PadAimSettings::default(), &mut input)
+            .expect("active gamepad in battle");
+        assert!(input.buttons.contains(PadState::L), "RT/RB fire must produce PadState::L");
+        assert_eq!(
+            contrib.mark, MOUSE_LOOK,
+            "duplicate R/Y camera bindings must yield to fire instead of triggering recenter"
+        );
+    }
+
+    #[test]
+    fn pad_optional_free_camera_binding_emits_mlkf_on_foot() {
+        let buttons = PadButtons {
+            free_camera: Button::RightThumb,
+            ..PadButtons::default()
+        };
+        let mut pads = Gamepads::new_deferred(buttons);
+        pads.use_xinput = true;
+        pads.use_hid_gamepad = false;
+
+        let mut xbtns = HidButtons::default();
+        xbtns.set(Button::RightThumb, true);
+        pads.xinput.slots[0] = Some(XInputPadState {
+            buttons: xbtns,
+            left_stick: (0.0, 0.0),
+            right_stick: (0.5, -0.25),
+        });
+        let _ = pads.poll();
+
+        let mut input = pads.apply_filtered(InputState::default(), false, false);
+        let contrib = pads
+            .take_kiu_aim_contribution(kiu_common::GAME_ON_FOOT, PadAimSettings::default(), &mut input)
+            .expect("active gamepad in battle");
+        assert_eq!(contrib.mark, MOUSE_LOOK_FREE);
+        assert!(contrib.dx > 0.0 && contrib.dy != 0.0);
     }
 }

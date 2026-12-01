@@ -214,17 +214,19 @@ impl Filter {
 #[serde(rename_all = "snake_case")]
 pub enum TopShape {
     Console,
+    Wide16x10,
     #[default]
     Wide16x9,
     Wide21x9,
 }
 
 impl TopShape {
-    pub const ALL: [TopShape; 3] = [TopShape::Console, TopShape::Wide16x9, TopShape::Wide21x9];
+    pub const ALL: [TopShape; 4] = [TopShape::Console, TopShape::Wide16x10, TopShape::Wide16x9, TopShape::Wide21x9];
 
     pub fn name(self) -> &'static str {
         match self {
             TopShape::Console => "5:3 (Original 3DS)",
+            TopShape::Wide16x10 => "16:10 (Steam Deck / Widescreen)",
             TopShape::Wide16x9 => "16:9 Widescreen",
             TopShape::Wide21x9 => "21:9 Ultrawide",
         }
@@ -234,6 +236,7 @@ impl TopShape {
     pub fn width(self) -> f32 {
         match self {
             TopShape::Console => 400.0,
+            TopShape::Wide16x10 => 240.0 * 16.0 / 10.0,
             TopShape::Wide16x9 => 240.0 * 16.0 / 9.0,
             TopShape::Wide21x9 => 560.0,
         }
@@ -432,11 +435,12 @@ impl MouseBind {
     }
 }
 
-/// A keyboard key or mouse button / scroll wheel binding.
+/// A keyboard key or mouse button / scroll wheel binding (or `Unbound`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyBind {
     Key(KeyCode),
     Mouse(MouseBind),
+    Unbound,
 }
 
 impl From<KeyCode> for KeyBind {
@@ -463,6 +467,7 @@ impl Serialize for KeyBind {
             KeyBind::Mouse(MouseBind::WheelUp) => serializer.serialize_str("MouseWheelUp"),
             KeyBind::Mouse(MouseBind::WheelDown) => serializer.serialize_str("MouseWheelDown"),
             KeyBind::Mouse(MouseBind::Other(n)) => serializer.serialize_str(&format!("MouseOther{n}")),
+            KeyBind::Unbound => serializer.serialize_str("Unbound"),
         }
     }
 }
@@ -478,6 +483,7 @@ impl<'de> Deserialize<'de> for KeyBind {
             "MouseForward" => Ok(KeyBind::Mouse(MouseBind::Forward)),
             "MouseWheelUp" => Ok(KeyBind::Mouse(MouseBind::WheelUp)),
             "MouseWheelDown" => Ok(KeyBind::Mouse(MouseBind::WheelDown)),
+            "Unbound" => Ok(KeyBind::Unbound),
             other => {
                 if let Some(rest) = other.strip_prefix("MouseOther") {
                     let n = rest.parse::<u16>().map_err(|_| {
@@ -522,6 +528,10 @@ pub struct Keys {
     pub toggle_bottom: KeyBind,
     /// Dedicated on-foot Sprint / Dodge binding when `sprint_mode` is Hold or Toggle (default Left Shift).
     pub sprint: KeyBind,
+    /// Hold to pan/tilt the on-foot camera freely without centering, swinging, or firing (default Right Click).
+    pub free_camera: KeyBind,
+    /// Dedicated behind-Pit camera level & center (default Middle Click).
+    pub center_camera: KeyBind,
 }
 
 impl Default for Keys {
@@ -534,7 +544,7 @@ impl Default for Keys {
             b: KeyBind::Key(KeyCode::Backspace),
             x: KeyBind::Key(KeyCode::KeyX),
             y: KeyBind::Key(KeyCode::KeyT),
-            l: KeyBind::Key(KeyCode::Space),
+            l: KeyBind::Mouse(MouseBind::Left),
             r: KeyBind::Key(KeyCode::KeyR),
             start: KeyBind::Key(KeyCode::KeyP),
             select: KeyBind::Key(KeyCode::KeyM),
@@ -546,7 +556,7 @@ impl Default for Keys {
             circle_down: KeyBind::Key(KeyCode::KeyS),
             circle_left: KeyBind::Key(KeyCode::KeyA),
             circle_right: KeyBind::Key(KeyCode::KeyD),
-            zl: KeyBind::Key(KeyCode::KeyN),
+            zl: KeyBind::Key(KeyCode::Space),
             zr: KeyBind::Key(KeyCode::KeyB),
             c_up: KeyBind::Key(KeyCode::Numpad8),
             c_down: KeyBind::Key(KeyCode::Numpad2),
@@ -554,14 +564,19 @@ impl Default for Keys {
             c_right: KeyBind::Key(KeyCode::Numpad6),
             toggle_bottom: KeyBind::Key(KeyCode::F2),
             sprint: KeyBind::Key(KeyCode::ShiftLeft),
+            free_camera: KeyBind::Mouse(MouseBind::Right),
+            center_camera: KeyBind::Mouse(MouseBind::Middle),
         }
     }
 }
 
 impl Keys {
-    /// whether any console action is bound to `bind` (a keyboard key or mouse button/wheel).
-    pub fn binds(&self, bind: impl Into<KeyBind>) -> bool {
+    /// whether any non-camera console action (buttons, sticks, sprint, toggle bottom) is bound to `bind`.
+    pub fn binds_non_camera(&self, bind: impl Into<KeyBind>) -> bool {
         let target = bind.into();
+        if target == KeyBind::Unbound {
+            return false;
+        }
         [
             self.a,
             self.b,
@@ -591,8 +606,17 @@ impl Keys {
         .contains(&target)
     }
 
+    /// whether any console or camera action is bound to `bind` (a keyboard key or mouse button/wheel).
+    pub fn binds(&self, bind: impl Into<KeyBind>) -> bool {
+        let target = bind.into();
+        if target == KeyBind::Unbound {
+            return false;
+        }
+        self.binds_non_camera(target) || self.free_camera == target || self.center_camera == target
+    }
+
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyBind); 24] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyBind); 26] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -618,20 +642,60 @@ impl Keys {
             ("C-stick right", &mut self.c_right),
             ("Toggle bottom screen", &mut self.toggle_bottom),
             ("Sprint / Dodge", &mut self.sprint),
+            ("Free camera pan", &mut self.free_camera),
+            ("Center camera", &mut self.center_camera),
         ]
     }
 
+    /// Whether keyboard/mouse binding `index` (matching [`Self::all_mut`]) is optional and can be cleared to `Unbound`.
+    pub const fn is_optional(index: usize) -> bool {
+        matches!(index, 16 | 17 | 23 | 24 | 25)
+    }
+
+    /// Rebinds action `index` (matching [`Self::all_mut`]) to `bind`, resolving duplicate bindings
+    /// cleanly so camera actions (`Free Camera Pan`, `Center Camera`) or fire/sprint never stay
+    /// double-bound on the same key or mouse button.
+    pub fn rebind(&mut self, index: usize, bind: KeyBind) {
+        let mut all = self.all_mut();
+        if index >= all.len() {
+            return;
+        }
+        let old = *all[index].1;
+        if old == bind {
+            return;
+        }
+        if bind != KeyBind::Unbound {
+            let mut old_placed = old == KeyBind::Unbound
+                || all.iter().enumerate().any(|(i, (_, b))| i != index && **b == old);
+            for (i, (_, bound)) in all.iter_mut().enumerate() {
+                if i == index || **bound != bind {
+                    continue;
+                }
+                if !Self::is_optional(i) && !old_placed {
+                    **bound = old;
+                    old_placed = true;
+                } else {
+                    **bound = KeyBind::Unbound;
+                }
+            }
+        }
+        *all[index].1 = bind;
+    }
+
     /// Action-first Kid Icarus movement & combat keyboard bindings `(index_in_all_mut, label)`.
-    pub const KIU_COMBAT_ACTIONS: [(usize, &'static str); 12] = [
+    pub const KIU_COMBAT_ACTIONS: [(usize, &'static str); 15] = [
         (12, "Move Forward (Circle Up)"),
         (13, "Move Backward (Circle Down)"),
         (14, "Move Left (Circle Left)"),
         (15, "Move Right (Circle Right)"),
         (23, "Sprint / Dodge"),
         (4, "Fire / Attack (L)"),
+        (16, "Fire / Attack Alt (ZL)"),
         (5, "Z-Target / Level Camera (R)"),
+        (24, "Free Camera Pan (Hold)"),
+        (25, "Center Camera"),
         (3, "Center Reticle (Y)"),
-        (8, "Change Camera View (D-Up)"),
+        (8, "Alt Fire / D-Pad Up (D-Up)"),
         (9, "Use Power (D-Down)"),
         (10, "Previous Power (D-Left)"),
         (11, "Next Power (D-Right)"),
@@ -647,9 +711,8 @@ impl Keys {
         (7, "Select"),
     ];
 
-    /// Extra 3DS buttons (ZL/ZR and New 3DS C-stick) kept in a secondary section.
-    pub const KIU_EXTRA_ACTIONS: [(usize, &'static str); 6] = [
-        (16, "Fire / Attack Alt (ZL)"),
+    /// Extra 3DS buttons (ZR and New 3DS C-stick) kept in a secondary section.
+    pub const KIU_EXTRA_ACTIONS: [(usize, &'static str); 5] = [
         (17, "Fire / Attack Alt (ZR)"),
         (18, "C-Stick Up"),
         (19, "C-Stick Down"),
@@ -713,6 +776,8 @@ pub struct PadButtons {
     pub zr: Button,
     /// Dedicated on-foot Sprint / Dodge button when `sprint_mode` is Hold or Toggle (default L3).
     pub sprint: Button,
+    /// Optional button held on foot to pan/tilt the camera freely without centering or moving the reticle (default Unbound).
+    pub free_camera: Button,
 }
 
 impl Default for PadButtons {
@@ -733,6 +798,7 @@ impl Default for PadButtons {
             zl: Button::LeftTrigger2,
             zr: Button::RightTrigger2,
             sprint: Button::LeftThumb,
+            free_camera: Button::Unknown,
         }
     }
 }
@@ -757,7 +823,7 @@ impl PadButtons {
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 15] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 16] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -774,16 +840,18 @@ impl PadButtons {
             ("ZL", &mut self.zl),
             ("ZR", &mut self.zr),
             ("Sprint / Dodge", &mut self.sprint),
+            ("Free camera pan", &mut self.free_camera),
         ]
     }
 
     /// Action-first Kid Icarus labels with `(index_in_all_mut, label, optional)` for the parchment UI.
-    pub const KIU_ACTIONS: [(usize, &'static str, bool); 15] = [
+    pub const KIU_ACTIONS: [(usize, &'static str, bool); 16] = [
         (14, "Sprint / Dodge", true),
         (4, "Fire / Attack (L)", false),
         (12, "Fire / Attack Alt (ZL)", true),
         (13, "Fire / Attack Alt (ZR)", true),
         (5, "Z-Target / Recenter (R)", false),
+        (15, "Free Camera Pan (Hold)", true),
         (0, "Confirm / Special (A)", false),
         (1, "Cancel / Dismount (B)", false),
         (2, "Menu / Dodge (X)", false),
@@ -791,7 +859,7 @@ impl PadButtons {
         (10, "Power Left (D-Left)", false),
         (11, "Power Right (D-Right)", false),
         (9, "Use Power (D-Down)", false),
-        (8, "Change Camera View (D-Up)", false),
+        (8, "Alt Fire / D-Pad Up (D-Up)", false),
         (6, "Pause (Start)", false),
         (7, "Select", false),
     ];
@@ -814,6 +882,39 @@ impl PadButtons {
             (PadState::ZL, self.zl),
             (PadState::ZR, self.zr),
         ]
+    }
+
+    /// Rebinds action `index` (matching [`Self::all_mut`]) to `button`, resolving any
+    /// duplicate binding so another action (such as `Z-Target / Recenter (R)` or
+    /// `Recenter Reticle (Y)`) never stays stuck on the newly assigned trigger or bumper.
+    pub fn rebind(&mut self, index: usize, button: Button) {
+        let mut all = self.all_mut();
+        if index >= all.len() {
+            return;
+        }
+        let old = *all[index].1;
+        if old == button {
+            return;
+        }
+        if button != Button::Unknown {
+            // Track whether we already gave `old` to a displaced non-optional binding so
+            // we never duplicate `old` across two slots either.
+            let mut old_placed = old == Button::Unknown
+                || all.iter().enumerate().any(|(i, (_, b))| i != index && **b == old);
+            for (i, (_, bound)) in all.iter_mut().enumerate() {
+                if i == index || **bound != button {
+                    continue;
+                }
+                let is_optional = matches!(i, 12 | 13 | 14 | 15);
+                if !is_optional && !old_placed {
+                    **bound = old;
+                    old_placed = true;
+                } else {
+                    **bound = Button::Unknown;
+                }
+            }
+        }
+        *all[index].1 = button;
     }
 }
 
@@ -868,6 +969,12 @@ pub struct Settings {
     /// how wide the top screen shows.
     #[serde(deserialize_with = "or_default")]
     pub top_shape: TopShape,
+    /// Battle HUD scale factor (`0.50..=1.50`).
+    #[serde(default = "default_unit_scale")]
+    pub hud_scale: f32,
+    /// Battle reticle scale factor (`0.50..=1.50`).
+    #[serde(default = "default_unit_scale")]
+    pub reticle_scale: f32,
     /// One-time migration flag so existing v0.2.x installs upgrade from 5:3 to 16:9 Widescreen
     /// default while preserving any subsequent manual choice of 5:3.
     #[serde(default)]
@@ -904,6 +1011,9 @@ pub struct Settings {
     pub invert_land_aim_x: bool,
     #[serde(default)]
     pub invert_land_aim_y: bool,
+    /// Expand ground-battle vertical look limits by +10 deg each way (`-25..+22` deg).
+    #[serde(default = "default_true")]
+    pub expand_land_pitch: bool,
     /// the game stops while another window has the focus.
     pub pause_unfocused: bool,
     /// mouse aim comes back as it was when the window gets the focus back.
@@ -993,6 +1103,8 @@ impl Default for Settings {
             filter: Filter::Smooth,
             integer_scale: false,
             top_shape: TopShape::Wide16x9,
+            hud_scale: 1.0,
+            reticle_scale: 1.0,
             widescreen_default_migrated: true,
             stereo: Stereo3d::Off,
             depth_3d: 50,
@@ -1009,6 +1121,7 @@ impl Default for Settings {
             invert_air_aim_y: false,
             invert_land_aim_x: false,
             invert_land_aim_y: false,
+            expand_land_pitch: true,
             pause_unfocused: true,
             recapture_mouse: true,
             discord_presence: false,
@@ -1047,6 +1160,14 @@ impl Default for Settings {
 /// a setting's value, or its default when the file holds one this build
 /// does not know, a newer Zakuro's say, so that one value does not lose all
 /// the others.
+fn default_unit_scale() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
 fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1293,10 +1414,15 @@ mod tests {
         assert_eq!(TopShape::default(), TopShape::Wide16x9);
         assert_eq!(Settings::default().top_shape, TopShape::Wide16x9);
         assert!(Settings::default().widescreen_default_migrated);
+        assert_eq!(Settings::default().hud_scale, 1.0);
+        assert_eq!(Settings::default().reticle_scale, 1.0);
+        assert!(Settings::default().expand_land_pitch);
         assert_eq!(TopShape::Console.name(), "5:3 (Original 3DS)");
+        assert_eq!(TopShape::Wide16x10.name(), "16:10 (Steam Deck / Widescreen)");
         assert_eq!(TopShape::Wide16x9.name(), "16:9 Widescreen");
         assert_eq!(TopShape::Wide21x9.name(), "21:9 Ultrawide");
         assert!((TopShape::Console.width() - 400.0).abs() < 1e-4);
+        assert!((TopShape::Wide16x10.width() - (240.0 * 16.0 / 10.0)).abs() < 1e-4);
         assert!((TopShape::Wide16x9.width() - (240.0 * 16.0 / 9.0)).abs() < 1e-4);
         assert!((TopShape::Wide21x9.width() - 560.0).abs() < 1e-4);
 
@@ -1304,15 +1430,27 @@ mod tests {
         let legacy = Settings::from_toml_str("top_shape = \"console\"\n").unwrap();
         assert_eq!(legacy.top_shape, TopShape::Wide16x9);
         assert!(legacy.widescreen_default_migrated);
+        assert_eq!(legacy.hud_scale, 1.0);
+        assert_eq!(legacy.reticle_scale, 1.0);
+        assert!(legacy.expand_land_pitch);
 
-        // Explicit choice of 5:3 (or 16:9 / 21:9) after migration roundtrips and stays preserved.
+        // Explicit choice of 5:3 / 16:10 / 16:9 / 21:9 after migration roundtrips and stays preserved.
         for shape in TopShape::ALL {
             let mut s = Settings::default();
             s.top_shape = shape;
+            s.hud_scale = 0.85;
+            s.reticle_scale = 1.25;
+            s.expand_land_pitch = false;
             let text = toml::to_string_pretty(&s).unwrap();
             let loaded = Settings::from_toml_str(&text).unwrap();
             assert_eq!(loaded.top_shape, shape);
+            assert!((loaded.hud_scale - 0.85).abs() < 1e-6);
+            assert!((loaded.reticle_scale - 1.25).abs() < 1e-6);
+            assert!(!loaded.expand_land_pitch);
         }
+        // RecompLauncher TOML literal `top_shape = "wide16x10"` parses directly to Wide16x10.
+        let deck = Settings::from_toml_str("top_shape = \"wide16x10\"\n").unwrap();
+        assert_eq!(deck.top_shape, TopShape::Wide16x10);
     }
 
     #[test]
@@ -1441,5 +1579,57 @@ toggle_bottom = "F2"
         assert!(!loaded.invert_air_aim_x && loaded.invert_land_aim_x);
         assert!(loaded.pad_invert_air_y && !loaded.pad_invert_land_y);
         assert!(!loaded.pad_invert_air_x && loaded.pad_invert_land_x);
+    }
+
+    #[test]
+    fn pad_rebind_swaps_non_optional_and_clears_optional_duplicates() {
+        // Default: L = LB (LeftTrigger), R = RB (RightTrigger), ZL = LT, ZR = RT.
+        let mut pad = PadButtons::default();
+        // Rebinding Fire (L, index 4) to RB swaps Z-Target (R, index 5) to LB so RB no longer sticks to camera recenter.
+        pad.rebind(4, Button::RightTrigger);
+        assert_eq!(pad.l, Button::RightTrigger);
+        assert_eq!(pad.r, Button::LeftTrigger);
+
+        // Rebinding Fire (L, index 4) to RT clears optional Fire Alt (ZR, index 13) instead of leaving duplicates.
+        pad.rebind(4, Button::RightTrigger2);
+        assert_eq!(pad.l, Button::RightTrigger2);
+        assert_eq!(pad.zr, Button::Unknown);
+
+        // Rebinding unbound Fire Alt (ZR, index 13) onto R's current button clears R so R never sticks to that trigger.
+        pad.rebind(13, Button::LeftTrigger);
+        assert_eq!(pad.zr, Button::LeftTrigger);
+        assert_eq!(pad.r, Button::Unknown);
+
+        // Optional Free Camera Pan defaults to unbound and can be bound/cleared cleanly.
+        assert_eq!(pad.free_camera, Button::Unknown);
+        pad.rebind(15, Button::RightThumb);
+        assert_eq!(pad.free_camera, Button::RightThumb);
+        pad.rebind(15, Button::Unknown);
+        assert_eq!(pad.free_camera, Button::Unknown);
+    }
+
+    #[test]
+    fn keys_camera_binds_rebind_and_unbound_roundtrip() {
+        let mut keys = Keys::default();
+        assert_eq!(keys.free_camera, KeyBind::Mouse(MouseBind::Right));
+        assert_eq!(keys.center_camera, KeyBind::Mouse(MouseBind::Middle));
+        assert!(keys.binds(MouseBind::Right));
+        assert!(!keys.binds_non_camera(MouseBind::Right));
+        assert!(!keys.binds(KeyBind::Unbound));
+
+        // Binding Fire (L, index 4) to Right Click clears optional Free Camera Pan (index 24).
+        keys.rebind(4, KeyBind::Mouse(MouseBind::Right));
+        assert_eq!(keys.l, KeyBind::Mouse(MouseBind::Right));
+        assert_eq!(keys.free_camera, KeyBind::Unbound);
+
+        // Rebinding Free Camera Pan to Left Alt works and roundtrips through TOML with Unbound center_camera.
+        keys.rebind(24, KeyBind::Key(KeyCode::AltLeft));
+        keys.rebind(25, KeyBind::Unbound);
+        let mut s = Settings::default();
+        s.keys = keys.clone();
+        let saved = toml::to_string_pretty(&s).unwrap();
+        let loaded = Settings::from_toml_str(&saved).unwrap();
+        assert_eq!(loaded.keys.free_camera, KeyBind::Key(KeyCode::AltLeft));
+        assert_eq!(loaded.keys.center_camera, KeyBind::Unbound);
     }
 }
