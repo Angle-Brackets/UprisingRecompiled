@@ -19,6 +19,7 @@
   "start": {
     "program": [
       "uprising-recompiled.exe",
+      "uprising-recompiled-windows-x64.exe",
       "uprising-recompiled",
       "Kid Icarus Uprising Recompiled.app/Contents/MacOS/uprising-recompiled"
     ],

@@ -1385,6 +1385,14 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, gyro_enable
         let mut subcmd_counter = 0u8;
         let mut prev_gyro_enabled = gyro_enabled.load(Ordering::Relaxed);
         init_device(kind, &dev, is_bluetooth, prev_gyro_enabled, &mut subcmd_counter);
+        // Drain any reports queued in the OS HID ring buffer during init sleeps so
+        // sticks and gyro begin with live zero-backlog packets.
+        for _ in 0..64 {
+            match dev.read_timeout(&mut buf, 0) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
         if let Ok(mut s) = shared.lock() {
             s.device_name = Some(name.clone());
             s.recalibrate = false;
@@ -1472,109 +1480,155 @@ fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, gyro_enable
                         break;
                     }
                 }
-                Ok(n) => {
+                Ok(first_n) => {
                     empty_reads = 0;
-                    let now = Instant::now();
+                    let mut latest_pad: Option<(HidButtons, (f32, f32), (f32, f32))> = None;
+                    let mut batch_dyaw = 0.0f32;
+                    let mut batch_dpitch = 0.0f32;
+                    let mut disconnect_err = None;
 
-                    let parsed_pad = parse_gamepad_report(kind, &buf[..n], is_bluetooth, &mut switch_calib);
-                    let parsed_gyro = parse_report_dps(kind, &buf[..n], is_bluetooth);
-                    let parsed_ir = if kind == GyroKind::Wiimote {
-                        parse_wiimote_ir_report(&buf[..n]).and_then(|dots| wiimote_ir.update(&dots))
-                    } else {
-                        None
-                    };
-                    if parsed_ir.is_some() {
-                        last_wiimote_ir_visible = Some(now);
-                    }
-
-                    if parsed_pad.is_some() || parsed_gyro.is_some() || parsed_ir.is_some() {
-                        let ir_active = last_wiimote_ir_visible
-                            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(120));
-                        let gyro_integration = parsed_gyro.map(|(raw_yaw_dps, raw_pitch_dps)| {
-                            zero_imu_reads = 0;
-                            wake_attempts = 0;
-                            bt_basic_reads = 0;
-                            bt_retry_attempts = 0;
-                            let dt = last_gyro_sample
-                                .map(|prev| now.saturating_duration_since(prev).as_secs_f32().clamp(0.0005, 0.05))
-                                .unwrap_or(1.0 / 60.0);
-                            last_gyro_sample = Some(now);
-                            let (yaw_tps, pitch_tps) = filter.filter_turns_per_sec(raw_yaw_dps, raw_pitch_dps, dt);
-                            (yaw_tps * dt, pitch_tps * dt)
-                        });
-                        if let Ok(mut s) = shared.lock() {
-                            if let Some((buttons, left_stick, right_stick)) = parsed_pad {
-                                simple_hid_reads = 0;
-                                s.gamepad = Some(HidGamepadState {
-                                    vid,
-                                    pid,
-                                    name: name.clone(),
-                                    buttons,
-                                    left_stick,
-                                    right_stick,
-                                });
+                    for pkt_idx in 0..64 {
+                        let n = if pkt_idx == 0 {
+                            first_n
+                        } else {
+                            // Drain any queued HID reports non-blockingly so Windows' 32-report
+                            // kernel FIFO never delays stick or gyro updates behind stale packets.
+                            match dev.read_timeout(&mut buf, 0) {
+                                Ok(0) => break,
+                                Ok(n) => n,
+                                Err(err) => {
+                                    disconnect_err = Some(err);
+                                    break;
+                                }
                             }
+                        };
+                        let now = Instant::now();
+                        let pkt = &buf[..n];
+
+                        let parsed_pad = parse_gamepad_report(kind, pkt, is_bluetooth, &mut switch_calib);
+                        let parsed_gyro = parse_report_dps(kind, pkt, is_bluetooth);
+                        let parsed_ir = if kind == GyroKind::Wiimote {
+                            parse_wiimote_ir_report(pkt).and_then(|dots| wiimote_ir.update(&dots))
+                        } else {
+                            None
+                        };
+                        if parsed_ir.is_some() {
+                            last_wiimote_ir_visible = Some(now);
+                        }
+
+                        if let Some(pad_state) = parsed_pad {
+                            simple_hid_reads = 0;
+                            latest_pad = Some(pad_state);
+                        }
+                        if parsed_gyro.is_some() || parsed_ir.is_some() {
+                            let ir_active = last_wiimote_ir_visible
+                                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(120));
+                            let gyro_integration = parsed_gyro.map(|(raw_yaw_dps, raw_pitch_dps)| {
+                                zero_imu_reads = 0;
+                                wake_attempts = 0;
+                                bt_basic_reads = 0;
+                                bt_retry_attempts = 0;
+                                let dt = last_gyro_sample
+                                    .map(|prev| now.saturating_duration_since(prev).as_secs_f32().clamp(0.0005, 0.05))
+                                    .unwrap_or(1.0 / 60.0);
+                                last_gyro_sample = Some(now);
+                                let (yaw_tps, pitch_tps) = filter.filter_turns_per_sec(raw_yaw_dps, raw_pitch_dps, dt);
+                                (yaw_tps * dt, pitch_tps * dt)
+                            });
                             if let Some((dyaw, dpitch)) = parsed_ir {
-                                s.yaw_turns = (s.yaw_turns + dyaw).clamp(-1.0, 1.0);
-                                s.pitch_turns = (s.pitch_turns + dpitch).clamp(-1.0, 1.0);
+                                batch_dyaw = (batch_dyaw + dyaw).clamp(-1.0, 1.0);
+                                batch_dpitch = (batch_dpitch + dpitch).clamp(-1.0, 1.0);
                             } else if !ir_active {
                                 if let Some((dyaw, dpitch)) = gyro_integration {
-                                    s.yaw_turns = (s.yaw_turns + dyaw).clamp(-1.0, 1.0);
-                                    s.pitch_turns = (s.pitch_turns + dpitch).clamp(-1.0, 1.0);
+                                    batch_dyaw = (batch_dyaw + dyaw).clamp(-1.0, 1.0);
+                                    batch_dpitch = (batch_dpitch + dpitch).clamp(-1.0, 1.0);
+                                }
+                            }
+                        }
+
+                        // Rate-limited, capped IMU wake-up with exponential backoff (never spams HID writes).
+                        if parsed_gyro.is_none() && want_gyro && wake_attempts < 5 {
+                            let threshold = 15u32.saturating_mul(3u32.saturating_pow(wake_attempts));
+                            if kind.is_switch_family() && n >= 49 && pkt[0] == 0x30 {
+                                zero_imu_reads = zero_imu_reads.saturating_add(1);
+                                if zero_imu_reads >= threshold {
+                                    zero_imu_reads = 0;
+                                    wake_attempts += 1;
+                                    send_switch_pro_subcmd(&dev, &mut subcmd_counter, 0x40, 0x01);
+                                }
+                            } else if kind == GyroKind::SteamDeck
+                                && ((n >= 36 && pkt[0] == 0x01 && pkt[2] == 0x09)
+                                    || (n >= 37 && pkt[0] == 0x00 && pkt[1] == 0x01 && pkt[3] == 0x09))
+                            {
+                                zero_imu_reads = zero_imu_reads.saturating_add(1);
+                                if zero_imu_reads >= threshold {
+                                    zero_imu_reads = 0;
+                                    wake_attempts += 1;
+                                    send_steam_deck_enable_imu(&dev);
+                                }
+                            }
+                        }
+
+                        // Rate-limited Bluetooth Sony full-report retry if BT stays in basic 0x01 mode.
+                        if parsed_gyro.is_none()
+                            && is_bluetooth
+                            && matches!(kind, GyroKind::DualSense | GyroKind::DualShock4)
+                            && n > 0
+                            && pkt[0] == 0x01
+                            && bt_retry_attempts < 4
+                        {
+                            bt_basic_reads = bt_basic_reads.saturating_add(1);
+                            let threshold = 20u32.saturating_mul(2u32.saturating_pow(bt_retry_attempts));
+                            if bt_basic_reads >= threshold {
+                                bt_basic_reads = 0;
+                                bt_retry_attempts += 1;
+                                request_sony_calibration_feature(kind, &dev, true);
+                            }
+                        } else if kind.is_switch_family() && n > 0 && pkt[0] == 0x3F {
+                            // Switch Pro / Joy-Con / 8BitDo Switch controller still in Simple HID mode (e.g. Bluetooth);
+                            // re-request 0x30 full report mode + IMU enable so buttons, sticks & gyro stream cleanly.
+                            simple_hid_reads = simple_hid_reads.saturating_add(1);
+                            if simple_hid_reads >= 5 {
+                                simple_hid_reads = 0;
+                                send_switch_pro_subcmd(&dev, &mut subcmd_counter, 0x03, 0x30);
+                                if want_gyro {
+                                    send_switch_pro_subcmd(&dev, &mut subcmd_counter, 0x40, 0x01);
                                 }
                             }
                         }
                     }
 
-                    // Rate-limited, capped IMU wake-up with exponential backoff (never spams HID writes).
-                    if parsed_gyro.is_none() && want_gyro && wake_attempts < 5 {
-                        let threshold = 15u32.saturating_mul(3u32.saturating_pow(wake_attempts));
-                        if kind.is_switch_family() && n >= 49 && buf[0] == 0x30 {
-                            zero_imu_reads = zero_imu_reads.saturating_add(1);
-                            if zero_imu_reads >= threshold {
-                                zero_imu_reads = 0;
-                                wake_attempts += 1;
-                                send_switch_pro_subcmd(&dev, &mut subcmd_counter, 0x40, 0x01);
+                    if latest_pad.is_some() || batch_dyaw != 0.0 || batch_dpitch != 0.0 {
+                        if let Ok(mut s) = shared.lock() {
+                            if let Some((buttons, left_stick, right_stick)) = latest_pad {
+                                match s.gamepad.as_mut() {
+                                    Some(existing) if existing.vid == vid && existing.pid == pid => {
+                                        existing.buttons = buttons;
+                                        existing.left_stick = left_stick;
+                                        existing.right_stick = right_stick;
+                                    }
+                                    _ => {
+                                        s.gamepad = Some(HidGamepadState {
+                                            vid,
+                                            pid,
+                                            name: name.clone(),
+                                            buttons,
+                                            left_stick,
+                                            right_stick,
+                                        });
+                                    }
+                                }
                             }
-                        } else if kind == GyroKind::SteamDeck
-                            && ((n >= 36 && buf[0] == 0x01 && buf[2] == 0x09)
-                                || (n >= 37 && buf[0] == 0x00 && buf[1] == 0x01 && buf[3] == 0x09))
-                        {
-                            zero_imu_reads = zero_imu_reads.saturating_add(1);
-                            if zero_imu_reads >= threshold {
-                                zero_imu_reads = 0;
-                                wake_attempts += 1;
-                                send_steam_deck_enable_imu(&dev);
+                            if batch_dyaw != 0.0 || batch_dpitch != 0.0 {
+                                s.yaw_turns = (s.yaw_turns + batch_dyaw).clamp(-1.0, 1.0);
+                                s.pitch_turns = (s.pitch_turns + batch_dpitch).clamp(-1.0, 1.0);
                             }
                         }
                     }
 
-                    // Rate-limited Bluetooth Sony full-report retry if BT stays in basic 0x01 mode.
-                    if parsed_gyro.is_none()
-                        && is_bluetooth
-                        && matches!(kind, GyroKind::DualSense | GyroKind::DualShock4)
-                        && n > 0
-                        && buf[0] == 0x01
-                        && bt_retry_attempts < 4
-                    {
-                        bt_basic_reads = bt_basic_reads.saturating_add(1);
-                        let threshold = 20u32.saturating_mul(2u32.saturating_pow(bt_retry_attempts));
-                        if bt_basic_reads >= threshold {
-                            bt_basic_reads = 0;
-                            bt_retry_attempts += 1;
-                            request_sony_calibration_feature(kind, &dev, true);
-                        }
-                    } else if kind.is_switch_family() && n > 0 && buf[0] == 0x3F {
-                        // Switch Pro / Joy-Con / 8BitDo Switch controller still in Simple HID mode (e.g. Bluetooth);
-                        // re-request 0x30 full report mode + IMU enable so buttons, sticks & gyro stream cleanly.
-                        simple_hid_reads = simple_hid_reads.saturating_add(1);
-                        if simple_hid_reads >= 5 {
-                            simple_hid_reads = 0;
-                            send_switch_pro_subcmd(&dev, &mut subcmd_counter, 0x03, 0x30);
-                            if want_gyro {
-                                send_switch_pro_subcmd(&dev, &mut subcmd_counter, 0x40, 0x01);
-                            }
-                        }
+                    if let Some(err) = disconnect_err {
+                        log::info!("gyro: {name} disconnected ({err})");
+                        break;
                     }
                 }
                 Err(err) => {
