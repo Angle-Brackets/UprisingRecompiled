@@ -191,6 +191,8 @@ pub struct Keyboard {
     center_pending: bool,
     reticle_center_held: bool,
     reticle_center_pending: bool,
+    /// holds pure free camera pan/tilt on foot (`RMB` hold -> `MLKF`) without recentering or firing.
+    free_camera_held: bool,
 }
 
 /// frames a wheel notch holds its button, enough for a game to see it.
@@ -235,6 +237,8 @@ pub const MOUSE_LOOK_HOLD: u32 = u32::from_le_bytes(*b"MLKH");
 pub const MOUSE_LOOK_CENTER: u32 = u32::from_le_bytes(*b"MLKC");
 /// Reticle-only center on foot (`T` / 3DS `Y`).
 pub const MOUSE_RETICLE_CENTER: u32 = u32::from_le_bytes(*b"MLRC");
+/// Pure free camera pan/tilt on foot (`RMB` hold): moves camera yaw + pitch directly with no snap or recenter.
+pub const MOUSE_LOOK_FREE: u32 = u32::from_le_bytes(*b"MLKF");
 /// the same while flying with a game override that moves the reticle, "MAM1".
 pub const MOUSE_AIM: u32 = u32::from_le_bytes(*b"MAM1");
 /// Reticle recenter while flying ("MAMR").
@@ -255,7 +259,12 @@ pub fn same_aim_family(a: u32, b: u32) -> bool {
     let is_land = |m: u32| {
         matches!(
             m,
-            MOUSE_LOOK | MOUSE_LOOK_RECENTER | MOUSE_LOOK_HOLD | MOUSE_LOOK_CENTER | MOUSE_RETICLE_CENTER
+            MOUSE_LOOK
+                | MOUSE_LOOK_RECENTER
+                | MOUSE_LOOK_HOLD
+                | MOUSE_LOOK_CENTER
+                | MOUSE_RETICLE_CENTER
+                | MOUSE_LOOK_FREE
         )
     };
     (is_air(a) && is_air(b)) || (is_land(a) && is_land(b))
@@ -267,7 +276,7 @@ pub fn aim_mark_priority(mark: u32) -> u8 {
         MOUSE_LOOK_RECENTER | MOUSE_AIM_RECENTER => 4,
         MOUSE_LOOK_CENTER => 3,
         MOUSE_RETICLE_CENTER => 2,
-        MOUSE_LOOK_HOLD => 1,
+        MOUSE_LOOK_HOLD | MOUSE_LOOK_FREE => 1,
         MOUSE_LOOK | MOUSE_AIM => 0,
         _ => 0,
     }
@@ -322,7 +331,7 @@ pub fn write_aim_mailbox(
     let write_mark = if matches!(
         mailbox[0],
         MOUSE_LOOK_RECENTER | MOUSE_LOOK_CENTER | MOUSE_RETICLE_CENTER | MOUSE_AIM_RECENTER
-    ) && matches!(mark, MOUSE_LOOK | MOUSE_LOOK_HOLD | MOUSE_AIM)
+    ) && matches!(mark, MOUSE_LOOK | MOUSE_LOOK_HOLD | MOUSE_LOOK_FREE | MOUSE_AIM)
     {
         mailbox[0]
     } else {
@@ -424,6 +433,7 @@ impl Keyboard {
         self.center_pending = false;
         self.reticle_center_held = false;
         self.reticle_center_pending = false;
+        self.free_camera_held = false;
     }
 
     /// turns mouse aim on in a mode, the stylus down in the middle, or off.
@@ -442,6 +452,7 @@ impl Keyboard {
             self.center_pending = false;
             self.reticle_center_held = false;
             self.reticle_center_pending = false;
+            self.free_camera_held = false;
         }
     }
 
@@ -511,6 +522,8 @@ impl Keyboard {
                     MOUSE_RETICLE_CENTER
                 } else if self.recenter_held {
                     MOUSE_LOOK_HOLD
+                } else if self.free_camera_held {
+                    MOUSE_LOOK_FREE
                 } else {
                     MOUSE_LOOK
                 }
@@ -638,6 +651,12 @@ impl Keyboard {
             self.center_pending = true;
         }
         self.center_held = on;
+    }
+
+    /// holds pure free camera pan/tilt on foot (`MLKF`) without centering, swinging behind Pit,
+    /// Z-targeting, or firing.
+    pub fn free_camera(&mut self, pressed: bool) {
+        self.free_camera_held = pressed && self.aiming();
     }
 
     /// a wheel notch while aiming, pressing a button for a few frames.
@@ -1415,28 +1434,29 @@ mod tests {
     }
 
     #[test]
-    fn right_click_default_drives_z_target_and_recenter_camera() {
+    fn right_click_default_drives_free_camera_pan_without_centering_or_firing() {
         let mut kb = Keyboard::new(Keys::default());
         kb.set_aim(Some(AimMode::Land));
 
-        // Pressing Right Click (wired to mouse_button(PadState::R, true)) triggers MLKR -> MLKH -> MLK1
-        // without firing (PadState::L / PadState::UP).
-        kb.mouse_button(PadState::R, true);
-        assert!(!kb.state().buttons.intersects(PadState::L | PadState::UP));
-        let first = kb.take_aim_contribution(false).unwrap();
-        assert_eq!(first.mark, MOUSE_LOOK_RECENTER);
+        // Holding Right Click (`free_camera(true)`) emits MLKF directly without centering,
+        // swinging behind Pit, Z-targeting, or firing.
+        kb.free_camera(true);
+        assert!(!kb.state().buttons.intersects(PadState::L | PadState::R | PadState::UP));
+        kb.aim_by(8.0, -4.0);
         let held = kb.take_aim_contribution(false).unwrap();
-        assert_eq!(held.mark, MOUSE_LOOK_HOLD);
+        assert_eq!(held.mark, MOUSE_LOOK_FREE);
+        assert!(held.dx > 0.0 && held.dy < 0.0);
 
-        kb.mouse_button(PadState::R, false);
+        // Releasing returns cleanly to normal MOUSE_LOOK.
+        kb.free_camera(false);
         let released = kb.take_aim_contribution(false).unwrap();
         assert_eq!(released.mark, MOUSE_LOOK);
 
-        // In Air Battle, pressing Right Click recenters the reticle cleanly via MAMR.
+        // In Air Battle, holding Right Click leaves normal MOUSE_AIM untouched (no recenter/fire).
         kb.game_mode(GAME_FLYING);
         kb.set_aim(Some(AimMode::Air));
-        kb.mouse_button(PadState::R, true);
+        kb.free_camera(true);
         let air = kb.take_aim_contribution(false).unwrap();
-        assert_eq!(air.mark, MOUSE_AIM_RECENTER);
+        assert_eq!(air.mark, MOUSE_AIM);
     }
 }

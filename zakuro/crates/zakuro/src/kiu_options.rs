@@ -471,7 +471,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             ui.label(RichText::new("Mouse & Fixed Shortcuts").strong().color(INK));
             ui.add_space(2.0);
             ui.label(
-                RichText::new("Mouse Move = Aim / Turn · Left Click = Fire · Right Click = Z-Target / Lock Camera · Middle Click = Center Camera · Scroll = Cycle Powers (rebind any action below to override)")
+                RichText::new("Mouse Move = Aim / Turn · Left Click = Fire · Hold Right Click = Free Camera Pan · Middle Click = Center Camera · Scroll = Cycle Powers (rebind any action below to override)")
                     .small()
                     .color(MUTED_INK),
             );
@@ -561,7 +561,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                         ui.label(action_name);
                         let active = menus.rebinding == Some(idx);
                         let text = if active {
-                            "Press key / Click LMB".to_owned()
+                            "Press any key / button...".to_owned()
                         } else {
                             bind_name(*all[idx].1)
                         };
@@ -622,7 +622,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
     }
     ui.add_space(4.0);
     ui.label(
-        RichText::new("Press Esc to cancel. Press any key, mouse button (click again for Left Click, or Right/Middle/Mouse 4/5), or scroll wheel to bind.")
+        RichText::new("Press Esc to cancel. Press any key, mouse button (LMB, RMB, Middle, Mouse 4/5+), or scroll wheel to bind.")
             .small()
             .color(MUTED_INK),
     );

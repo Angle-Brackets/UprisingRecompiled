@@ -1767,7 +1767,8 @@ fn controls_sections(k: &Keys) -> Vec<(&'static str, Vec<ControlRow>)> {
         ("MOVE", vec![
             row(vec![n(k.circle_up), n(k.circle_left), n(k.circle_down), n(k.circle_right)], "Move, twice to dash"),
             row(vec![text("Shift")], "Walk"),
-            row(vec![text("Right click"), n(k.r)], "Z-target / level camera"),
+            row(vec![n(k.r)], "Z-target / level camera"),
+            row(vec![text("Right click")], "Hold: free camera pan"),
             row(vec![text("Middle click")], "Center camera behind Pit"),
         ]),
         ("ATTACK", {

@@ -141,6 +141,7 @@ const MOUSE_LOOK_RECENTER: u32 = 0x524B_4C4D; // "MLKR" (R: Quick Turn / Z-targe
 const MOUSE_LOOK_HOLD: u32 = 0x484B_4C4D; // "MLKH" (R held: keep tracking locked target)
 const MOUSE_LOOK_CENTER: u32 = 0x434B_4C4D; // "MLKC" (L3: dedicated camera + reticle center behind Pit)
 const MOUSE_RETICLE_CENTER: u32 = 0x4352_4C4D; // "MLRC" (Y: center on-foot reticle only, keep camera angle)
+const MOUSE_LOOK_FREE: u32 = 0x464B_4C4D; // "MLKF" (RMB hold: direct free camera pan/tilt, no snap/recenter)
 
 const YAW_PER_PIXEL: f32 = -0.00408;
 const PITCH_PER_PIXEL: f32 = 0.00442;
@@ -311,7 +312,7 @@ def_override!(fn override_006d269c(aot_ctx: *mut AotExecContext, orig_body: *con
         let mut preserve_pos: Option<(u32, u32)> = None;
         if valid_heap_ptr(reticle) && mem_read8(ctx, reticle + 0xD5) == 0 {
             let mark = mem_read32(ctx, MAILBOX);
-            if mark == MOUSE_AIM || mark == MOUSE_AIM_RECENTER || mark == MOUSE_LOOK {
+            if mark == MOUSE_AIM || mark == MOUSE_AIM_RECENTER || mark == MOUSE_LOOK || mark == MOUSE_LOOK_FREE {
                 // Unconditionally suppress KIU's 0.5s idle auto-centering (`f_006D1FF0`
                 // Mode 1) every tick—in both Air Battles and Land Battles—so KIU's
                 // auto-center spring never fights the player's gyro or pulls the
@@ -403,6 +404,11 @@ def_override!(fn override_006d2abc(aot_ctx: *mut AotExecContext, orig_body: *con
         mem_write32(ctx, reticle + 0x84, flags84 | 2);
 
         let mark = mem_read32(ctx, MAILBOX);
+        // Free camera pan/tilt (`RMB` hold on foot): keep the reticle right where it is and
+        // pass mouse deltas straight through to `override_007462a4` without recentering.
+        if mark == MOUSE_LOOK_FREE {
+            return;
+        }
         // During active Z-target (`R` press/hold), behind-Pit center (`L3`), or
         // reticle-only center (`Y`):
         // - Snap the on-foot reticle cleanly back to KIU's exact neutral crosshair center
@@ -1043,6 +1049,24 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
         if mark == MOUSE_RETICLE_CENTER {
             // `Y` centers only the on-foot reticle (`override_006d2abc`); leave camera untouched.
             *zstate(&mut ec.plugin_state) = ZTargetState::default();
+        } else if mark == MOUSE_LOOK_FREE {
+            // `RMB` hold: pure direct camera pan/tilt (yaw + pitch) without centering,
+            // swinging behind Pit, Z-targeting, or firing.
+            *zstate(&mut ec.plugin_state) = ZTargetState::default();
+            let mut across = f32::from_bits(mem_read32(&mut ec.ctx, MAILBOX + 4));
+            let mut down = f32::from_bits(mem_read32(&mut ec.ctx, MAILBOX + 8));
+            mem_write32(&mut ec.ctx, MAILBOX + 4, 0);
+            mem_write32(&mut ec.ctx, MAILBOX + 8, 0);
+            if !across.is_finite() {
+                across = 0.0;
+            }
+            if !down.is_finite() {
+                down = 0.0;
+            }
+            let s0 = vfp_s(&ec.ctx, 0);
+            let s1 = vfp_s(&ec.ctx, 1);
+            vfp_set_s(&mut ec.ctx, 0, s0 + across * YAW_PER_PIXEL);
+            vfp_set_s(&mut ec.ctx, 1, s1 + down * PITCH_PER_PIXEL);
         } else if mark == MOUSE_LOOK
             || mark == MOUSE_LOOK_RECENTER
             || mark == MOUSE_LOOK_HOLD
