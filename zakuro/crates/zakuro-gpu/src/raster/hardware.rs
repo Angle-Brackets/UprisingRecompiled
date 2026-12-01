@@ -178,11 +178,13 @@ enum ReplayOp {
         memory_image: Option<vk::Image>,
     },
     /// draw into twinned color/depth surfaces, optionally interpolating the vertex
-    /// shader float uniforms at `t` from `base_shading` + `delta`.
+    /// shader float uniforms at `t` from `base_shading` + `delta`, or lerping
+    /// CPU-placed vertices (`placed_lerp`, e.g. 16:9 unstretched reticle/HUD).
     Draw {
         recorded: Recorded,
         delta: Option<crate::interpolation::UniformDelta>,
         base_shading: Vec<u32>,
+        placed_lerp: Option<(Vec<[f32; 24]>, Vec<[f32; 24]>)>,
     },
     /// transfer from source twin -> target twin and optionally rotate upright.
     DisplayTransfer {
@@ -2484,6 +2486,9 @@ pub struct Hardware {
     replay_mode: bool,
     /// pending sparse uniform delta for the current draw in `replay_mode`.
     pub(crate) pending_delta: Option<crate::interpolation::UniformDelta>,
+    /// `(slot_idx, op_idx, flip)` of a just-recorded moving `Geometry::Placed` draw
+    /// awaiting its `t = 0.0` vertex capture.
+    replay_placed_pending: Option<(usize, usize, u8)>,
     /// double-buffered frame tapes (one being built, one frozen for replay).
     replay_slots: [ReplaySlot; 2],
     replay_build: usize,
@@ -2770,6 +2775,7 @@ impl Hardware {
                 twinned_inputs: None,
                 replay_mode: false,
                 pending_delta: None,
+                replay_placed_pending: None,
                 replay_slots: [ReplaySlot::default(), ReplaySlot::default()],
                 replay_build: 0,
                 replay_active: None,
@@ -4853,6 +4859,32 @@ impl Hardware {
     /// copies the vertices the CPU shaded and placed into the batch, with
     /// the target's pixels as clip space and w kept for perspective, then
     /// the indices of the triangles, and says where both start.
+    fn pack_placed_vertices(
+        vertices: &[Screen],
+        (width, height): (f32, f32),
+        depth_map: DepthMap,
+        flip: u8,
+        out: &mut Vec<[f32; 24]>,
+    ) {
+        out.clear();
+        let (inv_width_2, inv_height_2) = (2.0 / width, 2.0 / height);
+        out.extend(vertices.iter().map(|v| {
+            let depth = v.z * depth_map.scale + depth_map.offset;
+            let w = 1.0 / v.inv_w;
+            let clip_z = if depth_map.w_buffer { -v.z * w } else { depth * w };
+            [
+                (v.x * inv_width_2 - 1.0) * w, (v.y * inv_height_2 - 1.0) * w, clip_z, w,
+                v.color[0], v.color[1], v.color[2], v.color[3],
+                v.texcoords[0][0], if flip & 1 != 0 { 1.0 - v.texcoords[0][1] } else { v.texcoords[0][1] },
+                v.texcoords[1][0], if flip & 2 != 0 { 1.0 - v.texcoords[1][1] } else { v.texcoords[1][1] },
+                v.texcoords[2][0], if flip & 4 != 0 { 1.0 - v.texcoords[2][1] } else { v.texcoords[2][1] },
+                depth, v.texcoord0_w,
+                v.quaternion[0], v.quaternion[1], v.quaternion[2], v.quaternion[3],
+                v.view[0], v.view[1], v.view[2], 0.0,
+            ]
+        }));
+    }
+
     fn place(&mut self, vertices: &[Screen], indices: &[u32], (width, height): (f32, f32), depth_map: DepthMap) -> Result<(u64, u64), String> {
         let index_bytes = (indices.len() * 4) as u64;
         let index_offset = self.stage(index_bytes, 4)?;
@@ -4870,28 +4902,8 @@ impl Hardware {
         // one go: that memory is not cached, and a store of each float to
         // it costs far more than the vertex's making
         let mut made = std::mem::take(&mut self.vertex_scratch);
-        made.clear();
-        // window coordinates back to the target's clip space, the viewport
-        // is not always the whole target, so the shader's own clip x and y
-        // are not the target's
-        let (inv_width_2, inv_height_2) = (2.0 / width, 2.0 / height);
-        // pushed rather than zero-filled and then written over
         let flip = std::mem::take(&mut self.flip_v);
-        made.extend(vertices.iter().map(|v| {
-            let depth = v.z * depth_map.scale + depth_map.offset;
-            let w = 1.0 / v.inv_w;
-            let clip_z = if depth_map.w_buffer { -v.z * w } else { depth * w };
-            [
-                (v.x * inv_width_2 - 1.0) * w, (v.y * inv_height_2 - 1.0) * w, clip_z, w,
-                v.color[0], v.color[1], v.color[2], v.color[3],
-                v.texcoords[0][0], if flip & 1 != 0 { 1.0 - v.texcoords[0][1] } else { v.texcoords[0][1] },
-                v.texcoords[1][0], if flip & 2 != 0 { 1.0 - v.texcoords[1][1] } else { v.texcoords[1][1] },
-                v.texcoords[2][0], if flip & 4 != 0 { 1.0 - v.texcoords[2][1] } else { v.texcoords[2][1] },
-                depth, v.texcoord0_w,
-                v.quaternion[0], v.quaternion[1], v.quaternion[2], v.quaternion[3],
-                v.view[0], v.view[1], v.view[2], 0.0,
-            ]
-        }));
+        Self::pack_placed_vertices(vertices, (width, height), depth_map, flip, &mut made);
         let staging = self.ring(vertex_offset, vertex_bytes);
         // SAFETY: the staging buffer was sized for these vertices
         unsafe {
@@ -5314,9 +5326,42 @@ impl Hardware {
         Ok([(program, PROGRAM_BYTES), (uniforms, shading_size), (inputs, input_bytes), (indices, index_bytes)])
     }
 
+    pub(crate) fn take_replay_placed_delta(&mut self) -> Option<crate::interpolation::UniformDelta> {
+        let (slot_idx, op_idx, _) = self.replay_placed_pending?;
+        match self.replay_slots[slot_idx].ops.get(op_idx) {
+            Some(ReplayOp::Draw { delta: Some(delta), .. }) => Some(delta.clone()),
+            _ => {
+                self.replay_placed_pending = None;
+                None
+            }
+        }
+    }
+
+    fn capture_replay_placed_before(&mut self, vertices: &[Screen], size: (f32, f32), depth_map: DepthMap) {
+        let Some((slot_idx, op_idx, flip)) = self.replay_placed_pending.take() else {
+            return;
+        };
+        let mut packed = Vec::with_capacity(vertices.len());
+        Self::pack_placed_vertices(vertices, size, depth_map, flip, &mut packed);
+        if let Some(ReplayOp::Draw { placed_lerp: Some((before_verts, now_verts)), .. }) =
+            self.replay_slots[slot_idx].ops.get_mut(op_idx)
+        {
+            if packed.len() == now_verts.len() {
+                *before_verts = packed;
+            }
+        }
+    }
+
     pub(super) fn draw<M: GpuMemory>(&mut self, memory: &mut M, draw: &Draw) -> Result<(), String> {
-        let delta = self.pending_delta.take();
         let pass = self.pass;
+        if pass == Pass::ReplayPlacedBefore {
+            if let Geometry::Placed { vertices, .. } = draw.geometry {
+                self.capture_replay_placed_before(vertices, (draw.width as f32, draw.height as f32), draw.depth_map);
+            }
+            return Ok(());
+        }
+        let delta = self.pending_delta.take();
+        self.replay_placed_pending = None;
         if pass == Pass::Twin && !self.twins {
             return Ok(());
         }
@@ -5408,7 +5453,7 @@ impl Hardware {
                             && (depth.is_some_and(|depth| self.surfaces[depth].twinned)
                                 || draw.textures.iter().flatten().filter_map(|bound| bound.drawn).any(|drawn| self.reads_twin(&drawn))))
                 }
-                Pass::Twinned | Pass::Twin => true,
+                Pass::Twinned | Pass::Twin | Pass::ReplayPlacedBefore => true,
             };
         if twinned {
             // what the buffers hold before the draw, the title's own goes
@@ -5889,11 +5934,22 @@ impl Hardware {
             if let Some(d) = depth.filter(|_| depth_write || (stencil_test && writable)) {
                 slot.bump_gen(d);
             }
+            let placed_lerp = if delta.is_some() && recorded.shaded.is_none() && !self.vertex_scratch.is_empty() {
+                Some((Vec::new(), self.vertex_scratch.clone()))
+            } else {
+                None
+            };
+            let op_idx = slot.ops.len();
+            let wants_placed_before = placed_lerp.is_some();
             slot.ops.push(ReplayOp::Draw {
                 recorded: replay_rec,
                 delta,
                 base_shading,
+                placed_lerp,
             });
+            if wants_placed_before {
+                self.replay_placed_pending = Some((self.replay_build, op_idx, flip));
+            }
         }
         Ok(())
     }
@@ -6047,7 +6103,7 @@ impl Hardware {
                     device.cmd_draw_indexed(commands, r.count, 1, 0, 0, 0);
                 }
                 None => {
-                    device.cmd_bind_vertex_buffers(commands, 0, &[data_buf], &[r.placed.0]);
+                    device.cmd_bind_vertex_buffers(commands, 0, &[shading_buf], &[r.placed.0]);
                     device.cmd_bind_index_buffer(commands, data_buf, r.placed.1, vk::IndexType::UINT32);
                     device.cmd_draw_indexed(commands, r.count, 1, 0, 0, 0);
                 }
@@ -7376,6 +7432,7 @@ impl Hardware {
     pub(crate) fn discard_replay_frame(&mut self) {
         self.replay_active = None;
         self.replay_batch = None;
+        self.replay_placed_pending = None;
         self.replay_slots[self.replay_build].reset_recording();
     }
 
@@ -7555,7 +7612,7 @@ impl Hardware {
                     }
                     self.barrier();
                 }
-                ReplayOp::Draw { recorded, delta, base_shading } => {
+                ReplayOp::Draw { recorded, delta, base_shading, placed_lerp } => {
                     if self.used > RING_FLUSH {
                         close_pass(self, &mut into);
                         self.submit()?;
@@ -7589,6 +7646,38 @@ impl Hardware {
                             self.shading = block;
                             staged[1].0 = offset?;
                             draw_rec.shaded = Some(staged);
+                            self.ring.buffer
+                        } else {
+                            slot_buf
+                        }
+                    } else if draw_rec.shaded.is_none() {
+                        if let Some((before_verts, now_verts)) = placed_lerp
+                            .as_ref()
+                            .filter(|(b, n)| !b.is_empty() && b.len() == n.len())
+                        {
+                            let vertex_bytes = (now_verts.len() * VERTEX_SIZE) as u64;
+                            let vertex_offset = self.stage(vertex_bytes, 16)?;
+                            let mut made = std::mem::take(&mut self.vertex_scratch);
+                            made.clear();
+                            made.extend(before_verts.iter().zip(now_verts.iter()).map(|(b, n)| {
+                                let mut v = *n;
+                                for i in 0..4 {
+                                    v[i] = b[i] + (n[i] - b[i]) * t;
+                                }
+                                v[14] = b[14] + (n[14] - b[14]) * t;
+                                v
+                            }));
+                            let staging = self.ring(vertex_offset, vertex_bytes);
+                            // SAFETY: the staging buffer was sized for `vertex_bytes`.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    made.as_ptr() as *const u8,
+                                    staging.as_mut_ptr(),
+                                    vertex_bytes as usize,
+                                );
+                            }
+                            self.vertex_scratch = made;
+                            draw_rec.placed.0 = vertex_offset;
                             self.ring.buffer
                         } else {
                             slot_buf

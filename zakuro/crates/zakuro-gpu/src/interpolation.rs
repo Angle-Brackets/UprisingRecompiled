@@ -81,41 +81,55 @@ impl UniformDelta {
     }
 }
 
-/// Extracts the world-space origin offset `P = -R^T * (T / s)` and mean scale `s`
-/// from three consecutive placing uniform rows if they form a 3x4 rigid / uniform-scale
-/// transform matrix `M = [s * R | T]` with mutually orthogonal rows.
-///
-/// Rotating a camera far from the world origin (`||P|| ~ 2000` in KIU) swings raw
-/// view-space translation `T = -R * P` by `||P|| * dtheta` (`±20..400` units) even on
-/// a tiny 0.5–3° turn or walk bob, whereas `P` is strictly invariant to camera rotation.
-fn rigid_matrix_origin(rows: [Vec4; 3]) -> Option<([f32; 3], f32)> {
-    let dot3 = |a: Vec4, b: Vec4| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let s0 = dot3(rows[0], rows[0]).sqrt();
-    let s1 = dot3(rows[1], rows[1]).sqrt();
-    let s2 = dot3(rows[2], rows[2]).sqrt();
-    if !(s0 > 1e-3 && s1 > 1e-3 && s2 > 1e-3 && s0.is_finite() && s1.is_finite() && s2.is_finite()) {
-        return None;
+/// Extracts unit row directions `R_hat`, per-row scales `s`, and view-space
+/// translation `T` from three consecutive placing uniform rows if they form an
+/// orthogonal-row 3x4 transform matrix `M = [diag(s) * R_hat | T]` (covering
+/// view matrices, scaled character/bone model-view matrices, skybox matrices,
+/// and 2D screen-space HUD/reticle matrices).
+fn orthogonal_matrix(rows: [Vec4; 3]) -> Option<([[f32; 3]; 3], [f32; 3], [f32; 3])> {
+    let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut r_hat = [[0.0f32; 3]; 3];
+    let mut scales = [0.0f32; 3];
+    let mut t = [0.0f32; 3];
+    for k in 0..3 {
+        let v = [rows[k][0], rows[k][1], rows[k][2]];
+        let s = dot3(v, v).sqrt();
+        if !(s > 1e-4 && s.is_finite()) || !rows[k][3].is_finite() {
+            return None;
+        }
+        scales[k] = s;
+        r_hat[k] = [v[0] / s, v[1] / s, v[2] / s];
+        t[k] = rows[k][3];
     }
-    let s_min = s0.min(s1).min(s2);
-    let s_max = s0.max(s1).max(s2);
-    if s_max > s_min * 1.25 {
-        return None;
-    }
-    if dot3(rows[0], rows[1]).abs() > 0.1 * s0 * s1
-        || dot3(rows[0], rows[2]).abs() > 0.1 * s0 * s2
-        || dot3(rows[1], rows[2]).abs() > 0.1 * s1 * s2
+    if dot3(r_hat[0], r_hat[1]).abs() > 0.25
+        || dot3(r_hat[0], r_hat[2]).abs() > 0.25
+        || dot3(r_hat[1], r_hat[2]).abs() > 0.25
     {
         return None;
     }
-    let t = [rows[0][3] / s0, rows[1][3] / s1, rows[2][3] / s2];
-    if !t.iter().all(|v| v.is_finite()) {
-        return None;
+    Some((r_hat, scales, t))
+}
+
+/// Rotation-compensated view-space translation step `T_n - (S_n * R_n * R_b^T * S_b^-1) * T_b`
+/// without dividing by tiny uniform scales (safe even when `s ~ 0.004` on skyboxes).
+fn compensated_translation_step(
+    r_b: [[f32; 3]; 3],
+    s_b: [f32; 3],
+    t_b: [f32; 3],
+    r_n: [[f32; 3]; 3],
+    s_n: [f32; 3],
+    t_n: [f32; 3],
+) -> [f32; 3] {
+    let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut diff = [0.0f32; 3];
+    for k in 0..3 {
+        let mut expected = 0.0f32;
+        for j in 0..3 {
+            expected += dot3(r_n[k], r_b[j]) * (s_n[k] / s_b[j]) * t_b[j];
+        }
+        diff[k] = t_n[k] - expected;
     }
-    let mut p = [0.0f32; 3];
-    for col in 0..3 {
-        p[col] = -((rows[0][col] / s0) * t[0] + (rows[1][col] / s1) * t[1] + (rows[2][col] / s2) * t[2]);
-    }
-    Some((p, (s0 + s1 + s2) / 3.0))
+    diff
 }
 
 /// Euclidean length of a 3D vector.
@@ -321,28 +335,56 @@ impl Interpolation {
         let mut entries = Vec::new();
         let mut jumped = false;
 
-        // Detect 3x4 rigid/uniform-scale transform matrices (such as view and model-view
-        // matrices) in non-shared placing uniforms. For these matrices, validate translation
-        // continuity in rotation-compensated world space (`P = -R^T * T/s`) instead of raw
-        // view-space `T`, so normal camera turns/strafes far from the world origin do not
-        // false-trigger jumps while true camera cuts / teleports are still caught.
+        // Detect 3x4 orthogonal-row transform matrices (view matrices, scaled character/bone
+        // model-view matrices, skybox matrices, and 2D HUD/reticle transforms) in non-shared
+        // placing uniforms. Validate rotation in scale-normalized direction space and
+        // translation in rotation-compensated view space so:
+        // - camera turns far from the world origin (`||T|| ~ 2000`) never false-jump,
+        // - Pit's scaled character/bone matrices (`s ~ 10..20`) use true angular thresholds
+        //   rather than 15x stricter raw scaled thresholds,
+        // - tiny-scale skybox matrices (`s ~ 0.004`) never divide by `s`,
+        // - fast 2D cursor/HUD flicks (identity rotation, <= 160 px) stay smooth,
+        // while true camera cuts (> ~50 deg rotation) and teleports are still caught.
         let pure_placing = placing & !shared_mask;
-        let mut rigid_w_mask = 0u128;
+        let mut validated_matrix_mask = 0u128;
         let mut u = 0usize;
         while u + 2 < FLOAT_UNIFORMS {
             let triple = 0b111u128 << u;
             if (pure_placing & triple) == triple {
                 let b_rows = [before[u], before[u + 1], before[u + 2]];
                 let n_rows = [now[u], now[u + 1], now[u + 2]];
-                if let (Some((p_b, s_b)), Some((p_n, s_n))) = (rigid_matrix_origin(b_rows), rigid_matrix_origin(n_rows)) {
-                    if s_n >= s_b * 0.5 && s_n <= s_b * 2.0 {
-                        let now_phys = [p_n[0] - p_b[0], p_n[1] - p_b[1], p_n[2] - p_b[2]];
+                if let (Some((r_b, s_b, t_b)), Some((r_n, s_n, t_n))) =
+                    (orthogonal_matrix(b_rows), orthogonal_matrix(n_rows))
+                {
+                    let scales_ok = (0..3).all(|k| s_n[k] >= s_b[k] * 0.5 && s_n[k] <= s_b[k] * 2.0);
+                    if scales_ok {
                         let prev_rows: [Vec4; 3] = std::array::from_fn(|k| {
                             std::array::from_fn(|i| before[u + k][i] - moved_before[u + k][i])
                         });
-                        let (accel, prev_speed) = match rigid_matrix_origin(prev_rows) {
-                            Some((p_prev, s_prev)) if s_b >= s_prev * 0.5 && s_b <= s_prev * 2.0 => {
-                                let prev_phys = [p_b[0] - p_prev[0], p_b[1] - p_prev[1], p_b[2] - p_prev[2]];
+                        let prev_mat = orthogonal_matrix(prev_rows).filter(|(_, s_p, _)| {
+                            (0..3).all(|k| s_b[k] >= s_p[k] * 0.5 && s_b[k] <= s_p[k] * 2.0)
+                        });
+                        let mut rot_step = 0.0f32;
+                        let mut rot_accel = 0.0f32;
+                        for k in 0..3 {
+                            for j in 0..3 {
+                                let step = (r_n[k][j] - r_b[k][j]).abs();
+                                rot_step = rot_step.max(step);
+                                let accel = match prev_mat {
+                                    Some((r_p, _, _)) => ((r_n[k][j] - r_b[k][j]) - (r_b[k][j] - r_p[k][j])).abs(),
+                                    None => step,
+                                };
+                                rot_accel = rot_accel.max(accel);
+                            }
+                        }
+                        if rot_accel > JUMP {
+                            jumped = true;
+                            break;
+                        }
+                        let now_phys = compensated_translation_step(r_b, s_b, t_b, r_n, s_n, t_n);
+                        let (t_accel, prev_speed) = match prev_mat {
+                            Some((r_p, s_p, t_p)) => {
+                                let prev_phys = compensated_translation_step(r_p, s_p, t_p, r_b, s_b, t_b);
                                 let diff = [
                                     now_phys[0] - prev_phys[0],
                                     now_phys[1] - prev_phys[1],
@@ -350,17 +392,24 @@ impl Interpolation {
                                 ];
                                 (norm3(diff), norm3(prev_phys))
                             }
-                            _ => (norm3(now_phys), 0.0),
+                            None => (norm3(now_phys), 0.0),
                         };
-                        let origin_dist = norm3(p_b).max(norm3(p_n));
-                        let phys_ok = accel <= 25.0
-                            || accel <= JUMP_PART * origin_dist
-                            || accel <= 0.5 * prev_speed;
+                        let t_mag = norm3(t_b).max(norm3(t_n));
+                        let rot_lever = rot_step * t_mag;
+                        let is_identity_rot = rot_step < 1e-4
+                            && (r_b[0][0] - 1.0).abs() < 1e-3
+                            && (r_b[1][1] - 1.0).abs() < 1e-3
+                            && (r_b[2][2] - 1.0).abs() < 1e-3;
+                        let base_limit = if is_identity_rot { 160.0 } else { 25.0 };
+                        let phys_ok = t_accel <= base_limit
+                            || t_accel <= JUMP_PART * t_mag
+                            || t_accel <= 0.5 * prev_speed
+                            || t_accel <= 1.2 * rot_lever;
                         if !phys_ok {
                             jumped = true;
                             break;
                         }
-                        rigid_w_mask |= triple;
+                        validated_matrix_mask |= triple;
                         u += 3;
                         continue;
                     }
@@ -383,10 +432,12 @@ impl Interpolation {
                 if !moving.contains(&true) {
                     continue;
                 }
-                let rigid_w = (rigid_w_mask & (1u128 << uniform)) != 0;
-                let jumping: [bool; 4] = std::array::from_fn(|i| {
-                    moving[i] && !(rigid_w && i == 3) && jumps(before[i], now[i], moved_before[i])
-                });
+                let matrix_ok = (validated_matrix_mask & (1u128 << uniform)) != 0;
+                let jumping: [bool; 4] = if matrix_ok {
+                    [false; 4]
+                } else {
+                    std::array::from_fn(|i| moving[i] && jumps(before[i], now[i], moved_before[i]))
+                };
                 if jumping.contains(&true) {
                     // one the coordinates may read too is as the frame has it,
                     // whatever it is, one that only places the vertices says
@@ -421,6 +472,13 @@ impl Interpolation {
     /// takes back the uniforms draw gave.
     pub(crate) fn give_back(&mut self, uniforms: Box<Uniforms>) {
         self.spare = Some(uniforms);
+    }
+
+    /// evaluates `delta` at `t` into the reusable spare uniforms buffer.
+    pub(crate) fn evaluate_spare(&mut self, delta: &UniformDelta, now: &Uniforms, t: f32) -> Box<Uniforms> {
+        let mut out = self.spare.take().unwrap_or_else(|| Box::new([[0.0; 4]; FLOAT_UNIFORMS]));
+        delta.evaluate(now, &mut out, t);
+        out
     }
 
     /// the frame is done, its draws are the ones the next frame's match,
@@ -862,6 +920,63 @@ mod tests {
             "real world-space camera teleport must jump"
         );
         assert_eq!(interpolation.frame_done().jumped, 1);
+    }
+
+    #[test]
+    fn scaled_bone_skybox_and_2d_cursor_matrices_stay_smooth() {
+        let regs = registers(3);
+
+        // 1. Non-uniform scaled character/bone matrix (Pit s ~ 12..19) rotating 15 deg.
+        let mut interp = Interpolation::default();
+        let bone = |yaw_deg: f32, tx: f32| {
+            let r = yaw_deg.to_radians();
+            let (c, s) = (r.cos(), r.sin());
+            let mut u = ShaderUnit::new();
+            u.float_uniforms[0] = [12.0 * c, 0.0, 12.0 * s, tx];
+            u.float_uniforms[1] = [0.0, 19.0, 0.0, -70.0];
+            u.float_uniforms[2] = [-8.5 * s, 0.0, 8.5 * c, 150.0];
+            u
+        };
+        interp.draw(&regs, &bone(0.0, 290.0), None, true);
+        interp.frame_done();
+        let between = interp.draw(&regs, &bone(15.0, 296.0), None, true).expect("scaled bone 15 deg turn must interpolate");
+        interp.give_back(between);
+        assert!(interp.frame_done().smooth());
+
+        // 2. Tiny-scale skybox matrix (`s = 0.004`, `T = -2100`) moving slightly must not divide-by-s blow up.
+        let mut interp = Interpolation::default();
+        let sky = |yaw_deg: f32, tx: f32| {
+            let r = yaw_deg.to_radians();
+            let (c, s) = (r.cos(), r.sin());
+            let mut u = ShaderUnit::new();
+            u.float_uniforms[0] = [0.004 * c, 0.0, 0.004 * s, tx];
+            u.float_uniforms[1] = [0.0, 0.004, 0.0, 60.0];
+            u.float_uniforms[2] = [-0.004 * s, 0.0, 0.004 * c, 240.0];
+            u
+        };
+        interp.draw(&regs, &sky(0.0, -2100.0), None, true);
+        interp.frame_done();
+        let between = interp.draw(&regs, &sky(4.0, -2094.0), None, true).expect("tiny-scale skybox must interpolate");
+        interp.give_back(between);
+        assert!(interp.frame_done().smooth());
+
+        // 3. Fast 2D cursor/HUD flick (identity rotation, 100 px reversal) must stay smooth.
+        let mut interp = Interpolation::default();
+        let hud = |x: f32, y: f32| {
+            let mut u = ShaderUnit::new();
+            u.float_uniforms[0] = [1.0, 0.0, 0.0, x];
+            u.float_uniforms[1] = [0.0, 1.0, 0.0, y];
+            u.float_uniforms[2] = [0.0, 0.0, 1.0, 0.0];
+            u
+        };
+        interp.draw(&regs, &hud(0.0, 0.0), None, true);
+        interp.frame_done();
+        let b1 = interp.draw(&regs, &hud(60.0, -20.0), None, true).expect("60px cursor flick must interpolate");
+        interp.give_back(b1);
+        assert!(interp.frame_done().smooth());
+        let b2 = interp.draw(&regs, &hud(-30.0, 10.0), None, true).expect("cursor reversal must interpolate");
+        interp.give_back(b2);
+        assert!(interp.frame_done().smooth());
     }
 
     #[test]

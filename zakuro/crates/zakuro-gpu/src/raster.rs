@@ -1446,6 +1446,9 @@ pub(crate) enum Pass {
     Twinned,
     /// the draw in between, into the twins alone.
     Twin,
+    /// CPU-only `t = 0.0` vertex capture for a moving `Geometry::Placed` draw
+    /// (such as the 16:9 widescreen unstretched reticle/HUD) in replay mode.
+    ReplayPlacedBefore,
 }
 
 /// what draws keep from one to the next.
@@ -6710,6 +6713,17 @@ impl Resources {
         #[cfg(not(feature = "vulkan"))]
         let _ = delta;
     }
+
+    /// returns the uniform delta of a just-recorded moving `Geometry::Placed` draw
+    /// in replay mode so the caller can capture its `t = 0.0` vertices for smooth
+    /// high-FPS interpolation (e.g. 16:9 unstretched battle reticle & HUD).
+    pub(crate) fn take_replay_placed_delta(&mut self) -> Option<crate::interpolation::UniformDelta> {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.hardware.as_mut() {
+            return hardware.take_replay_placed_delta();
+        }
+        None
+    }
 }
 
 /// the buffers a draw fills, kept from one draw to the next. allocating
@@ -9779,7 +9793,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
         }
         // the draw in between goes into twins alone, which the software
         // path has none of
-        if hardware.pass == Pass::Twin {
+        if matches!(hardware.pass, Pass::Twin | Pass::ReplayPlacedBefore) {
             resources.placed = placed;
             resources.slots = slots;
             resources.shaded_indices = indices;
@@ -13182,6 +13196,72 @@ mod tests {
         // Every distinct timestamp must actually produce a distinct frame!
         for pair in rendered.windows(2) {
             assert_ne!(pair[0], pair[1], "adjacent timestamps must produce distinct interpolated frames");
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn replay_mode_interpolates_placed_hud_reticle_at_arbitrary_t() {
+        use crate::format::ColorFormat::Rgba8;
+        // Verify CPU-placed draws (such as KIU's 16:9 widescreen unstretched reticle/HUD)
+        // interpolate smoothly across arbitrary `t` in replay mode instead of freezing at 30 Hz.
+        const SIZE: u32 = 32;
+        const OUTPUT: u32 = 0x10_0000;
+        let mut registers = target_registers();
+        sized(&mut registers, SIZE, SIZE);
+        let transfer = hardware::Transfer {
+            input: COLOR,
+            output: OUTPUT,
+            input_width: SIZE,
+            output_width: SIZE,
+            output_height: SIZE,
+            copy: (SIZE, SIZE),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: false,
+            input_format: Rgba8,
+            output_format: Rgba8,
+        };
+        let quad_at = |x0: f32| -> [Vertex; 6] {
+            let x1 = x0 + 0.5;
+            let p = |x: f32, y: f32| Vertex { clip: [x, y, 0.0, 1.0], color: RED, ..Vertex::default() };
+            [p(x0, -0.5), p(x1, -0.5), p(x1, 0.5), p(x0, -0.5), p(x1, 0.5), p(x0, 0.5)]
+        };
+
+        let Ok(device) = hardware::own_device() else { return };
+        let mut hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).unwrap();
+        hardware.set_replay_mode(true);
+        hardware.set_twins(true);
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        let mut memory = ConsoleMemory::default();
+
+        // Background + moving CPU-placed red quad from x0 = -1.0 (`before`) to x0 = 0.0 (`now`).
+        rasterize_shaded(&registers, &mut memory, &mut resources, &cover(0.0, BLUE));
+        resources.set_replay_delta(Some(crate::interpolation::UniformDelta {
+            entries: vec![(0, [-1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0])],
+        }));
+        resources.set_pass(Pass::Real);
+        rasterize_shaded(&registers, &mut memory, &mut resources, &quad_at(0.0));
+        resources.set_replay_delta(None);
+        assert!(resources.take_replay_placed_delta().is_some(), "moving placed draw must request t=0 capture");
+        resources.set_pass(Pass::ReplayPlacedBefore);
+        rasterize_shaded(&registers, &mut memory, &mut resources, &quad_at(-1.0));
+        resources.set_pass(Pass::Real);
+
+        let hardware = resources.hardware.as_mut().unwrap();
+        assert!(hardware.display_transfer(&mut memory, &transfer).unwrap());
+        let screen = hardware.screen(OUTPUT, (SIZE, SIZE), SIZE, Rgba8, &[]).expect("drawn on GPU");
+        assert!(hardware.commit_replay_frame(), "replay frame should commit");
+
+        let mut rendered = Vec::new();
+        for t in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            assert!(hardware.replay_between(t).unwrap(), "replay_between({t}) failed");
+            let (actual, _) = hardware.replay_pixels(screen).unwrap();
+            rendered.push(actual);
+        }
+        for pair in rendered.windows(2) {
+            assert_ne!(pair[0], pair[1], "CPU-placed HUD/reticle draw must advance smoothly at every t");
         }
     }
 

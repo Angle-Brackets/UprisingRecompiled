@@ -1568,6 +1568,31 @@ impl Gpu {
                 false,
             );
             self.resources.set_replay_delta(None);
+            if let Some(placed_delta) = self.resources.take_replay_placed_delta() {
+                if let Some(mut before_uniforms) = self
+                    .interpolation
+                    .as_mut()
+                    .map(|interp| interp.evaluate_spare(&placed_delta, &self.vertex_shader.float_uniforms, 0.0))
+                {
+                    self.swap_uniforms(&mut before_uniforms);
+                    self.resources.set_pass(raster::Pass::ReplayPlacedBefore);
+                    raster::draw(
+                        &self.internal,
+                        &self.vertex_shader,
+                        &self.geometry_shader,
+                        &self.fixed_attributes,
+                        memory,
+                        &mut self.resources,
+                        indexed,
+                        false,
+                    );
+                    self.swap_uniforms(&mut before_uniforms);
+                    self.resources.set_pass(raster::Pass::Real);
+                    if let Some(interpolation) = self.interpolation.as_mut() {
+                        interpolation.give_back(before_uniforms);
+                    }
+                }
+            }
             self.vertices_drawn += vertices as u64;
             return;
         }
