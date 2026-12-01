@@ -1964,8 +1964,9 @@ impl ApplicationHandler for App {
                     self.touch();
                 }
                 // While aiming in KIU (when not explicitly rebound):
-                // - Middle click levels & recenters the camera behind Pit (same as L3 on controller).
-                // - Hold Right click changes the camera view (3DS D-Pad Up, same as C).
+                // - Middle click levels & centers the camera behind Pit (same as L3 on controller).
+                // - Right click triggers Z-Target / level & lock camera (3DS R via host mailbox,
+                //   same as R key / RB on controller), instead of D-Pad Up which fires the weapon in KIU.
                 // Neither mouse button activates powers (use F for deliberate power activation).
                 if button == MouseButton::Middle {
                     if is_kiu {
@@ -1976,14 +1977,14 @@ impl ApplicationHandler for App {
                 }
                 if button == MouseButton::Right && self.keyboard.aiming() {
                     if is_kiu {
-                        self.keyboard.mouse_button(PadState::UP, pressed);
+                        self.keyboard.mouse_button(PadState::R, pressed);
                     } else {
                         self.keyboard.stylus(pressed);
                     }
                 } else if button == MouseButton::Right {
                     if is_kiu {
                         if !pressed {
-                            self.keyboard.mouse_button(PadState::UP, false);
+                            self.keyboard.mouse_button(PadState::R, false);
                         }
                         if to_game || !pressed {
                             self.keyboard.set_menu_button(PadState::B, pressed && to_game);

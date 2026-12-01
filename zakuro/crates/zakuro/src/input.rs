@@ -485,7 +485,8 @@ impl Keyboard {
     /// (`MLK1`/`MLKR`/`MLKH`/`MLKC`/`MLRC` on foot, `MAM1`/`MAMR` in air), or `None`
     /// when mouse aim is inactive.
     pub fn take_aim_contribution(&mut self, suppress_sprint_overlap: bool) -> Option<AimContribution> {
-        let mut active_buttons = self.buttons | self.wheel.map_or(PadState::default(), |(b, _)| b);
+        let mut active_buttons =
+            self.buttons | self.mouse_buttons | self.wheel.map_or(PadState::default(), |(b, _)| b);
         if suppress_sprint_overlap {
             active_buttons.remove(self.buttons_matching(self.keys.sprint));
         }
@@ -1407,5 +1408,31 @@ mod tests {
             kb.frame_done();
         }
         assert!(!kb.state().buttons.contains(PadState::DOWN));
+    }
+
+    #[test]
+    fn right_click_default_drives_z_target_and_recenter_camera() {
+        let mut kb = Keyboard::new(Keys::default());
+        kb.set_aim(Some(AimMode::Land));
+
+        // Pressing Right Click (wired to mouse_button(PadState::R, true)) triggers MLKR -> MLKH -> MLK1
+        // without firing (PadState::L / PadState::UP).
+        kb.mouse_button(PadState::R, true);
+        assert!(!kb.state().buttons.intersects(PadState::L | PadState::UP));
+        let first = kb.take_aim_contribution(false).unwrap();
+        assert_eq!(first.mark, MOUSE_LOOK_RECENTER);
+        let held = kb.take_aim_contribution(false).unwrap();
+        assert_eq!(held.mark, MOUSE_LOOK_HOLD);
+
+        kb.mouse_button(PadState::R, false);
+        let released = kb.take_aim_contribution(false).unwrap();
+        assert_eq!(released.mark, MOUSE_LOOK);
+
+        // In Air Battle, pressing Right Click recenters the reticle cleanly via MAMR.
+        kb.game_mode(GAME_FLYING);
+        kb.set_aim(Some(AimMode::Air));
+        kb.mouse_button(PadState::R, true);
+        let air = kb.take_aim_contribution(false).unwrap();
+        assert_eq!(air.mark, MOUSE_AIM_RECENTER);
     }
 }

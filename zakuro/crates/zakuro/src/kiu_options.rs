@@ -471,7 +471,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             ui.label(RichText::new("Mouse & Fixed Shortcuts").strong().color(INK));
             ui.add_space(2.0);
             ui.label(
-                RichText::new("Mouse Move = Aim / Turn · Left Click = Fire · Hold Right Click = Camera View · Middle Click = Center Camera · Scroll = Cycle Powers")
+                RichText::new("Mouse Move = Aim / Turn · Left Click = Fire · Right Click = Z-Target / Lock Camera · Middle Click = Center Camera · Scroll = Cycle Powers (rebind any action below to override)")
                     .small()
                     .color(MUTED_INK),
             );

@@ -634,7 +634,7 @@ impl Keys {
         (4, "Fire / Attack (L)"),
         (5, "Z-Target / Level Camera (R)"),
         (3, "Center Reticle (Y)"),
-        (8, "Change Camera View (D-Up)"),
+        (8, "Alt Fire / D-Pad Up (D-Up)"),
         (9, "Use Power (D-Down)"),
         (10, "Previous Power (D-Left)"),
         (11, "Next Power (D-Right)"),
@@ -794,7 +794,7 @@ impl PadButtons {
         (10, "Power Left (D-Left)", false),
         (11, "Power Right (D-Right)", false),
         (9, "Use Power (D-Down)", false),
-        (8, "Change Camera View (D-Up)", false),
+        (8, "Alt Fire / D-Pad Up (D-Up)", false),
         (6, "Pause (Start)", false),
         (7, "Select", false),
     ];
