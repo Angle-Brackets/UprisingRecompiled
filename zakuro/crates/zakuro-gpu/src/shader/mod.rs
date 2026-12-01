@@ -584,11 +584,11 @@ impl Program {
     /// the float uniforms what lands in the output registers given can come
     /// from, in what the program can run from its entry point, one bit
     /// each, those read as they are and those read through an address
-    /// register, which can be any from the one named on. the address
-    /// registers and the conditions are left out, they pick what runs
-    /// rather than feed what it works out.
-    pub(crate) fn uniforms_feeding(&self, entry: u32, outputs: u16) -> (u128, u128) {
-        let reached = self.reached(entry);
+    /// register, which can be any from the one named on. When `bool_uniforms`
+    /// is provided, uniform boolean flow control (`IfU`, `JmpU`, `CallU`) only
+    /// follows the active path for that draw.
+    pub(crate) fn uniforms_feeding(&self, entry: u32, outputs: u16, bool_uniforms: Option<u16>) -> (u128, u128) {
+        let reached = self.reached(entry, bool_uniforms);
         // outputs 0x00 to 0x0F and temporaries 0x10 to 0x1F, as both
         // destinations and sources number them
         let mut wanted = outputs as u32;
@@ -622,8 +622,8 @@ impl Program {
     }
 
     /// the instructions the program can run from its entry point, through
-    /// whichever way each branch goes.
-    fn reached(&self, entry: u32) -> Vec<bool> {
+    /// whichever way dynamic branches go, pruned by `bool_uniforms` when given.
+    fn reached(&self, entry: u32, bool_uniforms: Option<u16>) -> Vec<bool> {
         let mut reached = vec![false; self.ops.len()];
         let mut walked = std::collections::HashSet::new();
         let mut ranges = vec![(entry, self.ops.len() as u32)];
@@ -638,11 +638,48 @@ impl Program {
                 let (destination, count) = op.instruction.flow_target();
                 match op.opcode {
                     OpCode::End => break,
-                    OpCode::Call | OpCode::CallC | OpCode::CallU => ranges.push((destination, destination + count)),
-                    OpCode::JmpC | OpCode::JmpU => ranges.push((destination, end)),
-                    OpCode::IfC | OpCode::IfU => {
+                    OpCode::Call | OpCode::CallC => ranges.push((destination, destination + count)),
+                    OpCode::CallU => {
+                        let taken = bool_uniforms.is_none_or(|b| (b & (1 << op.instruction.bool_index())) != 0);
+                        if taken {
+                            ranges.push((destination, destination + count));
+                        }
+                    }
+                    OpCode::JmpC => ranges.push((destination, end)),
+                    OpCode::JmpU => {
+                        if let Some(bools) = bool_uniforms {
+                            let set = (bools & (1 << op.instruction.bool_index())) != 0;
+                            let taken = set == ((count & 1) == 0);
+                            if taken {
+                                let target_end = if destination <= end { end } else { self.ops.len() as u32 };
+                                ranges.push((destination, target_end));
+                                break;
+                            }
+                        } else {
+                            ranges.push((destination, end));
+                        }
+                    }
+                    OpCode::IfC => {
                         let (then, otherwise, next) = if_ranges(pc, destination, count);
                         ranges.extend([then, otherwise]);
+                        if next <= pc {
+                            break;
+                        }
+                        pc = next;
+                        continue;
+                    }
+                    OpCode::IfU => {
+                        let (then, otherwise, next) = if_ranges(pc, destination, count);
+                        match bool_uniforms {
+                            Some(bools) => {
+                                if (bools & (1 << op.instruction.bool_index())) != 0 {
+                                    ranges.push(then);
+                                } else {
+                                    ranges.push(otherwise);
+                                }
+                            }
+                            None => ranges.extend([then, otherwise]),
+                        }
                         if next <= pc {
                             break;
                         }
@@ -669,7 +706,7 @@ impl Program {
     /// invocation flag in fixed-primitive strip mode) or completes a primitive
     /// before populating all three emitter vertex slots across invocations.
     pub(crate) fn carries_across_invocations(&self, entry: u32) -> bool {
-        let reached = self.reached(entry);
+        let reached = self.reached(entry, None);
         for (op, &is_reached) in self.ops.iter().zip(&reached) {
             if !is_reached {
                 continue;
@@ -708,21 +745,20 @@ impl Program {
 
 impl ShaderUnit {
     /// the float uniforms what lands in the output registers given comes
-    /// from, see Program::uniforms_feeding, all of them until the program
-    /// is prepared, as those that only these outputs read and those that
-    /// the texture coordinates' outputs can read through an address
-    /// register too, which a uniform the coordinates read as it is never
-    /// is. a palette of matrices that place the vertices is of the first,
-    /// also when the lighting reads it. a block of uniforms that a sprite
-    /// drawn among others finds both its place and its offset into its
-    /// sheet of sprites in, or a palette that a title's shader for every
-    /// material keeps such offsets in too, is of the second.
-    pub(crate) fn uniforms_feeding(&self, outputs: u16, coordinates: u16) -> (u128, u128) {
-        let Some(program) = &self.decoded else { return ((1 << FLOAT_UNIFORMS) - 1, 0) };
-        let (direct, indexed) = program.uniforms_feeding(self.entry_point, outputs);
-        let (textured, textured_indexed) = program.uniforms_feeding(self.entry_point, coordinates);
-        let own = direct | (indexed & !(textured | textured_indexed));
-        (own, indexed & textured_indexed & !textured & !own)
+    /// from, see Program::uniforms_feeding, returned as three disjoint masks:
+    /// `(direct_placing, indexed_placing, shared)`. `direct_placing` holds
+    /// non-indexed position uniforms, `indexed_placing` holds `a0`-indexed
+    /// bone/transform uniforms read only by position outputs, and `shared`
+    /// holds `a0`-indexed uniforms reachable by both position and texcoord
+    /// outputs.
+    pub(crate) fn uniforms_feeding(&self, outputs: u16, coordinates: u16) -> (u128, u128, u128) {
+        let Some(program) = &self.decoded else { return ((1 << FLOAT_UNIFORMS) - 1, 0, 0) };
+        let (direct, indexed) = program.uniforms_feeding(self.entry_point, outputs, Some(self.bool_uniforms));
+        let (textured, textured_indexed) = program.uniforms_feeding(self.entry_point, coordinates, Some(self.bool_uniforms));
+        let direct_placing = direct;
+        let indexed_placing = indexed & !(textured | textured_indexed) & !direct_placing;
+        let shared = indexed & textured_indexed & !textured & !direct_placing;
+        (direct_placing, indexed_placing, shared)
     }
 }
 
@@ -1476,9 +1512,9 @@ mod tests {
         ];
         let mut unit = unit_with(&program, &[IDENTITY]);
         unit.prepare();
-        assert_eq!(unit.uniforms_feeding(0b001, 0), (1 << 0, 0));
-        assert_eq!(unit.uniforms_feeding(0b011, 0), (1 << 0 | 1 << 5 | 1 << 6, 0));
-        assert_eq!(unit.uniforms_feeding(0b100, 0), (1 << 9, 0));
+        assert_eq!(unit.uniforms_feeding(0b001, 0), (1 << 0, 0, 0));
+        assert_eq!(unit.uniforms_feeding(0b011, 0), (1 << 0 | 1 << 5 | 1 << 6, 0, 0));
+        assert_eq!(unit.uniforms_feeding(0b100, 0), (1 << 9, 0, 0));
         // o0 = c[a0.x + 20] . v0, o1 = c[a0.x + 20] . v1, o2 = c94 + v1, a
         // palette that the lighting in o1 reads too, and a texture's
         // coordinates in o2
@@ -1491,7 +1527,7 @@ mod tests {
         let mut unit = unit_with(&indexed, &[IDENTITY]);
         unit.prepare();
         let palette = ((1 << 96) - 1) & !((1 << 20) - 1);
-        assert_eq!(unit.uniforms_feeding(0b001, 0b100), (palette & !(1 << 94), 0), "the sprite's offset is not the palette's");
+        assert_eq!(unit.uniforms_feeding(0b001, 0b100), (0, palette & !(1 << 94), 0), "the sprite's offset is not the palette's");
         // o0 = c[a0.x + 20] . v0, o2 = c[a0.x + 30], a sprite's block of
         // uniforms, its place and its offset in its sheet, of which only
         // what the place reads before the offset's reach is its own
@@ -1499,7 +1535,26 @@ mod tests {
         let mut unit = unit_with(&sprites, &[IDENTITY]);
         unit.prepare();
         let own = ((1 << 30) - 1) & !((1 << 20) - 1);
-        assert_eq!(unit.uniforms_feeding(0b001, 0b100), (own, ((1 << 96) - 1) & !((1 << 30) - 1)));
+        assert_eq!(unit.uniforms_feeding(0b001, 0b100), (0, own, ((1 << 96) - 1) & !((1 << 30) - 1)));
+        // JmpU targeting exact end of an IfU then-branch exits the branch without walking else
+        let jmpu = |b: u32, destination: u32, count: u32| (0x2D << 26) | (b << 22) | (destination << 10) | count;
+        let ifu = |b: u32, destination: u32, count: u32| (0x27 << 26) | (b << 22) | (destination << 10) | count;
+        let branch_exit = [
+            ifu(0, 4, 1),                      // 0: then=(1..4), else=(4..5), next=5
+            arithmetic(mov, 0x00, 0, 0x24, 0), // 1: o0 = c4 (reached when b0=1)
+            jmpu(1, 4, 0),                     // 2: jump to end=4 when b1=1
+            arithmetic(mov, 0x00, 0, 0x25, 0), // 3: o0 = c5 (skipped when b1=1)
+            arithmetic(mov, 0x00, 0, 0x26, 0), // 4: o0 = c6 (else only when b0=0)
+            end,
+        ];
+        let mut branch_unit = unit_with(&branch_exit, &[IDENTITY]);
+        branch_unit.prepare();
+        branch_unit.bool_uniforms = 0b11; // b0=1, b1=1
+        assert_eq!(branch_unit.uniforms_feeding(0b001, 0), (1 << 4, 0, 0));
+        branch_unit.bool_uniforms = 0b01; // b0=1, b1=0
+        assert_eq!(branch_unit.uniforms_feeding(0b001, 0), ((1 << 4) | (1 << 5), 0, 0));
+        branch_unit.bool_uniforms = 0b00; // b0=0
+        assert_eq!(branch_unit.uniforms_feeding(0b001, 0), (1 << 6, 0, 0));
     }
 
     /// the batches give exactly what the interpreter gives, over programs

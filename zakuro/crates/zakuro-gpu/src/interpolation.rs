@@ -112,14 +112,14 @@ fn orthogonal_matrix(rows: [Vec4; 3]) -> Option<([[f32; 3]; 3], [f32; 3], [f32; 
             cols[j] = [v[0] / s, v[1] / s, v[2] / s];
         }
         let spread = max_s / min_s;
-        if !(spread <= 6.0) {
+        if !(spread <= 10.0) {
             return None;
         }
         let max_dot = dot3(cols[0], cols[1])
             .abs()
             .max(dot3(cols[0], cols[2]).abs())
             .max(dot3(cols[1], cols[2]).abs());
-        if max_dot > 0.25 {
+        if max_dot > 0.45 {
             return None;
         }
         let r_rows = [
@@ -148,14 +148,14 @@ fn orthogonal_matrix(rows: [Vec4; 3]) -> Option<([[f32; 3]; 3], [f32; 3], [f32; 
             r_hat[k] = [v[0] / s, v[1] / s, v[2] / s];
         }
         let spread = max_s / min_s;
-        if !(spread <= 6.0) {
+        if !(spread <= 10.0) {
             return None;
         }
         let max_dot = dot3(r_hat[0], r_hat[1])
             .abs()
             .max(dot3(r_hat[0], r_hat[2]).abs())
             .max(dot3(r_hat[1], r_hat[2]).abs());
-        if max_dot > 0.25 {
+        if max_dot > 0.45 {
             return None;
         }
         Some((r_hat, scales, max_dot, spread))
@@ -195,6 +195,21 @@ fn compensated_translation_step(
 /// Euclidean length of a 3D vector.
 fn norm3(v: [f32; 3]) -> f32 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+/// Determinant of a 3x3 rotation matrix (distinguishes proper rotations from reflections).
+fn det3(r: [[f32; 3]; 3]) -> f32 {
+    r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+        - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
+        + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0])
+}
+
+/// Cosine of the 3D rotation angle between orthonormal matrices `r_b` and `r_n`:
+/// `(trace(r_n * r_b^T) - 1) / 2`.
+fn rot_cos_angle(r_b: [[f32; 3]; 3], r_n: [[f32; 3]; 3]) -> f32 {
+    let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let trace = dot3(r_n[0], r_b[0]) + dot3(r_n[1], r_b[1]) + dot3(r_n[2], r_b[2]);
+    (trace - 1.0) * 0.5
 }
 
 /// how much a component's move from one frame to the next may differ from
@@ -281,12 +296,10 @@ pub(crate) struct Interpolation {
     /// allocating.
     spare: Option<Box<Uniforms>>,
     /// the uniforms each program places its vertices with, by its
-    /// fingerprint, its entry point, the outputs that place them and those
-    /// of the textures' coordinates, see ShaderUnit::uniforms_feeding, those
-    /// it may read for the coordinates too second. only those move in
-    /// between, a texture's offset into a sheet of sprites or a flag are as
-    /// the frame's.
-    placing: FastMap<(u64, u32, u16, u16), (u128, u128)>,
+    /// fingerprint, its entry point, its active boolean uniform flags, the
+    /// outputs that place them and those of the textures' coordinates, see
+    /// ShaderUnit::uniforms_feeding, as `(direct_placing, indexed_placing, shared)`.
+    placing: FastMap<(u64, u32, u16, u16, u16), (u128, u128, u128)>,
     /// this frame's counts, see Matches.
     draws: u32,
     matched: u32,
@@ -356,19 +369,20 @@ impl Interpolation {
             return None;
         }
         let (outputs, coordinates) = crate::raster::placing_outputs(registers);
-        let (placing, shared) = *self
+        let (direct_placing, indexed_placing, shared_mask) = *self
             .placing
-            .entry((vertex.fingerprint(), vertex.entry_point, outputs, coordinates))
+            .entry((vertex.fingerprint(), vertex.entry_point, vertex.bool_uniforms, outputs, coordinates))
             .or_insert_with(|| vertex.uniforms_feeding(outputs, coordinates));
+        let mask = direct_placing | indexed_placing | shared_mask;
+        let indexed_bank = indexed_placing | shared_mask;
         let drawn = self.before.get_mut(&key)?;
-        let found = nearest(drawn, place, &now_drawn.uniforms[place], placing | shared)?;
+        let found = nearest(drawn, place, &now_drawn.uniforms[place], mask)?;
         drawn.taken[found] = true;
         let (before, moved_before, restless) = (&drawn.uniforms[found], &drawn.moves[found], drawn.restless[found]);
         let (now, moved_now, still_restless) = (&now_drawn.uniforms[place], &mut now_drawn.moves[place], &mut now_drawn.restless[place]);
         *still_restless = restless.saturating_sub(1);
         // only the uniforms placing the vertices can move, the rest are as
         // the frame has them, so only those are looked at (a few of the 96)
-        let mask = placing | shared;
         let bits = || {
             let mut left = mask;
             std::iter::from_fn(move || {
@@ -383,7 +397,6 @@ impl Interpolation {
             moved_now[uniform] = std::array::from_fn(|i| now[uniform][i] - before[uniform][i]);
         }
         self.matched += 1;
-        let shared_mask = shared;
         let shared = |uniform: usize| shared_mask & (1 << uniform) != 0;
         // what moves, the components that changed of the uniforms placing
         // the vertices, but for steps of those the coordinates may read
@@ -394,21 +407,18 @@ impl Interpolation {
         let mut entries = Vec::new();
         let mut jumped = false;
 
-        // Detect 3x4 orthogonal-row transform matrices (view matrices, scaled character/bone
-        // model-view matrices, skybox matrices, and 2D HUD/reticle transforms) in BOTH
-        // non-shared placing uniforms AND shared indexed bone palettes (never straddling
-        // the pure/shared boundary). Validate rotation in scale-normalized direction space
-        // and translation in rotation-compensated view space so:
-        // - camera turns far from the world origin (`||T|| ~ 2000`) never false-jump,
-        // - Pit's and the 3D reticle's skinned bone palettes (`shared`, `s ~ 1..20`)
-        //   validate and interpolate atomically as whole 3x4 matrices instead of freezing
-        //   individual bone rows at `t = 1.0` (which tore Pit's limbs and split the reticle),
-        // - tiny-scale skybox matrices (`s ~ 0.004`) never divide by `s`,
-        // - fast 2D cursor/HUD flicks (identity rotation, <= 160 px) stay smooth,
-        // while true camera cuts (> ~50 deg rotation) and teleports are still caught.
-        let pure_placing = placing & !shared_mask;
+        // Detect 3x4 orthogonal affine transform matrices (view matrices, scaled
+        // character/bone model-view matrices, skybox matrices, and 2D HUD/reticle
+        // transforms) in BOTH direct placing uniforms and indexed bone palettes
+        // (never straddling the direct/indexed boundary). Validate rotation in
+        // scale-normalized direction space and translation against both rotated
+        // camera lever compensation and raw view-space displacement, and enforce
+        // whole-skeleton coherence on active bones so fast camera shake + running
+        // limb/wing animation never freezes half of Pit's skeleton at `t = 1.0`.
         let mut validated_matrix_mask = 0u128;
         let mut skipped_matrix_mask = 0u128;
+        let mut direct_tail: Option<(usize, [f32; 3], [f32; 3], [f32; 3], [f32; 3])> = None;
+        let mut bone_root_ref: Option<([f32; 3], [f32; 3], [f32; 3], [f32; 3])> = None;
         let matrix_at = |idx: usize| -> Option<([[f32; 3]; 3], [f32; 3], [f32; 3], [[f32; 3]; 3], [f32; 3], [f32; 3], f32, f32)> {
             let b_rows = [before[idx], before[idx + 1], before[idx + 2]];
             let n_rows = [now[idx], now[idx + 1], now[idx + 2]];
@@ -419,17 +429,18 @@ impl Interpolation {
         let mut u = 0usize;
         while u + 2 < FLOAT_UNIFORMS {
             let triple = 0b111u128 << u;
-            let in_pure = (pure_placing & triple) == triple;
-            let in_shared = (shared_mask & triple) == triple;
-            if in_pure || in_shared {
+            let in_direct = (direct_placing & triple) == triple;
+            let in_indexed = (indexed_bank & triple) == triple;
+            if in_direct || in_indexed {
                 if let Some((r_b, s_b, t_b, r_n, s_n, t_n, max_dot, spread)) = matrix_at(u) {
-                    // Look ahead by 1 slot inside the same bank so an adjacent unrelated uniform
-                    // (e.g. row 3 of a preceding 4x4 matrix) never steals rows 0..1 of a clean
-                    // 3x4 transform matrix (leaving its row 2 orphaned).
-                    if u + 3 < FLOAT_UNIFORMS {
+                    // Only look ahead by 1 slot inside the same bank when the current
+                    // triple looks noisy/sheared, so an adjacent unrelated uniform
+                    // (e.g. row 3 of a 4x4 matrix) never steals rows 0..1 of a clean
+                    // 3x4 transform while contiguous bone palettes stay aligned.
+                    if (spread > 2.0 || max_dot > 0.08) && u + 3 < FLOAT_UNIFORMS {
                         let next_triple = 0b111u128 << (u + 1);
-                        let same_bank = (in_pure && (pure_placing & next_triple) == next_triple)
-                            || (in_shared && (shared_mask & next_triple) == next_triple);
+                        let same_bank = (in_direct && (direct_placing & next_triple) == next_triple)
+                            || (in_indexed && (indexed_bank & next_triple) == next_triple);
                         if same_bank {
                             if let Some((_, _, _, _, _, _, next_dot, next_spread)) = matrix_at(u + 1) {
                                 if next_spread * 1.35 < spread
@@ -442,7 +453,7 @@ impl Interpolation {
                         }
                     }
                     let scales_ok = (0..3).all(|k| s_n[k] >= s_b[k] * 0.5 && s_n[k] <= s_b[k] * 2.0);
-                    if !scales_ok && in_pure {
+                    if !scales_ok && in_direct {
                         u += 1;
                         continue;
                     }
@@ -467,7 +478,15 @@ impl Interpolation {
                                 rot_accel = rot_accel.max(accel);
                             }
                         }
-                        if rot_accel > JUMP {
+                        let cos_theta = rot_cos_angle(r_b, r_n);
+                        let same_handedness = det3(r_b) * det3(r_n) > 0.0;
+                        let has_validated_direct = (validated_matrix_mask & direct_placing) != 0;
+                        let rot_ok = if in_indexed && has_validated_direct {
+                            same_handedness && (rot_step.min(rot_accel) <= JUMP || cos_theta >= -0.75)
+                        } else {
+                            rot_step.min(rot_accel) <= JUMP
+                        };
+                        if !rot_ok {
                             matrix_valid = false;
                         } else {
                             let now_phys = compensated_translation_step(r_b, t_b, r_n, t_n);
@@ -483,31 +502,81 @@ impl Interpolation {
                                 }
                                 None => (norm3(now_phys), 0.0),
                             };
+                            let raw_now = [t_n[0] - t_b[0], t_n[1] - t_b[1], t_n[2] - t_b[2]];
+                            let prev_raw = [moved_before[u][3], moved_before[u + 1][3], moved_before[u + 2][3]];
+                            let (raw_accel, prev_raw_speed) = match prev_mat {
+                                Some(_) => (
+                                    norm3([
+                                        raw_now[0] - prev_raw[0],
+                                        raw_now[1] - prev_raw[1],
+                                        raw_now[2] - prev_raw[2],
+                                    ]),
+                                    norm3(prev_raw),
+                                ),
+                                None => (norm3(raw_now), 0.0),
+                            };
                             let t_mag = norm3(t_b).max(norm3(t_n));
-                            let rot_lever = rot_step * t_mag;
+                            let rot_lever = rot_step.max(rot_accel) * t_mag;
                             let is_identity_rot = rot_step < 1e-4
                                 && (r_b[0][0] - 1.0).abs() < 1e-3
                                 && (r_b[1][1] - 1.0).abs() < 1e-3
                                 && (r_b[2][2] - 1.0).abs() < 1e-3;
                             let base_limit = if is_identity_rot { 160.0 } else { 25.0 };
-                            let phys_ok = t_accel <= base_limit
+                            let comp_ok = t_accel <= base_limit
                                 || t_accel <= JUMP_PART * t_mag
                                 || t_accel <= 0.5 * prev_speed
-                                || t_accel <= 1.2 * rot_lever;
-                            if !phys_ok {
+                                || t_accel <= 1.2 * rot_lever
+                                || norm3(now_phys) <= base_limit;
+                            let raw_ok = raw_accel <= base_limit
+                                || raw_accel <= JUMP_PART * t_mag
+                                || raw_accel <= 0.5 * prev_raw_speed
+                                || norm3(raw_now) <= base_limit;
+                            if !comp_ok && !raw_ok {
                                 matrix_valid = false;
                             }
                         }
                     }
                     if matrix_valid {
                         validated_matrix_mask |= triple;
-                    } else if in_pure {
+                        if in_direct {
+                            direct_tail = Some((u + 3, s_b, t_b, s_n, t_n));
+                        } else if bone_root_ref.is_none() {
+                            bone_root_ref = Some((s_b, t_b, s_n, t_n));
+                        }
+                    } else if in_direct {
                         jumped = true;
                         break;
                     } else {
-                        // Jumped shared bone/palette matrix (e.g. unused leftover slot from
-                        // a prior draw): skip all 3 rows atomically so we never tear a matrix
-                        // across rows while keeping active matrices in the draw smooth.
+                        // Distinguish an active character bone near the skeleton's root bone
+                        // in BOTH `before` and `now` from a stale leftover bone slot from an
+                        // earlier draw: active bones reject the whole draw (zero partial limb
+                        // stretching), while leftover slots skip atomically as all 3 rows.
+                        let effective_root = bone_root_ref.or_else(|| {
+                            direct_tail
+                                .filter(|&(end, ..)| end == u)
+                                .map(|(_, sb, tb, sn, tn)| (sb, tb, sn, tn))
+                        });
+                        let is_first_indexed_triple = (validated_matrix_mask & indexed_bank) == 0
+                            && (skipped_matrix_mask & indexed_bank) == 0
+                            && ((indexed_placing & triple) == triple || (shared_mask & triple) == triple);
+                        let is_active_bone = match effective_root {
+                            Some((s_root_b, t_root_b, s_root_n, t_root_n)) => {
+                                let matches_root = |s_root: [f32; 3], t_root: [f32; 3], s_bone: [f32; 3], t_bone: [f32; 3]| {
+                                    let s_root_avg = (s_root[0] + s_root[1] + s_root[2]) / 3.0;
+                                    let s_bone_avg = (s_bone[0] + s_bone[1] + s_bone[2]) / 3.0;
+                                    let scale_match = s_bone_avg >= s_root_avg * 0.55 && s_bone_avg <= s_root_avg * 1.8;
+                                    let dist = norm3([t_bone[0] - t_root[0], t_bone[1] - t_root[1], t_bone[2] - t_root[2]]);
+                                    scale_match && dist <= 100.0 * s_root_avg.max(1.0)
+                                };
+                                matches_root(s_root_b, t_root_b, s_b, t_b)
+                                    && matches_root(s_root_n, t_root_n, s_n, t_n)
+                            }
+                            None => is_first_indexed_triple,
+                        };
+                        if is_active_bone {
+                            jumped = true;
+                            break;
+                        }
                         skipped_matrix_mask |= triple;
                     }
                     u += 3;
@@ -545,10 +614,9 @@ impl Interpolation {
                     std::array::from_fn(|i| moving[i] && jumps(before[i], now[i], moved_before[i]))
                 };
                 if jumping.contains(&true) {
-                    // one the coordinates may read too is as the frame has it,
-                    // whatever it is, one that only places the vertices says
-                    // the draw is another than the one before
-                    if !shared(uniform) {
+                    // Only jumping direct position uniforms reject the whole draw here;
+                    // stale/non-matrix leftover slots in `indexed_bank` skip cleanly.
+                    if (direct_placing & (1u128 << uniform)) != 0 {
                         jumped = true;
                         break;
                     }
@@ -1221,5 +1289,325 @@ mod tests {
         }
         interpolation.give_back(between);
         assert!(interpolation.frame_done().smooth());
+    }
+
+    /// Running + violent left-right camera shaking combined with locally flapping
+    /// wings / swinging arms (`c[32..]` in indexed/shared bone bank) must keep all
+    /// active bones smooth across reversal frames without freezing any limb at `now`.
+    #[test]
+    fn camera_shake_reversal_and_flapping_limb_stay_smooth() {
+        // o0 = c[a0.x + 32] . v0, o2 = c[a0.x + 32]  => c[32..96] are in `shared`
+        let mut program = ShaderUnit::new();
+        program.program[0] = (0x02 << 26) | (1 << 19) | ((0x20 + 32) << 12);
+        program.program[1] = (0x13 << 26) | (0x02 << 21) | (1 << 19) | ((0x20 + 32) << 12);
+        program.program[2] = 0x22 << 26;
+        program.descriptors[0] = 0xF | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
+        program.prepare();
+        let mut regs = registers(36);
+        regs[REG_SHADER_OUTPUT_TOTAL] = 3;
+        regs[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
+        regs[REG_SHADER_OUTPUT_MAP + 2] = 0x1F1F_0D0C;
+
+        let write_bone = |u: &mut ShaderUnit, base: usize, yaw_deg: f32, pitch_deg: f32, s: [f32; 3], t: [f32; 3]| {
+            let (cy, sy) = (yaw_deg.to_radians().cos(), yaw_deg.to_radians().sin());
+            let (cp, sp) = (pitch_deg.to_radians().cos(), pitch_deg.to_radians().sin());
+            // R_y(yaw) * R_x(pitch) * diag(s)
+            u.float_uniforms[base] = [cy * s[0], sy * sp * s[1], sy * cp * s[2], t[0]];
+            u.float_uniforms[base + 1] = [0.0, cp * s[1], -sp * s[2], t[1]];
+            u.float_uniforms[base + 2] = [-sy * s[0], cy * sp * s[1], cy * cp * s[2], t[2]];
+        };
+
+        let make_frame = |cam_yaw: f32, limb_flap: f32| {
+            let mut u = program.clone();
+            // Bone 0 (torso/root at c[32..34]) moves smoothly with camera yaw.
+            write_bone(&mut u, 32, cam_yaw, 0.0, [1.0, 1.0, 1.0], [0.0, -20.0, -100.0]);
+            // Bone 1 (wing/arm at c[35..37]) rotates strongly locally while keeping
+            // T near Pit's shoulder (`T` does not orbit around origin via R_limb!).
+            write_bone(&mut u, 35, cam_yaw, limb_flap, [1.1, 0.9, 1.0], [2.0, -18.0, -98.0]);
+            u
+        };
+
+        let f0 = make_frame(-28.0, -20.0);
+        let f1 = make_frame(0.0, 5.0);
+        // Violent camera shake reversal (0 -> -28 -> +28) + wing flap reversal.
+        let f2 = make_frame(28.0, 25.0);
+
+        let mut interpolation = Interpolation::default();
+        assert!(interpolation.draw(&regs, &f0, None, true).is_none());
+        interpolation.frame_done();
+        if let Some(b1) = interpolation.draw(&regs, &f1, None, true) {
+            interpolation.give_back(b1);
+        }
+        interpolation.frame_done();
+
+        let between = interpolation
+            .draw(&regs, &f2, None, true)
+            .expect("camera shake reversal + flapping wing must interpolate smoothly");
+        for row in 32..38 {
+            for col in 0..4 {
+                let expected = 0.5 * (f1.float_uniforms[row][col] + f2.float_uniforms[row][col]);
+                assert!(
+                    (between[row][col] - expected).abs() < 1e-4,
+                    "bone row {row} col {col} froze/tore during shake reversal: got {}, expected {expected}",
+                    between[row][col]
+                );
+            }
+        }
+        interpolation.give_back(between);
+        assert!(interpolation.frame_done().smooth());
+    }
+
+    /// If an active limb bone near the character's root bone genuinely teleports or
+    /// flips >90 degrees, the entire draw must fall back cleanly to `now` (`None`,
+    /// `jumped = 1`) rather than interpolating the torso and freezing only that limb.
+    /// Meanwhile, a distant/different-scale leftover bone slot in `shared` must still
+    /// skip atomically without rejecting the active character or reticle.
+    #[test]
+    fn active_skinned_bone_extreme_jump_rejects_whole_draw_without_stretching() {
+        // c0..2 direct root matrix (for distance/scale reference), c[a0.x + 32] shared bones
+        let mut program = ShaderUnit::new();
+        program.program[0] = (0x02 << 26) | (0x10 << 21) | (0x20 << 12); // r0 = c0 . v0
+        program.program[1] = (0x02 << 26) | (0x11 << 21) | (0x21 << 12); // r1 = c1 . v0
+        program.program[2] = (0x02 << 26) | (0x12 << 21) | (0x22 << 12); // r2 = c2 . v0
+        program.program[3] = (0x00 << 26) | (0x10 << 21) | (0x10 << 12) | (0x11 << 7); // r0 = r0 + r1
+        program.program[4] = (0x00 << 26) | (0x00 << 21) | (0x10 << 12) | (0x12 << 7); // o0 = r0 + r2
+        program.program[5] = (0x02 << 26) | (1 << 19) | ((0x20 + 32) << 12); // o0 = c[a0.x + 32] . v0
+        program.program[6] = (0x13 << 26) | (0x02 << 21) | (1 << 19) | ((0x20 + 32) << 12); // o2 = c[a0.x + 32]
+        program.program[7] = 0x22 << 26;
+        program.descriptors[0] = 0xF | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
+        program.prepare();
+        let mut regs = registers(36);
+        regs[REG_SHADER_OUTPUT_TOTAL] = 3;
+        regs[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
+        regs[REG_SHADER_OUTPUT_MAP + 2] = 0x1F1F_0D0C;
+
+        let write_mat = |u: &mut ShaderUnit, base: usize, yaw_deg: f32, s: f32, t: [f32; 3]| {
+            let (c, sn) = (yaw_deg.to_radians().cos(), yaw_deg.to_radians().sin());
+            u.float_uniforms[base] = [c * s, 0.0, sn * s, t[0]];
+            u.float_uniforms[base + 1] = [0.0, s, 0.0, t[1]];
+            u.float_uniforms[base + 2] = [-sn * s, 0.0, c * s, t[2]];
+        };
+
+        // Case A: Active limb bone at c[32..34] (same scale s=1.0, nearby T=[15, 0, -100]) flips 175 deg
+        // while root c[0..2] barely moves -> WHOLE draw must jump (`is_none()`), zero partial tearing!
+        let mut before = program.clone();
+        write_mat(&mut before, 0, 0.0, 1.0, [0.0, 0.0, -100.0]);
+        write_mat(&mut before, 32, 0.0, 1.0, [15.0, 0.0, -100.0]);
+
+        let mut now = program.clone();
+        write_mat(&mut now, 0, 2.0, 1.0, [1.0, 0.0, -100.0]);
+        write_mat(&mut now, 32, 175.0, 1.0, [15.0, 0.0, -100.0]);
+
+        let mut interp = Interpolation::default();
+        interp.draw(&regs, &before, None, true);
+        interp.frame_done();
+        assert!(
+            interp.draw(&regs, &now, None, true).is_none(),
+            "extreme jump of an active limb bone must reject the whole draw rather than stretching Pit"
+        );
+        assert_eq!(interp.frame_done().jumped, 1);
+
+        // Case B: Distant/mismatched-scale leftover bone slot (c[35..37] with s=15.0 at T=[600, -120, -600])
+        // snaps 180 deg, while root c[0..2] (s=1.0, T=[0,0,-100]) and active bone c[32..34] (s=1.0) move
+        // smoothly -> must interpolate active matrices and skip c[35..37] atomically.
+        let mut before_b = program.clone();
+        write_mat(&mut before_b, 0, 0.0, 1.0, [0.0, 0.0, -100.0]);
+        write_mat(&mut before_b, 32, 0.0, 1.0, [5.0, 0.0, -100.0]);
+        write_mat(&mut before_b, 35, 0.0, 15.0, [600.0, -120.0, -600.0]);
+
+        let mut now_b = program.clone();
+        write_mat(&mut now_b, 0, 5.0, 1.0, [2.0, 0.0, -100.0]);
+        write_mat(&mut now_b, 32, 5.0, 1.0, [7.0, 0.0, -100.0]);
+        write_mat(&mut now_b, 35, 180.0, 15.0, [-600.0, -120.0, -600.0]);
+
+        let mut interp_b = Interpolation::default();
+        interp_b.draw(&regs, &before_b, None, true);
+        interp_b.frame_done();
+        let between = interp_b
+            .draw(&regs, &now_b, None, true)
+            .expect("leftover distant bone slot must skip without breaking active character");
+        assert!((between[32][3] - 6.0).abs() < 1e-4);
+        assert_eq!(between[35], now_b.float_uniforms[35]);
+        assert_eq!(between[36], now_b.float_uniforms[36]);
+        assert_eq!(between[37], now_b.float_uniforms[37]);
+        interp_b.give_back(between);
+        assert!(interp_b.frame_done().smooth());
+    }
+
+    /// When a vertex shader gates skeletal skinning (`c[a0.x + 32]`) behind a boolean
+    /// uniform (`IfU b0`), non-skinned static draws (`bool_uniforms = 0`) must ignore
+    /// stale leftover values sitting in `c[32..]` while skinned draws (`bool_uniforms = 1`)
+    /// still track and interpolate them.
+    #[test]
+    fn bool_uniform_disabled_skinning_branch_ignores_leftover_bones() {
+        let mut program = ShaderUnit::new();
+        // 0: IfU b0, dest=2 (else), count=1
+        // 1: dp4 o0, c[a0.x + 32], v0   (then: skinned path)
+        // 2: dp4 o0, c0, v0             (else: static path)
+        // 3: End
+        program.program[0] = (0x27 << 26) | (2 << 10) | 1;
+        program.program[1] = (0x02 << 26) | (1 << 19) | ((0x20 + 32) << 12);
+        program.program[2] = (0x02 << 26) | (0x20 << 12);
+        program.program[3] = 0x22 << 26;
+        program.descriptors[0] = 0xF | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
+        program.prepare();
+        let regs = registers(3);
+
+        // Static draw (b0 = 0): leftover c[32] jumps wildly, yet c0 moves smoothly and interpolates.
+        let make_static = |x: f32, stale_bone: f32| {
+            let mut u = program.clone();
+            u.bool_uniforms = 0;
+            u.float_uniforms[0] = [1.0, 0.0, 0.0, x];
+            u.float_uniforms[32] = [stale_bone, 0.0, 0.0, 0.0];
+            u
+        };
+        let mut interp = Interpolation::default();
+        interp.draw(&regs, &make_static(1.0, -50.0), None, true);
+        interp.frame_done();
+        let between = interp
+            .draw(&regs, &make_static(1.4, 99.0), None, true)
+            .expect("static mesh with b0=0 must ignore stale c[32]");
+        assert!((between[0][3] - 1.2).abs() < 1e-5);
+        assert_eq!(between[32][0], 99.0, "untouched leftover c[32] remains at `now`");
+        interp.give_back(between);
+        assert!(interp.frame_done().smooth());
+
+        // Skinned draw (b0 = 1): c[32] IS active and interpolates smoothly.
+        let make_skinned = |tx: f32| {
+            let mut u = program.clone();
+            u.bool_uniforms = 1;
+            u.float_uniforms[32] = [1.0, 0.0, 0.0, tx];
+            u
+        };
+        let mut interp_s = Interpolation::default();
+        interp_s.draw(&regs, &make_skinned(1.0), None, true);
+        interp_s.frame_done();
+        let between_s = interp_s
+            .draw(&regs, &make_skinned(1.4), None, true)
+            .expect("skinned mesh with b0=1 must interpolate c[32]");
+        assert!((between_s[32][3] - 1.2).abs() < 1e-5);
+        interp_s.give_back(between_s);
+        assert!(interp_s.frame_done().smooth());
+    }
+
+    /// World-space skeletal limbs under a validated direct camera view matrix can whip
+    /// through >60 deg (`cos_theta >= -0.75`, positive determinant) in one 30 fps frame
+    /// during running + camera skew/shake; all 3 rows of both view and bone matrices must
+    /// interpolate smoothly without tearing sub-meshes apart.
+    #[test]
+    fn fast_world_space_limb_rotation_under_validated_view_matrix_stays_smooth() {
+        let mut program = ShaderUnit::new();
+        program.program[0] = (0x02 << 26) | (0x10 << 21) | (0x20 << 12); // r0 = c0 . v0
+        program.program[1] = (0x02 << 26) | (0x11 << 21) | (0x21 << 12); // r1 = c1 . v0
+        program.program[2] = (0x02 << 26) | (0x12 << 21) | (0x22 << 12); // r2 = c2 . v0
+        program.program[3] = (0x00 << 26) | (0x10 << 21) | (0x10 << 12) | (0x11 << 7); // r0 = r0 + r1
+        program.program[4] = (0x00 << 26) | (0x00 << 21) | (0x10 << 12) | (0x12 << 7); // o0 = r0 + r2
+        program.program[5] = (0x02 << 26) | (1 << 19) | ((0x20 + 32) << 12); // o0 = c[a0.x + 32] . v0
+        program.program[6] = (0x13 << 26) | (0x02 << 21) | (1 << 19) | ((0x20 + 32) << 12); // o2 = c[a0.x + 32]
+        program.program[7] = 0x22 << 26;
+        program.descriptors[0] = 0xF | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
+        program.prepare();
+        let mut regs = registers(36);
+        regs[REG_SHADER_OUTPUT_TOTAL] = 3;
+        regs[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
+        regs[REG_SHADER_OUTPUT_MAP + 2] = 0x1F1F_0D0C;
+
+        let write_mat = |u: &mut ShaderUnit, base: usize, yaw_deg: f32, s: f32, t: [f32; 3]| {
+            let (c, sn) = (yaw_deg.to_radians().cos(), yaw_deg.to_radians().sin());
+            u.float_uniforms[base] = [c * s, 0.0, sn * s, t[0]];
+            u.float_uniforms[base + 1] = [0.0, s, 0.0, t[1]];
+            u.float_uniforms[base + 2] = [-sn * s, 0.0, c * s, t[2]];
+        };
+
+        let mut before = program.clone();
+        write_mat(&mut before, 0, 0.0, 1.0, [0.0, 0.0, -50.0]);
+        write_mat(&mut before, 32, 0.0, 1.0, [10.0, 0.0, -45.0]);
+
+        let mut now = program.clone();
+        // Direct view matrix rotates smoothly (20 deg <= JUMP); world-space limb whips 110 deg (cos = -0.342 >= -0.75).
+        write_mat(&mut now, 0, 20.0, 1.0, [1.0, 0.0, -50.0]);
+        write_mat(&mut now, 32, 110.0, 1.0, [12.0, 0.0, -44.0]);
+
+        let mut interp = Interpolation::default();
+        interp.draw(&regs, &before, None, true);
+        interp.frame_done();
+        let between = interp
+            .draw(&regs, &now, None, true)
+            .expect("110-deg proper limb rotation under valid direct view matrix must stay smooth");
+        for row in [0usize, 1, 2, 32, 33, 34] {
+            for col in 0..4 {
+                let expected = 0.5 * (before.float_uniforms[row][col] + now.float_uniforms[row][col]);
+                assert!(
+                    (between[row][col] - expected).abs() < 1e-4,
+                    "row {row} col {col}: got {}, expected {expected}",
+                    between[row][col]
+                );
+            }
+        }
+        interp.give_back(between);
+        assert!(interp.frame_done().smooth());
+    }
+
+    /// When `bool_uniforms` pruning leaves `shared_mask == 0` (`indexed_placing` only):
+    /// 1. A jumping non-matrix stale slot in `indexed_placing` does not trigger scalar rejection.
+    /// 2. Direct view matrix `c[0..2]` does not pollute `bone_root_ref` for `c[29..]`.
+    /// 3. Leftover slots whose `now` looks near `bone_root_ref` while `before` was distant or
+    ///    mismatched-scale skip atomically instead of rejecting the whole draw.
+    #[test]
+    fn indexed_placing_stale_non_matrix_and_before_now_leftover_isolation() {
+        // Direct view c[0..2] + indexed c[a0.x + 29] feeding only position o0 (no texcoord reads -> shared == 0).
+        let mut program = ShaderUnit::new();
+        program.program[0] = (0x02 << 26) | (0x10 << 21) | (0x20 << 12); // r0 = c0 . v0
+        program.program[1] = (0x02 << 26) | (0x11 << 21) | (0x21 << 12); // r1 = c1 . v0
+        program.program[2] = (0x02 << 26) | (0x12 << 21) | (0x22 << 12); // r2 = c2 . v0
+        program.program[3] = (0x00 << 26) | (0x10 << 21) | (0x10 << 12) | (0x11 << 7); // r0 = r0 + r1
+        program.program[4] = (0x00 << 26) | (0x13 << 21) | (0x10 << 12) | (0x12 << 7); // r3 = r0 + r2
+        program.program[5] = (0x02 << 26) | (0x14 << 21) | (1 << 19) | ((0x20 + 29) << 12); // r4 = c[a0.x + 29] . v0
+        program.program[6] = (0x00 << 26) | (0x00 << 21) | (0x13 << 12) | (0x14 << 7); // o0 = r3 + r4
+        program.program[7] = 0x22 << 26;
+        program.descriptors[0] = 0xF | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
+        program.prepare();
+        let regs = registers(36);
+
+        let write_mat = |u: &mut ShaderUnit, base: usize, yaw_deg: f32, s: f32, t: [f32; 3]| {
+            let (c, sn) = (yaw_deg.to_radians().cos(), yaw_deg.to_radians().sin());
+            u.float_uniforms[base] = [c * s, 0.0, sn * s, t[0]];
+            u.float_uniforms[base + 1] = [0.0, s, 0.0, t[1]];
+            u.float_uniforms[base + 2] = [-sn * s, 0.0, c * s, t[2]];
+        };
+
+        let mut before = program.clone();
+        // Direct view at origin [0,0,0]; Bone 0 at [500,0,0].
+        write_mat(&mut before, 0, 0.0, 1.0, [0.0, 0.0, 0.0]);
+        write_mat(&mut before, 29, 0.0, 1.0, [500.0, 0.0, 0.0]);
+        // Stale c[32..34] sits near direct view [2,0,0] (far from Bone 0) and flips 180 deg.
+        write_mat(&mut before, 32, 0.0, 1.0, [2.0, 0.0, 0.0]);
+        // Stale c[35..37] sits 3900 units away in `before`, happens to land near Bone 0 in `now`.
+        write_mat(&mut before, 35, 0.0, 1.0, [3900.0, 0.0, 0.0]);
+        // Stale c[38..40] has scale 5.0 in `before`, scale 1.0 near Bone 0 in `now`.
+        write_mat(&mut before, 38, 0.0, 5.0, [506.0, 0.0, 0.0]);
+        // Jumping non-matrix stale vector at c[50] in `indexed_placing`.
+        before.float_uniforms[50] = [0.0, 0.0, 0.0, -10.0];
+
+        let mut now = program.clone();
+        write_mat(&mut now, 0, 5.0, 1.0, [1.0, 0.0, 0.0]);
+        write_mat(&mut now, 29, 5.0, 1.0, [502.0, 0.0, 0.0]);
+        write_mat(&mut now, 32, 180.0, 1.0, [2.0, 0.0, 0.0]);
+        write_mat(&mut now, 35, 175.0, 1.0, [505.0, 0.0, 0.0]);
+        write_mat(&mut now, 38, 0.0, 1.0, [506.0, 0.0, 0.0]);
+        now.float_uniforms[50] = [0.0, 0.0, 0.0, 50.0];
+
+        let mut interp = Interpolation::default();
+        interp.draw(&regs, &before, None, true);
+        interp.frame_done();
+        let between = interp
+            .draw(&regs, &now, None, true)
+            .expect("leftover/stale indexed slots must skip cleanly without rejecting active draw");
+        assert!((between[29][3] - 501.0).abs() < 1e-4, "Bone 0 should interpolate");
+        for stale in [32usize, 33, 34, 35, 36, 37, 38, 39, 40, 50] {
+            assert_eq!(between[stale], now.float_uniforms[stale], "stale uniform {stale} stays at now");
+        }
+        interp.give_back(between);
+        assert!(interp.frame_done().smooth());
     }
 }
