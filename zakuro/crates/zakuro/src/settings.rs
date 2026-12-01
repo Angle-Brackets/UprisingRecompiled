@@ -316,6 +316,24 @@ impl Language {
         Language::ChineseTraditional,
     ];
 
+    /// Languages included in the Kid Icarus: Uprising USA ROM (`0004000000030100`).
+    /// German (3) and Italian (4) do not exist in the USA RomFS and hit a dead-code
+    /// branch in KIU USA that silences voiceovers and subtitles.
+    pub const KIU_USA: [Language; 3] = [
+        Language::English,
+        Language::French,
+        Language::Spanish,
+    ];
+
+    /// Clamps any language unsupported by the USA release back to English so
+    /// voiceovers and subtitles stay working.
+    pub fn clamp_for_kiu_usa(self) -> Self {
+        match self {
+            Language::English | Language::French | Language::Spanish => self,
+            _ => Language::English,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Language::Japanese => "Japanese",
@@ -406,6 +424,37 @@ impl SprintMode {
 
     pub fn is_dedicated(self) -> bool {
         !matches!(self, SprintMode::Classic)
+    }
+}
+
+/// How on-foot free camera pan & tilt behaves (independently configurable for Mouse/Keyboard,
+/// Controller Right Stick, and Controller Gyro).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraPanMode {
+    /// Cursor moves reticle inside KIU's box (dragging edges pans camera); hold Free Camera Pan
+    /// to turn and pitch the camera directly without moving the reticle.
+    #[default]
+    Hold,
+    /// Same box-aim default, but tapping Free Camera Pan toggles direct camera pan on/off.
+    Toggle,
+    /// Moving the input turns & pitches the camera directly at all times (classic PC TPS camera).
+    AlwaysOn,
+}
+
+impl CameraPanMode {
+    pub const ALL: [CameraPanMode; 3] = [
+        CameraPanMode::Hold,
+        CameraPanMode::Toggle,
+        CameraPanMode::AlwaysOn,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            CameraPanMode::Hold => "Box Aim + Hold to Pan",
+            CameraPanMode::Toggle => "Box Aim + Toggle Pan",
+            CameraPanMode::AlwaysOn => "Direct Camera (Always On)",
+        }
     }
 }
 
@@ -851,7 +900,7 @@ impl PadButtons {
         (12, "Fire / Attack Alt (ZL)", true),
         (13, "Fire / Attack Alt (ZR)", true),
         (5, "Z-Target / Recenter (R)", false),
-        (15, "Free Camera Pan (Hold)", true),
+        (15, "Free Camera Pan", true),
         (0, "Confirm / Special (A)", false),
         (1, "Cancel / Dismount (B)", false),
         (2, "Menu / Dodge (X)", false),
@@ -1358,6 +1407,9 @@ pub struct Settings {
     /// Expand ground-battle vertical look limits by +10 deg each way (`-25..+22` deg).
     #[serde(default = "default_true")]
     pub expand_land_pitch: bool,
+    /// On-foot camera pan mode for Mouse / Keyboard (Box Aim + Hold/Toggle or Always-On Direct Camera).
+    #[serde(default, deserialize_with = "or_default")]
+    pub land_camera_mode: CameraPanMode,
     /// the game stops while another window has the focus.
     pub pause_unfocused: bool,
     /// mouse aim comes back as it was when the window gets the focus back.
@@ -1376,6 +1428,12 @@ pub struct Settings {
     /// Controller on-foot sprint / dodge mode (independent of Keyboard & Mouse): Classic, Hold, or Toggle.
     #[serde(default, deserialize_with = "or_default")]
     pub pad_sprint_mode: SprintMode,
+    /// Controller Right Stick on-foot camera pan mode (Hold/Toggle or Always-On Direct Camera).
+    #[serde(default, deserialize_with = "or_default")]
+    pub pad_stick_camera_mode: CameraPanMode,
+    /// Controller Gyro on-foot camera pan mode (Hold/Toggle or Always-On Direct Camera).
+    #[serde(default, deserialize_with = "or_default")]
+    pub pad_gyro_camera_mode: CameraPanMode,
     /// Glyph / label style for controller button names.
     #[serde(deserialize_with = "or_default")]
     pub pad_labels: ButtonLabels,
@@ -1469,6 +1527,7 @@ impl Default for Settings {
             invert_land_aim_x: false,
             invert_land_aim_y: false,
             expand_land_pitch: true,
+            land_camera_mode: CameraPanMode::Hold,
             pause_unfocused: true,
             recapture_mouse: true,
             discord_presence: false,
@@ -1478,6 +1537,8 @@ impl Default for Settings {
             pad: PadButtons::default(),
             sprint_mode: SprintMode::Classic,
             pad_sprint_mode: SprintMode::Classic,
+            pad_stick_camera_mode: CameraPanMode::Hold,
+            pad_gyro_camera_mode: CameraPanMode::Hold,
             pad_labels: ButtonLabels::Auto,
             pad_air_speed: 1.0,
             pad_land_speed: 1.0,
@@ -1985,5 +2046,33 @@ toggle_bottom = "F2"
         let loaded = Settings::from_toml_str(&saved).unwrap();
         assert_eq!(loaded.keys.free_camera, KeyBind::Key(KeyCode::AltLeft));
         assert_eq!(loaded.keys.center_camera, KeyBind::Unbound);
+    }
+
+    #[test]
+    fn camera_pan_modes_default_and_roundtrip_independently() {
+        let legacy = Settings::from_toml_str("show_fps = true\n").unwrap();
+        assert_eq!(legacy.land_camera_mode, CameraPanMode::Hold);
+        assert_eq!(legacy.pad_stick_camera_mode, CameraPanMode::Hold);
+        assert_eq!(legacy.pad_gyro_camera_mode, CameraPanMode::Hold);
+
+        let mut s = Settings::default();
+        s.land_camera_mode = CameraPanMode::Toggle;
+        s.pad_stick_camera_mode = CameraPanMode::AlwaysOn;
+        s.pad_gyro_camera_mode = CameraPanMode::Hold;
+        let saved = toml::to_string_pretty(&s).unwrap();
+        let loaded = Settings::from_toml_str(&saved).unwrap();
+        assert_eq!(loaded.land_camera_mode, CameraPanMode::Toggle);
+        assert_eq!(loaded.pad_stick_camera_mode, CameraPanMode::AlwaysOn);
+        assert_eq!(loaded.pad_gyro_camera_mode, CameraPanMode::Hold);
+    }
+
+    #[test]
+    fn kiu_usa_language_clamp_keeps_supported_and_resets_unsupported() {
+        assert_eq!(Language::English.clamp_for_kiu_usa(), Language::English);
+        assert_eq!(Language::French.clamp_for_kiu_usa(), Language::French);
+        assert_eq!(Language::Spanish.clamp_for_kiu_usa(), Language::Spanish);
+        assert_eq!(Language::German.clamp_for_kiu_usa(), Language::English);
+        assert_eq!(Language::Italian.clamp_for_kiu_usa(), Language::English);
+        assert_eq!(Language::Japanese.clamp_for_kiu_usa(), Language::English);
     }
 }

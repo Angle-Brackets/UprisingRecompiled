@@ -93,6 +93,15 @@ pub const SPRINT_FLAG_ACTIVE: u32 = 1 << 2;
 /// tick receive the dash trigger while the host clears it before the next tick.
 pub const SPRINT_FLAG_CONSUMED: u32 = 1 << 3;
 
+/// Host mailbox sixth and seventh words (`HOST_MAILBOX_VADDR + 20` / `+ 24`)
+/// holding direct on-foot free-camera pan deltas `(dx, dy)` in bottom-screen pixels.
+///
+/// Kept orthogonal to `MAILBOX + 4/8` (reticle aim delta) so independent input
+/// sources (e.g., Right Stick `AlwaysOn` camera + Gyro `Box Aim` reticle) can
+/// move both camera and reticle independently on the same frame.
+pub const MAILBOX_FREE_CAM_DX_WORD: usize = 5;
+pub const MAILBOX_FREE_CAM_DY_WORD: usize = 6;
+
 /// Reads KIU (USA 1.0) in-battle PauseMenu state from guest RAM.
 ///
 /// Returns `Some(sub)` strictly while the in-battle Pause menu is open

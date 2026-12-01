@@ -15,6 +15,7 @@ pub mod romfs;
 pub mod romfs_build;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+pub mod z3ds;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -81,25 +82,35 @@ pub enum FsError {
 
     #[error("the patch is for another version of the file")]
     PatchMismatch,
+
+    #[error("malformed Z3DS container: {0}")]
+    BadZ3ds(String),
 }
 
-/// a memory-mapped ROM file. Games are up to 4 GiB, so nothing is read eagerly.
+enum ImageBacking {
+    #[cfg(not(target_os = "horizon"))]
+    Mmap(Mmap),
+    Z3ds {
+        head: Vec<u8>,
+        reader: z3ds::Z3dsReader,
+    },
+    #[cfg(target_os = "horizon")]
+    HorizonFile {
+        head: Vec<u8>,
+        cache: std::sync::Mutex<horizon::RomCache>,
+        len: u64,
+    },
+}
+
+/// a memory-mapped (or seekable-Zstd Z3DS) ROM file. Games are up to 4 GiB, so
+/// nothing is read eagerly.
 ///
-/// Horizon can't map files (UprisingNX). There the image keeps only its head in
-/// memory, everything up to where the executable NCCH's RomFS file data
-/// starts: headers, exheader, ExeFS and the RomFS directory and file tables.
-/// `data()` is that head; the file data itself, the bulk of a game, is read
-/// with `read_at` as the game asks for it.
+/// For Z3DS (`.zcci`, `.zcxi`, `.zcia`) and on Horizon, the image keeps only
+/// its head in memory — headers, ExHeader, ExeFS, and RomFS directory/file
+/// tables — and decodes/reads file data lazily via `read_at`.
 pub struct RomImage {
     path: PathBuf,
-    #[cfg(not(target_os = "horizon"))]
-    map: Mmap,
-    #[cfg(target_os = "horizon")]
-    head: Vec<u8>,
-    #[cfg(target_os = "horizon")]
-    cache: std::sync::Mutex<horizon::RomCache>,
-    #[cfg(target_os = "horizon")]
-    len: u64,
+    backing: ImageBacking,
 }
 
 impl std::fmt::Debug for RomImage {
@@ -108,82 +119,195 @@ impl std::fmt::Debug for RomImage {
     }
 }
 
-impl RomImage {
-    #[cfg(not(target_os = "horizon"))]
-    pub fn open(path: impl AsRef<Path>) -> Result<RomImage, FsError> {
-        let path = path.as_ref().to_path_buf();
-        let file = std::fs::File::open(&path)?;
-        // SAFETY: the ROM is a regular file we only ever read.
-        let map = unsafe { Mmap::map(&file)? };
-        Ok(RomImage { path, map })
+fn compute_head_len(
+    read_slice: impl Fn(u64, usize) -> Vec<u8>,
+    len: u64,
+    dialogue_preload: u64,
+    full_without_romfs: bool,
+) -> Result<u64, FsError> {
+    if len <= 32 * 1024 * 1024 {
+        return Ok(len);
     }
-
-    #[cfg(target_os = "horizon")]
-    pub fn open(path: impl AsRef<Path>) -> Result<RomImage, FsError> {
-        let started = std::time::Instant::now();
-        let path = path.as_ref().to_path_buf();
-        let file = std::fs::File::open(&path)?;
-        let len = file.metadata()?.len();
-        let cache = std::sync::Mutex::new(horizon::RomCache::new(file));
-        let head_len = horizon::head_len(&cache, len)?;
-        let mut head = vec![0u8; head_len as usize];
-        // Read head directly into RAM in one sequential pass instead of routing
-        // through RomCache, avoiding 61+ MiB of duplicate cached chunks and
-        // hundreds of redundant seek+read syscalls on boot.
-        let got = horizon::read_direct(&cache, 0, &mut head);
-        if got != head.len() {
-            return Err(FsError::Truncated { offset: got, len: head.len() });
+    let start = read_slice(0, 0x4000);
+    let ncch_offset = if Ncsd::detect(&start) {
+        Ncsd::parse(&start)?.executable_partition()?.offset
+    } else if Cia::detect(&start) {
+        let r = reader::Reader::new(&start);
+        let align = |n: u64| n.next_multiple_of(0x40);
+        let certs = r.u32(0x08)? as u64;
+        let ticket = r.u32(0x0C)? as u64;
+        let tmd_size = r.u32(0x10)? as u64;
+        let contents_offset = align(align(align(align(0x2020) + certs) + ticket) + tmd_size);
+        let header_len = usize::try_from(contents_offset)
+            .unwrap_or(usize::MAX)
+            .min(16 * 1024 * 1024);
+        let cia_hdr = read_slice(0, header_len);
+        let cia = Cia::read(&cia_hdr)?;
+        match cia.executable() {
+            Some((offset, _)) => offset,
+            None => return Ok(contents_offset.min(len)),
         }
-        log::info!(
-            "rom: {} MiB, {} KiB of it kept in memory in {:.0} ms",
-            len >> 20,
-            head_len >> 10,
-            started.elapsed().as_secs_f64() * 1000.0,
-        );
-        Ok(RomImage { path, head, cache, len })
+    } else if NcchHeader::detect(&start) {
+        0
+    } else {
+        return Ok(if full_without_romfs { len } else { len.min(64 * 1024 * 1024) });
+    };
+    let ncch = NcchHeader::parse(&read_slice(ncch_offset, NcchHeader::SIZE))?;
+    let min_exec = (ncch_offset + ncch.exefs_offset + ncch.exefs_size)
+        .max(ncch_offset + NcchHeader::SIZE as u64 + ncch.exheader_size as u64);
+    if !ncch.has_romfs() {
+        return Ok(if full_without_romfs { len } else { min_exec.min(len) });
+    }
+    let romfs = ncch_offset + ncch.romfs_offset;
+    let level3 = romfs + RomFs::level3_offset(&read_slice(romfs, 0x1000))?;
+    let header = read_slice(level3, 0x28);
+    let word = header
+        .get(0x24..0x28)
+        .ok_or(FsError::Truncated { offset: 0x24, len: header.len() })?;
+    let file_data = u32::from_le_bytes(word.try_into().unwrap()) as u64;
+    Ok(min_exec.max(level3 + file_data + dialogue_preload).min(len))
+}
+
+impl RomImage {
+    pub fn open(path: impl AsRef<Path>) -> Result<RomImage, FsError> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let path = path.as_ref().to_path_buf();
+        let mut file = std::fs::File::open(&path)?;
+        let mut magic = [0u8; 4];
+        let is_z3ds = file.read(&mut magic).is_ok_and(|n| n == 4 && z3ds::Z3dsReader::detect(&magic));
+        file.seek(SeekFrom::Start(0))?;
+
+        if is_z3ds {
+            let started = std::time::Instant::now();
+            let reader = z3ds::Z3dsReader::from_file(file)?;
+            let len = reader.uncompressed_size();
+            let head_len = compute_head_len(
+                |offset, count| {
+                    let mut buf = vec![0u8; count];
+                    let got = reader.read_at(offset, &mut buf);
+                    buf.truncate(got);
+                    buf
+                },
+                len,
+                0,
+                false,
+            )?;
+            let mut head = vec![0u8; head_len as usize];
+            let got = reader.read_at(0, &mut head);
+            if got != head.len() {
+                return Err(FsError::Truncated { offset: got, len: head.len() });
+            }
+            log::info!(
+                "rom (z3ds): {} MiB uncompressed, {} KiB head cached in {:.0} ms",
+                len >> 20,
+                head_len >> 10,
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+            return Ok(RomImage {
+                path,
+                backing: ImageBacking::Z3ds { head, reader },
+            });
+        }
+
+        #[cfg(not(target_os = "horizon"))]
+        {
+            // SAFETY: the ROM is a regular file we only ever read.
+            let map = unsafe { Mmap::map(&file)? };
+            Ok(RomImage { path, backing: ImageBacking::Mmap(map) })
+        }
+
+        #[cfg(target_os = "horizon")]
+        {
+            let started = std::time::Instant::now();
+            let len = file.metadata()?.len();
+            let cache = std::sync::Mutex::new(horizon::RomCache::new(file));
+            let head_len = compute_head_len(
+                |offset, count| horizon::read(&cache, offset, count),
+                len,
+                48 * 1024 * 1024,
+                true,
+            )?;
+            let mut head = vec![0u8; head_len as usize];
+            // Read head directly into RAM in one sequential pass instead of routing
+            // through RomCache, avoiding 61+ MiB of duplicate cached chunks and
+            // hundreds of redundant seek+read syscalls on boot.
+            let got = horizon::read_direct(&cache, 0, &mut head);
+            if got != head.len() {
+                return Err(FsError::Truncated { offset: got, len: head.len() });
+            }
+            log::info!(
+                "rom: {} MiB, {} KiB of it kept in memory in {:.0} ms",
+                len >> 20,
+                head_len >> 10,
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+            Ok(RomImage { path, backing: ImageBacking::HorizonFile { head, cache, len } })
+        }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// the image's bytes; on Horizon only its head (see the type).
+    /// the image's bytes; for Z3DS and on Horizon only its head (see the type).
     pub fn data(&self) -> &[u8] {
-        #[cfg(not(target_os = "horizon"))]
-        return &self.map;
-        #[cfg(target_os = "horizon")]
-        return &self.head;
+        match &self.backing {
+            #[cfg(not(target_os = "horizon"))]
+            ImageBacking::Mmap(map) => map,
+            ImageBacking::Z3ds { head, .. } => head,
+            #[cfg(target_os = "horizon")]
+            ImageBacking::HorizonFile { head, .. } => head,
+        }
     }
 
     /// copies the bytes at offset into buf, how many there were.
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
-        #[cfg(not(target_os = "horizon"))]
-        {
-            let Some(src) = usize::try_from(offset).ok().and_then(|start| self.map.get(start..)) else {
-                return 0;
-            };
-            let count = buf.len().min(src.len());
-            buf[..count].copy_from_slice(&src[..count]);
-            count
-        }
-        #[cfg(target_os = "horizon")]
-        {
-            let head = self.head.len() as u64;
-            if offset + buf.len() as u64 <= head {
-                let start = offset as usize;
-                buf.copy_from_slice(&self.head[start..start + buf.len()]);
-                return buf.len();
+        match &self.backing {
+            #[cfg(not(target_os = "horizon"))]
+            ImageBacking::Mmap(map) => {
+                let Some(src) = usize::try_from(offset).ok().and_then(|start| map.get(start..)) else {
+                    return 0;
+                };
+                let count = buf.len().min(src.len());
+                buf[..count].copy_from_slice(&src[..count]);
+                count
             }
-            horizon::read_at(&self.cache, offset, buf)
+            ImageBacking::Z3ds { head, reader } => {
+                if offset
+                    .checked_add(buf.len() as u64)
+                    .is_some_and(|end| end <= head.len() as u64)
+                {
+                    let start = offset as usize;
+                    buf.copy_from_slice(&head[start..start + buf.len()]);
+                    return buf.len();
+                }
+                reader.read_at(offset, buf)
+            }
+            #[cfg(target_os = "horizon")]
+            ImageBacking::HorizonFile { head, cache, .. } => {
+                if offset
+                    .checked_add(buf.len() as u64)
+                    .is_some_and(|end| end <= head.len() as u64)
+                {
+                    let start = offset as usize;
+                    buf.copy_from_slice(&head[start..start + buf.len()]);
+                    return buf.len();
+                }
+                horizon::read_at(cache, offset, buf)
+            }
         }
     }
 
     /// the whole file's length.
     pub fn len(&self) -> usize {
-        #[cfg(not(target_os = "horizon"))]
-        return self.map.len();
-        #[cfg(target_os = "horizon")]
-        return self.len as usize;
+        match &self.backing {
+            #[cfg(not(target_os = "horizon"))]
+            ImageBacking::Mmap(map) => map.len(),
+            ImageBacking::Z3ds { reader, .. } => reader.uncompressed_size() as usize,
+            #[cfg(target_os = "horizon")]
+            ImageBacking::HorizonFile { len, .. } => *len as usize,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -193,7 +317,6 @@ impl RomImage {
 
 #[cfg(target_os = "horizon")]
 mod horizon {
-    use super::{FsError, Ncsd, NcchHeader, RomFs};
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom};
     use std::sync::Mutex;
@@ -304,39 +427,11 @@ mod horizon {
         total
     }
 
-    fn read(cache: &Mutex<RomCache>, offset: u64, len: usize) -> Vec<u8> {
+    pub fn read(cache: &Mutex<RomCache>, offset: u64, len: usize) -> Vec<u8> {
         let mut buf = vec![0u8; len];
         let got = read_at(cache, offset, &mut buf);
         buf.truncate(got);
         buf
-    }
-
-    /// how much of the file to keep in memory: up to the executable NCCH's
-    /// RomFS file data. Anything that isn't a plain cartridge or NCCH with a
-    /// RomFS (a CIA, an update) is kept whole.
-    pub fn head_len(cache: &Mutex<RomCache>, len: u64) -> Result<u64, FsError> {
-        let start = read(cache, 0, 0x4000);
-        let ncch_offset = if Ncsd::detect(&start) {
-            Ncsd::parse(&start)?.executable_partition()?.offset
-        } else if NcchHeader::detect(&start) {
-            0
-        } else {
-            return Ok(len);
-        };
-        let ncch = NcchHeader::parse(&read(cache, ncch_offset, NcchHeader::SIZE))?;
-        if !ncch.has_romfs() {
-            return Ok(len);
-        }
-        let romfs = ncch_offset + ncch.romfs_offset;
-        let level3 = romfs + RomFs::level3_offset(&read(cache, romfs, 0x1000))?;
-        // the level 3 header's last word, where the file data starts
-        let header = read(cache, level3, 0x28);
-        let word = header.get(0x24..0x28).ok_or(FsError::Truncated { offset: 0x24, len: header.len() })?;
-        let file_data = u32::from_le_bytes(word.try_into().unwrap()) as u64;
-        // Keep in RAM: the RomFS file metadata plus the first 48 MiB of file data,
-        // which contains all dialogue scripts (us/info/*.zrc) and dialogue scene resources (us/demo/*.zrc).
-        let dialogue_preload = 48 * 1024 * 1024;
-        Ok((level3 + file_data + dialogue_preload).min(len))
     }
 }
 

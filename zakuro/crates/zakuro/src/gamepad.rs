@@ -9,7 +9,7 @@ use crate::input::{
     AimContribution, MOUSE_AIM, MOUSE_AIM_RECENTER, MOUSE_LOOK, MOUSE_LOOK_CENTER,
     MOUSE_LOOK_FREE, MOUSE_LOOK_HOLD, MOUSE_LOOK_RECENTER, MOUSE_RETICLE_CENTER,
 };
-use crate::settings::{ButtonLabels, PadButtons, SprintMode};
+use crate::settings::{ButtonLabels, CameraPanMode, PadButtons, SprintMode};
 
 /// On Windows, `gilrs` WGI `RawGameController` drops wired DualSense input and misreads
 /// Switch Pro / 8BitDo Switch-mode `0x30` full-mode stick packets. Native HID gamepad decoding
@@ -325,6 +325,8 @@ pub struct PadAimSettings {
     pub gyro: bool,
     pub gyro_speed: f32,
     pub sprint_mode: SprintMode,
+    pub stick_camera_mode: CameraPanMode,
+    pub gyro_camera_mode: CameraPanMode,
 }
 
 impl Default for PadAimSettings {
@@ -340,6 +342,8 @@ impl Default for PadAimSettings {
             gyro: true,
             gyro_speed: 1.0,
             sprint_mode: SprintMode::Classic,
+            stick_camera_mode: CameraPanMode::Hold,
+            gyro_camera_mode: CameraPanMode::Hold,
         }
     }
 }
@@ -457,6 +461,8 @@ pub struct Gamepads {
     recenter_pending: bool,
     center_pending: bool,
     reticle_center_pending: bool,
+    free_camera_held: bool,
+    free_camera_toggled: bool,
     vehicle_a_held: bool,
     vehicle_b_held: bool,
     vehicle_tap: Option<((u16, u16), u8)>,
@@ -506,6 +512,8 @@ impl Gamepads {
             recenter_pending: false,
             center_pending: false,
             reticle_center_pending: false,
+            free_camera_held: false,
+            free_camera_toggled: false,
             vehicle_a_held: false,
             vehicle_b_held: false,
             vehicle_tap: None,
@@ -645,6 +653,8 @@ impl Gamepads {
         self.recenter_pending = false;
         self.center_pending = false;
         self.reticle_center_pending = false;
+        self.free_camera_held = false;
+        self.free_camera_toggled = false;
         self.vehicle_tap = None;
     }
 
@@ -1055,6 +1065,8 @@ impl Gamepads {
             self.recenter_held = false;
             self.center_held = false;
             self.reticle_center_held = false;
+            self.free_camera_held = false;
+            self.free_camera_toggled = false;
             self.recenter_grace = 0;
             self.vehicle_a_held = false;
             self.vehicle_b_held = false;
@@ -1151,7 +1163,9 @@ impl Gamepads {
         let use_gyro = aim.gyro && self.recenter_grace == 0;
         let gyro_yaw_rate = if use_gyro { gyro_delta.yaw_right_turns * 60.0 } else { 0.0 };
         let gyro_pitch_rate = if use_gyro { gyro_delta.pitch_up_turns * 60.0 } else { 0.0 };
-        let (dx, dy, mark) = if is_air {
+        let (dx, dy, cam_dx, cam_dy, mark) = if is_air {
+            self.free_camera_held = free_cam_now;
+            self.free_camera_toggled = false;
             let dx = cx * sign_x * AIR_PX_PER_FRAME * air_mult
                 + gyro_yaw_rate * sign_x * AIR_GYRO_PX_PER_TURN_RATE * gyro_mult;
             let dy = cy * sign_y * AIR_PX_PER_FRAME * air_mult
@@ -1164,12 +1178,44 @@ impl Gamepads {
             } else {
                 MOUSE_AIM
             };
-            (dx, dy, mark)
+            (dx, dy, 0.0, 0.0, mark)
         } else {
-            let dx = cx * sign_x * LAND_X_PX_PER_FRAME * land_mult
-                + gyro_yaw_rate * sign_x * LAND_GYRO_X_PX_PER_TURN_RATE * gyro_mult;
-            let dy = cy * sign_y * LAND_Y_PX_PER_FRAME * land_mult
-                + gyro_pitch_rate * sign_y * LAND_GYRO_Y_PX_PER_TURN_RATE * gyro_mult;
+            if free_cam_now && !self.free_camera_held {
+                self.free_camera_toggled = !self.free_camera_toggled;
+            }
+            self.free_camera_held = free_cam_now;
+            if !matches!(aim.stick_camera_mode, CameraPanMode::Toggle)
+                && !matches!(aim.gyro_camera_mode, CameraPanMode::Toggle)
+            {
+                self.free_camera_toggled = false;
+            }
+            let stick_dx = cx * sign_x * LAND_X_PX_PER_FRAME * land_mult;
+            let stick_dy = cy * sign_y * LAND_Y_PX_PER_FRAME * land_mult;
+            let gyro_dx = gyro_yaw_rate * sign_x * LAND_GYRO_X_PX_PER_TURN_RATE * gyro_mult;
+            let gyro_dy = gyro_pitch_rate * sign_y * LAND_GYRO_Y_PX_PER_TURN_RATE * gyro_mult;
+            let is_free = |mode: CameraPanMode| match mode {
+                CameraPanMode::Hold => free_cam_now,
+                CameraPanMode::Toggle => self.free_camera_toggled,
+                CameraPanMode::AlwaysOn => true,
+            };
+            let stick_free = is_free(aim.stick_camera_mode);
+            let gyro_free = is_free(aim.gyro_camera_mode);
+            let (mut dx, mut dy, mut cam_dx, mut cam_dy) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            if stick_free {
+                cam_dx += stick_dx;
+                cam_dy += stick_dy;
+            } else {
+                dx += stick_dx;
+                dy += stick_dy;
+            }
+            if gyro_free {
+                cam_dx += gyro_dx;
+                cam_dy += gyro_dy;
+            } else {
+                dx += gyro_dx;
+                dy += gyro_dy;
+            }
+            let all_free = stick_free && (!use_gyro || gyro_free);
             let mark = if std::mem::take(&mut self.recenter_pending) {
                 MOUSE_LOOK_RECENTER
             } else if std::mem::take(&mut self.center_pending) {
@@ -1178,15 +1224,15 @@ impl Gamepads {
                 MOUSE_RETICLE_CENTER
             } else if self.recenter_held {
                 MOUSE_LOOK_HOLD
-            } else if free_cam_now {
+            } else if all_free {
                 MOUSE_LOOK_FREE
             } else {
                 MOUSE_LOOK
             };
-            (dx, dy, mark)
+            (dx, dy, cam_dx, cam_dy, mark)
         };
 
-        Some(AimContribution { mark, dx, dy })
+        Some(AimContribution { mark, dx, dy, cam_dx, cam_dy })
     }
 
     /// Drives KIU's `MLK1`/`MAM1` mailbox and Z-targeting from a connected controller (test helper).
@@ -1504,7 +1550,7 @@ mod tests {
             (1.0, 0.0), // full right on right stick -> +LAND_X_PX_PER_FRAME
             gyro,
         );
-        let kb_contrib = kb.take_aim_contribution(false);
+        let kb_contrib = kb.take_aim_contribution(false, CameraPanMode::Hold);
 
         assert!(pads.is_active(), "gamepad stays active during hybrid mouse/trackpad play");
         assert!(input.buttons.contains(PadState::L), "PadState::L fire preserved alongside active gamepad");
@@ -1540,7 +1586,7 @@ mod tests {
             (0.0, 1.0), // full up on right stick -> -AIR_PX_PER_FRAME
             GyroDelta::default(),
         );
-        let kb_air = kb.take_aim_contribution(false);
+        let kb_air = kb.take_aim_contribution(false, CameraPanMode::Hold);
         let merged_air = merge_aim_contributions(kb_air, pad_air);
         write_aim_mailbox(&mut mailbox, &mut untaken, merged_air);
         assert_eq!(mailbox[0], MOUSE_AIM_RECENTER);
@@ -1958,6 +2004,85 @@ mod tests {
             .take_kiu_aim_contribution(kiu_common::GAME_ON_FOOT, PadAimSettings::default(), &mut input)
             .expect("active gamepad in battle");
         assert_eq!(contrib.mark, MOUSE_LOOK_FREE);
-        assert!(contrib.dx > 0.0 && contrib.dy != 0.0);
+        assert_eq!((contrib.dx, contrib.dy), (0.0, 0.0));
+        assert!(contrib.cam_dx > 0.0 && contrib.cam_dy != 0.0);
+
+        // Release free_camera -> back to normal MOUSE_LOOK.
+        pads.xinput.slots[0] = Some(XInputPadState {
+            buttons: HidButtons::default(),
+            left_stick: (0.0, 0.0),
+            right_stick: (0.5, -0.25),
+        });
+        let _ = pads.poll();
+        let released = pads
+            .take_kiu_aim_contribution(kiu_common::GAME_ON_FOOT, PadAimSettings::default(), &mut input)
+            .expect("active gamepad");
+        assert_eq!(released.mark, MOUSE_LOOK);
+        assert!(released.dx > 0.0 && released.dy != 0.0);
+        assert_eq!((released.cam_dx, released.cam_dy), (0.0, 0.0));
+
+        // Independent Stick (AlwaysOn) + Gyro (Hold): Right Stick pans camera (`cam_dx/dy`)
+        // while Gyro moves reticle inside KIU's aim box (`dx/dy`) simultaneously.
+        let split = PadAimSettings {
+            stick_camera_mode: CameraPanMode::AlwaysOn,
+            gyro_camera_mode: CameraPanMode::Hold,
+            ..Default::default()
+        };
+        let gyro = GyroDelta { yaw_right_turns: 0.002, pitch_up_turns: -0.001 };
+        let both = pads
+            .take_kiu_aim_contribution_with(
+                kiu_common::GAME_ON_FOOT,
+                split,
+                &mut input,
+                (0.0, 0.0),
+                (0.5, 0.0),
+                gyro,
+            )
+            .expect("split stick + gyro");
+        assert_eq!(both.mark, MOUSE_LOOK);
+        assert!(both.dx > 0.0 && both.dy > 0.0, "gyro drives reticle box aim: {both:?}");
+        assert!(both.cam_dx > 0.0 && both.cam_dy == 0.0, "stick drives direct camera pan: {both:?}");
+
+        // Toggle mode: tapping free_camera latches MLKF on across release until tapped again.
+        let toggle_aim = PadAimSettings {
+            stick_camera_mode: CameraPanMode::Toggle,
+            gyro_camera_mode: CameraPanMode::Toggle,
+            ..Default::default()
+        };
+        pads.xinput.slots[0] = Some(XInputPadState {
+            buttons: xbtns,
+            left_stick: (0.0, 0.0),
+            right_stick: (0.5, 0.0),
+        });
+        let _ = pads.poll();
+        assert_eq!(
+            pads.take_kiu_aim_contribution(kiu_common::GAME_ON_FOOT, toggle_aim, &mut input)
+                .unwrap()
+                .mark,
+            MOUSE_LOOK_FREE
+        );
+        pads.xinput.slots[0] = Some(XInputPadState {
+            buttons: HidButtons::default(),
+            left_stick: (0.0, 0.0),
+            right_stick: (0.5, 0.0),
+        });
+        let _ = pads.poll();
+        let latched = pads
+            .take_kiu_aim_contribution(kiu_common::GAME_ON_FOOT, toggle_aim, &mut input)
+            .unwrap();
+        assert_eq!(latched.mark, MOUSE_LOOK_FREE);
+        assert!(latched.cam_dx > 0.0);
+        pads.xinput.slots[0] = Some(XInputPadState {
+            buttons: xbtns,
+            left_stick: (0.0, 0.0),
+            right_stick: (0.5, 0.0),
+        });
+        let _ = pads.poll();
+        assert_eq!(
+            pads.take_kiu_aim_contribution(kiu_common::GAME_ON_FOOT, toggle_aim, &mut input)
+                .unwrap()
+                .mark,
+            MOUSE_LOOK
+        );
     }
 }

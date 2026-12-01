@@ -110,7 +110,7 @@ pub fn ensure_sd_layout() {
 fn is_rom_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "cia" | "3ds" | "cci" | "cxi"))
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "cia" | "3ds" | "cci" | "cxi" | "zcci" | "zcxi" | "zcia"))
 }
 
 fn rom_priority(path: &Path) -> (u8, String) {

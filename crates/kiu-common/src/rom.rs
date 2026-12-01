@@ -18,10 +18,10 @@ impl RomNotice {
         Self {
             heading: "ROM Required".to_owned(),
             paragraphs: vec![
-                "Select or provide a decrypted USA copy of Kid Icarus: Uprising (.cia, .3ds, or .cci):".to_owned(),
+                "Select or provide a decrypted USA copy of Kid Icarus: Uprising (.cia, .3ds, .cci, or .zcci):".to_owned(),
                 dir_hint.to_owned(),
                 String::new(),
-                "Any filename works (for example: baserom.cia, baserom.3ds, or baserom.cci).".to_owned(),
+                "Any filename works (for example: baserom.cia, baserom.3ds, baserom.cci, or baserom.zcci).".to_owned(),
                 "Dump and decrypt your cartridge or eShop title on your 3DS using GodMode9.".to_owned(),
             ],
         }
@@ -62,7 +62,7 @@ impl RomNotice {
             paragraphs: vec![
                 format!("Failed to read '{name}': {err}"),
                 String::new(),
-                "Verify the file is a valid decrypted .cia, .3ds, or .cci dump.".to_owned(),
+                "Verify the file is a valid decrypted .cia, .3ds, .cci, or .zcci dump.".to_owned(),
             ],
         }
     }
