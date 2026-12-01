@@ -537,7 +537,7 @@ impl Default for Keys {
             b: KeyBind::Key(KeyCode::Backspace),
             x: KeyBind::Key(KeyCode::KeyX),
             y: KeyBind::Key(KeyCode::KeyT),
-            l: KeyBind::Key(KeyCode::Space),
+            l: KeyBind::Mouse(MouseBind::Left),
             r: KeyBind::Key(KeyCode::KeyR),
             start: KeyBind::Key(KeyCode::KeyP),
             select: KeyBind::Key(KeyCode::KeyM),
@@ -549,7 +549,7 @@ impl Default for Keys {
             circle_down: KeyBind::Key(KeyCode::KeyS),
             circle_left: KeyBind::Key(KeyCode::KeyA),
             circle_right: KeyBind::Key(KeyCode::KeyD),
-            zl: KeyBind::Key(KeyCode::KeyN),
+            zl: KeyBind::Key(KeyCode::Space),
             zr: KeyBind::Key(KeyCode::KeyB),
             c_up: KeyBind::Key(KeyCode::Numpad8),
             c_down: KeyBind::Key(KeyCode::Numpad2),
@@ -625,13 +625,14 @@ impl Keys {
     }
 
     /// Action-first Kid Icarus movement & combat keyboard bindings `(index_in_all_mut, label)`.
-    pub const KIU_COMBAT_ACTIONS: [(usize, &'static str); 12] = [
+    pub const KIU_COMBAT_ACTIONS: [(usize, &'static str); 13] = [
         (12, "Move Forward (Circle Up)"),
         (13, "Move Backward (Circle Down)"),
         (14, "Move Left (Circle Left)"),
         (15, "Move Right (Circle Right)"),
         (23, "Sprint / Dodge"),
         (4, "Fire / Attack (L)"),
+        (16, "Fire / Attack Alt (ZL)"),
         (5, "Z-Target / Level Camera (R)"),
         (3, "Center Reticle (Y)"),
         (8, "Alt Fire / D-Pad Up (D-Up)"),
@@ -650,9 +651,8 @@ impl Keys {
         (7, "Select"),
     ];
 
-    /// Extra 3DS buttons (ZL/ZR and New 3DS C-stick) kept in a secondary section.
-    pub const KIU_EXTRA_ACTIONS: [(usize, &'static str); 6] = [
-        (16, "Fire / Attack Alt (ZL)"),
+    /// Extra 3DS buttons (ZR and New 3DS C-stick) kept in a secondary section.
+    pub const KIU_EXTRA_ACTIONS: [(usize, &'static str); 5] = [
         (17, "Fire / Attack Alt (ZR)"),
         (18, "C-Stick Up"),
         (19, "C-Stick Down"),

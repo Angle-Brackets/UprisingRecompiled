@@ -5137,6 +5137,11 @@ impl App {
                 // R (Z-target / level camera) and Y (reticle center) are driven through the
                 // host mailbox so native KIU button handlers do not fight them.
                 input.buttons.remove(PadState::R | PadState::Y);
+                // Promote ZL / ZR (alt fire) to L on both KB+M and controller in KIU battle.
+                if input.buttons.intersects(PadState::ZL | PadState::ZR) {
+                    input.buttons.remove(PadState::ZL | PadState::ZR);
+                    input.buttons.insert(PadState::L);
+                }
             }
             let merged_aim = input::merge_aim_contributions(kb_contrib, pad_contrib);
             input::write_aim_mailbox(

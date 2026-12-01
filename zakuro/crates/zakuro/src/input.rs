@@ -939,7 +939,9 @@ mod tests {
         keyboard.aim_by(5.0, 0.0);
         assert_eq!(keyboard.state().touch, Some((165, 130)), "pressed again before lifting, the drag goes on");
         keyboard.key(PhysicalKey::Code(KeyCode::Space), true);
-        assert!(keyboard.state().buttons.contains(PadState::L), "Space fires");
+        assert!(keyboard.state().buttons.contains(PadState::ZL), "Space fires via alt fire ZL");
+        assert!(keyboard.mouse_bind(MouseBind::Left, true));
+        assert!(keyboard.state().buttons.contains(PadState::L), "Left Click fires via L");
     }
 
     #[test]
@@ -1271,9 +1273,11 @@ mod tests {
         assert!(kb.mouse_bind(MouseBind::Forward, false));
         assert!(!kb.state().buttons.contains(PadState::RIGHT));
 
-        // Unbound extra mouse button returns false (not claimed).
+        // Unbound extra mouse button returns false (not claimed); default Left Click is bound to L.
         assert!(!kb.mouse_bind(MouseBind::Other(7), true));
-        assert!(!kb.mouse_bind(MouseBind::Left, true));
+        assert!(kb.mouse_bind(MouseBind::Left, true));
+        assert!(kb.state().buttons.contains(PadState::L));
+        assert!(kb.mouse_bind(MouseBind::Left, false));
 
         // Middle Click bound to Change Camera View (D-Up): claims Middle Click so default
         // center_camera (MLKC) must NOT also trigger.

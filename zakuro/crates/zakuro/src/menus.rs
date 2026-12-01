@@ -1770,7 +1770,16 @@ fn controls_sections(k: &Keys) -> Vec<(&'static str, Vec<ControlRow>)> {
             row(vec![text("Right click"), n(k.r)], "Z-target / level camera"),
             row(vec![text("Middle click")], "Center camera behind Pit"),
         ]),
-        ("ATTACK", vec![row(vec![n(k.l), text("Left click")], "Fire, hold for more")]),
+        ("ATTACK", {
+            let mut attack_keys = vec![n(k.l)];
+            if k.zl != k.l {
+                attack_keys.push(n(k.zl));
+            }
+            if k.l != KeyBind::Mouse(MouseBind::Left) && k.zl != KeyBind::Mouse(MouseBind::Left) {
+                attack_keys.push(text("Left click"));
+            }
+            vec![row(attack_keys, "Fire, hold for more")]
+        }),
         ("POWERS", vec![
             row(vec![n(k.left), n(k.right), text("Wheel")], "Pick a power"),
             row(vec![n(k.down)], "Use power"),

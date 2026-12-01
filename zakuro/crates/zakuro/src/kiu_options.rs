@@ -547,56 +547,82 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             );
         });
 
-    let all = settings.keys.all_mut();
-    let mut draw_action_grid = |ui: &mut Ui, id: &str, actions: &[(usize, &str)]| {
-        egui::Grid::new(id)
-            .num_columns(2)
-            .min_col_width(col_w)
-            .spacing([16.0, 6.0])
-            .show(ui, |ui| {
-                for &(idx, action_name) in actions {
-                    ui.label(action_name);
-                    let active = menus.rebinding == Some(idx);
-                    let text = if active { "Press key / button...".to_owned() } else { bind_name(*all[idx].1) };
-                    if parchment_button(ui, &text, vec2(150.0, 26.0), active).clicked() {
-                        if active {
-                            *all[idx].1 = KeyBind::Mouse(MouseBind::Left);
-                            menus.rebinding = None;
+    let was_rebinding = menus.rebinding;
+    let mut rebind_btn_clicked = false;
+    {
+        let mut all = settings.keys.all_mut();
+        let mut draw_action_grid = |ui: &mut Ui, id: &str, actions: &[(usize, &str)]| {
+            egui::Grid::new(id)
+                .num_columns(2)
+                .min_col_width(col_w)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    for &(idx, action_name) in actions {
+                        ui.label(action_name);
+                        let active = menus.rebinding == Some(idx);
+                        let text = if active {
+                            "Press key / Click LMB".to_owned()
                         } else {
-                            menus.rebinding = Some(idx);
-                            menus.rebinding_pad = None;
+                            bind_name(*all[idx].1)
+                        };
+                        if parchment_button(ui, &text, vec2(168.0, 26.0), active).clicked() {
+                            rebind_btn_clicked = true;
+                            if active {
+                                *all[idx].1 = KeyBind::Mouse(MouseBind::Left);
+                                menus.rebinding = None;
+                            } else {
+                                menus.rebinding = Some(idx);
+                                menus.rebinding_pad = None;
+                            }
                         }
+                        ui.end_row();
                     }
-                    ui.end_row();
-                }
+                });
+        };
+
+        ui.add_space(12.0);
+        plate(ui, "MOVEMENT & COMBAT");
+        draw_action_grid(ui, "kiu_kb_combat", &Keys::KIU_COMBAT_ACTIONS);
+
+        ui.add_space(12.0);
+        plate(ui, "MENUS & SCREENS");
+        draw_action_grid(ui, "kiu_kb_menus", &Keys::KIU_MENU_ACTIONS);
+
+        ui.add_space(10.0);
+        egui::CollapsingHeader::new(RichText::new("Extra 3DS Buttons (ZR / C-Stick)").strong().color(INK))
+            .id_salt("kiu_kb_extra_header")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                draw_action_grid(ui, "kiu_kb_extra", &Keys::KIU_EXTRA_ACTIONS);
             });
-    };
-
-    ui.add_space(12.0);
-    plate(ui, "MOVEMENT & COMBAT");
-    draw_action_grid(ui, "kiu_kb_combat", &Keys::KIU_COMBAT_ACTIONS);
-
-    ui.add_space(12.0);
-    plate(ui, "MENUS & SCREENS");
-    draw_action_grid(ui, "kiu_kb_menus", &Keys::KIU_MENU_ACTIONS);
+    }
 
     ui.add_space(10.0);
-    egui::CollapsingHeader::new(RichText::new("Extra 3DS Buttons (ZL / ZR / C-Stick)").strong().color(INK))
-        .id_salt("kiu_kb_extra_header")
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.add_space(4.0);
-            draw_action_grid(ui, "kiu_kb_extra", &Keys::KIU_EXTRA_ACTIONS);
-        });
-
-    ui.add_space(10.0);
+    let mut reset_clicked = false;
     if parchment_button(ui, "Reset Default Keys", vec2(160.0, 28.0), false).clicked() {
+        reset_clicked = true;
         settings.keys = Keys::default();
         menus.rebinding = None;
     }
+    // Also bind Left Click if the user left-clicks outside the settings panel while listening,
+    // without interfering with sliders, checkboxes, tabs, Reset, or Back inside the panel.
+    if let Some(idx) = was_rebinding {
+        if menus.rebinding == Some(idx)
+            && !rebind_btn_clicked
+            && !reset_clicked
+            && ui.input(|i| i.pointer.primary_clicked())
+            && !ui.ctx().is_pointer_over_egui()
+        {
+            if let Some((_, key)) = settings.keys.all_mut().into_iter().nth(idx) {
+                *key = KeyBind::Mouse(MouseBind::Left);
+            }
+            menus.rebinding = None;
+        }
+    }
     ui.add_space(4.0);
     ui.label(
-        RichText::new("Press Esc to cancel. Press any key, mouse button (including Mouse 4/5), or scroll wheel to bind.")
+        RichText::new("Press Esc to cancel. Press any key, mouse button (click again for Left Click, or Right/Middle/Mouse 4/5), or scroll wheel to bind.")
             .small()
             .color(MUTED_INK),
     );
