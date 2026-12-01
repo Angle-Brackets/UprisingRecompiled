@@ -81,43 +81,103 @@ impl UniformDelta {
     }
 }
 
-/// Extracts unit row directions `R_hat`, per-row scales `s`, and view-space
-/// translation `T` from three consecutive placing uniform rows if they form an
-/// orthogonal-row 3x4 transform matrix `M = [diag(s) * R_hat | T]` (covering
-/// view matrices, scaled character/bone model-view matrices, skybox matrices,
-/// and 2D screen-space HUD/reticle matrices).
-fn orthogonal_matrix(rows: [Vec4; 3]) -> Option<([[f32; 3]; 3], [f32; 3], [f32; 3])> {
+/// Extracts an orthonormal 3x3 rotation matrix `R` (stored row-major), axis
+/// scales `s`, view-space translation `T`, and quality metrics `(max_dot, spread)`
+/// from three consecutive uniform rows if they form a 3x4 affine transform
+/// `M = [R * diag(s) | T]` (standard 3D model-view / bone / reticle matrices,
+/// which have orthogonal columns) or `M = [diag(s) * R | T]` (orthogonal rows).
+fn orthogonal_matrix(rows: [Vec4; 3]) -> Option<([[f32; 3]; 3], [f32; 3], [f32; 3], f32, f32)> {
     let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let mut r_hat = [[0.0f32; 3]; 3];
-    let mut scales = [0.0f32; 3];
-    let mut t = [0.0f32; 3];
-    for k in 0..3 {
-        let v = [rows[k][0], rows[k][1], rows[k][2]];
-        let s = dot3(v, v).sqrt();
-        if !(s > 1e-4 && s.is_finite()) || !rows[k][3].is_finite() {
-            return None;
-        }
-        scales[k] = s;
-        r_hat[k] = [v[0] / s, v[1] / s, v[2] / s];
-        t[k] = rows[k][3];
-    }
-    if dot3(r_hat[0], r_hat[1]).abs() > 0.25
-        || dot3(r_hat[0], r_hat[2]).abs() > 0.25
-        || dot3(r_hat[1], r_hat[2]).abs() > 0.25
-    {
+    let t = [rows[0][3], rows[1][3], rows[2][3]];
+    if !t.iter().all(|v| v.is_finite()) {
         return None;
     }
-    Some((r_hat, scales, t))
+
+    // 1. Check orthogonal columns (`M = [R * diag(s) | T]`): exact even for
+    //    non-uniformly scaled 3D bones and rotated reticles.
+    let col_fit = || -> Option<([[f32; 3]; 3], [f32; 3], f32, f32)> {
+        let mut cols = [[0.0f32; 3]; 3];
+        let mut scales = [0.0f32; 3];
+        let mut min_s = f32::INFINITY;
+        let mut max_s = 0.0f32;
+        for j in 0..3 {
+            let v = [rows[0][j], rows[1][j], rows[2][j]];
+            let s = dot3(v, v).sqrt();
+            if !(s > 1e-4 && s.is_finite()) {
+                return None;
+            }
+            scales[j] = s;
+            min_s = min_s.min(s);
+            max_s = max_s.max(s);
+            cols[j] = [v[0] / s, v[1] / s, v[2] / s];
+        }
+        let spread = max_s / min_s;
+        if !(spread <= 6.0) {
+            return None;
+        }
+        let max_dot = dot3(cols[0], cols[1])
+            .abs()
+            .max(dot3(cols[0], cols[2]).abs())
+            .max(dot3(cols[1], cols[2]).abs());
+        if max_dot > 0.25 {
+            return None;
+        }
+        let r_rows = [
+            [cols[0][0], cols[1][0], cols[2][0]],
+            [cols[0][1], cols[1][1], cols[2][1]],
+            [cols[0][2], cols[1][2], cols[2][2]],
+        ];
+        Some((r_rows, scales, max_dot, spread))
+    }();
+
+    // 2. Check orthogonal rows (`M = [diag(s) * R | T]`): covers left-scaled 2D/UI transforms.
+    let row_fit = || -> Option<([[f32; 3]; 3], [f32; 3], f32, f32)> {
+        let mut r_hat = [[0.0f32; 3]; 3];
+        let mut scales = [0.0f32; 3];
+        let mut min_s = f32::INFINITY;
+        let mut max_s = 0.0f32;
+        for k in 0..3 {
+            let v = [rows[k][0], rows[k][1], rows[k][2]];
+            let s = dot3(v, v).sqrt();
+            if !(s > 1e-4 && s.is_finite()) {
+                return None;
+            }
+            scales[k] = s;
+            min_s = min_s.min(s);
+            max_s = max_s.max(s);
+            r_hat[k] = [v[0] / s, v[1] / s, v[2] / s];
+        }
+        let spread = max_s / min_s;
+        if !(spread <= 6.0) {
+            return None;
+        }
+        let max_dot = dot3(r_hat[0], r_hat[1])
+            .abs()
+            .max(dot3(r_hat[0], r_hat[2]).abs())
+            .max(dot3(r_hat[1], r_hat[2]).abs());
+        if max_dot > 0.25 {
+            return None;
+        }
+        Some((r_hat, scales, max_dot, spread))
+    }();
+
+    let best = match (col_fit, row_fit) {
+        (Some(c), Some(r)) => if c.2 <= r.2 { Some(c) } else { Some(r) },
+        (Some(c), None) => Some(c),
+        (None, Some(r)) => Some(r),
+        (None, None) => None,
+    };
+    best.map(|(r, s, max_dot, spread)| (r, s, t, max_dot, spread))
 }
 
-/// Rotation-compensated view-space translation step `T_n - (S_n * R_n * R_b^T * S_b^-1) * T_b`
-/// without dividing by tiny uniform scales (safe even when `s ~ 0.004` on skyboxes).
+/// Rotation-compensated view-space translation step `T_n - (R_n * R_b^T) * T_b`.
+/// Because `T` is in view space (independent of per-axis model/bone scales `s`),
+/// rotating `T_b` purely by `R_n * R_b^T` accurately cancels camera-turn lever
+/// swings for rigid view matrices, non-uniformly scaled bones, and tiny skyboxes.
 fn compensated_translation_step(
     r_b: [[f32; 3]; 3],
-    s_b: [f32; 3],
     t_b: [f32; 3],
     r_n: [[f32; 3]; 3],
-    s_n: [f32; 3],
     t_n: [f32; 3],
 ) -> [f32; 3] {
     let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -125,7 +185,7 @@ fn compensated_translation_step(
     for k in 0..3 {
         let mut expected = 0.0f32;
         for j in 0..3 {
-            expected += dot3(r_n[k], r_b[j]) * (s_n[k] / s_b[j]) * t_b[j];
+            expected += dot3(r_n[k], r_b[j]) * t_b[j];
         }
         diff[k] = t_n[k] - expected;
     }
@@ -328,40 +388,70 @@ impl Interpolation {
         // what moves, the components that changed of the uniforms placing
         // the vertices, but for steps of those the coordinates may read
         let moves = |uniform: usize, before: f32, now: f32| before != now && !(shared(uniform) && steps(before, now));
-        let changes = |uniform: usize, before: &Vec4, now: &Vec4| (0..4).any(|i| moves(uniform, before[i], now[i]));
-        if !bits().any(|uniform| changes(uniform, &before[uniform], &now[uniform])) {
+        if !bits().any(|uniform| before[uniform] != now[uniform]) {
             return None;
         }
         let mut entries = Vec::new();
         let mut jumped = false;
 
         // Detect 3x4 orthogonal-row transform matrices (view matrices, scaled character/bone
-        // model-view matrices, skybox matrices, and 2D HUD/reticle transforms) in non-shared
-        // placing uniforms. Validate rotation in scale-normalized direction space and
-        // translation in rotation-compensated view space so:
+        // model-view matrices, skybox matrices, and 2D HUD/reticle transforms) in BOTH
+        // non-shared placing uniforms AND shared indexed bone palettes (never straddling
+        // the pure/shared boundary). Validate rotation in scale-normalized direction space
+        // and translation in rotation-compensated view space so:
         // - camera turns far from the world origin (`||T|| ~ 2000`) never false-jump,
-        // - Pit's scaled character/bone matrices (`s ~ 10..20`) use true angular thresholds
-        //   rather than 15x stricter raw scaled thresholds,
+        // - Pit's and the 3D reticle's skinned bone palettes (`shared`, `s ~ 1..20`)
+        //   validate and interpolate atomically as whole 3x4 matrices instead of freezing
+        //   individual bone rows at `t = 1.0` (which tore Pit's limbs and split the reticle),
         // - tiny-scale skybox matrices (`s ~ 0.004`) never divide by `s`,
         // - fast 2D cursor/HUD flicks (identity rotation, <= 160 px) stay smooth,
         // while true camera cuts (> ~50 deg rotation) and teleports are still caught.
         let pure_placing = placing & !shared_mask;
         let mut validated_matrix_mask = 0u128;
+        let mut skipped_matrix_mask = 0u128;
+        let matrix_at = |idx: usize| -> Option<([[f32; 3]; 3], [f32; 3], [f32; 3], [[f32; 3]; 3], [f32; 3], [f32; 3], f32, f32)> {
+            let b_rows = [before[idx], before[idx + 1], before[idx + 2]];
+            let n_rows = [now[idx], now[idx + 1], now[idx + 2]];
+            let (r_b, s_b, t_b, dot_b, spr_b) = orthogonal_matrix(b_rows)?;
+            let (r_n, s_n, t_n, dot_n, spr_n) = orthogonal_matrix(n_rows)?;
+            Some((r_b, s_b, t_b, r_n, s_n, t_n, dot_b.max(dot_n), spr_b.max(spr_n)))
+        };
         let mut u = 0usize;
         while u + 2 < FLOAT_UNIFORMS {
             let triple = 0b111u128 << u;
-            if (pure_placing & triple) == triple {
-                let b_rows = [before[u], before[u + 1], before[u + 2]];
-                let n_rows = [now[u], now[u + 1], now[u + 2]];
-                if let (Some((r_b, s_b, t_b)), Some((r_n, s_n, t_n))) =
-                    (orthogonal_matrix(b_rows), orthogonal_matrix(n_rows))
-                {
+            let in_pure = (pure_placing & triple) == triple;
+            let in_shared = (shared_mask & triple) == triple;
+            if in_pure || in_shared {
+                if let Some((r_b, s_b, t_b, r_n, s_n, t_n, max_dot, spread)) = matrix_at(u) {
+                    // Look ahead by 1 slot inside the same bank so an adjacent unrelated uniform
+                    // (e.g. row 3 of a preceding 4x4 matrix) never steals rows 0..1 of a clean
+                    // 3x4 transform matrix (leaving its row 2 orphaned).
+                    if u + 3 < FLOAT_UNIFORMS {
+                        let next_triple = 0b111u128 << (u + 1);
+                        let same_bank = (in_pure && (pure_placing & next_triple) == next_triple)
+                            || (in_shared && (shared_mask & next_triple) == next_triple);
+                        if same_bank {
+                            if let Some((_, _, _, _, _, _, next_dot, next_spread)) = matrix_at(u + 1) {
+                                if next_spread * 1.35 < spread
+                                    || (next_spread <= spread * 1.1 && next_dot + 0.04 < max_dot)
+                                {
+                                    u += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     let scales_ok = (0..3).all(|k| s_n[k] >= s_b[k] * 0.5 && s_n[k] <= s_b[k] * 2.0);
-                    if scales_ok {
+                    if !scales_ok && in_pure {
+                        u += 1;
+                        continue;
+                    }
+                    let mut matrix_valid = scales_ok;
+                    if matrix_valid {
                         let prev_rows: [Vec4; 3] = std::array::from_fn(|k| {
                             std::array::from_fn(|i| before[u + k][i] - moved_before[u + k][i])
                         });
-                        let prev_mat = orthogonal_matrix(prev_rows).filter(|(_, s_p, _)| {
+                        let prev_mat = orthogonal_matrix(prev_rows).filter(|(_, s_p, _, _, _)| {
                             (0..3).all(|k| s_b[k] >= s_p[k] * 0.5 && s_b[k] <= s_p[k] * 2.0)
                         });
                         let mut rot_step = 0.0f32;
@@ -371,48 +461,57 @@ impl Interpolation {
                                 let step = (r_n[k][j] - r_b[k][j]).abs();
                                 rot_step = rot_step.max(step);
                                 let accel = match prev_mat {
-                                    Some((r_p, _, _)) => ((r_n[k][j] - r_b[k][j]) - (r_b[k][j] - r_p[k][j])).abs(),
+                                    Some((r_p, _, _, _, _)) => ((r_n[k][j] - r_b[k][j]) - (r_b[k][j] - r_p[k][j])).abs(),
                                     None => step,
                                 };
                                 rot_accel = rot_accel.max(accel);
                             }
                         }
                         if rot_accel > JUMP {
-                            jumped = true;
-                            break;
-                        }
-                        let now_phys = compensated_translation_step(r_b, s_b, t_b, r_n, s_n, t_n);
-                        let (t_accel, prev_speed) = match prev_mat {
-                            Some((r_p, s_p, t_p)) => {
-                                let prev_phys = compensated_translation_step(r_p, s_p, t_p, r_b, s_b, t_b);
-                                let diff = [
-                                    now_phys[0] - prev_phys[0],
-                                    now_phys[1] - prev_phys[1],
-                                    now_phys[2] - prev_phys[2],
-                                ];
-                                (norm3(diff), norm3(prev_phys))
+                            matrix_valid = false;
+                        } else {
+                            let now_phys = compensated_translation_step(r_b, t_b, r_n, t_n);
+                            let (t_accel, prev_speed) = match prev_mat {
+                                Some((r_p, _, t_p, _, _)) => {
+                                    let prev_phys = compensated_translation_step(r_p, t_p, r_b, t_b);
+                                    let diff = [
+                                        now_phys[0] - prev_phys[0],
+                                        now_phys[1] - prev_phys[1],
+                                        now_phys[2] - prev_phys[2],
+                                    ];
+                                    (norm3(diff), norm3(prev_phys))
+                                }
+                                None => (norm3(now_phys), 0.0),
+                            };
+                            let t_mag = norm3(t_b).max(norm3(t_n));
+                            let rot_lever = rot_step * t_mag;
+                            let is_identity_rot = rot_step < 1e-4
+                                && (r_b[0][0] - 1.0).abs() < 1e-3
+                                && (r_b[1][1] - 1.0).abs() < 1e-3
+                                && (r_b[2][2] - 1.0).abs() < 1e-3;
+                            let base_limit = if is_identity_rot { 160.0 } else { 25.0 };
+                            let phys_ok = t_accel <= base_limit
+                                || t_accel <= JUMP_PART * t_mag
+                                || t_accel <= 0.5 * prev_speed
+                                || t_accel <= 1.2 * rot_lever;
+                            if !phys_ok {
+                                matrix_valid = false;
                             }
-                            None => (norm3(now_phys), 0.0),
-                        };
-                        let t_mag = norm3(t_b).max(norm3(t_n));
-                        let rot_lever = rot_step * t_mag;
-                        let is_identity_rot = rot_step < 1e-4
-                            && (r_b[0][0] - 1.0).abs() < 1e-3
-                            && (r_b[1][1] - 1.0).abs() < 1e-3
-                            && (r_b[2][2] - 1.0).abs() < 1e-3;
-                        let base_limit = if is_identity_rot { 160.0 } else { 25.0 };
-                        let phys_ok = t_accel <= base_limit
-                            || t_accel <= JUMP_PART * t_mag
-                            || t_accel <= 0.5 * prev_speed
-                            || t_accel <= 1.2 * rot_lever;
-                        if !phys_ok {
-                            jumped = true;
-                            break;
                         }
-                        validated_matrix_mask |= triple;
-                        u += 3;
-                        continue;
                     }
+                    if matrix_valid {
+                        validated_matrix_mask |= triple;
+                    } else if in_pure {
+                        jumped = true;
+                        break;
+                    } else {
+                        // Jumped shared bone/palette matrix (e.g. unused leftover slot from
+                        // a prior draw): skip all 3 rows atomically so we never tear a matrix
+                        // across rows while keeping active matrices in the draw smooth.
+                        skipped_matrix_mask |= triple;
+                    }
+                    u += 3;
+                    continue;
                 }
             }
             u += 1;
@@ -428,11 +527,18 @@ impl Interpolation {
         if !jumped {
             for uniform in bits() {
                 let (before, now, moved_before) = (&before[uniform], &now[uniform], &moved_before[uniform]);
-                let moving: [bool; 4] = std::array::from_fn(|i| moves(uniform, before[i], now[i]));
-                if !moving.contains(&true) {
+                if (skipped_matrix_mask & (1u128 << uniform)) != 0 {
                     continue;
                 }
                 let matrix_ok = (validated_matrix_mask & (1u128 << uniform)) != 0;
+                let moving: [bool; 4] = if matrix_ok {
+                    std::array::from_fn(|i| before[i] != now[i])
+                } else {
+                    std::array::from_fn(|i| moves(uniform, before[i], now[i]))
+                };
+                if !moving.contains(&true) {
+                    continue;
+                }
                 let jumping: [bool; 4] = if matrix_ok {
                     [false; 4]
                 } else {
@@ -997,6 +1103,122 @@ mod tests {
         let between = interpolation
             .draw(&buf_b, &unit(1.4), None, true)
             .expect("double-buffered render target swap must keep matching");
+        interpolation.give_back(between);
+        assert!(interpolation.frame_done().smooth());
+    }
+
+    /// Skinned bone palettes and multi-arc 3D reticles store 3x4 model-view bone
+    /// matrices in `shared` (indexed via `a0.x` by both position and texcoord/normal
+    /// paths). All 3 rows of every active bone must validate and interpolate atomically
+    /// across fast camera flicks (including round-step components), while an unused
+    /// leftover jumped bone slot skips atomically as a whole 3-row matrix.
+    #[test]
+    fn shared_skinned_bone_matrices_interpolate_atomically_without_row_tearing() {
+        // o0 = c[a0.x + 32] . v0, o2 = c[a0.x + 32]  => c[32..96] are all `shared`
+        let mut program = ShaderUnit::new();
+        program.program[0] = (0x02 << 26) | (1 << 19) | ((0x20 + 32) << 12);
+        program.program[1] = (0x13 << 26) | (0x02 << 21) | (1 << 19) | ((0x20 + 32) << 12);
+        program.program[2] = 0x22 << 26;
+        program.descriptors[0] = 0xF | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
+        program.prepare();
+        let mut regs = registers(36);
+        regs[REG_SHADER_OUTPUT_TOTAL] = 3;
+        regs[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
+        regs[REG_SHADER_OUTPUT_MAP + 2] = 0x1F1F_0D0C;
+
+        // Build a 3x4 model-view bone matrix `M = [R_yaw * diag(s) | R_yaw * p]`
+        let write_bone = |u: &mut ShaderUnit, base: usize, yaw_deg: f32, s: [f32; 3], p: [f32; 3]| {
+            let r = yaw_deg.to_radians();
+            let (c, sn) = (r.cos(), r.sin());
+            let t = [c * p[0] + sn * p[2], p[1], -sn * p[0] + c * p[2]];
+            u.float_uniforms[base] = [c * s[0], 0.0, sn * s[2], t[0]];
+            u.float_uniforms[base + 1] = [0.0, s[1], 0.0, t[1]];
+            u.float_uniforms[base + 2] = [-sn * s[0], 0.0, c * s[2], t[2]];
+        };
+
+        let mut frame_before = program.clone();
+        // Bones 0..2 at c[32..40]: active scaled bones rotating under a fast camera flick.
+        write_bone(&mut frame_before, 32, 0.0, [15.0, 15.0, 15.0], [0.0, -95.0, -525.0]);
+        write_bone(&mut frame_before, 35, 0.0, [15.0, 15.0, 15.0], [10.0, -95.0, -525.0]);
+        // Bone 3 at c[41..43]: leftover unused slot from a prior draw that flips 180 deg.
+        write_bone(&mut frame_before, 41, 0.0, [1.0, 1.0, 1.0], [100.0, -120.0, -540.0]);
+
+        let mut frame_now = program.clone();
+        // Fast 16-degree flick swings Tx by ~145 units (far above scalar JUMP = 0.85).
+        write_bone(&mut frame_now, 32, 16.0, [15.0, 15.0, 15.0], [0.0, -94.0, -525.0]);
+        write_bone(&mut frame_now, 35, 16.0, [15.0, 15.0, 15.0], [10.0, -94.0, -525.0]);
+        write_bone(&mut frame_now, 41, 180.0, [1.0, 1.0, 1.0], [-160.0, -120.0, -480.0]);
+
+        let mut interpolation = Interpolation::default();
+        assert!(interpolation.draw(&regs, &frame_before, None, true).is_none());
+        interpolation.frame_done();
+
+        let between = interpolation
+            .draw(&regs, &frame_now, None, true)
+            .expect("active shared bone matrices must interpolate cleanly");
+        // Every row of both active bones (32..34 and 35..37) must be halfway between before and now —
+        // zero rows frozen at `now` (which previously sheared Pit's torso and split the reticle).
+        for row in 32..38 {
+            for col in 0..4 {
+                let expected = 0.5 * (frame_before.float_uniforms[row][col] + frame_now.float_uniforms[row][col]);
+                assert!(
+                    (between[row][col] - expected).abs() < 1e-4,
+                    "active shared bone row {row} col {col} tore: got {}, expected {expected}",
+                    between[row][col]
+                );
+            }
+        }
+        // The 180-deg jumped leftover bone slot (41..43) must skip atomically as all 3 rows at `now`.
+        for row in 41..44 {
+            assert_eq!(
+                between[row], frame_now.float_uniforms[row],
+                "jumped shared bone slot row {row} must stay atomically at `now`"
+            );
+        }
+        interpolation.give_back(between);
+        assert!(interpolation.frame_done().smooth());
+    }
+
+    /// Non-uniformly scaled rotated 3D model-view matrices `M = [R * diag(s) | T]`
+    /// have orthogonal columns (not rows), and an adjacent non-matrix uniform right
+    /// before them (e.g. `u=28` before `u=29..31`) must never steal rows `0..1`.
+    #[test]
+    fn column_orthogonal_rotated_matrix_and_lookahead_alignment_stay_smooth() {
+        let regs = registers(6);
+        let make_unit = |yaw_deg: f32, p: [f32; 3]| {
+            let r = yaw_deg.to_radians();
+            let (c, sn) = (r.cos(), r.sin());
+            let s = [4.97f32, 4.97, 3.11];
+            let t = [c * p[0] + sn * p[2], p[1], -sn * p[0] + c * p[2]];
+            let mut u = ShaderUnit::new();
+            // Adjacent unrelated uniform at u=28 with mismatched scale/components.
+            u.float_uniforms[28] = [1.0, 0.35, 17.91, 0.055];
+            // Clean 3x4 column-orthogonal matrix at u=29..31 (at 45 deg, row dot is ~0.44 > 0.25!).
+            u.float_uniforms[29] = [c * s[0], 0.0, sn * s[2], t[0]];
+            u.float_uniforms[30] = [0.0, s[1], 0.0, t[1]];
+            u.float_uniforms[31] = [-sn * s[0], 0.0, c * s[2], t[2]];
+            u
+        };
+
+        let mut interpolation = Interpolation::default();
+        let before = make_unit(45.0, [0.0, 0.2, 76.0]);
+        let now = make_unit(60.0, [0.0, 0.18, 76.0]);
+        interpolation.draw(&regs, &before, None, true);
+        interpolation.frame_done();
+
+        let between = interpolation
+            .draw(&regs, &now, None, true)
+            .expect("45->60 deg non-uniform column-orthogonal matrix at u=29..31 must not false-jump");
+        for row in 29..32 {
+            for col in 0..4 {
+                let expected = 0.5 * (before.float_uniforms[row][col] + now.float_uniforms[row][col]);
+                assert!(
+                    (between[row][col] - expected).abs() < 1e-4,
+                    "row {row} col {col}: got {}, expected {expected}",
+                    between[row][col]
+                );
+            }
+        }
         interpolation.give_back(between);
         assert!(interpolation.frame_done().smooth());
     }
