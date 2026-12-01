@@ -239,6 +239,7 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         },
         pad_nav: pad_nav::PadNavigator::new(),
         overlay_was_open: false,
+        smooth_guard: PcSmoothGuard::new(),
         scale: options.scale.unwrap_or(settings.scale).max(1),
         layout: settings.layout,
         top_shape: settings.top_shape,
@@ -1159,6 +1160,8 @@ struct App {
     /// Tracks whether any pause/settings/sub-window overlay was open on the previous tick
     /// so `clear_pad_nav` runs only on overlay close transitions (not every frame over `Keyboard`).
     overlay_was_open: bool,
+    /// Exponential-backoff GPU guard for PC frame interpolation (ported from Switch `Smooth`).
+    smooth_guard: PcSmoothGuard,
 }
 
 enum PendingDialogKind {
@@ -1350,15 +1353,176 @@ fn present_interval_for(limit: FpsLimit, playing: bool) -> Option<Duration> {
     }
 }
 
-/// Sleeps until `deadline`, using a hybrid coarse-sleep + short spin tail at
-/// high frame rates (> 60 FPS) so OS timer jitter does not cap 144/240 FPS short.
-fn sleep_until_precise(deadline: Instant, high_fps: bool) {
+/// Number of 60 Hz emulation refreshes sampled per PC smooth-guard check (~0.5 s).
+const PC_SMOOTH_CHECK: u32 = 30;
+/// Mean GPU-wait per refresh (ms) above which double/replay draws are starving the GPU.
+const PC_SMOOTH_WAIT_MS: f64 = 5.0;
+/// Individual refresh gap (ms) counted as slow (matched with `PC_SMOOTH_MEAN_MS`).
+const PC_SMOOTH_REFRESH_MS: f64 = 20.0;
+/// Mean refresh gap (ms) above which emulation is falling below ~52.6 Hz (<88% speed).
+const PC_SMOOTH_MEAN_MS: f64 = 19.0;
+/// Consecutive slow checks (~0.5 s each) required before pausing interpolation.
+const PC_SMOOTH_STRIKES: u32 = 2;
+/// Initial pause duration (in 60 Hz refreshes = 3 s) before retrying interpolation.
+const PC_SMOOTH_BACKOFF_FIRST: u64 = 3 * 60;
+/// Maximum exponential backoff pause (in 60 Hz refreshes = 12 s).
+const PC_SMOOTH_BACKOFF_MOST: u64 = 12 * 60;
+/// Consecutive clean checks (~10 s) before resetting backoff back to 3 s.
+const PC_SMOOTH_SETTLED: u32 = 20;
+/// Refreshes ignored after enabling/resuming interpolation or changing settings.
+const PC_SMOOTH_GRACE_FRAMES: u32 = 20;
+
+/// Exponential-backoff guard for PC frame interpolation, ported from Switch `Smooth`.
+/// When a weaker GPU or overloaded resolution cannot keep up with double/replay draws,
+/// cleanly pauses interpolation so the game holds a steady 30 fps and retries later.
+#[derive(Debug, Clone)]
+struct PcSmoothGuard {
+    paused_until: Option<u64>,
+    backoff: u64,
+    wait_ms: f64,
+    elapsed_ms: f64,
+    slow: u32,
+    frames: u32,
+    strikes: u32,
+    kept_up: u32,
+    grace: u32,
+    was_wanted: bool,
+}
+
+impl PcSmoothGuard {
+    fn new() -> Self {
+        Self {
+            paused_until: None,
+            backoff: PC_SMOOTH_BACKOFF_FIRST,
+            wait_ms: 0.0,
+            elapsed_ms: 0.0,
+            slow: 0,
+            frames: 0,
+            strikes: 0,
+            kept_up: 0,
+            grace: PC_SMOOTH_GRACE_FRAMES,
+            was_wanted: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.paused_until = None;
+        self.backoff = PC_SMOOTH_BACKOFF_FIRST;
+        self.wait_ms = 0.0;
+        self.elapsed_ms = 0.0;
+        self.slow = 0;
+        self.frames = 0;
+        self.strikes = 0;
+        self.kept_up = 0;
+        self.grace = PC_SMOOTH_GRACE_FRAMES;
+        self.was_wanted = false;
+    }
+
+    fn clear_window(&mut self) {
+        self.wait_ms = 0.0;
+        self.elapsed_ms = 0.0;
+        self.slow = 0;
+        self.frames = 0;
+    }
+
+    /// Evaluates one 60 Hz emulation refresh and returns whether frame interpolation
+    /// should remain active (`true`) or temporarily pause (`false`).
+    fn tick(
+        &mut self,
+        wanted: bool,
+        frame: u64,
+        gpu_wait_ms: f64,
+        refresh_gap_ms: f64,
+        unguarded: bool,
+    ) -> bool {
+        if !wanted {
+            if self.was_wanted {
+                // Scene exit / menu / pause: clear backoff so the next battle starts fresh.
+                self.reset();
+            }
+            return false;
+        }
+        if !self.was_wanted {
+            self.was_wanted = true;
+            self.clear_window();
+            self.strikes = 0;
+            self.grace = PC_SMOOTH_GRACE_FRAMES;
+        }
+        if unguarded {
+            self.paused_until = None;
+            return true;
+        }
+        if let Some(retry_at) = self.paused_until {
+            if frame >= retry_at {
+                self.paused_until = None;
+                self.clear_window();
+                self.strikes = 0;
+                self.grace = PC_SMOOTH_GRACE_FRAMES;
+                log::info!("kiu: frame interpolation guard retrying (frame {frame})");
+                return true;
+            }
+            return false;
+        }
+        if self.grace > 0 {
+            self.grace -= 1;
+            return true;
+        }
+        // Ignore single huge pauses/tab-switches (>150 ms) or first frame (0 ms)
+        if refresh_gap_ms <= 0.0 || refresh_gap_ms >= 150.0 {
+            return true;
+        }
+        self.wait_ms += gpu_wait_ms;
+        self.elapsed_ms += refresh_gap_ms;
+        self.slow += (refresh_gap_ms > PC_SMOOTH_REFRESH_MS) as u32;
+        self.frames += 1;
+        if self.frames < PC_SMOOTH_CHECK {
+            return true;
+        }
+        let frames = self.frames;
+        let wait_avg = self.wait_ms / frames as f64;
+        let refresh_avg = self.elapsed_ms / frames as f64;
+        let slow = self.slow;
+        self.clear_window();
+
+        // Odd/even 60 Hz interpolation naturally splits 33.33 ms pairs into ~20 ms + ~13 ms,
+        // so require both >50% slow refreshes AND mean refresh > 19.0 ms (<52.6 Hz) unless
+        // GPU wait itself exceeds PC_SMOOTH_WAIT_MS.
+        let kept_up = wait_avg <= PC_SMOOTH_WAIT_MS && (slow * 2 <= frames || refresh_avg <= PC_SMOOTH_MEAN_MS);
+        if kept_up {
+            self.strikes = 0;
+            self.kept_up += 1;
+            if self.kept_up >= PC_SMOOTH_SETTLED {
+                self.backoff = PC_SMOOTH_BACKOFF_FIRST;
+            }
+            return true;
+        }
+        self.kept_up = 0;
+        self.strikes += 1;
+        if self.strikes < PC_SMOOTH_STRIKES {
+            return true;
+        }
+        self.strikes = 0;
+        let backoff = self.backoff;
+        self.paused_until = Some(frame.saturating_add(backoff));
+        self.backoff = (backoff * 2).min(PC_SMOOTH_BACKOFF_MOST);
+        log::info!(
+            "kiu: frame interpolation paused by GPU guard (wait {wait_avg:.1} ms, refresh {refresh_avg:.1} ms, {slow}/{frames} slow); retrying in {}s (frame {frame})",
+            backoff / 60
+        );
+        false
+    }
+}
+
+/// Sleeps until `deadline`, using a hybrid coarse-sleep + short spin tail during
+/// active gameplay (both 60 FPS and high-FPS) so OS timer jitter does not introduce
+/// micro-stutter into interpolated frame cadence.
+fn sleep_until_precise(deadline: Instant, precise: bool) {
     let now = Instant::now();
     if now >= deadline {
         return;
     }
     let remaining = deadline - now;
-    if high_fps {
+    if precise {
         const SPIN_HEADROOM: Duration = if cfg!(windows) {
             Duration::from_micros(2500)
         } else {
@@ -3775,6 +3939,7 @@ impl App {
                 );
             }
         }
+        self.smooth_guard.reset();
         self.next_present = Instant::now();
         self.last_replay_rendered = None;
         self.sync_gpu_flags();
@@ -4789,13 +4954,10 @@ impl App {
 
         if !fast {
             if coupled_60 {
-                let now = Instant::now();
-                if now < self.next_frame {
-                    std::thread::sleep(self.next_frame - now);
-                }
+                sleep_until_precise(self.next_frame, playing);
             } else if let Some(_) = present_interval_for(fps_limit, playing) {
                 let wake = if playing { self.next_frame.min(self.next_present) } else { self.next_present };
-                sleep_until_precise(wake, fps_limit.is_high_fps());
+                sleep_until_precise(wake, playing && (fps_limit.is_high_fps() || self.settings.frame_interpolation));
             }
         }
     }
@@ -5107,10 +5269,20 @@ impl App {
                     && game.kiu.out_of_play <= 2
                     && !post.on_pause
                     && post.layout == zakuro_gpu::ScreenLayout::TopOnly;
-                if game.system.gpu.interpolates() != want_smooth {
-                    game.system.set_interpolation(want_smooth);
+                static UNGUARDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let unguarded = self.fast_forwarding
+                    || *UNGUARDED.get_or_init(|| std::env::var("ZAKURO_SMOOTH_GUARD").is_ok_and(|v| v.trim() == "0"));
+                let effective_smooth = self.smooth_guard.tick(
+                    want_smooth,
+                    game.frame,
+                    gpu.waiting,
+                    since.as_secs_f64() * 1000.0,
+                    unguarded,
+                );
+                if game.system.gpu.interpolates() != effective_smooth {
+                    game.system.set_interpolation(effective_smooth);
                 }
-                game.system.set_interpolation_replay(want_smooth && self.settings.fps_limit.is_high_fps());
+                game.system.set_interpolation_replay(effective_smooth && self.settings.fps_limit.is_high_fps());
             }
             game.count_frame();
             let sound = game.system.take_audio();
@@ -5956,5 +6128,62 @@ mod tests {
         assert!(!prefer_wide16x10(2560, 1080));
         assert!(!prefer_wide16x10(400, 240));
         assert!(!prefer_wide16x10(1280, 0));
+    }
+
+    #[test]
+    fn pc_smooth_guard_tolerates_odd_even_60hz_and_backs_off_exponentially_when_overloaded() {
+        let mut guard = PcSmoothGuard::new();
+        let mut frame = 1u64;
+
+        // 1. Alternating 20.4 ms / 13.0 ms odd/even 60 Hz pairs (mean 16.7 ms) must NEVER trip.
+        for i in 0..300 {
+            let gap = if i % 2 == 0 { 20.4 } else { 13.0 };
+            assert!(guard.tick(true, frame, 1.2, gap, false), "locked 60 Hz must stay smooth");
+            frame += 1;
+        }
+
+        // 2. One slow check (30 frames) followed by a clean check must NOT trip (needs 2 strikes).
+        for _ in 0..PC_SMOOTH_CHECK {
+            assert!(guard.tick(true, frame, 1.0, 24.0, false));
+            frame += 1;
+        }
+        for _ in 0..PC_SMOOTH_CHECK {
+            assert!(guard.tick(true, frame, 1.0, 16.7, false));
+            frame += 1;
+        }
+
+        // 3. Two consecutive slow checks trip exponential backoff: 3s -> 6s -> 12s.
+        let mut paused_at = None;
+        for _ in 0..(PC_SMOOTH_CHECK * 2) {
+            let on = guard.tick(true, frame, 9.0, 25.0, false);
+            if !on {
+                paused_at = Some(frame);
+                break;
+            }
+            frame += 1;
+        }
+        let p1 = paused_at.expect("2 slow checks must pause interpolation");
+        assert!(!guard.tick(true, p1 + PC_SMOOTH_BACKOFF_FIRST - 1, 0.0, 16.7, false));
+        // Retries at 3s
+        frame = p1 + PC_SMOOTH_BACKOFF_FIRST;
+        assert!(guard.tick(true, frame, 0.0, 16.7, false), "should retry after 3s");
+        frame += 1;
+        // Grace frames + 2 slow checks -> pauses again for 6s (2x backoff)
+        let mut p2 = None;
+        for _ in 0..(PC_SMOOTH_GRACE_FRAMES + PC_SMOOTH_CHECK * 2 + 2) {
+            let on = guard.tick(true, frame, 9.0, 25.0, false);
+            if !on {
+                p2 = Some(frame);
+                break;
+            }
+            frame += 1;
+        }
+        let p2 = p2.expect("second overload must pause again");
+        assert!(!guard.tick(true, p2 + PC_SMOOTH_BACKOFF_FIRST, 0.0, 16.7, false), "backoff doubled to 6s");
+        assert!(guard.tick(true, p2 + PC_SMOOTH_BACKOFF_FIRST * 2, 0.0, 16.7, false), "retries after 6s");
+
+        // 4. Leaving battle (wanted = false) resets backoff back to 3s cleanly.
+        assert!(!guard.tick(false, p2 + PC_SMOOTH_BACKOFF_FIRST * 2 + 1, 0.0, 16.7, false));
+        assert_eq!(guard.backoff, PC_SMOOTH_BACKOFF_FIRST);
     }
 }

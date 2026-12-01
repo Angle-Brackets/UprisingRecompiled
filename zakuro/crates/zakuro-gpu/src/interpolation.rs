@@ -86,10 +86,11 @@ impl UniformDelta {
 /// jump rather than a move, which is drawn as it is. a model in the distance
 /// or the camera going on as it went moves as it did however fast, a camera
 /// cutting elsewhere, another model taken for this one or a flag kept in a
-/// float do not. a component of a rotation turning faster by less than
-/// about 30 degrees moves less than half again, a translation less than a
-/// quarter of its distance again.
-const JUMP: f32 = 0.5;
+/// float do not. 0.85 stays strictly below 1.0 (so 0.0 <-> 1.0 shader flags
+/// and full camera cuts still jump) while allowing fast PC mouse flicks
+/// (up to ~58 degrees per 33 ms frame) to interpolate smoothly instead of
+/// dropping back to 30 fps on flick start and stop.
+const JUMP: f32 = 0.85;
 const JUMP_PART: f32 = 0.25;
 
 /// whether a component a texture's coordinates may read steps from one
@@ -683,5 +684,35 @@ mod tests {
             assert_eq!(f32::from_bits(w[7]), 2.0);
         }
         words.clear();
+    }
+
+    #[test]
+    fn fast_mouse_flick_stays_smooth_while_flag_and_cut_jump() {
+        let mut interpolation = Interpolation::default();
+        let rot_unit = |angle_deg: f32| {
+            let rad = angle_deg.to_radians();
+            let mut u = unit(0.0);
+            u.float_uniforms[0] = [rad.cos(), -rad.sin(), 0.0, 0.0];
+            u.float_uniforms[1] = [rad.sin(), rad.cos(), 0.0, 0.0];
+            u
+        };
+
+        // Frame 1: stationary at 0 deg.
+        interpolation.draw(&registers(3), &rot_unit(0.0), None, true);
+        interpolation.frame_done();
+
+        // Frame 2: sudden 45-degree mouse flick (sin(45) ~= 0.707 > old 0.5, < 0.85).
+        let flick = interpolation.draw(&registers(3), &rot_unit(45.0), None, true).expect("45 deg flick must interpolate");
+        interpolation.give_back(flick);
+        assert!(interpolation.frame_done().smooth());
+
+        // Frame 3: mouse flick stops abruptly (0 deg delta after 45 deg delta).
+        assert!(interpolation.draw(&registers(3), &rot_unit(45.0), None, true).is_none());
+        let stopped = interpolation.frame_done();
+        assert_eq!(stopped.jumped, 0, "stopping after a 45 deg flick must not count as a jump");
+
+        // Frame 4: sudden 120-degree camera cut must still jump and suppress interpolation.
+        assert!(interpolation.draw(&registers(3), &rot_unit(165.0), None, true).is_none());
+        assert_eq!(interpolation.frame_done().jumped, 1, "120 deg camera cut must jump");
     }
 }
