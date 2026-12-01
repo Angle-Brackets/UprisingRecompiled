@@ -1579,6 +1579,7 @@ impl Menus {
 
                 ui.separator();
                 ui.heading("Controls");
+                let mut pending_lmb_rebind = None;
                 egui::Grid::new("controls").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
                     for (i, (name, key)) in settings.keys.all_mut().into_iter().enumerate() {
                         ui.label(name);
@@ -1586,7 +1587,7 @@ impl Menus {
                         let text = if active { "press key / btn…".to_owned() } else { bind_name(*key) };
                         if ui.add_sized([110.0, 20.0], egui::Button::new(text)).clicked() {
                             if active {
-                                *key = KeyBind::Mouse(MouseBind::Left);
+                                pending_lmb_rebind = Some(i);
                                 self.rebinding = None;
                             } else {
                                 self.rebinding = Some(i);
@@ -1598,6 +1599,9 @@ impl Menus {
                         }
                     }
                 });
+                if let Some(i) = pending_lmb_rebind {
+                    settings.keys.rebind(i, KeyBind::Mouse(MouseBind::Left));
+                }
                 if ui.button("Default controls").clicked() {
                     settings.keys = Keys::default();
                     self.rebinding = None;
@@ -1768,8 +1772,8 @@ fn controls_sections(k: &Keys) -> Vec<(&'static str, Vec<ControlRow>)> {
             row(vec![n(k.circle_up), n(k.circle_left), n(k.circle_down), n(k.circle_right)], "Move, twice to dash"),
             row(vec![text("Shift")], "Walk"),
             row(vec![n(k.r)], "Z-target / level camera"),
-            row(vec![text("Right click")], "Hold: free camera pan"),
-            row(vec![text("Middle click")], "Center camera behind Pit"),
+            row(vec![n(k.free_camera)], "Hold: free camera pan"),
+            row(vec![n(k.center_camera)], "Center camera behind Pit"),
         ]),
         ("ATTACK", {
             let mut attack_keys = vec![n(k.l)];
@@ -2114,6 +2118,7 @@ pub fn bind_name(bind: KeyBind) -> String {
         KeyBind::Mouse(MouseBind::WheelUp) => "Scroll Up".to_owned(),
         KeyBind::Mouse(MouseBind::WheelDown) => "Scroll Down".to_owned(),
         KeyBind::Mouse(MouseBind::Other(n)) => format!("Mouse {n}"),
+        KeyBind::Unbound => "Unbound".to_owned(),
     }
 }
 

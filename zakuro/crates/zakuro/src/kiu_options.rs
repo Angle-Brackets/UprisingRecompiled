@@ -471,7 +471,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             ui.label(RichText::new("Mouse & Fixed Shortcuts").strong().color(INK));
             ui.add_space(2.0);
             ui.label(
-                RichText::new("Mouse Move = Aim / Turn · Left Click = Fire · Hold Right Click = Free Camera Pan · Middle Click = Center Camera · Scroll = Cycle Powers (rebind any action below to override)")
+                RichText::new("Mouse Move = Aim / Turn · Scroll = Cycle Powers (all mouse buttons & scroll wheel are rebindable below)")
                     .small()
                     .color(MUTED_INK),
             );
@@ -549,8 +549,10 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
 
     let was_rebinding = menus.rebinding;
     let mut rebind_btn_clicked = false;
+    let mut pending_lmb_rebind: Option<usize> = None;
+    let mut pending_unbind: Option<usize> = None;
     {
-        let mut all = settings.keys.all_mut();
+        let all = settings.keys.all_mut();
         let mut draw_action_grid = |ui: &mut Ui, id: &str, actions: &[(usize, &str)]| {
             egui::Grid::new(id)
                 .num_columns(2)
@@ -560,21 +562,37 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                     for &(idx, action_name) in actions {
                         ui.label(action_name);
                         let active = menus.rebinding == Some(idx);
+                        let bound = *all[idx].1;
                         let text = if active {
                             "Press any key / button...".to_owned()
                         } else {
-                            bind_name(*all[idx].1)
+                            bind_name(bound)
                         };
-                        if parchment_button(ui, &text, vec2(168.0, 26.0), active).clicked() {
-                            rebind_btn_clicked = true;
-                            if active {
-                                *all[idx].1 = KeyBind::Mouse(MouseBind::Left);
-                                menus.rebinding = None;
-                            } else {
-                                menus.rebinding = Some(idx);
-                                menus.rebinding_pad = None;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if parchment_button(ui, &text, vec2(168.0, 26.0), active).clicked() {
+                                rebind_btn_clicked = true;
+                                if active {
+                                    pending_lmb_rebind = Some(idx);
+                                    menus.rebinding = None;
+                                } else {
+                                    menus.rebinding = Some(idx);
+                                    menus.rebinding_pad = None;
+                                }
                             }
-                        }
+                            if Keys::is_optional(idx) && bound != KeyBind::Unbound {
+                                if parchment_button(ui, "×", vec2(28.0, 26.0), false)
+                                    .on_hover_text("Clear optional binding (leave unbound)")
+                                    .clicked()
+                                {
+                                    rebind_btn_clicked = true;
+                                    pending_unbind = Some(idx);
+                                    if menus.rebinding == Some(idx) {
+                                        menus.rebinding = None;
+                                    }
+                                }
+                            }
+                        });
                         ui.end_row();
                     }
                 });
@@ -597,6 +615,12 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                 draw_action_grid(ui, "kiu_kb_extra", &Keys::KIU_EXTRA_ACTIONS);
             });
     }
+    if let Some(idx) = pending_lmb_rebind {
+        settings.keys.rebind(idx, KeyBind::Mouse(MouseBind::Left));
+    }
+    if let Some(idx) = pending_unbind {
+        settings.keys.rebind(idx, KeyBind::Unbound);
+    }
 
     ui.add_space(10.0);
     let mut reset_clicked = false;
@@ -614,9 +638,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             && ui.input(|i| i.pointer.primary_clicked())
             && !ui.ctx().is_pointer_over_egui()
         {
-            if let Some((_, key)) = settings.keys.all_mut().into_iter().nth(idx) {
-                *key = KeyBind::Mouse(MouseBind::Left);
-            }
+            settings.keys.rebind(idx, KeyBind::Mouse(MouseBind::Left));
             menus.rebinding = None;
         }
     }

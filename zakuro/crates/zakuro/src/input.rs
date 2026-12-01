@@ -709,6 +709,9 @@ impl Keyboard {
     }
 
     fn buttons_matching(&self, bind: KeyBind) -> PadState {
+        if bind == KeyBind::Unbound {
+            return PadState::default();
+        }
         let keys = &self.keys;
         let mut mask = PadState::default();
         for (bound, button) in [
@@ -735,7 +738,11 @@ impl Keyboard {
     }
 
     fn apply_bind(&mut self, bind: KeyBind, pressed: bool) {
-        if self.keys.sprint == bind {
+        if bind == KeyBind::Unbound {
+            return;
+        }
+        let is_sprint = self.keys.sprint == bind;
+        if is_sprint {
             self.sprint_held = pressed;
         }
         let matched = self.buttons_matching(bind);
@@ -744,10 +751,21 @@ impl Keyboard {
         }
         let circle = [self.keys.circle_up, self.keys.circle_down, self.keys.circle_left, self.keys.circle_right];
         let c_stick = [self.keys.c_up, self.keys.c_down, self.keys.c_left, self.keys.c_right];
+        let mut stick_matched = false;
         for (held, bound) in self.circle.iter_mut().zip(circle).chain(self.c_stick.iter_mut().zip(c_stick)) {
             if bound == bind {
                 *held = pressed;
+                stick_matched = true;
             }
+        }
+        // Only drive camera actions when no non-camera action shares the same physical binding
+        // (protects older configs that bound e.g. Right Click to R before `free_camera` existed).
+        let non_camera_owns = !matched.is_empty() || is_sprint || stick_matched;
+        if self.keys.free_camera == bind && (!pressed || !non_camera_owns) {
+            self.free_camera(pressed);
+        }
+        if self.keys.center_camera == bind && (!pressed || !non_camera_owns) {
+            self.center_camera(pressed);
         }
     }
 
@@ -772,7 +790,8 @@ impl Keyboard {
         if !self.keys.binds(kb) {
             return false;
         }
-        if self.keys.sprint == kb {
+        let is_sprint = self.keys.sprint == kb;
+        if is_sprint {
             self.wheel_sprint = WHEEL_FRAMES;
         }
         let matched = self.buttons_matching(kb);
@@ -781,10 +800,16 @@ impl Keyboard {
         }
         let circle = [self.keys.circle_up, self.keys.circle_down, self.keys.circle_left, self.keys.circle_right];
         let c_stick = [self.keys.c_up, self.keys.c_down, self.keys.c_left, self.keys.c_right];
+        let mut stick_matched = false;
         for (rem, bound) in self.wheel_circle.iter_mut().zip(circle).chain(self.wheel_c_stick.iter_mut().zip(c_stick)) {
             if bound == kb {
                 *rem = WHEEL_FRAMES;
+                stick_matched = true;
             }
+        }
+        if self.keys.center_camera == kb && matched.is_empty() && !is_sprint && !stick_matched {
+            self.center_camera(true);
+            self.center_camera(false);
         }
         true
     }
@@ -797,6 +822,8 @@ impl Keyboard {
         let is_sprint_key = bind == self.keys.sprint;
         let matched = self.buttons_matching(bind);
         if matched.is_empty()
+            && bind != self.keys.free_camera
+            && bind != self.keys.center_camera
             && matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight)
             && !(self.sprint_mode.is_dedicated() && is_sprint_key)
         {
@@ -1438,9 +1465,9 @@ mod tests {
         let mut kb = Keyboard::new(Keys::default());
         kb.set_aim(Some(AimMode::Land));
 
-        // Holding Right Click (`free_camera(true)`) emits MLKF directly without centering,
-        // swinging behind Pit, Z-targeting, or firing.
-        kb.free_camera(true);
+        // Holding default Right Click (`Keys::default().free_camera`) emits MLKF directly without
+        // centering, swinging behind Pit, Z-targeting, or firing.
+        assert!(kb.mouse_bind(MouseBind::Right, true));
         assert!(!kb.state().buttons.intersects(PadState::L | PadState::R | PadState::UP));
         kb.aim_by(8.0, -4.0);
         let held = kb.take_aim_contribution(false).unwrap();
@@ -1448,14 +1475,35 @@ mod tests {
         assert!(held.dx > 0.0 && held.dy < 0.0);
 
         // Releasing returns cleanly to normal MOUSE_LOOK.
-        kb.free_camera(false);
+        assert!(kb.mouse_bind(MouseBind::Right, false));
         let released = kb.take_aim_contribution(false).unwrap();
         assert_eq!(released.mark, MOUSE_LOOK);
 
-        // In Air Battle, holding Right Click leaves normal MOUSE_AIM untouched (no recenter/fire).
+        // Default Middle Click drives Center Camera (`MLKC`).
+        assert!(kb.mouse_bind(MouseBind::Middle, true));
+        let centered = kb.take_aim_contribution(false).unwrap();
+        assert_eq!(centered.mark, MOUSE_LOOK_CENTER);
+        assert!(kb.mouse_bind(MouseBind::Middle, false));
+
+        // Rebinding Free Camera Pan to Left Alt & Center Camera to V works from keyboard keys,
+        // and Right Click is now unbound.
+        let mut custom = Keys::default();
+        custom.rebind(24, KeyBind::Key(KeyCode::AltLeft));
+        custom.rebind(25, KeyBind::Key(KeyCode::KeyV));
+        kb.set_keys(custom);
+        kb.set_aim(Some(AimMode::Land));
+        assert!(!kb.mouse_bind(MouseBind::Right, true));
+        kb.key(PhysicalKey::Code(KeyCode::AltLeft), true);
+        assert_eq!(kb.take_aim_contribution(false).unwrap().mark, MOUSE_LOOK_FREE);
+        kb.key(PhysicalKey::Code(KeyCode::AltLeft), false);
+        kb.key(PhysicalKey::Code(KeyCode::KeyV), true);
+        assert_eq!(kb.take_aim_contribution(false).unwrap().mark, MOUSE_LOOK_CENTER);
+        kb.key(PhysicalKey::Code(KeyCode::KeyV), false);
+
+        // In Air Battle, holding Free Camera Pan leaves normal MOUSE_AIM untouched (no recenter/fire).
         kb.game_mode(GAME_FLYING);
         kb.set_aim(Some(AimMode::Air));
-        kb.free_camera(true);
+        kb.key(PhysicalKey::Code(KeyCode::AltLeft), true);
         let air = kb.take_aim_contribution(false).unwrap();
         assert_eq!(air.mark, MOUSE_AIM);
     }

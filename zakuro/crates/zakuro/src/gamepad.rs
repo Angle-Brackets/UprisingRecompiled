@@ -7,7 +7,7 @@ use zakuro_core::services::hid::{InputState, PadState};
 use crate::gyro::{GyroDelta, HidButtons, HidGamepadState};
 use crate::input::{
     AimContribution, MOUSE_AIM, MOUSE_AIM_RECENTER, MOUSE_LOOK, MOUSE_LOOK_CENTER,
-    MOUSE_LOOK_HOLD, MOUSE_LOOK_RECENTER, MOUSE_RETICLE_CENTER,
+    MOUSE_LOOK_FREE, MOUSE_LOOK_HOLD, MOUSE_LOOK_RECENTER, MOUSE_RETICLE_CENTER,
 };
 use crate::settings::{ButtonLabels, PadButtons, SprintMode};
 
@@ -920,7 +920,7 @@ impl Gamepads {
                 held.push(bound);
             }
         }
-        for extra in [Button::Select, Button::Mode, Button::LeftThumb, self.buttons.sprint] {
+        for extra in [Button::Select, Button::Mode, Button::LeftThumb, self.buttons.sprint, self.buttons.free_camera] {
             if extra != Button::Unknown && self.holding(extra) && !held.contains(&extra) {
                 held.push(extra);
             }
@@ -1073,10 +1073,16 @@ impl Gamepads {
             btn != Button::Unknown
                 && (btn == self.buttons.l || btn == self.buttons.zl || btn == self.buttons.zr)
         };
+        let free_cam_btn = self.buttons.free_camera;
+        let free_cam_owns = free_cam_btn != Button::Unknown
+            && !(sprint_owns && sprint_btn == free_cam_btn)
+            && !fire_owns(free_cam_btn);
+        let free_cam_now = free_cam_owns && self.holding_gameplay(free_cam_btn);
         let r_now = !(sprint_owns && sprint_btn == self.buttons.r)
             && !fire_owns(self.buttons.r)
             && self.holding_gameplay(self.buttons.r);
         let l3_now = !(sprint_owns && sprint_btn == Button::LeftThumb)
+            && !(free_cam_owns && free_cam_btn == Button::LeftThumb)
             && !fire_owns(Button::LeftThumb)
             && self.holding_gameplay(Button::LeftThumb);
         let y_now = !(sprint_owns && sprint_btn == self.buttons.y)
@@ -1172,6 +1178,8 @@ impl Gamepads {
                 MOUSE_RETICLE_CENTER
             } else if self.recenter_held {
                 MOUSE_LOOK_HOLD
+            } else if free_cam_now {
+                MOUSE_LOOK_FREE
             } else {
                 MOUSE_LOOK
             };
@@ -1924,5 +1932,32 @@ mod tests {
             contrib.mark, MOUSE_LOOK,
             "duplicate R/Y camera bindings must yield to fire instead of triggering recenter"
         );
+    }
+
+    #[test]
+    fn pad_optional_free_camera_binding_emits_mlkf_on_foot() {
+        let buttons = PadButtons {
+            free_camera: Button::RightThumb,
+            ..PadButtons::default()
+        };
+        let mut pads = Gamepads::new_deferred(buttons);
+        pads.use_xinput = true;
+        pads.use_hid_gamepad = false;
+
+        let mut xbtns = HidButtons::default();
+        xbtns.set(Button::RightThumb, true);
+        pads.xinput.slots[0] = Some(XInputPadState {
+            buttons: xbtns,
+            left_stick: (0.0, 0.0),
+            right_stick: (0.5, -0.25),
+        });
+        let _ = pads.poll();
+
+        let mut input = pads.apply_filtered(InputState::default(), false, false);
+        let contrib = pads
+            .take_kiu_aim_contribution(kiu_common::GAME_ON_FOOT, PadAimSettings::default(), &mut input)
+            .expect("active gamepad in battle");
+        assert_eq!(contrib.mark, MOUSE_LOOK_FREE);
+        assert!(contrib.dx > 0.0 && contrib.dy != 0.0);
     }
 }

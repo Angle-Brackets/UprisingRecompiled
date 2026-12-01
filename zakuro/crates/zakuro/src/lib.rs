@@ -1914,9 +1914,7 @@ impl ApplicationHandler for App {
                 if pressed && button != MouseButton::Left && self.menus.rebinding.is_some() {
                     if let Some(index) = self.menus.rebinding.take() {
                         let mb = MouseBind::from_winit(button);
-                        if let Some((_, key)) = self.settings.keys.all_mut().into_iter().nth(index) {
-                            *key = KeyBind::Mouse(mb);
-                        }
+                        self.settings.keys.rebind(index, KeyBind::Mouse(mb));
                         self.apply_settings();
                     }
                     return;
@@ -1934,14 +1932,32 @@ impl ApplicationHandler for App {
 
                 // Explicit mouse button bindings take full precedence over default mouse shortcuts
                 // with zero double-triggering. Keep bottom-screen menu clicks working for Left Click
-                // when not aiming.
-                if self.settings.keys.binds(mb) {
+                // and menu Cancel (B) working for Right Click (when only bound to camera pan) while
+                // not aiming.
+                let non_camera_bound = self.settings.keys.binds_non_camera(mb);
+                let handled_by_bind = if is_kiu {
+                    self.settings.keys.binds(mb)
+                } else {
+                    non_camera_bound
+                };
+                if handled_by_bind {
                     if button == MouseButton::Left && !self.keyboard.aiming() {
                         if !pressed {
                             self.keyboard.mouse_bind(mb, false);
                         }
                         self.mouse_down = pressed && !self.pointer_taken(consumed);
                         self.touch();
+                    } else if button == MouseButton::Right
+                        && is_kiu
+                        && !self.keyboard.aiming()
+                        && !non_camera_bound
+                    {
+                        if !pressed {
+                            self.keyboard.mouse_bind(mb, false);
+                        }
+                        if to_game || !pressed {
+                            self.keyboard.set_menu_button(PadState::B, pressed && to_game);
+                        }
                     } else {
                         if pressed && to_game && self.settings.keys.toggle_bottom == KeyBind::Mouse(mb) {
                             if let Some(game) = &mut self.game {
@@ -1963,29 +1979,18 @@ impl ApplicationHandler for App {
                     self.mouse_down = pressed && !self.pointer_taken(consumed);
                     self.touch();
                 }
-                // While aiming in KIU (when not explicitly rebound):
-                // - Middle click levels & centers the camera behind Pit (same as L3 on controller).
-                // - Hold Right click pans/tilts the camera freely (yaw + pitch via MLKF) without
-                //   centering, swinging behind Pit, Z-targeting, or firing.
-                // Neither mouse button activates powers (use F for deliberate power activation).
-                if button == MouseButton::Middle {
-                    if is_kiu {
-                        self.keyboard.center_camera(pressed);
-                    } else {
-                        self.keyboard.mouse_button(PadState::DOWN, pressed);
-                    }
+                // Non-KIU fallbacks and KIU menu navigation when mouse buttons are unbound from Keys:
+                // (In KIU battle, Free Camera Pan and Center Camera are driven by `Keys::free_camera`
+                // and `Keys::center_camera` above so rebinding or unbinding them takes effect cleanly.)
+                if button == MouseButton::Middle && !is_kiu {
+                    self.keyboard.mouse_button(PadState::DOWN, pressed);
                 }
                 if button == MouseButton::Right && self.keyboard.aiming() {
-                    if is_kiu {
-                        self.keyboard.free_camera(pressed);
-                    } else {
+                    if !is_kiu {
                         self.keyboard.stylus(pressed);
                     }
                 } else if button == MouseButton::Right {
                     if is_kiu {
-                        if !pressed {
-                            self.keyboard.free_camera(false);
-                        }
                         if to_game || !pressed {
                             self.keyboard.set_menu_button(PadState::B, pressed && to_game);
                         }
@@ -2014,9 +2019,7 @@ impl ApplicationHandler for App {
                 }
                 let mb = if dy > 0.0 { MouseBind::WheelUp } else { MouseBind::WheelDown };
                 if let Some(index) = self.menus.rebinding.take() {
-                    if let Some((_, key)) = self.settings.keys.all_mut().into_iter().nth(index) {
-                        *key = KeyBind::Mouse(mb);
-                    }
+                    self.settings.keys.rebind(index, KeyBind::Mouse(mb));
                     self.apply_settings();
                     return;
                 }
@@ -3054,9 +3057,7 @@ impl App {
         if let (true, Some(index)) = (pressed, self.menus.rebinding) {
             self.menus.rebinding = None;
             if code != KeyCode::Escape {
-                if let Some((_, key)) = self.settings.keys.all_mut().into_iter().nth(index) {
-                    *key = KeyBind::Key(code);
-                }
+                self.settings.keys.rebind(index, KeyBind::Key(code));
                 self.apply_settings();
             }
             return;
@@ -3240,7 +3241,11 @@ impl App {
                 } else if button == cancel_btn {
                     nav_input.cancel = true;
                 }
-            } else if button == gilrs::Button::RightThumb {
+            } else if button == gilrs::Button::RightThumb
+                && self.settings.pad.free_camera != gilrs::Button::RightThumb
+                && !(self.settings.pad_sprint_mode.is_dedicated()
+                    && self.settings.pad.sprint == gilrs::Button::RightThumb)
+            {
                 if let Some(game) = &mut self.game {
                     if game.is_kiu && self.layout == Screens::Auto {
                         game.toggle_bottom_pressed = true;
