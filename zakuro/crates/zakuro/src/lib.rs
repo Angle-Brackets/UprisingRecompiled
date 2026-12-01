@@ -5263,12 +5263,40 @@ impl App {
                         backend.set_layout(post.layout);
                     }
                 }
+                // Allow both TopOnly and LargeTop during active battle so toggling the
+                // bottom screen (F2) or playing sections/practice with bottom-screen UI
+                // never drops interpolation back to 30 fps. Also give `out_of_play`
+                // ~8 refreshes (~133 ms) of hysteresis so a single [3, 1] cadence slip
+                // never resets interpolation into a 6-refresh warmup dead zone.
                 let want_smooth = self.settings.frame_interpolation
                     && self.settings.fps_limit != FpsLimit::Fps30
                     && pre.res_battle
-                    && game.kiu.out_of_play <= 2
+                    && game.kiu.out_of_play <= 8
                     && !post.on_pause
-                    && post.layout == zakuro_gpu::ScreenLayout::TopOnly;
+                    && matches!(
+                        post.layout,
+                        zakuro_gpu::ScreenLayout::TopOnly | zakuro_gpu::ScreenLayout::LargeTop
+                    );
+                static UNGUARDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let unguarded = self.fast_forwarding
+                    || *UNGUARDED.get_or_init(|| std::env::var("ZAKURO_SMOOTH_GUARD").is_ok_and(|v| v.trim() == "0"));
+                let effective_smooth = self.smooth_guard.tick(
+                    want_smooth,
+                    game.frame,
+                    gpu.waiting,
+                    since.as_secs_f64() * 1000.0,
+                    unguarded,
+                );
+                if game.system.gpu.interpolates() != effective_smooth {
+                    game.system.set_interpolation(effective_smooth);
+                }
+                game.system.set_interpolation_replay(effective_smooth && self.settings.fps_limit.is_high_fps());
+            } else if game.is_kiu {
+                // Manual screen layout (non-Auto) on KIU still uses the smooth guard
+                // whenever battle aim overrides report active gameplay.
+                let want_smooth = self.settings.frame_interpolation
+                    && self.settings.fps_limit != FpsLimit::Fps30
+                    && game.out_of_play <= IN_PLAY_QUIET;
                 static UNGUARDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let unguarded = self.fast_forwarding
                     || *UNGUARDED.get_or_init(|| std::env::var("ZAKURO_SMOOTH_GUARD").is_ok_and(|v| v.trim() == "0"));
@@ -5665,13 +5693,19 @@ impl App {
         let replay_start = self.replay_start;
         let replay_epoch = self.replay_epoch;
         let mut last_replay_rendered = self.last_replay_rendered;
+        let uncapped_nonblocking = self.settings.fps_limit == FpsLimit::Uncapped
+            && !self.backend.as_ref().is_some_and(Backend::waits_for_display);
         let (top, bottom, right) = match &mut self.game {
             Some(game) => {
                 if high_fps_replay && game.system.replay_ready() {
                     let span = (FRAME_TIME * 2).as_secs_f32();
                     let t = (Instant::now().saturating_duration_since(replay_start).as_secs_f32() / span).clamp(0.0, 1.0);
+                    // In Uncapped + MAILBOX mode the present loop can spin past 1000 Hz;
+                    // cap replay re-evaluation to ~500 Hz (dt >= 2 ms, well above 360 Hz
+                    // displays) so redundant 6x replay passes cannot flood the GPU queue.
+                    let min_step = if uncapped_nonblocking { 0.06 } else { 0.002 };
                     let reuse = last_replay_rendered
-                        .is_some_and(|(ep, prev_t)| ep == replay_epoch && (t - prev_t).abs() < 0.002);
+                        .is_some_and(|(ep, prev_t)| ep == replay_epoch && (t - prev_t).abs() < min_step);
                     if !reuse {
                         if game.system.prepare_replay(t) {
                             last_replay_rendered = Some((replay_epoch, t));

@@ -6544,8 +6544,57 @@ impl Hardware {
     /// cleared of it hold what memory held then, when memory may have
     /// changed there since, or another surface drew over them, the texture
     /// comes from memory once what was drawn is written back.
+    #[cfg(test)]
     pub(crate) fn holds(&self, texture: &DrawnTexture) -> bool {
-        let Some((index, row)) = self.texture_source(texture) else { return false };
+        self.holds_surface(texture).is_some_and(|(index, _, _)| self.surfaces[index].dirty.is_some())
+    }
+
+    /// like `holds`, and also keeps a GPU copy when the surface was already
+    /// written back to guest memory (`dirty == None`) while still carrying an
+    /// active interpolated twin whose covered rows in guest memory remain
+    /// unchanged since write-back. Without this, a self-sampling post-process
+    /// pass after a sync falls back to a static CPU texture upload of `now`,
+    /// overwriting the interpolated twin with uninterpolated pixels.
+    pub(crate) fn holds_in<M: GpuMemory>(&self, memory: &mut M, texture: &DrawnTexture) -> bool {
+        let Some((index, row, _)) = self.holds_surface(texture) else { return false };
+        let surface = &self.surfaces[index];
+        if surface.dirty.is_some() {
+            return true;
+        }
+        let has_twin = surface.twinned
+            || (self.replay_mode
+                && self.twins
+                && !self.replay_slots[self.replay_build].overflowed
+                && self.replay_slots[self.replay_build].is_twinned(index));
+        if !has_twin {
+            return false;
+        }
+        let covered_rows = (surface.height - row).min(texture.height);
+        if covered_rows == 0 {
+            return false;
+        }
+        let row_bytes = surface.row_bytes();
+        let len = (covered_rows * row_bytes) as usize;
+        let at = surface.addr + row * row_bytes;
+        let other_dirty = (0..self.surfaces.len())
+            .any(|i| i != index && self.surfaces[i].dirty_overlaps(at, len as u32));
+        if other_dirty {
+            return false;
+        }
+        let start = (row * row_bytes) as usize;
+        let span = start..start + len;
+        match memory.slice(at, len) {
+            Some(now) => surface.shadows(span, now),
+            None => {
+                let mut buf = vec![0u8; len];
+                memory.read(at, &mut buf);
+                surface.shadows(span, &buf)
+            }
+        }
+    }
+
+    fn holds_surface(&self, texture: &DrawnTexture) -> Option<(usize, u32, bool)> {
+        let (index, row) = self.texture_source(texture)?;
         let surface = &self.surfaces[index];
         let changed = surface.cleared.is_some_and(|(from, to)| {
             let (from, to) = (from.max(row), to.min(row + texture.height));
@@ -6557,7 +6606,7 @@ impl Hardware {
         // nor where a fill wrote over what it drew
         let row_bytes = surface.row_bytes();
         let stale = surface.stale.is_some_and(|(from, to)| from < (row + texture.height) * row_bytes && row * row_bytes < to);
-        surface.dirty.is_some() && !changed && !stale
+        (!changed && !stale).then_some((index, row, surface.dirty.is_some()))
     }
 
     /// the image of a texture copied from the surface it is part of, copied
@@ -6985,7 +7034,10 @@ impl Hardware {
         let (row_pixels, rows) = screen.size;
         let index = self.surfaces.iter().position(|s| s.addr == screen.addr && s.width == row_pixels && s.height == rows).ok_or("no surface")?;
         let upright = match twin {
-            true => self.surfaces[index].twin_upright.as_ref().filter(|upright| upright.batch == screen.batch),
+            true => self.surfaces[index]
+                .twin_upright
+                .as_ref()
+                .filter(|upright| upright.batch == screen.batch || self.replay_batch == Some(upright.batch)),
             false => self.surfaces[index].upright.as_ref(),
         };
         let image = upright.ok_or("nothing upright")?.image.image;

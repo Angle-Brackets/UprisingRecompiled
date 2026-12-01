@@ -9381,7 +9381,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
     #[cfg(feature = "vulkan")]
     if let Some(hardware) = resources.hardware.as_mut() {
         for (unit, drawn) in drawn.iter_mut().enumerate() {
-            *drawn = drawn_texture(registers, memory, unit).filter(|texture| hardware.holds(texture));
+            *drawn = drawn_texture(registers, memory, unit).filter(|texture| hardware.holds_in(memory, texture));
             if let Some(texture) = drawn {
                 past[unit] = !hardware.covers(texture);
                 continue;
@@ -13183,6 +13183,43 @@ mod tests {
         for pair in rendered.windows(2) {
             assert_ne!(pair[0], pair[1], "adjacent timestamps must produce distinct interpolated frames");
         }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn holds_in_preserves_twinned_surface_after_sync_until_memory_changes() {
+        let Ok(device) = hardware::own_device() else { return };
+        let mut hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).unwrap();
+        hardware.set_replay_mode(true);
+        hardware.set_twins(true);
+        let mut registers = target_registers();
+        sized(&mut registers, 8, 8);
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        let mut memory = ConsoleMemory::default();
+
+        // Draw into COLOR while replay twinning is active, creating a live twin on the surface.
+        resources.set_replay_delta(Some(crate::interpolation::UniformDelta {
+            entries: vec![(0, [0.0; 4], [0.5, 0.0, 0.0, 0.0])],
+        }));
+        rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, RED));
+        let hardware = resources.hardware.as_mut().unwrap();
+        let texture = DrawnTexture { addr: COLOR, width: 8, height: 8, format: ColorFormat::Rgba8 };
+        assert!(hardware.holds(&texture));
+        assert!(hardware.holds_in(&mut memory, &texture));
+
+        // Syncing guest memory clears `dirty`, so plain `holds` turns false, but
+        // `holds_in` must still keep the GPU copy (and its interpolated twin) while
+        // guest memory matches the write-back shadow.
+        hardware.sync(&mut memory, COLOR, 8 * 8 * 4).unwrap();
+        assert!(!hardware.holds(&texture));
+        assert!(hardware.holds_in(&mut memory, &texture));
+
+        // Once the CPU/DMA actually modifies guest memory under those rows,
+        // `holds_in` must fall back to guest memory.
+        let mut green = [0u8; 4];
+        ColorFormat::Rgba8.encode([0, 255, 0, 255], &mut green);
+        memory.write(COLOR, &green);
+        assert!(!hardware.holds_in(&mut memory, &texture));
     }
 
     /// a quad covering x from `x.0` to `x.1` and y from `y.0` to `y.1` in
