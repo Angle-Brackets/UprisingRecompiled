@@ -1,7 +1,8 @@
 //! Built-in native guest function overrides for Kid Icarus: Uprising (USA 1.0,
 //! `0004000000030100`, `.text` hash `0xD6E028C6175A2B07`).
 //!
-//! Tracks all 5 KIU control, camera, widescreen, and sprint/dodge patches directly in git:
+//! Tracks all 6 KIU control, camera, widescreen, sprint/dodge, and reposition-dash
+//! patches directly in git:
 //! 1. `0x006EA040` & `0x00A3EDCC` — On-foot vs air-battle mode reporting (`MAILBOX + 12`).
 //! 2. `0x006D269C` & `0x006D2ABC` — Air-battle right-stick / gyro reticle delta, rail-center
 //!    recenter, and reticle/camera-pan widescreen aspect sync (`cam_mgr + 0x2BC`).
@@ -14,6 +15,9 @@
 //! 5. `0x0060F94C` & `0x004BBF34` — Optional dedicated Sprint / Dodge button mode (`MAILBOX + 16`):
 //!    suppresses accidental Circle Pad stick-flick dashes while walking and triggers / releases
 //!    Pit's native KIU dash + sprint state cleanly on button press / release.
+//! 6. `0x004ECC78` — Keeps Pit's ground reticle-active flag (`[fighter_state + 0x94] & 0x10`)
+//!    set while on-foot mouse/controller aiming (`MLK1` et al.) is active without physical
+//!    bottom-screen touch, restoring KIU's native close-range blue reposition dash (`StAround`).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -73,7 +77,7 @@ pub fn target_aspect() -> f32 {
     }
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 10] = [
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 11] = [
     0x006E_A040,
     0x00A3_EDCC,
     0x006D_269C,
@@ -84,6 +88,7 @@ pub const KIU_USA_OVERRIDE_ADDRS: [u32; 10] = [
     0x0090_DD44,
     0x0060_F94C,
     0x004B_BF34,
+    0x004E_CC78,
 ];
 
 pub fn default_plugin_state() -> PluginState {
@@ -116,6 +121,7 @@ pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, Overrid
         (0x0090_DD44, override_0090dd44),
         (0x0060_F94C, override_0060f94c),
         (0x004B_BF34, override_004bbf34),
+        (0x004E_CC78, override_004ecc78),
     ]
 }
 
@@ -1681,6 +1687,105 @@ def_override!(fn override_004bbf34(aot_ctx: *mut AotExecContext, orig_body: *con
     }
 });
 
+// ---------------------------------------------------------------------------
+// 6. Ground Reposition Dash (`StAround`) Reticle-Active Override (`0x004ECC78`)
+// ---------------------------------------------------------------------------
+
+/// Fighter state flag bit 4 (`[fighter_state + 0x94] & 0x10`) set by KIU while
+/// the bottom-screen aiming reticle is held down on foot. Tested exclusively by
+/// `f_004E928C` (`TryStartDash`) to allow close-range sideways dashes aimed at
+/// a nearby enemy to enter `StAround` (the blue reposition dash).
+const FIGHTER_FLAG_RETICLE_ACTIVE: u32 = 0x10;
+/// Reticle flag bit 4 (`[reticle + 0x84] & 0x10`) set by KIU when ground
+/// reticle / touch input is explicitly suppressed.
+const RETICLE_FLAG_INPUT_SUPPRESSED: u32 = 0x10;
+
+/// Returns `true` iff `mark` is an active on-foot mouse/controller aim mailbox mark.
+#[inline]
+pub fn is_land_aim_mailbox(mark: u32) -> bool {
+    matches!(
+        mark,
+        MOUSE_LOOK
+            | MOUSE_LOOK_RECENTER
+            | MOUSE_LOOK_HOLD
+            | MOUSE_LOOK_CENTER
+            | MOUSE_RETICLE_CENTER
+            | MOUSE_LOOK_FREE
+    )
+}
+
+/// Returns whether `f_004ECC78(entity, mask, enable)` should preserve Pit's
+/// `FIGHTER_FLAG_RETICLE_ACTIVE` (`0x10`) flag while mouse/controller land look
+/// is active without physical bottom-screen stylus contact.
+#[inline]
+pub fn should_force_reticle_active_flag(
+    mask: u32,
+    enable: u32,
+    mailbox_mark: u32,
+    is_pit: bool,
+    reticle_disabled: bool,
+    reticle_input_suppressed: bool,
+) -> bool {
+    mask == FIGHTER_FLAG_RETICLE_ACTIVE
+        && enable == 0
+        && is_pit
+        && is_land_aim_mailbox(mailbox_mark)
+        && !reticle_disabled
+        && !reticle_input_suppressed
+}
+
+// `f_004ECC78(entity, mask, enable)` — sets or clears bits in `[fighter_state + 0x94]`.
+// Every 30 Hz ground logic tick, `f_004B91A0` -> `f_004D1EFC` updates Pit's bottom-screen
+// touch state and calls `f_004ECC78(pit, 0x10, stylus_down)` immediately BEFORE `StWalk` ->
+// `f_004E928C` tests `[fighter_state + 0x94] & 0x10` for `StAround` (blue reposition dash).
+// Under mouse/controller land look (`MLK1` et al.), the physical 3DS touchscreen is up
+// (`stylus_down == 0`), so KIU cleared bit 4 right before every dash check. Keeping bit 4
+// enabled for Pit whenever land aim is active and KIU has not disabled/suppressed the
+// reticle restores native `StAround` across KB+M, controller, Classic, and Dedicated Sprint
+// without synthesizing fake bottom-screen touches or affecting AI fighters / cutscenes.
+def_override!(fn override_004ecc78(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let ctx = &mut (*aot_ctx).ctx;
+        let entity = ctx.r[0];
+        let mask = ctx.r[1];
+        let enable = ctx.r[2];
+        if mask == FIGHTER_FLAG_RETICLE_ACTIVE && enable == 0 {
+            let mark = mem_read32(ctx, MAILBOX);
+            let pit = read_pit_fighter_entity(ctx);
+            if pit != 0 && entity == pit && is_land_aim_mailbox(mark) {
+                let (reticle_disabled, reticle_input_suppressed) = {
+                    let fs = mem_read32(ctx, pit + 0x1EC);
+                    if valid_heap_ptr(fs) {
+                        let reticle = mem_read32(ctx, fs + 0x28);
+                        if valid_heap_ptr(reticle) {
+                            let disabled = mem_read8(ctx, reticle + 0xD5) != 0;
+                            let suppressed =
+                                (mem_read32(ctx, reticle + 0x84) & RETICLE_FLAG_INPUT_SUPPRESSED)
+                                    != 0;
+                            (disabled, suppressed)
+                        } else {
+                            (true, false)
+                        }
+                    } else {
+                        (false, false)
+                    }
+                };
+                if should_force_reticle_active_flag(
+                    mask,
+                    enable,
+                    mark,
+                    true,
+                    reticle_disabled,
+                    reticle_input_suppressed,
+                ) {
+                    ctx.r[2] = 1;
+                }
+            }
+        }
+        let _ = call_original(aot_ctx, orig_body, 0x004E_CC78);
+    }
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1811,5 +1916,104 @@ mod tests {
         let (rx2, rz2) = screen_right_vec(PI_F * 0.5);
         assert!(rx2.abs() < 1e-6);
         assert!((rz2 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn land_aim_mailbox_matches_only_on_foot_look_marks() {
+        for mark in [
+            MOUSE_LOOK,
+            MOUSE_LOOK_RECENTER,
+            MOUSE_LOOK_HOLD,
+            MOUSE_LOOK_CENTER,
+            MOUSE_RETICLE_CENTER,
+            MOUSE_LOOK_FREE,
+        ] {
+            assert!(is_land_aim_mailbox(mark), "expected land aim mark {mark:#010x} to match");
+        }
+        for mark in [0, MOUSE_AIM, MOUSE_AIM_RECENTER, 0xDEAD_BEEF] {
+            assert!(
+                !is_land_aim_mailbox(mark),
+                "non-land mark {mark:#010x} must not force ground reticle-active flag"
+            );
+        }
+    }
+
+    #[test]
+    fn force_reticle_active_flag_gates_on_mask_entity_mailbox_and_reticle_state() {
+        // Normal on-foot mouse/controller aim (`MLK1` et al.) keeps bit 4 (`0x10`) set
+        // when KIU attempts to clear it (`enable == 0`) because the touchscreen is up.
+        for mark in [
+            MOUSE_LOOK,
+            MOUSE_LOOK_RECENTER,
+            MOUSE_LOOK_HOLD,
+            MOUSE_LOOK_CENTER,
+            MOUSE_RETICLE_CENTER,
+            MOUSE_LOOK_FREE,
+        ] {
+            assert!(should_force_reticle_active_flag(
+                FIGHTER_FLAG_RETICLE_ACTIVE,
+                0,
+                mark,
+                true,
+                false,
+                false,
+            ));
+        }
+
+        // Already enabled (`enable != 0`): no rewrite needed.
+        assert!(!should_force_reticle_active_flag(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            1,
+            MOUSE_LOOK,
+            true,
+            false,
+            false,
+        ));
+        // Other fighter flag masks (`0x20`, `0x4000`) must never be altered.
+        assert!(!should_force_reticle_active_flag(0x20, 0, MOUSE_LOOK, true, false, false));
+        assert!(!should_force_reticle_active_flag(0x4000, 0, MOUSE_LOOK, true, false, false));
+        // Non-Pit entities (AI fighters / Dark Pit / bots) must never be altered.
+        assert!(!should_force_reticle_active_flag(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_LOOK,
+            false,
+            false,
+            false,
+        ));
+        // Native 3DS mode (`mark == 0`) and Air battles (`MAM1`) must not force the flag.
+        assert!(!should_force_reticle_active_flag(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            0,
+            true,
+            false,
+            false,
+        ));
+        assert!(!should_force_reticle_active_flag(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_AIM,
+            true,
+            false,
+            false,
+        ));
+        // Respect KIU's own reticle-disabled (`+0xD5 != 0`) and input-suppressed (`+0x84 & 0x10`) guards.
+        assert!(!should_force_reticle_active_flag(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_LOOK,
+            true,
+            true,
+            false,
+        ));
+        assert!(!should_force_reticle_active_flag(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_LOOK,
+            true,
+            false,
+            true,
+        ));
     }
 }
