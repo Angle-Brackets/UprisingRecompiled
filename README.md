@@ -47,9 +47,9 @@ No emulator setup, no external C compiler, and no copyrighted game files shipped
 
 ## What You Need Before Installing
 
-> **Game File Required (All Platforms):** You need a legally dumped, **decrypted USA 1.0** copy of *Kid Icarus: Uprising* (`.3ds`, `.cci`, or `.cia` — Title ID `0004000000030100`).
+> **Game File Required (All Platforms):** You need a legally dumped, **decrypted USA or European** copy of *Kid Icarus: Uprising* (`.3ds`, `.cci`, `.zcci`, or `.cia` — USA Title ID `0004000000030100`, EU Title ID `0004000000030200`).
 > - Encrypted dumps won't work—decrypt them on your 3DS first using GodMode9.
-> - EU and Japanese ROMs are not supported yet.
+> - Japanese ROMs are not supported yet.
 
 ---
 
