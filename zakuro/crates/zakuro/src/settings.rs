@@ -443,15 +443,20 @@ pub enum SprintMode {
     Classic,
     /// Disables stick-flick dash; hold the dedicated Sprint / Dodge button to dash & sprint.
     HoldButton,
-    /// Disables stick-flick dash; tap the dedicated Sprint / Dodge button to toggle sprint & dodge.
+    /// Disables stick-flick dash; tap the dedicated Sprint / Dodge button to toggle sprint & dodge
+    /// (automatically turns off when you stop moving).
     ToggleButton,
+    /// Disables stick-flick dash; tap the dedicated Sprint / Dodge button to persistently switch
+    /// between Always Sprint and Always Walk (stays latched even when you stop moving).
+    PersistentToggle,
 }
 
 impl SprintMode {
-    pub const ALL: [SprintMode; 3] = [
+    pub const ALL: [SprintMode; 4] = [
         SprintMode::Classic,
         SprintMode::HoldButton,
         SprintMode::ToggleButton,
+        SprintMode::PersistentToggle,
     ];
 
     pub fn name(self) -> &'static str {
@@ -459,6 +464,7 @@ impl SprintMode {
             SprintMode::Classic => "Classic (Stick Flick)",
             SprintMode::HoldButton => "Dedicated Button (Hold)",
             SprintMode::ToggleButton => "Dedicated Button (Toggle)",
+            SprintMode::PersistentToggle => "Walk / Sprint Toggle (Persistent)",
         }
     }
 
@@ -1963,6 +1969,15 @@ pub struct Settings {
     pub pad_gyro: bool,
     /// Gyro aim sensitivity multiplier (0.2..=3.0).
     pub pad_gyro_speed: f32,
+    /// Enable Cemuhook / DSU UDP gyro client fallback (DS4Windows, BetterJoy, DualSenseX, SteamDeckGyroDSU).
+    #[serde(default = "default_true")]
+    pub dsu_gyro: bool,
+    /// Host / IP address of the Cemuhook DSU UDP server (default `127.0.0.1`).
+    #[serde(default = "default_dsu_host")]
+    pub dsu_host: String,
+    /// Port of the Cemuhook DSU UDP server (default `26760`, DS4Windows default).
+    #[serde(default = "default_dsu_port")]
+    pub dsu_port: u16,
     /// the enhancements turned on, by name, for each game by its title id.
     /// Customizable Kid Icarus: Uprising battle HUD & dialogue portrait layout.
     #[serde(default)]
@@ -2062,6 +2077,9 @@ impl Default for Settings {
             pad_invert_land_y: false,
             pad_gyro: true,
             pad_gyro_speed: 1.0,
+            dsu_gyro: true,
+            dsu_host: default_dsu_host(),
+            dsu_port: default_dsu_port(),
             hud: HudSettings::default(),
             enhancements: std::collections::BTreeMap::new(),
             camera: CameraSource::Webcam,
@@ -2086,6 +2104,14 @@ impl Default for Settings {
 /// the others.
 fn default_unit_scale() -> f32 {
     1.0
+}
+
+fn default_dsu_host() -> String {
+    "127.0.0.1".to_owned()
+}
+
+fn default_dsu_port() -> u16 {
+    26760
 }
 
 fn default_true() -> bool {
@@ -2402,8 +2428,9 @@ mod tests {
         for mode in SprintMode::ALL {
             let other = match mode {
                 SprintMode::Classic => SprintMode::ToggleButton,
-                SprintMode::HoldButton => SprintMode::Classic,
+                SprintMode::HoldButton => SprintMode::PersistentToggle,
                 SprintMode::ToggleButton => SprintMode::HoldButton,
+                SprintMode::PersistentToggle => SprintMode::Classic,
             };
             let mut s = Settings { sprint_mode: mode, pad_sprint_mode: other, ..Settings::default() };
             s.keys.sprint = KeyBind::Key(KeyCode::KeyV);

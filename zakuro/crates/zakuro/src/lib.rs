@@ -922,8 +922,19 @@ fn attach_kiu_overrides(
         });
         return loaded;
     }
+    let overrides = kiu_common::overrides_for(program_id, text_hash);
+    if overrides.is_empty() && kiu_common::is_kiu_program_id(program_id) {
+        log::warn!(
+            "kiu: 0 native AOT overrides matched for program_id={program_id:016X} text_hash={text_hash:016X} (unsupported ROM revision or modified .code)"
+        );
+    } else {
+        log::info!(
+            "kiu: attached {} native AOT overrides for {program_id:016X} (text_hash={text_hash:016X})",
+            overrides.len()
+        );
+    }
     loaded
-        .with_overrides(kiu_common::overrides_for(program_id, text_hash))
+        .with_overrides(overrides)
         .with_plugin_state(kiu_common::default_plugin_state())
 }
 
@@ -1813,6 +1824,11 @@ impl ApplicationHandler for App {
                 self.gamepads.ensure_initialized();
                 self.gamepads.start_gyro();
                 self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
+                self.gamepads.set_dsu_config(gyro::DsuConfig {
+                    enabled: self.settings.dsu_gyro,
+                    host: self.settings.dsu_host.clone(),
+                    port: self.settings.dsu_port,
+                });
                 if self.settings.window_mode != WindowMode::Windowed {
                     // Window launched straight into fullscreen/borderless without a prior
                     // windowed configure; force a proper size when later returning to Windowed.
@@ -1987,12 +2003,23 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
+                let is_kiu = self.game.as_ref().is_some_and(|game| game.is_kiu);
+                let in_top_only_battle = self.game.as_ref().is_some_and(|g| {
+                    g.is_kiu
+                        && !g.kiu.on_title
+                        && g.kiu.layout == zakuro_gpu::ScreenLayout::TopOnly
+                        && (g.out_of_play <= IN_PLAY_QUIET || g.kiu.out_of_play <= 90)
+                });
                 // In KIU battle, clicking the mouse/trackpad seamlessly engages mouse aim
                 // WITHOUT disabling gamepad sticks/gyro/triggers (simultaneous hybrid play!).
+                // In `TopOnly` battle (where no bottom screen is visible), an explicit click
+                // also clears any accidental `1` (manual_aim_off) latch so LMB always fires.
                 if pressed && !self.pointer_taken(consumed) {
+                    if in_top_only_battle && self.manual_aim_off {
+                        self.manual_aim_off = false;
+                    }
                     self.maybe_engage_battle_mouse_aim();
                 }
-                let is_kiu = self.game.as_ref().is_some_and(|game| game.is_kiu);
                 let mb = MouseBind::from_winit(button);
                 let to_game = self.game.is_some()
                     && !self.menus_blocking_game()
@@ -2001,7 +2028,8 @@ impl ApplicationHandler for App {
                 // Explicit mouse button bindings take full precedence over default mouse shortcuts
                 // with zero double-triggering. Keep bottom-screen menu clicks working for Left Click
                 // and menu Cancel (B) working for Right Click (when only bound to camera pan) while
-                // not aiming.
+                // not aiming — except in `TopOnly` battle where no bottom screen exists and LMB
+                // must always dispatch its combat bind (Fire / L).
                 let non_camera_bound = self.settings.keys.binds_non_camera(mb);
                 let handled_by_bind = if is_kiu {
                     self.settings.keys.binds(mb)
@@ -2009,7 +2037,7 @@ impl ApplicationHandler for App {
                     non_camera_bound
                 };
                 if handled_by_bind {
-                    if button == MouseButton::Left && !self.keyboard.aiming() {
+                    if button == MouseButton::Left && !self.keyboard.aiming() && !in_top_only_battle {
                         if !pressed {
                             self.keyboard.mouse_bind(mb, false);
                         }
@@ -2018,6 +2046,7 @@ impl ApplicationHandler for App {
                     } else if button == MouseButton::Right
                         && is_kiu
                         && !self.keyboard.aiming()
+                        && !in_top_only_battle
                         && !non_camera_bound
                     {
                         if !pressed {
@@ -2041,7 +2070,7 @@ impl ApplicationHandler for App {
                     return;
                 }
 
-                if button == MouseButton::Left && self.keyboard.aiming() {
+                if button == MouseButton::Left && (self.keyboard.aiming() || in_top_only_battle) {
                     self.keyboard.fire(pressed);
                 } else if button == MouseButton::Left {
                     self.mouse_down = pressed && !self.pointer_taken(consumed);
@@ -4275,6 +4304,11 @@ impl App {
         self.gamepads.set_buttons(self.settings.pad.clone());
         self.gamepads.set_deadzone(self.settings.pad_deadzone);
         self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
+        self.gamepads.set_dsu_config(gyro::DsuConfig {
+            enabled: self.settings.dsu_gyro,
+            host: self.settings.dsu_host.clone(),
+            port: self.settings.dsu_port,
+        });
         zakuro_gpu::set_reticle_scale(self.settings.reticle_scale);
         kiu_common::set_expand_land_pitch(self.settings.expand_land_pitch);
         self.apply_volume();
@@ -5570,15 +5604,23 @@ impl App {
                 self.keyboard.release();
                 self.touch_overlay.reset();
             }
+            let in_kiu_battle = is_kiu
+                && !kiu_paused
+                && (pad_contrib.is_some()
+                    || kb_contrib.is_some()
+                    || touch_out.aim.is_some()
+                    || game.out_of_play <= IN_PLAY_QUIET
+                    || kiu_pre.is_some_and(|pre| pre.in_battle));
             if is_kiu && (pad_contrib.is_some() || kb_contrib.is_some() || touch_out.aim.is_some()) {
                 // R (Z-target / level camera) and Y (reticle center) are driven through the
                 // host mailbox so native KIU button handlers do not fight them.
                 input.buttons.remove(PadState::R | PadState::Y);
-                // Promote ZL / ZR (alt fire) to L on both KB+M and controller in KIU battle.
-                if input.buttons.intersects(PadState::ZL | PadState::ZR) {
-                    input.buttons.remove(PadState::ZL | PadState::ZR);
-                    input.buttons.insert(PadState::L);
-                }
+            }
+            if in_kiu_battle && input.buttons.intersects(PadState::ZL | PadState::ZR) {
+                // Promote ZL / ZR (alt fire) to L on both KB+M and controller throughout KIU
+                // battle, even before mouse aim is grabbed or while a controller is idle.
+                input.buttons.remove(PadState::ZL | PadState::ZR);
+                input.buttons.insert(PadState::L);
             }
             let merged_aim = input::merge_aim_contributions(
                 input::merge_aim_contributions(kb_contrib, pad_contrib),
@@ -5600,13 +5642,20 @@ impl App {
             );
             let sprint_button_held = sprint_button_held || touch_out.sprint_held;
             let moving = input.circle_x.hypot(input.circle_y) >= 0.2;
-            self.sprint.step(
+            if let Some(latched) = self.sprint.step(
                 active_sprint_mode,
                 on_foot,
                 sprint_button_held,
                 moving,
                 &mut game.system.memory.host_mailbox[kiu_common::MAILBOX_SPRINT_WORD],
-            );
+            ) {
+                let msg = if latched {
+                    "Movement: Always Sprint"
+                } else {
+                    "Movement: Walk"
+                };
+                self.menus.toast = Some((msg.to_owned(), Instant::now()));
+            }
             self.keyboard.frame_done();
             game.system.set_input(input);
             let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
@@ -5937,6 +5986,9 @@ impl App {
                 log::info!("loaded the state from {}", path.display());
                 game.kiu.on_state_loaded();
                 game.game_mode = 0;
+                self.keyboard.clear_game();
+                self.gamepads.clear_kiu_game();
+                self.manual_aim_off = false;
                 self.sprint.reset();
                 self.menus.toast = Some((format!("Loaded slot {slot}"), Instant::now()));
                 self.menus.menu_open = false;

@@ -634,6 +634,13 @@ impl Gamepads {
         }
     }
 
+    /// Updates Cemuhook / DSU UDP gyro server settings (DS4Windows, BetterJoy, etc.).
+    pub fn set_dsu_config(&self, config: crate::gyro::DsuConfig) {
+        if let Some(gyro) = &self.gyro {
+            gyro.set_dsu_config(config);
+        }
+    }
+
     /// Discards any gyro rotation integrated while paused, in menus, or unfocused so resuming
     /// never causes a sudden camera whiplash snap.
     pub fn discard_gyro_delta(&self) {

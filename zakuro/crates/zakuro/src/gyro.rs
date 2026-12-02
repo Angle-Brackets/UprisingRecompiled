@@ -292,6 +292,25 @@ pub fn identify_device(vid: u16, pid: u16) -> Option<GyroKind> {
     }
 }
 
+/// Configuration for the Cemuhook / DSU UDP gyro client (DS4Windows, BetterJoy,
+/// DualSenseX, SteamDeckGyroDSU, etc.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DsuConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+}
+
+impl Default for DsuConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            host: "127.0.0.1".to_owned(),
+            port: 26760,
+        }
+    }
+}
+
 /// Integrated gyro turns (`+yaw_right` turns right, `+pitch_up` aims up) accumulated since last drain.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GyroDelta {
@@ -308,10 +327,11 @@ struct SharedState {
     yaw_turns: f32,
     pitch_turns: f32,
     recalibrate: bool,
+    dsu_config: DsuConfig,
 }
 
 /// Manages background HID gyro (and on Windows, native HID gamepad) polling for supported PC controllers,
-/// or Android's built-in gyroscope sensor via [`crate::android_bridge`].
+/// Cemuhook / DSU UDP gyro servers (DS4Windows, BetterJoy, etc.), or Android's built-in gyroscope sensor.
 pub struct GyroReader {
     #[cfg_attr(target_os = "android", allow(dead_code))]
     shared: Arc<Mutex<SharedState>>,
@@ -353,6 +373,13 @@ impl GyroReader {
         self.gyro_enabled.store(enabled, Ordering::Relaxed);
         #[cfg(target_os = "android")]
         crate::android_bridge::set_gyro_enabled(enabled);
+    }
+
+    /// Updates Cemuhook / DSU UDP server settings (DS4Windows, BetterJoy, etc.) live.
+    pub fn set_dsu_config(&self, config: DsuConfig) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.dsu_config = config;
+        }
     }
 
     /// Name of the active gyro-capable controller/sensor, if streaming.
@@ -763,6 +790,97 @@ pub fn hid_interface_priority(kind: GyroKind, usage_page: u16, usage: u16, inter
         // Reject audio/vendor/consumer collections on Windows/macOS when gamepad collection exists.
         None
     }
+}
+
+/// Standard IEEE 802.3 CRC32 (used by the Cemuhook DSU UDP protocol).
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Builds a 28-byte Cemuhook DSU `0x100002` Pad Data subscription request (`DSUC`, v1001).
+/// Pass `slot = None` to subscribe to all connected controller slots (DS4Windows / BetterJoy standard),
+/// or `Some(slot)` to subscribe to a specific `0..=3` slot.
+pub fn build_dsu_data_request(client_id: u32, slot: Option<u8>) -> [u8; 28] {
+    let mut pkt = [0u8; 28];
+    pkt[0..4].copy_from_slice(b"DSUC");
+    pkt[4..6].copy_from_slice(&1001u16.to_le_bytes());
+    pkt[6..8].copy_from_slice(&12u16.to_le_bytes()); // payload len from offset 16 (4B type + 8B body)
+    pkt[12..16].copy_from_slice(&client_id.to_le_bytes());
+    pkt[16..20].copy_from_slice(&0x0010_0002u32.to_le_bytes());
+    if let Some(s) = slot {
+        pkt[20] = 0x01; // register by slot ID
+        pkt[21] = s;
+    } else {
+        pkt[20] = 0x00; // register all connected controllers
+    }
+    let crc = crc32_ieee(&pkt);
+    pkt[8..12].copy_from_slice(&crc.to_le_bytes());
+    pkt
+}
+
+/// Decoded gyro sample from a Cemuhook DSU `0x100002` Pad Data response packet (`DSUS`, v1001).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DsuGyroSample {
+    pub slot: u8,
+    pub timestamp_us: u64,
+    /// Horizontal rotation rate (`+` = turning right) in deg/s.
+    pub yaw_right_dps: f32,
+    /// Vertical rotation rate (`+` = pitching nose up) in deg/s.
+    pub pitch_up_dps: f32,
+}
+
+/// Parses a Cemuhook DSU `0x100002` server Pad Data response (`>= 100` bytes) into `(yaw_right_dps, pitch_up_dps)`.
+pub fn parse_dsu_pad_data(pkt: &[u8]) -> Option<DsuGyroSample> {
+    if pkt.len() < 100 || &pkt[0..4] != b"DSUS" {
+        return None;
+    }
+    let version = u16::from_le_bytes([pkt[4], pkt[5]]);
+    if version != 1001 {
+        return None;
+    }
+    let declared_len = u16::from_le_bytes([pkt[6], pkt[7]]) as usize;
+    let total_len = 16usize.checked_add(declared_len)?;
+    if total_len < 100 || total_len > pkt.len() {
+        return None;
+    }
+    let wire_crc = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+    let mut check = pkt[..total_len].to_vec();
+    check[8..12].fill(0);
+    if crc32_ieee(&check) != wire_crc {
+        return None;
+    }
+    let msg_type = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
+    if msg_type != 0x0010_0002 {
+        return None;
+    }
+    let slot = pkt[20];
+    let state = pkt[21]; // 2 = Connected
+    let active = pkt[31];
+    if state != 2 || active == 0 {
+        return None;
+    }
+    let timestamp_us = u64::from_le_bytes(pkt[68..76].try_into().ok()?);
+    let pitch = f32::from_le_bytes(pkt[88..92].try_into().ok()?);
+    let yaw = f32::from_le_bytes(pkt[92..96].try_into().ok()?);
+    let roll = f32::from_le_bytes(pkt[96..100].try_into().ok()?);
+    if !(pitch.is_finite() && yaw.is_finite() && roll.is_finite()) {
+        return None;
+    }
+    // Cemuhook / DS4Windows convention: +pitch = nose up, +yaw = turning right, +roll = rolling right (CW).
+    Some(DsuGyroSample {
+        slot,
+        timestamp_us,
+        yaw_right_dps: yaw + ROLL_BLEND * roll,
+        pitch_up_dps: pitch,
+    })
 }
 
 /// Parses raw `(yaw_right_dps, pitch_up_dps)` in degrees/second from a controller HID report.
@@ -1341,6 +1459,172 @@ fn init_device(
     }
 }
 
+/// Attempts to subscribe to a Cemuhook / DSU UDP server (DS4Windows, BetterJoy, DualSenseX,
+/// SteamDeckGyroDSU) and stream gyro motion while no native HID gyro controller is connected.
+/// Returns `true` if a DSU session ran (so the caller can rescan immediately), or `false` if no
+/// DSU server answered the initial probe.
+fn try_poll_dsu_session(
+    shared: &Arc<Mutex<SharedState>>,
+    stop: &Arc<AtomicBool>,
+    gyro_enabled: &Arc<AtomicBool>,
+    api: Option<&mut hidapi::HidApi>,
+) -> bool {
+    if !gyro_enabled.load(Ordering::Relaxed) {
+        return false;
+    }
+    let cfg = match shared.lock() {
+        Ok(s) => s.dsu_config.clone(),
+        Err(_) => return false,
+    };
+    let host = cfg.host.trim();
+    if !cfg.enabled || host.is_empty() || cfg.port == 0 {
+        return false;
+    }
+    let bind_addr = if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let Ok(sock) = std::net::UdpSocket::bind(bind_addr) else {
+        return false;
+    };
+    let target = format!("{host}:{}", cfg.port);
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(40)));
+    let client_id = 0x5A4B_5230u32; // "ZKR0"
+    let req = build_dsu_data_request(client_id, None);
+    if sock.send_to(&req, &target).is_err() {
+        return false;
+    }
+
+    // Brief probe (~120 ms) so idle systems without DS4Windows running pay near-zero overhead.
+    let mut pkt = [0u8; 256];
+    let mut first_sample = None;
+    for _ in 0..3 {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        match sock.recv_from(&mut pkt) {
+            Ok((n, _)) => {
+                if let Some(sample) = parse_dsu_pad_data(&pkt[..n]) {
+                    first_sample = Some(sample);
+                    break;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let Some(first) = first_sample else {
+        return false;
+    };
+
+    let active_slot = first.slot;
+    let label = format!("DSU UDP ({target} · Slot {})", active_slot + 1);
+    log::info!("gyro: connected {label}");
+    if let Ok(mut s) = shared.lock() {
+        s.device_name = Some(label.clone());
+        s.recalibrate = false;
+    }
+
+    let mut filter = BiasFilter::new();
+    let mut last_ts_us = Some(first.timestamp_us);
+    let mut last_pkt_at = Instant::now();
+    let mut last_keepalive = Instant::now();
+    let mut last_rescan = Instant::now();
+    let mut api = api;
+
+    while !stop.load(Ordering::Relaxed) && gyro_enabled.load(Ordering::Relaxed) {
+        if let Ok(mut s) = shared.lock() {
+            if s.dsu_config != cfg {
+                break;
+            }
+            if s.recalibrate {
+                s.recalibrate = false;
+                filter.reset();
+            }
+        }
+        if last_keepalive.elapsed() >= Duration::from_secs(1) {
+            last_keepalive = Instant::now();
+            let _ = sock.send_to(&req, &target);
+        }
+        if last_rescan.elapsed() >= Duration::from_secs(2) {
+            last_rescan = Instant::now();
+            // Yield back to native HID if a supported direct HID controller was plugged in.
+            if let Some(hid_api) = api.as_deref_mut() {
+                let _ = hid_api.refresh_devices();
+                let found_hid = hid_api.device_list().any(|info| {
+                    identify_device(info.vendor_id(), info.product_id()).is_some_and(|k| {
+                        k != GyroKind::SteamDeck
+                            && hid_interface_priority(k, info.usage_page(), info.usage(), info.interface_number())
+                                .is_some()
+                    })
+                });
+                if found_hid {
+                    log::info!("gyro: native HID controller detected; yielding DSU UDP session");
+                    break;
+                }
+            }
+        }
+        if last_pkt_at.elapsed() >= Duration::from_millis(2500) {
+            log::info!("gyro: {label} timed out");
+            break;
+        }
+
+        match sock.recv_from(&mut pkt) {
+            Ok((first_n, _)) => {
+                let mut batch_dyaw = 0.0f32;
+                let mut batch_dpitch = 0.0f32;
+                let mut process = |bytes: &[u8]| {
+                    let Some(sample) = parse_dsu_pad_data(bytes) else {
+                        return;
+                    };
+                    if sample.slot != active_slot {
+                        return;
+                    }
+                    let now = Instant::now();
+                    let dt = if let Some(prev_us) = last_ts_us {
+                        let diff = sample.timestamp_us.saturating_sub(prev_us);
+                        if diff > 0 && diff <= 50_000 {
+                            (diff as f32 * 1e-6).clamp(0.0005, 0.05)
+                        } else {
+                            now.saturating_duration_since(last_pkt_at).as_secs_f32().clamp(0.0005, 0.05)
+                        }
+                    } else {
+                        1.0 / 250.0
+                    };
+                    last_ts_us = Some(sample.timestamp_us);
+                    last_pkt_at = now;
+                    let (yaw_tps, pitch_tps) =
+                        filter.filter_turns_per_sec(sample.yaw_right_dps, sample.pitch_up_dps, dt);
+                    batch_dyaw = (batch_dyaw + yaw_tps * dt).clamp(-1.0, 1.0);
+                    batch_dpitch = (batch_dpitch + pitch_tps * dt).clamp(-1.0, 1.0);
+                };
+                process(&pkt[..first_n]);
+                let _ = sock.set_nonblocking(true);
+                for _ in 0..63 {
+                    match sock.recv_from(&mut pkt) {
+                        Ok((n, _)) => process(&pkt[..n]),
+                        Err(_) => break,
+                    }
+                }
+                let _ = sock.set_nonblocking(false);
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(40)));
+                if batch_dyaw != 0.0 || batch_dpitch != 0.0 {
+                    if let Ok(mut s) = shared.lock() {
+                        s.yaw_turns = (s.yaw_turns + batch_dyaw).clamp(-1.0, 1.0);
+                        s.pitch_turns = (s.pitch_turns + batch_dpitch).clamp(-1.0, 1.0);
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    if let Ok(mut s) = shared.lock() {
+        s.device_name = None;
+    }
+    true
+}
+
 pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, gyro_enabled: Arc<AtomicBool>) {
     let mut api = match hidapi::HidApi::new() {
         Ok(api) => Some(api),
@@ -1408,6 +1692,9 @@ pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, 
         }
 
         let Some((dev, kind, vid, pid, is_bluetooth, name)) = opened else {
+            if try_poll_dsu_session(&shared, &stop, &gyro_enabled, api.as_mut()) {
+                continue;
+            }
             if let Ok(mut s) = shared.lock() {
                 s.device_name = None;
                 s.gamepad = None;
@@ -2066,5 +2353,59 @@ mod tests {
         assert_eq!(ir.update(&[(480, 370), (1023, 1023), (1023, 1023), (1023, 1023)]), Some((0.0, 0.0)));
         // No dots visible -> returns None so MotionPlus gyro seamlessly takes over.
         assert_eq!(ir.update(&[(1023, 1023); 4]), None);
+    }
+
+    #[test]
+    fn dsu_protocol_request_crc_and_pad_data_roundtrip() {
+        // Standard IEEE CRC32 check vector: "123456789" -> 0xCBF43926
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+
+        let req = build_dsu_data_request(0x1234_5678, None);
+        assert_eq!(&req[0..4], b"DSUC");
+        assert_eq!(u16::from_le_bytes([req[4], req[5]]), 1001);
+        assert_eq!(u16::from_le_bytes([req[6], req[7]]), 12);
+        assert_eq!(u32::from_le_bytes(req[16..20].try_into().unwrap()), 0x0010_0002);
+        assert_eq!(req[20], 0); // all slots
+        let wire_crc = u32::from_le_bytes(req[8..12].try_into().unwrap());
+        let mut check = req;
+        check[8..12].fill(0);
+        assert_eq!(crc32_ieee(&check), wire_crc);
+
+        // Build a valid 100-byte DS4Windows / Cemuhook `0x100002` Pad Data response.
+        let mut rsp = [0u8; 100];
+        rsp[0..4].copy_from_slice(b"DSUS");
+        rsp[4..6].copy_from_slice(&1001u16.to_le_bytes());
+        rsp[6..8].copy_from_slice(&84u16.to_le_bytes());
+        rsp[12..16].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+        rsp[16..20].copy_from_slice(&0x0010_0002u32.to_le_bytes());
+        rsp[20] = 0; // slot 0
+        rsp[21] = 2; // Connected
+        rsp[22] = 2; // Full gyro
+        rsp[31] = 1; // Active
+        rsp[68..76].copy_from_slice(&123_456_789u64.to_le_bytes());
+        rsp[88..92].copy_from_slice(&45.0_f32.to_le_bytes()); // pitch up
+        rsp[92..96].copy_from_slice(&90.0_f32.to_le_bytes()); // yaw right
+        rsp[96..100].copy_from_slice(&10.0_f32.to_le_bytes()); // roll right
+        let crc = crc32_ieee(&rsp);
+        rsp[8..12].copy_from_slice(&crc.to_le_bytes());
+
+        let parsed = parse_dsu_pad_data(&rsp).expect("valid DSU packet must parse");
+        assert_eq!(parsed.slot, 0);
+        assert_eq!(parsed.timestamp_us, 123_456_789);
+        assert!((parsed.pitch_up_dps - 45.0).abs() < 1e-4);
+        assert!((parsed.yaw_right_dps - (90.0 + ROLL_BLEND * 10.0)).abs() < 1e-4);
+
+        // Corrupted CRC must be rejected.
+        let mut bad_crc = rsp;
+        bad_crc[99] ^= 0xFF;
+        assert!(parse_dsu_pad_data(&bad_crc).is_none());
+
+        // Disconnected slot must be ignored.
+        let mut disc = rsp;
+        disc[21] = 0;
+        disc[8..12].fill(0);
+        let c = crc32_ieee(&disc);
+        disc[8..12].copy_from_slice(&c.to_le_bytes());
+        assert!(parse_dsu_pad_data(&disc).is_none());
     }
 }

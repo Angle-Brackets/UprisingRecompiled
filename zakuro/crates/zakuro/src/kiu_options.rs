@@ -4106,7 +4106,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             row(
                 ui,
                 "Sprint / Dodge mode",
-                "Keyboard & Mouse sprint mode (independent of Controller). Classic uses WASD snap. Dedicated Button (Hold / Toggle) disables accidental snap dashes on foot and maps dashing & sprinting to the Sprint / Dodge binding below.",
+                "Keyboard & Mouse sprint mode (independent of Controller). Classic uses WASD snap. Dedicated Button (Hold / Toggle) maps dashing & sprinting to the Sprint / Dodge binding. Walk / Sprint Toggle (Persistent) stays latched between Always Sprint and Always Walk even when you stop moving.",
                 |ui| {
                     egui::ComboBox::from_id_salt("kiu_kb_sprint_mode_combo")
                         .width(cw)
@@ -4420,9 +4420,37 @@ fn tab_controller(
                 })
                 .inner
             });
-            row(ui, "Gyro aiming", "Enable motion / IR aiming on DualSense, DualShock 4, Switch Pro, Joy-Con, Wii Remote, and Steam Deck.", |ui| {
+            row(ui, "Gyro aiming", "Enable motion / IR aiming on DualSense, DualShock 4, Switch Pro, Joy-Con, Wii Remote, Steam Deck, or DS4Windows / Cemuhook DSU UDP.", |ui| {
                 ui.checkbox(&mut settings.pad_gyro, "")
             });
+            #[cfg(not(target_os = "android"))]
+            row(
+                ui,
+                "DS4Windows / DSU UDP",
+                "Receive gyro from DS4Windows, BetterJoy, DualSenseX, or SteamDeckGyroDSU over Cemuhook UDP (default 127.0.0.1:26760) when no direct HID gyro controller is open.",
+                |ui| {
+                    ui.add_enabled_ui(settings.pad_gyro, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.checkbox(&mut settings.dsu_gyro, "");
+                            ui.add_enabled_ui(settings.dsu_gyro, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut settings.dsu_host)
+                                        .desired_width(96.0)
+                                        .hint_text("127.0.0.1"),
+                                );
+                                ui.label(":");
+                                ui.add(
+                                    egui::DragValue::new(&mut settings.dsu_port)
+                                        .range(1..=65535)
+                                        .speed(1),
+                                );
+                            });
+                        })
+                    })
+                    .response
+                },
+            );
             row(ui, "Expanded vertical look (Land)", "Allow looking +10 deg higher and lower on foot (vs original 3DS stylus box limits).", |ui| {
                 ui.checkbox(&mut settings.expand_land_pitch, "")
             });
@@ -4487,7 +4515,7 @@ fn tab_controller(
             row(
                 ui,
                 "Sprint / Dodge mode",
-                "Controller sprint mode (independent of Keyboard & Mouse). Classic dashes on Left Stick flick. Dedicated Button (Hold / Toggle) disables accidental stick-flick dashes on foot and uses the Sprint / Dodge button below (default L3 click; rebindable to LB / RB / B / etc.).",
+                "Controller sprint mode (independent of Keyboard & Mouse). Classic dashes on Left Stick flick. Dedicated Button (Hold / Toggle) uses the Sprint / Dodge button below. Walk / Sprint Toggle (Persistent) stays latched between Always Sprint and Always Walk even when you stop moving.",
                 |ui| {
                     egui::ComboBox::from_id_salt("kiu_pad_sprint_mode_combo")
                         .width(cw)
