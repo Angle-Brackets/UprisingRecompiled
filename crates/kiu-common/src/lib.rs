@@ -486,6 +486,7 @@ pub struct PostFrame {
     pub on_pause: bool,
     pub pause_state: Option<u8>,
     pub chapter_title_right: Option<f32>,
+    pub chapter_palutena: bool,
     pub weapon_state: Option<u8>,
     pub cauldron_state: Option<(f32, f32, u32)>,
 }
@@ -658,7 +659,7 @@ impl KiuUiState {
             && !in_battle
             && !on_title_active
             && !on_fuse_post;
-        let on_chapter_post = gpu_flags.on_chapter.load(Ordering::Relaxed)
+        let on_chapter_post = gpu_flags.on_chapter.load(Ordering::Acquire)
             && !in_battle
             && !on_title_active
             && !on_fuse_post
@@ -744,6 +745,7 @@ impl KiuUiState {
             self.pause_hidden = false;
         }
 
+        let chapter_palutena = on_chapter_post && gpu_flags.chapter_palutena.load(Ordering::Relaxed);
         let chapter_title_right = if on_chapter_post {
             let raw_bits = gpu_flags.chapter_title_right.load(Ordering::Relaxed);
             Some(if raw_bits != 0 { f32::from_bits(raw_bits) } else { 302.0 })
@@ -805,6 +807,7 @@ impl KiuUiState {
             on_pause: on_pause_post,
             pause_state,
             chapter_title_right,
+            chapter_palutena,
             weapon_state,
             cauldron_state,
         }

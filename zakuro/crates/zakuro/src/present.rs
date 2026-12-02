@@ -180,6 +180,15 @@ impl Backend {
         }
     }
 
+    pub fn set_chapter_palutena(&mut self, palutena: bool) {
+        match self {
+            #[cfg(not(target_os = "android"))]
+            Backend::OpenGl { presenter, .. } => presenter.set_chapter_palutena(palutena),
+            Backend::Vulkan(presenter) => presenter.set_chapter_palutena(palutena),
+            Backend::None => {}
+        }
+    }
+
     pub fn set_weapon_state(&mut self, sub: u8) {
         match self {
             Backend::OpenGl { presenter, .. } => presenter.set_weapon_state(sub),

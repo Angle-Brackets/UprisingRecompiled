@@ -5289,6 +5289,7 @@ impl App {
                     }
                     if let Some(title_r) = post.chapter_title_right {
                         backend.set_chapter_state(title_r);
+                        backend.set_chapter_palutena(post.chapter_palutena);
                     }
                     if let Some(sub) = post.weapon_state {
                         backend.set_weapon_state(sub);
