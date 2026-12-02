@@ -9,8 +9,8 @@ use crate::menus::{
     CONTROLS_HINT_ENABLED, INK, PAPER, PAPER_LINE, PAPER_SHADOW, RED,
 };
 use crate::settings::{
-    ButtonLabels, CameraSource, Filter, FpsLimit, KeyBind, Keys, Language, MouseBind, PadButtons, Renderer, Screens,
-    Settings, SprintMode, Stereo3d, TopShape, WindowMode,
+    ButtonLabels, CameraPanMode, CameraSource, Filter, FpsLimit, KeyBind, Keys, Language, MouseBind, PadButtons,
+    Renderer, Screens, Settings, SprintMode, Stereo3d, TopShape, WindowMode,
 };
 
 /// Parchment inner margin around the unified settings page.
@@ -520,6 +520,22 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             row(ui, "Expanded vertical look (Land)", "Allow looking +10 deg higher and lower on foot (vs original 3DS stylus box limits).", |ui| {
                 ui.checkbox(&mut settings.expand_land_pitch, "")
             });
+            row(
+                ui,
+                "Camera pan mode (Land)",
+                "How free camera pan behaves on foot for Mouse & Keyboard: Box Aim lets you aim inside the center box and hold/toggle Free Camera Pan to look freely; Direct Camera moves Pit's camera 1:1 at all times.",
+                |ui| {
+                    egui::ComboBox::from_id_salt("kiu_kb_cam_mode_combo")
+                        .width(cw)
+                        .selected_text(settings.land_camera_mode.name())
+                        .show_ui(ui, |ui| {
+                            for mode in CameraPanMode::ALL {
+                                ui.selectable_value(&mut settings.land_camera_mode, mode, mode.name());
+                            }
+                        })
+                        .response
+                },
+            );
         });
 
     ui.add_space(12.0);
@@ -846,6 +862,22 @@ fn tab_controller(
             row(ui, "Expanded vertical look (Land)", "Allow looking +10 deg higher and lower on foot (vs original 3DS stylus box limits).", |ui| {
                 ui.checkbox(&mut settings.expand_land_pitch, "")
             });
+            row(
+                ui,
+                "Right stick camera (Land)",
+                "How the controller Right Stick controls camera & reticle on foot (independent of Gyro, so Right Stick can pan the camera directly while Gyro aims the reticle inside the box).",
+                |ui| {
+                    egui::ComboBox::from_id_salt("kiu_pad_stick_cam_mode_combo")
+                        .width(cw)
+                        .selected_text(settings.pad_stick_camera_mode.name())
+                        .show_ui(ui, |ui| {
+                            for mode in CameraPanMode::ALL {
+                                ui.selectable_value(&mut settings.pad_stick_camera_mode, mode, mode.name());
+                            }
+                        })
+                        .response
+                },
+            );
             row(ui, "Gyro sensitivity", "Motion-aim sensitivity multiplier.", |ui| {
                 ui.add_enabled(
                     settings.pad_gyro,
@@ -853,6 +885,25 @@ fn tab_controller(
                         .custom_formatter(|v, _| format!("{v:.2}x")),
                 )
             });
+            row(
+                ui,
+                "Gyro camera (Land)",
+                "How Gyro controls camera & reticle on foot (independent of Right Stick).",
+                |ui| {
+                    ui.add_enabled_ui(settings.pad_gyro, |ui| {
+                        egui::ComboBox::from_id_salt("kiu_pad_gyro_cam_mode_combo")
+                            .width(cw)
+                            .selected_text(settings.pad_gyro_camera_mode.name())
+                            .show_ui(ui, |ui| {
+                                for mode in CameraPanMode::ALL {
+                                    ui.selectable_value(&mut settings.pad_gyro_camera_mode, mode, mode.name());
+                                }
+                            })
+                            .response
+                    })
+                    .inner
+                },
+            );
             row(ui, "Zero-drift calibration", "Recalibrate resting gyro offset if you notice any slow drift.", |ui| {
                 let resp = parchment_button(ui, "Calibrate Gyro", vec2(138.0, 26.0), false);
                 if resp.clicked() {
@@ -1464,7 +1515,7 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
             if kiu_mode {
-                row(ui, "Imported ROM", "Your decrypted USA Kid Icarus: Uprising ROM copied into app data.", |ui| {
+                row(ui, "Imported ROM", "Your decrypted USA or European Kid Icarus: Uprising ROM copied into app data.", |ui| {
                     ui.vertical(|ui| {
                         match &settings.rom_path {
                             Some(path) => {
@@ -1731,12 +1782,29 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                     )
                 },
             );
-            row(ui, "System language", "Console language used for in-game text and voices. Applies on next launch or Reset.", |ui| {
+            let (lang_desc, supported_langs, shown_lang) = match menus.kiu_program_id {
+                Some(pid) if pid == kiu_common::KIU_USA_PROGRAM_ID => (
+                    "In-game text and subtitles (USA ROM supports English, French, and Spanish with English voiceovers; German and Italian require the European release). Applies on next launch or Reset.",
+                    Language::kiu_supported_for_program(Some(pid)),
+                    settings.language.clamp_for_kiu_program(pid),
+                ),
+                Some(pid) => (
+                    "In-game text and subtitles (European ROM supports English, French, German, Italian, and Spanish). Applies on next launch or Reset.",
+                    Language::kiu_supported_for_program(Some(pid)),
+                    settings.language.clamp_for_kiu_program(pid),
+                ),
+                None => (
+                    "In-game text and subtitles (USA ROM supports EN/FR/ES; European ROM supports EN/FR/DE/IT/ES). Applies on next launch or Reset.",
+                    Language::kiu_supported_for_program(None),
+                    settings.language.clamp_for_kiu_eur(),
+                ),
+            };
+            row(ui, "System language", lang_desc, |ui| {
                 egui::ComboBox::from_id_salt("kiu_lang")
                     .width(cw)
-                    .selected_text(settings.language.name())
+                    .selected_text(shown_lang.name())
                     .show_ui(ui, |ui| {
-                        for language in Language::ALL {
+                        for &language in supported_langs {
                             ui.selectable_value(&mut settings.language, language, language.name());
                         }
                     })

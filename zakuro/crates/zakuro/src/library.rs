@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 
 /// file endings of games Zakuro opens.
-const GAME_FILES: [&str; 4] = ["3ds", "cci", "cxi", "cia"];
+const GAME_FILES: [&str; 7] = ["3ds", "cci", "zcci", "cxi", "zcxi", "cia", "zcia"];
 /// the icon's side, in pixels.
 pub const ICON_SIZE: usize = 48;
 
@@ -143,7 +143,10 @@ fn scan(folder: &Path, data_dir: Option<&Path>) -> (Vec<Game>, Vec<Addon>) {
 /// the update or DLC in the file at path, none when it holds neither, and
 /// why it can't be used when it can't.
 fn addon(path: &Path) -> Option<Result<Addon, String>> {
-    if !path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("cia")) {
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("cia") || extension.eq_ignore_ascii_case("zcia"))
+    {
         return None;
     }
     let image = zakuro_fs::RomImage::open(path).ok()?;

@@ -240,6 +240,7 @@ pub struct Flags {
     pub on_fuse: std::sync::atomic::AtomicBool,
     pub on_cauldron: std::sync::atomic::AtomicBool,
     pub on_chapter: std::sync::atomic::AtomicBool,
+    pub chapter_palutena: std::sync::atomic::AtomicBool,
     pub on_mode: std::sync::atomic::AtomicBool,
     pub on_solo: std::sync::atomic::AtomicBool,
     pub on_file_select: std::sync::atomic::AtomicBool,
@@ -543,8 +544,10 @@ impl Gpu {
         // screen before it goes out, unless they went under its subtitles
         let out_size = (output_dimensions & 0xFFFF, output_dimensions >> 16);
         let linear_screen_out = (flags & (1 << 1)) == 0 && (flags & (1 << 5)) == 0;
-        let top = [self.framebuffers[0].address_a_left, self.framebuffers[0].address_b_left].contains(&output_paddr)
-            || (linear_screen_out && out_size == (240, 400));
+        let left_eye = [self.framebuffers[0].address_a_left, self.framebuffers[0].address_b_left].contains(&output_paddr);
+        let right_eye = output_paddr != 0
+            && [self.framebuffers[0].address_a_right, self.framebuffers[0].address_b_right].contains(&output_paddr);
+        let top = left_eye || (!right_eye && linear_screen_out && out_size == (240, 400));
         if raster::portraits_on() && top {
             self.resources.portraits.top_source = Some(input_paddr);
             if (0x1800_0000..0x1860_0000).contains(&input_paddr) {
@@ -967,9 +970,21 @@ impl Gpu {
         self.flags
             .on_cauldron
             .store(self.resources.portraits.cauldron_active, std::sync::atomic::Ordering::Relaxed);
+        // Publish Chapter Select payload before releasing the `on_chapter` gate so
+        // concurrent readers on weakly-ordered architectures (ARM64) always observe
+        // the matching domain theme & title bounds when `on_chapter` turns true.
+        self.flags
+            .chapter_palutena
+            .store(self.resources.portraits.chapter_palutena, std::sync::atomic::Ordering::Relaxed);
+        if self.resources.portraits.chapter_title_right > 0.0 {
+            self.flags.chapter_title_right.store(
+                self.resources.portraits.chapter_title_right.to_bits(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         self.flags
             .on_chapter
-            .store(self.resources.portraits.chapter_active, std::sync::atomic::Ordering::Relaxed);
+            .store(self.resources.portraits.chapter_active, std::sync::atomic::Ordering::Release);
         self.flags
             .on_mode
             .store(self.resources.portraits.mode_active, std::sync::atomic::Ordering::Relaxed);
@@ -990,12 +1005,6 @@ impl Gpu {
             .store(self.resources.portraits.weapon_sub, std::sync::atomic::Ordering::Relaxed);
         if std::mem::take(&mut self.resources.portraits.frontend_menu_seen) {
             self.flags.on_frontend_menu.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        if self.resources.portraits.chapter_title_right > 0.0 {
-            self.flags.chapter_title_right.store(
-                self.resources.portraits.chapter_title_right.to_bits(),
-                std::sync::atomic::Ordering::Relaxed,
-            );
         }
         self.flags
             .cauldron_hud
@@ -2960,6 +2969,62 @@ mod tests {
         assert_eq!(pixel(start), [0, 255, 0, 255], "the flipped output begins with the input's last line");
         assert_eq!(pixel(start + 2 * 3), [255, 0, 0, 255]);
         assert_eq!(&memory.0[0x200..start], &[0; 6], "nothing before where it starts");
+    }
+
+    /// Stereo 3D renders left and right top-screen display transfers (`240x400`, tiled -> linear).
+    /// Right-eye transfers to distinct `address_{a,b}_right` addresses must not trigger a second
+    /// `flush_portraits()` call on the same frame, or `solo_top_missed` would increment and block
+    /// Solo Hub bottom confirmation / promotion.
+    #[test]
+    fn stereo_3d_right_eye_transfer_does_not_double_flush_or_block_solo_hub() {
+        let mut memory = FlatMemory(vec![0; 0x100]);
+        let mut gpu = Gpu::new();
+        gpu.framebuffers[0].address_a_left = 0x1F00_0000;
+        gpu.framebuffers[0].address_b_left = 0x1F04_6500;
+        gpu.framebuffers[0].address_a_right = 0x1F08_CA00;
+        gpu.framebuffers[0].address_b_right = 0x1F0D_2F00;
+        gpu.framebuffers[0].format = 0x20;
+        assert!(!gpu.should_skip_right_eye(), "Stereo 3D test requires right eye enabled");
+
+        let top_dims = 240 | (400 << 16);
+        let top_vignette = raster::tests::top_tex_regs(64, 64, texture::TextureFormat::Rgba4);
+        let top_pouch = raster::tests::top_tex_regs(64, 64, texture::TextureFormat::Rgba4);
+        let bot_floor = raster::tests::bot_tex_regs(256, 256, texture::TextureFormat::Etc1);
+
+        // Frame 0 (Order 2 Stereo 3D): TOP_L -> transfer_L -> transfer_R -> BOT
+        raster::note_title_draw(&top_vignette, &mut gpu.resources.portraits, 6);
+        raster::note_title_draw(&top_pouch, &mut gpu.resources.portraits, 6);
+        assert!(gpu.resources.portraits.solo_top_latched);
+        assert_eq!(gpu.resources.portraits.solo_top_missed, 0);
+
+        // Left-eye transfer flushes portraits once (consuming `solo_top_seen`, keeping `solo_top_missed == 0`).
+        gpu.display_transfer(&mut memory, 0x1800_0000, gpu.framebuffers[0].address_a_left, 0, top_dims, 0);
+        assert!(gpu.resources.portraits.solo_top_latched);
+        assert_eq!(gpu.resources.portraits.solo_top_missed, 0);
+
+        // Right-eye transfer to distinct `address_a_right` must NOT flush portraits a second time.
+        gpu.display_transfer(&mut memory, 0x1808_0000, gpu.framebuffers[0].address_a_right, 0, top_dims, 0);
+        assert!(gpu.resources.portraits.solo_top_latched);
+        assert_eq!(
+            gpu.resources.portraits.solo_top_missed, 0,
+            "right-eye transfer must not double-flush and increment solo_top_missed"
+        );
+
+        // Bottom-screen floor confirmation succeeds and queues Frame 1 promotion.
+        raster::note_title_draw(&bot_floor, &mut gpu.resources.portraits, 6);
+        assert!(
+            gpu.resources.portraits.solo_pending_active && !gpu.resources.portraits.solo_active,
+            "Solo Hub bottom floor must confirm cleanly after Stereo 3D left+right transfers"
+        );
+
+        // Frame 1 TOP_L draw 0 promotes `solo_active = true`, and subsequent left+right transfers preserve it.
+        raster::note_title_draw(&top_vignette, &mut gpu.resources.portraits, 6);
+        raster::note_title_draw(&top_pouch, &mut gpu.resources.portraits, 6);
+        assert!(gpu.resources.portraits.solo_active && !gpu.resources.portraits.solo_pending_active);
+        gpu.display_transfer(&mut memory, 0x1800_0000, gpu.framebuffers[0].address_b_left, 0, top_dims, 0);
+        gpu.display_transfer(&mut memory, 0x1808_0000, gpu.framebuffers[0].address_b_right, 0, top_dims, 0);
+        assert!(gpu.resources.portraits.solo_active);
+        assert_eq!(gpu.resources.portraits.solo_top_missed, 0);
     }
 }
 

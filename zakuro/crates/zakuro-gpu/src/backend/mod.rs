@@ -681,6 +681,11 @@ pub trait Presenter {
     /// dynamically centered over the 16:9 ribbon.
     fn set_chapter_state(&mut self, _title_right: f32) {}
 
+    /// domain theme for `ScreenLayout::ChapterSelect`: `true` for Palutena's
+    /// Domain (`010.zrc` full-width carved frieze) and `false` for Viridi's
+    /// Domain (`011.zrc` rose-thorn vines).
+    fn set_chapter_palutena(&mut self, _palutena: bool) {}
+
     /// live sub-state for `ScreenLayout::WeaponSelect` (`1` = Weapon List,
     /// `2` = Weapon Category Select, `3` = Gear Hub).
     fn set_weapon_state(&mut self, _sub: u8) {}

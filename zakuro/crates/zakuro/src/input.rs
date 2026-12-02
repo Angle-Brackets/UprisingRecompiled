@@ -3,7 +3,7 @@
 use winit::keyboard::{KeyCode, PhysicalKey};
 use zakuro_core::services::hid::{InputState, PadState};
 
-use crate::settings::{KeyBind, Keys, MouseBind, SprintMode};
+use crate::settings::{CameraPanMode, KeyBind, Keys, MouseBind, SprintMode};
 
 /// Frames (at 60 Hz) a dedicated Sprint / Dodge button press stays buffered waiting
 /// for KIU's 30 Hz input tick (or for the player to start moving right after pressing).
@@ -191,8 +191,10 @@ pub struct Keyboard {
     center_pending: bool,
     reticle_center_held: bool,
     reticle_center_pending: bool,
-    /// holds pure free camera pan/tilt on foot (`RMB` hold -> `MLKF`) without recentering or firing.
+    /// holds pure free camera pan/tilt on foot (`RMB` -> `MLKF`) without recentering or firing.
     free_camera_held: bool,
+    /// Latched state for `CameraPanMode::Toggle` on foot.
+    free_camera_toggled: bool,
 }
 
 /// frames a wheel notch holds its button, enough for a game to see it.
@@ -246,11 +248,13 @@ pub const MOUSE_AIM_RECENTER: u32 = u32::from_le_bytes(*b"MAMR");
 
 /// One frame's aim delta and KIU mailbox command mark from a single input source
 /// (mouse/keyboard or gamepad stick+gyro).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct AimContribution {
     pub mark: u32,
     pub dx: f32,
     pub dy: f32,
+    pub cam_dx: f32,
+    pub cam_dy: f32,
 }
 
 /// Whether two KIU mailbox marks belong to the same battle mode family (Air vs Land).
@@ -298,8 +302,19 @@ pub fn merge_aim_contributions(
                 } else {
                     b.mark
                 };
-                Some(AimContribution { mark, dx: a.dx + b.dx, dy: a.dy + b.dy })
-            } else if a.dx != 0.0 || a.dy != 0.0 || aim_mark_priority(a.mark) > aim_mark_priority(b.mark) {
+                Some(AimContribution {
+                    mark,
+                    dx: a.dx + b.dx,
+                    dy: a.dy + b.dy,
+                    cam_dx: a.cam_dx + b.cam_dx,
+                    cam_dy: a.cam_dy + b.cam_dy,
+                })
+            } else if a.dx != 0.0
+                || a.dy != 0.0
+                || a.cam_dx != 0.0
+                || a.cam_dy != 0.0
+                || aim_mark_priority(a.mark) > aim_mark_priority(b.mark)
+            {
                 Some(a)
             } else {
                 Some(b)
@@ -308,20 +323,30 @@ pub fn merge_aim_contributions(
     }
 }
 
-/// Writes a merged `AimContribution` into `host_mailbox[..3]`, carrying over untaken
-/// movement up to `STALE_FRAMES` and preserving unconsumed one-shot recenter/center marks
-/// until the 30 Hz guest tick reads them. Leaves `mailbox[3]` untouched.
+/// Writes a merged `AimContribution` into `host_mailbox[..3]` and direct camera
+/// pan slots `host_mailbox[5..7]`, carrying over untaken movement up to `STALE_FRAMES`
+/// and preserving unconsumed one-shot recenter/center marks until the 30 Hz guest tick
+/// reads them. Leaves `mailbox[3]` and `mailbox[4]` untouched.
 pub fn write_aim_mailbox(
     mailbox: &mut [u32],
     untaken: &mut u8,
     contrib: Option<AimContribution>,
 ) {
-    let Some(AimContribution { mark, dx, dy }) = contrib else {
+    let has_cam_slots = mailbox.len() > kiu_common::MAILBOX_FREE_CAM_DY_WORD;
+    let Some(AimContribution { mark, dx, dy, cam_dx, cam_dy }) = contrib else {
         *untaken = 0;
         mailbox[..3].fill(0);
+        if has_cam_slots {
+            mailbox[kiu_common::MAILBOX_FREE_CAM_DX_WORD] = 0;
+            mailbox[kiu_common::MAILBOX_FREE_CAM_DY_WORD] = 0;
+        }
         return;
     };
-    let waiting = same_aim_family(mailbox[0], mark) && (mailbox[1] != 0 || mailbox[2] != 0);
+    let cam_waiting = has_cam_slots
+        && (mailbox[kiu_common::MAILBOX_FREE_CAM_DX_WORD] != 0
+            || mailbox[kiu_common::MAILBOX_FREE_CAM_DY_WORD] != 0);
+    let waiting = same_aim_family(mailbox[0], mark)
+        && (mailbox[1] != 0 || mailbox[2] != 0 || cam_waiting);
     *untaken = if waiting { untaken.saturating_add(1) } else { 0 };
     let keep = waiting && *untaken <= STALE_FRAMES;
     let carried = |word: u32| if keep { f32::from_bits(word) } else { 0.0 };
@@ -338,6 +363,12 @@ pub fn write_aim_mailbox(
         mark
     };
     mailbox[..3].copy_from_slice(&[write_mark, across.to_bits(), down.to_bits()]);
+    if has_cam_slots {
+        let free_x = carried(mailbox[kiu_common::MAILBOX_FREE_CAM_DX_WORD]) + cam_dx;
+        let free_y = carried(mailbox[kiu_common::MAILBOX_FREE_CAM_DY_WORD]) + cam_dy;
+        mailbox[kiu_common::MAILBOX_FREE_CAM_DX_WORD] = free_x.to_bits();
+        mailbox[kiu_common::MAILBOX_FREE_CAM_DY_WORD] = free_y.to_bits();
+    }
 }
 
 /// the host mailbox's fourth word, which game overrides set every tick to the
@@ -434,6 +465,7 @@ impl Keyboard {
         self.reticle_center_held = false;
         self.reticle_center_pending = false;
         self.free_camera_held = false;
+        self.free_camera_toggled = false;
     }
 
     /// turns mouse aim on in a mode, the stylus down in the middle, or off.
@@ -453,6 +485,9 @@ impl Keyboard {
             self.reticle_center_held = false;
             self.reticle_center_pending = false;
             self.free_camera_held = false;
+            self.free_camera_toggled = false;
+        } else if mode != Some(AimMode::Land) {
+            self.free_camera_toggled = false;
         }
     }
 
@@ -465,6 +500,7 @@ impl Keyboard {
     pub fn clear_game(&mut self) {
         self.game = None;
         self.quiet = 0;
+        self.free_camera_toggled = false;
     }
 
     /// the aim mode to change to, when what the game says it is doing (a
@@ -479,7 +515,11 @@ impl Keyboard {
         };
         if let Some(mode) = mode {
             self.quiet = 0;
-            return (self.game.replace(mode) != Some(mode)).then_some(Some(mode));
+            let changed = self.game.replace(mode) != Some(mode);
+            if changed && mode != AimMode::Land {
+                self.free_camera_toggled = false;
+            }
+            return changed.then_some(Some(mode));
         }
         if self.game.is_none() {
             return None;
@@ -488,14 +528,22 @@ impl Keyboard {
         (self.quiet > QUIET_FRAMES).then(|| {
             self.game = None;
             self.quiet = 0;
+            self.free_camera_toggled = false;
             None
         })
     }
 
     /// Computes this frame's mouse/keyboard KIU aim delta and camera/reticle mark
-    /// (`MLK1`/`MLKR`/`MLKH`/`MLKC`/`MLRC` on foot, `MAM1`/`MAMR` in air), or `None`
+    /// (`MLK1`/`MLKR`/`MLKH`/`MLKC`/`MLRC`/`MLKF` on foot, `MAM1`/`MAMR` in air), or `None`
     /// when mouse aim is inactive.
-    pub fn take_aim_contribution(&mut self, suppress_sprint_overlap: bool) -> Option<AimContribution> {
+    pub fn take_aim_contribution(
+        &mut self,
+        suppress_sprint_overlap: bool,
+        camera_mode: CameraPanMode,
+    ) -> Option<AimContribution> {
+        if camera_mode != CameraPanMode::Toggle {
+            self.free_camera_toggled = false;
+        }
         let mut active_buttons =
             self.buttons | self.mouse_buttons | self.wheel.map_or(PadState::default(), |(b, _)| b);
         if suppress_sprint_overlap {
@@ -512,6 +560,15 @@ impl Keyboard {
         self.recenter_held = r_now;
         self.reticle_center_held = y_now;
 
+        let free_active = match self.aim_mode() {
+            Some(AimMode::Land) => match camera_mode {
+                CameraPanMode::Hold => self.free_camera_held,
+                CameraPanMode::Toggle => self.free_camera_toggled,
+                CameraPanMode::AlwaysOn => true,
+            },
+            _ => false,
+        };
+
         let mark = match self.aim_mode() {
             Some(AimMode::Land) => {
                 if std::mem::take(&mut self.recenter_pending) {
@@ -522,7 +579,7 @@ impl Keyboard {
                     MOUSE_RETICLE_CENTER
                 } else if self.recenter_held {
                     MOUSE_LOOK_HOLD
-                } else if self.free_camera_held {
+                } else if free_active {
                     MOUSE_LOOK_FREE
                 } else {
                     MOUSE_LOOK
@@ -547,7 +604,11 @@ impl Keyboard {
         };
         let (dx, dy) = self.take_look();
         let (dx, dy) = eased(dx, dy);
-        Some(AimContribution { mark, dx, dy })
+        if free_active {
+            Some(AimContribution { mark, dx: 0.0, dy: 0.0, cam_dx: dx, cam_dy: dy })
+        } else {
+            Some(AimContribution { mark, dx, dy, cam_dx: 0.0, cam_dy: 0.0 })
+        }
     }
 
     /// fills the host mailbox for mouse look: on foot, the movement since the
@@ -556,7 +617,7 @@ impl Keyboard {
     /// otherwise zeros. the game's mode word is left alone.
     #[cfg(test)]
     pub fn feed_mailbox(&mut self, mailbox: &mut [u32]) {
-        let contrib = self.take_aim_contribution(false);
+        let contrib = self.take_aim_contribution(false, CameraPanMode::Hold);
         write_aim_mailbox(mailbox, &mut self.untaken, contrib);
     }
 
@@ -654,9 +715,13 @@ impl Keyboard {
     }
 
     /// holds pure free camera pan/tilt on foot (`MLKF`) without centering, swinging behind Pit,
-    /// Z-targeting, or firing.
+    /// Z-targeting, or firing, and toggles latched free-camera mode on each rising edge.
     pub fn free_camera(&mut self, pressed: bool) {
-        self.free_camera_held = pressed && self.aiming();
+        let on = pressed && self.aiming();
+        if on && !self.free_camera_held {
+            self.free_camera_toggled = !self.free_camera_toggled;
+        }
+        self.free_camera_held = on;
     }
 
     /// a wheel notch while aiming, pressing a button for a few frames.
@@ -1329,7 +1394,7 @@ mod tests {
         // center_camera (MLKC) must NOT also trigger.
         assert!(kb.mouse_bind(MouseBind::Middle, true));
         assert!(kb.state().buttons.contains(PadState::UP));
-        let contrib = kb.take_aim_contribution(false).unwrap();
+        let contrib = kb.take_aim_contribution(false, CameraPanMode::Hold).unwrap();
         assert_eq!(contrib.mark, MOUSE_LOOK, "bound Middle Click must not trigger default MLKC");
         assert!(kb.mouse_bind(MouseBind::Middle, false));
 
@@ -1337,10 +1402,10 @@ mod tests {
         assert!(kb.mouse_bind(MouseBind::Right, true));
         assert!(kb.state().buttons.contains(PadState::R));
         assert!(!kb.state().buttons.contains(PadState::UP));
-        let contrib = kb.take_aim_contribution(false).unwrap();
+        let contrib = kb.take_aim_contribution(false, CameraPanMode::Hold).unwrap();
         assert_eq!(contrib.mark, MOUSE_LOOK_RECENTER);
         assert!(kb.mouse_bind(MouseBind::Right, false));
-        let _ = kb.take_aim_contribution(false);
+        let _ = kb.take_aim_contribution(false, CameraPanMode::Hold);
 
         // Dedicated Sprint bound to same key as R must NOT fire MLKR when suppress_sprint_overlap is true.
         let mut keys_sprint_r = Keys::default();
@@ -1348,7 +1413,7 @@ mod tests {
         keys_sprint_r.r = KeyBind::Key(KeyCode::KeyR);
         kb.set_keys(keys_sprint_r);
         kb.key(PhysicalKey::Code(KeyCode::KeyR), true);
-        let suppressed_contrib = kb.take_aim_contribution(true).unwrap();
+        let suppressed_contrib = kb.take_aim_contribution(true, CameraPanMode::Hold).unwrap();
         assert_eq!(suppressed_contrib.mark, MOUSE_LOOK, "dedicated sprint overlapping R must not recenter");
         kb.key(PhysicalKey::Code(KeyCode::KeyR), false);
         kb.set_keys(keys);
@@ -1378,55 +1443,61 @@ mod tests {
     #[test]
     fn merge_aim_contributions_sums_deltas_and_preserves_highest_priority_mark() {
         // Mouse look + controller right-stick land look sum cleanly on the same frame.
-        let mouse = Some(AimContribution { mark: MOUSE_LOOK, dx: 4.5, dy: -2.0 });
-        let pad = Some(AimContribution { mark: MOUSE_LOOK_HOLD, dx: 3.0, dy: 1.5 });
+        let mouse = Some(AimContribution { mark: MOUSE_LOOK, dx: 4.5, dy: -2.0, cam_dx: 1.0, cam_dy: -0.5 });
+        let pad = Some(AimContribution { mark: MOUSE_LOOK_HOLD, dx: 3.0, dy: 1.5, cam_dx: 2.0, cam_dy: 1.25 });
         let merged = merge_aim_contributions(mouse, pad).unwrap();
         assert_eq!(merged.mark, MOUSE_LOOK_HOLD);
         assert!((merged.dx - 7.5).abs() < 1e-6);
         assert!((merged.dy - -0.5).abs() < 1e-6);
+        assert!((merged.cam_dx - 3.0).abs() < 1e-6);
+        assert!((merged.cam_dy - 0.75).abs() < 1e-6);
 
         // One-shot recenter from either source beats hold / plain look.
-        let m_recenter = Some(AimContribution { mark: MOUSE_LOOK_RECENTER, dx: 1.0, dy: 0.0 });
-        let p_hold = Some(AimContribution { mark: MOUSE_LOOK_HOLD, dx: 2.0, dy: 3.0 });
+        let m_recenter = Some(AimContribution { mark: MOUSE_LOOK_RECENTER, dx: 1.0, dy: 0.0, ..Default::default() });
+        let p_hold = Some(AimContribution { mark: MOUSE_LOOK_HOLD, dx: 2.0, dy: 3.0, ..Default::default() });
         let merged = merge_aim_contributions(m_recenter, p_hold).unwrap();
         assert_eq!(merged.mark, MOUSE_LOOK_RECENTER);
         assert_eq!((merged.dx, merged.dy), (3.0, 3.0));
 
-        let m_look = Some(AimContribution { mark: MOUSE_LOOK, dx: -1.5, dy: 0.5 });
-        let p_center = Some(AimContribution { mark: MOUSE_LOOK_CENTER, dx: 0.0, dy: 0.0 });
+        let m_look = Some(AimContribution { mark: MOUSE_LOOK, dx: -1.5, dy: 0.5, ..Default::default() });
+        let p_center = Some(AimContribution { mark: MOUSE_LOOK_CENTER, dx: 0.0, dy: 0.0, ..Default::default() });
         let merged = merge_aim_contributions(m_look, p_center).unwrap();
         assert_eq!(merged.mark, MOUSE_LOOK_CENTER);
         assert_eq!((merged.dx, merged.dy), (-1.5, 0.5));
 
         // Air battle: MAMR beats MAM1 and sums reticle deltas.
-        let m_air = Some(AimContribution { mark: MOUSE_AIM, dx: 5.0, dy: -3.0 });
-        let p_air = Some(AimContribution { mark: MOUSE_AIM_RECENTER, dx: -1.0, dy: 2.0 });
+        let m_air = Some(AimContribution { mark: MOUSE_AIM, dx: 5.0, dy: -3.0, ..Default::default() });
+        let p_air = Some(AimContribution { mark: MOUSE_AIM_RECENTER, dx: -1.0, dy: 2.0, ..Default::default() });
         let merged = merge_aim_contributions(m_air, p_air).unwrap();
         assert_eq!(merged.mark, MOUSE_AIM_RECENTER);
         assert_eq!((merged.dx, merged.dy), (4.0, -1.0));
 
-        // Writing merged contributions into mailbox accumulates untaken deltas and preserves
-        // pending one-shot marks until consumed by the guest.
-        let mut mailbox = [0u32; 4];
+        // Writing merged contributions into mailbox accumulates untaken deltas (both reticle and
+        // direct camera slots) and preserves pending one-shot marks until consumed by the guest.
+        let mut mailbox = [0u32; 8];
         let mut untaken = 0u8;
         write_aim_mailbox(
             &mut mailbox,
             &mut untaken,
-            Some(AimContribution { mark: MOUSE_LOOK_RECENTER, dx: 4.0, dy: -1.0 }),
+            Some(AimContribution { mark: MOUSE_LOOK_RECENTER, dx: 4.0, dy: -1.0, cam_dx: 1.5, cam_dy: -2.0 }),
         );
         assert_eq!(mailbox[0], MOUSE_LOOK_RECENTER);
         assert_eq!(f32::from_bits(mailbox[1]), 4.0);
         assert_eq!(f32::from_bits(mailbox[2]), -1.0);
+        assert_eq!(f32::from_bits(mailbox[kiu_common::MAILBOX_FREE_CAM_DX_WORD]), 1.5);
+        assert_eq!(f32::from_bits(mailbox[kiu_common::MAILBOX_FREE_CAM_DY_WORD]), -2.0);
 
-        // Next host frame before guest consumes: MLKR is preserved and deltas add up.
+        // Next host frame before guest consumes: MLKR is preserved and both channels add up.
         write_aim_mailbox(
             &mut mailbox,
             &mut untaken,
-            Some(AimContribution { mark: MOUSE_LOOK, dx: 2.5, dy: 3.5 }),
+            Some(AimContribution { mark: MOUSE_LOOK, dx: 2.5, dy: 3.5, cam_dx: 0.5, cam_dy: 4.0 }),
         );
         assert_eq!(mailbox[0], MOUSE_LOOK_RECENTER);
         assert_eq!(f32::from_bits(mailbox[1]), 6.5);
         assert_eq!(f32::from_bits(mailbox[2]), 2.5);
+        assert_eq!(f32::from_bits(mailbox[kiu_common::MAILBOX_FREE_CAM_DX_WORD]), 2.0);
+        assert_eq!(f32::from_bits(mailbox[kiu_common::MAILBOX_FREE_CAM_DY_WORD]), 2.0);
     }
 
     #[test]
@@ -1466,22 +1537,23 @@ mod tests {
         kb.set_aim(Some(AimMode::Land));
 
         // Holding default Right Click (`Keys::default().free_camera`) emits MLKF directly without
-        // centering, swinging behind Pit, Z-targeting, or firing.
+        // centering, swinging behind Pit, Z-targeting, or firing, and routes deltas to cam_dx/dy.
         assert!(kb.mouse_bind(MouseBind::Right, true));
         assert!(!kb.state().buttons.intersects(PadState::L | PadState::R | PadState::UP));
         kb.aim_by(8.0, -4.0);
-        let held = kb.take_aim_contribution(false).unwrap();
+        let held = kb.take_aim_contribution(false, CameraPanMode::Hold).unwrap();
         assert_eq!(held.mark, MOUSE_LOOK_FREE);
-        assert!(held.dx > 0.0 && held.dy < 0.0);
+        assert_eq!((held.dx, held.dy), (0.0, 0.0));
+        assert!(held.cam_dx > 0.0 && held.cam_dy < 0.0);
 
         // Releasing returns cleanly to normal MOUSE_LOOK.
         assert!(kb.mouse_bind(MouseBind::Right, false));
-        let released = kb.take_aim_contribution(false).unwrap();
+        let released = kb.take_aim_contribution(false, CameraPanMode::Hold).unwrap();
         assert_eq!(released.mark, MOUSE_LOOK);
 
         // Default Middle Click drives Center Camera (`MLKC`).
         assert!(kb.mouse_bind(MouseBind::Middle, true));
-        let centered = kb.take_aim_contribution(false).unwrap();
+        let centered = kb.take_aim_contribution(false, CameraPanMode::Hold).unwrap();
         assert_eq!(centered.mark, MOUSE_LOOK_CENTER);
         assert!(kb.mouse_bind(MouseBind::Middle, false));
 
@@ -1494,17 +1566,38 @@ mod tests {
         kb.set_aim(Some(AimMode::Land));
         assert!(!kb.mouse_bind(MouseBind::Right, true));
         kb.key(PhysicalKey::Code(KeyCode::AltLeft), true);
-        assert_eq!(kb.take_aim_contribution(false).unwrap().mark, MOUSE_LOOK_FREE);
+        assert_eq!(kb.take_aim_contribution(false, CameraPanMode::Hold).unwrap().mark, MOUSE_LOOK_FREE);
         kb.key(PhysicalKey::Code(KeyCode::AltLeft), false);
         kb.key(PhysicalKey::Code(KeyCode::KeyV), true);
-        assert_eq!(kb.take_aim_contribution(false).unwrap().mark, MOUSE_LOOK_CENTER);
+        assert_eq!(kb.take_aim_contribution(false, CameraPanMode::Hold).unwrap().mark, MOUSE_LOOK_CENTER);
         kb.key(PhysicalKey::Code(KeyCode::KeyV), false);
 
-        // In Air Battle, holding Free Camera Pan leaves normal MOUSE_AIM untouched (no recenter/fire).
+        // Toggle mode: tapping Right Click (via custom Alt) toggles MLKF on/off cleanly, and
+        // leaving Land / entering Air resets the toggle.
+        kb.key(PhysicalKey::Code(KeyCode::AltLeft), true);
+        assert_eq!(kb.take_aim_contribution(false, CameraPanMode::Toggle).unwrap().mark, MOUSE_LOOK_FREE);
+        kb.key(PhysicalKey::Code(KeyCode::AltLeft), false);
+        kb.aim_by(6.0, 3.0);
+        let latched = kb.take_aim_contribution(false, CameraPanMode::Toggle).unwrap();
+        assert_eq!(latched.mark, MOUSE_LOOK_FREE);
+        assert!(latched.cam_dx > 0.0 && latched.cam_dy > 0.0);
+        kb.key(PhysicalKey::Code(KeyCode::AltLeft), true);
+        kb.key(PhysicalKey::Code(KeyCode::AltLeft), false);
+        assert_eq!(kb.take_aim_contribution(false, CameraPanMode::Toggle).unwrap().mark, MOUSE_LOOK);
+
+        // AlwaysOn mode: emits MLKF and routes mouse deltas straight to camera without holding.
+        kb.aim_by(-5.0, 4.0);
+        let always = kb.take_aim_contribution(false, CameraPanMode::AlwaysOn).unwrap();
+        assert_eq!(always.mark, MOUSE_LOOK_FREE);
+        assert_eq!((always.dx, always.dy), (0.0, 0.0));
+        assert!(always.cam_dx < 0.0 && always.cam_dy > 0.0);
+
+        // In Air Battle, Free Camera Pan modes leave normal MOUSE_AIM untouched (no recenter/fire).
         kb.game_mode(GAME_FLYING);
         kb.set_aim(Some(AimMode::Air));
         kb.key(PhysicalKey::Code(KeyCode::AltLeft), true);
-        let air = kb.take_aim_contribution(false).unwrap();
+        let air = kb.take_aim_contribution(false, CameraPanMode::AlwaysOn).unwrap();
         assert_eq!(air.mark, MOUSE_AIM);
+        assert_eq!((air.cam_dx, air.cam_dy), (0.0, 0.0));
     }
 }

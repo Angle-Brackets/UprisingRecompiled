@@ -1,5 +1,6 @@
-//! Shared Kid Icarus: Uprising (USA 1.0) single-screen 16:9 UI state machine,
-//! guest pause-menu inspection, and screen-to-3DS touch coordinate mapping.
+//! Shared Kid Icarus: Uprising (USA `0004000000030100` & Europe
+//! `0004000000030200`) single-screen 16:9 UI state machine, guest pause-menu
+//! inspection, and screen-to-3DS touch coordinate mapping.
 //!
 //! Used by both the Nintendo Switch frontend (`uprising_nx`) and the desktop PC
 //! frontend (`zakuro`) so all 10 merged 16:9 hubs, touch hitboxes, and battle
@@ -18,10 +19,14 @@ pub mod rom;
 pub use aot_overrides::{
     aot_compile_options, default_plugin_state, expand_land_pitch, overrides_for,
     set_expand_land_pitch, set_target_aspect, target_aspect, CONSOLE_ASPECT,
-    KIU_USA_OVERRIDE_ADDRS, WIDE_16X10_ASPECT, WIDE_16X9_ASPECT, WIDE_21X9_ASPECT,
+    KIU_EUR_OVERRIDE_ADDRS, KIU_USA_OVERRIDE_ADDRS, WIDE_16X10_ASPECT, WIDE_16X9_ASPECT,
+    WIDE_21X9_ASPECT,
 };
-pub use hints::{builtin_hints, parse_hints_text, KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH};
-pub use rom::{validate_kiu_usa_rom, RomNotice};
+pub use hints::{
+    builtin_hints, default_text_hash, is_kiu_program_id, parse_hints_text, KIU_EUR_PROGRAM_ID,
+    KIU_EUR_TEXT_HASH, KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH,
+};
+pub use rom::{validate_kiu_rom, validate_kiu_usa_rom, RomNotice};
 
 /// Logical top-screen width at 240p for `16:10` (`384.0`).
 pub const WIDE_16X10_WIDTH: f32 = 240.0 * WIDE_16X10_ASPECT;
@@ -93,7 +98,19 @@ pub const SPRINT_FLAG_ACTIVE: u32 = 1 << 2;
 /// tick receive the dash trigger while the host clears it before the next tick.
 pub const SPRINT_FLAG_CONSUMED: u32 = 1 << 3;
 
-/// Reads KIU (USA 1.0) in-battle PauseMenu state from guest RAM.
+/// Host mailbox sixth and seventh words (`HOST_MAILBOX_VADDR + 20` / `+ 24`)
+/// holding direct on-foot free-camera pan deltas `(dx, dy)` in bottom-screen pixels.
+///
+/// Kept orthogonal to `MAILBOX + 4/8` (reticle aim delta) so independent input
+/// sources (e.g., Right Stick `AlwaysOn` camera + Gyro `Box Aim` reticle) can
+/// move both camera and reticle independently on the same frame.
+pub const MAILBOX_FREE_CAM_DX_WORD: usize = 5;
+pub const MAILBOX_FREE_CAM_DY_WORD: usize = 6;
+
+/// Reads KIU in-battle PauseMenu state from guest RAM.
+///
+/// Addresses (`0x00D6_36C0`, `0x00EE_3158`, `0x00EE_31D8`) are identical across
+/// both USA (`0004000000030100`) and Europe (`0004000000030200`) releases.
 ///
 /// Returns `Some(sub)` strictly while the in-battle Pause menu is open
 /// (`InfoManager+0xC0` bit 16):
@@ -469,6 +486,7 @@ pub struct PostFrame {
     pub on_pause: bool,
     pub pause_state: Option<u8>,
     pub chapter_title_right: Option<f32>,
+    pub chapter_palutena: bool,
     pub weapon_state: Option<u8>,
     pub cauldron_state: Option<(f32, f32, u32)>,
 }
@@ -641,7 +659,7 @@ impl KiuUiState {
             && !in_battle
             && !on_title_active
             && !on_fuse_post;
-        let on_chapter_post = gpu_flags.on_chapter.load(Ordering::Relaxed)
+        let on_chapter_post = gpu_flags.on_chapter.load(Ordering::Acquire)
             && !in_battle
             && !on_title_active
             && !on_fuse_post
@@ -727,6 +745,7 @@ impl KiuUiState {
             self.pause_hidden = false;
         }
 
+        let chapter_palutena = on_chapter_post && gpu_flags.chapter_palutena.load(Ordering::Relaxed);
         let chapter_title_right = if on_chapter_post {
             let raw_bits = gpu_flags.chapter_title_right.load(Ordering::Relaxed);
             Some(if raw_bits != 0 { f32::from_bits(raw_bits) } else { 302.0 })
@@ -788,6 +807,7 @@ impl KiuUiState {
             on_pause: on_pause_post,
             pause_state,
             chapter_title_right,
+            chapter_palutena,
             weapon_state,
             cauldron_state,
         }

@@ -1074,6 +1074,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+
+[[package]]
 name = "safe_arch"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1309,7 +1315,7 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "uprising_nx"
-version = "0.3.0"
+version = "0.3.4"
 dependencies = [
  "ab_glyph",
  "kiu-common",
@@ -1570,6 +1576,7 @@ dependencies = [
  "rayon",
  "recomp-abi",
  "serde",
+ "serde_json",
  "sha1",
  "symphonia-codec-aac",
  "symphonia-core",
@@ -1597,6 +1604,7 @@ dependencies = [
  "crc32fast",
  "log",
  "memmap2",
+ "ruzstd",
  "thiserror",
  "zakuro-common",
 ]

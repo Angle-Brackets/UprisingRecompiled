@@ -1631,14 +1631,20 @@ pub(crate) struct Portraits {
     /// smoothly lerped room tint RGB (`[0.0..1.0; 3]`: icy slate-blue `< 2.0` vs crimson `>= 2.0`).
     pub(crate) cauldron_room_rgb: [f32; 3],
     /// state machine step (0..=3) matching Chapter Select's top-screen draw sequence
-    /// (`512x256 Etc1` page -> `128x128 Etc1A4` rose crest -> `256x64 Etc1` stage art).
+    /// (`512x256 Etc1` page -> `128x128 Etc1A4` crest(s) -> `256x64 Etc1` stage art).
     chapter_step: u8,
+    /// count of `128x128 Etc1A4` ornament draws seen between `512x256 Etc1` and `256x64 Etc1`
+    /// (`1` on Viridi's Domain `011.zrc`, `3` on Palutena's Domain `010.zrc`).
+    chapter_crest_count: u8,
     /// whether Chapter Select's top-screen stage preview was seen since last flush.
     chapter_top_seen: bool,
     /// consecutive top-screen transfers without Chapter Select draws.
     chapter_missed: u8,
     /// whether the game is currently rendering the Chapter Select UI.
     pub(crate) chapter_active: bool,
+    /// whether the active Chapter Select UI is Palutena's Domain (`010.zrc`, 3 ornament draws)
+    /// rather than Viridi's Domain (`011.zrc`, 1 rose crest draw).
+    pub(crate) chapter_palutena: bool,
     /// rightmost X (`0.0..400.0`) of header glyph vertices (`sy <= 60`) in the current frame.
     chapter_frame_title_right: f32,
     /// leftmost & rightmost X of `"Chapter XX"` (`sx <= 106, sy <= 54`) in the current frame.
@@ -1661,11 +1667,20 @@ pub(crate) struct Portraits {
     mode_missed: u8,
     /// whether the game is currently rendering the Mode Select UI.
     pub(crate) mode_active: bool,
-    /// state machine step (`0..=3`) matching Solo Hub's top-screen sanctuary UI sequence.
+    /// state machine step (`0..=5`) matching Solo Hub's top-screen sanctuary UI sequence.
     solo_top_step: u8,
     /// whether Solo Hub's top-screen sanctuary UI was seen since last flush.
     solo_top_seen: bool,
-    /// consecutive top-screen transfers without Solo Hub draws.
+    /// whether a recent top-screen transfer saw Solo Hub's HUD signature (gates bottom confirmation).
+    pub(crate) solo_top_latched: bool,
+    /// consecutive top-screen transfers without Solo Hub's top-screen HUD while `solo_top_latched` is set.
+    pub(crate) solo_top_missed: u8,
+    /// whether Solo Hub's `256x256 Etc1` 6-vertex bottom-screen floor (`MenSgHomeBt0000`) was seen since last flush.
+    pub(crate) solo_bot_seen: bool,
+    /// whether Frame 0 confirmed Solo Hub's bottom floor and should promote `solo_active` at the
+    /// start of Frame 1's top pass so Frame 0 never mixes un-adjusted top with warped bottom.
+    pub(crate) solo_pending_active: bool,
+    /// consecutive top-screen transfers without confirmed Solo Hub bottom-screen draws.
     solo_missed: u8,
     /// whether the game is currently rendering the Solo Hub UI.
     pub(crate) solo_active: bool,
@@ -1687,8 +1702,12 @@ pub(crate) struct Portraits {
     pub(crate) file_modal_active: bool,
     /// state machine step (`0..=2`) matching Weapon Select / Category Select's top pass.
     weapon_step: u8,
-    /// state machine step (`0..=2`) matching Gear Hub's top pass (`256x256 L4` -> `256x256 Etc1`).
+    /// state machine step (`0..=3`) matching Gear Hub's top pass
+    /// (`1` = Viridi `256x256 L4`, `3` = Palutena `128x256 L4`, `2` = matched `MenEqipUp0005`).
     gear_step: u8,
+    /// last top-screen color buffer address register seen in the current frame, used to reset
+    /// intra-pass sequence matchers across Stereo 3D eye switches.
+    last_top_color_addr: u32,
     /// state machine step (`0..=2`) matching Power Configurator's top pass (`256x256 Etc1` -> `128x64 L4`).
     power_step: u8,
     /// whether Power Configurator's `64x64 Etc1` board tiles were seen on the bottom screen.
@@ -2300,17 +2319,19 @@ fn adjust_fuse_top(registers: &[u32], mut shaded: Vec<Vertex>) -> Option<Vec<Ver
     }
 
     // 2. Scale only the glyph/star triangles belonging to Ranged / Melee / Value
-    //    (x >= 252, y <= 56) so up to 6 stars fit cleanly beside the weapon at
+    //    (x >= 249, y <= 60) so up to 6 stars fit cleanly beside the weapon at
     //    matching card font size, leaving Card A/B and banner text untouched.
+    //    (Capital 'V' in "Value:" has a slight negative left bearing that can
+    //    reach ~251px, and EU translations/descenders can dip slightly past 56px.)
     if dims == (256 << 16 | 256)
         && fmt == TextureFormat::A4
         && (registers[REG_PRIMITIVE_CONFIG] >> 8 & 3) == 0
     {
         for tri in shaded.chunks_exact_mut(3) {
             let pts = [to_top_xy(&tri[0]), to_top_xy(&tri[1]), to_top_xy(&tri[2])];
-            if pts.iter().all(|&[x, y]| x >= 252.0 && y <= 56.0) {
+            if pts.iter().all(|&[x, y]| x >= 249.0 && y <= 60.0) {
                 for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
-                    let nx = 255.5 + (sx - 255.5) * 0.62;
+                    let nx = 257.0 + (sx - 255.5) * 0.62;
                     let ny = 12.0 + (sy - 5.0) * 0.62;
                     set_top_xy(v, nx, ny);
                 }
@@ -2837,7 +2858,7 @@ fn adjust_cauldron_bot(
 /// keeping every Chapter Card, laurel, and glyph at 1:1 unstretched aspect.
 pub const CHAPTER_BOT_KX: f32 = 0.450;
 
-fn needs_chapter_top_adjust(registers: &[u32]) -> bool {
+fn needs_chapter_top_adjust(registers: &[u32], chapter_palutena: bool) -> bool {
     if registers[REG_TEXTURE_CONFIG] & 1 == 0 {
         return false;
     }
@@ -2847,6 +2868,7 @@ fn needs_chapter_top_adjust(registers: &[u32]) -> bool {
     (dims == (256 << 16 | 256) && fmt == TextureFormat::A4)
         || (dims == (256 << 16 | 128) && fmt == TextureFormat::La4)
         || (dims == (32 << 16 | 32) && fmt == TextureFormat::La4)
+        || (chapter_palutena && dims == (128 << 16 | 128) && fmt == TextureFormat::Etc1A4)
 }
 
 fn adjust_chapter_top(
@@ -2868,6 +2890,29 @@ fn adjust_chapter_top(
         v.clip[0] = ((240.0 - ny) / 120.0 - 1.0) * w;
         v.clip[1] = ((400.0 - nx) / 200.0 - 1.0) * w;
     };
+
+    // On Palutena's Domain (`010.zrc`), omit the top-left `MenSselUp0006` corner arch
+    // (`128x128 Etc1A4`, wholly in the top-left quadrant) which otherwise collides with
+    // the 16:9 rainbow ribbon and `"Chapter XX"` laurel, while keeping the top-right
+    // autumn laurel sprig (`x > 250`) and bottom-right sweeping arch + Pit (`y > 100`).
+    if portraits.chapter_palutena
+        && dims == (128 << 16 | 128)
+        && fmt == TextureFormat::Etc1A4
+        && !shaded.is_empty()
+        && shaded.iter().all(|v| v.clip[3].is_finite() && v.clip[3] > 1e-4)
+    {
+        let (mut min_x, mut max_x, mut max_y) = (f32::MAX, f32::MIN, f32::MIN);
+        for v in &shaded {
+            let [sx, sy] = to_top_xy(v);
+            min_x = min_x.min(sx);
+            max_x = max_x.max(sx);
+            max_y = max_y.max(sy);
+        }
+        if min_x < 60.0 && max_x < 160.0 && max_y < 160.0 {
+            return None;
+        }
+        return Some(shaded);
+    }
 
     // Pull the Laurel Wreath (`32x32 La4`, 2 quads: wreath + drop-shadow) up and
     // inward around the live `"Chapter X"` / `"Chapter XX"` bounds so it hugs the
@@ -4590,9 +4635,48 @@ fn draw_weapon_bot<M: GpuMemory>(
     res
 }
 
+/// Gear Hub (`140.zrc` Palutena & `141.zrc` Viridi) draws Pit's winged rainbow
+/// silhouette (`MenEqipUp0005`, `256x256 Etc1`) multi-textured with texunit 1
+/// `MenEqipUp0006` (`32x8 Rgb565`), which is unique to `MenEquipUp0000` across
+/// all 65 KIU menu archives. Require a valid non-zero texunit 1 address and at
+/// least one TEV stage actively sourcing `TEX1` (`0x4`) so stale PICA200
+/// registers or Stereo 3D eye switches can never false-trigger Gear Hub.
+fn is_gear_hub_silhouette(registers: &[u32], dims: u32, fmt: TextureFormat) -> bool {
+    if dims != (256 << 16 | 256) || fmt != TextureFormat::Etc1 {
+        return false;
+    }
+    if registers[REG_TEXTURE_CONFIG] & (1 << 1) == 0 {
+        return false;
+    }
+    let base1 = TEXTURE_UNIT_BASES[1];
+    let dims1 = registers[base1 + 1] & 0x07FF_07FF;
+    let fmt1 = TextureFormat::from_raw(registers[base1 + 5]);
+    if dims1 != (32 << 16 | 8)
+        || fmt1 != TextureFormat::Rgb565
+        || loc_register(registers, base1 + 4) == 0
+    {
+        return false;
+    }
+    TEV_STAGES.iter().any(|&stage| {
+        let source = registers[stage];
+        let combiner = registers[stage + 2];
+        let color_op = combiner & 0xF;
+        let alpha_op = (combiner >> 16) & 0xF;
+        let op_inputs = |op: u32| match op {
+            0 => 1,
+            4 | 8 | 9 => 3,
+            _ => 2,
+        };
+        let color_reads = (0..op_inputs(color_op)).any(|i| ((source >> (i * 4)) & 0xF) == 0x4);
+        let alpha_reads = color_op != 7
+            && (0..op_inputs(alpha_op)).any(|i| ((source >> (16 + i * 4)) & 0xF) == 0x4);
+        color_reads || alpha_reads
+    })
+}
+
 /// tracks when the title screen's top-screen sky or bottom-screen logo pass is
 /// being drawn, as well as Fuse Weapons' A/B card headers.
-fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
+pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vertex_count: u32) {
     if portraits.in_battle {
         if portraits.battle_cleared {
             return;
@@ -4616,8 +4700,10 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
         portraits.cauldron_fade_buf = 0;
         portraits.cauldron_missed = 0;
         portraits.chapter_step = 0;
+        portraits.chapter_crest_count = 0;
         portraits.chapter_top_seen = false;
         portraits.chapter_active = false;
+        portraits.chapter_palutena = false;
         portraits.chapter_missed = 0;
         portraits.chapter_frame_title_right = 0.0;
         portraits.chapter_frame_num_bounds = (0.0, 0.0);
@@ -4630,6 +4716,10 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
         portraits.mode_missed = 0;
         portraits.solo_top_step = 0;
         portraits.solo_top_seen = false;
+        portraits.solo_top_latched = false;
+        portraits.solo_top_missed = 0;
+        portraits.solo_bot_seen = false;
+        portraits.solo_pending_active = false;
         portraits.solo_active = false;
         portraits.solo_missed = 0;
         portraits.file_top_step = 0;
@@ -4641,6 +4731,7 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
         portraits.file_missed = 0;
         portraits.weapon_step = 0;
         portraits.gear_step = 0;
+        portraits.last_top_color_addr = 0;
         portraits.power_step = 0;
         portraits.power_bot_etc1 = false;
         portraits.power_bot_latched = false;
@@ -4659,6 +4750,52 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
     if read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0
         && read_float24(registers, REG_VIEWPORT_HEIGHT) == 200.0
     {
+        // Reset intra-pass sequence matchers when the top color buffer changes
+        // (e.g. Stereo 3D left -> right eye) so the last draw of the left eye
+        // can never pair with the first draw of the right eye.
+        let top_color_addr = registers[REG_COLOR_BUFFER_ADDRESS];
+        if top_color_addr != 0
+            && portraits.last_top_color_addr != 0
+            && portraits.last_top_color_addr != top_color_addr
+        {
+            portraits.file_top_step = 0;
+            portraits.cauldron_mural_step = 0;
+            portraits.chapter_step = 0;
+            portraits.chapter_crest_count = 0;
+            portraits.mode_top_step = 0;
+            portraits.solo_top_step = 0;
+            portraits.weapon_step = 0;
+            portraits.gear_step = 0;
+            portraits.power_step = 0;
+        }
+        if top_color_addr != 0 {
+            portraits.last_top_color_addr = top_color_addr;
+        }
+
+        // Promote Frame-0 confirmed Solo Hub right at draw 0 of Frame 1's top pass so
+        // Frame 0 stays clean `LargeTop` (zero un-adjusted-top vs warped-bottom collision)
+        // and Frame 1 runs both `adjust_solo_top` and `draw_solo_bot` cleanly from draw 0.
+        if std::mem::take(&mut portraits.solo_pending_active) && portraits.solo_top_latched {
+            portraits.solo_active = true;
+            portraits.solo_missed = 0;
+            portraits.fuse_active = false;
+            portraits.fuse_reveal = false;
+            portraits.cauldron_active = false;
+            portraits.cauldron_hud_active = false;
+            portraits.chapter_active = false;
+            portraits.chapter_palutena = false;
+            portraits.mode_active = false;
+            portraits.mode_top_latched = false;
+            portraits.file_active = false;
+            portraits.file_modal_active = false;
+            portraits.weapon_active = false;
+            portraits.weapon_sub = 0;
+            portraits.weapon_modal_top = false;
+            portraits.power_set_overlay = false;
+            portraits.power_set_two_cols = false;
+            portraits.frontend_menu_seen = true;
+        }
+
         portraits.title_bottom_drawing = false;
         portraits.title_bottom_counted = false;
         if !portraits.fuse_active && registers[REG_TEXTURE_CONFIG] & 1 != 0 {
@@ -4696,9 +4833,15 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                 portraits.cauldron_active = false;
                 portraits.cauldron_hud_active = false;
                 portraits.chapter_active = false;
+                portraits.chapter_palutena = false;
                 portraits.mode_active = false;
                 portraits.mode_top_latched = false;
                 portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
                 portraits.weapon_active = false;
                 portraits.weapon_modal_top = false;
                 portraits.power_set_overlay = false;
@@ -4732,9 +4875,15 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                 portraits.cauldron_hud_active = true;
                 portraits.cauldron_missed = 0;
                 portraits.chapter_active = false;
+                portraits.chapter_palutena = false;
                 portraits.mode_active = false;
                 portraits.mode_top_latched = false;
                 portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
                 portraits.file_active = false;
                 portraits.weapon_active = false;
                 portraits.weapon_modal_top = false;
@@ -4746,16 +4895,20 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
 
             if dims == (512 << 16 | 256) && fmt == TextureFormat::Etc1 {
                 portraits.chapter_step = 1;
+                portraits.chapter_crest_count = 0;
                 portraits.cauldron_active = false;
                 portraits.cauldron_hud_active = false;
-            } else if portraits.chapter_step == 1
+            } else if matches!(portraits.chapter_step, 1 | 2)
                 && dims == (128 << 16 | 128)
                 && fmt == TextureFormat::Etc1A4
             {
                 // Do NOT activate `chapter_active` yet: Arms Altar's Redeem Hearts
                 // preview also draws `512x256 Etc1` followed by a `128x128 Etc1A4`
                 // weapon texture. Wait for Chapter Select's `256x64 Etc1` stage banner.
+                // Viridi's Domain (`011.zrc`) draws 1 `128x128 Etc1A4` rose crest;
+                // Palutena's Domain (`010.zrc`) draws 3 `128x128 Etc1A4` gold ornament meshes.
                 portraits.chapter_step = 2;
+                portraits.chapter_crest_count = portraits.chapter_crest_count.saturating_add(1);
             } else if portraits.chapter_step == 2
                 && dims == (32 << 16 | 32)
                 && fmt == TextureFormat::La4
@@ -4768,16 +4921,23 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                 portraits.chapter_step = 3;
                 portraits.chapter_top_seen = true;
                 portraits.chapter_active = true;
+                portraits.chapter_palutena = portraits.chapter_crest_count >= 2;
                 portraits.chapter_missed = 0;
                 portraits.cauldron_active = false;
                 portraits.cauldron_hud_active = false;
                 portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
                 portraits.weapon_active = false;
                 portraits.mode_active = false;
                 portraits.mode_top_latched = false;
                 portraits.file_active = false;
             } else {
                 portraits.chapter_step = 0;
+                portraits.chapter_crest_count = 0;
             }
 
             // Mode Select's top screen draws:
@@ -4818,7 +4978,13 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                     portraits.cauldron_active = false;
                     portraits.cauldron_hud_active = false;
                     portraits.chapter_active = false;
+                    portraits.chapter_palutena = false;
                     portraits.solo_active = false;
+                    portraits.solo_pending_active = false;
+                    portraits.solo_bot_seen = false;
+                    portraits.solo_top_latched = false;
+                    portraits.solo_top_missed = 0;
+                    portraits.solo_missed = 0;
                     portraits.file_active = false;
                     portraits.weapon_active = false;
                     portraits.weapon_modal_top = false;
@@ -4828,13 +4994,15 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                 portraits.mode_top_step = 0;
             }
 
-            // Solo Hub's top screen (both Palutena's Temple and Viridi's Sanctuary) draws:
+            // Solo Hub's top screen (both Palutena's Temple `030.zrc` and Viridi's Sanctuary `031.zrc`) draws:
             //   - Viridi's Sanctuary: `16x32 Rgb565` -> `64x64 Rgba4` (bottom vignette)
             //     -> `128x128 L4` (lower-right black swirl) -> `64x64 Rgba4` (Total Hearts pouch)
             //   - Palutena's Temple: `64x64 Rgba4` (bottom vignette) -> `64x64 Rgba4` (Total Hearts pouch)
-            // Matching the 2D HUD pair (`64x64 Rgba4 -> [128x128 L4] -> 64x64 Rgba4`) handles
-            // both domains independently of 3D room meshes and camera frustum culling, while
-            // keeping the Viridi `16x32 Rgb565` fast path so its swirl is hidden on frame 1.
+            // Arm `solo_top_seen` + `solo_top_latched` here and require bottom-screen confirmation
+            // (`MenSgHomeBt0000` 6-vertex `256x256 Etc1` floor quad) before promoting `solo_active`
+            // on the next top pass, so Convert to Hearts (`370/371`) and Options -> Button Controls
+            // (`200`) never false-trigger `SoloHub` and Frame 0 never mixes un-adjusted top with
+            // warped bottom.
             if dims == (16 << 16 | 32) && fmt == TextureFormat::Rgb565 {
                 portraits.solo_top_step = 1;
                 portraits.cauldron_active = false;
@@ -4850,34 +5018,16 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
             {
                 portraits.solo_top_step = 3;
                 portraits.solo_top_seen = true;
-                portraits.solo_active = true;
-                portraits.solo_missed = 0;
-                portraits.cauldron_active = false;
-                portraits.cauldron_hud_active = false;
-                portraits.chapter_active = false;
-                portraits.mode_active = false;
-                portraits.mode_top_latched = false;
-                portraits.file_active = false;
-                portraits.weapon_active = false;
-                portraits.weapon_modal_top = false;
-                portraits.frontend_menu_seen = true;
+                portraits.solo_top_latched = true;
+                portraits.solo_top_missed = 0;
             } else if matches!(portraits.solo_top_step, 2 | 4 | 5)
                 && dims == (64 << 16 | 64)
                 && fmt == TextureFormat::Rgba4
             {
                 portraits.solo_top_step = 3;
                 portraits.solo_top_seen = true;
-                portraits.solo_active = true;
-                portraits.solo_missed = 0;
-                portraits.cauldron_active = false;
-                portraits.cauldron_hud_active = false;
-                portraits.chapter_active = false;
-                portraits.mode_active = false;
-                portraits.mode_top_latched = false;
-                portraits.file_active = false;
-                portraits.weapon_active = false;
-                portraits.weapon_modal_top = false;
-                portraits.frontend_menu_seen = true;
+                portraits.solo_top_latched = true;
+                portraits.solo_top_missed = 0;
             } else if portraits.solo_top_step == 4
                 && dims == (128 << 16 | 128)
                 && fmt == TextureFormat::L4
@@ -4911,9 +5061,15 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                 portraits.cauldron_active = false;
                 portraits.cauldron_hud_active = false;
                 portraits.chapter_active = false;
+                portraits.chapter_palutena = false;
                 portraits.mode_active = false;
                 portraits.mode_top_latched = false;
                 portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
                 portraits.file_active = false;
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
@@ -4931,9 +5087,15 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                 portraits.cauldron_active = false;
                 portraits.cauldron_hud_active = false;
                 portraits.chapter_active = false;
+                portraits.chapter_palutena = false;
                 portraits.mode_active = false;
                 portraits.mode_top_latched = false;
                 portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
                 portraits.file_active = false;
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
@@ -4942,12 +5104,17 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                 portraits.weapon_step = 0;
             }
 
-            // Gear Hub (`256x256 L4` -> `256x256 Etc1` Pit rainbow silhouette):
+            // Gear Hub (`141.zrc` Viridi: `256x256 L4` -> `256x256 Etc1` + tex1 `32x8 Rgb565`;
+            // `140.zrc` Palutena: `8x16 L4` -> `128x256 L4` -> `256x256 Etc1` + tex1 `32x8 Rgb565`
+            // Pit rainbow silhouette). Requiring BOTH `gear_step` (`1` or `3`) AND
+            // `is_gear_hub_silhouette` (tex1 `32x8 Rgb565` with non-zero address + TEV sourcing
+            // `TEX1`) prevents Vault, Options (2D & Stereo 3D), and Help from false-triggering.
             if dims == (256 << 16 | 256) && fmt == TextureFormat::L4 {
                 portraits.gear_step = 1;
-            } else if portraits.gear_step == 1
-                && dims == (256 << 16 | 256)
-                && fmt == TextureFormat::Etc1
+            } else if dims == (128 << 16 | 256) && fmt == TextureFormat::L4 {
+                portraits.gear_step = 3;
+            } else if matches!(portraits.gear_step, 1 | 3)
+                && is_gear_hub_silhouette(registers, dims, fmt)
             {
                 portraits.gear_step = 2;
                 portraits.power_bot_latched = true;
@@ -4959,9 +5126,15 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                 portraits.cauldron_active = false;
                 portraits.cauldron_hud_active = false;
                 portraits.chapter_active = false;
+                portraits.chapter_palutena = false;
                 portraits.mode_active = false;
                 portraits.mode_top_latched = false;
                 portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
                 portraits.file_active = false;
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
@@ -4991,9 +5164,15 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                     portraits.cauldron_active = false;
                     portraits.cauldron_hud_active = false;
                     portraits.chapter_active = false;
+                    portraits.chapter_palutena = false;
                     portraits.mode_active = false;
                     portraits.mode_top_latched = false;
                     portraits.solo_active = false;
+                    portraits.solo_pending_active = false;
+                    portraits.solo_bot_seen = false;
+                    portraits.solo_top_latched = false;
+                    portraits.solo_top_missed = 0;
+                    portraits.solo_missed = 0;
                     portraits.file_active = false;
                     portraits.frontend_menu_seen = true;
                 }
@@ -5003,6 +5182,7 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
         } else {
             portraits.cauldron_mural_step = 0;
             portraits.chapter_step = 0;
+            portraits.chapter_crest_count = 0;
             portraits.mode_top_step = 0;
             portraits.solo_top_step = 0;
             portraits.weapon_step = 0;
@@ -5020,6 +5200,11 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
             portraits.mode_active = false;
             portraits.mode_top_latched = false;
             portraits.solo_active = false;
+            portraits.solo_pending_active = false;
+            portraits.solo_bot_seen = false;
+            portraits.solo_top_latched = false;
+            portraits.solo_top_missed = 0;
+            portraits.solo_missed = 0;
             portraits.file_active = false;
             portraits.top = Some([
                 registers[REG_COLOR_BUFFER_ADDRESS],
@@ -5033,6 +5218,12 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                     portraits.fuse_first_header = addr;
                 } else if portraits.fuse_first_header != addr {
                     portraits.fuse_frame_seen = true;
+                    portraits.solo_active = false;
+                    portraits.solo_pending_active = false;
+                    portraits.solo_bot_seen = false;
+                    portraits.solo_top_latched = false;
+                    portraits.solo_top_missed = 0;
+                    portraits.solo_missed = 0;
                     if !portraits.fuse_reveal {
                         portraits.fuse_active = true;
                         portraits.fuse_missed = 0;
@@ -5076,8 +5267,56 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
             portraits.mode_active = true;
             portraits.mode_missed = 0;
             portraits.solo_active = false;
+            portraits.solo_pending_active = false;
+            portraits.solo_bot_seen = false;
+            portraits.solo_top_latched = false;
+            portraits.solo_top_missed = 0;
+            portraits.solo_missed = 0;
             portraits.power_bot_etc1 = false;
             portraits.power_bot_latched = false;
+        }
+        // Solo Hub bottom confirmation (`MenSgHomeBt0000` 6-vertex `256x256 Etc1` floor quad in
+        // both Palutena `030.zrc` and Viridi `031.zrc`), gated strictly against current-frame
+        // conflicting menus and requiring an active/recent `solo_top` latch (never `solo_active`
+        // alone, so Arms Altar & Idol Toss exit cleanly once `solo_top` disappears).
+        let solo_top_ready = portraits.solo_top_seen
+            || (portraits.solo_top_latched && (portraits.solo_active || portraits.solo_top_missed == 0));
+        if !portraits.in_battle
+            && !portraits.fuse_frame_seen
+            && !portraits.cauldron_top_seen
+            && !portraits.chapter_top_seen
+            && !portraits.file_top_seen
+            && portraits.weapon_sub_seen == 0
+            && !portraits.mode_top_seen
+            && !portraits.mode_bot_seen
+            && !portraits.title_sky_active
+            && solo_top_ready
+            && vertex_count == 6
+            && dims == (256 << 16 | 256)
+            && fmt == TextureFormat::Etc1
+            && !is_portrait(registers)
+        {
+            portraits.solo_bot_seen = true;
+            portraits.solo_missed = 0;
+            portraits.fuse_active = false;
+            portraits.fuse_reveal = false;
+            portraits.cauldron_active = false;
+            portraits.cauldron_hud_active = false;
+            portraits.chapter_active = false;
+            portraits.chapter_palutena = false;
+            portraits.mode_active = false;
+            portraits.mode_top_latched = false;
+            portraits.file_active = false;
+            portraits.file_modal_active = false;
+            portraits.weapon_active = false;
+            portraits.weapon_sub = 0;
+            portraits.weapon_modal_top = false;
+            portraits.power_set_overlay = false;
+            portraits.power_set_two_cols = false;
+            portraits.frontend_menu_seen = true;
+            if !portraits.solo_active {
+                portraits.solo_pending_active = true;
+            }
         }
         if !portraits.in_battle && !portraits.mode_active {
             if dims == (64 << 16 | 64) && fmt == TextureFormat::Etc1 {
@@ -6222,6 +6461,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         }
     }
     resources.portraits.chapter_step = 0;
+    resources.portraits.chapter_crest_count = 0;
     let chapter_top = std::mem::take(&mut resources.portraits.chapter_top_seen);
     let frame_title_r = std::mem::take(&mut resources.portraits.chapter_frame_title_right);
     if frame_title_r > 0.0 {
@@ -6237,6 +6477,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.title_sky_active
     {
         resources.portraits.chapter_active = false;
+        resources.portraits.chapter_palutena = false;
         resources.portraits.chapter_missed = 0;
     } else if chapter_top {
         resources.portraits.chapter_active = true;
@@ -6245,6 +6486,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         resources.portraits.chapter_missed = resources.portraits.chapter_missed.saturating_add(1);
         if resources.portraits.chapter_missed > 2 {
             resources.portraits.chapter_active = false;
+            resources.portraits.chapter_palutena = false;
         }
     }
     resources.portraits.mode_top_step = 0;
@@ -6252,9 +6494,12 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     resources.portraits.file_top_step = 0;
     resources.portraits.weapon_step = 0;
     resources.portraits.gear_step = 0;
+    resources.portraits.last_top_color_addr = 0;
+    resources.portraits.power_step = 0;
     let mode_top = std::mem::take(&mut resources.portraits.mode_top_seen);
     let mode_bot = std::mem::take(&mut resources.portraits.mode_bot_seen);
     let solo_top = std::mem::take(&mut resources.portraits.solo_top_seen);
+    let solo_bot = std::mem::take(&mut resources.portraits.solo_bot_seen);
     let file_top = std::mem::take(&mut resources.portraits.file_top_seen);
     let weapon_sub_seen = std::mem::take(&mut resources.portraits.weapon_sub_seen);
     if mode_top {
@@ -6266,7 +6511,9 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.cauldron_active
         || resources.portraits.chapter_active
         || resources.portraits.title_sky_active
-        || solo_top
+        || (solo_bot && !mode_top)
+        || resources.portraits.solo_pending_active
+        || (solo_top && resources.portraits.solo_active)
         || file_top
     {
         resources.portraits.mode_active = false;
@@ -6296,23 +6543,56 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         }
     }
 
-    if resources.portraits.in_battle
-        || resources.portraits.fuse_active
-        || resources.portraits.cauldron_active
-        || resources.portraits.chapter_active
-        || resources.portraits.title_sky_active
-        || resources.portraits.mode_active
+    // Only clear `solo_top_latched` / `solo_active` for menus actually seen on this transfer
+    // (never for stale `mode_active` / `chapter_active` / `weapon_active` hysteresis from the
+    // previous screen), and track `solo_top` expiry independently of `solo_bot` so sub-menus
+    // sharing a `256x256 Etc1` bottom floor (Arms Altar / Idol Toss) exit `SoloHub` cleanly.
+    let solo_conflict = resources.portraits.in_battle
+        || fuse_headers
+        || cauldron_top
+        || chapter_top
         || file_top
-    {
+        || mode_top
+        || (mode_bot && !solo_top)
+        || weapon_sub_seen != 0
+        || resources.portraits.title_sky_seen
+        || resources.portraits.title_sky_active;
+    if solo_conflict {
         resources.portraits.solo_active = false;
+        resources.portraits.solo_pending_active = false;
+        resources.portraits.solo_top_latched = false;
+        resources.portraits.solo_top_missed = 0;
         resources.portraits.solo_missed = 0;
-    } else if solo_top {
-        resources.portraits.solo_active = true;
-        resources.portraits.solo_missed = 0;
-    } else if resources.portraits.solo_active {
-        resources.portraits.solo_missed = resources.portraits.solo_missed.saturating_add(1);
-        if resources.portraits.solo_missed > 2 {
+    } else {
+        if solo_top {
+            resources.portraits.solo_top_latched = true;
+            resources.portraits.solo_top_missed = 0;
+        } else if resources.portraits.solo_top_latched {
+            resources.portraits.solo_top_missed =
+                resources.portraits.solo_top_missed.saturating_add(1);
+            if resources.portraits.solo_top_missed > 2 {
+                resources.portraits.solo_top_latched = false;
+                resources.portraits.solo_top_missed = 0;
+                resources.portraits.solo_active = false;
+                resources.portraits.solo_pending_active = false;
+                resources.portraits.solo_missed = 0;
+            }
+        }
+
+        if !resources.portraits.solo_top_latched {
             resources.portraits.solo_active = false;
+            resources.portraits.solo_pending_active = false;
+            resources.portraits.solo_missed = 0;
+        } else if solo_bot {
+            resources.portraits.solo_missed = 0;
+        } else if resources.portraits.solo_active || resources.portraits.solo_pending_active {
+            resources.portraits.solo_missed =
+                resources.portraits.solo_missed.saturating_add(1);
+            if resources.portraits.solo_missed > 2 {
+                resources.portraits.solo_active = false;
+                resources.portraits.solo_pending_active = false;
+                resources.portraits.solo_missed = 0;
+            }
         }
     }
 
@@ -6323,6 +6603,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.title_sky_active
         || resources.portraits.mode_active
         || resources.portraits.solo_active
+        || resources.portraits.solo_pending_active
     {
         resources.portraits.file_active = false;
         resources.portraits.file_modal_active = false;
@@ -6349,6 +6630,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.title_sky_active
         || resources.portraits.mode_active
         || resources.portraits.solo_active
+        || resources.portraits.solo_pending_active
         || resources.portraits.file_active
     {
         resources.portraits.weapon_active = false;
@@ -8448,7 +8730,7 @@ pub fn draw<M: GpuMemory>(
             }
         }
     }
-    note_title_draw(registers, &mut resources.portraits);
+    note_title_draw(registers, &mut resources.portraits, vertex_count);
     let on_title = is_on_title(&resources.portraits);
     let capturing_title = is_capturing_title(&resources.portraits);
     let title_ready = resources.portraits.title_sizzle_active
@@ -8740,7 +9022,7 @@ pub fn draw_immediate<M: GpuMemory>(
     resources: &mut Resources,
     vertices: &[[Vec4; 16]],
 ) -> u32 {
-    note_title_draw(registers, &mut resources.portraits);
+    note_title_draw(registers, &mut resources.portraits, vertices.len() as u32);
     let on_title = is_on_title(&resources.portraits);
     let capturing_title = is_capturing_title(&resources.portraits);
     let title_ready = resources.portraits.title_sizzle_active
@@ -8957,7 +9239,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
             }
             if resources.portraits.chapter_active
                 && !resources.portraits.menu_override
-                && needs_chapter_top_adjust(registers)
+                && needs_chapter_top_adjust(registers, resources.portraits.chapter_palutena)
             {
                 #[cfg(feature = "vulkan")]
                 if matches!(vertices, Vertices::Raw { .. }) {
@@ -9884,7 +10166,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
 
@@ -13833,15 +14115,8 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second), "second miss in TextureCache reuses TITLE_CACHE entry");
     }
 
-    fn top_tex_regs(width: u32, height: u32, fmt: TextureFormat) -> Vec<u32> {
-        let mut regs = vec![0u32; 0x300];
-        regs[REG_FRAMEBUFFER_DIMENSIONS] = 240 | (399 << 12);
-        regs[REG_VIEWPORT_WIDTH] = float24(120.0);
-        regs[REG_VIEWPORT_HEIGHT] = float24(200.0);
-        regs[REG_TEXTURE_CONFIG] = 1;
-        let base = TEXTURE_UNIT_BASES[0];
-        regs[base + 1] = (width << 16) | height;
-        regs[base + 13] = match fmt {
+    fn raw_tex_fmt(fmt: TextureFormat) -> u32 {
+        match fmt {
             TextureFormat::Rgb565 => 3,
             TextureFormat::Rgba4 => 4,
             TextureFormat::La4 => 9,
@@ -13849,8 +14124,72 @@ mod tests {
             TextureFormat::Etc1 => 12,
             TextureFormat::Etc1A4 => 13,
             _ => unreachable!("unused test format {fmt:?}"),
-        };
+        }
+    }
+
+    pub(crate) fn top_tex_regs(width: u32, height: u32, fmt: TextureFormat) -> Vec<u32> {
+        let mut regs = vec![0u32; 0x300];
+        regs[REG_FRAMEBUFFER_DIMENSIONS] = 240 | (399 << 12);
+        regs[REG_VIEWPORT_WIDTH] = float24(120.0);
+        regs[REG_VIEWPORT_HEIGHT] = float24(200.0);
+        regs[REG_TEXTURE_CONFIG] = 1;
+        let base = TEXTURE_UNIT_BASES[0];
+        regs[base + 1] = (width << 16) | height;
+        regs[base + 13] = raw_tex_fmt(fmt);
         regs
+    }
+
+    fn top_tex01_regs(
+        w0: u32,
+        h0: u32,
+        fmt0: TextureFormat,
+        w1: u32,
+        h1: u32,
+        fmt1: TextureFormat,
+    ) -> Vec<u32> {
+        let mut regs = top_tex_regs(w0, h0, fmt0);
+        regs[REG_TEXTURE_CONFIG] |= 1 << 1;
+        let base1 = TEXTURE_UNIT_BASES[1];
+        regs[base1 + 1] = (w1 << 16) | h1;
+        regs[base1 + 4] = 0x1810_0000 >> 3;
+        regs[base1 + 5] = raw_tex_fmt(fmt1);
+        // TEV stage 0: RGB = Modulate(TEX0, TEX1), Alpha = Replace(TEX0)
+        regs[TEV_STAGES[0]] = 0x0003_0043;
+        regs[TEV_STAGES[0] + 2] = 0x0000_0001;
+        regs
+    }
+
+    pub(crate) fn bot_tex_regs(width: u32, height: u32, fmt: TextureFormat) -> Vec<u32> {
+        let mut regs = vec![0u32; 0x300];
+        regs[REG_FRAMEBUFFER_DIMENSIONS] = 240 | (319 << 12);
+        regs[REG_VIEWPORT_WIDTH] = float24(120.0);
+        regs[REG_VIEWPORT_HEIGHT] = float24(160.0);
+        regs[REG_TEXTURE_CONFIG] = 1;
+        let base = TEXTURE_UNIT_BASES[0];
+        regs[base + 1] = (width << 16) | height;
+        regs[base + 13] = raw_tex_fmt(fmt);
+        regs
+    }
+
+    fn top_quad_vertices(left: f32, upper: f32, right: f32, lower: f32) -> Vec<Vertex> {
+        let make = |sx: f32, sy: f32| {
+            let mut v = Vertex::default();
+            v.clip = [
+                (240.0 - sy) / 120.0 - 1.0,
+                (400.0 - sx) / 200.0 - 1.0,
+                0.5,
+                1.0,
+            ];
+            v
+        };
+        vec![
+            make(left, upper),
+            make(right, upper),
+            make(right, lower),
+            make(left, upper),
+            make(right, lower),
+            make(left, lower),
+        ]
     }
 
     #[test]
@@ -13865,13 +14204,13 @@ mod tests {
         ];
         for &(name, silhouettes) in cases {
             let mut portraits = Portraits::default();
-            note_title_draw(&top_tex_regs(256, 32, TextureFormat::Etc1), &mut portraits);
+            note_title_draw(&top_tex_regs(256, 32, TextureFormat::Etc1), &mut portraits, 6);
             for &(w, h, fmt) in silhouettes {
-                note_title_draw(&top_tex_regs(w, h, fmt), &mut portraits);
+                note_title_draw(&top_tex_regs(w, h, fmt), &mut portraits, 6);
             }
-            note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut portraits);
-            note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut portraits);
-            note_title_draw(&top_tex_regs(32, 8, TextureFormat::Rgb565), &mut portraits);
+            note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut portraits, 6);
+            note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut portraits, 6);
+            note_title_draw(&top_tex_regs(32, 8, TextureFormat::Rgb565), &mut portraits, 6);
             assert!(
                 portraits.mode_active && portraits.mode_top_seen && portraits.mode_top_latched,
                 "Mode Select should activate immediately when hovering {name}"
@@ -13880,62 +14219,506 @@ mod tests {
     }
 
     #[test]
-    fn solo_hub_detects_both_viridi_and_palutena_domains() {
-        // Viridi's Sanctuary: `16x32 Rgb565 -> 64x64 Rgba4 -> 128x128 L4`
-        let mut viridi = Portraits::default();
-        note_title_draw(&top_tex_regs(16, 32, TextureFormat::Rgb565), &mut viridi);
-        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut viridi);
-        note_title_draw(&top_tex_regs(128, 128, TextureFormat::L4), &mut viridi);
-        assert!(viridi.solo_active && viridi.solo_top_seen, "Viridi Solo Hub detected");
+    fn solo_hub_detects_both_viridi_and_palutena_domains_with_bottom_confirmation() {
+        let mut memory = ConsoleMemory::default();
+        let bot_floor = bot_tex_regs(256, 256, TextureFormat::Etc1);
 
-        // Palutena's Temple: `16x16 Etc1 -> 64x64 Rgba4 (vignette) -> 64x64 Rgba4 (hearts pouch)`
-        let mut palutena = Portraits::default();
-        note_title_draw(&top_tex_regs(16, 16, TextureFormat::Etc1), &mut palutena);
-        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut palutena);
-        assert!(!palutena.solo_active, "single 64x64 Rgba4 must not trigger Solo Hub");
-        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut palutena);
-        assert!(palutena.solo_active && palutena.solo_top_seen, "Palutena Solo Hub detected");
+        // Viridi's Sanctuary (`031.zrc`): `16x32 Rgb565 -> 64x64 Rgba4 -> 128x128 L4` + bottom floor
+        let mut viridi = Resources::default();
+        note_title_draw(&top_tex_regs(16, 32, TextureFormat::Rgb565), &mut viridi.portraits, 6);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut viridi.portraits, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::L4), &mut viridi.portraits, 12);
+        assert!(viridi.portraits.solo_top_seen && viridi.portraits.solo_top_latched);
+        assert!(!viridi.portraits.solo_active, "must wait for bottom-screen floor confirmation");
+        note_title_draw(&bot_floor, &mut viridi.portraits, 6);
+        assert!(
+            !viridi.portraits.solo_active && viridi.portraits.solo_pending_active && viridi.portraits.solo_bot_seen,
+            "Frame 0 stays unwarped LargeTop and queues promotion for Frame 1"
+        );
+        flush_portraits(&mut memory, &mut viridi);
+        assert!(!viridi.portraits.solo_active && viridi.portraits.solo_pending_active);
+        // Frame 1 TOP draw 0 promotes `solo_active` before rasterization
+        note_title_draw(&top_tex_regs(16, 32, TextureFormat::Rgb565), &mut viridi.portraits, 6);
+        assert!(viridi.portraits.solo_active, "Viridi Solo Hub promotes cleanly at Frame 1 TOP draw 0");
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut viridi.portraits, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::L4), &mut viridi.portraits, 12);
+        note_title_draw(&bot_floor, &mut viridi.portraits, 6);
+        flush_portraits(&mut memory, &mut viridi);
+        assert!(viridi.portraits.solo_active, "Viridi Solo Hub persists across flush");
 
-        // Viridi fallback if `16x32 Rgb565` is frustum-culled: `64x64 Rgba4 -> 128x128 L4 -> 64x64 Rgba4`
-        let mut viridi_culled = Portraits::default();
-        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut viridi_culled);
-        note_title_draw(&top_tex_regs(128, 128, TextureFormat::L4), &mut viridi_culled);
-        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut viridi_culled);
-        assert!(viridi_culled.solo_active && viridi_culled.solo_top_seen, "Viridi fallback detected");
+        // Palutena's Temple (`030.zrc`): `16x16 Etc1 -> 64x64 Rgba4 (vignette) -> 64x64 Rgba4 (hearts pouch)` + bottom floor
+        let mut palutena = Resources::default();
+        note_title_draw(&top_tex_regs(16, 16, TextureFormat::Etc1), &mut palutena.portraits, 6);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut palutena.portraits, 6);
+        assert!(!palutena.portraits.solo_top_latched, "single 64x64 Rgba4 must not arm Solo Hub");
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut palutena.portraits, 6);
+        assert!(palutena.portraits.solo_top_seen && palutena.portraits.solo_top_latched);
+        assert!(!palutena.portraits.solo_active, "must not activate before bottom floor confirmation");
+        note_title_draw(&bot_floor, &mut palutena.portraits, 6);
+        assert!(!palutena.portraits.solo_active && palutena.portraits.solo_pending_active);
+        flush_portraits(&mut memory, &mut palutena);
+        note_title_draw(&top_tex_regs(16, 16, TextureFormat::Etc1), &mut palutena.portraits, 6);
+        assert!(palutena.portraits.solo_active, "Palutena Solo Hub promotes cleanly at Frame 1 TOP draw 0");
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut palutena.portraits, 6);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut palutena.portraits, 6);
+        note_title_draw(&bot_floor, &mut palutena.portraits, 6);
+        flush_portraits(&mut memory, &mut palutena);
+        assert!(palutena.portraits.solo_active, "Palutena Solo Hub persists across flush");
+
+        // Viridi fallback if `16x32 Rgb565` is frustum-culled: `64x64 Rgba4 -> 128x128 L4 -> 64x64 Rgba4` + bottom floor
+        let mut viridi_culled = Resources::default();
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut viridi_culled.portraits, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::L4), &mut viridi_culled.portraits, 12);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut viridi_culled.portraits, 6);
+        assert!(!viridi_culled.portraits.solo_active, "must wait for bottom floor");
+        note_title_draw(&bot_floor, &mut viridi_culled.portraits, 6);
+        flush_portraits(&mut memory, &mut viridi_culled);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut viridi_culled.portraits, 6);
+        assert!(viridi_culled.portraits.solo_active, "Viridi fallback confirmed on Frame 1");
+
+        // Dialogue portrait on bottom (`256x256 Etc1` with portrait TEV signature) must NOT confirm Solo Hub
+        let mut portrait_regs = bot_tex_regs(256, 256, TextureFormat::Etc1);
+        portrait_regs[REG_ALPHA_TEST] = 1;
+        portrait_regs[0x0CA] = 0x0002_0001;
+        portrait_regs[0x0D2] = 0x0009_0001;
+        let mut dialogue = Resources::default();
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut dialogue.portraits, 6);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut dialogue.portraits, 6);
+        note_title_draw(&portrait_regs, &mut dialogue.portraits, 6);
+        assert!(!dialogue.portraits.solo_active && !dialogue.portraits.solo_pending_active, "dialogue portrait must not confirm Solo Hub");
+
+        // Convert to Hearts (`370.zrc` / `371.zrc`): two `64x64 Rgba4` on top, NO `256x256 Etc1` on bottom
+        let mut convert = Resources::default();
+        for frame in 0..5 {
+            note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut convert.portraits, 6);
+            note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut convert.portraits, 6);
+            note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut convert.portraits, 6);
+            note_title_draw(&bot_tex_regs(128, 64, TextureFormat::Etc1A4), &mut convert.portraits, 6);
+            assert!(!convert.portraits.solo_active && !convert.portraits.solo_pending_active, "Convert to Hearts must never activate Solo Hub (frame {frame})");
+            flush_portraits(&mut memory, &mut convert);
+            assert!(!convert.portraits.solo_active && !convert.portraits.solo_pending_active, "Convert to Hearts stays LargeTop after flush (frame {frame})");
+        }
+
+        // Returning from Convert to Hearts -> Solo Hub activates cleanly on Frame 1
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut convert.portraits, 6);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut convert.portraits, 6);
+        note_title_draw(&bot_floor, &mut convert.portraits, 6);
+        flush_portraits(&mut memory, &mut convert);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut convert.portraits, 6);
+        assert!(convert.portraits.solo_active, "Solo Hub activates cleanly after leaving Convert to Hearts");
+
+        // Options -> Button Controls (`200.zrc`): `64x64 Rgba4` x2 + `128x256 L4 -> 256x256 Etc1` on top, `512x256 Etc1A4` on bottom
+        let mut options_btn = Resources::default();
+        for frame in 0..5 {
+            note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut options_btn.portraits, 6);
+            note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut options_btn.portraits, 6);
+            note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut options_btn.portraits, 6);
+            note_title_draw(&top_tex_regs(128, 256, TextureFormat::L4), &mut options_btn.portraits, 6);
+            note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut options_btn.portraits, 6);
+            note_title_draw(&bot_tex_regs(512, 256, TextureFormat::Etc1A4), &mut options_btn.portraits, 6);
+            assert!(!options_btn.portraits.solo_active && !options_btn.portraits.solo_pending_active, "Options Button Controls must never activate Solo Hub (frame {frame})");
+            assert!(!options_btn.portraits.weapon_active, "Options Button Controls must never activate Gear Hub (frame {frame})");
+            flush_portraits(&mut memory, &mut options_btn);
+            assert!(!options_btn.portraits.solo_active, "Options Button Controls stays LargeTop after flush (frame {frame})");
+        }
 
         // File Select must not false-trigger Solo Hub
         let mut file_select = Portraits::default();
         file_select.file_top_seen = true;
-        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut file_select);
-        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut file_select);
-        assert!(!file_select.solo_active, "File Select must not trigger Solo Hub");
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut file_select, 6);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut file_select, 6);
+        assert!(!file_select.solo_active && !file_select.solo_top_latched, "File Select must not arm Solo Hub");
     }
 
     #[test]
-    fn chapter_select_does_not_false_trigger_on_arms_altar_redeem_hearts() {
+    fn solo_hub_exits_cleanly_into_arms_altar_and_idol_toss() {
+        let mut memory = ConsoleMemory::default();
+        let bot_floor = bot_tex_regs(256, 256, TextureFormat::Etc1);
+        let mut res = Resources::default();
+
+        // Enter steady-state Palutena Solo Hub (Frame 0 -> Frame 1)
+        for _ in 0..2 {
+            note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut res.portraits, 6);
+            note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut res.portraits, 6);
+            note_title_draw(&bot_floor, &mut res.portraits, 6);
+            flush_portraits(&mut memory, &mut res);
+        }
+        assert!(res.portraits.solo_active && res.portraits.solo_top_latched);
+
+        // Transition to Arms Altar / Idol Toss: top stops drawing `solo_top`, while bottom
+        // keeps drawing a 6-vertex `256x256 Etc1` floor quad every frame!
+        for _ in 0..3 {
+            note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut res.portraits, 6);
+            note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut res.portraits, 36);
+            note_title_draw(&bot_floor, &mut res.portraits, 6);
+            flush_portraits(&mut memory, &mut res);
+        }
+        assert!(
+            !res.portraits.solo_active && !res.portraits.solo_top_latched && !res.portraits.solo_pending_active,
+            "Arms Altar / Idol Toss must cleanly clear solo_active once solo_top stops appearing"
+        );
+
+        // Subsequent frames on Arms Altar / Idol Toss must NEVER re-arm Solo Hub
+        for frame in 0..6 {
+            note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut res.portraits, 6);
+            note_title_draw(&bot_floor, &mut res.portraits, 6);
+            assert!(!res.portraits.solo_active && !res.portraits.solo_pending_active, "must stay out of SoloHub (frame {frame})");
+            flush_portraits(&mut memory, &mut res);
+            assert!(!res.portraits.solo_active && !res.portraits.solo_pending_active, "must stay out of SoloHub after flush (frame {frame})");
+        }
+    }
+
+    #[test]
+    fn solo_hub_transitions_cleanly_from_mode_chapter_and_gear_hub_with_zero_blank_frames() {
+        let mut memory = ConsoleMemory::default();
+        let bot_floor = bot_tex_regs(256, 256, TextureFormat::Etc1);
+        let pit_silhouette = top_tex01_regs(256, 256, TextureFormat::Etc1, 32, 8, TextureFormat::Rgb565);
+
+        // Test both Order 1 (TOP -> BOT -> flush) and Order 2 (TOP -> flush -> BOT)
+        for &top_flush_before_bot in &[false, true] {
+            for &prev in &["ModeSelect", "ChapterSelect", "GearHub"] {
+                let mut res = Resources::default();
+                match prev {
+                    "ModeSelect" => {
+                        note_title_draw(&top_tex_regs(256, 32, TextureFormat::Etc1), &mut res.portraits, 6);
+                        note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut res.portraits, 6);
+                        note_title_draw(&top_tex_regs(32, 8, TextureFormat::Rgb565), &mut res.portraits, 6);
+                        if top_flush_before_bot {
+                            flush_portraits(&mut memory, &mut res);
+                        }
+                        note_title_draw(&bot_tex_regs(256, 256, TextureFormat::Rgba4), &mut res.portraits, 6);
+                        if !top_flush_before_bot {
+                            flush_portraits(&mut memory, &mut res);
+                        }
+                        assert!(res.portraits.mode_active, "{prev} active before cut");
+                    }
+                    "ChapterSelect" => {
+                        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut res.portraits, 6);
+                        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut res.portraits, 6);
+                        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut res.portraits, 6);
+                        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut res.portraits, 6);
+                        note_title_draw(&top_tex_regs(256, 64, TextureFormat::Etc1), &mut res.portraits, 6);
+                        flush_portraits(&mut memory, &mut res);
+                        assert!(res.portraits.chapter_active && res.portraits.chapter_palutena, "{prev} active before cut");
+                    }
+                    "GearHub" => {
+                        note_title_draw(&top_tex_regs(128, 256, TextureFormat::L4), &mut res.portraits, 6);
+                        note_title_draw(&pit_silhouette, &mut res.portraits, 6);
+                        flush_portraits(&mut memory, &mut res);
+                        assert!(res.portraits.weapon_active && res.portraits.weapon_sub == 3, "{prev} active before cut");
+                    }
+                    _ => unreachable!(),
+                }
+
+                // Frame 0 of SoloHub (ZERO blank frames after `prev`!)
+                note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut res.portraits, 6);
+                note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut res.portraits, 6);
+                if top_flush_before_bot {
+                    flush_portraits(&mut memory, &mut res);
+                    assert!(
+                        res.portraits.solo_top_latched,
+                        "{prev} -> SoloHub (Order 2): stale hysteresis must not wipe solo_top_latched"
+                    );
+                }
+                note_title_draw(&bot_floor, &mut res.portraits, 6);
+                assert!(
+                    !res.portraits.solo_active && res.portraits.solo_pending_active,
+                    "{prev} -> SoloHub Frame 0 BOT must queue promotion without warping Frame 0 (order2={top_flush_before_bot})"
+                );
+                assert!(
+                    !res.portraits.mode_active
+                        && !res.portraits.chapter_active
+                        && !res.portraits.chapter_palutena
+                        && !res.portraits.weapon_active,
+                    "{prev} -> SoloHub Frame 0 BOT must immediately clear stale previous-menu flags (order2={top_flush_before_bot})"
+                );
+                if !top_flush_before_bot {
+                    flush_portraits(&mut memory, &mut res);
+                    assert!(!res.portraits.solo_active && res.portraits.solo_pending_active);
+                }
+
+                // Frame 1 of SoloHub: promotes cleanly at draw 0 with ZERO 2-3 frame stall!
+                note_title_draw(&top_tex_regs(16, 16, TextureFormat::Etc1), &mut res.portraits, 6);
+                assert!(
+                    res.portraits.solo_active && !res.portraits.solo_pending_active,
+                    "{prev} -> SoloHub must be active on Frame 1 draw 0 (order2={top_flush_before_bot})"
+                );
+                note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut res.portraits, 6);
+                note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut res.portraits, 6);
+                if top_flush_before_bot {
+                    flush_portraits(&mut memory, &mut res);
+                }
+                note_title_draw(&bot_floor, &mut res.portraits, 6);
+                if !top_flush_before_bot {
+                    flush_portraits(&mut memory, &mut res);
+                }
+                assert!(
+                    res.portraits.solo_active,
+                    "{prev} -> SoloHub stays active after Frame 1 flush (order2={top_flush_before_bot})"
+                );
+
+                // Reverse transition: SoloHub -> ModeSelect with ZERO blank frames!
+                // In Order 2 (`TOP -> flush -> BOT`), the last SoloHub frame ends on BOT, leaving
+                // `solo_bot_seen == true` right before Frame 0 of ModeSelect draws TOP and flushes.
+                note_title_draw(&top_tex_regs(256, 32, TextureFormat::Etc1), &mut res.portraits, 6);
+                note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut res.portraits, 6);
+                note_title_draw(&top_tex_regs(32, 8, TextureFormat::Rgb565), &mut res.portraits, 6);
+                assert!(
+                    res.portraits.mode_active && !res.portraits.solo_active && !res.portraits.solo_bot_seen,
+                    "SoloHub -> ModeSelect TOP must clear stale solo_bot_seen (order2={top_flush_before_bot})"
+                );
+                if top_flush_before_bot {
+                    flush_portraits(&mut memory, &mut res);
+                    assert!(
+                        res.portraits.mode_active && res.portraits.mode_top_latched && !res.portraits.solo_active,
+                        "SoloHub -> ModeSelect (Order 2): stale solo_bot_seen must not wipe ModeSelect on top flush"
+                    );
+                }
+                note_title_draw(&bot_tex_regs(256, 256, TextureFormat::Rgba4), &mut res.portraits, 6);
+                if !top_flush_before_bot {
+                    flush_portraits(&mut memory, &mut res);
+                }
+                assert!(
+                    res.portraits.mode_active && !res.portraits.solo_active,
+                    "SoloHub -> ModeSelect stays cleanly active with 0 blank frames (order2={top_flush_before_bot})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn solo_hub_frame_zero_entry_prevents_top_bottom_collision_and_promotes_on_frame_one() {
+        let mut memory = ConsoleMemory::default();
+        let bot_floor = bot_tex_regs(256, 256, TextureFormat::Etc1);
+        let mut res = Resources::default();
+
+        // Frame 0 TOP: unwarped (`solo_active == false`)
+        note_title_draw(&top_tex_regs(16, 32, TextureFormat::Rgb565), &mut res.portraits, 6);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut res.portraits, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::L4), &mut res.portraits, 12);
+        assert!(!res.portraits.solo_active);
+
+        // Frame 0 BOT: `MenSgHomeBt0000` confirms without flipping `solo_active` mid-frame
+        note_title_draw(&bot_floor, &mut res.portraits, 6);
+        assert!(!res.portraits.solo_active, "Frame 0 BOT must not warp mid-frame while Frame 0 TOP was un-adjusted");
+        assert!(res.portraits.solo_pending_active);
+
+        // End of Frame 0 transfer: still `solo_active == false` so Frame 0 presents as clean LargeTop
+        flush_portraits(&mut memory, &mut res);
+        assert!(!res.portraits.solo_active && res.portraits.solo_pending_active);
+
+        // Frame 1 TOP draw 0: promotes `solo_active = true` BEFORE draw 0 rasterizes
+        note_title_draw(&top_tex_regs(16, 32, TextureFormat::Rgb565), &mut res.portraits, 6);
+        assert!(res.portraits.solo_active && !res.portraits.solo_pending_active);
+    }
+
+    #[test]
+    fn solo_hub_bottom_confirmation_rejects_non_six_vertex_3d_meshes() {
+        let bot_etc1 = bot_tex_regs(256, 256, TextureFormat::Etc1);
+        for &vcount in &[0u32, 3, 4, 12, 36, 240] {
+            let mut portraits = Portraits::default();
+            note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut portraits, 6);
+            note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut portraits, 6);
+            assert!(portraits.solo_top_seen && portraits.solo_top_latched);
+            note_title_draw(&bot_etc1, &mut portraits, vcount);
+            assert!(
+                !portraits.solo_bot_seen && !portraits.solo_pending_active && !portraits.solo_active,
+                "3D/non-quad bottom draw (vertex_count={vcount}) must never confirm Solo Hub"
+            );
+        }
+    }
+
+    #[test]
+    fn chapter_select_detects_both_palutena_and_viridi_and_rejects_arms_altar() {
         // Arms Altar hovering Redeem Hearts draws `512x256 Etc1` (temple backdrop)
-        // followed by a `128x128 Etc1A4` 3D weapon texture, without Chapter Select's
+        // followed by 1..=3 `128x128 Etc1A4` 3D weapon textures, without Chapter Select's
         // `256x64 Etc1` stage banner.
         let mut altar = Portraits::default();
-        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut altar);
-        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut altar);
+        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut altar, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut altar, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut altar, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut altar, 6);
         assert!(!altar.chapter_active && !altar.chapter_top_seen, "Arms Altar Redeem Hearts must not trigger Chapter Select");
 
-        // Real Chapter Select (cleared chapter with optional `32x32 La4` laurel wreath):
-        let mut chap_cleared = Portraits::default();
-        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut chap_cleared);
-        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut chap_cleared);
-        note_title_draw(&top_tex_regs(32, 32, TextureFormat::La4), &mut chap_cleared);
-        assert!(!chap_cleared.chapter_active, "must wait for 256x64 Etc1 stage banner");
-        note_title_draw(&top_tex_regs(256, 64, TextureFormat::Etc1), &mut chap_cleared);
-        assert!(chap_cleared.chapter_active && chap_cleared.chapter_top_seen, "cleared Chapter Select detected");
+        // Viridi's Domain (`011.zrc`, cleared chapter: 1 crest + optional `32x32 La4` laurel + `256x64 Etc1` banner):
+        let mut viridi_cleared = Portraits::default();
+        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut viridi_cleared, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut viridi_cleared, 6);
+        note_title_draw(&top_tex_regs(32, 32, TextureFormat::La4), &mut viridi_cleared, 12);
+        assert!(!viridi_cleared.chapter_active, "must wait for 256x64 Etc1 stage banner");
+        note_title_draw(&top_tex_regs(256, 64, TextureFormat::Etc1), &mut viridi_cleared, 6);
+        assert!(viridi_cleared.chapter_active && viridi_cleared.chapter_top_seen, "Viridi cleared Chapter Select detected");
+        assert!(!viridi_cleared.chapter_palutena, "Viridi Chapter Select keeps rose-thorn vine framing");
 
-        // Real Chapter Select (uncleared chapter without laurel wreath):
-        let mut chap_uncleared = Portraits::default();
-        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut chap_uncleared);
-        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut chap_uncleared);
-        note_title_draw(&top_tex_regs(256, 64, TextureFormat::Etc1), &mut chap_uncleared);
-        assert!(chap_uncleared.chapter_active && chap_uncleared.chapter_top_seen, "uncleared Chapter Select detected");
+        // Viridi's Domain (`011.zrc`, uncleared chapter without laurel wreath):
+        let mut viridi_uncleared = Portraits::default();
+        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut viridi_uncleared, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut viridi_uncleared, 6);
+        note_title_draw(&top_tex_regs(256, 64, TextureFormat::Etc1), &mut viridi_uncleared, 6);
+        assert!(viridi_uncleared.chapter_active && viridi_uncleared.chapter_top_seen, "Viridi uncleared Chapter Select detected");
+        assert!(!viridi_uncleared.chapter_palutena);
+
+        // Palutena's Domain (`010.zrc`, cleared chapter: 3 `128x128 Etc1A4` ornament meshes + optional `32x32 La4` + `256x64 Etc1`):
+        let mut palutena_cleared = Portraits::default();
+        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut palutena_cleared, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut palutena_cleared, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut palutena_cleared, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut palutena_cleared, 6);
+        note_title_draw(&top_tex_regs(32, 32, TextureFormat::La4), &mut palutena_cleared, 12);
+        assert!(!palutena_cleared.chapter_active, "must wait for 256x64 Etc1 stage banner");
+        note_title_draw(&top_tex_regs(256, 64, TextureFormat::Etc1), &mut palutena_cleared, 6);
+        assert!(palutena_cleared.chapter_active && palutena_cleared.chapter_top_seen, "Palutena cleared Chapter Select detected");
+        assert!(palutena_cleared.chapter_palutena, "Palutena Chapter Select selects clean parchment + autumn sprig framing");
+
+        // Palutena's Domain (`010.zrc`, uncleared chapter without laurel wreath):
+        let mut palutena_uncleared = Portraits::default();
+        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut palutena_uncleared, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut palutena_uncleared, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut palutena_uncleared, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut palutena_uncleared, 6);
+        note_title_draw(&top_tex_regs(256, 64, TextureFormat::Etc1), &mut palutena_uncleared, 6);
+        assert!(palutena_uncleared.chapter_active && palutena_uncleared.chapter_top_seen, "Palutena uncleared Chapter Select detected");
+        assert!(palutena_uncleared.chapter_palutena);
+    }
+
+    #[test]
+    fn palutena_chapter_select_omits_top_left_corner_arch_and_keeps_right_ornaments() {
+        let ornament_regs = top_tex_regs(128, 128, TextureFormat::Etc1A4);
+        assert!(needs_chapter_top_adjust(&ornament_regs, true), "Palutena inspects 128x128 Etc1A4 ornaments");
+        assert!(!needs_chapter_top_adjust(&ornament_regs, false), "Viridi skips 128x128 Etc1A4 CPU adjustment");
+
+        let mut palutena = Portraits::default();
+        palutena.chapter_active = true;
+        palutena.chapter_palutena = true;
+
+        // Top-left corner arch (`0..44, 0..59` or full `0..128, 0..128` quad): omitted!
+        assert!(
+            adjust_chapter_top(&ornament_regs, top_quad_vertices(0.0, 0.0, 44.0, 59.0), &mut palutena).is_none(),
+            "Palutena top-left corner arch must be suppressed"
+        );
+        assert!(
+            adjust_chapter_top(&ornament_regs, top_quad_vertices(-4.0, -4.0, 124.0, 124.0), &mut palutena).is_none(),
+            "Palutena 128x128 top-left arch quad must be suppressed"
+        );
+
+        // Top-right autumn laurel sprig (`315..400, 0..140`): preserved!
+        assert!(
+            adjust_chapter_top(&ornament_regs, top_quad_vertices(315.0, 0.0, 400.0, 140.0), &mut palutena).is_some(),
+            "Palutena top-right autumn laurel sprig must be preserved"
+        );
+
+        // Bottom-right sweeping arch + Pit (`325..400, 135..240`): preserved!
+        assert!(
+            adjust_chapter_top(&ornament_regs, top_quad_vertices(325.0, 135.0, 400.0, 240.0), &mut palutena).is_some(),
+            "Palutena bottom-right sweeping arch + Pit must be preserved"
+        );
+
+        // Viridi (`chapter_palutena == false`): never suppresses `128x128 Etc1A4`
+        let mut viridi = Portraits::default();
+        viridi.chapter_active = true;
+        viridi.chapter_palutena = false;
+        assert!(
+            adjust_chapter_top(&ornament_regs, top_quad_vertices(0.0, 0.0, 44.0, 59.0), &mut viridi).is_some(),
+            "Viridi must never suppress 128x128 Etc1A4 draws"
+        );
+    }
+
+    #[test]
+    fn gear_hub_and_power_configurator_detect_both_palutena_and_viridi_domains() {
+        let pit_silhouette = top_tex01_regs(256, 256, TextureFormat::Etc1, 32, 8, TextureFormat::Rgb565);
+
+        // Palutena's Domain Gear Hub (`140.zrc`): `8x16 L4 -> 128x256 L4 -> 256x256 Etc1 (+ tex1 32x8 Rgb565)`
+        let mut palutena = Portraits::default();
+        note_title_draw(&top_tex_regs(8, 16, TextureFormat::L4), &mut palutena, 6);
+        note_title_draw(&top_tex_regs(8, 16, TextureFormat::L4), &mut palutena, 6);
+        note_title_draw(&top_tex_regs(128, 256, TextureFormat::L4), &mut palutena, 6);
+        assert!(!palutena.weapon_active);
+        note_title_draw(&pit_silhouette, &mut palutena, 6);
+        assert!(palutena.weapon_active && palutena.weapon_sub == 3 && palutena.power_bot_latched, "Palutena Gear Hub detected");
+
+        // Entering Palutena Power Configurator (`180.zrc`) from Gear Hub (`power_bot_latched` armed):
+        note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut palutena, 6);
+        note_title_draw(&top_tex_regs(128, 64, TextureFormat::L4), &mut palutena, 6);
+        assert!(palutena.weapon_active && palutena.weapon_sub == 4, "Palutena Power Configurator detected");
+
+        // Viridi's Domain Gear Hub (`141.zrc`): `256x256 L4 -> 256x256 Etc1 (+ tex1 32x8 Rgb565)`
+        let mut viridi = Portraits::default();
+        note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut viridi, 6);
+        note_title_draw(&pit_silhouette, &mut viridi, 6);
+        assert!(viridi.weapon_active && viridi.weapon_sub == 3 && viridi.power_bot_latched, "Viridi Gear Hub detected");
+
+        // Vault / Options / Sound Test (`128x256 L4 -> 256x256 Etc1` WITHOUT tex1 `32x8 Rgb565`) must NOT trigger Gear Hub
+        let mut vault = Portraits::default();
+        note_title_draw(&top_tex_regs(128, 256, TextureFormat::L4), &mut vault, 6);
+        note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut vault, 6);
+        assert!(!vault.weapon_active && vault.weapon_sub == 0 && !vault.power_bot_latched, "Vault/Options/Help must not trigger Gear Hub");
+
+        // Wrong tex1 format/size must also NOT trigger Gear Hub
+        let mut wrong_tex1 = Portraits::default();
+        note_title_draw(&top_tex_regs(128, 256, TextureFormat::L4), &mut wrong_tex1, 6);
+        note_title_draw(
+            &top_tex01_regs(256, 256, TextureFormat::Etc1, 16, 16, TextureFormat::Etc1),
+            &mut wrong_tex1,
+            6,
+        );
+        assert!(!wrong_tex1.weapon_active && !wrong_tex1.power_bot_latched);
+    }
+
+    #[test]
+    fn stereo_3d_options_and_stale_tex1_do_not_trigger_gear_hub() {
+        // 1. Stereo 3D Options: left eye ends with `256x256 L4`, right eye starts with `256x256 Etc1`
+        //    (without tex1 `32x8 Rgb565`). Must NEVER trigger Gear Hub regardless of color buffer addr!
+        for &distinct_eye_addr in &[false, true] {
+            let mut options = Portraits::default();
+            let mut left_bg = top_tex_regs(256, 256, TextureFormat::Etc1);
+            let mut left_flourish = top_tex_regs(256, 256, TextureFormat::L4);
+            let mut right_bg = top_tex_regs(256, 256, TextureFormat::Etc1);
+            if distinct_eye_addr {
+                left_bg[REG_COLOR_BUFFER_ADDRESS] = 0x1800_0000 >> 3;
+                left_flourish[REG_COLOR_BUFFER_ADDRESS] = 0x1800_0000 >> 3;
+                right_bg[REG_COLOR_BUFFER_ADDRESS] = 0x1810_0000 >> 3;
+            }
+            note_title_draw(&left_bg, &mut options, 6);
+            note_title_draw(&left_flourish, &mut options, 6);
+            note_title_draw(&right_bg, &mut options, 6);
+            assert!(
+                !options.weapon_active && options.weapon_sub == 0 && !options.power_bot_latched,
+                "Stereo 3D Options must never false-trigger Gear Hub (distinct_eye_addr={distinct_eye_addr})"
+            );
+        }
+
+        // 2. Null texunit 1 address (`base1 + 4 == 0`) must NOT trigger Gear Hub
+        let mut null_addr = Portraits::default();
+        let mut bad_addr_regs = top_tex01_regs(256, 256, TextureFormat::Etc1, 32, 8, TextureFormat::Rgb565);
+        bad_addr_regs[TEXTURE_UNIT_BASES[1] + 4] = 0;
+        note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut null_addr, 6);
+        note_title_draw(&bad_addr_regs, &mut null_addr, 6);
+        assert!(!null_addr.weapon_active && !null_addr.power_bot_latched, "null tex1 address must be rejected");
+
+        // 3. Stale texunit 1 enabled but NO TEV stage actively sourcing `TEX1` (`0x4`) must NOT trigger
+        let mut no_tev_tex1 = Portraits::default();
+        let mut stale_tev_regs = top_tex01_regs(256, 256, TextureFormat::Etc1, 32, 8, TextureFormat::Rgb565);
+        stale_tev_regs[TEV_STAGES[0]] = 0x0003_0003; // Replace(TEX0) only, TEX1 unused!
+        stale_tev_regs[TEV_STAGES[0] + 2] = 0;
+        note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut no_tev_tex1, 6);
+        note_title_draw(&stale_tev_regs, &mut no_tev_tex1, 6);
+        assert!(!no_tev_tex1.weapon_active && !no_tev_tex1.power_bot_latched, "unused tex1 in TEV must be rejected");
+
+        // 4. Silhouette regs without preceding `256x256 L4` or `128x256 L4` (`gear_step == 0`) must NOT trigger
+        let mut no_step = Portraits::default();
+        let pit_silhouette = top_tex01_regs(256, 256, TextureFormat::Etc1, 32, 8, TextureFormat::Rgb565);
+        note_title_draw(&pit_silhouette, &mut no_step, 6);
+        assert!(!no_step.weapon_active && !no_step.power_bot_latched, "must require gear_step 1 or 3");
+
+        // 5. Stereo eye address change resets `gear_step` so left-eye L4 cannot pair with right-eye silhouette
+        let mut eye_reset = Portraits::default();
+        let mut left_l4 = top_tex_regs(256, 256, TextureFormat::L4);
+        left_l4[REG_COLOR_BUFFER_ADDRESS] = 0x1800_0000 >> 3;
+        let mut right_sil = top_tex01_regs(256, 256, TextureFormat::Etc1, 32, 8, TextureFormat::Rgb565);
+        right_sil[REG_COLOR_BUFFER_ADDRESS] = 0x1810_0000 >> 3;
+        note_title_draw(&left_l4, &mut eye_reset, 6);
+        note_title_draw(&right_sil, &mut eye_reset, 6);
+        assert!(!eye_reset.weapon_active && !eye_reset.power_bot_latched, "stereo eye switch must reset gear_step");
     }
 
     #[test]

@@ -2,6 +2,29 @@
 
 All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
 
+## [0.3.4] - 2026-12-01
+
+### Added
+- **Full European (Multi-5) ROM Support (Fixes #24, PC + NX):**
+  - Added complete AOT support for the European release (`CTR-P-AKDP`, Title ID `0004000000030200`) with full Multi-5 language support (**English, French, German, Italian, Spanish**), region-aware AOT overrides/hints, baked PICA200 keys, per-region save directories, and Discord chapter tracking.
+  - Automatically clamps unsupported system languages on the USA ROM (`0004000000030100`) to English instead of failing to load localized archives, while exposing English, French, and Spanish cleanly on USA.
+- **Z3DS Compressed ROM Support (`.zcci` / `.zcxi` / `.zcia`) (Fixes #23, PC + NX):**
+  - Added pure-Rust streaming Zstandard (`Z3DS`) decompression for Azahar-compressed `.zcci`, `.zcxi`, and `.zcia` dumps across the ROM picker, setup importer, and game loader.
+- **Camera Pan-Down & Camera Modes (Fixes #29, PC):**
+  - Fixed ground camera pan-down behavior and added selectable camera modes (**Aim & Pan** vs. **Free-Camera Pan**) so players can look both up and down smoothly with mouse, stick, or gyro.
+
+### Fixed
+- **Palutena's Domain vs. Viridi's Domain UI Parity (PC + NX):**
+  - Brought **Palutena's Domain** (`010.zrc` Chapter Select & `140.zrc` Gear Hub / `180.zrc` Power Configurator) to full 16:9 merged UI parity with **Viridi's Domain**, with bespoke Palutena Chapter Select framing (clean pastel rainbow ribbon, crisp laurels, intact autumn laurel sprig, and zero cut-off corner ornaments) while keeping Viridi's rose-vine framing untouched.
+- **Convert to Hearts & Options → Button Controls Layout + Solo Hub Transitions (PC + NX):**
+  - Fixed **Convert to Hearts** (`370/371`) and **Options → Controls → Button Controls** (`200`) false-triggering `SoloHub` and hiding the bottom screen — both now render cleanly side-by-side (`LargeTop`) in both Palutena and Viridi domains.
+  - Gated `SoloHub` on 6-vertex bottom-floor confirmation tied to live top-screen freshness so **Arms Altar** and **Idol Toss** exit `SoloHub` cleanly with zero scrambled buttons, and fixed Stereo 3D right-eye transfers double-flushing portrait state (preventing Solo Hub from locking in `LargeTop` and Options from false-triggering Gear Hub under Stereo 3D).
+- **Weapon Fusion `Value` Text Alignment (PC + NX):**
+  - Widened `adjust_fuse_top` glyph scale bounds so capital `V` in `Value:` scales and aligns cleanly with the rest of the stat block.
+- **Steam Deck OLED / 60 Hz FIFO VSync Frame Interpolation Fix (PC):**
+  - Fixed `coupled_60` frame skipping under FIFO VSync (e.g., SteamOS Gamescope at 60 Hz) dropping `t = 0.5` interpolated frames on normal asymmetric odd/even 60 Hz pairs (`~20 ms + ~13 ms`).
+  - Removed the PC GPU smooth-backoff guard (`PcSmoothGuard`) that silently paused interpolation on borderline GPUs even while holding 60 Hz, so Frame Interpolation strictly honors the user's toggle.
+
 ## [0.3.3] - 2026-12-01
 
 ### Added

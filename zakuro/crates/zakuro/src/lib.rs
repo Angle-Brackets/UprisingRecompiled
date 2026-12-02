@@ -147,6 +147,9 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
     let data_dir = storage_paths.data_dir.clone();
 
     let mut settings = Settings::load();
+    if kiu_mode {
+        settings.language = settings.language.clamp_for_kiu_eur();
+    }
     let fresh_kiu_defaults = (linked.is_some() || kiu_mode) && (!settings::exists() || !settings.kiu_defaults_applied);
     // A dedicated port (Kid Icarus: Uprising Recompiled) boots into the flagship
     // 16:9 single-screen Auto merged layout at 1280x720; exact GPU/display quality
@@ -239,7 +242,6 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         },
         pad_nav: pad_nav::PadNavigator::new(),
         overlay_was_open: false,
-        smooth_guard: PcSmoothGuard::new(),
         scale: options.scale.unwrap_or(settings.scale).max(1),
         layout: settings.layout,
         top_shape: settings.top_shape,
@@ -542,7 +544,7 @@ struct Running {
     flying: bool,
     /// most recent non-zero `GAME_*` mode reported by KIU overrides (`0` when out of play).
     game_mode: u32,
-    /// true when running Kid Icarus: Uprising (USA), enabling the shared 16:9 single-screen UI.
+    /// true when running Kid Icarus: Uprising (USA or Europe), enabling the shared 16:9 single-screen UI.
     is_kiu: bool,
     /// shared KIU 16:9 merged-hub & pause state machine.
     kiu: kiu_common::KiuUiState,
@@ -561,7 +563,7 @@ impl Running {
         let is_kiu = system
             .title
             .as_ref()
-            .is_some_and(|title| title.program_id() == kiu_common::KIU_USA_PROGRAM_ID);
+            .is_some_and(|title| kiu_common::is_kiu_program_id(title.program_id()));
         let chapter_index = if is_kiu {
             system
                 .title
@@ -605,9 +607,9 @@ impl Running {
 }
 
 const KIU_WINDOW_TITLE: &str = "Kid Icarus: Uprising Recompiled";
-const KIU_ROM_HINT: &str = "Select or drag and drop a decrypted .3ds, .cci, or .cia dump onto this window. It will be copied into app data once.";
+const KIU_ROM_HINT: &str = "Select or drag and drop a decrypted .3ds, .cci, .zcci, or .cia dump onto this window. It will be copied into app data once.";
 const KIU_IMPORTED_STEM: &str = "kid_icarus_uprising";
-const KIU_ROM_EXTS: &[&str] = &["cci", "3ds", "cia", "cxi"];
+const KIU_ROM_EXTS: &[&str] = &["cci", "3ds", "zcci", "cia", "cxi", "zcxi", "zcia"];
 
 const KIU_STAGE_IMPORTING: u8 = 0;
 const KIU_STAGE_COMPILING: u8 = 1;
@@ -824,7 +826,7 @@ fn prepare_kiu_rom(
     rom_path: &Path,
     data_dir: Option<&Path>,
 ) -> Result<(zakuro_fs::Title, Vec<u8>, bool, u64), kiu_common::RomNotice> {
-    let mut title = kiu_common::validate_kiu_usa_rom(rom_path, KIU_ROM_HINT)?;
+    let mut title = kiu_common::validate_kiu_rom(rom_path, KIU_ROM_HINT)?;
     zakuro_core::mods::lay(&mut title, data_dir);
     let (code_bytes, modded) = zakuro_core::mods::code(&title, data_dir).map_err(|err| {
         let name = rom_path
@@ -1160,8 +1162,6 @@ struct App {
     /// Tracks whether any pause/settings/sub-window overlay was open on the previous tick
     /// so `clear_pad_nav` runs only on overlay close transitions (not every frame over `Keyboard`).
     overlay_was_open: bool,
-    /// Exponential-backoff GPU guard for PC frame interpolation (ported from Switch `Smooth`).
-    smooth_guard: PcSmoothGuard,
 }
 
 enum PendingDialogKind {
@@ -1353,166 +1353,6 @@ fn present_interval_for(limit: FpsLimit, playing: bool) -> Option<Duration> {
     }
 }
 
-/// Number of 60 Hz emulation refreshes sampled per PC smooth-guard check (~0.5 s).
-const PC_SMOOTH_CHECK: u32 = 30;
-/// Mean GPU-wait per refresh (ms) above which double/replay draws are starving the GPU.
-const PC_SMOOTH_WAIT_MS: f64 = 5.0;
-/// Individual refresh gap (ms) counted as slow (matched with `PC_SMOOTH_MEAN_MS`).
-const PC_SMOOTH_REFRESH_MS: f64 = 20.0;
-/// Mean refresh gap (ms) above which emulation is falling below ~52.6 Hz (<88% speed).
-const PC_SMOOTH_MEAN_MS: f64 = 19.0;
-/// Consecutive slow checks (~0.5 s each) required before pausing interpolation.
-const PC_SMOOTH_STRIKES: u32 = 2;
-/// Initial pause duration (in 60 Hz refreshes = 3 s) before retrying interpolation.
-const PC_SMOOTH_BACKOFF_FIRST: u64 = 3 * 60;
-/// Maximum exponential backoff pause (in 60 Hz refreshes = 12 s).
-const PC_SMOOTH_BACKOFF_MOST: u64 = 12 * 60;
-/// Consecutive clean checks (~10 s) before resetting backoff back to 3 s.
-const PC_SMOOTH_SETTLED: u32 = 20;
-/// Refreshes ignored after enabling/resuming interpolation or changing settings.
-const PC_SMOOTH_GRACE_FRAMES: u32 = 20;
-
-/// Exponential-backoff guard for PC frame interpolation, ported from Switch `Smooth`.
-/// When a weaker GPU or overloaded resolution cannot keep up with double/replay draws,
-/// cleanly pauses interpolation so the game holds a steady 30 fps and retries later.
-#[derive(Debug, Clone)]
-struct PcSmoothGuard {
-    paused_until: Option<u64>,
-    backoff: u64,
-    wait_ms: f64,
-    elapsed_ms: f64,
-    slow: u32,
-    frames: u32,
-    strikes: u32,
-    kept_up: u32,
-    grace: u32,
-    was_wanted: bool,
-}
-
-impl PcSmoothGuard {
-    fn new() -> Self {
-        Self {
-            paused_until: None,
-            backoff: PC_SMOOTH_BACKOFF_FIRST,
-            wait_ms: 0.0,
-            elapsed_ms: 0.0,
-            slow: 0,
-            frames: 0,
-            strikes: 0,
-            kept_up: 0,
-            grace: PC_SMOOTH_GRACE_FRAMES,
-            was_wanted: false,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.paused_until = None;
-        self.backoff = PC_SMOOTH_BACKOFF_FIRST;
-        self.wait_ms = 0.0;
-        self.elapsed_ms = 0.0;
-        self.slow = 0;
-        self.frames = 0;
-        self.strikes = 0;
-        self.kept_up = 0;
-        self.grace = PC_SMOOTH_GRACE_FRAMES;
-        self.was_wanted = false;
-    }
-
-    fn clear_window(&mut self) {
-        self.wait_ms = 0.0;
-        self.elapsed_ms = 0.0;
-        self.slow = 0;
-        self.frames = 0;
-    }
-
-    /// Evaluates one 60 Hz emulation refresh and returns whether frame interpolation
-    /// should remain active (`true`) or temporarily pause (`false`).
-    fn tick(
-        &mut self,
-        wanted: bool,
-        frame: u64,
-        gpu_wait_ms: f64,
-        refresh_gap_ms: f64,
-        unguarded: bool,
-    ) -> bool {
-        if !wanted {
-            if self.was_wanted {
-                // Scene exit / menu / pause: clear backoff so the next battle starts fresh.
-                self.reset();
-            }
-            return false;
-        }
-        if !self.was_wanted {
-            self.was_wanted = true;
-            self.clear_window();
-            self.strikes = 0;
-            self.grace = PC_SMOOTH_GRACE_FRAMES;
-        }
-        if unguarded {
-            self.paused_until = None;
-            return true;
-        }
-        if let Some(retry_at) = self.paused_until {
-            if frame >= retry_at {
-                self.paused_until = None;
-                self.clear_window();
-                self.strikes = 0;
-                self.grace = PC_SMOOTH_GRACE_FRAMES;
-                log::info!("kiu: frame interpolation guard retrying (frame {frame})");
-                return true;
-            }
-            return false;
-        }
-        if self.grace > 0 {
-            self.grace -= 1;
-            return true;
-        }
-        // Ignore single huge pauses/tab-switches (>150 ms) or first frame (0 ms)
-        if refresh_gap_ms <= 0.0 || refresh_gap_ms >= 150.0 {
-            return true;
-        }
-        self.wait_ms += gpu_wait_ms;
-        self.elapsed_ms += refresh_gap_ms;
-        self.slow += (refresh_gap_ms > PC_SMOOTH_REFRESH_MS) as u32;
-        self.frames += 1;
-        if self.frames < PC_SMOOTH_CHECK {
-            return true;
-        }
-        let frames = self.frames;
-        let wait_avg = self.wait_ms / frames as f64;
-        let refresh_avg = self.elapsed_ms / frames as f64;
-        let slow = self.slow;
-        self.clear_window();
-
-        // Odd/even 60 Hz interpolation naturally splits 33.33 ms pairs into ~20 ms + ~13 ms,
-        // so require both >50% slow refreshes AND mean refresh > 19.0 ms (<52.6 Hz) unless
-        // GPU wait itself exceeds PC_SMOOTH_WAIT_MS.
-        let kept_up = wait_avg <= PC_SMOOTH_WAIT_MS && (slow * 2 <= frames || refresh_avg <= PC_SMOOTH_MEAN_MS);
-        if kept_up {
-            self.strikes = 0;
-            self.kept_up += 1;
-            if self.kept_up >= PC_SMOOTH_SETTLED {
-                self.backoff = PC_SMOOTH_BACKOFF_FIRST;
-            }
-            return true;
-        }
-        self.kept_up = 0;
-        self.strikes += 1;
-        if self.strikes < PC_SMOOTH_STRIKES {
-            return true;
-        }
-        self.strikes = 0;
-        let backoff = self.backoff;
-        self.paused_until = Some(frame.saturating_add(backoff));
-        self.backoff = (backoff * 2).min(PC_SMOOTH_BACKOFF_MOST);
-        log::info!(
-            "kiu: frame interpolation paused by GPU guard (wait {wait_avg:.1} ms, refresh {refresh_avg:.1} ms, {slow}/{frames} slow); retrying in {}s (frame {frame})",
-            backoff / 60
-        );
-        false
-    }
-}
-
 /// Sleeps until `deadline`, using a hybrid coarse-sleep + short spin tail during
 /// active gameplay (both 60 FPS and high-FPS) so OS timer jitter does not introduce
 /// micro-stutter into interpolated frame cadence.
@@ -1563,6 +1403,44 @@ fn free_regions(width: f32, height: f32, screens: &[Viewport]) -> Vec<[f32; 4]> 
 /// unshown before it.
 fn skips_showing(playing: bool, behind: bool, waits: bool, skipped: u32) -> bool {
     playing && behind && waits && skipped < MAX_SKIPPED
+}
+
+/// Returns whether `coupled_60` should treat the current frame as behind schedule.
+///
+/// With 60 Hz frame interpolation active, a 30 fps title naturally splits its
+/// 2-VBlank (~33.43 ms) budget into a heavy even VBlank (~18-22 ms, which carries
+/// the `t = 0.5` `between` frame) and a light odd VBlank (~5-13 ms). Allowing one
+/// `FRAME_TIME` of odd/even pair slack prevents FIFO VSync (`waits == true`, e.g.
+/// Gamescope/Wayland) from dropping every `t = 0.5` frame while still catching
+/// genuine multi-frame lag (`> 2 * FRAME_TIME` from the scheduled start).
+fn coupled_60_behind(now: Instant, next_frame: Instant, interpolating: bool, showing_between: bool) -> bool {
+    let slack = if interpolating || showing_between {
+        FRAME_TIME
+    } else {
+        Duration::ZERO
+    };
+    now > next_frame + slack
+}
+
+/// Evaluates whether `coupled_60` should skip presenting this frame and updates
+/// `next_frame` so genuine FIFO lag re-anchors cleanly without drifting or
+/// piling up debt across subsequent odd/even 60 Hz pairs.
+fn step_coupled_60_pacing(
+    now: Instant,
+    next_frame: &mut Instant,
+    playing: bool,
+    waits: bool,
+    skipped: u32,
+    interpolating: bool,
+    showing_between: bool,
+) -> bool {
+    *next_frame += FRAME_TIME;
+    let behind = coupled_60_behind(now, *next_frame, interpolating, showing_between);
+    let unshown = skips_showing(playing, behind, waits, skipped);
+    if playing && (interpolating || showing_between) && waits && behind {
+        *next_frame = now;
+    }
+    unshown
 }
 
 /// the window's title: the game's name and how it runs, which a port made of
@@ -2166,40 +2044,34 @@ impl App {
         let interpret = self.options.interpreter || !self.settings.recompiled;
         let hardware_renderer = self.options.hardware_rasterizer.unwrap_or(self.settings.hardware_rasterizer);
         let (aot_overrides, aot_plugin_state, aot_hints) = if self.kiu_mode && !interpret {
+            let pid = self.active_mod_program_id();
+            let hash = kiu_common::default_text_hash(pid);
             #[cfg(not(target_os = "horizon"))]
             let skip_overrides = zakuro_core::lockstep::is_enabled();
             #[cfg(target_os = "horizon")]
             let skip_overrides = false;
             if skip_overrides {
-                (
-                    Vec::new(),
-                    None,
-                    kiu_common::builtin_hints(
-                        kiu_common::KIU_USA_PROGRAM_ID,
-                        kiu_common::KIU_USA_TEXT_HASH,
-                    ),
-                )
+                (Vec::new(), None, kiu_common::builtin_hints(pid, hash))
             } else {
                 (
-                    kiu_common::overrides_for(
-                        kiu_common::KIU_USA_PROGRAM_ID,
-                        kiu_common::KIU_USA_TEXT_HASH,
-                    )
-                    .to_vec(),
+                    kiu_common::overrides_for(pid, hash).to_vec(),
                     Some(kiu_common::default_plugin_state()),
-                    kiu_common::builtin_hints(
-                        kiu_common::KIU_USA_PROGRAM_ID,
-                        kiu_common::KIU_USA_TEXT_HASH,
-                    ),
+                    kiu_common::builtin_hints(pid, hash),
                 )
             }
         } else {
             (Vec::new(), None, Vec::new())
         };
+        let effective_language = if self.kiu_mode {
+            let pid = self.active_mod_program_id();
+            self.settings.language.clamp_for_kiu_program(pid)
+        } else {
+            self.settings.language
+        };
         Config {
             new3ds: self.options.new3ds,
             data_dir: self.data_dir.clone(),
-            language: self.settings.language.code(),
+            language: effective_language.code(),
             recompiled: self.options.recompiled.clone().filter(|_| !interpret).map(Into::into),
             linked: self.linked.filter(|_| !interpret),
             find_recompiled: !interpret && !self.kiu_mode,
@@ -2691,7 +2563,8 @@ impl App {
             self.menus.save_notice = Some((true, "No data directory configured.".to_owned()));
             return;
         };
-        match saves::export_to_dir(&data_dir, dest) {
+        let program_id = self.active_mod_program_id();
+        match saves::export_to_dir_for(&data_dir, program_id, dest) {
             Ok(files) => {
                 let n = files.len();
                 let s = if n == 1 { "" } else { "s" };
@@ -2712,8 +2585,9 @@ impl App {
             self.menus.save_notice = Some((true, "No data directory configured.".to_owned()));
             return;
         };
+        let program_id = self.active_mod_program_id();
         // Validate BEFORE stopping the active game so an invalid selection never interrupts play.
-        let source_files = match saves::collect_import_files(&data_dir, inputs) {
+        let source_files = match saves::collect_import_files_for(&data_dir, program_id, inputs) {
             Ok(files) => files,
             Err(err) => {
                 log::warn!("kiu: save import validation failed: {err}");
@@ -2726,7 +2600,7 @@ impl App {
             // Stop the running game first so no save handle is held open while replacing live files.
             self.stop_active_game();
         }
-        match saves::install_import_files(&data_dir, &source_files) {
+        match saves::install_import_files_for(&data_dir, program_id, &source_files) {
             Ok(report) => {
                 let n = report.files.len();
                 let s = if n == 1 { "" } else { "s" };
@@ -2803,9 +2677,12 @@ impl App {
         let text_hash = preloaded_code
             .as_ref()
             .map(|(bytes, _)| zakuro_core::zakuro_aot::discover::Image::text_hash(&title.exheader, bytes))
-            .unwrap_or(kiu_common::KIU_USA_TEXT_HASH);
+            .unwrap_or_else(|| kiu_common::default_text_hash(program_id));
         let mut config = self.config();
         config.wireless_reboot = self.wireless_reboot.take();
+        if self.kiu_mode {
+            config.language = self.settings.language.clamp_for_kiu_program(program_id).code();
+        }
         if !self.options.interpreter && self.settings.recompiled {
             #[cfg(not(target_os = "horizon"))]
             let skip_overrides = zakuro_core::lockstep::is_enabled();
@@ -2831,6 +2708,8 @@ impl App {
             system.set_aot(aot);
         }
         self.finish_starting_game(path, system, replay, record, clock)?;
+        self.menus.kiu_program_id = Some(program_id);
+        self.refresh_mods_ui();
         if self.options.profile {
             if let Some(game) = &mut self.game {
                 game.system.enable_profiler();
@@ -3961,7 +3840,6 @@ impl App {
                 );
             }
         }
-        self.smooth_guard.reset();
         self.next_present = Instant::now();
         self.last_replay_rendered = None;
         self.sync_gpu_flags();
@@ -4252,8 +4130,8 @@ impl App {
                 self.open_file_dialog(
                     PendingDialogKind::SelectKiuRom,
                     rfd::FileDialog::new()
-                        .set_title("Select Decrypted USA ROM (.3ds / .cci / .cia)")
-                        .add_filter("Nintendo 3DS ROMs (.3ds, .cci, .cia)", &["3ds", "cci", "cia", "cxi"]),
+                        .set_title("Select Decrypted USA ROM (.3ds / .cci / .zcci / .cia)")
+                        .add_filter("Nintendo 3DS ROMs (.3ds, .cci, .zcci, .cia)", &["3ds", "cci", "zcci", "cia", "cxi", "zcxi", "zcia"]),
                     DialogMode::PickFile,
                 );
             }
@@ -4261,8 +4139,8 @@ impl App {
                 self.open_file_dialog(
                     PendingDialogKind::ChangeRom,
                     rfd::FileDialog::new()
-                        .set_title("Select Decrypted USA ROM (.3ds / .cci / .cia)")
-                        .add_filter("Nintendo 3DS ROMs (.3ds, .cci, .cia)", &["3ds", "cci", "cia", "cxi"]),
+                        .set_title("Select Decrypted USA ROM (.3ds / .cci / .zcci / .cia)")
+                        .add_filter("Nintendo 3DS ROMs (.3ds, .cci, .zcci, .cia)", &["3ds", "cci", "zcci", "cia", "cxi", "zcxi", "zcia"]),
                     DialogMode::PickFile,
                 );
             }
@@ -4312,7 +4190,7 @@ impl App {
             }
             Action::OpenSaveFolder => {
                 if let Some(data_dir) = &self.data_dir {
-                    let dir = saves::live_save_dir(data_dir);
+                    let dir = saves::live_save_dir_for(data_dir, self.active_mod_program_id());
                     let _ = std::fs::create_dir_all(&dir);
                     show_folder(&dir);
                 }
@@ -4327,6 +4205,9 @@ impl App {
                         // (e.g. an existing portable/ folder), reload those settings immediately.
                         if settings::exists() {
                             self.settings = Settings::load();
+                            if self.kiu_mode {
+                                self.settings.language = self.settings.language.clamp_for_kiu_eur();
+                            }
                         }
                     }
                     Err(err) => {
@@ -4658,7 +4539,9 @@ impl App {
         {
             return pid;
         }
-        0x0004_0000_0003_0100
+        self.menus
+            .kiu_program_id
+            .unwrap_or(kiu_common::KIU_USA_PROGRAM_ID)
     }
 
     fn refresh_mods_ui(&mut self) {
@@ -4843,19 +4726,33 @@ impl App {
                 }
             }
 
-            self.next_frame += FRAME_TIME;
-            if fast {
-                // nothing to wait for
-                self.next_frame = Instant::now();
-            }
+            let now = Instant::now();
+            let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
             // behind the schedule, showing the frame would wait on the display,
             // so it goes unshown, a few at most. a presenter that does not wait,
             // in mailbox mode, shows them all, a game that could not keep up
             // showed a fifth of its frames. fast forward shows them at the
-            // console's frame rate, waiting on the display for no more
-            let behind = Instant::now() > self.next_frame;
-            let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
-            let unshown = if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
+            // console's frame rate, waiting on the display for no more.
+            // with 60 Hz frame interpolation active, allow one FRAME_TIME of
+            // odd/even pair slack so FIFO VSync does not drop every t = 0.5 frame.
+            let unshown = if fast {
+                // nothing to wait for
+                self.next_frame = now;
+                now < self.next_shown
+            } else {
+                let interpolating = self.settings.frame_interpolation
+                    && self.game.as_ref().is_some_and(|g| g.system.gpu.interpolates());
+                let showing_between = self.game.as_ref().is_some_and(|g| g.system.shows_between());
+                step_coupled_60_pacing(
+                    now,
+                    &mut self.next_frame,
+                    playing,
+                    waits,
+                    self.skipped,
+                    interpolating,
+                    showing_between,
+                )
+            };
             if unshown {
                 self.skipped += 1;
             } else {
@@ -5142,6 +5039,8 @@ impl App {
                         gyro: self.settings.pad_gyro,
                         gyro_speed: self.settings.pad_gyro_speed,
                         sprint_mode: self.settings.pad_sprint_mode,
+                        stick_camera_mode: self.settings.pad_stick_camera_mode,
+                        gyro_camera_mode: self.settings.pad_gyro_camera_mode,
                     },
                     &mut input,
                 )
@@ -5152,7 +5051,7 @@ impl App {
                 None
             };
             let kb_contrib = if self.focused && !menu_blocks_pad && game.replay.is_none() {
-                self.keyboard.take_aim_contribution(kb_sprint_dedicated)
+                self.keyboard.take_aim_contribution(kb_sprint_dedicated, self.settings.land_camera_mode)
             } else {
                 None
             };
@@ -5278,6 +5177,7 @@ impl App {
                     }
                     if let Some(title_r) = post.chapter_title_right {
                         backend.set_chapter_state(title_r);
+                        backend.set_chapter_palutena(post.chapter_palutena);
                     }
                     if let Some(sub) = post.weapon_state {
                         backend.set_weapon_state(sub);
@@ -5295,7 +5195,7 @@ impl App {
                 // never drops interpolation back to 30 fps. Also give `out_of_play`
                 // ~8 refreshes (~133 ms) of hysteresis so a single [3, 1] cadence slip
                 // never resets interpolation into a 6-refresh warmup dead zone.
-                let want_smooth = self.settings.frame_interpolation
+                let effective_smooth = self.settings.frame_interpolation
                     && self.settings.fps_limit != FpsLimit::Fps30
                     && pre.res_battle
                     && game.kiu.out_of_play <= 8
@@ -5304,36 +5204,16 @@ impl App {
                         post.layout,
                         zakuro_gpu::ScreenLayout::TopOnly | zakuro_gpu::ScreenLayout::LargeTop
                     );
-                static UNGUARDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let unguarded = self.fast_forwarding
-                    || *UNGUARDED.get_or_init(|| std::env::var("ZAKURO_SMOOTH_GUARD").is_ok_and(|v| v.trim() == "0"));
-                let effective_smooth = self.smooth_guard.tick(
-                    want_smooth,
-                    game.frame,
-                    gpu.waiting,
-                    since.as_secs_f64() * 1000.0,
-                    unguarded,
-                );
                 if game.system.gpu.interpolates() != effective_smooth {
                     game.system.set_interpolation(effective_smooth);
                 }
                 game.system.set_interpolation_replay(effective_smooth && self.settings.fps_limit.is_high_fps());
             } else if game.is_kiu {
-                // Manual screen layout (non-Auto) on KIU still uses the smooth guard
-                // whenever battle aim overrides report active gameplay.
-                let want_smooth = self.settings.frame_interpolation
+                // Manual screen layout (non-Auto) on KIU honors the user's frame
+                // interpolation setting whenever battle aim overrides report active gameplay.
+                let effective_smooth = self.settings.frame_interpolation
                     && self.settings.fps_limit != FpsLimit::Fps30
                     && game.out_of_play <= IN_PLAY_QUIET;
-                static UNGUARDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let unguarded = self.fast_forwarding
-                    || *UNGUARDED.get_or_init(|| std::env::var("ZAKURO_SMOOTH_GUARD").is_ok_and(|v| v.trim() == "0"));
-                let effective_smooth = self.smooth_guard.tick(
-                    want_smooth,
-                    game.frame,
-                    gpu.waiting,
-                    since.as_secs_f64() * 1000.0,
-                    unguarded,
-                );
                 if game.system.gpu.interpolates() != effective_smooth {
                     game.system.set_interpolation(effective_smooth);
                 }
@@ -6220,59 +6100,119 @@ mod tests {
     }
 
     #[test]
-    fn pc_smooth_guard_tolerates_odd_even_60hz_and_backs_off_exponentially_when_overloaded() {
-        let mut guard = PcSmoothGuard::new();
-        let mut frame = 1u64;
+    fn coupled_60_interpolation_preserves_between_frames_on_asymmetric_fifo_pairs() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut next_frame = start;
+        let mut skipped = 0u32;
+        let mut dropped_between = 0u32;
+        let mut dropped_total = 0u32;
 
-        // 1. Alternating 20.4 ms / 13.0 ms odd/even 60 Hz pairs (mean 16.7 ms) must NEVER trip.
-        for i in 0..300 {
-            let gap = if i % 2 == 0 { 20.4 } else { 13.0 };
-            assert!(guard.tick(true, frame, 1.2, gap, false), "locked 60 Hz must stay smooth");
-            frame += 1;
-        }
-
-        // 2. One slow check (30 frames) followed by a clean check must NOT trip (needs 2 strikes).
-        for _ in 0..PC_SMOOTH_CHECK {
-            assert!(guard.tick(true, frame, 1.0, 24.0, false));
-            frame += 1;
-        }
-        for _ in 0..PC_SMOOTH_CHECK {
-            assert!(guard.tick(true, frame, 1.0, 16.7, false));
-            frame += 1;
-        }
-
-        // 3. Two consecutive slow checks trip exponential backoff: 3s -> 6s -> 12s.
-        let mut paused_at = None;
-        for _ in 0..(PC_SMOOTH_CHECK * 2) {
-            let on = guard.tick(true, frame, 9.0, 25.0, false);
-            if !on {
-                paused_at = Some(frame);
-                break;
+        // Simulate 60 pairs (120 refreshes = ~2 s) of asymmetric 21 ms (even, t = 0.5)
+        // + 12 ms (odd, t = 1.0) KIU frames under FIFO VSync (waits = true).
+        for i in 0..120u32 {
+            let showing_between = i % 2 == 0;
+            let frame_work = if showing_between {
+                Duration::from_millis(21)
+            } else {
+                Duration::from_millis(12)
+            };
+            now += frame_work;
+            let unshown = step_coupled_60_pacing(now, &mut next_frame, true, true, skipped, true, showing_between);
+            if unshown {
+                skipped += 1;
+                dropped_total += 1;
+                if showing_between {
+                    dropped_between += 1;
+                }
+            } else {
+                skipped = 0;
             }
-            frame += 1;
-        }
-        let p1 = paused_at.expect("2 slow checks must pause interpolation");
-        assert!(!guard.tick(true, p1 + PC_SMOOTH_BACKOFF_FIRST - 1, 0.0, 16.7, false));
-        // Retries at 3s
-        frame = p1 + PC_SMOOTH_BACKOFF_FIRST;
-        assert!(guard.tick(true, frame, 0.0, 16.7, false), "should retry after 3s");
-        frame += 1;
-        // Grace frames + 2 slow checks -> pauses again for 6s (2x backoff)
-        let mut p2 = None;
-        for _ in 0..(PC_SMOOTH_GRACE_FRAMES + PC_SMOOTH_CHECK * 2 + 2) {
-            let on = guard.tick(true, frame, 9.0, 25.0, false);
-            if !on {
-                p2 = Some(frame);
-                break;
+            // Model `sleep_until_precise(next_frame, playing)`.
+            if next_frame > now {
+                now = next_frame;
             }
-            frame += 1;
         }
-        let p2 = p2.expect("second overload must pause again");
-        assert!(!guard.tick(true, p2 + PC_SMOOTH_BACKOFF_FIRST, 0.0, 16.7, false), "backoff doubled to 6s");
-        assert!(guard.tick(true, p2 + PC_SMOOTH_BACKOFF_FIRST * 2, 0.0, 16.7, false), "retries after 6s");
 
-        // 4. Leaving battle (wanted = false) resets backoff back to 3s cleanly.
-        assert!(!guard.tick(false, p2 + PC_SMOOTH_BACKOFF_FIRST * 2 + 1, 0.0, 16.7, false));
-        assert_eq!(guard.backoff, PC_SMOOTH_BACKOFF_FIRST);
+        assert_eq!(dropped_between, 0, "asymmetric 21 ms + 12 ms pairs must drop 0 t = 0.5 frames");
+        assert_eq!(dropped_total, 0, "asymmetric 21 ms + 12 ms pairs must drop 0 total frames");
+        assert_eq!(
+            next_frame.duration_since(start),
+            FRAME_TIME * 120,
+            "next_frame must stay locked to 120 * FRAME_TIME without drifting"
+        );
+
+        // Without interpolation, a single 21 ms frame under FIFO VSync is still treated as behind.
+        let mut plain_next = start;
+        let plain_unshown = step_coupled_60_pacing(
+            start + Duration::from_millis(21),
+            &mut plain_next,
+            true,
+            true,
+            0,
+            false,
+            false,
+        );
+        assert!(plain_unshown, "non-interpolated coupled_60 should still skip when > 1 FRAME_TIME behind");
+    }
+
+    #[test]
+    fn coupled_60_interpolation_recovers_cleanly_from_genuine_multi_frame_lag() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut next_frame = start;
+        let mut skipped = 0u32;
+
+        // 1. A genuine > 2 * FRAME_TIME hitch (45 ms) must still skip presenting
+        //    and re-anchor `next_frame` so subsequent 21 ms + 12 ms pairs drop 0 frames.
+        now += Duration::from_millis(45);
+        let hitched_unshown = step_coupled_60_pacing(now, &mut next_frame, true, true, skipped, true, true);
+        assert!(hitched_unshown, "genuine > 2 * FRAME_TIME lag must still skip under FIFO");
+        assert_eq!(next_frame, now, "next_frame must re-anchor after a genuine FIFO stall");
+        skipped += 1;
+
+        let mut post_hitch_dropped_between = 0u32;
+        for i in 0..40u32 {
+            let showing_between = i % 2 == 0;
+            now += if showing_between {
+                Duration::from_millis(21)
+            } else {
+                Duration::from_millis(12)
+            };
+            let unshown = step_coupled_60_pacing(now, &mut next_frame, true, true, skipped, true, showing_between);
+            if unshown {
+                skipped += 1;
+                if showing_between {
+                    post_hitch_dropped_between += 1;
+                }
+            } else {
+                skipped = 0;
+            }
+            if next_frame > now {
+                now = next_frame;
+            }
+        }
+        assert_eq!(
+            post_hitch_dropped_between, 0,
+            "recovery after a single hitch must not drop subsequent t = 0.5 frames"
+        );
+
+        // 2. Sustained > 2 * FRAME_TIME overload (40 ms/frame) must skip up to MAX_SKIPPED,
+        //    then still present a frame without letting `next_frame` pile up behind `now`.
+        let mut lag_now = start;
+        let mut lag_next = start;
+        let mut lag_skipped = 0u32;
+        for step in 0..=MAX_SKIPPED {
+            lag_now += Duration::from_millis(40);
+            let unshown = step_coupled_60_pacing(lag_now, &mut lag_next, true, true, lag_skipped, true, step % 2 == 0);
+            if step < MAX_SKIPPED {
+                assert!(unshown, "sustained > 2 * FRAME_TIME lag should skip frame {step}");
+                lag_skipped += 1;
+            } else {
+                assert!(!unshown, "must still present a frame once MAX_SKIPPED is reached");
+                lag_skipped = 0;
+            }
+            assert_eq!(lag_next, lag_now, "next_frame must stay re-anchored under sustained FIFO lag");
+        }
     }
 }

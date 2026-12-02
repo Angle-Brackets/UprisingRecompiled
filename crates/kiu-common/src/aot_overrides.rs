@@ -1,21 +1,22 @@
-//! Built-in native guest function overrides for Kid Icarus: Uprising (USA 1.0,
-//! `0004000000030100`, `.text` hash `0xD6E028C6175A2B07`).
+//! Built-in native guest function overrides for Kid Icarus: Uprising
+//! (USA `0004000000030100`, `.text` hash `0xD6E028C6175A2B07` and
+//! Europe `0004000000030200`, `.text` hash `0xE637090B0A67D52D`).
 //!
 //! Tracks all 6 KIU control, camera, widescreen, sprint/dodge, and reposition-dash
-//! patches directly in git:
-//! 1. `0x006EA040` & `0x00A3EDCC` — On-foot vs air-battle mode reporting (`MAILBOX + 12`).
-//! 2. `0x006D269C` & `0x006D2ABC` — Air-battle right-stick / gyro reticle delta, rail-center
-//!    recenter, and reticle/camera-pan widescreen aspect sync (`cam_mgr + 0x2BC`).
-//! 3. `0x007462A4` — On-foot / vehicle camera right-stick + gyro look, Z-target closest enemy
+//! patches directly in git (parametrized at compile time over [`KiuRegion`]):
+//! 1. `fn_on_foot_mode` & `fn_flying_mode` — On-foot vs air-battle mode reporting (`MAILBOX + 12`).
+//! 2. `fn_air_reticle_keep` & `fn_air_reticle_delta` — Air-battle right-stick / gyro reticle delta,
+//!    rail-center recenter, and reticle/camera-pan widescreen aspect sync (`cam_mgr + 0x2BC`).
+//! 3. `fn_land_camera` — On-foot / vehicle camera right-stick + gyro look, Z-target closest enemy
 //!    on `R` / `L3` (tap to snap, hold to track + gyro ratchet), and behind-Pit recenter fallback.
-//! 4. `0x003901C4`, `0x0056488C`, `0x0090DD44` — Native 16:9 / 21:9 widescreen 3D projection,
-//!    frustum culling, and camera aspect sync (`nw::gfx::Camera::GetProjectionMatrix`,
+//! 4. `fn_cam_proj_matrix`, `fn_cam_frustum`, `fn_cam_aspect_ratio` — Native 16:9 / 21:9 widescreen
+//!    3D projection, frustum culling, and camera aspect sync (`nw::gfx::Camera::GetProjectionMatrix`,
 //!    `GetFrustum`, `GetAspectRatio`), updating `PerspectiveProjection.aspect` (`+0x14`) live
 //!    for top-screen cameras while leaving bottom-screen (`4:3`) and shadow-map (`1:1`) cameras untouched.
-//! 5. `0x0060F94C` & `0x004BBF34` — Optional dedicated Sprint / Dodge button mode (`MAILBOX + 16`):
+//! 5. `fn_sprint_flick` & `fn_sprint_exit` — Optional dedicated Sprint / Dodge button mode (`MAILBOX + 16`):
 //!    suppresses accidental Circle Pad stick-flick dashes while walking and triggers / releases
 //!    Pit's native KIU dash + sprint state cleanly on button press / release.
-//! 6. `0x004ECC78` — Keeps Pit's ground reticle-active flag (`[fighter_state + 0x94] & 0x10`)
+//! 6. `fn_reposition_dash` — Keeps Pit's ground reticle-active flag (`[fighter_state + 0x94] & 0x10`)
 //!    set while on-foot mouse/controller aiming (`MLK1` et al.) is active without physical
 //!    bottom-screen touch, restoring KIU's native close-range blue reposition dash (`StAround`).
 
@@ -26,7 +27,10 @@ use recomp_abi::{Context, EXIT_UNWIND};
 use zakuro_aot::runtime::{mem_read32, mem_read8, mem_write32, mem_write8};
 use zakuro_aot::{AotExecContext, CompileOptions, OverrideFn, PluginState};
 
-use crate::hints::{KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH};
+use crate::hints::{
+    is_kiu_program_id, KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH, KIU_USA_PROGRAM_ID,
+    KIU_USA_TEXT_HASH,
+};
 use crate::{
     SPRINT_FLAG_ACTIVE, SPRINT_FLAG_CONSUMED, SPRINT_FLAG_SUPPRESS_FLICK, SPRINT_FLAG_TRIGGER_DASH,
 };
@@ -77,19 +81,104 @@ pub fn target_aspect() -> f32 {
     }
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 11] = [
-    0x006E_A040,
-    0x00A3_EDCC,
-    0x006D_269C,
-    0x006D_2ABC,
-    0x0074_62A4,
-    0x0039_01C4,
-    0x0056_488C,
-    0x0090_DD44,
-    0x0060_F94C,
-    0x004B_BF34,
-    0x004E_CC78,
-];
+#[derive(Clone, Copy)]
+struct KiuAddresses {
+    fn_on_foot_mode: u32,
+    fn_flying_mode: u32,
+    fn_air_reticle_keep: u32,
+    fn_air_reticle_delta: u32,
+    fn_land_camera: u32,
+    fn_cam_proj_matrix: u32,
+    fn_cam_frustum: u32,
+    fn_cam_aspect_ratio: u32,
+    fn_sprint_flick: u32,
+    fn_sprint_exit: u32,
+    fn_reposition_dash: u32,
+    enemy_list_guard: u32,
+    enemy_list_head: u32,
+    fighter_list_guard: u32,
+    fighter_list_head: u32,
+    target_comp_key: u32,
+    air_reticle_vtable: u32,
+    perspective_proj_vtable: u32,
+}
+
+impl KiuAddresses {
+    const fn override_addrs(self) -> [u32; 11] {
+        [
+            self.fn_on_foot_mode,
+            self.fn_flying_mode,
+            self.fn_air_reticle_keep,
+            self.fn_air_reticle_delta,
+            self.fn_land_camera,
+            self.fn_cam_proj_matrix,
+            self.fn_cam_frustum,
+            self.fn_cam_aspect_ratio,
+            self.fn_sprint_flick,
+            self.fn_sprint_exit,
+            self.fn_reposition_dash,
+        ]
+    }
+}
+
+const USA_ADDRS: KiuAddresses = KiuAddresses {
+    fn_on_foot_mode: 0x006E_A040,
+    fn_flying_mode: 0x00A3_EDCC,
+    fn_air_reticle_keep: 0x006D_269C,
+    fn_air_reticle_delta: 0x006D_2ABC,
+    fn_land_camera: 0x0074_62A4,
+    fn_cam_proj_matrix: 0x0039_01C4,
+    fn_cam_frustum: 0x0056_488C,
+    fn_cam_aspect_ratio: 0x0090_DD44,
+    fn_sprint_flick: 0x0060_F94C,
+    fn_sprint_exit: 0x004B_BF34,
+    fn_reposition_dash: 0x004E_CC78,
+    enemy_list_guard: 0x00D6_3710,
+    enemy_list_head: 0x00F2_5A78,
+    fighter_list_guard: 0x00D6_3708,
+    fighter_list_head: 0x00F2_5A68,
+    target_comp_key: 0x00D7_6244,
+    air_reticle_vtable: 0x00CF_1B40,
+    perspective_proj_vtable: 0x00D2_0080,
+};
+
+const EUR_ADDRS: KiuAddresses = KiuAddresses {
+    fn_on_foot_mode: 0x006E_A18C,
+    fn_flying_mode: 0x00A3_F050,
+    fn_air_reticle_keep: 0x006D_27E8,
+    fn_air_reticle_delta: 0x006D_2C08,
+    fn_land_camera: 0x0074_643C,
+    fn_cam_proj_matrix: 0x0039_025C,
+    fn_cam_frustum: 0x0056_495C,
+    fn_cam_aspect_ratio: 0x0090_DEDC,
+    fn_sprint_flick: 0x0060_FA98,
+    fn_sprint_exit: 0x004B_BFCC,
+    fn_reposition_dash: 0x004E_CD48,
+    enemy_list_guard: 0x00D6_3710,
+    enemy_list_head: 0x00F2_5A78,
+    fighter_list_guard: 0x00D6_3708,
+    fighter_list_head: 0x00F2_5A68,
+    target_comp_key: 0x00D7_6244,
+    air_reticle_vtable: 0x00CF_1BE0,
+    perspective_proj_vtable: 0x00D2_0120,
+};
+
+trait KiuRegion {
+    const ADDRS: KiuAddresses;
+}
+
+struct Usa;
+impl KiuRegion for Usa {
+    const ADDRS: KiuAddresses = USA_ADDRS;
+}
+
+struct Eur;
+impl KiuRegion for Eur {
+    const ADDRS: KiuAddresses = EUR_ADDRS;
+}
+
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 11] = USA_ADDRS.override_addrs();
+pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 11] = EUR_ADDRS.override_addrs();
 
 pub fn default_plugin_state() -> PluginState {
     let mut state = PluginState::default();
@@ -102,27 +191,44 @@ pub fn default_plugin_state() -> PluginState {
 pub fn aot_compile_options(program_id: u64) -> CompileOptions {
     CompileOptions {
         fold_text_literals: true,
-        emit_vfp_vectors: program_id != KIU_USA_PROGRAM_ID,
+        emit_vfp_vectors: !is_kiu_program_id(program_id),
     }
 }
 
+const USA_OVERRIDES: [(u32, OverrideFn); 11] = [
+    (USA_ADDRS.fn_on_foot_mode, override_006ea040::<Usa>),
+    (USA_ADDRS.fn_flying_mode, override_00a3edcc::<Usa>),
+    (USA_ADDRS.fn_air_reticle_keep, override_006d269c::<Usa>),
+    (USA_ADDRS.fn_air_reticle_delta, override_006d2abc::<Usa>),
+    (USA_ADDRS.fn_land_camera, override_007462a4::<Usa>),
+    (USA_ADDRS.fn_cam_proj_matrix, override_003901c4::<Usa>),
+    (USA_ADDRS.fn_cam_frustum, override_0056488c::<Usa>),
+    (USA_ADDRS.fn_cam_aspect_ratio, override_0090dd44::<Usa>),
+    (USA_ADDRS.fn_sprint_flick, override_0060f94c::<Usa>),
+    (USA_ADDRS.fn_sprint_exit, override_004bbf34::<Usa>),
+    (USA_ADDRS.fn_reposition_dash, override_004ecc78::<Usa>),
+];
+
+const EUR_OVERRIDES: [(u32, OverrideFn); 11] = [
+    (EUR_ADDRS.fn_on_foot_mode, override_006ea040::<Eur>),
+    (EUR_ADDRS.fn_flying_mode, override_00a3edcc::<Eur>),
+    (EUR_ADDRS.fn_air_reticle_keep, override_006d269c::<Eur>),
+    (EUR_ADDRS.fn_air_reticle_delta, override_006d2abc::<Eur>),
+    (EUR_ADDRS.fn_land_camera, override_007462a4::<Eur>),
+    (EUR_ADDRS.fn_cam_proj_matrix, override_003901c4::<Eur>),
+    (EUR_ADDRS.fn_cam_frustum, override_0056488c::<Eur>),
+    (EUR_ADDRS.fn_cam_aspect_ratio, override_0090dd44::<Eur>),
+    (EUR_ADDRS.fn_sprint_flick, override_0060f94c::<Eur>),
+    (EUR_ADDRS.fn_sprint_exit, override_004bbf34::<Eur>),
+    (EUR_ADDRS.fn_reposition_dash, override_004ecc78::<Eur>),
+];
+
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
-    if program_id != KIU_USA_PROGRAM_ID || text_hash != KIU_USA_TEXT_HASH {
-        return &[];
+    match (program_id, text_hash) {
+        (KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH) => &USA_OVERRIDES,
+        (KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH) => &EUR_OVERRIDES,
+        _ => &[],
     }
-    &[
-        (0x006E_A040, override_006ea040),
-        (0x00A3_EDCC, override_00a3edcc),
-        (0x006D_269C, override_006d269c),
-        (0x006D_2ABC, override_006d2abc),
-        (0x0074_62A4, override_007462a4),
-        (0x0039_01C4, override_003901c4),
-        (0x0056_488C, override_0056488c),
-        (0x0090_DD44, override_0090dd44),
-        (0x0060_F94C, override_0060f94c),
-        (0x004B_BF34, override_004bbf34),
-        (0x004E_CC78, override_004ecc78),
-    ]
 }
 
 const RECOMP_DEPTH_LIMIT: u32 = 2048;
@@ -130,6 +236,8 @@ const RECOMP_DEPTH_LIMIT: u32 = 2048;
 const MAILBOX: u32 = 0x0700_0000;
 const GAME_MODE: u32 = MAILBOX + 12;
 const SPRINT_CTRL: u32 = MAILBOX + 16;
+const FREE_CAM_DX: u32 = MAILBOX + (crate::MAILBOX_FREE_CAM_DX_WORD as u32) * 4;
+const FREE_CAM_DY: u32 = MAILBOX + (crate::MAILBOX_FREE_CAM_DY_WORD as u32) * 4;
 const GAME_ON_FOOT: u32 = 1;
 const GAME_FLYING: u32 = 2;
 
@@ -151,14 +259,6 @@ const MOUSE_LOOK_FREE: u32 = 0x464B_4C4D; // "MLKF" (RMB hold: direct free camer
 
 const YAW_PER_PIXEL: f32 = -0.00408;
 const PITCH_PER_PIXEL: f32 = 0.00442;
-
-const ENEMY_LIST_GUARD: u32 = 0x00D6_3710;
-const ENEMY_LIST_HEAD: u32 = 0x00F2_5A78;
-const FIGHTER_LIST_GUARD: u32 = 0x00D6_3708;
-const FIGHTER_LIST_HEAD: u32 = 0x00F2_5A68;
-const TARGET_COMP_KEY: u32 = 0x00D7_6244;
-/// Air-battle & Chapter 25 Great Sacred Treasure orbit reticle vtable (`code539.c`).
-const AIR_RETICLE_VTABLE: u32 = 0x00CF_1B40;
 
 const PI_F: f32 = std::f32::consts::PI;
 /// Tier-1 forward on-screen lock-on range (covers full KIU arenas & Staff/Bow range).
@@ -247,11 +347,11 @@ unsafe fn zstate(state: &mut PluginState) -> &mut ZTargetState {
 }
 
 macro_rules! def_override {
-    (fn $name:ident($ctx:ident: *mut AotExecContext, $orig:ident: *const u8) $body:block) => {
+    (fn $name:ident<$r:ident: $tr:ident>($ctx:ident: *mut AotExecContext, $orig:ident: *const u8) $body:block) => {
         #[cfg(target_arch = "x86_64")]
-        unsafe extern "sysv64" fn $name($ctx: *mut AotExecContext, $orig: *const u8) $body
+        unsafe extern "sysv64" fn $name<$r: $tr>($ctx: *mut AotExecContext, $orig: *const u8) $body
         #[cfg(not(target_arch = "x86_64"))]
-        unsafe extern "C" fn $name($ctx: *mut AotExecContext, $orig: *const u8) $body
+        unsafe extern "C" fn $name<$r: $tr>($ctx: *mut AotExecContext, $orig: *const u8) $body
     };
 }
 
@@ -291,17 +391,17 @@ unsafe fn vfp_set_s(ctx: &mut Context, r: usize, mut val: f32) {
 // 1. Aim Mode Overrides (`kiu_aim_mode.c`)
 // ---------------------------------------------------------------------------
 
-def_override!(fn override_006ea040(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+def_override!(fn override_006ea040<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         mem_write32(&mut (*aot_ctx).ctx, GAME_MODE, GAME_ON_FOOT);
-        call_original(aot_ctx, orig_body, 0x006E_A040);
+        call_original(aot_ctx, orig_body, R::ADDRS.fn_on_foot_mode);
     }
 });
 
-def_override!(fn override_00a3edcc(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+def_override!(fn override_00a3edcc<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         mem_write32(&mut (*aot_ctx).ctx, GAME_MODE, GAME_FLYING);
-        call_original(aot_ctx, orig_body, 0x00A3_EDCC);
+        call_original(aot_ctx, orig_body, R::ADDRS.fn_flying_mode);
     }
 });
 
@@ -309,7 +409,7 @@ def_override!(fn override_00a3edcc(aot_ctx: *mut AotExecContext, orig_body: *con
 // 2. Air-Battle & Orbit Boss Reticle Overrides (`kiu_air_aim.c`)
 // ---------------------------------------------------------------------------
 
-def_override!(fn override_006d269c(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+def_override!(fn override_006d269c<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let ctx = &mut (*aot_ctx).ctx;
         let reticle = ctx.r[0];
@@ -334,7 +434,7 @@ def_override!(fn override_006d269c(aot_ctx: *mut AotExecContext, orig_body: *con
                 // Zero Pit/orbit screen-follow velocity (`[reticle + 0x2F4, 0x2F8]`)
                 // computed by `f_0076E854` so orbiting in air battles and Chapter 25
                 // (Great Sacred Treasure vs Hades) never drags the crosshair off target.
-                if mem_read32(ctx, reticle) == AIR_RETICLE_VTABLE {
+                if mem_read32(ctx, reticle) == R::ADDRS.air_reticle_vtable {
                     mem_write32(ctx, reticle + 0x2F4, 0);
                     mem_write32(ctx, reticle + 0x2F8, 0);
                 }
@@ -351,7 +451,7 @@ def_override!(fn override_006d269c(aot_ctx: *mut AotExecContext, orig_body: *con
             }
         }
 
-        if call_original(aot_ctx, orig_body, 0x006D_269C) {
+        if call_original(aot_ctx, orig_body, R::ADDRS.fn_air_reticle_keep) {
             if let Some((orig_x, orig_y)) = preserve_pos {
                 let ctx = &mut (*aot_ctx).ctx;
                 mem_write32(ctx, reticle + 0xA4, orig_x);
@@ -361,17 +461,14 @@ def_override!(fn override_006d269c(aot_ctx: *mut AotExecContext, orig_body: *con
     }
 });
 
-def_override!(fn override_006d2abc(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+def_override!(fn override_006d2abc<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let (reticle, cam_mgr) = {
             let ctx = &(*aot_ctx).ctx;
             (ctx.r[0], ctx.r[1])
         };
 
-        // Keep KIU's battle camera/reticle horizontal FOV coupling (`cam_mgr + 0x2BC`,
-        // read by `f_006D2ABC` at `0x006D2B80` and `f_006D1FF0` at `0x006D24D0`) synced
-        // to the live widescreen target aspect so reticle projection & camera-pan
-        // overflow stay locked to the widened 3D horizontal FOV.
+        // Sync `cam_mgr + 0x2BC` FOV coupling before `f_006D2ABC`.
         if valid_guest_ptr(cam_mgr) {
             let ctx = &mut (*aot_ctx).ctx;
             let cur_aspect = read_f32(ctx, cam_mgr + 0x2BC);
@@ -381,109 +478,108 @@ def_override!(fn override_006d2abc(aot_ctx: *mut AotExecContext, orig_body: *con
             }
         }
 
-        // Run KIU's native `f_006D2ABC` FIRST (matching `v0.1.0`):
-        // On foot (`reticle + 0x81 != 0`), any reticle position written beyond KIU's inner
-        // box (`140..260 x 48..168`) on the previous tick is clamped back to the box edge
-        // and its exact overflow is written to `[cam_mgr + 0xD38, 0xD3C]` to smoothly turn
-        // the camera, while movements inside the box give jitter-free pointer-style aiming.
-        if !call_original(aot_ctx, orig_body, 0x006D_2ABC) {
-            return;
-        }
-
-        if !valid_heap_ptr(reticle) {
-            return;
-        }
-
-        let ctx = &mut (*aot_ctx).ctx;
-        // Report `GAME_FLYING` for full-screen Air/Orbit modes (`0x81 == 0`) without
-        // clobbering `GAME_ON_FOOT` / `GAME_VEHICLE` when `0x81 != 0`.
-        if mem_read8(ctx, reticle + 0x81) == 0 {
-            mem_write32(ctx, MAILBOX + 12, GAME_FLYING);
-        }
-
-        if mem_read8(ctx, reticle + 0xD5) != 0 {
-            return;
-        }
-
-        // Keep KIU's aiming reticle active/visible even while the touchscreen stylus is up.
-        let flags84 = mem_read32(ctx, reticle + 0x84);
-        mem_write32(ctx, reticle + 0x84, flags84 | 2);
-
-        let mark = mem_read32(ctx, MAILBOX);
-        // Free camera pan/tilt (`RMB` hold on foot): keep the reticle right where it is and
-        // pass mouse deltas straight through to `override_007462a4` without recentering.
-        if mark == MOUSE_LOOK_FREE {
-            return;
-        }
-        // During active Z-target (`R` press/hold), behind-Pit center (`L3`), or
-        // reticle-only center (`Y`):
-        // - Snap the on-foot reticle cleanly back to KIU's exact neutral crosshair center
-        //   (`f_00575F3C`: `(200, 120 * (1 - ratio))`) so gyro/reticle re-centers cleanly
-        //   and Z-target locks land dead-center on the target.
-        // - For `MOUSE_RETICLE_CENTER` (`Y`), reset `MAILBOX` back to `MOUSE_LOOK` so
-        //   `override_007462a4` leaves the camera angle completely untouched.
-        // - For `R` / `L3`, leave `MAILBOX + 4/8` untouched so `override_007462a4` receives
-        //   right-stick flicks to switch locked targets while holding `R`.
-        if mark == MOUSE_LOOK_RECENTER
-            || mark == MOUSE_LOOK_HOLD
-            || mark == MOUSE_LOOK_CENTER
-            || mark == MOUSE_RETICLE_CENTER
-        {
-            if mark == MOUSE_RETICLE_CENTER {
-                mem_write32(ctx, MAILBOX, MOUSE_LOOK);
-                mem_write32(ctx, MAILBOX + 4, 0);
-                mem_write32(ctx, MAILBOX + 8, 0);
+        // Apply reticle deltas / snaps BEFORE `f_006D2ABC` runs (matching `f_006D1FF0` timing):
+        // previously we added `(dx, dy)` *after* `call_original`, leaving any downward move past
+        // `y = 168` sitting in `[reticle + 0xA8]` until the next tick. On that next tick,
+        // `f_006D14F0` (`0x006D1744`) executes `y_max = max(y_max, reticle.y)`, widening the box
+        // floor to `reticle.y` so `f_006D2ABC` saw 0 downward overflow and could never pan down.
+        // Applying `(dx, dy)` first makes `f_006D2ABC` clamp to `140..260 x 48..168` on the very
+        // same tick and feed symmetric up/down camera pan overflow into `[cam_mgr + 0xD38, 0xD3C]`.
+        if valid_heap_ptr(reticle) {
+            let ctx = &mut (*aot_ctx).ctx;
+            // Report `GAME_FLYING` for full-screen Air/Orbit modes (`0x81 == 0`) without
+            // clobbering `GAME_ON_FOOT` / `GAME_VEHICLE` when `0x81 != 0`.
+            if mem_read8(ctx, reticle + 0x81) == 0 {
+                mem_write32(ctx, MAILBOX + 12, GAME_FLYING);
             }
-            let cx_raw = read_f32(ctx, reticle + 0xE4);
-            let cy_base = read_f32(ctx, reticle + 0xEC);
-            let cx = if cx_raw.is_finite() && cx_raw > 0.0 && cx_raw < 400.0 { cx_raw } else { 200.0 };
-            let base_y = if cy_base.is_finite() && cy_base > 0.0 && cy_base < 240.0 { cy_base } else { 120.0 };
-            let ratio = read_crosshair_ratio(ctx, cam_mgr);
-            let cy = (base_y * (1.0 - ratio)).clamp(0.0, 240.0);
-            mem_write32(ctx, reticle + 0xA4, cx.to_bits());
-            mem_write32(ctx, reticle + 0xA8, cy.to_bits());
-            mem_write32(ctx, reticle + 0x208, 0);
-            mem_write32(ctx, reticle + 0x20C, 0);
+
+            if mem_read8(ctx, reticle + 0xD5) == 0 {
+                // Keep KIU's aiming reticle active/visible even while the touchscreen stylus is up.
+                let flags84 = mem_read32(ctx, reticle + 0x84);
+                mem_write32(ctx, reticle + 0x84, flags84 | 2);
+
+                let mark = mem_read32(ctx, MAILBOX);
+                if mark == MOUSE_LOOK_RECENTER
+                    || mark == MOUSE_LOOK_HOLD
+                    || mark == MOUSE_LOOK_CENTER
+                    || mark == MOUSE_RETICLE_CENTER
+                {
+                    if mark == MOUSE_RETICLE_CENTER {
+                        mem_write32(ctx, MAILBOX, MOUSE_LOOK);
+                        mem_write32(ctx, MAILBOX + 4, 0);
+                        mem_write32(ctx, MAILBOX + 8, 0);
+                    }
+                    let cx_raw = read_f32(ctx, reticle + 0xE4);
+                    let cy_base = read_f32(ctx, reticle + 0xEC);
+                    let cx = if cx_raw.is_finite() && cx_raw > 0.0 && cx_raw < 400.0 {
+                        cx_raw
+                    } else {
+                        200.0
+                    };
+                    let base_y = if cy_base.is_finite() && cy_base > 0.0 && cy_base < 240.0 {
+                        cy_base
+                    } else {
+                        120.0
+                    };
+                    let ratio = read_crosshair_ratio(ctx, cam_mgr);
+                    let cy = (base_y * (1.0 - ratio)).clamp(0.0, 240.0);
+                    mem_write32(ctx, reticle + 0xA4, cx.to_bits());
+                    mem_write32(ctx, reticle + 0xA8, cy.to_bits());
+                    mem_write32(ctx, reticle + 0x208, 0);
+                    mem_write32(ctx, reticle + 0x20C, 0);
+                } else if mark == MOUSE_AIM_RECENTER {
+                    mem_write32(ctx, MAILBOX, MOUSE_AIM);
+                    mem_write32(ctx, MAILBOX + 4, 0);
+                    mem_write32(ctx, MAILBOX + 8, 0);
+                    let cx = f32::from_bits(mem_read32(ctx, reticle + 0x2EC));
+                    let cy = f32::from_bits(mem_read32(ctx, reticle + 0x2F0));
+                    let x = if cx.is_finite() && cx > 0.0 && cx < 400.0 { cx } else { 200.0 };
+                    let y = if cy.is_finite() && cy > 0.0 && cy < 240.0 { cy } else { 120.5 };
+                    mem_write32(ctx, reticle + 0xA4, x.to_bits());
+                    mem_write32(ctx, reticle + 0xA8, y.to_bits());
+                    mem_write32(ctx, reticle + 0x208, 0);
+                    mem_write32(ctx, reticle + 0x20C, 0);
+                } else if mark == MOUSE_LOOK || mark == MOUSE_AIM || mark == MOUSE_LOOK_FREE {
+                    let dx = f32::from_bits(mem_read32(ctx, MAILBOX + 4));
+                    let dy = f32::from_bits(mem_read32(ctx, MAILBOX + 8));
+                    if dx != 0.0 || dy != 0.0 {
+                        mem_write32(ctx, MAILBOX + 4, 0);
+                        mem_write32(ctx, MAILBOX + 8, 0);
+                    }
+                    // When purely free-panning (`MLKF`) with 0 reticle delta, keep reticle as-is.
+                    if mark != MOUSE_LOOK_FREE || dx != 0.0 || dy != 0.0 {
+                        let mut x = f32::from_bits(mem_read32(ctx, reticle + 0xA4));
+                        let mut y = f32::from_bits(mem_read32(ctx, reticle + 0xA8));
+                        if !x.is_finite() {
+                            x = 200.0;
+                        }
+                        if !y.is_finite() {
+                            y = 120.5;
+                        }
+                        if dx.is_finite() && dy.is_finite() {
+                            x += dx;
+                            y += dy;
+                        }
+                        x = x.clamp(0.0, 400.0);
+                        y = y.clamp(0.0, 240.0);
+                        mem_write32(ctx, reticle + 0xA4, x.to_bits());
+                        mem_write32(ctx, reticle + 0xA8, y.to_bits());
+                    }
+                }
+            }
+        }
+
+        if !call_original(aot_ctx, orig_body, R::ADDRS.fn_air_reticle_delta) {
             return;
         }
 
-        let dx = f32::from_bits(mem_read32(ctx, MAILBOX + 4));
-        let dy = f32::from_bits(mem_read32(ctx, MAILBOX + 8));
-        if dx != 0.0 || dy != 0.0 {
-            mem_write32(ctx, MAILBOX + 4, 0);
-            mem_write32(ctx, MAILBOX + 8, 0);
+        if valid_heap_ptr(reticle) {
+            let ctx = &mut (*aot_ctx).ctx;
+            if mem_read8(ctx, reticle + 0xD5) == 0 {
+                let flags84 = mem_read32(ctx, reticle + 0x84);
+                mem_write32(ctx, reticle + 0x84, flags84 | 2);
+            }
         }
-
-        let mut x = f32::from_bits(mem_read32(ctx, reticle + 0xA4));
-        let mut y = f32::from_bits(mem_read32(ctx, reticle + 0xA8));
-        if !x.is_finite() {
-            x = 200.0;
-        }
-        if !y.is_finite() {
-            y = 120.5;
-        }
-
-        if mark == MOUSE_AIM_RECENTER {
-            mem_write32(ctx, MAILBOX, MOUSE_AIM);
-            let cx = f32::from_bits(mem_read32(ctx, reticle + 0x2EC));
-            let cy = f32::from_bits(mem_read32(ctx, reticle + 0x2F0));
-            x = if cx.is_finite() && cx > 0.0 && cx < 400.0 { cx } else { 200.0 };
-            y = if cy.is_finite() && cy > 0.0 && cy < 240.0 { cy } else { 120.5 };
-            mem_write32(ctx, reticle + 0x208, 0);
-            mem_write32(ctx, reticle + 0x20C, 0);
-        } else if dx.is_finite() && dy.is_finite() {
-            x += dx;
-            y += dy;
-        }
-
-        // Always clamp to the FULL top screen (`0..400 x 0..240`), NEVER to KIU's inner
-        // camera-pan box (`140..260 x 48..168`)—otherwise `f_006D2ABC` on the next tick
-        // sees zero overflow and never turns the Land camera, while trapping gyro range.
-        x = x.clamp(0.0, 400.0);
-        y = y.clamp(0.0, 240.0);
-
-        mem_write32(ctx, reticle + 0xA4, x.to_bits());
-        mem_write32(ctx, reticle + 0xA8, y.to_bits());
     }
 });
 
@@ -525,7 +621,7 @@ fn slew_step(err: f32) -> f32 {
     if err < 0.0 { -step } else { step }
 }
 
-unsafe fn find_target_holder(ctx: &mut Context, entity: u32) -> u32 {
+unsafe fn find_target_holder(ctx: &mut Context, addrs: &KiuAddresses, entity: u32) -> u32 {
     let holder = unsafe { mem_read32(ctx, entity + 0x1F0) };
     if valid_heap_ptr(holder) {
         return holder;
@@ -541,7 +637,7 @@ unsafe fn find_target_holder(ctx: &mut Context, entity: u32) -> u32 {
             break;
         }
         let k = unsafe { mem_read32(ctx, cur + 0x14) };
-        if k < TARGET_COMP_KEY {
+        if k < addrs.target_comp_key {
             cur = unsafe { mem_read32(ctx, cur + 0x0C) };
         } else {
             best = cur;
@@ -551,7 +647,7 @@ unsafe fn find_target_holder(ctx: &mut Context, entity: u32) -> u32 {
     if best == end_node || !valid_heap_ptr(best) {
         return 0;
     }
-    if unsafe { mem_read32(ctx, best + 0x14) } > TARGET_COMP_KEY {
+    if unsafe { mem_read32(ctx, best + 0x14) } > addrs.target_comp_key {
         return 0;
     }
     let found = unsafe { mem_read32(ctx, best) };
@@ -634,6 +730,7 @@ unsafe fn suppress_native_recenter(ctx: &mut Context, cam: u32) {
 #[allow(clippy::too_many_arguments)]
 unsafe fn get_target_point(
     ctx: &mut Context,
+    addrs: &KiuAddresses,
     entity: u32,
     px: f32,
     py: f32,
@@ -647,7 +744,7 @@ unsafe fn get_target_point(
     if !valid_heap_ptr(entity) {
         return None;
     }
-    let holder = unsafe { find_target_holder(ctx, entity) };
+    let holder = unsafe { find_target_holder(ctx, addrs, entity) };
     if !valid_heap_ptr(holder) {
         return None;
     }
@@ -756,6 +853,7 @@ unsafe fn entity_in_list(ctx: &mut Context, guard_addr: u32, head_addr: u32, nee
 #[allow(clippy::too_many_arguments)]
 unsafe fn is_live_target(
     ctx: &mut Context,
+    addrs: &KiuAddresses,
     entity: u32,
     pit_entity: u32,
     px: f32,
@@ -773,14 +871,14 @@ unsafe fn is_live_target(
         return None;
     }
     let in_lists = unsafe {
-        entity_in_list(ctx, ENEMY_LIST_GUARD, ENEMY_LIST_HEAD, entity)
-            || entity_in_list(ctx, FIGHTER_LIST_GUARD, FIGHTER_LIST_HEAD, entity)
+        entity_in_list(ctx, addrs.enemy_list_guard, addrs.enemy_list_head, entity)
+            || entity_in_list(ctx, addrs.fighter_list_guard, addrs.fighter_list_head, entity)
     };
     if !in_lists {
         return None;
     }
     let ((tx, ty, tz), part) = unsafe {
-        get_target_point(ctx, entity, px, py, pz, aim_fx, aim_fy, aim_fz, preferred_part, require_targetable)
+        get_target_point(ctx, addrs, entity, px, py, pz, aim_fx, aim_fy, aim_fz, preferred_part, require_targetable)
     }?;
     let (dx, dy, dz) = (tx - px, ty - py, tz - pz);
     let d2 = dx * dx + dy * dy + dz * dz;
@@ -801,6 +899,7 @@ fn screen_right_vec(yaw: f32) -> (f32, f32) {
 #[allow(clippy::too_many_arguments)]
 unsafe fn scan_entity_list(
     ctx: &mut Context,
+    addrs: &KiuAddresses,
     guard_addr: u32,
     head_addr: u32,
     pit_entity: u32,
@@ -841,7 +940,7 @@ unsafe fn scan_entity_list(
             continue;
         }
         let Some(((tx, ty, tz), part)) = (unsafe {
-            get_target_point(ctx, ent, px, py, pz, aim_fx, aim_fy, aim_fz, ZTARGET_NO_PART, true)
+            get_target_point(ctx, addrs, ent, px, py, pz, aim_fx, aim_fy, aim_fz, ZTARGET_NO_PART, true)
         }) else {
             continue;
         };
@@ -886,6 +985,7 @@ unsafe fn scan_entity_list(
 #[allow(clippy::too_many_arguments)]
 unsafe fn find_best_target(
     ctx: &mut Context,
+    addrs: &KiuAddresses,
     pit_entity: u32,
     exclude_entity: u32,
     switch_dir: i8,
@@ -911,8 +1011,9 @@ unsafe fn find_best_target(
     unsafe {
         scan_entity_list(
             ctx,
-            ENEMY_LIST_GUARD,
-            ENEMY_LIST_HEAD,
+            addrs,
+            addrs.enemy_list_guard,
+            addrs.enemy_list_head,
             pit_entity,
             exclude_entity,
             switch_dir,
@@ -933,8 +1034,9 @@ unsafe fn find_best_target(
         );
         scan_entity_list(
             ctx,
-            FIGHTER_LIST_GUARD,
-            FIGHTER_LIST_HEAD,
+            addrs,
+            addrs.fighter_list_guard,
+            addrs.fighter_list_head,
             pit_entity,
             exclude_entity,
             switch_dir,
@@ -965,8 +1067,9 @@ unsafe fn find_best_target(
     unsafe {
         scan_entity_list(
             ctx,
-            ENEMY_LIST_GUARD,
-            ENEMY_LIST_HEAD,
+            addrs,
+            addrs.enemy_list_guard,
+            addrs.enemy_list_head,
             pit_entity,
             exclude_entity,
             0,
@@ -987,8 +1090,9 @@ unsafe fn find_best_target(
         );
         scan_entity_list(
             ctx,
-            FIGHTER_LIST_GUARD,
-            FIGHTER_LIST_HEAD,
+            addrs,
+            addrs.fighter_list_guard,
+            addrs.fighter_list_head,
             pit_entity,
             exclude_entity,
             0,
@@ -1041,7 +1145,7 @@ unsafe fn apply_cam_angles(ctx: &mut Context, cam: u32, yaw: f32, pitch: f32) {
     }
 }
 
-def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let ec = &mut *aot_ctx;
         let ctrl = ec.ctx.r[0];
@@ -1052,11 +1156,29 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
 
         let mut direct_angles: Option<(f32, f32)> = None;
         let mark = mem_read32(&mut ec.ctx, MAILBOX);
+        let mut free_dx = f32::from_bits(mem_read32(&mut ec.ctx, FREE_CAM_DX));
+        let mut free_dy = f32::from_bits(mem_read32(&mut ec.ctx, FREE_CAM_DY));
+        mem_write32(&mut ec.ctx, FREE_CAM_DX, 0);
+        mem_write32(&mut ec.ctx, FREE_CAM_DY, 0);
+        if !free_dx.is_finite() {
+            free_dx = 0.0;
+        }
+        if !free_dy.is_finite() {
+            free_dy = 0.0;
+        }
+
         if mark == MOUSE_RETICLE_CENTER {
-            // `Y` centers only the on-foot reticle (`override_006d2abc`); leave camera untouched.
+            // `Y` centers only the on-foot reticle (`override_006d2abc`); leave camera untouched,
+            // except any concurrent direct free-camera pan delta (`FREE_CAM_DX/DY`).
             *zstate(&mut ec.plugin_state) = ZTargetState::default();
+            if free_dx != 0.0 || free_dy != 0.0 {
+                let s0 = vfp_s(&ec.ctx, 0);
+                let s1 = vfp_s(&ec.ctx, 1);
+                vfp_set_s(&mut ec.ctx, 0, s0 + free_dx * YAW_PER_PIXEL);
+                vfp_set_s(&mut ec.ctx, 1, s1 + free_dy * PITCH_PER_PIXEL);
+            }
         } else if mark == MOUSE_LOOK_FREE {
-            // `RMB` hold: pure direct camera pan/tilt (yaw + pitch) without centering,
+            // Direct free camera pan/tilt (yaw + pitch) without centering,
             // swinging behind Pit, Z-targeting, or firing.
             *zstate(&mut ec.plugin_state) = ZTargetState::default();
             let mut across = f32::from_bits(mem_read32(&mut ec.ctx, MAILBOX + 4));
@@ -1069,6 +1191,8 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
             if !down.is_finite() {
                 down = 0.0;
             }
+            across += free_dx;
+            down += free_dy;
             let s0 = vfp_s(&ec.ctx, 0);
             let s1 = vfp_s(&ec.ctx, 1);
             vfp_set_s(&mut ec.ctx, 0, s0 + across * YAW_PER_PIXEL);
@@ -1088,6 +1212,8 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
             if !down.is_finite() {
                 down = 0.0;
             }
+            across += free_dx;
+            down += free_dy;
 
             if !cam_ok {
                 *zstate(&mut ec.plugin_state) = ZTargetState::default();
@@ -1095,7 +1221,7 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
                 let s1 = vfp_s(&ec.ctx, 1);
                 vfp_set_s(&mut ec.ctx, 0, s0 + across * YAW_PER_PIXEL);
                 vfp_set_s(&mut ec.ctx, 1, s1 + down * PITCH_PER_PIXEL);
-                call_original(aot_ctx, orig_body, 0x0074_62A4);
+                call_original(aot_ctx, orig_body, R::ADDRS.fn_land_camera);
                 return;
             }
 
@@ -1150,6 +1276,7 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
                 let (ent, part) = if pos_ok {
                     find_best_target(
                         &mut ec.ctx,
+                        &R::ADDRS,
                         pit_entity,
                         0,
                         0,
@@ -1193,6 +1320,7 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
                 let prev_ent = zstate(&mut ec.plugin_state).locked_entity;
                 let (next_ent, next_part) = find_best_target(
                     &mut ec.ctx,
+                    &R::ADDRS,
                     pit_entity,
                     prev_ent,
                     dir,
@@ -1221,6 +1349,7 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
             if holding && zstate(&mut ec.plugin_state).locked_entity == 0 && pos_ok {
                 let (found, part) = find_best_target(
                     &mut ec.ctx,
+                    &R::ADDRS,
                     pit_entity,
                     0,
                     0,
@@ -1256,6 +1385,7 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
                     let live = if pos_ok {
                         match is_live_target(
                             &mut ec.ctx,
+                            &R::ADDRS,
                             locked_entity,
                             pit_entity,
                             px,
@@ -1278,6 +1408,7 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
                             None if holding && lost_ticks < ZTARGET_FLICKER_GRACE => {
                                 let soft = is_live_target(
                                     &mut ec.ctx,
+                                    &R::ADDRS,
                                     locked_entity,
                                     pit_entity,
                                     px,
@@ -1316,6 +1447,7 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
                     } else if holding && pos_ok {
                         let (next_ent, next_part) = find_best_target(
                             &mut ec.ctx,
+                            &R::ADDRS,
                             pit_entity,
                             0,
                             0,
@@ -1335,6 +1467,7 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
                         let next_center = if next_ent != 0 {
                             get_target_point(
                                 &mut ec.ctx,
+                                &R::ADDRS,
                                 next_ent,
                                 px,
                                 py,
@@ -1453,7 +1586,7 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
             }
         }
 
-        let completed = call_original(aot_ctx, orig_body, 0x0074_62A4);
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_land_camera);
         if let Some((limits, orig_down_bits, orig_up_bits)) = pitch_restore {
             let ctx = &mut (*aot_ctx).ctx;
             mem_write32(ctx, limits + 0x08, orig_down_bits);
@@ -1476,10 +1609,6 @@ def_override!(fn override_007462a4(aot_ctx: *mut AotExecContext, orig_body: *con
 // ---------------------------------------------------------------------------
 // 4. Native 16:9 / 21:9 Widescreen 3D Projection & Frustum Overrides
 // ---------------------------------------------------------------------------
-
-/// `PerspectiveProjection` vtable in KIU USA 1.0 (`CalculateMatrix` = `0x00B4F89C`,
-/// `CalculateFrustum` = `0x00B4F948`).
-const PERSPECTIVE_PROJ_VTABLE: u32 = 0x00D2_0080;
 
 /// Cache-valid bitmask on `nw::gfx::Camera + 0x08` covering cached projection
 /// matrix (`0x04`), frustum planes (`0x08`), near/far (`0x10`), aspect/tanHalfFov
@@ -1515,7 +1644,7 @@ fn is_top_screen_aspect(aspect: f32) -> bool {
 /// planes, and aspect cache (`[nw_cam + 0x08] &= !0x7C`) whenever the active
 /// aspect setting changes (including live mid-battle switches and 5:3 savestates).
 #[inline]
-unsafe fn sync_camera_aspect(ctx: &mut Context, nw_cam: u32) {
+unsafe fn sync_camera_aspect(ctx: &mut Context, addrs: &KiuAddresses, nw_cam: u32) {
     if !valid_guest_ptr(nw_cam) {
         return;
     }
@@ -1523,7 +1652,7 @@ unsafe fn sync_camera_aspect(ctx: &mut Context, nw_cam: u32) {
     if !valid_guest_ptr(proj) {
         return;
     }
-    if unsafe { mem_read32(ctx, proj) } != PERSPECTIVE_PROJ_VTABLE {
+    if unsafe { mem_read32(ctx, proj) } != addrs.perspective_proj_vtable {
         return;
     }
     let cur = unsafe { read_f32(ctx, proj + 0x14) };
@@ -1540,33 +1669,33 @@ unsafe fn sync_camera_aspect(ctx: &mut Context, nw_cam: u32) {
     }
 }
 
-// `nw::gfx::Camera::GetProjectionMatrix` (`0x003901C4`).
-def_override!(fn override_003901c4(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+// `nw::gfx::Camera::GetProjectionMatrix` (`0x003901C4` USA / `0x0039025C` EUR).
+def_override!(fn override_003901c4<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let ctx = &mut (*aot_ctx).ctx;
         let nw_cam = ctx.r[0];
-        sync_camera_aspect(ctx, nw_cam);
-        call_original(aot_ctx, orig_body, 0x0039_01C4);
+        sync_camera_aspect(ctx, &R::ADDRS, nw_cam);
+        call_original(aot_ctx, orig_body, R::ADDRS.fn_cam_proj_matrix);
     }
 });
 
-// `nw::gfx::Camera::GetFrustum` (`0x0056488C`).
-def_override!(fn override_0056488c(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+// `nw::gfx::Camera::GetFrustum` (`0x0056488C` USA / `0x0056495C` EUR).
+def_override!(fn override_0056488c<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let ctx = &mut (*aot_ctx).ctx;
         let nw_cam = ctx.r[0];
-        sync_camera_aspect(ctx, nw_cam);
-        call_original(aot_ctx, orig_body, 0x0056_488C);
+        sync_camera_aspect(ctx, &R::ADDRS, nw_cam);
+        call_original(aot_ctx, orig_body, R::ADDRS.fn_cam_frustum);
     }
 });
 
-// `nw::gfx::Camera::GetAspectRatio` (`0x0090DD44`).
-def_override!(fn override_0090dd44(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+// `nw::gfx::Camera::GetAspectRatio` (`0x0090DD44` USA / `0x0090DEDC` EUR).
+def_override!(fn override_0090dd44<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let ctx = &mut (*aot_ctx).ctx;
         let nw_cam = ctx.r[0];
-        sync_camera_aspect(ctx, nw_cam);
-        call_original(aot_ctx, orig_body, 0x0090_DD44);
+        sync_camera_aspect(ctx, &R::ADDRS, nw_cam);
+        call_original(aot_ctx, orig_body, R::ADDRS.fn_cam_aspect_ratio);
     }
 });
 
@@ -1606,11 +1735,11 @@ pub fn should_exit_dash_to_walk(ctrl: u32) -> bool {
 }
 
 #[inline]
-unsafe fn read_pit_fighter_entity(ctx: &mut Context) -> u32 {
-    if (unsafe { mem_read32(ctx, FIGHTER_LIST_GUARD) } & 1) == 0 {
+unsafe fn read_pit_fighter_entity(ctx: &mut Context, addrs: &KiuAddresses) -> u32 {
+    if (unsafe { mem_read32(ctx, addrs.fighter_list_guard) } & 1) == 0 {
         return 0;
     }
-    let node = unsafe { mem_read32(ctx, FIGHTER_LIST_HEAD + 4) };
+    let node = unsafe { mem_read32(ctx, addrs.fighter_list_head + 4) };
     if !valid_heap_ptr(node) {
         return 0;
     }
@@ -1618,14 +1747,14 @@ unsafe fn read_pit_fighter_entity(ctx: &mut Context) -> u32 {
     if valid_heap_ptr(ent) { ent } else { 0 }
 }
 
-def_override!(fn override_0060f94c(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+def_override!(fn override_0060f94c<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let ctrl_state = (*aot_ctx).ctx.r[0];
         let stick_ptr = (*aot_ctx).ctx.r[1];
         // Always run KIU's original flick detector so `ControllerState`'s
         // 15-sample stick history ages normally if the user switches back to
         // Classic mode mid-battle.
-        if !call_original(aot_ctx, orig_body, 0x0060_F94C) {
+        if !call_original(aot_ctx, orig_body, R::ADDRS.fn_sprint_flick) {
             return;
         }
         let ctx = &mut (*aot_ctx).ctx;
@@ -1655,7 +1784,7 @@ def_override!(fn override_0060f94c(aot_ctx: *mut AotExecContext, orig_body: *con
     }
 });
 
-def_override!(fn override_004bbf34(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+def_override!(fn override_004bbf34<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         {
             let ctx = &mut (*aot_ctx).ctx;
@@ -1665,7 +1794,7 @@ def_override!(fn override_004bbf34(aot_ctx: *mut AotExecContext, orig_body: *con
                 let st_dash = ctx.r[1];
                 if valid_heap_ptr(move_comp) && valid_heap_ptr(st_dash) {
                     let entity = mem_read32(ctx, move_comp + 0x30);
-                    let pit_entity = read_pit_fighter_entity(ctx);
+                    let pit_entity = read_pit_fighter_entity(ctx, &R::ADDRS);
                     if pit_entity != 0 && entity == pit_entity {
                         // In `f_004BBF34` (`StDash`, continuous sprint):
                         // - `[st_dash + 0x24]` (`r5 + 36`) is compared against
@@ -1683,7 +1812,7 @@ def_override!(fn override_004bbf34(aot_ctx: *mut AotExecContext, orig_body: *con
             }
         }
 
-        let _ = call_original(aot_ctx, orig_body, 0x004B_BF34);
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_sprint_exit);
     }
 });
 
@@ -1743,7 +1872,7 @@ pub fn should_force_reticle_active_flag(
 // enabled for Pit whenever land aim is active and KIU has not disabled/suppressed the
 // reticle restores native `StAround` across KB+M, controller, Classic, and Dedicated Sprint
 // without synthesizing fake bottom-screen touches or affecting AI fighters / cutscenes.
-def_override!(fn override_004ecc78(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+def_override!(fn override_004ecc78<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let ctx = &mut (*aot_ctx).ctx;
         let entity = ctx.r[0];
@@ -1751,7 +1880,7 @@ def_override!(fn override_004ecc78(aot_ctx: *mut AotExecContext, orig_body: *con
         let enable = ctx.r[2];
         if mask == FIGHTER_FLAG_RETICLE_ACTIVE && enable == 0 {
             let mark = mem_read32(ctx, MAILBOX);
-            let pit = read_pit_fighter_entity(ctx);
+            let pit = read_pit_fighter_entity(ctx, &R::ADDRS);
             if pit != 0 && entity == pit && is_land_aim_mailbox(mark) {
                 let (reticle_disabled, reticle_input_suppressed) = {
                     let fs = mem_read32(ctx, pit + 0x1EC);
@@ -1782,7 +1911,7 @@ def_override!(fn override_004ecc78(aot_ctx: *mut AotExecContext, orig_body: *con
                 }
             }
         }
-        let _ = call_original(aot_ctx, orig_body, 0x004E_CC78);
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_reposition_dash);
     }
 });
 
@@ -1873,16 +2002,43 @@ mod tests {
 
     #[test]
     fn override_tables_stay_in_sync_and_within_aot_slot_limit() {
-        let ovrs = overrides_for(KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH);
-        assert_eq!(ovrs.len(), KIU_USA_OVERRIDE_ADDRS.len());
+        let usa = overrides_for(KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH);
+        assert_eq!(usa.len(), KIU_USA_OVERRIDE_ADDRS.len());
         assert!(
-            ovrs.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
+            usa.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
             "zakuro-aot runtime supports at most {} override slots",
             zakuro_aot::runtime::MAX_OVERRIDES
         );
-        for (i, &(addr, _)) in ovrs.iter().enumerate() {
+        for (i, &(addr, _)) in usa.iter().enumerate() {
             assert_eq!(addr, KIU_USA_OVERRIDE_ADDRS[i]);
         }
+
+        let eur = overrides_for(KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH);
+        assert_eq!(eur.len(), KIU_EUR_OVERRIDE_ADDRS.len());
+        assert!(
+            eur.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
+            "zakuro-aot runtime supports at most {} override slots",
+            zakuro_aot::runtime::MAX_OVERRIDES
+        );
+        for (i, &(addr, _)) in eur.iter().enumerate() {
+            assert_eq!(addr, KIU_EUR_OVERRIDE_ADDRS[i]);
+            assert_ne!(addr, KIU_USA_OVERRIDE_ADDRS[i]);
+        }
+
+        assert!(overrides_for(KIU_EUR_PROGRAM_ID, 0x1234).is_empty());
+        assert!(!aot_compile_options(KIU_USA_PROGRAM_ID).emit_vfp_vectors);
+        assert!(!aot_compile_options(KIU_EUR_PROGRAM_ID).emit_vfp_vectors);
+        assert!(aot_compile_options(0x0004_0000_0003_0000).emit_vfp_vectors);
+    }
+
+    #[test]
+    fn region_vtables_and_ram_globals_match_usa_and_eur_layouts() {
+        assert_eq!(USA_ADDRS.air_reticle_vtable, 0x00CF_1B40);
+        assert_eq!(USA_ADDRS.perspective_proj_vtable, 0x00D2_0080);
+        assert_eq!(EUR_ADDRS.air_reticle_vtable, 0x00CF_1BE0);
+        assert_eq!(EUR_ADDRS.perspective_proj_vtable, 0x00D2_0120);
+        assert_eq!(EUR_ADDRS.enemy_list_guard, USA_ADDRS.enemy_list_guard);
+        assert_eq!(EUR_ADDRS.fighter_list_guard, USA_ADDRS.fighter_list_guard);
     }
 
     #[test]

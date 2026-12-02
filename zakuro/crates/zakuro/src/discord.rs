@@ -80,6 +80,9 @@ impl RomChapterIndex {
         for ch in 1u8..=25 {
             // Chapter dialogue portraits & air/land stage archives (`aXX0.zrc`, `aXX01.zrc`, `aXX02.zrc`, `lXX01.zrc`).
             push_path(&format!("{region}/info/a{ch:02}0.zrc"), DetectedStage::Chapter(ch));
+            for sub in ["us_fr", "us_es", "eu_de", "eu_es", "eu_fr", "eu_it"] {
+                push_path(&format!("{sub}/info/a{ch:02}0.zrc"), DetectedStage::Chapter(ch));
+            }
             push_path(&format!("{region}/stage/a{ch:02}01.zrc"), DetectedStage::Chapter(ch));
             push_path(&format!("{region}/stage/a{ch:02}02.zrc"), DetectedStage::Chapter(ch));
             push_path(&format!("{region}/stage/l{ch:02}01.zrc"), DetectedStage::Chapter(ch));
