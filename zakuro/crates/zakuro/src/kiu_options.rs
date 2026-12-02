@@ -525,6 +525,7 @@ fn white_alpha(mul: f32) -> Color32 {
 
 /// Snapshot of uploaded `egui` texture IDs + native dimensions for all 10 real HUD assets.
 struct ResolvedHudTextures {
+    is_rom_extracted: bool,
     backdrop: Option<(egui::TextureId, [usize; 2])>,
     health: Option<(egui::TextureId, [usize; 2])>,
     score: Option<(egui::TextureId, [usize; 2])>,
@@ -539,8 +540,10 @@ struct ResolvedHudTextures {
 
 impl ResolvedHudTextures {
     fn resolve(ctx: &egui::Context, cache: &mut HudPreviewCache) -> Self {
+        let is_rom_extracted = cache.is_rom_extracted();
         let mut get = |kind: PreviewAssetKind| cache.texture(ctx, kind).map(|t| (t.id(), t.size()));
         Self {
+            is_rom_extracted,
             backdrop: get(PreviewAssetKind::Backdrop),
             health: get(PreviewAssetKind::Health),
             score: get(PreviewAssetKind::Score),
@@ -989,6 +992,26 @@ fn paint_hud_scene(
         } else if let Some((id, sz)) = tex.item_card {
             let dst = fit_tex_in_rect(c.box_rect(x, y, w, h), sz, 1.0, 0.5);
             painter.image(id, dst, UV_FULL, tint);
+            if tex.is_rom_extracted {
+                let label_pos = pos2(dst.left() + dst.width() * 0.65, dst.center().y);
+                let label_font = FontId::proportional((dst.height() * 0.34).clamp(6.0, 22.0));
+                for &(dx, dy) in &[(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (0.0, 1.2)] {
+                    painter.text(
+                        label_pos + vec2(dx, dy),
+                        Align2::CENTER_CENTER,
+                        "First Blade",
+                        label_font.clone(),
+                        rgba_mul(16, 18, 26, 225, op),
+                    );
+                }
+                painter.text(
+                    label_pos,
+                    Align2::CENTER_CENTER,
+                    "First Blade",
+                    label_font,
+                    rgba_mul(255, 252, 240, 250, op),
+                );
+            }
         } else {
             draw_preview_item_card(painter, c, x, y, w, h, op);
         }
@@ -3425,30 +3448,15 @@ fn draw_preview_item_card(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32,
         Stroke::new(c.u(2.0).max(1.2), rgba_mul(255, 236, 146, 250, op)),
     );
 
-    // Crimson title + description lines.
+    // Item name centered vertically in the right banner (matching KIU's real item pickup toast).
     let text_x = x + pad * 2.0 + icon_s;
-    let title_sz = c.u((h * 0.24).clamp(5.4, 9.6)).max(6.0);
-    let body_sz = c.u((h * 0.18).clamp(4.8, 7.6)).max(5.2);
+    let title_sz = c.u((h * 0.32).clamp(5.6, 11.0)).max(6.0);
     painter.text(
-        c.pt(text_x, y + h * 0.30),
+        c.pt(text_x, y + h * 0.50),
         Align2::LEFT_CENTER,
         "First Blade",
         FontId::proportional(title_sz),
-        rgba_mul(186, 26, 30, 245, op),
-    );
-    painter.text(
-        c.pt(text_x, y + h * 0.62),
-        Align2::LEFT_CENTER,
-        "Balanced blade",
-        FontId::proportional(body_sz),
-        rgba_mul(42, 36, 34, 230, op),
-    );
-    painter.text(
-        c.pt(text_x, y + h * 0.82),
-        Align2::LEFT_CENTER,
-        "Value 148 ★",
-        FontId::proportional(body_sz),
-        rgba_mul(104, 78, 36, 230, op),
+        rgba_mul(42, 34, 30, 245, op),
     );
 }
 
@@ -6424,6 +6432,7 @@ mod tests {
     #[test]
     fn condensed_item_card_preview_layout_and_rendering() {
         let empty_tex = ResolvedHudTextures {
+            is_rom_extracted: false,
             backdrop: None,
             health: None,
             score: None,

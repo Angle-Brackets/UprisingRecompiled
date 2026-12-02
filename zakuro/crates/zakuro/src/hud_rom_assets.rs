@@ -18,8 +18,8 @@ use zakuro_gpu::texture::{decode_texture, TextureFormat};
 use crate::hud_preview::PreviewAssetKind;
 
 /// Versioned stamp written once all official ROM HUD preview sprites are cached.
-pub const STAMP_FILENAME: &str = "rom_extracted_v5.stamp";
-const STAMP_CONTENTS: &str = "kiu-official-hud-preview-v5\n";
+pub const STAMP_FILENAME: &str = "rom_extracted_v6.stamp";
+const STAMP_CONTENTS: &str = "kiu-official-hud-preview-v6\n";
 
 /// Safety cap on LZ11 decompression output (32 MiB).
 const MAX_LZ11_OUTPUT: usize = 32 * 1024 * 1024;
@@ -227,7 +227,7 @@ fn extract_from_romfs(image: &RomImage, romfs: &RomFs, cache_dir: &Path) -> Resu
     save_canvas_atomic(cache_dir, PreviewAssetKind::Buffs, &buffs)?;
     written += 1;
 
-    let item_card = build_item_card_sprite(first_blade.as_ref(), tgt.as_ref(), &gm_00, &gm_01, &gm_02);
+    let item_card = build_item_card_sprite(first_blade.as_ref(), tgt.as_ref(), &gm_01, &gm_02);
     save_canvas_atomic(cache_dir, PreviewAssetKind::ItemCard, &item_card)?;
     written += 1;
 
@@ -673,19 +673,20 @@ fn build_buffs_sprite(ie_00: &RgbaCanvas) -> RgbaCanvas {
 }
 
 /// Official Weapon / Item Pickup Toast Card (`192x64`, `3.0:1` aspect ratio):
-/// - Full Card mode renders the complete toast banner + First Blade emblem + weapon value `245`.
+/// - Full Card mode renders the complete toast banner + First Blade emblem (the item name
+///   `"First Blade"` is rendered crisply by egui over the right banner so it stays sharp at
+///   every HUD scale, matching KIU's real in-game item pickup toast).
 /// - Condensed Pickups mode crops `u in [0.03..0.333], v in [0.04..0.96]`, framing the exact
 ///   `[6..62, 4..60]` square First Blade emblem on the left cleanly!
 fn build_item_card_sprite(
     first_blade: Option<&RgbaCanvas>,
     tgt: Option<&RgbaCanvas>,
-    gm_00: &RgbaCanvas,
     gm_01: &RgbaCanvas,
     gm_02: &RgbaCanvas,
 ) -> RgbaCanvas {
     let mut canvas = RgbaCanvas::new(192, 64);
 
-    // 1. Right toast banner backing (`[58..192, 7..57]`) built from tightly-cropped `gm_01` pill.
+    // 1. Right toast banner backing (`[56..192, 7..57]`) built from tightly-cropped `gm_01` pill.
     let pill_tight = crop_tight_alpha(&gm_01.crop(14, 179, 102, 33), 12);
     let pill = pill_tight.resize_bilinear(136, 50);
     canvas.composite_over(&pill, 56, 7, [255, 255, 255, 238]);
@@ -710,14 +711,6 @@ fn build_item_card_sprite(
         let mini_blade = tgt_atlas.crop(0, 0, 18, 18).resize_bilinear(44, 44);
         canvas.composite_over(&mini_blade, 12, 10, [255, 255, 255, 255]);
     }
-
-    // 3. Official Treasure Chest + Weapon Value `245` inside right half of card.
-    let chest = gm_00.crop(120, 162, 31, 29).resize_bilinear(26, 24);
-    canvas.composite_over(&chest, 70, 20, [255, 224, 120, 255]);
-
-    let val_digits = render_gm00_serif_digits(gm_00, "245", [255, 248, 220, 255]);
-    let val_scaled = val_digits.resize_bilinear(66, 25);
-    canvas.composite_over(&val_scaled, 104, 19, [255, 255, 255, 255]);
 
     canvas
 }
