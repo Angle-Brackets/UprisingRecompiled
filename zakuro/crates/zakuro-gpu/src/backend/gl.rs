@@ -204,6 +204,7 @@ pub struct GlPresenter {
     safe_area: f32,
     cauldron_state: (f32, f32, u32),
     chapter_title_right: f32,
+    chapter_palutena: bool,
     weapon_sub: u8,
     pause_sub: u8,
 }
@@ -297,6 +298,7 @@ impl GlPresenter {
             safe_area: 1.0,
             cauldron_state: (237.4, 0.48, 1),
             chapter_title_right: 302.0,
+            chapter_palutena: false,
             weapon_sub: 1,
             pause_sub: 2,
         })
@@ -514,10 +516,11 @@ impl Presenter for GlPresenter {
             if both_ready {
                 if let (Some(stage_vp), _) = layout(safe_w, safe_h, ScreenLayout::ChapterSelect, self.top_width, self.integer) {
                     let title_right = self.chapter_title_right;
+                    let palutena = i32::from(self.chapter_palutena);
                     self.draw_merged(self.chapter_program, shift(stage_vp), |gl, program| unsafe {
                         set_uniform_f32(gl, program, "crop.title_right", title_right);
                         set_uniform_f32(gl, program, "crop.pad0", 0.0);
-                        set_uniform_i32(gl, program, "crop.pad1", 0);
+                        set_uniform_i32(gl, program, "crop.pad1", palutena);
                     });
                 }
             }
@@ -612,6 +615,10 @@ impl Presenter for GlPresenter {
 
     fn set_chapter_state(&mut self, title_right: f32) {
         self.chapter_title_right = title_right;
+    }
+
+    fn set_chapter_palutena(&mut self, palutena: bool) {
+        self.chapter_palutena = palutena;
     }
 
     fn set_weapon_state(&mut self, sub: u8) {

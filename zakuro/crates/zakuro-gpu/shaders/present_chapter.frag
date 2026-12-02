@@ -156,8 +156,13 @@ void main() {
     vec2 p = uv * vec2(W, H);
     vec2 dp = max(fwidth(p), vec2(0.05));
 
-    // Track screen fade-in/fade-out from a clean parchment patch on top_screen.
-    vec3 top_paper = sample_top_fast(vec2(380.0 / 400.0, 100.0 / 240.0));
+    // Track screen fade-in/fade-out from clean parchment patches on top_screen.
+    // Taking max with (380, 74) guards against Palutena's animated bottom-right
+    // ornament touching (380, 100) while leaving Viridi identical.
+    vec3 top_paper = max(
+        sample_top_fast(vec2(380.0 / 400.0, 100.0 / 240.0)),
+        sample_top_fast(vec2(380.0 / 400.0, 74.0 / 240.0))
+    );
     vec3 fade_scale = clamp(top_paper / vec3(0.935, 0.895, 0.825), 0.0, 1.06);
 
     // 1. Full-bleed 16:9 laid-parchment page
@@ -170,12 +175,25 @@ void main() {
     vec3 edge_p = vec3(0.906, 0.855, 0.772);
     vec3 col = clamp((mix(center_p, edge_p, 0.54 * rad) + grain) * fade_scale, 0.0, 1.0);
 
-    // 2. Top Header: Rose-Thorn Vines + Full-Width Pastel Ribbon + Centered [Laurel + Chapter XX + Title]
+    // 2. Top Header: Rose-Thorn Vines (Viridi, pad1 == 0) or Intact Top-Right Autumn
+    //    Sprig over Clean Parchment (Palutena, pad1 != 0) + Full-Width Pastel Ribbon +
+    //    Centered [Laurel + Chapter XX + Title]
     const float S_HDR = 0.56;
     if (p.y <= 13.8) {
         float t_y = p.y / S_HDR;
         float fb = smoothstep(24.6, 19.5, t_y);
-        if (p.x <= 190.4) {
+        if (crop.pad1 != 0) {
+            // Palutena's Domain (`010.zrc`): preserve the intact crimson-gold autumn
+            // laurel sprig anchored cleanly at top-right (`t_x = 312..400`) over pure
+            // laid parchment (the top-left corner arch is omitted in `adjust_chapter_top`).
+            if (p.x >= 364.0) {
+                float t_x = 400.0 - (W - p.x) / S_HDR;
+                vec2 duv = (dp / S_HDR) / vec2(400.0, 240.0);
+                vec3 v_col = sample_top(vec2(t_x / 400.0, t_y / 240.0), duv);
+                float fl = smoothstep(295.0, 312.0, t_x);
+                col = blend_parchment(col, v_col, top_paper * 0.98, fb * fl);
+            }
+        } else if (p.x <= 190.4) {
             float t_x = p.x / S_HDR;
             vec2 duv = (dp / S_HDR) / vec2(400.0, 240.0);
             vec3 v_col = sample_top(vec2(t_x / 400.0, t_y / 240.0), duv);
@@ -193,7 +211,7 @@ void main() {
     if (p.y >= 13.8 && p.y <= 37.0) {
         float t_y = 25.0 + (p.y - 14.0) / S_HDR;
         float title_r = (crop.title_right > 80.0) ? crop.title_right : 302.0;
-        float src_x0 = 18.0;
+        float src_x0 = (crop.pad1 != 0) ? 39.0 : 18.0;
         float src_x1 = clamp(title_r + 6.0, 175.0, 390.0);
         float dst_w = (src_x1 - src_x0) * S_HDR;
         float dst_x0 = 0.5 * (W - dst_w);
@@ -204,12 +222,18 @@ void main() {
         if (t_y >= 25.0 && t_y <= 59.5) {
             float rib_fy = smoothstep(25.0, 26.8, t_y) * smoothstep(59.5, 57.8, t_y);
             float sample_y = clamp(t_y, 26.0, 58.0);
-            vec3 v_prof = sample_top_fast(vec2(394.0 / 400.0, sample_y / 240.0))
-                / max(sample_top_fast(vec2(394.0 / 400.0, 26.6 / 240.0)), vec3(0.08));
+            // On Palutena (`pad1 != 0`), sample vertical shading in the clean gap between
+            // `"Chapter XX"` and the title (`x = 122`) since the right-side scroll crosses `x = 394`.
+            float v_prof_x = (crop.pad1 != 0) ? 122.0 : 394.0;
+            vec3 v_prof = sample_top_fast(vec2(v_prof_x / 400.0, sample_y / 240.0))
+                / max(sample_top_fast(vec2(v_prof_x / 400.0, 26.6 / 240.0)), vec3(0.08));
             v_prof = clamp(v_prof, 0.88, 1.06);
 
-            // Sample KIU's pure un-occluded rainbow gradient at t_y = 26.6 stretched smoothly across 0..W
-            float r_x = mix(20.0, 368.0, clamp(p.x / W, 0.0, 1.0));
+            // Sample KIU's pure un-occluded rainbow gradient at t_y = 26.6 stretched smoothly across 0..W.
+            // Palutena (`pad1 != 0`) uses `48..340` to stay clear of both corner ornaments (`0..33` and `358..400`).
+            float r_x0 = (crop.pad1 != 0) ? 48.0 : 22.0;
+            float r_x1 = (crop.pad1 != 0) ? 340.0 : 352.0;
+            float r_x = mix(r_x0, r_x1, clamp(p.x / W, 0.0, 1.0));
             vec3 full_rainbow = clamp(sample_top_fast(vec2(r_x / 400.0, 26.6 / 240.0)) * v_prof, 0.0, 1.0);
             col = mix(col, full_rainbow, rib_fy * 0.95);
 
@@ -218,7 +242,7 @@ void main() {
                 float t_x = src_x0 + (p.x - dst_x0) / S_HDR;
                 vec3 hdr_c = sample_top(vec2(t_x / 400.0, t_y / 240.0), duv);
                 vec3 orig_rib = clamp(
-                    sample_top_fast(vec2(clamp(t_x, 20.0, 368.0) / 400.0, 26.6 / 240.0)) * v_prof,
+                    sample_top_fast(vec2(clamp(t_x, r_x0, r_x1) / 400.0, 26.6 / 240.0)) * v_prof,
                     vec3(0.08),
                     vec3(1.0)
                 );
@@ -232,8 +256,15 @@ void main() {
                 col = mix(col, ink_mul, ink_a * edge_x * rib_fy);
 
                 // Gold or Green Laurel Wreath leaves composited over full_rainbow
-                float hdr_warm = max(hdr_c.r, hdr_c.g) - hdr_c.b;
-                float rib_warm = max(orig_rib.r, orig_rib.g) - orig_rib.b;
+                // On Palutena (`pad1 != 0`), use `g - b` instead of `max(r, g) - b` so
+                // gold/green laurels (`g - b in [+0.60, +0.78]`) separate cleanly from the
+                // baked coral-pink parchment swirl (`g - b ~= -0.03`), leaving Viridi unchanged.
+                float hdr_warm = (crop.pad1 != 0)
+                    ? (hdr_c.g - hdr_c.b)
+                    : (max(hdr_c.r, hdr_c.g) - hdr_c.b);
+                float rib_warm = (crop.pad1 != 0)
+                    ? (orig_rib.g - orig_rib.b)
+                    : (max(orig_rib.r, orig_rib.g) - orig_rib.b);
                 float wreath_a = smoothstep(0.06, 0.18, hdr_warm - rib_warm)
                     * smoothstep(0.20, 0.40, max(hdr_c.r, hdr_c.g));
                 col = mix(col, hdr_c, wreath_a * edge_x * rib_fy);

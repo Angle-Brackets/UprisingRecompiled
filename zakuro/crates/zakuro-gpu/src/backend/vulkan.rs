@@ -124,6 +124,7 @@ pub struct VulkanPresenter {
     chapter_pipeline_layout: vk::PipelineLayout,
     chapter_pipeline: vk::Pipeline,
     chapter_title_right: f32,
+    chapter_palutena: bool,
     weapon_sub: u8,
     pause_sub: u8,
     hub_pipeline_layout: vk::PipelineLayout,
@@ -506,6 +507,7 @@ impl VulkanPresenter {
             chapter_pipeline_layout,
             chapter_pipeline,
             chapter_title_right: 302.0,
+            chapter_palutena: false,
             weapon_sub: 1,
             pause_sub: 2,
             hub_pipeline_layout,
@@ -1241,6 +1243,7 @@ impl VulkanPresenter {
                         off += 4;
                     }
                     constants[off..off + 4].copy_from_slice(&self.chapter_title_right.to_le_bytes());
+                    constants[off + 8..off + 12].copy_from_slice(&i32::from(self.chapter_palutena).to_le_bytes());
                     constants[off + 12..off + 16].copy_from_slice(&self.filter.mode().to_le_bytes());
                     set_viewport(device, command_buffer, shift(stage_vp), self.extent);
                     device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, self.chapter_pipeline);
@@ -1623,6 +1626,10 @@ impl Presenter for VulkanPresenter {
 
     fn set_chapter_state(&mut self, title_right: f32) {
         self.chapter_title_right = title_right;
+    }
+
+    fn set_chapter_palutena(&mut self, palutena: bool) {
+        self.chapter_palutena = palutena;
     }
 
     fn set_weapon_state(&mut self, sub: u8) {
