@@ -18,8 +18,8 @@ use zakuro_gpu::texture::{decode_texture, TextureFormat};
 use crate::hud_preview::PreviewAssetKind;
 
 /// Versioned stamp written once all official ROM HUD preview sprites are cached.
-pub const STAMP_FILENAME: &str = "rom_extracted_v2.stamp";
-const STAMP_CONTENTS: &str = "kiu-official-hud-preview-v2\n";
+pub const STAMP_FILENAME: &str = "rom_extracted_v3.stamp";
+const STAMP_CONTENTS: &str = "kiu-official-hud-preview-v3\n";
 
 /// Safety cap on LZ11 decompression output (32 MiB).
 const MAX_LZ11_OUTPUT: usize = 32 * 1024 * 1024;
@@ -501,46 +501,49 @@ fn build_score_sprite(gm_00: &RgbaCanvas) -> RgbaCanvas {
 
 /// Official Battle Counters (`140x58`, exact `69.5:29.0` aspect of `layout.counters`):
 /// Row 1 = Fiend's Cauldron Intensity `5.0`, Row 2 = Hearts `1250`.
+/// Tightly cropped to artwork bounds so the HUD Designer bounding box hugs the edges with zero dead padding.
 fn build_counters_sprite(gc_00: &RgbaCanvas, gm_00: &RgbaCanvas, gm_01: &RgbaCanvas) -> RgbaCanvas {
     let mut canvas = RgbaCanvas::new(140, 58);
 
-    // Official glossy dark pill track from `gm_01 (14, 179, 102, 33)` — strictly below DISPLAY
-    // text (y <= 175) and left of the crosshair icon (x >= 122).
-    let pill = gm_01.crop(14, 179, 102, 33).resize_bilinear(134, 26);
-    canvas.composite_over(&pill, 3, 2, [255, 255, 255, 236]);
-    canvas.composite_over(&pill, 3, 30, [255, 255, 255, 236]);
+    // Official glossy dark pill track from `gm_01 (14, 179, 102, 33)` — crop transparent
+    // atlas margin tightly so the bar fills flush to x=0..140 with no wasted left/right gap.
+    let pill_tight = crop_tight_alpha(&gm_01.crop(14, 179, 102, 33), 12);
+    let pill = pill_tight.resize_bilinear(140, 27);
+    canvas.composite_over(&pill, 0, 0, [255, 255, 255, 236]);
+    canvas.composite_over(&pill, 0, 31, [255, 255, 255, 236]);
 
-    // Row 1: Official Fiend's Cauldron icon (`gc_00 (79, 73, 20, 21)`, strictly below row-3 bar strips) + `5.0`.
+    // Row 1: Official Fiend's Cauldron icon (`gc_00 (79, 73, 20, 21)`) + `5.0`.
     let cauldron = gc_00.crop(79, 73, 20, 21).resize_bilinear(20, 21);
-    canvas.fill_rounded_rect(10, 4, 22, 22, 11, [168, 118, 255, 92]);
-    canvas.composite_over(&cauldron, 11, 4, [255, 240, 255, 255]);
+    canvas.fill_rounded_rect(6, 3, 22, 22, 11, [168, 118, 255, 92]);
+    canvas.composite_over(&cauldron, 7, 3, [255, 240, 255, 255]);
     let intensity_digits = render_gm00_bold_digits(gm_00, "5.0", [255, 226, 118, 255]);
     let intensity_scaled = intensity_digits.resize_bilinear(46, 19);
-    canvas.composite_over(&intensity_scaled, 78, 6, [255, 255, 255, 255]);
+    canvas.composite_over(&intensity_scaled, 82, 4, [255, 255, 255, 255]);
 
-    // Row 2: Official Red Heart icon (`gc_00 (215, 33, 17, 19)`, strictly clear of blue droplets) + `1250`.
+    // Row 2: Official Red Heart icon (`gc_00 (215, 33, 17, 19)`) + `1250`.
     let heart = gc_00.crop(215, 33, 17, 19).resize_bilinear(19, 20);
-    canvas.composite_over(&heart, 12, 33, [255, 255, 255, 255]);
+    canvas.composite_over(&heart, 8, 34, [255, 255, 255, 255]);
     let hearts_digits = render_gm00_bold_digits(gm_00, "1250", [255, 252, 242, 255]);
     let hearts_scaled = hearts_digits.resize_bilinear(68, 19);
-    canvas.composite_over(&hearts_scaled, 56, 34, [255, 255, 255, 255]);
+    canvas.composite_over(&hearts_scaled, 60, 35, [255, 255, 255, 255]);
 
-    canvas
+    crop_tight_alpha(&canvas, 8)
 }
 
 /// Official Battle Powers Carousel (`198x48`, matches `layout.powers` `[8, 28, 99, 24]`).
 fn build_powers_sprite(mr: &RgbaCanvas, gc_00: &RgbaCanvas, gm_01: &RgbaCanvas) -> RgbaCanvas {
     let mut canvas = RgbaCanvas::new(198, 48);
 
-    // 1. Official glossy dark tray backing from `gm_01 (14, 179, 102, 33)`.
-    let bar = gm_01.crop(14, 179, 102, 33).resize_bilinear(194, 42);
-    canvas.composite_over(&bar, 2, 3, [255, 255, 255, 236]);
+    // 1. Official glossy dark tray backing from `gm_01 (14, 179, 102, 33)` cropped flush.
+    let bar_tight = crop_tight_alpha(&gm_01.crop(14, 179, 102, 33), 12);
+    let bar = bar_tight.resize_bilinear(198, 44);
+    canvas.composite_over(&bar, 0, 2, [255, 255, 255, 236]);
 
     // 2. Official left & right gold selector arrows from `gc_00 (44, 95, 11, 15)` and `(57, 95, 11, 15)`.
     let arrow_l = gc_00.crop(44, 95, 11, 15).resize_bilinear(11, 15);
     let arrow_r = gc_00.crop(57, 95, 11, 15).resize_bilinear(11, 15);
-    canvas.composite_over(&arrow_l, 6, 16, [255, 255, 255, 245]);
-    canvas.composite_over(&arrow_r, 181, 16, [255, 255, 255, 245]);
+    canvas.composite_over(&arrow_l, 5, 16, [255, 255, 255, 245]);
+    canvas.composite_over(&arrow_r, 182, 16, [255, 255, 255, 245]);
 
     // 3. Four iconic official 32x32 battle power tiles from `mr`:
     //    Aries Armor (0,0), Auto Reticle (64,0) [selected], Health Recovery (160,0), Mega Laser (0,64).
@@ -558,31 +561,31 @@ fn build_powers_sprite(mr: &RgbaCanvas, gc_00: &RgbaCanvas, gm_01: &RgbaCanvas) 
     canvas.composite_over(&recovery, 106, 9, [230, 230, 230, 235]);
     canvas.composite_over(&laser, 142, 9, [230, 230, 230, 235]);
 
-    canvas
+    crop_tight_alpha(&canvas, 8)
 }
 
 /// Official Active Buffs Column (`40x108`, exact `20:54` aspect of `layout.buffs`).
 fn build_buffs_sprite(ie_00: &RgbaCanvas) -> RgbaCanvas {
-    let mut canvas = RgbaCanvas::new(40, 108);
+    let mut canvas = RgbaCanvas::new(36, 106);
 
     // 3 iconic official 32x32 battle buff icons from `ie_00`:
     // Aries Armor (32,64), Lightweight (192,64), Angel Wing Recovery (0,0).
     let slots = [
-        (ie_00.crop(32, 64, 32, 32), 2i32, 26u32, [255, 196, 64, 240]),
-        (ie_00.crop(192, 64, 32, 32), 38i32, 20u32, [96, 226, 255, 240]),
-        (ie_00.crop(0, 0, 32, 32), 74i32, 29u32, [120, 245, 132, 240]),
+        (ie_00.crop(32, 64, 32, 32), 0i32, 26u32, [255, 196, 64, 240]),
+        (ie_00.crop(192, 64, 32, 32), 36i32, 20u32, [96, 226, 255, 240]),
+        (ie_00.crop(0, 0, 32, 32), 72i32, 29u32, [120, 245, 132, 240]),
     ];
 
     for (icon, y, gauge_fill, gauge_color) in slots {
-        canvas.fill_rounded_rect(3, y as u32, 34, 34, 5, [16, 20, 32, 205]);
+        canvas.fill_rounded_rect(1, y as u32, 34, 34, 5, [16, 20, 32, 205]);
         let scaled = icon.resize_bilinear(28, 28);
-        canvas.composite_over(&scaled, 6, y + 1, [255, 255, 255, 255]);
+        canvas.composite_over(&scaled, 4, y + 1, [255, 255, 255, 255]);
         // Small clean remaining-duration gauge bar directly under each active buff icon.
-        canvas.fill_rect(6, (y + 30) as u32, 28, 3, [20, 26, 36, 230]);
-        canvas.fill_rect(6, (y + 30) as u32, gauge_fill, 3, gauge_color);
+        canvas.fill_rect(4, (y + 30) as u32, 28, 3, [20, 26, 36, 230]);
+        canvas.fill_rect(4, (y + 30) as u32, gauge_fill, 3, gauge_color);
     }
 
-    canvas
+    crop_tight_alpha(&canvas, 8)
 }
 
 /// Official Weapon / Item Pickup Toast Card (`192x64`, `3.0:1` aspect ratio):
@@ -598,8 +601,9 @@ fn build_item_card_sprite(
 ) -> RgbaCanvas {
     let mut canvas = RgbaCanvas::new(192, 64);
 
-    // 1. Right toast banner backing (`[58..190, 7..57]`) built from clean `gm_01 (14, 179, 102, 33)` pill.
-    let pill = gm_01.crop(14, 179, 102, 33).resize_bilinear(134, 50);
+    // 1. Right toast banner backing (`[58..192, 7..57]`) built from tightly-cropped `gm_01` pill.
+    let pill_tight = crop_tight_alpha(&gm_01.crop(14, 179, 102, 33), 12);
+    let pill = pill_tight.resize_bilinear(136, 50);
     canvas.composite_over(&pill, 56, 7, [255, 255, 255, 238]);
     let ribbon = gm_01.crop(1, 119, 173, 27).resize_bilinear(122, 16);
     canvas.composite_over(&ribbon, 64, 9, [255, 232, 160, 110]);

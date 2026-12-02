@@ -419,6 +419,7 @@ fn init_app(
         window_icon,
         pending_dialog: None,
         updater: updater::Updater::new(),
+        last_hud_flying: None,
     };
     app.sync_hud_config();
     if app.storage.mode == storage::StorageMode::Portable {
@@ -1177,6 +1178,9 @@ struct App {
     /// what the running game's cameras were given to see, to give them
     /// another only when the settings change it.
     camera: Option<(CameraSource, Option<PathBuf>)>,
+    /// Cached HUD combat-mode state (`Some(true)` = Air Combat, `Some(false)` = Ground Combat)
+    /// so `zakuro_gpu::set_hud_config` switches live on Air <-> Ground transitions.
+    last_hud_flying: Option<bool>,
     /// the room this program holds open, and the one it is in.
     room_server: Option<zakuro_core::room::Server>,
     room: Option<zakuro_core::room::Connection>,
@@ -4071,41 +4075,19 @@ impl App {
         flags.self_chunks.store(if game.is_kiu { 8 } else { 1 }, Relaxed);
     }
 
-    /// pushes KIU battle HUD & dialogue portrait customization into `zakuro-gpu`.
-    fn sync_hud_config(&self) {
-        let hud = &self.settings.hud;
-        let anchor = |c: settings::HudCorner| match c {
-            settings::HudCorner::Default => zakuro_gpu::HudAnchor::Default,
-            settings::HudCorner::TopLeft => zakuro_gpu::HudAnchor::TopLeft,
-            settings::HudCorner::TopRight => zakuro_gpu::HudAnchor::TopRight,
-            settings::HudCorner::BottomLeft => zakuro_gpu::HudAnchor::BottomLeft,
-            settings::HudCorner::BottomRight => zakuro_gpu::HudAnchor::BottomRight,
-            settings::HudCorner::Custom => zakuro_gpu::HudAnchor::Custom,
+    /// pushes the active KIU battle HUD profile (Air Combat vs. Ground Combat) & dialogue
+    /// portrait customization into `zakuro-gpu`.
+    fn sync_hud_config(&mut self) {
+        let flying = self.game.as_ref().is_some_and(|g| g.flying);
+        self.last_hud_flying = Some(flying);
+        let mode = if flying {
+            settings::HudCombatMode::Air
+        } else {
+            settings::HudCombatMode::Ground
         };
-        let power_label = hud.power_label.gpu_mode();
-        zakuro_gpu::set_hud_config(zakuro_gpu::HudConfig {
-            show_portraits: hud.show_portraits,
-            show_counters: hud.show_counters,
-            show_powers: hud.show_powers,
-            show_buffs: hud.show_buffs,
-            show_item_cards: hud.show_item_cards,
-            item_card_condensed: hud.item_card_condensed,
-            show_health: hud.show_health,
-            show_score: hud.show_score,
-            power_label,
-            portrait_scale: hud.portrait_scale,
-            hud_scale: hud.hud_scale,
-            hud_opacity: hud.hud_opacity,
-            counters_anchor: anchor(hud.counters_anchor),
-            powers_anchor: anchor(hud.powers_anchor),
-            buffs_anchor: anchor(hud.buffs_anchor),
-            item_card_anchor: anchor(hud.item_card_anchor),
-            counters_pos: hud.counters_pos,
-            powers_pos: hud.powers_pos,
-            buffs_pos: hud.buffs_pos,
-            item_card_pos: hud.item_card_pos,
-        });
-        zakuro_gpu::set_hud_scale(hud.hud_scale);
+        let gpu_cfg = self.settings.hud.to_gpu_config(mode);
+        zakuro_gpu::set_hud_config(gpu_cfg);
+        zakuro_gpu::set_hud_scale(gpu_cfg.hud_scale);
         zakuro_gpu::set_hud_preview_capture_mask(if self.hud_preview.is_rom_extracted() {
             0
         } else {
@@ -5567,6 +5549,17 @@ impl App {
             } else if game.out_of_play > IN_PLAY_QUIET || kiu_paused {
                 game.game_mode = 0;
             }
+            if self.last_hud_flying != Some(game.flying) {
+                self.last_hud_flying = Some(game.flying);
+                let mode = if game.flying {
+                    settings::HudCombatMode::Air
+                } else {
+                    settings::HudCombatMode::Ground
+                };
+                let gpu_cfg = self.settings.hud.to_gpu_config(mode);
+                zakuro_gpu::set_hud_config(gpu_cfg);
+                zakuro_gpu::set_hud_scale(gpu_cfg.hud_scale);
+            }
             if kiu_pre.is_some() {
                 let offsets = game.system.services.fs.take_romfs_read_offsets();
                 if let Some(stage) = game.chapter_index.detect_from_offsets(&offsets) {
@@ -6172,6 +6165,13 @@ impl App {
             && !self.menus.options_open
             && !self.settings.keys.binds(KeyCode::KeyH);
         let was_settings_view = self.menus.settings_open || self.menus.options_open;
+        if !was_settings_view {
+            self.menus.hud_combat_mode = if self.game.as_ref().is_some_and(|g| g.flying) {
+                settings::HudCombatMode::Air
+            } else {
+                settings::HudCombatMode::Ground
+            };
+        }
         gui.set_active_settings_tab(
             (self.menus.options_open || (kiu_mode && self.menus.settings_open))
                 .then_some(self.menus.settings_tab.index()),

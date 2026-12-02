@@ -10,6 +10,11 @@ use std::sync::{Mutex, OnceLock};
 pub const PORTRAIT_SCALE_MIN: f32 = 0.50;
 pub const PORTRAIT_SCALE_MAX: f32 = 1.40;
 
+/// Clamp bounds for per-element battle HUD scales (`health_scale`, `score_scale`,
+/// `counters_scale`, `powers_scale`, `buffs_scale`, `item_card_scale`).
+pub const ELEMENT_SCALE_MIN: f32 = 0.50;
+pub const ELEMENT_SCALE_MAX: f32 = 1.60;
+
 /// Clamp bounds for [`HudConfig::hud_scale`].
 pub const HUD_SCALE_MIN: f32 = 0.60;
 pub const HUD_SCALE_MAX: f32 = 1.40;
@@ -87,6 +92,12 @@ pub struct HudConfig {
     pub portrait_scale: f32, // clamped 0.50..=1.40, default 1.0
     pub hud_scale: f32,      // clamped 0.60..=1.40, default 1.0
     pub hud_opacity: f32,    // clamped 0.30..=1.00, default 1.0
+    pub health_scale: f32,    // clamped 0.50..=1.60, default 1.0
+    pub score_scale: f32,     // clamped 0.50..=1.60, default 1.0
+    pub counters_scale: f32,  // clamped 0.50..=1.60, default 1.0
+    pub powers_scale: f32,    // clamped 0.50..=1.60, default 1.0
+    pub buffs_scale: f32,     // clamped 0.50..=1.60, default 1.0
+    pub item_card_scale: f32, // clamped 0.50..=1.60, default 1.0
     pub counters_anchor: HudAnchor,
     pub powers_anchor: HudAnchor,
     pub buffs_anchor: HudAnchor,
@@ -112,6 +123,12 @@ impl Default for HudConfig {
             portrait_scale: 1.0,
             hud_scale: 1.0,
             hud_opacity: 1.0,
+            health_scale: 1.0,
+            score_scale: 1.0,
+            counters_scale: 1.0,
+            powers_scale: 1.0,
+            buffs_scale: 1.0,
+            item_card_scale: 1.0,
             counters_anchor: HudAnchor::Default,
             powers_anchor: HudAnchor::Default,
             buffs_anchor: HudAnchor::Default,
@@ -138,6 +155,12 @@ static HUD_FLAGS: AtomicU32 = AtomicU32::new(DEFAULT_HUD_FLAGS);
 static HUD_PORTRAIT_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static HUD_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static HUD_OPACITY: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static HUD_HEALTH_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static HUD_SCORE_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static HUD_COUNTERS_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static HUD_POWERS_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static HUD_BUFFS_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static HUD_ITEM_CARD_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static HUD_COUNTERS_POS: [AtomicU32; 2] = [
     AtomicU32::new(DEFAULT_COUNTERS_POS[0].to_bits()),
     AtomicU32::new(DEFAULT_COUNTERS_POS[1].to_bits()),
@@ -234,9 +257,21 @@ pub fn set_hud_config(cfg: HudConfig) {
     let portrait_scale = clamp_finite(cfg.portrait_scale, PORTRAIT_SCALE_MIN, PORTRAIT_SCALE_MAX, 1.0);
     let hud_scale = clamp_finite(cfg.hud_scale, HUD_SCALE_MIN, HUD_SCALE_MAX, 1.0);
     let hud_opacity = clamp_finite(cfg.hud_opacity, HUD_OPACITY_MIN, HUD_OPACITY_MAX, 1.0);
+    let health_scale = clamp_finite(cfg.health_scale, ELEMENT_SCALE_MIN, ELEMENT_SCALE_MAX, 1.0);
+    let score_scale = clamp_finite(cfg.score_scale, ELEMENT_SCALE_MIN, ELEMENT_SCALE_MAX, 1.0);
+    let counters_scale = clamp_finite(cfg.counters_scale, ELEMENT_SCALE_MIN, ELEMENT_SCALE_MAX, 1.0);
+    let powers_scale = clamp_finite(cfg.powers_scale, ELEMENT_SCALE_MIN, ELEMENT_SCALE_MAX, 1.0);
+    let buffs_scale = clamp_finite(cfg.buffs_scale, ELEMENT_SCALE_MIN, ELEMENT_SCALE_MAX, 1.0);
+    let item_card_scale = clamp_finite(cfg.item_card_scale, ELEMENT_SCALE_MIN, ELEMENT_SCALE_MAX, 1.0);
     HUD_PORTRAIT_SCALE.store(portrait_scale.to_bits(), Ordering::Relaxed);
     HUD_SCALE.store(hud_scale.to_bits(), Ordering::Relaxed);
     HUD_OPACITY.store(hud_opacity.to_bits(), Ordering::Relaxed);
+    HUD_HEALTH_SCALE.store(health_scale.to_bits(), Ordering::Relaxed);
+    HUD_SCORE_SCALE.store(score_scale.to_bits(), Ordering::Relaxed);
+    HUD_COUNTERS_SCALE.store(counters_scale.to_bits(), Ordering::Relaxed);
+    HUD_POWERS_SCALE.store(powers_scale.to_bits(), Ordering::Relaxed);
+    HUD_BUFFS_SCALE.store(buffs_scale.to_bits(), Ordering::Relaxed);
+    HUD_ITEM_CARD_SCALE.store(item_card_scale.to_bits(), Ordering::Relaxed);
     store_pos(&HUD_COUNTERS_POS, cfg.counters_pos, DEFAULT_COUNTERS_POS);
     store_pos(&HUD_POWERS_POS, cfg.powers_pos, DEFAULT_POWERS_POS);
     store_pos(&HUD_BUFFS_POS, cfg.buffs_pos, DEFAULT_BUFFS_POS);
@@ -266,6 +301,14 @@ pub fn hud_config() -> HudConfig {
         HUD_OPACITY_MAX,
         1.0,
     );
+    let load_elem_scale = |atom: &AtomicU32| {
+        clamp_finite(
+            f32::from_bits(atom.load(Ordering::Relaxed)),
+            ELEMENT_SCALE_MIN,
+            ELEMENT_SCALE_MAX,
+            1.0,
+        )
+    };
     HudConfig {
         show_portraits: (flags & (1 << 0)) != 0,
         show_counters: (flags & (1 << 1)) != 0,
@@ -279,6 +322,12 @@ pub fn hud_config() -> HudConfig {
         portrait_scale,
         hud_scale,
         hud_opacity,
+        health_scale: load_elem_scale(&HUD_HEALTH_SCALE),
+        score_scale: load_elem_scale(&HUD_SCORE_SCALE),
+        counters_scale: load_elem_scale(&HUD_COUNTERS_SCALE),
+        powers_scale: load_elem_scale(&HUD_POWERS_SCALE),
+        buffs_scale: load_elem_scale(&HUD_BUFFS_SCALE),
+        item_card_scale: load_elem_scale(&HUD_ITEM_CARD_SCALE),
         counters_anchor: HudAnchor::from_u8(((flags >> 8) & 0x7) as u8),
         powers_anchor: HudAnchor::from_u8(((flags >> 12) & 0x7) as u8),
         buffs_anchor: HudAnchor::from_u8(((flags >> 16) & 0x7) as u8),
@@ -511,7 +560,7 @@ mod tests {
         assert_eq!(HudAnchor::from_u8(5), HudAnchor::Custom);
         assert_eq!(HudAnchor::Custom as u8, 5);
 
-        // Full custom config roundtrip (including HudAnchor::Custom & custom coordinates)
+        // Full custom config roundtrip (including HudAnchor::Custom, custom coordinates, and per-element scales)
         let custom = HudConfig {
             show_portraits: false,
             show_counters: false,
@@ -525,6 +574,12 @@ mod tests {
             portrait_scale: 1.25,
             hud_scale: 0.85,
             hud_opacity: 0.65,
+            health_scale: 1.35,
+            score_scale: 0.75,
+            counters_scale: 1.15,
+            powers_scale: 1.50,
+            buffs_scale: 0.65,
+            item_card_scale: 1.20,
             counters_anchor: HudAnchor::Custom,
             powers_anchor: HudAnchor::BottomRight,
             buffs_anchor: HudAnchor::Custom,
@@ -543,6 +598,12 @@ mod tests {
             portrait_scale: 0.05,
             hud_scale: -2.0,
             hud_opacity: 0.0,
+            health_scale: 0.01,
+            score_scale: -1.0,
+            counters_scale: 0.10,
+            powers_scale: 0.0,
+            buffs_scale: -0.5,
+            item_card_scale: 0.25,
             counters_pos: [-50.0, -10.0],
             powers_pos: [-1.0, -999.0],
             ..custom
@@ -551,6 +612,12 @@ mod tests {
         assert_eq!(clamped_low.portrait_scale, PORTRAIT_SCALE_MIN);
         assert_eq!(clamped_low.hud_scale, HUD_SCALE_MIN);
         assert_eq!(clamped_low.hud_opacity, HUD_OPACITY_MIN);
+        assert_eq!(clamped_low.health_scale, ELEMENT_SCALE_MIN);
+        assert_eq!(clamped_low.score_scale, ELEMENT_SCALE_MIN);
+        assert_eq!(clamped_low.counters_scale, ELEMENT_SCALE_MIN);
+        assert_eq!(clamped_low.powers_scale, ELEMENT_SCALE_MIN);
+        assert_eq!(clamped_low.buffs_scale, ELEMENT_SCALE_MIN);
+        assert_eq!(clamped_low.item_card_scale, ELEMENT_SCALE_MIN);
         assert_eq!(clamped_low.counters_pos, [HUD_POS_X_MIN, HUD_POS_Y_MIN]);
         assert_eq!(clamped_low.powers_pos, [HUD_POS_X_MIN, HUD_POS_Y_MIN]);
 
@@ -559,6 +626,12 @@ mod tests {
             portrait_scale: 5.0,
             hud_scale: 99.0,
             hud_opacity: 2.5,
+            health_scale: 3.0,
+            score_scale: 4.5,
+            counters_scale: 2.2,
+            powers_scale: 9.0,
+            buffs_scale: 1.9,
+            item_card_scale: 10.0,
             buffs_pos: [900.0, 500.0],
             item_card_pos: [401.0, 241.0],
             ..custom
@@ -567,6 +640,12 @@ mod tests {
         assert_eq!(clamped_high.portrait_scale, PORTRAIT_SCALE_MAX);
         assert_eq!(clamped_high.hud_scale, HUD_SCALE_MAX);
         assert_eq!(clamped_high.hud_opacity, HUD_OPACITY_MAX);
+        assert_eq!(clamped_high.health_scale, ELEMENT_SCALE_MAX);
+        assert_eq!(clamped_high.score_scale, ELEMENT_SCALE_MAX);
+        assert_eq!(clamped_high.counters_scale, ELEMENT_SCALE_MAX);
+        assert_eq!(clamped_high.powers_scale, ELEMENT_SCALE_MAX);
+        assert_eq!(clamped_high.buffs_scale, ELEMENT_SCALE_MAX);
+        assert_eq!(clamped_high.item_card_scale, ELEMENT_SCALE_MAX);
         assert_eq!(clamped_high.buffs_pos, [HUD_POS_X_MAX, HUD_POS_Y_MAX]);
         assert_eq!(clamped_high.item_card_pos, [HUD_POS_X_MAX, HUD_POS_Y_MAX]);
 
@@ -575,6 +654,12 @@ mod tests {
             portrait_scale: f32::NAN,
             hud_scale: f32::INFINITY,
             hud_opacity: f32::NEG_INFINITY,
+            health_scale: f32::NAN,
+            score_scale: f32::INFINITY,
+            counters_scale: f32::NEG_INFINITY,
+            powers_scale: f32::NAN,
+            buffs_scale: f32::INFINITY,
+            item_card_scale: f32::NEG_INFINITY,
             counters_pos: [f32::NAN, f32::INFINITY],
             powers_pos: [f32::NEG_INFINITY, f32::NAN],
             buffs_pos: [f32::INFINITY, 50.0],
@@ -585,6 +670,12 @@ mod tests {
         assert_eq!(finite.portrait_scale, 1.0);
         assert_eq!(finite.hud_scale, 1.0);
         assert_eq!(finite.hud_opacity, 1.0);
+        assert_eq!(finite.health_scale, 1.0);
+        assert_eq!(finite.score_scale, 1.0);
+        assert_eq!(finite.counters_scale, 1.0);
+        assert_eq!(finite.powers_scale, 1.0);
+        assert_eq!(finite.buffs_scale, 1.0);
+        assert_eq!(finite.item_card_scale, 1.0);
         assert_eq!(finite.counters_pos, DEFAULT_COUNTERS_POS);
         assert_eq!(finite.powers_pos, DEFAULT_POWERS_POS);
         assert_eq!(finite.buffs_pos, [DEFAULT_BUFFS_POS[0], 50.0]);

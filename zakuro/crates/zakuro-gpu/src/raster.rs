@@ -5867,12 +5867,12 @@ fn resolve_island_placement_scaled(
     base: Island,
     anchor: HudAnchor,
     custom_pos: [f32; 2],
-    hud_scale: f32,
+    eff_scale: f32,
     label_mode: PowerLabelMode,
     scale_x: f32,
 ) -> (f32, [f32; 2]) {
-    let hud_scale = if hud_scale.is_finite() {
-        hud_scale.clamp(crate::hud::HUD_SCALE_MIN, crate::hud::HUD_SCALE_MAX)
+    let eff_scale = if eff_scale.is_finite() {
+        eff_scale.clamp(0.40, 2.0)
     } else {
         1.0
     };
@@ -5880,7 +5880,7 @@ fn resolve_island_placement_scaled(
     let [x0, y0, x1, y1] = base.from;
     let (src_w, src_h) = (x1 - x0, y1 - y0);
     let base_w = src_w * base.scale;
-    let scale = base.scale * hud_scale;
+    let scale = base.scale * eff_scale;
     let (w, h) = (src_w * scale * scale_x, src_h * scale);
 
     match anchor {
@@ -5908,11 +5908,10 @@ fn resolve_island_placement_scaled(
             )
         }
         HudAnchor::TopLeft | HudAnchor::TopRight | HudAnchor::BottomLeft | HudAnchor::BottomRight => {
-            const MARGIN_X: f32 = 8.0;
-            const MARGIN_Y: f32 = 8.0;
+            const MARGIN_X: f32 = 2.0;
+            const MARGIN_Y: f32 = 2.0;
             let margin_x = MARGIN_X * scale_x;
-            let clamp_min_x = 4.0 * scale_x;
-            let clamp_max_x = (400.0 - 4.0 * scale_x - w).max(clamp_min_x);
+            let clamp_max_x = (400.0 - w).max(0.0);
             let (raw_x, raw_y) = match anchor {
                 HudAnchor::TopLeft => (margin_x, MARGIN_Y),
                 HudAnchor::TopRight => (400.0 - margin_x - w, MARGIN_Y),
@@ -5920,17 +5919,25 @@ fn resolve_island_placement_scaled(
                 HudAnchor::BottomRight => (400.0 - margin_x - w, 240.0 - MARGIN_Y - h),
                 HudAnchor::Default | HudAnchor::Custom => unreachable!(),
             };
-            let clamped_x = raw_x.clamp(clamp_min_x, clamp_max_x);
-            let clamped_y = raw_y.clamp(4.0, (236.0 - h).max(4.0));
+            let clamped_x = raw_x.clamp(0.0, clamp_max_x);
+            let clamped_y = raw_y.clamp(0.0, (240.0 - h).max(0.0));
             (scale, [clamped_x, clamped_y])
         }
         HudAnchor::Custom => {
-            let clamp_min_x = 4.0 * scale_x;
-            let clamp_max_x = (400.0 - 4.0 * scale_x - w).max(clamp_min_x);
+            // Allow custom positions to hug all 4 screen edges flush (`0..=400-w`, `0..=240-h`)
+            // and map proportionally across aspect ratios so left/center/right edge placement
+            // in the HUD Designer lands identically flush at 5:3, 16:10, 16:9, and 21:9.
+            let w_5x3 = src_w * scale;
             let raw_x = if custom_pos[0].is_finite() { custom_pos[0] } else { base.to[0] };
             let raw_y = if custom_pos[1].is_finite() { custom_pos[1] } else { base.to[1] };
-            let clamped_x = raw_x.clamp(clamp_min_x, clamp_max_x);
-            let clamped_y = raw_y.clamp(4.0, (236.0 - h).max(4.0));
+            let max_x_5x3 = (400.0 - w_5x3).max(0.0);
+            let max_x = (400.0 - w).max(0.0);
+            let clamped_x = if max_x_5x3 > 1e-4 && (scale_x - 1.0).abs() > 1e-4 {
+                ((raw_x / max_x_5x3).clamp(0.0, 1.0)) * max_x
+            } else {
+                raw_x.clamp(0.0, max_x)
+            };
+            let clamped_y = raw_y.clamp(0.0, (240.0 - h).max(0.0));
             (scale, [clamped_x, clamped_y])
         }
     }
@@ -6062,10 +6069,16 @@ fn transform_top_battle_hud_triangles(
     scale_x: f32,
 ) -> TopHudFilter {
     let scale_x = if scale_x.is_finite() { scale_x.clamp(0.4, 1.15) } else { 1.0 };
+    let hud_cfg = hud_config();
     let hud_s = crate::hud_scale();
+    let health_s = (hud_s * hud_cfg.health_scale).clamp(0.40, 2.0);
+    let score_s = (hud_s * hud_cfg.score_scale).clamp(0.40, 2.0);
     let ret_s = crate::reticle_scale();
-    let need_scale =
-        (scale_x - 1.0).abs() > 1e-4 || (hud_s - 1.0).abs() > 1e-4 || (ret_s - 1.0).abs() > 1e-4;
+    let need_scale = (scale_x - 1.0).abs() > 1e-4
+        || (hud_s - 1.0).abs() > 1e-4
+        || (health_s - 1.0).abs() > 1e-4
+        || (score_s - 1.0).abs() > 1e-4
+        || (ret_s - 1.0).abs() > 1e-4;
     let need_cull = !show_health || !show_score;
     if (!need_cull && !need_scale) || shaded.len() < 3 {
         return TopHudFilter::KeepAll;
@@ -6215,8 +6228,8 @@ fn transform_top_battle_hud_triangles(
     for (mut tri, role) in items {
         if need_scale {
             let params = match role {
-                TriRole::Health => Some((0.0, 0.0, scale_x * hud_s, hud_s)),
-                TriRole::Score => Some((400.0, 0.0, scale_x * hud_s, hud_s)),
+                TriRole::Health => Some((0.0, 0.0, scale_x * health_s, health_s)),
+                TriRole::Score => Some((400.0, 0.0, scale_x * score_s, score_s)),
                 TriRole::Other if !other_is_fullscreen => {
                     let s = if other_is_reticle { ret_s } else { hud_s };
                     Some((other_pivot_sx, other_pivot_sy, scale_x * s, s))
@@ -6826,7 +6839,7 @@ fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[
     let Some(top) = resources.portraits.top else { return };
     let Some((low, high)) = bottom_box(vertices) else { return };
     const BASE_SCALE: f32 = 1.28;
-    let scale = BASE_SCALE * crate::hud_scale();
+    let scale = BASE_SCALE * (cfg.hud_scale * cfg.powers_scale).clamp(0.40, 2.0);
     let scale_x = crate::widescreen_scale_x();
     let hud_opacity = cfg.hud_opacity.clamp(crate::hud::HUD_OPACITY_MIN, crate::hud::HUD_OPACITY_MAX);
     let pop_slide = ((low[0] - 61.5) * 0.35).clamp(-6.0, 2.0);
@@ -6930,11 +6943,11 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
     } else {
         return;
     };
-    let (visible, anchor, custom_pos) = match kind {
-        HudKind::Counters => (cfg.show_counters, cfg.counters_anchor, cfg.counters_pos),
-        HudKind::Powers => (cfg.show_powers, cfg.powers_anchor, cfg.powers_pos),
-        HudKind::Buffs => (cfg.show_buffs, cfg.buffs_anchor, cfg.buffs_pos),
-        HudKind::ItemCard => (cfg.show_item_cards, cfg.item_card_anchor, cfg.item_card_pos),
+    let (visible, anchor, custom_pos, elem_scale) = match kind {
+        HudKind::Counters => (cfg.show_counters, cfg.counters_anchor, cfg.counters_pos, cfg.counters_scale),
+        HudKind::Powers => (cfg.show_powers, cfg.powers_anchor, cfg.powers_pos, cfg.powers_scale),
+        HudKind::Buffs => (cfg.show_buffs, cfg.buffs_anchor, cfg.buffs_pos, cfg.buffs_scale),
+        HudKind::ItemCard => (cfg.show_item_cards, cfg.item_card_anchor, cfg.item_card_pos, cfg.item_card_scale),
     };
     let keep_for_display = if kind == HudKind::ItemCard && cfg.item_card_condensed {
         // In condensed mode show ONLY the picked-up item/weapon/power icon draw(s)
@@ -6953,8 +6966,9 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
     if (!visible || !keep_for_display) && !want_capture {
         return;
     }
+    let eff_scale = (cfg.hud_scale * elem_scale).clamp(0.40, 2.0);
     let (resolved_scale, resolved_to) =
-        resolve_island_placement(kind, island, anchor, custom_pos, cfg.hud_scale, label_mode);
+        resolve_island_placement(kind, island, anchor, custom_pos, eff_scale, label_mode);
     island.scale = resolved_scale;
     island.to = resolved_to;
 
@@ -10325,8 +10339,13 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
             let capture_health = (capture_mask & HudPreviewKind::Health.bit()) != 0;
             let capture_score = (capture_mask & HudPreviewKind::Score.bit()) != 0;
             let scale_x = crate::widescreen_scale_x();
-            let hud_scaled =
-                (crate::hud_scale() - 1.0).abs() > 1e-4 || (crate::reticle_scale() - 1.0).abs() > 1e-4;
+            let hud_s = crate::hud_scale();
+            let health_s = (hud_s * hud_cfg.health_scale).clamp(0.40, 2.0);
+            let score_s = (hud_s * hud_cfg.score_scale).clamp(0.40, 2.0);
+            let hud_scaled = (hud_s - 1.0).abs() > 1e-4
+                || (health_s - 1.0).abs() > 1e-4
+                || (score_s - 1.0).abs() > 1e-4
+                || (crate::reticle_scale() - 1.0).abs() > 1e-4;
             let need_top_transform = (scale_x - 1.0).abs() > 1e-4 || hud_scaled;
             if (!hud_cfg.show_health
                 || !hud_cfg.show_score
@@ -15773,33 +15792,33 @@ pub(crate) mod tests {
                             | HudAnchor::BottomLeft
                             | HudAnchor::BottomRight => {
                                 assert!(
-                                    to_x >= 4.0 - 1e-4 && to_x + w <= 396.0 + 1e-4,
-                                    "{kind:?} {anchor:?} x out of [4..396] at {hud_scale}: [{to_x}, {}]",
+                                    to_x >= -1e-4 && to_x + w <= 400.0 + 1e-4,
+                                    "{kind:?} {anchor:?} x out of [0..400] at {hud_scale}: [{to_x}, {}]",
                                     to_x + w
                                 );
                                 assert!(
-                                    to_y >= 4.0 - 1e-4 && to_y + h <= 236.0 + 1e-4,
-                                    "{kind:?} {anchor:?} y out of [4..236] at {hud_scale}: [{to_y}, {}]",
+                                    to_y >= -1e-4 && to_y + h <= 240.0 + 1e-4,
+                                    "{kind:?} {anchor:?} y out of [0..240] at {hud_scale}: [{to_y}, {}]",
                                     to_y + h
                                 );
                                 match anchor {
                                     HudAnchor::TopLeft => {
-                                        assert!((to_x - 8.0).abs() < 1e-3 && (to_y - 8.0).abs() < 1e-3);
+                                        assert!((to_x - 2.0).abs() < 1e-3 && (to_y - 2.0).abs() < 1e-3);
                                     }
                                     HudAnchor::TopRight => {
                                         assert!(
-                                            ((to_x + w) - 392.0).abs() < 1e-3 && (to_y - 8.0).abs() < 1e-3
+                                            ((to_x + w) - 398.0).abs() < 1e-3 && (to_y - 2.0).abs() < 1e-3
                                         );
                                     }
                                     HudAnchor::BottomLeft => {
                                         assert!(
-                                            (to_x - 8.0).abs() < 1e-3 && ((to_y + h) - 232.0).abs() < 1e-3
+                                            (to_x - 2.0).abs() < 1e-3 && ((to_y + h) - 238.0).abs() < 1e-3
                                         );
                                     }
                                     HudAnchor::BottomRight => {
                                         assert!(
-                                            ((to_x + w) - 392.0).abs() < 1e-3
-                                                && ((to_y + h) - 232.0).abs() < 1e-3
+                                            ((to_x + w) - 398.0).abs() < 1e-3
+                                                && ((to_y + h) - 238.0).abs() < 1e-3
                                         );
                                     }
                                     HudAnchor::Default | HudAnchor::Custom => unreachable!(),
@@ -16126,7 +16145,8 @@ pub(crate) mod tests {
                 assert!((to_x - target_pos[0]).abs() < 1e-4, "{kind:?} custom x={to_x}");
                 assert!((to_y - target_pos[1]).abs() < 1e-4, "{kind:?} custom y={to_y}");
 
-                // Extreme negative / positive coordinates clamp strictly inside [4..=396, 4..=236]
+                // Extreme negative / positive coordinates clamp strictly inside [0..=400, 0..=240]
+                // so players can hug any screen edge completely flush with zero forced border gap.
                 for extreme in [[-500.0, -500.0], [0.0, 0.0], [400.0, 240.0], [999.0, 999.0]] {
                     let (_, [cx, cy]) = resolve_island_placement(
                         kind,
@@ -16137,12 +16157,12 @@ pub(crate) mod tests {
                         PowerLabelMode::Bottom,
                     );
                     assert!(
-                        cx >= 4.0 - 1e-4 && cx + w <= 396.0 + 1e-4,
+                        cx >= -1e-4 && cx + w <= 400.0 + 1e-4,
                         "{kind:?} extreme {extreme:?} at scale {hud_scale}: x=[{cx}, {}]",
                         cx + w
                     );
                     assert!(
-                        cy >= 4.0 - 1e-4 && cy + h <= 236.0 + 1e-4,
+                        cy >= -1e-4 && cy + h <= 240.0 + 1e-4,
                         "{kind:?} extreme {extreme:?} at scale {hud_scale}: y=[{cy}, {}]",
                         cy + h
                     );
@@ -16157,8 +16177,8 @@ pub(crate) mod tests {
                     hud_scale,
                     PowerLabelMode::Bottom,
                 );
-                assert!(fx >= 4.0 - 1e-4 && fx + w <= 396.0 + 1e-4);
-                assert!(fy >= 4.0 - 1e-4 && fy + h <= 236.0 + 1e-4);
+                assert!(fx >= -1e-4 && fx + w <= 400.0 + 1e-4);
+                assert!(fy >= -1e-4 && fy + h <= 240.0 + 1e-4);
             }
         }
 
@@ -16639,5 +16659,104 @@ pub(crate) mod tests {
         let counters_w = (ISLANDS[0].from[2] - ISLANDS[0].from[0]) * ISLANDS[0].scale * scale_21x9;
         let expected_right = 400.0 - (400.0 - (ISLANDS[0].to[0] + (ISLANDS[0].from[2] - ISLANDS[0].from[0]) * ISLANDS[0].scale)) * scale_21x9;
         assert!(((counters_pos[0] + counters_w) - expected_right).abs() < 1e-2);
+    }
+
+    #[test]
+    fn per_element_scales_transform_health_score_and_islands_independently() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        crate::set_hud_scale(1.0);
+        crate::set_reticle_scale(1.0);
+
+        let top_rect = |left: f32, upper: f32, right: f32, lower: f32| -> Vec<Vertex> {
+            let v = |sx: f32, sy: f32| -> Vertex {
+                let bx = 240.0 - sy;
+                let by = 400.0 - sx;
+                Vertex {
+                    clip: [bx / 120.0 - 1.0, by / 200.0 - 1.0, -0.5, 1.0],
+                    color: RED,
+                    texcoords: [[0.0; 2]; 3],
+                    quaternion: [0.0, 0.0, 0.0, 1.0],
+                    view: [0.0; 3],
+                    ..Default::default()
+                }
+            };
+            vec![
+                v(left, upper),
+                v(right, upper),
+                v(right, lower),
+                v(left, upper),
+                v(right, lower),
+                v(left, lower),
+            ]
+        };
+        let bounds = |verts: &[Vertex]| -> (f32, f32, f32, f32) {
+            let (mut l, mut u, mut r, mut d) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for v in verts {
+                let bx = (v.clip[0] / v.clip[3] * 0.5 + 0.5) * 240.0;
+                let by = (v.clip[1] / v.clip[3] * 0.5 + 0.5) * 400.0;
+                let (sx, sy) = (400.0 - by, 240.0 - bx);
+                l = l.min(sx);
+                u = u.min(sy);
+                r = r.max(sx);
+                d = d.max(sy);
+            }
+            (l, u, r, d)
+        };
+
+        // Independent Health (1.40x) and Score (0.65x) scales at 1.0 aspect / 1.0 master scale.
+        set_hud_config(HudConfig {
+            health_scale: 1.40,
+            score_scale: 0.65,
+            ..HudConfig::default()
+        });
+
+        let health = top_rect(10.0, 4.0, 110.0, 24.0);
+        match transform_top_battle_hud_triangles(&health, 0, true, true, 1.0) {
+            TopHudFilter::KeepSubset(out) => {
+                let (l, u, r, d) = bounds(&out);
+                assert!((l - 14.0).abs() < 1e-2, "health left {l}");
+                assert!((u - 5.6).abs() < 1e-2, "health upper {u}");
+                assert!((r - 154.0).abs() < 1e-2, "health right {r}");
+                assert!((d - 33.6).abs() < 1e-2, "health lower {d}");
+            }
+            _ => panic!("expected KeepSubset for scaled Health"),
+        }
+
+        let score = top_rect(320.0, 0.0, 400.0, 40.0);
+        match transform_top_battle_hud_triangles(&score, 0, true, true, 1.0) {
+            TopHudFilter::KeepSubset(out) => {
+                let (l, u, r, d) = bounds(&out);
+                assert!((r - 400.0).abs() < 1e-2, "score right edge must stay anchored at 400, got {r}");
+                assert!((l - (400.0 - 80.0 * 0.65)).abs() < 1e-2, "score left {l}");
+                assert!(u.abs() < 1e-2, "score top {u}");
+                assert!((d - 40.0 * 0.65).abs() < 1e-2, "score lower {d}");
+            }
+            _ => panic!("expected KeepSubset for scaled Score"),
+        }
+
+        // Mirrored islands scale independently up to 1.60x (and clamp safely at 2.0x inside 400x240).
+        for &(eff, expected_eff) in &[(0.50_f32, 0.50_f32), (1.25, 1.25), (1.60, 1.60), (2.50, 2.00)] {
+            for (kind, base) in [
+                (HudKind::Counters, ISLANDS[0]),
+                (HudKind::Powers, ISLANDS[1]),
+                (HudKind::Buffs, BUFFS_ISLAND),
+                (HudKind::ItemCard, ITEM_CARD_ISLAND),
+            ] {
+                let (scale, [x, y]) = resolve_island_placement_scaled(
+                    kind,
+                    base,
+                    HudAnchor::Custom,
+                    [390.0, 230.0],
+                    eff,
+                    PowerLabelMode::Off,
+                    1.0,
+                );
+                assert!((scale - base.scale * expected_eff).abs() < 1e-5);
+                let w = (base.from[2] - base.from[0]) * scale;
+                let h = (base.from[3] - base.from[1]) * scale;
+                assert!(x >= -1e-4 && x + w <= 400.0 + 1e-4, "{kind:?} x=[{x}, {}]", x + w);
+                assert!(y >= -1e-4 && y + h <= 240.0 + 1e-4, "{kind:?} y=[{y}, {}]", y + h);
+            }
+        }
     }
 }
