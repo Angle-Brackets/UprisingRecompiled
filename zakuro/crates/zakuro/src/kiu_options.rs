@@ -607,8 +607,8 @@ impl HudProfileView {
                 show_counters: hud.air.show_counters,
                 show_powers: hud.air.show_powers,
                 show_buffs: false,
-                show_item_cards: false,
-                item_card_condensed: false,
+                show_item_cards: hud.air.show_item_cards,
+                item_card_condensed: hud.air.item_card_condensed,
                 show_health: hud.air.show_health,
                 show_score: hud.air.show_score,
                 power_label: HudPowerLabel::Off,
@@ -977,13 +977,13 @@ fn paint_hud_scene(
         }
     }
 
-    // 7. Item Card (Ground Combat only — full toast card or compact icon-only badge).
-    if mode == HudCombatMode::Ground && p.show_item_cards {
+    // 7. Item Card (Ground & Air Combat — frosted pickup toast card or bare icon-only badge).
+    if p.show_item_cards {
         let [x, y, w, h] = layout.item_card;
         if p.item_card_condensed {
             if let Some((id, sz)) = tex.item_card {
-                let aspect = if sz[0] > 0 { sz[1] as f32 / sz[0] as f32 } else { 0.30 };
-                let icon_uv = Rect::from_min_max(pos2(0.03, 0.04), pos2(aspect.clamp(0.20, 0.36), 0.96));
+                let aspect = if sz[0] > 0 { sz[1] as f32 / sz[0] as f32 } else { 0.35 };
+                let icon_uv = Rect::from_min_max(pos2(0.03, 0.04), pos2(aspect.clamp(0.24, 0.36), 0.96));
                 let dst = fit_tex_in_rect(c.box_rect(x, y, w, h), [1, 1], 0.5, 0.5);
                 painter.image(id, dst, icon_uv, tint);
             } else {
@@ -991,25 +991,27 @@ fn paint_hud_scene(
             }
         } else if let Some((id, sz)) = tex.item_card {
             let dst = fit_tex_in_rect(c.box_rect(x, y, w, h), sz, 1.0, 0.5);
+            if tex.is_rom_extracted {
+                // Authentic KIU translucent frosted light-grey rounded card (no dark pill or gold frame).
+                let rr = (dst.height() * 0.16).clamp(3.0, 10.0) as u8;
+                painter.rect_filled(dst, CornerRadius::same(rr), rgba_mul(228, 230, 234, 212, op));
+                painter.rect_stroke(
+                    dst,
+                    CornerRadius::same(rr),
+                    Stroke::new(0.9, rgba_mul(248, 250, 255, 130, op)),
+                    StrokeKind::Inside,
+                );
+            }
             painter.image(id, dst, UV_FULL, tint);
             if tex.is_rom_extracted {
-                let label_pos = pos2(dst.left() + dst.width() * 0.65, dst.center().y);
+                let label_pos = pos2(dst.left() + dst.width() * 0.35, dst.center().y);
                 let label_font = FontId::proportional((dst.height() * 0.34).clamp(6.0, 22.0));
-                for &(dx, dy) in &[(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (0.0, 1.2)] {
-                    painter.text(
-                        label_pos + vec2(dx, dy),
-                        Align2::CENTER_CENTER,
-                        "First Blade",
-                        label_font.clone(),
-                        rgba_mul(16, 18, 26, 225, op),
-                    );
-                }
                 painter.text(
                     label_pos,
-                    Align2::CENTER_CENTER,
+                    Align2::LEFT_CENTER,
                     "First Blade",
                     label_font,
-                    rgba_mul(255, 252, 240, 250, op),
+                    rgba_mul(168, 24, 30, 245, op),
                 );
             }
         } else {
@@ -1333,9 +1335,10 @@ impl EditorWidget {
         EditorWidget::Portraits,
     ];
 
-    const AIR_ALL: [EditorWidget; 5] = [
+    const AIR_ALL: [EditorWidget; 6] = [
         EditorWidget::Counters,
         EditorWidget::Powers,
+        EditorWidget::ItemCard,
         EditorWidget::Health,
         EditorWidget::Score,
         EditorWidget::Portraits,
@@ -1352,11 +1355,12 @@ impl EditorWidget {
         EditorWidget::Portraits,
     ];
 
-    const AIR_TOGGLE_ORDER: [EditorWidget; 5] = [
+    const AIR_TOGGLE_ORDER: [EditorWidget; 6] = [
         EditorWidget::Health,
         EditorWidget::Score,
         EditorWidget::Counters,
         EditorWidget::Powers,
+        EditorWidget::ItemCard,
         EditorWidget::Portraits,
     ];
 
@@ -1429,8 +1433,9 @@ impl EditorWidget {
                 EditorWidget::Score => hud.air.score_scale,
                 EditorWidget::Counters => hud.air.counters_scale,
                 EditorWidget::Powers => hud.air.powers_scale,
+                EditorWidget::ItemCard => hud.air.item_card_scale,
                 EditorWidget::Portraits => hud.air.portrait_scale,
-                EditorWidget::Buffs | EditorWidget::ItemCard => 1.0,
+                EditorWidget::Buffs => 1.0,
             },
         }
     }
@@ -1451,9 +1456,9 @@ impl EditorWidget {
                 EditorWidget::Score => &mut hud.air.score_scale,
                 EditorWidget::Counters => &mut hud.air.counters_scale,
                 EditorWidget::Powers => &mut hud.air.powers_scale,
+                EditorWidget::ItemCard => &mut hud.air.item_card_scale,
                 EditorWidget::Portraits => &mut hud.air.portrait_scale,
                 EditorWidget::Buffs => &mut hud.buffs_scale,
-                EditorWidget::ItemCard => &mut hud.item_card_scale,
             },
         }
     }
@@ -1482,10 +1487,11 @@ impl EditorWidget {
             HudCombatMode::Air => match self {
                 EditorWidget::Counters => hud.air.show_counters,
                 EditorWidget::Powers => hud.air.show_powers,
+                EditorWidget::ItemCard => hud.air.show_item_cards,
                 EditorWidget::Health => hud.air.show_health,
                 EditorWidget::Score => hud.air.show_score,
                 EditorWidget::Portraits => hud.air.show_portraits,
-                EditorWidget::Buffs | EditorWidget::ItemCard => false,
+                EditorWidget::Buffs => false,
             },
         }
     }
@@ -1504,11 +1510,11 @@ impl EditorWidget {
             HudCombatMode::Air => match self {
                 EditorWidget::Counters => &mut hud.air.show_counters,
                 EditorWidget::Powers => &mut hud.air.show_powers,
+                EditorWidget::ItemCard => &mut hud.air.show_item_cards,
                 EditorWidget::Health => &mut hud.air.show_health,
                 EditorWidget::Score => &mut hud.air.show_score,
                 EditorWidget::Portraits => &mut hud.air.show_portraits,
                 EditorWidget::Buffs => &mut hud.show_buffs,
-                EditorWidget::ItemCard => &mut hud.show_item_cards,
             },
         }
     }
@@ -1538,6 +1544,7 @@ impl EditorWidget {
             (EditorWidget::ItemCard, HudCombatMode::Ground) => Some(hud.item_card_anchor),
             (EditorWidget::Counters, HudCombatMode::Air) => Some(hud.air.counters_anchor),
             (EditorWidget::Powers, HudCombatMode::Air) => Some(hud.air.powers_anchor),
+            (EditorWidget::ItemCard, HudCombatMode::Air) => Some(hud.air.item_card_anchor),
             _ => None,
         }
     }
@@ -1603,8 +1610,11 @@ impl EditorWidget {
                     hud.air.powers_anchor = HudCorner::Custom;
                     hud.air.powers_pos = pos;
                 }
+                EditorWidget::ItemCard => {
+                    hud.air.item_card_anchor = HudCorner::Custom;
+                    hud.air.item_card_pos = pos;
+                }
                 EditorWidget::Buffs
-                | EditorWidget::ItemCard
                 | EditorWidget::Health
                 | EditorWidget::Score
                 | EditorWidget::Portraits => {}
@@ -1649,8 +1659,15 @@ impl EditorWidget {
                     hud.air.powers_anchor = HudCorner::Default;
                     hud.air.powers_pos = HudSettings::DEFAULT_POWERS_POS;
                 }
+                EditorWidget::ItemCard => {
+                    hud.air.item_card_anchor = HudCorner::Default;
+                    hud.air.item_card_pos = if hud.air.item_card_condensed {
+                        HudSettings::DEFAULT_ITEM_CARD_CONDENSED_POS
+                    } else {
+                        HudSettings::DEFAULT_ITEM_CARD_POS
+                    };
+                }
                 EditorWidget::Buffs
-                | EditorWidget::ItemCard
                 | EditorWidget::Health
                 | EditorWidget::Score
                 | EditorWidget::Portraits => {}
@@ -1676,7 +1693,8 @@ impl EditorWidget {
             (EditorWidget::ItemCard, HudCombatMode::Ground) => fmt_anchor(hud.item_card_anchor, hud.item_card_pos),
             (EditorWidget::Counters, HudCombatMode::Air) => fmt_anchor(hud.air.counters_anchor, hud.air.counters_pos),
             (EditorWidget::Powers, HudCombatMode::Air) => fmt_anchor(hud.air.powers_anchor, hud.air.powers_pos),
-            (EditorWidget::Buffs | EditorWidget::ItemCard, HudCombatMode::Air) => "Ground only".to_owned(),
+            (EditorWidget::ItemCard, HudCombatMode::Air) => fmt_anchor(hud.air.item_card_anchor, hud.air.item_card_pos),
+            (EditorWidget::Buffs, HudCombatMode::Air) => "Ground only".to_owned(),
         }
     }
 
@@ -2935,15 +2953,24 @@ fn draw_expanded_hud_editor(
 
             ui.add_space(7.0);
 
-            // 7. Global Profile Sizing & Opacity Strip (Master Scale, Opacity, plus Ground-only Condensed Pickups).
-            let (master_scale_mut, opacity_mut) = match cur_mode {
-                HudCombatMode::Ground => (&mut hud.hud_scale, &mut hud.hud_opacity),
-                HudCombatMode::Air => (&mut hud.air.hud_scale, &mut hud.air.hud_opacity),
+            // 7. Global Profile Sizing & Opacity Strip (Master Scale, Opacity, Condensed Pickups).
+            let (master_scale_mut, opacity_mut, show_items, condensed_mut) = match cur_mode {
+                HudCombatMode::Ground => (
+                    &mut hud.hud_scale,
+                    &mut hud.hud_opacity,
+                    hud.show_item_cards,
+                    &mut hud.item_card_condensed,
+                ),
+                HudCombatMode::Air => (
+                    &mut hud.air.hud_scale,
+                    &mut hud.air.hud_opacity,
+                    hud.air.show_item_cards,
+                    &mut hud.air.item_card_condensed,
+                ),
             };
             if !narrow {
-                let show_condensed = cur_mode == HudCombatMode::Ground;
                 let col_gap = 20.0_f32;
-                let right_extra = if show_condensed { 164.0 } else { 0.0 };
+                let right_extra = 164.0_f32;
                 let col_w = ((inner_w - col_gap - right_extra) / 2.0).max(170.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = col_gap;
@@ -2967,17 +2994,15 @@ fn draw_expanded_hud_editor(
                     ) {
                         manual_change = true;
                     }
-                    if show_condensed {
-                        ui.add_enabled_ui(hud.show_item_cards, |ui| {
-                            if ui
-                                .checkbox(&mut hud.item_card_condensed, "Condensed pickups")
-                                .on_hover_text("Show only the compact picked-up weapon/item icon on the right edge.")
-                                .changed()
-                            {
-                                manual_change = true;
-                            }
-                        });
-                    }
+                    ui.add_enabled_ui(show_items, |ui| {
+                        if ui
+                            .checkbox(condensed_mut, "Condensed pickups")
+                            .on_hover_text("Show only the compact picked-up weapon/item icon on the right edge.")
+                            .changed()
+                        {
+                            manual_change = true;
+                        }
+                    });
                 });
             } else {
                 ui.vertical(|ui| {
@@ -3002,13 +3027,11 @@ fn draw_expanded_hud_editor(
                     ) {
                         manual_change = true;
                     }
-                    if cur_mode == HudCombatMode::Ground {
-                        ui.add_enabled_ui(hud.show_item_cards, |ui| {
-                            if ui.checkbox(&mut hud.item_card_condensed, "Condensed pickups").changed() {
-                                manual_change = true;
-                            }
-                        });
-                    }
+                    ui.add_enabled_ui(show_items, |ui| {
+                        if ui.checkbox(condensed_mut, "Condensed pickups").changed() {
+                            manual_change = true;
+                        }
+                    });
                 });
             }
             };
@@ -3424,72 +3447,65 @@ fn draw_preview_buffs(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, y: 
 
 fn draw_preview_item_card(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, y: f32, w: f32, h: f32, op: f32) {
     let rect = c.box_rect(x, y, w, h);
-    let rr = c.u((h * 0.14).clamp(2.0, 5.0)) as u8;
-    painter.rect_filled(rect, CornerRadius::same(rr), rgba_mul(250, 245, 234, 214, op));
+    let rr = c.u((h * 0.16).clamp(2.0, 6.0)) as u8;
+    painter.rect_filled(rect, CornerRadius::same(rr), rgba_mul(228, 230, 234, 212, op));
     painter.rect_stroke(
         rect,
         CornerRadius::same(rr),
-        Stroke::new(c.u(1.0).max(0.8), rgba_mul(58, 44, 34, 215, op)),
+        Stroke::new(c.u(0.8).max(0.65), rgba_mul(248, 250, 255, 130, op)),
         StrokeKind::Inside,
     );
 
-    // Item icon square on left.
+    // Bare floating diagonal golden blade icon on the left (no dark square or gold frame).
     let pad = h * 0.14;
     let icon_s = h - 2.0 * pad;
-    let icon_rect = c.box_rect(x + pad, y + pad, icon_s, icon_s);
-    painter.rect_filled(icon_rect, CornerRadius::same(2), rgba_mul(38, 66, 114, 235, op));
-    painter.rect_stroke(icon_rect, CornerRadius::same(2), Stroke::new(c.u(0.9).max(0.7), rgba_mul(242, 198, 72, 235, op)), StrokeKind::Inside);
-    // Diagonal golden blade icon inside the box.
     painter.line_segment(
         [
-            c.pt(x + pad + icon_s * 0.22, y + pad + icon_s * 0.78),
-            c.pt(x + pad + icon_s * 0.78, y + pad + icon_s * 0.22),
+            c.pt(x + pad + icon_s * 0.20, y + pad + icon_s * 0.80),
+            c.pt(x + pad + icon_s * 0.80, y + pad + icon_s * 0.20),
         ],
-        Stroke::new(c.u(2.0).max(1.2), rgba_mul(255, 236, 146, 250, op)),
+        Stroke::new(c.u(2.1).max(1.3), rgba_mul(238, 198, 72, 250, op)),
+    );
+    painter.line_segment(
+        [
+            c.pt(x + pad + icon_s * 0.24, y + pad + icon_s * 0.58),
+            c.pt(x + pad + icon_s * 0.42, y + pad + icon_s * 0.76),
+        ],
+        Stroke::new(c.u(1.4).max(0.9), rgba_mul(186, 134, 34, 240, op)),
     );
 
-    // Item name centered vertically in the right banner (matching KIU's real item pickup toast).
+    // Item name centered vertically inside the frosted card.
     let text_x = x + pad * 2.0 + icon_s;
-    let title_sz = c.u((h * 0.32).clamp(5.6, 11.0)).max(6.0);
+    let title_sz = c.u((h * 0.34).clamp(5.8, 11.5)).max(6.0);
     painter.text(
         c.pt(text_x, y + h * 0.50),
         Align2::LEFT_CENTER,
         "First Blade",
         FontId::proportional(title_sz),
-        rgba_mul(42, 34, 30, 245, op),
+        rgba_mul(168, 24, 30, 245, op),
     );
 }
 
 fn draw_preview_item_card_condensed(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, y: f32, w: f32, h: f32, op: f32) {
-    // Compact floating icon-only pickup badge (no white toast card backing or text).
+    // Bare floating icon-only pickup indicator (no card backing or square frame).
     let s = w.min(h);
-    let pad = s * 0.08;
+    let pad = s * 0.10;
     let icon_s = s - 2.0 * pad;
     let ix = x + (w - icon_s) * 0.5;
     let iy = y + (h - icon_s) * 0.5;
-    let rr = c.u((icon_s * 0.18).clamp(2.0, 5.0)) as u8;
-    let icon_rect = c.box_rect(ix, iy, icon_s, icon_s);
-    painter.rect_filled(icon_rect, CornerRadius::same(rr), rgba_mul(28, 52, 96, 218, op));
-    painter.rect_stroke(
-        icon_rect,
-        CornerRadius::same(rr),
-        Stroke::new(c.u(1.1).max(0.85), rgba_mul(246, 206, 86, 240, op)),
-        StrokeKind::Inside,
-    );
-    // Diagonal golden blade icon + hilt crossguard inside the badge.
     painter.line_segment(
         [
-            c.pt(ix + icon_s * 0.22, iy + icon_s * 0.78),
-            c.pt(ix + icon_s * 0.78, iy + icon_s * 0.22),
+            c.pt(ix + icon_s * 0.20, iy + icon_s * 0.80),
+            c.pt(ix + icon_s * 0.80, iy + icon_s * 0.20),
         ],
-        Stroke::new(c.u(2.1).max(1.3), rgba_mul(255, 238, 150, 250, op)),
+        Stroke::new(c.u(2.2).max(1.4), rgba_mul(255, 224, 110, 250, op)),
     );
     painter.line_segment(
         [
-            c.pt(ix + icon_s * 0.26, iy + icon_s * 0.58),
-            c.pt(ix + icon_s * 0.42, iy + icon_s * 0.74),
+            c.pt(ix + icon_s * 0.24, iy + icon_s * 0.58),
+            c.pt(ix + icon_s * 0.42, iy + icon_s * 0.76),
         ],
-        Stroke::new(c.u(1.4).max(0.9), rgba_mul(242, 186, 62, 240, op)),
+        Stroke::new(c.u(1.5).max(1.0), rgba_mul(224, 168, 48, 245, op)),
     );
 }
 
@@ -3740,6 +3756,18 @@ fn tab_hud(
                         p_pos,
                         &mut manual_change,
                     );
+                    let i_pos = settings.hud.air.item_card_pos;
+                    draw_movable_row(
+                        ui,
+                        "Item pickup cards",
+                        "Toast cards shown when collecting items or treasures during flight.",
+                        "kiu_hud_anchor_items",
+                        &mut settings.hud.air.show_item_cards,
+                        &mut settings.hud.air.item_card_scale,
+                        &mut settings.hud.air.item_card_anchor,
+                        i_pos,
+                        &mut manual_change,
+                    );
                 }
             }
         });
@@ -3836,43 +3864,40 @@ fn tab_hud(
                         .response
                     },
                 );
-                row(
-                    ui,
-                    "Item pickup style",
-                    "Show the full item/weapon/power pickup card or a compact icon-only badge beneath SCORE.",
-                    |ui| {
-                        ui.add_enabled_ui(settings.hud.show_item_cards, |ui| {
-                            let selected = if settings.hud.item_card_condensed {
-                                "Condensed (icon only)"
-                            } else {
-                                "Full card"
-                            };
-                            egui::ComboBox::from_id_salt("kiu_hud_item_card_style")
-                                .width(cw)
-                                .selected_text(selected)
-                                .show_ui(ui, |ui| {
-                                    if ui
-                                        .selectable_value(&mut settings.hud.item_card_condensed, false, "Full card")
-                                        .changed()
-                                    {
-                                        manual_change = true;
-                                    }
-                                    if ui
-                                        .selectable_value(
-                                            &mut settings.hud.item_card_condensed,
-                                            true,
-                                            "Condensed (icon only)",
-                                        )
-                                        .changed()
-                                    {
-                                        manual_change = true;
-                                    }
-                                });
-                        })
-                        .response
-                    },
-                );
             }
+            let (show_items, condensed_mut) = match mode {
+                HudCombatMode::Ground => (settings.hud.show_item_cards, &mut settings.hud.item_card_condensed),
+                HudCombatMode::Air => (settings.hud.air.show_item_cards, &mut settings.hud.air.item_card_condensed),
+            };
+            row(
+                ui,
+                "Item pickup style",
+                "Show the full item/weapon/power pickup card or a compact icon-only badge beneath SCORE.",
+                |ui| {
+                    ui.add_enabled_ui(show_items, |ui| {
+                        let selected = if *condensed_mut {
+                            "Condensed (icon only)"
+                        } else {
+                            "Full card"
+                        };
+                        egui::ComboBox::from_id_salt(("kiu_hud_item_card_style", mode as u8))
+                            .width(cw)
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_value(condensed_mut, false, "Full card").changed() {
+                                    manual_change = true;
+                                }
+                                if ui
+                                    .selectable_value(condensed_mut, true, "Condensed (icon only)")
+                                    .changed()
+                                {
+                                    manual_change = true;
+                                }
+                            });
+                    })
+                    .response
+                },
+            );
         });
 
     if manual_change {
@@ -6490,6 +6515,7 @@ mod tests {
                 h.item_card_scale = scale;
                 h.air.counters_scale = scale;
                 h.air.powers_scale = scale;
+                h.air.item_card_scale = scale;
                 let lay = HudPreviewLayout::compute(&h, mode, &empty_tex);
                 let gcfg = h.to_gpu_config(mode);
                 let (_, g_cnt) = zakuro_gpu::hud::resolve_island_for_config(
@@ -6502,8 +6528,14 @@ mod tests {
                     &gcfg,
                     PREVIEW_SCALE_X,
                 );
+                let (_, g_itm) = zakuro_gpu::hud::resolve_island_for_config(
+                    zakuro_gpu::hud::HudIslandKind::ItemCard,
+                    &gcfg,
+                    PREVIEW_SCALE_X,
+                );
                 assert_eq!(lay.counters, g_cnt);
                 assert_eq!(lay.powers, g_pow);
+                assert_eq!(lay.item_card, g_itm);
                 assert!((lay.powers[1] - 36.0).abs() < 1e-4, "{mode:?} scale {scale}: powers y={}", lay.powers[1]);
                 if mode == HudCombatMode::Ground {
                     let (_, g_buf) = zakuro_gpu::hud::resolve_island_for_config(
@@ -6511,13 +6543,7 @@ mod tests {
                         &gcfg,
                         PREVIEW_SCALE_X,
                     );
-                    let (_, g_itm) = zakuro_gpu::hud::resolve_island_for_config(
-                        zakuro_gpu::hud::HudIslandKind::ItemCard,
-                        &gcfg,
-                        PREVIEW_SCALE_X,
-                    );
                     assert_eq!(lay.buffs, g_buf);
-                    assert_eq!(lay.item_card, g_itm);
                 }
             }
         }

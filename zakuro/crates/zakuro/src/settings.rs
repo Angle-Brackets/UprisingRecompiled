@@ -1193,6 +1193,8 @@ pub struct AirHudSettings {
     pub show_portraits: bool,
     pub show_counters: bool,
     pub show_powers: bool,
+    pub show_item_cards: bool,
+    pub item_card_condensed: bool,
     pub show_health: bool,
     pub show_score: bool,
     pub portrait_scale: f32,
@@ -1206,14 +1208,20 @@ pub struct AirHudSettings {
     pub counters_scale: f32,
     #[serde(default = "default_one")]
     pub powers_scale: f32,
+    #[serde(default = "default_one")]
+    pub item_card_scale: f32,
     #[serde(deserialize_with = "or_default")]
     pub counters_anchor: HudCorner,
     #[serde(deserialize_with = "or_default")]
     pub powers_anchor: HudCorner,
+    #[serde(deserialize_with = "or_default")]
+    pub item_card_anchor: HudCorner,
     #[serde(default = "default_counters_pos")]
     pub counters_pos: [f32; 2],
     #[serde(default = "default_powers_pos")]
     pub powers_pos: [f32; 2],
+    #[serde(default = "default_item_card_pos")]
+    pub item_card_pos: [f32; 2],
 }
 
 impl Default for AirHudSettings {
@@ -1223,6 +1231,8 @@ impl Default for AirHudSettings {
             show_portraits: true,
             show_counters: true,
             show_powers: true,
+            show_item_cards: true,
+            item_card_condensed: false,
             show_health: true,
             show_score: true,
             portrait_scale: 1.0,
@@ -1232,10 +1242,13 @@ impl Default for AirHudSettings {
             score_scale: 1.0,
             counters_scale: 1.0,
             powers_scale: 1.0,
+            item_card_scale: 1.0,
             counters_anchor: HudCorner::Default,
             powers_anchor: HudCorner::Default,
+            item_card_anchor: HudCorner::Default,
             counters_pos: HudSettings::DEFAULT_COUNTERS_POS,
             powers_pos: HudSettings::DEFAULT_POWERS_POS,
+            item_card_pos: HudSettings::DEFAULT_ITEM_CARD_POS,
         }
     }
 }
@@ -1252,6 +1265,8 @@ impl AirHudSettings {
                     show_portraits: true,
                     show_counters: false,
                     show_powers: true,
+                    show_item_cards: false,
+                    item_card_condensed: false,
                     show_health: true,
                     show_score: true,
                     portrait_scale: 1.0,
@@ -1266,6 +1281,8 @@ impl AirHudSettings {
                     show_portraits: false,
                     show_counters: false,
                     show_powers: true,
+                    show_item_cards: false,
+                    item_card_condensed: false,
                     show_health: true,
                     show_score: false,
                     portrait_scale: 1.0,
@@ -1280,6 +1297,8 @@ impl AirHudSettings {
                     show_portraits: false,
                     show_counters: false,
                     show_powers: false,
+                    show_item_cards: false,
+                    item_card_condensed: false,
                     show_health: false,
                     show_score: false,
                     ..Self::default()
@@ -1293,25 +1312,36 @@ impl AirHudSettings {
 
     pub fn detect_preset(&self) -> HudPreset {
         let approx = |a: f32, b: f32| (a - b).abs() < 0.005;
-        let any_custom_anchor =
-            matches!(self.counters_anchor, HudCorner::Custom) || matches!(self.powers_anchor, HudCorner::Custom);
+        let any_custom_anchor = matches!(self.counters_anchor, HudCorner::Custom)
+            || matches!(self.powers_anchor, HudCorner::Custom)
+            || matches!(self.item_card_anchor, HudCorner::Custom);
         if any_custom_anchor {
             return HudPreset::Custom;
         }
-        let default_anchors =
-            self.counters_anchor == HudCorner::Default && self.powers_anchor == HudCorner::Default;
+        let default_anchors = self.counters_anchor == HudCorner::Default
+            && self.powers_anchor == HudCorner::Default
+            && self.item_card_anchor == HudCorner::Default;
         let default_elem_scales = approx(self.health_scale, 1.0)
             && approx(self.score_scale, 1.0)
             && approx(self.counters_scale, 1.0)
-            && approx(self.powers_scale, 1.0);
+            && approx(self.powers_scale, 1.0)
+            && approx(self.item_card_scale, 1.0);
 
-        if !self.show_portraits && !self.show_counters && !self.show_powers && !self.show_health && !self.show_score {
+        if !self.show_portraits
+            && !self.show_counters
+            && !self.show_powers
+            && !self.show_item_cards
+            && !self.show_health
+            && !self.show_score
+        {
             return HudPreset::Off;
         }
 
         if self.show_portraits
             && self.show_counters
             && self.show_powers
+            && self.show_item_cards
+            && !self.item_card_condensed
             && self.show_health
             && self.show_score
             && approx(self.portrait_scale, 1.0)
@@ -1326,6 +1356,8 @@ impl AirHudSettings {
         if self.show_portraits
             && !self.show_counters
             && self.show_powers
+            && !self.show_item_cards
+            && !self.item_card_condensed
             && self.show_health
             && self.show_score
             && approx(self.portrait_scale, 1.0)
@@ -1340,6 +1372,8 @@ impl AirHudSettings {
         if !self.show_portraits
             && !self.show_counters
             && self.show_powers
+            && !self.show_item_cards
+            && !self.item_card_condensed
             && self.show_health
             && !self.show_score
             && approx(self.portrait_scale, 1.0)
@@ -1500,8 +1534,8 @@ impl HudSettings {
                 show_counters: self.air.show_counters,
                 show_powers: self.air.show_powers,
                 show_buffs: false,
-                show_item_cards: false,
-                item_card_condensed: false,
+                show_item_cards: self.air.show_item_cards,
+                item_card_condensed: self.air.item_card_condensed,
                 show_health: self.air.show_health,
                 show_score: self.air.show_score,
                 air_mode: true,
@@ -1514,15 +1548,15 @@ impl HudSettings {
                 counters_scale: self.air.counters_scale,
                 powers_scale: self.air.powers_scale,
                 buffs_scale: 1.0,
-                item_card_scale: 1.0,
+                item_card_scale: self.air.item_card_scale,
                 counters_anchor: self.air.counters_anchor.gpu_anchor(),
                 powers_anchor: self.air.powers_anchor.gpu_anchor(),
                 buffs_anchor: zakuro_gpu::HudAnchor::Default,
-                item_card_anchor: zakuro_gpu::HudAnchor::Default,
+                item_card_anchor: self.air.item_card_anchor.gpu_anchor(),
                 counters_pos: self.air.counters_pos,
                 powers_pos: self.air.powers_pos,
                 buffs_pos: Self::DEFAULT_BUFFS_POS,
-                item_card_pos: Self::DEFAULT_ITEM_CARD_POS,
+                item_card_pos: self.air.item_card_pos,
             },
         }
     }
@@ -1538,6 +1572,8 @@ impl HudSettings {
                 self.air.show_portraits = self.show_portraits;
                 self.air.show_counters = self.show_counters;
                 self.air.show_powers = self.show_powers;
+                self.air.show_item_cards = self.show_item_cards;
+                self.air.item_card_condensed = self.item_card_condensed;
                 self.air.show_health = self.show_health;
                 self.air.show_score = self.show_score;
                 self.air.portrait_scale = self.portrait_scale;
@@ -1547,16 +1583,21 @@ impl HudSettings {
                 self.air.score_scale = self.score_scale;
                 self.air.counters_scale = self.counters_scale;
                 self.air.powers_scale = self.powers_scale;
+                self.air.item_card_scale = self.item_card_scale;
                 self.air.counters_anchor = self.counters_anchor;
                 self.air.powers_anchor = self.powers_anchor;
+                self.air.item_card_anchor = self.item_card_anchor;
                 self.air.counters_pos = self.counters_pos;
                 self.air.powers_pos = self.powers_pos;
+                self.air.item_card_pos = self.item_card_pos;
                 self.air.preset = self.air.detect_preset();
             }
             (HudCombatMode::Air, HudCombatMode::Ground) => {
                 self.show_portraits = self.air.show_portraits;
                 self.show_counters = self.air.show_counters;
                 self.show_powers = self.air.show_powers;
+                self.show_item_cards = self.air.show_item_cards;
+                self.item_card_condensed = self.air.item_card_condensed;
                 self.show_health = self.air.show_health;
                 self.show_score = self.air.show_score;
                 self.portrait_scale = self.air.portrait_scale;
@@ -1566,10 +1607,13 @@ impl HudSettings {
                 self.score_scale = self.air.score_scale;
                 self.counters_scale = self.air.counters_scale;
                 self.powers_scale = self.air.powers_scale;
+                self.item_card_scale = self.air.item_card_scale;
                 self.counters_anchor = self.air.counters_anchor;
                 self.powers_anchor = self.air.powers_anchor;
+                self.item_card_anchor = self.air.item_card_anchor;
                 self.counters_pos = self.air.counters_pos;
                 self.powers_pos = self.air.powers_pos;
+                self.item_card_pos = self.air.item_card_pos;
                 self.preset = self.detect_preset();
             }
             _ => {}
@@ -2660,7 +2704,7 @@ powers_pos = [22.0, 140.0]
         assert!((air_gpu.score_scale - 1.45).abs() < 1e-6);
         assert!((air_gpu.powers_scale - 1.30).abs() < 1e-6);
         assert!(!air_gpu.show_counters);
-        assert!(!air_gpu.show_buffs && !air_gpu.show_item_cards);
+        assert!(!air_gpu.show_buffs && air_gpu.show_item_cards);
         assert_eq!(air_gpu.power_label, zakuro_gpu::PowerLabelMode::Off);
         assert_eq!(air_gpu.powers_anchor, zakuro_gpu::HudAnchor::BottomLeft);
 

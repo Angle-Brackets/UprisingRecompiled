@@ -18,8 +18,8 @@ use zakuro_gpu::texture::{decode_texture, TextureFormat};
 use crate::hud_preview::PreviewAssetKind;
 
 /// Versioned stamp written once all official ROM HUD preview sprites are cached.
-pub const STAMP_FILENAME: &str = "rom_extracted_v6.stamp";
-const STAMP_CONTENTS: &str = "kiu-official-hud-preview-v6\n";
+pub const STAMP_FILENAME: &str = "rom_extracted_v7.stamp";
+const STAMP_CONTENTS: &str = "kiu-official-hud-preview-v7\n";
 
 /// Safety cap on LZ11 decompression output (32 MiB).
 const MAX_LZ11_OUTPUT: usize = 32 * 1024 * 1024;
@@ -227,7 +227,7 @@ fn extract_from_romfs(image: &RomImage, romfs: &RomFs, cache_dir: &Path) -> Resu
     save_canvas_atomic(cache_dir, PreviewAssetKind::Buffs, &buffs)?;
     written += 1;
 
-    let item_card = build_item_card_sprite(first_blade.as_ref(), tgt.as_ref(), &gm_01, &gm_02);
+    let item_card = build_item_card_sprite(first_blade.as_ref(), tgt.as_ref());
     save_canvas_atomic(cache_dir, PreviewAssetKind::ItemCard, &item_card)?;
     written += 1;
 
@@ -672,44 +672,33 @@ fn build_buffs_sprite(ie_00: &RgbaCanvas) -> RgbaCanvas {
     crop_tight_alpha(&canvas, 8)
 }
 
-/// Official Weapon / Item Pickup Toast Card (`192x64`, `3.0:1` aspect ratio):
-/// - Full Card mode renders the complete toast banner + First Blade emblem (the item name
-///   `"First Blade"` is rendered crisply by egui over the right banner so it stays sharp at
-///   every HUD scale, matching KIU's real in-game item pickup toast).
-/// - Condensed Pickups mode crops `u in [0.03..0.333], v in [0.04..0.96]`, framing the exact
-///   `[6..62, 4..60]` square First Blade emblem on the left cleanly!
+/// Official Weapon / Item Pickup Icon Sheet (`192x67`, exact `278:97` aspect ratio of
+/// `ITEM_CARD_ISLAND`):
+/// - Places the bare floating official First Blade icon inside `[6..62, 5..61]` on a
+///   transparent canvas (no dark square or gold frame), matching KIU's real in-game pickup
+///   toast where the bare item icon floats cleanly inside a translucent frosted light-grey
+///   rounded card (full mode) or completely bare on screen (condensed mode).
+/// - In full mode, `kiu_options.rs` draws KIU's frosted translucent rounded card backing +
+///   item name alongside this icon; in Condensed Pickups mode it crops `u in [0.03..0.33]`
+///   directly so ONLY the bare floating weapon icon appears!
 fn build_item_card_sprite(
     first_blade: Option<&RgbaCanvas>,
     tgt: Option<&RgbaCanvas>,
-    gm_01: &RgbaCanvas,
-    gm_02: &RgbaCanvas,
 ) -> RgbaCanvas {
-    let mut canvas = RgbaCanvas::new(192, 64);
+    let mut canvas = RgbaCanvas::new(192, 67);
 
-    // 1. Right toast banner backing (`[56..192, 7..57]`) built from tightly-cropped `gm_01` pill.
-    let pill_tight = crop_tight_alpha(&gm_01.crop(14, 179, 102, 33), 12);
-    let pill = pill_tight.resize_bilinear(136, 50);
-    canvas.composite_over(&pill, 56, 7, [255, 255, 255, 238]);
-    let ribbon = gm_01.crop(1, 119, 173, 27).resize_bilinear(122, 16);
-    canvas.composite_over(&ribbon, 64, 9, [255, 232, 160, 110]);
-
-    // 2. Left square emblem (`[5..63, 3..61]`, centered for Condensed Pickups UV crop!).
-    canvas.fill_rounded_rect(5, 3, 58, 58, 9, [238, 198, 96, 248]);
-    canvas.fill_rounded_rect(7, 5, 54, 54, 7, [24, 34, 56, 245]);
-    // Official card glow/frame accent from `gm_02 (4, 4, 96, 34)` softly blended inside badge.
-    let glow = gm_02.crop(4, 4, 96, 34).resize_bilinear(50, 18);
-    canvas.composite_over(&glow, 9, 7, [255, 255, 255, 42]);
-
-    // Official First Blade icon fitted cleanly inside `[8..60, 6..58]`.
+    // Official bare First Blade icon centered cleanly inside `[6..62, 5..61]` with a soft shadow.
     if let Some(blade) = first_blade {
         let cropped = crop_tight_alpha(blade, 16);
-        let fitted = fit_aspect_bilinear(&cropped, 50, 50);
+        let fitted = fit_aspect_bilinear(&cropped, 54, 54);
         let bx = 34 - (fitted.width as i32) / 2;
-        let by = 32 - (fitted.height as i32) / 2;
+        let by = 33 - (fitted.height as i32) / 2;
+        canvas.composite_over(&fitted, bx + 1, by + 2, [16, 18, 24, 96]);
         canvas.composite_over(&fitted, bx, by, [255, 255, 255, 255]);
     } else if let Some(tgt_atlas) = tgt {
-        let mini_blade = tgt_atlas.crop(0, 0, 18, 18).resize_bilinear(44, 44);
-        canvas.composite_over(&mini_blade, 12, 10, [255, 255, 255, 255]);
+        let mini_blade = tgt_atlas.crop(0, 0, 18, 18).resize_bilinear(48, 48);
+        canvas.composite_over(&mini_blade, 11, 11, [16, 18, 24, 96]);
+        canvas.composite_over(&mini_blade, 10, 9, [255, 255, 255, 255]);
     }
 
     canvas
