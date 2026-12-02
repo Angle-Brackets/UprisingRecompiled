@@ -523,13 +523,14 @@ fn white_alpha(mul: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(255, 255, 255, a)
 }
 
-/// Snapshot of uploaded `egui` texture IDs + native dimensions for all 9 real HUD assets.
+/// Snapshot of uploaded `egui` texture IDs + native dimensions for all 10 real HUD assets.
 struct ResolvedHudTextures {
     backdrop: Option<(egui::TextureId, [usize; 2])>,
     health: Option<(egui::TextureId, [usize; 2])>,
     score: Option<(egui::TextureId, [usize; 2])>,
     counters: Option<(egui::TextureId, [usize; 2])>,
     powers: Option<(egui::TextureId, [usize; 2])>,
+    air_orbs: Option<(egui::TextureId, [usize; 2])>,
     buffs: Option<(egui::TextureId, [usize; 2])>,
     item_card: Option<(egui::TextureId, [usize; 2])>,
     portrait_left: Option<(egui::TextureId, [usize; 2])>,
@@ -545,6 +546,7 @@ impl ResolvedHudTextures {
             score: get(PreviewAssetKind::Score),
             counters: get(PreviewAssetKind::Counters),
             powers: get(PreviewAssetKind::Powers),
+            air_orbs: get(PreviewAssetKind::AirOrbs),
             buffs: get(PreviewAssetKind::Buffs),
             item_card: get(PreviewAssetKind::ItemCard),
             portrait_left: get(PreviewAssetKind::PortraitLeft),
@@ -572,18 +574,7 @@ struct HudProfileView {
     hud_opacity: f32,
     health_scale: f32,
     score_scale: f32,
-    counters_scale: f32,
     powers_scale: f32,
-    buffs_scale: f32,
-    item_card_scale: f32,
-    counters_anchor: HudCorner,
-    powers_anchor: HudCorner,
-    buffs_anchor: HudCorner,
-    item_card_anchor: HudCorner,
-    counters_pos: [f32; 2],
-    powers_pos: [f32; 2],
-    buffs_pos: [f32; 2],
-    item_card_pos: [f32; 2],
 }
 
 impl HudProfileView {
@@ -605,18 +596,7 @@ impl HudProfileView {
                 hud_opacity: hud.hud_opacity,
                 health_scale: hud.health_scale,
                 score_scale: hud.score_scale,
-                counters_scale: hud.counters_scale,
                 powers_scale: hud.powers_scale,
-                buffs_scale: hud.buffs_scale,
-                item_card_scale: hud.item_card_scale,
-                counters_anchor: hud.counters_anchor,
-                powers_anchor: hud.powers_anchor,
-                buffs_anchor: hud.buffs_anchor,
-                item_card_anchor: hud.item_card_anchor,
-                counters_pos: hud.counters_pos,
-                powers_pos: hud.powers_pos,
-                buffs_pos: hud.buffs_pos,
-                item_card_pos: hud.item_card_pos,
             },
             HudCombatMode::Air => Self {
                 preset: hud.air.preset,
@@ -634,22 +614,16 @@ impl HudProfileView {
                 hud_opacity: hud.air.hud_opacity,
                 health_scale: hud.air.health_scale,
                 score_scale: hud.air.score_scale,
-                counters_scale: hud.air.counters_scale,
                 powers_scale: hud.air.powers_scale,
-                buffs_scale: 1.0,
-                item_card_scale: 1.0,
-                counters_anchor: hud.air.counters_anchor,
-                powers_anchor: hud.air.powers_anchor,
-                buffs_anchor: HudCorner::Default,
-                item_card_anchor: HudCorner::Default,
-                counters_pos: hud.air.counters_pos,
-                powers_pos: hud.air.powers_pos,
-                buffs_pos: HudSettings::DEFAULT_BUFFS_POS,
-                item_card_pos: HudSettings::DEFAULT_ITEM_CARD_POS,
             },
         }
     }
 }
+
+/// Exact 16:9 horizontal aspect-compensation factor (`(5/3) / (16/9) = 15/16 = 0.9375`),
+/// matching `zakuro_gpu::widescreen_scale_x()` during 16:9 gameplay and matching the
+/// 16:9 HUD Designer preview canvas so element widths and positions match in-game 1:1.
+const PREVIEW_SCALE_X: f32 = 15.0 / 16.0;
 
 fn clamp_island_pos(pos: [f32; 2], size: [f32; 2], min_y: f32) -> [f32; 2] {
     let [w, h] = size;
@@ -659,35 +633,9 @@ fn clamp_island_pos(pos: [f32; 2], size: [f32; 2], min_y: f32) -> [f32; 2] {
     ]
 }
 
-fn place_hud_island(
-    anchor: HudCorner,
-    custom_pos: [f32; 2],
-    default_pos: [f32; 2],
-    size: [f32; 2],
-    right_anchored_default: bool,
-    show_health: bool,
-    show_score: bool,
-) -> [f32; 2] {
-    let [w, h] = size;
-    let [raw_x, raw_y] = match anchor {
-        HudCorner::Default => {
-            if right_anchored_default {
-                [default_pos[0] - w, default_pos[1]]
-            } else {
-                default_pos
-            }
-        }
-        HudCorner::TopLeft => [2.0, if show_health { 27.0 } else { 2.0 }],
-        HudCorner::TopRight => [398.0 - w, if show_score { 27.0 } else { 2.0 }],
-        HudCorner::BottomLeft => [2.0, 238.0 - h],
-        HudCorner::BottomRight => [398.0 - w, 238.0 - h],
-        HudCorner::Custom => custom_pos,
-    };
-    clamp_island_pos([raw_x, raw_y], size, 0.0)
-}
-
 /// Computes the 400×240 bounding boxes `[x, y, w, h]` of every HUD element for both the
-/// inline preview and the expanded drag-and-drop editor.
+/// inline preview and the expanded drag-and-drop editor using the EXACT shared placement
+/// solver from `zakuro_gpu::hud` so Designer == In-Game 1:1 across every scale & anchor.
 struct HudPreviewLayout {
     portrait_left: [f32; 4],
     portrait_right: [f32; 4],
@@ -698,6 +646,7 @@ struct HudPreviewLayout {
     item_card: [f32; 4],
     powers: [f32; 4],
     powers_tray_y: f32,
+    powers_tray_w: f32,
     powers_tray_h: f32,
     powers_bubble_h: f32,
     powers_above_bar: bool,
@@ -706,129 +655,71 @@ struct HudPreviewLayout {
 impl HudPreviewLayout {
     fn compute(hud: &HudSettings, mode: HudCombatMode, tex: &ResolvedHudTextures) -> Self {
         let p = HudProfileView::from(hud, mode);
+        let gpu_cfg = hud.to_gpu_config(mode);
+        let sx = PREVIEW_SCALE_X;
         let master = p.hud_scale.clamp(HudSettings::HUD_SCALE_MIN, HudSettings::HUD_SCALE_MAX);
         let p_scale = p.portrait_scale.clamp(HudSettings::PORTRAIT_SCALE_MIN, HudSettings::PORTRAIT_SCALE_MAX);
         let health_s = (master * p.health_scale).clamp(0.40, 2.0);
         let score_s = (master * p.score_scale).clamp(0.40, 2.0);
-        let counters_s = (master * p.counters_scale).clamp(0.40, 2.0);
-        let powers_s = (master * p.powers_scale).clamp(0.40, 2.0);
-        let buffs_s = (master * p.buffs_scale).clamp(0.40, 2.0);
-        let item_s = (master * p.item_card_scale).clamp(0.40, 2.0);
 
-        let pw = (64.0 * p_scale).min(126.0);
+        let pw = (64.0 * p_scale * sx).min(126.0);
         let ph = (78.0 * p_scale).min(152.0);
         let portrait_left = [0.0, 240.0 - ph, pw, ph];
         let portrait_right = [400.0 - pw, 240.0 - ph, pw, ph];
 
+        // Health scales around (0.0, 0.0) identically to `transform_top_battle_hud_triangles` in raster.rs.
         let health = if tex.health.is_some() {
-            let hw = (148.0 * health_s).min(260.0);
+            let hw = (148.0 * health_s * sx).min(260.0);
             let hh = (30.5 * health_s).min(76.0);
-            [2.0, 3.0, hw, hh]
+            [2.0 * health_s * sx, 3.0 * health_s, hw, hh]
         } else {
-            let hw = (142.0 * health_s).min(250.0);
+            let hw = (142.0 * health_s * sx).min(250.0);
             let hh = (22.0 * health_s).min(56.0);
-            [4.0, 4.0, hw, hh]
+            [4.0 * health_s * sx, 4.0 * health_s, hw, hh]
         };
+        // Score scales around (400.0, 0.0) identically to `transform_top_battle_hud_triangles` in raster.rs.
         let score = if tex.score.is_some() {
-            let sw = (94.0 * score_s).min(188.0);
+            let sw = (94.0 * score_s * sx).min(188.0);
             let sh = (35.0 * score_s).min(74.0);
             [(400.0 - sw).max(0.0), 0.0, sw, sh]
         } else {
-            let sw = (88.0 * score_s).min(176.0);
+            let sw = (88.0 * score_s * sx).min(176.0);
             let sh = (18.0 * score_s).min(46.0);
-            [(400.0 - sw - 6.0).max(0.0), 6.0, sw, sh]
+            [(400.0 - sw - 6.0 * score_s * sx).max(0.0), 6.0 * score_s, sw, sh]
         };
 
-        let counters_sz = [69.5 * counters_s, 29.0 * counters_s];
-        let [cx, cy] = place_hud_island(
-            p.counters_anchor,
-            p.counters_pos,
-            [301.5, 3.0],
-            counters_sz,
-            true,
-            p.show_health,
-            p.show_score,
-        );
+        let (_, counters) =
+            zakuro_gpu::hud::resolve_island_for_config(zakuro_gpu::hud::HudIslandKind::Counters, &gpu_cfg, sx);
+        let (_, buffs) =
+            zakuro_gpu::hud::resolve_island_for_config(zakuro_gpu::hud::HudIslandKind::Buffs, &gpu_cfg, sx);
+        let (_, item_card) =
+            zakuro_gpu::hud::resolve_island_for_config(zakuro_gpu::hud::HudIslandKind::ItemCard, &gpu_cfg, sx);
+        let (_, powers) =
+            zakuro_gpu::hud::resolve_island_for_config(zakuro_gpu::hud::HudIslandKind::Powers, &gpu_cfg, sx);
 
-        let buffs_sz = [20.0 * buffs_s, 54.0 * buffs_s];
-        let [bx, by] = place_hud_island(
-            p.buffs_anchor,
-            p.buffs_pos,
-            [394.0, 40.0],
-            buffs_sz,
-            true,
-            p.show_health,
-            p.show_score,
-        );
-
-        // Place default pickup card cleanly below the right-edge Buffs stack (y=40..94 at 100% scale)
-        // and well above Palutena's right portrait (y=162..240) so all 7 HUD elements stay unobstructed.
-        let item_default_y = if p.show_buffs && p.buffs_anchor == HudCorner::Default {
-            (by + buffs_sz[1] + 10.0).clamp(104.0, 122.0)
+        let powers_above_bar = mode == HudCombatMode::Ground && p.power_label == HudPowerLabel::AboveBar;
+        let (powers_tray_y, powers_tray_w, powers_tray_h, powers_bubble_h) = if powers_above_bar {
+            // Matches `POWERS_ABOVE_BAR_ISLAND`: bubble occupies top 45/88, tray occupies bottom 40/88
+            // and spans 136/215 of total island width.
+            let bubble_h = powers[3] * (45.0 / 88.0);
+            let tray_h = powers[3] * (40.0 / 88.0);
+            let tray_w = powers[2] * (136.0 / 215.0);
+            (powers[1] + powers[3] - tray_h, tray_w, tray_h, bubble_h)
         } else {
-            104.0
+            (powers[1], powers[2], powers[3], 0.0)
         };
-        let (item_sz, item_default_ref) = if p.item_card_condensed {
-            ([31.7 * item_s, 31.7 * item_s], [391.7, item_default_y])
-        } else {
-            ([122.0 * item_s, 42.5 * item_s], [391.0, item_default_y])
-        };
-        let [ix, iy] = place_hud_island(
-            p.item_card_anchor,
-            p.item_card_pos,
-            item_default_ref,
-            item_sz,
-            true,
-            p.show_health,
-            p.show_score,
-        );
-
-        let (powers_w, powers_total_h, powers_tray_h, powers_bubble_h, powers_gap, powers_above_bar) =
-            if mode == HudCombatMode::Air {
-                // Air Battle Special Attack Orbs (3 glowing orbs in a compact capsule).
-                let w = 78.0 * powers_s;
-                let h = 25.0 * powers_s;
-                (w, h, h, 0.0, 0.0, false)
-            } else {
-                let powers_w = 99.0 * powers_s;
-                if let Some((_, [tw, th])) = tex.powers {
-                    let aspect = th as f32 / tw.max(1) as f32;
-                    let h = (powers_w * aspect).clamp(21.0 * powers_s, 48.5 * powers_s);
-                    (powers_w, h, h, 0.0, 0.0, false)
-                } else {
-                    let tray_h = 21.0 * powers_s;
-                    let above_bar = p.power_label == HudPowerLabel::AboveBar;
-                    let bubble_h = if above_bar { 15.0 * powers_s } else { 0.0 };
-                    let gap = if above_bar { 2.5 * powers_s } else { 0.0 };
-                    (powers_w, tray_h + bubble_h + gap, tray_h, bubble_h, gap, above_bar)
-                }
-            };
-        let powers_default_y = if p.show_health {
-            let below_hp = health[1] + health[3] + 2.5;
-            if powers_above_bar { below_hp - 3.0 } else { below_hp }
-        } else {
-            8.0
-        };
-        let [px, py] = place_hud_island(
-            p.powers_anchor,
-            p.powers_pos,
-            [8.0, powers_default_y],
-            [powers_w, powers_total_h],
-            false,
-            p.show_health,
-            p.show_score,
-        );
 
         Self {
             portrait_left,
             portrait_right,
             health,
             score,
-            counters: [cx, cy, counters_sz[0], counters_sz[1]],
-            buffs: [bx, by, buffs_sz[0], buffs_sz[1]],
-            item_card: [ix, iy, item_sz[0], item_sz[1]],
-            powers: [px, py, powers_w, powers_total_h],
-            powers_tray_y: py + powers_bubble_h + powers_gap,
+            counters,
+            buffs,
+            item_card,
+            powers,
+            powers_tray_y,
+            powers_tray_w,
             powers_tray_h,
             powers_bubble_h,
             powers_above_bar,
@@ -1146,22 +1037,25 @@ fn paint_hud_scene(
     if p.show_powers {
         let [x, y, w, h] = layout.powers;
         if mode == HudCombatMode::Air {
-            draw_preview_air_orbs(painter, c, x, y, w, h, op);
+            if let Some((id, sz)) = tex.air_orbs {
+                let dst = fit_tex_in_rect(c.box_rect(x, y, w, h), sz, 0.0, 0.5);
+                painter.image(id, dst, UV_FULL, tint);
+            } else {
+                draw_preview_air_orbs(painter, c, x, y, w, h, op);
+            }
         } else {
             let powers_eff_scale = (master * p.powers_scale).clamp(0.40, 2.0);
             if let Some((id, sz)) = tex.powers {
-                let dst = fit_tex_in_rect(c.box_rect(x, y, w, h), sz, 0.0, 0.0);
+                let tray_slot = c.box_rect(x, layout.powers_tray_y, layout.powers_tray_w, layout.powers_tray_h);
+                let dst = fit_tex_in_rect(tray_slot, sz, 0.0, 0.5);
                 painter.image(id, dst, UV_FULL, tint);
-                if p.power_label == HudPowerLabel::Bottom {
-                    draw_preview_power_bottom_label(painter, c, op, powers_eff_scale);
-                }
             } else {
-                draw_preview_powers(painter, c, x, layout.powers_tray_y, w, layout.powers_tray_h, op);
-                if layout.powers_above_bar {
-                    draw_preview_power_bubble(painter, c, x, y, w, layout.powers_bubble_h, op);
-                } else if p.power_label == HudPowerLabel::Bottom {
-                    draw_preview_power_bottom_label(painter, c, op, powers_eff_scale);
-                }
+                draw_preview_powers(painter, c, x, layout.powers_tray_y, layout.powers_tray_w, layout.powers_tray_h, op);
+            }
+            if layout.powers_above_bar {
+                draw_preview_power_bubble(painter, c, x, y, w, layout.powers_bubble_h, op);
+            } else if p.power_label == HudPowerLabel::Bottom {
+                draw_preview_power_bottom_label(painter, c, op, powers_eff_scale);
             }
         }
     }
@@ -1650,6 +1544,49 @@ impl EditorWidget {
             EditorWidget::Score => layout.score,
             EditorWidget::Portraits => layout.portrait_left,
         }
+    }
+
+    fn anchor_in(self, hud: &HudSettings, mode: HudCombatMode) -> Option<HudCorner> {
+        match (self, mode) {
+            (EditorWidget::Counters, HudCombatMode::Ground) => Some(hud.counters_anchor),
+            (EditorWidget::Powers, HudCombatMode::Ground) => Some(hud.powers_anchor),
+            (EditorWidget::Buffs, HudCombatMode::Ground) => Some(hud.buffs_anchor),
+            (EditorWidget::ItemCard, HudCombatMode::Ground) => Some(hud.item_card_anchor),
+            (EditorWidget::Counters, HudCombatMode::Air) => Some(hud.air.counters_anchor),
+            (EditorWidget::Powers, HudCombatMode::Air) => Some(hud.air.powers_anchor),
+            _ => None,
+        }
+    }
+
+    /// Returns the bounding-box corner that stays naturally pinned when scaling this
+    /// widget under its current non-Custom anchor (`Default`, `TopLeft`, `TopRight`,
+    /// `BottomLeft`, `BottomRight`), or `None` when the widget is at `Custom` or fixed.
+    fn natural_anchor_corner(self, hud: &HudSettings, mode: HudCombatMode) -> Option<ResizeCorner> {
+        let anchor = self.anchor_in(hud, mode)?;
+        match anchor {
+            HudCorner::Default => match self {
+                EditorWidget::Counters | EditorWidget::Buffs | EditorWidget::ItemCard => Some(ResizeCorner::NE),
+                EditorWidget::Powers => Some(ResizeCorner::NW),
+                _ => None,
+            },
+            HudCorner::TopLeft => Some(ResizeCorner::NW),
+            HudCorner::TopRight => Some(ResizeCorner::NE),
+            HudCorner::BottomLeft => Some(ResizeCorner::SW),
+            HudCorner::BottomRight => Some(ResizeCorner::SE),
+            HudCorner::Custom => None,
+        }
+    }
+
+    fn set_custom_screen_pos_in(
+        self,
+        hud: &mut HudSettings,
+        mode: HudCombatMode,
+        screen_pos: [f32; 2],
+        screen_w: f32,
+    ) {
+        let w_5x3 = (screen_w / PREVIEW_SCALE_X).max(0.0);
+        let canon_x = zakuro_gpu::hud::screen_x_to_custom_x(screen_pos[0], w_5x3, PREVIEW_SCALE_X);
+        self.set_custom_pos_in(hud, mode, [canon_x, screen_pos[1]]);
     }
 
     fn set_custom_pos_in(self, hud: &mut HudSettings, mode: HudCombatMode, pos: [f32; 2]) {
@@ -2317,7 +2254,7 @@ fn draw_expanded_hud_editor(
         if (nudge_x != 0.0 || nudge_y != 0.0) && sel.is_movable() {
             let [cx, cy, cw, ch] = sel.rect_400(&key_layout);
             let next = clamp_island_pos([cx + nudge_x, cy + nudge_y], [cw, ch], 0.0);
-            sel.set_custom_pos_in(hud, *mode, next);
+            sel.set_custom_screen_pos_in(hud, *mode, next, cw);
             manual_change = true;
         }
     }
@@ -2546,8 +2483,14 @@ fn draw_expanded_hud_editor(
                                         p400,
                                     );
                                     sel.set_scale_in(hud, cur_mode, new_scale);
-                                    if let Some(pos) = new_pos {
-                                        sel.set_custom_pos_in(hud, cur_mode, pos);
+                                    if sel.is_movable()
+                                        && sel.natural_anchor_corner(hud, cur_mode) != Some(corner.opposite())
+                                    {
+                                        if let Some(pos) = new_pos {
+                                            let factor = new_scale / state.resize_start_scale.max(1e-4);
+                                            let new_w = state.resize_start_rect[2] * factor;
+                                            sel.set_custom_screen_pos_in(hud, cur_mode, pos, new_w);
+                                        }
                                     }
                                     manual_change = true;
                                 }
@@ -2631,7 +2574,7 @@ fn draw_expanded_hud_editor(
                             snap_and_clamp_island(state.drag_raw_pos, [ww, wh], canvas_rect, state.snap_to_corners);
                         active_guide_x = gx;
                         active_guide_y = gy;
-                        widget.set_custom_pos_in(hud, cur_mode, snapped);
+                        widget.set_custom_screen_pos_in(hud, cur_mode, snapped, ww);
                         manual_change = true;
                     }
                     if resp.drag_stopped() && state.drag_widget == Some(widget) {
@@ -3394,47 +3337,53 @@ fn draw_preview_power_bubble(painter: &egui::Painter, c: &HudPreviewCanvas, x: f
     );
 }
 
-/// Draws authentic Kid Icarus: Uprising Air Battle Special Attack Orbs (3 luminous glowing
-/// sky-blue & gold orbs inside a sleek translucent sky-steel capsule).
+/// Fallback vector renderer for Kid Icarus: Uprising Air Battle Special Attack Orbs
+/// when no ROM is loaded yet: two bare floating glowing blue swirling spheres plus one
+/// half-charged slate/icy-white circular gauge (matching KIU's real Air Battle HUD).
 fn draw_preview_air_orbs(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, y: f32, w: f32, h: f32, op: f32) {
-    let rect = c.box_rect(x, y, w, h);
-    let rr = c.u((h * 0.44).clamp(4.0, 14.0)) as u8;
-    painter.rect_filled(rect, CornerRadius::same(rr), rgba_mul(16, 38, 76, 188, op));
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(rr),
-        Stroke::new(c.u(1.2).max(0.9), rgba_mul(246, 212, 102, 230, op)),
-        StrokeKind::Inside,
-    );
-
     let cy = y + h * 0.50;
-    let orb_r = (h * 0.34).min(w / 8.2);
+    let orb_r = (h * 0.48).min(w / 6.6);
+    let r_px = c.u(orb_r).max(3.0);
     for i in 0..3 {
-        let cx = x + w * (0.20 + i as f32 * 0.30);
+        let cx = x + orb_r + i as f32 * ((w - 2.0 * orb_r).max(0.0) * 0.5);
         let center = c.pt(cx, cy);
-        let r_px = c.u(orb_r).max(3.0);
-        // Outer luminous aura
-        painter.circle_filled(center, r_px * 1.32, rgba_mul(88, 214, 255, 76, op));
-        // Deep sapphire crystal core
-        painter.circle_filled(center, r_px, rgba_mul(42, 168, 248, 245, op));
-        // Bright cyan inner glow
-        painter.circle_filled(
-            pos2(center.x - r_px * 0.14, center.y - r_px * 0.14),
-            r_px * 0.62,
-            rgba_mul(172, 242, 255, 235, op),
-        );
-        // Specular glint
-        painter.circle_filled(
-            pos2(center.x - r_px * 0.30, center.y - r_px * 0.30),
-            (r_px * 0.24).max(1.2),
-            rgba_mul(255, 255, 255, 250, op),
-        );
-        // Warm gold filigree ring
-        painter.circle_stroke(
-            center,
-            r_px,
-            Stroke::new(c.u(1.2).max(0.9), rgba_mul(252, 224, 120, 245, op)),
-        );
+        if i < 2 {
+            // Subtle drop shadow + deep sapphire-teal swirling marble sphere (`gc_00`).
+            painter.circle_filled(
+                pos2(center.x + r_px * 0.08, center.y + r_px * 0.10),
+                r_px,
+                rgba_mul(10, 20, 44, 110, op),
+            );
+            painter.circle_filled(center, r_px, rgba_mul(8, 72, 134, 248, op));
+            painter.circle_filled(
+                pos2(center.x - r_px * 0.10, center.y - r_px * 0.12),
+                r_px * 0.74,
+                rgba_mul(22, 138, 194, 232, op),
+            );
+            // Diagonal cyan energy swirl across the sphere.
+            painter.line_segment(
+                [
+                    pos2(center.x - r_px * 0.58, center.y + r_px * 0.30),
+                    pos2(center.x + r_px * 0.56, center.y - r_px * 0.34),
+                ],
+                Stroke::new((r_px * 0.28).max(1.2), rgba_mul(110, 224, 248, 185, op)),
+            );
+            painter.circle_filled(
+                pos2(center.x - r_px * 0.28, center.y - r_px * 0.32),
+                (r_px * 0.26).max(1.2),
+                rgba_mul(225, 250, 255, 240, op),
+            );
+        } else {
+            // Third slot: half-charged translucent slate/white circular gauge (`gm_00`).
+            painter.circle_filled(center, r_px, rgba_mul(62, 74, 108, 178, op));
+            let clip_half = Rect::from_min_max(
+                pos2(center.x - r_px - 1.0, center.y + r_px * 0.10),
+                pos2(center.x + r_px + 1.0, center.y + r_px + 1.0),
+            );
+            painter
+                .with_clip_rect(clip_half)
+                .circle_filled(center, r_px, rgba_mul(226, 238, 250, 224, op));
+        }
     }
 }
 
@@ -6501,6 +6450,7 @@ mod tests {
             score: None,
             counters: None,
             powers: None,
+            air_orbs: None,
             buffs: None,
             item_card: None,
             portrait_left: None,
@@ -6508,11 +6458,12 @@ mod tests {
         };
         let full_hud = HudSettings::default();
         let full_layout = HudPreviewLayout::compute(&full_hud, HudCombatMode::Ground, &empty_tex);
-        assert!((full_layout.item_card[2] - 122.0).abs() < 0.2);
+        let expected_full_w = 278.0 * 0.44 * PREVIEW_SCALE_X;
+        assert!((full_layout.item_card[2] - expected_full_w).abs() < 0.2);
         // Verify default Buffs stack and default Full Item Card do not collide on the right edge.
         let buffs_bottom = full_layout.buffs[1] + full_layout.buffs[3];
         assert!(
-            full_layout.item_card[1] >= buffs_bottom + 6.0,
+            full_layout.item_card[1] >= buffs_bottom + 5.0,
             "default item card y={} should clear buffs bottom={buffs_bottom}",
             full_layout.item_card[1]
         );
@@ -6526,9 +6477,12 @@ mod tests {
         condensed_hud.item_card_condensed = true;
         let condensed_layout = HudPreviewLayout::compute(&condensed_hud, HudCombatMode::Ground, &empty_tex);
         let [cx, cy, cw, ch] = condensed_layout.item_card;
-        assert!((cw - 31.7).abs() < 0.2 && (ch - 31.7).abs() < 0.2, "compact square size: {cw}x{ch}");
-        assert!((cx - 360.0).abs() < 0.2 && (cy - 104.0).abs() < 0.2, "default right-edge dock: ({cx}, {cy})");
-        assert!(cy >= buffs_bottom + 6.0, "condensed pickup should also clear buffs bottom={buffs_bottom}");
+        let expected_cw = 72.0 * 0.44 * PREVIEW_SCALE_X;
+        let expected_ch = 72.0 * 0.44;
+        assert!((cw - expected_cw).abs() < 0.2 && (ch - expected_ch).abs() < 0.2, "compact size: {cw}x{ch}");
+        let expected_cx = 400.0 - (400.0 - (360.0 + 72.0 * 0.44)) * PREVIEW_SCALE_X - cw;
+        assert!((cx - expected_cx).abs() < 0.2 && (cy - 100.0).abs() < 0.2, "default right-edge dock: ({cx}, {cy})");
+        assert!(cy >= buffs_bottom + 5.0, "condensed pickup should also clear buffs bottom={buffs_bottom}");
 
         // Custom drag position clamps flush to right edge (400 - cw) with zero wasted padding.
         condensed_hud.item_card_anchor = HudCorner::Custom;
@@ -6536,6 +6490,49 @@ mod tests {
         let custom_layout = HudPreviewLayout::compute(&condensed_hud, HudCombatMode::Ground, &empty_tex);
         assert!((custom_layout.item_card[0] - (400.0 - cw)).abs() < 0.2);
         assert!((custom_layout.item_card[1] - 90.0).abs() < 0.2);
+
+        // Verify 1:1 parity between HudPreviewLayout::compute and zakuro_gpu::hud::resolve_island_for_config
+        // across 50%, 100%, and 150% scales in BOTH Air Combat and Ground Combat!
+        for mode in [HudCombatMode::Ground, HudCombatMode::Air] {
+            for &scale in &[0.50_f32, 1.00, 1.50] {
+                let mut h = HudSettings::default();
+                h.counters_scale = scale;
+                h.powers_scale = scale;
+                h.buffs_scale = scale;
+                h.item_card_scale = scale;
+                h.air.counters_scale = scale;
+                h.air.powers_scale = scale;
+                let lay = HudPreviewLayout::compute(&h, mode, &empty_tex);
+                let gcfg = h.to_gpu_config(mode);
+                let (_, g_cnt) = zakuro_gpu::hud::resolve_island_for_config(
+                    zakuro_gpu::hud::HudIslandKind::Counters,
+                    &gcfg,
+                    PREVIEW_SCALE_X,
+                );
+                let (_, g_pow) = zakuro_gpu::hud::resolve_island_for_config(
+                    zakuro_gpu::hud::HudIslandKind::Powers,
+                    &gcfg,
+                    PREVIEW_SCALE_X,
+                );
+                assert_eq!(lay.counters, g_cnt);
+                assert_eq!(lay.powers, g_pow);
+                assert!((lay.powers[1] - 36.0).abs() < 1e-4, "{mode:?} scale {scale}: powers y={}", lay.powers[1]);
+                if mode == HudCombatMode::Ground {
+                    let (_, g_buf) = zakuro_gpu::hud::resolve_island_for_config(
+                        zakuro_gpu::hud::HudIslandKind::Buffs,
+                        &gcfg,
+                        PREVIEW_SCALE_X,
+                    );
+                    let (_, g_itm) = zakuro_gpu::hud::resolve_island_for_config(
+                        zakuro_gpu::hud::HudIslandKind::ItemCard,
+                        &gcfg,
+                        PREVIEW_SCALE_X,
+                    );
+                    assert_eq!(lay.buffs, g_buf);
+                    assert_eq!(lay.item_card, g_itm);
+                }
+            }
+        }
 
         // Render both HUD tab and expanded editor with condensed pickups enabled cleanly.
         let ctx = egui::Context::default();

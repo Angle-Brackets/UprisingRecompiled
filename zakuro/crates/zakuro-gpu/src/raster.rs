@@ -5573,8 +5573,8 @@ fn note_battle_display(registers: &[u32], resources: &mut Resources, vertices: &
     let Some((low, high)) = bottom_box(&vertices) else { return };
     let [left, upper, right, lower] = [320.0 - high[1], 240.0 - high[0], 320.0 - low[1], 240.0 - low[0]];
     const SLACK: f32 = 2.0;
-    for (index, island) in ISLANDS.iter().enumerate() {
-        let [x0, y0, x1, y1] = island.from;
+    for (index, rect) in [COUNTERS_ISLAND.from, POWERS_DETECT_RECT].iter().enumerate() {
+        let [x0, y0, x1, y1] = *rect;
         if left >= x0 - SLACK && upper >= y0 - SLACK && right <= x1 + SLACK && lower <= y1 + SLACK {
             resources.portraits.hud_islands |= 1 << index;
         }
@@ -5753,15 +5753,7 @@ fn split_triangles(triangles: &[Vertex], plane: impl Fn(&Vertex) -> f32) -> Vec<
     out
 }
 
-/// a part of the bottom screen's battle display shown on the top screen:
-/// where it is on the bottom screen, left, top, right and bottom from its
-/// top left, where its top left goes on the top screen, and its scale.
-#[derive(Clone, Copy)]
-struct Island {
-    from: [f32; 4],
-    to: [f32; 2],
-    scale: f32,
-}
+type Island = crate::hud::HudIslandSpec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HudKind {
@@ -5780,45 +5772,27 @@ impl HudKind {
             Self::Powers => HudPreviewKind::Powers,
         }
     }
+
+    const fn island_kind(self) -> crate::hud::HudIslandKind {
+        match self {
+            Self::Counters => crate::hud::HudIslandKind::Counters,
+            Self::ItemCard => crate::hud::HudIslandKind::ItemCard,
+            Self::Buffs => crate::hud::HudIslandKind::Buffs,
+            Self::Powers => crate::hud::HudIslandKind::Powers,
+        }
+    }
 }
 
-/// Kid Icarus Uprising's persistent battle display islands: the counters
-/// (intensity, monsters defeated, hearts) beside SCORE on the top bar, and the
-/// powers (air-battle orbs, land-battle power selector bar & callout) below
-/// Pit's health bar.
-// ponytail: fixed places for this one title, a per-title table when another
-// game needs islands.
-const ISLANDS: [Island; 2] = [
-    Island { from: [196.0, 0.0, 320.0, 52.0], to: [232.0, 3.0], scale: 0.56 },
-    Island { from: [0.0, 135.0, 215.0, 240.0], to: [8.0, 24.0], scale: 0.46 },
-];
-
-/// Land-battle item collection toast card (9-slice La4 backing, item/weapon/power
-/// icon, crimson title + black description), placed compactly along the mid-right
-/// edge well clear of SCORE above and character portraits/subtitles below.
-const ITEM_CARD_ISLAND: Island = Island {
-    from: [23.0, 106.0, 301.0, 203.0],
-    to: [269.0, 74.0],
-    scale: 0.44,
+use crate::hud::{
+    powers_island_spec, resolve_island_rect, BUFFS_ISLAND, COUNTERS_ISLAND,
+    ITEM_CARD_CONDENSED_ISLAND, ITEM_CARD_ISLAND, POWERS_DETECT_RECT,
 };
 
-/// Compact icon-only item/weapon/power pickup island (`item_card_condensed == true`).
-/// Tightly frames the left-side pickup icon box (`[32..104, 117..189]`, 72x72 centered
-/// at `(68, 153)`) and docks right-aligned beneath SCORE & active Buffs, clear of
-/// SCORE above and character portraits below.
-const ITEM_CARD_CONDENSED_ISLAND: Island = Island {
-    from: [32.0, 117.0, 104.0, 189.0],
-    to: [360.0, 64.0],
-    scale: 0.44,
-};
+#[cfg(test)]
+use crate::hud::{AIR_ORBS_ISLAND, POWERS_ABOVE_BAR_ISLAND, POWERS_TRAY_ISLAND};
 
-/// Active buff / held-item status icons on the right edge of the bottom screen,
-/// tucked neatly under SCORE and above the item pickup card.
-const BUFFS_ISLAND: Island = Island {
-    from: [280.0, 52.0, 320.0, 160.0],
-    to: [374.0, 40.0],
-    scale: 0.50,
-};
+#[cfg(test)]
+const ISLANDS: [Island; 2] = [COUNTERS_ISLAND, POWERS_TRAY_ISLAND];
 
 pub use crate::hud::{
     capture_top_screen_preview, hud_config, hud_preview_capture_mask, power_label_mode,
@@ -5827,120 +5801,35 @@ pub use crate::hud::{
 };
 
 /// Resolves the top-screen scale and `[to_x, to_y]` origin (in `400x240` screen
-/// coordinates, origin top-left) for a mirrored Battle HUD island.
-///
-/// - For [`HudAnchor::Default`]: preserves the exact default alignment while
-///   keeping right-edge elements (`Counters`, `Buffs`, `ItemCard`) right-anchored
-///   so scaling up never clips past `x = 400`, and `Powers` left-anchored
-///   beneath Pit's health bar.
-/// - For corner anchors (`TopLeft`, `TopRight`, `BottomLeft`, `BottomRight`):
-///   places the island with an 8px margin and clamps `[to_x, to_x + w]` inside
-///   `[4.0..=396.0]` and `[to_y, to_y + h]` inside `[4.0..=236.0]`.
-/// - For [`HudAnchor::Custom`]: places the island at `custom_pos` clamped
-///   strictly so `[to_x, to_x + w]` fits inside `[4.0..=396.0]` and
-///   `[to_y, to_y + h]` fits inside `[4.0..=236.0]`.
-fn resolve_island_placement(
-    kind: HudKind,
-    base: Island,
-    anchor: HudAnchor,
-    custom_pos: [f32; 2],
-    hud_scale: f32,
-    label_mode: PowerLabelMode,
-) -> (f32, [f32; 2]) {
-    resolve_island_placement_scaled(
-        kind,
-        base,
-        anchor,
-        custom_pos,
-        hud_scale,
-        label_mode,
-        crate::widescreen_scale_x(),
-    )
-}
-
-/// Pure widescreen-aware island placement solver parameterized by `scale_x`
-/// (`1.0` at 5:3, `0.9375` at 16:9, `5/7` at 21:9) so left-side islands stay
-/// left-anchored, right-side islands stay right-anchored, and widths shrink
-/// horizontally by `scale_x` in the `400x240` top framebuffer.
+/// coordinates, origin top-left) for a mirrored Battle HUD island, delegating to
+/// the shared [`crate::hud::resolve_island_rect`] solver so in-game rasterization
+/// and the HUD Layout Designer agree 1:1 across every anchor, scale, and aspect.
+#[allow(clippy::too_many_arguments)]
 fn resolve_island_placement_scaled(
     kind: HudKind,
     base: Island,
     anchor: HudAnchor,
     custom_pos: [f32; 2],
     eff_scale: f32,
-    label_mode: PowerLabelMode,
+    show_health: bool,
+    health_eff_scale: f32,
+    show_score: bool,
+    score_eff_scale: f32,
     scale_x: f32,
 ) -> (f32, [f32; 2]) {
-    let eff_scale = if eff_scale.is_finite() {
-        eff_scale.clamp(0.40, 2.0)
-    } else {
-        1.0
-    };
-    let scale_x = if scale_x.is_finite() { scale_x.clamp(0.4, 1.0) } else { 1.0 };
-    let [x0, y0, x1, y1] = base.from;
-    let (src_w, src_h) = (x1 - x0, y1 - y0);
-    let base_w = src_w * base.scale;
-    let scale = base.scale * eff_scale;
-    let (w, h) = (src_w * scale * scale_x, src_h * scale);
-
-    match anchor {
-        HudAnchor::Default => {
-            let to_x = match kind {
-                HudKind::Counters | HudKind::Buffs | HudKind::ItemCard => {
-                    let right_margin = (400.0 - (base.to[0] + base_w)) * scale_x;
-                    (400.0 - right_margin) - w
-                }
-                HudKind::Powers => base.to[0] * scale_x,
-            };
-            let to_y = if kind == HudKind::Powers && label_mode != PowerLabelMode::AboveBar {
-                // without the speech bubble above the slots, dock the power bar
-                // snugly right beneath Pit's HP wing
-                12.0
-            } else {
-                base.to[1]
-            };
-            (
-                scale,
-                [
-                    to_x.clamp(0.0, (400.0 - w).max(0.0)),
-                    to_y.clamp(0.0, (240.0 - h).max(0.0)),
-                ],
-            )
-        }
-        HudAnchor::TopLeft | HudAnchor::TopRight | HudAnchor::BottomLeft | HudAnchor::BottomRight => {
-            const MARGIN_X: f32 = 2.0;
-            const MARGIN_Y: f32 = 2.0;
-            let margin_x = MARGIN_X * scale_x;
-            let clamp_max_x = (400.0 - w).max(0.0);
-            let (raw_x, raw_y) = match anchor {
-                HudAnchor::TopLeft => (margin_x, MARGIN_Y),
-                HudAnchor::TopRight => (400.0 - margin_x - w, MARGIN_Y),
-                HudAnchor::BottomLeft => (margin_x, 240.0 - MARGIN_Y - h),
-                HudAnchor::BottomRight => (400.0 - margin_x - w, 240.0 - MARGIN_Y - h),
-                HudAnchor::Default | HudAnchor::Custom => unreachable!(),
-            };
-            let clamped_x = raw_x.clamp(0.0, clamp_max_x);
-            let clamped_y = raw_y.clamp(0.0, (240.0 - h).max(0.0));
-            (scale, [clamped_x, clamped_y])
-        }
-        HudAnchor::Custom => {
-            // Allow custom positions to hug all 4 screen edges flush (`0..=400-w`, `0..=240-h`)
-            // and map proportionally across aspect ratios so left/center/right edge placement
-            // in the HUD Designer lands identically flush at 5:3, 16:10, 16:9, and 21:9.
-            let w_5x3 = src_w * scale;
-            let raw_x = if custom_pos[0].is_finite() { custom_pos[0] } else { base.to[0] };
-            let raw_y = if custom_pos[1].is_finite() { custom_pos[1] } else { base.to[1] };
-            let max_x_5x3 = (400.0 - w_5x3).max(0.0);
-            let max_x = (400.0 - w).max(0.0);
-            let clamped_x = if max_x_5x3 > 1e-4 && (scale_x - 1.0).abs() > 1e-4 {
-                ((raw_x / max_x_5x3).clamp(0.0, 1.0)) * max_x
-            } else {
-                raw_x.clamp(0.0, max_x)
-            };
-            let clamped_y = raw_y.clamp(0.0, (240.0 - h).max(0.0));
-            (scale, [clamped_x, clamped_y])
-        }
-    }
+    let (scale, [to_x, to_y, _, _]) = resolve_island_rect(
+        kind.island_kind(),
+        base,
+        anchor,
+        custom_pos,
+        eff_scale,
+        show_health,
+        health_eff_scale,
+        show_score,
+        score_eff_scale,
+        scale_x,
+    );
+    (scale, [to_x, to_y])
 }
 
 /// Screen-space (`400x240`, origin top-left, `+x` right, `+y` down) bounds of
@@ -6925,8 +6814,8 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
                 && right <= 140.0
                 && upper <= 165.0
                 && lower <= 204.0));
-    let (kind, mut island) = if within(ISLANDS[0].from) {
-        (HudKind::Counters, ISLANDS[0])
+    let (kind, mut island) = if within(COUNTERS_ISLAND.from) {
+        (HudKind::Counters, COUNTERS_ISLAND)
     } else if is_item_card {
         let base_island = if cfg.item_card_condensed {
             ITEM_CARD_CONDENSED_ISLAND
@@ -6936,10 +6825,10 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
         (HudKind::ItemCard, base_island)
     } else if within(BUFFS_ISLAND.from) {
         (HudKind::Buffs, BUFFS_ISLAND)
-    } else if within(ISLANDS[1].from)
+    } else if within(POWERS_DETECT_RECT)
         && (!is_subtitle(registers) || is_power_label_text(&resources.portraits, &vertices))
     {
-        (HudKind::Powers, ISLANDS[1])
+        (HudKind::Powers, powers_island_spec(cfg.air_mode, label_mode))
     } else {
         return;
     };
@@ -6967,8 +6856,20 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
         return;
     }
     let eff_scale = (cfg.hud_scale * elem_scale).clamp(0.40, 2.0);
-    let (resolved_scale, resolved_to) =
-        resolve_island_placement(kind, island, anchor, custom_pos, eff_scale, label_mode);
+    let health_eff = (cfg.hud_scale * cfg.health_scale).clamp(0.40, 2.0);
+    let score_eff = (cfg.hud_scale * cfg.score_scale).clamp(0.40, 2.0);
+    let (resolved_scale, resolved_to) = resolve_island_placement_scaled(
+        kind,
+        island,
+        anchor,
+        custom_pos,
+        eff_scale,
+        cfg.show_health,
+        health_eff,
+        cfg.show_score,
+        score_eff,
+        crate::widescreen_scale_x(),
+    );
     island.scale = resolved_scale;
     island.to = resolved_to;
 
@@ -14718,8 +14619,8 @@ pub(crate) mod tests {
         assert_eq!(resources.portraits.dialogue.len(), 1);
         assert_eq!(resources.portraits.hud.len(), 3);
         let icon_screen = to_screen(&resources.portraits.hud[2].vertices[0], (0.0, 0.0, 240.0, 400.0)).unwrap();
-        // bottom-right of `[36..100, 118..182]` -> `x_top < 395`, `y_top` in `74..120` (`screen.x` in `120..166`)
-        assert!(icon_screen.x > 120.0 && icon_screen.x < 166.0 && icon_screen.y < 130.0, "icon at {:?}", icon_screen);
+        // bottom-right of `[36..100, 118..182]` -> `x_top < 395`, `y_top` in `100..145` (`screen.x` in `95..140`)
+        assert!(icon_screen.x > 95.0 && icon_screen.x < 140.0 && icon_screen.y < 130.0, "icon at {:?}", icon_screen);
 
         // 4. Standalone tutorial (`active_battle == false`) sets `tutorial_dialogue_hold = 120`
         //    and squeezes dialogue to the left (`y_buf ~ 277`), whereas entering active battle
@@ -15715,10 +15616,13 @@ pub(crate) mod tests {
     #[test]
     fn resolve_island_placement_covers_all_kinds_anchors_and_extreme_scales() {
         let islands = [
-            (HudKind::Counters, ISLANDS[0]),
-            (HudKind::Powers, ISLANDS[1]),
+            (HudKind::Counters, COUNTERS_ISLAND),
+            (HudKind::Powers, AIR_ORBS_ISLAND),
+            (HudKind::Powers, POWERS_TRAY_ISLAND),
+            (HudKind::Powers, POWERS_ABOVE_BAR_ISLAND),
             (HudKind::Buffs, BUFFS_ISLAND),
             (HudKind::ItemCard, ITEM_CARD_ISLAND),
+            (HudKind::ItemCard, ITEM_CARD_CONDENSED_ISLAND),
         ];
         let anchors = [
             HudAnchor::Default,
@@ -15727,8 +15631,7 @@ pub(crate) mod tests {
             HudAnchor::BottomLeft,
             HudAnchor::BottomRight,
         ];
-        let scales = [0.60_f32, 1.00, 1.40];
-        let label_modes = [PowerLabelMode::Bottom, PowerLabelMode::AboveBar, PowerLabelMode::Off];
+        let scales = [0.50_f32, 1.00, 1.50];
 
         for (kind, base) in islands {
             let [x0, y0, x1, y1] = base.from;
@@ -15736,14 +15639,18 @@ pub(crate) mod tests {
             let default_right = base.to[0] + src_w * base.scale;
             for &anchor in &anchors {
                 for &hud_scale in &scales {
-                    for &label_mode in &label_modes {
-                        let (scale, [to_x, to_y]) = resolve_island_placement(
+                    for &show_top_bars in &[false, true] {
+                        let (scale, [to_x, to_y]) = resolve_island_placement_scaled(
                             kind,
                             base,
                             anchor,
                             base.to,
                             hud_scale,
-                            label_mode,
+                            show_top_bars,
+                            1.0,
+                            show_top_bars,
+                            1.0,
+                            1.0,
                         );
                         let expected_scale = base.scale * hud_scale;
                         assert!(
@@ -15778,12 +15685,11 @@ pub(crate) mod tests {
                                     }
                                     HudKind::Powers => {
                                         assert!((to_x - base.to[0]).abs() < 1e-4, "Powers stays left-anchored");
-                                        let expected_y = if label_mode == PowerLabelMode::AboveBar {
-                                            base.to[1]
-                                        } else {
-                                            12.0
-                                        };
-                                        assert!((to_y - expected_y).abs() < 1e-4);
+                                        let expected_y = if show_top_bars { base.to[1] } else { 8.0 };
+                                        assert!(
+                                            (to_y - expected_y).abs() < 1e-4,
+                                            "Powers default y={to_y}, expected {expected_y} (scale={hud_scale})"
+                                        );
                                     }
                                 }
                             }
@@ -15801,13 +15707,24 @@ pub(crate) mod tests {
                                     "{kind:?} {anchor:?} y out of [0..240] at {hud_scale}: [{to_y}, {}]",
                                     to_y + h
                                 );
+                                let expected_tl_y = if show_top_bars {
+                                    crate::hud::HEALTH_BASE_BOTTOM + 2.5
+                                } else {
+                                    2.0
+                                };
+                                let expected_tr_y = if show_top_bars {
+                                    crate::hud::SCORE_BASE_BOTTOM + 2.5
+                                } else {
+                                    2.0
+                                };
                                 match anchor {
                                     HudAnchor::TopLeft => {
-                                        assert!((to_x - 2.0).abs() < 1e-3 && (to_y - 2.0).abs() < 1e-3);
+                                        assert!((to_x - 2.0).abs() < 1e-3 && (to_y - expected_tl_y).abs() < 1e-3);
                                     }
                                     HudAnchor::TopRight => {
                                         assert!(
-                                            ((to_x + w) - 398.0).abs() < 1e-3 && (to_y - 2.0).abs() < 1e-3
+                                            ((to_x + w) - 398.0).abs() < 1e-3
+                                                && (to_y - expected_tr_y).abs() < 1e-3
                                         );
                                     }
                                     HudAnchor::BottomLeft => {
@@ -16133,13 +16050,17 @@ pub(crate) mod tests {
 
                 // In-bounds custom position is honored verbatim
                 let target_pos = [90.0_f32, 80.0_f32];
-                let (scale, [to_x, to_y]) = resolve_island_placement(
+                let (scale, [to_x, to_y]) = resolve_island_placement_scaled(
                     kind,
                     base,
                     HudAnchor::Custom,
                     target_pos,
                     hud_scale,
-                    PowerLabelMode::Bottom,
+                    true,
+                    1.0,
+                    true,
+                    1.0,
+                    1.0,
                 );
                 assert!((scale - expected_scale).abs() < 1e-5);
                 assert!((to_x - target_pos[0]).abs() < 1e-4, "{kind:?} custom x={to_x}");
@@ -16148,13 +16069,17 @@ pub(crate) mod tests {
                 // Extreme negative / positive coordinates clamp strictly inside [0..=400, 0..=240]
                 // so players can hug any screen edge completely flush with zero forced border gap.
                 for extreme in [[-500.0, -500.0], [0.0, 0.0], [400.0, 240.0], [999.0, 999.0]] {
-                    let (_, [cx, cy]) = resolve_island_placement(
+                    let (_, [cx, cy]) = resolve_island_placement_scaled(
                         kind,
                         base,
                         HudAnchor::Custom,
                         extreme,
                         hud_scale,
-                        PowerLabelMode::Bottom,
+                        true,
+                        1.0,
+                        true,
+                        1.0,
+                        1.0,
                     );
                     assert!(
                         cx >= -1e-4 && cx + w <= 400.0 + 1e-4,
@@ -16169,13 +16094,17 @@ pub(crate) mod tests {
                 }
 
                 // Non-finite custom coords fall back to base.to and clamp cleanly
-                let (_, [fx, fy]) = resolve_island_placement(
+                let (_, [fx, fy]) = resolve_island_placement_scaled(
                     kind,
                     base,
                     HudAnchor::Custom,
                     [f32::NAN, f32::INFINITY],
                     hud_scale,
-                    PowerLabelMode::Bottom,
+                    true,
+                    1.0,
+                    true,
+                    1.0,
+                    1.0,
                 );
                 assert!(fx >= -1e-4 && fx + w <= 400.0 + 1e-4);
                 assert!(fy >= -1e-4 && fy + h <= 240.0 + 1e-4);
@@ -16416,7 +16345,7 @@ pub(crate) mod tests {
 
         assert_eq!(resources.portraits.hud.len(), 6);
         let (card_x0, card_y0, card_x1, card_y1) = top_bounds(&resources.portraits.hud[0]);
-        assert!(card_x0 >= 268.0 && card_x1 <= 393.0 && card_y0 >= 74.0 && card_y1 <= 120.0);
+        assert!(card_x0 >= 268.0 && card_x1 <= 393.0 && card_y0 >= 98.0 && card_y1 <= 145.0);
 
         // Every pickup icon / border / star draw must land strictly INSIDE the top-screen card box!
         for (idx, label) in [(1, "power icon"), (2, "weapon icon"), (3, "icon border"), (4, "weapon stars")] {
@@ -16522,7 +16451,7 @@ pub(crate) mod tests {
 
         let (x0, y0, x1, y1) = top_bounds(&resources.portraits.hud[0]);
         assert!(
-            x0 >= 358.0 && x1 <= 394.0 && y0 >= 62.0 && y1 <= 98.0,
+            x0 >= 358.0 && x1 <= 394.0 && y0 >= 98.0 && y1 <= 134.0,
             "condensed icon should dock cleanly on right edge beneath SCORE/Buffs: ({x0:.1}..{x1:.1}, {y0:.1}..{y1:.1})"
         );
         let alpha = (resources.portraits.hud[0].registers[0x0FB] >> 24) as i32;
@@ -16642,7 +16571,10 @@ pub(crate) mod tests {
             HudAnchor::Default,
             [0.0, 0.0],
             1.0,
-            PowerLabelMode::Off,
+            true,
+            1.0,
+            true,
+            1.0,
             scale_21x9,
         );
         assert!((powers_pos[0] - ISLANDS[1].to[0] * scale_21x9).abs() < 1e-2);
@@ -16653,7 +16585,10 @@ pub(crate) mod tests {
             HudAnchor::Default,
             [0.0, 0.0],
             1.0,
-            PowerLabelMode::Off,
+            true,
+            1.0,
+            true,
+            1.0,
             scale_21x9,
         );
         let counters_w = (ISLANDS[0].from[2] - ISLANDS[0].from[0]) * ISLANDS[0].scale * scale_21x9;
@@ -16748,7 +16683,10 @@ pub(crate) mod tests {
                     HudAnchor::Custom,
                     [390.0, 230.0],
                     eff,
-                    PowerLabelMode::Off,
+                    true,
+                    1.0,
+                    true,
+                    1.0,
                     1.0,
                 );
                 assert!((scale - base.scale * expected_eff).abs() < 1e-5);
@@ -16757,6 +16695,99 @@ pub(crate) mod tests {
                 assert!(x >= -1e-4 && x + w <= 400.0 + 1e-4, "{kind:?} x=[{x}, {}]", x + w);
                 assert!(y >= -1e-4 && y + h <= 240.0 + 1e-4, "{kind:?} y=[{y}, {}]", y + h);
             }
+        }
+    }
+
+    #[test]
+    fn shrinking_air_orbs_powers_counters_buffs_item_card_preserves_exact_anchors_at_50_100_150() {
+        let scale_16x9 = 15.0_f32 / 16.0;
+        for &eff in &[0.50_f32, 1.00, 1.50] {
+            // 1. Air Orbs: tight [8..136, 195..235] stays pinned at (8 * scale_x, 36.0) at ALL scales!
+            let (air_s, [ax, ay]) = resolve_island_placement_scaled(
+                HudKind::Powers,
+                powers_island_spec(true, PowerLabelMode::Off),
+                HudAnchor::Default,
+                [0.0, 0.0],
+                eff,
+                true,
+                1.0,
+                true,
+                1.0,
+                scale_16x9,
+            );
+            assert!((air_s - 0.46 * eff).abs() < 1e-5);
+            assert!((ax - 8.0 * scale_16x9).abs() < 1e-3, "Air Orbs x={ax}");
+            assert!((ay - 36.0).abs() < 1e-3, "Air Orbs y={ay} must stay at 36.0 at scale {eff}");
+
+            // 2. Ground Powers (Bottom/Off): tight [0..136, 198..238] stays pinned at (8 * scale_x, 36.0)!
+            let (pow_s, [px, py]) = resolve_island_placement_scaled(
+                HudKind::Powers,
+                powers_island_spec(false, PowerLabelMode::Bottom),
+                HudAnchor::Default,
+                [0.0, 0.0],
+                eff,
+                true,
+                1.0,
+                true,
+                1.0,
+                scale_16x9,
+            );
+            assert!((pow_s - 0.46 * eff).abs() < 1e-5);
+            assert!((px - 8.0 * scale_16x9).abs() < 1e-3);
+            assert!((py - 36.0).abs() < 1e-3, "Land Powers y={py} must stay at 36.0 at scale {eff}");
+
+            // 3. Counters: right-anchored to 400 - (400 - 301.44) * scale_x, y = 3.0!
+            let (cnt_s, [cx, cy]) = resolve_island_placement_scaled(
+                HudKind::Counters,
+                COUNTERS_ISLAND,
+                HudAnchor::Default,
+                [0.0, 0.0],
+                eff,
+                true,
+                1.0,
+                true,
+                1.0,
+                scale_16x9,
+            );
+            let cnt_w = (COUNTERS_ISLAND.from[2] - COUNTERS_ISLAND.from[0]) * cnt_s * scale_16x9;
+            let expected_cnt_right = 400.0 - (400.0 - 301.44) * scale_16x9;
+            assert!(((cx + cnt_w) - expected_cnt_right).abs() < 1e-2, "Counters right={} expected {expected_cnt_right}", cx + cnt_w);
+            assert!((cy - 3.0).abs() < 1e-3);
+
+            // 4. Buffs: right-anchored to 400 - 6.0 * scale_x, y = 40.0!
+            let (buf_s, [bx, by]) = resolve_island_placement_scaled(
+                HudKind::Buffs,
+                BUFFS_ISLAND,
+                HudAnchor::Default,
+                [0.0, 0.0],
+                eff,
+                true,
+                1.0,
+                true,
+                1.0,
+                scale_16x9,
+            );
+            let buf_w = (BUFFS_ISLAND.from[2] - BUFFS_ISLAND.from[0]) * buf_s * scale_16x9;
+            assert!(((bx + buf_w) - (400.0 - 6.0 * scale_16x9)).abs() < 1e-2);
+            assert!((by - 40.0).abs() < 1e-3);
+
+            // 5. ItemCard: right-anchored cleanly below Buffs at y = 100.0!
+            let (itm_s, [ix, iy]) = resolve_island_placement_scaled(
+                HudKind::ItemCard,
+                ITEM_CARD_ISLAND,
+                HudAnchor::Default,
+                [0.0, 0.0],
+                eff,
+                true,
+                1.0,
+                true,
+                1.0,
+                scale_16x9,
+            );
+            let itm_w = (ITEM_CARD_ISLAND.from[2] - ITEM_CARD_ISLAND.from[0]) * itm_s * scale_16x9;
+            let expected_itm_right = 400.0 - (400.0 - (269.0 + 278.0 * 0.44)) * scale_16x9;
+            assert!(((ix + itm_w) - expected_itm_right).abs() < 1e-2);
+            assert!((iy - 100.0).abs() < 1e-3);
         }
     }
 }

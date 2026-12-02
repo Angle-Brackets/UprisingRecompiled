@@ -1456,11 +1456,11 @@ impl HudSettings {
     pub const HUD_OPACITY_MIN: f32 = zakuro_gpu::hud::HUD_OPACITY_MIN;
     pub const HUD_OPACITY_MAX: f32 = zakuro_gpu::hud::HUD_OPACITY_MAX;
 
-    pub const DEFAULT_COUNTERS_POS: [f32; 2] = [232.0, 3.0];
-    pub const DEFAULT_POWERS_POS: [f32; 2] = [8.0, 12.0];
-    pub const DEFAULT_BUFFS_POS: [f32; 2] = [374.0, 40.0];
-    pub const DEFAULT_ITEM_CARD_POS: [f32; 2] = [269.0, 74.0];
-    pub const DEFAULT_ITEM_CARD_CONDENSED_POS: [f32; 2] = [360.0, 64.0];
+    pub const DEFAULT_COUNTERS_POS: [f32; 2] = zakuro_gpu::hud::DEFAULT_COUNTERS_POS;
+    pub const DEFAULT_POWERS_POS: [f32; 2] = zakuro_gpu::hud::DEFAULT_POWERS_POS;
+    pub const DEFAULT_BUFFS_POS: [f32; 2] = zakuro_gpu::hud::DEFAULT_BUFFS_POS;
+    pub const DEFAULT_ITEM_CARD_POS: [f32; 2] = zakuro_gpu::hud::DEFAULT_ITEM_CARD_POS;
+    pub const DEFAULT_ITEM_CARD_CONDENSED_POS: [f32; 2] = zakuro_gpu::hud::DEFAULT_ITEM_CARD_CONDENSED_POS;
 
     /// Converts either the Ground Combat or Air Combat HUD profile into a live
     /// [`zakuro_gpu::HudConfig`] for the rasterizer.
@@ -1475,6 +1475,7 @@ impl HudSettings {
                 item_card_condensed: self.item_card_condensed,
                 show_health: self.show_health,
                 show_score: self.show_score,
+                air_mode: false,
                 power_label: self.power_label.gpu_mode(),
                 portrait_scale: self.portrait_scale,
                 hud_scale: self.hud_scale,
@@ -1503,6 +1504,7 @@ impl HudSettings {
                 item_card_condensed: false,
                 show_health: self.air.show_health,
                 show_score: self.air.show_score,
+                air_mode: true,
                 power_label: zakuro_gpu::PowerLabelMode::Off,
                 portrait_scale: self.air.portrait_scale,
                 hud_scale: self.air.hud_scale,

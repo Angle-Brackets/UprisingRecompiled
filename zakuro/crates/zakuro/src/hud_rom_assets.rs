@@ -18,8 +18,8 @@ use zakuro_gpu::texture::{decode_texture, TextureFormat};
 use crate::hud_preview::PreviewAssetKind;
 
 /// Versioned stamp written once all official ROM HUD preview sprites are cached.
-pub const STAMP_FILENAME: &str = "rom_extracted_v3.stamp";
-const STAMP_CONTENTS: &str = "kiu-official-hud-preview-v3\n";
+pub const STAMP_FILENAME: &str = "rom_extracted_v4.stamp";
+const STAMP_CONTENTS: &str = "kiu-official-hud-preview-v4\n";
 
 /// Safety cap on LZ11 decompression output (32 MiB).
 const MAX_LZ11_OUTPUT: usize = 32 * 1024 * 1024;
@@ -194,7 +194,7 @@ fn extract_from_romfs(image: &RomImage, romfs: &RomFs, cache_dir: &Path) -> Resu
 
     let mut written = 0usize;
 
-    // Build and save all 9 canonical official HUD preview assets.
+    // Build and save all 10 canonical official HUD preview assets.
     let portrait_left = build_portrait_sprite(&pit_raw, true, true);
     save_canvas_atomic(cache_dir, PreviewAssetKind::PortraitLeft, &portrait_left)?;
     written += 1;
@@ -217,6 +217,10 @@ fn extract_from_romfs(image: &RomImage, romfs: &RomFs, cache_dir: &Path) -> Resu
 
     let powers = build_powers_sprite(&mr, &gc_00, &gm_01);
     save_canvas_atomic(cache_dir, PreviewAssetKind::Powers, &powers)?;
+    written += 1;
+
+    let air_orbs = build_air_orbs_sprite(&gc_00, &gm_00);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::AirOrbs, &air_orbs)?;
     written += 1;
 
     let buffs = build_buffs_sprite(&ie_00);
@@ -530,36 +534,81 @@ fn build_counters_sprite(gc_00: &RgbaCanvas, gm_00: &RgbaCanvas, gm_01: &RgbaCan
     crop_tight_alpha(&canvas, 8)
 }
 
-/// Official Battle Powers Carousel (`198x48`, matches `layout.powers` `[8, 28, 99, 24]`).
+/// Official Ground Battle 3-Slot Power Selector Bar (`164x48`, exact `136:40` aspect of
+/// `POWERS_TRAY_ISLAND` matching KIU's real 3-slot bottom-screen power tray).
 fn build_powers_sprite(mr: &RgbaCanvas, gc_00: &RgbaCanvas, gm_01: &RgbaCanvas) -> RgbaCanvas {
-    let mut canvas = RgbaCanvas::new(198, 48);
+    let mut canvas = RgbaCanvas::new(164, 48);
 
-    // 1. Official glossy dark tray backing from `gm_01 (14, 179, 102, 33)` cropped flush.
+    // 1. Official glossy translucent grey tray backing from `gm_01 (14, 179, 102, 33)` cropped flush.
     let bar_tight = crop_tight_alpha(&gm_01.crop(14, 179, 102, 33), 12);
-    let bar = bar_tight.resize_bilinear(198, 44);
+    let bar = bar_tight.resize_bilinear(164, 44);
     canvas.composite_over(&bar, 0, 2, [255, 255, 255, 236]);
 
     // 2. Official left & right gold selector arrows from `gc_00 (44, 95, 11, 15)` and `(57, 95, 11, 15)`.
-    let arrow_l = gc_00.crop(44, 95, 11, 15).resize_bilinear(11, 15);
-    let arrow_r = gc_00.crop(57, 95, 11, 15).resize_bilinear(11, 15);
-    canvas.composite_over(&arrow_l, 5, 16, [255, 255, 255, 245]);
-    canvas.composite_over(&arrow_r, 182, 16, [255, 255, 255, 245]);
+    let arrow_l = gc_00.crop(44, 95, 11, 15).resize_bilinear(10, 14);
+    let arrow_r = gc_00.crop(57, 95, 11, 15).resize_bilinear(10, 14);
+    canvas.composite_over(&arrow_l, 4, 17, [255, 255, 255, 245]);
+    canvas.composite_over(&arrow_r, 150, 17, [255, 255, 255, 245]);
 
-    // 3. Four iconic official 32x32 battle power tiles from `mr`:
-    //    Aries Armor (0,0), Auto Reticle (64,0) [selected], Health Recovery (160,0), Mega Laser (0,64).
-    let aries = mr.crop(0, 0, 32, 32).resize_bilinear(30, 30);
-    let reticle = mr.crop(64, 0, 32, 32).resize_bilinear(38, 38);
-    let recovery = mr.crop(160, 0, 32, 32).resize_bilinear(30, 30);
-    let laser = mr.crop(0, 64, 32, 32).resize_bilinear(30, 30);
+    // 3. Three iconic official 32x32 battle power tiles from `mr`:
+    //    Aries Armor (0,0), Auto Reticle (64,0) [center selected], Health Recovery (160,0).
+    let aries = mr.crop(0, 0, 32, 32).resize_bilinear(32, 32);
+    let reticle = mr.crop(64, 0, 32, 32).resize_bilinear(36, 36);
+    let recovery = mr.crop(160, 0, 32, 32).resize_bilinear(32, 32);
 
-    // Golden selection highlight box behind the active Auto Reticle power.
-    canvas.fill_rounded_rect(57, 3, 44, 42, 6, [255, 216, 78, 228]);
-    canvas.fill_rounded_rect(59, 5, 40, 38, 5, [34, 28, 16, 235]);
+    // Warm gold active-slot band behind the center selected power (matches in-game KIU tray).
+    canvas.fill_rounded_rect(59, 3, 46, 42, 4, [218, 178, 42, 232]);
+    canvas.fill_rounded_rect(61, 5, 42, 38, 4, [30, 26, 16, 235]);
 
-    canvas.composite_over(&aries, 22, 9, [230, 230, 230, 235]);
-    canvas.composite_over(&reticle, 60, 5, [255, 255, 255, 255]);
-    canvas.composite_over(&recovery, 106, 9, [230, 230, 230, 235]);
-    canvas.composite_over(&laser, 142, 9, [230, 230, 230, 235]);
+    canvas.composite_over(&aries, 20, 8, [235, 235, 235, 240]);
+    canvas.composite_over(&reticle, 64, 6, [255, 255, 255, 255]);
+    canvas.composite_over(&recovery, 112, 8, [235, 235, 235, 240]);
+
+    crop_tight_alpha(&canvas, 8)
+}
+
+/// Official Air Battle Special Attack Orbs (`256x80`, exact `128:40` aspect of
+/// `AIR_ORBS_ISLAND`): two ready glowing blue swirling Special Attack Orbs decoded
+/// straight from `gc_00 (1, 74, 40, 40)` plus one half-charged circular Special
+/// Attack gauge from `gm_00 (89, 207, 44, 44)`, floating bare with zero synthetic
+/// capsule or gold border — 1:1 with Kid Icarus: Uprising's real Air Battle HUD.
+fn build_air_orbs_sprite(gc_00: &RgbaCanvas, gm_00: &RgbaCanvas) -> RgbaCanvas {
+    let mut canvas = RgbaCanvas::new(256, 80);
+
+    // Real glowing blue swirling orb from `gc_00` (`40x40`, strictly clear of the
+    // adjacent heart-bag at x>=42 and gold border at y>=116).
+    let orb_raw = crop_tight_alpha(&gc_00.crop(1, 74, 40, 40), 8);
+    let orb = orb_raw.resize_bilinear(76, 76);
+
+    // Composite two ready Special Attack Orbs with KIU's subtle soft dark drop-shadow.
+    for orb_x in [0i32, 88i32] {
+        canvas.composite_over(&orb, orb_x + 2, 3, [14, 22, 42, 92]);
+        canvas.composite_over(&orb, orb_x, 1, [255, 255, 255, 255]);
+    }
+
+    // Third slot: real circular charge meter mask from `gm_00 (89, 207, 44, 44)` (La4 disc
+    // with peak alpha 68), tinted cool translucent slate-grey above and luminous icy-white
+    // below (~45% charged) exactly like KIU's in-game Air Battle Special Attack charge orb.
+    let disc_mask = gm_00.crop(89, 207, 44, 44).resize_bilinear(76, 76);
+    let mut charging = RgbaCanvas::new(76, 76);
+    let fill_line_y = 42u32;
+    for y in 0..76 {
+        for x in 0..76 {
+            let raw_a = disc_mask.pixel(x, y)[3];
+            if raw_a == 0 {
+                continue;
+            }
+            let cov = (raw_a as f32 / 68.0).clamp(0.0, 1.0);
+            let (r, g, b, base_a) = if y >= fill_line_y {
+                (226u8, 238u8, 250u8, 224.0_f32)
+            } else {
+                (62u8, 74u8, 108u8, 178.0_f32)
+            };
+            let a = (cov * base_a).round().clamp(0.0, 255.0) as u8;
+            charging.set_pixel(x, y, [r, g, b, a]);
+        }
+    }
+    canvas.composite_over(&charging, 176, 1, [255, 255, 255, 255]);
 
     crop_tight_alpha(&canvas, 8)
 }

@@ -32,10 +32,263 @@ pub const HUD_POS_Y_MAX: f32 = 240.0;
 /// Default top-left coordinates (in `400x240` top-screen space) for each
 /// mirrored Battle HUD island.
 pub const DEFAULT_COUNTERS_POS: [f32; 2] = [232.0, 3.0];
-pub const DEFAULT_POWERS_POS: [f32; 2] = [8.0, 12.0];
+pub const DEFAULT_POWERS_POS: [f32; 2] = [8.0, 36.0];
 pub const DEFAULT_BUFFS_POS: [f32; 2] = [374.0, 40.0];
-pub const DEFAULT_ITEM_CARD_POS: [f32; 2] = [269.0, 74.0];
-pub const DEFAULT_ITEM_CARD_CONDENSED_POS: [f32; 2] = [360.0, 64.0];
+pub const DEFAULT_ITEM_CARD_POS: [f32; 2] = [269.0, 100.0];
+pub const DEFAULT_ITEM_CARD_CONDENSED_POS: [f32; 2] = [360.0, 100.0];
+
+/// Bottom-edge height (`y` in `400x240` top-screen coordinates at `1.0x` scale) of
+/// Pit's native top-left Health bar and top-right Score badge. Both scale around
+/// their top corner (`(0, 0)` / `(400, 0)`), so their scaled bottom is `BASE * eff_scale`.
+pub const HEALTH_BASE_BOTTOM: f32 = 33.5;
+pub const SCORE_BASE_BOTTOM: f32 = 35.0;
+
+/// Canonical mirrored Battle HUD island specification: bottom-screen source rectangle
+/// `[x0, y0, x1, y1]` (in `320x240` screen space, origin top-left), default top-screen
+/// top-left `[to_x, to_y]` (in `400x240` space at `5:3`), and base scale factor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HudIslandSpec {
+    pub from: [f32; 4],
+    pub to: [f32; 2],
+    pub scale: f32,
+}
+
+/// Identifies one of the four mirrored bottom-screen Battle HUD islands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HudIslandKind {
+    Counters,
+    Powers,
+    Buffs,
+    ItemCard,
+}
+
+/// Bottom-screen hit-detection box covering Air Battle Special Attack Orbs,
+/// Ground Battle Power Selector Bar, AND the `AboveBar` power speech bubble.
+pub const POWERS_DETECT_RECT: [f32; 4] = [0.0, 135.0, 215.0, 240.0];
+
+/// Mirrored Counters island (Fiend's Cauldron Intensity + Hearts) beside SCORE.
+pub const COUNTERS_ISLAND: HudIslandSpec = HudIslandSpec {
+    from: [196.0, 0.0, 320.0, 52.0],
+    to: DEFAULT_COUNTERS_POS,
+    scale: 0.56,
+};
+
+/// Tight Air Battle Special Attack Orbs island (3 glowing orbs: `x=8..136, y=195..235`,
+/// `128x40` bottom px -> `58.88x18.40` top px at `5:3`), zero dead top padding.
+pub const AIR_ORBS_ISLAND: HudIslandSpec = HudIslandSpec {
+    from: [8.0, 195.0, 136.0, 235.0],
+    to: DEFAULT_POWERS_POS,
+    scale: 0.46,
+};
+
+/// Tight Ground Battle 3-slot Power Selector Bar island when no speech bubble sits
+/// above the bar (`PowerLabelMode::Bottom` or `Off`: `x=0..136, y=198..238`,
+/// `136x40` bottom px -> `62.56x18.40` top px at `5:3`), zero dead top padding.
+pub const POWERS_TRAY_ISLAND: HudIslandSpec = HudIslandSpec {
+    from: [0.0, 198.0, 136.0, 238.0],
+    to: DEFAULT_POWERS_POS,
+    scale: 0.46,
+};
+
+/// Ground Battle Power Selector Bar + `AboveBar` speech bubble (`x=0..215, y=150..238`,
+/// `215x88` bottom px -> `98.90x40.48` top px at `5:3`).
+pub const POWERS_ABOVE_BAR_ISLAND: HudIslandSpec = HudIslandSpec {
+    from: [0.0, 150.0, 215.0, 238.0],
+    to: [8.0, 34.0],
+    scale: 0.46,
+};
+
+/// Active buff / held-item status column tucked beneath SCORE along the right edge.
+pub const BUFFS_ISLAND: HudIslandSpec = HudIslandSpec {
+    from: [280.0, 52.0, 320.0, 160.0],
+    to: DEFAULT_BUFFS_POS,
+    scale: 0.50,
+};
+
+/// Land-battle item/weapon pickup toast card, docked cleanly below Buffs (`y=40..94`)
+/// and well clear of right-side character portraits (`y=162..240`).
+pub const ITEM_CARD_ISLAND: HudIslandSpec = HudIslandSpec {
+    from: [23.0, 106.0, 301.0, 203.0],
+    to: DEFAULT_ITEM_CARD_POS,
+    scale: 0.44,
+};
+
+/// Compact icon-only pickup badge (`item_card_condensed == true`), docked cleanly
+/// below Buffs along the right edge.
+pub const ITEM_CARD_CONDENSED_ISLAND: HudIslandSpec = HudIslandSpec {
+    from: [32.0, 117.0, 104.0, 189.0],
+    to: DEFAULT_ITEM_CARD_CONDENSED_POS,
+    scale: 0.44,
+};
+
+/// Selects the tight [`HudIslandSpec`] for `HudIslandKind::Powers` based on whether
+/// the game is in Air Battle (Special Attack Orbs) or Ground Battle (Power Bar with
+/// or without `AboveBar` speech bubble).
+#[inline]
+pub const fn powers_island_spec(air_mode: bool, label_mode: PowerLabelMode) -> HudIslandSpec {
+    if air_mode {
+        AIR_ORBS_ISLAND
+    } else if matches!(label_mode, PowerLabelMode::AboveBar) {
+        POWERS_ABOVE_BAR_ISLAND
+    } else {
+        POWERS_TRAY_ISLAND
+    }
+}
+
+/// Returns the canonical [`HudIslandSpec`] for `kind` under `cfg`.
+#[inline]
+pub const fn island_spec(kind: HudIslandKind, cfg: &HudConfig) -> HudIslandSpec {
+    match kind {
+        HudIslandKind::Counters => COUNTERS_ISLAND,
+        HudIslandKind::Powers => powers_island_spec(cfg.air_mode, cfg.power_label),
+        HudIslandKind::Buffs => BUFFS_ISLAND,
+        HudIslandKind::ItemCard => {
+            if cfg.item_card_condensed {
+                ITEM_CARD_CONDENSED_ISLAND
+            } else {
+                ITEM_CARD_ISLAND
+            }
+        }
+    }
+}
+
+/// Shared widescreen-aware Battle HUD island placement solver used identically by
+/// BOTH `zakuro-gpu::raster` (live in-game mirroring) and `zakuro::kiu_options`
+/// (HUD Layout Designer preview), guaranteeing 1:1 position & scale parity across
+/// every anchor (`Default`, corners, `Custom`), scale (`50%..160%`), and aspect ratio.
+///
+/// Returns `(resolved_scale, [to_x, to_y, width, height])` in `400x240` top-screen space.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_island_rect(
+    kind: HudIslandKind,
+    base: HudIslandSpec,
+    anchor: HudAnchor,
+    custom_pos: [f32; 2],
+    eff_scale: f32,
+    show_health: bool,
+    health_eff_scale: f32,
+    show_score: bool,
+    score_eff_scale: f32,
+    scale_x: f32,
+) -> (f32, [f32; 4]) {
+    let eff_scale = clamp_finite(eff_scale, 0.40, 2.0, 1.0);
+    let health_s = clamp_finite(health_eff_scale, 0.40, 2.0, 1.0);
+    let score_s = clamp_finite(score_eff_scale, 0.40, 2.0, 1.0);
+    let scale_x = clamp_finite(scale_x, 0.4, 1.15, 1.0);
+
+    let [x0, y0, x1, y1] = base.from;
+    let (src_w, src_h) = ((x1 - x0).max(0.0), (y1 - y0).max(0.0));
+    let base_w = src_w * base.scale;
+    let scale = base.scale * eff_scale;
+    let w_5x3 = src_w * scale;
+    let (w, h) = (w_5x3 * scale_x, src_h * scale);
+
+    let health_below_y = HEALTH_BASE_BOTTOM * health_s + 2.5;
+    let score_below_y = SCORE_BASE_BOTTOM * score_s + 2.5;
+
+    let [to_x, to_y] = match anchor {
+        HudAnchor::Default => {
+            let to_x = match kind {
+                HudIslandKind::Counters | HudIslandKind::Buffs | HudIslandKind::ItemCard => {
+                    let right_margin = (400.0 - (base.to[0] + base_w)) * scale_x;
+                    (400.0 - right_margin) - w
+                }
+                HudIslandKind::Powers => base.to[0] * scale_x,
+            };
+            let to_y = match kind {
+                HudIslandKind::Powers => {
+                    if show_health {
+                        // Preserve exact clearance beneath Pit's scaled Health bar (`36.0` at 1.0x
+                        // for Air Orbs / Power Tray, `34.0` at 1.0x for AboveBar speech bubble).
+                        let gap = (base.to[1] - HEALTH_BASE_BOTTOM).max(0.5);
+                        HEALTH_BASE_BOTTOM * health_s + gap
+                    } else {
+                        8.0
+                    }
+                }
+                HudIslandKind::Counters | HudIslandKind::Buffs | HudIslandKind::ItemCard => base.to[1],
+            };
+            [
+                to_x.clamp(0.0, (400.0 - w).max(0.0)),
+                to_y.clamp(0.0, (240.0 - h).max(0.0)),
+            ]
+        }
+        HudAnchor::TopLeft | HudAnchor::TopRight | HudAnchor::BottomLeft | HudAnchor::BottomRight => {
+            const MARGIN_X: f32 = 2.0;
+            const MARGIN_Y: f32 = 2.0;
+            let margin_x = MARGIN_X * scale_x;
+            let (raw_x, raw_y) = match anchor {
+                HudAnchor::TopLeft => (margin_x, if show_health { health_below_y } else { MARGIN_Y }),
+                HudAnchor::TopRight => (400.0 - margin_x - w, if show_score { score_below_y } else { MARGIN_Y }),
+                HudAnchor::BottomLeft => (margin_x, 240.0 - MARGIN_Y - h),
+                HudAnchor::BottomRight => (400.0 - margin_x - w, 240.0 - MARGIN_Y - h),
+                HudAnchor::Default | HudAnchor::Custom => unreachable!(),
+            };
+            [
+                raw_x.clamp(0.0, (400.0 - w).max(0.0)),
+                raw_y.clamp(0.0, (240.0 - h).max(0.0)),
+            ]
+        }
+        HudAnchor::Custom => {
+            let raw_x = if custom_pos[0].is_finite() { custom_pos[0] } else { base.to[0] };
+            let raw_y = if custom_pos[1].is_finite() { custom_pos[1] } else { base.to[1] };
+            let max_x_5x3 = (400.0 - w_5x3).max(0.0);
+            let max_x = (400.0 - w).max(0.0);
+            let clamped_x = if max_x_5x3 > 1e-4 && (scale_x - 1.0).abs() > 1e-4 {
+                ((raw_x / max_x_5x3).clamp(0.0, 1.0)) * max_x
+            } else {
+                raw_x.clamp(0.0, max_x)
+            };
+            let clamped_y = raw_y.clamp(0.0, (240.0 - h).max(0.0));
+            [clamped_x, clamped_y]
+        }
+    };
+
+    (scale, [to_x, to_y, w, h])
+}
+
+/// Convenience wrapper resolving a mirrored island's `(resolved_scale, [x, y, w, h])`
+/// directly from a [`HudConfig`] and horizontal aspect compensation `scale_x`.
+pub fn resolve_island_for_config(kind: HudIslandKind, cfg: &HudConfig, scale_x: f32) -> (f32, [f32; 4]) {
+    let base = island_spec(kind, cfg);
+    let (anchor, custom_pos, elem_scale) = match kind {
+        HudIslandKind::Counters => (cfg.counters_anchor, cfg.counters_pos, cfg.counters_scale),
+        HudIslandKind::Powers => (cfg.powers_anchor, cfg.powers_pos, cfg.powers_scale),
+        HudIslandKind::Buffs => (cfg.buffs_anchor, cfg.buffs_pos, cfg.buffs_scale),
+        HudIslandKind::ItemCard => (cfg.item_card_anchor, cfg.item_card_pos, cfg.item_card_scale),
+    };
+    let eff_scale = (cfg.hud_scale * elem_scale).clamp(0.40, 2.0);
+    let health_eff = (cfg.hud_scale * cfg.health_scale).clamp(0.40, 2.0);
+    let score_eff = (cfg.hud_scale * cfg.score_scale).clamp(0.40, 2.0);
+    resolve_island_rect(
+        kind,
+        base,
+        anchor,
+        custom_pos,
+        eff_scale,
+        cfg.show_health,
+        health_eff,
+        cfg.show_score,
+        score_eff,
+        scale_x,
+    )
+}
+
+/// Converts a top-left `x` coordinate in aspect-compensated `400x240` screen space
+/// (e.g. from the 16:9 HUD Designer canvas at `scale_x = 0.9375`) back into canonical
+/// `5:3` `custom_pos[0]` space so [`resolve_island_rect`] reproduces `screen_x` exactly.
+pub fn screen_x_to_custom_x(screen_x: f32, w_5x3: f32, scale_x: f32) -> f32 {
+    let scale_x = clamp_finite(scale_x, 0.4, 1.15, 1.0);
+    let w_5x3 = w_5x3.max(0.0);
+    let w = w_5x3 * scale_x;
+    let max_x_5x3 = (400.0 - w_5x3).max(0.0);
+    let max_x = (400.0 - w).max(0.0);
+    if max_x > 1e-4 && (scale_x - 1.0).abs() > 1e-4 {
+        ((screen_x / max_x).clamp(0.0, 1.0)) * max_x_5x3
+    } else {
+        screen_x.clamp(0.0, max_x_5x3)
+    }
+}
 
 /// Where the selected land-battle power's name is displayed on the top screen.
 #[repr(u8)]
@@ -88,6 +341,7 @@ pub struct HudConfig {
     pub item_card_condensed: bool,
     pub show_health: bool,
     pub show_score: bool,
+    pub air_mode: bool,
     pub power_label: PowerLabelMode,
     pub portrait_scale: f32, // clamped 0.50..=1.40, default 1.0
     pub hud_scale: f32,      // clamped 0.60..=1.40, default 1.0
@@ -119,6 +373,7 @@ impl Default for HudConfig {
             item_card_condensed: false,
             show_health: true,
             show_score: true,
+            air_mode: false,
             power_label: PowerLabelMode::Bottom,
             portrait_scale: 1.0,
             hud_scale: 1.0,
@@ -149,6 +404,7 @@ impl Default for HudConfig {
 //   bits 12..15: powers_anchor    (3 bits)
 //   bits 16..19: buffs_anchor     (3 bits)
 //   bits 20..23: item_card_anchor (3 bits)
+//   bit  24:     air_mode         (1 = Air Battle Special Orbs, 0 = Ground Battle Powers)
 const DEFAULT_HUD_FLAGS: u32 = 0b0111_1111;
 
 static HUD_FLAGS: AtomicU32 = AtomicU32::new(DEFAULT_HUD_FLAGS);
@@ -253,7 +509,8 @@ pub fn set_hud_config(cfg: HudConfig) {
         | (((cfg.counters_anchor as u32) & 0x7) << 8)
         | (((cfg.powers_anchor as u32) & 0x7) << 12)
         | (((cfg.buffs_anchor as u32) & 0x7) << 16)
-        | (((cfg.item_card_anchor as u32) & 0x7) << 20);
+        | (((cfg.item_card_anchor as u32) & 0x7) << 20)
+        | ((cfg.air_mode as u32) << 24);
     let portrait_scale = clamp_finite(cfg.portrait_scale, PORTRAIT_SCALE_MIN, PORTRAIT_SCALE_MAX, 1.0);
     let hud_scale = clamp_finite(cfg.hud_scale, HUD_SCALE_MIN, HUD_SCALE_MAX, 1.0);
     let hud_opacity = clamp_finite(cfg.hud_opacity, HUD_OPACITY_MIN, HUD_OPACITY_MAX, 1.0);
@@ -318,6 +575,7 @@ pub fn hud_config() -> HudConfig {
         item_card_condensed: (flags & (1 << 7)) != 0,
         show_health: (flags & (1 << 5)) != 0,
         show_score: (flags & (1 << 6)) != 0,
+        air_mode: (flags & (1 << 24)) != 0,
         power_label: power_label_mode(),
         portrait_scale,
         hud_scale,
@@ -570,6 +828,7 @@ mod tests {
             item_card_condensed: true,
             show_health: false,
             show_score: true,
+            air_mode: true,
             power_label: PowerLabelMode::AboveBar,
             portrait_scale: 1.25,
             hud_scale: 0.85,

@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// The 9 real in-game HUD preview assets captured by `zakuro-gpu` during battle.
+/// The 10 real in-game HUD preview assets (9 GPU-capturable + official ROM Air Orbs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PreviewAssetKind {
     Backdrop,
@@ -20,10 +20,11 @@ pub enum PreviewAssetKind {
     ItemCard,
     PortraitLeft,
     PortraitRight,
+    AirOrbs,
 }
 
 impl PreviewAssetKind {
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 10;
 
     pub const ALL: [PreviewAssetKind; Self::COUNT] = [
         PreviewAssetKind::Backdrop,
@@ -35,9 +36,10 @@ impl PreviewAssetKind {
         PreviewAssetKind::ItemCard,
         PreviewAssetKind::PortraitLeft,
         PreviewAssetKind::PortraitRight,
+        PreviewAssetKind::AirOrbs,
     ];
 
-    /// Bitmask with all 9 preview asset bits set (`0x01FF`).
+    /// Bitmask with all 10 preview asset bits set (`0x03FF`).
     #[allow(dead_code)]
     pub const ALL_MASK: u16 = (1u16 << Self::COUNT) - 1;
 
@@ -52,6 +54,7 @@ impl PreviewAssetKind {
             PreviewAssetKind::ItemCard => 6,
             PreviewAssetKind::PortraitLeft => 7,
             PreviewAssetKind::PortraitRight => 8,
+            PreviewAssetKind::AirOrbs => 9,
         }
     }
 
@@ -84,6 +87,7 @@ impl PreviewAssetKind {
             PreviewAssetKind::ItemCard => "item_card",
             PreviewAssetKind::PortraitLeft => "portrait_left",
             PreviewAssetKind::PortraitRight => "portrait_right",
+            PreviewAssetKind::AirOrbs => "air_orbs",
         }
     }
 
@@ -98,6 +102,7 @@ impl PreviewAssetKind {
             PreviewAssetKind::ItemCard => "item_card.png",
             PreviewAssetKind::PortraitLeft => "portrait_left.png",
             PreviewAssetKind::PortraitRight => "portrait_right.png",
+            PreviewAssetKind::AirOrbs => "air_orbs.png",
         }
     }
 }
@@ -130,6 +135,7 @@ fn meets_min_dimensions(kind: PreviewAssetKind, width: u32, height: u32) -> bool
         PreviewAssetKind::Score => width >= 110 && height >= 24,
         PreviewAssetKind::Counters => width >= 96 && height >= 38,
         PreviewAssetKind::Powers => width >= 56 && height >= 24,
+        PreviewAssetKind::AirOrbs => width >= 64 && height >= 24,
         PreviewAssetKind::Buffs => width >= 14 && height >= 14,
         PreviewAssetKind::ItemCard => width >= 110 && height >= 40,
         PreviewAssetKind::PortraitLeft | PreviewAssetKind::PortraitRight => width >= 64 && height >= 64,
