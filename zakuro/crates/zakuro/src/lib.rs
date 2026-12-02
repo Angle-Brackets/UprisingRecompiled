@@ -326,7 +326,6 @@ fn init_app(
         },
         pad_nav: pad_nav::PadNavigator::new(),
         overlay_was_open: false,
-        smooth_guard: PcSmoothGuard::new(),
         scale: options.scale.unwrap_or(settings.scale).max(1),
         layout: settings.layout,
         top_shape: settings.top_shape,
@@ -1241,8 +1240,6 @@ struct App {
     /// Tracks whether any pause/settings/sub-window overlay was open on the previous tick
     /// so `clear_pad_nav` runs only on overlay close transitions (not every frame over `Keyboard`).
     overlay_was_open: bool,
-    /// Exponential-backoff GPU guard for PC frame interpolation (ported from Switch `Smooth`).
-    smooth_guard: PcSmoothGuard,
     /// Cached real/ROM-extracted HUD preview sprites for the interactive HUD Layout Designer.
     hud_preview: hud_preview::HudPreviewCache,
     hud_preview_extract_rx: Option<std::sync::mpsc::Receiver<PathBuf>>,
@@ -1456,166 +1453,6 @@ fn present_interval_for(limit: FpsLimit, playing: bool) -> Option<Duration> {
     }
 }
 
-/// Number of 60 Hz emulation refreshes sampled per PC smooth-guard check (~0.5 s).
-const PC_SMOOTH_CHECK: u32 = 30;
-/// Mean GPU-wait per refresh (ms) above which double/replay draws are starving the GPU.
-const PC_SMOOTH_WAIT_MS: f64 = 5.0;
-/// Individual refresh gap (ms) counted as slow (matched with `PC_SMOOTH_MEAN_MS`).
-const PC_SMOOTH_REFRESH_MS: f64 = 20.0;
-/// Mean refresh gap (ms) above which emulation is falling below ~52.6 Hz (<88% speed).
-const PC_SMOOTH_MEAN_MS: f64 = 19.0;
-/// Consecutive slow checks (~0.5 s each) required before pausing interpolation.
-const PC_SMOOTH_STRIKES: u32 = 2;
-/// Initial pause duration (in 60 Hz refreshes = 3 s) before retrying interpolation.
-const PC_SMOOTH_BACKOFF_FIRST: u64 = 3 * 60;
-/// Maximum exponential backoff pause (in 60 Hz refreshes = 12 s).
-const PC_SMOOTH_BACKOFF_MOST: u64 = 12 * 60;
-/// Consecutive clean checks (~10 s) before resetting backoff back to 3 s.
-const PC_SMOOTH_SETTLED: u32 = 20;
-/// Refreshes ignored after enabling/resuming interpolation or changing settings.
-const PC_SMOOTH_GRACE_FRAMES: u32 = 20;
-
-/// Exponential-backoff guard for PC frame interpolation, ported from Switch `Smooth`.
-/// When a weaker GPU or overloaded resolution cannot keep up with double/replay draws,
-/// cleanly pauses interpolation so the game holds a steady 30 fps and retries later.
-#[derive(Debug, Clone)]
-struct PcSmoothGuard {
-    paused_until: Option<u64>,
-    backoff: u64,
-    wait_ms: f64,
-    elapsed_ms: f64,
-    slow: u32,
-    frames: u32,
-    strikes: u32,
-    kept_up: u32,
-    grace: u32,
-    was_wanted: bool,
-}
-
-impl PcSmoothGuard {
-    fn new() -> Self {
-        Self {
-            paused_until: None,
-            backoff: PC_SMOOTH_BACKOFF_FIRST,
-            wait_ms: 0.0,
-            elapsed_ms: 0.0,
-            slow: 0,
-            frames: 0,
-            strikes: 0,
-            kept_up: 0,
-            grace: PC_SMOOTH_GRACE_FRAMES,
-            was_wanted: false,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.paused_until = None;
-        self.backoff = PC_SMOOTH_BACKOFF_FIRST;
-        self.wait_ms = 0.0;
-        self.elapsed_ms = 0.0;
-        self.slow = 0;
-        self.frames = 0;
-        self.strikes = 0;
-        self.kept_up = 0;
-        self.grace = PC_SMOOTH_GRACE_FRAMES;
-        self.was_wanted = false;
-    }
-
-    fn clear_window(&mut self) {
-        self.wait_ms = 0.0;
-        self.elapsed_ms = 0.0;
-        self.slow = 0;
-        self.frames = 0;
-    }
-
-    /// Evaluates one 60 Hz emulation refresh and returns whether frame interpolation
-    /// should remain active (`true`) or temporarily pause (`false`).
-    fn tick(
-        &mut self,
-        wanted: bool,
-        frame: u64,
-        gpu_wait_ms: f64,
-        refresh_gap_ms: f64,
-        unguarded: bool,
-    ) -> bool {
-        if !wanted {
-            if self.was_wanted {
-                // Scene exit / menu / pause: clear backoff so the next battle starts fresh.
-                self.reset();
-            }
-            return false;
-        }
-        if !self.was_wanted {
-            self.was_wanted = true;
-            self.clear_window();
-            self.strikes = 0;
-            self.grace = PC_SMOOTH_GRACE_FRAMES;
-        }
-        if unguarded {
-            self.paused_until = None;
-            return true;
-        }
-        if let Some(retry_at) = self.paused_until {
-            if frame >= retry_at {
-                self.paused_until = None;
-                self.clear_window();
-                self.strikes = 0;
-                self.grace = PC_SMOOTH_GRACE_FRAMES;
-                log::info!("kiu: frame interpolation guard retrying (frame {frame})");
-                return true;
-            }
-            return false;
-        }
-        if self.grace > 0 {
-            self.grace -= 1;
-            return true;
-        }
-        // Ignore single huge pauses/tab-switches (>150 ms) or first frame (0 ms)
-        if refresh_gap_ms <= 0.0 || refresh_gap_ms >= 150.0 {
-            return true;
-        }
-        self.wait_ms += gpu_wait_ms;
-        self.elapsed_ms += refresh_gap_ms;
-        self.slow += (refresh_gap_ms > PC_SMOOTH_REFRESH_MS) as u32;
-        self.frames += 1;
-        if self.frames < PC_SMOOTH_CHECK {
-            return true;
-        }
-        let frames = self.frames;
-        let wait_avg = self.wait_ms / frames as f64;
-        let refresh_avg = self.elapsed_ms / frames as f64;
-        let slow = self.slow;
-        self.clear_window();
-
-        // Odd/even 60 Hz interpolation naturally splits 33.33 ms pairs into ~20 ms + ~13 ms,
-        // so require both >50% slow refreshes AND mean refresh > 19.0 ms (<52.6 Hz) unless
-        // GPU wait itself exceeds PC_SMOOTH_WAIT_MS.
-        let kept_up = wait_avg <= PC_SMOOTH_WAIT_MS && (slow * 2 <= frames || refresh_avg <= PC_SMOOTH_MEAN_MS);
-        if kept_up {
-            self.strikes = 0;
-            self.kept_up += 1;
-            if self.kept_up >= PC_SMOOTH_SETTLED {
-                self.backoff = PC_SMOOTH_BACKOFF_FIRST;
-            }
-            return true;
-        }
-        self.kept_up = 0;
-        self.strikes += 1;
-        if self.strikes < PC_SMOOTH_STRIKES {
-            return true;
-        }
-        self.strikes = 0;
-        let backoff = self.backoff;
-        self.paused_until = Some(frame.saturating_add(backoff));
-        self.backoff = (backoff * 2).min(PC_SMOOTH_BACKOFF_MOST);
-        log::info!(
-            "kiu: frame interpolation paused by GPU guard (wait {wait_avg:.1} ms, refresh {refresh_avg:.1} ms, {slow}/{frames} slow); retrying in {}s (frame {frame})",
-            backoff / 60
-        );
-        false
-    }
-}
-
 /// Sleeps until `deadline`, using a hybrid coarse-sleep + short spin tail during
 /// active gameplay (both 60 FPS and high-FPS) so OS timer jitter does not introduce
 /// micro-stutter into interpolated frame cadence.
@@ -1666,6 +1503,44 @@ fn free_regions(width: f32, height: f32, screens: &[Viewport]) -> Vec<[f32; 4]> 
 /// unshown before it.
 fn skips_showing(playing: bool, behind: bool, waits: bool, skipped: u32) -> bool {
     playing && behind && waits && skipped < MAX_SKIPPED
+}
+
+/// Returns whether `coupled_60` should treat the current frame as behind schedule.
+///
+/// With 60 Hz frame interpolation active, a 30 fps title naturally splits its
+/// 2-VBlank (~33.43 ms) budget into a heavy even VBlank (~18-22 ms, which carries
+/// the `t = 0.5` `between` frame) and a light odd VBlank (~5-13 ms). Allowing one
+/// `FRAME_TIME` of odd/even pair slack prevents FIFO VSync (`waits == true`, e.g.
+/// Gamescope/Wayland) from dropping every `t = 0.5` frame while still catching
+/// genuine multi-frame lag (`> 2 * FRAME_TIME` from the scheduled start).
+fn coupled_60_behind(now: Instant, next_frame: Instant, interpolating: bool, showing_between: bool) -> bool {
+    let slack = if interpolating || showing_between {
+        FRAME_TIME
+    } else {
+        Duration::ZERO
+    };
+    now > next_frame + slack
+}
+
+/// Evaluates whether `coupled_60` should skip presenting this frame and updates
+/// `next_frame` so genuine FIFO lag re-anchors cleanly without drifting or
+/// piling up debt across subsequent odd/even 60 Hz pairs.
+fn step_coupled_60_pacing(
+    now: Instant,
+    next_frame: &mut Instant,
+    playing: bool,
+    waits: bool,
+    skipped: u32,
+    interpolating: bool,
+    showing_between: bool,
+) -> bool {
+    *next_frame += FRAME_TIME;
+    let behind = coupled_60_behind(now, *next_frame, interpolating, showing_between);
+    let unshown = skips_showing(playing, behind, waits, skipped);
+    if playing && (interpolating || showing_between) && waits && behind {
+        *next_frame = now;
+    }
+    unshown
 }
 
 /// the window's title: the game's name and how it runs, which a port made of
@@ -4388,7 +4263,6 @@ impl App {
                 );
             }
         }
-        self.smooth_guard.reset();
         self.next_present = Instant::now();
         self.last_replay_rendered = None;
         self.sync_gpu_flags();
@@ -5331,19 +5205,33 @@ impl App {
                 }
             }
 
-            self.next_frame += FRAME_TIME;
-            if fast {
-                // nothing to wait for
-                self.next_frame = Instant::now();
-            }
+            let now = Instant::now();
+            let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
             // behind the schedule, showing the frame would wait on the display,
             // so it goes unshown, a few at most. a presenter that does not wait,
             // in mailbox mode, shows them all, a game that could not keep up
             // showed a fifth of its frames. fast forward shows them at the
-            // console's frame rate, waiting on the display for no more
-            let behind = Instant::now() > self.next_frame;
-            let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
-            let unshown = if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
+            // console's frame rate, waiting on the display for no more.
+            // with 60 Hz frame interpolation active, allow one FRAME_TIME of
+            // odd/even pair slack so FIFO VSync does not drop every t = 0.5 frame.
+            let unshown = if fast {
+                // nothing to wait for
+                self.next_frame = now;
+                now < self.next_shown
+            } else {
+                let interpolating = self.settings.frame_interpolation
+                    && self.game.as_ref().is_some_and(|g| g.system.gpu.interpolates());
+                let showing_between = self.game.as_ref().is_some_and(|g| g.system.shows_between());
+                step_coupled_60_pacing(
+                    now,
+                    &mut self.next_frame,
+                    playing,
+                    waits,
+                    self.skipped,
+                    interpolating,
+                    showing_between,
+                )
+            };
             if unshown {
                 self.skipped += 1;
             } else {
@@ -5826,7 +5714,7 @@ impl App {
                 // never drops interpolation back to 30 fps. Also give `out_of_play`
                 // ~8 refreshes (~133 ms) of hysteresis so a single [3, 1] cadence slip
                 // never resets interpolation into a 6-refresh warmup dead zone.
-                let want_smooth = self.settings.frame_interpolation
+                let effective_smooth = self.settings.frame_interpolation
                     && self.settings.fps_limit != FpsLimit::Fps30
                     && pre.res_battle
                     && game.kiu.out_of_play <= 8
@@ -5835,36 +5723,16 @@ impl App {
                         post.layout,
                         zakuro_gpu::ScreenLayout::TopOnly | zakuro_gpu::ScreenLayout::LargeTop
                     );
-                static UNGUARDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let unguarded = self.fast_forwarding
-                    || *UNGUARDED.get_or_init(|| std::env::var("ZAKURO_SMOOTH_GUARD").is_ok_and(|v| v.trim() == "0"));
-                let effective_smooth = self.smooth_guard.tick(
-                    want_smooth,
-                    game.frame,
-                    gpu.waiting,
-                    since.as_secs_f64() * 1000.0,
-                    unguarded,
-                );
                 if game.system.gpu.interpolates() != effective_smooth {
                     game.system.set_interpolation(effective_smooth);
                 }
                 game.system.set_interpolation_replay(effective_smooth && self.settings.fps_limit.is_high_fps());
             } else if game.is_kiu {
-                // Manual screen layout (non-Auto) on KIU still uses the smooth guard
-                // whenever battle aim overrides report active gameplay.
-                let want_smooth = self.settings.frame_interpolation
+                // Manual screen layout (non-Auto) on KIU honors the user's frame
+                // interpolation setting whenever battle aim overrides report active gameplay.
+                let effective_smooth = self.settings.frame_interpolation
                     && self.settings.fps_limit != FpsLimit::Fps30
                     && game.out_of_play <= IN_PLAY_QUIET;
-                static UNGUARDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let unguarded = self.fast_forwarding
-                    || *UNGUARDED.get_or_init(|| std::env::var("ZAKURO_SMOOTH_GUARD").is_ok_and(|v| v.trim() == "0"));
-                let effective_smooth = self.smooth_guard.tick(
-                    want_smooth,
-                    game.frame,
-                    gpu.waiting,
-                    since.as_secs_f64() * 1000.0,
-                    unguarded,
-                );
                 if game.system.gpu.interpolates() != effective_smooth {
                     game.system.set_interpolation(effective_smooth);
                 }
@@ -6798,59 +6666,119 @@ mod tests {
     }
 
     #[test]
-    fn pc_smooth_guard_tolerates_odd_even_60hz_and_backs_off_exponentially_when_overloaded() {
-        let mut guard = PcSmoothGuard::new();
-        let mut frame = 1u64;
+    fn coupled_60_interpolation_preserves_between_frames_on_asymmetric_fifo_pairs() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut next_frame = start;
+        let mut skipped = 0u32;
+        let mut dropped_between = 0u32;
+        let mut dropped_total = 0u32;
 
-        // 1. Alternating 20.4 ms / 13.0 ms odd/even 60 Hz pairs (mean 16.7 ms) must NEVER trip.
-        for i in 0..300 {
-            let gap = if i % 2 == 0 { 20.4 } else { 13.0 };
-            assert!(guard.tick(true, frame, 1.2, gap, false), "locked 60 Hz must stay smooth");
-            frame += 1;
-        }
-
-        // 2. One slow check (30 frames) followed by a clean check must NOT trip (needs 2 strikes).
-        for _ in 0..PC_SMOOTH_CHECK {
-            assert!(guard.tick(true, frame, 1.0, 24.0, false));
-            frame += 1;
-        }
-        for _ in 0..PC_SMOOTH_CHECK {
-            assert!(guard.tick(true, frame, 1.0, 16.7, false));
-            frame += 1;
-        }
-
-        // 3. Two consecutive slow checks trip exponential backoff: 3s -> 6s -> 12s.
-        let mut paused_at = None;
-        for _ in 0..(PC_SMOOTH_CHECK * 2) {
-            let on = guard.tick(true, frame, 9.0, 25.0, false);
-            if !on {
-                paused_at = Some(frame);
-                break;
+        // Simulate 60 pairs (120 refreshes = ~2 s) of asymmetric 21 ms (even, t = 0.5)
+        // + 12 ms (odd, t = 1.0) KIU frames under FIFO VSync (waits = true).
+        for i in 0..120u32 {
+            let showing_between = i % 2 == 0;
+            let frame_work = if showing_between {
+                Duration::from_millis(21)
+            } else {
+                Duration::from_millis(12)
+            };
+            now += frame_work;
+            let unshown = step_coupled_60_pacing(now, &mut next_frame, true, true, skipped, true, showing_between);
+            if unshown {
+                skipped += 1;
+                dropped_total += 1;
+                if showing_between {
+                    dropped_between += 1;
+                }
+            } else {
+                skipped = 0;
             }
-            frame += 1;
-        }
-        let p1 = paused_at.expect("2 slow checks must pause interpolation");
-        assert!(!guard.tick(true, p1 + PC_SMOOTH_BACKOFF_FIRST - 1, 0.0, 16.7, false));
-        // Retries at 3s
-        frame = p1 + PC_SMOOTH_BACKOFF_FIRST;
-        assert!(guard.tick(true, frame, 0.0, 16.7, false), "should retry after 3s");
-        frame += 1;
-        // Grace frames + 2 slow checks -> pauses again for 6s (2x backoff)
-        let mut p2 = None;
-        for _ in 0..(PC_SMOOTH_GRACE_FRAMES + PC_SMOOTH_CHECK * 2 + 2) {
-            let on = guard.tick(true, frame, 9.0, 25.0, false);
-            if !on {
-                p2 = Some(frame);
-                break;
+            // Model `sleep_until_precise(next_frame, playing)`.
+            if next_frame > now {
+                now = next_frame;
             }
-            frame += 1;
         }
-        let p2 = p2.expect("second overload must pause again");
-        assert!(!guard.tick(true, p2 + PC_SMOOTH_BACKOFF_FIRST, 0.0, 16.7, false), "backoff doubled to 6s");
-        assert!(guard.tick(true, p2 + PC_SMOOTH_BACKOFF_FIRST * 2, 0.0, 16.7, false), "retries after 6s");
 
-        // 4. Leaving battle (wanted = false) resets backoff back to 3s cleanly.
-        assert!(!guard.tick(false, p2 + PC_SMOOTH_BACKOFF_FIRST * 2 + 1, 0.0, 16.7, false));
-        assert_eq!(guard.backoff, PC_SMOOTH_BACKOFF_FIRST);
+        assert_eq!(dropped_between, 0, "asymmetric 21 ms + 12 ms pairs must drop 0 t = 0.5 frames");
+        assert_eq!(dropped_total, 0, "asymmetric 21 ms + 12 ms pairs must drop 0 total frames");
+        assert_eq!(
+            next_frame.duration_since(start),
+            FRAME_TIME * 120,
+            "next_frame must stay locked to 120 * FRAME_TIME without drifting"
+        );
+
+        // Without interpolation, a single 21 ms frame under FIFO VSync is still treated as behind.
+        let mut plain_next = start;
+        let plain_unshown = step_coupled_60_pacing(
+            start + Duration::from_millis(21),
+            &mut plain_next,
+            true,
+            true,
+            0,
+            false,
+            false,
+        );
+        assert!(plain_unshown, "non-interpolated coupled_60 should still skip when > 1 FRAME_TIME behind");
+    }
+
+    #[test]
+    fn coupled_60_interpolation_recovers_cleanly_from_genuine_multi_frame_lag() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut next_frame = start;
+        let mut skipped = 0u32;
+
+        // 1. A genuine > 2 * FRAME_TIME hitch (45 ms) must still skip presenting
+        //    and re-anchor `next_frame` so subsequent 21 ms + 12 ms pairs drop 0 frames.
+        now += Duration::from_millis(45);
+        let hitched_unshown = step_coupled_60_pacing(now, &mut next_frame, true, true, skipped, true, true);
+        assert!(hitched_unshown, "genuine > 2 * FRAME_TIME lag must still skip under FIFO");
+        assert_eq!(next_frame, now, "next_frame must re-anchor after a genuine FIFO stall");
+        skipped += 1;
+
+        let mut post_hitch_dropped_between = 0u32;
+        for i in 0..40u32 {
+            let showing_between = i % 2 == 0;
+            now += if showing_between {
+                Duration::from_millis(21)
+            } else {
+                Duration::from_millis(12)
+            };
+            let unshown = step_coupled_60_pacing(now, &mut next_frame, true, true, skipped, true, showing_between);
+            if unshown {
+                skipped += 1;
+                if showing_between {
+                    post_hitch_dropped_between += 1;
+                }
+            } else {
+                skipped = 0;
+            }
+            if next_frame > now {
+                now = next_frame;
+            }
+        }
+        assert_eq!(
+            post_hitch_dropped_between, 0,
+            "recovery after a single hitch must not drop subsequent t = 0.5 frames"
+        );
+
+        // 2. Sustained > 2 * FRAME_TIME overload (40 ms/frame) must skip up to MAX_SKIPPED,
+        //    then still present a frame without letting `next_frame` pile up behind `now`.
+        let mut lag_now = start;
+        let mut lag_next = start;
+        let mut lag_skipped = 0u32;
+        for step in 0..=MAX_SKIPPED {
+            lag_now += Duration::from_millis(40);
+            let unshown = step_coupled_60_pacing(lag_now, &mut lag_next, true, true, lag_skipped, true, step % 2 == 0);
+            if step < MAX_SKIPPED {
+                assert!(unshown, "sustained > 2 * FRAME_TIME lag should skip frame {step}");
+                lag_skipped += 1;
+            } else {
+                assert!(!unshown, "must still present a frame once MAX_SKIPPED is reached");
+                lag_skipped = 0;
+            }
+            assert_eq!(lag_next, lag_now, "next_frame must stay re-anchored under sustained FIFO lag");
+        }
     }
 }
