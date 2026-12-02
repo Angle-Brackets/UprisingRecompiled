@@ -78,6 +78,7 @@ pub fn dispatch(system: &mut System, number: u32) {
         0x25 => wait_synchronization_n(system),
         0x27 => duplicate_handle(system),
         0x28 => get_system_tick(system),
+        0x29 => get_handle_info(system),
         0x2A => get_system_info(system),
         0x2B => get_process_info(system),
         0x2D => connect_to_port(system),
@@ -1021,6 +1022,20 @@ fn get_system_tick(system: &mut System) {
 /// ticks between two svcGetSystemTick calls in a row on the console.
 const SYSTEM_TICK_COST: u64 = 150;
 
+/// svcGetHandleInfo, r1 = handle, r2 = info_type. Returns 64-bit value in r1:r2.
+fn get_handle_info(system: &mut System) {
+    let _handle = system.cpu.regs[1];
+    let info_type = system.cpu.regs[2];
+    let value: u64 = match info_type {
+        // 0 = creation tick, 1 = reference count
+        0 | 1 => 1,
+        _ => 0,
+    };
+    system.cpu.regs[0] = 0;
+    system.cpu.regs[1] = value as u32;
+    system.cpu.regs[2] = (value >> 32) as u32;
+}
+
 /// svcGetSystemInfo, r1 = type, r2 = parameter.
 fn get_system_info(system: &mut System) {
     let kind = system.cpu.regs[1];
@@ -1263,5 +1278,24 @@ mod tests {
         system.cpu.regs[..6].copy_from_slice(&[0xDEAD_BEEF, 0x00F3_6000, 0, 0x1000, MEMOP_PROTECT, 7]);
         dispatch(&mut system, 0x70);
         assert_eq!(system.cpu.regs[0], errors::INVALID_HANDLE.0);
+    }
+
+    #[test]
+    fn svc_get_handle_info_returns_creation_tick_and_refcount() {
+        let mut system = System::new(crate::Config::default());
+        system.cpu.regs[1] = CURRENT_PROCESS;
+        system.cpu.regs[2] = 0; // creation tick
+        dispatch(&mut system, 0x29);
+        assert_eq!(system.cpu.regs[0], 0);
+        assert_eq!(system.cpu.regs[1], 1);
+        assert_eq!(system.cpu.regs[2], 0);
+
+        system.cpu.regs[1] = CURRENT_PROCESS;
+        system.cpu.regs[2] = 1; // refcount
+        dispatch(&mut system, 0x29);
+        assert_eq!(system.cpu.regs[0], 0);
+        assert_eq!(system.cpu.regs[1], 1);
+        assert_eq!(system.cpu.regs[2], 0);
+        assert!(!system.unimplemented_svcs.contains(&0x29));
     }
 }

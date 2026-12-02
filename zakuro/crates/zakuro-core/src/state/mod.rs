@@ -200,6 +200,9 @@ impl System {
         // wake the state's threads for jobs they never queued
         self.gpu.wait_idle();
         let _ = self.gpu.take_done();
+        // Leave any active wireless session BEFORE overwriting memory/kernel/services
+        // so live peers receive `Wireless::Leave`.
+        crate::services::uds::disconnect_room(self);
         let phys = &mut self.memory.phys;
         for (memory, store) in memories.iter().zip([&mut phys.fcram, &mut phys.vram, &mut phys.dsp_ram, &mut phys.axi_wram]) {
             store.copy_from_slice(memory);
@@ -213,6 +216,9 @@ impl System {
         self.services.fs.files = files;
         // the computer's camera on while the state has a camera capturing
         crate::services::cam::capturing(self);
+        // drop any stale wireless session from the loaded state so it does not
+        // linger as a ghost network
+        crate::services::uds::end_after_load(self);
         // the recompiled code of the modules goes where the state has them
         if let Some(library) = &mut self.recompiled {
             for module in &self.cro.modules {

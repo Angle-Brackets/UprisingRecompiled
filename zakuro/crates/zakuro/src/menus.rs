@@ -1304,7 +1304,7 @@ impl Menus {
 
     /// the multiplayer window, when open: the room the player is in, or
     /// joining one and opening one.
-    pub fn multiplayer(&mut self, ctx: &egui::Context, settings: &mut Settings, room: Option<&RoomView>) -> Vec<Action> {
+    pub fn multiplayer(&mut self, ctx: &egui::Context, settings: &mut Settings, room: Option<&RoomView>, connecting: bool) -> Vec<Action> {
         let mut actions = Vec::new();
         let before = settings.clone();
         let mut open = self.multiplayer_open;
@@ -1378,6 +1378,13 @@ impl Menus {
                                 }
                             }
                         }
+                    }
+                }
+                None if connecting => {
+                    ui.label(RichText::new("Connecting...").strong());
+                    ui.add_space(4.0);
+                    if ui.button("Cancel").clicked() {
+                        actions.push(Action::LeaveRoom);
                     }
                 }
                 None => {

@@ -378,7 +378,14 @@ fn map_special_pages(system: &mut System, app_bytes: u32) {
     );
     let slider = system.config.slider_3d;
     let clock = system.boot_clock;
+    let mac = system
+        .room
+        .as_ref()
+        .filter(|room| room.open())
+        .map(|room| room.mac())
+        .unwrap_or_else(|| crate::services::cfg::console_mac(system.config.console_id));
     memory::config::init_shared_page(system.memory.phys.shared_page_mut(), model, slider, clock);
+    memory::config::set_mac_address(system.memory.phys.shared_page_mut(), mac);
 
     // both pages are read-only to the guest and live in AXI WRAM.
     system.memory.map(

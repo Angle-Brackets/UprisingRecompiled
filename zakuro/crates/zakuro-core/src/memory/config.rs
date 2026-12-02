@@ -118,6 +118,11 @@ pub fn set_slider_3d(page: &mut [u8], value: f32) {
     page[0x84] = 0;
 }
 
+/// updates the Wi-Fi MAC address in SharedPage (`0x60..0x66`).
+pub fn set_mac_address(page: &mut [u8], mac: [u8; 6]) {
+    page[0x60..0x66].copy_from_slice(&mac);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

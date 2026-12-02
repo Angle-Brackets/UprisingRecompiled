@@ -13,7 +13,7 @@ use zakuro_common::result::{Level, Module, ResultCode, Summary};
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::{KObject, ObjectId};
 use crate::kernel::sync::ResetType;
-use crate::kernel::thread::{nanos_to_ticks, ThreadId};
+use crate::kernel::thread::{nanos_to_ticks, ThreadId, ThreadStatus};
 use crate::room::{Mac, BROADCAST};
 use crate::System;
 
@@ -36,6 +36,8 @@ const DEFAULT_CHANNEL: u8 = 11;
 const APPLICATION_DATA: usize = 0xC8;
 /// a host's beacon goes out every 100 time units of 1.024 ms.
 const BEACON_NANOS: u64 = 102_400_000;
+/// beacons older than this are expired from the scan cache.
+const BEACON_EXPIRY_NANOS: u64 = 3_000_000_000;
 /// a scan takes about this long on the console.
 const SCAN_NANOS: u64 = 300_000_000;
 /// joining waits this long for the host.
@@ -43,11 +45,22 @@ const JOIN_NANOS: u64 = 5_000_000_000;
 const MAX_BINDS: usize = 16;
 const MIN_RECEIVE_BUFFER: u32 = 0x5F4;
 const MAX_SEND: u32 = 0x5C6;
+const MAX_BEACON_FRAME: usize = 0x400;
 /// beacons kept between scans, one a host.
 const MAX_BEACONS: usize = 15;
 const NINTENDO_OUI: [u8; 3] = [0x00, 0x1F, 0x32];
 /// the encrypted data of a beacon split between two tags past this.
 const FIRST_TAG_DATA: usize = 0xFA;
+
+// Network attributes (network[0x16..0x18], big-endian)
+const ATTR_DISABLE_CONNECT_SPECTATORS: u16 = 1 << 0;
+const ATTR_DISABLE_CONNECT_CLIENTS: u16 = 1 << 1;
+const ATTR_DISABLE_CONNECT_ALL: u16 = 1 << 2;
+
+// Kid Icarus: Uprising wlan_comm_ids across regions (allowed to discover each other).
+const KIU_COMM_ID_JPN: u32 = 0x0003_0010;
+const KIU_COMM_ID_USA: u32 = 0x0003_0110;
+const KIU_COMM_ID_EUR: u32 = 0x0003_0210;
 
 // the results the console gives
 const TOO_LARGE: u32 = 1001;
@@ -189,6 +202,7 @@ struct Beacon {
     mac: Mac,
     channel: u8,
     frame: Vec<u8>,
+    received_at: u64,
 }
 
 /// a title waiting on ConnectNetwork2 for the host to answer.
@@ -198,6 +212,21 @@ struct Joining {
     event: ObjectId,
     until: u64,
     spectator: bool,
+}
+
+/// a title waiting on RecvBeaconBroadcastData for the scan window to finish.
+#[derive(Debug, Serialize, Deserialize)]
+struct Scanning {
+    thread: ThreadId,
+    event: ObjectId,
+    cancel_event: Option<ObjectId>,
+    until: u64,
+    pointer: u32,
+    size: u32,
+    wanted: Mac,
+    channel_mask: u16,
+    comm_id: u32,
+    id8: u8,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -214,13 +243,20 @@ pub struct UdsState {
     passphrase: Vec<u8>,
     /// the nodes in it, the host first.
     peers: Vec<Peer>,
+    /// spectators connected to a hosted network.
+    spectators: Vec<Mac>,
     binds: Vec<Bind>,
     beacons: VecDeque<Beacon>,
     next_beacon: Option<u64>,
     joining: Option<Joining>,
+    scanning: Option<Scanning>,
 }
 
 impl UdsState {
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
     fn network_id(&self) -> u32 {
         self.network.get(0x18..0x1C).map_or(0, |id| u32::from_be_bytes(id.try_into().unwrap()))
     }
@@ -249,17 +285,27 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.set(&mut system.memory, 1, 0);
             buffer.set(&mut system.memory, 2, Descriptor::handles(1));
             buffer.set(&mut system.memory, 3, handle);
+            return true;
         }
         // Scrap / Finalize
         0x0002 | 0x0003 => {
             leave(system);
+            cancel_scan(system);
+            clear_binds(system);
             let uds = &mut system.services.uds;
             uds.initialized = false;
-            uds.binds.clear();
             uds.beacons.clear();
             uds.status = Status { status: NOT_CONNECTED, ..Status::default() };
             buffer.reply(&mut system.memory, command, &[]);
+            return true;
         }
+        _ => {}
+    }
+    if !system.services.uds.initialized {
+        reply_result(system, buffer, command, result(WRONG_STATUS, Summary::InvalidState, Level::Status));
+        return true;
+    }
+    match command {
         // CreateNetwork2(passphrase size, network, passphrase)
         0x001D => {
             let pointer = word(system, 3);
@@ -334,19 +380,35 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 None => reply_result(system, buffer, command, result(NOT_FOUND, Summary::WrongArgument, Level::Usage)),
             }
         }
-        // StartScan(size, scan input, comm id, id8, event, buffer)
+        // RecvBeaconBroadcastData / StartScan(size, scan input, comm id, id8, event, buffer)
         0x000F => {
             let size = word(system, 1);
+            if size < 0xC {
+                reply_result(system, buffer, command, result(TOO_LARGE, Summary::WrongArgument, Level::Usage));
+                return true;
+            }
+            if system.services.uds.scanning.is_some()
+                || system.services.uds.status.status == HOST
+                || system.services.uds.joining.is_some()
+            {
+                reply_result(system, buffer, command, result(WRONG_STATUS, Summary::InvalidState, Level::Status));
+                return true;
+            }
+            let channel_mask = (word(system, 3) & 0xFFFF) as u16;
             let mac: Vec<u8> = [4, 5].iter().flat_map(|&i| word(system, i).to_le_bytes()).take(6).collect();
+            let wanted: Mac = mac.try_into().unwrap();
+            let comm_id = word(system, 15);
+            let id8 = (word(system, 16) & 0xFF) as u8;
+            let cancel_handle = word(system, 18);
             let pointer = word(system, 20);
-            scan(system, pointer, size, mac.try_into().unwrap());
-            reply_result(system, buffer, command, 0);
-            // the radio listens a while before it answers
-            let tick = system.cpu.cycles;
-            system.kernel.sleep_current(nanos_to_ticks(SCAN_NANOS), tick);
+            start_scan(system, buffer, pointer, size, wanted, channel_mask, comm_id, id8, cancel_handle);
         }
         // SetApplicationData(size, data)
         0x0010 => {
+            if system.services.uds.status.status != HOST {
+                reply_result(system, buffer, command, result(WRONG_STATUS, Summary::InvalidState, Level::Status));
+                return true;
+            }
             let size = word(system, 1) as usize;
             if size > APPLICATION_DATA {
                 reply_result(system, buffer, command, result(TOO_LARGE, Summary::WrongArgument, Level::Usage));
@@ -354,10 +416,21 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             }
             let pointer = word(system, 3);
             let data = read(system, pointer, size);
-            let uds = &mut system.services.uds;
-            if uds.network.len() == NETWORK_SIZE {
-                uds.network[0x3F] = size as u8;
-                uds.network[0x40..0x40 + size].copy_from_slice(&data);
+            let now = system.cpu.cycles;
+            let beacon_msg = {
+                let uds = &mut system.services.uds;
+                if uds.network.len() == NETWORK_SIZE {
+                    uds.network[0x3F] = size as u8;
+                    uds.network[0x40..0x40 + size].copy_from_slice(&data);
+                    uds.network[0x40 + size..0x40 + APPLICATION_DATA].fill(0);
+                    uds.next_beacon = Some(now.saturating_add(nanos_to_ticks(BEACON_NANOS)));
+                    Some(Wireless::Beacon { channel: uds.network[6], frame: beacon(&uds.network, &uds.peers) })
+                } else {
+                    None
+                }
+            };
+            if let Some(message) = beacon_msg {
+                send(system, BROADCAST, &message);
             }
             reply_result(system, buffer, command, 0);
         }
@@ -365,21 +438,33 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         0x0011 => {
             let room = word(system, 1) as usize;
             let uds = &system.services.uds;
-            let size = uds.network.get(0x3F).map_or(0, |&size| size as usize).min(APPLICATION_DATA);
-            if room < size || size == 0 {
-                buffer.reply(&mut system.memory, command, &[0]);
+            if !uds.connected() {
+                reply_result(system, buffer, command, result(WRONG_STATUS, Summary::InvalidState, Level::Status));
                 return true;
             }
-            let data = uds.network[0x40..0x40 + size].to_vec();
+            let size = uds.network.get(0x3F).map_or(0, |&size| size as usize).min(APPLICATION_DATA);
+            if room < size {
+                reply_result(system, buffer, command, result(TOO_LARGE, Summary::WrongArgument, Level::Usage));
+                return true;
+            }
+            if size == 0 {
+                reply_static(system, buffer, command, &[0], &[], 0);
+                return true;
+            }
+            let Some(data) = uds.network.get(0x40..0x40 + size).map(|slice| slice.to_vec()) else {
+                reply_result(system, buffer, command, result(WRONG_STATUS, Summary::InvalidState, Level::Status));
+                return true;
+            };
             let destination = reply_static(system, buffer, command, &[size as u32], &data, data.len());
             log::debug!("uds: the application data went to 0x{destination:08X}");
         }
         // Bind(bind id, receive buffer size, data channel, node)
         0x0012 => {
             let (id, size, channel, from) = (word(system, 1), word(system, 2), word(system, 3) as u8, word(system, 4) as u16);
+            let replacing = system.services.uds.binds.iter().any(|bind| bind.id == id);
             let code = if id == 0 || channel == 0 {
                 Some(result(NOT_AUTHORIZED, Summary::WrongArgument, Level::Usage))
-            } else if system.services.uds.binds.len() >= MAX_BINDS {
+            } else if !replacing && system.services.uds.binds.len() >= MAX_BINDS {
                 Some(result(OUT_OF_MEMORY, Summary::OutOfResource, Level::Status))
             } else if size < MIN_RECEIVE_BUFFER {
                 Some(result(TOO_LARGE, Summary::WrongArgument, Level::Usage))
@@ -390,10 +475,13 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 reply_result(system, buffer, command, code);
                 return true;
             }
+            if let Some(index) = system.services.uds.binds.iter().position(|bind| bind.id == id) {
+                let old = system.services.uds.binds.remove(index);
+                system.kernel.objects.release(old.event);
+            }
             let event = system.kernel.objects.insert(KObject::Event(crate::kernel::sync::Event::new(ResetType::OneShot, "UDS bind")));
             // the service keeps it for the bind's life
             system.kernel.objects.add_ref(event);
-            system.services.uds.binds.retain(|bind| bind.id != id);
             system.services.uds.binds.push(Bind { id, channel, from, event, queue: VecDeque::new() });
             let handle = system.kernel.handles.create(&mut system.kernel.objects, event, "UDS bind event");
             buffer.set(&mut system.memory, 0, Header::new(command, 1, 2).0);
@@ -408,27 +496,35 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 let bind = system.services.uds.binds.remove(index);
                 system.kernel.objects.release(bind.event);
             }
-            reply_result(system, buffer, command, 0);
+            buffer.reply(&mut system.memory, command, &[0, 0, 0, 0]);
         }
         // PullPacket(bind id, buffer words, buffer size)
         0x0014 => {
             let (id, words, most) = (word(system, 1), word(system, 2), word(system, 3));
             let room = (words.min(0x172) << 2) as usize;
+            let tls = system.kernel.current().map_or(0, |thread| thread.tls);
+            let (_, capacity) = buffer.static_buffer(&mut system.memory, tls, 0);
+            let effective_max = (most as usize).min(room).min(capacity as usize);
             let uds = &mut system.services.uds;
             let Some(bind) = uds.binds.iter_mut().find(|bind| bind.id == id).filter(|_| matches!(uds.status.status, HOST | CLIENT | SPECTATOR)) else {
                 reply_result(system, buffer, command, result(NOT_AUTHORIZED, Summary::InvalidState, Level::Status));
                 return true;
             };
             match bind.queue.front() {
-                Some((_, payload)) if payload.len() > most as usize => {
+                Some((_, payload)) if payload.len() > effective_max => {
                     reply_result(system, buffer, command, result(TOO_LARGE, Summary::WrongArgument, Level::Usage));
                 }
                 Some(_) => {
                     let (from, payload) = bind.queue.pop_front().unwrap();
-                    reply_static(system, buffer, command, &[payload.len() as u32, from as u32], &payload, room);
+                    let more = !bind.queue.is_empty();
+                    let event = bind.event;
+                    reply_static(system, buffer, command, &[payload.len() as u32, from as u32], &payload, payload.len());
+                    if more {
+                        system.kernel.signal_event(event);
+                    }
                 }
                 None => {
-                    reply_static(system, buffer, command, &[0, 0], &[], room);
+                    reply_static(system, buffer, command, &[0, 0], &[], 0);
                 }
             }
         }
@@ -543,9 +639,67 @@ fn send(system: &System, to: Mac, message: &Wireless) {
     }
 }
 
+fn thread_waiting_on(system: &System, thread_id: ThreadId, event: ObjectId) -> bool {
+    system.kernel.threads.get(thread_id as usize).is_some_and(|thread| {
+        thread.status == ThreadStatus::WaitSync && thread.wait_objects.contains(&event)
+    })
+}
+
+fn clear_binds(system: &mut System) {
+    let binds = std::mem::take(&mut system.services.uds.binds);
+    for bind in binds {
+        system.kernel.objects.release(bind.event);
+    }
+}
+
+fn cancel_scan(system: &mut System) {
+    if let Some(scanning) = system.services.uds.scanning.take() {
+        if thread_waiting_on(system, scanning.thread, scanning.event) {
+            let tls = system.kernel.thread(scanning.thread).tls;
+            reply_result(
+                system,
+                &CommandBuffer::new(tls),
+                0x000F,
+                result(NOT_AUTHORIZED, Summary::Canceled, Level::Status),
+            );
+        }
+        system.kernel.signal_event(scanning.event);
+        system.kernel.objects.release(scanning.event);
+        if let Some(cancel_event) = scanning.cancel_event {
+            system.kernel.objects.release(cancel_event);
+        }
+    }
+}
+
+fn consume_cancel_event(system: &mut System, cancel_event: ObjectId) -> bool {
+    if let Some(KObject::Event(event)) = system.kernel.objects.get_mut(cancel_event) {
+        if event.signaled {
+            if event.reset_type == ResetType::OneShot {
+                event.signaled = false;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn random_network_id(cycles: u64) -> u32 {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(cycles);
+    hasher.write_u64(seq);
+    let id = hasher.finish() as u32;
+    if id == 0 { 1 } else { id }
+}
+
 /// starts the service, or starts it over, with the title's node.
 fn initialize(system: &mut System, node: Vec<u8>) -> ObjectId {
     leave(system);
+    cancel_scan(system);
+    clear_binds(system);
     let event = match system.services.uds.status_event {
         Some(event) => event,
         None => {
@@ -561,16 +715,19 @@ fn initialize(system: &mut System, node: Vec<u8>) -> ObjectId {
     uds.node = node;
     uds.initialized = true;
     uds.status = Status { status: NOT_CONNECTED, ..Status::default() };
-    uds.binds.clear();
     uds.beacons.clear();
     event
 }
 
 /// puts a network up, the console its host and first node.
 fn host(system: &mut System, mut network: Vec<u8>, passphrase: Vec<u8>) -> u32 {
+    if system.services.uds.status.status != NOT_CONNECTED || system.services.uds.joining.is_some() {
+        return result(WRONG_STATUS, Summary::InvalidState, Level::Status);
+    }
     let Some(mac) = system.room.as_ref().filter(|room| room.open()).map(|room| room.mac()) else {
         return result(NOT_AUTHORIZED, Summary::InvalidState, Level::Status);
     };
+    cancel_scan(system);
     let max = network[0x1D].clamp(2, MAX_NODES as u8);
     network[0..6].copy_from_slice(&mac);
     if network[6] == 0 {
@@ -578,6 +735,10 @@ fn host(system: &mut System, mut network: Vec<u8>, passphrase: Vec<u8>) -> u32 {
     }
     network[0x0C..0x0F].copy_from_slice(&NINTENDO_OUI);
     network[0x0F] = 21;
+    if network[0x18..0x1C] == [0; 4] {
+        let id = random_network_id(system.cpu.cycles);
+        network[0x18..0x1C].copy_from_slice(&id.to_be_bytes());
+    }
     network[0x1C] = 1;
     network[0x1D] = max;
     network[0x3F] = network[0x3F].min(APPLICATION_DATA as u8);
@@ -585,6 +746,7 @@ fn host(system: &mut System, mut network: Vec<u8>, passphrase: Vec<u8>) -> u32 {
     let uds = &mut system.services.uds;
     let me = Peer { node_id: HOST_NODE, mac, node: uds.node.clone() };
     uds.peers = vec![me];
+    uds.spectators.clear();
     uds.network = network;
     uds.passphrase = passphrase;
     uds.host = Some(mac);
@@ -600,36 +762,107 @@ fn host(system: &mut System, mut network: Vec<u8>, passphrase: Vec<u8>) -> u32 {
 /// asks the host of a network to take the console in, the title waiting
 /// until it answers or JOIN_NANOS go by.
 fn join(system: &mut System, buffer: &CommandBuffer, network: Vec<u8>, passphrase: Vec<u8>, spectator: bool) {
-    let host: Mac = network[0..6].try_into().unwrap();
-    let network_id = u32::from_be_bytes(network[0x18..0x1C].try_into().unwrap());
-    // what the title finds if the host never answers
-    reply_result(system, buffer, 0x001E, result(TIMEOUT, Summary::Canceled, Level::Status));
-    let Some(thread) = system.kernel.current_thread else { return };
-    if system.room.as_ref().is_none_or(|room| !room.open()) {
+    if system.services.uds.status.status != NOT_CONNECTED || system.services.uds.joining.is_some() {
+        reply_result(system, buffer, 0x001E, result(WRONG_STATUS, Summary::InvalidState, Level::Status));
         return;
     }
+    if system.room.as_ref().is_none_or(|room| !room.open()) {
+        reply_result(system, buffer, 0x001E, zakuro_common::result::errors::UDS_WIRELESS_OFF.0);
+        return;
+    }
+    let Some(thread) = system.kernel.current_thread else {
+        reply_result(system, buffer, 0x001E, result(NOT_AUTHORIZED, Summary::InvalidState, Level::Status));
+        return;
+    };
+    cancel_scan(system);
+    let host: Mac = network[0..6].try_into().unwrap();
+    let network_id = u32::from_be_bytes(network[0x18..0x1C].try_into().unwrap());
     let node = system.services.uds.node.clone();
     send(system, host, &Wireless::Join { network_id, spectator, passphrase, node });
     let event = system.kernel.objects.insert(KObject::Event(crate::kernel::sync::Event::new(ResetType::OneShot, "UDS join")));
     system.kernel.objects.add_ref(event);
     let tick = system.cpu.cycles;
     let wait = nanos_to_ticks(JOIN_NANOS);
-    system.kernel.begin_wait(vec![event], false, Some(wait), tick);
+    // Pass `None` as the kernel wait timeout so `uds::tick` is the sole
+    // authority resolving `uds.joining` and writing the IPC reply.
+    system.kernel.begin_wait(vec![event], false, None, tick);
     let uds = &mut system.services.uds;
     uds.network = network;
     uds.host = Some(host);
     uds.status.status = CONNECTING;
-    uds.joining = Some(Joining { thread, event, until: tick + wait, spectator });
+    uds.joining = Some(Joining { thread, event, until: tick.saturating_add(wait), spectator });
     log::info!("uds: joining network {network_id:08X} of {}", mac_text(&host));
+}
+
+/// Synchronises `SharedPage[0x60..0x66]` with the active room's MAC while
+/// connected, or restores the console's deterministic MAC when offline.
+pub fn sync_shared_page_mac(system: &mut System) {
+    let mac = system
+        .room
+        .as_ref()
+        .filter(|room| room.open())
+        .map(|room| room.mac())
+        .unwrap_or_else(|| crate::services::cfg::console_mac(system.config.console_id));
+    crate::memory::config::set_mac_address(system.memory.phys.shared_page_mut(), mac);
+}
+
+/// leaves the network the console is in, or ends the one it hosts, before the
+/// frontend drops the room connection.
+pub fn disconnect_room(system: &mut System) {
+    if system.services.uds.initialized
+        && (system.services.uds.status.status != NOT_CONNECTED || system.services.uds.joining.is_some())
+    {
+        leave_with_reason(system, LOST);
+    }
+    cancel_scan(system);
+    let mac = crate::services::cfg::console_mac(system.config.console_id);
+    crate::memory::config::set_mac_address(system.memory.phys.shared_page_mut(), mac);
+}
+
+/// cleans up any stale wireless session restored from a saved state without
+/// touching the live room.
+pub(crate) fn end_after_load(system: &mut System) {
+    if let Some(room) = &system.room {
+        let _ = room.receive();
+    }
+    sync_shared_page_mac(system);
+    if !system.services.uds.initialized {
+        return;
+    }
+    system.services.uds.beacons.clear();
+    if system.services.uds.status.status != NOT_CONNECTED || system.services.uds.joining.is_some() {
+        end_with_join_reply(
+            system,
+            NOT_CONNECTED,
+            LOST,
+            result(NOT_AUTHORIZED, Summary::Canceled, Level::Status),
+        );
+    }
+    cancel_scan(system);
 }
 
 /// leaves the network the console is in, or ends the one it hosts.
 fn leave(system: &mut System) {
+    let reason = system.services.uds.status.reason;
+    leave_with_reason(system, reason);
+}
+
+fn leave_with_reason(system: &mut System, reason: u32) {
     let uds = &system.services.uds;
     match uds.status.status {
         HOST => {
-            let clients: Vec<Mac> = uds.peers.iter().filter(|peer| peer.node_id != HOST_NODE).map(|peer| peer.mac).collect();
-            for mac in clients {
+            let mut targets: Vec<Mac> = uds
+                .peers
+                .iter()
+                .filter(|peer| peer.node_id != HOST_NODE)
+                .map(|peer| peer.mac)
+                .collect();
+            for &mac in &uds.spectators {
+                if !targets.contains(&mac) {
+                    targets.push(mac);
+                }
+            }
+            for mac in targets {
                 send(system, mac, &Wireless::Leave);
             }
             log::debug!("uds: the network is down");
@@ -641,18 +874,39 @@ fn leave(system: &mut System) {
         }
         _ => {}
     }
-    end(system, NOT_CONNECTED, system.services.uds.status.reason);
+    end_with_join_reply(
+        system,
+        NOT_CONNECTED,
+        reason,
+        result(NOT_AUTHORIZED, Summary::Canceled, Level::Status),
+    );
 }
 
 /// out of the network, the reason given, and the title told.
 fn end(system: &mut System, status: u32, reason: u32) {
+    end_with_join_reply(
+        system,
+        status,
+        reason,
+        result(NOT_AUTHORIZED, Summary::Canceled, Level::Status),
+    );
+}
+
+fn end_with_join_reply(system: &mut System, status: u32, reason: u32, join_code: u32) {
+    cancel_scan(system);
     let was = system.services.uds.status.status;
     if let Some(joining) = system.services.uds.joining.take() {
+        if thread_waiting_on(system, joining.thread, joining.event) {
+            let tls = system.kernel.thread(joining.thread).tls;
+            reply_result(system, &CommandBuffer::new(tls), 0x001E, join_code);
+        }
         system.kernel.signal_event(joining.event);
         system.kernel.objects.release(joining.event);
     }
     let uds = &mut system.services.uds;
     uds.peers.clear();
+    uds.spectators.clear();
+    uds.network.clear();
     uds.host = None;
     uds.next_beacon = None;
     uds.passphrase.clear();
@@ -669,6 +923,7 @@ fn end(system: &mut System, status: u32, reason: u32) {
 /// a node leaves the network the console hosts.
 fn drop_peer(system: &mut System, mac: Mac) {
     let uds = &mut system.services.uds;
+    uds.spectators.retain(|&spectator| spectator != mac);
     let before = uds.peers.len();
     uds.peers.retain(|peer| peer.mac != mac || peer.node_id == HOST_NODE);
     if uds.peers.len() == before {
@@ -680,15 +935,26 @@ fn drop_peer(system: &mut System, mac: Mac) {
     if let Some(count) = uds.network.get_mut(0x1C) {
         *count = total;
     }
-    tell_peers(system);
+    tell_peers(system, None);
     signal_status(system);
 }
 
-/// tells the clients who is in the network the console hosts.
-fn tell_peers(system: &mut System) {
+/// tells the clients and spectators who is in the network the console hosts.
+fn tell_peers(system: &mut System, exclude: Option<Mac>) {
     let peers = system.services.uds.peers.clone();
-    for peer in peers.iter().filter(|peer| peer.node_id != HOST_NODE) {
-        send(system, peer.mac, &Wireless::Peers(peers.clone()));
+    let mut targets: Vec<Mac> = peers
+        .iter()
+        .filter(|peer| peer.node_id != HOST_NODE && exclude != Some(peer.mac))
+        .map(|peer| peer.mac)
+        .collect();
+    for &mac in &system.services.uds.spectators {
+        if exclude != Some(mac) && !targets.contains(&mac) {
+            targets.push(mac);
+        }
+    }
+    let message = Wireless::Peers(peers);
+    for mac in targets {
+        send(system, mac, &message);
     }
 }
 
@@ -696,6 +962,9 @@ fn send_to(system: &mut System, to: u16, channel: u8, size: u32, flags: u8, poin
     let uds = &system.services.uds;
     if !matches!(uds.status.status, HOST | CLIENT) {
         return result(NOT_AUTHORIZED, Summary::InvalidState, Level::Status);
+    }
+    if channel == 0 || (flags & 0x06) == 0x06 {
+        return result(NOT_AUTHORIZED, Summary::WrongArgument, Level::Usage);
     }
     if to == 0 || to == uds.status.node_id {
         return result(NOT_FOUND, Summary::WrongArgument, Level::Status);
@@ -728,36 +997,180 @@ fn send_to(system: &mut System, to: u16, channel: u8, size: u32, flags: u8, poin
     0
 }
 
-/// writes the beacons heard since the last scan, of any host or of the one
-/// asked for, into the title's buffer.
-fn scan(system: &mut System, pointer: u32, size: u32, wanted: Mac) {
-    let uds = &mut system.services.uds;
-    let mut taken = Vec::new();
-    uds.beacons.retain(|beacon| {
-        if wanted == BROADCAST || beacon.mac == wanted {
-            taken.push((beacon.mac, beacon.channel, beacon.frame.clone()));
-            false
-        } else {
-            true
-        }
-    });
-    let mut out = vec![0u8; 0xC];
-    let mut count = 0u32;
-    for (mac, channel, frame) in taken {
-        let length = 0x1C + frame.len();
-        if out.len() + length > size as usize {
+fn expire_beacons(uds: &mut UdsState, now: u64) {
+    let expiry = nanos_to_ticks(BEACON_EXPIRY_NANOS);
+    uds.beacons.retain(|beacon| now.saturating_sub(beacon.received_at) <= expiry);
+}
+
+/// Finds Nintendo's Tag 21 (network info) payload inside an 802.11 beacon frame.
+fn parse_tag21(frame: &[u8]) -> Option<&[u8]> {
+    let mut pos = 12; // past 802.11 fixed fields (timestamp + interval + capability)
+    while pos + 2 <= frame.len() {
+        let tag_id = frame[pos];
+        let tag_len = frame[pos + 1] as usize;
+        let data_start = pos + 2;
+        let data_end = data_start.checked_add(tag_len)?;
+        if data_end > frame.len() {
             break;
         }
-        let mut entry = vec![0u8; 0x1C];
-        entry[0..4].copy_from_slice(&(length as u32).to_le_bytes());
-        entry[5] = channel;
-        entry[8..14].copy_from_slice(&mac);
-        entry[0x14..0x18].copy_from_slice(&(length as u32).to_le_bytes());
-        entry[0x18..0x1C].copy_from_slice(&0x1Cu32.to_le_bytes());
-        out.extend_from_slice(&entry);
-        out.extend_from_slice(&frame);
-        count += 1;
+        let data = &frame[data_start..data_end];
+        if tag_id == 0xDD && data.len() >= 9 && data[0..3] == NINTENDO_OUI && data[3] == 21 {
+            return Some(data);
+        }
+        pos = data_end;
     }
+    None
+}
+
+fn kiu_cross_region_match(a: u32, b: u32) -> bool {
+    let is_kiu = |id: u32| matches!(id, KIU_COMM_ID_JPN | KIU_COMM_ID_USA | KIU_COMM_ID_EUR);
+    is_kiu(a) && is_kiu(b)
+}
+
+fn beacon_matches(beacon: &Beacon, wanted: Mac, channel_mask: u16, req_comm_id: u32, req_id8: u8) -> bool {
+    if wanted != BROADCAST && beacon.mac != wanted {
+        return false;
+    }
+    if channel_mask != 0
+        && (!(1..=16).contains(&beacon.channel) || (channel_mask & (1u16 << (beacon.channel - 1))) == 0)
+    {
+        return false;
+    }
+    if req_comm_id != 0 || (req_id8 != 0xFF && req_id8 != 0) {
+        let Some(tag21) = parse_tag21(&beacon.frame) else {
+            return false;
+        };
+        let beacon_comm_id = u32::from_be_bytes(tag21[4..8].try_into().unwrap());
+        let beacon_id8 = tag21[8];
+        if req_comm_id != 0 && beacon_comm_id != req_comm_id && !kiu_cross_region_match(req_comm_id, beacon_comm_id) {
+            return false;
+        }
+        if req_id8 != 0xFF && req_id8 != 0 && beacon_id8 != req_id8 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Starts an asynchronous scan window; matching beacons are collected and
+/// written into the title's buffer when `SCAN_NANOS` elapses or `input_event`
+/// signals in `uds::tick`.
+#[allow(clippy::too_many_arguments)]
+fn start_scan(
+    system: &mut System,
+    buffer: &CommandBuffer,
+    pointer: u32,
+    size: u32,
+    wanted: Mac,
+    channel_mask: u16,
+    comm_id: u32,
+    id8: u8,
+    cancel_handle: u32,
+) {
+    let cancel_event = if cancel_handle != 0 {
+        system.kernel.resolve(cancel_handle).filter(|&id| {
+            matches!(system.kernel.objects.get(id), Some(KObject::Event(_)))
+        })
+    } else {
+        None
+    };
+    if cancel_event.is_some_and(|ev| consume_cancel_event(system, ev)) {
+        write_beacons(system, pointer, size, wanted, channel_mask, comm_id, id8);
+        reply_result(system, buffer, 0x000F, 0);
+        return;
+    }
+    let Some(thread) = system.kernel.current_thread else {
+        write_beacons(system, pointer, size, wanted, channel_mask, comm_id, id8);
+        reply_result(system, buffer, 0x000F, 0);
+        return;
+    };
+    if let Some(ev) = cancel_event {
+        system.kernel.objects.add_ref(ev);
+    }
+    let event = system.kernel.objects.insert(KObject::Event(crate::kernel::sync::Event::new(ResetType::OneShot, "UDS scan")));
+    system.kernel.objects.add_ref(event);
+    let tick = system.cpu.cycles;
+    let wait = nanos_to_ticks(SCAN_NANOS);
+    system.kernel.begin_wait(vec![event], false, None, tick);
+    system.services.uds.scanning = Some(Scanning {
+        thread,
+        event,
+        cancel_event,
+        until: tick.saturating_add(wait),
+        pointer,
+        size,
+        wanted,
+        channel_mask,
+        comm_id,
+        id8,
+    });
+}
+
+fn finish_scan(system: &mut System, scanning: Scanning) {
+    if thread_waiting_on(system, scanning.thread, scanning.event) {
+        write_beacons(
+            system,
+            scanning.pointer,
+            scanning.size,
+            scanning.wanted,
+            scanning.channel_mask,
+            scanning.comm_id,
+            scanning.id8,
+        );
+        let tls = system.kernel.thread(scanning.thread).tls;
+        CommandBuffer::new(tls).reply(&mut system.memory, 0x000F, &[]);
+    }
+    system.kernel.signal_event(scanning.event);
+    system.kernel.objects.release(scanning.event);
+    if let Some(cancel_event) = scanning.cancel_event {
+        system.kernel.objects.release(cancel_event);
+    }
+}
+
+/// writes the matching beacons heard into the title's buffer, 4-byte aligned,
+/// leaving any overflow beacons in `uds.beacons` for the next scan.
+fn write_beacons(
+    system: &mut System,
+    pointer: u32,
+    size: u32,
+    wanted: Mac,
+    channel_mask: u16,
+    comm_id: u32,
+    id8: u8,
+) {
+    let now = system.cpu.cycles;
+    let uds = &mut system.services.uds;
+    expire_beacons(uds, now);
+
+    let mut out = vec![0u8; 0xC];
+    let mut count = 0u32;
+    let mut kept = VecDeque::with_capacity(uds.beacons.len());
+    let mut full = false;
+
+    while let Some(beacon) = uds.beacons.pop_front() {
+        if !full && beacon_matches(&beacon, wanted, channel_mask, comm_id, id8) {
+            let unpadded = 0x1C + beacon.frame.len();
+            let aligned_len = (unpadded + 3) & !3;
+            if out.len() + aligned_len <= size as usize {
+                let mut entry = [0u8; 0x1C];
+                entry[0..4].copy_from_slice(&(aligned_len as u32).to_le_bytes());
+                entry[5] = beacon.channel;
+                entry[8..14].copy_from_slice(&beacon.mac);
+                entry[0x14..0x18].copy_from_slice(&(beacon.frame.len() as u32).to_le_bytes());
+                entry[0x18..0x1C].copy_from_slice(&0x1Cu32.to_le_bytes());
+                out.extend_from_slice(&entry);
+                out.extend_from_slice(&beacon.frame);
+                out.resize(out.len() + (aligned_len - unpadded), 0);
+                count += 1;
+                continue;
+            } else {
+                full = true;
+            }
+        }
+        kept.push_back(beacon);
+    }
+    uds.beacons = kept;
+
     let total = out.len() as u32;
     out[0..4].copy_from_slice(&size.to_le_bytes());
     out[4..8].copy_from_slice(&total.to_le_bytes());
@@ -844,36 +1257,115 @@ fn mac_text(mac: &Mac) -> String {
     mac.iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(":")
 }
 
-/// what came through the room, the beacon due, and a join that took too long.
+/// what came through the room, the beacon due, and a join or scan that finished.
 pub fn tick(system: &mut System) {
-    let Some(room) = system.room.clone() else { return };
-    for (from, body) in room.receive() {
-        match postcard::from_bytes::<Wireless>(&body) {
-            Ok(message) if message.download_play() => crate::services::dlp::take(system, from, message),
-            Ok(message) if system.services.uds.initialized => take(system, from, message),
-            Ok(_) => {}
-            Err(error) => log::warn!("uds: {} sent something unreadable, {error}", mac_text(&from)),
+    let now = system.cpu.cycles;
+
+    // Resolve join timeouts BEFORE draining incoming messages so a late
+    // `Welcome` arriving at or after `until` can never race with timeout or
+    // touch live guest TLS.
+    if system.services.uds.initialized
+        && system.services.uds.joining.as_ref().is_some_and(|joining| joining.until <= now)
+    {
+        log::info!("uds: the host never answered");
+        end_with_join_reply(
+            system,
+            NOT_CONNECTED,
+            LOST,
+            result(TIMEOUT, Summary::Canceled, Level::Status),
+        );
+    }
+
+    sync_shared_page_mac(system);
+    if let Some(room) = system.room.clone() {
+        for (from, body) in room.receive() {
+            match postcard::from_bytes::<Wireless>(&body) {
+                Ok(message) if message.download_play() => crate::services::dlp::take(system, from, message),
+                Ok(message) if system.services.uds.initialized => take(system, from, message),
+                Ok(_) => {}
+                Err(error) => log::warn!("uds: {} sent something unreadable, {error}", mac_text(&from)),
+            }
         }
     }
+
     if !system.services.uds.initialized {
         return;
     }
-    if !room.open() && system.services.uds.status.status != NOT_CONNECTED {
-        log::info!("uds: the room is gone, and the network with it");
-        end(system, NOT_CONNECTED, LOST);
+
+    let Some(room) = system.room.clone().filter(|room| room.open()) else {
+        if system.services.uds.status.status != NOT_CONNECTED || system.services.uds.joining.is_some() {
+            log::info!("uds: the room is gone, and the network with it");
+            end_with_join_reply(
+                system,
+                NOT_CONNECTED,
+                LOST,
+                result(NOT_AUTHORIZED, Summary::Canceled, Level::Status),
+            );
+        }
+        cancel_scan(system);
         return;
+    };
+
+    // Prune ghost beacons, peers, spectators, or disconnected host using the
+    // room's authoritative live member list.
+    if let Some(live_macs) = room.member_macs() {
+        system.services.uds.beacons.retain(|beacon| live_macs.contains(&beacon.mac));
+        match system.services.uds.status.status {
+            HOST => {
+                let gone: Vec<Mac> = system
+                    .services
+                    .uds
+                    .peers
+                    .iter()
+                    .filter(|peer| peer.node_id != HOST_NODE && !live_macs.contains(&peer.mac))
+                    .map(|peer| peer.mac)
+                    .collect();
+                for mac in gone {
+                    log::info!("uds: peer {} left the room", mac_text(&mac));
+                    drop_peer(system, mac);
+                }
+                system.services.uds.spectators.retain(|mac| live_macs.contains(mac));
+            }
+            CLIENT | SPECTATOR | CONNECTING => {
+                if let Some(host) = system.services.uds.host {
+                    if !live_macs.contains(&host) {
+                        log::info!("uds: host {} left the room", mac_text(&host));
+                        end_with_join_reply(
+                            system,
+                            NOT_CONNECTED,
+                            LOST,
+                            result(NOT_AUTHORIZED, Summary::Canceled, Level::Status),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
     }
-    let now = system.cpu.cycles;
+
+    expire_beacons(&mut system.services.uds, now);
+
+    let scan_done = match system.services.uds.scanning.as_ref() {
+        Some(scanning) if scanning.until <= now => true,
+        Some(scanning) => scanning
+            .cancel_event
+            .is_some_and(|ev| consume_cancel_event(system, ev)),
+        None => false,
+    };
+    if scan_done {
+        if let Some(scanning) = system.services.uds.scanning.take() {
+            finish_scan(system, scanning);
+        }
+    }
+
     let uds = &mut system.services.uds;
     if let Some(at) = uds.next_beacon.filter(|&at| at <= now) {
         let period = nanos_to_ticks(BEACON_NANOS);
         uds.next_beacon = Some(at + period * ((now - at) / period + 1));
-        let message = Wireless::Beacon { channel: uds.network[6], frame: beacon(&uds.network, &uds.peers) };
-        send(system, BROADCAST, &message);
-    }
-    if system.services.uds.joining.as_ref().is_some_and(|joining| joining.until <= now) {
-        log::info!("uds: the host never answered");
-        end(system, NOT_CONNECTED, system.services.uds.status.reason);
+        if uds.network.len() == NETWORK_SIZE {
+            let message = Wireless::Beacon { channel: uds.network[6], frame: beacon(&uds.network, &uds.peers) };
+            send(system, BROADCAST, &message);
+        }
     }
 }
 
@@ -882,20 +1374,55 @@ fn take(system: &mut System, from: Mac, message: Wireless) {
     let status = system.services.uds.status.status;
     match message {
         Wireless::Beacon { channel, frame } => {
-            if status == HOST {
+            if frame.len() > MAX_BEACON_FRAME || status == HOST {
                 return;
             }
+            // Refresh application data from the connected host's latest beacon.
+            if matches!(status, CLIENT | SPECTATOR) && system.services.uds.host == Some(from) {
+                if let Some(tag21) = parse_tag21(&frame) {
+                    if tag21.get(0x0C..0x10) == Some(&system.services.uds.network_id().to_be_bytes()[..]) {
+                        if let Some(&app_len_byte) = tag21.get(0x33) {
+                            let app_len = (app_len_byte as usize).min(APPLICATION_DATA);
+                            if let Some(app_data) = tag21.get(0x34..0x34 + app_len) {
+                                let uds = &mut system.services.uds;
+                                if uds.network.len() == NETWORK_SIZE {
+                                    uds.network[0x3F] = app_len as u8;
+                                    uds.network[0x40..0x40 + app_len].copy_from_slice(app_data);
+                                    uds.network[0x40 + app_len..0x40 + APPLICATION_DATA].fill(0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let received_at = system.cpu.cycles;
             let beacons = &mut system.services.uds.beacons;
             beacons.retain(|beacon| beacon.mac != from);
             if beacons.len() >= MAX_BEACONS {
                 beacons.pop_front();
             }
-            beacons.push_back(Beacon { mac: from, channel, frame });
+            beacons.push_back(Beacon { mac: from, channel, frame, received_at });
         }
         Wireless::Join { network_id, spectator, passphrase, node } => {
             let uds = &system.services.uds;
             if status != HOST {
                 return;
+            }
+            if node.len() > NODE_SIZE {
+                log::warn!("uds: {} sent an oversized node ({} bytes)", mac_text(&from), node.len());
+                send(system, from, &Wireless::Refused);
+                return;
+            }
+            if uds.network.len() == NETWORK_SIZE {
+                let attrs = u16::from_be_bytes([uds.network[0x16], uds.network[0x17]]);
+                let disabled = (attrs & ATTR_DISABLE_CONNECT_ALL) != 0
+                    || (spectator && (attrs & ATTR_DISABLE_CONNECT_SPECTATORS) != 0)
+                    || (!spectator && (attrs & ATTR_DISABLE_CONNECT_CLIENTS) != 0);
+                if disabled {
+                    log::info!("uds: {} refused by network attributes (0x{attrs:04X})", mac_text(&from));
+                    send(system, from, &Wireless::Refused);
+                    return;
+                }
             }
             if network_id != uds.network_id() || passphrase != uds.passphrase {
                 log::info!("uds: {} asked to join with the wrong network or passphrase", mac_text(&from));
@@ -915,29 +1442,56 @@ fn take(system: &mut System, from: Mac, message: Wireless) {
                 },
             };
             let uds = &mut system.services.uds;
-            if !uds.peers.iter().any(|peer| peer.mac == from) && node_id != 0 {
+            let mut changed = false;
+            if node_id == 0 {
+                if !uds.spectators.contains(&from) {
+                    uds.spectators.push(from);
+                }
+            } else if !uds.peers.iter().any(|peer| peer.mac == from) {
                 uds.peers.push(Peer { node_id, mac: from, node });
                 let peers = uds.peers.clone();
                 uds.status.take_peers(&peers);
                 let total = uds.status.total;
-                uds.network[0x1C] = total;
+                if let Some(slot) = uds.network.get_mut(0x1C) {
+                    *slot = total;
+                }
+                changed = true;
             }
             log::info!("uds: {} joined as node {node_id}", mac_text(&from));
             let welcome = Wireless::Welcome { node_id, network: uds.network.clone(), peers: uds.peers.clone() };
             send(system, from, &welcome);
-            tell_peers(system);
-            signal_status(system);
+            if changed {
+                // `from` already received the updated peer list in `Welcome`.
+                tell_peers(system, Some(from));
+                signal_status(system);
+            }
         }
-        Wireless::Welcome { node_id, network, peers } => {
+        Wireless::Welcome { node_id, mut network, peers } => {
+            let now = system.cpu.cycles;
             let uds = &mut system.services.uds;
             let Some(joining) = uds.joining.take() else { return };
-            if uds.host != Some(from) {
+            if uds.host != Some(from) || now >= joining.until {
                 uds.joining = Some(joining);
                 return;
             }
+            if network.len() != NETWORK_SIZE
+                || peers.len() > MAX_NODES
+                || peers.iter().any(|peer| peer.node.len() > NODE_SIZE)
+            {
+                log::warn!("uds: {} sent a malformed Welcome", mac_text(&from));
+                uds.joining = Some(joining);
+                end_with_join_reply(
+                    system,
+                    NOT_CONNECTED,
+                    LOST,
+                    result(NOT_AUTHORIZED, Summary::Canceled, Level::Status),
+                );
+                return;
+            }
+            network[0x3F] = network[0x3F].min(APPLICATION_DATA as u8);
             uds.network = network;
             uds.peers = peers;
-            let (max, peers) = (uds.network.get(0x1D).copied().unwrap_or(0), uds.peers.clone());
+            let (max, peers) = (uds.network[0x1D].min(MAX_NODES as u8), uds.peers.clone());
             uds.status = Status {
                 status: if joining.spectator { SPECTATOR } else { CLIENT },
                 reason: ESTABLISHED,
@@ -947,8 +1501,10 @@ fn take(system: &mut System, from: Mac, message: Wireless) {
             };
             uds.status.take_peers(&peers);
             // ConnectNetwork2 succeeds now, and its title goes on
-            let tls = system.kernel.thread(joining.thread).tls;
-            CommandBuffer::new(tls).reply(&mut system.memory, 0x001E, &[]);
+            if thread_waiting_on(system, joining.thread, joining.event) {
+                let tls = system.kernel.thread(joining.thread).tls;
+                CommandBuffer::new(tls).reply(&mut system.memory, 0x001E, &[]);
+            }
             system.kernel.signal_event(joining.event);
             system.kernel.objects.release(joining.event);
             log::info!("uds: joined as node {node_id}");
@@ -957,12 +1513,24 @@ fn take(system: &mut System, from: Mac, message: Wireless) {
         Wireless::Refused => {
             if system.services.uds.joining.is_some() && system.services.uds.host == Some(from) {
                 log::info!("uds: the host turned this console away");
-                end(system, NOT_CONNECTED, ESTABLISHED);
+                end_with_join_reply(
+                    system,
+                    NOT_CONNECTED,
+                    LOST,
+                    result(NOT_AUTHORIZED, Summary::Canceled, Level::Status),
+                );
             }
         }
         Wireless::Peers(peers) => {
             let uds = &mut system.services.uds;
             if !matches!(status, CLIENT | SPECTATOR) || uds.host != Some(from) {
+                return;
+            }
+            if peers.len() > MAX_NODES || peers.iter().any(|peer| peer.node.len() > NODE_SIZE) {
+                log::warn!("uds: {} sent a malformed Peers list", mac_text(&from));
+                return;
+            }
+            if uds.peers == peers {
                 return;
             }
             uds.peers = peers;
@@ -980,9 +1548,20 @@ fn take(system: &mut System, from: Mac, message: Wireless) {
         },
         Wireless::Data { network_id, channel, from: node, to, payload } => {
             let uds = &mut system.services.uds;
-            // networks may share an id, the sender has to be one of this one's
-            let ours = uds.peers.iter().any(|peer| peer.mac == from) || uds.host == Some(from);
-            if !uds.connected() || !ours || network_id != uds.network_id() || (to != BROADCAST_NODE && to != uds.status.node_id) {
+            if !uds.connected()
+                || payload.len() > MAX_SEND as usize
+                || network_id != uds.network_id()
+                || (to != BROADCAST_NODE && to != uds.status.node_id)
+            {
+                return;
+            }
+            // Verify the claimed source `node_id` matches the authenticated
+            // sender MAC's assigned node in this network.
+            let Some(expected_node) = uds.peers.iter().find(|peer| peer.mac == from).map(|peer| peer.node_id) else {
+                return;
+            };
+            if node != expected_node {
+                log::warn!("uds: {} spoofed source node_id {node} (expected {expected_node})", mac_text(&from));
                 return;
             }
             let mut events = Vec::new();
@@ -1073,18 +1652,27 @@ mod tests {
         assert_eq!(request(&mut host, &host_buffer, &[0x001D_0044, 8, Descriptor::static_buffer(0x108, 1), 0x0800_0000, passphrase, 0x0800_0200]), 0);
         assert_eq!(host.services.uds.status.status, HOST);
 
-        // a beacon goes out, and a scan finds it
+        // a beacon goes out, and an async scan finds it once SCAN_NANOS elapses
         settle(&mut [&mut host, &mut client]);
         let mut scan = vec![0x000F_0404, 0x1000];
         scan.extend([0u32; 13]);
         scan[4] = 0xFFFF_FFFF;
         scan[5] = 0xFFFF;
         scan.extend([0xABCD, 7, 0, 0, (0x1000 << 4) | 12, 0x0800_1000]);
-        assert_eq!(request(&mut client, &client_buffer, &scan), 0);
+        request(&mut client, &client_buffer, &scan);
+        assert!(client.services.uds.scanning.is_some());
+        client.cpu.cycles += nanos_to_ticks(SCAN_NANOS);
+        tick(&mut client);
+        assert_eq!(client_buffer.get(&mut client.memory, 1), 0);
         let mut reply = vec![0u8; 0x400];
         client.memory.read_bytes(0x0800_1000, &mut reply);
         assert_eq!(u32::from_le_bytes(reply[8..12].try_into().unwrap()), 1, "one beacon");
-        let frame = &reply[0xC + 0x1C..];
+        let entry_total = u32::from_le_bytes(reply[0xC..0x10].try_into().unwrap()) as usize;
+        let frame_len = u32::from_le_bytes(reply[0xC + 0x14..0xC + 0x18].try_into().unwrap()) as usize;
+        let data_offset = u32::from_le_bytes(reply[0xC + 0x18..0xC + 0x1C].try_into().unwrap()) as usize;
+        assert_eq!(data_offset, 0x1C);
+        assert_eq!(entry_total, (0x1C + frame_len + 3) & !3);
+        let frame = &reply[0xC + 0x1C..0xC + 0x1C + frame_len];
         // the network's tag, after the fixed fields, the SSID and the first tag
         let info = &frame[12 + 10 + 9..];
         assert_eq!(&info[0..2], &[0xDD, 0x34]);
@@ -1119,13 +1707,17 @@ mod tests {
         assert_eq!(u16::from_le_bytes([nodes[8], nodes[9]]), 'H' as u16);
         assert_eq!(u16::from_le_bytes([nodes[0x20], nodes[0x21]]), 1);
 
-        // a wrong passphrase is turned away
+        // a wrong passphrase is turned away with NOT_AUTHORIZED and LOST
         client.memory.write_bytes(0x0800_0200, b"wrongpass");
         let wrong = [0x001E_0084, 1, 9, Descriptor::static_buffer(0x108, 1), 0x0800_0000, Descriptor::static_buffer(9, 0), 0x0800_0200];
         request(&mut client, &client_buffer, &wrong);
         settle(&mut [&mut host, &mut client]);
         assert_eq!(client.services.uds.status.status, NOT_CONNECTED);
-        assert_ne!(client_buffer.get(&mut client.memory, 1), 0);
+        assert_eq!(client.services.uds.status.reason, LOST);
+        assert_eq!(
+            client_buffer.get(&mut client.memory, 1),
+            result(NOT_AUTHORIZED, Summary::Canceled, Level::Status)
+        );
 
         // and the right one let in, as node 2
         client.memory.write_bytes(0x0800_0200, b"password");
@@ -1176,5 +1768,748 @@ mod tests {
         words.extend([0u32; 10]);
         words.extend([0x400, 0, 0]);
         assert_eq!(request(&mut system, &buffer, &words), zakuro_common::result::errors::UDS_WIRELESS_OFF.0);
+    }
+
+    fn make_network(comm_id: u32, id8: u8, network_id: u32, channel: u8) -> Vec<u8> {
+        let mut network = vec![0u8; NETWORK_SIZE];
+        network[6] = channel;
+        network[0x0C..0x0F].copy_from_slice(&NINTENDO_OUI);
+        network[0x0F] = 21;
+        network[0x10..0x14].copy_from_slice(&comm_id.to_be_bytes());
+        network[0x14] = id8;
+        network[0x18..0x1C].copy_from_slice(&network_id.to_be_bytes());
+        network[0x1D] = 4;
+        network
+    }
+
+    fn host_network(host: &mut System, host_buffer: &CommandBuffer, network: &[u8], pass: &[u8]) -> u32 {
+        host.memory.write_bytes(0x0800_0000, network);
+        host.memory.write_bytes(0x0800_0200, pass);
+        let pass_desc = Descriptor::static_buffer(pass.len() as u32, 0);
+        request(
+            host,
+            host_buffer,
+            &[
+                0x001D_0044,
+                pass.len() as u32,
+                Descriptor::static_buffer(NETWORK_SIZE as u32, 1),
+                0x0800_0000,
+                pass_desc,
+                0x0800_0200,
+            ],
+        )
+    }
+
+    fn connect_client(client: &mut System, client_buffer: &CommandBuffer, host_mac: Mac, network: &[u8], pass: &[u8], kind: u32) {
+        let mut target = network.to_vec();
+        target[0..6].copy_from_slice(&host_mac);
+        client.memory.write_bytes(0x0800_0000, &target);
+        client.memory.write_bytes(0x0800_0200, pass);
+        let pass_desc = Descriptor::static_buffer(pass.len() as u32, 0);
+        let words = [
+            0x001E_0084,
+            kind,
+            pass.len() as u32,
+            Descriptor::static_buffer(NETWORK_SIZE as u32, 1),
+            0x0800_0000,
+            pass_desc,
+            0x0800_0200,
+        ];
+        request(client, client_buffer, &words);
+    }
+
+    fn run_scan(
+        client: &mut System,
+        client_buffer: &CommandBuffer,
+        size: u32,
+        channel_mask: u16,
+        wanted: Mac,
+        comm_id: u32,
+        id8: u8,
+    ) -> u32 {
+        let mut scan = vec![0x000F_0404, size];
+        scan.extend([0u32; 13]);
+        scan[3] = channel_mask as u32;
+        scan[4] = u32::from_le_bytes(wanted[0..4].try_into().unwrap());
+        scan[5] = u16::from_le_bytes(wanted[4..6].try_into().unwrap()) as u32;
+        scan.extend([comm_id, id8 as u32, 0, 0, (size << 4) | 12, 0x0800_1000]);
+        let code = request(client, client_buffer, &scan);
+        if client.services.uds.scanning.is_some() {
+            client.cpu.cycles += nanos_to_ticks(SCAN_NANOS);
+            tick(client);
+            return client_buffer.get(&mut client.memory, 1);
+        }
+        code
+    }
+
+    /// BLOCKER-1: an untrusted short `Welcome` must be rejected and never panic `GetApplicationData`.
+    #[test]
+    fn untrusted_short_welcome_rejected_and_get_appdata_safe() {
+        let (first, second) = Link::pair();
+        let (mut fake_host, _) = console(first);
+        let (mut client, client_buffer) = console(second);
+        initialize(&mut client, &client_buffer, 'C');
+
+        let host_mac = fake_host.room.as_ref().unwrap().mac();
+        let network = make_network(0xABCD, 1, 0x1122_3344, 11);
+        connect_client(&mut client, &client_buffer, host_mac, &network, b"pw", 1);
+        assert_eq!(client.services.uds.status.status, CONNECTING);
+
+        // Send a maliciously short Welcome (only 0x40 bytes, missing appdata bytes)
+        let bad_welcome = Wireless::Welcome {
+            node_id: 2,
+            network: vec![0xC8; 0x40],
+            peers: vec![],
+        };
+        send(&fake_host, client.room.as_ref().unwrap().mac(), &bad_welcome);
+        settle(&mut [&mut fake_host, &mut client]);
+
+        assert_eq!(client.services.uds.status.status, NOT_CONNECTED);
+        assert_eq!(
+            client_buffer.get(&mut client.memory, 1),
+            result(NOT_AUTHORIZED, Summary::Canceled, Level::Status)
+        );
+
+        // GetApplicationData when disconnected returns WRONG_STATUS without panicking.
+        assert_eq!(
+            request(&mut client, &client_buffer, &[0x0011_0040, 0xC8]),
+            result(WRONG_STATUS, Summary::InvalidState, Level::Status)
+        );
+    }
+
+    /// BLOCKER-2 + MEDIUM-2: BeaconEntry[0x14..0x18] == frame.len(), 4-byte aligned,
+    /// overflow beacons stay queued, and size < 0xC fails with TOO_LARGE.
+    #[test]
+    fn beacon_entry_abi_alignment_and_overflow() {
+        let (first, second) = Link::pair();
+        let (_unused, _) = console(first);
+        let (mut client, client_buffer) = console(second);
+        initialize(&mut client, &client_buffer, 'C');
+
+        // Size < 0xC rejected immediately.
+        assert_eq!(
+            run_scan(&mut client, &client_buffer, 8, 0, BROADCAST, 0, 0),
+            result(TOO_LARGE, Summary::WrongArgument, Level::Usage)
+        );
+
+        // Push two beacons with unaligned frame lengths (odd sizes 35 and 37) from live MACs.
+        let now = client.cpu.cycles;
+        let mac1 = [0x02, 0x5A, 0x4B, 0, 0, 1];
+        let mac2 = [0x02, 0x5A, 0x4B, 0, 0, 2];
+        let frame1 = vec![0xAA; 35]; // 0x1C + 35 = 63 -> aligned 64
+        let frame2 = vec![0xBB; 37]; // 0x1C + 37 = 65 -> aligned 68
+        client.services.uds.beacons.push_back(Beacon { mac: mac1, channel: 6, frame: frame1.clone(), received_at: now });
+        client.services.uds.beacons.push_back(Beacon { mac: mac2, channel: 11, frame: frame2.clone(), received_at: now });
+
+        // Buffer large enough for header (12) + entry1 (64) = 76, too small for entry2 (+68 = 144).
+        assert_eq!(run_scan(&mut client, &client_buffer, 100, 0, BROADCAST, 0, 0), 0);
+        let mut out = vec![0u8; 100];
+        client.memory.read_bytes(0x0800_1000, &mut out);
+        assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 100);
+        assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()), 12 + 64);
+        assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(out[12..16].try_into().unwrap()), 64, "aligned entry size");
+        assert_eq!(u32::from_le_bytes(out[12 + 0x14..12 + 0x18].try_into().unwrap()), 35, "unpadded frame.len()");
+        assert_eq!(u32::from_le_bytes(out[12 + 0x18..12 + 0x1C].try_into().unwrap()), 0x1C);
+        assert_eq!(&out[12 + 0x1C..12 + 0x1C + 35], &frame1[..]);
+        assert_eq!(out[12 + 0x1C + 35], 0, "padding byte zeroed");
+
+        // Overflow beacon must still be present for the next scan!
+        assert_eq!(client.services.uds.beacons.len(), 1);
+        assert_eq!(run_scan(&mut client, &client_buffer, 200, 0, BROADCAST, 0, 0), 0);
+        let mut out2 = vec![0u8; 200];
+        client.memory.read_bytes(0x0800_1000, &mut out2);
+        assert_eq!(u32::from_le_bytes(out2[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(out2[12..16].try_into().unwrap()), 68);
+        assert_eq!(u32::from_le_bytes(out2[12 + 0x14..12 + 0x18].try_into().unwrap()), 37);
+        assert!(client.services.uds.beacons.is_empty());
+    }
+
+    /// BLOCKER-3: ConnectNetwork2 timeout resolves cleanly and a late Welcome never corrupts guest TLS.
+    #[test]
+    fn connect_timeout_ignores_late_welcome_without_corrupting_tls() {
+        let (first, second) = Link::pair();
+        let (mut host, _) = console(first);
+        let (mut client, client_buffer) = console(second);
+        initialize(&mut client, &client_buffer, 'C');
+
+        let host_mac = host.room.as_ref().unwrap().mac();
+        let network = make_network(0xABCD, 1, 0x2233_4455, 11);
+        connect_client(&mut client, &client_buffer, host_mac, &network, b"pw", 1);
+        assert_eq!(client.services.uds.status.status, CONNECTING);
+        // Kernel wait has no independent timeout (`wakeup_at == None`)
+        assert_eq!(client.kernel.current().unwrap().wakeup_at, None);
+
+        // Advance past JOIN_NANOS and tick -> timeout wins cleanly.
+        client.cpu.cycles += nanos_to_ticks(JOIN_NANOS);
+        tick(&mut client);
+        assert_eq!(client.services.uds.status.status, NOT_CONNECTED);
+        assert_eq!(
+            client_buffer.get(&mut client.memory, 1),
+            result(TIMEOUT, Summary::Canceled, Level::Status)
+        );
+
+        // Simulate the guest thread waking up and reusing its TLS command buffer.
+        client_buffer.set(&mut client.memory, 0, 0xDEAD_BEEF);
+        client_buffer.set(&mut client.memory, 1, 0xCAFE_BABE);
+
+        // Now a late Welcome arrives from the host.
+        let late_welcome = Wireless::Welcome {
+            node_id: 2,
+            network,
+            peers: vec![Peer { node_id: 1, mac: host_mac, node: vec![0; NODE_SIZE] }],
+        };
+        send(&host, client.room.as_ref().unwrap().mac(), &late_welcome);
+        settle(&mut [&mut host, &mut client]);
+
+        // TLS must be completely untouched and client must remain NOT_CONNECTED.
+        assert_eq!(client_buffer.get(&mut client.memory, 0), 0xDEAD_BEEF);
+        assert_eq!(client_buffer.get(&mut client.memory, 1), 0xCAFE_BABE);
+        assert_eq!(client.services.uds.status.status, NOT_CONNECTED);
+    }
+
+    /// BLOCKER-4 + MEDIUM-7 + HIGH-4: multiple queued packets re-signal bind.event,
+    /// empty PullPacket does not zero room bytes, and oversized payload returns TOO_LARGE.
+    #[test]
+    fn bind_resignals_on_queued_packets_and_empty_pull_does_not_zero() {
+        let (first, second) = Link::pair();
+        let (mut host, host_buffer) = console(first);
+        let (mut client, client_buffer) = console(second);
+        initialize(&mut host, &host_buffer, 'H');
+        initialize(&mut client, &client_buffer, 'C');
+
+        let network = make_network(0xABCD, 1, 0x5566_7788, 11);
+        assert_eq!(host_network(&mut host, &host_buffer, &network, b"pw"), 0);
+        connect_client(&mut client, &client_buffer, host.room.as_ref().unwrap().mac(), &network, b"pw", 1);
+        settle(&mut [&mut host, &mut client]);
+
+        assert_eq!(request(&mut client, &client_buffer, &[0x0012_0100, 1, 0x5F4, 1, BROADCAST_NODE as u32]), 0);
+        let bind_event = client.services.uds.binds[0].event;
+
+        // Send two packets from host before client pulls either.
+        host.memory.write_bytes(0x0800_0800, b"first!");
+        assert_eq!(request(&mut host, &host_buffer, &[0x0017_0182, 0, BROADCAST_NODE as u32, 1, 2, 6, 0, Descriptor::static_buffer(6, 0), 0x0800_0800]), 0);
+        host.memory.write_bytes(0x0800_0800, b"second_pkt");
+        assert_eq!(request(&mut host, &host_buffer, &[0x0017_0182, 0, BROADCAST_NODE as u32, 1, 3, 10, 0, Descriptor::static_buffer(10, 0), 0x0800_0800]), 0);
+        settle(&mut [&mut host, &mut client]);
+
+        // Simulate WaitSynchronization consuming the OneShot signal.
+        if let Some(KObject::Event(ev)) = client.kernel.objects.get_mut(bind_event) {
+            assert!(ev.signaled);
+            ev.signaled = false;
+        }
+
+        // Pull first packet -> event MUST be re-signaled because packet #2 is still queued!
+        assert_eq!(request(&mut client, &client_buffer, &[0x0014_00C0, 1, 0x172, 0x5C8]), 0);
+        assert_eq!(client_buffer.get(&mut client.memory, 2), 6);
+        let signaled = matches!(client.kernel.objects.get(bind_event), Some(KObject::Event(ev)) if ev.signaled);
+        assert!(signaled, "bind.event must be re-signaled while queue is non-empty");
+
+        // Trying to pull 10-byte packet with buffer_words=2 (room=8) must return TOO_LARGE without popping.
+        assert_eq!(
+            request(&mut client, &client_buffer, &[0x0014_00C0, 1, 2, 0x5C8]),
+            result(TOO_LARGE, Summary::WrongArgument, Level::Usage)
+        );
+        assert_eq!(client.services.uds.binds[0].queue.len(), 1);
+
+        // Consume signal and pull second packet -> queue empty so event stays unsignaled.
+        if let Some(KObject::Event(ev)) = client.kernel.objects.get_mut(bind_event) {
+            ev.signaled = false;
+        }
+        assert_eq!(request(&mut client, &client_buffer, &[0x0014_00C0, 1, 0x172, 0x5C8]), 0);
+        assert_eq!(client_buffer.get(&mut client.memory, 2), 10);
+        let signaled = matches!(client.kernel.objects.get(bind_event), Some(KObject::Event(ev)) if ev.signaled);
+        assert!(!signaled, "bind.event should not re-signal when queue drains");
+
+        // Sentinel in static buffer must NOT be zeroed by an empty PullPacket (MEDIUM-7).
+        client.memory.write_bytes(0x0800_3000, &[0x5A; 16]);
+        assert_eq!(request(&mut client, &client_buffer, &[0x0014_00C0, 1, 0x172, 0x5C8]), 0);
+        assert_eq!(client_buffer.get(&mut client.memory, 2), 0);
+        let mut after = [0u8; 16];
+        client.memory.read_bytes(0x0800_3000, &mut after);
+        assert_eq!(after, [0x5A; 16]);
+    }
+
+    /// BLOCKER-5: ghost peer pruning on drop & disconnect_room cleanly fire LOST.
+    #[test]
+    fn ghost_peer_pruning_and_disconnect_room_fire_lost() {
+        let (first, second) = Link::pair();
+        let (mut host, host_buffer) = console(first);
+        let (mut client, client_buffer) = console(second);
+        initialize(&mut host, &host_buffer, 'H');
+        initialize(&mut client, &client_buffer, 'C');
+
+        let network = make_network(0xABCD, 1, 0x1020_3040, 11);
+        assert_eq!(host_network(&mut host, &host_buffer, &network, b"pw"), 0);
+        connect_client(&mut client, &client_buffer, host.room.as_ref().unwrap().mac(), &network, b"pw", 1);
+        settle(&mut [&mut host, &mut client]);
+        assert_eq!(host.services.uds.status.total, 2);
+
+        // Simulate abrupt room drop on client (no Wireless::Leave sent).
+        client.room = None;
+        settle(&mut [&mut host, &mut client]);
+
+        // Host must prune the ghost peer via member_macs(), and client must transition to NOT_CONNECTED/LOST.
+        assert_eq!(host.services.uds.status.total, 1);
+        assert_eq!(client.services.uds.status.status, NOT_CONNECTED);
+        assert_eq!(client.services.uds.status.reason, LOST);
+
+        // Now test disconnect_room on an active host.
+        let (first2, second2) = Link::pair();
+        let (mut host2, host_buffer2) = console(first2);
+        let (mut client2, client_buffer2) = console(second2);
+        initialize(&mut host2, &host_buffer2, 'H');
+        initialize(&mut client2, &client_buffer2, 'C');
+        assert_eq!(host_network(&mut host2, &host_buffer2, &network, b"pw"), 0);
+        connect_client(&mut client2, &client_buffer2, host2.room.as_ref().unwrap().mac(), &network, b"pw", 1);
+        settle(&mut [&mut host2, &mut client2]);
+        assert_eq!(client2.services.uds.status.status, CLIENT);
+
+        disconnect_room(&mut host2);
+        assert_eq!(host2.services.uds.status.status, NOT_CONNECTED);
+        assert_eq!(host2.services.uds.status.reason, LOST);
+        settle(&mut [&mut host2, &mut client2]);
+        assert_eq!(client2.services.uds.status.status, NOT_CONNECTED);
+        assert_eq!(client2.services.uds.status.reason, LOST);
+    }
+
+    /// BLOCKER-6: CreateNetwork2 assigns non-zero network_id when guest passes 0,
+    /// and rejects hosting while already connected.
+    #[test]
+    fn create_network_assigns_nonzero_id_and_rejects_duplicate_host() {
+        let (first, _second) = Link::pair();
+        let (mut host, host_buffer) = console(first);
+        initialize(&mut host, &host_buffer, 'H');
+
+        let network = make_network(0xABCD, 1, 0, 11);
+        assert_eq!(host_network(&mut host, &host_buffer, &network, b"pw"), 0);
+        assert_ne!(host.services.uds.network_id(), 0);
+
+        // Second CreateNetwork2 while already HOST must fail with WRONG_STATUS.
+        assert_eq!(
+            host_network(&mut host, &host_buffer, &network, b"pw"),
+            result(WRONG_STATUS, Summary::InvalidState, Level::Status)
+        );
+    }
+
+    /// HIGH-3: SetApplicationData is host-only and propagates to connected clients.
+    #[test]
+    fn set_application_data_host_only_and_propagates_to_client() {
+        let (first, second) = Link::pair();
+        let (mut host, host_buffer) = console(first);
+        let (mut client, client_buffer) = console(second);
+        initialize(&mut host, &host_buffer, 'H');
+        initialize(&mut client, &client_buffer, 'C');
+
+        let network = make_network(0xABCD, 1, 0x3344_5566, 11);
+        assert_eq!(host_network(&mut host, &host_buffer, &network, b"pw"), 0);
+        connect_client(&mut client, &client_buffer, host.room.as_ref().unwrap().mac(), &network, b"pw", 1);
+        settle(&mut [&mut host, &mut client]);
+
+        // Client calling SetApplicationData must fail with WRONG_STATUS.
+        client.memory.write_bytes(0x0800_0900, b"nope");
+        assert_eq!(
+            request(&mut client, &client_buffer, &[0x0010_0042, 4, Descriptor::static_buffer(4, 0), 0x0800_0900]),
+            result(WRONG_STATUS, Summary::InvalidState, Level::Status)
+        );
+
+        // Host updates application data -> client receives it via fresh beacon.
+        host.memory.write_bytes(0x0800_0900, b"lobby-ready-v2");
+        assert_eq!(
+            request(&mut host, &host_buffer, &[0x0010_0042, 14, Descriptor::static_buffer(14, 0), 0x0800_0900]),
+            0
+        );
+        settle(&mut [&mut host, &mut client]);
+
+        // Client reads back updated appdata via GetApplicationData.
+        assert_eq!(request(&mut client, &client_buffer, &[0x0011_0040, 4]), result(TOO_LARGE, Summary::WrongArgument, Level::Usage));
+        assert_eq!(request(&mut client, &client_buffer, &[0x0011_0040, 0xC8]), 0);
+        assert_eq!(client_buffer.get(&mut client.memory, 2), 14);
+        let mut got = [0u8; 14];
+        client.memory.read_bytes(0x0800_3000, &mut got);
+        assert_eq!(&got, b"lobby-ready-v2");
+    }
+
+    /// HIGH-5: spoofed source node_id in Wireless::Data is rejected.
+    #[test]
+    fn spoofed_source_node_id_in_data_is_rejected() {
+        let (first, second) = Link::pair();
+        let (mut host, host_buffer) = console(first);
+        let (mut client, client_buffer) = console(second);
+        initialize(&mut host, &host_buffer, 'H');
+        initialize(&mut client, &client_buffer, 'C');
+
+        let network = make_network(0xABCD, 1, 0x7788_99AA, 11);
+        assert_eq!(host_network(&mut host, &host_buffer, &network, b"pw"), 0);
+        connect_client(&mut client, &client_buffer, host.room.as_ref().unwrap().mac(), &network, b"pw", 1);
+        settle(&mut [&mut host, &mut client]);
+
+        assert_eq!(request(&mut host, &host_buffer, &[0x0012_0100, 1, 0x5F4, 1, BROADCAST_NODE as u32]), 0);
+
+        // Client (node 2) sends a forged packet claiming `from: 1` (host) or `from: 3`.
+        let forged = Wireless::Data {
+            network_id: 0x7788_99AA,
+            channel: 1,
+            from: 3,
+            to: HOST_NODE,
+            payload: b"spoofed".to_vec(),
+        };
+        send(&client, host.room.as_ref().unwrap().mac(), &forged);
+        settle(&mut [&mut host, &mut client]);
+
+        assert!(host.services.uds.binds[0].queue.is_empty(), "spoofed node_id must be dropped");
+    }
+
+    /// HIGH-1 + HIGH-2: wlan_comm_id filters unrelated titles while allowing KIU USA <-> EUR,
+    /// and beacons expire after 3 seconds.
+    #[test]
+    fn wlan_comm_id_filtering_kiu_cross_region_and_expiry() {
+        let (first, second) = Link::pair();
+        let (mut host, host_buffer) = console(first);
+        let (mut client, client_buffer) = console(second);
+        initialize(&mut host, &host_buffer, 'H');
+        initialize(&mut client, &client_buffer, 'C');
+
+        // Host creates a KIU USA network on channel 6.
+        let usa_net = make_network(KIU_COMM_ID_USA, 3, 0x1234_5678, 6);
+        assert_eq!(host_network(&mut host, &host_buffer, &usa_net, b"pw"), 0);
+        settle(&mut [&mut host, &mut client]);
+
+        // Unrelated title comm_id must NOT match (beacon remains queued!).
+        assert_eq!(run_scan(&mut client, &client_buffer, 0x1000, 0, BROADCAST, 0x0009_9999, 3), 0);
+        let mut out = vec![0u8; 0x20];
+        client.memory.read_bytes(0x0800_1000, &mut out);
+        assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 0);
+        assert_eq!(client.services.uds.beacons.len(), 1);
+
+        // Wrong channel mask (channel 1 only, bit 0) must NOT match channel 6.
+        assert_eq!(run_scan(&mut client, &client_buffer, 0x1000, 1 << 0, BROADCAST, KIU_COMM_ID_EUR, 3), 0);
+        client.memory.read_bytes(0x0800_1000, &mut out);
+        assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 0);
+
+        // KIU EUR comm_id + channel 6 bit (1 << 5) MUST match KIU USA!
+        assert_eq!(run_scan(&mut client, &client_buffer, 0x1000, 1 << 5, BROADCAST, KIU_COMM_ID_EUR, 3), 0);
+        client.memory.read_bytes(0x0800_1000, &mut out);
+        assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 1);
+
+        // Fresh beacon expires after BEACON_EXPIRY_NANOS (3s).
+        let now = client.cpu.cycles;
+        client.services.uds.beacons.push_back(Beacon {
+            mac: host.room.as_ref().unwrap().mac(),
+            channel: 6,
+            frame: beacon(&host.services.uds.network, &host.services.uds.peers),
+            received_at: now,
+        });
+        client.cpu.cycles = now + nanos_to_ticks(BEACON_EXPIRY_NANOS) + 1;
+        tick(&mut client);
+        assert!(client.services.uds.beacons.is_empty(), "stale beacon must expire after 3s");
+    }
+
+    /// MEDIUM-1 + MEDIUM-3 + HIGH-8: Unbind replies with 4 output words,
+    /// bind event refcounts do not leak, and network attributes refuse joins.
+    #[test]
+    fn unbind_four_word_reply_refcount_cleanup_and_network_attributes() {
+        let (first, second) = Link::pair();
+        let (mut host, host_buffer) = console(first);
+        let (mut client, client_buffer) = console(second);
+        initialize(&mut host, &host_buffer, 'H');
+        initialize(&mut client, &client_buffer, 'C');
+
+        // Bind, overwrite same id, then Unbind -> verify 4-word reply Header(0x0013, 5, 0)
+        // and verify kernel event objects are released cleanly.
+        assert_eq!(request(&mut host, &host_buffer, &[0x0012_0100, 1, 0x5F4, 1, BROADCAST_NODE as u32]), 0);
+        let first_handle = host_buffer.get(&mut host.memory, 3);
+        let first_event = host.services.uds.binds[0].event;
+        assert_eq!(host.kernel.objects.refcount(first_event), 2);
+
+        // Replacing bind id 1 releases the service's ref on the first event.
+        assert_eq!(request(&mut host, &host_buffer, &[0x0012_0100, 1, 0x5F4, 2, BROADCAST_NODE as u32]), 0);
+        assert_eq!(host.kernel.objects.refcount(first_event), 1);
+        host.kernel.handles.close(&mut host.kernel.objects, first_handle);
+        assert_eq!(host.kernel.objects.refcount(first_event), 0);
+
+        let second_handle = host_buffer.get(&mut host.memory, 3);
+        let second_event = host.services.uds.binds[0].event;
+        assert_eq!(request(&mut host, &host_buffer, &[0x0013_0040, 1]), 0);
+        assert_eq!(host_buffer.get(&mut host.memory, 0), Header::new(0x0013, 5, 0).0);
+        assert_eq!(host.kernel.objects.refcount(second_event), 1);
+        host.kernel.handles.close(&mut host.kernel.objects, second_handle);
+        assert_eq!(host.kernel.objects.refcount(second_event), 0);
+
+        // Host network with DisableConnectClients attribute set via UpdateNetworkAttribute.
+        let network = make_network(0xABCD, 1, 0xAABB_CCDD, 11);
+        assert_eq!(host_network(&mut host, &host_buffer, &network, b"pw"), 0);
+        assert_eq!(request(&mut host, &host_buffer, &[0x0007_0080, ATTR_DISABLE_CONNECT_CLIENTS as u32, 1]), 0);
+
+        // Client join must be refused.
+        connect_client(&mut client, &client_buffer, host.room.as_ref().unwrap().mac(), &network, b"pw", 1);
+        settle(&mut [&mut host, &mut client]);
+        assert_eq!(client.services.uds.status.status, NOT_CONNECTED);
+        assert_eq!(
+            client_buffer.get(&mut client.memory, 1),
+            result(NOT_AUTHORIZED, Summary::Canceled, Level::Status)
+        );
+    }
+
+    /// MEDIUM-4 + MEDIUM-5 + LOW-2: spectators receive Leave on DestroyNetwork,
+    /// save-state load cleans up stale sessions, and invalid SendTo channel/flags fail.
+    #[test]
+    fn spectators_receive_leave_savestate_cleans_up_and_send_to_validates() {
+        let (first, second) = Link::pair();
+        let (mut host, host_buffer) = console(first);
+        let (mut spectator, spec_buffer) = console(second);
+        initialize(&mut host, &host_buffer, 'H');
+        initialize(&mut spectator, &spec_buffer, 'S');
+
+        let network = make_network(0xABCD, 1, 0xCAFE_1234, 11);
+        assert_eq!(host_network(&mut host, &host_buffer, &network, b"pw"), 0);
+        // Connect as spectator (type == 2).
+        connect_client(&mut spectator, &spec_buffer, host.room.as_ref().unwrap().mac(), &network, b"pw", 2);
+        settle(&mut [&mut host, &mut spectator]);
+        assert_eq!(spectator.services.uds.status.status, SPECTATOR);
+        assert_eq!(host.services.uds.spectators.len(), 1);
+
+        // Invalid SendTo channel == 0 and conflicting flags (0x06) must be rejected.
+        assert_eq!(
+            request(&mut host, &host_buffer, &[0x0017_0182, 0, BROADCAST_NODE as u32, 0, 1, 4, 0, Descriptor::static_buffer(4, 0), 0x0800_0800]),
+            result(NOT_AUTHORIZED, Summary::WrongArgument, Level::Usage)
+        );
+        assert_eq!(
+            request(&mut host, &host_buffer, &[0x0017_0182, 0, BROADCAST_NODE as u32, 1, 1, 4, 0x06, Descriptor::static_buffer(4, 0), 0x0800_0800]),
+            result(NOT_AUTHORIZED, Summary::WrongArgument, Level::Usage)
+        );
+
+        // Save state while spectator is connected, then destroy host network so spectator receives Leave.
+        let saved = spectator.save_state().unwrap();
+        assert_eq!(request(&mut host, &host_buffer, &[0x0008_0000]), 0);
+        settle(&mut [&mut host, &mut spectator]);
+        assert_eq!(spectator.services.uds.status.status, NOT_CONNECTED);
+        assert_eq!(spectator.services.uds.status.reason, LOST);
+
+        // Loading the savestate must NOT resurrect a stale SPECTATOR session.
+        spectator.load_state(&saved).unwrap();
+        assert_eq!(spectator.services.uds.status.status, NOT_CONNECTED);
+        assert_eq!(spectator.services.uds.status.reason, LOST);
+    }
+
+    /// HIGH #4 + HIGH #5: uninitialized `0x000F`/`0x001E` return `WRONG_STATUS`
+    /// without parking the calling thread, and `0x000F` is rejected while HOST or joining.
+    #[test]
+    fn uninitialized_and_conflicting_states_return_wrong_status() {
+        let (first, second) = Link::pair();
+        let (mut host, host_buffer) = console(first);
+        let (mut client, client_buffer) = console(second);
+
+        // Before Initialize, 0x000F and 0x001E must fail immediately with WRONG_STATUS
+        // and leave the calling thread runnable (never parked in WaitSync).
+        assert_eq!(
+            run_scan(&mut client, &client_buffer, 0x1000, 0, BROADCAST, 0, 0),
+            result(WRONG_STATUS, Summary::InvalidState, Level::Status)
+        );
+        assert!(client.services.uds.scanning.is_none());
+        assert_ne!(client.kernel.current().unwrap().status, ThreadStatus::WaitSync);
+
+        let network = make_network(0xABCD, 1, 0x9988_7766, 11);
+        connect_client(&mut client, &client_buffer, host.room.as_ref().unwrap().mac(), &network, b"pw", 1);
+        assert_eq!(
+            client_buffer.get(&mut client.memory, 1),
+            result(WRONG_STATUS, Summary::InvalidState, Level::Status)
+        );
+        assert!(client.services.uds.joining.is_none());
+        assert_ne!(client.kernel.current().unwrap().status, ThreadStatus::WaitSync);
+
+        // Once initialized: HOST rejects 0x000F, and CONNECTING/joining rejects 0x000F.
+        initialize(&mut host, &host_buffer, 'H');
+        initialize(&mut client, &client_buffer, 'C');
+        assert_eq!(host_network(&mut host, &host_buffer, &network, b"pw"), 0);
+        assert_eq!(
+            run_scan(&mut host, &host_buffer, 0x1000, 0, BROADCAST, 0, 0),
+            result(WRONG_STATUS, Summary::InvalidState, Level::Status)
+        );
+
+        // Start a ConnectNetwork2 (not yet answered) -> 0x000F rejected with WRONG_STATUS.
+        connect_client(&mut client, &client_buffer, host.room.as_ref().unwrap().mac(), &network, b"pw", 1);
+        assert!(client.services.uds.joining.is_some());
+        assert_eq!(
+            run_scan(&mut client, &client_buffer, 0x1000, 0, BROADCAST, 0, 0),
+            result(WRONG_STATUS, Summary::InvalidState, Level::Status)
+        );
+    }
+
+    /// MEDIUM #6: `0x000F` `input_event` cancels an active scan early (and finishes
+    /// immediately if already signaled), consuming OneShot signal and releasing refs.
+    #[test]
+    fn scan_input_event_cancels_early_and_releases_refcount() {
+        let (first, second) = Link::pair();
+        let (_unused, _) = console(first);
+        let (mut client, client_buffer) = console(second);
+        initialize(&mut client, &client_buffer, 'C');
+
+        let (cancel_obj, cancel_handle) = client.kernel.create_event(ResetType::OneShot, "scan cancel");
+        assert_eq!(client.kernel.objects.refcount(cancel_obj), 1);
+
+        let build_scan = |handle: u32| {
+            let mut scan = vec![0x000F_0404, 0x1000];
+            scan.extend([0u32; 13]);
+            scan[4] = 0xFFFF_FFFF;
+            scan[5] = 0xFFFF;
+            scan.extend([0, 0, Descriptor::handles(1), handle, (0x1000 << 4) | 12, 0x0800_1000]);
+            scan
+        };
+
+        // Case 1: signaled mid-scan before SCAN_NANOS elapses.
+        request(&mut client, &client_buffer, &build_scan(cancel_handle));
+        assert!(client.services.uds.scanning.is_some());
+        assert_eq!(client.kernel.objects.refcount(cancel_obj), 2);
+
+        // Signal cancel_event without advancing cycles to `until`.
+        client.kernel.signal_event(cancel_obj);
+        tick(&mut client);
+        assert!(client.services.uds.scanning.is_none(), "scan must finish early on input_event");
+        assert_eq!(client_buffer.get(&mut client.memory, 1), 0);
+        assert_eq!(client.kernel.objects.refcount(cancel_obj), 1, "cancel_event ref must be released");
+        let still_signaled = matches!(client.kernel.objects.get(cancel_obj), Some(KObject::Event(ev)) if ev.signaled);
+        assert!(!still_signaled, "OneShot cancel_event must be consumed");
+
+        // Case 2: already signaled before calling 0x000F -> completes synchronously without waiting.
+        client.kernel.signal_event(cancel_obj);
+        assert_eq!(request(&mut client, &client_buffer, &build_scan(cancel_handle)), 0);
+        assert!(client.services.uds.scanning.is_none());
+        assert_eq!(client.kernel.objects.refcount(cancel_obj), 1);
+        let still_signaled = matches!(client.kernel.objects.get(cancel_obj), Some(KObject::Event(ev)) if ev.signaled);
+        assert!(!still_signaled);
+    }
+
+    /// MEDIUM #7 + LOW #11: `load_state` sends `Wireless::Leave` to live peers before
+    /// overwriting state, drains stale room inbox packets, and beacon appdata refresh
+    /// ignores beacons whose `network_id` does not match the connected network.
+    #[test]
+    fn load_state_sends_leave_drains_inbox_and_beacon_checks_network_id() {
+        let (first, second) = Link::pair();
+        let (mut host, host_buffer) = console(first);
+        let (mut client, client_buffer) = console(second);
+        initialize(&mut host, &host_buffer, 'H');
+        initialize(&mut client, &client_buffer, 'C');
+
+        // Save client's clean disconnected state before joining.
+        let clean_state = client.save_state().unwrap();
+
+        let network = make_network(0xABCD, 1, 0x1357_2468, 11);
+        assert_eq!(host_network(&mut host, &host_buffer, &network, b"pw"), 0);
+        connect_client(&mut client, &client_buffer, host.room.as_ref().unwrap().mac(), &network, b"pw", 1);
+        settle(&mut [&mut host, &mut client]);
+        assert_eq!(host.services.uds.status.total, 2);
+
+        // Set real appdata on host -> client receives it.
+        host.memory.write_bytes(0x0800_0900, b"good-data");
+        assert_eq!(
+            request(&mut host, &host_buffer, &[0x0010_0042, 9, Descriptor::static_buffer(9, 0), 0x0800_0900]),
+            0
+        );
+        settle(&mut [&mut host, &mut client]);
+
+        // Inject a beacon from the host MAC with a DIFFERENT network_id -> must NOT overwrite appdata.
+        let mut bogus_net = make_network(0xABCD, 1, 0xDEAD_BEEF, 11);
+        bogus_net[0x3F] = 5;
+        bogus_net[0x40..0x45].copy_from_slice(b"bogus");
+        let bogus_beacon = Wireless::Beacon {
+            channel: 11,
+            frame: beacon(&bogus_net, &host.services.uds.peers),
+        };
+        send(&host, client.room.as_ref().unwrap().mac(), &bogus_beacon);
+        settle(&mut [&mut host, &mut client]);
+        assert_eq!(request(&mut client, &client_buffer, &[0x0011_0040, 0xC8]), 0);
+        assert_eq!(client_buffer.get(&mut client.memory, 2), 9);
+        let mut got = [0u8; 9];
+        client.memory.read_bytes(0x0800_3000, &mut got);
+        assert_eq!(&got, b"good-data");
+
+        // Queue a stale packet to client's room inbox right before client loads `clean_state`.
+        send(&host, client.room.as_ref().unwrap().mac(), &Wireless::Peers(vec![]));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Load the saved state while client is actively connected -> host MUST receive Leave,
+        // and client's stale room inbox MUST be drained.
+        client.load_state(&clean_state).unwrap();
+        assert!(client.room.as_ref().unwrap().receive().is_empty(), "stale inbox must be drained on load_state");
+        settle(&mut [&mut host, &mut client]);
+        assert_eq!(host.services.uds.status.total, 1, "host must receive Wireless::Leave from pre-load disconnect");
+    }
+
+    /// HIGH #2: Dropping a `System` while connected to a room calls
+    /// `uds::disconnect_room` so peers receive `Wireless::Leave` immediately.
+    #[test]
+    fn dropping_system_sends_leave_to_peers() {
+        let (first, second) = Link::pair();
+        let (mut host, host_buffer) = console(first);
+        let (mut client, client_buffer) = console(second);
+        initialize(&mut host, &host_buffer, 'H');
+        initialize(&mut client, &client_buffer, 'C');
+
+        let network = make_network(0xCAFE, 1, 0x2468_1357, 11);
+        assert_eq!(host_network(&mut host, &host_buffer, &network, b"pw"), 0);
+        connect_client(&mut client, &client_buffer, host.room.as_ref().unwrap().mac(), &network, b"pw", 1);
+        settle(&mut [&mut host, &mut client]);
+        assert_eq!(host.services.uds.status.total, 2);
+
+        // Drop client while keeping its Link's room alive (only client System drops).
+        drop(client);
+        settle(&mut [&mut host]);
+        assert_eq!(host.services.uds.status.total, 1, "host must drop client after System::drop sends Leave");
+
+        // Now test host drop notifying a connected client.
+        let (third, fourth) = Link::pair();
+        let (mut host2, host2_buffer) = console(third);
+        let (mut client2, client2_buffer) = console(fourth);
+        initialize(&mut host2, &host2_buffer, 'H');
+        initialize(&mut client2, &client2_buffer, 'C');
+        assert_eq!(host_network(&mut host2, &host2_buffer, &network, b"pw"), 0);
+        connect_client(&mut client2, &client2_buffer, host2.room.as_ref().unwrap().mac(), &network, b"pw", 1);
+        settle(&mut [&mut host2, &mut client2]);
+        assert_eq!(client2.services.uds.status.status, CLIENT);
+
+        drop(host2);
+        settle(&mut [&mut client2]);
+        assert_eq!(client2.services.uds.status.status, NOT_CONNECTED, "client must disconnect after host System::drop sends Leave");
+    }
+
+    /// LOW #3: `SharedPage[0x60..0x66]` MAC syncs to the active room MAC on
+    /// `sync_shared_page_mac` / online `tick`, and restores to `cfg::console_mac`
+    /// on `disconnect_room`, `end_after_load`, and offline `tick`.
+    #[test]
+    fn shared_page_mac_syncs_and_restores_console_mac() {
+        let (first, _second) = Link::pair();
+        let room_mac = first.mac();
+        let (mut system, _buffer) = console(first);
+        system.config.console_id = 0x5A4B_0000_0000_0042;
+        let console_mac = crate::services::cfg::console_mac(system.config.console_id);
+        assert_ne!(room_mac, console_mac);
+
+        let read_mac = |sys: &mut System| -> [u8; 6] {
+            sys.memory.phys.shared_page_mut()[0x60..0x66].try_into().unwrap()
+        };
+
+        // Immediate sync via sync_shared_page_mac (called by link_room).
+        sync_shared_page_mac(&mut system);
+        assert_eq!(read_mac(&mut system), room_mac);
+
+        // disconnect_room restores console_mac even while `system.room` is still attached.
+        disconnect_room(&mut system);
+        assert_eq!(read_mac(&mut system), console_mac);
+
+        // Online tick re-applies room_mac.
+        tick(&mut system);
+        assert_eq!(read_mac(&mut system), room_mac);
+
+        // Offline tick restores console_mac once room is detached.
+        system.room = None;
+        tick(&mut system);
+        assert_eq!(read_mac(&mut system), console_mac);
+
+        // end_after_load restores console_mac when offline (e.g. stale room MAC from save state).
+        crate::memory::config::set_mac_address(system.memory.phys.shared_page_mut(), room_mac);
+        assert_eq!(read_mac(&mut system), room_mac);
+        end_after_load(&mut system);
+        assert_eq!(read_mac(&mut system), console_mac);
     }
 }

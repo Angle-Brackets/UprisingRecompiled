@@ -529,9 +529,10 @@ impl System {
                 return StepOutcome::Ran;
             }
             let mut limit = deadline.unwrap_or(self.cpu.cycles + CYCLES_PER_FRAME);
-            // an audio thread waits on the DSP's interrupt, which only fires
-            // at an audio frame boundary, skipping past one would lose it.
-            if self.services.dsp.running {
+            // an audio thread waits on the DSP's interrupt, and UDS ticks on
+            // the audio-frame cadence to service beacons, scans, joins, and
+            // room packets even when DSP is idle.
+            if self.services.dsp.running || self.services.uds.is_initialized() {
                 limit = limit.min(self.next_audio_frame);
             }
             let before = self.cpu.cycles;
@@ -1672,6 +1673,7 @@ impl Drop for System {
     fn drop(&mut self) {
         // the GPU's thread works on memory, which goes first
         self.gpu.wait_idle();
+        services::uds::disconnect_room(self);
         if let Some(hints) = &mut self.hints {
             hints.save();
         }

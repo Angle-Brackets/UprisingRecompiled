@@ -403,6 +403,7 @@ fn init_app(
         camera: None,
         room_server: None,
         room: None,
+        room_connecting: None,
         dlp_guest: None,
         presence: discord::Presence::new(),
         dlp_own: None,
@@ -1180,6 +1181,8 @@ struct App {
     /// the room this program holds open, and the one it is in.
     room_server: Option<zakuro_core::room::Server>,
     room: Option<zakuro_core::room::Connection>,
+    /// pending background room join so connecting never stalls the UI/audio loop.
+    room_connecting: Option<std::sync::mpsc::Receiver<Result<zakuro_core::room::Connection, String>>>,
     /// Download Play as a guest, while in a room with no game running.
     dlp_guest: Option<zakuro_core::download_play::Guest>,
     /// what the game is doing, on the player's Discord profile.
@@ -5262,6 +5265,7 @@ impl App {
             }
         }
         self.sync_touch_overlay();
+        self.poll_room_connect();
         // a room that went away takes the game's local wireless with it
         if self.room.as_ref().is_some_and(|room| !room.open()) {
             self.leave_room();
@@ -5927,6 +5931,7 @@ impl App {
     fn link_room(&mut self) {
         let Some(game) = &mut self.game else { return };
         game.system.room = self.room.as_ref().map(|room| room.link());
+        zakuro_core::services::uds::sync_shared_page_mac(&mut game.system);
         if let Some(room) = &self.room {
             room.playing(&game.name);
         }
@@ -5934,6 +5939,7 @@ impl App {
 
     /// opens a room on the port chosen, and joins it.
     fn host_room(&mut self) {
+        self.leave_room();
         let name = match self.settings.room_name.trim() {
             "" => format!("{}'s room", self.nickname()),
             name => name.to_owned(),
@@ -5943,10 +5949,7 @@ impl App {
             Ok(server) => {
                 let address = format!("127.0.0.1:{}", server.port());
                 self.room_server = Some(server);
-                self.join_room(&address);
-                if self.room.is_none() {
-                    self.room_server = None;
-                }
+                self.connect_room(&address);
             }
             Err(error) => self.menus.message = Some(format!("The room could not be opened on port {}, {error}", self.settings.room_port)),
         }
@@ -5954,24 +5957,65 @@ impl App {
 
     /// joins the room at address.
     fn join_room(&mut self, address: &str) {
+        self.leave_room();
+        self.connect_room(address);
+    }
+
+    /// connects to the room at address on a background thread without tearing
+    /// down an active `room_server`, so rendering and audio never stall.
+    fn connect_room(&mut self, address: &str) {
+        let address = address.trim().to_owned();
+        let nickname = self.nickname();
         let password = self.menus.room_password.clone();
-        match zakuro_core::room::Connection::join(address.trim(), &self.nickname(), &password) {
-            Ok(room) => {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.room_connecting = Some(rx);
+        if std::thread::Builder::new()
+            .name("room connect".into())
+            .spawn(move || {
+                let result = zakuro_core::room::Connection::join(&address, &nickname, &password);
+                let _ = tx.send(result);
+            })
+            .is_err()
+        {
+            self.room_connecting = None;
+            self.room_server = None;
+            self.menus.message = Some("Could not start connecting to the room.".into());
+        }
+    }
+
+    /// polls a pending background `Connection::join` without blocking the UI thread.
+    fn poll_room_connect(&mut self) {
+        let Some(rx) = &self.room_connecting else { return };
+        match rx.try_recv() {
+            Ok(Ok(room)) => {
+                self.room_connecting = None;
                 self.room = Some(room);
                 self.link_room();
             }
-            Err(error) => self.menus.message = Some(format!("Could not join the room, {error}.")),
+            Ok(Err(error)) => {
+                self.room_connecting = None;
+                self.room_server = None;
+                self.menus.message = Some(format!("Could not join the room, {error}."));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.room_connecting = None;
+                self.room_server = None;
+                self.menus.message = Some("Could not join the room, connection ended unexpectedly.".into());
+            }
         }
     }
 
     /// leaves the room, and closes it when it is this program's.
     fn leave_room(&mut self) {
+        if let Some(game) = &mut self.game {
+            zakuro_core::services::uds::disconnect_room(&mut game.system);
+            game.system.room = None;
+        }
+        self.room_connecting = None;
         self.dlp_guest = None;
         self.room = None;
         self.room_server = None;
-        if let Some(game) = &mut self.game {
-            game.system.room = None;
-        }
     }
 
     /// Download Play as a guest: hears the offers in the room while no game
@@ -6119,6 +6163,7 @@ impl App {
         let game = self.game.as_ref().map(|game| (game.name.clone(), display_fps, game.system.recompiled.is_some()));
         let fast = self.fast_forwarding;
         let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
+        let room_connecting = self.room_connecting.is_some();
         let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
             let members = connection.members();
             menus::RoomView {
@@ -6280,7 +6325,7 @@ impl App {
             actions.extend(menus.options(ui.ctx(), settings, Some(&pad_snapshot), hud_preview));
             actions.extend(menus.settings(ui.ctx(), settings));
             if menus.multiplayer_open {
-                actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));
+                actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref(), room_connecting));
             }
             if let Some(cheats) = &cheats {
                 actions.extend(menus.cheats(ui.ctx(), cheats));

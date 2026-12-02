@@ -27,8 +27,45 @@ pub fn region_for_product_code(product_code: &str) -> u8 {
     }
 }
 
-/// what GenHashConsoleUnique answers for every salt, this console's hash.
+/// base constant used for Mii selector and console-unique hash derivation.
 pub const CONSOLE_HASH: u64 = 0x0000_5255_3341_5A55;
+
+/// Derives a deterministic, non-zero 64-bit console-unique hash from `console_id`
+/// and the lower 20 bits of `salt` so distinct consoles never collide in local wireless.
+/// When `console_id == 0 && (salt & 0x000F_FFFF) == 0`, returns the legacy `CONSOLE_HASH`
+/// constant (used by default/test configs; legacy v0.3.4 `CFL_DB.dat` files on consoles
+/// with a generated `console_id` are migrated in place by `migrate_legacy_cfl_db_slot0`).
+pub fn hash_console_unique(console_id: u64, salt: u32) -> u64 {
+    let salt = salt & 0x000F_FFFF;
+    if console_id == 0 && salt == 0 {
+        return CONSOLE_HASH;
+    }
+    let mut x = console_id.wrapping_add(CONSOLE_HASH) ^ (salt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    if x == 0 { CONSOLE_HASH } else { x }
+}
+
+/// Derives a deterministic per-console 6-byte MAC address under Nintendo's OUI.
+/// Returns `MAC_ADDRESS` (`40:F4:07:00:00:01`) when `console_id == 0`.
+pub fn console_mac(console_id: u64) -> [u8; 6] {
+    if console_id == 0 {
+        return crate::memory::config::MAC_ADDRESS;
+    }
+    let mut nic = (hash_console_unique(console_id, 0x4D41) as u32) & 0x00FF_FFFF;
+    if nic <= 1 {
+        nic = 2;
+    }
+    [0x40, 0xF4, 0x07, (nic >> 16) as u8, (nic >> 8) as u8, nic as u8]
+}
+
+/// Derives a deterministic non-zero 48-bit local friend code unique per `console_id`.
+pub fn local_friend_code(console_id: u64) -> u64 {
+    (hash_console_unique(console_id, 0xF00D) & 0x0000_FFFF_FFFF_FFFF) | 1
+}
 
 pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bool {
     match header.command_id() {
@@ -49,7 +86,9 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         }
         // GenHashConsoleUnique(salt) -> a 64-bit hash.
         0x0003 => {
-            buffer.reply(&mut system.memory, 0x0003, &[CONSOLE_HASH as u32, (CONSOLE_HASH >> 32) as u32]);
+            let salt = buffer.get(&mut system.memory, 1);
+            let hash = hash_console_unique(system.config.console_id, salt);
+            buffer.reply(&mut system.memory, 0x0003, &[hash as u32, (hash >> 32) as u32]);
             true
         }
         // GetRegionCanadaUSA
@@ -166,5 +205,31 @@ mod tests {
         // the trailing padding the header holds, and a title that names none.
         assert_eq!(region_for_product_code("CTR-P-AG5P\0\0\0\0\0"), REGION_EUROPE);
         assert_eq!(region_for_product_code(""), REGION_USA);
+    }
+
+    #[test]
+    fn console_unique_hash_varies_by_console_id_and_salt() {
+        let a0 = hash_console_unique(0, 0);
+        assert_eq!(a0, CONSOLE_HASH, "console_id=0, salt=0 preserves legacy CONSOLE_HASH");
+        // Upper 12 bits of salt are masked off (20-bit salt on 3DS).
+        assert_eq!(hash_console_unique(0, 0xFFF0_0000), CONSOLE_HASH);
+        assert_eq!(hash_console_unique(42, 0x0001_2345), hash_console_unique(42, 0xABC1_2345));
+
+        let b0 = hash_console_unique(1, 0);
+        let c0 = hash_console_unique(2, 0);
+        let b1 = hash_console_unique(1, 1);
+        assert_ne!(b0, 0);
+        assert_ne!(a0, b0);
+        assert_ne!(b0, c0);
+        assert_ne!(b0, b1);
+
+        // Per-console MAC and local friend code are deterministic and unique.
+        assert_eq!(console_mac(0), crate::memory::config::MAC_ADDRESS);
+        assert_ne!(console_mac(1), console_mac(0));
+        assert_ne!(console_mac(1), console_mac(2));
+        assert_ne!(local_friend_code(0), 0);
+        assert_ne!(local_friend_code(1), 0);
+        assert_ne!(local_friend_code(0), local_friend_code(1));
+        assert_ne!(local_friend_code(1), local_friend_code(2));
     }
 }
