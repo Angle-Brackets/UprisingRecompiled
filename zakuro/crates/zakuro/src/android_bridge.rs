@@ -86,6 +86,7 @@ impl AndroidGamepadState {
         Some(HidGamepadState {
             vid: 0,
             pid: 0,
+            companion_pid: None,
             name: if self.device_name.is_empty() {
                 "Android Controller".to_owned()
             } else {

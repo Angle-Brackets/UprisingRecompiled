@@ -12,14 +12,17 @@ use crate::input::{
 use crate::settings::{ButtonLabels, CameraPanMode, PadButtons, SprintMode};
 
 /// On Windows, `gilrs` WGI `RawGameController` drops wired DualSense input and misreads
-/// Switch Pro / 8BitDo Switch-mode `0x30` full-mode stick packets. Native HID gamepad decoding
-/// in `gyro.rs` handles DualSense, DualShock 4, and Switch Pro / 8BitDo Switch mode directly
-/// while keeping Linux (`evdev`) and macOS untouched (overridable via `ZAKURO_HID_GAMEPAD=1/0`).
+/// Switch Pro / 8BitDo Switch-mode `0x30` full-mode stick packets. On macOS, `gilrs` uses
+/// `IOHIDManager` (which cannot parse Switch Pro / Joy-Con `0x30` Bluetooth full reports once
+/// gyro/full mode is enabled, drops Bluetooth pads missing `kIOHIDLocationIDKey`, and cannot
+/// merge Joy-Con L+R pairs). Native HID gamepad decoding in `gyro.rs` handles DualSense,
+/// DualShock 4, Switch Pro, and single/paired Joy-Cons directly on Windows and macOS while
+/// keeping Linux (`evdev`) untouched (overridable via `ZAKURO_HID_GAMEPAD=1/0`).
 fn default_use_hid_gamepad() -> bool {
     match std::env::var("ZAKURO_HID_GAMEPAD").ok().as_deref() {
         Some("1" | "true" | "yes") => true,
         Some("0" | "false" | "no") => false,
-        _ => cfg!(any(target_os = "windows", target_os = "android")),
+        _ => cfg!(any(target_os = "windows", target_os = "macos", target_os = "android")),
     }
 }
 
@@ -108,7 +111,9 @@ pub(crate) fn decode_xinput_gamepad(raw: RawXInputGamepad) -> XInputPadState {
 
 #[inline]
 fn is_split_nintendo_hid(h: &HidGamepadState) -> bool {
-    h.vid == 0x057E && matches!(h.pid, 0x2006 | 0x2007 | 0x0306 | 0x0330)
+    h.vid == 0x057E
+        && h.companion_pid.is_none()
+        && matches!(h.pid, 0x2006 | 0x2007 | 0x0306 | 0x0330)
 }
 
 #[inline]
@@ -244,7 +249,9 @@ fn matches_hid_shadow(
     hid: Option<&HidGamepadState>,
 ) -> bool {
     let Some(h) = hid else { return false };
-    if pad_vid == Some(h.vid) && pad_pid == Some(h.pid) {
+    if pad_vid == Some(h.vid)
+        && (pad_pid == Some(h.pid) || h.companion_pid.is_some_and(|cp| pad_pid == Some(cp)))
+    {
         return true;
     }
     let lower = pad_name.to_ascii_lowercase();
@@ -258,6 +265,9 @@ fn matches_hid_shadow(
     // garbled Switch Pro / DualSense WGI readings cannot overwrite or double-fire native HID.
     if matches!(pad_vid, None | Some(0)) {
         match (h.vid, h.pid) {
+            (0x057E, 0x2006 | 0x2007) if h.companion_pid.is_some() => {
+                lower.contains("joy-con") || lower.contains("joycon")
+            }
             (0x057E, 0x2006) => lower.contains("joy-con (l)") || lower.contains("joy-con left"),
             (0x057E, 0x2007) => lower.contains("joy-con (r)") || lower.contains("joy-con right"),
             (0x057E, 0x0306 | 0x0330) => {
@@ -1530,6 +1540,19 @@ mod tests {
         assert!(!matches_hid_shadow(None, None, "Joy-Con (L)", Some(&jc_r)));
         assert!(!matches_hid_shadow(None, None, "Steam Virtual Gamepad", Some(&jc_r)));
 
+        // Once Joy-Con (L) + (R) are paired natively, both halves and Steam Virtual are shadowed.
+        let jc_pair = HidGamepadState {
+            vid: 0x057E,
+            pid: 0x2007,
+            companion_pid: Some(0x2006),
+            name: "Nintendo Joy-Con (L+R)".into(),
+            ..Default::default()
+        };
+        assert!(matches_hid_shadow(Some(0x057E), Some(0x2007), "Joy-Con (R)", Some(&jc_pair)));
+        assert!(matches_hid_shadow(Some(0x057E), Some(0x2006), "Joy-Con (L)", Some(&jc_pair)));
+        assert!(matches_hid_shadow(None, None, "Joy-Con (L/R)", Some(&jc_pair)));
+        assert!(matches_hid_shadow(None, None, "Steam Virtual Gamepad", Some(&jc_pair)));
+
         let wii = HidGamepadState { vid: 0x057E, pid: 0x0330, name: "Nintendo Wii Remote".into(), ..Default::default() };
         assert!(matches_hid_shadow(None, None, "Nintendo Wii Remote", Some(&wii)));
         assert!(!matches_hid_shadow(None, None, "Nintendo Wii Remote Nunchuk", Some(&wii)));
@@ -1687,6 +1710,7 @@ mod tests {
         let mut state = HidGamepadState {
             vid: 0x054C,
             pid: 0x0CE6,
+            companion_pid: None,
             name: "DualSense Wireless Controller".to_owned(),
             buttons: btns,
             left_stick: (0.90, 0.20),
