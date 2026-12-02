@@ -2319,17 +2319,19 @@ fn adjust_fuse_top(registers: &[u32], mut shaded: Vec<Vertex>) -> Option<Vec<Ver
     }
 
     // 2. Scale only the glyph/star triangles belonging to Ranged / Melee / Value
-    //    (x >= 252, y <= 56) so up to 6 stars fit cleanly beside the weapon at
+    //    (x >= 249, y <= 60) so up to 6 stars fit cleanly beside the weapon at
     //    matching card font size, leaving Card A/B and banner text untouched.
+    //    (Capital 'V' in "Value:" has a slight negative left bearing that can
+    //    reach ~251px, and EU translations/descenders can dip slightly past 56px.)
     if dims == (256 << 16 | 256)
         && fmt == TextureFormat::A4
         && (registers[REG_PRIMITIVE_CONFIG] >> 8 & 3) == 0
     {
         for tri in shaded.chunks_exact_mut(3) {
             let pts = [to_top_xy(&tri[0]), to_top_xy(&tri[1]), to_top_xy(&tri[2])];
-            if pts.iter().all(|&[x, y]| x >= 252.0 && y <= 56.0) {
+            if pts.iter().all(|&[x, y]| x >= 249.0 && y <= 60.0) {
                 for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
-                    let nx = 255.5 + (sx - 255.5) * 0.62;
+                    let nx = 257.0 + (sx - 255.5) * 0.62;
                     let ny = 12.0 + (sy - 5.0) * 0.62;
                     set_top_xy(v, nx, ny);
                 }
