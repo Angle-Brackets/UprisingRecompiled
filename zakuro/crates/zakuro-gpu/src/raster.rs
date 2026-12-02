@@ -16785,7 +16785,9 @@ pub(crate) mod tests {
                 scale_16x9,
             );
             let itm_w = (ITEM_CARD_ISLAND.from[2] - ITEM_CARD_ISLAND.from[0]) * itm_s * scale_16x9;
-            let expected_itm_right = 400.0 - (400.0 - (269.0 + 278.0 * 0.44)) * scale_16x9;
+            let expected_itm_right = 400.0
+                - (400.0 - (ITEM_CARD_ISLAND.to[0] + (ITEM_CARD_ISLAND.from[2] - ITEM_CARD_ISLAND.from[0]) * ITEM_CARD_ISLAND.scale))
+                    * scale_16x9;
             assert!(((ix + itm_w) - expected_itm_right).abs() < 1e-2);
             assert!((iy - 100.0).abs() < 1e-3);
         }

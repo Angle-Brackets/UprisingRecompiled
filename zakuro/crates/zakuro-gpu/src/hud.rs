@@ -105,10 +105,11 @@ pub const BUFFS_ISLAND: HudIslandSpec = HudIslandSpec {
     scale: 0.50,
 };
 
-/// Land-battle item/weapon pickup toast card, docked cleanly below Buffs (`y=40..94`)
-/// and well clear of right-side character portraits (`y=162..240`).
+/// Battle item/weapon pickup toast card (`278x73` bottom px -> `~115x32` top px at 16:9,
+/// tightly framing KIU's slim frosted 9-slice pickup bar `[23..301, 118..191]` without
+/// empty vertical padding), docked below Buffs (`y=40..94`) and clear of portraits (`y=162..240`).
 pub const ITEM_CARD_ISLAND: HudIslandSpec = HudIslandSpec {
-    from: [23.0, 106.0, 301.0, 203.0],
+    from: [23.0, 118.0, 301.0, 191.0],
     to: DEFAULT_ITEM_CARD_POS,
     scale: 0.44,
 };

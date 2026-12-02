@@ -982,8 +982,8 @@ fn paint_hud_scene(
         let [x, y, w, h] = layout.item_card;
         if p.item_card_condensed {
             if let Some((id, sz)) = tex.item_card {
-                let aspect = if sz[0] > 0 { sz[1] as f32 / sz[0] as f32 } else { 0.35 };
-                let icon_uv = Rect::from_min_max(pos2(0.03, 0.04), pos2(aspect.clamp(0.24, 0.36), 0.96));
+                let aspect = if sz[0] > 0 { sz[1] as f32 / sz[0] as f32 } else { 0.25 };
+                let icon_uv = Rect::from_min_max(pos2(0.02, 0.04), pos2((aspect + 0.02).clamp(0.24, 0.34), 0.96));
                 let dst = fit_tex_in_rect(c.box_rect(x, y, w, h), [1, 1], 0.5, 0.5);
                 painter.image(id, dst, icon_uv, tint);
             } else {
@@ -993,7 +993,7 @@ fn paint_hud_scene(
             let dst = fit_tex_in_rect(c.box_rect(x, y, w, h), sz, 1.0, 0.5);
             if tex.is_rom_extracted {
                 // Authentic KIU translucent frosted light-grey rounded card (no dark pill or gold frame).
-                let rr = (dst.height() * 0.16).clamp(3.0, 10.0) as u8;
+                let rr = (dst.height() * 0.18).clamp(3.0, 8.0) as u8;
                 painter.rect_filled(dst, CornerRadius::same(rr), rgba_mul(228, 230, 234, 212, op));
                 painter.rect_stroke(
                     dst,
@@ -1004,8 +1004,8 @@ fn paint_hud_scene(
             }
             painter.image(id, dst, UV_FULL, tint);
             if tex.is_rom_extracted {
-                let label_pos = pos2(dst.left() + dst.width() * 0.35, dst.center().y);
-                let label_font = FontId::proportional((dst.height() * 0.34).clamp(6.0, 22.0));
+                let label_pos = pos2(dst.left() + dst.width() * 0.29, dst.center().y);
+                let label_font = FontId::proportional((dst.height() * 0.44).clamp(6.0, 20.0));
                 painter.text(
                     label_pos,
                     Align2::LEFT_CENTER,
@@ -6471,7 +6471,9 @@ mod tests {
         };
         let full_hud = HudSettings::default();
         let full_layout = HudPreviewLayout::compute(&full_hud, HudCombatMode::Ground, &empty_tex);
-        let expected_full_w = 278.0 * 0.44 * PREVIEW_SCALE_X;
+        let expected_full_w = (zakuro_gpu::hud::ITEM_CARD_ISLAND.from[2] - zakuro_gpu::hud::ITEM_CARD_ISLAND.from[0])
+            * zakuro_gpu::hud::ITEM_CARD_ISLAND.scale
+            * PREVIEW_SCALE_X;
         assert!((full_layout.item_card[2] - expected_full_w).abs() < 0.2);
         // Verify default Buffs stack and default Full Item Card do not collide on the right edge.
         let buffs_bottom = full_layout.buffs[1] + full_layout.buffs[3];

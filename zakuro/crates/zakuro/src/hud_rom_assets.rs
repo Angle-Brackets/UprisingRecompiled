@@ -18,8 +18,8 @@ use zakuro_gpu::texture::{decode_texture, TextureFormat};
 use crate::hud_preview::PreviewAssetKind;
 
 /// Versioned stamp written once all official ROM HUD preview sprites are cached.
-pub const STAMP_FILENAME: &str = "rom_extracted_v7.stamp";
-const STAMP_CONTENTS: &str = "kiu-official-hud-preview-v7\n";
+pub const STAMP_FILENAME: &str = "rom_extracted_v8.stamp";
+const STAMP_CONTENTS: &str = "kiu-official-hud-preview-v8\n";
 
 /// Safety cap on LZ11 decompression output (32 MiB).
 const MAX_LZ11_OUTPUT: usize = 32 * 1024 * 1024;
@@ -672,33 +672,33 @@ fn build_buffs_sprite(ie_00: &RgbaCanvas) -> RgbaCanvas {
     crop_tight_alpha(&canvas, 8)
 }
 
-/// Official Weapon / Item Pickup Icon Sheet (`192x67`, exact `278:97` aspect ratio of
-/// `ITEM_CARD_ISLAND`):
-/// - Places the bare floating official First Blade icon inside `[6..62, 5..61]` on a
+/// Official Weapon / Item Pickup Icon Sheet (`208x52`, exact `4.0:1` aspect ratio of
+/// KIU's slim `260x64` `ITEM_CARD_ISLAND` frosted pickup bar):
+/// - Places the bare floating official First Blade icon inside `[6..50, 4..48]` on a
 ///   transparent canvas (no dark square or gold frame), matching KIU's real in-game pickup
 ///   toast where the bare item icon floats cleanly inside a translucent frosted light-grey
 ///   rounded card (full mode) or completely bare on screen (condensed mode).
 /// - In full mode, `kiu_options.rs` draws KIU's frosted translucent rounded card backing +
-///   item name alongside this icon; in Condensed Pickups mode it crops `u in [0.03..0.33]`
+///   item name alongside this icon; in Condensed Pickups mode it crops `u in [0.02..0.26]`
 ///   directly so ONLY the bare floating weapon icon appears!
 fn build_item_card_sprite(
     first_blade: Option<&RgbaCanvas>,
     tgt: Option<&RgbaCanvas>,
 ) -> RgbaCanvas {
-    let mut canvas = RgbaCanvas::new(192, 67);
+    let mut canvas = RgbaCanvas::new(208, 54);
 
-    // Official bare First Blade icon centered cleanly inside `[6..62, 5..61]` with a soft shadow.
+    // Official bare First Blade icon centered cleanly inside `[6..50, 5..49]` with a soft shadow.
     if let Some(blade) = first_blade {
         let cropped = crop_tight_alpha(blade, 16);
-        let fitted = fit_aspect_bilinear(&cropped, 54, 54);
-        let bx = 34 - (fitted.width as i32) / 2;
-        let by = 33 - (fitted.height as i32) / 2;
+        let fitted = fit_aspect_bilinear(&cropped, 44, 44);
+        let bx = 28 - (fitted.width as i32) / 2;
+        let by = 27 - (fitted.height as i32) / 2;
         canvas.composite_over(&fitted, bx + 1, by + 2, [16, 18, 24, 96]);
         canvas.composite_over(&fitted, bx, by, [255, 255, 255, 255]);
     } else if let Some(tgt_atlas) = tgt {
-        let mini_blade = tgt_atlas.crop(0, 0, 18, 18).resize_bilinear(48, 48);
-        canvas.composite_over(&mini_blade, 11, 11, [16, 18, 24, 96]);
-        canvas.composite_over(&mini_blade, 10, 9, [255, 255, 255, 255]);
+        let mini_blade = tgt_atlas.crop(0, 0, 18, 18).resize_bilinear(40, 40);
+        canvas.composite_over(&mini_blade, 10, 9, [16, 18, 24, 96]);
+        canvas.composite_over(&mini_blade, 9, 7, [255, 255, 255, 255]);
     }
 
     canvas
