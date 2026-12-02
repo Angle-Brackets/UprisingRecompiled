@@ -5881,6 +5881,65 @@ fn can_cull_top_battle_hud(portraits: &Portraits) -> bool {
         && !portraits.weapon_active
 }
 
+/// Fast register-only pre-filter for KIU's 3DS top-right battery indicator drawn
+/// from `common_imsg` (`256x128` `La4`, orthographic quad in `[378..402, -2..16]`).
+fn may_be_top_battery_draw(registers: &[u32], vertex_count: usize) -> bool {
+    registers[REG_VIEWPORT_XY] == 0
+        && (3..=24).contains(&vertex_count)
+        && (registers[REG_TEXTURE_CONFIG] & 1) != 0
+        && registers[TEXTURE_UNIT_BASES[0] + 1] == (256 << 16 | 128)
+        && TextureFormat::from_raw(registers[TEXTURE_UNIT_BASES[0] + 13]) == TextureFormat::La4
+}
+
+/// Removes KIU's 3DS top-right battery indicator (`[378..402, -2..16]`) from top-screen
+/// `common_imsg` (`256x128` `La4`) draws while preserving any adjacent icons (e.g. Wi-Fi
+/// signal strength or multiplayer timer) if batched in the same draw call.
+fn filter_top_battery_triangles(shaded: &[Vertex], topology: u32) -> (TopHudFilter, bool) {
+    if shaded.len() < 3 {
+        return (TopHudFilter::KeepAll, false);
+    }
+    let mut kept = Vec::with_capacity(shaded.len());
+    let mut culled = 0usize;
+    let mut total = 0usize;
+    for (a, b, c) in assemble(topology, shaded.len()) {
+        total += 1;
+        let tri = [shaded[a], shaded[b], shaded[c]];
+        let mut ortho = true;
+        let (mut l, mut u, mut r, mut d) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for v in &tri {
+            let w = v.clip[3];
+            if !w.is_finite() || (w - 1.0).abs() > 0.02 {
+                ortho = false;
+                break;
+            }
+            let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+            let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
+            let (sx, sy) = (400.0 - by, 240.0 - bx);
+            if !(sx.is_finite() && sy.is_finite()) {
+                ortho = false;
+                break;
+            }
+            l = l.min(sx);
+            u = u.min(sy);
+            r = r.max(sx);
+            d = d.max(sy);
+        }
+        if ortho && l >= 378.0 && r <= 402.0 && u >= -2.0 && d <= 16.0 {
+            culled += 1;
+        } else {
+            kept.extend_from_slice(&tri);
+        }
+    }
+    if total == 0 || culled == 0 {
+        return (TopHudFilter::KeepAll, false);
+    }
+    if kept.is_empty() {
+        (TopHudFilter::CullAll, true)
+    } else {
+        (TopHudFilter::KeepSubset(kept), true)
+    }
+}
+
 /// Register-only fast pre-filter for native top-screen 2D battle HUD draws so
 /// 3D lit/fogged/large/geometry-shader meshes and subtitles never pay CPU
 /// vertex-shading overhead.
@@ -10150,31 +10209,33 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                 if let Some(shaded) = shaded_in_order(registers, vertices) {
                     return draw_weapon_top(registers, memory, resources, shaded);
                 }
-            } else if !resources.portraits.in_battle
-                && !resources.portraits.frontend_menu_seen
-                && vertices.len() == 6
-                && registers[REG_TEXTURE_CONFIG] & 1 != 0
-                && registers[TEXTURE_UNIT_BASES[0] + 1] == (256 << 16 | 128)
-                && TextureFormat::from_raw(registers[TEXTURE_UNIT_BASES[0] + 13]) == TextureFormat::La4
-            {
+            }
+            // Globally remove the 3DS top-right battery indicator (`common_imsg` 256x128 La4
+            // in `[378..402, -2..16]`) across battles and menus while still recording
+            // `frontend_menu_seen` outside of battle.
+            if may_be_top_battery_draw(registers, vertices.len()) {
                 #[cfg(feature = "vulkan")]
                 if matches!(vertices, Vertices::Raw { .. }) {
                     return None;
                 }
                 if let Some(shaded) = shaded_in_order(registers, vertices.clone()) {
-                    let (mut l, mut u, mut r, mut d) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                    for v in &shaded {
-                        let w = v.clip[3];
-                        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
-                        let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
-                        let (sx, sy) = (400.0 - by, 240.0 - bx);
-                        l = l.min(sx);
-                        u = u.min(sy);
-                        r = r.max(sx);
-                        d = d.max(sy);
-                    }
-                    if l >= 378.0 && r <= 402.0 && u >= -2.0 && d <= 16.0 {
+                    let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 3;
+                    let (filter, saw_battery) = filter_top_battery_triangles(&shaded, topology);
+                    if saw_battery && !resources.portraits.in_battle {
                         resources.portraits.frontend_menu_seen = true;
+                    }
+                    match filter {
+                        TopHudFilter::KeepAll => {}
+                        TopHudFilter::CullAll => return Some(0),
+                        TopHudFilter::KeepSubset(kept) => {
+                            let mut regs_buf = copy_regs(registers);
+                            let regs = &mut regs_buf[..registers.len()];
+                            regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
+                            resources.portraits.adding = true;
+                            let res = rasterize(regs, memory, resources, Vertices::Shaded(&kept));
+                            resources.portraits.adding = false;
+                            return res;
+                        }
                     }
                 }
             }
@@ -16031,6 +16092,52 @@ pub(crate) mod tests {
         let drawn_batched = rasterize(&top_regs, &mut memory, &mut resources, Vertices::Shaded(&batched));
         // Score is 76x30 = 2280 px, reticle is 24x24 = 576 px -> 2856 px (Health's 2400 px culled).
         assert_eq!(drawn_batched, Some(2856), "batched draw should cull only Health and draw Score+Reticle");
+    }
+
+    #[test]
+    fn top_screen_battery_indicator_is_culled_globally() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        let top_rect = |left: f32, upper: f32, right: f32, lower: f32| {
+            rect(240.0 - lower, 400.0 - right, 240.0 - upper, 400.0 - left, (240.0, 400.0))
+        };
+        let battery_q = top_rect(382.0, 1.0, 398.0, 12.0);
+        let wifi_q = top_rect(360.0, 1.0, 376.0, 12.0);
+        let score_q = top_rect(308.0, 0.0, 400.0, 42.0);
+
+        let mut imsg_regs = target_registers();
+        sized(&mut imsg_regs, 240, 400);
+        imsg_regs[REG_TEXTURE_CONFIG] = 1;
+        imsg_regs[TEXTURE_UNIT_BASES[0] + 1] = 256 << 16 | 128;
+        imsg_regs[TEXTURE_UNIT_BASES[0] + 13] = 9; // TextureFormat::La4
+
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+
+        // 1. Outside battle: battery icon is culled AND still marks `frontend_menu_seen`.
+        assert!(!resources.portraits.frontend_menu_seen);
+        let res_menu = rasterize(&imsg_regs, &mut memory, &mut resources, Vertices::Shaded(&battery_q));
+        assert_eq!(res_menu, Some(0), "menu battery indicator must be culled");
+        assert!(resources.portraits.frontend_menu_seen, "menu battery draw must still set frontend_menu_seen");
+
+        // 2. During battle: battery icon is culled even when show_score is true.
+        resources.portraits.in_battle = true;
+        resources.portraits.active_battle = true;
+        set_hud_config(HudConfig { show_score: true, ..HudConfig::default() });
+        let res_battle = rasterize(&imsg_regs, &mut memory, &mut resources, Vertices::Shaded(&battery_q));
+        assert_eq!(res_battle, Some(0), "battle battery indicator must be culled");
+
+        // 3. Adjacent Wi-Fi icon batched with battery: battery is dropped, Wi-Fi (16x11 = 176 px) stays.
+        let mut batched = Vec::new();
+        batched.extend_from_slice(&wifi_q);
+        batched.extend_from_slice(&battery_q);
+        let res_batched = rasterize(&imsg_regs, &mut memory, &mut resources, Vertices::Shaded(&batched));
+        assert_eq!(res_batched, Some(176), "batched draw should cull only battery and keep Wi-Fi");
+
+        // 4. Native SCORE badge (`256x256` atlas) is untouched.
+        let mut score_regs = imsg_regs.clone();
+        score_regs[TEXTURE_UNIT_BASES[0] + 1] = 256 << 16 | 256;
+        let res_score = rasterize(&score_regs, &mut memory, &mut resources, Vertices::Shaded(&score_q));
+        assert_eq!(res_score, Some(92 * 42), "SCORE badge must never be culled by battery filter");
     }
 
     #[test]
