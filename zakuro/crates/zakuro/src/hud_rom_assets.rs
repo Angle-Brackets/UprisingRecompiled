@@ -18,8 +18,8 @@ use zakuro_gpu::texture::{decode_texture, TextureFormat};
 use crate::hud_preview::PreviewAssetKind;
 
 /// Versioned stamp written once all official ROM HUD preview sprites are cached.
-pub const STAMP_FILENAME: &str = "rom_extracted_v4.stamp";
-const STAMP_CONTENTS: &str = "kiu-official-hud-preview-v4\n";
+pub const STAMP_FILENAME: &str = "rom_extracted_v5.stamp";
+const STAMP_CONTENTS: &str = "kiu-official-hud-preview-v5\n";
 
 /// Safety cap on LZ11 decompression output (32 MiB).
 const MAX_LZ11_OUTPUT: usize = 32 * 1024 * 1024;
@@ -211,7 +211,7 @@ fn extract_from_romfs(image: &RomImage, romfs: &RomFs, cache_dir: &Path) -> Resu
     save_canvas_atomic(cache_dir, PreviewAssetKind::Score, &score)?;
     written += 1;
 
-    let counters = build_counters_sprite(&gc_00, &gm_00, &gm_01);
+    let counters = build_counters_sprite(&gc_00, &gm_00);
     save_canvas_atomic(cache_dir, PreviewAssetKind::Counters, &counters)?;
     written += 1;
 
@@ -503,33 +503,68 @@ fn build_score_sprite(gm_00: &RgbaCanvas) -> RgbaCanvas {
     canvas
 }
 
-/// Official Battle Counters (`140x58`, exact `69.5:29.0` aspect of `layout.counters`):
-/// Row 1 = Fiend's Cauldron Intensity `5.0`, Row 2 = Hearts `1250`.
-/// Tightly cropped to artwork bounds so the HUD Designer bounding box hugs the edges with zero dead padding.
-fn build_counters_sprite(gc_00: &RgbaCanvas, gm_00: &RgbaCanvas, gm_01: &RgbaCanvas) -> RgbaCanvas {
-    let mut canvas = RgbaCanvas::new(140, 58);
+/// Applies a smooth right-edge horizontal alpha fade matching KIU's in-game Counters banner.
+fn fade_right_edge(canvas: &mut RgbaCanvas, fade_px: u32) {
+    let w = canvas.width;
+    if w == 0 || fade_px == 0 {
+        return;
+    }
+    let start_x = w.saturating_sub(fade_px);
+    for y in 0..canvas.height {
+        for x in start_x..w {
+            let t = 1.0 - ((x - start_x) as f32 + 0.5) / fade_px as f32;
+            let factor = t.clamp(0.0, 1.0).powf(1.25);
+            let mut p = canvas.pixel(x, y);
+            p[3] = (p[3] as f32 * factor).round().clamp(0.0, 255.0) as u8;
+            canvas.set_pixel(x, y, p);
+        }
+    }
+}
 
-    // Official glossy dark pill track from `gm_01 (14, 179, 102, 33)` — crop transparent
-    // atlas margin tightly so the bar fills flush to x=0..140 with no wasted left/right gap.
-    let pill_tight = crop_tight_alpha(&gm_01.crop(14, 179, 102, 33), 12);
-    let pill = pill_tight.resize_bilinear(140, 27);
-    canvas.composite_over(&pill, 0, 0, [255, 255, 255, 236]);
-    canvas.composite_over(&pill, 0, 31, [255, 255, 255, 236]);
+/// Official Battle Counters (`168x70`, exact `69.5:29.0` aspect of `layout.counters`):
+/// Translucent frosted-white ornate filigree plaque (`gm_00`) with the top-left purple
+/// Intensity pill (`gc_00`, `5.0`), Row 1 = Fiend's Cauldron + plum hearts (`2440`),
+/// Row 2 = Red Heart Pouch + crimson total hearts (`12500`).
+fn build_counters_sprite(gc_00: &RgbaCanvas, gm_00: &RgbaCanvas) -> RgbaCanvas {
+    let mut canvas = RgbaCanvas::new(168, 70);
 
-    // Row 1: Official Fiend's Cauldron icon (`gc_00 (79, 73, 20, 21)`) + `5.0`.
-    let cauldron = gc_00.crop(79, 73, 20, 21).resize_bilinear(20, 21);
-    canvas.fill_rounded_rect(6, 3, 22, 22, 11, [168, 118, 255, 92]);
-    canvas.composite_over(&cauldron, 7, 3, [255, 240, 255, 255]);
-    let intensity_digits = render_gm00_bold_digits(gm_00, "5.0", [255, 226, 118, 255]);
-    let intensity_scaled = intensity_digits.resize_bilinear(46, 19);
-    canvas.composite_over(&intensity_scaled, 82, 4, [255, 255, 255, 255]);
+    // 1. Official frosted-white ornate filigree plaque bars from `gm_00` (`x=2..87`):
+    //    top plaque `(2, 149, 85, 28)` + bottom plaque `(4, 178, 83, 32)` with KIU's
+    //    signature right-edge soft fade-out.
+    let mut top_plaque = gm_00.crop(2, 149, 85, 28).resize_bilinear(128, 34);
+    fade_right_edge(&mut top_plaque, 22);
+    canvas.composite_over(&top_plaque, 40, 0, [246, 240, 254, 198]);
 
-    // Row 2: Official Red Heart icon (`gc_00 (215, 33, 17, 19)`) + `1250`.
-    let heart = gc_00.crop(215, 33, 17, 19).resize_bilinear(19, 20);
-    canvas.composite_over(&heart, 8, 34, [255, 255, 255, 255]);
-    let hearts_digits = render_gm00_bold_digits(gm_00, "1250", [255, 252, 242, 255]);
-    let hearts_scaled = hearts_digits.resize_bilinear(68, 19);
-    canvas.composite_over(&hearts_scaled, 60, 35, [255, 255, 255, 255]);
+    let mut bot_plaque = gm_00.crop(4, 178, 83, 32).resize_bilinear(126, 36);
+    fade_right_edge(&mut bot_plaque, 22);
+    canvas.composite_over(&bot_plaque, 42, 34, [246, 240, 254, 198]);
+
+    // 2. Official purple Intensity pill badge with right-pointing pointer notch from
+    //    `gc_00 (225, 1, 31, 17)` + official crisp white intensity digits `5.0` from `gm_00`.
+    let intensity_pill = gc_00.crop(225, 1, 31, 17).resize_bilinear(52, 28);
+    // Subtle 1px pale-lavender rim matching KIU's in-game pill border.
+    for &(ox, oy) in &[(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        canvas.composite_over(&intensity_pill, 1 + ox, 6 + oy, [232, 224, 248, 175]);
+    }
+    canvas.composite_over(&intensity_pill, 1, 6, [255, 255, 255, 255]);
+
+    let intensity_digits = render_gm00_intensity_digits(gm_00, "5.0", [255, 255, 255, 255]);
+    let intensity_scaled = intensity_digits.resize_bilinear(30, 14);
+    canvas.composite_over(&intensity_scaled, 8, 13, [255, 255, 255, 255]);
+
+    // 3. Row 1: Official purple Fiend's Cauldron icon (`gc_00 (79, 74, 18, 19)`) + dark plum digits `2440`.
+    let cauldron = gc_00.crop(79, 74, 18, 19).resize_bilinear(26, 27);
+    canvas.composite_over(&cauldron, 53, 4, [255, 255, 255, 255]);
+    let cauldron_digits = render_gm00_clean_serif_digits(gm_00, "2440", [66, 50, 94, 255]);
+    let cauldron_scaled = cauldron_digits.resize_bilinear(52, 17);
+    canvas.composite_over(&cauldron_scaled, 94, 10, [255, 255, 255, 255]);
+
+    // 4. Row 2: Official Red Heart Pouch icon (`gc_00 (43, 74, 18, 21)`) + crimson digits `12500`.
+    let heart_pouch = gc_00.crop(43, 74, 18, 21).resize_bilinear(25, 29);
+    canvas.composite_over(&heart_pouch, 54, 35, [255, 255, 255, 255]);
+    let hearts_digits = render_gm00_clean_serif_digits(gm_00, "12500", [170, 42, 46, 255]);
+    let hearts_scaled = hearts_digits.resize_bilinear(65, 17);
+    canvas.composite_over(&hearts_scaled, 86, 41, [255, 255, 255, 255]);
 
     crop_tight_alpha(&canvas, 8)
 }
@@ -913,38 +948,34 @@ fn box_blur_2d(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
 // Official `gm_00` digit glyph stitchers
 // ---------------------------------------------------------------------------
 
-/// Official bold outlined digits `0..9` (`y = 95..112`) and crisp matching decimal point `.` in `gm_00`.
-fn render_gm00_bold_digits(gm_00: &RgbaCanvas, text: &str, tint: [u8; 4]) -> RgbaCanvas {
-    const BOLD_SPANS: [(u32, u32); 10] = [
-        (1, 12),
-        (15, 24),
-        (27, 38),
-        (40, 51),
-        (53, 64),
-        (66, 77),
-        (79, 90),
-        (92, 103),
-        (105, 116),
-        (118, 129),
-    ];
+/// Official small white Intensity digits `0..9` & `.` (`x = 0..75, y = 86..95`) in `gm_00`.
+fn render_gm00_intensity_digits(gm_00: &RgbaCanvas, text: &str, tint: [u8; 4]) -> RgbaCanvas {
     let mut glyphs: Vec<RgbaCanvas> = Vec::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
             '0'..='9' => {
-                let (x0, x1) = BOLD_SPANS[(ch as usize) - ('0' as usize)];
-                glyphs.push(gm_00.crop(x0, 95, x1 - x0, 17));
+                let idx = (ch as u32) - ('0' as u32);
+                glyphs.push(gm_00.crop(idx * 7, 86, 7, 9));
             }
             '.' => {
-                // Crisp baseline decimal point matching the weight & dark outline of `gm_00` bold digits.
-                let mut dot = RgbaCanvas::new(6, 17);
-                dot.fill_rect(1, 11, 4, 4, [16, 16, 20, 235]);
-                dot.fill_rect(2, 12, 2, 2, [255, 255, 255, 255]);
-                glyphs.push(dot);
+                glyphs.push(gm_00.crop(70, 86, 5, 9));
             }
             _ => {}
         }
     }
     stitch_glyphs(&glyphs, 1, tint)
+}
+
+/// Official clean un-outlined serif Counter digits `0..9` (`x = 130..230, y = 117..130`) in `gm_00`.
+fn render_gm00_clean_serif_digits(gm_00: &RgbaCanvas, text: &str, tint: [u8; 4]) -> RgbaCanvas {
+    let mut glyphs: Vec<RgbaCanvas> = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        if let '0'..='9' = ch {
+            let idx = (ch as u32) - ('0' as u32);
+            glyphs.push(gm_00.crop(130 + idx * 10, 117, 10, 13));
+        }
+    }
+    stitch_glyphs(&glyphs, 0, tint)
 }
 
 /// Official serif outlined SCORE digits `0..9` (`y = 116..132`, full unclipped serifs) in `gm_00`.

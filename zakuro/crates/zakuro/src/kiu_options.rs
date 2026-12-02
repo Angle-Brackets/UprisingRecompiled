@@ -742,9 +742,8 @@ fn fit_tex_in_rect(slot: Rect, tex_px: [usize; 2], align_x: f32, align_y: f32) -
     Rect::from_min_size(pos2(x, y), vec2(w, h))
 }
 
-/// Renders a luminous Air Battle sky & clouds backdrop with sunlit sky atmosphere, flight
-/// speed streaks, and a cyan Air Combat targeting reticle so Air Combat is immediately
-/// distinct from Ground Combat.
+/// Renders a luminous Air Battle sky & clouds backdrop so Air Combat is immediately
+/// distinct from Ground Combat without redundant overlays.
 fn paint_air_battle_backdrop(
     painter: &egui::Painter,
     c: &HudPreviewCanvas,
@@ -754,27 +753,30 @@ fn paint_air_battle_backdrop(
         // Flip horizontally + apply crisp high-altitude cobalt sky atmosphere over the real ROM skybox.
         let uv_flipped = Rect::from_min_max(pos2(1.0, 0.0), pos2(0.0, 1.0));
         painter.image(id, c.rect, uv_flipped, Color32::from_rgb(198, 228, 255));
-        // Smooth high-altitude cobalt zenith wash (top 40%) & sunlit cloud-sea mist (bottom 30%).
-        for i in 0..16 {
-            let t = i as f32 / 15.0;
-            let top_a = ((1.0 - t).powf(1.8) * 108.0).round() as u8;
-            let y0 = t * 110.0;
-            painter.rect_filled(
-                c.box_rect(0.0, y0, 400.0, 8.0),
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(12, 62, 168, top_a),
-            );
-        }
-        for i in 0..12 {
-            let t = i as f32 / 11.0;
-            let bot_a = (t.powf(1.7) * 76.0).round() as u8;
-            let y0 = 156.0 + t * 84.0;
-            painter.rect_filled(
-                c.box_rect(0.0, y0, 400.0, 8.0),
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(235, 248, 255, bot_a),
-            );
-        }
+        // Silky-smooth vertex-colored gradient washes (zero horizontal seam lines).
+        let paint_vgrad = |y0: f32, y1: f32, top_col: Color32, bot_col: Color32| {
+            let r = c.box_rect(0.0, y0, 400.0, y1 - y0);
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(r.left_top(), top_col);
+            mesh.colored_vertex(r.right_top(), top_col);
+            mesh.colored_vertex(r.right_bottom(), bot_col);
+            mesh.colored_vertex(r.left_bottom(), bot_col);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            painter.add(Shape::mesh(mesh));
+        };
+        paint_vgrad(
+            0.0,
+            108.0,
+            Color32::from_rgba_unmultiplied(12, 62, 168, 96),
+            Color32::from_rgba_unmultiplied(12, 62, 168, 0),
+        );
+        paint_vgrad(
+            156.0,
+            240.0,
+            Color32::from_rgba_unmultiplied(235, 248, 255, 0),
+            Color32::from_rgba_unmultiplied(235, 248, 255, 68),
+        );
     } else {
         const BANDS: usize = 48;
         const AIR_STOPS: [(u8, u8, u8); 5] = [
@@ -817,47 +819,6 @@ fn paint_air_battle_backdrop(
                 );
             }
         }
-    }
-
-    // Soft radiant sky sunbeam glow in upper-right sky.
-    let sun = c.pt(254.0, 64.0);
-    for &(rad, alpha) in &[(54.0_f32, 20u8), (34.0, 32), (18.0, 48)] {
-        painter.circle_filled(sun, c.u(rad), Color32::from_rgba_unmultiplied(255, 250, 224, alpha));
-    }
-
-    // Subtle radial flight speed lines rushing outward from the vanishing point.
-    let vp = c.pt(200.0, 118.0);
-    let streak_col = Color32::from_rgba_unmultiplied(236, 250, 255, 72);
-    for &(ax, ay, r0, r1) in &[
-        (-1.0_f32, -0.52_f32, 72.0_f32, 188.0_f32),
-        (1.0, -0.48, 76.0, 190.0),
-        (-1.0, 0.34, 84.0, 194.0),
-        (1.0, 0.38, 80.0, 192.0),
-        (-0.78, -0.82, 62.0, 152.0),
-        (0.76, -0.80, 64.0, 156.0),
-    ] {
-        let len = ax.hypot(ay).max(0.01);
-        let (dx, dy) = (ax / len, ay / len);
-        let p0 = pos2(vp.x + c.u(dx * r0), vp.y + c.u(dy * r0));
-        let p1 = pos2(vp.x + c.u(dx * r1), vp.y + c.u(dy * r1));
-        painter.line_segment([p0, p1], Stroke::new(c.u(1.0).max(0.75), streak_col));
-    }
-
-    // Crisp cyan Air Battle targeting reticle in the center.
-    let ret_c = c.pt(200.0, 118.0);
-    let ret_stroke = Stroke::new(c.u(1.25).max(0.95), Color32::from_rgba_unmultiplied(150, 246, 255, 210));
-    painter.circle_stroke(ret_c, c.u(14.0), ret_stroke);
-    painter.circle_stroke(
-        ret_c,
-        c.u(5.2),
-        Stroke::new(c.u(1.0).max(0.8), Color32::from_rgba_unmultiplied(245, 255, 255, 225)),
-    );
-    painter.circle_filled(ret_c, c.u(1.6).max(1.1), Color32::from_rgba_unmultiplied(255, 255, 255, 235));
-    for &(dx, dy) in &[(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-        painter.line_segment(
-            [c.pt(200.0 + dx * 8.0, 118.0 + dy * 8.0), c.pt(200.0 + dx * 19.0, 118.0 + dy * 19.0)],
-            ret_stroke,
-        );
     }
 }
 
@@ -3243,30 +3204,48 @@ fn draw_preview_score(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, y: 
 }
 
 fn draw_preview_counters(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, y: f32, w: f32, h: f32, op: f32) {
-    let rect = c.box_rect(x, y, w, h);
-    let rr = c.u((h * 0.22).clamp(2.0, 6.0)) as u8;
-    painter.rect_filled(rect, CornerRadius::same(rr), rgba_mul(248, 244, 234, 185, op));
+    // Frosted translucent cream-lavender plaque matching KIU's in-game Counters widget.
+    let plaque_rect = c.box_rect(x + w * 0.24, y, w * 0.76, h);
+    let plaque_rr = c.u((h * 0.26).clamp(2.0, 7.0)) as u8;
+    painter.rect_filled(plaque_rect, CornerRadius::same(plaque_rr), rgba_mul(246, 240, 254, 188, op));
     painter.rect_stroke(
-        rect,
-        CornerRadius::same(rr),
-        Stroke::new(c.u(0.9).max(0.7), rgba_mul(56, 46, 40, 190, op)),
+        plaque_rect,
+        CornerRadius::same(plaque_rr),
+        Stroke::new(c.u(0.75).max(0.6), rgba_mul(255, 252, 255, 210, op)),
         StrokeKind::Inside,
     );
 
-    let font = FontId::proportional(c.u((h * 0.28).clamp(5.0, 9.5)).max(5.5));
-    let cy_top = y + h * 0.30;
+    // Top-left purple Intensity pill badge (`5.0`).
+    let pill_rect = c.box_rect(x, y + h * 0.08, w * 0.28, h * 0.40);
+    let pill_rr = c.u((h * 0.14).clamp(1.5, 4.0)) as u8;
+    painter.rect_filled(pill_rect, CornerRadius::same(pill_rr), rgba_mul(76, 56, 118, 242, op));
+    painter.rect_stroke(
+        pill_rect,
+        CornerRadius::same(pill_rr),
+        Stroke::new(c.u(0.7).max(0.55), rgba_mul(234, 226, 250, 215, op)),
+        StrokeKind::Inside,
+    );
+
+    let pill_font = FontId::proportional(c.u((h * 0.24).clamp(4.5, 8.5)).max(5.0));
+    painter.text(
+        c.pt(x + w * 0.14, y + h * 0.28),
+        Align2::CENTER_CENTER,
+        "5.0",
+        pill_font,
+        rgba_mul(255, 255, 255, 248, op),
+    );
+
+    let font = FontId::proportional(c.u((h * 0.27).clamp(5.0, 9.5)).max(5.5));
+    let cy_top = y + h * 0.28;
     let cy_bot = y + h * 0.72;
 
-    // Fiend's Cauldron intensity (top-left) + KO counter (top-right)
-    painter.circle_filled(c.pt(x + w * 0.14, cy_top), c.u((h * 0.13).max(2.0)), rgba_mul(224, 68, 32, 235, op));
-    painter.text(c.pt(x + w * 0.26, cy_top), Align2::LEFT_CENTER, "5.0", font.clone(), rgba_mul(30, 24, 22, 240, op));
+    // Row 1: Purple Fiend's Cauldron + dark indigo-plum count (`2440`).
+    painter.circle_filled(c.pt(x + w * 0.39, cy_top), c.u((h * 0.13).max(2.0)), rgba_mul(104, 72, 152, 235, op));
+    painter.text(c.pt(x + w * 0.56, cy_top), Align2::LEFT_CENTER, "2440", font.clone(), rgba_mul(66, 50, 94, 245, op));
 
-    painter.circle_filled(c.pt(x + w * 0.60, cy_top), c.u((h * 0.12).max(2.0)), rgba_mul(112, 62, 168, 230, op));
-    painter.text(c.pt(x + w * 0.71, cy_top), Align2::LEFT_CENTER, "14", font.clone(), rgba_mul(30, 24, 22, 240, op));
-
-    // Hearts row (bottom)
-    painter.circle_filled(c.pt(x + w * 0.16, cy_bot), c.u((h * 0.13).max(2.0)), rgba_mul(234, 174, 34, 245, op));
-    painter.text(c.pt(x + w * 0.30, cy_bot), Align2::LEFT_CENTER, "320", font, rgba_mul(148, 86, 12, 245, op));
+    // Row 2: Red Heart Pouch + crimson hearts (`12500`).
+    painter.circle_filled(c.pt(x + w * 0.39, cy_bot), c.u((h * 0.13).max(2.0)), rgba_mul(186, 46, 54, 240, op));
+    painter.text(c.pt(x + w * 0.53, cy_bot), Align2::LEFT_CENTER, "12500", font, rgba_mul(170, 42, 46, 245, op));
 }
 
 fn draw_preview_powers(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, y: f32, w: f32, h: f32, op: f32) {
