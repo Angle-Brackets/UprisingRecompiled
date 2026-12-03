@@ -611,7 +611,7 @@ fn draw_disconnected_tabs(
 
     let min_scroll_h = match menus.mp_ui.tab {
         MpTab::InviteFriends | MpTab::Lan | MpTab::PublicRooms => scroll_max_h.min(390.0),
-        MpTab::PretendoOnline => scroll_max_h.min(180.0),
+        MpTab::PretendoOnline => scroll_max_h.min(260.0),
     };
     egui::ScrollArea::vertical()
         .id_salt("mp_disconnected_scroll")
@@ -628,7 +628,7 @@ fn draw_disconnected_tabs(
                 }
                 draw_public_rooms_tab(ui, menus, settings, actions);
             }
-            MpTab::PretendoOnline => draw_pretendo_tab(ui, menus),
+            MpTab::PretendoOnline => draw_pretendo_tab(ui, menus, settings),
         });
 }
 
@@ -1231,15 +1231,24 @@ fn draw_public_rooms_tab(
     });
 }
 
-fn draw_pretendo_tab(ui: &mut egui::Ui, menus: &mut Menus) {
+fn draw_pretendo_tab(ui: &mut egui::Ui, menus: &mut Menus, settings: &mut Settings) {
     section_card(ui, |ui| {
-        draw_pill(
-            ui,
-            "Coming in Phase 3",
-            Color32::from_rgb(252, 244, 224),
-            Color32::from_rgb(166, 98, 12),
-            ORANGE,
-        );
+        ui.horizontal(|ui| {
+            draw_pill(
+                ui,
+                "Phase 3A + 3B Ready",
+                Color32::from_rgb(232, 245, 232),
+                Color32::from_rgb(24, 110, 48),
+                Color32::from_rgb(88, 168, 108),
+            );
+            draw_pill(
+                ui,
+                "frd:u in 3C",
+                Color32::from_rgb(252, 244, 224),
+                Color32::from_rgb(166, 98, 12),
+                ORANGE,
+            );
+        });
         ui.add_space(6.0);
         ui.label(
             RichText::new("Pretendo Network Online")
@@ -1250,9 +1259,48 @@ fn draw_pretendo_tab(ui: &mut egui::Ui, menus: &mut Menus) {
         ui.add_space(4.0);
         ui.label(
             RichText::new(
-                "Sign in with a Pretendo Network ID for Light vs. Dark and Free-for-All internet matchmaking via NEX / BOSS protocols.",
+                "ac:u Wi-Fi state and soc:U host BSD sockets are active. Full frd:u NASC / Friends NEX login, 3DS identity import, and Friend Code Manager arrive next in Phase 3C/3D.",
             )
             .color(Color32::from_rgb(76, 68, 62)),
+        );
+        ui.add_space(10.0);
+        ui.label(RichText::new("Online Mode").small().strong().color(INK));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let modes = [
+                (zakuro_core::OnlineMode::Offline, "Offline"),
+                (zakuro_core::OnlineMode::Pretendo, "Pretendo"),
+                (zakuro_core::OnlineMode::Custom, "Custom Server"),
+            ];
+            let gap = 8.0;
+            let btn_w = ((ui.available_width() - gap * 2.0) / 3.0).max(96.0);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (idx, (mode, label)) in modes.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(gap);
+                }
+                let selected = settings.online_mode == *mode;
+                if parchment_button(ui, label, vec2(btn_w, 28.0), selected).clicked() {
+                    settings.online_mode = *mode;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let status_note = match settings.online_mode {
+            zakuro_core::OnlineMode::Offline => {
+                "Together → Far Away reports offline until Pretendo or Custom Server is selected."
+            }
+            zakuro_core::OnlineMode::Pretendo => {
+                "ac:u reports online for Pretendo Network; frd:u login arrives next in Phase 3C."
+            }
+            zakuro_core::OnlineMode::Custom => {
+                "ac:u reports online for a custom server endpoint (configurable in Phase 3D)."
+            }
+        };
+        ui.label(
+            RichText::new(status_note)
+                .small()
+                .color(Color32::from_rgb(92, 82, 74)),
         );
         ui.add_space(10.0);
         if parchment_button(ui, "Go to Invite / Friends", vec2(176.0, 28.0), false).clicked() {

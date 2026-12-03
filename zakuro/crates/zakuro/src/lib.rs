@@ -2602,6 +2602,7 @@ impl App {
             username: self.nickname(),
             console_id: self.settings.console_id,
             slider_3d: self.settings.slider_3d(),
+            online_mode: self.settings.online_mode,
             ..Config::default()
         }
     }
@@ -4622,6 +4623,12 @@ impl App {
                     "texture packs {} ({count} textures)",
                     if self.settings.texture_packs { "on" } else { "off" }
                 );
+            }
+            if game.system.config.online_mode != self.settings.online_mode {
+                game.system.config.online_mode = self.settings.online_mode;
+                if !self.settings.online_mode.is_online() {
+                    zakuro_core::services::ac::disconnect(&mut game.system);
+                }
             }
         }
         self.next_present = Instant::now();

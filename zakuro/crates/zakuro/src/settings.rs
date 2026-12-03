@@ -2108,6 +2108,9 @@ pub struct Settings {
     /// Last-used direct Azahar/Citra room address (`host:port`).
     #[serde(default)]
     pub citra_room_address: String,
+    /// Online infrastructure mode for `ac:u` / `frd:u` (`Offline`, `Pretendo`, `Custom`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub online_mode: zakuro_core::OnlineMode,
     /// check GitHub Releases automatically on startup (KIU desktop launcher).
     pub check_updates_on_startup: bool,
     /// include pre-release / snapshot test builds in the desktop auto-updater.
@@ -2228,6 +2231,7 @@ impl Default for Settings {
             lobby_api_url: default_lobby_api_url(),
             lobby_kiu_only: true,
             citra_room_address: String::new(),
+            online_mode: zakuro_core::OnlineMode::Offline,
             check_updates_on_startup: true,
             update_prereleases: false,
             touch_overlay: TouchOverlayMode::Auto,
@@ -3001,5 +3005,25 @@ touch_fire_while_aiming = true
         assert!(loaded.touch_separate_fire);
         assert!(!loaded.touch_show_sprint_pill);
         assert!(loaded.touch_show_free_cam_pill);
+    }
+
+    #[test]
+    fn online_mode_defaults_and_roundtrip() {
+        let def = Settings::from_toml_str("").unwrap();
+        assert_eq!(def.online_mode, zakuro_core::OnlineMode::Offline);
+
+        let fallback = Settings::from_toml_str("online_mode = \"future_mode\"\n").unwrap();
+        assert_eq!(fallback.online_mode, zakuro_core::OnlineMode::Offline);
+
+        for mode in [
+            zakuro_core::OnlineMode::Offline,
+            zakuro_core::OnlineMode::Pretendo,
+            zakuro_core::OnlineMode::Custom,
+        ] {
+            let s = Settings { online_mode: mode, ..Settings::default() };
+            let toml = toml::to_string_pretty(&s).unwrap();
+            let loaded = Settings::from_toml_str(&toml).unwrap();
+            assert_eq!(loaded.online_mode, mode);
+        }
     }
 }

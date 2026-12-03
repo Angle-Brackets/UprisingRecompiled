@@ -219,6 +219,7 @@ impl System {
         // drop any stale wireless session from the loaded state so it does not
         // linger as a ghost network
         crate::services::uds::end_after_load(self);
+        crate::services::soc::end_after_load(self);
         // the recompiled code of the modules goes where the state has them
         if let Some(library) = &mut self.recompiled {
             for module in &self.cro.modules {

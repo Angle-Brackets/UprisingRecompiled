@@ -1,5 +1,6 @@
 //! high-level service emulation.
 
+pub mod ac;
 pub mod apt;
 pub mod boss;
 pub mod cam;
@@ -25,6 +26,7 @@ pub mod misc;
 pub mod nfc;
 pub mod shared_font;
 pub mod host_archive;
+pub mod soc;
 pub mod srv;
 pub mod system_archives;
 pub mod uds;
@@ -66,6 +68,7 @@ impl Target {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct ServiceState {
     pub srv: srv::SrvState,
+    pub ac: ac::AcState,
     pub apt: apt::AptState,
     pub gsp: gsp::GspState,
     pub hid: hid::HidState,
@@ -80,6 +83,7 @@ pub struct ServiceState {
     pub cam: cam::CamState,
     pub uds: uds::UdsState,
     pub dlp: dlp::DlpState,
+    pub soc: soc::SocState,
     /// commands we logged as unimplemented, so the log stays readable and the
     /// diagnostics overlay can show what a title is actually asking for.
     pub unimplemented: BTreeMap<(String, u16), u32>,
@@ -103,6 +107,7 @@ pub fn handle_request(system: &mut System, target: Target) {
 
     let handled = match name.as_str() {
         "srv:" | "srv:pm" => srv::handle(system, &buffer, header),
+        "ac:u" | "ac:i" => ac::handle(system, &buffer, header),
         "APT:U" | "APT:A" | "APT:S" => apt::handle(system, &buffer, header),
         "gsp::Gpu" => gsp::handle(system, &buffer, header),
         "hid:USER" | "hid:SPVR" => hid::handle(system, &buffer, header),
@@ -121,6 +126,7 @@ pub fn handle_request(system: &mut System, target: Target) {
         "cam:u" | "cam:s" => cam::handle(system, &buffer, header),
         "nwm::UDS" => uds::handle(system, &buffer, header),
         "dlp:SRVR" => dlp::handle(system, &buffer, header),
+        "soc:U" | "soc:P" => soc::handle(system, &buffer, header),
         _ => misc::handle(system, &buffer, header, &name),
     };
 

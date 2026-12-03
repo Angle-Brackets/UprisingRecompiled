@@ -314,6 +314,28 @@ pub mod errors {
     /// with [UDS_WIRELESS_OFF] instead.
     pub const NOT_CONNECTED: ResultCode =
         ResultCode::new(Level::Status, Summary::NotFound, Module::Ac, 12);
+
+    // --- AC ---------------------------------------------------------------
+    /// 0xE0A09D2D, CancelConnectAsync called while already connected.
+    pub const AC_ALREADY_CONNECTED: ResultCode =
+        ResultCode::new(Level::Usage, Summary::InvalidState, Module::Ac, 301);
+    /// 0xE0A09D2E, CancelConnectAsync called while not connecting.
+    pub const AC_NOT_CONNECTING: ResultCode =
+        ResultCode::new(Level::Usage, Summary::InvalidState, Module::Ac, 302);
+
+    // --- SOC --------------------------------------------------------------
+    /// 0xC8A07004, socket owned by another non-global process.
+    pub const SOC_WRONG_PROCESS: ResultCode =
+        ResultCode::new(Level::Status, Summary::InvalidState, Module::Soc, 4);
+    /// 0xD8E07006, InitializeSockets not yet called for this process.
+    pub const SOC_NOT_INITIALIZED: ResultCode =
+        ResultCode::new(Level::Permanent, Summary::InvalidArgument, Module::Soc, 6);
+    /// 0xD8E07007, invalid/unknown 3DS socket descriptor.
+    pub const SOC_INVALID_FD: ResultCode =
+        ResultCode::new(Level::Permanent, Summary::InvalidArgument, Module::Soc, 7);
+    /// 0xC8A0700B, InitializeSockets already called for this process.
+    pub const SOC_ALREADY_INITIALIZED: ResultCode =
+        ResultCode::new(Level::Status, Summary::InvalidState, Module::Soc, 11);
 }
 
 #[cfg(test)]
@@ -368,6 +390,12 @@ mod tests {
             ("FS_ALREADY_EXISTS", FS_ALREADY_EXISTS.0, 0xC820_44BE),
             ("FS_NOT_IMPLEMENTED", FS_NOT_IMPLEMENTED.0, 0xD960_442C),
             ("UDS_WIRELESS_OFF", UDS_WIRELESS_OFF.0, 0xC941_1002),
+            ("AC_ALREADY_CONNECTED", AC_ALREADY_CONNECTED.0, 0xE0A0_9D2D),
+            ("AC_NOT_CONNECTING", AC_NOT_CONNECTING.0, 0xE0A0_9D2E),
+            ("SOC_WRONG_PROCESS", SOC_WRONG_PROCESS.0, 0xC8A0_7004),
+            ("SOC_NOT_INITIALIZED", SOC_NOT_INITIALIZED.0, 0xD8E0_7006),
+            ("SOC_INVALID_FD", SOC_INVALID_FD.0, 0xD8E0_7007),
+            ("SOC_ALREADY_INITIALIZED", SOC_ALREADY_INITIALIZED.0, 0xC8A0_700B),
         ] {
             assert_eq!(got, want, "{name}: got 0x{got:08X} want 0x{want:08X}");
         }
