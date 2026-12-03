@@ -248,8 +248,9 @@ jobs:
           fi
           cat >> "$NOTES_FILE" <<'EOF'
 
-          ### Reporting Issues
-          Please include your device/SoC, OS version, Vulkan driver (or Turnip `.zip` if using one on Android), and `zakuro.log` (use **Share / Export Log** in the pause menu on Android, or **Copy Report** on Linux ARM64).
+          ### Reporting Issues & Feedback
+          Post feedback, device compatibility notes, and bug reports in the [Android Beta Testing & Feedback Discussion (#37)](https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37).
+          Please include your device/SoC, OS version, Vulkan driver (or Turnip `.zip` if using one on Android), and `zakuro.log` (use **Share Log** in the pause menu on Android, or **Copy Report** on Linux ARM64).
           EOF
 
           # Always keep --prerelease and --latest=false so RecompLauncher and stable desktop updaters ignore this release.
