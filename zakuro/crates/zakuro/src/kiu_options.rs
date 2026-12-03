@@ -90,7 +90,7 @@ impl Menus {
 
                 // Category tab bar (centered row on desktop, wraps cleanly on narrow screens).
                 let tabs_top = ui.cursor().min.y;
-                self.draw_tab_bar(ui);
+                self.draw_tab_bar(ui, vis);
                 let tabs_h = (ui.cursor().min.y - tabs_top).max(30.0);
                 ui.add_space(10.0);
 
@@ -183,11 +183,23 @@ impl Menus {
         actions
     }
 
-    fn draw_tab_bar(&mut self, ui: &mut Ui) {
+    fn draw_tab_bar(&mut self, ui: &mut Ui, vis: f32) {
         let gap = 6.0_f32;
-        let widths = [76.0_f32, 50.0, 118.0, 134.0, 86.0, 56.0, 68.0];
+        let has_update = self.has_pending_update();
+        let widths = [76.0_f32, 50.0, 118.0, 134.0, 86.0, 56.0, if has_update { 76.0 } else { 68.0 }];
         let total_row_w: f32 = widths.iter().sum::<f32>() + gap * (widths.len() as f32 - 1.0);
         let avail = ui.available_width();
+
+        let draw_tab = |ui: &mut Ui, tab: SettingsTab, w: f32, h: f32, active: bool| -> bool {
+            let mut resp = parchment_button(ui, tab.label(), vec2(w, h), active);
+            if tab == SettingsTab::System && has_update {
+                let badge_pos = pos2(resp.rect.right() - 4.0, resp.rect.top() + 3.0);
+                let painter = ui.painter().with_clip_rect(ui.ctx().content_rect());
+                crate::menus::paint_warning_icon(&painter, badge_pos, 15.0, vis);
+                resp = resp.on_hover_text("Update available — open System to install.");
+            }
+            resp.clicked() && !active
+        };
 
         if avail >= total_row_w {
             let lead = (avail - total_row_w) * 0.5;
@@ -199,7 +211,7 @@ impl Menus {
                         ui.add_space(gap);
                     }
                     let active = self.settings_tab == tab;
-                    if parchment_button(ui, tab.label(), vec2(w, 30.0), active).clicked() && !active {
+                    if draw_tab(ui, tab, w, 30.0, active) {
                         self.tab_dir = if tab.index() >= self.settings_tab.index() { 1.0 } else { -1.0 };
                         self.settings_tab = tab;
                         self.tab_anim = 0.0;
@@ -214,7 +226,7 @@ impl Menus {
                 for (&tab, &w) in SettingsTab::ALL.iter().zip(&widths) {
                     let active = self.settings_tab == tab;
                     let compact_w = w.min(avail * 0.46);
-                    if parchment_button(ui, tab.label(), vec2(compact_w, 28.0), active).clicked() && !active {
+                    if draw_tab(ui, tab, compact_w, 28.0, active) {
                         self.tab_dir = if tab.index() >= self.settings_tab.index() { 1.0 } else { -1.0 };
                         self.settings_tab = tab;
                         self.tab_anim = 0.0;
@@ -5291,15 +5303,20 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                                 crate::updater::UpdateState::Available(info) => {
                                     let size_mb = info.asset_size as f64 / (1024.0 * 1024.0);
                                     let kind = if info.prerelease { "Test build" } else { "Release" };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{kind} available: {} ({size_mb:.1} MiB)",
-                                            info.title
-                                        ))
-                                        .small()
-                                        .strong()
-                                        .color(Color32::from_rgb(0x9A, 0x4E, 0x00)),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (icon_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                                        crate::menus::paint_warning_icon(ui.painter(), icon_rect.center(), 13.5, 1.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{kind} available: {} ({size_mb:.1} MiB)",
+                                                info.title
+                                            ))
+                                            .small()
+                                            .strong()
+                                            .color(Color32::from_rgb(0x9A, 0x4E, 0x00)),
+                                        );
+                                    });
                                     if !info.notes_summary.is_empty() {
                                         ui.label(RichText::new(&info.notes_summary).small().color(MUTED_INK));
                                     }

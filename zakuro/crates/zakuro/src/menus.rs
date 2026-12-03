@@ -486,7 +486,58 @@ pub(crate) fn parchment_button(ui: &mut egui::Ui, label: &str, size: Vec2, prima
     }
 }
 
+/// Draws a crisp vector warning triangle (`!` inside an amber-gold triangle with ink outline;
+/// never relies on emoji fonts).
+pub(crate) fn paint_warning_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.01 {
+        return;
+    }
+    let top = egui::pos2(center.x, center.y - size * 0.50);
+    let br = egui::pos2(center.x + size * 0.52, center.y + size * 0.42);
+    let bl = egui::pos2(center.x - size * 0.52, center.y + size * 0.42);
+    let tri = vec![top, br, bl];
+
+    // Subtle ink shadow so the icon pops off parchment and crimson alike.
+    let shadow_off = Vec2::new(0.8, 1.2);
+    let shadow_tri: Vec<egui::Pos2> = tri.iter().map(|p| *p + shadow_off).collect();
+    painter.add(egui::Shape::convex_polygon(
+        shadow_tri,
+        SHADOW.gamma_multiply(a * 0.8),
+        egui::Stroke::NONE,
+    ));
+
+    painter.add(egui::Shape::convex_polygon(
+        tri,
+        ORANGE.gamma_multiply(a),
+        egui::Stroke::new((size * 0.095).max(1.2), INK.gamma_multiply(a)),
+    ));
+
+    // Crisp exclamation stem + dot.
+    let stem_w = (size * 0.135).max(1.6);
+    painter.line_segment(
+        [
+            egui::pos2(center.x, center.y - size * 0.18),
+            egui::pos2(center.x, center.y + size * 0.09),
+        ],
+        egui::Stroke::new(stem_w, INK.gamma_multiply(a)),
+    );
+    painter.circle_filled(
+        egui::pos2(center.x, center.y + size * 0.25),
+        (size * 0.075).max(1.05),
+        INK.gamma_multiply(a),
+    );
+}
+
 impl Menus {
+    /// Whether an in-app update is available to download or ready to restart.
+    pub(crate) fn has_pending_update(&self) -> bool {
+        matches!(
+            self.update_state,
+            crate::updater::UpdateState::Available(_) | crate::updater::UpdateState::ReadyToRestart { .. }
+        )
+    }
+
     /// Whether the unified Kid Icarus parchment settings page is open (or requested).
     pub(crate) fn parchment_settings_target(&self) -> bool {
         self.options_open || (self.kiu_mode && self.settings_open)
@@ -1024,7 +1075,25 @@ impl Menus {
                         res
                     };
 
-                    let (settings_clicked, fs_clicked) = pair(ui, "Settings", "Fullscreen");
+                    let has_update = self.has_pending_update();
+                    let mut settings_clicked = false;
+                    let mut fs_clicked = false;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let mut settings_resp = parchment_button(ui, "Settings", Vec2::new(half, 30.0), false);
+                        if has_update {
+                            let badge_pos = egui::pos2(
+                                settings_resp.rect.right() - 12.0,
+                                settings_resp.rect.center().y,
+                            );
+                            paint_warning_icon(ui.painter(), badge_pos, 15.0, pause_vis);
+                            settings_resp = settings_resp
+                                .on_hover_text("Update available — open Settings → System to install.");
+                        }
+                        settings_clicked = settings_resp.clicked();
+                        ui.add_space(gap);
+                        fs_clicked = parchment_button(ui, "Fullscreen", Vec2::new(half, 30.0), false).clicked();
+                    });
                     if settings_clicked {
                         self.settings_open = true;
                     }
