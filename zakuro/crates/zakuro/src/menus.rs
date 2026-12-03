@@ -540,6 +540,7 @@ impl Menus {
             .frame(egui::Frame::new().fill(Color32::from_rgb(18, 16, 22)))
             .show(ui, |_ui| {});
 
+        self.draw_toast(&ctx);
         let eased = self.step_settings_anim(&ctx);
         let setup_vis = (1.0 - eased * 2.0).clamp(0.0, 1.0);
         if setup_vis <= 0.01 {
@@ -949,38 +950,12 @@ impl Menus {
     ) -> Vec<Action> {
         let mut actions = Vec::new();
         let ctx = ui.ctx().clone();
-        if let Some((text, since)) = &self.toast {
-            if since.elapsed() < std::time::Duration::from_millis(2500) {
-                egui::Area::new(egui::Id::new("toast"))
-                    .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
-                    .interactable(false)
-                    .show(&ctx, |ui| {
-                        egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.label(text);
-                        });
-                    });
-                ctx.request_repaint();
-            } else {
-                self.toast = None;
-            }
-        }
+        self.draw_toast(&ctx);
         if fast {
-            egui::Area::new(egui::Id::new("fast forward"))
-                .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-8.0, 8.0))
-                .interactable(false)
-                .show(&ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.label(RichText::new("» fast forward").monospace());
-                    });
-                });
+            self.draw_fast_forward_badge(&ctx);
         }
         if let Some(fps) = fps {
-            // clicks go through to the screen under it
-            egui::Area::new(egui::Id::new("fps")).fixed_pos(egui::pos2(8.0, 8.0)).interactable(false).show(&ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.label(RichText::new(format!("{fps:.0} fps")).monospace());
-                });
-            });
+            self.draw_fps_badge(&ctx, fps);
         }
         if !self.menu_open {
             return actions;
@@ -1766,6 +1741,222 @@ impl Menus {
         action
     }
 
+    fn draw_toast(&mut self, ctx: &egui::Context) {
+        let Some((text, since)) = self.toast.clone() else {
+            return;
+        };
+        let is_update = text.starts_with("Update available");
+        let total_secs = if is_update { 4.5_f32 } else { 2.5_f32 };
+        let elapsed = since.elapsed().as_secs_f32();
+        if elapsed >= total_secs {
+            self.toast = None;
+            return;
+        }
+        let fade_in = (elapsed / 0.16).clamp(0.0, 1.0);
+        let fade_out = ((total_secs - elapsed) / 0.35).clamp(0.0, 1.0);
+        let alpha = smootherstep(fade_in.min(fade_out));
+        let slide_y = (1.0 - smootherstep(fade_in)) * -6.0;
+
+        egui::Area::new(egui::Id::new("toast"))
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 10.0 + slide_y))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                if self.kiu_mode {
+                    let frame = egui::Frame::new()
+                        .fill(PAPER.gamma_multiply(0.96 * alpha))
+                        .stroke(egui::Stroke::new(
+                            1.5,
+                            if is_update {
+                                RED.gamma_multiply(alpha)
+                            } else {
+                                INK.gamma_multiply(alpha)
+                            },
+                        ))
+                        .corner_radius(7)
+                        .inner_margin(egui::Margin::symmetric(12, 7))
+                        .shadow(egui::Shadow {
+                            offset: [2, 3],
+                            blur: 0,
+                            spread: 0,
+                            color: SHADOW.gamma_multiply(alpha),
+                        });
+                    frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if is_update {
+                                egui::Frame::new()
+                                    .fill(RED.gamma_multiply(alpha))
+                                    .stroke(egui::Stroke::new(1.0, ORANGE.gamma_multiply(alpha)))
+                                    .corner_radius(4)
+                                    .inner_margin(egui::Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("UPDATE")
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE.gamma_multiply(alpha)),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                        );
+                                    });
+                                let body = text
+                                    .strip_prefix("Update available: ")
+                                    .map(|ver| format!("New version {ver} available"))
+                                    .unwrap_or_else(|| text.clone());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(body)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(INK.gamma_multiply(alpha)),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("· Settings → System")
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(108, 94, 82).gamma_multiply(alpha)),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("◆")
+                                            .size(11.0)
+                                            .color(RED.gamma_multiply(alpha)),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&text)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(INK.gamma_multiply(alpha)),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            }
+                        });
+                    });
+                } else {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.add(egui::Label::new(&text).wrap_mode(egui::TextWrapMode::Extend));
+                    });
+                }
+            });
+        ctx.request_repaint();
+    }
+
+    fn draw_fps_badge(&self, ctx: &egui::Context, fps: f32) {
+        // Clicks go through to the screen under it; `TextWrapMode::Extend` prevents the
+        // cached Area width from wrapping "fps" onto a second line when digits expand (e.g. 60 -> 120).
+        egui::Area::new(egui::Id::new("fps"))
+            .fixed_pos(egui::pos2(10.0, 10.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                if self.kiu_mode {
+                    let frame = egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(26, 20, 18, 205))
+                        .stroke(egui::Stroke::new(
+                            1.2,
+                            Color32::from_rgba_unmultiplied(235, 175, 72, 215),
+                        ))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(9, 4))
+                        .shadow(egui::Shadow {
+                            offset: [2, 2],
+                            blur: 0,
+                            spread: 0,
+                            color: Color32::from_black_alpha(120),
+                        });
+                    frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(18.0);
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{fps:.0}"))
+                                        .monospace()
+                                        .size(13.0)
+                                        .strong()
+                                        .color(PAPER),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("FPS")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(ORANGE),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+                        });
+                    });
+                } else {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(format!("{fps:.0} fps")).monospace())
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    });
+                }
+            });
+    }
+
+    fn draw_fast_forward_badge(&self, ctx: &egui::Context) {
+        egui::Area::new(egui::Id::new("fast forward"))
+            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-10.0, 10.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                if self.kiu_mode {
+                    let frame = egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(26, 20, 18, 205))
+                        .stroke(egui::Stroke::new(
+                            1.2,
+                            Color32::from_rgba_unmultiplied(235, 175, 72, 215),
+                        ))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(9, 4))
+                        .shadow(egui::Shadow {
+                            offset: [2, 2],
+                            blur: 0,
+                            spread: 0,
+                            color: Color32::from_black_alpha(120),
+                        });
+                    frame.show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("» FAST FORWARD")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(ORANGE),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    });
+                } else {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new("» fast forward").monospace())
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    });
+                }
+            });
+    }
+
     pub fn message(&mut self, ctx: &egui::Context) {
         let Some(text) = self.message.clone() else { return };
         egui::Window::new("Zakuro")
@@ -2344,5 +2535,43 @@ mod tests {
             &mut pad_focus,
         );
         assert!(matches!(cancelled, Some(Action::Keyboard(_, 0))));
+    }
+
+    #[test]
+    fn fps_badge_and_update_toast_stay_single_line_across_digit_growth() {
+        let ctx = egui::Context::default();
+        let mut menus = Menus { kiu_mode: true, ..Menus::default() };
+        menus.toast = Some(("Update available: v0.3.5".to_owned(), std::time::Instant::now()));
+
+        let mut render = |fps: f32| -> (f32, f32) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1280.0, 720.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                menus.draw_toast(ui.ctx());
+                menus.draw_fps_badge(ui.ctx(), fps);
+            })
+            .drop_without_applying_deltas();
+            let fps_h = ctx
+                .memory(|m| m.area_rect(egui::Id::new("fps")))
+                .map(|r| r.height())
+                .unwrap_or(0.0);
+            let toast_h = ctx
+                .memory(|m| m.area_rect(egui::Id::new("toast")))
+                .map(|r| r.height())
+                .unwrap_or(0.0);
+            (fps_h, toast_h)
+        };
+
+        let (h60, toast_h) = render(60.0);
+        let (h120, _) = render(120.0);
+        let (h240, _) = render(240.0);
+        assert!(h60 > 0.0 && h60 < 36.0, "60 fps badge must be single-line, got height {h60}");
+        assert!(
+            (h120 - h60).abs() < 1.0 && (h240 - h60).abs() < 1.0,
+            "FPS badge must not wrap onto a second line when digits grow (60={h60}, 120={h120}, 240={h240})"
+        );
+        assert!(toast_h > 0.0 && toast_h < 44.0, "update toast must stay compact single-line, got height {toast_h}");
     }
 }
