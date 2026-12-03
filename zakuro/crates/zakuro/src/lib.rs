@@ -5907,12 +5907,23 @@ impl App {
                 self.gamepads.sprint_held(),
                 &mut self.last_move_source,
             );
-            let active_sprint_mode = if touch_out.sprint_held && !active_sprint_mode.is_dedicated() {
+            let touch_sprint_input = match active_sprint_mode {
+                settings::SprintMode::ToggleButton | settings::SprintMode::PersistentToggle => {
+                    // In Toggle modes, only the dedicated Sprint touch pill flips Sprint <-> Walk
+                    // so pushing the virtual stick forward never spam-toggles Sprint.
+                    touch_out.sprint_pill_held
+                }
+                settings::SprintMode::HoldButton => {
+                    touch_out.sprint_pill_held || touch_out.stick_radial_sprint
+                }
+                settings::SprintMode::Classic => touch_out.sprint_pill_held || touch_out.stick_radial_sprint,
+            };
+            let active_sprint_mode = if touch_sprint_input && !active_sprint_mode.is_dedicated() {
                 settings::SprintMode::HoldButton
             } else {
                 active_sprint_mode
             };
-            let sprint_button_held = sprint_button_held || touch_out.sprint_held;
+            let sprint_button_held = sprint_button_held || touch_sprint_input;
             let moving = input.circle_x.hypot(input.circle_y) >= 0.2;
             if let Some(latched) = self.sprint.step(
                 active_sprint_mode,
@@ -6436,6 +6447,7 @@ impl App {
             [0.0; 4]
         };
         let touch_overlay = &self.touch_overlay;
+        let sprint_latched = self.sprint.is_toggled();
         let (menus, library, settings, jobs, hud_preview) =
             (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &mut self.hud_preview);
         let captures = zakuro_gpu::take_hud_preview_captures();
@@ -6454,7 +6466,7 @@ impl App {
         let mut actions = Vec::new();
         let mut open_android_menu = false;
         let overlay = gui.frame(window, |ui| {
-            touch_overlay.draw(ui.ctx(), draw_game_mode, bottom_peeking);
+            touch_overlay.draw(ui.ctx(), draw_game_mode, bottom_peeking, sprint_latched);
             if show_android_menu_btn {
                 let inset_right = android_menu_insets[2];
                 let inset_top = android_menu_insets[1];

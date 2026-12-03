@@ -2036,8 +2036,9 @@ pub struct Settings {
     pub background_opacity: f32,
     pub keys: Keys,
     pub pad: PadButtons,
-    /// Keyboard & Mouse on-foot sprint / dodge mode: Classic, dedicated Hold button, or Toggle button.
-    #[serde(default, deserialize_with = "or_default")]
+    /// Keyboard & Mouse / Touch on-foot sprint / dodge mode: Classic, dedicated Hold button, or Toggle button.
+    /// Defaults to `PersistentToggle` on Android (one-tap Sprint/Walk toggle on touch controls) and `Classic` on desktop.
+    #[serde(default = "default_sprint_mode", deserialize_with = "or_default_sprint_mode")]
     pub sprint_mode: SprintMode,
     /// Controller on-foot sprint / dodge mode (independent of Keyboard & Mouse): Classic, Hold, or Toggle.
     #[serde(default, deserialize_with = "or_default")]
@@ -2191,7 +2192,7 @@ impl Default for Settings {
             background_opacity: 0.35,
             keys: Keys::default(),
             pad: PadButtons::default(),
-            sprint_mode: SprintMode::Classic,
+            sprint_mode: default_sprint_mode(),
             pad_sprint_mode: SprintMode::Classic,
             pad_stick_camera_mode: CameraPanMode::Hold,
             pad_gyro_camera_mode: CameraPanMode::Hold,
@@ -2246,6 +2247,19 @@ fn default_unit_scale() -> f32 {
 
 fn default_touch_opacity() -> f32 {
     0.75
+}
+
+fn default_sprint_mode() -> SprintMode {
+    if cfg!(target_os = "android") {
+        SprintMode::PersistentToggle
+    } else {
+        SprintMode::Classic
+    }
+}
+
+fn or_default_sprint_mode<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<SprintMode, D::Error> {
+    let value = toml::Value::deserialize(deserializer)?;
+    Ok(SprintMode::deserialize(value).unwrap_or_else(|_| default_sprint_mode()))
 }
 
 fn default_dsu_host() -> String {

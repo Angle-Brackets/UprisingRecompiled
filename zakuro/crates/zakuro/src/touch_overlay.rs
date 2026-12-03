@@ -204,47 +204,60 @@ impl OverlayGeometry {
         let pill_h = ((min_dim * 0.075).clamp(26.0, 36.0) * scale).clamp(20.0, (safe_h * 0.14).max(22.0));
         let max_top_pill_w = ((safe_w - 2.0 * margin - 2.0 * gap) / 3.05).max(32.0);
         let pill_w = (pill_h * 2.35).clamp(50.0, 128.0).min(max_top_pill_w);
-        let rec_w = (pill_w * 1.05).min(max_top_pill_w);
 
         let max_small_w = (((safe_w * 0.44).min(safe_w - 2.0 * margin) - 2.0 * gap) / 3.0).max(30.0);
         let small_w = (pill_h * 1.85).clamp(42.0, 104.0).min(max_small_w);
 
         let mut pills = Vec::with_capacity(12);
 
-        // Top-left: Pause (real 3DS START) + compact Menu (☰ Recomp settings); mirrors to top-right when left-handed.
-        let top_y0 = safe_y0 + margin;
-        let top_y1 = (top_y0 + pill_h).min(safe_y1 - margin);
-        let pause_w = (pill_h * 1.95).clamp(48.0, 96.0).min(max_top_pill_w * 0.72);
-        let menu_w = (pill_h * 1.25).clamp(32.0, 48.0).min(max_top_pill_w * 0.40);
-        let pause_x0 = safe_x0 + margin;
-        let pause_x1 = (pause_x0 + pause_w).min(safe_x1 - margin);
+        // Top-center utility cluster: `[ Pause ] [ ☰ ] [ Recenter ] [ Bottom ]` centered in the
+        // open sky gap between Pit's top-left Health bar and top-right Counters/SCORE so none of
+        // the native HUD elements are obscured. Mirrors its internal order in left-handed mode.
+        let top_pill_h = (pill_h * 0.88).clamp(20.0, 32.0).min((safe_h * 0.13).max(20.0));
+        let top_gap = (6.0 * scale).clamp(4.0, 10.0);
+        let top_y0 = safe_y0 + (margin * 0.5).clamp(4.0, 12.0);
+        let top_y1 = (top_y0 + top_pill_h).min(safe_y1 - margin);
+
+        let mut pause_w = (top_pill_h * 1.95).clamp(46.0, 72.0);
+        let mut menu_w = (top_pill_h * 1.20).clamp(30.0, 44.0);
+        let mut rec_w_top = (top_pill_h * 2.35).clamp(56.0, 86.0);
+        let mut peek_w = (top_pill_h * 1.95).clamp(46.0, 72.0);
+        let raw_top_total = pause_w + menu_w + rec_w_top + peek_w + top_gap * 3.0;
+        let max_top_bar_w = (safe_w * 0.48).min(safe_w - 2.0 * margin).max(150.0);
+        if raw_top_total > max_top_bar_w {
+            let avail_pills = (max_top_bar_w - top_gap * 3.0).max(120.0);
+            let k = avail_pills / (pause_w + menu_w + rec_w_top + peek_w);
+            pause_w *= k;
+            menu_w *= k;
+            rec_w_top *= k;
+            peek_w *= k;
+        }
+        let top_total_w = pause_w + menu_w + rec_w_top + peek_w + top_gap * 3.0;
+        let mut tx = (safe_x0 + (safe_w - top_total_w) * 0.5)
+            .clamp(safe_x0 + margin, (safe_x1 - margin - top_total_w).max(safe_x0 + margin));
+
         pills.push(PillButton {
             kind: PillKind::Pause,
-            rect: [pause_x0, top_y0, pause_x1, top_y1],
+            rect: [tx, top_y0, tx + pause_w, top_y1],
             label: "Pause",
         });
-        let menu_x0 = (pause_x1 + gap).min(safe_x1 - margin - menu_w).max(safe_x0 + margin);
-        let menu_x1 = (menu_x0 + menu_w).min(safe_x1 - margin);
+        tx += pause_w + top_gap;
         pills.push(PillButton {
             kind: PillKind::Menu,
-            rect: [menu_x0, top_y0, menu_x1, top_y1],
+            rect: [tx, top_y0, tx + menu_w, top_y1],
             label: "",
         });
-
-        // Top-right: Recenter + Bottom Peek (mirrors to top-left when left-handed).
-        let peek_x1 = safe_x1 - margin;
-        let peek_x0 = (peek_x1 - pill_w).max(safe_x0 + margin);
-        pills.push(PillButton {
-            kind: PillKind::BottomPeek,
-            rect: [peek_x0, top_y0, peek_x1, top_y1],
-            label: "Bottom",
-        });
-        let rec_x1 = (peek_x0 - gap).max(safe_x0 + margin);
-        let rec_x0 = (rec_x1 - rec_w).max(safe_x0 + margin);
+        tx += menu_w + top_gap;
         pills.push(PillButton {
             kind: PillKind::Recenter,
-            rect: [rec_x0, top_y0, rec_x1, top_y1],
+            rect: [tx, top_y0, tx + rec_w_top, top_y1],
             label: "Recenter",
+        });
+        tx += rec_w_top + top_gap;
+        pills.push(PillButton {
+            kind: PillKind::BottomPeek,
+            rect: [tx, top_y0, (tx + peek_w).min(safe_x1 - margin), top_y1],
+            label: "Bottom",
         });
 
         // Bottom-center fallback power strip: only shown when the Powers / Air Special Orbs HUD
@@ -470,7 +483,11 @@ pub struct TouchFrameOutput {
     /// Set when the user taps the compact `☰` Recomp Menu pill on the battle overlay.
     pub menu_pressed: bool,
     pub bottom_peek_pressed: bool,
-    pub sprint_held: bool,
+    /// True when the dedicated `Sprint` touch pill is held or tapped this frame.
+    /// Used for Toggle / PersistentToggle / Hold sprint without radial stick pushes spam-toggling.
+    pub sprint_pill_held: bool,
+    /// True when the virtual left stick is pushed past the 92% outer sprint ring (used in Hold mode).
+    pub stick_radial_sprint: bool,
     pub aim: Option<AimContribution>,
 }
 
@@ -836,7 +853,8 @@ impl TouchOverlay {
         let mut out = TouchFrameOutput {
             menu_pressed: std::mem::take(&mut self.pending_menu),
             bottom_peek_pressed: std::mem::take(&mut self.pending_bottom_peek),
-            sprint_held: false,
+            sprint_pill_held: false,
+            stick_radial_sprint: false,
             aim: None,
         };
         if game_mode != GAME_ON_FOOT {
@@ -856,14 +874,14 @@ impl TouchOverlay {
                 }
             }
             if game_mode == GAME_ON_FOOT && stick.sprint {
-                out.sprint_held = true;
+                out.stick_radial_sprint = true;
             }
         }
 
         // Dedicated Sprint / Dodge pill on foot
         let sprint_tap = std::mem::take(&mut self.pending_sprint_tap);
         if game_mode == GAME_ON_FOOT && (self.pill_held(PillKind::Sprint) || sprint_tap) {
-            out.sprint_held = true;
+            out.sprint_pill_held = true;
         }
 
         // Real in-game KIU Pause (`PadState::START`)
@@ -980,7 +998,7 @@ impl TouchOverlay {
 
     /// Renders translucent virtual controls using egui's foreground painter with KIU styling
     /// and global `layout.opacity` scaling.
-    pub fn draw(&self, ctx: &egui::Context, game_mode: u32, bottom_peeking: bool) {
+    pub fn draw(&self, ctx: &egui::Context, game_mode: u32, bottom_peeking: bool, sprint_latched: bool) {
         if !self.visible {
             return;
         }
@@ -992,13 +1010,14 @@ impl TouchOverlay {
         let opacity = self.layout.opacity;
         let scale = self.layout.scale;
         let free_cam_on = game_mode == GAME_ON_FOOT && self.free_cam_toggled;
+        let sprint_on = game_mode == GAME_ON_FOOT && (sprint_latched || self.pill_held(PillKind::Sprint));
 
         // 1. Virtual Stick
         let (stick_center, stick_active) = match self.left {
             Some(s) => (s.anchor, true),
             None => (geom.stick_default_center, false),
         };
-        let sprinting = self.left.is_some_and(|s| s.sprint) || self.pill_held(PillKind::Sprint);
+        let sprinting = sprint_on || (game_mode == GAME_ON_FOOT && self.left.is_some_and(|s| s.sprint));
         let center_p = egui::pos2(stick_center.0, stick_center.1);
         painter.circle(
             center_p,
@@ -1058,6 +1077,7 @@ impl TouchOverlay {
             let active = match pill.kind {
                 PillKind::BottomPeek => held || bottom_peeking,
                 PillKind::FreeCam => held || free_cam_on,
+                PillKind::Sprint => held || sprint_on,
                 _ => held,
             };
             let rect = egui::Rect::from_min_max(
@@ -1245,7 +1265,8 @@ mod tests {
         let mut input = InputState::default();
         let out = overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut input);
         assert!(input.circle_y > 0.95, "left stick pushed up: {}", input.circle_y);
-        assert!(out.sprint_held, ">=92% radial stick triggers sprint/dodge");
+        assert!(out.stick_radial_sprint, ">=92% radial stick sets stick_radial_sprint");
+        assert!(!out.sprint_pill_held, "radial stick must stay separate from Sprint toggle pill");
         assert!(input.buttons.contains(PadState::L), "fire ring holds L");
         let aim = out.aim.expect("right thumb drag emits aim contribution");
         assert_eq!(aim.mark, MOUSE_LOOK);
@@ -1264,7 +1285,8 @@ mod tests {
         let mut input3 = InputState::default();
         let out3 = overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut input3);
         assert_eq!((input3.circle_x, input3.circle_y), (0.0, 0.0));
-        assert!(!out3.sprint_held);
+        assert!(!out3.stick_radial_sprint);
+        assert!(!out3.sprint_pill_held);
     }
 
     #[test]
@@ -1485,22 +1507,22 @@ mod tests {
         overlay.sync_state(true, size, GAME_ON_FOOT, cfg);
         let t0 = Instant::now();
 
-        // Holding Sprint pill sets `out.sprint_held = true` and integrates with SprintController.
+        // Holding Sprint pill sets `out.sprint_pill_held = true` and integrates with SprintController.
         let sprint_pt = pill_center(&geom, PillKind::Sprint);
         overlay.handle_pointer(20, TouchPhase::Started, sprint_pt, t0);
         let mut input = InputState::default();
         let out = overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut input);
-        assert!(out.sprint_held);
+        assert!(out.sprint_pill_held);
 
         let mut sc = SprintController::default();
         let mut word = 0u32;
-        let flip = sc.step(SprintMode::PersistentToggle, true, out.sprint_held, true, &mut word);
+        let flip = sc.step(SprintMode::PersistentToggle, true, out.sprint_pill_held, true, &mut word);
         assert_eq!(flip, Some(true));
         assert_ne!(word & kiu_common::SPRINT_FLAG_ACTIVE, 0);
 
         overlay.handle_pointer(20, TouchPhase::Ended, sprint_pt, t0);
         let out_rel = overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut InputState::default());
-        assert!(!out_rel.sprint_held);
+        assert!(!out_rel.sprint_pill_held);
 
         // Tapping Free Cam pill toggles on-foot MOUSE_LOOK_FREE and routes drag deltas to cam_dx/cam_dy without firing.
         let cam_pt = pill_center(&geom, PillKind::FreeCam);
@@ -1591,8 +1613,12 @@ mod tests {
         overlay.sync_state(true, size, GAME_ON_FOOT, cfg);
         let t0 = Instant::now();
 
-        // Tapping Pause sends real 3DS START (in-game KIU pause), NOT Recomp menu.
+        // Tapping Pause sends real 3DS START (in-game KIU pause), NOT Recomp menu,
+        // and the top-center bar stays strictly clear of top-left Health and top-right Score.
         let pause_pt = pill_center(&geom, PillKind::Pause);
+        let menu_pt = pill_center(&geom, PillKind::Menu);
+        assert!(pause_pt.0 > size.0 * 0.30 && pause_pt.0 < size.0 * 0.50, "Pause sits top-center: {pause_pt:?}");
+        assert!(menu_pt.0 > size.0 * 0.35 && menu_pt.0 < size.0 * 0.55, "Menu sits top-center: {menu_pt:?}");
         overlay.handle_pointer(40, TouchPhase::Started, pause_pt, t0);
         overlay.handle_pointer(40, TouchPhase::Ended, pause_pt, t0 + Duration::from_millis(40));
         let mut input = InputState::default();
@@ -1604,7 +1630,6 @@ mod tests {
         for _ in 0..TAP_PULSE_FRAMES {
             overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut InputState::default());
         }
-        let menu_pt = pill_center(&geom, PillKind::Menu);
         overlay.handle_pointer(41, TouchPhase::Started, menu_pt, t0);
         overlay.handle_pointer(41, TouchPhase::Ended, menu_pt, t0 + Duration::from_millis(40));
         let mut input2 = InputState::default();

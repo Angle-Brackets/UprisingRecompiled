@@ -34,7 +34,6 @@ impl SprintController {
         *self = Self::default();
     }
 
-    #[cfg(test)]
     pub fn is_toggled(&self) -> bool {
         self.toggled
     }
