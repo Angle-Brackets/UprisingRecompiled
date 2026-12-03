@@ -1,8 +1,6 @@
 //! nwm::UDS, local wireless. consoles find the networks others put up, join
-//! them and pass data, here through a room rather than the air, see room.
-//! what goes between the consoles is Zakuro's own, none of the 802.11
-//! frames or their encryption, except the beacons a title reads itself. with
-//! no room, wireless is off, as when a player switches it off.
+//! them and pass data through the active room backend using standard 3DS
+//! 802.11 UDS packet framing (matching Azahar `nwm_uds`).
 
 use std::collections::VecDeque;
 
@@ -15,6 +13,12 @@ use crate::kernel::object::{KObject, ObjectId};
 use crate::kernel::sync::ResetType;
 use crate::kernel::thread::{nanos_to_ticks, ThreadId, ThreadStatus};
 use crate::room::{Mac, BROADCAST};
+use crate::services::uds_frame::{
+    decode_data_frame, decode_envelope, decode_node_map, encode_envelope, encode_network_ssid,
+    encode_node_map, encode_secure_data_packet, AssociationResponseFrame, AuthenticationFrame,
+    DataFrame, EapolConnectionType, EapolLogoff, EapolNodeInfo, EapolStart, NodeMapEntry,
+    WifiPacketType, MAX_NODES as FRAME_MAX_NODES,
+};
 use crate::System;
 
 // what GetConnectionStatus reports the console is
@@ -74,63 +78,14 @@ fn result(description: u32, summary: Summary, level: Level) -> u32 {
     ResultCode::new(level, summary, Module::Uds, description).0
 }
 
-/// what one console sends another through the room.
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) enum Wireless {
-    /// a host's beacon, as a title reads it from a scan.
-    Beacon { channel: u8, frame: Vec<u8> },
-    /// a console asks to join the network a host has up.
-    Join { network_id: u32, spectator: bool, passphrase: Vec<u8>, node: Vec<u8> },
-    /// the host takes it in, as a node.
-    Welcome { node_id: u16, network: Vec<u8>, peers: Vec<Peer> },
-    /// or turns it away.
-    Refused,
-    /// who is in the network now, whenever that changes.
-    Peers(Vec<Peer>),
-    /// a client leaves, or the host ends the network or sends a client away.
-    Leave,
-    /// data for a node of a network, or for all of them.
-    Data { network_id: u32, channel: u8, from: u16, to: u16, payload: Vec<u8> },
-    /// a Download Play host's offer, every second while it takes guests.
-    DlpOffer(crate::services::dlp::Offer),
-    /// a guest asks to take part, with its node.
-    DlpJoin { node: Vec<u8> },
-    /// the host takes it in, as a node.
-    DlpTaken { node_id: u16 },
-    /// or turns it away, or sends it off.
-    DlpRefused,
-    /// the host starts sending the child.
-    DlpStart,
-    /// whether the guest needs the child sent.
-    DlpNeed { needs: bool },
-    /// a piece of the child.
-    DlpPiece { offset: u64, total: u64, data: Vec<u8> },
-    /// the guest has all of the child.
-    DlpReady,
-    /// the game begins, with the passphrase of the network the host puts up
-    /// for the children.
-    DlpBegin { passphrase: Vec<u8> },
-    /// either side leaves the session.
-    DlpLeave,
-}
-
-impl Wireless {
-    /// whether it is Download Play's, which the dlp service takes.
-    fn download_play(&self) -> bool {
-        matches!(
-            self,
-            Wireless::DlpOffer(_)
-                | Wireless::DlpJoin { .. }
-                | Wireless::DlpTaken { .. }
-                | Wireless::DlpRefused
-                | Wireless::DlpStart
-                | Wireless::DlpNeed { .. }
-                | Wireless::DlpPiece { .. }
-                | Wireless::DlpReady
-                | Wireless::DlpBegin { .. }
-                | Wireless::DlpLeave
-        )
+fn passphrase_hash(network_id: u32, passphrase: &[u8]) -> Option<[u8; 20]> {
+    if passphrase.is_empty() {
+        return None;
     }
+    let mut hasher = Sha1::new();
+    hasher.update(network_id.to_be_bytes());
+    hasher.update(passphrase);
+    Some(hasher.finalize().into())
 }
 
 /// a node of a network, its address and how its title describes it.
@@ -245,6 +200,11 @@ pub struct UdsState {
     peers: Vec<Peer>,
     /// spectators connected to a hosted network.
     spectators: Vec<Mac>,
+    /// latest MAC-to-node-id table received via `NodeMap`.
+    #[serde(default)]
+    node_map: Vec<(Mac, u16)>,
+    #[serde(default)]
+    tx_sequence: u16,
     binds: Vec<Bind>,
     beacons: VecDeque<Beacon>,
     next_beacon: Option<u64>,
@@ -259,6 +219,10 @@ impl UdsState {
 
     fn network_id(&self) -> u32 {
         self.network.get(0x18..0x1C).map_or(0, |id| u32::from_be_bytes(id.try_into().unwrap()))
+    }
+
+    fn channel(&self) -> u8 {
+        self.network.get(6).copied().filter(|&ch| ch != 0).unwrap_or(DEFAULT_CHANNEL)
     }
 
     fn connected(&self) -> bool {
@@ -339,7 +303,8 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let node_id = word(system, 1) as u16;
             if system.services.uds.status.status == HOST {
                 if let Some(peer) = system.services.uds.peers.iter().find(|peer| peer.node_id == node_id && node_id != HOST_NODE).cloned() {
-                    send(system, peer.mac, &Wireless::Leave);
+                    let channel = system.services.uds.channel();
+                    send_frame(system, peer.mac, WifiPacketType::Deauthentication, channel, &[]);
                     drop_peer(system, peer.mac);
                 }
             }
@@ -417,20 +382,20 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let pointer = word(system, 3);
             let data = read(system, pointer, size);
             let now = system.cpu.cycles;
-            let beacon_msg = {
+            let beacon_frame = {
                 let uds = &mut system.services.uds;
                 if uds.network.len() == NETWORK_SIZE {
                     uds.network[0x3F] = size as u8;
                     uds.network[0x40..0x40 + size].copy_from_slice(&data);
                     uds.network[0x40 + size..0x40 + APPLICATION_DATA].fill(0);
                     uds.next_beacon = Some(now.saturating_add(nanos_to_ticks(BEACON_NANOS)));
-                    Some(Wireless::Beacon { channel: uds.network[6], frame: beacon(&uds.network, &uds.peers) })
+                    Some((uds.channel(), beacon(&uds.network, &uds.peers)))
                 } else {
                     None
                 }
             };
-            if let Some(message) = beacon_msg {
-                send(system, BROADCAST, &message);
+            if let Some((channel, frame)) = beacon_frame {
+                send_frame(system, BROADCAST, WifiPacketType::Beacon, channel, &frame);
             }
             reply_result(system, buffer, command, 0);
         }
@@ -631,12 +596,9 @@ fn signal_status(system: &mut System) {
     }
 }
 
-fn send(system: &System, to: Mac, message: &Wireless) {
+fn send_frame(system: &System, to: Mac, packet_type: WifiPacketType, channel: u8, payload: &[u8]) {
     let Some(room) = &system.room else { return };
-    match postcard::to_allocvec(message) {
-        Ok(body) => room.send(to, body),
-        Err(error) => log::warn!("uds: could not write {message:?}, {error}"),
-    }
+    room.send(to, encode_envelope(packet_type, channel, payload));
 }
 
 fn thread_waiting_on(system: &System, thread_id: ThreadId, event: ObjectId) -> bool {
@@ -747,6 +709,8 @@ fn host(system: &mut System, mut network: Vec<u8>, passphrase: Vec<u8>) -> u32 {
     let me = Peer { node_id: HOST_NODE, mac, node: uds.node.clone() };
     uds.peers = vec![me];
     uds.spectators.clear();
+    uds.node_map.clear();
+    uds.tx_sequence = 0;
     uds.network = network;
     uds.passphrase = passphrase;
     uds.host = Some(mac);
@@ -777,8 +741,9 @@ fn join(system: &mut System, buffer: &CommandBuffer, network: Vec<u8>, passphras
     cancel_scan(system);
     let host: Mac = network[0..6].try_into().unwrap();
     let network_id = u32::from_be_bytes(network[0x18..0x1C].try_into().unwrap());
-    let node = system.services.uds.node.clone();
-    send(system, host, &Wireless::Join { network_id, spectator, passphrase, node });
+    let channel = if network[6] == 0 { DEFAULT_CHANNEL } else { network[6] };
+    let auth = AuthenticationFrame::seq1(passphrase_hash(network_id, &passphrase)).to_bytes();
+    send_frame(system, host, WifiPacketType::Authentication, channel, &auth);
     let event = system.kernel.objects.insert(KObject::Event(crate::kernel::sync::Event::new(ResetType::OneShot, "UDS join")));
     system.kernel.objects.add_ref(event);
     let tick = system.cpu.cycles;
@@ -787,6 +752,8 @@ fn join(system: &mut System, buffer: &CommandBuffer, network: Vec<u8>, passphras
     // authority resolving `uds.joining` and writing the IPC reply.
     system.kernel.begin_wait(vec![event], false, None, tick);
     let uds = &mut system.services.uds;
+    uds.node_map.clear();
+    uds.tx_sequence = 0;
     uds.network = network;
     uds.host = Some(host);
     uds.status.status = CONNECTING;
@@ -849,6 +816,7 @@ fn leave(system: &mut System) {
 
 fn leave_with_reason(system: &mut System, reason: u32) {
     let uds = &system.services.uds;
+    let channel = uds.channel();
     match uds.status.status {
         HOST => {
             let mut targets: Vec<Mac> = uds
@@ -863,13 +831,13 @@ fn leave_with_reason(system: &mut System, reason: u32) {
                 }
             }
             for mac in targets {
-                send(system, mac, &Wireless::Leave);
+                send_frame(system, mac, WifiPacketType::Deauthentication, channel, &[]);
             }
             log::debug!("uds: the network is down");
         }
         CLIENT | SPECTATOR | CONNECTING => {
             if let Some(host) = uds.host {
-                send(system, host, &Wireless::Leave);
+                send_frame(system, host, WifiPacketType::Deauthentication, channel, &[]);
             }
         }
         _ => {}
@@ -906,6 +874,8 @@ fn end_with_join_reply(system: &mut System, status: u32, reason: u32, join_code:
     let uds = &mut system.services.uds;
     uds.peers.clear();
     uds.spectators.clear();
+    uds.node_map.clear();
+    uds.tx_sequence = 0;
     uds.network.clear();
     uds.host = None;
     uds.next_beacon = None;
@@ -924,37 +894,73 @@ fn end_with_join_reply(system: &mut System, status: u32, reason: u32, join_code:
 fn drop_peer(system: &mut System, mac: Mac) {
     let uds = &mut system.services.uds;
     uds.spectators.retain(|&spectator| spectator != mac);
-    let before = uds.peers.len();
-    uds.peers.retain(|peer| peer.mac != mac || peer.node_id == HOST_NODE);
-    if uds.peers.len() == before {
+    let removed_node_id = uds
+        .peers
+        .iter()
+        .find(|peer| peer.mac == mac && peer.node_id != HOST_NODE)
+        .map(|peer| peer.node_id);
+    let Some(removed_node_id) = removed_node_id else {
         return;
-    }
+    };
+    uds.peers.retain(|peer| peer.mac != mac || peer.node_id == HOST_NODE);
     let peers = uds.peers.clone();
     uds.status.take_peers(&peers);
     let total = uds.status.total;
     if let Some(count) = uds.network.get_mut(0x1C) {
         *count = total;
     }
-    tell_peers(system, None);
+    tell_peers(system, None, removed_node_id, mac);
     signal_status(system);
 }
 
-/// tells the clients and spectators who is in the network the console hosts.
-fn tell_peers(system: &mut System, exclude: Option<Mac>) {
-    let peers = system.services.uds.peers.clone();
+/// Broadcasts `NodeMap` followed by `EAPoL_Logoff` to connected peers and spectators.
+fn tell_peers(system: &mut System, exclude: Option<Mac>, assigned_node_id: u16, client_mac: Mac) {
+    let uds = &system.services.uds;
+    let peers = uds.peers.clone();
+    let total = uds.status.total;
+    let max = uds.status.max;
+    let channel = uds.channel();
     let mut targets: Vec<Mac> = peers
         .iter()
         .filter(|peer| peer.node_id != HOST_NODE && exclude != Some(peer.mac))
         .map(|peer| peer.mac)
         .collect();
-    for &mac in &system.services.uds.spectators {
+    for &mac in &uds.spectators {
         if exclude != Some(mac) && !targets.contains(&mac) {
             targets.push(mac);
         }
     }
-    let message = Wireless::Peers(peers);
+    if targets.is_empty() {
+        return;
+    }
+
+    let map_entries: Vec<NodeMapEntry> = peers
+        .iter()
+        .map(|peer| NodeMapEntry { mac: peer.mac, node_id: peer.node_id })
+        .collect();
+    let map_bytes = encode_node_map(&map_entries);
+
+    let mut nodes = [EapolNodeInfo::default(); FRAME_MAX_NODES];
+    for peer in &peers {
+        if (1..=FRAME_MAX_NODES as u16).contains(&peer.node_id) {
+            let mut info = EapolNodeInfo::from_le_slice(&peer.node);
+            info.network_node_id = peer.node_id;
+            nodes[peer.node_id as usize - 1] = info;
+        }
+    }
+    let logoff_bytes = EapolLogoff {
+        assigned_node_id,
+        client_mac,
+        connected_nodes: total,
+        max_nodes: max,
+        nodes,
+    }
+    .encode_packet();
+
     for mac in targets {
-        send(system, mac, &message);
+        // NodeMap MUST arrive before EAPoL_Logoff so clients resolve peer MACs first.
+        send_frame(system, mac, WifiPacketType::NodeMap, channel, &map_bytes);
+        send_frame(system, mac, WifiPacketType::Data, channel, &logoff_bytes);
     }
 }
 
@@ -986,14 +992,20 @@ fn send_to(system: &mut System, to: u16, channel: u8, size: u32, flags: u8, poin
             None => return result(NOT_FOUND, Summary::WrongArgument, Level::Status),
         }
     };
-    let message = Wireless::Data {
-        network_id: uds.network_id(),
-        channel,
-        from: uds.status.node_id,
-        to: if broadcast { BROADCAST_NODE } else { to },
-        payload: read(system, pointer, size as usize),
+    let dest_node = if broadcast { BROADCAST_NODE } else { to };
+    let src_node = uds.status.node_id;
+    let wifi_channel = uds.channel();
+    let seq = {
+        let uds = &mut system.services.uds;
+        let current = uds.tx_sequence;
+        uds.tx_sequence = current.wrapping_add(1);
+        current
     };
-    send(system, mac, &message);
+    let payload = read(system, pointer, size as usize);
+    let Some(packet) = encode_secure_data_packet(channel, seq, dest_node, src_node, &payload) else {
+        return result(TOO_LARGE, Summary::WrongArgument, Level::Usage);
+    };
+    send_frame(system, mac, WifiPacketType::Data, wifi_channel, &packet);
     0
 }
 
@@ -1188,7 +1200,9 @@ fn beacon(network: &[u8], peers: &[Peer]) -> Vec<u8> {
     frame.extend_from_slice(&900_000_000u64.to_le_bytes());
     frame.extend_from_slice(&100u16.to_le_bytes());
     frame.extend_from_slice(&0x0431u16.to_le_bytes());
-    frame.extend_from_slice(&[0, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let network_id = network.get(0x18..0x1C).map_or(0, |id| u32::from_be_bytes(id.try_into().unwrap()));
+    frame.extend_from_slice(&[0, 8]);
+    frame.extend_from_slice(&encode_network_ssid(network_id));
     frame.extend_from_slice(&[0xDD, 7, 0x00, 0x1F, 0x32, 20, 0x0A, 0x00, 0x00]);
 
     // the network, from its OUI on, hashed with its hash zeroed
@@ -1279,11 +1293,19 @@ pub fn tick(system: &mut System) {
     sync_shared_page_mac(system);
     if let Some(room) = system.room.clone() {
         for (from, body) in room.receive() {
-            match postcard::from_bytes::<Wireless>(&body) {
-                Ok(message) if message.download_play() => crate::services::dlp::take(system, from, message),
-                Ok(message) if system.services.uds.initialized => take(system, from, message),
-                Ok(_) => {}
-                Err(error) => log::warn!("uds: {} sent something unreadable, {error}", mac_text(&from)),
+            match decode_envelope(&body) {
+                Some((WifiPacketType::Dlp, _, payload)) => {
+                    crate::services::dlp::take_bytes(system, from, payload);
+                }
+                Some((packet_type, channel, payload)) if system.services.uds.initialized => {
+                    take_packet(system, from, packet_type, channel, payload);
+                }
+                Some(_) => {}
+                None => log::warn!(
+                    "uds: {} sent an invalid envelope ({} bytes)",
+                    mac_text(&from),
+                    body.len()
+                ),
             }
         }
     }
@@ -1358,161 +1380,182 @@ pub fn tick(system: &mut System) {
         }
     }
 
-    let uds = &mut system.services.uds;
-    if let Some(at) = uds.next_beacon.filter(|&at| at <= now) {
-        let period = nanos_to_ticks(BEACON_NANOS);
-        uds.next_beacon = Some(at + period * ((now - at) / period + 1));
-        if uds.network.len() == NETWORK_SIZE {
-            let message = Wireless::Beacon { channel: uds.network[6], frame: beacon(&uds.network, &uds.peers) };
-            send(system, BROADCAST, &message);
+    let beacon_out = {
+        let uds = &mut system.services.uds;
+        if let Some(at) = uds.next_beacon.filter(|&at| at <= now) {
+            let period = nanos_to_ticks(BEACON_NANOS);
+            uds.next_beacon = Some(at + period * ((now - at) / period + 1));
+            if uds.network.len() == NETWORK_SIZE {
+                Some((uds.channel(), beacon(&uds.network, &uds.peers)))
+            } else {
+                None
+            }
+        } else {
+            None
         }
+    };
+    if let Some((channel, frame)) = beacon_out {
+        send_frame(system, BROADCAST, WifiPacketType::Beacon, channel, &frame);
     }
 }
 
-/// what a console sent this one.
-fn take(system: &mut System, from: Mac, message: Wireless) {
+fn network_connect_disabled(network: &[u8], spectator: Option<bool>) -> Option<u16> {
+    if network.len() != NETWORK_SIZE {
+        return None;
+    }
+    let attrs = u16::from_be_bytes([network[0x16], network[0x17]]);
+    let disabled = (attrs & ATTR_DISABLE_CONNECT_ALL) != 0
+        || match spectator {
+            Some(true) => (attrs & ATTR_DISABLE_CONNECT_SPECTATORS) != 0,
+            Some(false) => (attrs & ATTR_DISABLE_CONNECT_CLIENTS) != 0,
+            None => false,
+        };
+    disabled.then_some(attrs)
+}
+
+fn reconstruct_logoff_peers(
+    logoff: &EapolLogoff,
+    node_map: &[(Mac, u16)],
+    host_mac: Mac,
+) -> Option<Vec<Peer>> {
+    if !(2..=MAX_NODES as u8).contains(&logoff.max_nodes)
+        || logoff.connected_nodes > logoff.max_nodes
+    {
+        return None;
+    }
+    let mut peers = Vec::new();
+    for &entry in &logoff.nodes {
+        let node_id = entry.network_node_id;
+        if node_id == 0 {
+            continue;
+        }
+        if node_id > logoff.max_nodes as u16 || peers.iter().any(|p: &Peer| p.node_id == node_id) {
+            return None;
+        }
+        let mac = node_map
+            .iter()
+            .find(|&&(_, id)| id == node_id)
+            .map(|&(mac, _)| mac)
+            .or_else(|| (node_id == HOST_NODE).then_some(host_mac))?;
+        peers.push(Peer { node_id, mac, node: entry.to_le_bytes().to_vec() });
+    }
+    peers.sort_by_key(|peer| peer.node_id);
+    if !peers.iter().any(|peer| peer.node_id == HOST_NODE) {
+        return None;
+    }
+    Some(peers)
+}
+
+fn take_packet(
+    system: &mut System,
+    from: Mac,
+    packet_type: WifiPacketType,
+    channel: u8,
+    payload: &[u8],
+) {
+    match packet_type {
+        WifiPacketType::Beacon => handle_beacon(system, from, channel, payload),
+        WifiPacketType::Authentication => handle_authentication(system, from, payload),
+        WifiPacketType::AssociationResponse => handle_assoc_response(system, from, payload),
+        WifiPacketType::Deauthentication => handle_deauthentication(system, from),
+        WifiPacketType::NodeMap => handle_node_map(system, from, payload),
+        WifiPacketType::Data => handle_data_packet(system, from, payload),
+        WifiPacketType::Dlp => {}
+    }
+}
+
+fn handle_beacon(system: &mut System, from: Mac, channel: u8, payload: &[u8]) {
     let status = system.services.uds.status.status;
-    match message {
-        Wireless::Beacon { channel, frame } => {
-            if frame.len() > MAX_BEACON_FRAME || status == HOST {
-                return;
-            }
-            // Refresh application data from the connected host's latest beacon.
-            if matches!(status, CLIENT | SPECTATOR) && system.services.uds.host == Some(from) {
-                if let Some(tag21) = parse_tag21(&frame) {
-                    if tag21.get(0x0C..0x10) == Some(&system.services.uds.network_id().to_be_bytes()[..]) {
-                        if let Some(&app_len_byte) = tag21.get(0x33) {
-                            let app_len = (app_len_byte as usize).min(APPLICATION_DATA);
-                            if let Some(app_data) = tag21.get(0x34..0x34 + app_len) {
-                                let uds = &mut system.services.uds;
-                                if uds.network.len() == NETWORK_SIZE {
-                                    uds.network[0x3F] = app_len as u8;
-                                    uds.network[0x40..0x40 + app_len].copy_from_slice(app_data);
-                                    uds.network[0x40 + app_len..0x40 + APPLICATION_DATA].fill(0);
-                                }
-                            }
+    if payload.len() > MAX_BEACON_FRAME || status == HOST {
+        return;
+    }
+    // Refresh application data from the connected host's latest beacon.
+    if matches!(status, CLIENT | SPECTATOR) && system.services.uds.host == Some(from) {
+        if let Some(tag21) = parse_tag21(payload) {
+            if tag21.get(0x0C..0x10) == Some(&system.services.uds.network_id().to_be_bytes()[..]) {
+                if let Some(&app_len_byte) = tag21.get(0x33) {
+                    let app_len = (app_len_byte as usize).min(APPLICATION_DATA);
+                    if let Some(app_data) = tag21.get(0x34..0x34 + app_len) {
+                        let uds = &mut system.services.uds;
+                        if uds.network.len() == NETWORK_SIZE {
+                            uds.network[0x3F] = app_len as u8;
+                            uds.network[0x40..0x40 + app_len].copy_from_slice(app_data);
+                            uds.network[0x40 + app_len..0x40 + APPLICATION_DATA].fill(0);
                         }
                     }
                 }
             }
-            let received_at = system.cpu.cycles;
-            let beacons = &mut system.services.uds.beacons;
-            beacons.retain(|beacon| beacon.mac != from);
-            if beacons.len() >= MAX_BEACONS {
-                beacons.pop_front();
-            }
-            beacons.push_back(Beacon { mac: from, channel, frame, received_at });
         }
-        Wireless::Join { network_id, spectator, passphrase, node } => {
-            let uds = &system.services.uds;
-            if status != HOST {
+    }
+    let received_at = system.cpu.cycles;
+    let beacons = &mut system.services.uds.beacons;
+    beacons.retain(|beacon| beacon.mac != from);
+    if beacons.len() >= MAX_BEACONS {
+        beacons.pop_front();
+    }
+    beacons.push_back(Beacon {
+        mac: from,
+        channel,
+        frame: payload.to_vec(),
+        received_at,
+    });
+}
+
+fn handle_authentication(system: &mut System, from: Mac, payload: &[u8]) {
+    let Some(auth) = AuthenticationFrame::from_bytes(payload) else {
+        log::warn!("uds: {} sent a malformed Authentication frame", mac_text(&from));
+        return;
+    };
+    let uds = &system.services.uds;
+    match auth.auth_seq {
+        1 => {
+            if uds.status.status != HOST {
                 return;
             }
-            if node.len() > NODE_SIZE {
-                log::warn!("uds: {} sent an oversized node ({} bytes)", mac_text(&from), node.len());
-                send(system, from, &Wireless::Refused);
+            let channel = uds.channel();
+            if auth.status_code != 0 {
+                send_frame(system, from, WifiPacketType::Deauthentication, channel, &[]);
                 return;
             }
-            if uds.network.len() == NETWORK_SIZE {
-                let attrs = u16::from_be_bytes([uds.network[0x16], uds.network[0x17]]);
-                let disabled = (attrs & ATTR_DISABLE_CONNECT_ALL) != 0
-                    || (spectator && (attrs & ATTR_DISABLE_CONNECT_SPECTATORS) != 0)
-                    || (!spectator && (attrs & ATTR_DISABLE_CONNECT_CLIENTS) != 0);
-                if disabled {
-                    log::info!("uds: {} refused by network attributes (0x{attrs:04X})", mac_text(&from));
-                    send(system, from, &Wireless::Refused);
-                    return;
-                }
+            if let Some(attrs) = network_connect_disabled(&uds.network, None) {
+                log::info!("uds: {} refused by network attributes (0x{attrs:04X})", mac_text(&from));
+                send_frame(system, from, WifiPacketType::Deauthentication, channel, &[]);
+                return;
             }
-            if network_id != uds.network_id() || passphrase != uds.passphrase {
+            if auth.passphrase_hash != passphrase_hash(uds.network_id(), &uds.passphrase) {
                 log::info!("uds: {} asked to join with the wrong network or passphrase", mac_text(&from));
-                send(system, from, &Wireless::Refused);
+                send_frame(system, from, WifiPacketType::Deauthentication, channel, &[]);
                 return;
             }
-            let node_id = match uds.peers.iter().find(|peer| peer.mac == from) {
-                Some(peer) => peer.node_id,
-                None if spectator => 0,
-                None => match (2..=uds.status.max as u16).find(|id| uds.peers.iter().all(|peer| peer.node_id != *id)) {
-                    Some(id) => id,
-                    None => {
-                        log::info!("uds: {} asked to join a full network", mac_text(&from));
-                        send(system, from, &Wireless::Refused);
-                        return;
-                    }
-                },
-            };
-            let uds = &mut system.services.uds;
-            let mut changed = false;
-            if node_id == 0 {
-                if !uds.spectators.contains(&from) {
-                    uds.spectators.push(from);
-                }
-            } else if !uds.peers.iter().any(|peer| peer.mac == from) {
-                uds.peers.push(Peer { node_id, mac: from, node });
-                let peers = uds.peers.clone();
-                uds.status.take_peers(&peers);
-                let total = uds.status.total;
-                if let Some(slot) = uds.network.get_mut(0x1C) {
-                    *slot = total;
-                }
-                changed = true;
-            }
-            log::info!("uds: {} joined as node {node_id}", mac_text(&from));
-            let welcome = Wireless::Welcome { node_id, network: uds.network.clone(), peers: uds.peers.clone() };
-            send(system, from, &welcome);
-            if changed {
-                // `from` already received the updated peer list in `Welcome`.
-                tell_peers(system, Some(from));
-                signal_status(system);
-            }
+            let assoc_slot = uds
+                .peers
+                .iter()
+                .find(|peer| peer.mac == from)
+                .map(|peer| peer.node_id)
+                .or_else(|| {
+                    (2..=uds.status.max as u16)
+                        .find(|id| uds.peers.iter().all(|peer| peer.node_id != *id))
+                })
+                .unwrap_or(1);
+            let network_id = uds.network_id();
+            send_frame(
+                system,
+                from,
+                WifiPacketType::Authentication,
+                channel,
+                &AuthenticationFrame::seq2().to_bytes(),
+            );
+            send_frame(
+                system,
+                from,
+                WifiPacketType::AssociationResponse,
+                channel,
+                &AssociationResponseFrame::new(assoc_slot, network_id).to_bytes(),
+            );
         }
-        Wireless::Welcome { node_id, mut network, peers } => {
-            let now = system.cpu.cycles;
-            let uds = &mut system.services.uds;
-            let Some(joining) = uds.joining.take() else { return };
-            if uds.host != Some(from) || now >= joining.until {
-                uds.joining = Some(joining);
-                return;
-            }
-            if network.len() != NETWORK_SIZE
-                || peers.len() > MAX_NODES
-                || peers.iter().any(|peer| peer.node.len() > NODE_SIZE)
-            {
-                log::warn!("uds: {} sent a malformed Welcome", mac_text(&from));
-                uds.joining = Some(joining);
-                end_with_join_reply(
-                    system,
-                    NOT_CONNECTED,
-                    LOST,
-                    result(NOT_AUTHORIZED, Summary::Canceled, Level::Status),
-                );
-                return;
-            }
-            network[0x3F] = network[0x3F].min(APPLICATION_DATA as u8);
-            uds.network = network;
-            uds.peers = peers;
-            let (max, peers) = (uds.network[0x1D].min(MAX_NODES as u8), uds.peers.clone());
-            uds.status = Status {
-                status: if joining.spectator { SPECTATOR } else { CLIENT },
-                reason: ESTABLISHED,
-                node_id,
-                max,
-                ..Status::default()
-            };
-            uds.status.take_peers(&peers);
-            // ConnectNetwork2 succeeds now, and its title goes on
-            if thread_waiting_on(system, joining.thread, joining.event) {
-                let tls = system.kernel.thread(joining.thread).tls;
-                CommandBuffer::new(tls).reply(&mut system.memory, 0x001E, &[]);
-            }
-            system.kernel.signal_event(joining.event);
-            system.kernel.objects.release(joining.event);
-            log::info!("uds: joined as node {node_id}");
-            signal_status(system);
-        }
-        Wireless::Refused => {
-            if system.services.uds.joining.is_some() && system.services.uds.host == Some(from) {
-                log::info!("uds: the host turned this console away");
+        2 => {
+            if uds.joining.is_some() && uds.host == Some(from) && auth.status_code != 0 {
+                log::info!("uds: {} refused Authentication SEQ2 (status {})", mac_text(&from), auth.status_code);
                 end_with_join_reply(
                     system,
                     NOT_CONNECTED,
@@ -1521,64 +1564,291 @@ fn take(system: &mut System, from: Mac, message: Wireless) {
                 );
             }
         }
-        Wireless::Peers(peers) => {
-            let uds = &mut system.services.uds;
-            if !matches!(status, CLIENT | SPECTATOR) || uds.host != Some(from) {
-                return;
-            }
-            if peers.len() > MAX_NODES || peers.iter().any(|peer| peer.node.len() > NODE_SIZE) {
-                log::warn!("uds: {} sent a malformed Peers list", mac_text(&from));
-                return;
-            }
-            if uds.peers == peers {
-                return;
-            }
-            uds.peers = peers;
-            let peers = uds.peers.clone();
-            uds.status.take_peers(&peers);
-            signal_status(system);
-        }
-        Wireless::Leave => match status {
-            HOST => drop_peer(system, from),
-            CLIENT | SPECTATOR | CONNECTING if system.services.uds.host == Some(from) => {
-                log::info!("uds: the host ended the network, or sent this console away");
-                end(system, NOT_CONNECTED, LOST);
-            }
-            _ => {}
-        },
-        Wireless::Data { network_id, channel, from: node, to, payload } => {
-            let uds = &mut system.services.uds;
-            if !uds.connected()
-                || payload.len() > MAX_SEND as usize
-                || network_id != uds.network_id()
-                || (to != BROADCAST_NODE && to != uds.status.node_id)
-            {
-                return;
-            }
-            // Verify the claimed source `node_id` matches the authenticated
-            // sender MAC's assigned node in this network.
-            let Some(expected_node) = uds.peers.iter().find(|peer| peer.mac == from).map(|peer| peer.node_id) else {
-                return;
-            };
-            if node != expected_node {
-                log::warn!("uds: {} spoofed source node_id {node} (expected {expected_node})", mac_text(&from));
-                return;
-            }
-            let mut events = Vec::new();
-            for bind in uds.binds.iter_mut().filter(|bind| bind.channel == channel && (bind.from == BROADCAST_NODE || bind.from == node)) {
-                // a title that stopped pulling does not have them pile up
-                if bind.queue.len() >= 256 {
-                    bind.queue.pop_front();
-                }
-                bind.queue.push_back((node, payload.clone()));
-                events.push(bind.event);
-            }
-            for event in events {
-                system.kernel.signal_event(event);
-            }
-        }
-        // the dlp service's, see tick
         _ => {}
+    }
+}
+
+fn handle_assoc_response(system: &mut System, from: Mac, payload: &[u8]) {
+    let now = system.cpu.cycles;
+    let uds = &system.services.uds;
+    if uds.status.status != CONNECTING || uds.host != Some(from) {
+        return;
+    }
+    let Some(joining) = &uds.joining else { return };
+    if now >= joining.until {
+        return;
+    }
+    let Some(resp) = AssociationResponseFrame::from_bytes(payload) else {
+        log::warn!("uds: {} sent a malformed AssociationResponse", mac_text(&from));
+        end_with_join_reply(
+            system,
+            NOT_CONNECTED,
+            LOST,
+            result(NOT_AUTHORIZED, Summary::Canceled, Level::Status),
+        );
+        return;
+    };
+    if resp.status_code != 0 || resp.network_id != uds.network_id() {
+        log::info!(
+            "uds: {} refused association (status {}, net {:08X})",
+            mac_text(&from),
+            resp.status_code,
+            resp.network_id
+        );
+        end_with_join_reply(
+            system,
+            NOT_CONNECTED,
+            LOST,
+            result(NOT_AUTHORIZED, Summary::Canceled, Level::Status),
+        );
+        return;
+    }
+    let conn_type = if joining.spectator {
+        EapolConnectionType::Spectator
+    } else {
+        EapolConnectionType::Client
+    };
+    let start = EapolStart {
+        assoc_id: resp.assoc_id,
+        conn_type,
+        node: EapolNodeInfo::from_le_slice(&uds.node),
+    };
+    send_frame(
+        system,
+        from,
+        WifiPacketType::Data,
+        uds.channel(),
+        &start.encode_packet(),
+    );
+}
+
+fn handle_deauthentication(system: &mut System, from: Mac) {
+    let status = system.services.uds.status.status;
+    match status {
+        HOST => drop_peer(system, from),
+        CLIENT | SPECTATOR | CONNECTING if system.services.uds.host == Some(from) => {
+            log::info!("uds: the host ended the network, or turned this console away");
+            end_with_join_reply(
+                system,
+                NOT_CONNECTED,
+                LOST,
+                result(NOT_AUTHORIZED, Summary::Canceled, Level::Status),
+            );
+        }
+        _ => {}
+    }
+}
+
+fn handle_node_map(system: &mut System, from: Mac, payload: &[u8]) {
+    let uds = &mut system.services.uds;
+    if (!uds.joining.is_some() && !matches!(uds.status.status, CLIENT | SPECTATOR))
+        || uds.host != Some(from)
+    {
+        return;
+    }
+    let Some(entries) = decode_node_map(payload) else {
+        log::warn!("uds: {} sent a malformed NodeMap", mac_text(&from));
+        return;
+    };
+    uds.node_map = entries
+        .into_iter()
+        .map(|entry| (entry.mac, entry.node_id))
+        .collect();
+}
+
+fn handle_data_packet(system: &mut System, from: Mac, payload: &[u8]) {
+    let Some(frame) = decode_data_frame(payload) else {
+        log::warn!("uds: {} sent a malformed Data frame", mac_text(&from));
+        return;
+    };
+    match frame {
+        DataFrame::EapolStart(start) => handle_eapol_start(system, from, start),
+        DataFrame::EapolLogoff(logoff) => handle_eapol_logoff(system, from, logoff),
+        DataFrame::SecureData(header, body) => handle_secure_data(system, from, header, body),
+    }
+}
+
+fn handle_eapol_start(system: &mut System, from: Mac, start: EapolStart) {
+    let uds = &system.services.uds;
+    if uds.status.status != HOST {
+        return;
+    }
+    let channel = uds.channel();
+    let spectator = start.conn_type == EapolConnectionType::Spectator;
+    if let Some(attrs) = network_connect_disabled(&uds.network, Some(spectator)) {
+        log::info!("uds: {} refused by network attributes (0x{attrs:04X})", mac_text(&from));
+        send_frame(system, from, WifiPacketType::Deauthentication, channel, &[]);
+        return;
+    }
+    let node_id = match uds.peers.iter().find(|peer| peer.mac == from) {
+        Some(peer) => peer.node_id,
+        None if spectator => 0,
+        None => match (2..=uds.status.max as u16)
+            .find(|id| uds.peers.iter().all(|peer| peer.node_id != *id))
+        {
+            Some(id) => id,
+            None => {
+                log::info!("uds: {} asked to join a full network", mac_text(&from));
+                send_frame(system, from, WifiPacketType::Deauthentication, channel, &[]);
+                return;
+            }
+        },
+    };
+
+    let node_le = start.node.to_le_bytes().to_vec();
+    let uds = &mut system.services.uds;
+    let mut changed = false;
+    if node_id == 0 {
+        if !uds.spectators.contains(&from) {
+            uds.spectators.push(from);
+        }
+    } else if !uds.peers.iter().any(|peer| peer.mac == from) {
+        uds.peers.push(Peer { node_id, mac: from, node: node_le });
+        let peers = uds.peers.clone();
+        uds.status.take_peers(&peers);
+        let total = uds.status.total;
+        if let Some(slot) = uds.network.get_mut(0x1C) {
+            *slot = total;
+        }
+        changed = true;
+    }
+    log::info!("uds: {} joined as node {node_id}", mac_text(&from));
+    tell_peers(system, None, node_id, from);
+    if changed {
+        signal_status(system);
+    }
+}
+
+fn handle_eapol_logoff(system: &mut System, from: Mac, logoff: EapolLogoff) {
+    let now = system.cpu.cycles;
+    let local_mac = system.room.as_ref().map(|room| room.mac()).unwrap_or_default();
+    let uds = &mut system.services.uds;
+    if uds.host != Some(from) {
+        return;
+    }
+
+    let Some(peers) = reconstruct_logoff_peers(&logoff, &uds.node_map, from) else {
+        log::warn!("uds: {} sent a malformed EAPoL_Logoff", mac_text(&from));
+        if uds.joining.is_some() {
+            end_with_join_reply(
+                system,
+                NOT_CONNECTED,
+                LOST,
+                result(NOT_AUTHORIZED, Summary::Canceled, Level::Status),
+            );
+        }
+        return;
+    };
+
+    if let Some(joining) = uds.joining.take() {
+        if logoff.client_mac != local_mac || now >= joining.until {
+            uds.joining = Some(joining);
+            return;
+        }
+        let valid_assignment = if joining.spectator {
+            logoff.assigned_node_id == 0
+        } else {
+            (2..=logoff.max_nodes as u16).contains(&logoff.assigned_node_id)
+                && peers.iter().any(|peer| peer.node_id == logoff.assigned_node_id)
+        };
+        if !valid_assignment || uds.network.len() != NETWORK_SIZE {
+            log::warn!("uds: {} sent an invalid node assignment {}", mac_text(&from), logoff.assigned_node_id);
+            uds.joining = Some(joining);
+            end_with_join_reply(
+                system,
+                NOT_CONNECTED,
+                LOST,
+                result(NOT_AUTHORIZED, Summary::Canceled, Level::Status),
+            );
+            return;
+        }
+
+        let max = logoff.max_nodes.clamp(2, MAX_NODES as u8);
+        uds.network[0x1C] = peers.len() as u8;
+        uds.network[0x1D] = max;
+        uds.peers = peers.clone();
+        uds.status = Status {
+            status: if joining.spectator { SPECTATOR } else { CLIENT },
+            reason: ESTABLISHED,
+            node_id: logoff.assigned_node_id,
+            max,
+            ..Status::default()
+        };
+        uds.status.take_peers(&peers);
+        if thread_waiting_on(system, joining.thread, joining.event) {
+            let tls = system.kernel.thread(joining.thread).tls;
+            CommandBuffer::new(tls).reply(&mut system.memory, 0x001E, &[]);
+        }
+        system.kernel.signal_event(joining.event);
+        system.kernel.objects.release(joining.event);
+        log::info!("uds: joined as node {}", logoff.assigned_node_id);
+        signal_status(system);
+        return;
+    }
+
+    let status = uds.status.status;
+    if !matches!(status, CLIENT | SPECTATOR) {
+        return;
+    }
+    if status == CLIENT && !peers.iter().any(|peer| peer.node_id == uds.status.node_id) {
+        log::info!("uds: removed from network by host {}", mac_text(&from));
+        end(system, NOT_CONNECTED, LOST);
+        return;
+    }
+    if uds.peers == peers {
+        return;
+    }
+    uds.peers = peers.clone();
+    if let Some(count) = uds.network.get_mut(0x1C) {
+        *count = peers.len() as u8;
+    }
+    uds.status.take_peers(&peers);
+    signal_status(system);
+}
+
+fn handle_secure_data(
+    system: &mut System,
+    from: Mac,
+    header: crate::services::uds_frame::SecureDataHeader,
+    payload: &[u8],
+) {
+    let uds = &mut system.services.uds;
+    if !uds.connected()
+        || payload.len() > MAX_SEND as usize
+        || (header.dest_node_id != BROADCAST_NODE && header.dest_node_id != uds.status.node_id)
+    {
+        return;
+    }
+    let Some(expected_node) = uds
+        .peers
+        .iter()
+        .find(|peer| peer.mac == from)
+        .map(|peer| peer.node_id)
+    else {
+        return;
+    };
+    if header.src_node_id != expected_node {
+        log::warn!(
+            "uds: {} spoofed source node_id {} (expected {expected_node})",
+            mac_text(&from),
+            header.src_node_id
+        );
+        return;
+    }
+    let mut events = Vec::new();
+    for bind in uds.binds.iter_mut().filter(|bind| {
+        bind.channel == header.data_channel
+            && (bind.from == BROADCAST_NODE || bind.from == header.src_node_id)
+    }) {
+        // a title that stopped pulling does not have them pile up
+        if bind.queue.len() >= 256 {
+            bind.queue.pop_front();
+        }
+        bind.queue.push_back((header.src_node_id, payload.to_vec()));
+        events.push(bind.event);
+    }
+    for event in events {
+        system.kernel.signal_event(event);
     }
 }
 
@@ -1855,13 +2125,17 @@ mod tests {
         connect_client(&mut client, &client_buffer, host_mac, &network, b"pw", 1);
         assert_eq!(client.services.uds.status.status, CONNECTING);
 
-        // Send a maliciously short Welcome (only 0x40 bytes, missing appdata bytes)
-        let bad_welcome = Wireless::Welcome {
-            node_id: 2,
-            network: vec![0xC8; 0x40],
-            peers: vec![],
-        };
-        send(&fake_host, client.room.as_ref().unwrap().mac(), &bad_welcome);
+        // Send a malformed EAPoL_Logoff (no prior NodeMap and invalid node_id/max_nodes)
+        let client_mac = client.room.as_ref().unwrap().mac();
+        let bad_logoff = EapolLogoff {
+            assigned_node_id: 2,
+            client_mac,
+            connected_nodes: 1,
+            max_nodes: 0,
+            nodes: [EapolNodeInfo::default(); FRAME_MAX_NODES],
+        }
+        .encode_packet();
+        send_frame(&fake_host, client_mac, WifiPacketType::Data, 11, &bad_logoff);
         settle(&mut [&mut fake_host, &mut client]);
 
         assert_eq!(client.services.uds.status.status, NOT_CONNECTED);
@@ -1953,13 +2227,25 @@ mod tests {
         client_buffer.set(&mut client.memory, 0, 0xDEAD_BEEF);
         client_buffer.set(&mut client.memory, 1, 0xCAFE_BABE);
 
-        // Now a late Welcome arrives from the host.
-        let late_welcome = Wireless::Welcome {
-            node_id: 2,
-            network,
-            peers: vec![Peer { node_id: 1, mac: host_mac, node: vec![0; NODE_SIZE] }],
-        };
-        send(&host, client.room.as_ref().unwrap().mac(), &late_welcome);
+        // Now a late NodeMap + EAPoL_Logoff arrives from the host.
+        let client_mac = client.room.as_ref().unwrap().mac();
+        let node_map = encode_node_map(&[
+            NodeMapEntry { mac: host_mac, node_id: 1 },
+            NodeMapEntry { mac: client_mac, node_id: 2 },
+        ]);
+        let mut nodes = [EapolNodeInfo::default(); FRAME_MAX_NODES];
+        nodes[0] = EapolNodeInfo { network_node_id: 1, ..Default::default() };
+        nodes[1] = EapolNodeInfo { network_node_id: 2, ..Default::default() };
+        let late_logoff = EapolLogoff {
+            assigned_node_id: 2,
+            client_mac,
+            connected_nodes: 2,
+            max_nodes: 4,
+            nodes,
+        }
+        .encode_packet();
+        send_frame(&host, client_mac, WifiPacketType::NodeMap, 11, &node_map);
+        send_frame(&host, client_mac, WifiPacketType::Data, 11, &late_logoff);
         settle(&mut [&mut host, &mut client]);
 
         // TLS must be completely untouched and client must remain NOT_CONNECTED.
@@ -2147,14 +2433,8 @@ mod tests {
         assert_eq!(request(&mut host, &host_buffer, &[0x0012_0100, 1, 0x5F4, 1, BROADCAST_NODE as u32]), 0);
 
         // Client (node 2) sends a forged packet claiming `from: 1` (host) or `from: 3`.
-        let forged = Wireless::Data {
-            network_id: 0x7788_99AA,
-            channel: 1,
-            from: 3,
-            to: HOST_NODE,
-            payload: b"spoofed".to_vec(),
-        };
-        send(&client, host.room.as_ref().unwrap().mac(), &forged);
+        let forged = encode_secure_data_packet(1, 0, HOST_NODE, 3, b"spoofed").unwrap();
+        send_frame(&client, host.room.as_ref().unwrap().mac(), WifiPacketType::Data, 11, &forged);
         settle(&mut [&mut host, &mut client]);
 
         assert!(host.services.uds.binds[0].queue.is_empty(), "spoofed node_id must be dropped");
@@ -2412,11 +2692,8 @@ mod tests {
         let mut bogus_net = make_network(0xABCD, 1, 0xDEAD_BEEF, 11);
         bogus_net[0x3F] = 5;
         bogus_net[0x40..0x45].copy_from_slice(b"bogus");
-        let bogus_beacon = Wireless::Beacon {
-            channel: 11,
-            frame: beacon(&bogus_net, &host.services.uds.peers),
-        };
-        send(&host, client.room.as_ref().unwrap().mac(), &bogus_beacon);
+        let bogus_frame = beacon(&bogus_net, &host.services.uds.peers);
+        send_frame(&host, client.room.as_ref().unwrap().mac(), WifiPacketType::Beacon, 11, &bogus_frame);
         settle(&mut [&mut host, &mut client]);
         assert_eq!(request(&mut client, &client_buffer, &[0x0011_0040, 0xC8]), 0);
         assert_eq!(client_buffer.get(&mut client.memory, 2), 9);
@@ -2425,7 +2702,13 @@ mod tests {
         assert_eq!(&got, b"good-data");
 
         // Queue a stale packet to client's room inbox right before client loads `clean_state`.
-        send(&host, client.room.as_ref().unwrap().mac(), &Wireless::Peers(vec![]));
+        send_frame(
+            &host,
+            client.room.as_ref().unwrap().mac(),
+            WifiPacketType::NodeMap,
+            11,
+            &encode_node_map(&[]),
+        );
         std::thread::sleep(std::time::Duration::from_millis(20));
 
         // Load the saved state while client is actively connected -> host MUST receive Leave,

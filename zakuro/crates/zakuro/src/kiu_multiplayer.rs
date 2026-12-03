@@ -1,0 +1,1177 @@
+//! Kid Icarus: Uprising parchment Multiplayer modal (Invite/Friends Iroh P2P,
+//! LAN Auto-Discovery, Public Rooms & Pretendo roadmaps) and gameplay corner badge.
+
+use std::time::{Duration, Instant};
+
+use egui::{vec2, Align2, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+
+use crate::lan_discovery::DiscoveredLanRoom;
+use crate::library::ICON_SIZE;
+use crate::menus::{
+    heavy_title, parchment_button, parchment_frame, setup_parchment_visuals, vine, Action,
+    DlpView, Menus, RoomView, INK, ORANGE, PAPER, PAPER_LINE, PAPER_SHADOW, RED,
+};
+use crate::settings::Settings;
+
+/// Tabs on the Multiplayer parchment dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MpTab {
+    #[default]
+    InviteFriends,
+    Lan,
+    PublicRooms,
+    PretendoOnline,
+}
+
+impl MpTab {
+    pub const ALL: [MpTab; 4] = [
+        MpTab::InviteFriends,
+        MpTab::Lan,
+        MpTab::PublicRooms,
+        MpTab::PretendoOnline,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MpTab::InviteFriends => "Invite / Friends",
+            MpTab::Lan => "LAN",
+            MpTab::PublicRooms => "Public Rooms",
+            MpTab::PretendoOnline => "Pretendo Online",
+        }
+    }
+}
+
+/// Ephemeral UI state for the Multiplayer modal.
+#[derive(Default)]
+pub struct MpUiState {
+    pub tab: MpTab,
+    pub invite_input: String,
+    pub direct_drawer_open: bool,
+    pub copied_until: Option<Instant>,
+    pub connecting_label: String,
+}
+
+fn section_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(PAPER_LINE)
+        .stroke(Stroke::new(1.0, PAPER_SHADOW))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+fn draw_pill(ui: &mut egui::Ui, text: &str, fill: Color32, text_color: Color32, border: Color32) {
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.0).strong().color(text_color));
+        });
+}
+
+/// Draws the centered KIU parchment Multiplayer modal.
+pub fn draw_multiplayer_modal(
+    ctx: &egui::Context,
+    menus: &mut Menus,
+    settings: &mut Settings,
+    room: Option<&RoomView>,
+    connecting: bool,
+    lan_rooms: &[DiscoveredLanRoom],
+) -> Vec<Action> {
+    let mut actions = Vec::new();
+    let before = settings.clone();
+    let screen = ctx.content_rect();
+
+    // Dark scrim capturing background pointer events while the modal is open.
+    egui::Area::new(egui::Id::new("kiu_multiplayer_scrim"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(145));
+            if resp.clicked() {
+                menus.multiplayer_open = false;
+            }
+        });
+
+    let panel_w = (screen.width() - 28.0).clamp(320.0, 568.0);
+    let scroll_max_h = (screen.height() - 185.0).clamp(140.0, 420.0);
+
+    egui::Area::new(egui::Id::new("kiu_multiplayer_modal"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.scope(|ui| {
+                setup_parchment_visuals(ui.visuals_mut());
+                ui.set_width(panel_w);
+                parchment_frame(16, 0.985).show(ui, |ui| {
+                    ui.set_width((panel_w - 32.0).max(260.0));
+                    let inner_w = ui.available_width();
+
+                    // Header row: centered KIU title + Close button in the corner.
+                    let title_rect =
+                        ui.allocate_exact_size(Vec2::new(inner_w, 34.0), egui::Sense::hover()).0;
+                    let title_y = heavy_title(
+                        ui.painter(),
+                        "MULTIPLAYER",
+                        title_rect.center().x,
+                        title_rect.min.y + 2.0,
+                        1.0,
+                    );
+                    let close_btn_rect = egui::Rect::from_min_size(
+                        egui::pos2(title_rect.max.x - 86.0, title_rect.min.y + 3.0),
+                        vec2(62.0, 26.0),
+                    );
+                    let mut close_ui =
+                        ui.new_child(egui::UiBuilder::new().max_rect(close_btn_rect));
+                    if parchment_button(&mut close_ui, "Close", vec2(62.0, 26.0), false)
+                        .clicked()
+                    {
+                        menus.multiplayer_open = false;
+                    }
+                    let _ = title_y;
+                    ui.add_space(6.0);
+
+                    // Console / player nickname strip.
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Nickname").strong().color(INK));
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut settings.nickname)
+                                .char_limit(10)
+                                .desired_width(126.0)
+                                .hint_text("Player"),
+                        )
+                        .on_hover_text(
+                            "Visible to other players and inside games (applied on next launch).",
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("802.11 UDS · v2")
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(108, 96, 86)),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+
+                    let rule_rect =
+                        ui.allocate_exact_size(Vec2::new(inner_w, 2.0), egui::Sense::hover()).0;
+                    ui.painter().line_segment(
+                        [rule_rect.left_center(), rule_rect.right_center()],
+                        Stroke::new(1.0, PAPER_SHADOW),
+                    );
+                    ui.add_space(8.0);
+
+                    match room {
+                        Some(room) => {
+                            draw_connected_room(ui, menus, room, scroll_max_h, &mut actions);
+                        }
+                        None if connecting => {
+                            draw_connecting_view(ui, &menus.mp_ui.connecting_label, &mut actions);
+                        }
+                        None => {
+                            draw_disconnected_tabs(
+                                ui,
+                                menus,
+                                settings,
+                                lan_rooms,
+                                scroll_max_h,
+                                &mut actions,
+                            );
+                        }
+                    }
+
+                    let edge = ui.min_rect().expand(16.0);
+                    let painter = ui.painter().with_clip_rect(screen);
+                    vine(
+                        &painter,
+                        edge.min + Vec2::new(7.0, 7.0),
+                        Vec2::new(1.0, 0.0),
+                        Vec2::new(0.0, 1.0),
+                        24.0,
+                    );
+                    vine(
+                        &painter,
+                        egui::pos2(edge.max.x - 7.0, edge.min.y + 7.0),
+                        Vec2::new(-1.0, 0.0),
+                        Vec2::new(0.0, 1.0),
+                        24.0,
+                    );
+                });
+            });
+        });
+
+    if *settings != before {
+        actions.push(Action::Settings);
+    }
+    actions
+}
+
+fn draw_connecting_view(ui: &mut egui::Ui, label: &str, actions: &mut Vec<Action>) {
+    section_card(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let spinner_w = 24.0;
+                let lead = ((ui.available_width() - 180.0 - spinner_w) * 0.5).max(0.0);
+                ui.add_space(lead);
+                ui.spinner();
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(if label.is_empty() {
+                        "Connecting to room..."
+                    } else {
+                        label
+                    })
+                    .strong()
+                    .size(14.5)
+                    .color(INK),
+                );
+            });
+            ui.add_space(12.0);
+            if parchment_button(ui, "Cancel", vec2(116.0, 30.0), false).clicked() {
+                actions.push(Action::LeaveRoom);
+            }
+            ui.add_space(8.0);
+        });
+    });
+}
+
+fn draw_connected_room(
+    ui: &mut egui::Ui,
+    menus: &mut Menus,
+    room: &RoomView,
+    scroll_max_h: f32,
+    actions: &mut Vec<Action>,
+) {
+    let copied_active = menus
+        .mp_ui
+        .copied_until
+        .is_some_and(|until| Instant::now() < until);
+    if copied_active {
+        ui.ctx().request_repaint_after(Duration::from_millis(200));
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("mp_connected_scroll")
+        .max_height(scroll_max_h)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            section_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&room.name).strong().size(15.5).color(INK));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ping_text = match (room.is_host, room.ping_ms) {
+                            (true, Some(ms)) => format!("Host · {ms} ms"),
+                            (true, None) => "Host · 0 ms".to_owned(),
+                            (false, Some(ms)) => format!("{ms} ms"),
+                            (false, None) => "Ping ...".to_owned(),
+                        };
+                        draw_pill(
+                            ui,
+                            &ping_text,
+                            Color32::from_rgb(232, 245, 232),
+                            Color32::from_rgb(24, 110, 48),
+                            Color32::from_rgb(88, 168, 108),
+                        );
+                        draw_pill(
+                            ui,
+                            room.transport,
+                            Color32::from_rgb(252, 244, 224),
+                            INK,
+                            ORANGE,
+                        );
+                    });
+                });
+
+                if let Some(code) = &room.invite_code {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Invite Code").strong().size(12.5).color(INK));
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        let copy_w = 128.0;
+                        let field_w = (ui.available_width() - copy_w - 8.0).max(120.0);
+                        let mut preview = code.clone();
+                        ui.add_sized(
+                            vec2(field_w, 26.0),
+                            egui::TextEdit::singleline(&mut preview)
+                                .font(egui::TextStyle::Monospace)
+                                .interactive(true),
+                        );
+                        ui.add_space(4.0);
+                        let copy_label = if copied_active {
+                            "Copied!"
+                        } else {
+                            "Copy Invite"
+                        };
+                        if parchment_button(ui, copy_label, vec2(copy_w, 28.0), true).clicked() {
+                            actions.push(Action::CopyInviteCode(code.clone()));
+                        }
+                    });
+                }
+
+                if let Some(port) = room.port {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "LAN auto-discovery active (UDP 24874). Direct TCP port {port}."
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(84, 74, 66)),
+                    );
+                }
+            });
+
+            ui.add_space(8.0);
+            section_card(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("Players in Room ({})", room.members.len()))
+                        .strong()
+                        .size(13.0)
+                        .color(INK),
+                );
+                ui.add_space(4.0);
+                for (nickname, game) in &room.members {
+                    ui.horizontal(|ui| {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(vec2(10.0, 14.0), egui::Sense::hover());
+                        ui.painter().circle_filled(
+                            dot_rect.center(),
+                            3.5,
+                            Color32::from_rgb(56, 168, 84),
+                        );
+                        ui.label(RichText::new(nickname).strong().color(INK));
+                        if !game.is_empty() {
+                            ui.label(
+                                RichText::new(format!("· {game}"))
+                                    .small()
+                                    .color(Color32::from_rgb(86, 76, 68)),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("· Lobby")
+                                    .small()
+                                    .color(Color32::from_rgb(112, 102, 92)),
+                            );
+                        }
+                    });
+                }
+            });
+
+            if let Some(dlp) = &room.download_play {
+                ui.add_space(8.0);
+                draw_download_play_section(ui, menus, dlp, actions);
+            }
+        });
+
+    ui.add_space(10.0);
+    let inner_w = ui.available_width();
+    ui.horizontal(|ui| {
+        let leave_label = if room.is_host {
+            "Close Room"
+        } else {
+            "Leave Room"
+        };
+        if parchment_button(ui, leave_label, vec2(124.0, 30.0), true).clicked() {
+            actions.push(Action::LeaveRoom);
+        }
+        let spacer = (inner_w - 124.0 - 92.0 - 8.0).max(0.0);
+        ui.add_space(spacer);
+        if parchment_button(ui, "Done", vec2(92.0, 30.0), false).clicked() {
+            menus.multiplayer_open = false;
+        }
+    });
+}
+
+fn draw_download_play_section(
+    ui: &mut egui::Ui,
+    menus: &mut Menus,
+    download_play: &DlpView,
+    actions: &mut Vec<Action>,
+) {
+    section_card(ui, |ui| {
+        ui.label(RichText::new("Download Play").strong().size(13.0).color(INK));
+        ui.add_space(4.0);
+        match &download_play.doing {
+            Some((doing, progress)) => {
+                ui.label(RichText::new(doing).color(INK));
+                if let Some(fraction) = progress {
+                    ui.add_space(4.0);
+                    ui.add(egui::ProgressBar::new(*fraction).show_percentage());
+                }
+                ui.add_space(6.0);
+                if parchment_button(ui, "Leave", vec2(92.0, 26.0), false).clicked() {
+                    actions.push(Action::DlpLeave);
+                }
+            }
+            None if download_play.offers.is_empty() => {
+                ui.label(
+                    RichText::new(
+                        "No Download Play host is offering a game yet. Start Download Play from inside a game.",
+                    )
+                    .small()
+                    .color(Color32::from_rgb(92, 82, 74)),
+                );
+            }
+            None => {
+                for (index, offer) in download_play.offers.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if let Some(pixels) = &offer.icon {
+                            let texture = menus.dlp_icons.entry(offer.child).or_insert_with(|| {
+                                let image = egui::ColorImage::from_rgba_unmultiplied(
+                                    [ICON_SIZE, ICON_SIZE],
+                                    pixels,
+                                );
+                                ui.ctx().load_texture(
+                                    format!("download play {:016X}", offer.child),
+                                    image,
+                                    egui::TextureOptions::LINEAR,
+                                )
+                            });
+                            ui.add(
+                                egui::Image::new(&*texture).fit_to_exact_size(Vec2::splat(32.0)),
+                            );
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&offer.title).strong().color(INK));
+                            ui.label(
+                                RichText::new(format!(
+                                    "from {}, {} of {} joined",
+                                    offer.host, offer.guests, offer.most
+                                ))
+                                .small()
+                                .color(Color32::from_rgb(88, 78, 70)),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_enabled_ui(offer.blocked.is_none(), |ui| {
+                                if parchment_button(ui, "Join", vec2(74.0, 26.0), false)
+                                    .clicked()
+                                {
+                                    actions.push(Action::DlpJoin(index));
+                                }
+                            });
+                        });
+                    });
+                    if let Some(why) = &offer.blocked {
+                        ui.label(RichText::new(why).small().color(RED));
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn draw_disconnected_tabs(
+    ui: &mut egui::Ui,
+    menus: &mut Menus,
+    settings: &mut Settings,
+    lan_rooms: &[DiscoveredLanRoom],
+    scroll_max_h: f32,
+    actions: &mut Vec<Action>,
+) {
+    let gap = 6.0;
+    let avail_w = ui.available_width();
+    let tab_w = ((avail_w - gap * 3.0) / 4.0).floor().max(64.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (idx, tab) in MpTab::ALL.iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(gap);
+            }
+            let selected = menus.mp_ui.tab == *tab;
+            if parchment_button(ui, tab.label(), vec2(tab_w, 28.0), selected).clicked() {
+                menus.mp_ui.tab = *tab;
+            }
+        }
+    });
+    ui.add_space(10.0);
+
+    let min_scroll_h = match menus.mp_ui.tab {
+        MpTab::InviteFriends | MpTab::Lan => scroll_max_h.min(390.0),
+        MpTab::PublicRooms | MpTab::PretendoOnline => scroll_max_h.min(180.0),
+    };
+    egui::ScrollArea::vertical()
+        .id_salt("mp_disconnected_scroll")
+        .min_scrolled_height(min_scroll_h)
+        .max_height(scroll_max_h)
+        .auto_shrink([false, true])
+        .show(ui, |ui| match menus.mp_ui.tab {
+            MpTab::InviteFriends => draw_invite_friends_tab(ui, menus, settings, actions),
+            MpTab::Lan => draw_lan_tab(ui, menus, settings, lan_rooms, actions),
+            MpTab::PublicRooms => draw_public_rooms_tab(ui, menus),
+            MpTab::PretendoOnline => draw_pretendo_tab(ui, menus),
+        });
+}
+
+fn draw_invite_friends_tab(
+    ui: &mut egui::Ui,
+    menus: &mut Menus,
+    settings: &mut Settings,
+    actions: &mut Vec<Action>,
+) {
+    section_card(ui, |ui| {
+        ui.label(RichText::new("Host Private Room").strong().size(14.0).color(INK));
+        ui.label(
+            RichText::new(
+                "Zero port-forwarding peer-to-peer room using encrypted Iroh QUIC relays.",
+            )
+            .small()
+            .color(Color32::from_rgb(88, 78, 70)),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let label_w = 82.0;
+            ui.add_sized(
+                vec2(label_w, 22.0),
+                egui::Label::new(RichText::new("Room Name").color(INK)),
+            );
+            let field_w = (ui.available_width() - 6.0).max(120.0);
+            ui.add_sized(
+                vec2(field_w, 24.0),
+                egui::TextEdit::singleline(&mut settings.room_name).hint_text("Skyworld Room"),
+            );
+        });
+        ui.add_space(5.0);
+        ui.horizontal(|ui| {
+            let label_w = 82.0;
+            ui.add_sized(
+                vec2(label_w, 22.0),
+                egui::Label::new(RichText::new("Password").color(INK)),
+            );
+            let field_w = (ui.available_width() - 6.0).max(120.0);
+            ui.add_sized(
+                vec2(field_w, 24.0),
+                egui::TextEdit::singleline(&mut menus.room_password)
+                    .password(true)
+                    .hint_text("Optional"),
+            );
+        });
+        ui.add_space(8.0);
+        if parchment_button(ui, "Host Room (Invite Code)", vec2(210.0, 30.0), true).clicked() {
+            actions.push(Action::HostP2pRoom);
+        }
+    });
+
+    ui.add_space(10.0);
+
+    section_card(ui, |ui| {
+        ui.label(
+            RichText::new("Join with Invite Code")
+                .strong()
+                .size(14.0)
+                .color(INK),
+        );
+        ui.label(
+            RichText::new("Paste the host's Invite Code (and room password above if set).")
+                .small()
+                .color(Color32::from_rgb(88, 78, 70)),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let btn_w = 104.0;
+            let field_w = (ui.available_width() - btn_w - 8.0).max(120.0);
+            ui.add_sized(
+                vec2(field_w, 26.0),
+                egui::TextEdit::singleline(&mut menus.mp_ui.invite_input)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("endpoint..."),
+            );
+            ui.add_space(4.0);
+            let can_join = !menus.mp_ui.invite_input.trim().is_empty();
+            ui.add_enabled_ui(can_join, |ui| {
+                if parchment_button(ui, "Join Room", vec2(btn_w, 28.0), true).clicked() {
+                    let ticket = menus.mp_ui.invite_input.trim().to_owned();
+                    actions.push(Action::JoinP2pRoom(ticket));
+                }
+            });
+        });
+    });
+}
+
+fn draw_lan_tab(
+    ui: &mut egui::Ui,
+    menus: &mut Menus,
+    settings: &mut Settings,
+    lan_rooms: &[DiscoveredLanRoom],
+    actions: &mut Vec<Action>,
+) {
+    section_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Local Network (LAN)")
+                        .strong()
+                        .size(14.0)
+                        .color(INK),
+                );
+                ui.label(
+                    RichText::new("Broadcasts directly on your Wi-Fi / Ethernet via UDP 24874.")
+                        .small()
+                        .color(Color32::from_rgb(88, 78, 70)),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if parchment_button(ui, "Host on LAN", vec2(126.0, 30.0), true).clicked() {
+                    actions.push(Action::HostLanRoom);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Room Name").small().color(INK));
+            ui.add_sized(
+                vec2(140.0, 22.0),
+                egui::TextEdit::singleline(&mut settings.room_name).hint_text("Zakuro LAN"),
+            );
+            ui.add_space(8.0);
+            ui.label(RichText::new("Password").small().color(INK));
+            let pw_w = ui.available_width().max(80.0);
+            ui.add_sized(
+                vec2(pw_w, 22.0),
+                egui::TextEdit::singleline(&mut menus.room_password)
+                    .password(true)
+                    .hint_text("Optional"),
+            );
+        });
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Nearby LAN Rooms").strong().size(13.5).color(INK));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spinner();
+            });
+        });
+        ui.add_space(6.0);
+        if lan_rooms.is_empty() {
+            ui.label(
+                RichText::new("Listening for hosts on your local network...")
+                    .small()
+                    .color(Color32::from_rgb(96, 86, 78)),
+            );
+        } else {
+            for discovered in lan_rooms {
+                let b = &discovered.beacon;
+                egui::Frame::new()
+                    .fill(PAPER)
+                    .stroke(Stroke::new(1.0, PAPER_SHADOW))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                let title = if b.has_password {
+                                    format!("{} [Locked]", b.room_name)
+                                } else {
+                                    b.room_name.clone()
+                                };
+                                ui.label(RichText::new(title).strong().color(INK));
+                                let detail = if b.game_name.is_empty() {
+                                    format!(
+                                        "Host: {} · {}/{} · {}",
+                                        b.host_nickname,
+                                        b.player_count,
+                                        b.max_players,
+                                        discovered.connect_address()
+                                    )
+                                } else {
+                                    format!(
+                                        "{} · Host: {} · {}/{}",
+                                        b.game_name, b.host_nickname, b.player_count, b.max_players
+                                    )
+                                };
+                                ui.label(
+                                    RichText::new(detail)
+                                        .small()
+                                        .color(Color32::from_rgb(86, 76, 68)),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if parchment_button(ui, "Join", vec2(74.0, 26.0), true)
+                                        .clicked()
+                                    {
+                                        actions.push(Action::JoinDirectRoom(
+                                            discovered.connect_address(),
+                                        ));
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+        }
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, |ui| {
+        let toggle_label = if menus.mp_ui.direct_drawer_open {
+            "v Direct IP / Port"
+        } else {
+            "> Direct IP / Port"
+        };
+        if ui
+            .add(
+                egui::Button::new(RichText::new(toggle_label).strong().size(13.0).color(INK))
+                    .frame(false),
+            )
+            .clicked()
+        {
+            menus.mp_ui.direct_drawer_open = !menus.mp_ui.direct_drawer_open;
+        }
+        if menus.mp_ui.direct_drawer_open {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Address").color(INK));
+                let btn_w = 104.0;
+                let field_w = (ui.available_width() - btn_w - 8.0).max(120.0);
+                ui.add_sized(
+                    vec2(field_w, 24.0),
+                    egui::TextEdit::singleline(&mut settings.room_address)
+                        .hint_text("192.168.1.10:24873"),
+                );
+                ui.add_space(4.0);
+                let can_join = !settings.room_address.trim().is_empty();
+                ui.add_enabled_ui(can_join, |ui| {
+                    if parchment_button(ui, "Join Direct", vec2(btn_w, 26.0), false).clicked() {
+                        actions.push(Action::JoinDirectRoom(
+                            settings.room_address.trim().to_owned(),
+                        ));
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Host TCP Port").small().color(INK));
+                ui.add(egui::DragValue::new(&mut settings.room_port).range(1024..=65535));
+            });
+        }
+    });
+}
+
+fn draw_public_rooms_tab(ui: &mut egui::Ui, menus: &mut Menus) {
+    section_card(ui, |ui| {
+        draw_pill(
+            ui,
+            "Coming in Phase 2",
+            Color32::from_rgb(252, 244, 224),
+            Color32::from_rgb(166, 98, 12),
+            ORANGE,
+        );
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Public Rooms Directory")
+                .strong()
+                .size(15.0)
+                .color(INK),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Browse community-hosted Kid Icarus: Uprising lobbies and Azahar/Citra-compatible dedicated room servers directly inside this tab.",
+            )
+            .color(Color32::from_rgb(76, 68, 62)),
+        );
+        ui.add_space(10.0);
+        if parchment_button(ui, "Go to Invite / Friends", vec2(176.0, 28.0), false).clicked() {
+            menus.mp_ui.tab = MpTab::InviteFriends;
+        }
+    });
+}
+
+fn draw_pretendo_tab(ui: &mut egui::Ui, menus: &mut Menus) {
+    section_card(ui, |ui| {
+        draw_pill(
+            ui,
+            "Coming in Phase 3",
+            Color32::from_rgb(252, 244, 224),
+            Color32::from_rgb(166, 98, 12),
+            ORANGE,
+        );
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Pretendo Network Online")
+                .strong()
+                .size(15.0)
+                .color(INK),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Sign in with a Pretendo Network ID for Light vs. Dark and Free-for-All internet matchmaking via NEX / BOSS protocols.",
+            )
+            .color(Color32::from_rgb(76, 68, 62)),
+        );
+        ui.add_space(10.0);
+        if parchment_button(ui, "Go to Invite / Friends", vec2(176.0, 28.0), false).clicked() {
+            menus.mp_ui.tab = MpTab::InviteFriends;
+        }
+    });
+}
+
+/// Draws the subtle top-right gameplay badge when connected to a room.
+/// Returns `true` when clicked to open the Multiplayer modal.
+pub fn draw_room_badge(
+    ctx: &egui::Context,
+    room: &RoomView,
+    right_offset: f32,
+    top_offset: f32,
+) -> bool {
+    let mut clicked = false;
+    egui::Area::new(egui::Id::new("room_status_badge"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::RIGHT_TOP, vec2(-right_offset, top_offset))
+        .show(ctx, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            let frame = egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(26, 20, 18, 210))
+                .stroke(Stroke::new(
+                    1.2,
+                    Color32::from_rgba_unmultiplied(235, 175, 72, 215),
+                ))
+                .corner_radius(6)
+                .inner_margin(Margin::symmetric(9, 4))
+                .shadow(egui::Shadow {
+                    offset: [2, 2],
+                    blur: 0,
+                    spread: 0,
+                    color: Color32::from_black_alpha(120),
+                });
+            let inner = frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(18.0);
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(
+                        dot_rect.center(),
+                        3.5,
+                        Color32::from_rgb(86, 214, 118),
+                    );
+                    let summary = match (room.is_host, room.ping_ms) {
+                        (true, _) => format!("Room · {}P · Host", room.members.len()),
+                        (false, Some(ms)) => format!("Room · {}P · {ms} ms", room.members.len()),
+                        (false, None) => format!("Room · {}P", room.members.len()),
+                    };
+                    ui.label(
+                        RichText::new(summary)
+                            .size(11.5)
+                            .strong()
+                            .color(PAPER),
+                    );
+                });
+            });
+            let resp = ui
+                .interact(inner.response.rect, ui.id().with("badge_click"), egui::Sense::click())
+                .on_hover_text("Click to open Multiplayer room details")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                clicked = true;
+            }
+        });
+    clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::net::Ipv4Addr;
+    use std::path::Path;
+
+    fn render_scene(
+        save_to: &Path,
+        draw: impl FnMut(&egui::Context),
+    ) -> Option<egui::Rect> {
+        let mut draw = draw;
+        const W: u32 = 1280;
+        const H: u32 = 720;
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        for candidate in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ] {
+            if let Ok(bytes) = std::fs::read(candidate) {
+                fonts.font_data.insert(
+                    "sys_fallback".to_owned(),
+                    egui::FontData::from_owned(bytes).into(),
+                );
+                for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                    fonts
+                        .families
+                        .entry(family)
+                        .or_default()
+                        .push("sys_fallback".to_owned());
+                }
+                ctx.set_fonts(fonts);
+                break;
+            }
+        }
+
+        let mut textures: HashMap<egui::TextureId, (u32, u32, Vec<[u8; 4]>)> = HashMap::new();
+        let mut final_primitives = Vec::new();
+        for frame in 0..4 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(W as f32, H as f32),
+                    )),
+                    time: Some(frame as f64 * 0.15),
+                    ..Default::default()
+                },
+                |ui| draw(ui.ctx()),
+            );
+            for (id, deltas) in std::mem::take(&mut out.textures_delta.set) {
+                for delta in deltas {
+                    let egui::ImageData::Color(img) = delta.image;
+                    let (tw, th) = (img.width() as u32, img.height() as u32);
+                    if let Some([ox, oy]) = delta.pos {
+                        if let Some((ew, _eh, pix)) = textures.get_mut(&id) {
+                            for y in 0..th {
+                                for x in 0..tw {
+                                    let dst = ((oy as u32 + y) * *ew + (ox as u32 + x)) as usize;
+                                    if dst < pix.len() {
+                                        pix[dst] = img.pixels[(y * tw + x) as usize].to_array();
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let pix = img.pixels.iter().map(|c| c.to_array()).collect();
+                        textures.insert(id, (tw, th, pix));
+                    }
+                }
+            }
+            let _ = std::mem::take(&mut out.textures_delta.free);
+            if frame == 3 {
+                final_primitives = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+            }
+        }
+
+        let mut fb = vec![[18u8, 16, 22, 255]; (W * H) as usize];
+        let sample_tex = |id: egui::TextureId, u: f32, v: f32| -> [f32; 4] {
+            let Some((tw, th, pix)) = textures.get(&id) else {
+                return [1.0, 1.0, 1.0, 1.0];
+            };
+            let fx = (u.clamp(0.0, 1.0) * (*tw as f32) - 0.5).clamp(0.0, (*tw - 1) as f32);
+            let fy = (v.clamp(0.0, 1.0) * (*th as f32) - 0.5).clamp(0.0, (*th - 1) as f32);
+            let x0 = fx.floor() as u32;
+            let y0 = fy.floor() as u32;
+            let x1 = (x0 + 1).min(*tw - 1);
+            let y1 = (y0 + 1).min(*th - 1);
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let p00 = pix[(y0 * *tw + x0) as usize];
+            let p10 = pix[(y0 * *tw + x1) as usize];
+            let p01 = pix[(y1 * *tw + x0) as usize];
+            let p11 = pix[(y1 * *tw + x1) as usize];
+            let mut out = [0.0f32; 4];
+            for c in 0..4 {
+                let top = p00[c] as f32 * (1.0 - tx) + p10[c] as f32 * tx;
+                let bot = p01[c] as f32 * (1.0 - tx) + p11[c] as f32 * tx;
+                out[c] = (top * (1.0 - ty) + bot * ty) / 255.0;
+            }
+            out
+        };
+
+        for clipped in final_primitives {
+            let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive else {
+                continue;
+            };
+            let cx0 = (clipped.clip_rect.min.x.floor() as i32).clamp(0, W as i32);
+            let cy0 = (clipped.clip_rect.min.y.floor() as i32).clamp(0, H as i32);
+            let cx1 = (clipped.clip_rect.max.x.ceil() as i32).clamp(0, W as i32);
+            let cy1 = (clipped.clip_rect.max.y.ceil() as i32).clamp(0, H as i32);
+            for tri in mesh.indices.chunks_exact(3) {
+                let v0 = mesh.vertices[tri[0] as usize];
+                let v1 = mesh.vertices[tri[1] as usize];
+                let v2 = mesh.vertices[tri[2] as usize];
+                let bx0 = v0.pos.x.min(v1.pos.x).min(v2.pos.x).floor() as i32;
+                let bx1 = v0.pos.x.max(v1.pos.x).max(v2.pos.x).ceil() as i32;
+                let by0 = v0.pos.y.min(v1.pos.y).min(v2.pos.y).floor() as i32;
+                let by1 = v0.pos.y.max(v1.pos.y).max(v2.pos.y).ceil() as i32;
+                let (bx0, bx1, by0, by1) =
+                    (bx0.max(cx0), bx1.min(cx1 - 1), by0.max(cy0), by1.min(cy1 - 1));
+                if bx0 > bx1 || by0 > by1 {
+                    continue;
+                }
+                let area = (v1.pos.x - v0.pos.x) * (v2.pos.y - v0.pos.y)
+                    - (v2.pos.x - v0.pos.x) * (v1.pos.y - v0.pos.y);
+                if area.abs() < 1e-5 {
+                    continue;
+                }
+                let inv_area = 1.0 / area;
+                let (c0, c1, c2) = (v0.color.to_array(), v1.color.to_array(), v2.color.to_array());
+                for py in by0..=by1 {
+                    let y = py as f32 + 0.5;
+                    for px in bx0..=bx1 {
+                        let x = px as f32 + 0.5;
+                        let w0 = ((v1.pos.x - x) * (v2.pos.y - y)
+                            - (v2.pos.x - x) * (v1.pos.y - y))
+                            * inv_area;
+                        let w1 = ((v2.pos.x - x) * (v0.pos.y - y)
+                            - (v0.pos.x - x) * (v2.pos.y - y))
+                            * inv_area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                            continue;
+                        }
+                        let tex = sample_tex(
+                            mesh.texture_id,
+                            w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x,
+                            w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y,
+                        );
+                        let mut sr = [0.0f32; 4];
+                        for i in 0..4 {
+                            let vc = (w0 * c0[i] as f32
+                                + w1 * c1[i] as f32
+                                + w2 * c2[i] as f32)
+                                / 255.0;
+                            sr[i] = vc * tex[i];
+                        }
+                        let dst = &mut fb[(py as u32 * W + px as u32) as usize];
+                        let inv_a = (1.0 - sr[3]).clamp(0.0, 1.0);
+                        dst[0] = ((sr[0] + (dst[0] as f32 / 255.0) * inv_a) * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        dst[1] = ((sr[1] + (dst[1] as f32 / 255.0) * inv_a) * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        dst[2] = ((sr[2] + (dst[2] as f32 / 255.0) * inv_a) * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        dst[3] = 255;
+                    }
+                }
+            }
+        }
+
+        if let Some(parent) = save_to.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let raw: Vec<u8> = fb.into_iter().flat_map(|p| p).collect();
+        let img = image::RgbaImage::from_raw(W, H, raw).expect("valid 1280x720 buffer");
+        img.save(save_to).expect("saved multiplayer preview PNG");
+        ctx.memory(|m| m.area_rect(egui::Id::new("kiu_multiplayer_modal")))
+    }
+
+    #[test]
+    fn render_multiplayer_modal_tabs_connected_and_badge_qa_screenshots() {
+        let out_dir = std::env::var_os("KIU_MP_QA_OUT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("kiu_mp_qa_screenshots"));
+        let out_dir = out_dir.as_path();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut settings = Settings::default();
+        settings.nickname = "Pit".into();
+        settings.room_name = "Palutena Lobby".into();
+
+        let lan_sample = vec![DiscoveredLanRoom {
+            beacon: crate::lan_discovery::LanBeacon {
+                magic: crate::lan_discovery::LAN_MAGIC.into(),
+                nonce: 42,
+                room_name: "Skyworld Arena".into(),
+                host_nickname: "DarkPit".into(),
+                tcp_port: 24873,
+                player_count: 3,
+                max_players: 6,
+                has_password: false,
+                game_name: "Kid Icarus: Uprising".into(),
+                protocol_version: zakuro_core::room::PROTOCOL_VERSION,
+            },
+            host_ip: Ipv4Addr::new(192, 168, 1, 24),
+            last_seen: Instant::now(),
+        }];
+
+        for (tab, filename) in [
+            (MpTab::InviteFriends, "qa_mp_invite_tab.png"),
+            (MpTab::Lan, "qa_mp_lan_tab.png"),
+            (MpTab::PublicRooms, "qa_mp_public_tab.png"),
+            (MpTab::PretendoOnline, "qa_mp_pretendo_tab.png"),
+        ] {
+            let mut menus = Menus::default();
+            menus.kiu_mode = true;
+            menus.multiplayer_open = true;
+            menus.mp_ui.tab = tab;
+            menus.mp_ui.direct_drawer_open = tab == MpTab::Lan;
+            let rect = render_scene(&out_dir.join(filename), |ctx| {
+                let _ = draw_multiplayer_modal(ctx, &mut menus, &mut settings, None, false, &lan_sample);
+            })
+            .expect("modal area rect");
+            assert!(screen.contains_rect(rect), "{filename}: {rect:?}");
+        }
+
+        let room = RoomView {
+            name: "Palutena Lobby".into(),
+            members: vec![
+                ("Pit".into(), "Kid Icarus: Uprising".into()),
+                ("DarkPit".into(), "Kid Icarus: Uprising".into()),
+            ],
+            port: None,
+            invite_code: Some("endpointaaec1234567890abcdef".into()),
+            ping_ms: Some(0),
+            transport: "P2P Invite",
+            is_host: true,
+            download_play: None,
+        };
+        let mut menus = Menus::default();
+        menus.kiu_mode = true;
+        menus.multiplayer_open = true;
+        let conn_rect = render_scene(&out_dir.join("qa_mp_connected_host.png"), |ctx| {
+            let _ = draw_multiplayer_modal(ctx, &mut menus, &mut settings, Some(&room), false, &[]);
+        })
+        .expect("connected modal rect");
+        assert!(screen.contains_rect(conn_rect));
+
+        // Verify corner badge renders cleanly in top-right without panicking.
+        let _ = render_scene(&out_dir.join("qa_mp_corner_badge.png"), |ctx| {
+            let _ = draw_room_badge(ctx, &room, 10.0, 10.0);
+        });
+
+        // Verify short viewport (800x360) stays completely inside viewport.
+        let short_ctx = egui::Context::default();
+        let short_screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 360.0));
+        let mut menus_short = Menus::default();
+        menus_short.kiu_mode = true;
+        menus_short.multiplayer_open = true;
+        for _ in 0..3 {
+            short_ctx
+                .run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(short_screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let _ = draw_multiplayer_modal(
+                            ui.ctx(),
+                            &mut menus_short,
+                            &mut settings,
+                            None,
+                            false,
+                            &lan_sample,
+                        );
+                    },
+                )
+                .drop_without_applying_deltas();
+        }
+        let short_rect = short_ctx
+            .memory(|m| m.area_rect(egui::Id::new("kiu_multiplayer_modal")))
+            .expect("short modal rect");
+        assert!(short_screen.contains_rect(short_rect), "short fit: {short_rect:?}");
+    }
+}

@@ -28,6 +28,7 @@ pub mod host_archive;
 pub mod srv;
 pub mod system_archives;
 pub mod uds;
+pub(crate) mod uds_frame;
 pub mod y2r;
 
 use std::collections::BTreeMap;

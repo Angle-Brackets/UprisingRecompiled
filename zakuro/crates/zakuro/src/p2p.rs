@@ -1,0 +1,998 @@
+//! Serverless Iroh QUIC P2P room transport with built-in 0 ms in-process
+//! local member support and NAT-traversing invite codes.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use iroh::endpoint::presets;
+use iroh::Endpoint;
+use iroh_tickets::endpoint::EndpointTicket;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
+use zakuro_core::room::{
+    decode_frame_body, encode_frame, shutdown_all, truncate_utf8, FromRoom, HubCore, HubSink, Link,
+    Mac, Member, RoomBackend, ToRoom, BROADCAST, LARGEST_FRAME, MAX_GAME_LEN, MAX_NICKNAME_LEN,
+    MAX_PACKET_BODY_LEN, PEER_OUTBOX_CAPACITY_LEN, PROTOCOL_VERSION,
+};
+
+pub const ROOM_ALPN: &[u8] = b"uprising-room/2";
+
+const PATIENCE: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const ONLINE_TIMEOUT: Duration = Duration::from_secs(4);
+const PING_INTERVAL: Duration = Duration::from_secs(2);
+const NO_PING: u32 = u32::MAX;
+const CLIENT_OUTBOX_CAPACITY: usize = 512;
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("zakuro-p2p")
+            .build()
+            .expect("failed to build zakuro-p2p tokio runtime")
+    })
+}
+
+fn block_on_p2p<F: std::future::Future>(future: F) -> F::Output {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(future))
+    } else {
+        runtime().block_on(future)
+    }
+}
+
+async fn write_frame<T: Serialize>(
+    send: &mut iroh::endpoint::SendStream,
+    message: &T,
+) -> std::io::Result<()> {
+    let framed = encode_frame(message)?;
+    send.write_all(&framed)
+        .await
+        .map_err(std::io::Error::other)?;
+    send.flush().await.map_err(std::io::Error::other)
+}
+
+async fn read_frame<T: DeserializeOwned>(
+    recv: &mut iroh::endpoint::RecvStream,
+) -> std::io::Result<T> {
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf)
+        .await
+        .map_err(std::io::Error::other)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > LARGEST_FRAME {
+        return Err(std::io::Error::other("a message too large for a room"));
+    }
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body)
+        .await
+        .map_err(std::io::Error::other)?;
+    decode_frame_body(&body)
+}
+
+/// In-process member backend for the console hosting a [`P2pHost`] room (`0 ms` RTT).
+struct LocalHubMember {
+    room_name: String,
+    mac_packed: AtomicU64,
+    open: AtomicBool,
+    hub: Arc<Mutex<HubCore>>,
+    members: Mutex<Option<Vec<Member>>>,
+    inbox: Mutex<VecDeque<(Mac, Vec<u8>)>>,
+}
+
+impl LocalHubMember {
+    fn new(room_name: String, hub: Arc<Mutex<HubCore>>) -> Self {
+        Self {
+            room_name,
+            mac_packed: AtomicU64::new(0),
+            open: AtomicBool::new(true),
+            hub,
+            members: Mutex::new(None),
+            inbox: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn set_mac(&self, mac: Mac) {
+        let mut raw = [0u8; 8];
+        raw[..6].copy_from_slice(&mac);
+        self.mac_packed.store(u64::from_le_bytes(raw), Ordering::Release);
+    }
+}
+
+impl HubSink for LocalHubMember {
+    fn try_send(&self, message: FromRoom) -> bool {
+        if !self.open.load(Ordering::Acquire) {
+            return false;
+        }
+        match message {
+            FromRoom::Members(list) => {
+                if let Ok(mut guard) = self.members.lock() {
+                    *guard = Some(list);
+                }
+            }
+            FromRoom::Packet { from, body } => {
+                if let Ok(mut inbox) = self.inbox.lock() {
+                    if inbox.len() >= 4096 {
+                        inbox.pop_front();
+                    }
+                    inbox.push_back((from, body));
+                }
+            }
+            FromRoom::Welcome { .. } | FromRoom::Refused(_) | FromRoom::Pong(_) => {}
+        }
+        true
+    }
+
+    fn shutdown(&self) {
+        self.open.store(false, Ordering::Release);
+    }
+}
+
+impl RoomBackend for LocalHubMember {
+    fn room_name(&self) -> String {
+        self.room_name.clone()
+    }
+
+    fn mac(&self) -> Mac {
+        let bytes = self.mac_packed.load(Ordering::Acquire).to_le_bytes();
+        bytes[..6].try_into().unwrap()
+    }
+
+    fn open(&self) -> bool {
+        self.open.load(Ordering::Acquire)
+    }
+
+    fn members(&self) -> Vec<Member> {
+        self.members
+            .lock()
+            .ok()
+            .and_then(|list| list.clone())
+            .unwrap_or_default()
+    }
+
+    fn member_macs(&self) -> Option<Vec<Mac>> {
+        self.members
+            .lock()
+            .ok()
+            .and_then(|list| list.as_ref().map(|m| m.iter().map(|entry| entry.mac).collect()))
+    }
+
+    fn playing(&self, game: &str) {
+        let failed = {
+            let Ok(mut hub) = self.hub.lock() else { return };
+            hub.handle_message(
+                self.mac(),
+                ToRoom::Playing(truncate_utf8(game, MAX_GAME_LEN)),
+            )
+        };
+        shutdown_all(failed);
+    }
+
+    fn send(&self, to: Mac, body: Vec<u8>) {
+        if body.len() > MAX_PACKET_BODY_LEN {
+            log::warn!("p2p host: dropping oversized packet ({} bytes)", body.len());
+            return;
+        }
+        let failed = {
+            let Ok(mut hub) = self.hub.lock() else { return };
+            hub.handle_message(self.mac(), ToRoom::Packet { to, body })
+        };
+        shutdown_all(failed);
+    }
+
+    fn receive(&self) -> Vec<(Mac, Vec<u8>)> {
+        self.inbox
+            .lock()
+            .map(|mut inbox| inbox.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    fn clear_inbox(&self) {
+        if let Ok(mut inbox) = self.inbox.lock() {
+            inbox.clear();
+        }
+    }
+
+    fn ping_ms(&self) -> Option<u32> {
+        Some(0)
+    }
+}
+
+struct IrohPeerSink {
+    outbox: mpsc::Sender<FromRoom>,
+    closed: AtomicBool,
+    conn: iroh::endpoint::Connection,
+}
+
+impl HubSink for IrohPeerSink {
+    fn try_send(&self, message: FromRoom) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.outbox.try_send(message).is_ok()
+    }
+
+    fn shutdown(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.conn.close(0u32.into(), b"room closed");
+        }
+    }
+}
+
+/// Hosts a room directly over Iroh QUIC P2P and embeds the host player inside the room.
+pub struct P2pHost {
+    invite_code: String,
+    endpoint: Option<Endpoint>,
+    stop: Arc<AtomicBool>,
+    hub: Arc<Mutex<HubCore>>,
+    local: Arc<LocalHubMember>,
+}
+
+impl P2pHost {
+    pub fn start(
+        name: &str,
+        password: &str,
+        host_nickname: &str,
+        max_members: usize,
+    ) -> Result<Self, String> {
+        let hub = Arc::new(Mutex::new(HubCore::new(name, password, max_members)));
+        let room_name = hub.lock().map(|h| h.name().to_owned()).unwrap_or_else(|_| name.to_owned());
+        let local = Arc::new(LocalHubMember::new(room_name.clone(), hub.clone()));
+        let (mac, _) = hub
+            .lock()
+            .map_err(|_| "room hub poisoned".to_owned())?
+            .join(
+                PROTOCOL_VERSION,
+                truncate_utf8(host_nickname, MAX_NICKNAME_LEN),
+                password.to_owned(),
+                local.clone(),
+            )?;
+        local.set_mac(mac);
+
+        let (endpoint, invite_code) = block_on_p2p(async {
+            let endpoint = Endpoint::builder(presets::N0)
+                .alpns(vec![ROOM_ALPN.to_vec()])
+                .bind()
+                .await
+                .map_err(|e| format!("could not start P2P endpoint: {e}"))?;
+            // Give relay discovery a short head-start so the generated ticket works across NATs;
+            // on offline networks, direct/LAN socket addresses remain valid.
+            let _ = tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online()).await;
+            let addr = endpoint.addr();
+            let invite_code = EndpointTicket::new(addr).to_string();
+            Ok::<_, String>((endpoint, invite_code))
+        })?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let accept_ep = endpoint.clone();
+        let accept_stop = stop.clone();
+        let accept_hub = hub.clone();
+
+        runtime().spawn(async move {
+            while let Some(incoming) = accept_ep.accept().await {
+                if accept_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let hub = accept_hub.clone();
+                let stop = accept_stop.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = tokio::time::timeout(PATIENCE, incoming).await else {
+                        return;
+                    };
+                    let Ok(conn) = conn else { return };
+                    serve_iroh_peer(conn, hub, stop).await;
+                });
+            }
+        });
+
+        log::info!("p2p room '{room_name}' hosted (mac={mac:02X?})");
+        Ok(Self {
+            invite_code,
+            endpoint: Some(endpoint),
+            stop,
+            hub,
+            local,
+        })
+    }
+
+    pub fn invite_code(&self) -> &str {
+        &self.invite_code
+    }
+
+    pub fn room_name(&self) -> String {
+        self.local.room_name()
+    }
+
+    #[cfg(test)]
+    pub fn mac(&self) -> Mac {
+        self.local.mac()
+    }
+
+    pub fn open(&self) -> bool {
+        self.local.open()
+    }
+
+    pub fn members(&self) -> Vec<Member> {
+        self.local.members()
+    }
+
+    pub fn backend(&self) -> Arc<dyn RoomBackend> {
+        self.local.clone()
+    }
+
+    pub fn link(&self) -> Link {
+        self.local.clear_inbox();
+        Link::from_backend(self.local.clone())
+    }
+}
+
+impl Drop for P2pHost {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.local.shutdown();
+        if let Ok(hub) = self.hub.lock() {
+            let sinks = hub.all_sinks();
+            drop(hub);
+            shutdown_all(sinks);
+        }
+        if let Some(endpoint) = self.endpoint.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                runtime().spawn(async move {
+                    endpoint.close().await;
+                });
+            } else {
+                runtime().block_on(async move {
+                    let _ = tokio::time::timeout(Duration::from_millis(400), endpoint.close()).await;
+                });
+            }
+        }
+    }
+}
+
+async fn serve_iroh_peer(
+    conn: iroh::endpoint::Connection,
+    hub: Arc<Mutex<HubCore>>,
+    stop: Arc<AtomicBool>,
+) {
+    let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(PATIENCE, conn.accept_bi()).await
+    else {
+        conn.close(0u32.into(), b"handshake timeout");
+        return;
+    };
+
+    let Ok(Ok(ToRoom::Hello { version, nickname, password })) =
+        tokio::time::timeout(PATIENCE, read_frame::<ToRoom>(&mut recv)).await
+    else {
+        conn.close(0u32.into(), b"invalid hello");
+        return;
+    };
+
+    if stop.load(Ordering::Acquire) {
+        conn.close(0u32.into(), b"room closed");
+        return;
+    }
+
+    let (outbox_tx, mut outbox_rx) = mpsc::channel::<FromRoom>(PEER_OUTBOX_CAPACITY_LEN);
+    let peer = Arc::new(IrohPeerSink {
+        outbox: outbox_tx,
+        closed: AtomicBool::new(false),
+        conn: conn.clone(),
+    });
+    let sink: Arc<dyn HubSink> = peer.clone();
+
+    let joined = {
+        let Ok(mut guard) = hub.lock() else { return };
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        guard.join(version, nickname.clone(), password, sink)
+    };
+
+    let (mac, failed_on_join) = match joined {
+        Ok(res) => res,
+        Err(reason) => {
+            let _ = write_frame(&mut send, &FromRoom::Refused(reason)).await;
+            conn.close(0u32.into(), b"refused");
+            return;
+        }
+    };
+    shutdown_all(failed_on_join);
+
+    let writer_peer = peer.clone();
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = outbox_rx.recv().await {
+            if writer_peer.closed.load(Ordering::Acquire) {
+                break;
+            }
+            if write_frame(&mut send, &msg).await.is_err() {
+                writer_peer.shutdown();
+                break;
+            }
+        }
+    });
+
+    log::info!("p2p: {nickname} joined the room");
+    while !stop.load(Ordering::Acquire) {
+        let Ok(message) = read_frame::<ToRoom>(&mut recv).await else {
+            break;
+        };
+        let failed = {
+            let Ok(mut guard) = hub.lock() else { break };
+            guard.handle_message(mac, message)
+        };
+        shutdown_all(failed);
+    }
+
+    peer.shutdown();
+    writer_task.abort();
+    let failed = hub
+        .lock()
+        .ok()
+        .map(|mut guard| guard.remove(mac))
+        .unwrap_or_default();
+    shutdown_all(failed);
+    log::info!("p2p: {nickname} left the room");
+}
+
+enum ClientOut {
+    Message(ToRoom),
+    Close,
+}
+
+struct P2pShared {
+    mac: Mac,
+    room: String,
+    open: AtomicBool,
+    members: Mutex<Option<Vec<Member>>>,
+    inbox: Mutex<VecDeque<(Mac, Vec<u8>)>>,
+    ping_ms: AtomicU32,
+    pending_ping: Mutex<Option<(u64, Instant)>>,
+}
+
+struct P2pClientBackend {
+    outbox: mpsc::Sender<ClientOut>,
+    shared: Arc<P2pShared>,
+}
+
+impl RoomBackend for P2pClientBackend {
+    fn room_name(&self) -> String {
+        self.shared.room.clone()
+    }
+
+    fn mac(&self) -> Mac {
+        self.shared.mac
+    }
+
+    fn open(&self) -> bool {
+        self.shared.open.load(Ordering::Acquire)
+    }
+
+    fn members(&self) -> Vec<Member> {
+        self.shared
+            .members
+            .lock()
+            .ok()
+            .and_then(|list| list.clone())
+            .unwrap_or_default()
+    }
+
+    fn member_macs(&self) -> Option<Vec<Mac>> {
+        self.shared
+            .members
+            .lock()
+            .ok()
+            .and_then(|list| list.as_ref().map(|m| m.iter().map(|entry| entry.mac).collect()))
+    }
+
+    fn playing(&self, game: &str) {
+        let _ = self.outbox.try_send(ClientOut::Message(ToRoom::Playing(truncate_utf8(
+            game,
+            MAX_GAME_LEN,
+        ))));
+    }
+
+    fn send(&self, to: Mac, body: Vec<u8>) {
+        if body.len() > MAX_PACKET_BODY_LEN {
+            log::warn!("p2p client: dropping oversized packet ({} bytes)", body.len());
+            return;
+        }
+        let _ = self
+            .outbox
+            .try_send(ClientOut::Message(ToRoom::Packet { to, body }));
+    }
+
+    fn receive(&self) -> Vec<(Mac, Vec<u8>)> {
+        self.shared
+            .inbox
+            .lock()
+            .map(|mut inbox| inbox.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    fn clear_inbox(&self) {
+        if let Ok(mut inbox) = self.shared.inbox.lock() {
+            inbox.clear();
+        }
+    }
+
+    fn ping_ms(&self) -> Option<u32> {
+        let val = self.shared.ping_ms.load(Ordering::Relaxed);
+        (val != NO_PING).then_some(val)
+    }
+}
+
+/// Client connection to an Iroh QUIC P2P room.
+pub struct P2pConnection {
+    invite_code: String,
+    conn: iroh::endpoint::Connection,
+    endpoint: Option<Endpoint>,
+    backend: Arc<P2pClientBackend>,
+}
+
+impl P2pConnection {
+    pub fn join(invite_code: &str, nickname: &str, password: &str) -> Result<Self, String> {
+        let trimmed = invite_code.trim().to_owned();
+        let ticket: EndpointTicket = trimmed
+            .parse()
+            .map_err(|e| format!("invalid invite code: {e}"))?;
+
+        let nick = truncate_utf8(nickname, MAX_NICKNAME_LEN);
+        let pass = password.to_owned();
+
+        let (endpoint, conn, mut send, mut recv, mac, room_name) = block_on_p2p(async move {
+            let endpoint = Endpoint::builder(presets::N0)
+                .bind()
+                .await
+                .map_err(|e| format!("could not start P2P endpoint: {e}"))?;
+            let conn = tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                endpoint.connect(ticket.endpoint_addr().clone(), ROOM_ALPN),
+            )
+            .await
+            .map_err(|_| "timed out connecting to host".to_owned())?
+            .map_err(|e| format!("could not connect to host: {e}"))?;
+
+            let (mut send, mut recv) = tokio::time::timeout(PATIENCE, conn.open_bi())
+                .await
+                .map_err(|_| "timed out opening room stream".to_owned())?
+                .map_err(|e| format!("could not open room stream: {e}"))?;
+
+            let hello = ToRoom::Hello {
+                version: PROTOCOL_VERSION,
+                nickname: nick,
+                password: pass,
+            };
+            tokio::time::timeout(PATIENCE, write_frame(&mut send, &hello))
+                .await
+                .map_err(|_| "timed out sending greeting".to_owned())?
+                .map_err(|e| format!("could not greet the room: {e}"))?;
+
+            let reply = tokio::time::timeout(PATIENCE, read_frame::<FromRoom>(&mut recv))
+                .await
+                .map_err(|_| "the room did not answer in time".to_owned())?
+                .map_err(|e| format!("the room did not answer: {e}"))?;
+
+            let (mac, room_name) = match reply {
+                FromRoom::Welcome { mac, name } => (mac, name),
+                FromRoom::Refused(reason) => {
+                    return Err(format!("the room turned you away, {reason}"));
+                }
+                _ => return Err("the room answered something unexpected".to_owned()),
+            };
+            Ok::<_, String>((endpoint, conn, send, recv, mac, room_name))
+        })?;
+
+        let shared = Arc::new(P2pShared {
+            mac,
+            room: room_name,
+            open: AtomicBool::new(true),
+            members: Mutex::new(None),
+            inbox: Mutex::new(VecDeque::new()),
+            ping_ms: AtomicU32::new(NO_PING),
+            pending_ping: Mutex::new(None),
+        });
+
+        let (outbox, mut outgoing) = mpsc::channel::<ClientOut>(CLIENT_OUTBOX_CAPACITY);
+        let sending = shared.clone();
+        let send_conn = conn.clone();
+        runtime().spawn(async move {
+            let mut ping_seq = 1u64;
+            let mut ping_tick = tokio::time::interval(PING_INTERVAL);
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_out = outgoing.recv() => {
+                        match maybe_out {
+                            Some(ClientOut::Message(msg)) => {
+                                if write_frame(&mut send, &msg).await.is_err() {
+                                    sending.open.store(false, Ordering::Release);
+                                    break;
+                                }
+                            }
+                            Some(ClientOut::Close) | None => break,
+                        }
+                    }
+                    _ = ping_tick.tick() => {
+                        let seq = ping_seq;
+                        ping_seq += 1;
+                        if let Ok(mut pending) = sending.pending_ping.lock() {
+                            *pending = Some((seq, Instant::now()));
+                        }
+                        if write_frame(&mut send, &ToRoom::Ping(seq)).await.is_err() {
+                            sending.open.store(false, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = send.finish();
+            send_conn.close(0u32.into(), b"client closed");
+        });
+
+        let receiving = shared.clone();
+        let recv_outbox = outbox.clone();
+        runtime().spawn(async move {
+            while let Ok(message) = read_frame::<FromRoom>(&mut recv).await {
+                match message {
+                    FromRoom::Members(list) => {
+                        if let Ok(mut known) = receiving.members.lock() {
+                            *known = Some(list);
+                        }
+                    }
+                    FromRoom::Packet { from, body } => {
+                        if let Ok(mut inbox) = receiving.inbox.lock() {
+                            if inbox.len() >= 4096 {
+                                inbox.pop_front();
+                            }
+                            inbox.push_back((from, body));
+                        }
+                    }
+                    FromRoom::Pong(seq) => {
+                        if let Ok(mut pending) = receiving.pending_ping.lock() {
+                            if let Some((pending_seq, sent_at)) = *pending {
+                                if pending_seq == seq {
+                                    *pending = None;
+                                    let ms = sent_at
+                                        .elapsed()
+                                        .as_millis()
+                                        .min((NO_PING - 1) as u128)
+                                        as u32;
+                                    receiving.ping_ms.store(ms, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                    FromRoom::Welcome { .. } | FromRoom::Refused(_) => {}
+                }
+            }
+            receiving.open.store(false, Ordering::Release);
+            let _ = recv_outbox.try_send(ClientOut::Close);
+            log::info!("p2p: left the room");
+        });
+
+        let backend = Arc::new(P2pClientBackend { outbox, shared });
+        Ok(Self {
+            invite_code: trimmed,
+            conn,
+            endpoint: Some(endpoint),
+            backend,
+        })
+    }
+
+    pub fn invite_code(&self) -> &str {
+        &self.invite_code
+    }
+
+    pub fn room_name(&self) -> String {
+        self.backend.room_name()
+    }
+
+    #[cfg(test)]
+    pub fn mac(&self) -> Mac {
+        self.backend.mac()
+    }
+
+    pub fn open(&self) -> bool {
+        self.backend.open()
+    }
+
+    pub fn members(&self) -> Vec<Member> {
+        self.backend.members()
+    }
+
+    pub fn ping_ms(&self) -> Option<u32> {
+        self.backend.ping_ms()
+    }
+
+    pub fn playing(&self, game: &str) {
+        self.backend.playing(game);
+    }
+
+    #[cfg(test)]
+    pub fn backend(&self) -> Arc<dyn RoomBackend> {
+        self.backend.clone()
+    }
+
+    pub fn link(&self) -> Link {
+        self.backend.clear_inbox();
+        Link::from_backend(self.backend.clone())
+    }
+}
+
+impl Drop for P2pConnection {
+    fn drop(&mut self) {
+        self.backend.shared.open.store(false, Ordering::Release);
+        let _ = self.backend.outbox.try_send(ClientOut::Close);
+        self.conn.close(0u32.into(), b"client dropped");
+        if let Some(endpoint) = self.endpoint.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                runtime().spawn(async move {
+                    endpoint.close().await;
+                });
+            } else {
+                runtime().block_on(async move {
+                    let _ = tokio::time::timeout(Duration::from_millis(400), endpoint.close()).await;
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_invite_code_returns_error() {
+        let err = P2pConnection::join("not-a-valid-iroh-ticket", "Player", "")
+            .err()
+            .expect("invalid invite code must fail");
+        assert!(err.contains("invalid invite code"));
+    }
+
+    #[test]
+    fn p2p_host_and_client_exchange_packets_and_measure_ping() {
+        let host = P2pHost::start("Skyworld P2P", "secret", "Pit", 8).expect("host start");
+        assert!(!host.invite_code().is_empty());
+        assert_eq!(host.backend().ping_ms(), Some(0));
+
+        // Wrong password refused cleanly.
+        assert!(P2pConnection::join(host.invite_code(), "DarkPit", "wrong").is_err());
+
+        let client = P2pConnection::join(host.invite_code(), "DarkPit", "secret")
+            .expect("client should join host over loopback Iroh");
+        assert_ne!(host.mac(), client.mac());
+        assert_eq!(client.room_name(), "Skyworld P2P");
+
+        let host_link = host.link();
+        let client_link = client.link();
+        host_link.send(client.mac(), b"ping-packet".to_vec());
+        client_link.send(BROADCAST, b"pong-packet".to_vec());
+
+        let wait_packet = |link: &Link, from_mac: Mac, expected: &[u8]| {
+            for _ in 0..400 {
+                let msgs = link.receive();
+                if msgs
+                    .iter()
+                    .any(|(from, body)| *from == from_mac && body == expected)
+                {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        };
+
+        assert!(wait_packet(&client_link, host.mac(), b"ping-packet"));
+        assert!(wait_packet(&host_link, client.mac(), b"pong-packet"));
+
+        let mut measured = None;
+        for _ in 0..400 {
+            if let Some(ms) = client.ping_ms() {
+                measured = Some(ms);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(measured.is_some(), "P2P client should measure RTT ms");
+        assert_eq!(client.backend().ping_ms(), measured);
+        assert_eq!(host.members().len(), 2);
+
+        drop(client);
+        for _ in 0..400 {
+            if host.members().len() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(host.members().len(), 1);
+    }
+
+    #[test]
+    fn two_consoles_kiu_uds_handshake_and_data_over_p2p() {
+        use zakuro_core::kernel::ipc::{CommandBuffer, Descriptor};
+        use zakuro_core::kernel::thread::nanos_to_ticks;
+        use zakuro_core::memory::{MemoryState, Permission};
+        use zakuro_core::services::{handle_request, uds, Target};
+        use zakuro_core::{Config, System};
+
+        let make_console = |link: Link, name: char| -> (System, CommandBuffer) {
+            let mut system = System::new(Config::default());
+            let id = system.kernel.create_thread("main", 0x0010_0000, 0x1000_0000, 0, 0x30, 0);
+            system.map_tls_page(id);
+            system.kernel.current_thread = Some(id);
+            let buffer = CommandBuffer::new(system.kernel.thread(id).tls);
+            system.room = Some(link);
+            let page = system
+                .memory
+                .phys
+                .allocate(zakuro_core::memory::MemoryRegion::Application, 0x4000)
+                .unwrap();
+            system.memory.map(
+                0x0800_0000,
+                page.addr,
+                0x4000,
+                Permission::RW,
+                MemoryState::Private,
+            );
+            let tls = system.kernel.current().unwrap().tls;
+            system
+                .memory
+                .write_bytes(tls + 0x180, &Descriptor::static_buffer(0x1000, 0).to_le_bytes());
+            system
+                .memory
+                .write_bytes(tls + 0x184, &0x0800_3000u32.to_le_bytes());
+
+            let mut init = vec![0x001B_0302, 0x1000];
+            let mut node = [0u8; 40];
+            node[0..8].copy_from_slice(&0xCAFE_BABEu64.to_le_bytes());
+            node[8..10].copy_from_slice(&(name as u16).to_le_bytes());
+            init.extend(node.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())));
+            init.extend([0x400, 0, 0]);
+            for (i, w) in init.iter().enumerate() {
+                buffer.set(&mut system.memory, i as u32, *w);
+            }
+            handle_request(&mut system, Target::service("nwm::UDS".into(), 0));
+            assert_eq!(buffer.get(&mut system.memory, 1), 0);
+            (system, buffer)
+        };
+
+        let ipc_req = |system: &mut System, buffer: &CommandBuffer, words: &[u32]| -> u32 {
+            for (i, w) in words.iter().enumerate() {
+                buffer.set(&mut system.memory, i as u32, *w);
+            }
+            handle_request(system, Target::service("nwm::UDS".into(), 0));
+            buffer.get(&mut system.memory, 1)
+        };
+
+        let host_p2p = P2pHost::start("KIU Test", "", "Pit", 6).expect("p2p host");
+        let client_p2p =
+            P2pConnection::join(host_p2p.invite_code(), "DarkPit", "").expect("p2p join");
+
+        let (mut host, host_buf) = make_console(host_p2p.link(), 'H');
+        let (mut client, client_buf) = make_console(client_p2p.link(), 'C');
+
+        // Host creates a KIU USA network (`0x0003_0110`), up to 4 players.
+        let mut net = vec![0u8; 0x108];
+        net[0x10..0x14].copy_from_slice(&0x0003_0110u32.to_be_bytes());
+        net[0x14] = 1;
+        net[0x18..0x1C].copy_from_slice(&0x5566_7788u32.to_be_bytes());
+        net[0x1D] = 4;
+        host.memory.write_bytes(0x0800_0000, &net);
+        let create = [
+            0x001D_0044,
+            0,
+            Descriptor::static_buffer(0x108, 1),
+            0x0800_0000,
+            Descriptor::static_buffer(0, 0),
+            0x0800_0200,
+        ];
+        assert_eq!(ipc_req(&mut host, &host_buf, &create), 0);
+
+        // Wait for beacon propagation over Iroh QUIC -> scan as KIU EUR (`0x0003_0210`).
+        for _ in 0..80 {
+            uds::tick(&mut host);
+            uds::tick(&mut client);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut scan = vec![0x000F_0404, 0x1000];
+        scan.extend([0u32; 13]);
+        scan[4] = 0xFFFF_FFFF;
+        scan[5] = 0xFFFF;
+        scan.extend([0x0003_0210, 1, 0, 0, (0x1000 << 4) | 12, 0x0800_1000]);
+        ipc_req(&mut client, &client_buf, &scan);
+        client.cpu.cycles += nanos_to_ticks(300_000_000);
+        uds::tick(&mut client);
+        let mut scan_reply = vec![0u8; 0x80];
+        client.memory.read_bytes(0x0800_1000, &mut scan_reply);
+        assert_eq!(
+            u32::from_le_bytes(scan_reply[8..12].try_into().unwrap()),
+            1,
+            "KIU EUR client must discover KIU USA beacon over Iroh P2P"
+        );
+
+        // Client connects using host's MAC inside the network struct.
+        net[0..6].copy_from_slice(&host_p2p.mac());
+        client.memory.write_bytes(0x0800_0000, &net);
+        let connect = [
+            0x001E_0084,
+            1,
+            0,
+            Descriptor::static_buffer(0x108, 1),
+            0x0800_0000,
+            Descriptor::static_buffer(0, 0),
+            0x0800_0200,
+        ];
+        ipc_req(&mut client, &client_buf, &connect);
+        let mut connected = false;
+        for _ in 0..200 {
+            uds::tick(&mut host);
+            uds::tick(&mut client);
+            let _ = ipc_req(&mut client, &client_buf, &[0x000B_0000]);
+            if client_buf.get(&mut client.memory, 2) == 9 {
+                connected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(connected, "client should finish 802.11 UDS handshake over Iroh P2P");
+
+        // Bind data channel 1 on both consoles and verify bidirectional 802.11 SecureData delivery.
+        assert_eq!(ipc_req(&mut host, &host_buf, &[0x0012_0100, 1, 0x5F4, 1, 0xFFFF]), 0);
+        assert_eq!(ipc_req(&mut client, &client_buf, &[0x0012_0100, 2, 0x5F4, 1, 0xFFFF]), 0);
+
+        client.memory.write_bytes(0x0800_0800, b"light-vs-dark");
+        assert_eq!(
+            ipc_req(
+                &mut client,
+                &client_buf,
+                &[0x0017_0182, 0, 1, 1, 4, 13, 0, Descriptor::static_buffer(13, 0), 0x0800_0800]
+            ),
+            0
+        );
+        for _ in 0..100 {
+            uds::tick(&mut host);
+            uds::tick(&mut client);
+            let _ = ipc_req(&mut host, &host_buf, &[0x0014_00C0, 1, 0x172, 0x5C8]);
+            if host_buf.get(&mut host.memory, 2) == 13 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(host_buf.get(&mut host.memory, 2), 13);
+        let mut received = [0u8; 13];
+        host.memory.read_bytes(0x0800_3000, &mut received);
+        assert_eq!(&received, b"light-vs-dark");
+
+        // Also test host -> client broadcast over SecureData.
+        host.memory.write_bytes(0x0800_0800, b"pit-wins");
+        assert_eq!(
+            ipc_req(
+                &mut host,
+                &host_buf,
+                &[0x0017_0182, 0, 0xFFFF, 1, 5, 8, 0, Descriptor::static_buffer(8, 0), 0x0800_0800]
+            ),
+            0
+        );
+        for _ in 0..100 {
+            uds::tick(&mut host);
+            uds::tick(&mut client);
+            let _ = ipc_req(&mut client, &client_buf, &[0x0014_00C0, 2, 0x172, 0x5C8]);
+            if client_buf.get(&mut client.memory, 2) == 8 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(client_buf.get(&mut client.memory, 2), 8);
+        let mut got_client = [0u8; 8];
+        client.memory.read_bytes(0x0800_3000, &mut got_client);
+        assert_eq!(&got_client, b"pit-wins");
+    }
+}

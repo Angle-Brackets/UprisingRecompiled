@@ -32,10 +32,18 @@ pub enum Action {
     /// save the game's state to the slot chosen, or load it from there.
     SaveState,
     LoadState,
-    /// open a room and join it, join another's, or leave the one joined.
-    HostRoom,
-    JoinRoom,
+    /// leave the active multiplayer room or cancel a pending connection.
     LeaveRoom,
+    /// Host a serverless Iroh P2P room with an invite code.
+    HostP2pRoom,
+    /// Join an Iroh P2P room using an invite code.
+    JoinP2pRoom(String),
+    /// Host a LAN TCP room announced over local discovery.
+    HostLanRoom,
+    /// Join a discovered LAN or direct TCP room at `host:port`.
+    JoinDirectRoom(String),
+    /// Copy the active invite code or room address to clipboard.
+    CopyInviteCode(String),
     /// take part in the Download Play offer at this place in the list, or
     /// leave the one taken part in.
     DlpJoin(usize),
@@ -248,8 +256,9 @@ pub struct Menus {
     /// the multiplayer window, and the password typed in it.
     pub multiplayer_open: bool,
     pub room_password: String,
+    pub mp_ui: crate::kiu_multiplayer::MpUiState,
     /// the icons of the games offered for Download Play.
-    dlp_icons: HashMap<u64, egui::TextureHandle>,
+    pub(crate) dlp_icons: HashMap<u64, egui::TextureHandle>,
     /// a report on the game, to copy from the message it goes with, and
     /// from no other.
     pub report: Option<(String, String)>,
@@ -267,8 +276,16 @@ pub struct RoomView {
     pub name: String,
     /// each member's nickname and the game they play.
     pub members: Vec<(String, String)>,
-    /// the port of the room this program holds open, when it is its own.
+    /// the port of the room this program holds open, when hosting TCP.
     pub port: Option<u16>,
+    /// the Iroh P2P invite code when connected via P2P.
+    pub invite_code: Option<String>,
+    /// measured round-trip latency in ms.
+    pub ping_ms: Option<u32>,
+    /// transport badge label (`"P2P Invite"`, `"LAN"`, `"Direct TCP"`).
+    pub transport: &'static str,
+    /// whether this console is hosting the active room.
+    pub is_host: bool,
     /// Download Play, while no game runs.
     pub download_play: Option<DlpView>,
 }
@@ -374,7 +391,7 @@ pub enum KiuSetupStage<'a> {
     },
 }
 
-fn setup_parchment_visuals(visuals: &mut egui::Visuals) {
+pub(crate) fn setup_parchment_visuals(visuals: &mut egui::Visuals) {
     visuals.override_text_color = Some(INK);
     visuals.extreme_bg_color = Color32::WHITE;
     visuals.selection.bg_fill = RED;
@@ -858,8 +875,9 @@ impl Menus {
                     if ui.button("Settings").clicked() {
                         self.settings_open = true;
                     }
-                    ui.add_enabled(false, egui::Button::new("Multiplayer"))
-                        .on_disabled_hover_text("Multiplayer is currently under development.");
+                    if ui.button("Multiplayer").clicked() {
+                        self.multiplayer_open = true;
+                    }
                     if ui.add_enabled(settings.games.is_some(), egui::Button::new("Refresh")).clicked() {
                         actions.push(Action::Rescan);
                     }
@@ -1182,16 +1200,17 @@ impl Menus {
                             }
                             ui.add_space(6.0);
 
+                            let mut mp_clicked = false;
                             let mut cam_clicked = false;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
-                                ui.add_enabled_ui(false, |ui| {
-                                    parchment_button(ui, "Multiplayer", Vec2::new(half, 30.0), false)
-                                        .on_disabled_hover_text("Multiplayer is currently under development.");
-                                });
+                                mp_clicked = parchment_button(ui, "Multiplayer", Vec2::new(half, 30.0), false).clicked();
                                 ui.add_space(gap);
                                 cam_clicked = parchment_button(ui, "Camera Image", Vec2::new(half, 30.0), false).clicked();
                             });
+                            if mp_clicked {
+                                self.multiplayer_open = true;
+                            }
                             if cam_clicked {
                                 actions.push(Action::ChooseCameraPicture);
                             }
@@ -1308,8 +1327,9 @@ impl Menus {
                 if wide(ui, "Cheats") {
                     self.cheats_open = true;
                 }
-                ui.add_enabled(false, egui::Button::new("Multiplayer").min_size(Vec2::new(200.0, 28.0)))
-                    .on_disabled_hover_text("Multiplayer is currently under development.");
+                if wide(ui, "Multiplayer") {
+                    self.multiplayer_open = true;
+                }
                 if ui
                     .add_sized([200.0, 28.0], egui::Button::new("Show the camera a picture"))
                     .on_hover_text("Pick a picture for the console's cameras to see, a QR code's say, in place of the computer's camera.")
@@ -1390,126 +1410,17 @@ impl Menus {
         actions
     }
 
-    /// the multiplayer window, when open: the room the player is in, or
-    /// joining one and opening one.
-    pub fn multiplayer(&mut self, ctx: &egui::Context, settings: &mut Settings, room: Option<&RoomView>, connecting: bool) -> Vec<Action> {
-        let mut actions = Vec::new();
-        let before = settings.clone();
-        let mut open = self.multiplayer_open;
-        egui::Window::new("Multiplayer").open(&mut open).default_width(380.0).show(ctx, |ui| {
-            ui.label(
-                RichText::new("Local wireless play with others goes through a room, which one of you opens and the others join over the network.")
-                    .weak(),
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("Nickname");
-                ui.add(egui::TextEdit::singleline(&mut settings.nickname).char_limit(10).hint_text("Player"))
-                    .on_hover_text("The name others see, and the console's own, which games show. It changes with the next game started.");
-            });
-            ui.separator();
-            match room {
-                Some(room) => {
-                    ui.label(RichText::new(format!("In the room {}", room.name)).strong());
-                    if let Some(port) = room.port {
-                        ui.label(format!("Open on port {port}. Others join with this computer's address and that port. Over the internet the router has to let that port through."));
-                    }
-                    ui.add_space(4.0);
-                    for (nickname, game) in &room.members {
-                        match game.is_empty() {
-                            true => ui.label(nickname),
-                            false => ui.label(format!("{nickname}, playing {game}")),
-                        };
-                    }
-                    ui.add_space(4.0);
-                    let leave = if room.port.is_some() { "Close the room" } else { "Leave the room" };
-                    if ui.button(leave).clicked() {
-                        actions.push(Action::LeaveRoom);
-                    }
-                    if let Some(download_play) = &room.download_play {
-                        ui.separator();
-                        ui.label(RichText::new("Download Play").strong());
-                        match &download_play.doing {
-                            Some((doing, progress)) => {
-                                ui.label(doing);
-                                if let Some(progress) = progress {
-                                    ui.add(egui::ProgressBar::new(*progress).show_percentage());
-                                }
-                                if ui.button("Leave").clicked() {
-                                    actions.push(Action::DlpLeave);
-                                }
-                            }
-                            None if download_play.offers.is_empty() => {
-                                ui.label(RichText::new("No one in the room offers a game to download. A game offers one from its own Download Play menu.").weak());
-                            }
-                            None => {
-                                for (index, offer) in download_play.offers.iter().enumerate() {
-                                    ui.horizontal(|ui| {
-                                        if let Some(pixels) = &offer.icon {
-                                            let texture = self.dlp_icons.entry(offer.child).or_insert_with(|| {
-                                                let image = egui::ColorImage::from_rgba_unmultiplied([ICON_SIZE, ICON_SIZE], pixels);
-                                                ui.ctx().load_texture(format!("download play {:016X}", offer.child), image, egui::TextureOptions::LINEAR)
-                                            });
-                                            ui.add(egui::Image::new(&*texture).fit_to_exact_size(Vec2::splat(32.0)));
-                                        }
-                                        ui.vertical(|ui| {
-                                            ui.label(RichText::new(&offer.title).strong());
-                                            ui.label(RichText::new(format!("from {}, {} of {} joined", offer.host, offer.guests, offer.most)).weak());
-                                        });
-                                        if ui.add_enabled(offer.blocked.is_none(), egui::Button::new("Join")).clicked() {
-                                            actions.push(Action::DlpJoin(index));
-                                        }
-                                    });
-                                    if let Some(why) = &offer.blocked {
-                                        ui.label(RichText::new(why).weak());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                None if connecting => {
-                    ui.label(RichText::new("Connecting...").strong());
-                    ui.add_space(4.0);
-                    if ui.button("Cancel").clicked() {
-                        actions.push(Action::LeaveRoom);
-                    }
-                }
-                None => {
-                    ui.label(RichText::new("Join a room").strong());
-                    ui.horizontal(|ui| {
-                        ui.label("Address");
-                        ui.add(egui::TextEdit::singleline(&mut settings.room_address).hint_text("192.168.0.10:24873"));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Password");
-                        ui.add(egui::TextEdit::singleline(&mut self.room_password).password(true).hint_text("none"));
-                    });
-                    if ui.add_enabled(!settings.room_address.trim().is_empty(), egui::Button::new("Join")).clicked() {
-                        actions.push(Action::JoinRoom);
-                    }
-                    ui.separator();
-                    ui.label(RichText::new("Open a room").strong());
-                    ui.horizontal(|ui| {
-                        ui.label("Name");
-                        ui.add(egui::TextEdit::singleline(&mut settings.room_name).hint_text("Zakuro"));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Port");
-                        ui.add(egui::DragValue::new(&mut settings.room_port).range(1024..=65535));
-                    });
-                    ui.label(RichText::new("The password above, when there is one, is the room's.").weak());
-                    if ui.button("Open").clicked() {
-                        actions.push(Action::HostRoom);
-                    }
-                }
-            }
-        });
-        self.multiplayer_open = open;
-        if *settings != before {
-            actions.push(Action::Settings);
-        }
-        actions
+    /// the multiplayer window, when open: P2P Invite/Friends, LAN auto-discovery,
+    /// Public Rooms roadmap, and active room details.
+    pub fn multiplayer(
+        &mut self,
+        ctx: &egui::Context,
+        settings: &mut Settings,
+        room: Option<&RoomView>,
+        connecting: bool,
+        lan_rooms: &[crate::lan_discovery::DiscoveredLanRoom],
+    ) -> Vec<Action> {
+        crate::kiu_multiplayer::draw_multiplayer_modal(ctx, self, settings, room, connecting, lan_rooms)
     }
 
     /// the settings window, when open (non-KIU Zakuro library mode; KIU mode uses the unified parchment settings page).

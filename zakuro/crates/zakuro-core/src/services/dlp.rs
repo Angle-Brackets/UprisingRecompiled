@@ -14,8 +14,32 @@ use zakuro_common::result::{Level, Module, ResultCode, Summary};
 use crate::kernel::ipc::{CommandBuffer, Header};
 use crate::kernel::thread::nanos_to_ticks;
 use crate::room::{Mac, BROADCAST};
-use crate::services::uds::Wireless;
+use crate::services::uds_frame::{encode_envelope, WifiPacketType};
 use crate::System;
+
+/// Download Play wire protocol carried inside [`WifiPacketType::Dlp`] envelopes.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum DlpMessage {
+    Offer(Offer),
+    Join { node: Vec<u8> },
+    Taken { node_id: u16 },
+    Refused,
+    Start,
+    Need { needs: bool },
+    Piece { offset: u64, total: u64, data: Vec<u8> },
+    Ready,
+    Begin { passphrase: Vec<u8> },
+    Leave,
+}
+
+pub(crate) fn encode_message(message: &DlpMessage) -> Result<Vec<u8>, postcard::Error> {
+    let payload = postcard::to_allocvec(message)?;
+    Ok(encode_envelope(WifiPacketType::Dlp, 0, &payload))
+}
+
+pub(crate) fn decode_message(payload: &[u8]) -> Result<DlpMessage, postcard::Error> {
+    postcard::from_bytes(payload)
+}
 
 // the server's states, as GetServerState reports them
 const NOT_INITIALIZED: u8 = 0;
@@ -126,7 +150,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         }
         // Finalize
         0x0002 => {
-            tell_guests(system, &Wireless::DlpLeave);
+            tell_guests(system, &DlpMessage::Leave);
             system.services.dlp = DlpState::default();
             buffer.reply(&mut system.memory, command, &[]);
         }
@@ -170,7 +194,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 told.push(guest.mac);
             }
             for mac in told {
-                send(system, mac, &Wireless::DlpStart);
+                send(system, mac, &DlpMessage::Start);
             }
             settle(system);
             buffer.reply(&mut system.memory, command, &[]);
@@ -186,7 +210,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             }
             let macs: Vec<Mac> = guests.iter().map(|guest| guest.mac).collect();
             for mac in macs {
-                send(system, mac, &Wireless::DlpBegin { passphrase: passphrase.clone() });
+                send(system, mac, &DlpMessage::Begin { passphrase: passphrase.clone() });
             }
             let dlp = &mut system.services.dlp;
             for guest in &mut dlp.guests {
@@ -207,7 +231,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             });
             match found {
                 Some(mac) => {
-                    send(system, mac, &Wireless::DlpTaken { node_id });
+                    send(system, mac, &DlpMessage::Taken { node_id });
                     buffer.reply(&mut system.memory, command, &[]);
                 }
                 None => buffer.reply_error(&mut system.memory, command, result(1018, Summary::NotFound, Level::Status)),
@@ -220,7 +244,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             match dlp.guests.iter().position(|guest| guest.node_id == node_id) {
                 Some(index) => {
                     let guest = dlp.guests.remove(index);
-                    send(system, guest.mac, &Wireless::DlpLeave);
+                    send(system, guest.mac, &DlpMessage::Leave);
                     settle(system);
                     buffer.reply(&mut system.memory, command, &[]);
                 }
@@ -302,15 +326,15 @@ fn initialize(system: &mut System, most: u8) {
     system.services.dlp = DlpState { state: INITIALIZED, most: most.clamp(1, 15), child, ..DlpState::default() };
 }
 
-fn send(system: &System, to: Mac, message: &Wireless) {
+fn send(system: &System, to: Mac, message: &DlpMessage) {
     let Some(room) = &system.room else { return };
-    match postcard::to_allocvec(message) {
+    match encode_message(message) {
         Ok(body) => room.send(to, body),
         Err(error) => log::warn!("dlp: could not write a message, {error}"),
     }
 }
 
-fn tell_guests(system: &System, message: &Wireless) {
+fn tell_guests(system: &System, message: &DlpMessage) {
     for guest in &system.services.dlp.guests {
         send(system, guest.mac, message);
     }
@@ -351,32 +375,40 @@ fn decrypted(system: &mut System) -> Option<Arc<Vec<u8>>> {
     }
 }
 
+/// Decodes a raw Download Play payload received inside a [`WifiPacketType::Dlp`] envelope.
+pub(crate) fn take_bytes(system: &mut System, from: Mac, payload: &[u8]) {
+    match decode_message(payload) {
+        Ok(message) => take(system, from, message),
+        Err(error) => log::warn!("dlp: unreadable message from {from:02X?}: {error}"),
+    }
+}
+
 /// what a guest sent the host.
-pub(crate) fn take(system: &mut System, from: Mac, message: Wireless) {
+pub(crate) fn take(system: &mut System, from: Mac, message: DlpMessage) {
     let dlp = &system.services.dlp;
     if dlp.state == NOT_INITIALIZED {
         return;
     }
     match message {
-        Wireless::DlpJoin { node } => {
+        DlpMessage::Join { node } => {
             if let Some(guest) = dlp.guests.iter().find(|guest| guest.mac == from) {
                 let node_id = guest.node_id;
-                send(system, from, &Wireless::DlpTaken { node_id });
+                send(system, from, &DlpMessage::Taken { node_id });
                 return;
             }
             let free = (2..=dlp.most as u16 + 1).find(|id| dlp.guests.iter().all(|guest| guest.node_id != *id));
             let (Some(node_id), ACCEPTING) = (free, dlp.state) else {
-                send(system, from, &Wireless::DlpRefused);
+                send(system, from, &DlpMessage::Refused);
                 return;
             };
             let stage = if dlp.manual { Stage::NeedsAuth } else { Stage::Accepted };
             system.services.dlp.guests.push(Guest { node_id, mac: from, node, stage, sent: 0 });
             log::info!("dlp: a guest joined as node {node_id}");
             if stage == Stage::Accepted {
-                send(system, from, &Wireless::DlpTaken { node_id });
+                send(system, from, &DlpMessage::Taken { node_id });
             }
         }
-        Wireless::DlpNeed { needs } => {
+        DlpMessage::Need { needs } => {
             let has = needs && decrypted(system).is_some();
             let dlp = &mut system.services.dlp;
             let Some(guest) = dlp.guests.iter_mut().find(|guest| guest.mac == from && guest.stage == Stage::NeedsDistributeAck) else { return };
@@ -384,20 +416,20 @@ pub(crate) fn take(system: &mut System, from: Mac, message: Wireless) {
                 // nothing to send it, the guest has to go
                 let mac = guest.mac;
                 dlp.guests.retain(|guest| guest.mac != mac);
-                send(system, mac, &Wireless::DlpRefused);
+                send(system, mac, &DlpMessage::Refused);
             } else {
                 guest.stage = if needs { Stage::NeedsContent } else { Stage::DistributeDone };
                 guest.sent = 0;
             }
             settle(system);
         }
-        Wireless::DlpReady => {
+        DlpMessage::Ready => {
             if let Some(guest) = system.services.dlp.guests.iter_mut().find(|guest| guest.mac == from && guest.stage == Stage::NeedsContent) {
                 guest.stage = Stage::DistributeDone;
             }
             settle(system);
         }
-        Wireless::DlpLeave => {
+        DlpMessage::Leave => {
             system.services.dlp.guests.retain(|guest| guest.mac != from);
             settle(system);
         }
@@ -422,7 +454,7 @@ pub fn tick(system: &mut System) {
             sends_child: system.config.dlp_child.is_some(),
         };
         dlp.next_offer = Some(at.max(now) + nanos_to_ticks(OFFER_NANOS));
-        send(system, BROADCAST, &Wireless::DlpOffer(offer));
+        send(system, BROADCAST, &DlpMessage::Offer(offer));
     }
     if !system.services.dlp.guests.iter().any(|guest| guest.stage == Stage::NeedsContent) {
         return;
@@ -436,7 +468,7 @@ pub fn tick(system: &mut System) {
             }
             let start = guest.sent as usize;
             let end = (start + PIECE).min(bytes.len());
-            pieces.push((guest.mac, Wireless::DlpPiece { offset: start as u64, total: bytes.len() as u64, data: bytes[start..end].to_vec() }));
+            pieces.push((guest.mac, DlpMessage::Piece { offset: start as u64, total: bytes.len() as u64, data: bytes[start..end].to_vec() }));
             guest.sent = end as u64;
         }
     }

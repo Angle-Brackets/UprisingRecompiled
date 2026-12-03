@@ -1,14 +1,14 @@
 //! rooms, where consoles on different computers meet for local wireless
-//! play. a room is a server each member keeps a TCP connection to. it gives
-//! every member a MAC address and passes what one sends on to the member it
-//! is for, or to all the others. what goes through is the members' own, the
-//! room never looks inside.
+//! play. a room is a server (direct TCP or Iroh QUIC P2P) each member connects
+//! to through a pluggable [`RoomBackend`]. it gives every member a MAC address
+//! and passes what one sends on to the member it is for, or to all the others.
+//! what goes through is the members' own, the room never looks inside.
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ pub const BROADCAST: Mac = [0xFF; 6];
 /// the port a room listens on unless it is told another.
 pub const DEFAULT_PORT: u16 = 24873;
 /// rooms and members speaking another version do not meet.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// the largest message, a beacon or a packet with room to spare.
 const LARGEST: usize = 64 * 1024;
 /// largest raw packet payload relayed inside `ToRoom::Packet` / `FromRoom::Packet`,
@@ -37,6 +37,17 @@ const PEER_OUTBOX_CAPACITY: usize = 256;
 const CLIENT_OUTBOX_CAPACITY: usize = 512;
 /// how long joining waits for the room to answer.
 const PATIENCE: Duration = Duration::from_secs(5);
+const PING_INTERVAL: Duration = Duration::from_secs(2);
+const NO_PING: u32 = u32::MAX;
+
+pub const PROTOCOL_VERSION: u32 = VERSION;
+pub const LARGEST_FRAME: usize = LARGEST;
+pub const MAX_PACKET_BODY_LEN: usize = MAX_PACKET_BODY;
+pub const MAX_NICKNAME_LEN: usize = MAX_NICKNAME;
+pub const MAX_GAME_LEN: usize = MAX_GAME;
+pub const MAX_PASSWORD_LEN: usize = MAX_PASSWORD;
+pub const MAX_ROOM_MEMBERS: usize = MAX_MEMBERS;
+pub const PEER_OUTBOX_CAPACITY_LEN: usize = PEER_OUTBOX_CAPACITY;
 
 /// someone in a room, and the game they play.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,20 +57,43 @@ pub struct Member {
     pub game: String,
 }
 
-#[derive(Serialize, Deserialize)]
-enum ToRoom {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ToRoom {
     Hello { version: u32, nickname: String, password: String },
     /// the game the member plays now, none when it plays nothing.
     Playing(String),
     Packet { to: Mac, body: Vec<u8> },
+    Ping(u64),
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-enum FromRoom {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FromRoom {
     Welcome { mac: Mac, name: String },
     Refused(String),
     Members(Vec<Member>),
     Packet { from: Mac, body: Vec<u8> },
+    Pong(u64),
+}
+
+/// Server-side sink for pushing room messages to a connected member (TCP peer,
+/// Iroh stream peer, or in-process host console).
+pub trait HubSink: Send + Sync {
+    fn try_send(&self, message: FromRoom) -> bool;
+    fn shutdown(&self);
+}
+
+/// Backend transport backing a [`Connection`] or [`Link`].
+pub trait RoomBackend: Send + Sync {
+    fn room_name(&self) -> String;
+    fn mac(&self) -> Mac;
+    fn open(&self) -> bool;
+    fn members(&self) -> Vec<Member>;
+    fn member_macs(&self) -> Option<Vec<Mac>>;
+    fn playing(&self, game: &str);
+    fn send(&self, to: Mac, body: Vec<u8>);
+    fn receive(&self) -> Vec<(Mac, Vec<u8>)>;
+    fn clear_inbox(&self);
+    fn ping_ms(&self) -> Option<u32>;
 }
 
 enum PeerOut {
@@ -72,7 +106,7 @@ enum Outgoing {
     Close,
 }
 
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+pub fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
     }
@@ -83,7 +117,8 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     text[..end].to_owned()
 }
 
-fn write<T: Serialize>(stream: &mut impl Write, message: &T) -> std::io::Result<()> {
+/// Serializes a room control/data message into a length-prefixed postcard frame.
+pub fn encode_frame<T: Serialize>(message: &T) -> std::io::Result<Vec<u8>> {
     let body = postcard::to_allocvec(message).map_err(std::io::Error::other)?;
     if body.len() > LARGEST {
         return Err(std::io::Error::new(
@@ -94,6 +129,19 @@ fn write<T: Serialize>(stream: &mut impl Write, message: &T) -> std::io::Result<
     let mut framed = Vec::with_capacity(4 + body.len());
     framed.extend_from_slice(&(body.len() as u32).to_le_bytes());
     framed.extend_from_slice(&body);
+    Ok(framed)
+}
+
+/// Decodes a postcard payload bounded by [`LARGEST_FRAME`].
+pub fn decode_frame_body<T: DeserializeOwned>(body: &[u8]) -> std::io::Result<T> {
+    if body.len() > LARGEST {
+        return Err(std::io::Error::other("a message too large for a room"));
+    }
+    postcard::from_bytes(body).map_err(std::io::Error::other)
+}
+
+fn write<T: Serialize>(stream: &mut impl Write, message: &T) -> std::io::Result<()> {
+    let framed = encode_frame(message)?;
     stream.write_all(&framed)
 }
 
@@ -144,7 +192,7 @@ fn read_with_deadline<T: DeserializeOwned>(stream: &mut TcpStream, deadline: Ins
 pub struct Server {
     port: u16,
     stop: Arc<AtomicBool>,
-    seats: Arc<Mutex<Seats>>,
+    seats: Arc<Mutex<HubCore>>,
     handshaking: Arc<Mutex<Vec<(u64, TcpStream)>>>,
     #[cfg_attr(not(test), allow(dead_code))]
     active_writers: Arc<AtomicUsize>,
@@ -157,10 +205,10 @@ struct Peer {
     closed: Arc<AtomicBool>,
 }
 
-impl Peer {
+impl HubSink for Peer {
     /// Enqueues `message` without blocking. Returns `false` if this peer is
     /// already closed or its bounded outbox overflowed; callers must invoke
-    /// `shutdown()` after releasing `seats`.
+    /// `shutdown()` after releasing `HubCore`.
     fn try_send(&self, message: FromRoom) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
@@ -176,9 +224,9 @@ impl Peer {
     }
 }
 
-fn shutdown_all(peers: Vec<Arc<Peer>>) {
-    for peer in peers {
-        peer.shutdown();
+pub fn shutdown_all(sinks: Vec<Arc<dyn HubSink>>) {
+    for sink in sinks {
+        sink.shutdown();
     }
 }
 
@@ -205,42 +253,148 @@ impl Drop for HandshakeGuard {
     }
 }
 
-struct Seats {
+/// Transport-agnostic room seat table and packet router shared by Direct TCP
+/// (`Server`) and Iroh QUIC P2P (`P2pHost`).
+pub struct HubCore {
     name: String,
     password: String,
     most: usize,
-    /// the members, and the peer socket each is written to through.
-    taken: Vec<(Member, Arc<Peer>)>,
-    /// the last part of the next MAC address handed out.
+    /// The members, and the sink each is pushed messages through.
+    taken: Vec<(Member, Arc<dyn HubSink>)>,
+    /// The last part of the next MAC address handed out.
     next: u32,
 }
 
-impl Seats {
-    fn members(&self) -> Vec<Member> {
+impl HubCore {
+    pub fn new(name: &str, password: &str, most: usize) -> Self {
+        Self {
+            name: truncate_utf8(name, MAX_NICKNAME),
+            password: truncate_utf8(password, MAX_PASSWORD),
+            most: most.clamp(2, MAX_MEMBERS),
+            taken: Vec::new(),
+            next: 1,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn members(&self) -> Vec<Member> {
         self.taken.iter().map(|(member, _)| member.clone()).collect()
     }
 
-    /// Enqueues `message` into every matching peer's bounded outbox while `seats`
-    /// is held, preserving strict global FIFO ordering with zero socket I/O under
-    /// the lock. Returns any failed/overflowed peers to shut down after unlocking.
-    fn broadcast(&self, exclude: Option<Mac>, to: Option<Mac>, message: &FromRoom) -> Vec<Arc<Peer>> {
+    /// Validates a join handshake, assigns a deterministic `02:5A:4B:...` MAC,
+    /// enqueues `Welcome` + initial `Members` onto `sink`, and broadcasts the
+    /// updated member list to existing sinks. Returns failed sinks to shut down
+    /// after releasing the lock.
+    pub fn join(
+        &mut self,
+        version: u32,
+        nickname: String,
+        password: String,
+        sink: Arc<dyn HubSink>,
+    ) -> Result<(Mac, Vec<Arc<dyn HubSink>>), String> {
+        if version != VERSION {
+            return Err("the room is for another version of Zakuro".to_owned());
+        }
+        if nickname.len() > MAX_NICKNAME {
+            return Err("nickname is too long".to_owned());
+        }
+        if password.len() > MAX_PASSWORD {
+            return Err("password is too long".to_owned());
+        }
+        if !self.password.is_empty() && password != self.password {
+            return Err("the password is wrong".to_owned());
+        }
+        if self.taken.len() >= self.most {
+            return Err("the room is full".to_owned());
+        }
+        if self.taken.iter().any(|(member, _)| member.nickname == nickname) {
+            return Err("someone in the room has that nickname".to_owned());
+        }
+
+        let number = self.next;
+        self.next += 1;
+        let mac = [0x02, 0x5A, 0x4B, (number >> 16) as u8, (number >> 8) as u8, number as u8];
+        let welcome = FromRoom::Welcome { mac, name: self.name.clone() };
+        self.taken.push((
+            Member { nickname, mac, game: String::new() },
+            sink.clone(),
+        ));
+        let initial_members = FromRoom::Members(self.members());
         let mut failed = Vec::new();
-        for (member, peer) in &self.taken {
+        if !sink.try_send(welcome) || !sink.try_send(initial_members) {
+            failed.push(sink);
+        }
+        failed.extend(self.announce(Some(mac)));
+        Ok((mac, failed))
+    }
+
+    /// Routes an incoming member message and returns any sinks whose outboxes
+    /// overflowed or closed so callers can shut them down after unlocking.
+    pub fn handle_message(&mut self, from: Mac, message: ToRoom) -> Vec<Arc<dyn HubSink>> {
+        match message {
+            ToRoom::Packet { to, body } => {
+                if body.len() > MAX_PACKET_BODY {
+                    log::warn!("room: dropping oversized packet ({} bytes) from {from:02X?}", body.len());
+                    Vec::new()
+                } else {
+                    let packet = FromRoom::Packet { from, body };
+                    self.broadcast(Some(from), Some(to), &packet)
+                }
+            }
+            ToRoom::Playing(game) => {
+                let game = truncate_utf8(&game, MAX_GAME);
+                if let Some((member, _)) = self.taken.iter_mut().find(|(member, _)| member.mac == from) {
+                    member.game = game;
+                }
+                self.announce(None)
+            }
+            ToRoom::Ping(seq) => {
+                let mut failed = Vec::new();
+                if let Some((_, sink)) = self.taken.iter().find(|(member, _)| member.mac == from) {
+                    if !sink.try_send(FromRoom::Pong(seq)) {
+                        failed.push(sink.clone());
+                    }
+                }
+                failed
+            }
+            ToRoom::Hello { .. } => Vec::new(),
+        }
+    }
+
+    pub fn remove(&mut self, mac: Mac) -> Vec<Arc<dyn HubSink>> {
+        self.taken.retain(|(member, _)| member.mac != mac);
+        self.announce(None)
+    }
+
+    pub fn all_sinks(&self) -> Vec<Arc<dyn HubSink>> {
+        self.taken.iter().map(|(_, sink)| sink.clone()).collect()
+    }
+
+    fn broadcast(
+        &self,
+        exclude: Option<Mac>,
+        to: Option<Mac>,
+        message: &FromRoom,
+    ) -> Vec<Arc<dyn HubSink>> {
+        let mut failed = Vec::new();
+        for (member, sink) in &self.taken {
             if exclude.is_some_and(|mac| member.mac == mac) {
                 continue;
             }
             if to.is_some_and(|target| target != BROADCAST && member.mac != target) {
                 continue;
             }
-            if !peer.try_send(message.clone()) {
-                failed.push(peer.clone());
+            if !sink.try_send(message.clone()) {
+                failed.push(sink.clone());
             }
         }
         failed
     }
 
-    /// Enqueues a fresh `FromRoom::Members` snapshot while `seats` is held.
-    fn announce(&self, exclude: Option<Mac>) -> Vec<Arc<Peer>> {
+    fn announce(&self, exclude: Option<Mac>) -> Vec<Arc<dyn HubSink>> {
         let members = FromRoom::Members(self.members());
         self.broadcast(exclude, None, &members)
     }
@@ -253,13 +407,7 @@ impl Server {
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
-        let seats = Arc::new(Mutex::new(Seats {
-            name: truncate_utf8(name, MAX_NICKNAME),
-            password: truncate_utf8(password, MAX_PASSWORD),
-            most: most.clamp(2, MAX_MEMBERS),
-            taken: Vec::new(),
-            next: 1,
-        }));
+        let seats = Arc::new(Mutex::new(HubCore::new(name, password, most)));
         let handshakes = Arc::new(AtomicUsize::new(0));
         let handshaking: Arc<Mutex<Vec<(u64, TcpStream)>>> = Arc::new(Mutex::new(Vec::new()));
         let active_writers = Arc::new(AtomicUsize::new(0));
@@ -351,14 +499,12 @@ impl Drop for Server {
                 let _ = stream.shutdown(Shutdown::Both);
             }
         }
-        let peers: Vec<Arc<Peer>> = self
+        let sinks = self
             .seats
             .lock()
-            .map(|seats| seats.taken.iter().map(|(_, peer)| peer.clone()).collect())
+            .map(|seats| seats.all_sinks())
             .unwrap_or_default();
-        for peer in peers {
-            peer.shutdown();
-        }
+        shutdown_all(sinks);
     }
 }
 
@@ -366,7 +512,7 @@ impl Drop for Server {
 fn seat(
     mut stream: TcpStream,
     address: String,
-    seats: &Mutex<Seats>,
+    seats: &Mutex<HubCore>,
     stop: &AtomicBool,
     handshake_guard: HandshakeGuard,
     active_writers: Arc<AtomicUsize>,
@@ -388,45 +534,14 @@ fn seat(
     let (outbox, outgoing) = sync_channel::<PeerOut>(PEER_OUTBOX_CAPACITY);
     let closed = Arc::new(AtomicBool::new(false));
     let peer = Arc::new(Peer { stream: shutdown_stream, outbox, closed: closed.clone() });
+    let sink: Arc<dyn HubSink> = peer.clone();
     let (mac, failed_on_join) = {
         let joined = {
             let Ok(mut room) = seats.lock() else { return };
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let refusal = if version != VERSION {
-                Some("the room is for another version of Zakuro".to_owned())
-            } else if nickname.len() > MAX_NICKNAME {
-                Some("nickname is too long".to_owned())
-            } else if password.len() > MAX_PASSWORD {
-                Some("password is too long".to_owned())
-            } else if !room.password.is_empty() && password != room.password {
-                Some("the password is wrong".to_owned())
-            } else if room.taken.len() >= room.most {
-                Some("the room is full".to_owned())
-            } else if room.taken.iter().any(|(member, _)| member.nickname == nickname) {
-                Some("someone in the room has that nickname".to_owned())
-            } else {
-                None
-            };
-            if let Some(reason) = refusal {
-                Err(reason)
-            } else {
-                // locally administered addresses, Z and K, then the member's number
-                let number = room.next;
-                room.next += 1;
-                let mac = [0x02, 0x5A, 0x4B, (number >> 16) as u8, (number >> 8) as u8, number as u8];
-                let welcome = FromRoom::Welcome { mac, name: room.name.clone() };
-                room.taken.push((Member { nickname: nickname.clone(), mac, game: String::new() }, peer.clone()));
-                let initial_members = FromRoom::Members(room.members());
-                // Enqueue Welcome and initial Members onto this brand-new peer's bounded channel
-                // AND announce to existing peers while still holding `seats`, guaranteeing strict
-                // global FIFO ordering of `FromRoom::Members` with zero socket I/O under `seats`.
-                let _ = peer.outbox.try_send(PeerOut::Msg(welcome));
-                let _ = peer.outbox.try_send(PeerOut::Msg(initial_members));
-                let failed = room.announce(Some(mac));
-                Ok((mac, failed))
-            }
+            room.join(version, nickname.clone(), password, sink)
         };
         match joined {
             Ok(joined) => joined,
@@ -472,10 +587,7 @@ fn seat(
         let failed = seats
             .lock()
             .ok()
-            .map(|mut room| {
-                room.taken.retain(|(member, _)| member.mac != mac);
-                room.announce(None)
-            })
+            .map(|mut room| room.remove(mac))
             .unwrap_or_default();
         shutdown_all(failed);
         return;
@@ -485,25 +597,7 @@ fn seat(
         let Ok(message) = read::<ToRoom>(&mut stream) else { break };
         let failed = {
             let Ok(mut room) = seats.lock() else { break };
-            match message {
-                ToRoom::Packet { to, body } => {
-                    if body.len() > MAX_PACKET_BODY {
-                        log::warn!("room: dropping oversized packet ({} bytes) from {nickname}", body.len());
-                        Vec::new()
-                    } else {
-                        let packet = FromRoom::Packet { from: mac, body };
-                        room.broadcast(Some(mac), Some(to), &packet)
-                    }
-                }
-                ToRoom::Playing(game) => {
-                    let game = truncate_utf8(&game, MAX_GAME);
-                    if let Some((member, _)) = room.taken.iter_mut().find(|(member, _)| member.mac == mac) {
-                        member.game = game;
-                    }
-                    room.announce(None)
-                }
-                ToRoom::Hello { .. } => Vec::new(),
-            }
+            room.handle_message(mac, message)
         };
         shutdown_all(failed);
     }
@@ -511,10 +605,7 @@ fn seat(
     let failed = seats
         .lock()
         .ok()
-        .map(|mut room| {
-            room.taken.retain(|(member, _)| member.mac != mac);
-            room.announce(None)
-        })
+        .map(|mut room| room.remove(mac))
         .unwrap_or_default();
     shutdown_all(failed);
     log::info!("{nickname} left the room");
@@ -529,13 +620,77 @@ struct Shared {
     members: Mutex<Option<Vec<Member>>>,
     /// what came for the console, from whom, oldest first.
     inbox: Mutex<VecDeque<(Mac, Vec<u8>)>>,
+    ping_ms: AtomicU32,
+    pending_ping: Mutex<Option<(u64, Instant)>>,
+}
+
+struct TcpLinkBackend {
+    outbox: SyncSender<Outgoing>,
+    shared: Arc<Shared>,
+}
+
+impl RoomBackend for TcpLinkBackend {
+    fn room_name(&self) -> String {
+        self.shared.room.clone()
+    }
+
+    fn mac(&self) -> Mac {
+        self.shared.mac
+    }
+
+    fn open(&self) -> bool {
+        self.shared.open.load(Ordering::Relaxed)
+    }
+
+    fn members(&self) -> Vec<Member> {
+        self.shared
+            .members
+            .lock()
+            .ok()
+            .and_then(|members| members.clone())
+            .unwrap_or_default()
+    }
+
+    fn member_macs(&self) -> Option<Vec<Mac>> {
+        self.shared
+            .members
+            .lock()
+            .ok()
+            .and_then(|members| members.as_ref().map(|list| list.iter().map(|m| m.mac).collect()))
+    }
+
+    fn playing(&self, game: &str) {
+        let _ = self.outbox.try_send(Outgoing::Message(ToRoom::Playing(truncate_utf8(game, MAX_GAME))));
+    }
+
+    fn send(&self, to: Mac, body: Vec<u8>) {
+        if body.len() > MAX_PACKET_BODY {
+            log::warn!("room: refusing to queue oversized packet ({} bytes)", body.len());
+            return;
+        }
+        let _ = self.outbox.try_send(Outgoing::Message(ToRoom::Packet { to, body }));
+    }
+
+    fn receive(&self) -> Vec<(Mac, Vec<u8>)> {
+        self.shared.inbox.lock().map(|mut inbox| inbox.drain(..).collect()).unwrap_or_default()
+    }
+
+    fn clear_inbox(&self) {
+        if let Ok(mut inbox) = self.shared.inbox.lock() {
+            inbox.clear();
+        }
+    }
+
+    fn ping_ms(&self) -> Option<u32> {
+        let val = self.shared.ping_ms.load(Ordering::Relaxed);
+        (val != NO_PING).then_some(val)
+    }
 }
 
 /// this program in a room.
 pub struct Connection {
     stream: TcpStream,
-    outbox: SyncSender<Outgoing>,
-    shared: Arc<Shared>,
+    backend: Arc<TcpLinkBackend>,
 }
 
 impl Connection {
@@ -589,6 +744,8 @@ impl Connection {
             open: AtomicBool::new(true),
             members: Mutex::new(None),
             inbox: Mutex::new(VecDeque::new()),
+            ping_ms: AtomicU32::new(NO_PING),
+            pending_ping: Mutex::new(None),
         });
 
         // what this side sends goes through a thread of its own, the
@@ -600,13 +757,42 @@ impl Connection {
         std::thread::Builder::new()
             .name("room sending".into())
             .spawn(move || {
-                for item in outgoing {
-                    match item {
-                        Outgoing::Close => break,
-                        Outgoing::Message(message) => {
-                            if write(&mut writer, &message).is_err() {
-                                sending.open.store(false, Ordering::Relaxed);
-                                break;
+                let send_ping = |seq: &mut u64, writer: &mut TcpStream, last: &mut Instant| -> bool {
+                    let current = *seq;
+                    *seq += 1;
+                    if let Ok(mut pending) = sending.pending_ping.lock() {
+                        *pending = Some((current, Instant::now()));
+                    }
+                    *last = Instant::now();
+                    if write(writer, &ToRoom::Ping(current)).is_err() {
+                        sending.open.store(false, Ordering::Relaxed);
+                        return false;
+                    }
+                    true
+                };
+
+                let mut ping_seq = 1u64;
+                let mut last_ping = Instant::now();
+                if send_ping(&mut ping_seq, &mut writer, &mut last_ping) {
+                    loop {
+                        let wait = PING_INTERVAL.saturating_sub(last_ping.elapsed());
+                        match outgoing.recv_timeout(wait) {
+                            Ok(Outgoing::Close) | Err(RecvTimeoutError::Disconnected) => break,
+                            Ok(Outgoing::Message(message)) => {
+                                if write(&mut writer, &message).is_err() {
+                                    sending.open.store(false, Ordering::Relaxed);
+                                    break;
+                                }
+                                if last_ping.elapsed() >= PING_INTERVAL
+                                    && !send_ping(&mut ping_seq, &mut writer, &mut last_ping)
+                                {
+                                    break;
+                                }
+                            }
+                            Err(RecvTimeoutError::Timeout) => {
+                                if !send_ping(&mut ping_seq, &mut writer, &mut last_ping) {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -638,6 +824,21 @@ impl Connection {
                                 inbox.push_back((from, body));
                             }
                         }
+                        FromRoom::Pong(seq) => {
+                            if let Ok(mut pending) = receiving.pending_ping.lock() {
+                                if let Some((pending_seq, sent_at)) = *pending {
+                                    if pending_seq == seq {
+                                        *pending = None;
+                                        let ms = sent_at
+                                            .elapsed()
+                                            .as_millis()
+                                            .min((NO_PING - 1) as u128)
+                                            as u32;
+                                        receiving.ping_ms.store(ms, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
                         FromRoom::Welcome { .. } | FromRoom::Refused(_) => {}
                     }
                 }
@@ -647,52 +848,55 @@ impl Connection {
             })
             .map_err(|error| error.to_string())?;
         log::info!("joined the room {} as {nickname}", shared.room);
-        Ok(Connection { stream, outbox, shared })
+        let backend = Arc::new(TcpLinkBackend { outbox, shared });
+        Ok(Connection { stream, backend })
+    }
+
+    /// Returns the shared [`RoomBackend`] handle backing this connection.
+    pub fn backend(&self) -> Arc<dyn RoomBackend> {
+        self.backend.clone()
     }
 
     /// the room's name.
     pub fn room(&self) -> &str {
-        &self.shared.room
+        &self.backend.shared.room
     }
 
     pub fn mac(&self) -> Mac {
-        self.shared.mac
+        self.backend.mac()
     }
 
     pub fn open(&self) -> bool {
-        self.shared.open.load(Ordering::Relaxed)
+        self.backend.open()
     }
 
     pub fn members(&self) -> Vec<Member> {
-        self.shared
-            .members
-            .lock()
-            .ok()
-            .and_then(|members| members.clone())
-            .unwrap_or_default()
+        self.backend.members()
+    }
+
+    pub fn ping_ms(&self) -> Option<u32> {
+        self.backend.ping_ms()
     }
 
     /// tells the room the game this member plays, none for none.
     pub fn playing(&self, game: &str) {
-        let _ = self.outbox.try_send(Outgoing::Message(ToRoom::Playing(truncate_utf8(game, MAX_GAME))));
+        self.backend.playing(game);
     }
 
     /// the console's way into the room, which leaves what came before it.
     pub fn link(&self) -> Link {
-        if let Ok(mut inbox) = self.shared.inbox.lock() {
-            inbox.clear();
-        }
-        Link { outbox: self.outbox.clone(), shared: self.shared.clone() }
+        self.backend.clear_inbox();
+        Link::from_backend(self.backend.clone())
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.shared.open.store(false, Ordering::Relaxed);
-        let close_sent = self.outbox.try_send(Outgoing::Close).is_ok();
+        self.backend.shared.open.store(false, Ordering::Relaxed);
+        let close_sent = self.backend.outbox.try_send(Outgoing::Close).is_ok();
         // Shut down the read half immediately so `"room receiving"` exits without
         // blocking; keep the write half open when `Outgoing::Close` is queued so
-        // `"room sending"` flushes any pending `Wireless::Leave` before closing.
+        // `"room sending"` flushes any pending leave packet before closing.
         if close_sent {
             let _ = self.stream.shutdown(Shutdown::Read);
         } else {
@@ -701,35 +905,45 @@ impl Drop for Connection {
     }
 }
 
-/// what the console sends into a room and takes out of it.
-#[derive(Clone)]
-pub struct Link {
+struct PairBackend {
     outbox: SyncSender<Outgoing>,
-    shared: Arc<Shared>,
+    mac: Mac,
+    open: AtomicBool,
+    members: Arc<Mutex<Option<Vec<Member>>>>,
+    inbox: Arc<Mutex<VecDeque<(Mac, Vec<u8>)>>>,
 }
 
-impl Link {
-    pub fn mac(&self) -> Mac {
-        self.shared.mac
+impl RoomBackend for PairBackend {
+    fn room_name(&self) -> String {
+        "pair".to_owned()
     }
 
-    /// whether the room is still there.
-    pub fn open(&self) -> bool {
-        self.shared.open.load(Ordering::Relaxed)
+    fn mac(&self) -> Mac {
+        self.mac
     }
 
-    /// the MAC addresses currently present in the room, once the room has
-    /// reported its member list.
-    pub fn member_macs(&self) -> Option<Vec<Mac>> {
-        self.shared
-            .members
+    fn open(&self) -> bool {
+        self.open.load(Ordering::Relaxed)
+    }
+
+    fn members(&self) -> Vec<Member> {
+        self.members
+            .lock()
+            .ok()
+            .and_then(|members| members.clone())
+            .unwrap_or_default()
+    }
+
+    fn member_macs(&self) -> Option<Vec<Mac>> {
+        self.members
             .lock()
             .ok()
             .and_then(|members| members.as_ref().map(|list| list.iter().map(|m| m.mac).collect()))
     }
 
-    /// sends body to the member with the address, or to everyone.
-    pub fn send(&self, to: Mac, body: Vec<u8>) {
+    fn playing(&self, _game: &str) {}
+
+    fn send(&self, to: Mac, body: Vec<u8>) {
         if body.len() > MAX_PACKET_BODY {
             log::warn!("room: refusing to queue oversized packet ({} bytes)", body.len());
             return;
@@ -737,9 +951,59 @@ impl Link {
         let _ = self.outbox.try_send(Outgoing::Message(ToRoom::Packet { to, body }));
     }
 
+    fn receive(&self) -> Vec<(Mac, Vec<u8>)> {
+        self.inbox.lock().map(|mut inbox| inbox.drain(..).collect()).unwrap_or_default()
+    }
+
+    fn clear_inbox(&self) {
+        if let Ok(mut inbox) = self.inbox.lock() {
+            inbox.clear();
+        }
+    }
+
+    fn ping_ms(&self) -> Option<u32> {
+        Some(0)
+    }
+}
+
+/// what the console sends into a room and takes out of it.
+#[derive(Clone)]
+pub struct Link {
+    backend: Arc<dyn RoomBackend>,
+}
+
+impl Link {
+    pub fn from_backend(backend: Arc<dyn RoomBackend>) -> Self {
+        Self { backend }
+    }
+
+    pub fn mac(&self) -> Mac {
+        self.backend.mac()
+    }
+
+    /// whether the room is still there.
+    pub fn open(&self) -> bool {
+        self.backend.open()
+    }
+
+    /// the MAC addresses currently present in the room, once the room has
+    /// reported its member list.
+    pub fn member_macs(&self) -> Option<Vec<Mac>> {
+        self.backend.member_macs()
+    }
+
+    pub fn ping_ms(&self) -> Option<u32> {
+        self.backend.ping_ms()
+    }
+
+    /// sends body to the member with the address, or to everyone.
+    pub fn send(&self, to: Mac, body: Vec<u8>) {
+        self.backend.send(to, body);
+    }
+
     /// what came since the last call, and from whom.
     pub fn receive(&self) -> Vec<(Mac, Vec<u8>)> {
-        self.shared.inbox.lock().map(|mut inbox| inbox.drain(..).collect()).unwrap_or_default()
+        self.backend.receive()
     }
 
     /// a link no room is behind, which hands what is sent to the other end
@@ -752,41 +1016,54 @@ impl Link {
             Member { nickname: "second".into(), mac: second_mac, game: String::new() },
         ];
         let make = |mac: Mac| {
-            Arc::new(Shared {
+            (
                 mac,
-                room: "pair".into(),
-                open: AtomicBool::new(true),
-                members: Mutex::new(Some(initial_members.clone())),
-                inbox: Mutex::new(VecDeque::new()),
-            })
+                Arc::new(Mutex::new(Some(initial_members.clone()))),
+                Arc::new(Mutex::new(VecDeque::new())),
+            )
         };
-        let (first, second) = (make(first_mac), make(second_mac));
-        let carry = |from: Arc<Shared>, to: Arc<Shared>| {
+        let (first_mac, first_members, first_inbox) = make(first_mac);
+        let (second_mac, second_members, second_inbox) = make(second_mac);
+        let carry = |from_mac: Mac, to_mac: Mac, to_members: Arc<Mutex<Option<Vec<Member>>>>, to_inbox: Arc<Mutex<VecDeque<(Mac, Vec<u8>)>>>| {
             let (outbox, outgoing) = sync_channel::<Outgoing>(CLIENT_OUTBOX_CAPACITY);
             std::thread::spawn(move || {
                 for item in outgoing {
                     match item {
                         Outgoing::Close => break,
                         Outgoing::Message(ToRoom::Packet { to: address, body }) => {
-                            if address == BROADCAST || address == to.mac {
-                                if let Ok(mut inbox) = to.inbox.lock() {
-                                    inbox.push_back((from.mac, body));
+                            if address == BROADCAST || address == to_mac {
+                                if let Ok(mut inbox) = to_inbox.lock() {
+                                    inbox.push_back((from_mac, body));
                                 }
                             }
                         }
                         Outgoing::Message(_) => {}
                     }
                 }
-                if let Ok(mut members) = to.members.lock() {
+                if let Ok(mut members) = to_members.lock() {
                     if let Some(list) = members.as_mut() {
-                        list.retain(|member| member.mac != from.mac);
+                        list.retain(|member| member.mac != from_mac);
                     }
                 }
             });
             outbox
         };
-        let first_link = Link { outbox: carry(first.clone(), second.clone()), shared: first.clone() };
-        let second_link = Link { outbox: carry(second.clone(), first.clone()), shared: second };
+        let first_out = carry(first_mac, second_mac, second_members.clone(), second_inbox.clone());
+        let second_out = carry(second_mac, first_mac, first_members.clone(), first_inbox.clone());
+        let first_link = Link::from_backend(Arc::new(PairBackend {
+            outbox: first_out,
+            mac: first_mac,
+            open: AtomicBool::new(true),
+            members: first_members,
+            inbox: first_inbox,
+        }));
+        let second_link = Link::from_backend(Arc::new(PairBackend {
+            outbox: second_out,
+            mac: second_mac,
+            open: AtomicBool::new(true),
+            members: second_members,
+            inbox: second_inbox,
+        }));
         (first_link, second_link)
     }
 }
@@ -1057,11 +1334,57 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(seen_byes.len(), 6, "Connection::drop must flush queued packets before closing");
-        assert_eq!(
-            observer.members(),
-            server.members(),
-            "observer must end on the final authoritative Members snapshot in FIFO order"
-        );
+        assert_eq!(observer.members(), server.members());
         assert_eq!(observer.members().len(), 1);
+    }
+
+    #[test]
+    fn connection_ping_resolves_over_loopback() {
+        let server = Server::start(0, "ping-test", "", 4).unwrap();
+        let address = format!("127.0.0.1:{}", server.port());
+        let conn = Connection::join(&address, "pinger", "").unwrap();
+        let link = conn.link();
+
+        let mut measured = None;
+        for _ in 0..200 {
+            if let Some(ms) = conn.ping_ms() {
+                measured = Some(ms);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(measured.is_some(), "ping_ms should populate shortly after connect");
+        assert_eq!(link.ping_ms(), measured);
+    }
+
+    #[test]
+    fn hub_core_routes_packets_members_and_pong() {
+        struct CaptureSink(Mutex<Vec<FromRoom>>, AtomicBool);
+        impl HubSink for CaptureSink {
+            fn try_send(&self, message: FromRoom) -> bool {
+                if self.1.load(Ordering::Acquire) {
+                    return false;
+                }
+                self.0.lock().unwrap().push(message);
+                true
+            }
+            fn shutdown(&self) {
+                self.1.store(true, Ordering::Release);
+            }
+        }
+
+        let mut hub = HubCore::new("hub", "", 4);
+        let a = Arc::new(CaptureSink(Mutex::new(Vec::new()), AtomicBool::new(false)));
+        let b = Arc::new(CaptureSink(Mutex::new(Vec::new()), AtomicBool::new(false)));
+        let (mac_a, _) = hub.join(PROTOCOL_VERSION, "alice".into(), "".into(), a.clone()).unwrap();
+        let (mac_b, _) = hub.join(PROTOCOL_VERSION, "bob".into(), "".into(), b.clone()).unwrap();
+        assert_ne!(mac_a, mac_b);
+
+        hub.handle_message(mac_a, ToRoom::Packet { to: mac_b, body: b"hi".to_vec() });
+        hub.handle_message(mac_b, ToRoom::Ping(42));
+
+        let b_msgs = b.0.lock().unwrap();
+        assert!(b_msgs.iter().any(|m| matches!(m, FromRoom::Packet { from, body } if *from == mac_a && body == b"hi")));
+        assert!(b_msgs.iter().any(|m| matches!(m, FromRoom::Pong(42))));
     }
 }

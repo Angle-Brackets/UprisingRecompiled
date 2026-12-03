@@ -14,10 +14,13 @@ mod hud_preview;
 mod hud_rom_assets;
 mod icon_upscale;
 mod input;
+mod kiu_multiplayer;
 mod kiu_options;
+mod lan_discovery;
 mod library;
 mod menus;
 pub mod mod_manager;
+mod p2p;
 mod pad_nav;
 mod present;
 mod recompile;
@@ -409,9 +412,9 @@ fn init_app(
         next_shown: Instant::now(),
         stop: false,
         camera: None,
-        room_server: None,
         room: None,
         room_connecting: None,
+        lan_browser: None,
         dlp_guest: None,
         presence: discord::Presence::new(),
         dlp_own: None,
@@ -1187,6 +1190,122 @@ fn resolve_active_sprint(
     }
 }
 
+enum ActiveRoom {
+    Direct {
+        // Drop order matters: disconnect member before stopping local server / advertiser.
+        conn: zakuro_core::room::Connection,
+        lan: Option<lan_discovery::LanAdvertiser>,
+        server: Option<zakuro_core::room::Server>,
+    },
+    P2pHost(p2p::P2pHost),
+    P2pClient(p2p::P2pConnection),
+}
+
+impl ActiveRoom {
+    fn room_name(&self) -> String {
+        match self {
+            Self::Direct { conn, .. } => conn.room().to_owned(),
+            Self::P2pHost(host) => host.room_name(),
+            Self::P2pClient(client) => client.room_name(),
+        }
+    }
+
+    fn open(&self) -> bool {
+        match self {
+            Self::Direct { conn, .. } => conn.open(),
+            Self::P2pHost(host) => host.open(),
+            Self::P2pClient(client) => client.open(),
+        }
+    }
+
+    fn members(&self) -> Vec<zakuro_core::room::Member> {
+        match self {
+            Self::Direct { conn, .. } => conn.members(),
+            Self::P2pHost(host) => host.members(),
+            Self::P2pClient(client) => client.members(),
+        }
+    }
+
+    fn playing(&self, game: &str) {
+        match self {
+            Self::Direct { conn, lan, .. } => {
+                conn.playing(game);
+                if let Some(adv) = lan {
+                    adv.update_state(conn.members().len().max(1), game);
+                }
+            }
+            Self::P2pHost(host) => host.backend().playing(game),
+            Self::P2pClient(client) => client.playing(game),
+        }
+    }
+
+    fn link(&self) -> zakuro_core::room::Link {
+        match self {
+            Self::Direct { conn, .. } => conn.link(),
+            Self::P2pHost(host) => host.link(),
+            Self::P2pClient(client) => client.link(),
+        }
+    }
+
+    fn ping_ms(&self) -> Option<u32> {
+        match self {
+            Self::Direct { server, conn, .. } => {
+                if server.is_some() {
+                    Some(0)
+                } else {
+                    conn.ping_ms()
+                }
+            }
+            Self::P2pHost(_) => Some(0),
+            Self::P2pClient(client) => client.ping_ms(),
+        }
+    }
+
+    fn invite_code(&self) -> Option<&str> {
+        match self {
+            Self::Direct { .. } => None,
+            Self::P2pHost(host) => Some(host.invite_code()),
+            Self::P2pClient(client) => Some(client.invite_code()),
+        }
+    }
+
+    fn lan_port(&self) -> Option<u16> {
+        match self {
+            Self::Direct { server, .. } => server.as_ref().map(|s| s.port()),
+            Self::P2pHost(_) | Self::P2pClient(_) => None,
+        }
+    }
+
+    fn lan_nonce(&self) -> Option<u64> {
+        match self {
+            Self::Direct { lan, .. } => lan.as_ref().map(|a| a.nonce()),
+            Self::P2pHost(_) | Self::P2pClient(_) => None,
+        }
+    }
+
+    fn is_host(&self) -> bool {
+        match self {
+            Self::Direct { server, .. } => server.is_some(),
+            Self::P2pHost(_) => true,
+            Self::P2pClient(_) => false,
+        }
+    }
+
+    fn transport_label(&self) -> &'static str {
+        match self {
+            Self::Direct { lan: Some(_), .. } => "LAN Host",
+            Self::Direct { .. } => "LAN / TCP",
+            Self::P2pHost(_) | Self::P2pClient(_) => "P2P Invite",
+        }
+    }
+
+    fn update_advertiser(&self, game_name: &str) {
+        if let Self::Direct { conn, lan: Some(adv), .. } = self {
+            adv.update_state(conn.members().len().max(1), game_name);
+        }
+    }
+}
+
 struct App {
     options: cli::Options,
     settings: Settings,
@@ -1295,11 +1414,12 @@ struct App {
     /// Cached HUD combat-mode state (`Some(true)` = Air Combat, `Some(false)` = Ground Combat)
     /// so `zakuro_gpu::set_hud_config` switches live on Air <-> Ground transitions.
     last_hud_flying: Option<bool>,
-    /// the room this program holds open, and the one it is in.
-    room_server: Option<zakuro_core::room::Server>,
-    room: Option<zakuro_core::room::Connection>,
-    /// pending background room join so connecting never stalls the UI/audio loop.
-    room_connecting: Option<std::sync::mpsc::Receiver<Result<zakuro_core::room::Connection, String>>>,
+    /// Active multiplayer room backend (Direct/LAN TCP host or client, or Iroh P2P).
+    room: Option<ActiveRoom>,
+    /// Pending background room host/join worker so connecting never stalls UI/audio.
+    room_connecting: Option<std::sync::mpsc::Receiver<Result<ActiveRoom, String>>>,
+    /// Active LAN discovery listener while the Multiplayer dialog is open.
+    lan_browser: Option<lan_discovery::LanBrowser>,
     /// Download Play as a guest, while in a room with no game running.
     dlp_guest: Option<zakuro_core::download_play::Guest>,
     /// what the game is doing, on the player's Discord profile.
@@ -4740,10 +4860,17 @@ impl App {
             }
             Action::SaveState => self.save_state(),
             Action::LoadState => self.load_state(),
-            Action::HostRoom => self.host_room(),
-            Action::JoinRoom => {
-                let address = self.settings.room_address.clone();
-                self.join_room(&address);
+            Action::HostLanRoom => self.host_room(),
+            Action::JoinDirectRoom(address) => self.join_room(&address),
+            Action::HostP2pRoom => self.host_p2p_room(),
+            Action::JoinP2pRoom(invite) => self.join_p2p_room(&invite),
+            Action::CopyInviteCode(code) => {
+                if let Some(gui) = &self.gui {
+                    gui.ctx.copy_text(code.clone());
+                }
+                let _ = android_bridge::copy_to_clipboard(&code);
+                self.menus.mp_ui.copied_until = Some(Instant::now() + Duration::from_secs(2));
+                self.menus.toast = Some(("Invite code copied to clipboard.".into(), Instant::now()));
             }
             Action::LeaveRoom => self.leave_room(),
             Action::DlpJoin(index) => self.join_download_play(index),
@@ -5421,6 +5548,9 @@ impl App {
         if self.room.as_ref().is_some_and(|room| !room.open()) {
             self.leave_room();
             self.menus.message = Some("The room closed, or the connection to it was lost.".into());
+        } else if let Some(room) = &self.room {
+            let game_name = self.game.as_ref().map_or("", |g| g.name.as_str());
+            room.update_advertiser(game_name);
         }
         self.download_play();
         if !cfg!(target_os = "android") {
@@ -6139,70 +6269,129 @@ impl App {
         }
     }
 
-    /// opens a room on the port chosen, and joins it.
+    /// opens a LAN TCP room on the port chosen, starts UDP discovery, and joins it.
     fn host_room(&mut self) {
-        self.leave_room();
         let name = match self.settings.room_name.trim() {
             "" => format!("{}'s room", self.nickname()),
             name => name.to_owned(),
         };
-        let password = self.menus.room_password.clone();
-        match zakuro_core::room::Server::start(self.settings.room_port, &name, &password, 16) {
-            Ok(server) => {
-                let address = format!("127.0.0.1:{}", server.port());
-                self.room_server = Some(server);
-                self.connect_room(&address);
-            }
-            Err(error) => self.menus.message = Some(format!("The room could not be opened on port {}, {error}", self.settings.room_port)),
-        }
-    }
-
-    /// joins the room at address.
-    fn join_room(&mut self, address: &str) {
-        self.leave_room();
-        self.connect_room(address);
-    }
-
-    /// connects to the room at address on a background thread without tearing
-    /// down an active `room_server`, so rendering and audio never stall.
-    fn connect_room(&mut self, address: &str) {
-        let address = address.trim().to_owned();
+        let port = self.settings.room_port;
         let nickname = self.nickname();
         let password = self.menus.room_password.clone();
+        let game_name = self.game.as_ref().map_or_else(String::new, |g| g.name.clone());
+        self.start_room_task("Opening LAN room...", move || {
+            let server = zakuro_core::room::Server::start(port, &name, &password, 16)
+                .map_err(|error| format!("The room could not be opened on port {port}, {error}"))?;
+            let actual_port = server.port();
+            let address = format!("127.0.0.1:{actual_port}");
+            let conn = zakuro_core::room::Connection::join(&address, &nickname, &password)?;
+            let advertiser = lan_discovery::LanAdvertiser::start(lan_discovery::LanBeacon {
+                magic: lan_discovery::LAN_MAGIC.to_owned(),
+                nonce: lan_discovery::new_lan_nonce(),
+                room_name: name,
+                host_nickname: nickname,
+                tcp_port: actual_port,
+                player_count: 1,
+                max_players: 16,
+                has_password: !password.is_empty(),
+                game_name,
+                protocol_version: zakuro_core::room::PROTOCOL_VERSION,
+            });
+            Ok(ActiveRoom::Direct {
+                conn,
+                lan: Some(advertiser),
+                server: Some(server),
+            })
+        });
+    }
+
+    /// Hosts an encrypted serverless Iroh P2P room with a shareable invite code.
+    fn host_p2p_room(&mut self) {
+        let name = match self.settings.room_name.trim() {
+            "" => format!("{}'s room", self.nickname()),
+            name => name.to_owned(),
+        };
+        let nickname = self.nickname();
+        let password = self.menus.room_password.clone();
+        self.start_room_task("Starting P2P room & invite code...", move || {
+            let host = p2p::P2pHost::start(&name, &password, &nickname, 16)?;
+            Ok(ActiveRoom::P2pHost(host))
+        });
+    }
+
+    /// Joins an Iroh P2P room using an invite code.
+    fn join_p2p_room(&mut self, invite_code: &str) {
+        let invite_code = invite_code.trim().to_owned();
+        if invite_code.is_empty() {
+            return;
+        }
+        let nickname = self.nickname();
+        let password = self.menus.room_password.clone();
+        self.start_room_task("Connecting over P2P...", move || {
+            let conn = p2p::P2pConnection::join(&invite_code, &nickname, &password)?;
+            Ok(ActiveRoom::P2pClient(conn))
+        });
+    }
+
+    /// joins the direct/LAN TCP room at `address` (`host:port`).
+    fn join_room(&mut self, address: &str) {
+        let address = address.trim().to_owned();
+        if address.is_empty() {
+            return;
+        }
+        let nickname = self.nickname();
+        let password = self.menus.room_password.clone();
+        self.start_room_task("Connecting to room...", move || {
+            let conn = zakuro_core::room::Connection::join(&address, &nickname, &password)?;
+            Ok(ActiveRoom::Direct {
+                conn,
+                lan: None,
+                server: None,
+            })
+        });
+    }
+
+    /// Tears down any previous room and launches a background host/join task.
+    fn start_room_task<F>(&mut self, status_label: &str, f: F)
+    where
+        F: FnOnce() -> Result<ActiveRoom, String> + Send + 'static,
+    {
+        self.leave_room();
+        self.menus.mp_ui.connecting_label = status_label.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
         self.room_connecting = Some(rx);
         if std::thread::Builder::new()
             .name("room connect".into())
             .spawn(move || {
-                let result = zakuro_core::room::Connection::join(&address, &nickname, &password);
-                let _ = tx.send(result);
+                let _ = tx.send(f());
             })
             .is_err()
         {
             self.room_connecting = None;
-            self.room_server = None;
             self.menus.message = Some("Could not start connecting to the room.".into());
         }
     }
 
-    /// polls a pending background `Connection::join` without blocking the UI thread.
+    /// polls a pending background room host/join task without blocking UI/audio.
     fn poll_room_connect(&mut self) {
         let Some(rx) = &self.room_connecting else { return };
         match rx.try_recv() {
             Ok(Ok(room)) => {
                 self.room_connecting = None;
+                let nonce = room.lan_nonce();
                 self.room = Some(room);
+                if let Some(browser) = &self.lan_browser {
+                    browser.update_local_nonce(nonce);
+                }
                 self.link_room();
             }
             Ok(Err(error)) => {
                 self.room_connecting = None;
-                self.room_server = None;
-                self.menus.message = Some(format!("Could not join the room, {error}."));
+                self.menus.message = Some(format!("Multiplayer connection failed: {error}"));
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.room_connecting = None;
-                self.room_server = None;
                 self.menus.message = Some("Could not join the room, connection ended unexpectedly.".into());
             }
         }
@@ -6217,7 +6406,9 @@ impl App {
         self.room_connecting = None;
         self.dlp_guest = None;
         self.room = None;
-        self.room_server = None;
+        if let Some(browser) = &self.lan_browser {
+            browser.update_local_nonce(None);
+        }
     }
 
     /// Download Play as a guest: hears the offers in the room while no game
@@ -6377,16 +6568,46 @@ impl App {
         let game = self.game.as_ref().map(|game| (game.name.clone(), display_fps, game.system.recompiled.is_some()));
         let fast = self.fast_forwarding;
         let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
+        let lan_rooms = if self.menus.multiplayer_open {
+            let local_nonce = self.room.as_ref().and_then(|r| r.lan_nonce());
+            let browser = self
+                .lan_browser
+                .get_or_insert_with(|| lan_discovery::LanBrowser::start(local_nonce));
+            browser.update_local_nonce(local_nonce);
+            browser.rooms()
+        } else {
+            self.lan_browser = None;
+            Vec::new()
+        };
         let room_connecting = self.room_connecting.is_some();
-        let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
-            let members = connection.members();
-            menus::RoomView {
-                name: connection.room().to_owned(),
-                download_play: self.dlp_guest.as_ref().map(|guest| download_play_view(guest, &members, &self.library)),
-                members: members.into_iter().map(|member| (member.nickname, member.game)).collect(),
-                port: self.room_server.as_ref().map(|server| server.port()),
-            }
-        });
+        let room = self
+            .room
+            .as_ref()
+            .filter(|_| self.menus.multiplayer_open || self.game.is_some())
+            .map(|active| {
+                let members = active.members();
+                menus::RoomView {
+                    name: active.room_name(),
+                    download_play: self
+                        .menus
+                        .multiplayer_open
+                        .then(|| {
+                            self.dlp_guest
+                                .as_ref()
+                                .map(|guest| download_play_view(guest, &members, &self.library))
+                        })
+                        .flatten(),
+                    members: members
+                        .into_iter()
+                        .map(|member| (member.nickname, member.game))
+                        .collect(),
+                    port: active.lan_port(),
+                    invite_code: active.invite_code().map(str::to_owned),
+                    ping_ms: active.ping_ms(),
+                    transport: active.transport_label(),
+                    is_host: active.is_host(),
+                }
+            });
         let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
             game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
         });
@@ -6508,6 +6729,7 @@ impl App {
         }
         let mut actions = Vec::new();
         let mut open_android_menu = false;
+        let mut open_multiplayer_badge = false;
         let overlay = gui.frame(window, |ui| {
             touch_overlay.draw(ui.ctx(), draw_game_mode, bottom_peeking, sprint_latched);
             if show_android_menu_btn {
@@ -6615,8 +6837,41 @@ impl App {
             }
             actions.extend(menus.options(ui.ctx(), settings, Some(&pad_snapshot), hud_preview));
             actions.extend(menus.settings(ui.ctx(), settings));
+            if let Some(room_view) = &room {
+                if game.is_some()
+                    && !menus.menu_open
+                    && !menus.settings_open
+                    && !menus.options_open
+                    && !menus.cheats_open
+                    && !menus.multiplayer_open
+                    && !menus.hud_editor_open
+                {
+                    let badge_right = if show_android_menu_btn {
+                        10.0 + android_menu_insets[2] + 48.0
+                    } else if fast {
+                        92.0
+                    } else {
+                        10.0
+                    };
+                    let badge_top = if show_android_menu_btn {
+                        10.0 + android_menu_insets[1]
+                    } else {
+                        10.0
+                    };
+                    if kiu_multiplayer::draw_room_badge(ui.ctx(), room_view, badge_right, badge_top)
+                    {
+                        open_multiplayer_badge = true;
+                    }
+                }
+            }
             if menus.multiplayer_open {
-                actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref(), room_connecting));
+                actions.extend(menus.multiplayer(
+                    ui.ctx(),
+                    settings,
+                    room.as_ref(),
+                    room_connecting,
+                    &lan_rooms,
+                ));
             }
             if let Some(cheats) = &cheats {
                 actions.extend(menus.cheats(ui.ctx(), cheats));
@@ -6630,6 +6885,11 @@ impl App {
         self.library.changed = false;
         if open_android_menu {
             self.menus.menu_open = true;
+            self.keyboard.release();
+            self.touch_overlay.reset();
+        }
+        if open_multiplayer_badge {
+            self.menus.multiplayer_open = true;
             self.keyboard.release();
             self.touch_overlay.reset();
         }
