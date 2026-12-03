@@ -173,7 +173,7 @@ impl SettingsTab {
             SettingsTab::Graphics => "Graphics",
             SettingsTab::Hud => "HUD",
             SettingsTab::AudioWindow => "Audio & Window",
-            SettingsTab::Controls => "Controls",
+            SettingsTab::Controls => "Keyboard & Mouse",
             SettingsTab::Controller => "Controller",
             SettingsTab::Mods => "Mods",
             SettingsTab::System => "System",
@@ -409,17 +409,18 @@ pub(crate) fn parchment_frame(margin: i8, alpha: f32) -> egui::Frame {
 }
 
 pub(crate) fn parchment_button(ui: &mut egui::Ui, label: &str, size: Vec2, primary: bool) -> egui::Response {
+    let enabled = ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-        let active = response.is_pointer_button_down_on();
+        let hovered = enabled && response.hovered();
+        let active = enabled && response.is_pointer_button_down_on();
         let round = egui::CornerRadius::same(6);
         let painter = ui.painter();
 
         // Subtle parchment drop shadow matching the game's pill buttons; presses down on click.
         let press_y = if active { 1.5 } else { 0.0 };
         let btn_rect = rect.translate(Vec2::new(0.0, press_y));
-        if !active {
+        if enabled && !active {
             painter.rect_filled(
                 rect.translate(Vec2::new(0.0, 2.5)),
                 round,
@@ -427,7 +428,13 @@ pub(crate) fn parchment_button(ui: &mut egui::Ui, label: &str, size: Vec2, prima
             );
         }
 
-        let (fill, stroke, text_color) = if primary {
+        let (fill, stroke, text_color) = if !enabled {
+            (
+                Color32::from_rgb(218, 214, 206),
+                egui::Stroke::new(1.2, Color32::from_rgb(156, 150, 142)),
+                Color32::from_rgb(132, 128, 122),
+            )
+        } else if primary {
             let fill = if active {
                 Color32::from_rgb(184, 24, 28)
             } else if hovered {
@@ -467,12 +474,16 @@ pub(crate) fn parchment_button(ui: &mut egui::Ui, label: &str, size: Vec2, prima
         );
         let text_pos = btn_rect.center() - galley.size() / 2.0;
         painter.galley(text_pos, galley.clone(), text_color);
-        if primary {
+        if primary && enabled {
             // Slight ink boldness matching `heavy_title`.
             painter.galley(text_pos + Vec2::new(0.5, 0.0), galley, text_color);
         }
     }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 impl Menus {
@@ -789,9 +800,8 @@ impl Menus {
                     if ui.button("Settings").clicked() {
                         self.settings_open = true;
                     }
-                    if ui.button("Multiplayer").clicked() {
-                        self.multiplayer_open = true;
-                    }
+                    ui.add_enabled(false, egui::Button::new("Multiplayer"))
+                        .on_disabled_hover_text("Multiplayer is currently under development.");
                     if ui.add_enabled(settings.games.is_some(), egui::Button::new("Refresh")).clicked() {
                         actions.push(Action::Rescan);
                     }
@@ -1097,10 +1107,16 @@ impl Menus {
                     }
                     ui.add_space(6.0);
 
-                    let (mp_clicked, cam_clicked) = pair(ui, "Multiplayer", "Camera Image");
-                    if mp_clicked {
-                        self.multiplayer_open = true;
-                    }
+                    let mut cam_clicked = false;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_enabled_ui(false, |ui| {
+                            parchment_button(ui, "Multiplayer", Vec2::new(half, 30.0), false)
+                                .on_disabled_hover_text("Multiplayer is currently under development.");
+                        });
+                        ui.add_space(gap);
+                        cam_clicked = parchment_button(ui, "Camera Image", Vec2::new(half, 30.0), false).clicked();
+                    });
                     if cam_clicked {
                         actions.push(Action::ChooseCameraPicture);
                     }
@@ -1221,9 +1237,8 @@ impl Menus {
                 if wide(ui, "Cheats") {
                     self.cheats_open = true;
                 }
-                if wide(ui, "Multiplayer") {
-                    self.multiplayer_open = true;
-                }
+                ui.add_enabled(false, egui::Button::new("Multiplayer").min_size(Vec2::new(200.0, 28.0)))
+                    .on_disabled_hover_text("Multiplayer is currently under development.");
                 if ui
                     .add_sized([200.0, 28.0], egui::Button::new("Show the camera a picture"))
                     .on_hover_text("Pick a picture for the console's cameras to see, a QR code's say, in place of the computer's camera.")
@@ -1614,7 +1629,7 @@ impl Menus {
 
 
                 ui.separator();
-                ui.heading("Controls");
+                ui.heading("Keyboard & Mouse");
                 let mut pending_lmb_rebind = None;
                 egui::Grid::new("controls").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
                     for (i, (name, key)) in settings.keys.all_mut().into_iter().enumerate() {

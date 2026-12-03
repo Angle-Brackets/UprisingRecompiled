@@ -89,11 +89,13 @@ impl Menus {
                 ui.add_space(6.0);
 
                 // Category tab bar (centered row on desktop, wraps cleanly on narrow screens).
+                let tabs_top = ui.cursor().min.y;
                 self.draw_tab_bar(ui);
+                let tabs_h = (ui.cursor().min.y - tabs_top).max(30.0);
                 ui.add_space(10.0);
 
-                // Scrollable tab content sized to leave room for header + pinned footer.
-                let scroll_max_h = (max_height - 215.0).max(110.0);
+                // Scrollable tab content sized to leave room for header + wrapped tab bar + pinned footer.
+                let scroll_max_h = (max_height - 185.0 - tabs_h).max(110.0);
                 let scroll_min_h = scroll_max_h.min(340.0);
                 let tab_eased = smootherstep(self.tab_anim);
                 let tab_alpha = (0.35 + 0.65 * tab_eased).clamp(0.0, 1.0);
@@ -183,7 +185,7 @@ impl Menus {
 
     fn draw_tab_bar(&mut self, ui: &mut Ui) {
         let gap = 6.0_f32;
-        let widths = [82.0_f32, 56.0, 118.0, 82.0, 92.0, 64.0, 74.0];
+        let widths = [82.0_f32, 56.0, 118.0, 134.0, 92.0, 64.0, 74.0];
         let total_row_w: f32 = widths.iter().sum::<f32>() + gap * (widths.len() as f32 - 1.0);
         let avail = ui.available_width();
 
