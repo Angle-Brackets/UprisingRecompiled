@@ -28,7 +28,7 @@ const TRIGGER_AXIS_THRESHOLD: f32 = 0.40;
 const AXIS_WAKE_THRESHOLD: f32 = 0.15;
 const ANDROID_ROLL_BLEND: f32 = 0.35;
 
-/// Android `KeyEvent` keycodes needed for physical controller mapping.
+/// Android `KeyEvent` keycodes needed for physical controller & IME mapping.
 pub mod keycode {
     pub const BACK: i32 = 4;
     pub const DPAD_UP: i32 = 19;
@@ -36,6 +36,8 @@ pub mod keycode {
     pub const DPAD_LEFT: i32 = 21;
     pub const DPAD_RIGHT: i32 = 22;
     pub const DPAD_CENTER: i32 = 23;
+    pub const ENTER: i32 = 66;
+    pub const DEL: i32 = 67;
     pub const BUTTON_A: i32 = 96;
     pub const BUTTON_B: i32 = 97;
     pub const BUTTON_X: i32 = 99;
@@ -49,6 +51,8 @@ pub mod keycode {
     pub const BUTTON_START: i32 = 108;
     pub const BUTTON_SELECT: i32 = 109;
     pub const BUTTON_MODE: i32 = 110;
+    pub const ESCAPE: i32 = 111;
+    pub const NUMPAD_ENTER: i32 = 160;
 }
 
 #[derive(Debug)]
@@ -119,6 +123,10 @@ struct BridgeState {
     data_dir: Option<PathBuf>,
     native_lib_dir: Option<PathBuf>,
     driver_tmp_dir: Option<PathBuf>,
+    safe_insets: [f32; 4],
+    launch_rom: Option<PathBuf>,
+    text_input: Vec<String>,
+    special_keys: Vec<i32>,
     back_pressed: bool,
     picked_files: HashMap<i32, Option<PathBuf>>,
     custom_driver_result: Option<(Option<PathBuf>, Option<String>)>,
@@ -132,6 +140,10 @@ impl BridgeState {
             data_dir: None,
             native_lib_dir: None,
             driver_tmp_dir: None,
+            safe_insets: [0.0; 4],
+            launch_rom: None,
+            text_input: Vec::new(),
+            special_keys: Vec::new(),
             back_pressed: false,
             picked_files: HashMap::new(),
             custom_driver_result: None,
@@ -195,6 +207,64 @@ pub fn set_driver_dirs(native_lib_dir: Option<PathBuf>, driver_tmp_dir: Option<P
 
 pub fn driver_dirs() -> (Option<PathBuf>, Option<PathBuf>) {
     with_state(|s| (s.native_lib_dir.clone(), s.driver_tmp_dir.clone()))
+}
+
+fn sanitize_inset(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Records Android display cutout safe-area insets in logical dp `[left, top, right, bottom]`.
+pub fn set_safe_insets(left: f32, top: f32, right: f32, bottom: f32) {
+    with_state(|s| {
+        s.safe_insets = [
+            sanitize_inset(left),
+            sanitize_inset(top),
+            sanitize_inset(right),
+            sanitize_inset(bottom),
+        ];
+    });
+}
+
+/// Returns Android display cutout safe-area insets in logical dp `[left, top, right, bottom]`.
+pub fn safe_insets() -> [f32; 4] {
+    with_state(|s| s.safe_insets)
+}
+
+/// Queues a ROM path delivered by a handheld frontend / `ACTION_VIEW` launch intent.
+pub fn set_launch_rom(path: PathBuf) {
+    with_state(|s| s.launch_rom = Some(path));
+}
+
+/// Takes any pending ROM path delivered by an Android launch intent.
+pub fn take_launch_rom() -> Option<PathBuf> {
+    with_state(|s| s.launch_rom.take())
+}
+
+/// Queues UTF-8 text delivered by Android's soft keyboard (IME) or hardware keyboard.
+pub fn on_text_input(text: String) {
+    if text.is_empty() {
+        return;
+    }
+    with_state(|s| s.text_input.push(text));
+}
+
+/// Drains all queued Android IME text chunks in FIFO order.
+pub fn take_text_input() -> Vec<String> {
+    with_state(|s| std::mem::take(&mut s.text_input))
+}
+
+/// Queues a special non-gamepad Android keycode (`DEL`, `ENTER`, `NUMPAD_ENTER`, `ESCAPE`).
+pub fn on_special_key(code: i32) {
+    with_state(|s| s.special_keys.push(code));
+}
+
+/// Drains all queued Android IME special keycodes in FIFO order.
+pub fn take_special_keys() -> Vec<i32> {
+    with_state(|s| std::mem::take(&mut s.special_keys))
 }
 
 pub fn poll_back_pressed() -> bool {
@@ -343,8 +413,9 @@ mod imp {
     use jni::{JNIEnv, JavaVM};
 
     use super::{
-        on_gamepad_axes, on_gamepad_button, on_gyro_sample, record_custom_driver_result,
-        record_picked_file, set_data_dir, set_driver_dirs, set_gamepad_connection,
+        on_gamepad_axes, on_gamepad_button, on_gyro_sample, on_special_key, on_text_input,
+        record_custom_driver_result, record_picked_file, set_data_dir, set_driver_dirs,
+        set_gamepad_connection, set_launch_rom, set_safe_insets,
     };
 
     struct JvmHandle {
@@ -474,6 +545,29 @@ mod imp {
         });
     }
 
+    pub fn set_soft_keyboard_visible(show: bool) {
+        let _ = with_activity(|env, act| {
+            env.call_method(
+                act,
+                "showSoftKeyboard",
+                "(Z)V",
+                &[JValue::Bool(if show { 1 } else { 0 })],
+            )?;
+            Ok(())
+        });
+    }
+
+    pub fn vibrate_ms(ms: u32) {
+        if ms == 0 {
+            return;
+        }
+        let clamped = ms.min(i32::MAX as u32) as jint;
+        let _ = with_activity(|env, act| {
+            env.call_method(act, "vibrateMs", "(I)V", &[JValue::Int(clamped)])?;
+            Ok(())
+        });
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetDataDir(
         mut env: JNIEnv<'_>,
@@ -497,6 +591,53 @@ mod imp {
         let native_dir = jstring_opt(&mut env, &native_lib_dir).map(PathBuf::from);
         let tmp_dir = jstring_opt(&mut env, &driver_tmp_dir).map(PathBuf::from);
         set_driver_dirs(native_dir, tmp_dir);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetSafeInsets(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+        left: jfloat,
+        top: jfloat,
+        right: jfloat,
+        bottom: jfloat,
+    ) {
+        register_activity(&mut env, &thiz);
+        set_safe_insets(left, top, right, bottom);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetLaunchRom(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+        path: JString<'_>,
+    ) {
+        register_activity(&mut env, &thiz);
+        if let Some(rom) = jstring_opt(&mut env, &path) {
+            set_launch_rom(PathBuf::from(rom));
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeOnTextInput(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+        text: JString<'_>,
+    ) {
+        register_activity(&mut env, &thiz);
+        if let Some(s) = jstring_opt(&mut env, &text) {
+            on_text_input(s);
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeOnSpecialKey(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+        code: jint,
+    ) {
+        register_activity(&mut env, &thiz);
+        on_special_key(code);
     }
 
     #[unsafe(no_mangle)]
@@ -599,10 +740,15 @@ mod imp {
     }
 
     pub fn set_gyro_enabled(_enabled: bool) {}
+
+    pub fn set_soft_keyboard_visible(_show: bool) {}
+
+    pub fn vibrate_ms(_ms: u32) {}
 }
 
 pub use imp::{
-    copy_to_clipboard, open_custom_driver_picker, open_saf_document, set_gyro_enabled, share_log_file, system_property,
+    copy_to_clipboard, open_custom_driver_picker, open_saf_document, set_gyro_enabled, set_soft_keyboard_visible,
+    share_log_file, system_property, vibrate_ms,
 };
 
 #[cfg(test)]
@@ -661,5 +807,46 @@ mod tests {
         let d1 = take_gyro_delta();
         assert!(d1.yaw_right_turns > 0.0, "yaw={}", d1.yaw_right_turns);
         assert!(d1.pitch_up_turns > 0.0, "pitch={}", d1.pitch_up_turns);
+    }
+
+    #[test]
+    fn android_ime_text_and_special_keys_drain_in_fifo_order() {
+        let _ = take_text_input();
+        let _ = take_special_keys();
+
+        on_text_input(String::new());
+        on_text_input("Pit".to_owned());
+        on_text_input("★".to_owned());
+        on_special_key(keycode::DEL);
+        on_special_key(keycode::ENTER);
+        on_special_key(keycode::ESCAPE);
+
+        assert_eq!(take_text_input(), vec!["Pit".to_owned(), "★".to_owned()]);
+        assert!(take_text_input().is_empty());
+        assert_eq!(take_special_keys(), vec![keycode::DEL, keycode::ENTER, keycode::ESCAPE]);
+        assert!(take_special_keys().is_empty());
+    }
+
+    #[test]
+    fn android_safe_insets_sanitizes_and_stores_dp() {
+        set_safe_insets(32.5, 0.0, 16.0, 4.0);
+        assert_eq!(safe_insets(), [32.5, 0.0, 16.0, 4.0]);
+
+        set_safe_insets(-10.0, f32::NAN, f32::INFINITY, 12.0);
+        assert_eq!(safe_insets(), [0.0, 0.0, 0.0, 12.0]);
+
+        set_safe_insets(0.0, 0.0, 0.0, 0.0);
+        assert_eq!(safe_insets(), [0.0; 4]);
+    }
+
+    #[test]
+    fn android_launch_rom_sets_overwrites_and_takes_once() {
+        let _ = take_launch_rom();
+        assert!(take_launch_rom().is_none());
+
+        set_launch_rom(PathBuf::from("/sdcard/ROMs/kiu.3ds"));
+        set_launch_rom(PathBuf::from("/sdcard/ROMs/kiu_usa.cci"));
+        assert_eq!(take_launch_rom(), Some(PathBuf::from("/sdcard/ROMs/kiu_usa.cci")));
+        assert!(take_launch_rom().is_none());
     }
 }

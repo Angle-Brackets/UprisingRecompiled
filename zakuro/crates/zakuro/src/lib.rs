@@ -370,6 +370,7 @@ fn init_app(
         backend: None,
         window: None,
         surface_suspended: false,
+        android_ime_open: false,
         touch_overlay: touch_overlay::TouchOverlay::default(),
         audio: None,
         mouse_down: false,
@@ -803,6 +804,18 @@ fn same_file_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Returns `true` iff `source` resides inside `<data_dir>/imported/` (the temporary
+/// staging area used by Android SAF pickers and `content://` launch intents).
+/// External user paths outside `<data_dir>/imported/` always return `false` so they
+/// are never moved or deleted.
+fn is_temp_imported_path(source: &Path, data_dir: &Path) -> bool {
+    let imported_root = data_dir.join("imported");
+    match (std::fs::canonicalize(&imported_root), std::fs::canonicalize(source)) {
+        (Ok(root), Ok(src)) => src != root && src.starts_with(&root),
+        _ => false,
+    }
+}
+
 fn import_kiu_rom(
     source: &Path,
     data_dir: &Path,
@@ -815,6 +828,8 @@ fn import_kiu_rom(
     if same_file_path(source, &dest) {
         return Ok(dest);
     }
+
+    let from_temp_import = is_temp_imported_path(source, data_dir);
 
     let game_dir = kiu_game_dir(data_dir);
     std::fs::create_dir_all(&game_dir)
@@ -830,41 +845,65 @@ fn import_kiu_rom(
         p.stage.store(KIU_STAGE_IMPORTING, Relaxed);
     }
 
-    let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("cci");
-    let tmp_path = dest.with_extension(format!("{ext}.tmp"));
     let started = Instant::now();
-    let copy_res = (|| -> std::io::Result<u64> {
-        let mut reader = std::fs::File::open(source)?;
-        let mut writer = std::fs::File::create(&tmp_path)?;
-        let mut buf = vec![0u8; 4 << 20];
-        let mut copied = 0u64;
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            writer.write_all(&buf[..n])?;
-            copied += n as u64;
-            if let Some(p) = progress {
-                p.copy_done.store(copied, Relaxed);
-            }
+    // When importing a temporary Android SAF copy staged under `<data_dir>/imported/`,
+    // move it directly into `<data_dir>/game/` when on the same filesystem (instant,
+    // zero extra 2 GB). If rename fails (e.g. cross-device), fall back to atomic copy
+    // and delete the temp copy once finalized.
+    let moved_in_place = if from_temp_import && std::fs::rename(source, &dest).is_ok() {
+        if let Some(p) = progress {
+            p.copy_done.store(total_bytes, Relaxed);
         }
-        writer.flush()?;
-        Ok(copied)
-    })();
-
-    let copied = match copy_res {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("could not copy ROM into {}: {err}", dest.display()));
-        }
+        true
+    } else {
+        false
     };
 
-    if let Err(err) = std::fs::rename(&tmp_path, &dest) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("could not finalize imported ROM {}: {err}", dest.display()));
-    }
+    let copied = if moved_in_place {
+        total_bytes
+    } else {
+        let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("cci");
+        let tmp_path = dest.with_extension(format!("{ext}.tmp"));
+        let copy_res = (|| -> std::io::Result<u64> {
+            let mut reader = std::fs::File::open(source)?;
+            let mut writer = std::fs::File::create(&tmp_path)?;
+            let mut buf = vec![0u8; 4 << 20];
+            let mut copied = 0u64;
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n])?;
+                copied += n as u64;
+                if let Some(p) = progress {
+                    p.copy_done.store(copied, Relaxed);
+                }
+            }
+            writer.flush()?;
+            Ok(copied)
+        })();
+
+        let bytes = match copy_res {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("could not copy ROM into {}: {err}", dest.display()));
+            }
+        };
+
+        if let Err(err) = std::fs::rename(&tmp_path, &dest) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("could not finalize imported ROM {}: {err}", dest.display()));
+        }
+
+        if from_temp_import {
+            if let Err(err) = std::fs::remove_file(source) {
+                log::warn!("kiu: could not remove temporary imported ROM {}: {err}", source.display());
+            }
+        }
+        bytes
+    };
 
     // Remove any previously imported copy with a different extension so we keep only one copy.
     for other_ext in KIU_ROM_EXTS {
@@ -874,13 +913,50 @@ fn import_kiu_rom(
         }
     }
 
+    let verb = if moved_in_place { "moved" } else { "imported" };
     log::info!(
-        "kiu: imported ROM ({:.1} MiB) to {} in {:.2?}",
+        "kiu: {verb} ROM ({:.1} MiB) to {} in {:.2?}",
         copied as f64 / (1024.0 * 1024.0),
         dest.display(),
         started.elapsed()
     );
     Ok(dest)
+}
+
+/// Converts queued Android IME text chunks and special keycodes (`DEL`, `ENTER`,
+/// `NUMPAD_ENTER`, `ESCAPE`) into synthetic `egui::Event` entries.
+fn android_ime_egui_events(texts: Vec<String>, special_keys: Vec<i32>) -> Vec<egui::Event> {
+    let mut events = Vec::with_capacity(texts.len() + special_keys.len() * 2);
+    for text in texts {
+        if !text.is_empty() {
+            events.push(egui::Event::Text(text));
+        }
+    }
+    for code in special_keys {
+        let key = match code {
+            android_bridge::keycode::DEL => Some(egui::Key::Backspace),
+            android_bridge::keycode::ENTER | android_bridge::keycode::NUMPAD_ENTER => Some(egui::Key::Enter),
+            android_bridge::keycode::ESCAPE => Some(egui::Key::Escape),
+            _ => None,
+        };
+        if let Some(key) = key {
+            events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+    }
+    events
 }
 
 fn kiu_cache_path(data_dir: Option<&Path>, program_id: u64, text_hash: u64) -> PathBuf {
@@ -1119,6 +1195,8 @@ struct App {
     window: Option<Window>,
     /// True after Android `suspended()` until next `resumed()` restores Vulkan surface.
     surface_suspended: bool,
+    /// Tracks whether the Android soft keyboard (IME) is currently shown for 3DS `swkbd`.
+    android_ime_open: bool,
     /// Multi-touch battle overlay (Android virtual left stick, Fire+Aim ring, power pills).
     touch_overlay: touch_overlay::TouchOverlay,
     keyboard: Keyboard,
@@ -1630,6 +1708,10 @@ impl ApplicationHandler for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         log::info!("android lifecycle: suspended — tearing down Vulkan surface and pausing audio");
         self.surface_suspended = true;
+        if self.android_ime_open {
+            self.android_ime_open = false;
+            android_bridge::set_soft_keyboard_visible(false);
+        }
         self.focused = false;
         self.cursor_inside = false;
         self.has_cursor = false;
@@ -1674,6 +1756,7 @@ impl ApplicationHandler for App {
             }
             self.next_frame = Instant::now();
             self.next_present = Instant::now();
+            self.poll_android_launch_rom();
             return;
         }
 
@@ -2396,12 +2479,10 @@ impl App {
     }
 
     fn start_kiu_windowed(&mut self) {
+        let launch_rom = android_bridge::take_launch_rom();
         let imported = self.data_dir.as_deref().and_then(find_imported_kiu_rom);
-        let candidate = self
-            .options
-            .rom
-            .as_deref()
-            .map(PathBuf::from)
+        let candidate = launch_rom
+            .or_else(|| self.options.rom.as_deref().map(PathBuf::from))
             .or_else(|| self.settings.rom_path.as_ref().filter(|p| p.is_file()).cloned())
             .or(imported)
             .or_else(|| self.settings.rom_path.clone());
@@ -2767,6 +2848,46 @@ impl App {
                     self.menus.save_notice = Some((true, format!("Could not open file picker: {err}")));
                 }
             }
+        }
+    }
+
+    fn poll_android_launch_rom(&mut self) {
+        let Some(rom_path) = android_bridge::take_launch_rom() else {
+            return;
+        };
+        log::info!("android intent: launching ROM {}", rom_path.display());
+        if self.kiu_mode {
+            match prepare_kiu_rom(&rom_path, self.data_dir.as_deref()) {
+                Ok((title, code_bytes, modded, text_hash)) => {
+                    if self.game.is_some() {
+                        self.stop_active_game();
+                    }
+                    self.menus.menu_open = false;
+                    self.menus.settings_open = false;
+                    self.menus.options_open = false;
+                    self.launch_kiu_prepared(
+                        rom_path,
+                        title,
+                        code_bytes,
+                        modded,
+                        text_hash,
+                        false,
+                        true,
+                    );
+                }
+                Err(notice) if self.game.is_some() => {
+                    self.menus.message = Some(format!(
+                        "{}\n\n{}",
+                        notice.heading,
+                        notice.paragraphs.join("\n")
+                    ));
+                }
+                Err(notice) => {
+                    self.kiu_launcher = KiuLauncher::NeedsRom { notice: Some(notice), hovered_file: false };
+                }
+            }
+        } else if let Err(err) = self.play(&rom_path) {
+            self.menus.message = Some(format!("Could not launch {}: {err}", rom_path.display()));
         }
     }
 
@@ -5144,6 +5265,7 @@ impl App {
         } else {
             self.library.poll();
         }
+        self.poll_android_launch_rom();
         self.poll_file_dialog();
         self.poll_storage_jobs();
         self.poll_mod_worker();
@@ -5203,7 +5325,11 @@ impl App {
         }
 
         // a game waiting on its keyboard waits for the user, not running
-        let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
+        let typing = self.keyboard_open();
+        if cfg!(target_os = "android") && typing != self.android_ime_open {
+            self.android_ime_open = typing;
+            android_bridge::set_soft_keyboard_visible(typing);
+        }
         let playing = self.game.is_some()
             && !self.paused
             && !self.menus.menu_open
@@ -6048,7 +6174,16 @@ impl App {
             .map(ago);
         let screens = self.screens();
         let was_overlay_open = self.overlay_open();
+        let keyboard_open = self.keyboard_open();
         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
+        let ime_texts = android_bridge::take_text_input();
+        let ime_keys = android_bridge::take_special_keys();
+        if (!ime_texts.is_empty() || !ime_keys.is_empty()) && (keyboard_open || gui.wants_keyboard()) {
+            let ime_events = android_ime_egui_events(ime_texts, ime_keys);
+            if !ime_events.is_empty() {
+                gui.queue_pad_events(ime_events);
+            }
+        }
         let show_fps = self.settings.show_fps;
         let display_fps = if self.shown_fps > 0.0 { self.shown_fps } else { self.game.as_ref().map_or(0.0, |g| g.fps) };
         let game = self.game.as_ref().map(|game| (game.name.clone(), display_fps, game.system.recompiled.is_some()));
@@ -6557,6 +6692,105 @@ mod tests {
         assert_eq!(find_imported_kiu_rom(&data_dir), Some(imported_3ds));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kiu_rom_import_moves_temp_imported_and_preserves_external_files() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let dir = std::env::temp_dir().join(format!("zakuro-kiu-temp-import-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_dir = dir.join("data");
+        let temp_import_dir = data_dir.join("imported").join("rom");
+        let external_dir = dir.join("external_roms");
+        std::fs::create_dir_all(&temp_import_dir).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+
+        // 1. Temporary Android SAF file inside `<data_dir>/imported/` is moved/cleaned up.
+        let temp_src = temp_import_dir.join("kiu_saf.3ds");
+        let temp_payload = vec![0x5Au8; 32 * 1024];
+        std::fs::write(&temp_src, &temp_payload).unwrap();
+        assert!(is_temp_imported_path(&temp_src, &data_dir));
+
+        let progress = KiuCompileProgress {
+            copy_done: std::sync::atomic::AtomicU64::new(0),
+            copy_total: std::sync::atomic::AtomicU64::new(0),
+            importing: std::sync::atomic::AtomicBool::new(false),
+            done: std::sync::atomic::AtomicUsize::new(0),
+            total: std::sync::atomic::AtomicUsize::new(0),
+            stage: std::sync::atomic::AtomicU8::new(KIU_STAGE_IMPORTING),
+        };
+        let imported = import_kiu_rom(&temp_src, &data_dir, Some(&progress)).unwrap();
+        assert_eq!(imported, data_dir.join("game").join("kid_icarus_uprising.3ds"));
+        assert_eq!(std::fs::read(&imported).unwrap(), temp_payload);
+        assert_eq!(progress.copy_total.load(Relaxed), temp_payload.len() as u64);
+        assert_eq!(progress.copy_done.load(Relaxed), temp_payload.len() as u64);
+        assert!(
+            !temp_src.exists(),
+            "temp SAF copy inside <data_dir>/imported/ must be moved/deleted after import"
+        );
+
+        // 2. External user file outside `<data_dir>/imported/` is NEVER deleted.
+        let external_src = external_dir.join("my_backup.cci");
+        let external_payload = vec![0xC3u8; 16 * 1024];
+        std::fs::write(&external_src, &external_payload).unwrap();
+        assert!(!is_temp_imported_path(&external_src, &data_dir));
+        // Path traversal escaping `<data_dir>/imported/` must also return false.
+        let traversal = data_dir
+            .join("imported")
+            .join("..")
+            .join("..")
+            .join("external_roms")
+            .join("my_backup.cci");
+        assert!(!is_temp_imported_path(&traversal, &data_dir));
+
+        let imported_ext = import_kiu_rom(&external_src, &data_dir, None).unwrap();
+        assert_eq!(imported_ext, data_dir.join("game").join("kid_icarus_uprising.cci"));
+        assert_eq!(std::fs::read(&imported_ext).unwrap(), external_payload);
+        assert!(
+            external_src.is_file(),
+            "external user ROM outside <data_dir>/imported/ must never be deleted"
+        );
+        assert_eq!(std::fs::read(&external_src).unwrap(), external_payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_ime_events_map_text_backspace_enter_and_escape() {
+        let events = android_ime_egui_events(
+            vec!["Pit".to_owned(), String::new(), "!".to_owned()],
+            vec![
+                android_bridge::keycode::DEL,
+                android_bridge::keycode::ENTER,
+                android_bridge::keycode::NUMPAD_ENTER,
+                android_bridge::keycode::ESCAPE,
+                9999,
+            ],
+        );
+        assert_eq!(events.len(), 2 + 4 * 2);
+        assert!(matches!(&events[0], egui::Event::Text(s) if s == "Pit"));
+        assert!(matches!(&events[1], egui::Event::Text(s) if s == "!"));
+        assert!(matches!(
+            events[2],
+            egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. }
+        ));
+        assert!(matches!(
+            events[3],
+            egui::Event::Key { key: egui::Key::Backspace, pressed: false, .. }
+        ));
+        assert!(matches!(
+            events[4],
+            egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }
+        ));
+        assert!(matches!(
+            events[6],
+            egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }
+        ));
+        assert!(matches!(
+            events[8],
+            egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }
+        ));
     }
 
     #[test]

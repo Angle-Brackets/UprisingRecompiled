@@ -12,20 +12,30 @@ import android.hardware.input.InputManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.OpenableColumns
+import android.text.InputType
 import android.util.Log
 import android.view.InputDevice
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
+import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.google.androidgamesdk.GameActivity
+import com.google.androidgamesdk.gametextinput.State as GameTextState
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -44,13 +54,26 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
     @Volatile
     private var gyroRequestedByGame: Boolean = false
 
+    @Volatile
+    private var imeActive: Boolean = false
+
+    @Volatile
+    private var usingExternalGyro: Boolean = false
+
+    private var lastImeText: String = ""
     private var sensorManager: SensorManager? = null
     private var gyroSensor: Sensor? = null
+    private var activeGyroManager: SensorManager? = null
+    private var activeGyroDeviceId: Int = -1
     private var lastGyroTimestampNs: Long = 0L
     private var inputManager: InputManager? = null
 
     private external fun nativeSetDataDir(path: String)
     private external fun nativeSetDriverDirs(nativeLibDir: String, driverTmpDir: String)
+    private external fun nativeSetSafeInsets(left: Float, top: Float, right: Float, bottom: Float)
+    private external fun nativeSetLaunchRom(path: String)
+    private external fun nativeOnTextInput(text: String)
+    private external fun nativeOnSpecialKey(code: Int)
     private external fun nativeSetGamepadConnected(connected: Boolean, name: String?)
     private external fun nativeOnGamepadButton(keycode: Int, down: Boolean)
     private external fun nativeOnGamepadAxes(
@@ -98,11 +121,18 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         nativeSetDataDir(dir.absolutePath)
         val internalDriversDir = resolveInternalDriversDir()
         nativeSetDriverDirs(applicationInfo.nativeLibraryDir, internalDriversDir.absolutePath)
+        handleLaunchIntent(intent)
 
         super.onCreate(savedInstanceState)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyImmersiveMode()
+
+        ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { view, insets ->
+            reportSafeInsets(insets)
+            ViewCompat.onApplyWindowInsets(view, insets)
+        }
+        ViewCompat.requestApplyInsets(window.decorView)
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         gyroSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
@@ -119,22 +149,29 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         })
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
         applyImmersiveMode()
-        updateGyroRegistration()
+        reportSafeInsets(null)
+        updateGyroRegistration(forceRebind = true)
         syncPhysicalGamepads()
     }
 
     override fun onPause() {
-        sensorManager?.unregisterListener(this)
-        lastGyroTimestampNs = 0L
+        imeActive = false
+        unregisterActiveGyro()
         super.onPause()
     }
 
     override fun onDestroy() {
         inputManager?.unregisterInputDeviceListener(this)
-        sensorManager?.unregisterListener(this)
+        unregisterActiveGyro()
         super.onDestroy()
     }
 
@@ -142,14 +179,30 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             applyImmersiveMode()
+            reportSafeInsets(null)
         }
     }
 
-    override fun onInputDeviceAdded(deviceId: Int) = syncPhysicalGamepads()
+    override fun onInputDeviceAdded(deviceId: Int) {
+        syncPhysicalGamepads()
+        if (gyroRequestedByGame) {
+            updateGyroRegistration(forceRebind = false)
+        }
+    }
 
-    override fun onInputDeviceRemoved(deviceId: Int) = syncPhysicalGamepads()
+    override fun onInputDeviceRemoved(deviceId: Int) {
+        syncPhysicalGamepads()
+        if (gyroRequestedByGame || activeGyroDeviceId == deviceId) {
+            updateGyroRegistration(forceRebind = activeGyroDeviceId == deviceId)
+        }
+    }
 
-    override fun onInputDeviceChanged(deviceId: Int) = syncPhysicalGamepads()
+    override fun onInputDeviceChanged(deviceId: Int) {
+        syncPhysicalGamepads()
+        if (gyroRequestedByGame) {
+            updateGyroRegistration(forceRebind = false)
+        }
+    }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.keyCode == KeyEvent.KEYCODE_BACK) {
@@ -173,7 +226,59 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
             }
             return true
         }
+        if (!fromGamepad && imeActive) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DEL,
+                KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER,
+                KeyEvent.KEYCODE_ESCAPE -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) {
+                        nativeOnSpecialKey(event.keyCode)
+                    }
+                    return true
+                }
+            }
+            @Suppress("DEPRECATION")
+            if (event.action == KeyEvent.ACTION_MULTIPLE) {
+                val chars = event.characters
+                if (!chars.isNullOrEmpty()) {
+                    nativeOnTextInput(chars)
+                    return true
+                }
+            }
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                val unicode = event.unicodeChar
+                if (unicode != 0 && (unicode and KeyCharacterMap.COMBINING_ACCENT) == 0 && !Character.isISOControl(unicode)) {
+                    val text = String(Character.toChars(unicode))
+                    if (text.isNotEmpty()) {
+                        nativeOnTextInput(text)
+                        return true
+                    }
+                }
+            }
+        }
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun stateChanged(newState: GameTextState?, dismissed: Boolean) {
+        if (imeActive && newState != null) {
+            syncImeStateDelta(newState.text ?: "")
+        }
+        super.stateChanged(newState, dismissed)
+    }
+
+    override fun onEditorAction(actionCode: Int) {
+        if (imeActive) {
+            when (actionCode) {
+                EditorInfo.IME_ACTION_DONE,
+                EditorInfo.IME_ACTION_GO,
+                EditorInfo.IME_ACTION_SEND,
+                EditorInfo.IME_ACTION_NEXT,
+                EditorInfo.IME_ACTION_SEARCH,
+                EditorInfo.IME_ACTION_UNSPECIFIED -> nativeOnSpecialKey(KeyEvent.KEYCODE_ENTER)
+            }
+        }
+        super.onEditorAction(actionCode)
     }
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
@@ -211,7 +316,12 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         val vx = event.values[0]
         val vy = event.values[1]
         val vz = event.values[2]
-        val (pitchUp, yawRight, rollCw) = remapGyroForDisplay(currentRotation(), vx, vy, vz)
+        val (pitchUp, yawRight, rollCw) = if (usingExternalGyro) {
+            // Controller-space gyro axes (+X right, +Y up, +Z toward player) without screen rotation.
+            Triple(vx, -vy, -vz)
+        } else {
+            remapGyroForDisplay(currentRotation(), vx, vy, vz)
+        }
         nativeOnGyroSample(pitchUp, yawRight, rollCw, dtSec)
     }
 
@@ -220,7 +330,62 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
     // Called from Rust JNI (`android_bridge.rs`)
     fun setGyroEnabled(enabled: Boolean) {
         gyroRequestedByGame = enabled
-        runOnUiThread { updateGyroRegistration() }
+        runOnUiThread { updateGyroRegistration(forceRebind = false) }
+    }
+
+    // Called from Rust JNI (`android_bridge.rs`)
+    fun showSoftKeyboard(show: Boolean) {
+        runOnUiThread {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            if (show) {
+                imeActive = true
+                lastImeText = ""
+                try {
+                    setImeEditorInfoFields(
+                        InputType.TYPE_CLASS_TEXT,
+                        EditorInfo.IME_ACTION_DONE,
+                        EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN,
+                    )
+                    setTextInputState(GameTextState("", 0, 0, -1, -1))
+                } catch (_: Throwable) {
+                }
+                val target: View = mSurfaceView ?: window.decorView
+                target.isFocusable = true
+                target.isFocusableInTouchMode = true
+                target.requestFocus()
+                if (imm != null && !imm.showSoftInput(target, 0)) {
+                    target.post { imm.showSoftInput(target, 0) }
+                }
+            } else {
+                imeActive = false
+                lastImeText = ""
+                val target: View = currentFocus ?: mSurfaceView ?: window.decorView
+                imm?.hideSoftInputFromWindow(target.windowToken, 0)
+                applyImmersiveMode()
+            }
+        }
+    }
+
+    // Called from Rust JNI (`android_bridge.rs`)
+    fun vibrateMs(ms: Int) {
+        if (ms <= 0) return
+        val duration = ms.coerceAtMost(500).toLong()
+        try {
+            val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            if (vibrator?.hasVibrator() == true) {
+                vibrator.vibrate(
+                    VibrationEffect.createOneShot(duration, VibrationEffect.DEFAULT_AMPLITUDE)
+                )
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "vibrateMs($ms) failed", t)
+        }
     }
 
     // Called from Rust JNI (`android_bridge.rs`)
@@ -299,11 +464,152 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         }
     }
 
-    private fun updateGyroRegistration() {
-        sensorManager?.unregisterListener(this)
+    private fun reportSafeInsets(insets: WindowInsetsCompat?) {
+        val resolved = insets ?: ViewCompat.getRootWindowInsets(window.decorView) ?: return
+        val cutout = resolved.getInsets(WindowInsetsCompat.Type.displayCutout())
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        nativeSetSafeInsets(
+            cutout.left / density,
+            cutout.top / density,
+            cutout.right / density,
+            cutout.bottom / density,
+        )
+    }
+
+    private fun syncImeStateDelta(newText: String) {
+        val prev = lastImeText
+        if (prev == newText) return
+        var common = 0
+        val minLen = minOf(prev.length, newText.length)
+        while (common < minLen && prev[common] == newText[common]) {
+            common++
+        }
+        if (common > 0 && common < prev.length && Character.isLowSurrogate(prev[common])) {
+            common--
+        }
+        val deletions = prev.codePointCount(common, prev.length)
+        repeat(deletions) {
+            nativeOnSpecialKey(KeyEvent.KEYCODE_DEL)
+        }
+        if (common < newText.length) {
+            nativeOnTextInput(newText.substring(common))
+        }
+        lastImeText = newText
+    }
+
+    private fun handleLaunchIntent(intent: Intent?) {
+        if (intent == null) return
+        val dataUri = intent.data
+        if (dataUri != null && dispatchLaunchUri(dataUri)) {
+            return
+        }
+        for (key in LAUNCH_ROM_EXTRA_KEYS) {
+            val raw = intent.getStringExtra(key)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            if (raw.startsWith("content://", ignoreCase = true) || raw.startsWith("file://", ignoreCase = true)) {
+                if (dispatchLaunchUri(Uri.parse(raw))) {
+                    return
+                }
+            } else {
+                val file = File(raw)
+                if (file.isFile && file.canRead()) {
+                    nativeSetLaunchRom(file.absolutePath)
+                    return
+                }
+                Log.w(TAG, "Launch intent extra '$key' points to unreadable file: $raw")
+            }
+        }
+    }
+
+    private fun dispatchLaunchUri(uri: Uri): Boolean {
+        val scheme = uri.scheme?.lowercase()
+        if (scheme == "content") {
+            Thread({
+                val importedPath = importDocumentToAppDir(uri, "rom")
+                if (importedPath != null) {
+                    nativeSetLaunchRom(importedPath)
+                } else {
+                    Log.w(TAG, "Failed to import launch intent content URI: $uri")
+                }
+            }, "uprising-intent-rom-import").start()
+            return true
+        }
+        if (scheme == "file" || scheme == null) {
+            val path = uri.path ?: return false
+            val file = File(path)
+            if (file.isFile && file.canRead()) {
+                nativeSetLaunchRom(file.absolutePath)
+                return true
+            }
+            Log.w(TAG, "Launch intent file URI is unreadable: $path")
+        }
+        return false
+    }
+
+    private fun findExternalGamepadGyro(): Triple<Int, SensorManager, Sensor>? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+        for (id in InputDevice.getDeviceIds()) {
+            val dev = InputDevice.getDevice(id) ?: continue
+            if (dev.isVirtual) continue
+            val src = dev.sources
+            val isPad = (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+            val isJoy = (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+            if (!isPad && !isJoy) continue
+            val external = try {
+                val sm = dev.sensorManager
+                val gyro = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+                if (gyro != null) Triple(id, sm, gyro) else null
+            } catch (t: Throwable) {
+                Log.w(TAG, "Could not inspect gyroscope on input device ${dev.name}", t)
+                null
+            }
+            if (external != null) return external
+        }
+        return null
+    }
+
+    private fun unregisterActiveGyro() {
+        try {
+            activeGyroManager?.unregisterListener(this)
+        } catch (_: Throwable) {
+        }
+        activeGyroManager = null
+        activeGyroDeviceId = -1
+        usingExternalGyro = false
         lastGyroTimestampNs = 0L
-        if (gyroRequestedByGame && gyroSensor != null) {
-            sensorManager?.registerListener(this, gyroSensor, SensorManager.SENSOR_DELAY_GAME)
+    }
+
+    private fun updateGyroRegistration(forceRebind: Boolean) {
+        if (!gyroRequestedByGame) {
+            unregisterActiveGyro()
+            return
+        }
+        val external = findExternalGamepadGyro()
+        if (external != null) {
+            val (devId, sm, sensor) = external
+            if (!forceRebind && usingExternalGyro && activeGyroDeviceId == devId && activeGyroManager === sm) {
+                return
+            }
+            unregisterActiveGyro()
+            if (sm.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)) {
+                activeGyroManager = sm
+                activeGyroDeviceId = devId
+                usingExternalGyro = true
+                Log.i(TAG, "Registered external controller gyroscope (deviceId=$devId, sensor=${sensor.name})")
+                return
+            }
+        }
+        val fallbackSm = sensorManager
+        val fallbackSensor = gyroSensor
+        if (!forceRebind && !usingExternalGyro && activeGyroManager === fallbackSm && activeGyroManager != null) {
+            return
+        }
+        unregisterActiveGyro()
+        if (fallbackSm != null && fallbackSensor != null) {
+            if (fallbackSm.registerListener(this, fallbackSensor, SensorManager.SENSOR_DELAY_GAME)) {
+                activeGyroManager = fallbackSm
+                activeGyroDeviceId = -1
+                usingExternalGyro = false
+            }
         }
     }
 
@@ -516,6 +822,7 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
 
     companion object {
         private const val TAG = "UprisingActivity"
+        private val LAUNCH_ROM_EXTRA_KEYS = arrayOf("ROM", "rom", "rom_path", "file", "path", "game")
 
         init {
             System.loadLibrary("uprising_android")

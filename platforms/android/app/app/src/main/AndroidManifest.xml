@@ -38,6 +38,35 @@
                 <category android:name="android.intent.category.GAME" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
+
+            <!-- Handheld frontend / file manager launch intents (ES-DE, Daijisho, Beacon, etc.) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-nintendo-3ds-rom" />
+                <data android:mimeType="application/x-ctr-rom" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="file" />
+                <data android:scheme="content" />
+                <data android:host="*" />
+                <data android:pathPattern=".*\\.3ds" />
+                <data android:pathPattern=".*\\.3DS" />
+                <data android:pathPattern=".*\\.cci" />
+                <data android:pathPattern=".*\\.CCI" />
+                <data android:pathPattern=".*\\.cia" />
+                <data android:pathPattern=".*\\.CIA" />
+                <data android:pathPattern=".*\\.cxi" />
+                <data android:pathPattern=".*\\.CXI" />
+            </intent-filter>
         </activity>
 
         <provider
