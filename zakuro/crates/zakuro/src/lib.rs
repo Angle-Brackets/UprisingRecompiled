@@ -107,6 +107,11 @@ pub fn run_android(app: winit::platform::android::activity::AndroidApp) {
     if let Err(error) = event_loop.run_app(&mut state) {
         log::error!("zakuro android event loop exited with error: {error}");
     }
+    // Ensure emulation state, saves, audio, and Vulkan pipeline cache are flushed before
+    // asking the Activity to finish and terminating the process (avoids winit's one-EventLoop-
+    // per-process `RecreationAttempt` panic if Android later reuses a cached process).
+    drop(state);
+    android_bridge::finish_and_exit();
 }
 
 /// RAII guard enabling 1 ms Windows system timer resolution (`timeBeginPeriod(1)`)

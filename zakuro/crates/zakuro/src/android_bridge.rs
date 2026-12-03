@@ -664,6 +664,13 @@ mod imp {
         });
     }
 
+    pub fn finish_and_exit() {
+        let _ = with_activity(|env, act| {
+            env.call_method(act, "finishAndExit", "()V", &[])?;
+            Ok(())
+        });
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetDataDir(
         mut env: JNIEnv<'_>,
@@ -871,12 +878,15 @@ mod imp {
     pub fn push_secondary_screen_frame(_rgba: &[u8], _width: u32, _height: u32) {}
 
     pub fn set_task_icon(_rgba: &[u8], _width: u32, _height: u32) {}
+
+    pub fn finish_and_exit() {}
 }
 
 pub use imp::{
-    copy_to_clipboard, open_custom_driver_picker, open_saf_document, push_secondary_screen_frame,
-    set_gyro_enabled, set_orientation_mode, set_secondary_display_mode, set_soft_keyboard_visible,
-    set_task_icon, share_log_file, system_property, vibrate_ms,
+    copy_to_clipboard, finish_and_exit, open_custom_driver_picker, open_saf_document,
+    push_secondary_screen_frame, set_gyro_enabled, set_orientation_mode,
+    set_secondary_display_mode, set_soft_keyboard_visible, set_task_icon, share_log_file,
+    system_property, vibrate_ms,
 };
 
 #[cfg(test)]

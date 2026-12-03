@@ -199,6 +199,15 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         dismissSecondaryPresentation()
         unregisterActiveGyro()
         super.onDestroy()
+        if (isFinishing || !isChangingConfigurations) {
+            // `winit` enforces a single EventLoop per OS process (`EventLoopError::RecreationAttempt`).
+            // Posting process exit onto the main Looper lets `ActivityThread` complete the
+            // `activityDestroyed` binder IPC cleanly, then exits the cached process so reopening
+            // from the Android launcher always boots cleanly into a fresh process.
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -503,6 +512,20 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
     // Called from Rust JNI (`android_bridge.rs`) on the render thread when dual-screen presentation is active.
     fun pushSecondaryScreenFrame(rgba: ByteArray, width: Int, height: Int) {
         secondaryPresentation?.presentRgba(rgba, width, height)
+    }
+
+    // Called from Rust JNI (`android_bridge.rs`) once `run_android` has cleanly unwound and
+    // flushed saves/settings/pipeline cache. Closes the task so `onDestroy()` exits the process.
+    fun finishAndExit() {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                try {
+                    finishAndRemoveTask()
+                } catch (_: Throwable) {
+                    finish()
+                }
+            }
+        }
     }
 
     // Called from Rust JNI (`android_bridge.rs`) once the ROM icon is composed on the fly.
