@@ -42,6 +42,12 @@ pub enum Action {
     HostLanRoom,
     /// Join a discovered LAN or direct TCP room at `host:port`.
     JoinDirectRoom(String),
+    /// Fetch or refresh the Citra/Azahar public rooms directory.
+    RefreshPublicRooms,
+    /// Join a Citra/Azahar ENet UDP room at `address` (`host:port` or `host`).
+    JoinCitraRoom { address: String, password: String },
+    /// Send a text chat message to the active Citra/Azahar room.
+    SendRoomChat(String),
     /// Copy the active invite code or room address to clipboard.
     CopyInviteCode(String),
     /// take part in the Download Play offer at this place in the list, or
@@ -274,6 +280,8 @@ pub struct Menus {
 /// the room the player is in, as the multiplayer window shows it.
 pub struct RoomView {
     pub name: String,
+    pub description: Option<String>,
+    pub address: Option<String>,
     /// each member's nickname and the game they play.
     pub members: Vec<(String, String)>,
     /// the port of the room this program holds open, when hosting TCP.
@@ -282,10 +290,14 @@ pub struct RoomView {
     pub invite_code: Option<String>,
     /// measured round-trip latency in ms.
     pub ping_ms: Option<u32>,
-    /// transport badge label (`"P2P Invite"`, `"LAN"`, `"Direct TCP"`).
+    /// transport badge label (`"P2P Invite"`, `"LAN"`, `"Direct TCP"`, `"Azahar / Citra"`).
     pub transport: &'static str,
     /// whether this console is hosting the active room.
     pub is_host: bool,
+    /// recent chat & status messages when connected to a Citra/Azahar room.
+    pub chat_lines: Vec<String>,
+    /// whether text chat input is supported by the active room transport.
+    pub supports_chat: bool,
     /// Download Play, while no game runs.
     pub download_play: Option<DlpView>,
 }

@@ -15,7 +15,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use zakuro_core::room::{
     decode_frame_body, encode_frame, shutdown_all, truncate_utf8, FromRoom, HubCore, HubSink, Link,
-    Mac, Member, RoomBackend, ToRoom, BROADCAST, LARGEST_FRAME, MAX_GAME_LEN, MAX_NICKNAME_LEN,
+    Mac, Member, RoomBackend, ToRoom, LARGEST_FRAME, MAX_GAME_LEN, MAX_NICKNAME_LEN,
     MAX_PACKET_BODY_LEN, PEER_OUTBOX_CAPACITY_LEN, PROTOCOL_VERSION,
 };
 
@@ -40,7 +40,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-fn block_on_p2p<F: std::future::Future>(future: F) -> F::Output {
+pub(crate) fn block_on_p2p<F: std::future::Future>(future: F) -> F::Output {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         tokio::task::block_in_place(|| handle.block_on(future))
     } else {
@@ -748,6 +748,7 @@ impl Drop for P2pConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zakuro_core::room::BROADCAST;
 
     #[test]
     fn invalid_invite_code_returns_error() {

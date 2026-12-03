@@ -2099,6 +2099,15 @@ pub struct Settings {
     pub room_address: String,
     pub room_name: String,
     pub room_port: u16,
+    /// Base or `/lobby` URL for the Citra/Azahar public rooms directory.
+    #[serde(default = "default_lobby_api_url")]
+    pub lobby_api_url: String,
+    /// Whether to filter the Public Rooms browser to Kid Icarus: Uprising lobbies.
+    #[serde(default = "default_true")]
+    pub lobby_kiu_only: bool,
+    /// Last-used direct Azahar/Citra room address (`host:port`).
+    #[serde(default)]
+    pub citra_room_address: String,
     /// check GitHub Releases automatically on startup (KIU desktop launcher).
     pub check_updates_on_startup: bool,
     /// include pre-release / snapshot test builds in the desktop auto-updater.
@@ -2216,6 +2225,9 @@ impl Default for Settings {
             room_address: String::new(),
             room_name: String::new(),
             room_port: zakuro_core::room::DEFAULT_PORT,
+            lobby_api_url: default_lobby_api_url(),
+            lobby_kiu_only: true,
+            citra_room_address: String::new(),
             check_updates_on_startup: true,
             update_prereleases: false,
             touch_overlay: TouchOverlayMode::Auto,
@@ -2268,6 +2280,10 @@ fn default_dsu_port() -> u16 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_lobby_api_url() -> String {
+    crate::lobby_directory::DEFAULT_LOBBY_URL.to_owned()
 }
 
 fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>

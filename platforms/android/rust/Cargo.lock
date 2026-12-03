@@ -5024,6 +5024,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "rusty_enet"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5944ffaf525ad41a2b9192bec1b32bd22f71e8329369c19ccb92a6e04b25937a"
+dependencies = [
+ "js-sys",
+]
+
+[[package]]
 name = "ruzstd"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7242,13 +7251,17 @@ dependencies = [
  "nokhwa",
  "raw-window-handle",
  "recomp3ds",
+ "reqwest",
  "rfd",
+ "rustls",
+ "rusty_enet",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "socket2 0.5.10",
  "tokio",
  "toml",
+ "webpki-roots",
  "winit",
  "zakuro-common",
  "zakuro-core",

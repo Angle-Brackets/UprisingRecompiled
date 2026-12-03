@@ -5,6 +5,7 @@
 pub mod android_bridge;
 mod audio;
 mod camera;
+mod citra_room;
 mod cli;
 mod discord;
 mod gamepad;
@@ -18,6 +19,7 @@ mod kiu_multiplayer;
 mod kiu_options;
 mod lan_discovery;
 mod library;
+mod lobby_directory;
 mod menus;
 pub mod mod_manager;
 mod p2p;
@@ -414,6 +416,7 @@ fn init_app(
         camera: None,
         room: None,
         room_connecting: None,
+        public_rooms_rx: None,
         lan_browser: None,
         dlp_guest: None,
         presence: discord::Presence::new(),
@@ -1199,6 +1202,10 @@ enum ActiveRoom {
     },
     P2pHost(p2p::P2pHost),
     P2pClient(p2p::P2pConnection),
+    Citra {
+        conn: citra_room::CitraRoomConnection,
+        address: String,
+    },
 }
 
 impl ActiveRoom {
@@ -1207,6 +1214,24 @@ impl ActiveRoom {
             Self::Direct { conn, .. } => conn.room().to_owned(),
             Self::P2pHost(host) => host.room_name(),
             Self::P2pClient(client) => client.room_name(),
+            Self::Citra { conn, .. } => conn.room_name(),
+        }
+    }
+
+    fn room_description(&self) -> Option<String> {
+        match self {
+            Self::Citra { conn, .. } => {
+                let d = conn.room_description();
+                (!d.is_empty()).then_some(d)
+            }
+            _ => None,
+        }
+    }
+
+    fn room_address(&self) -> Option<String> {
+        match self {
+            Self::Citra { address, .. } => Some(address.clone()),
+            _ => None,
         }
     }
 
@@ -1215,6 +1240,7 @@ impl ActiveRoom {
             Self::Direct { conn, .. } => conn.open(),
             Self::P2pHost(host) => host.open(),
             Self::P2pClient(client) => client.open(),
+            Self::Citra { conn, .. } => conn.open(),
         }
     }
 
@@ -1223,10 +1249,11 @@ impl ActiveRoom {
             Self::Direct { conn, .. } => conn.members(),
             Self::P2pHost(host) => host.members(),
             Self::P2pClient(client) => client.members(),
+            Self::Citra { conn, .. } => conn.members(),
         }
     }
 
-    fn playing(&self, game: &str) {
+    fn playing(&self, game: &str, title_id: u64) {
         match self {
             Self::Direct { conn, lan, .. } => {
                 conn.playing(game);
@@ -1236,6 +1263,7 @@ impl ActiveRoom {
             }
             Self::P2pHost(host) => host.backend().playing(game),
             Self::P2pClient(client) => client.playing(game),
+            Self::Citra { conn, .. } => conn.set_game_info(game, title_id),
         }
     }
 
@@ -1244,6 +1272,7 @@ impl ActiveRoom {
             Self::Direct { conn, .. } => conn.link(),
             Self::P2pHost(host) => host.link(),
             Self::P2pClient(client) => client.link(),
+            Self::Citra { conn, .. } => conn.link(),
         }
     }
 
@@ -1258,12 +1287,13 @@ impl ActiveRoom {
             }
             Self::P2pHost(_) => Some(0),
             Self::P2pClient(client) => client.ping_ms(),
+            Self::Citra { conn, .. } => conn.ping_ms(),
         }
     }
 
     fn invite_code(&self) -> Option<&str> {
         match self {
-            Self::Direct { .. } => None,
+            Self::Direct { .. } | Self::Citra { .. } => None,
             Self::P2pHost(host) => Some(host.invite_code()),
             Self::P2pClient(client) => Some(client.invite_code()),
         }
@@ -1272,14 +1302,14 @@ impl ActiveRoom {
     fn lan_port(&self) -> Option<u16> {
         match self {
             Self::Direct { server, .. } => server.as_ref().map(|s| s.port()),
-            Self::P2pHost(_) | Self::P2pClient(_) => None,
+            Self::P2pHost(_) | Self::P2pClient(_) | Self::Citra { .. } => None,
         }
     }
 
     fn lan_nonce(&self) -> Option<u64> {
         match self {
             Self::Direct { lan, .. } => lan.as_ref().map(|a| a.nonce()),
-            Self::P2pHost(_) | Self::P2pClient(_) => None,
+            Self::P2pHost(_) | Self::P2pClient(_) | Self::Citra { .. } => None,
         }
     }
 
@@ -1287,7 +1317,7 @@ impl ActiveRoom {
         match self {
             Self::Direct { server, .. } => server.is_some(),
             Self::P2pHost(_) => true,
-            Self::P2pClient(_) => false,
+            Self::P2pClient(_) | Self::Citra { .. } => false,
         }
     }
 
@@ -1296,6 +1326,24 @@ impl ActiveRoom {
             Self::Direct { lan: Some(_), .. } => "LAN Host",
             Self::Direct { .. } => "LAN / TCP",
             Self::P2pHost(_) | Self::P2pClient(_) => "P2P Invite",
+            Self::Citra { .. } => "Azahar / Citra",
+        }
+    }
+
+    fn chat_lines(&self) -> Vec<String> {
+        match self {
+            Self::Citra { conn, .. } => conn.chat_lines(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn supports_chat(&self) -> bool {
+        matches!(self, Self::Citra { .. })
+    }
+
+    fn send_chat(&self, message: &str) {
+        if let Self::Citra { conn, .. } = self {
+            conn.send_chat(message);
         }
     }
 
@@ -1414,10 +1462,12 @@ struct App {
     /// Cached HUD combat-mode state (`Some(true)` = Air Combat, `Some(false)` = Ground Combat)
     /// so `zakuro_gpu::set_hud_config` switches live on Air <-> Ground transitions.
     last_hud_flying: Option<bool>,
-    /// Active multiplayer room backend (Direct/LAN TCP host or client, or Iroh P2P).
+    /// Active multiplayer room backend (Direct/LAN TCP, Iroh P2P, or Citra/Azahar ENet).
     room: Option<ActiveRoom>,
     /// Pending background room host/join worker so connecting never stalls UI/audio.
     room_connecting: Option<std::sync::mpsc::Receiver<Result<ActiveRoom, String>>>,
+    /// Pending background fetch of the Citra/Azahar public rooms directory.
+    public_rooms_rx: Option<std::sync::mpsc::Receiver<Result<Vec<lobby_directory::PublicRoom>, String>>>,
     /// Active LAN discovery listener while the Multiplayer dialog is open.
     lan_browser: Option<lan_discovery::LanBrowser>,
     /// Download Play as a guest, while in a room with no game running.
@@ -3289,7 +3339,7 @@ impl App {
             window.set_window_icon(None);
         }
         if let Some(room) = &self.room {
-            room.playing("");
+            room.playing("", 0);
         }
         if let Some(audio) = &self.audio {
             audio.clear();
@@ -4862,6 +4912,13 @@ impl App {
             Action::LoadState => self.load_state(),
             Action::HostLanRoom => self.host_room(),
             Action::JoinDirectRoom(address) => self.join_room(&address),
+            Action::RefreshPublicRooms => self.refresh_public_rooms(),
+            Action::JoinCitraRoom { address, password } => self.join_citra_room(&address, &password),
+            Action::SendRoomChat(message) => {
+                if let Some(room) = &self.room {
+                    room.send_chat(&message);
+                }
+            }
             Action::HostP2pRoom => self.host_p2p_room(),
             Action::JoinP2pRoom(invite) => self.join_p2p_room(&invite),
             Action::CopyInviteCode(code) => {
@@ -5544,6 +5601,7 @@ impl App {
         }
         self.sync_touch_overlay();
         self.poll_room_connect();
+        self.poll_public_rooms();
         // a room that went away takes the game's local wireless with it
         if self.room.as_ref().is_some_and(|room| !room.open()) {
             self.leave_room();
@@ -6265,7 +6323,8 @@ impl App {
         game.system.room = self.room.as_ref().map(|room| room.link());
         zakuro_core::services::uds::sync_shared_page_mac(&mut game.system);
         if let Some(room) = &self.room {
-            room.playing(&game.name);
+            let title_id = game.system.title.as_ref().map_or(0, |t| t.program_id());
+            room.playing(&game.name, title_id);
         }
     }
 
@@ -6349,6 +6408,82 @@ impl App {
                 server: None,
             })
         });
+    }
+
+    /// Joins a Citra/Azahar ENet UDP room at `address` (`host:port` or `host`).
+    fn join_citra_room(&mut self, address: &str, password: &str) {
+        let address = address.trim().to_owned();
+        if address.is_empty() {
+            return;
+        }
+        let nickname = self.nickname();
+        let password = password.to_owned();
+        let console_id = self.settings.console_id;
+        let initial_game = match &self.game {
+            Some(g) => (
+                g.name.clone(),
+                g.system.title.as_ref().map_or(0, |t| t.program_id()),
+            ),
+            None => (String::new(), 0),
+        };
+        let label = format!("Joining Azahar room {address}...");
+        self.start_room_task(&label, move || {
+            let conn = citra_room::CitraRoomConnection::join(
+                &address,
+                &nickname,
+                &password,
+                console_id,
+                (&initial_game.0, initial_game.1),
+            )?;
+            Ok(ActiveRoom::Citra { conn, address })
+        });
+    }
+
+    /// Starts an asynchronous fetch of the Citra/Azahar public room directory.
+    fn refresh_public_rooms(&mut self) {
+        let url = self.settings.lobby_api_url.clone();
+        self.menus.mp_ui.public_rooms_loading = true;
+        self.menus.mp_ui.public_rooms_error = None;
+        self.menus.mp_ui.public_rooms_fetched = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.public_rooms_rx = Some(rx);
+        if std::thread::Builder::new()
+            .name("lobby directory".into())
+            .spawn(move || {
+                let _ = tx.send(lobby_directory::fetch_public_rooms(&url));
+            })
+            .is_err()
+        {
+            self.public_rooms_rx = None;
+            self.menus.mp_ui.public_rooms_loading = false;
+            self.menus.mp_ui.public_rooms_error =
+                Some("Could not start lobby directory request thread.".into());
+        }
+    }
+
+    /// Polls any pending public room directory fetch without blocking UI/emulation.
+    fn poll_public_rooms(&mut self) {
+        let Some(rx) = &self.public_rooms_rx else { return };
+        match rx.try_recv() {
+            Ok(Ok(rooms)) => {
+                self.public_rooms_rx = None;
+                self.menus.mp_ui.public_rooms_loading = false;
+                self.menus.mp_ui.public_rooms_error = None;
+                self.menus.mp_ui.public_rooms = rooms;
+            }
+            Ok(Err(err)) => {
+                self.public_rooms_rx = None;
+                self.menus.mp_ui.public_rooms_loading = false;
+                self.menus.mp_ui.public_rooms_error = Some(err);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.public_rooms_rx = None;
+                self.menus.mp_ui.public_rooms_loading = false;
+                self.menus.mp_ui.public_rooms_error =
+                    Some("Public lobby fetch stopped unexpectedly.".into());
+            }
+        }
     }
 
     /// Tears down any previous room and launches a background host/join task.
@@ -6588,6 +6723,8 @@ impl App {
                 let members = active.members();
                 menus::RoomView {
                     name: active.room_name(),
+                    description: active.room_description(),
+                    address: active.room_address(),
                     download_play: self
                         .menus
                         .multiplayer_open
@@ -6606,6 +6743,8 @@ impl App {
                     ping_ms: active.ping_ms(),
                     transport: active.transport_label(),
                     is_host: active.is_host(),
+                    chat_lines: active.chat_lines(),
+                    supports_chat: active.supports_chat(),
                 }
             });
         let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {

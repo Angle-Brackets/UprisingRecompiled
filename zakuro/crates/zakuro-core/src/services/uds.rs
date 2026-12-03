@@ -14,10 +14,10 @@ use crate::kernel::sync::ResetType;
 use crate::kernel::thread::{nanos_to_ticks, ThreadId, ThreadStatus};
 use crate::room::{Mac, BROADCAST};
 use crate::services::uds_frame::{
-    decode_data_frame, decode_envelope, decode_node_map, encode_envelope, encode_network_ssid,
-    encode_node_map, encode_secure_data_packet, AssociationResponseFrame, AuthenticationFrame,
-    DataFrame, EapolConnectionType, EapolLogoff, EapolNodeInfo, EapolStart, NodeMapEntry,
-    WifiPacketType, MAX_NODES as FRAME_MAX_NODES,
+    crypt_beacon_data, decode_data_frame, decode_envelope, decode_node_map, encode_envelope,
+    encode_node_map, encode_secure_data_packet, md5_digest, AssociationResponseFrame,
+    AuthenticationFrame, DataFrame, EapolConnectionType, EapolLogoff, EapolNodeInfo, EapolStart,
+    NodeMapEntry, WifiPacketType, MAX_NODES as FRAME_MAX_NODES,
 };
 use crate::System;
 
@@ -1192,17 +1192,15 @@ fn write_beacons(
 
 /// a host's beacon, the way a title reads one out of a scan: the fixed
 /// fields of an 802.11 beacon, an SSID of eight zeroes, then Nintendo's
-/// tags, the network's and its nodes'. the nodes go in the clear, only
-/// GetNodeInformationList reads them.
+/// tags (NetworkInfo + AES-128-CTR encrypted node tags matching Azahar `nwm_uds`).
 fn beacon(network: &[u8], peers: &[Peer]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(0x200);
     // up for 15 minutes, every 100 time units, its capabilities
     frame.extend_from_slice(&900_000_000u64.to_le_bytes());
     frame.extend_from_slice(&100u16.to_le_bytes());
     frame.extend_from_slice(&0x0431u16.to_le_bytes());
-    let network_id = network.get(0x18..0x1C).map_or(0, |id| u32::from_be_bytes(id.try_into().unwrap()));
-    frame.extend_from_slice(&[0, 8]);
-    frame.extend_from_slice(&encode_network_ssid(network_id));
+    frame.extend_from_slice(&[0u8, 8]);
+    frame.extend_from_slice(&[0u8; 8]);
     frame.extend_from_slice(&[0xDD, 7, 0x00, 0x1F, 0x32, 20, 0x0A, 0x00, 0x00]);
 
     // the network, from its OUI on, hashed with its hash zeroed
@@ -1217,7 +1215,7 @@ fn beacon(network: &[u8], peers: &[Peer]) -> Vec<u8> {
     frame.push(info.len() as u8);
     frame.extend_from_slice(&info);
 
-    // the nodes, the host first, big-endian as the console has them
+    // the nodes, the host first, big-endian, with MD5 + AES-128-CTR encryption
     let max = (network[0x1D] as usize).min(MAX_NODES);
     let mut nodes = vec![0u8; 0x12];
     let mask = peers.iter().filter(|peer| (1..=max as u16).contains(&peer.node_id)).fold(0u16, |mask, peer| mask | 1 << (peer.node_id - 1));
@@ -1235,6 +1233,9 @@ fn beacon(network: &[u8], peers: &[Peer]) -> Vec<u8> {
         }
         nodes.extend_from_slice(&entry);
     }
+    let md5 = md5_digest(&nodes[0x10..]);
+    nodes[0..0x10].copy_from_slice(&md5);
+    crypt_beacon_data(network, &mut nodes);
     for (kind, part) in [(24u8, &nodes[..nodes.len().min(FIRST_TAG_DATA)]), (25, &nodes[nodes.len().min(FIRST_TAG_DATA)..])] {
         if kind == 25 && part.is_empty() {
             break;
@@ -1252,6 +1253,7 @@ fn beacon(network: &[u8], peers: &[Peer]) -> Vec<u8> {
 fn beacon_nodes(network: &[u8], first: &[u8], second: &[u8]) -> Vec<u8> {
     let mut data = first.get(4..).unwrap_or_default().to_vec();
     data.extend_from_slice(second.get(4..).unwrap_or_default());
+    crypt_beacon_data(network, &mut data);
     let max = (network[0x1D] as usize).min(MAX_NODES);
     let mut out = vec![0u8; NODE_SIZE * MAX_NODES];
     for index in 0..max {
@@ -1417,6 +1419,7 @@ fn reconstruct_logoff_peers(
     logoff: &EapolLogoff,
     node_map: &[(Mac, u16)],
     host_mac: Mac,
+    allow_missing_peer_macs: bool,
 ) -> Option<Vec<Peer>> {
     if !(2..=MAX_NODES as u8).contains(&logoff.max_nodes)
         || logoff.connected_nodes > logoff.max_nodes
@@ -1436,7 +1439,8 @@ fn reconstruct_logoff_peers(
             .iter()
             .find(|&&(_, id)| id == node_id)
             .map(|&(mac, _)| mac)
-            .or_else(|| (node_id == HOST_NODE).then_some(host_mac))?;
+            .or_else(|| (node_id == HOST_NODE).then_some(host_mac))
+            .or_else(|| allow_missing_peer_macs.then_some([0; 6]))?;
         peers.push(Peer { node_id, mac, node: entry.to_le_bytes().to_vec() });
     }
     peers.sort_by_key(|peer| peer.node_id);
@@ -1522,10 +1526,12 @@ fn handle_authentication(system: &mut System, from: Mac, payload: &[u8]) {
                 send_frame(system, from, WifiPacketType::Deauthentication, channel, &[]);
                 return;
             }
-            if auth.passphrase_hash != passphrase_hash(uds.network_id(), &uds.passphrase) {
-                log::info!("uds: {} asked to join with the wrong network or passphrase", mac_text(&from));
-                send_frame(system, from, WifiPacketType::Deauthentication, channel, &[]);
-                return;
+            if let Some(provided) = auth.passphrase_hash {
+                if Some(provided) != passphrase_hash(uds.network_id(), &uds.passphrase) {
+                    log::info!("uds: {} asked to join with the wrong network or passphrase", mac_text(&from));
+                    send_frame(system, from, WifiPacketType::Deauthentication, channel, &[]);
+                    return;
+                }
             }
             let assoc_slot = uds
                 .peers
@@ -1609,7 +1615,7 @@ fn handle_assoc_response(system: &mut System, from: Mac, payload: &[u8]) {
         EapolConnectionType::Client
     };
     let start = EapolStart {
-        assoc_id: resp.assoc_id,
+        assoc_id: resp.assoc_id & 0x3FFF,
         conn_type,
         node: EapolNodeInfo::from_le_slice(&uds.node),
     };
@@ -1664,7 +1670,7 @@ fn handle_data_packet(system: &mut System, from: Mac, payload: &[u8]) {
     match frame {
         DataFrame::EapolStart(start) => handle_eapol_start(system, from, start),
         DataFrame::EapolLogoff(logoff) => handle_eapol_logoff(system, from, logoff),
-        DataFrame::SecureData(header, body) => handle_secure_data(system, from, header, body),
+        DataFrame::SecureData(header, body) => handle_secure_data(system, from, payload, header, body),
     }
 }
 
@@ -1727,7 +1733,9 @@ fn handle_eapol_logoff(system: &mut System, from: Mac, logoff: EapolLogoff) {
         return;
     }
 
-    let Some(peers) = reconstruct_logoff_peers(&logoff, &uds.node_map, from) else {
+    let allow_missing_peer_macs = uds.joining.as_ref().is_some_and(|joining| joining.spectator)
+        || uds.status.status == SPECTATOR;
+    let Some(peers) = reconstruct_logoff_peers(&logoff, &uds.node_map, from, allow_missing_peer_macs) else {
         log::warn!("uds: {} sent a malformed EAPoL_Logoff", mac_text(&from));
         if uds.joining.is_some() {
             end_with_join_reply(
@@ -1741,7 +1749,7 @@ fn handle_eapol_logoff(system: &mut System, from: Mac, logoff: EapolLogoff) {
     };
 
     if let Some(joining) = uds.joining.take() {
-        if logoff.client_mac != local_mac || now >= joining.until {
+        if (logoff.client_mac != local_mac && logoff.client_mac != [0u8; 6]) || now >= joining.until {
             uds.joining = Some(joining);
             return;
         }
@@ -1809,30 +1817,77 @@ fn handle_eapol_logoff(system: &mut System, from: Mac, logoff: EapolLogoff) {
 fn handle_secure_data(
     system: &mut System,
     from: Mac,
+    raw_payload: &[u8],
     header: crate::services::uds_frame::SecureDataHeader,
     payload: &[u8],
 ) {
-    let uds = &mut system.services.uds;
-    if !uds.connected()
-        || payload.len() > MAX_SEND as usize
-        || (header.dest_node_id != BROADCAST_NODE && header.dest_node_id != uds.status.node_id)
-    {
+    let relay_target = {
+        let uds = &system.services.uds;
+        if !uds.connected()
+            || payload.len() > MAX_SEND as usize
+            || header.src_node_id == uds.status.node_id
+        {
+            return;
+        }
+        if uds.status.status == HOST {
+            let Some(expected_node) = uds
+                .peers
+                .iter()
+                .find(|peer| peer.mac == from)
+                .map(|peer| peer.node_id)
+            else {
+                return;
+            };
+            if header.src_node_id != expected_node {
+                log::warn!(
+                    "uds: {} spoofed source node_id {} (expected {expected_node})",
+                    mac_text(&from),
+                    header.src_node_id
+                );
+                return;
+            }
+            if header.dest_node_id != HOST_NODE && header.dest_node_id != BROADCAST_NODE {
+                uds.peers
+                    .iter()
+                    .find(|peer| peer.node_id == header.dest_node_id)
+                    .map(|peer| (peer.mac, uds.channel()))
+            } else {
+                None
+            }
+        } else {
+            if header.dest_node_id != BROADCAST_NODE && header.dest_node_id != uds.status.node_id {
+                return;
+            }
+            let valid_sender = if uds.host == Some(from) {
+                uds.peers.iter().any(|peer| peer.node_id == header.src_node_id)
+            } else {
+                uds.peers
+                    .iter()
+                    .find(|peer| peer.mac == from)
+                    .is_some_and(|peer| peer.node_id == header.src_node_id)
+            };
+            if !valid_sender {
+                log::warn!(
+                    "uds: {} sent SecureData from unmapped/spoofed node_id {}",
+                    mac_text(&from),
+                    header.src_node_id
+                );
+                return;
+            }
+            if header.dest_node_id != BROADCAST_NODE && header.dest_node_id != uds.status.node_id {
+                return;
+            }
+            None
+        }
+    };
+
+    if let Some((dest_mac, channel)) = relay_target {
+        send_frame(system, dest_mac, WifiPacketType::Data, channel, raw_payload);
         return;
     }
-    let Some(expected_node) = uds
-        .peers
-        .iter()
-        .find(|peer| peer.mac == from)
-        .map(|peer| peer.node_id)
-    else {
-        return;
-    };
-    if header.src_node_id != expected_node {
-        log::warn!(
-            "uds: {} spoofed source node_id {} (expected {expected_node})",
-            mac_text(&from),
-            header.src_node_id
-        );
+
+    let uds = &mut system.services.uds;
+    if header.dest_node_id != BROADCAST_NODE && header.dest_node_id != uds.status.node_id {
         return;
     }
     let mut events = Vec::new();
@@ -2794,5 +2849,178 @@ mod tests {
         assert_eq!(read_mac(&mut system), room_mac);
         end_after_load(&mut system);
         assert_eq!(read_mac(&mut system), console_mac);
+    }
+
+    #[test]
+    fn azahar_interop_6byte_auth_zero_mac_logoff_and_host_relayed_data() {
+        let server = crate::room::Server::start(0, "Azahar UDS", "", 8).unwrap();
+        let addr = format!("127.0.0.1:{}", server.port());
+        let conn1 = crate::room::Connection::join(&addr, "Host", "").unwrap();
+        let conn2 = crate::room::Connection::join(&addr, "Client2", "").unwrap();
+        let conn3 = crate::room::Connection::join(&addr, "Azahar3", "").unwrap();
+        for _ in 0..200 {
+            if conn1.members().len() == 3
+                && conn2.members().len() == 3
+                && conn3.members().len() == 3
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (mut host, host_buffer) = console(conn1.link());
+        let (mut client2, client2_buffer) = console(conn2.link());
+        let (mut azahar3, azahar3_buffer) = console(conn3.link());
+        initialize(&mut host, &host_buffer, 'H');
+        initialize(&mut client2, &client2_buffer, '2');
+        initialize(&mut azahar3, &azahar3_buffer, '3');
+
+        let host_mac = host.room.as_ref().unwrap().mac();
+        let client2_mac = client2.room.as_ref().unwrap().mac();
+        let network = make_network(KIU_COMM_ID_USA, 3, 0xCAFE_BEEF, 11);
+        assert_eq!(host_network(&mut host, &host_buffer, &network, b"secret-pw"), 0);
+        settle(&mut [&mut host, &mut client2, &mut azahar3]);
+
+        // (a) Wrong passphrase with IE tag is still rejected, while 6-byte Azahar SEQ1 (no IE tag)
+        //     is accepted by the passphrase-protected host.
+        let mut seen_net = network.clone();
+        seen_net[0..6].copy_from_slice(&host_mac);
+        connect_client(&mut azahar3, &azahar3_buffer, host_mac, &seen_net, b"wrong", 1);
+        settle(&mut [&mut host, &mut azahar3]);
+        assert_eq!(azahar3.services.uds.status.status, NOT_CONNECTED);
+
+        // Simulate Azahar sending 6-byte AuthenticationFrame SEQ1 (no passphrase hash IE).
+        connect_client(&mut client2, &client2_buffer, host_mac, &seen_net, b"secret-pw", 1);
+        settle(&mut [&mut host, &mut client2]);
+        assert_eq!(client2.services.uds.status.status, CLIENT);
+        assert_eq!(client2.services.uds.status.node_id, 2);
+
+        // Send raw 6-byte Authentication SEQ1 + EAPoL_Start from azahar3 -> completes node 3 join.
+        send_frame(
+            &azahar3,
+            host_mac,
+            WifiPacketType::Authentication,
+            11,
+            &AuthenticationFrame::seq1(None).to_bytes(),
+        );
+        let start3 = EapolStart {
+            assoc_id: 3,
+            conn_type: EapolConnectionType::Client,
+            node: EapolNodeInfo { friend_code_seed: 0x9999, ..Default::default() },
+        }
+        .encode_packet();
+        send_frame(&azahar3, host_mac, WifiPacketType::Data, 11, &start3);
+        settle(&mut [&mut host, &mut client2, &mut azahar3]);
+        assert_eq!(host.services.uds.status.total, 3);
+        assert_eq!(client2.services.uds.status.total, 3);
+
+        // (c) Verify beacon Tag 24 payload is encrypted (doesn't expose plaintext friend_code_seed)
+        //     and round-trips via GetNodeInformationList.
+        let frame = beacon(&host.services.uds.network, &host.services.uds.peers);
+        let tag24_pos = frame.windows(6).position(|w| w[0] == 0xDD && w[2..6] == [0x00, 0x1F, 0x32, 24]).unwrap();
+        let tag24_len = frame[tag24_pos + 1] as usize;
+        let tag24_body = &frame[tag24_pos + 2..tag24_pos + 2 + tag24_len];
+        let seed_bytes = 0x1234_5678u64.to_be_bytes();
+        assert!(!tag24_body.windows(8).any(|w| w == seed_bytes), "beacon Tag 24 must be AES-CTR encrypted");
+        client2.memory.write_bytes(0x0800_0000, &seen_net);
+        client2.memory.write_bytes(0x0800_0400, tag24_body);
+        assert_eq!(
+            request(
+                &mut client2,
+                &client2_buffer,
+                &[
+                    0x001F_0006,
+                    Descriptor::static_buffer(NETWORK_SIZE as u32, 1),
+                    0x0800_0000,
+                    Descriptor::static_buffer(tag24_body.len() as u32, 2),
+                    0x0800_0400,
+                    Descriptor::static_buffer(0, 3),
+                    0x0800_0600,
+                ],
+            ),
+            0
+        );
+        let mut decoded_nodes = [0u8; 0x80];
+        client2.memory.read_bytes(0x0800_3000, &mut decoded_nodes);
+        assert_eq!(u64::from_le_bytes(decoded_nodes[0..8].try_into().unwrap()), 0x1234_5678);
+
+        // (b) Azahar EAPoL_Logoff with `client_mac == [0; 6]` completes a joining client.
+        let (pair_host, pair_client) = Link::pair();
+        let (mut azahar_host, _) = console(pair_host);
+        let (mut azahar_joiner, azahar_joiner_buf) = console(pair_client);
+        initialize(&mut azahar_joiner, &azahar_joiner_buf, '4');
+        let az_host_mac = azahar_host.room.as_ref().unwrap().mac();
+        let az_joiner_mac = azahar_joiner.room.as_ref().unwrap().mac();
+        connect_client(&mut azahar_joiner, &azahar_joiner_buf, az_host_mac, &seen_net, b"", 1);
+        assert_eq!(azahar_joiner.services.uds.status.status, CONNECTING);
+        let nmap4 = encode_node_map(&[
+            NodeMapEntry { mac: az_host_mac, node_id: 1 },
+            NodeMapEntry { mac: az_joiner_mac, node_id: 2 },
+        ]);
+        let mut nodes4 = [EapolNodeInfo::default(); FRAME_MAX_NODES];
+        nodes4[0] = EapolNodeInfo { network_node_id: 1, ..Default::default() };
+        nodes4[1] = EapolNodeInfo { network_node_id: 2, ..Default::default() };
+        let zero_mac_logoff = EapolLogoff {
+            assigned_node_id: 2,
+            client_mac: [0; 6],
+            connected_nodes: 2,
+            max_nodes: 4,
+            nodes: nodes4,
+        }
+        .encode_packet();
+        send_frame(&azahar_host, az_joiner_mac, WifiPacketType::NodeMap, 11, &nmap4);
+        send_frame(&azahar_host, az_joiner_mac, WifiPacketType::Data, 11, &zero_mac_logoff);
+        settle(&mut [&mut azahar_host, &mut azahar_joiner]);
+        assert_eq!(azahar_joiner.services.uds.status.status, CLIENT);
+        assert_eq!(azahar_joiner.services.uds.status.node_id, 2);
+
+        // (d) & (e) Zakuro host relays unicast node 2 -> node 3 SecureData sent to AP (`host_mac`),
+        //     direct SendTo(3) reaches node 3 directly, and client2 accepts host-relayed packets.
+        assert_eq!(request(&mut client2, &client2_buffer, &[0x0012_0100, 1, 0x5F4, 2, BROADCAST_NODE as u32]), 0);
+        // Drain prior control frames from azahar3's room inbox so we only inspect relayed data.
+        let _ = azahar3.room.as_ref().unwrap().receive();
+        client2.memory.write_bytes(0x0800_0800, b"c2-to-c3");
+        assert_eq!(
+            request(&mut client2, &client2_buffer, &[0x0017_0182, 0, 3, 2, 3, 8, 0, Descriptor::static_buffer(8, 0), 0x0800_0800]),
+            0
+        );
+        // Also send a node 2 -> node 3 SecureData to `host_mac` to exercise AP relay on host.
+        let via_ap = encode_secure_data_packet(2, 8, 3, 2, b"ap-relay").unwrap();
+        send_frame(&client2, host_mac, WifiPacketType::Data, 11, &via_ap);
+        // Meanwhile, simulate host relaying a SecureData from node 3 to client2 (node 2).
+        let relayed_from_host = encode_secure_data_packet(2, 7, 2, 3, b"relayed-3").unwrap();
+        send_frame(&host, client2_mac, WifiPacketType::Data, 11, &relayed_from_host);
+        settle(&mut [&mut host, &mut client2]);
+
+        assert_eq!(request(&mut client2, &client2_buffer, &[0x0014_00C0, 1, 0x172, 0x5C8]), 0);
+        assert_eq!(client2_buffer.get(&mut client2.memory, 2), 9);
+        assert_eq!(client2_buffer.get(&mut client2.memory, 3), 3);
+        let mut got = [0u8; 9];
+        client2.memory.read_bytes(0x0800_3000, &mut got);
+        assert_eq!(&got, b"relayed-3");
+
+        // Verify azahar3's raw room inbox received both direct `c2-to-c3` and host-relayed `ap-relay`.
+        let azahar3_msgs = azahar3.room.as_ref().unwrap().receive();
+        assert!(
+            azahar3_msgs.iter().any(|(from, body)| {
+                *from == client2_mac
+                    && matches!(
+                        decode_envelope(body),
+                        Some((WifiPacketType::Data, 11, p))
+                            if matches!(decode_data_frame(p), Some(DataFrame::SecureData(h, b)) if h.src_node_id == 2 && h.dest_node_id == 3 && b == b"c2-to-c3")
+                    )
+            }),
+            "direct SendTo(3) must reach node 3"
+        );
+        assert!(
+            azahar3_msgs.iter().any(|(from, body)| {
+                *from == host_mac
+                    && matches!(
+                        decode_envelope(body),
+                        Some((WifiPacketType::Data, 11, p))
+                            if matches!(decode_data_frame(p), Some(DataFrame::SecureData(h, b)) if h.src_node_id == 2 && h.dest_node_id == 3 && b == b"ap-relay")
+                    )
+            }),
+            "host must relay client-2 unicast SecureData sent via AP to client-3"
+        );
     }
 }
