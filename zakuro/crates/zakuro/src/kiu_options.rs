@@ -208,9 +208,9 @@ impl Menus {
                 crate::menus::paint_warning_icon(&painter, badge_pos, 15.0, vis);
                 resp = resp.on_hover_text("Update available — open System to install.");
             } else if tab == SettingsTab::Community {
-                let badge_pos = pos2(resp.rect.right() - 4.0, resp.rect.top() + 3.0);
+                let badge_pos = pos2(resp.rect.right() - 3.0, resp.rect.top() + 2.0);
                 let painter = ui.painter().with_clip_rect(ui.ctx().content_rect());
-                crate::menus::paint_discord_badge(&painter, badge_pos, 16.0, vis);
+                crate::menus::paint_discord_badge(&painter, badge_pos, 20.0, vis);
                 resp = resp.on_hover_text("Join the Discord server for release & beta announcements.");
             }
             resp.clicked() && !active
@@ -4583,11 +4583,11 @@ fn tab_community(ui: &mut Ui, actions: &mut Vec<Action>) {
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        let btn = parchment_button(ui, "     Join Discord", vec2(158.0, 28.0), true);
+                        let btn = parchment_button(ui, "      Join Discord", vec2(162.0, 28.0), true);
                         crate::menus::paint_discord_badge(
                             ui.painter(),
-                            pos2(btn.rect.left() + 18.0, btn.rect.center().y),
-                            16.0,
+                            pos2(btn.rect.left() + 20.0, btn.rect.center().y + 0.5),
+                            21.0,
                             1.0,
                         );
                         if btn.clicked() {

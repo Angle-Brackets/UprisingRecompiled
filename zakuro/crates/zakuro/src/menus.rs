@@ -552,77 +552,35 @@ pub(crate) fn paint_warning_icon(painter: &egui::Painter, center: egui::Pos2, si
     );
 }
 
-/// Vector Discord Clyde badge in the same ink-outlined medallion style as [`paint_warning_icon`].
+const DISCORD_BADGE_PNG: &[u8] = include_bytes!("assets/discord_badge.png");
+
+fn discord_badge_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new("kiu_discord_badge_tex_v1");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(tex);
+    }
+    let decoded = image::load_from_memory_with_format(DISCORD_BADGE_PNG, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let (w, h) = decoded.dimensions();
+    let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], decoded.as_raw());
+    let tex = ctx.load_texture("kiu_discord_badge", color_img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}
+
+/// High-resolution supersampled Discord Clyde medallion badge matching [`paint_warning_icon`].
 pub(crate) fn paint_discord_badge(painter: &egui::Painter, center: egui::Pos2, size: f32, alpha: f32) {
     let a = alpha.clamp(0.0, 1.0);
     if a <= 0.01 {
         return;
     }
-    let blurple = Color32::from_rgb(0x58, 0x65, 0xF2);
-    let white = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-    let radius = size * 0.50;
-
-    // Subtle ink shadow so the medallion pops off parchment and crimson tabs alike.
-    painter.circle_filled(
-        center + Vec2::new(0.8, 1.2),
-        radius,
-        SHADOW.gamma_multiply(a * 0.8),
-    );
-
-    // Blurple medallion with crisp ink ring.
-    painter.circle(
-        center,
-        radius,
-        blurple.gamma_multiply(a),
-        egui::Stroke::new((size * 0.09).max(1.15), INK.gamma_multiply(a)),
-    );
-
-    // Crisp white Clyde silhouette (overlapping convex primitives inside the medallion
-    // so egui's convex polygon renderer never tessellates concave notches incorrectly).
-    let s = size * 0.50;
-    let p = |dx: f32, dy: f32| egui::pos2(center.x + dx * s, center.y + dy * s);
-    let body = vec![
-        p(-0.40, -0.34),
-        p(-0.16, -0.38),
-        p(0.16, -0.38),
-        p(0.40, -0.34),
-        p(0.56, 0.14),
-        p(0.38, 0.32),
-        p(-0.38, 0.32),
-        p(-0.56, 0.14),
-    ];
-    painter.add(egui::Shape::convex_polygon(
-        body,
-        white.gamma_multiply(a),
-        egui::Stroke::NONE,
-    ));
-    // Subtle top brow notch & bottom chin notch in Blurple to give unmistakable Clyde silhouette.
-    let top_notch = vec![
-        p(-0.13, -0.42),
-        p(0.13, -0.42),
-        p(0.10, -0.28),
-        p(-0.10, -0.28),
-    ];
-    painter.add(egui::Shape::convex_polygon(
-        top_notch,
-        blurple.gamma_multiply(a),
-        egui::Stroke::NONE,
-    ));
-    let bot_notch = vec![
-        p(-0.16, 0.23),
-        p(0.16, 0.23),
-        p(0.22, 0.36),
-        p(-0.22, 0.36),
-    ];
-    painter.add(egui::Shape::convex_polygon(
-        bot_notch,
-        blurple.gamma_multiply(a),
-        egui::Stroke::NONE,
-    ));
-    // Two crisp Blurple eyes.
-    let eye_r = (s * 0.145).max(1.1);
-    painter.circle_filled(p(-0.20, 0.02), eye_r, blurple.gamma_multiply(a));
-    painter.circle_filled(p(0.20, 0.02), eye_r, blurple.gamma_multiply(a));
+    if let Some(tex) = discord_badge_texture(painter.ctx()) {
+        let rect = egui::Rect::from_center_size(center, Vec2::splat(size));
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        let tint = Color32::WHITE.gamma_multiply(a);
+        painter.image(tex.id(), rect, uv, tint);
+    }
 }
 
 impl Menus {
