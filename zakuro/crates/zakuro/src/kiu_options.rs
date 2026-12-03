@@ -46,7 +46,7 @@ impl Menus {
         let before = settings.clone();
         let screen = ctx.content_rect();
         let outer_pad = 32.0_f32;
-        let width = (screen.width() - outer_pad).clamp(320.0, 660.0);
+        let width = (screen.width() - outer_pad).clamp(320.0, 684.0);
         let max_height = (screen.height() - outer_pad).clamp(240.0, 610.0);
         let slide = (screen.width() * 0.24).clamp(120.0, 300.0);
         let offset_x = slide * (1.0 - eased);
@@ -185,7 +185,7 @@ impl Menus {
 
     fn draw_tab_bar(&mut self, ui: &mut Ui) {
         let gap = 6.0_f32;
-        let widths = [82.0_f32, 56.0, 118.0, 134.0, 92.0, 64.0, 74.0];
+        let widths = [76.0_f32, 50.0, 118.0, 134.0, 86.0, 56.0, 68.0];
         let total_row_w: f32 = widths.iter().sum::<f32>() + gap * (widths.len() as f32 - 1.0);
         let avail = ui.available_width();
 
