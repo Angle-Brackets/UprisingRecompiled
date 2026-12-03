@@ -4413,7 +4413,12 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                 ui.label(RichText::new("Touch Controls Guide").strong().color(INK));
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("Left side = Move · Right side = Aim & Fire (or Separate Fire pill) · Bottom pills = Powers & Sprint")
+                    RichText::new("Left = Move · Right = Aim & Fire · Pause = In-Game Pause (START) · ☰ = Settings")
+                        .small()
+                        .color(MUTED_INK),
+                );
+                ui.label(
+                    RichText::new("Tap Powers tablet (or Air Special Orbs) directly to activate · Swipe Powers left/right to scroll")
                         .small()
                         .color(MUTED_INK),
                 );

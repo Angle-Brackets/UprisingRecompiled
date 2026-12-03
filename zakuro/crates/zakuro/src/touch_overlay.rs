@@ -7,6 +7,7 @@
 //! direct 3DS bottom-screen stylus) and in `TouchOverlayMode::Auto` whenever a physical
 //! controller is active.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use winit::event::{Touch, TouchPhase};
@@ -24,8 +25,15 @@ const AIM_DRAG_SLOP_PT: f32 = 5.0;
 const TAP_MAX_TRAVEL_PT: f32 = 10.0;
 const TAP_MAX_DURATION: Duration = Duration::from_millis(240);
 const TAP_PULSE_FRAMES: u8 = 3;
+const POWER_PULSE_GAP_FRAMES: u8 = 2;
+/// Generous thumb hit padding around the live Powers tablet / Air Special Orbs HUD rect (pt).
+const POWERS_HUD_SLOP_PT: f32 = 12.0;
+/// Horizontal drag distance (pt) across the Ground Powers tablet per D-Pad scroll notch.
+const POWERS_SWIPE_STEP_PT: f32 = 26.0;
 /// Logical touch-point to KIU 320x240 bottom-screen delta conversion at default 0.3 aim speed.
-const BASE_AIM_PX_PER_PT: f32 = 1.45;
+/// Calibrated so a natural thumb drag produces smooth, controlled reticle & camera motion instead
+/// of whipping across the entire screen on tiny movements.
+const BASE_AIM_PX_PER_PT: f32 = 0.48;
 
 /// User-customizable touch overlay ergonomics & display-cutout safe-area configuration.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,6 +52,13 @@ pub struct TouchLayoutConfig {
     pub show_sprint_pill: bool,
     /// Shows an optional on-foot Free Camera toggle pill (`MOUSE_LOOK_FREE`).
     pub show_free_cam_pill: bool,
+    /// Live screen-space rectangle `[x0, y0, x1, y1]` (in logical points) of the mirrored
+    /// Ground Powers tablet or Air Special Attack Orbs HUD element when visible.
+    /// When `Some`, tapping directly on the HUD element activates the selected Power / Special
+    /// Attack (`PadState::DOWN`), swiping horizontally on Ground Powers scrolls Left/Right, and
+    /// the redundant bottom-center `< Pwr | Use | Pwr >` strip hides automatically.
+    /// When `None` (e.g. user hid the Powers / Special Orbs HUD element), fallback pills appear.
+    pub powers_hud_rect: Option<[f32; 4]>,
 }
 
 impl Default for TouchLayoutConfig {
@@ -56,6 +71,7 @@ impl Default for TouchLayoutConfig {
             separate_fire: false,
             show_sprint_pill: true,
             show_free_cam_pill: false,
+            powers_hud_rect: None,
         }
     }
 }
@@ -76,13 +92,19 @@ impl TouchLayoutConfig {
         } else {
             0.75
         };
+        self.powers_hud_rect = self.powers_hud_rect.filter(|r| {
+            r.iter().all(|v| v.is_finite()) && r[2] > r[0] + 4.0 && r[3] > r[1] + 4.0
+        });
         self
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PillKind {
+    /// Real in-game Kid Icarus: Uprising Pause (3DS `START` button).
     Pause,
+    /// Recompiled Settings / Pause overlay (`☰`).
+    Menu,
     BottomPeek,
     Recenter,
     PowerLeft,
@@ -187,15 +209,26 @@ impl OverlayGeometry {
         let max_small_w = (((safe_w * 0.44).min(safe_w - 2.0 * margin) - 2.0 * gap) / 3.0).max(30.0);
         let small_w = (pill_h * 1.85).clamp(42.0, 104.0).min(max_small_w);
 
-        let mut pills = Vec::with_capacity(11);
+        let mut pills = Vec::with_capacity(12);
 
-        // Top-left: Pause (mirrors to top-right when left-handed).
+        // Top-left: Pause (real 3DS START) + compact Menu (☰ Recomp settings); mirrors to top-right when left-handed.
         let top_y0 = safe_y0 + margin;
         let top_y1 = (top_y0 + pill_h).min(safe_y1 - margin);
+        let pause_w = (pill_h * 1.95).clamp(48.0, 96.0).min(max_top_pill_w * 0.72);
+        let menu_w = (pill_h * 1.25).clamp(32.0, 48.0).min(max_top_pill_w * 0.40);
+        let pause_x0 = safe_x0 + margin;
+        let pause_x1 = (pause_x0 + pause_w).min(safe_x1 - margin);
         pills.push(PillButton {
             kind: PillKind::Pause,
-            rect: [safe_x0 + margin, top_y0, safe_x0 + margin + pill_w, top_y1],
+            rect: [pause_x0, top_y0, pause_x1, top_y1],
             label: "Pause",
+        });
+        let menu_x0 = (pause_x1 + gap).min(safe_x1 - margin - menu_w).max(safe_x0 + margin);
+        let menu_x1 = (menu_x0 + menu_w).min(safe_x1 - margin);
+        pills.push(PillButton {
+            kind: PillKind::Menu,
+            rect: [menu_x0, top_y0, menu_x1, top_y1],
+            label: "",
         });
 
         // Top-right: Recenter + Bottom Peek (mirrors to top-left when left-handed).
@@ -214,37 +247,53 @@ impl OverlayGeometry {
             label: "Recenter",
         });
 
-        // Bottom-center power strip (stays centered in `< Pwr | Use | Pwr >` order even when mirrored).
-        let strip_w = small_w * 3.0 + gap * 2.0;
+        // Bottom-center fallback power strip: only shown when the Powers / Air Special Orbs HUD
+        // element itself is hidden (`powers_hud_rect.is_none()`). When visible, players tap & swipe
+        // directly on the live Powers tablet or Air Special Orbs HUD!
+        let strip_w = if game_mode == GAME_FLYING {
+            (small_w * 1.35).min(safe_w * 0.35)
+        } else {
+            small_w * 3.0 + gap * 2.0
+        };
         let strip_x0 = (safe_x0 + (safe_w - strip_w) * 0.5)
             .clamp(safe_x0 + margin, (safe_x1 - margin - strip_w).max(safe_x0 + margin));
         let strip_y1 = safe_y1 - margin;
         let strip_y0 = (strip_y1 - pill_h).max(safe_y0 + margin);
-        pills.push(PillButton {
-            kind: PillKind::PowerLeft,
-            rect: [strip_x0, strip_y0, strip_x0 + small_w, strip_y1],
-            label: "< Pwr",
-        });
-        pills.push(PillButton {
-            kind: PillKind::PowerUse,
-            rect: [
-                strip_x0 + small_w + gap,
-                strip_y0,
-                strip_x0 + small_w * 2.0 + gap,
-                strip_y1,
-            ],
-            label: "Use",
-        });
-        pills.push(PillButton {
-            kind: PillKind::PowerRight,
-            rect: [
-                strip_x0 + (small_w + gap) * 2.0,
-                strip_y0,
-                strip_x0 + strip_w,
-                strip_y1,
-            ],
-            label: "Pwr >",
-        });
+        if cfg.powers_hud_rect.is_none() {
+            if game_mode == GAME_FLYING {
+                pills.push(PillButton {
+                    kind: PillKind::PowerUse,
+                    rect: [strip_x0, strip_y0, strip_x0 + strip_w, strip_y1],
+                    label: "Special",
+                });
+            } else {
+                pills.push(PillButton {
+                    kind: PillKind::PowerLeft,
+                    rect: [strip_x0, strip_y0, strip_x0 + small_w, strip_y1],
+                    label: "< Pwr",
+                });
+                pills.push(PillButton {
+                    kind: PillKind::PowerUse,
+                    rect: [
+                        strip_x0 + small_w + gap,
+                        strip_y0,
+                        strip_x0 + small_w * 2.0 + gap,
+                        strip_y1,
+                    ],
+                    label: "Use",
+                });
+                pills.push(PillButton {
+                    kind: PillKind::PowerRight,
+                    rect: [
+                        strip_x0 + (small_w + gap) * 2.0,
+                        strip_y0,
+                        strip_x0 + strip_w,
+                        strip_y1,
+                    ],
+                    label: "Pwr >",
+                });
+            }
+        }
 
         // Dedicated Fire pill when `separate_fire` is enabled (replaces the Fire+Aim ring).
         let fire_top = if cfg.separate_fire {
@@ -408,9 +457,18 @@ struct ActiveRightAim {
     dragging: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ActivePowersTouch {
+    id: u64,
+    last_step_x: f32,
+    swiped: bool,
+    is_air: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct TouchFrameOutput {
-    pub pause_pressed: bool,
+    /// Set when the user taps the compact `☰` Recomp Menu pill on the battle overlay.
+    pub menu_pressed: bool,
     pub bottom_peek_pressed: bool,
     pub sprint_held: bool,
     pub aim: Option<AimContribution>,
@@ -450,16 +508,21 @@ pub struct TouchOverlay {
     layout: TouchLayoutConfig,
     left: Option<ActiveLeftStick>,
     right: Option<ActiveRightAim>,
+    powers_touch: Option<ActivePowersTouch>,
+    powers_feedback_until: Option<Instant>,
     held_pills: Vec<(u64, PillKind)>,
     pending_aim_dx: f32,
     pending_aim_dy: f32,
     pending_recenter: bool,
-    pending_pause: bool,
+    pending_menu: bool,
+    start_pulse_frames: u8,
     pending_bottom_peek: bool,
     pending_sprint_tap: bool,
     free_cam_toggled: bool,
     tap_fire_frames: u8,
-    pending_power_pulse: Option<(PadState, u8)>,
+    active_power_pulse: Option<(PadState, u8)>,
+    power_pulse_gap: u8,
+    pending_power_queue: VecDeque<PadState>,
     pending_vehicle_pulse: Option<((u16, u16), u8)>,
 }
 
@@ -506,6 +569,9 @@ impl TouchOverlay {
         if game_mode != GAME_ON_FOOT || !self.layout.show_free_cam_pill {
             self.free_cam_toggled = false;
         }
+        if self.layout.powers_hud_rect.is_none() {
+            self.powers_touch = None;
+        }
         if self.visible && !visible {
             self.reset();
         }
@@ -515,17 +581,39 @@ impl TouchOverlay {
     pub fn reset(&mut self) {
         self.left = None;
         self.right = None;
+        self.powers_touch = None;
+        self.powers_feedback_until = None;
         self.held_pills.clear();
         self.pending_aim_dx = 0.0;
         self.pending_aim_dy = 0.0;
         self.pending_recenter = false;
-        self.pending_pause = false;
+        self.pending_menu = false;
+        self.start_pulse_frames = 0;
         self.pending_bottom_peek = false;
         self.pending_sprint_tap = false;
         self.free_cam_toggled = false;
         self.tap_fire_frames = 0;
-        self.pending_power_pulse = None;
+        self.active_power_pulse = None;
+        self.power_pulse_gap = 0;
+        self.pending_power_queue.clear();
         self.pending_vehicle_pulse = None;
+    }
+
+    fn enqueue_power(&mut self, btn: PadState) {
+        if self.pending_power_queue.len() < 8 {
+            self.pending_power_queue.push_back(btn);
+        }
+    }
+
+    #[inline]
+    fn hits_powers_hud(&self, pos: (f32, f32)) -> bool {
+        let Some([x0, y0, x1, y1]) = self.layout.powers_hud_rect else {
+            return false;
+        };
+        pos.0 >= x0 - POWERS_HUD_SLOP_PT
+            && pos.0 <= x1 + POWERS_HUD_SLOP_PT
+            && pos.1 >= y0 - POWERS_HUD_SLOP_PT
+            && pos.1 <= y1 + POWERS_HUD_SLOP_PT
     }
 
     /// Consumes a `winit` touch event converted to logical points (`physical / scale_factor`).
@@ -548,18 +636,16 @@ impl TouchOverlay {
                 if let Some(kind) = geom.hit_pill(pos) {
                     self.held_pills.push((id, kind));
                     match kind {
-                        PillKind::Pause => self.pending_pause = true,
+                        PillKind::Pause => {
+                            // Real 3DS START button -> in-game Kid Icarus: Uprising pause menu.
+                            self.start_pulse_frames = self.start_pulse_frames.max(TAP_PULSE_FRAMES);
+                        }
+                        PillKind::Menu => self.pending_menu = true,
                         PillKind::BottomPeek => self.pending_bottom_peek = true,
                         PillKind::Recenter => self.pending_recenter = true,
-                        PillKind::PowerLeft => {
-                            self.pending_power_pulse = Some((PadState::LEFT, TAP_PULSE_FRAMES));
-                        }
-                        PillKind::PowerUse => {
-                            self.pending_power_pulse = Some((PadState::DOWN, TAP_PULSE_FRAMES));
-                        }
-                        PillKind::PowerRight => {
-                            self.pending_power_pulse = Some((PadState::RIGHT, TAP_PULSE_FRAMES));
-                        }
+                        PillKind::PowerLeft => self.enqueue_power(PadState::LEFT),
+                        PillKind::PowerUse => self.enqueue_power(PadState::DOWN),
+                        PillKind::PowerRight => self.enqueue_power(PadState::RIGHT),
                         PillKind::VehicleSpecial => {
                             self.pending_vehicle_pulse = Some(((28, 212), TAP_PULSE_FRAMES));
                         }
@@ -583,7 +669,20 @@ impl TouchOverlay {
                     return true;
                 }
 
-                // 2. Stick zone (~45%, left in right-handed mode, right in left-handed mode):
+                // 2. Direct touch/swipe on the live Powers tablet (Ground) or Special Attack Orbs (Air)
+                // wherever the player positioned it in the HUD Layout Designer (disabled if hidden).
+                if self.powers_touch.is_none() && self.hits_powers_hud(pos) {
+                    self.powers_touch = Some(ActivePowersTouch {
+                        id,
+                        last_step_x: pos.0,
+                        swiped: false,
+                        is_air: self.game_mode == GAME_FLYING,
+                    });
+                    self.powers_feedback_until = Some(now + Duration::from_millis(220));
+                    return true;
+                }
+
+                // 3. Stick zone (~45%, left in right-handed mode, right in left-handed mode):
                 // floating virtual Circle Pad anchored at touch-down inside safe_rect.
                 if geom.is_stick_zone(pos) && self.left.is_none() {
                     let [sx0, sy0, sx1, sy1] = geom.safe_rect;
@@ -611,7 +710,7 @@ impl TouchOverlay {
                     return true;
                 }
 
-                // 3. Aim zone (~55%, right in right-handed mode, left in left-handed mode):
+                // 4. Aim zone (~55%, right in right-handed mode, left in left-handed mode):
                 // Fire+Aim ring OR pure free-aim drag/tap zone.
                 if geom.is_aim_zone(pos) && self.right.is_none() {
                     self.right = Some(ActiveRightAim {
@@ -629,6 +728,29 @@ impl TouchOverlay {
                 true
             }
             TouchPhase::Moved => {
+                if let Some(mut pt) = self.powers_touch {
+                    if pt.id == id {
+                        if !pt.is_air {
+                            // Horizontal swipe across Ground Powers tablet scrolls through Powers
+                            // (swipe left -> next power on the right; swipe right -> previous power on the left).
+                            let mut dx = pos.0 - pt.last_step_x;
+                            while dx.abs() >= POWERS_SWIPE_STEP_PT {
+                                let step_btn = if dx < 0.0 {
+                                    PadState::RIGHT
+                                } else {
+                                    PadState::LEFT
+                                };
+                                self.enqueue_power(step_btn);
+                                pt.last_step_x += POWERS_SWIPE_STEP_PT.copysign(dx);
+                                pt.swiped = true;
+                                self.powers_feedback_until = Some(now + Duration::from_millis(220));
+                                dx = pos.0 - pt.last_step_x;
+                            }
+                        }
+                        self.powers_touch = Some(pt);
+                        return true;
+                    }
+                }
                 if let Some(stick) = &mut self.left {
                     if stick.id == id {
                         stick.current = pos;
@@ -665,6 +787,14 @@ impl TouchOverlay {
                 true
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
+                if let Some(pt) = self.powers_touch.take_if(|p| p.id == id) {
+                    if matches!(phase, TouchPhase::Ended) && !pt.swiped {
+                        // Clean tap on Powers tablet (Ground) or Special Attack Orbs (Air) activates it!
+                        self.enqueue_power(PadState::DOWN);
+                        self.powers_feedback_until = Some(now + Duration::from_millis(200));
+                    }
+                    return true;
+                }
                 let prev_len = self.held_pills.len();
                 self.held_pills.retain(|&(pid, _)| pid != id);
                 if self.held_pills.len() != prev_len {
@@ -696,7 +826,7 @@ impl TouchOverlay {
     }
 
     /// Merges active virtual stick/buttons/aim deltas into `input` for one emulation frame
-    /// and returns touch `AimContribution` + Pause / Bottom Peek / Sprint flags.
+    /// and returns touch `AimContribution` + Menu / Bottom Peek / Sprint flags.
     pub fn apply_frame(
         &mut self,
         game_mode: u32,
@@ -704,7 +834,7 @@ impl TouchOverlay {
         input: &mut InputState,
     ) -> TouchFrameOutput {
         let mut out = TouchFrameOutput {
-            pause_pressed: std::mem::take(&mut self.pending_pause),
+            menu_pressed: std::mem::take(&mut self.pending_menu),
             bottom_peek_pressed: std::mem::take(&mut self.pending_bottom_peek),
             sprint_held: false,
             aim: None,
@@ -736,7 +866,19 @@ impl TouchOverlay {
             out.sprint_held = true;
         }
 
-        // Held edge pills + brief D-pad / vehicle tap pulses
+        // Real in-game KIU Pause (`PadState::START`)
+        let start_pulsing = if self.start_pulse_frames > 0 {
+            self.start_pulse_frames -= 1;
+            true
+        } else {
+            false
+        };
+        if self.pill_held(PillKind::Pause) || start_pulsing {
+            input.buttons.insert(PadState::START);
+        }
+
+        // Held edge pills + queued D-pad power/special pulses (with a brief release gap between
+        // consecutive swipe steps so KIU's edge detector registers every scroll notch cleanly).
         if self.pill_held(PillKind::PowerLeft) {
             input.buttons.insert(PadState::LEFT);
         }
@@ -746,9 +888,23 @@ impl TouchOverlay {
         if self.pill_held(PillKind::PowerRight) {
             input.buttons.insert(PadState::RIGHT);
         }
-        if let Some((btn, rem)) = self.pending_power_pulse {
+        if let Some((btn, rem)) = self.active_power_pulse {
             input.buttons.insert(btn);
-            self.pending_power_pulse = (rem > 1).then_some((btn, rem - 1));
+            if rem > 1 {
+                self.active_power_pulse = Some((btn, rem - 1));
+            } else {
+                self.active_power_pulse = None;
+                self.power_pulse_gap = POWER_PULSE_GAP_FRAMES;
+            }
+        } else if self.power_pulse_gap > 0 {
+            self.power_pulse_gap -= 1;
+        } else if let Some(next_btn) = self.pending_power_queue.pop_front() {
+            input.buttons.insert(next_btn);
+            if TAP_PULSE_FRAMES > 1 {
+                self.active_power_pulse = Some((next_btn, TAP_PULSE_FRAMES - 1));
+            } else {
+                self.power_pulse_gap = POWER_PULSE_GAP_FRAMES;
+            }
         }
         if let Some((pos, rem)) = self.pending_vehicle_pulse {
             input.touch = Some(pos);
@@ -790,7 +946,7 @@ impl TouchOverlay {
             } else {
                 (aim_settings.land_speed, aim_settings.invert_land_x, aim_settings.invert_land_y)
             };
-            let sens = (speed / 0.3).clamp(0.25, 3.0) * BASE_AIM_PX_PER_PT;
+            let sens = (speed / 0.3).clamp(0.15, 3.5) * BASE_AIM_PX_PER_PT;
             let dx = raw_dx * sens * if ix { -1.0 } else { 1.0 };
             let dy = raw_dy * sens * if iy { -1.0 } else { 1.0 };
             let mark = match (is_air, recenter, free_cam_active) {
@@ -992,13 +1148,51 @@ impl TouchOverlay {
                 (9.0 * scale).clamp(6.0, 14.0)
             };
             painter.rect(rect, rounding, bg, egui::Stroke::new(stroke_w, border), egui::StrokeKind::Inside);
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                pill.label,
-                egui::FontId::proportional(font_sz),
-                text_col,
-            );
+            if pill.kind == PillKind::Menu {
+                // Draw 3 crisp horizontal bars (matching the outside-battle `☰` menu button).
+                let bar_w = (rect.width() * 0.44).clamp(10.0, 18.0);
+                let cx = rect.center().x;
+                let cy = rect.center().y;
+                let dy = (rect.height() * 0.17).clamp(3.5, 6.0);
+                let bar_stroke = egui::Stroke::new(1.8, text_col);
+                for offset in [-dy, 0.0, dy] {
+                    painter.line_segment(
+                        [egui::pos2(cx - bar_w * 0.5, cy + offset), egui::pos2(cx + bar_w * 0.5, cy + offset)],
+                        bar_stroke,
+                    );
+                }
+            } else {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    pill.label,
+                    egui::FontId::proportional(font_sz),
+                    text_col,
+                );
+            }
+        }
+
+        // 4. Subtle tactile feedback highlight around the live Powers tablet / Air Special Orbs
+        // ONLY while actively touching/swiping it (or briefly after a tap/swipe).
+        if let Some([x0, y0, x1, y1]) = self.layout.powers_hud_rect {
+            let feedback_active = self.powers_touch.is_some()
+                || self.powers_feedback_until.is_some_and(|until| Instant::now() < until);
+            if feedback_active {
+                let hud_rect = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1)).expand(4.0);
+                let is_air = game_mode == GAME_FLYING;
+                let (fill, stroke) = if is_air {
+                    (
+                        rgba_opacity(110, 200, 255, 58, opacity),
+                        rgba_opacity(185, 236, 255, 235, opacity),
+                    )
+                } else {
+                    (
+                        rgba_opacity(250, 212, 110, 56, opacity),
+                        rgba_opacity(255, 232, 150, 235, opacity),
+                    )
+                };
+                painter.rect(hud_rect, 8.0, fill, egui::Stroke::new(2.0, stroke), egui::StrokeKind::Inside);
+            }
         }
     }
 }
@@ -1165,6 +1359,7 @@ mod tests {
                 separate_fire,
                 show_sprint_pill: true,
                 show_free_cam_pill: true,
+                powers_hud_rect: None,
             };
             for &mode in &[GAME_ON_FOOT, GAME_FLYING, GAME_VEHICLE] {
                 let geom = OverlayGeometry::compute(size, mode, &cfg);
@@ -1385,5 +1580,96 @@ mod tests {
         let after_out = overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut after_release);
         assert!(!after_release.buttons.contains(PadState::L), "L released after Fire pill lifted");
         assert!(after_out.aim.is_some(), "aim drag unaffected by lifting Fire pill");
+    }
+
+    #[test]
+    fn pause_sends_3ds_start_and_menu_pill_opens_recomp_menu() {
+        let size = (960.0, 540.0);
+        let cfg = TouchLayoutConfig::default();
+        let geom = OverlayGeometry::compute(size, GAME_ON_FOOT, &cfg);
+        let mut overlay = TouchOverlay::default();
+        overlay.sync_state(true, size, GAME_ON_FOOT, cfg);
+        let t0 = Instant::now();
+
+        // Tapping Pause sends real 3DS START (in-game KIU pause), NOT Recomp menu.
+        let pause_pt = pill_center(&geom, PillKind::Pause);
+        overlay.handle_pointer(40, TouchPhase::Started, pause_pt, t0);
+        overlay.handle_pointer(40, TouchPhase::Ended, pause_pt, t0 + Duration::from_millis(40));
+        let mut input = InputState::default();
+        let out = overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut input);
+        assert!(input.buttons.contains(PadState::START), "Pause pill must send 3DS START");
+        assert!(!out.menu_pressed, "Pause pill must not open Recomp Settings menu");
+
+        // Tapping Menu (`☰`) sets `menu_pressed` without sending START.
+        for _ in 0..TAP_PULSE_FRAMES {
+            overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut InputState::default());
+        }
+        let menu_pt = pill_center(&geom, PillKind::Menu);
+        overlay.handle_pointer(41, TouchPhase::Started, menu_pt, t0);
+        overlay.handle_pointer(41, TouchPhase::Ended, menu_pt, t0 + Duration::from_millis(40));
+        let mut input2 = InputState::default();
+        let out2 = overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut input2);
+        assert!(out2.menu_pressed, "Menu pill must open Recomp Settings menu");
+        assert!(!input2.buttons.contains(PadState::START));
+    }
+
+    #[test]
+    fn direct_touch_and_swipe_on_powers_hud_activates_and_scrolls() {
+        let size = (960.0, 540.0);
+        let hud_rect = [20.0, 82.0, 175.0, 128.0];
+        let cfg = TouchLayoutConfig {
+            powers_hud_rect: Some(hud_rect),
+            ..Default::default()
+        };
+        let geom = OverlayGeometry::compute(size, GAME_ON_FOOT, &cfg);
+        // Redundant bottom `< Pwr | Use | Pwr >` pills hide when live Powers HUD rect is active.
+        assert!(!geom.pills.iter().any(|p| matches!(p.kind, PillKind::PowerLeft | PillKind::PowerUse | PillKind::PowerRight)));
+
+        let mut overlay = TouchOverlay::default();
+        overlay.sync_state(true, size, GAME_ON_FOOT, cfg);
+        let t0 = Instant::now();
+
+        // 1. Clean tap on the Powers tablet activates the selected Power (`PadState::DOWN`) without moving stick.
+        overlay.handle_pointer(50, TouchPhase::Started, (90.0, 105.0), t0);
+        overlay.handle_pointer(50, TouchPhase::Ended, (94.0, 106.0), t0 + Duration::from_millis(60));
+        let mut tap_in = InputState::default();
+        overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut tap_in);
+        assert!(tap_in.buttons.contains(PadState::DOWN), "tap on Powers tablet activates Power");
+        assert_eq!((tap_in.circle_x, tap_in.circle_y), (0.0, 0.0), "Powers tap must not steer left stick");
+
+        // Drain pulse + gap.
+        for _ in 0..(TAP_PULSE_FRAMES + POWER_PULSE_GAP_FRAMES + 1) {
+            overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut InputState::default());
+        }
+
+        // 2. Horizontal swipe left across Powers tablet queues two `PadState::RIGHT` scroll notches
+        // and does NOT activate `PadState::DOWN` on release.
+        overlay.handle_pointer(51, TouchPhase::Started, (150.0, 105.0), t0);
+        overlay.handle_pointer(51, TouchPhase::Moved, (150.0 - POWERS_SWIPE_STEP_PT * 2.2, 106.0), t0);
+        overlay.handle_pointer(51, TouchPhase::Ended, (150.0 - POWERS_SWIPE_STEP_PT * 2.2, 106.0), t0);
+
+        let mut right_edges = 0u32;
+        let mut prev_right = false;
+        let mut saw_down = false;
+        for _ in 0..20 {
+            let mut f_in = InputState::default();
+            overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut f_in);
+            let now_right = f_in.buttons.contains(PadState::RIGHT);
+            if now_right && !prev_right {
+                right_edges += 1;
+            }
+            prev_right = now_right;
+            saw_down |= f_in.buttons.contains(PadState::DOWN);
+        }
+        assert_eq!(right_edges, 2, "two swipe steps must produce two distinct D-Pad Right pulses");
+        assert!(!saw_down, "swiping Powers must not activate Power on release");
+
+        // 3. In Air Combat, tapping the Special Attack Orbs triggers `PadState::DOWN` (Special Attack).
+        overlay.sync_state(true, size, GAME_FLYING, cfg);
+        overlay.handle_pointer(52, TouchPhase::Started, (80.0, 105.0), t0);
+        overlay.handle_pointer(52, TouchPhase::Ended, (82.0, 105.0), t0 + Duration::from_millis(50));
+        let mut air_in = InputState::default();
+        overlay.apply_frame(GAME_FLYING, &TouchAimSettings::default(), &mut air_in);
+        assert!(air_in.buttons.contains(PadState::DOWN), "tapping Air Special Orbs triggers Special Attack");
     }
 }

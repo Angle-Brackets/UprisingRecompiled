@@ -5309,7 +5309,47 @@ impl App {
             }
             None => ((960.0, 540.0), 1.0, 1.0),
         };
-        let layout = touch_overlay::TouchLayoutConfig {
+        let powers_hud_rect = if visible && matches!(game_mode, input::GAME_ON_FOOT | input::GAME_FLYING) {
+            let hud_mode = if game_mode == input::GAME_FLYING {
+                settings::HudCombatMode::Air
+            } else {
+                settings::HudCombatMode::Ground
+            };
+            let gpu_cfg = self.settings.hud.to_gpu_config(hud_mode);
+            if gpu_cfg.show_powers {
+                self.window.as_ref().and_then(|w| {
+                    let s = w.inner_size();
+                    let eff_w = self.effective_top_width();
+                    let (top_vp, _) = layout(s.width, s.height, self.screens(), eff_w, self.settings.integer_scale);
+                    let top = top_vp?;
+                    if top.width <= 1.0 || top.height <= 1.0 {
+                        return None;
+                    }
+                    let aspect = (eff_w / 240.0).max(5.0 / 3.0);
+                    let scale_x = ((5.0 / 3.0) / aspect).clamp(0.4, 1.0);
+                    let (_, [px, py, pw, ph]) = zakuro_gpu::hud::resolve_island_for_config(
+                        zakuro_gpu::hud::HudIslandKind::Powers,
+                        &gpu_cfg,
+                        scale_x,
+                    );
+                    let top_x = top.x / ui_scale;
+                    let top_y = top.y / ui_scale;
+                    let top_w = top.width / ui_scale;
+                    let top_h = top.height / ui_scale;
+                    Some([
+                        top_x + (px / 400.0) * top_w,
+                        top_y + (py / 240.0) * top_h,
+                        top_x + ((px + pw) / 400.0) * top_w,
+                        top_y + ((py + ph) / 240.0) * top_h,
+                    ])
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let touch_layout = touch_overlay::TouchLayoutConfig {
             safe_insets: touch_safe_insets(native_scale, ui_scale),
             scale: self.settings.touch_scale,
             opacity: self.settings.touch_opacity,
@@ -5317,8 +5357,9 @@ impl App {
             separate_fire: self.settings.touch_separate_fire,
             show_sprint_pill: self.settings.touch_show_sprint_pill,
             show_free_cam_pill: self.settings.touch_show_free_cam_pill,
+            powers_hud_rect,
         };
-        self.touch_overlay.sync_state(visible, logical_size, game_mode, layout);
+        self.touch_overlay.sync_state(visible, logical_size, game_mode, touch_layout);
     }
 
     fn step(&mut self, event_loop: &ActiveEventLoop) {
@@ -5825,7 +5866,7 @@ impl App {
             if touch_out.bottom_peek_pressed {
                 game.toggle_bottom_pressed = true;
             }
-            if touch_out.pause_pressed {
+            if touch_out.menu_pressed {
                 self.menus.menu_open = true;
                 self.keyboard.release();
                 self.touch_overlay.reset();
