@@ -9,7 +9,7 @@ use crate::lan_discovery::DiscoveredLanRoom;
 use crate::library::ICON_SIZE;
 use crate::menus::{
     heavy_title, parchment_button, parchment_frame, setup_parchment_visuals, vine, Action,
-    DlpView, Menus, RoomView, INK, ORANGE, PAPER, PAPER_LINE, PAPER_SHADOW, RED,
+    DlpView, Menus, RoomView, INK, ORANGE, PAPER, PAPER_SHADOW, RED,
 };
 use crate::settings::Settings;
 
@@ -41,6 +41,9 @@ impl MpTab {
     }
 }
 
+const LVD_BG_PNG: &[u8] = include_bytes!("../assets/light_vs_dark_bg.png");
+const LVD_BG_ASPECT: f32 = 520.0 / 1136.0;
+
 /// Ephemeral UI state for the Multiplayer modal.
 #[derive(Default)]
 pub struct MpUiState {
@@ -49,11 +52,33 @@ pub struct MpUiState {
     pub direct_drawer_open: bool,
     pub copied_until: Option<Instant>,
     pub connecting_label: String,
+    lvd_bg_tex: Option<egui::TextureHandle>,
+}
+
+fn ensure_lvd_bg_texture<'a>(
+    ctx: &egui::Context,
+    slot: &'a mut Option<egui::TextureHandle>,
+) -> Option<&'a egui::TextureHandle> {
+    if slot.is_none() {
+        if let Ok(img) = image::load_from_memory(LVD_BG_PNG) {
+            let rgba = img.to_rgba8();
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                [rgba.width() as usize, rgba.height() as usize],
+                rgba.as_raw(),
+            );
+            *slot = Some(ctx.load_texture(
+                "kiu_mp_lvd_bg",
+                color_img,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+    }
+    slot.as_ref()
 }
 
 fn section_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
-        .fill(PAPER_LINE)
+        .fill(Color32::from_rgba_unmultiplied(240, 232, 217, 204))
         .stroke(Stroke::new(1.0, PAPER_SHADOW))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(12, 10))
@@ -112,6 +137,8 @@ pub fn draw_multiplayer_modal(
                 parchment_frame(16, 0.985).show(ui, |ui| {
                     ui.set_width((panel_w - 32.0).max(260.0));
                     let inner_w = ui.available_width();
+                    let lvd_bg_slot = ui.painter().add(egui::Shape::Noop);
+                    let lvd_fade_slot = ui.painter().add(egui::Shape::Noop);
 
                     // Header row: centered KIU title + Close button in the corner.
                     let title_rect =
@@ -154,7 +181,7 @@ pub fn draw_multiplayer_modal(
                             ui.label(
                                 RichText::new("802.11 UDS · v2")
                                     .size(11.0)
-                                    .color(Color32::from_rgb(108, 96, 86)),
+                                    .color(Color32::from_rgb(72, 62, 58)),
                             );
                         });
                     });
@@ -188,6 +215,64 @@ pub fn draw_multiplayer_modal(
                     }
 
                     let edge = ui.min_rect().expand(16.0);
+                    let inner_bg = edge.shrink(1.5);
+                    if let Some(tex) = ensure_lvd_bg_texture(ui.ctx(), &mut menus.mp_ui.lvd_bg_tex) {
+                        let art_h = (inner_bg.width() * LVD_BG_ASPECT).min(inner_bg.height());
+                        let art_rect = egui::Rect::from_min_size(
+                            inner_bg.min,
+                            Vec2::new(inner_bg.width(), art_h),
+                        );
+                        let uv_bottom = (art_h / (inner_bg.width() * LVD_BG_ASPECT)).min(1.0);
+                        let art_shape = egui::epaint::RectShape::filled(
+                            art_rect,
+                            CornerRadius {
+                                nw: 7,
+                                ne: 7,
+                                sw: if art_h + 1.0 >= inner_bg.height() { 7 } else { 0 },
+                                se: if art_h + 1.0 >= inner_bg.height() { 7 } else { 0 },
+                            },
+                            Color32::WHITE,
+                        )
+                        .with_texture(
+                            tex.id(),
+                            egui::Rect::from_min_max(
+                                egui::pos2(0.0, 0.0),
+                                egui::pos2(1.0, uv_bottom),
+                            ),
+                        );
+                        ui.painter().set(lvd_bg_slot, art_shape);
+
+                        // Smoothly fade the bottom ~48px of the artwork into `#F3EBDD` when the panel is taller.
+                        if art_h + 2.0 < inner_bg.height() {
+                            let fade_top = (art_rect.max.y - 52.0).max(art_rect.min.y);
+                            let mut fade_mesh = egui::Mesh::default();
+                            let i0 = fade_mesh.vertices.len() as u32;
+                            fade_mesh.vertices.push(egui::epaint::Vertex {
+                                pos: egui::pos2(art_rect.min.x, fade_top),
+                                uv: egui::epaint::WHITE_UV,
+                                color: Color32::from_rgba_unmultiplied(243, 235, 221, 0),
+                            });
+                            fade_mesh.vertices.push(egui::epaint::Vertex {
+                                pos: egui::pos2(art_rect.max.x, fade_top),
+                                uv: egui::epaint::WHITE_UV,
+                                color: Color32::from_rgba_unmultiplied(243, 235, 221, 0),
+                            });
+                            fade_mesh.vertices.push(egui::epaint::Vertex {
+                                pos: egui::pos2(art_rect.max.x, art_rect.max.y + 1.0),
+                                uv: egui::epaint::WHITE_UV,
+                                color: PAPER,
+                            });
+                            fade_mesh.vertices.push(egui::epaint::Vertex {
+                                pos: egui::pos2(art_rect.min.x, art_rect.max.y + 1.0),
+                                uv: egui::epaint::WHITE_UV,
+                                color: PAPER,
+                            });
+                            fade_mesh.add_triangle(i0, i0 + 1, i0 + 2);
+                            fade_mesh.add_triangle(i0, i0 + 2, i0 + 3);
+                            ui.painter().set(lvd_fade_slot, egui::Shape::mesh(fade_mesh));
+                        }
+                    }
+
                     let painter = ui.painter().with_clip_rect(screen);
                     vine(
                         &painter,
