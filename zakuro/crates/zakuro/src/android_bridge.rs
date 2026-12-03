@@ -117,6 +117,8 @@ impl AndroidGyroState {
 
 struct BridgeState {
     data_dir: Option<PathBuf>,
+    native_lib_dir: Option<PathBuf>,
+    driver_tmp_dir: Option<PathBuf>,
     back_pressed: bool,
     picked_files: HashMap<i32, Option<PathBuf>>,
     custom_driver_result: Option<(Option<PathBuf>, Option<String>)>,
@@ -128,6 +130,8 @@ impl BridgeState {
     fn new() -> Self {
         Self {
             data_dir: None,
+            native_lib_dir: None,
+            driver_tmp_dir: None,
             back_pressed: false,
             picked_files: HashMap::new(),
             custom_driver_result: None,
@@ -175,6 +179,22 @@ pub fn set_data_dir(path: PathBuf) {
 
 pub fn data_dir() -> Option<PathBuf> {
     with_state(|s| s.data_dir.clone())
+}
+
+pub fn set_driver_dirs(native_lib_dir: Option<PathBuf>, driver_tmp_dir: Option<PathBuf>) {
+    with_state(|s| {
+        if native_lib_dir.is_some() {
+            s.native_lib_dir = native_lib_dir.clone();
+        }
+        if driver_tmp_dir.is_some() {
+            s.driver_tmp_dir = driver_tmp_dir.clone();
+        }
+        zakuro_gpu::set_android_driver_dirs(s.native_lib_dir.clone(), s.driver_tmp_dir.clone());
+    });
+}
+
+pub fn driver_dirs() -> (Option<PathBuf>, Option<PathBuf>) {
+    with_state(|s| (s.native_lib_dir.clone(), s.driver_tmp_dir.clone()))
 }
 
 pub fn poll_back_pressed() -> bool {
@@ -323,8 +343,8 @@ mod imp {
     use jni::{JNIEnv, JavaVM};
 
     use super::{
-        on_gamepad_axes, on_gamepad_button, on_gyro_sample, record_custom_driver_result, record_picked_file, set_data_dir,
-        set_gamepad_connection,
+        on_gamepad_axes, on_gamepad_button, on_gyro_sample, record_custom_driver_result,
+        record_picked_file, set_data_dir, set_driver_dirs, set_gamepad_connection,
     };
 
     struct JvmHandle {
@@ -464,6 +484,19 @@ mod imp {
         if let Some(dir) = jstring_opt(&mut env, &path) {
             set_data_dir(PathBuf::from(dir));
         }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetDriverDirs(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+        native_lib_dir: JString<'_>,
+        driver_tmp_dir: JString<'_>,
+    ) {
+        register_activity(&mut env, &thiz);
+        let native_dir = jstring_opt(&mut env, &native_lib_dir).map(PathBuf::from);
+        let tmp_dir = jstring_opt(&mut env, &driver_tmp_dir).map(PathBuf::from);
+        set_driver_dirs(native_dir, tmp_dir);
     }
 
     #[unsafe(no_mangle)]

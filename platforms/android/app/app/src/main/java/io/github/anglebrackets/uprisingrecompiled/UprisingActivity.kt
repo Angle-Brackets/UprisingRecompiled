@@ -50,6 +50,7 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
     private var inputManager: InputManager? = null
 
     private external fun nativeSetDataDir(path: String)
+    private external fun nativeSetDriverDirs(nativeLibDir: String, driverTmpDir: String)
     private external fun nativeSetGamepadConnected(connected: Boolean, name: String?)
     private external fun nativeOnGamepadButton(keycode: Int, down: Boolean)
     private external fun nativeOnGamepadAxes(
@@ -95,6 +96,8 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
     override fun onCreate(savedInstanceState: Bundle?) {
         val dir = resolveAppDataDir()
         nativeSetDataDir(dir.absolutePath)
+        val internalDriversDir = resolveInternalDriversDir()
+        nativeSetDriverDirs(applicationInfo.nativeLibraryDir, internalDriversDir.absolutePath)
 
         super.onCreate(savedInstanceState)
 
@@ -276,6 +279,12 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         return dir
     }
 
+    private fun resolveInternalDriversDir(): File {
+        // Custom Vulkan drivers and libadrenotools hooks MUST live on internal app storage
+        // (`filesDir`), never on external storage (`getExternalFilesDir`) which is mounted `noexec`.
+        return File(filesDir, "drivers").apply { mkdirs() }
+    }
+
     private fun applyImmersiveMode() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -357,61 +366,98 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         }
     }
 
+    private fun markDriverSoReadOnly(file: File) {
+        // Android 14+ Safer Dynamic Code Loading rejects writable `.so` files in app data dirs.
+        file.setReadable(true, false)
+        file.setExecutable(true, false)
+        file.setWritable(false, false)
+    }
+
     private fun installCustomDriverFromUri(uri: Uri): Pair<String?, String?> {
         return try {
-            val driversDir = File(resolveAppDataDir(), "drivers").apply { mkdirs() }
+            val driversRoot = resolveInternalDriversDir()
+            val stagingDir = File(driversRoot, "active.tmp").apply {
+                if (exists()) deleteRecursively()
+                mkdirs()
+            }
+            val activeDir = File(driversRoot, "active")
             val displayName = queryDisplayName(uri)
-            val tmpInput = File(driversDir, "upload.tmp")
+            val tmpInput = File(driversRoot, "upload.tmp")
             contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(tmpInput).use { output -> input.copyTo(output, 65_536) }
             } ?: return Pair(null, "Could not open driver stream")
 
-            val destSo = File(driversDir, "libvulkan_custom.so")
-            if (displayName.endsWith(".so", ignoreCase = true)) {
-                if (destSo.exists()) destSo.delete()
-                tmpInput.renameTo(destSo)
-                destSo.setReadable(true, false)
-                destSo.setExecutable(true, false)
-                return Pair(destSo.absolutePath, displayName)
-            }
-
             var metaName: String? = null
             var expectedSoName: String? = null
-            var extractedBytes: File? = null
-            ZipInputStream(tmpInput.inputStream().buffered()).use { zip ->
-                var entry = zip.nextEntry
-                while (entry != null) {
-                    val entryName = entry.name.substringAfterLast('/')
-                    if (!entry.isDirectory) {
-                        if (entryName.equals("meta.json", ignoreCase = true)) {
-                            val jsonStr = zip.readBytes().toString(Charsets.UTF_8)
-                            val json = JSONObject(jsonStr)
-                            metaName = json.optString("name").takeIf { it.isNotBlank() }
-                            expectedSoName = json.optString("libraryName").takeIf { it.isNotBlank() }
-                        } else if (entryName.endsWith(".so", ignoreCase = true)) {
-                            val matchesExpected = expectedSoName == null || entryName == expectedSoName
-                            if (matchesExpected || extractedBytes == null) {
-                                val candidate = File(driversDir, "custom_extract.so.tmp")
-                                FileOutputStream(candidate).use { out -> zip.copyTo(out, 65_536) }
-                                extractedBytes = candidate
+            val extractedNames = mutableListOf<String>()
+
+            if (displayName.endsWith(".so", ignoreCase = true)) {
+                val safeSoName = sanitizeFilename(displayName)
+                val stagedSo = File(stagingDir, safeSoName)
+                if (!tmpInput.renameTo(stagedSo)) {
+                    tmpInput.copyTo(stagedSo, overwrite = true)
+                    tmpInput.delete()
+                }
+                extractedNames.add(safeSoName)
+            } else {
+                ZipInputStream(tmpInput.inputStream().buffered()).use { zip ->
+                    var entry = zip.nextEntry
+                    while (entry != null) {
+                        val rawName = entry.name.substringAfterLast('/').substringAfterLast('\\')
+                        if (!entry.isDirectory && rawName.isNotBlank() && rawName != "." && rawName != "..") {
+                            if (rawName.equals("meta.json", ignoreCase = true)) {
+                                val jsonStr = zip.readBytes().toString(Charsets.UTF_8)
+                                val json = JSONObject(jsonStr)
+                                metaName = json.optString("name").takeIf { it.isNotBlank() }
+                                expectedSoName = json.optString("libraryName").takeIf { it.isNotBlank() }
+                            } else if (rawName.endsWith(".so", ignoreCase = true)) {
+                                // Preserve the real soname and extract companion `.so` libs alongside it.
+                                val safeSoName = sanitizeFilename(rawName)
+                                val outFile = File(stagingDir, safeSoName)
+                                FileOutputStream(outFile).use { out -> zip.copyTo(out, 65_536) }
+                                extractedNames.add(safeSoName)
                             }
                         }
+                        zip.closeEntry()
+                        entry = zip.nextEntry
                     }
-                    zip.closeEntry()
-                    entry = zip.nextEntry
                 }
+                tmpInput.delete()
             }
-            tmpInput.delete()
 
-            val candidate = extractedBytes ?: return Pair(null, "No .so library found inside zip")
-            if (destSo.exists()) destSo.delete()
-            if (!candidate.renameTo(destSo)) {
-                candidate.copyTo(destSo, overwrite = true)
-                candidate.delete()
+            if (extractedNames.isEmpty()) {
+                stagingDir.deleteRecursively()
+                return Pair(null, "No .so library found inside driver package")
             }
-            destSo.setReadable(true, false)
-            destSo.setExecutable(true, false)
-            Pair(destSo.absolutePath, metaName ?: displayName)
+
+            val sanitizedExpected = expectedSoName?.let { sanitizeFilename(it) }
+            val chosenSoName =
+                extractedNames.firstOrNull { sanitizedExpected != null && it == sanitizedExpected }
+                    ?: extractedNames.firstOrNull { sanitizedExpected != null && it.equals(sanitizedExpected, ignoreCase = true) }
+                    ?: extractedNames.firstOrNull {
+                        it.startsWith("vulkan.", ignoreCase = true) ||
+                            it.startsWith("libvulkan", ignoreCase = true)
+                    }
+                    ?: extractedNames.first()
+
+            if (activeDir.exists()) {
+                activeDir.deleteRecursively()
+            }
+            if (!stagingDir.renameTo(activeDir)) {
+                activeDir.mkdirs()
+                for (name in extractedNames) {
+                    val src = File(stagingDir, name)
+                    val dst = File(activeDir, name)
+                    src.copyTo(dst, overwrite = true)
+                }
+                stagingDir.deleteRecursively()
+            }
+
+            for (name in extractedNames) {
+                markDriverSoReadOnly(File(activeDir, name))
+            }
+            val mainSo = File(activeDir, chosenSoName)
+            Pair(mainSo.absolutePath, metaName ?: displayName)
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to install custom driver", t)
             Pair(null, t.message ?: "Driver install failed")

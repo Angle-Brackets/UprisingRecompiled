@@ -3,6 +3,8 @@
 pub mod backend;
 pub mod blend;
 #[cfg(feature = "vulkan")]
+mod adrenotools;
+#[cfg(feature = "vulkan")]
 mod device;
 mod pattern;
 pub mod proctex;
@@ -65,7 +67,10 @@ pub use hud::{
     PowerLabelMode,
 };
 #[cfg(feature = "vulkan")]
-pub use device::{set_custom_vulkan_driver, set_custom_vulkan_driver_with_name, set_force_vk11_fallback, SharedDevice};
+pub use device::{
+    set_android_driver_dirs, set_custom_vulkan_driver, set_custom_vulkan_driver_with_name,
+    set_force_vk11_fallback, SharedDevice,
+};
 
 /// Native 3DS top screen aspect ratio (`400 / 240 = 5:3`).
 pub const CONSOLE_ASPECT: f32 = 400.0 / 240.0;
