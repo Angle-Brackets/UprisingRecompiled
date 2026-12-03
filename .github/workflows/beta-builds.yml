@@ -74,8 +74,8 @@ jobs:
             "ndk;${ANDROID_NDK_VERSION}"
           echo "ANDROID_NDK_HOME=$SDK/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
 
-      - name: Install Rust 1.95 (Android targets)
-        uses: dtolnay/rust-toolchain@1.95.0
+      - name: Install Rust stable (Android targets)
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ env.ANDROID_ABI == 'all' && 'aarch64-linux-android,x86_64-linux-android' || 'aarch64-linux-android' }}
 
@@ -107,6 +107,11 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          # Ensure active rust-toolchain.toml toolchain has required Android target(s) installed.
+          rustup target add aarch64-linux-android
+          if [[ "${ANDROID_ABI}" == "all" ]]; then
+            rustup target add x86_64-linux-android
+          fi
           ./scripts/android/build-android.sh release "${ANDROID_ABI}"
           APK_NAME="uprising-recompiled-android-${ANDROID_ABI}.apk"
           mkdir -p beta-out
@@ -142,10 +147,10 @@ jobs:
       - name: Install Linux ARM64 system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libasound2-dev libudev-dev libclang-dev
+          sudo apt-get install -y pkg-config libasound2-dev libudev-dev libclang-dev binutils-multiarch
 
-      - name: Install Rust 1.95 (aarch64)
-        uses: dtolnay/rust-toolchain@1.95.0
+      - name: Install Rust stable (aarch64)
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
