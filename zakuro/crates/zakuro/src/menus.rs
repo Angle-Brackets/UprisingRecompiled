@@ -173,7 +173,13 @@ impl SettingsTab {
             SettingsTab::Graphics => "Graphics",
             SettingsTab::Hud => "HUD",
             SettingsTab::AudioWindow => "Audio & Window",
-            SettingsTab::Controls => "Keyboard & Mouse",
+            SettingsTab::Controls => {
+                if cfg!(target_os = "android") {
+                    "Touch Controls"
+                } else {
+                    "Keyboard & Mouse"
+                }
+            }
             SettingsTab::Controller => "Controller",
             SettingsTab::Mods => "Mods",
             SettingsTab::System => "System",

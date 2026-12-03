@@ -6368,9 +6368,14 @@ impl App {
             .game
             .as_ref()
             .is_some_and(|g| matches!(g.kiu.layout, zakuro_gpu::ScreenLayout::BottomOverTop | zakuro_gpu::ScreenLayout::BottomOnly));
+        let in_active_battle = self
+            .game
+            .as_ref()
+            .is_some_and(|g| g.is_kiu && g.out_of_play <= IN_PLAY_QUIET && g.game_mode != 0);
         let show_android_menu_btn = cfg!(target_os = "android")
             && self.game.is_some()
             && !self.touch_overlay.is_visible()
+            && !(in_active_battle && self.gamepads.is_active())
             && !self.menus.menu_open
             && !self.menus.settings_open
             && !self.menus.options_open
@@ -6416,11 +6421,11 @@ impl App {
                         let fill = if resp.is_pointer_button_down_on() {
                             egui::Color32::from_rgba_unmultiplied(46, 36, 28, 220)
                         } else {
-                            egui::Color32::from_rgba_unmultiplied(20, 15, 12, 165)
+                            egui::Color32::from_rgba_unmultiplied(20, 15, 12, 125)
                         };
                         let stroke = egui::Stroke::new(
                             1.2,
-                            egui::Color32::from_rgba_unmultiplied(228, 198, 114, 185),
+                            egui::Color32::from_rgba_unmultiplied(228, 198, 114, 155),
                         );
                         let painter = ui.painter();
                         painter.rect(

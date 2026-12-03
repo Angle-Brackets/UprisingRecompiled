@@ -4060,7 +4060,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
     let col_w = label_col_width(ui);
     let cw = combo_width(ui);
 
-    // Quick-reference banner for fixed mouse & utility shortcuts (mirrors Controller tab's top banner).
+    // Quick-reference banner tailored to Touch on Android vs Keyboard & Mouse on Desktop.
     egui::Frame::new()
         .fill(PAPER_LINE)
         .stroke(Stroke::new(1.2, PAPER_SHADOW))
@@ -4068,22 +4068,37 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Mouse & Fixed Shortcuts").strong().color(INK));
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new("Mouse Move = Aim / Turn · Scroll = Cycle Powers (all mouse buttons & scroll wheel are rebindable below)")
-                    .small()
-                    .color(MUTED_INK),
-            );
-            let move_tip = if settings.sprint_mode.is_dedicated() {
-                format!(
-                    "{} = Sprint / Dodge (On Foot) · H = Hide Pause Bottom · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · F9 = Cycle Layout · F11 = Fullscreen · Esc = Menu",
-                    bind_name(settings.keys.sprint)
-                )
+            if cfg!(target_os = "android") {
+                ui.label(RichText::new("Touch Controls Guide").strong().color(INK));
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Left side = Move · Right side = Aim & Fire (or Separate Fire pill) · Bottom pills = Powers & Sprint")
+                        .small()
+                        .color(MUTED_INK),
+                );
+                ui.label(
+                    RichText::new("Tap ☰ or system Back = Pause / Settings · Physical gamepads automatically hide the touch overlay in Auto mode")
+                        .small()
+                        .color(MUTED_INK),
+                );
             } else {
-                "Shift = Walk · H = Hide Pause Bottom · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · F9 = Cycle Layout · F11 = Fullscreen · Esc = Menu".to_owned()
-            };
-            ui.label(RichText::new(move_tip).small().color(MUTED_INK));
+                ui.label(RichText::new("Mouse & Fixed Shortcuts").strong().color(INK));
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Mouse Move = Aim / Turn · Scroll = Cycle Powers (all mouse buttons & scroll wheel are rebindable below)")
+                        .small()
+                        .color(MUTED_INK),
+                );
+                let move_tip = if settings.sprint_mode.is_dedicated() {
+                    format!(
+                        "{} = Sprint / Dodge (On Foot) · H = Hide Pause Bottom · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · F9 = Cycle Layout · F11 = Fullscreen · Esc = Menu",
+                        bind_name(settings.keys.sprint)
+                    )
+                } else {
+                    "Shift = Walk · H = Hide Pause Bottom · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · F9 = Cycle Layout · F11 = Fullscreen · Esc = Menu".to_owned()
+                };
+                ui.label(RichText::new(move_tip).small().color(MUTED_INK));
+            }
         });
 
     ui.add_space(10.0);
@@ -4169,7 +4184,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
         draw_touch_section(ui, settings);
         ui.add_space(12.0);
     }
-    plate(ui, "MOUSE AIM");
+    plate(ui, if cfg!(target_os = "android") { "TOUCH AIM & SENSITIVITY" } else { "MOUSE AIM" });
     egui::Grid::new("kiu_mouse_aim")
         .num_columns(2)
         .min_col_width(col_w)
@@ -4181,43 +4196,63 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             row(ui, "Aim speed (Land battles)", "Camera turn sensitivity in land battles.", |ui| {
                 ui.add(egui::Slider::new(&mut settings.land_aim_speed, 0.1..=5.0))
             });
-            row(ui, "Invert Air aim", "Invert horizontal or vertical mouse aim in air battles.", |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    let r1 = ui.checkbox(&mut settings.invert_air_aim_x, "Horizontal");
-                    let r2 = ui.checkbox(&mut settings.invert_air_aim_y, "Vertical");
-                    r1.union(r2)
-                })
-                .inner
-            });
-            row(ui, "Invert Land aim", "Invert horizontal or vertical mouse aim in land battles.", |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    let r1 = ui.checkbox(&mut settings.invert_land_aim_x, "Horizontal");
-                    let r2 = ui.checkbox(&mut settings.invert_land_aim_y, "Vertical");
-                    r1.union(r2)
-                })
-                .inner
-            });
+            row(
+                ui,
+                "Invert Air aim",
+                if cfg!(target_os = "android") {
+                    "Invert horizontal or vertical touch aim in air battles."
+                } else {
+                    "Invert horizontal or vertical mouse aim in air battles."
+                },
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let r1 = ui.checkbox(&mut settings.invert_air_aim_x, "Horizontal");
+                        let r2 = ui.checkbox(&mut settings.invert_air_aim_y, "Vertical");
+                        r1.union(r2)
+                    })
+                    .inner
+                },
+            );
+            row(
+                ui,
+                "Invert Land aim",
+                if cfg!(target_os = "android") {
+                    "Invert horizontal or vertical touch aim in land battles."
+                } else {
+                    "Invert horizontal or vertical mouse aim in land battles."
+                },
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let r1 = ui.checkbox(&mut settings.invert_land_aim_x, "Horizontal");
+                        let r2 = ui.checkbox(&mut settings.invert_land_aim_y, "Vertical");
+                        r1.union(r2)
+                    })
+                    .inner
+                },
+            );
             row(ui, "Expanded vertical look (Land)", "Allow looking +10 deg higher and lower on foot (vs original 3DS stylus box limits).", |ui| {
                 ui.checkbox(&mut settings.expand_land_pitch, "")
             });
-            row(
-                ui,
-                "Camera pan mode (Land)",
-                "How free camera pan behaves on foot for Mouse & Keyboard: Box Aim lets you aim inside the center box and hold/toggle Free Camera Pan to look freely; Direct Camera moves Pit's camera 1:1 at all times.",
-                |ui| {
-                    egui::ComboBox::from_id_salt("kiu_kb_cam_mode_combo")
-                        .width(cw)
-                        .selected_text(settings.land_camera_mode.name())
-                        .show_ui(ui, |ui| {
-                            for mode in CameraPanMode::ALL {
-                                ui.selectable_value(&mut settings.land_camera_mode, mode, mode.name());
-                            }
-                        })
-                        .response
-                },
-            );
+            if !cfg!(target_os = "android") {
+                row(
+                    ui,
+                    "Camera pan mode (Land)",
+                    "How free camera pan behaves on foot for Mouse & Keyboard: Box Aim lets you aim inside the center box and hold/toggle Free Camera Pan to look freely; Direct Camera moves Pit's camera 1:1 at all times.",
+                    |ui| {
+                        egui::ComboBox::from_id_salt("kiu_kb_cam_mode_combo")
+                            .width(cw)
+                            .selected_text(settings.land_camera_mode.name())
+                            .show_ui(ui, |ui| {
+                                for mode in CameraPanMode::ALL {
+                                    ui.selectable_value(&mut settings.land_camera_mode, mode, mode.name());
+                                }
+                            })
+                            .response
+                    },
+                );
+            }
         });
 
     ui.add_space(12.0);
@@ -4230,7 +4265,11 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             row(
                 ui,
                 "Sprint / Dodge mode",
-                "Keyboard & Mouse sprint mode (independent of Controller). Classic uses WASD snap. Dedicated Button (Hold / Toggle) maps dashing & sprinting to the Sprint / Dodge binding. Walk / Sprint Toggle (Persistent) stays latched between Always Sprint and Always Walk even when you stop moving.",
+                if cfg!(target_os = "android") {
+                    "Controls how on-foot sprinting and the Touch Sprint pill behave (independent of Controller). Classic uses stick flick. Hold, Toggle, or Persistent Toggle map sprinting directly to the Sprint pill."
+                } else {
+                    "Keyboard & Mouse sprint mode (independent of Controller). Classic uses WASD snap. Dedicated Button (Hold / Toggle) maps dashing & sprinting to the Sprint / Dodge binding. Walk / Sprint Toggle (Persistent) stays latched between Always Sprint and Always Walk even when you stop moving."
+                },
                 |ui| {
                     egui::ComboBox::from_id_salt("kiu_kb_sprint_mode_combo")
                         .width(cw)
@@ -4244,6 +4283,31 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                 },
             );
         });
+
+    if cfg!(target_os = "android") {
+        // On Android, keep the Touch Controls tab focused and clutter-free; external
+        // USB/Bluetooth keyboard bindings remain available inside a collapsed drawer.
+        ui.add_space(10.0);
+        egui::CollapsingHeader::new(RichText::new("External Keyboard Bindings (USB / Bluetooth)").strong().color(INK))
+            .id_salt("kiu_android_ext_kb_header")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                draw_keyboard_rebind_sections(ui, menus, settings, col_w);
+            });
+        return;
+    }
+
+    draw_keyboard_rebind_sections(ui, menus, settings, col_w);
+
+    #[cfg(not(target_os = "android"))]
+    {
+        ui.add_space(12.0);
+        draw_touch_section(ui, settings);
+    }
+}
+
+fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, col_w: f32) {
 
     let was_rebinding = menus.rebinding;
     let mut rebind_btn_clicked = false;
@@ -4318,12 +4382,6 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
     }
     if let Some(idx) = pending_unbind {
         settings.keys.rebind(idx, KeyBind::Unbound);
-    }
-
-    #[cfg(not(target_os = "android"))]
-    {
-        ui.add_space(12.0);
-        draw_touch_section(ui, settings);
     }
 
     ui.add_space(10.0);

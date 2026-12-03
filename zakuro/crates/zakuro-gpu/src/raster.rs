@@ -3303,7 +3303,11 @@ fn needs_solo_top_adjust(registers: &[u32]) -> bool {
     let dims = registers[base + 1];
     let fmt = TextureFormat::from_raw(registers[base + 13]);
     (dims == (128 << 16 | 128) && fmt == TextureFormat::L4)
-        || (dims == (64 << 16 | 64) && fmt == TextureFormat::Rgba4)
+        || (fmt == TextureFormat::Rgba4
+            && (dims == (64 << 16 | 64)
+                || dims == (32 << 16 | 32)
+                || dims == (128 << 16 | 64)
+                || dims == (128 << 16 | 128)))
         || (dims == (256 << 16 | 256) && fmt == TextureFormat::A4)
         || (dims == (256 << 16 | 128) && fmt == TextureFormat::La4)
 }
@@ -3364,32 +3368,40 @@ fn adjust_solo_top(
         return None;
     }
 
-    // Shared 1:1 unstretched transform moving the Total Hearts pouch + digits
-    // from lower-right (`357.0, 177.0`) to top-left (`46.0, 42.0` on `400x240`).
-    const POUCH_SY: f32 = 0.78;
+    // Shared 1:1 unstretched transform moving the Total Hearts pouch + 8-bit hearts + digits
+    // from lower-right (`357.0, 177.0`) to top-left (`64.0, 46.0` on `400x240`).
+    // Sized and offset so even giant 6-7 digit heart sacks (`left ~ 265..275`) stay fully
+    // inside `[6..93, 2..79]` without clipping off the left edge or overlapping Practice Range.
+    const POUCH_SY: f32 = 0.72;
     const POUCH_SX: f32 = POUCH_SY * (400.0 / 426.66666);
+    const POUCH_DST_X: f32 = 64.0;
+    const POUCH_DST_Y: f32 = 46.0;
 
-    // 3. Relocate Total Hearts white pouch + drop shadow (`64x64 Rgba4`, `v == 6`,
-    //    `[314..402, 131..223]`), leaving the bottom bar vignette (`v == 12`) untouched.
-    if dims == (64 << 16 | 64)
-        && fmt == TextureFormat::Rgba4
-        && shaded.len() == 6
-        && left >= 300.0
-        && upper >= 120.0
+    // 3. Relocate Total Hearts white pouch, drop shadow, and animated 8-bit hearts
+    //    (all `Rgba4` quads in lower-right `left >= 245, upper >= 95`), leaving the
+    //    full-width bottom bar vignette (`left < 50`) untouched.
+    if fmt == TextureFormat::Rgba4
+        && (dims == (64 << 16 | 64)
+            || dims == (32 << 16 | 32)
+            || dims == (128 << 16 | 64)
+            || dims == (128 << 16 | 128))
+        && left >= 245.0
+        && upper >= 95.0
     {
         for v in &mut shaded {
             let [sx, sy] = to_top_xy(v);
             set_top_xy(
                 v,
-                46.0 + (sx - 357.0) * POUCH_SX,
-                42.0 + (sy - 177.0) * POUCH_SY,
+                POUCH_DST_X + (sx - 357.0) * POUCH_SX,
+                POUCH_DST_Y + (sy - 177.0) * POUCH_SY,
             );
         }
         return Some(shaded);
     }
 
     // 4. `256x256 A4` text batches:
-    //    - Hearts-pouch digits (`x >= 308, y in 180..=206.5`) follow the pouch to top-left!
+    //    - Hearts-pouch digits (`x >= 245, y in 155..=206.5`, covering up to 7-digit counts)
+    //      follow the pouch to top-left!
     //    - Bottom-center description blurbs (`y >= 207`) scale neatly at 1:1 aspect in the
     //      center gap (`x_center = 200, y_center = 225.5`) between `Idol Toss` and `Gear`.
     if dims == (256 << 16 | 256) && fmt == TextureFormat::A4 {
@@ -3397,12 +3409,12 @@ fn adjust_solo_top(
         const BLURB_SX: f32 = BLURB_SY * (400.0 / 426.66666);
         for tri in shaded.chunks_exact_mut(3) {
             let pts = [to_top_xy(&tri[0]), to_top_xy(&tri[1]), to_top_xy(&tri[2])];
-            if pts.iter().all(|&[x, y]| x >= 308.0 && (180.0..=206.5).contains(&y)) {
+            if pts.iter().all(|&[x, y]| x >= 245.0 && (155.0..=206.5).contains(&y)) {
                 for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
                     set_top_xy(
                         v,
-                        46.0 + (sx - 357.0) * POUCH_SX,
-                        42.0 + (sy - 177.0) * POUCH_SY,
+                        POUCH_DST_X + (sx - 357.0) * POUCH_SX,
+                        POUCH_DST_Y + (sy - 177.0) * POUCH_SY,
                     );
                 }
             } else if pts.iter().all(|&[_, y]| y >= 207.0) {
