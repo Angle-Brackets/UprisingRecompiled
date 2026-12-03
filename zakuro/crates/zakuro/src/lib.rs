@@ -27,6 +27,7 @@ mod settings;
 mod storage;
 mod touch_overlay;
 mod updater;
+pub mod voice_pack;
 mod warm;
 mod zig;
 
@@ -50,7 +51,10 @@ use library::Library;
 use menus::{Action, Menus};
 use present::Backend;
 use recompile::{Job, Stage, Toolchain};
-use settings::{CameraSource, FpsLimit, KeyBind, MouseBind, Renderer, Screens, Settings, TouchOverlayMode, WindowMode};
+use settings::{
+    CameraSource, FpsLimit, KeyBind, MouseBind, Renderer, Screens, Settings, TouchOverlayMode,
+    VoiceLanguage, WindowMode,
+};
 
 pub use zakuro_core::recompiled::Linked;
 
@@ -456,6 +460,37 @@ fn show_folder(folder: &Path) {
             // waited for so it leaves nothing behind when it closes
             Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
             Err(error) => log::warn!("showing {}: {error}", folder.display()),
+        }
+    }
+}
+
+/// opens an `https://` URL in the system's default browser (or Android browser Intent).
+fn open_external_url(url: &str) {
+    #[cfg(target_os = "android")]
+    {
+        if !android_bridge::open_url(url) {
+            log::warn!("android: failed to open external URL {url}");
+        }
+        return;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "start", "", url]);
+            c
+        } else if cfg!(target_os = "macos") {
+            let mut c = std::process::Command::new("open");
+            c.arg(url);
+            c
+        } else {
+            let mut c = std::process::Command::new("xdg-open");
+            c.arg(url);
+            c
+        };
+        match cmd.spawn() {
+            Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+            Err(error) => log::warn!("opening URL {url}: {error}"),
         }
     }
 }
@@ -979,9 +1014,20 @@ fn kiu_cache_path(data_dir: Option<&Path>, program_id: u64, text_hash: u64) -> P
 fn prepare_kiu_rom(
     rom_path: &Path,
     data_dir: Option<&Path>,
+    japanese_voices: bool,
 ) -> Result<(zakuro_fs::Title, Vec<u8>, bool, u64), kiu_common::RomNotice> {
     let mut title = kiu_common::validate_kiu_rom(rom_path, KIU_ROM_HINT)?;
-    zakuro_core::mods::lay(&mut title, data_dir);
+    let extra_overlays: Vec<PathBuf> = data_dir
+        .and_then(|d| voice_pack::active_overlay_dir(d, title.program_id(), japanese_voices))
+        .into_iter()
+        .collect();
+    if !extra_overlays.is_empty() {
+        log::info!(
+            "voice_pack: layering Japanese (Undub) voice pack over {:016X}",
+            title.program_id()
+        );
+    }
+    zakuro_core::mods::lay_with_extra(&mut title, data_dir, &extra_overlays);
     let (code_bytes, modded) = zakuro_core::mods::code(&title, data_dir).map_err(|err| {
         let name = rom_path
             .file_name()
@@ -1366,6 +1412,7 @@ enum PendingDialogKind {
     ExportSave,
     ImportModArchive,
     ImportModFolder,
+    ImportVoicePack,
     SelectKiuRom,
     ChangeRom,
     ChooseFolder,
@@ -2465,7 +2512,8 @@ impl App {
             eprintln!("{KIU_WINDOW_TITLE}: --headless requires a ROM path");
             std::process::exit(1);
         };
-        let (title, code_bytes, modded, text_hash) = match prepare_kiu_rom(&rom_path, self.data_dir.as_deref()) {
+        let jp_voices = self.settings.voice_language == VoiceLanguage::Japanese;
+        let (title, code_bytes, modded, text_hash) = match prepare_kiu_rom(&rom_path, self.data_dir.as_deref(), jp_voices) {
             Ok(prepared) => prepared,
             Err(notice) => {
                 eprintln!("{KIU_WINDOW_TITLE}: {}", notice.heading);
@@ -2524,7 +2572,8 @@ impl App {
     }
 
     fn launch_kiu_path(&mut self, rom_path: PathBuf, force_rebuild: bool, persist_rom_path: bool) {
-        let (title, code_bytes, modded, text_hash) = match prepare_kiu_rom(&rom_path, self.data_dir.as_deref()) {
+        let jp_voices = self.settings.voice_language == VoiceLanguage::Japanese;
+        let (title, code_bytes, modded, text_hash) = match prepare_kiu_rom(&rom_path, self.data_dir.as_deref(), jp_voices) {
             Ok(prepared) => prepared,
             Err(notice) => {
                 self.kiu_launcher = KiuLauncher::NeedsRom { notice: Some(notice), hovered_file: false };
@@ -2753,6 +2802,9 @@ impl App {
                 PendingDialogKind::ImportModArchive | PendingDialogKind::ImportModFolder => {
                     (android_bridge::PICK_MOD_ZIP, "application/zip", "mod")
                 }
+                PendingDialogKind::ImportVoicePack => {
+                    (android_bridge::PICK_VOICE_PACK, "*/*", "voice_pack")
+                }
                 PendingDialogKind::ChooseCameraPicture => {
                     (android_bridge::PICK_IMAGE, "image/*", "image")
                 }
@@ -2807,6 +2859,15 @@ impl App {
                 PendingDialogKind::ImportModFolder => (
                     rfd::FileDialog::new().set_title("Select Extracted Mod or Texture Pack Folder"),
                     DialogMode::PickFolder,
+                ),
+                PendingDialogKind::ImportVoicePack => (
+                    rfd::FileDialog::new()
+                        .set_title("Select Undub ROM, Japanese KIU ROM, or LayerFS .zip")
+                        .add_filter(
+                            "3DS ROMs & LayerFS Archives (.3ds, .cia, .cci, .zcci, .zip)",
+                            &["3ds", "cci", "zcci", "cia", "cxi", "zcxi", "zcia", "zip"],
+                        ),
+                    DialogMode::PickFile,
                 ),
                 PendingDialogKind::SelectKiuRom | PendingDialogKind::ChangeRom => (
                     rfd::FileDialog::new()
@@ -2884,7 +2945,8 @@ impl App {
         };
         log::info!("android intent: launching ROM {}", rom_path.display());
         if self.kiu_mode {
-            match prepare_kiu_rom(&rom_path, self.data_dir.as_deref()) {
+            let jp_voices = self.settings.voice_language == VoiceLanguage::Japanese;
+            match prepare_kiu_rom(&rom_path, self.data_dir.as_deref(), jp_voices) {
                 Ok((title, code_bytes, modded, text_hash)) => {
                     if self.game.is_some() {
                         self.stop_active_game();
@@ -3024,11 +3086,33 @@ impl App {
                     self.menus.mods.worker.start_local_import(data_dir, program_id, path);
                 }
             }
+            (PendingDialogKind::ImportVoicePack, DialogOutcome::File(Some(path))) => {
+                if let Some(data_dir) = self.data_dir.clone() {
+                    let program_id = self.active_mod_program_id();
+                    let primary_rom = self
+                        .game
+                        .as_ref()
+                        .map(|g| g.path.clone())
+                        .or_else(|| self.settings.rom_path.clone());
+                    self.menus.voice_pack.notice = None;
+                    self.menus.voice_pack.pending_delete = None;
+                    self.menus.voice_pack.worker.start_import(
+                        data_dir,
+                        program_id,
+                        primary_rom,
+                        path,
+                    );
+                } else {
+                    self.menus.voice_pack.notice =
+                        Some((true, "No data directory configured.".to_owned()));
+                }
+            }
             (PendingDialogKind::SelectKiuRom, DialogOutcome::File(Some(path))) => {
                 self.launch_kiu_path(path, false, true);
             }
             (PendingDialogKind::ChangeRom, DialogOutcome::File(Some(path))) => {
-                match prepare_kiu_rom(&path, self.data_dir.as_deref()) {
+                let jp_voices = self.settings.voice_language == VoiceLanguage::Japanese;
+                match prepare_kiu_rom(&path, self.data_dir.as_deref(), jp_voices) {
                     Ok((title, code_bytes, modded, text_hash)) => {
                         self.stop_active_game();
                         self.menus.settings_open = false;
@@ -3365,6 +3449,7 @@ impl App {
         }
         self.game = Some(game);
         self.menus.mods.worker.romfs_restart_needed = false;
+        self.menus.voice_pack.restart_needed = false;
         self.refresh_mods_ui();
         self.sync_gpu_flags();
         self.sync_hud_config();
@@ -3393,8 +3478,9 @@ impl App {
     /// starts the game at path, in place of any other.
     fn play(&mut self, path: &Path) -> Result<(), String> {
         if self.kiu_mode {
+            let jp_voices = self.settings.voice_language == VoiceLanguage::Japanese;
             let (title, code_bytes, modded, text_hash) =
-                prepare_kiu_rom(path, self.data_dir.as_deref())
+                prepare_kiu_rom(path, self.data_dir.as_deref(), jp_voices)
                     .map_err(|notice| format!("{}: {}", notice.heading, notice.paragraphs.join(" ")))?;
             let interpret = self.options.interpreter || !self.settings.recompiled;
             let loaded_aot = if !interpret && self.options.recompiled.is_none() {
@@ -4971,6 +5057,75 @@ impl App {
                 zakuro_gpu::set_custom_vulkan_driver_with_name(None, None);
                 self.menus.toast = Some(("Reset to system Vulkan driver. Restart app to apply.".into(), Instant::now()));
             }
+            Action::ImportVoicePack => {
+                self.open_picker(PendingDialogKind::ImportVoicePack);
+            }
+            Action::RemoveVoicePack => {
+                if let Some(data_dir) = self.data_dir.clone() {
+                    let program_id = self.active_mod_program_id();
+                    match voice_pack::remove_voice_pack(&data_dir, program_id) {
+                        Ok(()) => {
+                            let was_jp = self.settings.voice_language == VoiceLanguage::Japanese;
+                            self.settings.voice_language = VoiceLanguage::English;
+                            self.settings.save();
+                            self.menus.voice_pack.installed = None;
+                            self.menus.voice_pack.pending_delete = None;
+                            if was_jp && self.game.is_some() {
+                                self.menus.voice_pack.restart_needed = true;
+                            }
+                            self.menus.voice_pack.notice = Some((
+                                false,
+                                "Removed Japanese voice pack. Switched back to English voices.".to_owned(),
+                            ));
+                        }
+                        Err(err) => {
+                            self.menus.voice_pack.notice = Some((true, err));
+                        }
+                    }
+                }
+            }
+            Action::DeleteVoicePackSourceRom => {
+                if let Some((src_path, size_bytes)) = self.menus.voice_pack.pending_delete.take() {
+                    let primary = self
+                        .game
+                        .as_ref()
+                        .map(|g| g.path.clone())
+                        .or_else(|| self.settings.rom_path.clone());
+                    match voice_pack::delete_source_rom(&src_path, primary.as_deref()) {
+                        Ok(()) => {
+                            let msg = format!(
+                                "Deleted source ROM ({}) — freed {}.",
+                                src_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("ROM"),
+                                voice_pack::format_size(size_bytes)
+                            );
+                            self.menus.voice_pack.notice = Some((false, msg.clone()));
+                            self.menus.toast = Some((msg, Instant::now()));
+                        }
+                        Err(err) => {
+                            self.menus.voice_pack.notice = Some((true, err));
+                        }
+                    }
+                }
+            }
+            Action::DismissVoicePackDeletePrompt => {
+                self.menus.voice_pack.pending_delete = None;
+            }
+            Action::OpenExternalUrl(url) => {
+                open_external_url(&url);
+            }
+            Action::OpenModsCatalog => {
+                self.refresh_mods_ui();
+                self.menus.settings_tab = menus::SettingsTab::Mods;
+                self.menus.mods.catalog_open = true;
+                if self.menus.mods.worker.catalog.is_none()
+                    && !self.menus.mods.worker.catalog_loading
+                {
+                    self.menus.mods.worker.start_catalog_fetch();
+                }
+            }
             Action::Cheat(index, on) => {
                 let Some(game) = &mut self.game else { return };
                 let program_id = game.system.title.as_ref().map_or(0, |title| title.program_id());
@@ -5214,6 +5369,7 @@ impl App {
             let (loose_tex, loose_rom) = zakuro_core::mods::loose_mods_status(data_dir, program_id);
             self.menus.mods.loose_textures = loose_tex;
             self.menus.mods.loose_romfs = loose_rom;
+            self.menus.voice_pack.installed = voice_pack::load_meta(data_dir, program_id);
         }
         if let Some(game) = &self.game {
             self.menus.mods.active_texture_count = game.system.active_texture_pack_count();
@@ -5237,6 +5393,39 @@ impl App {
             let count = game.system.reload_texture_packs(self.settings.texture_packs);
             self.menus.mods.active_texture_count = count;
             log::info!("mods: live-reloaded texture packs ({count} textures active)");
+        }
+    }
+
+    fn poll_voice_pack_worker(&mut self) {
+        let Some(result) = self.menus.voice_pack.worker.poll() else {
+            return;
+        };
+        match result {
+            Ok(ok) => {
+                let msg = format!(
+                    "Imported Japanese voice pack ({} files · {}). Switched Voice Language to Japanese (Undub).",
+                    ok.meta.file_count,
+                    voice_pack::format_size(ok.meta.size_bytes)
+                );
+                self.menus.voice_pack.installed = Some(ok.meta);
+                self.menus.voice_pack.notice = Some((false, msg));
+                if ok.can_delete_source && ok.source_size_bytes > 0 {
+                    self.menus.voice_pack.pending_delete =
+                        Some((ok.source_path, ok.source_size_bytes));
+                }
+                self.settings.voice_language = VoiceLanguage::Japanese;
+                self.settings.save();
+                if self.game.is_some() {
+                    self.menus.voice_pack.restart_needed = true;
+                }
+                self.menus.toast = Some((
+                    "Japanese voice pack installed! Reset game to apply.".into(),
+                    Instant::now(),
+                ));
+            }
+            Err(err) => {
+                self.menus.voice_pack.notice = Some((true, err));
+            }
         }
     }
 
@@ -5392,6 +5581,7 @@ impl App {
         self.poll_file_dialog();
         self.poll_storage_jobs();
         self.poll_mod_worker();
+        self.poll_voice_pack_worker();
         self.poll_jobs();
         self.poll_gamepads();
         if android_bridge::poll_back_pressed() {

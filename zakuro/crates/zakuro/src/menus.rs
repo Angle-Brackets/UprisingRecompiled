@@ -128,6 +128,18 @@ pub enum Action {
     ShareDiagnosticLog,
     /// Copy diagnostic summary + recent log tail to the system clipboard.
     CopyDiagnosticReport,
+    /// Pick an Undub ROM, Japanese KIU ROM, or LayerFS archive to extract Japanese voices.
+    ImportVoicePack,
+    /// Permanently remove the extracted Japanese voice pack overlay.
+    RemoveVoicePack,
+    /// Delete the source Undub/JP ROM file after extraction to reclaim storage.
+    DeleteVoicePackSourceRom,
+    /// Keep the source ROM file and dismiss the post-import delete prompt.
+    DismissVoicePackDeletePrompt,
+    /// Open an external link (Discord, GitHub, RecompLauncher, etc.) in the system browser.
+    OpenExternalUrl(String),
+    /// Jump straight to Settings -> Mods with the GameBanana catalog opened.
+    OpenModsCatalog,
 }
 
 /// Live UI state for Settings -> Mods (managed mod library, importer worker, and GameBanana browser).
@@ -155,10 +167,11 @@ pub enum SettingsTab {
     Controller,
     Mods,
     System,
+    Community,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 7] = [
+    pub const ALL: [SettingsTab; 8] = [
         SettingsTab::Graphics,
         SettingsTab::Hud,
         SettingsTab::AudioWindow,
@@ -166,6 +179,7 @@ impl SettingsTab {
         SettingsTab::Controller,
         SettingsTab::Mods,
         SettingsTab::System,
+        SettingsTab::Community,
     ];
 
     pub fn label(self) -> &'static str {
@@ -183,6 +197,7 @@ impl SettingsTab {
             SettingsTab::Controller => "Controller",
             SettingsTab::Mods => "Mods",
             SettingsTab::System => "System",
+            SettingsTab::Community => "Community",
         }
     }
 
@@ -212,6 +227,8 @@ pub struct Menus {
     pub storage: crate::storage::StorageUiState,
     /// live state and worker for the per-mod manager, texture pack stacking & GameBanana importer.
     pub mods: ModsUiState,
+    /// live state and worker for the toggleable Japanese Voice Pack (Undub) extractor.
+    pub voice_pack: crate::voice_pack::VoicePackUiState,
     /// the menu over a running game.
     pub menu_open: bool,
     /// the cheats window, and the cheat being written in it.
@@ -533,6 +550,79 @@ pub(crate) fn paint_warning_icon(painter: &egui::Painter, center: egui::Pos2, si
         (size * 0.075).max(1.05),
         INK.gamma_multiply(a),
     );
+}
+
+/// Vector Discord Clyde badge in the same ink-outlined medallion style as [`paint_warning_icon`].
+pub(crate) fn paint_discord_badge(painter: &egui::Painter, center: egui::Pos2, size: f32, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.01 {
+        return;
+    }
+    let blurple = Color32::from_rgb(0x58, 0x65, 0xF2);
+    let white = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+    let radius = size * 0.50;
+
+    // Subtle ink shadow so the medallion pops off parchment and crimson tabs alike.
+    painter.circle_filled(
+        center + Vec2::new(0.8, 1.2),
+        radius,
+        SHADOW.gamma_multiply(a * 0.8),
+    );
+
+    // Blurple medallion with crisp ink ring.
+    painter.circle(
+        center,
+        radius,
+        blurple.gamma_multiply(a),
+        egui::Stroke::new((size * 0.09).max(1.15), INK.gamma_multiply(a)),
+    );
+
+    // Crisp white Clyde silhouette (overlapping convex primitives inside the medallion
+    // so egui's convex polygon renderer never tessellates concave notches incorrectly).
+    let s = size * 0.50;
+    let p = |dx: f32, dy: f32| egui::pos2(center.x + dx * s, center.y + dy * s);
+    let body = vec![
+        p(-0.40, -0.34),
+        p(-0.16, -0.38),
+        p(0.16, -0.38),
+        p(0.40, -0.34),
+        p(0.56, 0.14),
+        p(0.38, 0.32),
+        p(-0.38, 0.32),
+        p(-0.56, 0.14),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        body,
+        white.gamma_multiply(a),
+        egui::Stroke::NONE,
+    ));
+    // Subtle top brow notch & bottom chin notch in Blurple to give unmistakable Clyde silhouette.
+    let top_notch = vec![
+        p(-0.13, -0.42),
+        p(0.13, -0.42),
+        p(0.10, -0.28),
+        p(-0.10, -0.28),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        top_notch,
+        blurple.gamma_multiply(a),
+        egui::Stroke::NONE,
+    ));
+    let bot_notch = vec![
+        p(-0.16, 0.23),
+        p(0.16, 0.23),
+        p(0.22, 0.36),
+        p(-0.22, 0.36),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        bot_notch,
+        blurple.gamma_multiply(a),
+        egui::Stroke::NONE,
+    ));
+    // Two crisp Blurple eyes.
+    let eye_r = (s * 0.145).max(1.1);
+    painter.circle_filled(p(-0.20, 0.02), eye_r, blurple.gamma_multiply(a));
+    painter.circle_filled(p(0.20, 0.02), eye_r, blurple.gamma_multiply(a));
 }
 
 impl Menus {

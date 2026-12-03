@@ -19,6 +19,28 @@ pub enum Renderer {
     OpenGl,
 }
 
+/// Voice acting language used when a Japanese Voice Pack (Undub) has been imported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceLanguage {
+    /// Original voices from the installed USA/European ROM.
+    #[default]
+    English,
+    /// Japanese voices overlaid from an imported Undub / Japanese ROM voice pack.
+    Japanese,
+}
+
+impl VoiceLanguage {
+    pub const ALL: [VoiceLanguage; 2] = [VoiceLanguage::English, VoiceLanguage::Japanese];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            VoiceLanguage::English => "English (Default)",
+            VoiceLanguage::Japanese => "Japanese (Undub)",
+        }
+    }
+}
+
 /// How the desktop window is presented on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1992,6 +2014,9 @@ pub struct Settings {
     /// 0 to 1.
     pub volume: f32,
     pub mute: bool,
+    /// Spoken voice language (requires an imported Japanese Voice Pack for `Japanese`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub voice_language: VoiceLanguage,
     pub show_fps: bool,
     /// the keyboard controls, drawn where the window has no screen.
     pub show_controls: bool,
@@ -2169,6 +2194,7 @@ impl Default for Settings {
             swap_eyes: false,
             volume: 1.0,
             mute: false,
+            voice_language: VoiceLanguage::English,
             show_fps: false,
             show_controls: false,
             air_aim_speed: 0.3,

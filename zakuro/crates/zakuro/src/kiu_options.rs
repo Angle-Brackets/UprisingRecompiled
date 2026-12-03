@@ -12,7 +12,7 @@ use crate::menus::{
 use crate::settings::{
     AndroidOrientation, ButtonLabels, CameraPanMode, CameraSource, Filter, FpsLimit, HudCombatMode, HudCorner,
     HudPowerLabel, HudPreset, HudSettings, KeyBind, Keys, Language, MouseBind, PadButtons, Renderer, Screens,
-    SecondaryDisplayMode, Settings, SprintMode, Stereo3d, TopShape, TouchOverlayMode, WindowMode,
+    SecondaryDisplayMode, Settings, SprintMode, Stereo3d, TopShape, TouchOverlayMode, VoiceLanguage, WindowMode,
 };
 
 /// Parchment inner margin around the unified settings page.
@@ -46,7 +46,7 @@ impl Menus {
         let before = settings.clone();
         let screen = ctx.content_rect();
         let outer_pad = 32.0_f32;
-        let width = (screen.width() - outer_pad).clamp(320.0, 684.0);
+        let width = (screen.width() - outer_pad).clamp(320.0, 756.0);
         let max_height = (screen.height() - outer_pad).clamp(240.0, 610.0);
         let slide = (screen.width() * 0.24).clamp(120.0, 300.0);
         let offset_x = slide * (1.0 - eased);
@@ -124,11 +124,12 @@ impl Menus {
                                         hud_preview,
                                         &mut open_hud_editor,
                                     ),
-                                    SettingsTab::AudioWindow => tab_audio_window(ui, settings, &mut actions),
+                                    SettingsTab::AudioWindow => tab_audio_window(ui, self, settings, &mut actions),
                                     SettingsTab::Controls => tab_controls(ui, self, settings),
                                     SettingsTab::Controller => tab_controller(ui, self, settings, pad_snapshot, &mut actions),
                                     SettingsTab::Mods => tab_mods(ui, self, settings, &mut actions),
                                     SettingsTab::System => tab_system(ui, self, settings, &mut actions),
+                                    SettingsTab::Community => tab_community(ui, &mut actions),
                                 }
                                 ui.add_space(6.0);
                             });
@@ -184,9 +185,18 @@ impl Menus {
     }
 
     fn draw_tab_bar(&mut self, ui: &mut Ui, vis: f32) {
-        let gap = 6.0_f32;
+        let gap = 5.0_f32;
         let has_update = self.has_pending_update();
-        let widths = [76.0_f32, 50.0, 118.0, 134.0, 86.0, 56.0, if has_update { 76.0 } else { 68.0 }];
+        let widths = [
+            72.0_f32,
+            46.0,
+            112.0,
+            128.0,
+            82.0,
+            52.0,
+            if has_update { 74.0 } else { 66.0 },
+            86.0,
+        ];
         let total_row_w: f32 = widths.iter().sum::<f32>() + gap * (widths.len() as f32 - 1.0);
         let avail = ui.available_width();
 
@@ -197,6 +207,11 @@ impl Menus {
                 let painter = ui.painter().with_clip_rect(ui.ctx().content_rect());
                 crate::menus::paint_warning_icon(&painter, badge_pos, 15.0, vis);
                 resp = resp.on_hover_text("Update available — open System to install.");
+            } else if tab == SettingsTab::Community {
+                let badge_pos = pos2(resp.rect.right() - 4.0, resp.rect.top() + 3.0);
+                let painter = ui.painter().with_clip_rect(ui.ctx().content_rect());
+                crate::menus::paint_discord_badge(&painter, badge_pos, 16.0, vis);
+                resp = resp.on_hover_text("Join the Discord server for release & beta announcements.");
             }
             resp.clicked() && !active
         };
@@ -4327,7 +4342,7 @@ fn tab_hud(
     );
 }
 
-fn tab_audio_window(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>) {
+fn tab_audio_window(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: &mut Vec<Action>) {
     let col_w = label_col_width(ui);
     let cw = combo_width(ui);
 
@@ -4344,6 +4359,161 @@ fn tab_audio_window(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Acti
                 )
             });
             row(ui, "Mute", "Silence all game audio.", |ui| ui.checkbox(&mut settings.mute, ""));
+
+            let has_pack = menus.voice_pack.installed.is_some();
+            let busy = menus.voice_pack.worker.is_busy();
+            if busy {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+            }
+            let voice_desc = if has_pack {
+                "Switch between English voices and your imported Japanese (Undub) voice pack. Applies on Reset or next launch."
+            } else {
+                "Import a decrypted Undub ROM, Japanese KIU ROM, or LayerFS .zip below to enable Japanese (Undub) voices."
+            };
+            row(ui, "Voice language", voice_desc, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let prev = settings.voice_language;
+                    ui.add_enabled_ui(has_pack && !busy, |ui| {
+                        let shown = if has_pack {
+                            settings.voice_language.name()
+                        } else {
+                            VoiceLanguage::English.name()
+                        };
+                        egui::ComboBox::from_id_salt("kiu_voice_lang")
+                            .width((cw - 118.0).max(150.0))
+                            .selected_text(shown)
+                            .show_ui(ui, |ui| {
+                                for lang in VoiceLanguage::ALL {
+                                    ui.selectable_value(&mut settings.voice_language, lang, lang.name());
+                                }
+                            });
+                    });
+                    if settings.voice_language != prev {
+                        menus.voice_pack.restart_needed = true;
+                    }
+                    if menus.voice_pack.restart_needed && !busy {
+                        if parchment_button(ui, "Apply & Reset", vec2(110.0, 26.0), true).clicked() {
+                            actions.push(Action::Reset);
+                        }
+                    }
+                })
+                .response
+            });
+
+            row(
+                ui,
+                "Japanese voice pack",
+                "Extracts only the Japanese voice files (~220 MB) so you can toggle English/Japanese anytime and optionally delete the extra 1.6 GB ROM.",
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        if busy {
+                            let prog = menus.voice_pack.worker.progress();
+                            ui.label(RichText::new(&prog.stage).small().italics().color(INK));
+                            if prog.total > 0 {
+                                let frac = (prog.done as f32 / prog.total as f32).clamp(0.0, 1.0);
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width(cw.min(280.0))
+                                        .show_percentage(),
+                                );
+                            }
+                        } else {
+                            if let Some(meta) = &menus.voice_pack.installed {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Installed · {} files ({}) · {}",
+                                        meta.file_count,
+                                        crate::voice_pack::format_size(meta.size_bytes),
+                                        meta.source_kind
+                                    ))
+                                    .small()
+                                    .strong()
+                                    .color(INK),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Not installed (or boot an Undub ROM directly as your primary ROM)")
+                                        .small()
+                                        .color(MUTED_INK),
+                                );
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let import_lbl = if has_pack {
+                                    "Re-import Undub / JP ROM..."
+                                } else {
+                                    "Import Undub / JP ROM..."
+                                };
+                                if parchment_button(ui, import_lbl, vec2(188.0, 28.0), false).clicked() {
+                                    actions.push(Action::ImportVoicePack);
+                                }
+                                if has_pack
+                                    && parchment_button(ui, "Remove", vec2(78.0, 28.0), false).clicked()
+                                {
+                                    actions.push(Action::RemoveVoicePack);
+                                }
+                            });
+                        }
+
+                        if let Some((src_path, src_bytes)) = menus.voice_pack.pending_delete.clone() {
+                            let fname = src_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("source ROM");
+                            let size_str = crate::voice_pack::format_size(src_bytes);
+                            egui::Frame::new()
+                                .fill(PAPER_LINE)
+                                .stroke(Stroke::new(1.2, ORANGE))
+                                .corner_radius(6)
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Delete source ROM '{fname}' ({size_str}) to free up storage?"
+                                        ))
+                                        .small()
+                                        .strong()
+                                        .color(INK),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "The Japanese voices have already been extracted into your data folder.",
+                                        )
+                                        .small()
+                                        .color(MUTED_INK),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if parchment_button(
+                                            ui,
+                                            &format!("Delete ROM ({size_str})"),
+                                            vec2(166.0, 26.0),
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(Action::DeleteVoicePackSourceRom);
+                                        }
+                                        if parchment_button(ui, "Keep File", vec2(84.0, 26.0), false)
+                                            .clicked()
+                                        {
+                                            actions.push(Action::DismissVoicePackDeletePrompt);
+                                        }
+                                    });
+                                });
+                        }
+
+                        if let Some((is_err, msg)) = &menus.voice_pack.notice {
+                            let color = if *is_err { RED } else { INK };
+                            ui.label(RichText::new(msg).small().color(color));
+                        }
+                    })
+                    .response
+                },
+            );
         });
 
     ui.add_space(12.0);
@@ -4394,6 +4564,158 @@ fn tab_audio_window(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Acti
                     ui.checkbox(&mut settings.show_controls, "")
                 });
             }
+        });
+}
+
+fn tab_community(ui: &mut Ui, actions: &mut Vec<Action>) {
+    let col_w = label_col_width(ui);
+
+    plate(ui, "DISCORD & ANNOUNCEMENTS");
+    egui::Grid::new("kiu_community_discord")
+        .num_columns(2)
+        .min_col_width(col_w)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            row(
+                ui,
+                "Discord server",
+                "Join the announcement hub for instant pings whenever new stable releases, Android/ARM64 beta builds, and future multiplayer updates drop.",
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let btn = parchment_button(ui, "     Join Discord", vec2(158.0, 28.0), true);
+                        crate::menus::paint_discord_badge(
+                            ui.painter(),
+                            pos2(btn.rect.left() + 18.0, btn.rect.center().y),
+                            16.0,
+                            1.0,
+                        );
+                        if btn.clicked() {
+                            actions.push(Action::OpenExternalUrl(
+                                "https://discord.gg/tuH9AXZ5bU".to_owned(),
+                            ));
+                        }
+                        ui.label(
+                            RichText::new("discord.gg/tuH9AXZ5bU")
+                                .small()
+                                .color(MUTED_INK),
+                        );
+                    })
+                    .response
+                },
+            );
+        });
+
+    ui.add_space(12.0);
+    plate(ui, "GITHUB & FEEDBACK");
+    egui::Grid::new("kiu_community_github")
+        .num_columns(2)
+        .min_col_width(col_w)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            row(
+                ui,
+                "Project repository",
+                "Source code, changelogs, build guides, and stable releases on GitHub.",
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if parchment_button(ui, "Open GitHub", vec2(130.0, 28.0), false).clicked() {
+                            actions.push(Action::OpenExternalUrl(
+                                "https://github.com/Angle-Brackets/UprisingRecompiled".to_owned(),
+                            ));
+                        }
+                        if parchment_button(ui, "Releases", vec2(104.0, 28.0), false).clicked() {
+                            actions.push(Action::OpenExternalUrl(
+                                "https://github.com/Angle-Brackets/UprisingRecompiled/releases"
+                                    .to_owned(),
+                            ));
+                        }
+                    })
+                    .response
+                },
+            );
+            row(
+                ui,
+                "Bug reports & beta",
+                "File issues with your zakuro.log, or post device/Turnip driver reports in the Android & ARM64 Beta thread.",
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if parchment_button(ui, "Report Issue", vec2(130.0, 28.0), false).clicked()
+                        {
+                            actions.push(Action::OpenExternalUrl(
+                                "https://github.com/Angle-Brackets/UprisingRecompiled/issues"
+                                    .to_owned(),
+                            ));
+                        }
+                        if parchment_button(ui, "Android Beta (#37)", vec2(154.0, 28.0), false)
+                            .clicked()
+                        {
+                            actions.push(Action::OpenExternalUrl(
+                                "https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37"
+                                    .to_owned(),
+                            ));
+                        }
+                    })
+                    .response
+                },
+            );
+        });
+
+    ui.add_space(12.0);
+    plate(ui, "MODS & LAUNCHERS");
+    egui::Grid::new("kiu_community_mods")
+        .num_columns(2)
+        .min_col_width(col_w)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            row(
+                ui,
+                "GameBanana mods",
+                "Browse texture packs, audio replacements, and gameplay mods directly inside Settings -> Mods.",
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if parchment_button(ui, "Browse Mod Catalog", vec2(160.0, 28.0), false)
+                            .clicked()
+                        {
+                            actions.push(Action::OpenModsCatalog);
+                        }
+                        if parchment_button(ui, "GameBanana Web", vec2(138.0, 28.0), false)
+                            .clicked()
+                        {
+                            actions.push(Action::OpenExternalUrl(
+                                "https://gamebanana.com/games/6144".to_owned(),
+                            ));
+                        }
+                    })
+                    .response
+                },
+            );
+            row(
+                ui,
+                "Launchers & hubs",
+                "Install with Easy Setup on RecompLauncher or discover other native static recompilations on PlayPorted.",
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if parchment_button(ui, "RecompLauncher", vec2(138.0, 28.0), false)
+                            .clicked()
+                        {
+                            actions.push(Action::OpenExternalUrl(
+                                "https://recomplauncher.com/game/uprisingrecompiled".to_owned(),
+                            ));
+                        }
+                        if parchment_button(ui, "PlayPorted", vec2(112.0, 28.0), false).clicked() {
+                            actions.push(Action::OpenExternalUrl(
+                                "https://playported.com/ports/2603-kid-icarus-uprising/".to_owned(),
+                            ));
+                        }
+                    })
+                    .response
+                },
+            );
         });
 }
 
@@ -7393,5 +7715,189 @@ mod tests {
         if keep_dir.is_none() {
             let _ = std::fs::remove_dir_all(&cache_dir);
         }
+    }
+
+    #[test]
+    #[ignore = "renders Audio & Window (Undub) and Community tabs for visual QA"]
+    fn render_undub_and_community_tabs() {
+        use std::collections::HashMap;
+        const W: u32 = 1280;
+        const H: u32 = 720;
+
+        let out_dir = std::path::PathBuf::from(
+            std::env::var("KIU_QA_OUT_DIR").expect("set KIU_QA_OUT_DIR"),
+        );
+
+        let render_tab = |tab: SettingsTab, save_to: &std::path::Path| {
+            let ctx = egui::Context::default();
+            for candidate in [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ] {
+                if let Ok(bytes) = std::fs::read(candidate) {
+                    let mut fonts = egui::FontDefinitions::default();
+                    fonts
+                        .font_data
+                        .insert("sys_fallback".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                        fonts.families.entry(family).or_default().push("sys_fallback".to_owned());
+                    }
+                    ctx.set_fonts(fonts);
+                    break;
+                }
+            }
+            let mut hud_preview = HudPreviewCache::default();
+            let mut settings = Settings::default();
+            settings.voice_language = VoiceLanguage::Japanese;
+            let mut menus = Menus::default();
+            menus.kiu_mode = true;
+            menus.settings_open = true;
+            menus.settings_anim = 1.0;
+            menus.tab_anim = 1.0;
+            menus.settings_tab = tab;
+            menus.voice_pack.installed = Some(crate::voice_pack::VoicePackMeta {
+                source_kind: "Undub ROM (full audio diff)".to_owned(),
+                file_count: 1375,
+                size_bytes: 375_797_701,
+                installed_at_unix: 1_700_000_000,
+            });
+            menus.voice_pack.pending_delete = Some((
+                std::path::PathBuf::from("roms/Kid Icarus Uprising Undub.cia"),
+                1_690_764_224,
+            ));
+            menus.voice_pack.restart_needed = true;
+
+            let mut textures: HashMap<egui::TextureId, (u32, u32, Vec<[u8; 4]>)> = HashMap::new();
+            let mut final_primitives = Vec::new();
+            for frame in 0..6 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W as f32, H as f32))),
+                        time: Some(frame as f64 * 0.15),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let _ = menus.options(ui.ctx(), &mut settings, None, &mut hud_preview);
+                    },
+                );
+                for (id, deltas) in std::mem::take(&mut out.textures_delta.set) {
+                    for delta in deltas {
+                        let egui::ImageData::Color(img) = delta.image;
+                        let (tw, th) = (img.width() as u32, img.height() as u32);
+                        if let Some([ox, oy]) = delta.pos {
+                            if let Some((ew, _eh, pix)) = textures.get_mut(&id) {
+                                for y in 0..th {
+                                    for x in 0..tw {
+                                        let dst = ((oy as u32 + y) * *ew + (ox as u32 + x)) as usize;
+                                        if dst < pix.len() {
+                                            pix[dst] = img.pixels[(y * tw + x) as usize].to_array();
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let pix = img.pixels.iter().map(|c| c.to_array()).collect();
+                            textures.insert(id, (tw, th, pix));
+                        }
+                    }
+                }
+                let _ = std::mem::take(&mut out.textures_delta.free);
+                if frame == 5 {
+                    final_primitives = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+                }
+            }
+
+            let mut fb = vec![[18u8, 18, 22, 255]; (W * H) as usize];
+            let sample_tex = |id: egui::TextureId, u: f32, v: f32| -> [f32; 4] {
+                let Some((tw, th, pix)) = textures.get(&id) else {
+                    return [1.0, 1.0, 1.0, 1.0];
+                };
+                let fx = (u.clamp(0.0, 1.0) * (*tw as f32) - 0.5).clamp(0.0, (*tw - 1) as f32);
+                let fy = (v.clamp(0.0, 1.0) * (*th as f32) - 0.5).clamp(0.0, (*th - 1) as f32);
+                let x0 = fx.floor() as u32;
+                let y0 = fy.floor() as u32;
+                let x1 = (x0 + 1).min(*tw - 1);
+                let y1 = (y0 + 1).min(*th - 1);
+                let tx = fx - x0 as f32;
+                let ty = fy - y0 as f32;
+                let p00 = pix[(y0 * *tw + x0) as usize];
+                let p10 = pix[(y0 * *tw + x1) as usize];
+                let p01 = pix[(y1 * *tw + x0) as usize];
+                let p11 = pix[(y1 * *tw + x1) as usize];
+                let mut out = [0.0f32; 4];
+                for c in 0..4 {
+                    let top = p00[c] as f32 * (1.0 - tx) + p10[c] as f32 * tx;
+                    let bot = p01[c] as f32 * (1.0 - tx) + p11[c] as f32 * tx;
+                    out[c] = (top * (1.0 - ty) + bot * ty) / 255.0;
+                }
+                out
+            };
+
+            for clipped in final_primitives {
+                let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive else {
+                    continue;
+                };
+                let cx0 = (clipped.clip_rect.min.x.floor() as i32).clamp(0, W as i32);
+                let cy0 = (clipped.clip_rect.min.y.floor() as i32).clamp(0, H as i32);
+                let cx1 = (clipped.clip_rect.max.x.ceil() as i32).clamp(0, W as i32);
+                let cy1 = (clipped.clip_rect.max.y.ceil() as i32).clamp(0, H as i32);
+                for tri in mesh.indices.chunks_exact(3) {
+                    let v0 = mesh.vertices[tri[0] as usize];
+                    let v1 = mesh.vertices[tri[1] as usize];
+                    let v2 = mesh.vertices[tri[2] as usize];
+                    let bx0 = (v0.pos.x.min(v1.pos.x).min(v2.pos.x).floor() as i32).max(cx0);
+                    let bx1 = (v0.pos.x.max(v1.pos.x).max(v2.pos.x).ceil() as i32).min(cx1 - 1);
+                    let by0 = (v0.pos.y.min(v1.pos.y).min(v2.pos.y).floor() as i32).max(cy0);
+                    let by1 = (v0.pos.y.max(v1.pos.y).max(v2.pos.y).ceil() as i32).min(cy1 - 1);
+                    if bx0 > bx1 || by0 > by1 {
+                        continue;
+                    }
+                    let area = (v1.pos.x - v0.pos.x) * (v2.pos.y - v0.pos.y)
+                        - (v2.pos.x - v0.pos.x) * (v1.pos.y - v0.pos.y);
+                    if area.abs() < 1e-5 {
+                        continue;
+                    }
+                    let inv_area = 1.0 / area;
+                    let c0 = v0.color.to_array();
+                    let c1 = v1.color.to_array();
+                    let c2 = v2.color.to_array();
+                    for py in by0..=by1 {
+                        let y = py as f32 + 0.5;
+                        for px in bx0..=bx1 {
+                            let x = px as f32 + 0.5;
+                            let w0 = ((v1.pos.x - x) * (v2.pos.y - y) - (v2.pos.x - x) * (v1.pos.y - y)) * inv_area;
+                            let w1 = ((v2.pos.x - x) * (v0.pos.y - y) - (v0.pos.x - x) * (v2.pos.y - y)) * inv_area;
+                            let w2 = 1.0 - w0 - w1;
+                            if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                                continue;
+                            }
+                            let u = w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x;
+                            let v = w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y;
+                            let tex = sample_tex(mesh.texture_id, u, v);
+                            let mut sr = [0.0f32; 4];
+                            for i in 0..4 {
+                                let vc = (w0 * c0[i] as f32 + w1 * c1[i] as f32 + w2 * c2[i] as f32) / 255.0;
+                                sr[i] = vc * tex[i];
+                            }
+                            let dst = &mut fb[(py as u32 * W + px as u32) as usize];
+                            let inv_a = (1.0 - sr[3]).clamp(0.0, 1.0);
+                            dst[0] = ((sr[0] + (dst[0] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[1] = ((sr[1] + (dst[1] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[2] = ((sr[2] + (dst[2] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[3] = 255;
+                        }
+                    }
+                }
+            }
+            let raw: Vec<u8> = fb.into_iter().flat_map(|p| p).collect();
+            image::RgbaImage::from_raw(W, H, raw)
+                .expect("valid buffer")
+                .save(save_to)
+                .expect("saved QA PNG");
+        };
+
+        render_tab(SettingsTab::AudioWindow, &out_dir.join("qa_audio_undub_tab.png"));
+        render_tab(SettingsTab::Community, &out_dir.join("qa_community_tab.png"));
     }
 }

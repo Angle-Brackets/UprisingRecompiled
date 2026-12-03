@@ -681,6 +681,7 @@ mod tests {
             SettingsTab::Controller,
             SettingsTab::Mods,
             SettingsTab::System,
+            SettingsTab::Community,
             SettingsTab::Graphics,
         ];
         for (i, &want) in expected_forward.iter().enumerate() {
@@ -701,8 +702,9 @@ mod tests {
             tab = want;
         }
 
-        // Backward cycle from Graphics wraps directly to System, then walks backwards.
+        // Backward cycle from Graphics wraps directly to Community, then walks backwards.
         let expected_back = [
+            SettingsTab::Community,
             SettingsTab::System,
             SettingsTab::Mods,
             SettingsTab::Controller,
