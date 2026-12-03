@@ -132,7 +132,7 @@ impl Screens {
 
     pub fn name(self) -> &'static str {
         match self {
-            Screens::Stacked => "Top over bottom",
+            Screens::Stacked => "Top over bottom (Stacked)",
             Screens::SideBySide => "Screens side by side",
             Screens::TopOnly => "Top screen only",
             Screens::BottomOnly => "Bottom screen only",
@@ -173,6 +173,91 @@ impl Screens {
             Screens::TopOnly => Screens::BottomOnly,
             Screens::BottomOnly => Screens::TopOnly,
             both => both,
+        }
+    }
+}
+
+/// Android screen orientation policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AndroidOrientation {
+    /// Follows the chosen screen layout: Landscape normally, or Auto-rotate
+    /// (allowing Portrait) when using the Stacked ("Top over bottom") layout.
+    #[default]
+    Auto,
+    Landscape,
+    Portrait,
+    Sensor,
+}
+
+impl AndroidOrientation {
+    pub const ALL: [AndroidOrientation; 4] = [
+        AndroidOrientation::Auto,
+        AndroidOrientation::Landscape,
+        AndroidOrientation::Portrait,
+        AndroidOrientation::Sensor,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AndroidOrientation::Auto => "Auto (follows layout)",
+            AndroidOrientation::Landscape => "Landscape",
+            AndroidOrientation::Portrait => "Portrait (Stacked)",
+            AndroidOrientation::Sensor => "Auto-rotate (Sensor)",
+        }
+    }
+
+    /// Resolves to the concrete JNI orientation code sent to `UprisingActivity`:
+    /// `0` = sensorLandscape, `1` = sensorPortrait, `2` = fullUser (auto-rotate).
+    pub fn resolve_jni_code(self, layout: Screens) -> i32 {
+        match self {
+            AndroidOrientation::Auto => {
+                if layout == Screens::Stacked {
+                    2
+                } else {
+                    0
+                }
+            }
+            AndroidOrientation::Landscape => 0,
+            AndroidOrientation::Portrait => 1,
+            AndroidOrientation::Sensor => 2,
+        }
+    }
+}
+
+/// How a second physical Android display (AYN Thor, Ayaneo Pocket DS, Retroid
+/// Dual Screen Add-on, LG Dual Screen, Surface Duo, USB-C/HDMI monitor) is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondaryDisplayMode {
+    #[default]
+    Off,
+    /// Primary display shows Top screen; secondary physical display shows Bottom screen (+ touch).
+    BottomScreen,
+    /// Primary display shows Bottom screen (+ touch); secondary physical display shows Top screen.
+    TopScreen,
+}
+
+impl SecondaryDisplayMode {
+    pub const ALL: [SecondaryDisplayMode; 3] = [
+        SecondaryDisplayMode::Off,
+        SecondaryDisplayMode::BottomScreen,
+        SecondaryDisplayMode::TopScreen,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SecondaryDisplayMode::Off => "Off (Single display)",
+            SecondaryDisplayMode::BottomScreen => "Bottom screen on 2nd display",
+            SecondaryDisplayMode::TopScreen => "Top screen on 2nd display",
+        }
+    }
+
+    pub fn jni_code(self) -> i32 {
+        match self {
+            SecondaryDisplayMode::Off => 0,
+            SecondaryDisplayMode::BottomScreen => 1,
+            SecondaryDisplayMode::TopScreen => 2,
         }
     }
 }
@@ -218,10 +303,19 @@ pub enum TopShape {
     #[default]
     Wide16x9,
     Wide21x9,
+    /// Dynamically matches the display / window aspect ratio (up to 21:9) so
+    /// 19.5:9 / 20:9 / 21:9 phones and ultrawide monitors fill edge-to-edge in 3D battles.
+    MatchDisplay,
 }
 
 impl TopShape {
-    pub const ALL: [TopShape; 4] = [TopShape::Console, TopShape::Wide16x10, TopShape::Wide16x9, TopShape::Wide21x9];
+    pub const ALL: [TopShape; 5] = [
+        TopShape::Console,
+        TopShape::Wide16x10,
+        TopShape::Wide16x9,
+        TopShape::Wide21x9,
+        TopShape::MatchDisplay,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -229,6 +323,7 @@ impl TopShape {
             TopShape::Wide16x10 => "16:10 (Steam Deck / Widescreen)",
             TopShape::Wide16x9 => "16:9 Widescreen",
             TopShape::Wide21x9 => "21:9 Ultrawide",
+            TopShape::MatchDisplay => "Match Display (Fill Screen)",
         }
     }
 
@@ -237,8 +332,19 @@ impl TopShape {
         match self {
             TopShape::Console => 400.0,
             TopShape::Wide16x10 => 240.0 * 16.0 / 10.0,
-            TopShape::Wide16x9 => 240.0 * 16.0 / 9.0,
+            TopShape::Wide16x9 | TopShape::MatchDisplay => 240.0 * 16.0 / 9.0,
             TopShape::Wide21x9 => 560.0,
+        }
+    }
+
+    /// Resolves top-screen logical width at 240p height for the given physical viewport,
+    /// allowing `MatchDisplay` to fill 19.5:9 / 20:9 / 21:9 displays edge-to-edge in battles.
+    pub fn width_for_viewport(self, viewport_w: u32, viewport_h: u32) -> f32 {
+        if self == TopShape::MatchDisplay && viewport_w > 0 && viewport_h > 0 {
+            let aspect = viewport_w as f32 / viewport_h as f32;
+            (aspect * 240.0).clamp(240.0 * 16.0 / 10.0, 560.0)
+        } else {
+            self.width()
         }
     }
 }
@@ -443,7 +549,9 @@ pub enum SprintMode {
     Classic,
     /// Disables stick-flick dash; hold the dedicated Sprint / Dodge button to dash & sprint.
     HoldButton,
-    /// Disables stick-flick dash; tap the dedicated Sprint / Dodge button to toggle sprint & dodge.
+    /// Disables stick-flick dash; press the dedicated Sprint / Dodge button to toggle default
+    /// movement between Walking and Sprinting (stays toggled until pressed again).
+    #[serde(alias = "persistent_toggle")]
     ToggleButton,
 }
 
@@ -1095,6 +1203,37 @@ impl HudCorner {
             HudCorner::Custom => "Custom",
         }
     }
+
+    pub fn gpu_anchor(self) -> zakuro_gpu::HudAnchor {
+        match self {
+            HudCorner::Default => zakuro_gpu::HudAnchor::Default,
+            HudCorner::TopLeft => zakuro_gpu::HudAnchor::TopLeft,
+            HudCorner::TopRight => zakuro_gpu::HudAnchor::TopRight,
+            HudCorner::BottomLeft => zakuro_gpu::HudAnchor::BottomLeft,
+            HudCorner::BottomRight => zakuro_gpu::HudAnchor::BottomRight,
+            HudCorner::Custom => zakuro_gpu::HudAnchor::Custom,
+        }
+    }
+}
+
+/// Which Kid Icarus: Uprising combat HUD profile is active in-game or selected in the HUD Designer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HudCombatMode {
+    /// Land / ground combat (Power Selector Bar, Active Buff Icons, Item Pickup Cards, etc.).
+    #[default]
+    Ground,
+    /// Air battle rail-shooter segments (3 Special Attack Orbs, Health, Score, Counters, Portraits).
+    Air,
+}
+
+impl HudCombatMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            HudCombatMode::Ground => "Ground Combat",
+            HudCombatMode::Air => "Air Combat",
+        }
+    }
 }
 
 /// Where the selected land-battle power's name is displayed.
@@ -1131,6 +1270,10 @@ impl HudPowerLabel {
     }
 }
 
+fn default_one() -> f32 {
+    1.0
+}
+
 fn default_counters_pos() -> [f32; 2] {
     HudSettings::DEFAULT_COUNTERS_POS
 }
@@ -1147,7 +1290,216 @@ fn default_item_card_pos() -> [f32; 2] {
     HudSettings::DEFAULT_ITEM_CARD_POS
 }
 
+/// Independent Air Combat HUD layout & per-element sizing profile.
+/// Automatically activated during Air Battle (`GAME_FLYING`) segments and edited via
+/// the `Air Combat` mode in the HUD Designer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AirHudSettings {
+    #[serde(deserialize_with = "or_default")]
+    pub preset: HudPreset,
+    pub show_portraits: bool,
+    pub show_counters: bool,
+    pub show_powers: bool,
+    pub show_item_cards: bool,
+    pub item_card_condensed: bool,
+    pub show_health: bool,
+    pub show_score: bool,
+    pub portrait_scale: f32,
+    pub hud_scale: f32,
+    pub hud_opacity: f32,
+    #[serde(default = "default_one")]
+    pub health_scale: f32,
+    #[serde(default = "default_one")]
+    pub score_scale: f32,
+    #[serde(default = "default_one")]
+    pub counters_scale: f32,
+    #[serde(default = "default_one")]
+    pub powers_scale: f32,
+    #[serde(default = "default_one")]
+    pub item_card_scale: f32,
+    #[serde(deserialize_with = "or_default")]
+    pub counters_anchor: HudCorner,
+    #[serde(deserialize_with = "or_default")]
+    pub powers_anchor: HudCorner,
+    #[serde(deserialize_with = "or_default")]
+    pub item_card_anchor: HudCorner,
+    #[serde(default = "default_counters_pos")]
+    pub counters_pos: [f32; 2],
+    #[serde(default = "default_powers_pos")]
+    pub powers_pos: [f32; 2],
+    #[serde(default = "default_item_card_pos")]
+    pub item_card_pos: [f32; 2],
+}
+
+impl Default for AirHudSettings {
+    fn default() -> Self {
+        Self {
+            preset: HudPreset::Full,
+            show_portraits: true,
+            show_counters: true,
+            show_powers: true,
+            show_item_cards: true,
+            item_card_condensed: false,
+            show_health: true,
+            show_score: true,
+            portrait_scale: 1.0,
+            hud_scale: 1.0,
+            hud_opacity: 1.0,
+            health_scale: 1.0,
+            score_scale: 1.0,
+            counters_scale: 1.0,
+            powers_scale: 1.0,
+            item_card_scale: 1.0,
+            counters_anchor: HudCorner::Default,
+            powers_anchor: HudCorner::Default,
+            item_card_anchor: HudCorner::Default,
+            counters_pos: HudSettings::DEFAULT_COUNTERS_POS,
+            powers_pos: HudSettings::DEFAULT_POWERS_POS,
+            item_card_pos: HudSettings::DEFAULT_ITEM_CARD_POS,
+        }
+    }
+}
+
+impl AirHudSettings {
+    pub fn apply_preset(&mut self, preset: HudPreset) {
+        match preset {
+            HudPreset::Full => {
+                *self = Self::default();
+            }
+            HudPreset::Clean => {
+                *self = Self {
+                    preset: HudPreset::Clean,
+                    show_portraits: true,
+                    show_counters: false,
+                    show_powers: true,
+                    show_item_cards: false,
+                    item_card_condensed: false,
+                    show_health: true,
+                    show_score: true,
+                    portrait_scale: 1.0,
+                    hud_scale: 1.0,
+                    hud_opacity: 0.90,
+                    ..Self::default()
+                };
+            }
+            HudPreset::Minimal => {
+                *self = Self {
+                    preset: HudPreset::Minimal,
+                    show_portraits: false,
+                    show_counters: false,
+                    show_powers: true,
+                    show_item_cards: false,
+                    item_card_condensed: false,
+                    show_health: true,
+                    show_score: false,
+                    portrait_scale: 1.0,
+                    hud_scale: 0.85,
+                    hud_opacity: 0.85,
+                    ..Self::default()
+                };
+            }
+            HudPreset::Off => {
+                *self = Self {
+                    preset: HudPreset::Off,
+                    show_portraits: false,
+                    show_counters: false,
+                    show_powers: false,
+                    show_item_cards: false,
+                    item_card_condensed: false,
+                    show_health: false,
+                    show_score: false,
+                    ..Self::default()
+                };
+            }
+            HudPreset::Custom => {
+                self.preset = HudPreset::Custom;
+            }
+        }
+    }
+
+    pub fn detect_preset(&self) -> HudPreset {
+        let approx = |a: f32, b: f32| (a - b).abs() < 0.005;
+        let any_custom_anchor = matches!(self.counters_anchor, HudCorner::Custom)
+            || matches!(self.powers_anchor, HudCorner::Custom)
+            || matches!(self.item_card_anchor, HudCorner::Custom);
+        if any_custom_anchor {
+            return HudPreset::Custom;
+        }
+        let default_anchors = self.counters_anchor == HudCorner::Default
+            && self.powers_anchor == HudCorner::Default
+            && self.item_card_anchor == HudCorner::Default;
+        let default_elem_scales = approx(self.health_scale, 1.0)
+            && approx(self.score_scale, 1.0)
+            && approx(self.counters_scale, 1.0)
+            && approx(self.powers_scale, 1.0)
+            && approx(self.item_card_scale, 1.0);
+
+        if !self.show_portraits
+            && !self.show_counters
+            && !self.show_powers
+            && !self.show_item_cards
+            && !self.show_health
+            && !self.show_score
+        {
+            return HudPreset::Off;
+        }
+
+        if self.show_portraits
+            && self.show_counters
+            && self.show_powers
+            && self.show_item_cards
+            && !self.item_card_condensed
+            && self.show_health
+            && self.show_score
+            && approx(self.portrait_scale, 1.0)
+            && approx(self.hud_scale, 1.0)
+            && approx(self.hud_opacity, 1.0)
+            && default_elem_scales
+            && default_anchors
+        {
+            return HudPreset::Full;
+        }
+
+        if self.show_portraits
+            && !self.show_counters
+            && self.show_powers
+            && !self.show_item_cards
+            && !self.item_card_condensed
+            && self.show_health
+            && self.show_score
+            && approx(self.portrait_scale, 1.0)
+            && approx(self.hud_scale, 1.0)
+            && approx(self.hud_opacity, 0.90)
+            && default_elem_scales
+            && default_anchors
+        {
+            return HudPreset::Clean;
+        }
+
+        if !self.show_portraits
+            && !self.show_counters
+            && self.show_powers
+            && !self.show_item_cards
+            && !self.item_card_condensed
+            && self.show_health
+            && !self.show_score
+            && approx(self.portrait_scale, 1.0)
+            && approx(self.hud_scale, 0.85)
+            && approx(self.hud_opacity, 0.85)
+            && default_elem_scales
+            && default_anchors
+        {
+            return HudPreset::Minimal;
+        }
+
+        HudPreset::Custom
+    }
+}
+
 /// Kid Icarus: Uprising battle HUD & dialogue portrait customization settings.
+/// Top-level fields represent the **Ground Combat** profile (100% backward-compatible with
+/// v0.3.3 `settings.toml`), while [`HudSettings::air`] holds the independent **Air Combat** profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HudSettings {
@@ -1167,6 +1519,18 @@ pub struct HudSettings {
     pub portrait_scale: f32,
     pub hud_scale: f32,
     pub hud_opacity: f32,
+    #[serde(default = "default_one")]
+    pub health_scale: f32,
+    #[serde(default = "default_one")]
+    pub score_scale: f32,
+    #[serde(default = "default_one")]
+    pub counters_scale: f32,
+    #[serde(default = "default_one")]
+    pub powers_scale: f32,
+    #[serde(default = "default_one")]
+    pub buffs_scale: f32,
+    #[serde(default = "default_one")]
+    pub item_card_scale: f32,
     #[serde(deserialize_with = "or_default")]
     pub counters_anchor: HudCorner,
     #[serde(deserialize_with = "or_default")]
@@ -1184,6 +1548,9 @@ pub struct HudSettings {
     pub buffs_pos: [f32; 2],
     #[serde(default = "default_item_card_pos")]
     pub item_card_pos: [f32; 2],
+    /// Independent Air Combat HUD profile (automatically active during Air Battle / `GAME_FLYING`).
+    #[serde(default)]
+    pub air: AirHudSettings,
 }
 
 impl Default for HudSettings {
@@ -1202,6 +1569,12 @@ impl Default for HudSettings {
             portrait_scale: 1.0,
             hud_scale: 1.0,
             hud_opacity: 1.0,
+            health_scale: 1.0,
+            score_scale: 1.0,
+            counters_scale: 1.0,
+            powers_scale: 1.0,
+            buffs_scale: 1.0,
+            item_card_scale: 1.0,
             counters_anchor: HudCorner::Default,
             powers_anchor: HudCorner::Default,
             buffs_anchor: HudCorner::Default,
@@ -1210,31 +1583,193 @@ impl Default for HudSettings {
             powers_pos: Self::DEFAULT_POWERS_POS,
             buffs_pos: Self::DEFAULT_BUFFS_POS,
             item_card_pos: Self::DEFAULT_ITEM_CARD_POS,
+            air: AirHudSettings::default(),
         }
     }
 }
 
 impl HudSettings {
-    pub const PORTRAIT_SCALE_MIN: f32 = 0.50;
-    pub const PORTRAIT_SCALE_MAX: f32 = 1.40;
-    pub const HUD_SCALE_MIN: f32 = 0.60;
-    pub const HUD_SCALE_MAX: f32 = 1.40;
-    pub const HUD_OPACITY_MIN: f32 = 0.30;
-    pub const HUD_OPACITY_MAX: f32 = 1.00;
+    pub const PORTRAIT_SCALE_MIN: f32 = zakuro_gpu::hud::PORTRAIT_SCALE_MIN;
+    pub const PORTRAIT_SCALE_MAX: f32 = zakuro_gpu::hud::PORTRAIT_SCALE_MAX;
+    pub const ELEMENT_SCALE_MIN: f32 = zakuro_gpu::hud::ELEMENT_SCALE_MIN;
+    pub const ELEMENT_SCALE_MAX: f32 = zakuro_gpu::hud::ELEMENT_SCALE_MAX;
+    pub const HUD_SCALE_MIN: f32 = zakuro_gpu::hud::HUD_SCALE_MIN;
+    pub const HUD_SCALE_MAX: f32 = zakuro_gpu::hud::HUD_SCALE_MAX;
+    pub const HUD_OPACITY_MIN: f32 = zakuro_gpu::hud::HUD_OPACITY_MIN;
+    pub const HUD_OPACITY_MAX: f32 = zakuro_gpu::hud::HUD_OPACITY_MAX;
 
-    pub const DEFAULT_COUNTERS_POS: [f32; 2] = [232.0, 3.0];
-    pub const DEFAULT_POWERS_POS: [f32; 2] = [8.0, 12.0];
-    pub const DEFAULT_BUFFS_POS: [f32; 2] = [374.0, 40.0];
-    pub const DEFAULT_ITEM_CARD_POS: [f32; 2] = [269.0, 74.0];
-    pub const DEFAULT_ITEM_CARD_CONDENSED_POS: [f32; 2] = [360.0, 64.0];
+    pub const DEFAULT_COUNTERS_POS: [f32; 2] = zakuro_gpu::hud::DEFAULT_COUNTERS_POS;
+    pub const DEFAULT_POWERS_POS: [f32; 2] = zakuro_gpu::hud::DEFAULT_POWERS_POS;
+    pub const DEFAULT_BUFFS_POS: [f32; 2] = zakuro_gpu::hud::DEFAULT_BUFFS_POS;
+    pub const DEFAULT_ITEM_CARD_POS: [f32; 2] = zakuro_gpu::hud::DEFAULT_ITEM_CARD_POS;
+    pub const DEFAULT_ITEM_CARD_CONDENSED_POS: [f32; 2] = zakuro_gpu::hud::DEFAULT_ITEM_CARD_CONDENSED_POS;
 
-    /// Applies a named HUD preset, resetting toggles, scales, opacity, corner anchors,
-    /// and custom drag positions to that preset's canonical values. Selecting `Custom`
-    /// keeps all current values.
+    /// Converts either the Ground Combat or Air Combat HUD profile into a live
+    /// [`zakuro_gpu::HudConfig`] for the rasterizer.
+    pub fn to_gpu_config(&self, mode: HudCombatMode) -> zakuro_gpu::HudConfig {
+        match mode {
+            HudCombatMode::Ground => zakuro_gpu::HudConfig {
+                show_portraits: self.show_portraits,
+                show_counters: self.show_counters,
+                show_powers: self.show_powers,
+                show_buffs: self.show_buffs,
+                show_item_cards: self.show_item_cards,
+                item_card_condensed: self.item_card_condensed,
+                show_health: self.show_health,
+                show_score: self.show_score,
+                air_mode: false,
+                power_label: self.power_label.gpu_mode(),
+                portrait_scale: self.portrait_scale,
+                hud_scale: self.hud_scale,
+                hud_opacity: self.hud_opacity,
+                health_scale: self.health_scale,
+                score_scale: self.score_scale,
+                counters_scale: self.counters_scale,
+                powers_scale: self.powers_scale,
+                buffs_scale: self.buffs_scale,
+                item_card_scale: self.item_card_scale,
+                counters_anchor: self.counters_anchor.gpu_anchor(),
+                powers_anchor: self.powers_anchor.gpu_anchor(),
+                buffs_anchor: self.buffs_anchor.gpu_anchor(),
+                item_card_anchor: self.item_card_anchor.gpu_anchor(),
+                counters_pos: self.counters_pos,
+                powers_pos: self.powers_pos,
+                buffs_pos: self.buffs_pos,
+                item_card_pos: self.item_card_pos,
+            },
+            HudCombatMode::Air => zakuro_gpu::HudConfig {
+                show_portraits: self.air.show_portraits,
+                show_counters: self.air.show_counters,
+                show_powers: self.air.show_powers,
+                show_buffs: false,
+                show_item_cards: self.air.show_item_cards,
+                item_card_condensed: self.air.item_card_condensed,
+                show_health: self.air.show_health,
+                show_score: self.air.show_score,
+                air_mode: true,
+                power_label: zakuro_gpu::PowerLabelMode::Off,
+                portrait_scale: self.air.portrait_scale,
+                hud_scale: self.air.hud_scale,
+                hud_opacity: self.air.hud_opacity,
+                health_scale: self.air.health_scale,
+                score_scale: self.air.score_scale,
+                counters_scale: self.air.counters_scale,
+                powers_scale: self.air.powers_scale,
+                buffs_scale: 1.0,
+                item_card_scale: self.air.item_card_scale,
+                counters_anchor: self.air.counters_anchor.gpu_anchor(),
+                powers_anchor: self.air.powers_anchor.gpu_anchor(),
+                buffs_anchor: zakuro_gpu::HudAnchor::Default,
+                item_card_anchor: self.air.item_card_anchor.gpu_anchor(),
+                counters_pos: self.air.counters_pos,
+                powers_pos: self.air.powers_pos,
+                buffs_pos: Self::DEFAULT_BUFFS_POS,
+                item_card_pos: self.air.item_card_pos,
+            },
+        }
+    }
+
+    /// Copies shared HUD layout, visibility, scales, opacity, and anchors between
+    /// the Ground Combat and Air Combat profiles.
+    pub fn copy_profile(&mut self, from: HudCombatMode, to: HudCombatMode) {
+        if from == to {
+            return;
+        }
+        match (from, to) {
+            (HudCombatMode::Ground, HudCombatMode::Air) => {
+                self.air.show_portraits = self.show_portraits;
+                self.air.show_counters = self.show_counters;
+                self.air.show_powers = self.show_powers;
+                self.air.show_item_cards = self.show_item_cards;
+                self.air.item_card_condensed = self.item_card_condensed;
+                self.air.show_health = self.show_health;
+                self.air.show_score = self.show_score;
+                self.air.portrait_scale = self.portrait_scale;
+                self.air.hud_scale = self.hud_scale;
+                self.air.hud_opacity = self.hud_opacity;
+                self.air.health_scale = self.health_scale;
+                self.air.score_scale = self.score_scale;
+                self.air.counters_scale = self.counters_scale;
+                self.air.powers_scale = self.powers_scale;
+                self.air.item_card_scale = self.item_card_scale;
+                self.air.counters_anchor = self.counters_anchor;
+                self.air.powers_anchor = self.powers_anchor;
+                self.air.item_card_anchor = self.item_card_anchor;
+                self.air.counters_pos = self.counters_pos;
+                self.air.powers_pos = self.powers_pos;
+                self.air.item_card_pos = self.item_card_pos;
+                self.air.preset = self.air.detect_preset();
+            }
+            (HudCombatMode::Air, HudCombatMode::Ground) => {
+                self.show_portraits = self.air.show_portraits;
+                self.show_counters = self.air.show_counters;
+                self.show_powers = self.air.show_powers;
+                self.show_item_cards = self.air.show_item_cards;
+                self.item_card_condensed = self.air.item_card_condensed;
+                self.show_health = self.air.show_health;
+                self.show_score = self.air.show_score;
+                self.portrait_scale = self.air.portrait_scale;
+                self.hud_scale = self.air.hud_scale;
+                self.hud_opacity = self.air.hud_opacity;
+                self.health_scale = self.air.health_scale;
+                self.score_scale = self.air.score_scale;
+                self.counters_scale = self.air.counters_scale;
+                self.powers_scale = self.air.powers_scale;
+                self.item_card_scale = self.air.item_card_scale;
+                self.counters_anchor = self.air.counters_anchor;
+                self.powers_anchor = self.air.powers_anchor;
+                self.item_card_anchor = self.air.item_card_anchor;
+                self.counters_pos = self.air.counters_pos;
+                self.powers_pos = self.air.powers_pos;
+                self.item_card_pos = self.air.item_card_pos;
+                self.preset = self.detect_preset();
+            }
+            _ => {}
+        }
+    }
+
+    /// Resets only the specified combat mode's HUD profile back to canonical defaults.
+    pub fn reset_profile(&mut self, mode: HudCombatMode) {
+        match mode {
+            HudCombatMode::Ground => {
+                let air = self.air.clone();
+                *self = HudSettings { air, ..HudSettings::default() };
+            }
+            HudCombatMode::Air => {
+                self.air = AirHudSettings::default();
+            }
+        }
+    }
+
+    pub fn preset_for(&self, mode: HudCombatMode) -> HudPreset {
+        match mode {
+            HudCombatMode::Ground => self.preset,
+            HudCombatMode::Air => self.air.preset,
+        }
+    }
+
+    pub fn apply_preset_for(&mut self, mode: HudCombatMode, preset: HudPreset) {
+        match mode {
+            HudCombatMode::Ground => self.apply_preset(preset),
+            HudCombatMode::Air => self.air.apply_preset(preset),
+        }
+    }
+
+    pub fn sync_preset_for(&mut self, mode: HudCombatMode) {
+        match mode {
+            HudCombatMode::Ground => self.preset = self.detect_preset(),
+            HudCombatMode::Air => self.air.preset = self.air.detect_preset(),
+        }
+    }
+
+    /// Applies a named HUD preset to the Ground Combat profile (preserving the Air profile),
+    /// resetting toggles, scales, opacity, corner anchors, and custom drag positions to that
+    /// preset's canonical values. Selecting `Custom` keeps all current values.
     pub fn apply_preset(&mut self, preset: HudPreset) {
+        let air = self.air.clone();
         match preset {
             HudPreset::Full => {
-                *self = HudSettings::default();
+                *self = HudSettings { air, ..HudSettings::default() };
             }
             HudPreset::Clean => {
                 *self = HudSettings {
@@ -1250,6 +1785,7 @@ impl HudSettings {
                     portrait_scale: 1.0,
                     hud_scale: 1.0,
                     hud_opacity: 0.90,
+                    air,
                     ..HudSettings::default()
                 };
             }
@@ -1267,6 +1803,7 @@ impl HudSettings {
                     portrait_scale: 1.0,
                     hud_scale: 0.85,
                     hud_opacity: 0.85,
+                    air,
                     ..HudSettings::default()
                 };
             }
@@ -1281,6 +1818,7 @@ impl HudSettings {
                     show_health: false,
                     show_score: false,
                     power_label: HudPowerLabel::Off,
+                    air,
                     ..HudSettings::default()
                 };
             }
@@ -1290,9 +1828,9 @@ impl HudSettings {
         }
     }
 
-    /// Detects whether the current toggles, scales, opacity, and anchors match a built-in
-    /// preset, returning `HudPreset::Custom` otherwise (including whenever any element uses
-    /// [`HudCorner::Custom`]).
+    /// Detects whether the current Ground Combat toggles, scales, opacity, and anchors match a
+    /// built-in preset, returning `HudPreset::Custom` otherwise (including whenever any element
+    /// uses [`HudCorner::Custom`] or a non-100% per-element scale).
     pub fn detect_preset(&self) -> HudPreset {
         let approx = |a: f32, b: f32| (a - b).abs() < 0.005;
         let any_custom_anchor = matches!(self.counters_anchor, HudCorner::Custom)
@@ -1306,6 +1844,12 @@ impl HudSettings {
             && self.powers_anchor == HudCorner::Default
             && self.buffs_anchor == HudCorner::Default
             && self.item_card_anchor == HudCorner::Default;
+        let default_elem_scales = approx(self.health_scale, 1.0)
+            && approx(self.score_scale, 1.0)
+            && approx(self.counters_scale, 1.0)
+            && approx(self.powers_scale, 1.0)
+            && approx(self.buffs_scale, 1.0)
+            && approx(self.item_card_scale, 1.0);
 
         if !self.show_portraits
             && !self.show_counters
@@ -1331,6 +1875,7 @@ impl HudSettings {
             && approx(self.portrait_scale, 1.0)
             && approx(self.hud_scale, 1.0)
             && approx(self.hud_opacity, 1.0)
+            && default_elem_scales
             && default_anchors
         {
             return HudPreset::Full;
@@ -1348,6 +1893,7 @@ impl HudSettings {
             && approx(self.portrait_scale, 1.0)
             && approx(self.hud_scale, 1.0)
             && approx(self.hud_opacity, 0.90)
+            && default_elem_scales
             && default_anchors
         {
             return HudPreset::Clean;
@@ -1365,6 +1911,7 @@ impl HudSettings {
             && approx(self.portrait_scale, 1.0)
             && approx(self.hud_scale, 0.85)
             && approx(self.hud_opacity, 0.85)
+            && default_elem_scales
             && default_anchors
         {
             return HudPreset::Minimal;
@@ -1485,8 +2032,9 @@ pub struct Settings {
     pub background_opacity: f32,
     pub keys: Keys,
     pub pad: PadButtons,
-    /// Keyboard & Mouse on-foot sprint / dodge mode: Classic, dedicated Hold button, or Toggle button.
-    #[serde(default, deserialize_with = "or_default")]
+    /// Keyboard & Mouse / Touch on-foot sprint / dodge mode: Classic, dedicated Hold button, or Toggle button.
+    /// Defaults to `ToggleButton` on Android (one-tap Sprint/Walk toggle on touch controls) and `Classic` on desktop.
+    #[serde(default = "default_sprint_mode", deserialize_with = "or_default_sprint_mode")]
     pub sprint_mode: SprintMode,
     /// Controller on-foot sprint / dodge mode (independent of Keyboard & Mouse): Classic, Hold, or Toggle.
     #[serde(default, deserialize_with = "or_default")]
@@ -1524,6 +2072,15 @@ pub struct Settings {
     pub pad_gyro: bool,
     /// Gyro aim sensitivity multiplier (0.2..=3.0).
     pub pad_gyro_speed: f32,
+    /// Enable Cemuhook / DSU UDP gyro client fallback (DS4Windows, BetterJoy, DualSenseX, SteamDeckGyroDSU).
+    #[serde(default = "default_true")]
+    pub dsu_gyro: bool,
+    /// Host / IP address of the Cemuhook DSU UDP server (default `127.0.0.1`).
+    #[serde(default = "default_dsu_host")]
+    pub dsu_host: String,
+    /// Port of the Cemuhook DSU UDP server (default `26760`, DS4Windows default).
+    #[serde(default = "default_dsu_port")]
+    pub dsu_port: u16,
     /// the enhancements turned on, by name, for each game by its title id.
     /// Customizable Kid Icarus: Uprising battle HUD & dialogue portrait layout.
     #[serde(default)]
@@ -1551,10 +2108,34 @@ pub struct Settings {
     pub touch_overlay: TouchOverlayMode,
     /// Whether dragging on the right aim zone also fires pit's weapon automatically.
     pub touch_fire_while_aiming: bool,
+    /// Global touch overlay control scale multiplier (`0.65..=1.50`, default `1.0`).
+    #[serde(default = "default_unit_scale")]
+    pub touch_scale: f32,
+    /// Global touch overlay opacity (`0.20..=1.00`, default `0.75`).
+    #[serde(default = "default_touch_opacity")]
+    pub touch_opacity: f32,
+    /// Mirrors touch overlay stick/aim zones and left/right pills for left-handed play.
+    #[serde(default)]
+    pub touch_left_handed: bool,
+    /// Replaces the Fire+Aim ring with a dedicated Fire pill + pure-aim drag zone (for tablet/claw play).
+    #[serde(default)]
+    pub touch_separate_fire: bool,
+    /// Shows a dedicated on-foot Sprint / Dodge pill on the touch overlay.
+    #[serde(default = "default_true")]
+    pub touch_show_sprint_pill: bool,
+    /// Shows an optional on-foot Free Camera toggle pill (`MOUSE_LOOK_FREE`) on the touch overlay.
+    #[serde(default)]
+    pub touch_show_free_cam_pill: bool,
     /// User-selected Android custom Vulkan driver `.so` path (e.g. extracted Turnip).
     pub android_custom_driver_path: Option<PathBuf>,
     /// Friendly name of the selected Android custom Vulkan driver.
     pub android_custom_driver_name: Option<String>,
+    /// Android orientation preference (unlocks Portrait/Auto-rotate for Stacked layout).
+    #[serde(default)]
+    pub android_orientation: AndroidOrientation,
+    /// Dual-screen Android handheld / external monitor routing (Bottom or Top on 2nd display).
+    #[serde(default)]
+    pub android_secondary_display: SecondaryDisplayMode,
 }
 
 impl Default for Settings {
@@ -1607,7 +2188,7 @@ impl Default for Settings {
             background_opacity: 0.35,
             keys: Keys::default(),
             pad: PadButtons::default(),
-            sprint_mode: SprintMode::Classic,
+            sprint_mode: default_sprint_mode(),
             pad_sprint_mode: SprintMode::Classic,
             pad_stick_camera_mode: CameraPanMode::Hold,
             pad_gyro_camera_mode: CameraPanMode::Hold,
@@ -1623,6 +2204,9 @@ impl Default for Settings {
             pad_invert_land_y: false,
             pad_gyro: true,
             pad_gyro_speed: 1.0,
+            dsu_gyro: true,
+            dsu_host: default_dsu_host(),
+            dsu_port: default_dsu_port(),
             hud: HudSettings::default(),
             enhancements: std::collections::BTreeMap::new(),
             camera: CameraSource::Webcam,
@@ -1636,8 +2220,16 @@ impl Default for Settings {
             update_prereleases: false,
             touch_overlay: TouchOverlayMode::Auto,
             touch_fire_while_aiming: true,
+            touch_scale: default_unit_scale(),
+            touch_opacity: default_touch_opacity(),
+            touch_left_handed: false,
+            touch_separate_fire: false,
+            touch_show_sprint_pill: true,
+            touch_show_free_cam_pill: false,
             android_custom_driver_path: None,
             android_custom_driver_name: None,
+            android_orientation: AndroidOrientation::Auto,
+            android_secondary_display: SecondaryDisplayMode::Off,
         }
     }
 }
@@ -1647,6 +2239,31 @@ impl Default for Settings {
 /// the others.
 fn default_unit_scale() -> f32 {
     1.0
+}
+
+fn default_touch_opacity() -> f32 {
+    0.75
+}
+
+fn default_sprint_mode() -> SprintMode {
+    if cfg!(target_os = "android") {
+        SprintMode::ToggleButton
+    } else {
+        SprintMode::Classic
+    }
+}
+
+fn or_default_sprint_mode<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<SprintMode, D::Error> {
+    let value = toml::Value::deserialize(deserializer)?;
+    Ok(SprintMode::deserialize(value).unwrap_or_else(|_| default_sprint_mode()))
+}
+
+fn default_dsu_host() -> String {
+    "127.0.0.1".to_owned()
+}
+
+fn default_dsu_port() -> u16 {
+    26760
 }
 
 fn default_true() -> bool {
@@ -1663,6 +2280,11 @@ where
 }
 
 impl Settings {
+    pub const TOUCH_SCALE_MIN: f32 = 0.65;
+    pub const TOUCH_SCALE_MAX: f32 = 1.50;
+    pub const TOUCH_OPACITY_MIN: f32 = 0.20;
+    pub const TOUCH_OPACITY_MAX: f32 = 1.00;
+
     /// where the console's 3D slider is, down while the 3D is off, so games
     /// do not draw a picture nobody sees.
     pub fn slider_3d(&self) -> f32 {
@@ -1725,6 +2347,17 @@ impl Settings {
                 .hud_scale
                 .clamp(HudSettings::HUD_SCALE_MIN, HudSettings::HUD_SCALE_MAX);
         }
+        // Clamp touch overlay customization ranges so hand-edited configs remain valid.
+        settings.touch_scale = if settings.touch_scale.is_finite() {
+            settings.touch_scale.clamp(Self::TOUCH_SCALE_MIN, Self::TOUCH_SCALE_MAX)
+        } else {
+            default_unit_scale()
+        };
+        settings.touch_opacity = if settings.touch_opacity.is_finite() {
+            settings.touch_opacity.clamp(Self::TOUCH_OPACITY_MIN, Self::TOUCH_OPACITY_MAX)
+        } else {
+            default_touch_opacity()
+        };
         Ok(settings)
     }
 
@@ -1958,6 +2591,10 @@ mod tests {
         let unknown = Settings::from_toml_str("sprint_mode = \"turbo_dash\"\npad_sprint_mode = \"warp\"\n").unwrap();
         assert_eq!(unknown.sprint_mode, SprintMode::Classic);
         assert_eq!(unknown.pad_sprint_mode, SprintMode::Classic);
+
+        // Legacy `persistent_toggle` values deserialize seamlessly into `ToggleButton`.
+        let alias = Settings::from_toml_str("sprint_mode = \"persistent_toggle\"\n").unwrap();
+        assert_eq!(alias.sprint_mode, SprintMode::ToggleButton);
 
         // Keyboard & Controller sprint modes roundtrip independently through TOML.
         for mode in SprintMode::ALL {
@@ -2193,5 +2830,160 @@ toggle_bottom = "F2"
             &Language::KIU_EUR
         );
         assert_eq!(Language::kiu_supported_for_program(None), &Language::KIU_EUR);
+    }
+
+    #[test]
+    fn hud_settings_per_element_scales_air_ground_profiles_and_v033_compat() {
+        // Legacy v0.3.3 [hud] TOML with no per-element scales and no [hud.air] table deserializes cleanly.
+        let legacy_toml = r#"
+[hud]
+preset = "custom"
+show_portraits = true
+show_counters = false
+show_powers = true
+show_buffs = true
+show_item_cards = true
+show_health = true
+show_score = false
+power_label = "above_bar"
+portrait_scale = 1.15
+hud_scale = 0.90
+hud_opacity = 0.80
+counters_anchor = "top_right"
+powers_anchor = "custom"
+powers_pos = [22.0, 140.0]
+"#;
+        let legacy = Settings::from_toml_str(legacy_toml).unwrap();
+        assert!(!legacy.hud.show_counters);
+        assert!(!legacy.hud.show_score);
+        assert_eq!(legacy.hud.power_label, HudPowerLabel::AboveBar);
+        assert!((legacy.hud.portrait_scale - 1.15).abs() < 1e-6);
+        assert!((legacy.hud.hud_scale - 0.90).abs() < 1e-6);
+        assert_eq!(legacy.hud.powers_anchor, HudCorner::Custom);
+        assert_eq!(legacy.hud.powers_pos, [22.0, 140.0]);
+        // New per-element scales default to 1.0
+        assert_eq!(legacy.hud.health_scale, 1.0);
+        assert_eq!(legacy.hud.score_scale, 1.0);
+        assert_eq!(legacy.hud.counters_scale, 1.0);
+        assert_eq!(legacy.hud.powers_scale, 1.0);
+        assert_eq!(legacy.hud.buffs_scale, 1.0);
+        assert_eq!(legacy.hud.item_card_scale, 1.0);
+        // Air profile initializes to canonical defaults
+        assert_eq!(legacy.hud.air, AirHudSettings::default());
+
+        // Independent Air vs Ground profiles produce distinct zakuro_gpu::HudConfig values.
+        let mut hud = HudSettings::default();
+        hud.health_scale = 1.35;
+        hud.powers_scale = 0.80;
+        hud.item_card_scale = 1.25;
+        hud.show_buffs = true;
+        hud.show_item_cards = true;
+        hud.preset = hud.detect_preset();
+        assert_eq!(hud.preset, HudPreset::Custom, "non-1.0 per-element scale must yield Custom preset");
+
+        hud.air.show_counters = false;
+        hud.air.health_scale = 0.75;
+        hud.air.score_scale = 1.45;
+        hud.air.powers_scale = 1.30;
+        hud.air.powers_anchor = HudCorner::BottomLeft;
+        hud.air.hud_opacity = 0.70;
+        hud.air.preset = hud.air.detect_preset();
+        assert_eq!(hud.air.preset, HudPreset::Custom);
+
+        let ground_gpu = hud.to_gpu_config(HudCombatMode::Ground);
+        let air_gpu = hud.to_gpu_config(HudCombatMode::Air);
+        assert_ne!(ground_gpu, air_gpu);
+        assert!((ground_gpu.health_scale - 1.35).abs() < 1e-6);
+        assert!((ground_gpu.powers_scale - 0.80).abs() < 1e-6);
+        assert!((ground_gpu.item_card_scale - 1.25).abs() < 1e-6);
+        assert!(ground_gpu.show_buffs && ground_gpu.show_item_cards);
+
+        assert!((air_gpu.health_scale - 0.75).abs() < 1e-6);
+        assert!((air_gpu.score_scale - 1.45).abs() < 1e-6);
+        assert!((air_gpu.powers_scale - 1.30).abs() < 1e-6);
+        assert!(!air_gpu.show_counters);
+        assert!(!air_gpu.show_buffs && air_gpu.show_item_cards);
+        assert_eq!(air_gpu.power_label, zakuro_gpu::PowerLabelMode::Off);
+        assert_eq!(air_gpu.powers_anchor, zakuro_gpu::HudAnchor::BottomLeft);
+
+        // Ground apply_preset preserves customized Air profile.
+        let air_before = hud.air.clone();
+        hud.apply_preset(HudPreset::Clean);
+        assert_eq!(hud.preset, HudPreset::Clean);
+        assert_eq!(hud.air, air_before);
+
+        // copy_profile copies shared fields between Ground and Air in both directions.
+        hud.health_scale = 1.20;
+        hud.counters_anchor = HudCorner::TopRight;
+        hud.copy_profile(HudCombatMode::Ground, HudCombatMode::Air);
+        assert!((hud.air.health_scale - 1.20).abs() < 1e-6);
+        assert_eq!(hud.air.counters_anchor, HudCorner::TopRight);
+        assert_eq!(hud.air.show_counters, hud.show_counters);
+
+        hud.air.score_scale = 0.70;
+        hud.air.powers_scale = 1.50;
+        hud.show_buffs = true;
+        hud.buffs_scale = 1.40;
+        hud.copy_profile(HudCombatMode::Air, HudCombatMode::Ground);
+        assert!((hud.score_scale - 0.70).abs() < 1e-6);
+        assert!((hud.powers_scale - 1.50).abs() < 1e-6);
+        // Ground-only settings remain untouched when copying from Air -> Ground.
+        assert!(hud.show_buffs);
+        assert!((hud.buffs_scale - 1.40).abs() < 1e-6);
+
+        // Full TOML roundtrip preserves both Ground & Air profiles + per-element scales.
+        let s = Settings { hud: hud.clone(), ..Settings::default() };
+        let saved = toml::to_string_pretty(&s).unwrap();
+        let loaded = Settings::from_toml_str(&saved).unwrap();
+        assert_eq!(loaded.hud, hud);
+    }
+
+    #[test]
+    fn touch_customization_defaults_clamping_and_toml_roundtrip() {
+        // Legacy settings.toml without the new touch customization fields deserializes to exact defaults.
+        let legacy_toml = r#"
+touch_overlay = "auto"
+touch_fire_while_aiming = true
+"#;
+        let legacy = Settings::from_toml_str(legacy_toml).unwrap();
+        assert_eq!(legacy.touch_overlay, TouchOverlayMode::Auto);
+        assert!(legacy.touch_fire_while_aiming);
+        assert!((legacy.touch_scale - 1.0).abs() < 1e-6);
+        assert!((legacy.touch_opacity - 0.75).abs() < 1e-6);
+        assert!(!legacy.touch_left_handed);
+        assert!(!legacy.touch_separate_fire);
+        assert!(legacy.touch_show_sprint_pill);
+        assert!(!legacy.touch_show_free_cam_pill);
+
+        // Out-of-range values are clamped to supported ergonomic bounds on load.
+        let clamped_low = Settings::from_toml_str("touch_scale = 0.1\ntouch_opacity = 0.0\n").unwrap();
+        assert!((clamped_low.touch_scale - Settings::TOUCH_SCALE_MIN).abs() < 1e-6);
+        assert!((clamped_low.touch_opacity - Settings::TOUCH_OPACITY_MIN).abs() < 1e-6);
+
+        let clamped_high = Settings::from_toml_str("touch_scale = 4.0\ntouch_opacity = 2.5\n").unwrap();
+        assert!((clamped_high.touch_scale - Settings::TOUCH_SCALE_MAX).abs() < 1e-6);
+        assert!((clamped_high.touch_opacity - Settings::TOUCH_OPACITY_MAX).abs() < 1e-6);
+
+        // Full roundtrip preserves all custom touch ergonomics settings.
+        let mut custom = Settings::default();
+        custom.touch_overlay = TouchOverlayMode::AlwaysOn;
+        custom.touch_fire_while_aiming = false;
+        custom.touch_scale = 1.25;
+        custom.touch_opacity = 0.55;
+        custom.touch_left_handed = true;
+        custom.touch_separate_fire = true;
+        custom.touch_show_sprint_pill = false;
+        custom.touch_show_free_cam_pill = true;
+
+        let saved = toml::to_string_pretty(&custom).unwrap();
+        let loaded = Settings::from_toml_str(&saved).unwrap();
+        assert_eq!(loaded.touch_overlay, TouchOverlayMode::AlwaysOn);
+        assert!(!loaded.touch_fire_while_aiming);
+        assert!((loaded.touch_scale - 1.25).abs() < 1e-6);
+        assert!((loaded.touch_opacity - 0.55).abs() < 1e-6);
+        assert!(loaded.touch_left_handed);
+        assert!(loaded.touch_separate_fire);
+        assert!(!loaded.touch_show_sprint_pill);
+        assert!(loaded.touch_show_free_cam_pill);
     }
 }

@@ -1674,6 +1674,42 @@ fn generic_keys(shades: bool) -> Vec<PipelineKey> {
     keys
 }
 
+/// Core generic stand-in pipelines for devices without `VK_EXT_extended_dynamic_state3`
+/// (e.g. Android Mali, older stock Adreno, Android Emulator `gfxstream`, macOS MoltenVK).
+/// Covers the 4 universal 3DS blend equations so first-time transparent/additive effects
+/// do not stall the render thread compiling generic ubershaders synchronously on draw.
+fn generic_keys_static_blend(shades: bool) -> Vec<PipelineKey> {
+    const BLEND_SRC_ALPHA_INV: u32 = (6 << 16) | (7 << 20) | (6 << 24) | (7 << 28);
+    const BLEND_SRC_ALPHA_ONE: u32 = (6 << 16) | (1 << 20) | (6 << 24) | (1 << 28);
+    const BLEND_ONE_INV_SRC_ALPHA: u32 = (1 << 16) | (7 << 20) | (1 << 24) | (7 << 28);
+    let blends = [
+        None,
+        Some(BLEND_SRC_ALPHA_INV),
+        Some(BLEND_SRC_ALPHA_ONE),
+        Some(BLEND_ONE_INV_SRC_ALPHA),
+    ];
+    let vertices: &[VertexStage] = if shades {
+        &[VertexStage::Interpreted, VertexStage::Placed]
+    } else {
+        &[VertexStage::Placed]
+    };
+    let mut keys = Vec::with_capacity(blends.len() * vertices.len() * 4);
+    for &blend in &blends {
+        for &vertex in vertices {
+            for depth in [true, false] {
+                for lighting in [0, 1] {
+                    let mut fragment = GENERIC;
+                    fragment[25] = 0;
+                    fragment[26] = lighting;
+                    fragment[28] = 0;
+                    keys.push(PipelineKey { blend, logic_op: None, mask: 0xF, depth, vertex, fragment });
+                }
+            }
+        }
+    }
+    keys
+}
+
 /// what the PICA's blend function register asks for.
 fn blend_equation(config: u32) -> vk::ColorBlendEquationEXT {
     let factor = |raw: u32| {
@@ -3064,8 +3100,13 @@ impl Hardware {
             hardware.default_sampler = hardware.sampler(0, Wrap::ClampToEdge, Wrap::ClampToEdge, 0, 0)?;
             // the generic pipelines, while the title starts. a draw that
             // needs one before it is made makes it itself, as before
-            if dynamic.blend && !hardware.waits {
-                for key in generic_keys(hardware.shades) {
+            if !hardware.waits {
+                let generic_warmup = if dynamic.blend {
+                    generic_keys(hardware.shades)
+                } else {
+                    generic_keys_static_blend(hardware.shades)
+                };
+                for key in generic_warmup {
                     let module = hardware.vertex_module(key.vertex);
                     hardware.compiler.send_generic(Job::Compile(key, module, true));
                 }
@@ -4759,6 +4800,8 @@ impl Hardware {
         let level = if took >= 2.0 { log::Level::Warn } else { log::Level::Debug };
         log::log!(target: "zakuro_gpu::pipelines", level, "compiled pipeline {} on the draw in {took:.1} ms", self.pipelines.len() + 1);
         self.pipelines.insert(key, pipeline);
+        self.pipeline_cache_dirty = true;
+        self.remember(key);
         Ok(pipeline)
     }
 

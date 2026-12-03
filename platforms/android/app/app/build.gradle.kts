@@ -1,9 +1,27 @@
+import java.io.File
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val repoVersion: String =
+    rootProject.file("../../../VERSION").takeIf { it.exists() }?.readText()?.trim().orEmpty()
+        .ifEmpty { "0.3.4" }
+val ciVersionCode: Int =
+    System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+
+val keystorePath: String? = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+val keystorePasswordEnv: String? = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+val keyAliasEnv: String? = System.getenv("ANDROID_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+val keyPasswordEnv: String? = System.getenv("ANDROID_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+val hasReleaseKeystore =
+    keystorePath != null &&
+        File(keystorePath).isFile &&
+        keystorePasswordEnv != null &&
+        keyAliasEnv != null &&
+        keyPasswordEnv != null
 
 android {
     namespace = "io.github.anglebrackets.uprisingrecompiled"
@@ -13,18 +31,33 @@ android {
         applicationId = "io.github.anglebrackets.uprisingrecompiled"
         minSdk = 30
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.3.1-beta"
+        versionCode = ciVersionCode
+        versionName = "${repoVersion}-beta"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
     }
 
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = File(keystorePath!!)
+                storePassword = keystorePasswordEnv
+                keyAlias = keyAliasEnv
+                keyPassword = keyPasswordEnv
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
         debug {
             isDebuggable = true

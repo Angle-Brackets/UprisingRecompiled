@@ -1,0 +1,282 @@
+name: Beta Builds (Android & Linux ARM64)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      build_android:
+        description: "Build Android release APK"
+        type: boolean
+        default: true
+      android_abi:
+        description: "Target Android ABI (arm64-v8a for real devices, or all for arm64-v8a + x86_64)"
+        type: choice
+        default: "arm64-v8a"
+        options:
+          - arm64-v8a
+          - all
+      build_linux_arm64:
+        description: "Build Linux ARM64 (aarch64) binary & run native ARM64 AOT tests"
+        type: boolean
+        default: true
+      publish_prerelease:
+        description: "Upload built beta assets to the rolling 'beta-builds' GitHub Pre-release (never marked Latest; invisible to RecompLauncher)"
+        type: boolean
+        default: true
+      release_notes:
+        description: "Optional tester notes appended to the beta-builds pre-release description"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  android-beta:
+    name: Android Beta APK (${{ github.event_name == 'workflow_dispatch' && inputs.android_abi || 'arm64-v8a' }})
+    # Auto-runs alongside normal (non-prerelease) GitHub Releases, or manually via workflow_dispatch.
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease) ||
+      (github.event_name == 'workflow_dispatch' && inputs.build_android)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ANDROID_ABI: ${{ github.event_name == 'workflow_dispatch' && inputs.android_abi || 'arm64-v8a' }}
+      ANDROID_NDK_VERSION: "27.3.13750724"
+      ANDROID_VERSION_CODE: ${{ github.run_number }}
+      HAS_ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_B64 != '' && 'true' || 'false' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 9.4.0
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.4.0"
+
+      - name: Install Android SDK 35 & NDK 27
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.1" \
+            "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install Rust 1.95 (Android targets)
+        uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: ${{ env.ANDROID_ABI == 'all' && 'aarch64-linux-android,x86_64-linux-android' || 'aarch64-linux-android' }}
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: platforms/android/rust
+          key: android-${{ env.ANDROID_ABI }}
+
+      - name: Decode optional Android signing keystore
+        if: ${{ env.HAS_ANDROID_KEYSTORE == 'true' }}
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_FILE="$RUNNER_TEMP/android-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
+          echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+
+      - name: Build Android Release APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ./scripts/android/build-android.sh release "${ANDROID_ABI}"
+          APK_NAME="uprising-recompiled-android-${ANDROID_ABI}.apk"
+          mkdir -p beta-out
+          cp -f build/android/UprisingRecompiled-android-release.apk "beta-out/$APK_NAME"
+          echo "APK_NAME=$APK_NAME" >> "$GITHUB_ENV"
+          ls -lh "beta-out/$APK_NAME"
+
+      - name: Clean up temporary keystore
+        if: ${{ always() && env.HAS_ANDROID_KEYSTORE == 'true' }}
+        run: rm -f "$RUNNER_TEMP/android-release.jks"
+
+      - name: Upload Android APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: beta-android
+          path: beta-out/*.apk
+          retention-days: 30
+
+  linux-arm64-beta:
+    name: Linux ARM64 Beta (aarch64)
+    # Auto-runs alongside normal (non-prerelease) GitHub Releases, or manually via workflow_dispatch.
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease) ||
+      (github.event_name == 'workflow_dispatch' && inputs.build_linux_arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      RUST_MIN_STACK: "16777216"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux ARM64 system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libudev-dev libclang-dev
+
+      - name: Install Rust 1.95 (aarch64)
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-arm64
+
+      - name: Run native ARM64 Linux AOT & frontend tests
+        run: |
+          cargo test -p zakuro-aot --release
+          cargo test -p zakuro --lib --release
+
+      - name: Build stripped Linux ARM64 binary (Debian 11 / GLIBC <= 2.31)
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git" build/pc beta-out
+          docker run --rm \
+            -v "$PWD:/work" \
+            -v "$HOME/.cargo/registry:/usr/local/cargo/registry" \
+            -v "$HOME/.cargo/git:/usr/local/cargo/git" \
+            -w /work \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            rust:1.95-bullseye \
+            bash -euo pipefail -c '
+              printf "%s\n" \
+                "deb http://archive.debian.org/debian bullseye main" \
+                "deb http://archive.debian.org/debian-security bullseye-security main" \
+                "deb http://archive.debian.org/debian bullseye-updates main" \
+                > /etc/apt/sources.list
+              apt-get -o Acquire::Check-Valid-Until=false update
+              apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libclang-dev binutils
+              ./scripts/pc/build-pc.sh
+              chown -R "$HOST_UID:$HOST_GID" target build/pc /usr/local/cargo/registry /usr/local/cargo/git || true
+            '
+          MAX_GLIBC="$(objdump -T build/pc/uprising-recompiled | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
+          echo "Max required GLIBC symbol: ${MAX_GLIBC:-none}"
+          if objdump -T build/pc/uprising-recompiled | grep -qE 'GLIBC_(2\.3[2-9]|2\.[4-9][0-9]|[3-9]\.)'; then
+            echo "ERROR: Linux ARM64 binary requires GLIBC >= 2.32 ($MAX_GLIBC)." >&2
+            exit 1
+          fi
+          tar -czf beta-out/uprising-recompiled-linux-arm64.tar.gz -C build/pc uprising-recompiled
+          ls -lh beta-out/uprising-recompiled-linux-arm64.tar.gz
+
+      - name: Upload Linux ARM64 workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: beta-linux-arm64
+          path: beta-out/uprising-recompiled-linux-arm64.tar.gz
+          retention-days: 30
+
+  publish-beta-prerelease:
+    name: Publish to 'beta-builds' Pre-release
+    needs: [android-beta, linux-arm64-beta]
+    if: >-
+      always() &&
+      (needs.android-beta.result == 'success' || needs.linux-arm64-beta.result == 'success') &&
+      (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish_prerelease))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built beta artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: beta-assets
+          merge-multiple: true
+
+      - name: Create or update rolling 'beta-builds' Pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXTRA_NOTES: ${{ github.event_name == 'workflow_dispatch' && inputs.release_notes || '' }}
+          TRIGGER_RELEASE: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          FILES=(beta-assets/*)
+          if [[ "${#FILES[@]}" -eq 0 ]]; then
+            echo "No beta artifacts produced; skipping pre-release update."
+            exit 0
+          fi
+
+          VER="$(tr -d ' \r\n' < VERSION)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          TAG="beta-builds"
+          TITLE="Beta Test Builds — Android & Linux ARM64 (v${VER}-beta · ${SHORT_SHA})"
+          NOTES_FILE="$RUNNER_TEMP/beta-builds-notes.md"
+
+          cat > "$NOTES_FILE" <<EOF
+          > **Pre-release tester builds for Android & Linux ARM64** — kept off stable releases so RecompLauncher and desktop stable users never install them by mistake.
+
+          - **Base version:** \`v${VER}\` (build #${GITHUB_RUN_NUMBER}, commit \`${SHORT_SHA}\`$([ -n "$TRIGGER_RELEASE" ] && printf ', synced with `%s`' "$TRIGGER_RELEASE"))
+          - **Included assets:**
+          EOF
+          for f in "${FILES[@]}"; do
+            printf '  - `%s`\n' "$(basename "$f")" >> "$NOTES_FILE"
+          done
+          if [[ -n "${EXTRA_NOTES}" ]]; then
+            printf '\n### Tester Notes\n%s\n' "${EXTRA_NOTES}" >> "$NOTES_FILE"
+          fi
+          cat >> "$NOTES_FILE" <<'EOF'
+
+          ### Reporting Issues & Feedback
+          Post feedback, device compatibility notes, and bug reports in the [Android Beta Testing & Feedback Discussion (#37)](https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37).
+          Please include your device/SoC, OS version, Vulkan driver (or Turnip `.zip` if using one on Android), and `zakuro.log` (use **Share Log** in the pause menu on Android, or **Copy Report** on Linux ARM64).
+          EOF
+
+          # Always keep --prerelease and --latest=false so RecompLauncher and stable desktop updaters ignore this release.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease \
+              --latest=false \
+              --target "${GITHUB_SHA}"
+          else
+            gh release create "$TAG" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease \
+              --latest=false \
+              --target "${GITHUB_SHA}"
+          fi
+
+          gh release upload "$TAG" "${FILES[@]}" --clobber
+
+          {
+            echo "### Beta Builds Published (\`${TAG}\`)"
+            echo "- **Base version:** \`v${VER}\` (\`${SHORT_SHA}\`)"
+            echo "- **Pre-release flags:** \`prerelease=true\`, \`latest=false\` (invisible to RecompLauncher)"
+            for f in "${FILES[@]}"; do
+              echo "- Uploaded \`$(basename "$f")\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

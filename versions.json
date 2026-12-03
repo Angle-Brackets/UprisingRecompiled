@@ -1,10 +1,21 @@
 {
   "schema": 1,
   "latest": {
-    "release": "v0.3.3",
+    "release": "v0.3.4",
     "snapshot": "v0.1.1-rc.9"
   },
   "versions": [
+    {
+      "id": "v0.3.4",
+      "type": "release",
+      "date": "2026-12-02T07:04:40Z",
+      "commit": "475e723",
+      "size": 23064701,
+      "sha256": "98545cb6b41aee12f19447fd1c4691625d06929fd5795f5b110b682e25ccb2d0",
+      "nro_url": "https://github.com/Angle-Brackets/UprisingRecompiled/releases/download/v0.3.4/uprising_nx.nro",
+      "zip_url": "https://github.com/Angle-Brackets/UprisingRecompiled/releases/download/v0.3.4/UprisingNX-v0.3.4.zip",
+      "notes": "Kid Icarus: Uprising Recompiled v0.3.4"
+    },
     {
       "id": "v0.3.3",
       "type": "release",

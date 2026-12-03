@@ -28,7 +28,7 @@ const TRIGGER_AXIS_THRESHOLD: f32 = 0.40;
 const AXIS_WAKE_THRESHOLD: f32 = 0.15;
 const ANDROID_ROLL_BLEND: f32 = 0.35;
 
-/// Android `KeyEvent` keycodes needed for physical controller mapping.
+/// Android `KeyEvent` keycodes needed for physical controller & IME mapping.
 pub mod keycode {
     pub const BACK: i32 = 4;
     pub const DPAD_UP: i32 = 19;
@@ -36,6 +36,8 @@ pub mod keycode {
     pub const DPAD_LEFT: i32 = 21;
     pub const DPAD_RIGHT: i32 = 22;
     pub const DPAD_CENTER: i32 = 23;
+    pub const ENTER: i32 = 66;
+    pub const DEL: i32 = 67;
     pub const BUTTON_A: i32 = 96;
     pub const BUTTON_B: i32 = 97;
     pub const BUTTON_X: i32 = 99;
@@ -49,6 +51,8 @@ pub mod keycode {
     pub const BUTTON_START: i32 = 108;
     pub const BUTTON_SELECT: i32 = 109;
     pub const BUTTON_MODE: i32 = 110;
+    pub const ESCAPE: i32 = 111;
+    pub const NUMPAD_ENTER: i32 = 160;
 }
 
 #[derive(Debug)]
@@ -86,6 +90,7 @@ impl AndroidGamepadState {
         Some(HidGamepadState {
             vid: 0,
             pid: 0,
+            companion_pid: None,
             name: if self.device_name.is_empty() {
                 "Android Controller".to_owned()
             } else {
@@ -116,6 +121,14 @@ impl AndroidGyroState {
 
 struct BridgeState {
     data_dir: Option<PathBuf>,
+    native_lib_dir: Option<PathBuf>,
+    driver_tmp_dir: Option<PathBuf>,
+    safe_insets: [f32; 4],
+    secondary_display_info: Option<(u32, u32)>,
+    secondary_touch: Option<(u16, u16)>,
+    launch_rom: Option<PathBuf>,
+    text_input: Vec<String>,
+    special_keys: Vec<i32>,
     back_pressed: bool,
     picked_files: HashMap<i32, Option<PathBuf>>,
     custom_driver_result: Option<(Option<PathBuf>, Option<String>)>,
@@ -127,6 +140,14 @@ impl BridgeState {
     fn new() -> Self {
         Self {
             data_dir: None,
+            native_lib_dir: None,
+            driver_tmp_dir: None,
+            safe_insets: [0.0; 4],
+            secondary_display_info: None,
+            secondary_touch: None,
+            launch_rom: None,
+            text_input: Vec::new(),
+            special_keys: Vec::new(),
             back_pressed: false,
             picked_files: HashMap::new(),
             custom_driver_result: None,
@@ -174,6 +195,115 @@ pub fn set_data_dir(path: PathBuf) {
 
 pub fn data_dir() -> Option<PathBuf> {
     with_state(|s| s.data_dir.clone())
+}
+
+pub fn set_driver_dirs(native_lib_dir: Option<PathBuf>, driver_tmp_dir: Option<PathBuf>) {
+    with_state(|s| {
+        if native_lib_dir.is_some() {
+            s.native_lib_dir = native_lib_dir.clone();
+        }
+        if driver_tmp_dir.is_some() {
+            s.driver_tmp_dir = driver_tmp_dir.clone();
+        }
+        zakuro_gpu::set_android_driver_dirs(s.native_lib_dir.clone(), s.driver_tmp_dir.clone());
+    });
+}
+
+pub fn driver_dirs() -> (Option<PathBuf>, Option<PathBuf>) {
+    with_state(|s| (s.native_lib_dir.clone(), s.driver_tmp_dir.clone()))
+}
+
+fn sanitize_inset(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Records Android display cutout safe-area insets in logical dp `[left, top, right, bottom]`.
+pub fn set_safe_insets(left: f32, top: f32, right: f32, bottom: f32) {
+    with_state(|s| {
+        s.safe_insets = [
+            sanitize_inset(left),
+            sanitize_inset(top),
+            sanitize_inset(right),
+            sanitize_inset(bottom),
+        ];
+    });
+}
+
+/// Returns Android display cutout safe-area insets in logical dp `[left, top, right, bottom]`.
+pub fn safe_insets() -> [f32; 4] {
+    with_state(|s| s.safe_insets)
+}
+
+/// Records whether a secondary physical Android display (dual-screen handheld or
+/// external monitor) is currently attached, along with its pixel dimensions.
+pub fn set_secondary_display_info(connected: bool, width: u32, height: u32) {
+    with_state(|s| {
+        s.secondary_display_info = (connected && width > 0 && height > 0).then_some((width, height));
+        if !connected {
+            s.secondary_touch = None;
+        }
+    });
+}
+
+/// Returns `(width, height)` in pixels of the connected secondary Android display, if any.
+pub fn secondary_display_info() -> Option<(u32, u32)> {
+    with_state(|s| s.secondary_display_info)
+}
+
+/// Records direct touch input on the secondary physical display (`norm_x`, `norm_y` in `0.0..=1.0`),
+/// mapped to the Nintendo 3DS bottom touchscreen (`0..=319`, `0..=239`).
+pub fn on_secondary_touch(down: bool, norm_x: f32, norm_y: f32) {
+    with_state(|s| {
+        if !down || !norm_x.is_finite() || !norm_y.is_finite() {
+            s.secondary_touch = None;
+        } else {
+            let x = (norm_x.clamp(0.0, 1.0) * 319.0).round() as u16;
+            let y = (norm_y.clamp(0.0, 1.0) * 239.0).round() as u16;
+            s.secondary_touch = Some((x.min(319), y.min(239)));
+        }
+    });
+}
+
+/// Returns the current 3DS bottom-screen touch coordinate from the secondary physical display, if active.
+pub fn secondary_touch() -> Option<(u16, u16)> {
+    with_state(|s| s.secondary_touch)
+}
+
+/// Queues a ROM path delivered by a handheld frontend / `ACTION_VIEW` launch intent.
+pub fn set_launch_rom(path: PathBuf) {
+    with_state(|s| s.launch_rom = Some(path));
+}
+
+/// Takes any pending ROM path delivered by an Android launch intent.
+pub fn take_launch_rom() -> Option<PathBuf> {
+    with_state(|s| s.launch_rom.take())
+}
+
+/// Queues UTF-8 text delivered by Android's soft keyboard (IME) or hardware keyboard.
+pub fn on_text_input(text: String) {
+    if text.is_empty() {
+        return;
+    }
+    with_state(|s| s.text_input.push(text));
+}
+
+/// Drains all queued Android IME text chunks in FIFO order.
+pub fn take_text_input() -> Vec<String> {
+    with_state(|s| std::mem::take(&mut s.text_input))
+}
+
+/// Queues a special non-gamepad Android keycode (`DEL`, `ENTER`, `NUMPAD_ENTER`, `ESCAPE`).
+pub fn on_special_key(code: i32) {
+    with_state(|s| s.special_keys.push(code));
+}
+
+/// Drains all queued Android IME special keycodes in FIFO order.
+pub fn take_special_keys() -> Vec<i32> {
+    with_state(|s| std::mem::take(&mut s.special_keys))
 }
 
 pub fn poll_back_pressed() -> bool {
@@ -322,8 +452,10 @@ mod imp {
     use jni::{JNIEnv, JavaVM};
 
     use super::{
-        on_gamepad_axes, on_gamepad_button, on_gyro_sample, record_custom_driver_result, record_picked_file, set_data_dir,
-        set_gamepad_connection,
+        on_gamepad_axes, on_gamepad_button, on_gyro_sample, on_secondary_touch, on_special_key,
+        on_text_input, record_custom_driver_result, record_picked_file, set_data_dir,
+        set_driver_dirs, set_gamepad_connection, set_launch_rom, set_safe_insets,
+        set_secondary_display_info,
     };
 
     struct JvmHandle {
@@ -453,6 +585,134 @@ mod imp {
         });
     }
 
+    pub fn set_soft_keyboard_visible(show: bool) {
+        let _ = with_activity(|env, act| {
+            env.call_method(
+                act,
+                "showSoftKeyboard",
+                "(Z)V",
+                &[JValue::Bool(if show { 1 } else { 0 })],
+            )?;
+            Ok(())
+        });
+    }
+
+    pub fn vibrate_ms(ms: u32) {
+        if ms == 0 {
+            return;
+        }
+        let clamped = ms.min(i32::MAX as u32) as jint;
+        let _ = with_activity(|env, act| {
+            env.call_method(act, "vibrateMs", "(I)V", &[JValue::Int(clamped)])?;
+            Ok(())
+        });
+    }
+
+    pub fn set_orientation_mode(mode: i32) {
+        let _ = with_activity(|env, act| {
+            env.call_method(act, "setOrientationMode", "(I)V", &[JValue::Int(mode as jint)])?;
+            Ok(())
+        });
+    }
+
+    pub fn set_secondary_display_mode(mode: i32) {
+        let _ = with_activity(|env, act| {
+            env.call_method(act, "setSecondaryDisplayMode", "(I)V", &[JValue::Int(mode as jint)])?;
+            Ok(())
+        });
+    }
+
+    pub fn push_secondary_screen_frame(rgba: &[u8], width: u32, height: u32) {
+        if rgba.is_empty() || width == 0 || height == 0 {
+            return;
+        }
+        let _ = with_activity(|env, act| {
+            let jbytes = env.byte_array_from_slice(rgba)?;
+            let obj = jni::objects::JObject::from(jbytes);
+            env.call_method(
+                act,
+                "pushSecondaryScreenFrame",
+                "([BII)V",
+                &[
+                    JValue::Object(&obj),
+                    JValue::Int(width as jint),
+                    JValue::Int(height as jint),
+                ],
+            )?;
+            Ok(())
+        });
+    }
+
+    pub fn set_task_icon(rgba: &[u8], width: u32, height: u32) {
+        if rgba.is_empty() || width == 0 || height == 0 {
+            return;
+        }
+        let _ = with_activity(|env, act| {
+            let jbytes = env.byte_array_from_slice(rgba)?;
+            let obj = jni::objects::JObject::from(jbytes);
+            env.call_method(
+                act,
+                "setTaskIcon",
+                "([BII)V",
+                &[
+                    JValue::Object(&obj),
+                    JValue::Int(width as jint),
+                    JValue::Int(height as jint),
+                ],
+            )?;
+            Ok(())
+        });
+    }
+
+    pub fn finish_and_exit() {
+        let _ = with_activity(|env, act| {
+            env.call_method(act, "finishAndExit", "()V", &[])?;
+            Ok(())
+        });
+    }
+
+    pub fn http_get_text(url: &str) -> Result<String, String> {
+        let mut out: Option<String> = None;
+        let ok = with_activity(|env, act| {
+            let jurl = env.new_string(url)?;
+            let res = env.call_method(
+                act,
+                "httpGetText",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&jurl)],
+            )?;
+            if let Ok(obj) = res.l() {
+                if !obj.is_null() {
+                    let jstr = JString::from(obj);
+                    out = jstring_opt(env, &jstr);
+                }
+            }
+            Ok(())
+        });
+        if !ok {
+            return Err("Android Activity unavailable for network request".to_owned());
+        }
+        out.ok_or_else(|| "Could not fetch release info from GitHub".to_owned())
+    }
+
+    pub fn open_url(url: &str) -> bool {
+        with_activity(|env, act| {
+            let jurl = env.new_string(url)?;
+            env.call_method(act, "openUrl", "(Ljava/lang/String;)V", &[JValue::Object(&jurl)])?;
+            Ok(())
+        })
+    }
+
+    pub fn app_installed_unix_secs() -> Option<u64> {
+        let mut ts: i64 = 0;
+        let ok = with_activity(|env, act| {
+            let res = env.call_method(act, "appInstalledUnixSecs", "()J", &[])?;
+            ts = res.j()?;
+            Ok(())
+        });
+        (ok && ts > 0).then_some(ts as u64)
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetDataDir(
         mut env: JNIEnv<'_>,
@@ -463,6 +723,66 @@ mod imp {
         if let Some(dir) = jstring_opt(&mut env, &path) {
             set_data_dir(PathBuf::from(dir));
         }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetDriverDirs(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+        native_lib_dir: JString<'_>,
+        driver_tmp_dir: JString<'_>,
+    ) {
+        register_activity(&mut env, &thiz);
+        let native_dir = jstring_opt(&mut env, &native_lib_dir).map(PathBuf::from);
+        let tmp_dir = jstring_opt(&mut env, &driver_tmp_dir).map(PathBuf::from);
+        set_driver_dirs(native_dir, tmp_dir);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetSafeInsets(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+        left: jfloat,
+        top: jfloat,
+        right: jfloat,
+        bottom: jfloat,
+    ) {
+        register_activity(&mut env, &thiz);
+        set_safe_insets(left, top, right, bottom);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetLaunchRom(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+        path: JString<'_>,
+    ) {
+        register_activity(&mut env, &thiz);
+        if let Some(rom) = jstring_opt(&mut env, &path) {
+            set_launch_rom(PathBuf::from(rom));
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeOnTextInput(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+        text: JString<'_>,
+    ) {
+        register_activity(&mut env, &thiz);
+        if let Some(s) = jstring_opt(&mut env, &text) {
+            on_text_input(s);
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeOnSpecialKey(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+        code: jint,
+    ) {
+        register_activity(&mut env, &thiz);
+        on_special_key(code);
     }
 
     #[unsafe(no_mangle)]
@@ -538,6 +858,29 @@ mod imp {
         let drv_name = jstring_opt(&mut env, &name);
         record_custom_driver_result(drv_path, drv_name);
     }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetSecondaryDisplayInfo(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+        connected: jboolean,
+        width: jint,
+        height: jint,
+    ) {
+        register_activity(&mut env, &thiz);
+        set_secondary_display_info(connected == JNI_TRUE, width.max(0) as u32, height.max(0) as u32);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeOnSecondaryTouch(
+        _env: JNIEnv<'_>,
+        _thiz: JObject<'_>,
+        down: jboolean,
+        norm_x: jfloat,
+        norm_y: jfloat,
+    ) {
+        on_secondary_touch(down == JNI_TRUE, norm_x, norm_y);
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -565,10 +908,39 @@ mod imp {
     }
 
     pub fn set_gyro_enabled(_enabled: bool) {}
+
+    pub fn set_soft_keyboard_visible(_show: bool) {}
+
+    pub fn vibrate_ms(_ms: u32) {}
+
+    pub fn set_orientation_mode(_mode: i32) {}
+
+    pub fn set_secondary_display_mode(_mode: i32) {}
+
+    pub fn push_secondary_screen_frame(_rgba: &[u8], _width: u32, _height: u32) {}
+
+    pub fn set_task_icon(_rgba: &[u8], _width: u32, _height: u32) {}
+
+    pub fn finish_and_exit() {}
+
+    pub fn http_get_text(_url: &str) -> Result<String, String> {
+        Err("Not running on Android".to_owned())
+    }
+
+    pub fn open_url(_url: &str) -> bool {
+        false
+    }
+
+    pub fn app_installed_unix_secs() -> Option<u64> {
+        None
+    }
 }
 
 pub use imp::{
-    copy_to_clipboard, open_custom_driver_picker, open_saf_document, set_gyro_enabled, share_log_file, system_property,
+    app_installed_unix_secs, copy_to_clipboard, finish_and_exit, http_get_text, open_custom_driver_picker,
+    open_saf_document, open_url, push_secondary_screen_frame, set_gyro_enabled, set_orientation_mode,
+    set_secondary_display_mode, set_soft_keyboard_visible, set_task_icon, share_log_file, system_property,
+    vibrate_ms,
 };
 
 #[cfg(test)]
@@ -627,5 +999,46 @@ mod tests {
         let d1 = take_gyro_delta();
         assert!(d1.yaw_right_turns > 0.0, "yaw={}", d1.yaw_right_turns);
         assert!(d1.pitch_up_turns > 0.0, "pitch={}", d1.pitch_up_turns);
+    }
+
+    #[test]
+    fn android_ime_text_and_special_keys_drain_in_fifo_order() {
+        let _ = take_text_input();
+        let _ = take_special_keys();
+
+        on_text_input(String::new());
+        on_text_input("Pit".to_owned());
+        on_text_input("★".to_owned());
+        on_special_key(keycode::DEL);
+        on_special_key(keycode::ENTER);
+        on_special_key(keycode::ESCAPE);
+
+        assert_eq!(take_text_input(), vec!["Pit".to_owned(), "★".to_owned()]);
+        assert!(take_text_input().is_empty());
+        assert_eq!(take_special_keys(), vec![keycode::DEL, keycode::ENTER, keycode::ESCAPE]);
+        assert!(take_special_keys().is_empty());
+    }
+
+    #[test]
+    fn android_safe_insets_sanitizes_and_stores_dp() {
+        set_safe_insets(32.5, 0.0, 16.0, 4.0);
+        assert_eq!(safe_insets(), [32.5, 0.0, 16.0, 4.0]);
+
+        set_safe_insets(-10.0, f32::NAN, f32::INFINITY, 12.0);
+        assert_eq!(safe_insets(), [0.0, 0.0, 0.0, 12.0]);
+
+        set_safe_insets(0.0, 0.0, 0.0, 0.0);
+        assert_eq!(safe_insets(), [0.0; 4]);
+    }
+
+    #[test]
+    fn android_launch_rom_sets_overwrites_and_takes_once() {
+        let _ = take_launch_rom();
+        assert!(take_launch_rom().is_none());
+
+        set_launch_rom(PathBuf::from("/sdcard/ROMs/kiu.3ds"));
+        set_launch_rom(PathBuf::from("/sdcard/ROMs/kiu_usa.cci"));
+        assert_eq!(take_launch_rom(), Some(PathBuf::from("/sdcard/ROMs/kiu_usa.cci")));
+        assert!(take_launch_rom().is_none());
     }
 }

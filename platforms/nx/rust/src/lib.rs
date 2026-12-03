@@ -1855,7 +1855,7 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
         && !in_battle
         && !on_title_active
         && !on_fuse_post;
-    let on_chapter_post = unx.system.gpu.flags().on_chapter.load(std::sync::atomic::Ordering::Relaxed)
+    let on_chapter_post = unx.system.gpu.flags().on_chapter.load(std::sync::atomic::Ordering::Acquire)
         && !in_battle
         && !on_title_active
         && !on_fuse_post
@@ -1964,6 +1964,9 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
         let raw_bits = unx.system.gpu.flags().chapter_title_right.load(std::sync::atomic::Ordering::Relaxed);
         let title_r = if raw_bits != 0 { f32::from_bits(raw_bits) } else { 302.0 };
         unx.presenter.set_chapter_state(title_r);
+        unx.presenter.set_chapter_palutena(
+            unx.system.gpu.flags().chapter_palutena.load(std::sync::atomic::Ordering::Relaxed),
+        );
     }
     if on_weapon_post {
         let sub = unx.system.gpu.flags().weapon_sub.load(std::sync::atomic::Ordering::Relaxed).max(1);

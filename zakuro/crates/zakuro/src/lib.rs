@@ -107,6 +107,11 @@ pub fn run_android(app: winit::platform::android::activity::AndroidApp) {
     if let Err(error) = event_loop.run_app(&mut state) {
         log::error!("zakuro android event loop exited with error: {error}");
     }
+    // Ensure emulation state, saves, audio, and Vulkan pipeline cache are flushed before
+    // asking the Activity to finish and terminating the process (avoids winit's one-EventLoop-
+    // per-process `RecreationAttempt` panic if Android later reuses a cached process).
+    drop(state);
+    android_bridge::finish_and_exit();
 }
 
 /// RAII guard enabling 1 ms Windows system timer resolution (`timeBeginPeriod(1)`)
@@ -326,7 +331,6 @@ fn init_app(
         },
         pad_nav: pad_nav::PadNavigator::new(),
         overlay_was_open: false,
-        smooth_guard: PcSmoothGuard::new(),
         scale: options.scale.unwrap_or(settings.scale).max(1),
         layout: settings.layout,
         top_shape: settings.top_shape,
@@ -371,6 +375,10 @@ fn init_app(
         backend: None,
         window: None,
         surface_suspended: false,
+        android_ime_open: false,
+        android_orientation_code: -1,
+        android_secondary_mode_code: -1,
+        android_secondary_active: None,
         touch_overlay: touch_overlay::TouchOverlay::default(),
         audio: None,
         mouse_down: false,
@@ -420,6 +428,7 @@ fn init_app(
         window_icon,
         pending_dialog: None,
         updater: updater::Updater::new(),
+        last_hud_flying: None,
     };
     app.sync_hud_config();
     if app.storage.mode == storage::StorageMode::Portable {
@@ -804,6 +813,18 @@ fn same_file_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Returns `true` iff `source` resides inside `<data_dir>/imported/` (the temporary
+/// staging area used by Android SAF pickers and `content://` launch intents).
+/// External user paths outside `<data_dir>/imported/` always return `false` so they
+/// are never moved or deleted.
+fn is_temp_imported_path(source: &Path, data_dir: &Path) -> bool {
+    let imported_root = data_dir.join("imported");
+    match (std::fs::canonicalize(&imported_root), std::fs::canonicalize(source)) {
+        (Ok(root), Ok(src)) => src != root && src.starts_with(&root),
+        _ => false,
+    }
+}
+
 fn import_kiu_rom(
     source: &Path,
     data_dir: &Path,
@@ -816,6 +837,8 @@ fn import_kiu_rom(
     if same_file_path(source, &dest) {
         return Ok(dest);
     }
+
+    let from_temp_import = is_temp_imported_path(source, data_dir);
 
     let game_dir = kiu_game_dir(data_dir);
     std::fs::create_dir_all(&game_dir)
@@ -831,41 +854,65 @@ fn import_kiu_rom(
         p.stage.store(KIU_STAGE_IMPORTING, Relaxed);
     }
 
-    let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("cci");
-    let tmp_path = dest.with_extension(format!("{ext}.tmp"));
     let started = Instant::now();
-    let copy_res = (|| -> std::io::Result<u64> {
-        let mut reader = std::fs::File::open(source)?;
-        let mut writer = std::fs::File::create(&tmp_path)?;
-        let mut buf = vec![0u8; 4 << 20];
-        let mut copied = 0u64;
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            writer.write_all(&buf[..n])?;
-            copied += n as u64;
-            if let Some(p) = progress {
-                p.copy_done.store(copied, Relaxed);
-            }
+    // When importing a temporary Android SAF copy staged under `<data_dir>/imported/`,
+    // move it directly into `<data_dir>/game/` when on the same filesystem (instant,
+    // zero extra 2 GB). If rename fails (e.g. cross-device), fall back to atomic copy
+    // and delete the temp copy once finalized.
+    let moved_in_place = if from_temp_import && std::fs::rename(source, &dest).is_ok() {
+        if let Some(p) = progress {
+            p.copy_done.store(total_bytes, Relaxed);
         }
-        writer.flush()?;
-        Ok(copied)
-    })();
-
-    let copied = match copy_res {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("could not copy ROM into {}: {err}", dest.display()));
-        }
+        true
+    } else {
+        false
     };
 
-    if let Err(err) = std::fs::rename(&tmp_path, &dest) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("could not finalize imported ROM {}: {err}", dest.display()));
-    }
+    let copied = if moved_in_place {
+        total_bytes
+    } else {
+        let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("cci");
+        let tmp_path = dest.with_extension(format!("{ext}.tmp"));
+        let copy_res = (|| -> std::io::Result<u64> {
+            let mut reader = std::fs::File::open(source)?;
+            let mut writer = std::fs::File::create(&tmp_path)?;
+            let mut buf = vec![0u8; 4 << 20];
+            let mut copied = 0u64;
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n])?;
+                copied += n as u64;
+                if let Some(p) = progress {
+                    p.copy_done.store(copied, Relaxed);
+                }
+            }
+            writer.flush()?;
+            Ok(copied)
+        })();
+
+        let bytes = match copy_res {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("could not copy ROM into {}: {err}", dest.display()));
+            }
+        };
+
+        if let Err(err) = std::fs::rename(&tmp_path, &dest) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("could not finalize imported ROM {}: {err}", dest.display()));
+        }
+
+        if from_temp_import {
+            if let Err(err) = std::fs::remove_file(source) {
+                log::warn!("kiu: could not remove temporary imported ROM {}: {err}", source.display());
+            }
+        }
+        bytes
+    };
 
     // Remove any previously imported copy with a different extension so we keep only one copy.
     for other_ext in KIU_ROM_EXTS {
@@ -875,13 +922,50 @@ fn import_kiu_rom(
         }
     }
 
+    let verb = if moved_in_place { "moved" } else { "imported" };
     log::info!(
-        "kiu: imported ROM ({:.1} MiB) to {} in {:.2?}",
+        "kiu: {verb} ROM ({:.1} MiB) to {} in {:.2?}",
         copied as f64 / (1024.0 * 1024.0),
         dest.display(),
         started.elapsed()
     );
     Ok(dest)
+}
+
+/// Converts queued Android IME text chunks and special keycodes (`DEL`, `ENTER`,
+/// `NUMPAD_ENTER`, `ESCAPE`) into synthetic `egui::Event` entries.
+fn android_ime_egui_events(texts: Vec<String>, special_keys: Vec<i32>) -> Vec<egui::Event> {
+    let mut events = Vec::with_capacity(texts.len() + special_keys.len() * 2);
+    for text in texts {
+        if !text.is_empty() {
+            events.push(egui::Event::Text(text));
+        }
+    }
+    for code in special_keys {
+        let key = match code {
+            android_bridge::keycode::DEL => Some(egui::Key::Backspace),
+            android_bridge::keycode::ENTER | android_bridge::keycode::NUMPAD_ENTER => Some(egui::Key::Enter),
+            android_bridge::keycode::ESCAPE => Some(egui::Key::Escape),
+            _ => None,
+        };
+        if let Some(key) = key {
+            events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+    }
+    events
 }
 
 fn kiu_cache_path(data_dir: Option<&Path>, program_id: u64, text_hash: u64) -> PathBuf {
@@ -923,8 +1007,19 @@ fn attach_kiu_overrides(
         });
         return loaded;
     }
+    let overrides = kiu_common::overrides_for(program_id, text_hash);
+    if overrides.is_empty() && kiu_common::is_kiu_program_id(program_id) {
+        log::warn!(
+            "kiu: 0 native AOT overrides matched for program_id={program_id:016X} text_hash={text_hash:016X} (unsupported ROM revision or modified .code)"
+        );
+    } else {
+        log::info!(
+            "kiu: attached {} native AOT overrides for {program_id:016X} (text_hash={text_hash:016X})",
+            overrides.len()
+        );
+    }
     loaded
-        .with_overrides(kiu_common::overrides_for(program_id, text_hash))
+        .with_overrides(overrides)
         .with_plugin_state(kiu_common::default_plugin_state())
 }
 
@@ -1049,6 +1144,17 @@ enum MoveSource {
     Gamepad,
 }
 
+/// Display cutout / rounded-corner safe-area insets `[left, top, right, bottom]` in egui logical points.
+/// Android reports insets in native density-independent pixels (`px / native_scale`), so when egui
+/// applies an adaptive UI zoom (`ui_scale = native_scale * zoom`), we rescale accordingly so the
+/// cutout clearance matches the exact physical notch/punch-hole edges.
+#[inline]
+fn touch_safe_insets(native_scale: f32, ui_scale: f32) -> [f32; 4] {
+    let raw = android_bridge::safe_insets();
+    let ratio = if ui_scale > 0.01 { (native_scale / ui_scale).clamp(0.5, 2.5) } else { 1.0 };
+    [raw[0] * ratio, raw[1] * ratio, raw[2] * ratio, raw[3] * ratio]
+}
+
 /// Resolves the active on-foot Sprint / Dodge mode and whether its dedicated sprint
 /// button is currently held, keeping Keyboard & Mouse (`kb_mode`) and Controller
 /// (`pad_mode`) completely independent.
@@ -1102,6 +1208,14 @@ struct App {
     window: Option<Window>,
     /// True after Android `suspended()` until next `resumed()` restores Vulkan surface.
     surface_suspended: bool,
+    /// Tracks whether the Android soft keyboard (IME) is currently shown for 3DS `swkbd`.
+    android_ime_open: bool,
+    /// Last Android screen-orientation code pushed to `UprisingActivity` (`-1` = unset).
+    android_orientation_code: i32,
+    /// Last Android secondary-display mode code pushed to `UprisingActivity` (`-1` = unset).
+    android_secondary_mode_code: i32,
+    /// Cached active secondary physical display target (`Some(Bottom/Top)` when dual-screen is active).
+    android_secondary_active: Option<Screen>,
     /// Multi-touch battle overlay (Android virtual left stick, Fire+Aim ring, power pills).
     touch_overlay: touch_overlay::TouchOverlay,
     keyboard: Keyboard,
@@ -1178,6 +1292,9 @@ struct App {
     /// what the running game's cameras were given to see, to give them
     /// another only when the settings change it.
     camera: Option<(CameraSource, Option<PathBuf>)>,
+    /// Cached HUD combat-mode state (`Some(true)` = Air Combat, `Some(false)` = Ground Combat)
+    /// so `zakuro_gpu::set_hud_config` switches live on Air <-> Ground transitions.
+    last_hud_flying: Option<bool>,
     /// the room this program holds open, and the one it is in.
     room_server: Option<zakuro_core::room::Server>,
     room: Option<zakuro_core::room::Connection>,
@@ -1240,8 +1357,6 @@ struct App {
     /// Tracks whether any pause/settings/sub-window overlay was open on the previous tick
     /// so `clear_pad_nav` runs only on overlay close transitions (not every frame over `Keyboard`).
     overlay_was_open: bool,
-    /// Exponential-backoff GPU guard for PC frame interpolation (ported from Switch `Smooth`).
-    smooth_guard: PcSmoothGuard,
     /// Cached real/ROM-extracted HUD preview sprites for the interactive HUD Layout Designer.
     hud_preview: hud_preview::HudPreviewCache,
     hud_preview_extract_rx: Option<std::sync::mpsc::Receiver<PathBuf>>,
@@ -1455,166 +1570,6 @@ fn present_interval_for(limit: FpsLimit, playing: bool) -> Option<Duration> {
     }
 }
 
-/// Number of 60 Hz emulation refreshes sampled per PC smooth-guard check (~0.5 s).
-const PC_SMOOTH_CHECK: u32 = 30;
-/// Mean GPU-wait per refresh (ms) above which double/replay draws are starving the GPU.
-const PC_SMOOTH_WAIT_MS: f64 = 5.0;
-/// Individual refresh gap (ms) counted as slow (matched with `PC_SMOOTH_MEAN_MS`).
-const PC_SMOOTH_REFRESH_MS: f64 = 20.0;
-/// Mean refresh gap (ms) above which emulation is falling below ~52.6 Hz (<88% speed).
-const PC_SMOOTH_MEAN_MS: f64 = 19.0;
-/// Consecutive slow checks (~0.5 s each) required before pausing interpolation.
-const PC_SMOOTH_STRIKES: u32 = 2;
-/// Initial pause duration (in 60 Hz refreshes = 3 s) before retrying interpolation.
-const PC_SMOOTH_BACKOFF_FIRST: u64 = 3 * 60;
-/// Maximum exponential backoff pause (in 60 Hz refreshes = 12 s).
-const PC_SMOOTH_BACKOFF_MOST: u64 = 12 * 60;
-/// Consecutive clean checks (~10 s) before resetting backoff back to 3 s.
-const PC_SMOOTH_SETTLED: u32 = 20;
-/// Refreshes ignored after enabling/resuming interpolation or changing settings.
-const PC_SMOOTH_GRACE_FRAMES: u32 = 20;
-
-/// Exponential-backoff guard for PC frame interpolation, ported from Switch `Smooth`.
-/// When a weaker GPU or overloaded resolution cannot keep up with double/replay draws,
-/// cleanly pauses interpolation so the game holds a steady 30 fps and retries later.
-#[derive(Debug, Clone)]
-struct PcSmoothGuard {
-    paused_until: Option<u64>,
-    backoff: u64,
-    wait_ms: f64,
-    elapsed_ms: f64,
-    slow: u32,
-    frames: u32,
-    strikes: u32,
-    kept_up: u32,
-    grace: u32,
-    was_wanted: bool,
-}
-
-impl PcSmoothGuard {
-    fn new() -> Self {
-        Self {
-            paused_until: None,
-            backoff: PC_SMOOTH_BACKOFF_FIRST,
-            wait_ms: 0.0,
-            elapsed_ms: 0.0,
-            slow: 0,
-            frames: 0,
-            strikes: 0,
-            kept_up: 0,
-            grace: PC_SMOOTH_GRACE_FRAMES,
-            was_wanted: false,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.paused_until = None;
-        self.backoff = PC_SMOOTH_BACKOFF_FIRST;
-        self.wait_ms = 0.0;
-        self.elapsed_ms = 0.0;
-        self.slow = 0;
-        self.frames = 0;
-        self.strikes = 0;
-        self.kept_up = 0;
-        self.grace = PC_SMOOTH_GRACE_FRAMES;
-        self.was_wanted = false;
-    }
-
-    fn clear_window(&mut self) {
-        self.wait_ms = 0.0;
-        self.elapsed_ms = 0.0;
-        self.slow = 0;
-        self.frames = 0;
-    }
-
-    /// Evaluates one 60 Hz emulation refresh and returns whether frame interpolation
-    /// should remain active (`true`) or temporarily pause (`false`).
-    fn tick(
-        &mut self,
-        wanted: bool,
-        frame: u64,
-        gpu_wait_ms: f64,
-        refresh_gap_ms: f64,
-        unguarded: bool,
-    ) -> bool {
-        if !wanted {
-            if self.was_wanted {
-                // Scene exit / menu / pause: clear backoff so the next battle starts fresh.
-                self.reset();
-            }
-            return false;
-        }
-        if !self.was_wanted {
-            self.was_wanted = true;
-            self.clear_window();
-            self.strikes = 0;
-            self.grace = PC_SMOOTH_GRACE_FRAMES;
-        }
-        if unguarded {
-            self.paused_until = None;
-            return true;
-        }
-        if let Some(retry_at) = self.paused_until {
-            if frame >= retry_at {
-                self.paused_until = None;
-                self.clear_window();
-                self.strikes = 0;
-                self.grace = PC_SMOOTH_GRACE_FRAMES;
-                log::info!("kiu: frame interpolation guard retrying (frame {frame})");
-                return true;
-            }
-            return false;
-        }
-        if self.grace > 0 {
-            self.grace -= 1;
-            return true;
-        }
-        // Ignore single huge pauses/tab-switches (>150 ms) or first frame (0 ms)
-        if refresh_gap_ms <= 0.0 || refresh_gap_ms >= 150.0 {
-            return true;
-        }
-        self.wait_ms += gpu_wait_ms;
-        self.elapsed_ms += refresh_gap_ms;
-        self.slow += (refresh_gap_ms > PC_SMOOTH_REFRESH_MS) as u32;
-        self.frames += 1;
-        if self.frames < PC_SMOOTH_CHECK {
-            return true;
-        }
-        let frames = self.frames;
-        let wait_avg = self.wait_ms / frames as f64;
-        let refresh_avg = self.elapsed_ms / frames as f64;
-        let slow = self.slow;
-        self.clear_window();
-
-        // Odd/even 60 Hz interpolation naturally splits 33.33 ms pairs into ~20 ms + ~13 ms,
-        // so require both >50% slow refreshes AND mean refresh > 19.0 ms (<52.6 Hz) unless
-        // GPU wait itself exceeds PC_SMOOTH_WAIT_MS.
-        let kept_up = wait_avg <= PC_SMOOTH_WAIT_MS && (slow * 2 <= frames || refresh_avg <= PC_SMOOTH_MEAN_MS);
-        if kept_up {
-            self.strikes = 0;
-            self.kept_up += 1;
-            if self.kept_up >= PC_SMOOTH_SETTLED {
-                self.backoff = PC_SMOOTH_BACKOFF_FIRST;
-            }
-            return true;
-        }
-        self.kept_up = 0;
-        self.strikes += 1;
-        if self.strikes < PC_SMOOTH_STRIKES {
-            return true;
-        }
-        self.strikes = 0;
-        let backoff = self.backoff;
-        self.paused_until = Some(frame.saturating_add(backoff));
-        self.backoff = (backoff * 2).min(PC_SMOOTH_BACKOFF_MOST);
-        log::info!(
-            "kiu: frame interpolation paused by GPU guard (wait {wait_avg:.1} ms, refresh {refresh_avg:.1} ms, {slow}/{frames} slow); retrying in {}s (frame {frame})",
-            backoff / 60
-        );
-        false
-    }
-}
-
 /// Sleeps until `deadline`, using a hybrid coarse-sleep + short spin tail during
 /// active gameplay (both 60 FPS and high-FPS) so OS timer jitter does not introduce
 /// micro-stutter into interpolated frame cadence.
@@ -1665,6 +1620,44 @@ fn free_regions(width: f32, height: f32, screens: &[Viewport]) -> Vec<[f32; 4]> 
 /// unshown before it.
 fn skips_showing(playing: bool, behind: bool, waits: bool, skipped: u32) -> bool {
     playing && behind && waits && skipped < MAX_SKIPPED
+}
+
+/// Returns whether `coupled_60` should treat the current frame as behind schedule.
+///
+/// With 60 Hz frame interpolation active, a 30 fps title naturally splits its
+/// 2-VBlank (~33.43 ms) budget into a heavy even VBlank (~18-22 ms, which carries
+/// the `t = 0.5` `between` frame) and a light odd VBlank (~5-13 ms). Allowing one
+/// `FRAME_TIME` of odd/even pair slack prevents FIFO VSync (`waits == true`, e.g.
+/// Gamescope/Wayland) from dropping every `t = 0.5` frame while still catching
+/// genuine multi-frame lag (`> 2 * FRAME_TIME` from the scheduled start).
+fn coupled_60_behind(now: Instant, next_frame: Instant, interpolating: bool, showing_between: bool) -> bool {
+    let slack = if interpolating || showing_between {
+        FRAME_TIME
+    } else {
+        Duration::ZERO
+    };
+    now > next_frame + slack
+}
+
+/// Evaluates whether `coupled_60` should skip presenting this frame and updates
+/// `next_frame` so genuine FIFO lag re-anchors cleanly without drifting or
+/// piling up debt across subsequent odd/even 60 Hz pairs.
+fn step_coupled_60_pacing(
+    now: Instant,
+    next_frame: &mut Instant,
+    playing: bool,
+    waits: bool,
+    skipped: u32,
+    interpolating: bool,
+    showing_between: bool,
+) -> bool {
+    *next_frame += FRAME_TIME;
+    let behind = coupled_60_behind(now, *next_frame, interpolating, showing_between);
+    let unshown = skips_showing(playing, behind, waits, skipped);
+    if playing && (interpolating || showing_between) && waits && behind {
+        *next_frame = now;
+    }
+    unshown
 }
 
 /// the window's title: the game's name and how it runs, which a port made of
@@ -1736,6 +1729,10 @@ impl ApplicationHandler for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         log::info!("android lifecycle: suspended — tearing down Vulkan surface and pausing audio");
         self.surface_suspended = true;
+        if self.android_ime_open {
+            self.android_ime_open = false;
+            android_bridge::set_soft_keyboard_visible(false);
+        }
         self.focused = false;
         self.cursor_inside = false;
         self.has_cursor = false;
@@ -1744,8 +1741,7 @@ impl ApplicationHandler for App {
         self.sprint.reset();
         self.gamepads.discard_gyro_delta();
         if let Some(audio) = &self.audio {
-            audio.hold();
-            audio.clear();
+            audio.suspend();
         }
         if self.game.is_some() && self.room.is_none() && !self.paused {
             self.away.paused = true;
@@ -1771,7 +1767,7 @@ impl ApplicationHandler for App {
                 }
             }
             if let Some(audio) = &self.audio {
-                audio.clear();
+                audio.force_reopen();
             }
             self.focused = true;
             self.gamepads.discard_gyro_delta();
@@ -1780,6 +1776,7 @@ impl ApplicationHandler for App {
             }
             self.next_frame = Instant::now();
             self.next_present = Instant::now();
+            self.poll_android_launch_rom();
             return;
         }
 
@@ -1883,7 +1880,9 @@ impl ApplicationHandler for App {
                         monitor_height,
                         monitor_logical_height,
                     );
-                    if self.settings.top_shape == crate::settings::TopShape::Wide16x9
+                    if cfg!(target_os = "android") {
+                        self.settings.top_shape = crate::settings::TopShape::MatchDisplay;
+                    } else if self.settings.top_shape == crate::settings::TopShape::Wide16x9
                         && monitor
                             .as_ref()
                             .is_some_and(|m| prefer_wide16x10(m.size().width, m.size().height))
@@ -1937,6 +1936,11 @@ impl ApplicationHandler for App {
                 self.gamepads.ensure_initialized();
                 self.gamepads.start_gyro();
                 self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
+                self.gamepads.set_dsu_config(gyro::DsuConfig {
+                    enabled: self.settings.dsu_gyro,
+                    host: self.settings.dsu_host.clone(),
+                    port: self.settings.dsu_port,
+                });
                 if self.settings.window_mode != WindowMode::Windowed {
                     // Window launched straight into fullscreen/borderless without a prior
                     // windowed configure; force a proper size when later returning to Windowed.
@@ -1997,7 +2001,12 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::Touch(touch) => {
                 if self.touch_overlay.is_visible() {
-                    let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor() as f32);
+                    let scale = self
+                        .gui
+                        .as_ref()
+                        .map(Gui::pixels_per_point)
+                        .or_else(|| self.window.as_ref().map(|w| w.scale_factor() as f32))
+                        .unwrap_or(1.0);
                     let _ = self.touch_overlay.handle_winit_touch(touch, scale);
                 } else {
                     self.cursor = (touch.location.x as f32, touch.location.y as f32);
@@ -2042,6 +2051,9 @@ impl ApplicationHandler for App {
                     if size.width > 0 && size.height > 0 {
                         if let Some(backend) = &mut self.backend {
                             backend.resize(size.width, size.height);
+                        }
+                        if self.settings.top_shape == settings::TopShape::MatchDisplay {
+                            self.apply_layout();
                         }
                     }
                     return;
@@ -2111,12 +2123,23 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
+                let is_kiu = self.game.as_ref().is_some_and(|game| game.is_kiu);
+                let in_top_only_battle = self.game.as_ref().is_some_and(|g| {
+                    g.is_kiu
+                        && !g.kiu.on_title
+                        && g.kiu.layout == zakuro_gpu::ScreenLayout::TopOnly
+                        && (g.out_of_play <= IN_PLAY_QUIET || g.kiu.out_of_play <= 90)
+                });
                 // In KIU battle, clicking the mouse/trackpad seamlessly engages mouse aim
                 // WITHOUT disabling gamepad sticks/gyro/triggers (simultaneous hybrid play!).
+                // In `TopOnly` battle (where no bottom screen is visible), an explicit click
+                // also clears any accidental `1` (manual_aim_off) latch so LMB always fires.
                 if pressed && !self.pointer_taken(consumed) {
+                    if in_top_only_battle && self.manual_aim_off {
+                        self.manual_aim_off = false;
+                    }
                     self.maybe_engage_battle_mouse_aim();
                 }
-                let is_kiu = self.game.as_ref().is_some_and(|game| game.is_kiu);
                 let mb = MouseBind::from_winit(button);
                 let to_game = self.game.is_some()
                     && !self.menus_blocking_game()
@@ -2125,7 +2148,8 @@ impl ApplicationHandler for App {
                 // Explicit mouse button bindings take full precedence over default mouse shortcuts
                 // with zero double-triggering. Keep bottom-screen menu clicks working for Left Click
                 // and menu Cancel (B) working for Right Click (when only bound to camera pan) while
-                // not aiming.
+                // not aiming — except in `TopOnly` battle where no bottom screen exists and LMB
+                // must always dispatch its combat bind (Fire / L).
                 let non_camera_bound = self.settings.keys.binds_non_camera(mb);
                 let handled_by_bind = if is_kiu {
                     self.settings.keys.binds(mb)
@@ -2133,7 +2157,7 @@ impl ApplicationHandler for App {
                     non_camera_bound
                 };
                 if handled_by_bind {
-                    if button == MouseButton::Left && !self.keyboard.aiming() {
+                    if button == MouseButton::Left && !self.keyboard.aiming() && !in_top_only_battle {
                         if !pressed {
                             self.keyboard.mouse_bind(mb, false);
                         }
@@ -2142,6 +2166,7 @@ impl ApplicationHandler for App {
                     } else if button == MouseButton::Right
                         && is_kiu
                         && !self.keyboard.aiming()
+                        && !in_top_only_battle
                         && !non_camera_bound
                     {
                         if !pressed {
@@ -2165,7 +2190,7 @@ impl ApplicationHandler for App {
                     return;
                 }
 
-                if button == MouseButton::Left && self.keyboard.aiming() {
+                if button == MouseButton::Left && (self.keyboard.aiming() || in_top_only_battle) {
                     self.keyboard.fire(pressed);
                 } else if button == MouseButton::Left {
                     self.mouse_down = pressed && !self.pointer_taken(consumed);
@@ -2484,12 +2509,10 @@ impl App {
     }
 
     fn start_kiu_windowed(&mut self) {
+        let launch_rom = android_bridge::take_launch_rom();
         let imported = self.data_dir.as_deref().and_then(find_imported_kiu_rom);
-        let candidate = self
-            .options
-            .rom
-            .as_deref()
-            .map(PathBuf::from)
+        let candidate = launch_rom
+            .or_else(|| self.options.rom.as_deref().map(PathBuf::from))
             .or_else(|| self.settings.rom_path.as_ref().filter(|p| p.is_file()).cloned())
             .or(imported)
             .or_else(|| self.settings.rom_path.clone());
@@ -2855,6 +2878,46 @@ impl App {
                     self.menus.save_notice = Some((true, format!("Could not open file picker: {err}")));
                 }
             }
+        }
+    }
+
+    fn poll_android_launch_rom(&mut self) {
+        let Some(rom_path) = android_bridge::take_launch_rom() else {
+            return;
+        };
+        log::info!("android intent: launching ROM {}", rom_path.display());
+        if self.kiu_mode {
+            match prepare_kiu_rom(&rom_path, self.data_dir.as_deref()) {
+                Ok((title, code_bytes, modded, text_hash)) => {
+                    if self.game.is_some() {
+                        self.stop_active_game();
+                    }
+                    self.menus.menu_open = false;
+                    self.menus.settings_open = false;
+                    self.menus.options_open = false;
+                    self.launch_kiu_prepared(
+                        rom_path,
+                        title,
+                        code_bytes,
+                        modded,
+                        text_hash,
+                        false,
+                        true,
+                    );
+                }
+                Err(notice) if self.game.is_some() => {
+                    self.menus.message = Some(format!(
+                        "{}\n\n{}",
+                        notice.heading,
+                        notice.paragraphs.join("\n")
+                    ));
+                }
+                Err(notice) => {
+                    self.kiu_launcher = KiuLauncher::NeedsRom { notice: Some(notice), hovered_file: false };
+                }
+            }
+        } else if let Err(err) = self.play(&rom_path) {
+            self.menus.message = Some(format!("Could not launch {}: {err}", rom_path.display()));
         }
     }
 
@@ -3247,10 +3310,14 @@ impl App {
                     }
                     composed
                 });
-            if let Some(window) = &self.window {
-                let icon = icon_rgba
-                    .and_then(|(rgba, w, h)| winit::window::Icon::from_rgba(rgba, w, h).ok());
-                window.set_window_icon(icon);
+            if let Some((rgba, w, h)) = icon_rgba {
+                android_bridge::set_task_icon(&rgba, w, h);
+                if let Some(window) = &self.window {
+                    let icon = winit::window::Icon::from_rgba(rgba, w, h).ok();
+                    window.set_window_icon(icon);
+                }
+            } else if let Some(window) = &self.window {
+                window.set_window_icon(None);
             }
         } else if let Some(smdh_icon) = smdh.as_ref().map(|s| &s.icon) {
             let side = library::ICON_SIZE as u32;
@@ -4074,41 +4141,19 @@ impl App {
         flags.self_chunks.store(if game.is_kiu { 8 } else { 1 }, Relaxed);
     }
 
-    /// pushes KIU battle HUD & dialogue portrait customization into `zakuro-gpu`.
-    fn sync_hud_config(&self) {
-        let hud = &self.settings.hud;
-        let anchor = |c: settings::HudCorner| match c {
-            settings::HudCorner::Default => zakuro_gpu::HudAnchor::Default,
-            settings::HudCorner::TopLeft => zakuro_gpu::HudAnchor::TopLeft,
-            settings::HudCorner::TopRight => zakuro_gpu::HudAnchor::TopRight,
-            settings::HudCorner::BottomLeft => zakuro_gpu::HudAnchor::BottomLeft,
-            settings::HudCorner::BottomRight => zakuro_gpu::HudAnchor::BottomRight,
-            settings::HudCorner::Custom => zakuro_gpu::HudAnchor::Custom,
+    /// pushes the active KIU battle HUD profile (Air Combat vs. Ground Combat) & dialogue
+    /// portrait customization into `zakuro-gpu`.
+    fn sync_hud_config(&mut self) {
+        let flying = self.game.as_ref().is_some_and(|g| g.flying);
+        self.last_hud_flying = Some(flying);
+        let mode = if flying {
+            settings::HudCombatMode::Air
+        } else {
+            settings::HudCombatMode::Ground
         };
-        let power_label = hud.power_label.gpu_mode();
-        zakuro_gpu::set_hud_config(zakuro_gpu::HudConfig {
-            show_portraits: hud.show_portraits,
-            show_counters: hud.show_counters,
-            show_powers: hud.show_powers,
-            show_buffs: hud.show_buffs,
-            show_item_cards: hud.show_item_cards,
-            item_card_condensed: hud.item_card_condensed,
-            show_health: hud.show_health,
-            show_score: hud.show_score,
-            power_label,
-            portrait_scale: hud.portrait_scale,
-            hud_scale: hud.hud_scale,
-            hud_opacity: hud.hud_opacity,
-            counters_anchor: anchor(hud.counters_anchor),
-            powers_anchor: anchor(hud.powers_anchor),
-            buffs_anchor: anchor(hud.buffs_anchor),
-            item_card_anchor: anchor(hud.item_card_anchor),
-            counters_pos: hud.counters_pos,
-            powers_pos: hud.powers_pos,
-            buffs_pos: hud.buffs_pos,
-            item_card_pos: hud.item_card_pos,
-        });
-        zakuro_gpu::set_hud_scale(hud.hud_scale);
+        let gpu_cfg = self.settings.hud.to_gpu_config(mode);
+        zakuro_gpu::set_hud_config(gpu_cfg);
+        zakuro_gpu::set_hud_scale(gpu_cfg.hud_scale);
         zakuro_gpu::set_hud_preview_capture_mask(if self.hud_preview.is_rom_extracted() {
             0
         } else {
@@ -4409,7 +4454,6 @@ impl App {
                 );
             }
         }
-        self.smooth_guard.reset();
         self.next_present = Instant::now();
         self.last_replay_rendered = None;
         self.sync_gpu_flags();
@@ -4422,6 +4466,11 @@ impl App {
         self.gamepads.set_buttons(self.settings.pad.clone());
         self.gamepads.set_deadzone(self.settings.pad_deadzone);
         self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
+        self.gamepads.set_dsu_config(gyro::DsuConfig {
+            enabled: self.settings.dsu_gyro,
+            host: self.settings.dsu_host.clone(),
+            port: self.settings.dsu_port,
+        });
         zakuro_gpu::set_reticle_scale(self.settings.reticle_scale);
         kiu_common::set_expand_land_pitch(self.settings.expand_land_pitch);
         self.apply_volume();
@@ -4453,11 +4502,30 @@ impl App {
         self.camera = Some(wanted);
     }
 
+    /// Returns which 3DS screen is currently routed to a secondary physical Android
+    /// display (AYN Thor, Ayaneo Pocket DS, Retroid Dual Screen, LG Dual Screen, USB-C/HDMI).
+    fn active_secondary_screen(&self) -> Option<Screen> {
+        if !cfg!(target_os = "android") || android_bridge::secondary_display_info().is_none() {
+            return None;
+        }
+        match self.settings.android_secondary_display {
+            settings::SecondaryDisplayMode::Off => None,
+            settings::SecondaryDisplayMode::BottomScreen => Some(Screen::Bottom),
+            settings::SecondaryDisplayMode::TopScreen => Some(Screen::Top),
+        }
+    }
+
     /// puts the screens' arrangement and the window scale to use, sizing
     /// the window to them.
     /// the screens shown now, the automatic layout's by whether the game is
     /// in play; before a game runs, as in menus.
     fn screens(&self) -> zakuro_gpu::ScreenLayout {
+        if let Some(sec) = self.active_secondary_screen() {
+            return match sec {
+                Screen::Bottom => zakuro_gpu::ScreenLayout::TopOnly,
+                Screen::Top => zakuro_gpu::ScreenLayout::BottomOnly,
+            };
+        }
         if let Some(game) = &self.game {
             if game.is_kiu && self.layout == Screens::Auto {
                 return game.kiu.layout;
@@ -4467,18 +4535,48 @@ impl App {
         self.layout.screens_in(false)
     }
 
+    /// Preferred top-screen logical width (at 240p height), resolving `MatchDisplay`
+    /// against the active window's physical aspect ratio.
+    fn preferred_top_width(&self) -> f32 {
+        match &self.window {
+            Some(window) => {
+                let s = window.inner_size();
+                self.settings.top_shape.width_for_viewport(s.width, s.height)
+            }
+            None => self.settings.top_shape.width(),
+        }
+    }
+
     /// Effective top-screen logical width (at 240p height), expanding battles
     /// to 16:9 / 21:9 while keeping scripted / merged menus and the title screen
     /// cleanly proportioned at <= 16:9.
     fn effective_top_width(&self) -> f32 {
         let screens = self.screens();
         let on_title = self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.on_title);
-        kiu_common::effective_top_width(self.settings.top_shape.width(), screens, on_title)
+        kiu_common::effective_top_width(self.preferred_top_width(), screens, on_title)
     }
 
     fn apply_layout(&mut self) {
+        if cfg!(target_os = "android") {
+            let orient_code = self.settings.android_orientation.resolve_jni_code(self.settings.layout);
+            if orient_code != self.android_orientation_code {
+                self.android_orientation_code = orient_code;
+                android_bridge::set_orientation_mode(orient_code);
+            }
+            let sec_code = self.settings.android_secondary_display.jni_code();
+            if sec_code != self.android_secondary_mode_code {
+                self.android_secondary_mode_code = sec_code;
+                android_bridge::set_secondary_display_mode(sec_code);
+            }
+        }
+        let sec_active = self.active_secondary_screen();
+        let sec_changed = sec_active != self.android_secondary_active;
+        if sec_changed {
+            self.android_secondary_active = sec_active;
+        }
         let eff_width = self.effective_top_width();
         let eff_aspect = eff_width / 240.0;
+        let cur_screens = sec_changed.then(|| self.screens());
         zakuro_gpu::set_top_aspect(eff_aspect);
         kiu_common::set_target_aspect(eff_aspect);
         if let Some(backend) = &mut self.backend {
@@ -4486,6 +4584,9 @@ impl App {
             backend.set_scaling(self.settings.filter.screens(), self.settings.integer_scale);
             backend.set_stereo(self.settings.stereo());
             backend.set_vsync(self.settings.vsync);
+            if let Some(screens) = cur_screens {
+                backend.set_layout(screens);
+            }
         }
         if self.active_window_mode != self.settings.window_mode {
             self.apply_window_mode(self.settings.window_mode);
@@ -5202,15 +5303,66 @@ impl App {
                 self.gamepads.is_active(),
                 overlay_blocking,
             );
-        let logical_size = match &self.window {
+        let (logical_size, native_scale, ui_scale) = match &self.window {
             Some(w) => {
                 let s = w.inner_size();
-                let sf = w.scale_factor().max(0.25) as f32;
-                (s.width as f32 / sf, s.height as f32 / sf)
+                let native_sf = w.scale_factor().max(0.25) as f32;
+                let ui_sf = self.gui.as_ref().map(Gui::pixels_per_point).unwrap_or(native_sf).max(0.25);
+                ((s.width as f32 / ui_sf, s.height as f32 / ui_sf), native_sf, ui_sf)
             }
-            None => (960.0, 540.0),
+            None => ((960.0, 540.0), 1.0, 1.0),
         };
-        self.touch_overlay.sync_state(visible, logical_size, game_mode);
+        let powers_hud_rect = if visible && matches!(game_mode, input::GAME_ON_FOOT | input::GAME_FLYING) {
+            let hud_mode = if game_mode == input::GAME_FLYING {
+                settings::HudCombatMode::Air
+            } else {
+                settings::HudCombatMode::Ground
+            };
+            let gpu_cfg = self.settings.hud.to_gpu_config(hud_mode);
+            if gpu_cfg.show_powers {
+                self.window.as_ref().and_then(|w| {
+                    let s = w.inner_size();
+                    let eff_w = self.effective_top_width();
+                    let (top_vp, _) = layout(s.width, s.height, self.screens(), eff_w, self.settings.integer_scale);
+                    let top = top_vp?;
+                    if top.width <= 1.0 || top.height <= 1.0 {
+                        return None;
+                    }
+                    let aspect = (eff_w / 240.0).max(5.0 / 3.0);
+                    let scale_x = ((5.0 / 3.0) / aspect).clamp(0.4, 1.0);
+                    let (_, [px, py, pw, ph]) = zakuro_gpu::hud::resolve_island_for_config(
+                        zakuro_gpu::hud::HudIslandKind::Powers,
+                        &gpu_cfg,
+                        scale_x,
+                    );
+                    let top_x = top.x / ui_scale;
+                    let top_y = top.y / ui_scale;
+                    let top_w = top.width / ui_scale;
+                    let top_h = top.height / ui_scale;
+                    Some([
+                        top_x + (px / 400.0) * top_w,
+                        top_y + (py / 240.0) * top_h,
+                        top_x + ((px + pw) / 400.0) * top_w,
+                        top_y + ((py + ph) / 240.0) * top_h,
+                    ])
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let touch_layout = touch_overlay::TouchLayoutConfig {
+            safe_insets: touch_safe_insets(native_scale, ui_scale),
+            scale: self.settings.touch_scale,
+            opacity: self.settings.touch_opacity,
+            left_handed: self.settings.touch_left_handed,
+            separate_fire: self.settings.touch_separate_fire,
+            show_sprint_pill: self.settings.touch_show_sprint_pill,
+            show_free_cam_pill: self.settings.touch_show_free_cam_pill,
+            powers_hud_rect,
+        };
+        self.touch_overlay.sync_state(visible, logical_size, game_mode, touch_layout);
     }
 
     fn step(&mut self, event_loop: &ActiveEventLoop) {
@@ -5227,20 +5379,19 @@ impl App {
         }
         if self.kiu_mode {
             self.poll_kiu_compile();
-            if !cfg!(target_os = "android") {
-                self.updater.maybe_auto_check(
-                    self.settings.check_updates_on_startup,
-                    self.settings.update_prereleases,
-                    self.data_dir.as_deref(),
-                );
-                if let Some(toast) = self.updater.poll() {
-                    self.menus.toast = Some((toast, Instant::now()));
-                }
-                self.menus.update_state = self.updater.state().clone();
+            self.updater.maybe_auto_check(
+                self.settings.check_updates_on_startup,
+                self.settings.update_prereleases,
+                self.data_dir.as_deref(),
+            );
+            if let Some(toast) = self.updater.poll() {
+                self.menus.toast = Some((toast, Instant::now()));
             }
+            self.menus.update_state = self.updater.state().clone();
         } else {
             self.library.poll();
         }
+        self.poll_android_launch_rom();
         self.poll_file_dialog();
         self.poll_storage_jobs();
         self.poll_mod_worker();
@@ -5301,7 +5452,11 @@ impl App {
         }
 
         // a game waiting on its keyboard waits for the user, not running
-        let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
+        let typing = self.keyboard_open();
+        if cfg!(target_os = "android") && typing != self.android_ime_open {
+            self.android_ime_open = typing;
+            android_bridge::set_soft_keyboard_visible(typing);
+        }
         let playing = self.game.is_some()
             && !self.paused
             && !self.menus.menu_open
@@ -5353,19 +5508,33 @@ impl App {
                 }
             }
 
-            self.next_frame += FRAME_TIME;
-            if fast {
-                // nothing to wait for
-                self.next_frame = Instant::now();
-            }
+            let now = Instant::now();
+            let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
             // behind the schedule, showing the frame would wait on the display,
             // so it goes unshown, a few at most. a presenter that does not wait,
             // in mailbox mode, shows them all, a game that could not keep up
             // showed a fifth of its frames. fast forward shows them at the
-            // console's frame rate, waiting on the display for no more
-            let behind = Instant::now() > self.next_frame;
-            let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
-            let unshown = if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
+            // console's frame rate, waiting on the display for no more.
+            // with 60 Hz frame interpolation active, allow one FRAME_TIME of
+            // odd/even pair slack so FIFO VSync does not drop every t = 0.5 frame.
+            let unshown = if fast {
+                // nothing to wait for
+                self.next_frame = now;
+                now < self.next_shown
+            } else {
+                let interpolating = self.settings.frame_interpolation
+                    && self.game.as_ref().is_some_and(|g| g.system.gpu.interpolates());
+                let showing_between = self.game.as_ref().is_some_and(|g| g.system.shows_between());
+                step_coupled_60_pacing(
+                    now,
+                    &mut self.next_frame,
+                    playing,
+                    waits,
+                    self.skipped,
+                    interpolating,
+                    showing_between,
+                )
+            };
             if unshown {
                 self.skipped += 1;
             } else {
@@ -5571,6 +5740,17 @@ impl App {
             } else if game.out_of_play > IN_PLAY_QUIET || kiu_paused {
                 game.game_mode = 0;
             }
+            if self.last_hud_flying != Some(game.flying) {
+                self.last_hud_flying = Some(game.flying);
+                let mode = if game.flying {
+                    settings::HudCombatMode::Air
+                } else {
+                    settings::HudCombatMode::Ground
+                };
+                let gpu_cfg = self.settings.hud.to_gpu_config(mode);
+                zakuro_gpu::set_hud_config(gpu_cfg);
+                zakuro_gpu::set_hud_scale(gpu_cfg.hud_scale);
+            }
             if kiu_pre.is_some() {
                 let offsets = game.system.services.fs.take_romfs_read_offsets();
                 if let Some(stage) = game.chapter_index.detect_from_offsets(&offsets) {
@@ -5688,20 +5868,28 @@ impl App {
             if touch_out.bottom_peek_pressed {
                 game.toggle_bottom_pressed = true;
             }
-            if touch_out.pause_pressed {
+            if touch_out.menu_pressed {
                 self.menus.menu_open = true;
                 self.keyboard.release();
                 self.touch_overlay.reset();
             }
+            let in_kiu_battle = is_kiu
+                && !kiu_paused
+                && (pad_contrib.is_some()
+                    || kb_contrib.is_some()
+                    || touch_out.aim.is_some()
+                    || game.out_of_play <= IN_PLAY_QUIET
+                    || kiu_pre.is_some_and(|pre| pre.in_battle));
             if is_kiu && (pad_contrib.is_some() || kb_contrib.is_some() || touch_out.aim.is_some()) {
                 // R (Z-target / level camera) and Y (reticle center) are driven through the
                 // host mailbox so native KIU button handlers do not fight them.
                 input.buttons.remove(PadState::R | PadState::Y);
-                // Promote ZL / ZR (alt fire) to L on both KB+M and controller in KIU battle.
-                if input.buttons.intersects(PadState::ZL | PadState::ZR) {
-                    input.buttons.remove(PadState::ZL | PadState::ZR);
-                    input.buttons.insert(PadState::L);
-                }
+            }
+            if in_kiu_battle && input.buttons.intersects(PadState::ZL | PadState::ZR) {
+                // Promote ZL / ZR (alt fire) to L on both KB+M and controller throughout KIU
+                // battle, even before mouse aim is grabbed or while a controller is idle.
+                input.buttons.remove(PadState::ZL | PadState::ZR);
+                input.buttons.insert(PadState::L);
             }
             let merged_aim = input::merge_aim_contributions(
                 input::merge_aim_contributions(kb_contrib, pad_contrib),
@@ -5721,15 +5909,44 @@ impl App {
                 self.gamepads.sprint_held(),
                 &mut self.last_move_source,
             );
-            let sprint_button_held = sprint_button_held || touch_out.sprint_held;
+            let touch_sprint_input = match active_sprint_mode {
+                settings::SprintMode::ToggleButton => {
+                    // In Toggle mode, only the dedicated Sprint touch pill flips Sprint <-> Walk
+                    // so pushing the virtual stick forward never spam-toggles Sprint.
+                    touch_out.sprint_pill_held
+                }
+                settings::SprintMode::HoldButton => {
+                    touch_out.sprint_pill_held || touch_out.stick_radial_sprint
+                }
+                settings::SprintMode::Classic => touch_out.sprint_pill_held || touch_out.stick_radial_sprint,
+            };
+            let active_sprint_mode = if touch_sprint_input && !active_sprint_mode.is_dedicated() {
+                settings::SprintMode::HoldButton
+            } else {
+                active_sprint_mode
+            };
+            let sprint_button_held = sprint_button_held || touch_sprint_input;
             let moving = input.circle_x.hypot(input.circle_y) >= 0.2;
-            self.sprint.step(
+            if let Some(latched) = self.sprint.step(
                 active_sprint_mode,
                 on_foot,
                 sprint_button_held,
                 moving,
                 &mut game.system.memory.host_mailbox[kiu_common::MAILBOX_SPRINT_WORD],
-            );
+            ) {
+                let msg = if latched {
+                    "Movement: Always Sprint"
+                } else {
+                    "Movement: Walk"
+                };
+                self.menus.toast = Some((msg.to_owned(), Instant::now()));
+            }
+            if input.touch.is_none()
+                && !menu_blocks_pad
+                && self.android_secondary_active == Some(Screen::Bottom)
+            {
+                input.touch = android_bridge::secondary_touch();
+            }
             self.keyboard.frame_done();
             game.system.set_input(input);
             let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
@@ -5775,8 +5992,12 @@ impl App {
                 } else {
                     self.layout.screens_in(game.out_of_play <= IN_PLAY_QUIET)
                 };
+                let pref_top_w = match win_size {
+                    Some(size) => self.settings.top_shape.width_for_viewport(size.width, size.height),
+                    None => self.settings.top_shape.width(),
+                };
                 let cauldron_top_w = kiu_common::effective_top_width(
-                    self.settings.top_shape.width(),
+                    pref_top_w,
                     cur_screens,
                     game.kiu.on_title,
                 );
@@ -5805,7 +6026,7 @@ impl App {
                     game.system.reset_interpolation();
                 }
                 let eff_width = kiu_common::effective_top_width(
-                    self.settings.top_shape.width(),
+                    pref_top_w,
                     post.layout,
                     game.kiu.on_title,
                 );
@@ -5819,6 +6040,7 @@ impl App {
                     }
                     if let Some(title_r) = post.chapter_title_right {
                         backend.set_chapter_state(title_r);
+                        backend.set_chapter_palutena(post.chapter_palutena);
                     }
                     if let Some(sub) = post.weapon_state {
                         backend.set_weapon_state(sub);
@@ -5836,7 +6058,7 @@ impl App {
                 // never drops interpolation back to 30 fps. Also give `out_of_play`
                 // ~8 refreshes (~133 ms) of hysteresis so a single [3, 1] cadence slip
                 // never resets interpolation into a 6-refresh warmup dead zone.
-                let want_smooth = self.settings.frame_interpolation
+                let effective_smooth = self.settings.frame_interpolation
                     && self.settings.fps_limit != FpsLimit::Fps30
                     && pre.res_battle
                     && game.kiu.out_of_play <= 8
@@ -5845,36 +6067,16 @@ impl App {
                         post.layout,
                         zakuro_gpu::ScreenLayout::TopOnly | zakuro_gpu::ScreenLayout::LargeTop
                     );
-                static UNGUARDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let unguarded = self.fast_forwarding
-                    || *UNGUARDED.get_or_init(|| std::env::var("ZAKURO_SMOOTH_GUARD").is_ok_and(|v| v.trim() == "0"));
-                let effective_smooth = self.smooth_guard.tick(
-                    want_smooth,
-                    game.frame,
-                    gpu.waiting,
-                    since.as_secs_f64() * 1000.0,
-                    unguarded,
-                );
                 if game.system.gpu.interpolates() != effective_smooth {
                     game.system.set_interpolation(effective_smooth);
                 }
                 game.system.set_interpolation_replay(effective_smooth && self.settings.fps_limit.is_high_fps());
             } else if game.is_kiu {
-                // Manual screen layout (non-Auto) on KIU still uses the smooth guard
-                // whenever battle aim overrides report active gameplay.
-                let want_smooth = self.settings.frame_interpolation
+                // Manual screen layout (non-Auto) on KIU honors the user's frame
+                // interpolation setting whenever battle aim overrides report active gameplay.
+                let effective_smooth = self.settings.frame_interpolation
                     && self.settings.fps_limit != FpsLimit::Fps30
                     && game.out_of_play <= IN_PLAY_QUIET;
-                static UNGUARDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let unguarded = self.fast_forwarding
-                    || *UNGUARDED.get_or_init(|| std::env::var("ZAKURO_SMOOTH_GUARD").is_ok_and(|v| v.trim() == "0"));
-                let effective_smooth = self.smooth_guard.tick(
-                    want_smooth,
-                    game.frame,
-                    gpu.waiting,
-                    since.as_secs_f64() * 1000.0,
-                    unguarded,
-                );
                 if game.system.gpu.interpolates() != effective_smooth {
                     game.system.set_interpolation(effective_smooth);
                 }
@@ -6119,6 +6321,9 @@ impl App {
                 log::info!("loaded the state from {}", path.display());
                 game.kiu.on_state_loaded();
                 game.game_mode = 0;
+                self.keyboard.clear_game();
+                self.gamepads.clear_kiu_game();
+                self.manual_aim_off = false;
                 self.sprint.reset();
                 self.menus.toast = Some((format!("Loaded slot {slot}"), Instant::now()));
                 self.menus.menu_open = false;
@@ -6157,7 +6362,16 @@ impl App {
             .map(ago);
         let screens = self.screens();
         let was_overlay_open = self.overlay_open();
+        let keyboard_open = self.keyboard_open();
         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
+        let ime_texts = android_bridge::take_text_input();
+        let ime_keys = android_bridge::take_special_keys();
+        if (!ime_texts.is_empty() || !ime_keys.is_empty()) && (keyboard_open || gui.wants_keyboard()) {
+            let ime_events = android_ime_egui_events(ime_texts, ime_keys);
+            if !ime_events.is_empty() {
+                gui.queue_pad_events(ime_events);
+            }
+        }
         let show_fps = self.settings.show_fps;
         let display_fps = if self.shown_fps > 0.0 { self.shown_fps } else { self.game.as_ref().map_or(0.0, |g| g.fps) };
         let game = self.game.as_ref().map(|game| (game.name.clone(), display_fps, game.system.recompiled.is_some()));
@@ -6179,7 +6393,10 @@ impl App {
         // where the controls can go, the window's pixels no screen covers, while
         // a game runs without the 3D, which places the screens otherwise
         let eff_top_width = kiu_common::effective_top_width(
-            self.settings.top_shape.width(),
+            {
+                let s = window.inner_size();
+                self.settings.top_shape.width_for_viewport(s.width, s.height)
+            },
             screens,
             self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.on_title),
         );
@@ -6216,6 +6433,13 @@ impl App {
             && !self.menus.options_open
             && !self.settings.keys.binds(KeyCode::KeyH);
         let was_settings_view = self.menus.settings_open || self.menus.options_open;
+        if !was_settings_view {
+            self.menus.hud_combat_mode = if self.game.as_ref().is_some_and(|g| g.flying) {
+                settings::HudCombatMode::Air
+            } else {
+                settings::HudCombatMode::Ground
+            };
+        }
         gui.set_active_settings_tab(
             (self.menus.options_open || (kiu_mode && self.menus.settings_open))
                 .then_some(self.menus.settings_tab.index()),
@@ -6244,7 +6468,29 @@ impl App {
             .game
             .as_ref()
             .is_some_and(|g| matches!(g.kiu.layout, zakuro_gpu::ScreenLayout::BottomOverTop | zakuro_gpu::ScreenLayout::BottomOnly));
+        let in_active_battle = self
+            .game
+            .as_ref()
+            .is_some_and(|g| g.is_kiu && g.out_of_play <= IN_PLAY_QUIET && g.game_mode != 0);
+        let show_android_menu_btn = cfg!(target_os = "android")
+            && self.game.is_some()
+            && !self.touch_overlay.is_visible()
+            && !(in_active_battle && self.gamepads.is_active())
+            && !self.menus.menu_open
+            && !self.menus.settings_open
+            && !self.menus.options_open
+            && !self.menus.cheats_open
+            && !self.menus.multiplayer_open
+            && keyboard.is_none();
+        let android_menu_insets = if show_android_menu_btn {
+            let native_sf = window.scale_factor().max(0.25) as f32;
+            let ui_sf = gui.pixels_per_point().max(0.25);
+            touch_safe_insets(native_sf, ui_sf)
+        } else {
+            [0.0; 4]
+        };
         let touch_overlay = &self.touch_overlay;
+        let sprint_latched = self.sprint.is_toggled();
         let (menus, library, settings, jobs, hud_preview) =
             (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &mut self.hud_preview);
         let captures = zakuro_gpu::take_hud_preview_captures();
@@ -6261,8 +6507,53 @@ impl App {
             zakuro_gpu::set_hud_preview_capture_mask(hud_preview.missing_mask());
         }
         let mut actions = Vec::new();
+        let mut open_android_menu = false;
         let overlay = gui.frame(window, |ui| {
-            touch_overlay.draw(ui.ctx(), draw_game_mode, bottom_peeking);
+            touch_overlay.draw(ui.ctx(), draw_game_mode, bottom_peeking, sprint_latched);
+            if show_android_menu_btn {
+                let inset_right = android_menu_insets[2];
+                let inset_top = android_menu_insets[1];
+                egui::Area::new(egui::Id::new("android_floating_menu_btn"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-(10.0 + inset_right), 10.0 + inset_top))
+                    .show(ui.ctx(), |ui| {
+                        let btn_size = egui::vec2(40.0, 32.0);
+                        let (rect, resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
+                        let fill = if resp.is_pointer_button_down_on() {
+                            egui::Color32::from_rgba_unmultiplied(46, 36, 28, 220)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(20, 15, 12, 125)
+                        };
+                        let stroke = egui::Stroke::new(
+                            1.2,
+                            egui::Color32::from_rgba_unmultiplied(228, 198, 114, 155),
+                        );
+                        let painter = ui.painter();
+                        painter.rect(
+                            rect,
+                            egui::CornerRadius::same(7),
+                            fill,
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        // Crisp 3-line vector menu icon (no emojis).
+                        let bar_stroke = egui::Stroke::new(
+                            2.0,
+                            egui::Color32::from_rgba_unmultiplied(243, 235, 221, 235),
+                        );
+                        let cx = rect.center().x;
+                        let cy = rect.center().y;
+                        for dy in [-5.5_f32, 0.0, 5.5] {
+                            painter.line_segment(
+                                [egui::pos2(cx - 8.5, cy + dy), egui::pos2(cx + 8.5, cy + dy)],
+                                bar_stroke,
+                            );
+                        }
+                        if resp.clicked() {
+                            open_android_menu = true;
+                        }
+                    });
+            }
             // the code still coming in from disk, which can hitch until it is
             if let Some(percent) = warming {
                 egui::Area::new(egui::Id::new("warming"))
@@ -6337,6 +6628,11 @@ impl App {
             menus.message(ui.ctx());
         });
         self.library.changed = false;
+        if open_android_menu {
+            self.menus.menu_open = true;
+            self.keyboard.release();
+            self.touch_overlay.reset();
+        }
         for action in actions {
             self.act(action, event_loop);
         }
@@ -6371,6 +6667,7 @@ impl App {
         let mut last_replay_rendered = self.last_replay_rendered;
         let uncapped_nonblocking = self.settings.fps_limit == FpsLimit::Uncapped
             && !self.backend.as_ref().is_some_and(Backend::waits_for_display);
+        let active_sec = self.active_secondary_screen();
         let (top, bottom, right) = match &mut self.game {
             Some(game) => {
                 if high_fps_replay && game.system.replay_ready() {
@@ -6392,6 +6689,14 @@ impl App {
                 } else {
                     game.system.clear_replay_showing();
                     last_replay_rendered = None;
+                }
+                if let Some(sec_screen) = active_sec {
+                    let rgba = game.system.read_screen(sec_screen);
+                    android_bridge::push_secondary_screen_frame(
+                        &rgba,
+                        sec_screen.width(),
+                        sec_screen.height(),
+                    );
                 }
                 (
                     shown(&mut game.system, Screen::Top),
@@ -6663,6 +6968,105 @@ mod tests {
     }
 
     #[test]
+    fn kiu_rom_import_moves_temp_imported_and_preserves_external_files() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let dir = std::env::temp_dir().join(format!("zakuro-kiu-temp-import-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_dir = dir.join("data");
+        let temp_import_dir = data_dir.join("imported").join("rom");
+        let external_dir = dir.join("external_roms");
+        std::fs::create_dir_all(&temp_import_dir).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+
+        // 1. Temporary Android SAF file inside `<data_dir>/imported/` is moved/cleaned up.
+        let temp_src = temp_import_dir.join("kiu_saf.3ds");
+        let temp_payload = vec![0x5Au8; 32 * 1024];
+        std::fs::write(&temp_src, &temp_payload).unwrap();
+        assert!(is_temp_imported_path(&temp_src, &data_dir));
+
+        let progress = KiuCompileProgress {
+            copy_done: std::sync::atomic::AtomicU64::new(0),
+            copy_total: std::sync::atomic::AtomicU64::new(0),
+            importing: std::sync::atomic::AtomicBool::new(false),
+            done: std::sync::atomic::AtomicUsize::new(0),
+            total: std::sync::atomic::AtomicUsize::new(0),
+            stage: std::sync::atomic::AtomicU8::new(KIU_STAGE_IMPORTING),
+        };
+        let imported = import_kiu_rom(&temp_src, &data_dir, Some(&progress)).unwrap();
+        assert_eq!(imported, data_dir.join("game").join("kid_icarus_uprising.3ds"));
+        assert_eq!(std::fs::read(&imported).unwrap(), temp_payload);
+        assert_eq!(progress.copy_total.load(Relaxed), temp_payload.len() as u64);
+        assert_eq!(progress.copy_done.load(Relaxed), temp_payload.len() as u64);
+        assert!(
+            !temp_src.exists(),
+            "temp SAF copy inside <data_dir>/imported/ must be moved/deleted after import"
+        );
+
+        // 2. External user file outside `<data_dir>/imported/` is NEVER deleted.
+        let external_src = external_dir.join("my_backup.cci");
+        let external_payload = vec![0xC3u8; 16 * 1024];
+        std::fs::write(&external_src, &external_payload).unwrap();
+        assert!(!is_temp_imported_path(&external_src, &data_dir));
+        // Path traversal escaping `<data_dir>/imported/` must also return false.
+        let traversal = data_dir
+            .join("imported")
+            .join("..")
+            .join("..")
+            .join("external_roms")
+            .join("my_backup.cci");
+        assert!(!is_temp_imported_path(&traversal, &data_dir));
+
+        let imported_ext = import_kiu_rom(&external_src, &data_dir, None).unwrap();
+        assert_eq!(imported_ext, data_dir.join("game").join("kid_icarus_uprising.cci"));
+        assert_eq!(std::fs::read(&imported_ext).unwrap(), external_payload);
+        assert!(
+            external_src.is_file(),
+            "external user ROM outside <data_dir>/imported/ must never be deleted"
+        );
+        assert_eq!(std::fs::read(&external_src).unwrap(), external_payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_ime_events_map_text_backspace_enter_and_escape() {
+        let events = android_ime_egui_events(
+            vec!["Pit".to_owned(), String::new(), "!".to_owned()],
+            vec![
+                android_bridge::keycode::DEL,
+                android_bridge::keycode::ENTER,
+                android_bridge::keycode::NUMPAD_ENTER,
+                android_bridge::keycode::ESCAPE,
+                9999,
+            ],
+        );
+        assert_eq!(events.len(), 2 + 4 * 2);
+        assert!(matches!(&events[0], egui::Event::Text(s) if s == "Pit"));
+        assert!(matches!(&events[1], egui::Event::Text(s) if s == "!"));
+        assert!(matches!(
+            events[2],
+            egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. }
+        ));
+        assert!(matches!(
+            events[3],
+            egui::Event::Key { key: egui::Key::Backspace, pressed: false, .. }
+        ));
+        assert!(matches!(
+            events[4],
+            egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }
+        ));
+        assert!(matches!(
+            events[6],
+            egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }
+        ));
+        assert!(matches!(
+            events[8],
+            egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }
+        ));
+    }
+
+    #[test]
     fn hardware_kiu_defaults_scale_by_gpu_tier_and_display() {
         use zakuro_gpu::{GpuProfile, GpuTier, VulkanCompatInfo};
         let compat = VulkanCompatInfo::default();
@@ -6842,59 +7246,119 @@ mod tests {
     }
 
     #[test]
-    fn pc_smooth_guard_tolerates_odd_even_60hz_and_backs_off_exponentially_when_overloaded() {
-        let mut guard = PcSmoothGuard::new();
-        let mut frame = 1u64;
+    fn coupled_60_interpolation_preserves_between_frames_on_asymmetric_fifo_pairs() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut next_frame = start;
+        let mut skipped = 0u32;
+        let mut dropped_between = 0u32;
+        let mut dropped_total = 0u32;
 
-        // 1. Alternating 20.4 ms / 13.0 ms odd/even 60 Hz pairs (mean 16.7 ms) must NEVER trip.
-        for i in 0..300 {
-            let gap = if i % 2 == 0 { 20.4 } else { 13.0 };
-            assert!(guard.tick(true, frame, 1.2, gap, false), "locked 60 Hz must stay smooth");
-            frame += 1;
-        }
-
-        // 2. One slow check (30 frames) followed by a clean check must NOT trip (needs 2 strikes).
-        for _ in 0..PC_SMOOTH_CHECK {
-            assert!(guard.tick(true, frame, 1.0, 24.0, false));
-            frame += 1;
-        }
-        for _ in 0..PC_SMOOTH_CHECK {
-            assert!(guard.tick(true, frame, 1.0, 16.7, false));
-            frame += 1;
-        }
-
-        // 3. Two consecutive slow checks trip exponential backoff: 3s -> 6s -> 12s.
-        let mut paused_at = None;
-        for _ in 0..(PC_SMOOTH_CHECK * 2) {
-            let on = guard.tick(true, frame, 9.0, 25.0, false);
-            if !on {
-                paused_at = Some(frame);
-                break;
+        // Simulate 60 pairs (120 refreshes = ~2 s) of asymmetric 21 ms (even, t = 0.5)
+        // + 12 ms (odd, t = 1.0) KIU frames under FIFO VSync (waits = true).
+        for i in 0..120u32 {
+            let showing_between = i % 2 == 0;
+            let frame_work = if showing_between {
+                Duration::from_millis(21)
+            } else {
+                Duration::from_millis(12)
+            };
+            now += frame_work;
+            let unshown = step_coupled_60_pacing(now, &mut next_frame, true, true, skipped, true, showing_between);
+            if unshown {
+                skipped += 1;
+                dropped_total += 1;
+                if showing_between {
+                    dropped_between += 1;
+                }
+            } else {
+                skipped = 0;
             }
-            frame += 1;
-        }
-        let p1 = paused_at.expect("2 slow checks must pause interpolation");
-        assert!(!guard.tick(true, p1 + PC_SMOOTH_BACKOFF_FIRST - 1, 0.0, 16.7, false));
-        // Retries at 3s
-        frame = p1 + PC_SMOOTH_BACKOFF_FIRST;
-        assert!(guard.tick(true, frame, 0.0, 16.7, false), "should retry after 3s");
-        frame += 1;
-        // Grace frames + 2 slow checks -> pauses again for 6s (2x backoff)
-        let mut p2 = None;
-        for _ in 0..(PC_SMOOTH_GRACE_FRAMES + PC_SMOOTH_CHECK * 2 + 2) {
-            let on = guard.tick(true, frame, 9.0, 25.0, false);
-            if !on {
-                p2 = Some(frame);
-                break;
+            // Model `sleep_until_precise(next_frame, playing)`.
+            if next_frame > now {
+                now = next_frame;
             }
-            frame += 1;
         }
-        let p2 = p2.expect("second overload must pause again");
-        assert!(!guard.tick(true, p2 + PC_SMOOTH_BACKOFF_FIRST, 0.0, 16.7, false), "backoff doubled to 6s");
-        assert!(guard.tick(true, p2 + PC_SMOOTH_BACKOFF_FIRST * 2, 0.0, 16.7, false), "retries after 6s");
 
-        // 4. Leaving battle (wanted = false) resets backoff back to 3s cleanly.
-        assert!(!guard.tick(false, p2 + PC_SMOOTH_BACKOFF_FIRST * 2 + 1, 0.0, 16.7, false));
-        assert_eq!(guard.backoff, PC_SMOOTH_BACKOFF_FIRST);
+        assert_eq!(dropped_between, 0, "asymmetric 21 ms + 12 ms pairs must drop 0 t = 0.5 frames");
+        assert_eq!(dropped_total, 0, "asymmetric 21 ms + 12 ms pairs must drop 0 total frames");
+        assert_eq!(
+            next_frame.duration_since(start),
+            FRAME_TIME * 120,
+            "next_frame must stay locked to 120 * FRAME_TIME without drifting"
+        );
+
+        // Without interpolation, a single 21 ms frame under FIFO VSync is still treated as behind.
+        let mut plain_next = start;
+        let plain_unshown = step_coupled_60_pacing(
+            start + Duration::from_millis(21),
+            &mut plain_next,
+            true,
+            true,
+            0,
+            false,
+            false,
+        );
+        assert!(plain_unshown, "non-interpolated coupled_60 should still skip when > 1 FRAME_TIME behind");
+    }
+
+    #[test]
+    fn coupled_60_interpolation_recovers_cleanly_from_genuine_multi_frame_lag() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut next_frame = start;
+        let mut skipped = 0u32;
+
+        // 1. A genuine > 2 * FRAME_TIME hitch (45 ms) must still skip presenting
+        //    and re-anchor `next_frame` so subsequent 21 ms + 12 ms pairs drop 0 frames.
+        now += Duration::from_millis(45);
+        let hitched_unshown = step_coupled_60_pacing(now, &mut next_frame, true, true, skipped, true, true);
+        assert!(hitched_unshown, "genuine > 2 * FRAME_TIME lag must still skip under FIFO");
+        assert_eq!(next_frame, now, "next_frame must re-anchor after a genuine FIFO stall");
+        skipped += 1;
+
+        let mut post_hitch_dropped_between = 0u32;
+        for i in 0..40u32 {
+            let showing_between = i % 2 == 0;
+            now += if showing_between {
+                Duration::from_millis(21)
+            } else {
+                Duration::from_millis(12)
+            };
+            let unshown = step_coupled_60_pacing(now, &mut next_frame, true, true, skipped, true, showing_between);
+            if unshown {
+                skipped += 1;
+                if showing_between {
+                    post_hitch_dropped_between += 1;
+                }
+            } else {
+                skipped = 0;
+            }
+            if next_frame > now {
+                now = next_frame;
+            }
+        }
+        assert_eq!(
+            post_hitch_dropped_between, 0,
+            "recovery after a single hitch must not drop subsequent t = 0.5 frames"
+        );
+
+        // 2. Sustained > 2 * FRAME_TIME overload (40 ms/frame) must skip up to MAX_SKIPPED,
+        //    then still present a frame without letting `next_frame` pile up behind `now`.
+        let mut lag_now = start;
+        let mut lag_next = start;
+        let mut lag_skipped = 0u32;
+        for step in 0..=MAX_SKIPPED {
+            lag_now += Duration::from_millis(40);
+            let unshown = step_coupled_60_pacing(lag_now, &mut lag_next, true, true, lag_skipped, true, step % 2 == 0);
+            if step < MAX_SKIPPED {
+                assert!(unshown, "sustained > 2 * FRAME_TIME lag should skip frame {step}");
+                lag_skipped += 1;
+            } else {
+                assert!(!unshown, "must still present a frame once MAX_SKIPPED is reached");
+                lag_skipped = 0;
+            }
+            assert_eq!(lag_next, lag_now, "next_frame must stay re-anchored under sustained FIFO lag");
+        }
     }
 }

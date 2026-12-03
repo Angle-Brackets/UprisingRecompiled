@@ -1,7 +1,9 @@
 //! the console's sound, played on the host's default output device.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
@@ -190,40 +192,105 @@ impl Stretch {
     }
 }
 
+/// Minimum interval between automatic audio stream reopen attempts after a
+/// device disconnect / audio route change (headphone plug/unplug, Bluetooth
+/// switch, Android suspend/resume, or scrcpy audio attach).
+const REOPEN_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
 pub struct Audio {
+    rate: f64,
     queue: Arc<Mutex<Queue>>,
     /// 0 to 1, applied as samples come in.
     volume: std::cell::Cell<f32>,
     stretch: std::cell::RefCell<Stretch>,
-    _stream: cpal::Stream,
+    /// Set by the cpal error callback (e.g. Oboe/AAudio `DeviceNotAvailable`)
+    /// so the next `push()` or lifecycle resume seamlessly rebuilds the stream.
+    needs_reopen: Arc<AtomicBool>,
+    last_reopen_attempt: std::cell::Cell<Option<Instant>>,
+    stream: std::cell::RefCell<Option<cpal::Stream>>,
 }
 
 impl Audio {
     /// opens the default output for sound made at rate samples a second.
     pub fn open(rate: f64) -> Result<Audio, String> {
-        let host = cpal::default_host();
-        let device = host.default_output_device().ok_or("there is no sound output device")?;
-        let supported = device.default_output_config().map_err(|e| e.to_string())?;
-        let format = supported.sample_format();
-        let config: cpal::StreamConfig = supported.into();
         let queue = Arc::new(Mutex::new(Queue {
             samples: VecDeque::new(),
             fraction: 0.0,
-            step: rate / config.sample_rate.0 as f64,
+            step: rate / 48_000.0,
             starved: true,
             last: [0.0; 2],
             underruns: 0,
             refill: RESUME,
         }));
-        let stream = match format {
-            SampleFormat::F32 => stream::<f32>(&device, &config, queue.clone()),
-            SampleFormat::I16 => stream::<i16>(&device, &config, queue.clone()),
-            SampleFormat::U16 => stream::<u16>(&device, &config, queue.clone()),
-            SampleFormat::I32 => stream::<i32>(&device, &config, queue.clone()),
-            other => return Err(format!("the output takes {other} samples, which Zakuro does not make")),
-        }?;
-        stream.play().map_err(|e| e.to_string())?;
-        Ok(Audio { queue, volume: std::cell::Cell::new(1.0), stretch: std::cell::RefCell::new(Stretch::new()), _stream: stream })
+        let needs_reopen = Arc::new(AtomicBool::new(false));
+        let (stream, sample_rate) = open_default_stream(queue.clone(), needs_reopen.clone())?;
+        if let Ok(mut q) = queue.lock() {
+            q.step = rate / sample_rate as f64;
+        }
+        Ok(Audio {
+            rate,
+            queue,
+            volume: std::cell::Cell::new(1.0),
+            stretch: std::cell::RefCell::new(Stretch::new()),
+            needs_reopen,
+            last_reopen_attempt: std::cell::Cell::new(None),
+            stream: std::cell::RefCell::new(Some(stream)),
+        })
+    }
+
+    /// Rebuilds the output stream on the current default audio device if a
+    /// previous stream disconnected (or was torn down during suspend).
+    pub fn reopen_if_needed(&self) {
+        if !self.needs_reopen.load(Ordering::Acquire) {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.last_reopen_attempt.get() {
+            if now.saturating_duration_since(last) < REOPEN_RETRY_INTERVAL {
+                return;
+            }
+        }
+        self.last_reopen_attempt.set(Some(now));
+        self.reopen_now();
+    }
+
+    /// Unconditionally rebuilds the output stream (used on Android `resumed()`
+    /// where Oboe/AAudio may have invalidated the session while backgrounded).
+    pub fn force_reopen(&self) {
+        self.needs_reopen.store(true, Ordering::Release);
+        self.last_reopen_attempt.set(Some(Instant::now()));
+        self.reopen_now();
+    }
+
+    /// Drops the active stream (e.g. while suspended on Android) and marks it
+    /// to be reopened automatically when playback resumes.
+    pub fn suspend(&self) {
+        self.hold();
+        self.clear();
+        self.stream.borrow_mut().take();
+        self.needs_reopen.store(true, Ordering::Release);
+        self.last_reopen_attempt.set(None);
+    }
+
+    fn reopen_now(&self) {
+        // Drop the stale/disconnected stream before opening the replacement so
+        // Oboe/AAudio releases its audio focus and hardware route cleanly.
+        self.stream.borrow_mut().take();
+        match open_default_stream(self.queue.clone(), self.needs_reopen.clone()) {
+            Ok((new_stream, sample_rate)) => {
+                if let Ok(mut q) = self.queue.lock() {
+                    q.step = self.rate / sample_rate as f64;
+                    q.hold();
+                }
+                self.needs_reopen.store(false, Ordering::Release);
+                *self.stream.borrow_mut() = Some(new_stream);
+                log::info!("sound output reopened at {sample_rate} Hz");
+            }
+            Err(err) => {
+                log::warn!("sound output reopen failed: {err}");
+                self.needs_reopen.store(true, Ordering::Release);
+            }
+        }
     }
 
     /// how many times the sound ran dry since the last call.
@@ -254,11 +321,33 @@ impl Audio {
     /// queues what the console played, stretched when the queue runs low
     /// so that it plays on rather than stops.
     pub fn push(&self, samples: &[[i16; 2]]) {
+        self.reopen_if_needed();
         let scale = self.volume.get() / 32768.0;
         let samples: Vec<[f32; 2]> = samples.iter().map(|s| s.map(|v| v as f32 * scale)).collect();
         let Ok(mut queue) = self.queue.lock() else { return };
         enqueue(&mut queue, &mut self.stretch.borrow_mut(), &samples);
     }
+}
+
+fn open_default_stream(
+    queue: Arc<Mutex<Queue>>,
+    needs_reopen: Arc<AtomicBool>,
+) -> Result<(cpal::Stream, u32), String> {
+    let host = cpal::default_host();
+    let device = host.default_output_device().ok_or("there is no sound output device")?;
+    let supported = device.default_output_config().map_err(|e| e.to_string())?;
+    let format = supported.sample_format();
+    let config: cpal::StreamConfig = supported.into();
+    let sample_rate = config.sample_rate.0.max(1);
+    let stream = match format {
+        SampleFormat::F32 => stream::<f32>(&device, &config, queue, needs_reopen),
+        SampleFormat::I16 => stream::<i16>(&device, &config, queue, needs_reopen),
+        SampleFormat::U16 => stream::<u16>(&device, &config, queue, needs_reopen),
+        SampleFormat::I32 => stream::<i32>(&device, &config, queue, needs_reopen),
+        other => return Err(format!("the output takes {other} samples, which Zakuro does not make")),
+    }?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok((stream, sample_rate))
 }
 
 /// adds what the console played to the queue, stretched by how far the
@@ -280,6 +369,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     queue: Arc<Mutex<Queue>>,
+    needs_reopen: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, String> {
     let channels = config.channels as usize;
     device
@@ -300,7 +390,10 @@ fn stream<T: SizedSample + FromSample<f32>>(
                     }
                 }
             },
-            |error| log::warn!("sound output, {error}"),
+            move |error| {
+                log::warn!("sound output disconnected ({error}); scheduling automatic reopen");
+                needs_reopen.store(true, Ordering::Release);
+            },
             None,
         )
         .map_err(|e| e.to_string())

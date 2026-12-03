@@ -101,13 +101,18 @@ impl HidButtons {
     }
 }
 
-/// Live buttons and sticks decoded directly from a DualSense, DualShock 4, or Switch Pro /
-/// 8BitDo Switch-mode HID report (used on Windows where WGI `RawGameController` drops wired
-/// DualSense input and misreads Switch Pro `0x30` full-mode stick reports).
+/// Live buttons and sticks decoded directly from a DualSense, DualShock 4, Switch Pro /
+/// 8BitDo Switch-mode, Joy-Con (single or paired L+R), or Wii Remote HID report.
+/// Used on Windows (where WGI `RawGameController` drops wired DualSense input and misreads
+/// Switch Pro `0x30` full-mode stick reports) and macOS (where `IOHIDManager` / `gilrs`
+/// cannot parse Switch `0x30` Bluetooth reports or combine Joy-Con L+R pairs).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HidGamepadState {
     pub vid: u16,
     pub pid: u16,
+    /// Optional companion PID when two split controllers are merged into one logical pad
+    /// (e.g. Nintendo Switch Joy-Con (R) `0x2007` + Joy-Con (L) `0x2006`).
+    pub companion_pid: Option<u16>,
     pub name: String,
     pub buttons: HidButtons,
     /// Left stick `(x, y)` in `[-1.0, 1.0]` (`+x` right, `+y` up).
@@ -262,6 +267,16 @@ impl GyroKind {
         matches!(self, GyroKind::SwitchPro | GyroKind::JoyConRight | GyroKind::JoyConLeft)
     }
 
+    /// Returns the opposite Joy-Con half when this device is a split Joy-Con.
+    #[inline]
+    pub fn companion_joycon(self) -> Option<GyroKind> {
+        match self {
+            GyroKind::JoyConRight => Some(GyroKind::JoyConLeft),
+            GyroKind::JoyConLeft => Some(GyroKind::JoyConRight),
+            _ => None,
+        }
+    }
+
     /// Selection priority across simultaneously connected controllers:
     /// - External controllers always outrank the built-in Steam Deck IMU so docked
     ///   Steam Deck players automatically aim with their external pad/Joy-Con/Wiimote.
@@ -292,6 +307,25 @@ pub fn identify_device(vid: u16, pid: u16) -> Option<GyroKind> {
     }
 }
 
+/// Configuration for the Cemuhook / DSU UDP gyro client (DS4Windows, BetterJoy,
+/// DualSenseX, SteamDeckGyroDSU, etc.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DsuConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+}
+
+impl Default for DsuConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            host: "127.0.0.1".to_owned(),
+            port: 26760,
+        }
+    }
+}
+
 /// Integrated gyro turns (`+yaw_right` turns right, `+pitch_up` aims up) accumulated since last drain.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GyroDelta {
@@ -308,10 +342,11 @@ struct SharedState {
     yaw_turns: f32,
     pitch_turns: f32,
     recalibrate: bool,
+    dsu_config: DsuConfig,
 }
 
 /// Manages background HID gyro (and on Windows, native HID gamepad) polling for supported PC controllers,
-/// or Android's built-in gyroscope sensor via [`crate::android_bridge`].
+/// Cemuhook / DSU UDP gyro servers (DS4Windows, BetterJoy, etc.), or Android's built-in gyroscope sensor.
 pub struct GyroReader {
     #[cfg_attr(target_os = "android", allow(dead_code))]
     shared: Arc<Mutex<SharedState>>,
@@ -353,6 +388,13 @@ impl GyroReader {
         self.gyro_enabled.store(enabled, Ordering::Relaxed);
         #[cfg(target_os = "android")]
         crate::android_bridge::set_gyro_enabled(enabled);
+    }
+
+    /// Updates Cemuhook / DSU UDP server settings (DS4Windows, BetterJoy, etc.) live.
+    pub fn set_dsu_config(&self, config: DsuConfig) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.dsu_config = config;
+        }
     }
 
     /// Name of the active gyro-capable controller/sensor, if streaming.
@@ -522,50 +564,163 @@ pub fn parse_gamepad_report(
             _ => None,
         },
         GyroKind::SwitchPro | GyroKind::JoyConRight | GyroKind::JoyConLeft => {
-            if id != 0x30 || buf.len() < 12 {
-                return None;
-            }
-            let b3 = if kind == GyroKind::JoyConLeft { 0 } else { buf[3] };
-            let b4 = buf[4];
-            let b5 = if kind == GyroKind::JoyConRight { 0 } else { buf[5] };
-            let mut buttons = HidButtons::default();
-            // Right byte (buf[3]): Y, X, B, A, SR, SL, R, ZR
-            buttons.set(Button::West, (b3 & 0x01) != 0); // Y
-            buttons.set(Button::North, (b3 & 0x02) != 0); // X
-            buttons.set(Button::South, (b3 & 0x04) != 0); // B
-            buttons.set(Button::East, (b3 & 0x08) != 0); // A
-            buttons.set(Button::RightTrigger, (b3 & 0x40) != 0); // R
-            buttons.set(Button::RightTrigger2, (b3 & 0x80) != 0); // ZR
-            // Shared byte (buf[4]): Minus, Plus, R3, L3, Home, Capture
-            buttons.set(Button::Select, (b4 & 0x01) != 0); // Minus
-            buttons.set(Button::Start, (b4 & 0x02) != 0); // Plus
-            buttons.set(Button::RightThumb, (b4 & 0x04) != 0); // R3
-            buttons.set(Button::LeftThumb, (b4 & 0x08) != 0); // L3
-            buttons.set(Button::Mode, (b4 & 0x10) != 0); // Home
-            // Left byte (buf[5]): Down, Up, Right, Left, SR, SL, L, ZL
-            buttons.set(Button::DPadDown, (b5 & 0x01) != 0);
-            buttons.set(Button::DPadUp, (b5 & 0x02) != 0);
-            buttons.set(Button::DPadRight, (b5 & 0x04) != 0);
-            buttons.set(Button::DPadLeft, (b5 & 0x08) != 0);
-            buttons.set(Button::LeftTrigger, (b5 & 0x40) != 0); // L
-            buttons.set(Button::LeftTrigger2, (b5 & 0x80) != 0); // ZL
+            if matches!(id, 0x30 | 0x21) && buf.len() >= 12 {
+                let b3 = if kind == GyroKind::JoyConLeft { 0 } else { buf[3] };
+                let b4 = buf[4];
+                let b5 = if kind == GyroKind::JoyConRight { 0 } else { buf[5] };
+                let mut buttons = HidButtons::default();
+                // Right byte (buf[3]): Y, X, B, A, SR, SL, R, ZR
+                buttons.set(Button::West, (b3 & 0x01) != 0); // Y
+                buttons.set(Button::North, (b3 & 0x02) != 0); // X
+                buttons.set(Button::South, (b3 & 0x04) != 0); // B
+                buttons.set(Button::East, (b3 & 0x08) != 0); // A
+                buttons.set(Button::RightTrigger, (b3 & 0x40) != 0); // R
+                buttons.set(Button::RightTrigger2, (b3 & 0x80) != 0); // ZR
+                // Shared byte (buf[4]): Minus, Plus, R3, L3, Home, Capture
+                buttons.set(Button::Select, (b4 & 0x01) != 0); // Minus
+                buttons.set(Button::Start, (b4 & 0x02) != 0); // Plus
+                buttons.set(Button::RightThumb, (b4 & 0x04) != 0); // R3
+                buttons.set(Button::LeftThumb, (b4 & 0x08) != 0); // L3
+                buttons.set(Button::Mode, (b4 & 0x10) != 0); // Home
+                // Left byte (buf[5]): Down, Up, Right, Left, SR, SL, L, ZL
+                buttons.set(Button::DPadDown, (b5 & 0x01) != 0);
+                buttons.set(Button::DPadUp, (b5 & 0x02) != 0);
+                buttons.set(Button::DPadRight, (b5 & 0x04) != 0);
+                buttons.set(Button::DPadLeft, (b5 & 0x08) != 0);
+                buttons.set(Button::LeftTrigger, (b5 & 0x40) != 0); // L
+                buttons.set(Button::LeftTrigger2, (b5 & 0x80) != 0); // ZL
 
-            // Packed 12-bit unsigned sticks: +X = right, +Y = up natively in Nintendo 0x30 reports.
-            let lx = (buf[6] as u16) | (((buf[7] & 0x0F) as u16) << 8);
-            let ly = ((buf[7] >> 4) as u16) | ((buf[8] as u16) << 4);
-            let rx = (buf[9] as u16) | (((buf[10] & 0x0F) as u16) << 8);
-            let ry = ((buf[10] >> 4) as u16) | ((buf[11] as u16) << 4);
-            let (mut left, mut right) = switch_calib.normalize(lx, ly, rx, ry);
-            if kind == GyroKind::JoyConRight {
-                left = (0.0, 0.0);
-            } else if kind == GyroKind::JoyConLeft {
-                right = (0.0, 0.0);
+                // Packed 12-bit unsigned sticks: +X = right, +Y = up natively in Nintendo 0x30 reports.
+                let lx = (buf[6] as u16) | (((buf[7] & 0x0F) as u16) << 8);
+                let ly = ((buf[7] >> 4) as u16) | ((buf[8] as u16) << 4);
+                let rx = (buf[9] as u16) | (((buf[10] & 0x0F) as u16) << 8);
+                let ry = ((buf[10] >> 4) as u16) | ((buf[11] as u16) << 4);
+                let (mut left, mut right) = switch_calib.normalize(lx, ly, rx, ry);
+                if kind == GyroKind::JoyConRight {
+                    left = (0.0, 0.0);
+                } else if kind == GyroKind::JoyConLeft {
+                    right = (0.0, 0.0);
+                }
+                Some((buttons, left, right))
+            } else if id == 0x3F && buf.len() >= 12 {
+                parse_switch_simple_hid_report(kind, buf)
+            } else {
+                None
             }
-            Some((buttons, left, right))
         }
         GyroKind::Wiimote => parse_wiimote_gamepad_report(buf),
         GyroKind::SteamDeck => None,
     }
+}
+
+/// Decodes Nintendo Switch Simple HID (`0x3F`, 12 B) fallback reports so Bluetooth Pro Controllers
+/// and Joy-Cons remain playable even before full mode (`0x30`) activates or if the OS rejects
+/// Bluetooth HID output reports (`IOHIDDeviceSetReport` on macOS).
+fn parse_switch_simple_hid_report(
+    kind: GyroKind,
+    buf: &[u8],
+) -> Option<(HidButtons, (f32, f32), (f32, f32))> {
+    if buf.len() < 12 || buf[0] != 0x3F {
+        return None;
+    }
+    let b1 = buf[1];
+    let b2 = buf[2];
+    let hat = buf[3] & 0x0F;
+    let mut buttons = HidButtons::default();
+    let norm_u16_x = |lo: u8, hi: u8| -> f32 {
+        let raw = u16::from_le_bytes([lo, hi]) as f32;
+        ((raw - 32767.5) / 32767.5).clamp(-1.0, 1.0)
+    };
+    let norm_u16_y_up = |lo: u8, hi: u8| -> f32 {
+        // Simple HID (`0x3F`) sticks use standard HID orientation: 0 = UP, 65535 = DOWN.
+        let raw = u16::from_le_bytes([lo, hi]) as f32;
+        -((raw - 32767.5) / 32767.5).clamp(-1.0, 1.0)
+    };
+    let hat_to_stick = |dir: u8| -> (f32, f32) {
+        const D: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        match dir {
+            0 => (0.0, 1.0),
+            1 => (D, D),
+            2 => (1.0, 0.0),
+            3 => (D, -D),
+            4 => (0.0, -1.0),
+            5 => (-D, -D),
+            6 => (-1.0, 0.0),
+            7 => (-D, D),
+            _ => (0.0, 0.0),
+        }
+    };
+
+    match kind {
+        GyroKind::SwitchPro => {
+            buttons.set(Button::South, (b1 & 0x01) != 0); // B
+            buttons.set(Button::East, (b1 & 0x02) != 0); // A
+            buttons.set(Button::West, (b1 & 0x04) != 0); // Y
+            buttons.set(Button::North, (b1 & 0x08) != 0); // X
+            buttons.set(Button::LeftTrigger, (b1 & 0x10) != 0); // L
+            buttons.set(Button::RightTrigger, (b1 & 0x20) != 0); // R
+            buttons.set(Button::LeftTrigger2, (b1 & 0x40) != 0); // ZL
+            buttons.set(Button::RightTrigger2, (b1 & 0x80) != 0); // ZR
+            buttons.set(Button::Select, (b2 & 0x01) != 0); // Minus
+            buttons.set(Button::Start, (b2 & 0x02) != 0); // Plus
+            buttons.set(Button::LeftThumb, (b2 & 0x04) != 0); // L3
+            buttons.set(Button::RightThumb, (b2 & 0x08) != 0); // R3
+            buttons.set(Button::Mode, (b2 & 0x10) != 0); // Home
+            apply_sony_hat(&mut buttons, hat);
+            let left = (norm_u16_x(buf[4], buf[5]), norm_u16_y_up(buf[6], buf[7]));
+            let right = (norm_u16_x(buf[8], buf[9]), norm_u16_y_up(buf[10], buf[11]));
+            Some((buttons, left, right))
+        }
+        GyroKind::JoyConLeft => {
+            // Simple HID reports Joy-Con (L) sideways; un-rotate to upright orientation.
+            buttons.set(Button::DPadLeft, (b1 & 0x01) != 0);
+            buttons.set(Button::DPadDown, (b1 & 0x02) != 0);
+            buttons.set(Button::DPadUp, (b1 & 0x04) != 0);
+            buttons.set(Button::DPadRight, (b1 & 0x08) != 0);
+            buttons.set(Button::Select, (b2 & 0x01) != 0); // Minus
+            buttons.set(Button::LeftThumb, (b2 & 0x04) != 0); // L3
+            buttons.set(Button::LeftTrigger, (b2 & 0x40) != 0); // L
+            buttons.set(Button::LeftTrigger2, (b2 & 0x80) != 0); // ZL
+            let upright_hat = if hat < 8 { (hat + 6) & 7 } else { 8 };
+            Some((buttons, hat_to_stick(upright_hat), (0.0, 0.0)))
+        }
+        GyroKind::JoyConRight => {
+            // Simple HID reports Joy-Con (R) sideways; un-rotate to upright orientation.
+            buttons.set(Button::East, (b1 & 0x01) != 0); // A
+            buttons.set(Button::North, (b1 & 0x02) != 0); // X
+            buttons.set(Button::South, (b1 & 0x04) != 0); // B
+            buttons.set(Button::West, (b1 & 0x08) != 0); // Y
+            buttons.set(Button::Start, (b2 & 0x02) != 0); // Plus
+            buttons.set(Button::RightThumb, (b2 & 0x08) != 0); // R3
+            buttons.set(Button::Mode, (b2 & 0x10) != 0); // Home
+            buttons.set(Button::RightTrigger, (b2 & 0x40) != 0); // R
+            buttons.set(Button::RightTrigger2, (b2 & 0x80) != 0); // ZR
+            let upright_hat = if hat < 8 { (hat + 2) & 7 } else { 8 };
+            Some((buttons, (0.0, 0.0), hat_to_stick(upright_hat)))
+        }
+        _ => None,
+    }
+}
+
+/// Merges decoded buttons and thumbsticks from a paired Joy-Con (L) and Joy-Con (R) into one
+/// unified controller state.
+pub fn merge_joycon_pair(
+    primary_kind: GyroKind,
+    primary: Option<(HidButtons, (f32, f32), (f32, f32))>,
+    companion: Option<(HidButtons, (f32, f32), (f32, f32))>,
+) -> Option<(HidButtons, (f32, f32), (f32, f32))> {
+    if primary.is_none() && companion.is_none() {
+        return None;
+    }
+    let (p_btns, p_left, p_right) = primary.unwrap_or_default();
+    let (c_btns, c_left, c_right) = companion.unwrap_or_default();
+    let buttons = HidButtons(p_btns.0 | c_btns.0);
+    let (left, right) = match primary_kind {
+        GyroKind::JoyConRight => (c_left, p_right),
+        GyroKind::JoyConLeft => (p_left, c_right),
+        _ => (p_left, p_right),
+    };
+    Some((buttons, left, right))
 }
 
 /// Decodes raw HID Wii Remote core buttons + Nunchuk passthrough (`0x30`..`0x37`).
@@ -754,7 +909,7 @@ pub fn hid_interface_priority(kind: GyroKind, usage_page: u16, usage: u16, inter
         // Fallback for OS backends where interface_number is unavailable (-1): require vendor page.
         return matches!(usage_page, 0xFFFF | 0xFF00).then_some(2);
     }
-    if usage_page == 0x01 && matches!(usage, 0x04 | 0x05) {
+    if usage_page == 0x01 && matches!(usage, 0x04 | 0x05 | 0x08) {
         Some(3)
     } else if usage_page == 0 {
         // Linux hidraw devices without parsed usage page.
@@ -763,6 +918,97 @@ pub fn hid_interface_priority(kind: GyroKind, usage_page: u16, usage: u16, inter
         // Reject audio/vendor/consumer collections on Windows/macOS when gamepad collection exists.
         None
     }
+}
+
+/// Standard IEEE 802.3 CRC32 (used by the Cemuhook DSU UDP protocol).
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Builds a 28-byte Cemuhook DSU `0x100002` Pad Data subscription request (`DSUC`, v1001).
+/// Pass `slot = None` to subscribe to all connected controller slots (DS4Windows / BetterJoy standard),
+/// or `Some(slot)` to subscribe to a specific `0..=3` slot.
+pub fn build_dsu_data_request(client_id: u32, slot: Option<u8>) -> [u8; 28] {
+    let mut pkt = [0u8; 28];
+    pkt[0..4].copy_from_slice(b"DSUC");
+    pkt[4..6].copy_from_slice(&1001u16.to_le_bytes());
+    pkt[6..8].copy_from_slice(&12u16.to_le_bytes()); // payload len from offset 16 (4B type + 8B body)
+    pkt[12..16].copy_from_slice(&client_id.to_le_bytes());
+    pkt[16..20].copy_from_slice(&0x0010_0002u32.to_le_bytes());
+    if let Some(s) = slot {
+        pkt[20] = 0x01; // register by slot ID
+        pkt[21] = s;
+    } else {
+        pkt[20] = 0x00; // register all connected controllers
+    }
+    let crc = crc32_ieee(&pkt);
+    pkt[8..12].copy_from_slice(&crc.to_le_bytes());
+    pkt
+}
+
+/// Decoded gyro sample from a Cemuhook DSU `0x100002` Pad Data response packet (`DSUS`, v1001).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DsuGyroSample {
+    pub slot: u8,
+    pub timestamp_us: u64,
+    /// Horizontal rotation rate (`+` = turning right) in deg/s.
+    pub yaw_right_dps: f32,
+    /// Vertical rotation rate (`+` = pitching nose up) in deg/s.
+    pub pitch_up_dps: f32,
+}
+
+/// Parses a Cemuhook DSU `0x100002` server Pad Data response (`>= 100` bytes) into `(yaw_right_dps, pitch_up_dps)`.
+pub fn parse_dsu_pad_data(pkt: &[u8]) -> Option<DsuGyroSample> {
+    if pkt.len() < 100 || &pkt[0..4] != b"DSUS" {
+        return None;
+    }
+    let version = u16::from_le_bytes([pkt[4], pkt[5]]);
+    if version != 1001 {
+        return None;
+    }
+    let declared_len = u16::from_le_bytes([pkt[6], pkt[7]]) as usize;
+    let total_len = 16usize.checked_add(declared_len)?;
+    if total_len < 100 || total_len > pkt.len() {
+        return None;
+    }
+    let wire_crc = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+    let mut check = pkt[..total_len].to_vec();
+    check[8..12].fill(0);
+    if crc32_ieee(&check) != wire_crc {
+        return None;
+    }
+    let msg_type = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
+    if msg_type != 0x0010_0002 {
+        return None;
+    }
+    let slot = pkt[20];
+    let state = pkt[21]; // 2 = Connected
+    let active = pkt[31];
+    if state != 2 || active == 0 {
+        return None;
+    }
+    let timestamp_us = u64::from_le_bytes(pkt[68..76].try_into().ok()?);
+    let pitch = f32::from_le_bytes(pkt[88..92].try_into().ok()?);
+    let yaw = f32::from_le_bytes(pkt[92..96].try_into().ok()?);
+    let roll = f32::from_le_bytes(pkt[96..100].try_into().ok()?);
+    if !(pitch.is_finite() && yaw.is_finite() && roll.is_finite()) {
+        return None;
+    }
+    // Cemuhook / DS4Windows convention: +pitch = nose up, +yaw = turning right, +roll = rolling right (CW).
+    Some(DsuGyroSample {
+        slot,
+        timestamp_us,
+        yaw_right_dps: yaw + ROLL_BLEND * roll,
+        pitch_up_dps: pitch,
+    })
 }
 
 /// Parses raw `(yaw_right_dps, pitch_up_dps)` in degrees/second from a controller HID report.
@@ -929,15 +1175,30 @@ mod desktop_hid {
 
     const SWITCH_PRO_NEUTRAL_RUMBLE: [u8; 8] = [0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40];
 
-fn send_switch_pro_subcmd(dev: &hidapi::HidDevice, counter: &mut u8, subcmd: u8, arg: u8) {
-    let mut pkt = [0u8; 49];
+fn send_switch_pro_subcmd(
+    dev: &hidapi::HidDevice,
+    is_bluetooth: bool,
+    counter: &mut u8,
+    subcmd: u8,
+    arg: u8,
+) -> bool {
+    // Match SDL_hidapi_switch.c: Bluetooth expects 49-byte output reports (`0x01`),
+    // while USB expects 64-byte output reports.
+    let len = if is_bluetooth { 49 } else { 64 };
+    let mut pkt = [0u8; 64];
     pkt[0] = 0x01;
     pkt[1] = *counter & 0x0F;
     *counter = counter.wrapping_add(1);
     pkt[2..10].copy_from_slice(&SWITCH_PRO_NEUTRAL_RUMBLE);
     pkt[10] = subcmd;
     pkt[11] = arg;
-    let _ = dev.write(&pkt);
+    match dev.write(&pkt[..len]) {
+        Ok(_) => true,
+        Err(err) => {
+            log::debug!("gyro: Switch subcmd 0x{subcmd:02X} (arg 0x{arg:02X}, bt={is_bluetooth}) failed: {err}");
+            false
+        }
+    }
 }
 
 fn send_switch_pro_usb_cmd(dev: &hidapi::HidDevice, cmd: u8) {
@@ -1290,18 +1551,17 @@ fn init_device(
 ) {
     match kind {
         GyroKind::SwitchPro | GyroKind::JoyConRight | GyroKind::JoyConLeft => {
-            // Check if 0x30 full reports + live IMU are already streaming (e.g. Linux `hid_nintendo`);
-            // if so, avoid redundant subcommands that could disturb the OS driver.
+            // Check if 0x30 full reports + live IMU are already streaming (e.g. Linux `hid_nintendo`
+            // or macOS Bluetooth after GameController init); if so, avoid redundant subcommands
+            // that could disturb the OS driver or stall macOS Bluetooth `IOHIDDeviceSetReport`.
             let mut probe = [0u8; 64];
             match dev.read_timeout(&mut probe, 30) {
                 Ok(n) if n >= 49 && probe[0] == 0x30 => {
-                    if parse_report_dps(kind, &probe[..n], is_bluetooth).is_some() {
+                    if !gyro_enabled || parse_report_dps(kind, &probe[..n], is_bluetooth).is_some() {
                         return;
                     }
                     // Already in 0x30 full mode; only enable IMU when gyro is desired.
-                    if gyro_enabled {
-                        send_switch_pro_subcmd(dev, subcmd_counter, 0x40, 0x01);
-                    }
+                    let _ = send_switch_pro_subcmd(dev, is_bluetooth, subcmd_counter, 0x40, 0x01);
                     return;
                 }
                 _ => {}
@@ -1312,10 +1572,11 @@ fn init_device(
                 send_switch_pro_usb_cmd(dev, 0x04); // Force USB HID-only reporting
                 thread::sleep(Duration::from_millis(20));
             }
-            // Switch to full 60 Hz report mode (0x03, 0x30) and enable IMU (0x40, 0x01).
-            send_switch_pro_subcmd(dev, subcmd_counter, 0x03, 0x30);
-            thread::sleep(Duration::from_millis(20));
-            send_switch_pro_subcmd(dev, subcmd_counter, 0x40, 0x01);
+            // Switch to full 60 Hz report mode (0x03, 0x30) and enable IMU (0x40, 0x01) if requested.
+            if send_switch_pro_subcmd(dev, is_bluetooth, subcmd_counter, 0x03, 0x30) && gyro_enabled {
+                thread::sleep(Duration::from_millis(20));
+                let _ = send_switch_pro_subcmd(dev, is_bluetooth, subcmd_counter, 0x40, 0x01);
+            }
         }
         GyroKind::Wiimote => {
             init_wiimote(dev);
@@ -1341,6 +1602,252 @@ fn init_device(
     }
 }
 
+/// Attempts to subscribe to a Cemuhook / DSU UDP server (DS4Windows, BetterJoy, DualSenseX,
+/// SteamDeckGyroDSU) and stream gyro motion while no native HID gyro controller is connected.
+/// Returns `true` if a DSU session ran (so the caller can rescan immediately), or `false` if no
+/// DSU server answered the initial probe.
+fn try_poll_dsu_session(
+    shared: &Arc<Mutex<SharedState>>,
+    stop: &Arc<AtomicBool>,
+    gyro_enabled: &Arc<AtomicBool>,
+    api: Option<&mut hidapi::HidApi>,
+) -> bool {
+    if !gyro_enabled.load(Ordering::Relaxed) {
+        return false;
+    }
+    let cfg = match shared.lock() {
+        Ok(s) => s.dsu_config.clone(),
+        Err(_) => return false,
+    };
+    let host = cfg.host.trim();
+    if !cfg.enabled || host.is_empty() || cfg.port == 0 {
+        return false;
+    }
+    let bind_addr = if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let Ok(sock) = std::net::UdpSocket::bind(bind_addr) else {
+        return false;
+    };
+    let target = format!("{host}:{}", cfg.port);
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(40)));
+    let client_id = 0x5A4B_5230u32; // "ZKR0"
+    let req = build_dsu_data_request(client_id, None);
+    if sock.send_to(&req, &target).is_err() {
+        return false;
+    }
+
+    // Brief probe (~120 ms) so idle systems without DS4Windows running pay near-zero overhead.
+    let mut pkt = [0u8; 256];
+    let mut first_sample = None;
+    for _ in 0..3 {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        match sock.recv_from(&mut pkt) {
+            Ok((n, _)) => {
+                if let Some(sample) = parse_dsu_pad_data(&pkt[..n]) {
+                    first_sample = Some(sample);
+                    break;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let Some(first) = first_sample else {
+        return false;
+    };
+
+    let active_slot = first.slot;
+    let label = format!("DSU UDP ({target} · Slot {})", active_slot + 1);
+    log::info!("gyro: connected {label}");
+    if let Ok(mut s) = shared.lock() {
+        s.device_name = Some(label.clone());
+        s.recalibrate = false;
+    }
+
+    let mut filter = BiasFilter::new();
+    let mut last_ts_us = Some(first.timestamp_us);
+    let mut last_pkt_at = Instant::now();
+    let mut last_keepalive = Instant::now();
+    let mut last_rescan = Instant::now();
+    let mut api = api;
+
+    while !stop.load(Ordering::Relaxed) && gyro_enabled.load(Ordering::Relaxed) {
+        if let Ok(mut s) = shared.lock() {
+            if s.dsu_config != cfg {
+                break;
+            }
+            if s.recalibrate {
+                s.recalibrate = false;
+                filter.reset();
+            }
+        }
+        if last_keepalive.elapsed() >= Duration::from_secs(1) {
+            last_keepalive = Instant::now();
+            let _ = sock.send_to(&req, &target);
+        }
+        if last_rescan.elapsed() >= Duration::from_secs(2) {
+            last_rescan = Instant::now();
+            // Yield back to native HID if a supported direct HID controller was plugged in.
+            if let Some(hid_api) = api.as_deref_mut() {
+                let _ = hid_api.refresh_devices();
+                let found_hid = hid_api.device_list().any(|info| {
+                    identify_device(info.vendor_id(), info.product_id()).is_some_and(|k| {
+                        k != GyroKind::SteamDeck
+                            && hid_interface_priority(k, info.usage_page(), info.usage(), info.interface_number())
+                                .is_some()
+                    })
+                });
+                if found_hid {
+                    log::info!("gyro: native HID controller detected; yielding DSU UDP session");
+                    break;
+                }
+            }
+        }
+        if last_pkt_at.elapsed() >= Duration::from_millis(2500) {
+            log::info!("gyro: {label} timed out");
+            break;
+        }
+
+        match sock.recv_from(&mut pkt) {
+            Ok((first_n, _)) => {
+                let mut batch_dyaw = 0.0f32;
+                let mut batch_dpitch = 0.0f32;
+                let mut process = |bytes: &[u8]| {
+                    let Some(sample) = parse_dsu_pad_data(bytes) else {
+                        return;
+                    };
+                    if sample.slot != active_slot {
+                        return;
+                    }
+                    let now = Instant::now();
+                    let dt = if let Some(prev_us) = last_ts_us {
+                        let diff = sample.timestamp_us.saturating_sub(prev_us);
+                        if diff > 0 && diff <= 50_000 {
+                            (diff as f32 * 1e-6).clamp(0.0005, 0.05)
+                        } else {
+                            now.saturating_duration_since(last_pkt_at).as_secs_f32().clamp(0.0005, 0.05)
+                        }
+                    } else {
+                        1.0 / 250.0
+                    };
+                    last_ts_us = Some(sample.timestamp_us);
+                    last_pkt_at = now;
+                    let (yaw_tps, pitch_tps) =
+                        filter.filter_turns_per_sec(sample.yaw_right_dps, sample.pitch_up_dps, dt);
+                    batch_dyaw = (batch_dyaw + yaw_tps * dt).clamp(-1.0, 1.0);
+                    batch_dpitch = (batch_dpitch + pitch_tps * dt).clamp(-1.0, 1.0);
+                };
+                process(&pkt[..first_n]);
+                let _ = sock.set_nonblocking(true);
+                for _ in 0..63 {
+                    match sock.recv_from(&mut pkt) {
+                        Ok((n, _)) => process(&pkt[..n]),
+                        Err(_) => break,
+                    }
+                }
+                let _ = sock.set_nonblocking(false);
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(40)));
+                if batch_dyaw != 0.0 || batch_dpitch != 0.0 {
+                    if let Ok(mut s) = shared.lock() {
+                        s.yaw_turns = (s.yaw_turns + batch_dyaw).clamp(-1.0, 1.0);
+                        s.pitch_turns = (s.pitch_turns + batch_dpitch).clamp(-1.0, 1.0);
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    if let Ok(mut s) = shared.lock() {
+        s.device_name = None;
+    }
+    true
+}
+
+struct CompanionJoyCon {
+    dev: hidapi::HidDevice,
+    kind: GyroKind,
+    pid: u16,
+    is_bluetooth: bool,
+    calib: SwitchStickCalib,
+    subcmd_counter: u8,
+    simple_hid_reads: u32,
+    simple_hid_retries: u32,
+    in_simple_hid: bool,
+    last_pkt_at: Instant,
+    latest_pad: Option<(HidButtons, (f32, f32), (f32, f32))>,
+}
+
+fn open_companion_joycon(
+    api: &hidapi::HidApi,
+    target_kind: GyroKind,
+    dead_paths: &[(std::ffi::CString, Instant)],
+    buf: &mut [u8; 128],
+) -> Option<CompanionJoyCon> {
+    let mut matches: Vec<(u8, u16, bool, std::ffi::CString, String)> = api
+        .device_list()
+        .filter_map(|info| {
+            let vid = info.vendor_id();
+            let pid = info.product_id();
+            let k = identify_device(vid, pid)?;
+            if k != target_kind {
+                return None;
+            }
+            let prio = hid_interface_priority(k, info.usage_page(), info.usage(), info.interface_number())?;
+            let path = info.path().to_owned();
+            if dead_paths.iter().any(|(dp, _)| *dp == path) {
+                return None;
+            }
+            let is_bt = matches!(info.bus_type(), hidapi::BusType::Bluetooth);
+            let name = info
+                .product_string()
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| k.display_name().to_owned());
+            Some((prio, pid, is_bt, path, name))
+        })
+        .collect();
+    matches.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, pid, is_bt, path, name) in matches {
+        if let Ok(dev) = api.open_path(&path) {
+            log::info!(
+                "gyro: paired companion {name} ({:?}, {:04X}:{:04X}, {})",
+                target_kind,
+                NINTENDO_VID,
+                pid,
+                if is_bt { "BT" } else { "USB" }
+            );
+            let mut subcmd_counter = 0u8;
+            // Companion half provides buttons & stick only; primary (Joy-Con R) drives gyro.
+            init_device(target_kind, &dev, is_bt, false, &mut subcmd_counter);
+            for _ in 0..32 {
+                match dev.read_timeout(buf, 0) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            return Some(CompanionJoyCon {
+                dev,
+                kind: target_kind,
+                pid,
+                is_bluetooth: is_bt,
+                calib: SwitchStickCalib::default(),
+                subcmd_counter,
+                simple_hid_reads: 0,
+                simple_hid_retries: 0,
+                in_simple_hid: false,
+                last_pkt_at: Instant::now(),
+                latest_pad: None,
+            });
+        }
+    }
+    None
+}
+
 pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, gyro_enabled: Arc<AtomicBool>) {
     let mut api = match hidapi::HidApi::new() {
         Ok(api) => Some(api),
@@ -1350,8 +1857,13 @@ pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, 
         }
     };
 
+    // Cooldown list for silent/stale Bluetooth HID nodes (e.g. macOS "twin" IORegistry echoes
+    // after reconnect) so we rotate past a dead node to the live streaming one instead of looping.
+    let mut dead_paths: Vec<(std::ffi::CString, Instant)> = Vec::new();
     let mut buf = [0u8; 128];
     while !stop.load(Ordering::Relaxed) {
+        dead_paths.retain(|(_, ts)| ts.elapsed() < Duration::from_secs(15));
+
         let mut candidates = Vec::new();
         if let Some(api) = api.as_mut() {
             let _ = api.refresh_devices();
@@ -1370,10 +1882,12 @@ pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, 
                         .filter(|s| !s.trim().is_empty())
                         .map(ToOwned::to_owned)
                         .unwrap_or_else(|| kind.display_name().to_owned());
-                    Some(((kind.device_rank(), prio), kind, vid, pid, is_bluetooth, path, name))
+                    let is_dead = dead_paths.iter().any(|(dp, _)| *dp == path);
+                    // Prefer fresh paths ahead of recently-silent ghost paths.
+                    Some((!is_dead, kind.device_rank(), prio, kind, vid, pid, is_bluetooth, path, name))
                 })
                 .collect();
-            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            candidates.sort_by(|a, b| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)));
         }
 
         // On Linux/SteamOS, if `hid-wiimote` exposed evdev IR/MotionPlus nodes and no higher-ranked
@@ -1381,7 +1895,7 @@ pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, 
         // so we never fight the kernel `hid-wiimote` driver over raw hidraw.
         #[cfg(target_os = "linux")]
         {
-            let best_hid_rank = candidates.first().map_or(0, |c| c.0 .0);
+            let best_hid_rank = candidates.first().map_or(0, |c| c.1);
             if best_hid_rank <= GyroKind::Wiimote.device_rank() {
                 if let Some(evdev_paths) = linux_wiimote_evdev::find_devices() {
                     linux_wiimote_evdev::run_loop(evdev_paths, &shared, &stop, &gyro_enabled);
@@ -1394,10 +1908,10 @@ pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, 
         // secondary interface can never block an accessible controller/IMU interface.
         let mut opened = None;
         if let Some(api) = api.as_ref() {
-            for (_, kind, vid, pid, is_bluetooth, path, name) in candidates {
+            for (_, _, _, kind, vid, pid, is_bluetooth, path, name) in candidates {
                 match api.open_path(&path) {
                     Ok(dev) => {
-                        opened = Some((dev, kind, vid, pid, is_bluetooth, name));
+                        opened = Some((dev, kind, vid, pid, is_bluetooth, path, name));
                         break;
                     }
                     Err(err) => {
@@ -1407,7 +1921,10 @@ pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, 
             }
         }
 
-        let Some((dev, kind, vid, pid, is_bluetooth, name)) = opened else {
+        let Some((dev, kind, vid, pid, is_bluetooth, opened_path, name)) = opened else {
+            if try_poll_dsu_session(&shared, &stop, &gyro_enabled, api.as_mut()) {
+                continue;
+            }
             if let Ok(mut s) = shared.lock() {
                 s.device_name = None;
                 s.gamepad = None;
@@ -1440,8 +1957,22 @@ pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, 
                 Ok(_) => {}
             }
         }
+
+        // If a Joy-Con is connected, look for its opposite half right away so Bluetooth L+R
+        // Joy-Con pairs act as a single combined dual-stick + gyro controller.
+        let mut companion: Option<CompanionJoyCon> = kind
+            .companion_joycon()
+            .and_then(|comp_kind| api.as_ref().and_then(|a| open_companion_joycon(a, comp_kind, &dead_paths, &mut buf)));
+
+        let display_label = |has_companion: bool, base: &str| -> String {
+            if has_companion && kind.companion_joycon().is_some() {
+                "Nintendo Joy-Con (L+R)".to_owned()
+            } else {
+                base.to_owned()
+            }
+        };
         if let Ok(mut s) = shared.lock() {
-            s.device_name = Some(name.clone());
+            s.device_name = Some(display_label(companion.is_some(), &name));
             s.recalibrate = false;
         }
 
@@ -1451,44 +1982,85 @@ pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, 
         let mut last_wiimote_ir_visible: Option<Instant> = None;
         let mut last_gyro_sample: Option<Instant> = None;
         let mut last_external_scan = Instant::now();
-        let mut empty_reads = 0u32;
+        let mut last_pkt_at = Instant::now();
+        let mut received_any_packet = false;
+        let mut in_simple_hid = false;
         let mut zero_imu_reads = 0u32;
         let mut wake_attempts = 0u32;
         let mut simple_hid_reads = 0u32;
+        let mut simple_hid_retries = 0u32;
         let mut bt_basic_reads = 0u32;
         let mut bt_retry_attempts = 0u32;
+        let mut primary_pad: Option<(HidButtons, (f32, f32), (f32, f32))> = None;
+        let mut primary_pad_cleared = false;
 
         while !stop.load(Ordering::Relaxed) {
-            // While connected to a built-in Steam Deck IMU (always present even when TV-docked),
-            // periodically check whether an external gyro/IR controller (DualSense, Switch Pro,
-            // Joy-Con, or Wii Remote) was connected and yield to it automatically.
-            if kind == GyroKind::SteamDeck && last_external_scan.elapsed() >= Duration::from_secs(2) {
+            // Periodic 2-second scan:
+            // - Steam Deck IMU: yield to any external gyro/IR controller.
+            // - Solo Joy-Con (L): yield if Joy-Con (R) appears so Right Joy-Con owns IMU & pairs L+R.
+            // - Solo Joy-Con (R): hot-attach Joy-Con (L) as companion when it wakes over Bluetooth.
+            if last_external_scan.elapsed() >= Duration::from_secs(2)
+                && (kind == GyroKind::SteamDeck
+                    || kind == GyroKind::JoyConLeft
+                    || (kind == GyroKind::JoyConRight && companion.is_none()))
+            {
                 last_external_scan = Instant::now();
-                let mut found_external = false;
-                #[cfg(target_os = "linux")]
-                if linux_wiimote_evdev::find_devices().is_some() {
-                    found_external = true;
-                }
-                if !found_external {
+                if kind == GyroKind::SteamDeck {
+                    let mut found_external = false;
+                    #[cfg(target_os = "linux")]
+                    if linux_wiimote_evdev::find_devices().is_some() {
+                        found_external = true;
+                    }
+                    if !found_external {
+                        if let Some(api) = api.as_mut() {
+                            let _ = api.refresh_devices();
+                            found_external = api.device_list().any(|info| {
+                                identify_device(info.vendor_id(), info.product_id()).is_some_and(|k| {
+                                    k.device_rank() > GyroKind::SteamDeck.device_rank()
+                                        && hid_interface_priority(
+                                            k,
+                                            info.usage_page(),
+                                            info.usage(),
+                                            info.interface_number(),
+                                        )
+                                        .is_some()
+                                })
+                            });
+                        }
+                    }
+                    if found_external {
+                        log::info!("gyro: external controller detected; yielding built-in Steam Deck IMU");
+                        break;
+                    }
+                } else if kind == GyroKind::JoyConLeft {
                     if let Some(api) = api.as_mut() {
                         let _ = api.refresh_devices();
-                        found_external = api.device_list().any(|info| {
-                            identify_device(info.vendor_id(), info.product_id()).is_some_and(|k| {
-                                k.device_rank() > GyroKind::SteamDeck.device_rank()
-                                    && hid_interface_priority(
-                                        k,
-                                        info.usage_page(),
-                                        info.usage(),
-                                        info.interface_number(),
-                                    )
-                                    .is_some()
-                            })
+                        let found_right = api.device_list().any(|info| {
+                            identify_device(info.vendor_id(), info.product_id()) == Some(GyroKind::JoyConRight)
+                                && hid_interface_priority(
+                                    GyroKind::JoyConRight,
+                                    info.usage_page(),
+                                    info.usage(),
+                                    info.interface_number(),
+                                )
+                                .is_some()
+                                && !dead_paths.iter().any(|(dp, _)| dp.as_c_str() == info.path())
                         });
+                        if found_right {
+                            log::info!("gyro: Joy-Con (R) detected; reconnecting as paired Joy-Con (L+R)");
+                            break;
+                        }
                     }
-                }
-                if found_external {
-                    log::info!("gyro: external controller detected; yielding built-in Steam Deck IMU");
-                    break;
+                } else if kind == GyroKind::JoyConRight && companion.is_none() {
+                    if let Some(api) = api.as_mut() {
+                        let _ = api.refresh_devices();
+                        if let Some(comp) = open_companion_joycon(api, GyroKind::JoyConLeft, &dead_paths, &mut buf) {
+                            companion = Some(comp);
+                            if let Ok(mut s) = shared.lock() {
+                                s.device_name = Some(display_label(true, &name));
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1498,8 +2070,11 @@ pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, 
                 wake_attempts = 0;
                 zero_imu_reads = 0;
                 bt_retry_attempts = 0;
+                simple_hid_retries = 0;
                 if kind == GyroKind::SteamDeck {
                     send_steam_deck_enable_imu(&dev);
+                } else if kind.is_switch_family() {
+                    let _ = send_switch_pro_subcmd(&dev, is_bluetooth, &mut subcmd_counter, 0x40, 0x01);
                 }
             }
             prev_gyro_enabled = want_gyro;
@@ -1512,27 +2087,36 @@ pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, 
                 }
             }
 
-            match dev.read_timeout(&mut buf, 40) {
+            let read_ms = if companion.is_some() { 8 } else { 40 };
+            let mut pad_dirty = false;
+            let mut batch_dyaw = 0.0f32;
+            let mut batch_dpitch = 0.0f32;
+            let mut primary_disconnect: Option<String> = None;
+
+            match dev.read_timeout(&mut buf, read_ms) {
                 Ok(0) => {
-                    empty_reads = empty_reads.saturating_add(1);
-                    if empty_reads == 8 {
-                        // ~320 ms of silence on a 60–1000 Hz stream: release held buttons/sticks
-                        // promptly so a dropped BT controller never latches inputs for seconds.
-                        if let Ok(mut s) = shared.lock() {
-                            s.gamepad = None;
+                    let silent = last_pkt_at.elapsed();
+                    // In event-driven 0x3F Simple HID mode, Nintendo controllers only emit packets
+                    // on input changes; do not clear or force-disconnect on idle silence.
+                    if !in_simple_hid {
+                        if !primary_pad_cleared && silent >= Duration::from_millis(320) {
+                            primary_pad = None;
+                            primary_pad_cleared = true;
+                            pad_dirty = true;
                         }
-                    }
-                    if empty_reads > 75 {
-                        // ~3 seconds of silence; re-enumerate in case device disconnected.
-                        break;
+                        if silent >= Duration::from_secs(3) {
+                            if !received_any_packet {
+                                log::info!("gyro: {name} sent no reports for 3s; marking path cooldown");
+                                dead_paths.push((opened_path.clone(), Instant::now()));
+                            }
+                            break;
+                        }
                     }
                 }
                 Ok(first_n) => {
-                    empty_reads = 0;
-                    let mut latest_pad: Option<(HidButtons, (f32, f32), (f32, f32))> = None;
-                    let mut batch_dyaw = 0.0f32;
-                    let mut batch_dpitch = 0.0f32;
-                    let mut disconnect_err = None;
+                    last_pkt_at = Instant::now();
+                    received_any_packet = true;
+                    primary_pad_cleared = false;
 
                     for pkt_idx in 0..64 {
                         let n = if pkt_idx == 0 {
@@ -1544,13 +2128,23 @@ pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, 
                                 Ok(0) => break,
                                 Ok(n) => n,
                                 Err(err) => {
-                                    disconnect_err = Some(err);
+                                    primary_disconnect = Some(err.to_string());
                                     break;
                                 }
                             }
                         };
                         let now = Instant::now();
                         let pkt = &buf[..n];
+
+                        if kind.is_switch_family() && n > 0 {
+                            if pkt[0] == 0x30 {
+                                in_simple_hid = false;
+                                simple_hid_reads = 0;
+                                simple_hid_retries = 0;
+                            } else if pkt[0] == 0x3F {
+                                in_simple_hid = true;
+                            }
+                        }
 
                         let parsed_pad = parse_gamepad_report(kind, pkt, is_bluetooth, &mut switch_calib);
                         let parsed_gyro = parse_report_dps(kind, pkt, is_bluetooth);
@@ -1564,8 +2158,8 @@ pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, 
                         }
 
                         if let Some(pad_state) = parsed_pad {
-                            simple_hid_reads = 0;
-                            latest_pad = Some(pad_state);
+                            primary_pad = Some(pad_state);
+                            pad_dirty = true;
                         }
                         if parsed_gyro.is_some() || parsed_ir.is_some() {
                             let ir_active = last_wiimote_ir_visible
@@ -1601,7 +2195,7 @@ pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, 
                                 if zero_imu_reads >= threshold {
                                     zero_imu_reads = 0;
                                     wake_attempts += 1;
-                                    send_switch_pro_subcmd(&dev, &mut subcmd_counter, 0x40, 0x01);
+                                    let _ = send_switch_pro_subcmd(&dev, is_bluetooth, &mut subcmd_counter, 0x40, 0x01);
                                 }
                             } else if kind == GyroKind::SteamDeck
                                 && ((n >= 36 && pkt[0] == 0x01 && pkt[2] == 0x09)
@@ -1631,57 +2225,147 @@ pub(super) fn poll_loop(shared: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>, 
                                 bt_retry_attempts += 1;
                                 request_sony_calibration_feature(kind, &dev, true);
                             }
-                        } else if kind.is_switch_family() && n > 0 && pkt[0] == 0x3F {
-                            // Switch Pro / Joy-Con / 8BitDo Switch controller still in Simple HID mode (e.g. Bluetooth);
-                            // re-request 0x30 full report mode + IMU enable so buttons, sticks & gyro stream cleanly.
+                        } else if kind.is_switch_family()
+                            && n > 0
+                            && pkt[0] == 0x3F
+                            && simple_hid_retries < 4
+                        {
+                            // Capped exponential retry to upgrade 0x3F Simple HID into 0x30 full mode
+                            // without spamming synchronous macOS Bluetooth `IOHIDDeviceSetReport`.
                             simple_hid_reads = simple_hid_reads.saturating_add(1);
-                            if simple_hid_reads >= 5 {
+                            let threshold = 5u32.saturating_mul(3u32.saturating_pow(simple_hid_retries));
+                            if simple_hid_reads >= threshold {
                                 simple_hid_reads = 0;
-                                send_switch_pro_subcmd(&dev, &mut subcmd_counter, 0x03, 0x30);
-                                if want_gyro {
-                                    send_switch_pro_subcmd(&dev, &mut subcmd_counter, 0x40, 0x01);
+                                simple_hid_retries += 1;
+                                if send_switch_pro_subcmd(&dev, is_bluetooth, &mut subcmd_counter, 0x03, 0x30)
+                                    && want_gyro
+                                {
+                                    let _ = send_switch_pro_subcmd(&dev, is_bluetooth, &mut subcmd_counter, 0x40, 0x01);
                                 }
                             }
                         }
-                    }
-
-                    if latest_pad.is_some() || batch_dyaw != 0.0 || batch_dpitch != 0.0 {
-                        if let Ok(mut s) = shared.lock() {
-                            if let Some((buttons, left_stick, right_stick)) = latest_pad {
-                                match s.gamepad.as_mut() {
-                                    Some(existing) if existing.vid == vid && existing.pid == pid => {
-                                        existing.buttons = buttons;
-                                        existing.left_stick = left_stick;
-                                        existing.right_stick = right_stick;
-                                    }
-                                    _ => {
-                                        s.gamepad = Some(HidGamepadState {
-                                            vid,
-                                            pid,
-                                            name: name.clone(),
-                                            buttons,
-                                            left_stick,
-                                            right_stick,
-                                        });
-                                    }
-                                }
-                            }
-                            if batch_dyaw != 0.0 || batch_dpitch != 0.0 {
-                                s.yaw_turns = (s.yaw_turns + batch_dyaw).clamp(-1.0, 1.0);
-                                s.pitch_turns = (s.pitch_turns + batch_dpitch).clamp(-1.0, 1.0);
-                            }
-                        }
-                    }
-
-                    if let Some(err) = disconnect_err {
-                        log::info!("gyro: {name} disconnected ({err})");
-                        break;
                     }
                 }
                 Err(err) => {
-                    log::info!("gyro: {name} disconnected ({err})");
-                    break;
+                    primary_disconnect = Some(err.to_string());
                 }
+            }
+
+            // Poll companion Joy-Con (e.g. Joy-Con L paired with Joy-Con R) non-blockingly.
+            let mut drop_companion = false;
+            if let Some(comp) = companion.as_mut() {
+                let mut got_comp_pkt = false;
+                for _ in 0..32 {
+                    match comp.dev.read_timeout(&mut buf, 0) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            got_comp_pkt = true;
+                            comp.last_pkt_at = Instant::now();
+                            let pkt = &buf[..n];
+                            if n > 0 {
+                                if pkt[0] == 0x30 {
+                                    comp.in_simple_hid = false;
+                                    comp.simple_hid_reads = 0;
+                                    comp.simple_hid_retries = 0;
+                                } else if pkt[0] == 0x3F {
+                                    comp.in_simple_hid = true;
+                                    if comp.simple_hid_retries < 4 {
+                                        comp.simple_hid_reads = comp.simple_hid_reads.saturating_add(1);
+                                        let threshold = 5u32.saturating_mul(3u32.saturating_pow(comp.simple_hid_retries));
+                                        if comp.simple_hid_reads >= threshold {
+                                            comp.simple_hid_reads = 0;
+                                            comp.simple_hid_retries += 1;
+                                            let _ = send_switch_pro_subcmd(
+                                                &comp.dev,
+                                                comp.is_bluetooth,
+                                                &mut comp.subcmd_counter,
+                                                0x03,
+                                                0x30,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(parsed) =
+                                parse_gamepad_report(comp.kind, pkt, comp.is_bluetooth, &mut comp.calib)
+                            {
+                                comp.latest_pad = Some(parsed);
+                                pad_dirty = true;
+                            }
+                        }
+                        Err(err) => {
+                            log::info!("gyro: companion {:?} disconnected ({err})", comp.kind);
+                            drop_companion = true;
+                            break;
+                        }
+                    }
+                }
+                if !got_comp_pkt && !comp.in_simple_hid {
+                    if comp.last_pkt_at.elapsed() >= Duration::from_secs(3) {
+                        log::info!("gyro: companion {:?} timed out", comp.kind);
+                        drop_companion = true;
+                    } else if comp.last_pkt_at.elapsed() >= Duration::from_millis(320) && comp.latest_pad.is_some() {
+                        comp.latest_pad = None;
+                        pad_dirty = true;
+                    }
+                }
+            }
+            if drop_companion {
+                companion = None;
+                pad_dirty = true;
+                if let Ok(mut s) = shared.lock() {
+                    s.device_name = Some(display_label(false, &name));
+                }
+            }
+
+            if pad_dirty || batch_dyaw != 0.0 || batch_dpitch != 0.0 {
+                let merged = if companion.is_some() {
+                    merge_joycon_pair(kind, primary_pad, companion.as_ref().and_then(|c| c.latest_pad))
+                } else {
+                    primary_pad
+                };
+                let comp_pid = companion.as_ref().map(|c| c.pid);
+                let pad_name = display_label(companion.is_some(), &name);
+                if let Ok(mut s) = shared.lock() {
+                    if pad_dirty {
+                        match merged {
+                            Some((buttons, left_stick, right_stick)) => match s.gamepad.as_mut() {
+                                Some(existing)
+                                    if existing.vid == vid
+                                        && existing.pid == pid
+                                        && existing.companion_pid == comp_pid =>
+                                {
+                                    existing.buttons = buttons;
+                                    existing.left_stick = left_stick;
+                                    existing.right_stick = right_stick;
+                                }
+                                _ => {
+                                    s.gamepad = Some(HidGamepadState {
+                                        vid,
+                                        pid,
+                                        companion_pid: comp_pid,
+                                        name: pad_name,
+                                        buttons,
+                                        left_stick,
+                                        right_stick,
+                                    });
+                                }
+                            },
+                            None => {
+                                s.gamepad = None;
+                            }
+                        }
+                    }
+                    if batch_dyaw != 0.0 || batch_dpitch != 0.0 {
+                        s.yaw_turns = (s.yaw_turns + batch_dyaw).clamp(-1.0, 1.0);
+                        s.pitch_turns = (s.pitch_turns + batch_dpitch).clamp(-1.0, 1.0);
+                    }
+                }
+            }
+
+            if let Some(err) = primary_disconnect {
+                log::info!("gyro: {name} disconnected ({err})");
+                break;
             }
         }
 
@@ -2066,5 +2750,115 @@ mod tests {
         assert_eq!(ir.update(&[(480, 370), (1023, 1023), (1023, 1023), (1023, 1023)]), Some((0.0, 0.0)));
         // No dots visible -> returns None so MotionPlus gyro seamlessly takes over.
         assert_eq!(ir.update(&[(1023, 1023); 4]), None);
+    }
+
+    #[test]
+    fn dsu_protocol_request_crc_and_pad_data_roundtrip() {
+        // Standard IEEE CRC32 check vector: "123456789" -> 0xCBF43926
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+
+        let req = build_dsu_data_request(0x1234_5678, None);
+        assert_eq!(&req[0..4], b"DSUC");
+        assert_eq!(u16::from_le_bytes([req[4], req[5]]), 1001);
+        assert_eq!(u16::from_le_bytes([req[6], req[7]]), 12);
+        assert_eq!(u32::from_le_bytes(req[16..20].try_into().unwrap()), 0x0010_0002);
+        assert_eq!(req[20], 0); // all slots
+        let wire_crc = u32::from_le_bytes(req[8..12].try_into().unwrap());
+        let mut check = req;
+        check[8..12].fill(0);
+        assert_eq!(crc32_ieee(&check), wire_crc);
+
+        // Build a valid 100-byte DS4Windows / Cemuhook `0x100002` Pad Data response.
+        let mut rsp = [0u8; 100];
+        rsp[0..4].copy_from_slice(b"DSUS");
+        rsp[4..6].copy_from_slice(&1001u16.to_le_bytes());
+        rsp[6..8].copy_from_slice(&84u16.to_le_bytes());
+        rsp[12..16].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+        rsp[16..20].copy_from_slice(&0x0010_0002u32.to_le_bytes());
+        rsp[20] = 0; // slot 0
+        rsp[21] = 2; // Connected
+        rsp[22] = 2; // Full gyro
+        rsp[31] = 1; // Active
+        rsp[68..76].copy_from_slice(&123_456_789u64.to_le_bytes());
+        rsp[88..92].copy_from_slice(&45.0_f32.to_le_bytes()); // pitch up
+        rsp[92..96].copy_from_slice(&90.0_f32.to_le_bytes()); // yaw right
+        rsp[96..100].copy_from_slice(&10.0_f32.to_le_bytes()); // roll right
+        let crc = crc32_ieee(&rsp);
+        rsp[8..12].copy_from_slice(&crc.to_le_bytes());
+
+        let parsed = parse_dsu_pad_data(&rsp).expect("valid DSU packet must parse");
+        assert_eq!(parsed.slot, 0);
+        assert_eq!(parsed.timestamp_us, 123_456_789);
+        assert!((parsed.pitch_up_dps - 45.0).abs() < 1e-4);
+        assert!((parsed.yaw_right_dps - (90.0 + ROLL_BLEND * 10.0)).abs() < 1e-4);
+
+        // Corrupted CRC must be rejected.
+        let mut bad_crc = rsp;
+        bad_crc[99] ^= 0xFF;
+        assert!(parse_dsu_pad_data(&bad_crc).is_none());
+
+        // Disconnected slot must be ignored.
+        let mut disc = rsp;
+        disc[21] = 0;
+        disc[8..12].fill(0);
+        let c = crc32_ieee(&disc);
+        disc[8..12].copy_from_slice(&c.to_le_bytes());
+        assert!(parse_dsu_pad_data(&disc).is_none());
+    }
+
+    #[test]
+    fn parses_switch_simple_hid_0x3f_and_subcmd_reply_0x21() {
+        let mut calib = SwitchStickCalib::default();
+        // Switch Pro 0x3F Simple HID fallback (e.g. macOS Bluetooth before/without 0x30 switch):
+        // A (0x02), ZL (0x40), Plus (0x02), Hat East (2 = DPadRight), LX right (+1), LY up (+1).
+        let mut pro_3f = [0u8; 12];
+        pro_3f[0] = 0x3F;
+        pro_3f[1] = 0x02 | 0x40;
+        pro_3f[2] = 0x02;
+        pro_3f[3] = 2;
+        pro_3f[4..6].copy_from_slice(&65535u16.to_le_bytes());
+        pro_3f[6..8].copy_from_slice(&0u16.to_le_bytes());
+        pro_3f[8..10].copy_from_slice(&32768u16.to_le_bytes());
+        pro_3f[10..12].copy_from_slice(&32768u16.to_le_bytes());
+        let (btns, left, right) = parse_gamepad_report(GyroKind::SwitchPro, &pro_3f, true, &mut calib).unwrap();
+        assert!(btns.contains(Button::East));
+        assert!(btns.contains(Button::LeftTrigger2));
+        assert!(btns.contains(Button::Start));
+        assert!(btns.contains(Button::DPadRight));
+        assert!(left.0 > 0.99 && left.1 > 0.99, "left={left:?}");
+        assert!(right.0.abs() < 0.01 && right.1.abs() < 0.01, "right={right:?}");
+
+        // Subcommand reply 0x21 carries the same 12-byte button/stick header as 0x30.
+        let mut reply_21 = [0u8; 49];
+        reply_21[0] = 0x21;
+        reply_21[3] = 0x80; // ZR
+        reply_21[6] = 0x00;
+        reply_21[7] = 0x08;
+        reply_21[8] = 0x80;
+        let (btns21, _, _) = parse_gamepad_report(GyroKind::SwitchPro, &reply_21, true, &mut calib).unwrap();
+        assert!(btns21.contains(Button::RightTrigger2));
+    }
+
+    #[test]
+    fn merges_paired_joycon_l_and_r_buttons_and_sticks() {
+        let mut right_btns = HidButtons::default();
+        right_btns.set(Button::East, true); // A
+        right_btns.set(Button::RightTrigger2, true); // ZR
+        let mut left_btns = HidButtons::default();
+        left_btns.set(Button::LeftTrigger2, true); // ZL
+        left_btns.set(Button::DPadUp, true);
+
+        let (merged_btns, left, right) = merge_joycon_pair(
+            GyroKind::JoyConRight,
+            Some((right_btns, (0.0, 0.0), (0.6, -0.4))),
+            Some((left_btns, (-0.8, 0.9), (0.0, 0.0))),
+        )
+        .unwrap();
+        assert!(merged_btns.contains(Button::East));
+        assert!(merged_btns.contains(Button::RightTrigger2));
+        assert!(merged_btns.contains(Button::LeftTrigger2));
+        assert!(merged_btns.contains(Button::DPadUp));
+        assert_eq!(left, (-0.8, 0.9));
+        assert_eq!(right, (0.6, -0.4));
     }
 }

@@ -2,6 +2,56 @@
 
 All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
 
+## [0.3.5] - 2026-12-02
+
+### Added
+- **Visual HUD Layout Designer & Per-Element HUD Customization (Fixes #6, PC + Android):**
+  - Added an interactive parchment HUD Layout Designer with authentic ROM-extracted HUD assets (Pit health bar, KIU counters plaque, Air Special Attack Orbs, frosted pickup cards with item names, and clean air combat backdrop).
+  - Added Photoshop-style per-element corner resizing (`50%–160%`), separate **Ground Combat** and **Air Combat** HUD profiles (with one-click Copy Ground ↔ Air), unified Designer ↔ GPU scale/position math, independent `[✓]` show/hide checkboxes vs. element selection, and a side-by-side landscape layout for phones and handhelds.
+- **Android Beta Port (`beta-builds` Pre-Release):**
+  - Added the native Android `GameActivity` beta port (`arm64-v8a` with 16 KB ELF LOAD alignment + `x86_64`), published automatically alongside releases to the rolling [`beta-builds`](https://github.com/Angle-Brackets/UprisingRecompiled/releases/tag/beta-builds) pre-release ([Android Beta Testing & Feedback Discussion #37](https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37)).
+  - Includes `libadrenotools` custom Vulkan / Turnip driver loading, **Match Display (Fill Screen)** widescreen, full multi-touch battle controls (floating stick, Fire+Aim or Separate Fire, Toggle Sprint default, physically centered top utility bar with real 3DS `START` Pause + `☰` Recomp menu, direct tap/swipe on the live Powers tablet `‹` / center / `›` & Air Special Orbs, cutout safe-area insets), USB/Bluetooth controllers & external gyro, Stacked Portrait & Secondary Display (`Presentation`) modes, IME bridge, frontend launch intents, haptics, and automatic audio disconnect recovery.
+- **Match Display (Fill Screen) Widescreen (PC + Android):**
+  - Added `Match Display (Fill Screen)` aspect ratio option to fill 19.5:9 / 20:9 / 21:9 displays edge-to-edge in 3D battles while keeping 2D menus proportioned ≤16:9.
+- **DS4Windows DSU UDP Gyro & macOS Bluetooth Switch Controllers (Fixes #35, PC + macOS):**
+  - Added DS4Windows / Cemuhook DSU UDP gyro server support.
+  - Enabled native HID gamepad decoding & paired Joy-Con (L+R) support for Bluetooth Switch controllers on macOS.
+
+### Fixed
+- **Persistent Toggle Sprint & Battle Fire Hardening (Fixes #32, #34, PC + Android):**
+  - Consolidated on-foot Sprint modes into `Classic`, `Dedicated Button (Hold)`, and `Dedicated Button (Toggle)` (stays latched between Walking and Sprinting across stops & pauses; Android defaults to `Toggle`).
+  - Hardened battle Left-Click and save-state-load fire handling.
+- **Global 3DS Battery Icon Removal & Solo Hub Large Heart Pouch Fix (PC + Android + NX):**
+  - Globally removed the 3DS top-right battery indicator across battles and menus.
+  - Fixed giant 6–7 digit heart sacks in Solo Hub splitting apart so the heart pouch and all digits relocate cleanly together to the top-left.
+- **Vulkan Pipeline Cache Persistence & Boot Warmup (PC + Android + NX):**
+  - Fixed on-draw Vulkan pipelines not marking the pipeline cache dirty so `.keys` and `vkPipelineCache` persist across launches, and added async boot warmup for core 3DS static blend modes on GPUs without dynamic blend.
+- **UI & Updater Polish (PC + Android):**
+  - Renamed the desktop `Controls` tab to `Keyboard & Mouse` (fitting all 7 tabs cleanly on one row), greyed out the placeholder `Multiplayer` button, stylized single-line FPS & update/prerelease toasts, and added custom vector update warning triangle icons.
+
+## [0.3.4] - 2026-12-01
+
+### Added
+- **Full European (Multi-5) ROM Support (Fixes #24, PC + NX):**
+  - Added complete AOT support for the European release (`CTR-P-AKDP`, Title ID `0004000000030200`) with full Multi-5 language support (**English, French, German, Italian, Spanish**), region-aware AOT overrides/hints, baked PICA200 keys, per-region save directories, and Discord chapter tracking.
+  - Automatically clamps unsupported system languages on the USA ROM (`0004000000030100`) to English instead of failing to load localized archives, while exposing English, French, and Spanish cleanly on USA.
+- **Z3DS Compressed ROM Support (`.zcci` / `.zcxi` / `.zcia`) (Fixes #23, PC + NX):**
+  - Added pure-Rust streaming Zstandard (`Z3DS`) decompression for Azahar-compressed `.zcci`, `.zcxi`, and `.zcia` dumps across the ROM picker, setup importer, and game loader.
+- **Camera Pan-Down & Camera Modes (Fixes #29, PC):**
+  - Fixed ground camera pan-down behavior and added selectable camera modes (**Aim & Pan** vs. **Free-Camera Pan**) so players can look both up and down smoothly with mouse, stick, or gyro.
+
+### Fixed
+- **Palutena's Domain vs. Viridi's Domain UI Parity (PC + NX):**
+  - Brought **Palutena's Domain** (`010.zrc` Chapter Select & `140.zrc` Gear Hub / `180.zrc` Power Configurator) to full 16:9 merged UI parity with **Viridi's Domain**, with bespoke Palutena Chapter Select framing (clean pastel rainbow ribbon, crisp laurels, intact autumn laurel sprig, and zero cut-off corner ornaments) while keeping Viridi's rose-vine framing untouched.
+- **Convert to Hearts & Options → Button Controls Layout + Solo Hub Transitions (PC + NX):**
+  - Fixed **Convert to Hearts** (`370/371`) and **Options → Controls → Button Controls** (`200`) false-triggering `SoloHub` and hiding the bottom screen — both now render cleanly side-by-side (`LargeTop`) in both Palutena and Viridi domains.
+  - Gated `SoloHub` on 6-vertex bottom-floor confirmation tied to live top-screen freshness so **Arms Altar** and **Idol Toss** exit `SoloHub` cleanly with zero scrambled buttons, and fixed Stereo 3D right-eye transfers double-flushing portrait state (preventing Solo Hub from locking in `LargeTop` and Options from false-triggering Gear Hub under Stereo 3D).
+- **Weapon Fusion `Value` Text Alignment (PC + NX):**
+  - Widened `adjust_fuse_top` glyph scale bounds so capital `V` in `Value:` scales and aligns cleanly with the rest of the stat block.
+- **Steam Deck OLED / 60 Hz FIFO VSync Frame Interpolation Fix (PC):**
+  - Fixed `coupled_60` frame skipping under FIFO VSync (e.g., SteamOS Gamescope at 60 Hz) dropping `t = 0.5` interpolated frames on normal asymmetric odd/even 60 Hz pairs (`~20 ms + ~13 ms`).
+  - Removed the PC GPU smooth-backoff guard (`PcSmoothGuard`) that silently paused interpolation on borderline GPUs even while holding 60 Hz, so Frame Interpolation strictly honors the user's toggle.
+
 ## [0.3.3] - 2026-12-01
 
 ### Added

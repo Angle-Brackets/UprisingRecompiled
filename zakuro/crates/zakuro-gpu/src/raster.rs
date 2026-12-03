@@ -1638,14 +1638,20 @@ pub(crate) struct Portraits {
     /// smoothly lerped room tint RGB (`[0.0..1.0; 3]`: icy slate-blue `< 2.0` vs crimson `>= 2.0`).
     pub(crate) cauldron_room_rgb: [f32; 3],
     /// state machine step (0..=3) matching Chapter Select's top-screen draw sequence
-    /// (`512x256 Etc1` page -> `128x128 Etc1A4` rose crest -> `256x64 Etc1` stage art).
+    /// (`512x256 Etc1` page -> `128x128 Etc1A4` crest(s) -> `256x64 Etc1` stage art).
     chapter_step: u8,
+    /// count of `128x128 Etc1A4` ornament draws seen between `512x256 Etc1` and `256x64 Etc1`
+    /// (`1` on Viridi's Domain `011.zrc`, `3` on Palutena's Domain `010.zrc`).
+    chapter_crest_count: u8,
     /// whether Chapter Select's top-screen stage preview was seen since last flush.
     chapter_top_seen: bool,
     /// consecutive top-screen transfers without Chapter Select draws.
     chapter_missed: u8,
     /// whether the game is currently rendering the Chapter Select UI.
     pub(crate) chapter_active: bool,
+    /// whether the active Chapter Select UI is Palutena's Domain (`010.zrc`, 3 ornament draws)
+    /// rather than Viridi's Domain (`011.zrc`, 1 rose crest draw).
+    pub(crate) chapter_palutena: bool,
     /// rightmost X (`0.0..400.0`) of header glyph vertices (`sy <= 60`) in the current frame.
     chapter_frame_title_right: f32,
     /// leftmost & rightmost X of `"Chapter XX"` (`sx <= 106, sy <= 54`) in the current frame.
@@ -1668,11 +1674,20 @@ pub(crate) struct Portraits {
     mode_missed: u8,
     /// whether the game is currently rendering the Mode Select UI.
     pub(crate) mode_active: bool,
-    /// state machine step (`0..=3`) matching Solo Hub's top-screen sanctuary UI sequence.
+    /// state machine step (`0..=5`) matching Solo Hub's top-screen sanctuary UI sequence.
     solo_top_step: u8,
     /// whether Solo Hub's top-screen sanctuary UI was seen since last flush.
     solo_top_seen: bool,
-    /// consecutive top-screen transfers without Solo Hub draws.
+    /// whether a recent top-screen transfer saw Solo Hub's HUD signature (gates bottom confirmation).
+    pub(crate) solo_top_latched: bool,
+    /// consecutive top-screen transfers without Solo Hub's top-screen HUD while `solo_top_latched` is set.
+    pub(crate) solo_top_missed: u8,
+    /// whether Solo Hub's `256x256 Etc1` 6-vertex bottom-screen floor (`MenSgHomeBt0000`) was seen since last flush.
+    pub(crate) solo_bot_seen: bool,
+    /// whether Frame 0 confirmed Solo Hub's bottom floor and should promote `solo_active` at the
+    /// start of Frame 1's top pass so Frame 0 never mixes un-adjusted top with warped bottom.
+    pub(crate) solo_pending_active: bool,
+    /// consecutive top-screen transfers without confirmed Solo Hub bottom-screen draws.
     solo_missed: u8,
     /// whether the game is currently rendering the Solo Hub UI.
     pub(crate) solo_active: bool,
@@ -1694,8 +1709,12 @@ pub(crate) struct Portraits {
     pub(crate) file_modal_active: bool,
     /// state machine step (`0..=2`) matching Weapon Select / Category Select's top pass.
     weapon_step: u8,
-    /// state machine step (`0..=2`) matching Gear Hub's top pass (`256x256 L4` -> `256x256 Etc1`).
+    /// state machine step (`0..=3`) matching Gear Hub's top pass
+    /// (`1` = Viridi `256x256 L4`, `3` = Palutena `128x256 L4`, `2` = matched `MenEqipUp0005`).
     gear_step: u8,
+    /// last top-screen color buffer address register seen in the current frame, used to reset
+    /// intra-pass sequence matchers across Stereo 3D eye switches.
+    last_top_color_addr: u32,
     /// state machine step (`0..=2`) matching Power Configurator's top pass (`256x256 Etc1` -> `128x64 L4`).
     power_step: u8,
     /// whether Power Configurator's `64x64 Etc1` board tiles were seen on the bottom screen.
@@ -2307,17 +2326,19 @@ fn adjust_fuse_top(registers: &[u32], mut shaded: Vec<Vertex>) -> Option<Vec<Ver
     }
 
     // 2. Scale only the glyph/star triangles belonging to Ranged / Melee / Value
-    //    (x >= 252, y <= 56) so up to 6 stars fit cleanly beside the weapon at
+    //    (x >= 249, y <= 60) so up to 6 stars fit cleanly beside the weapon at
     //    matching card font size, leaving Card A/B and banner text untouched.
+    //    (Capital 'V' in "Value:" has a slight negative left bearing that can
+    //    reach ~251px, and EU translations/descenders can dip slightly past 56px.)
     if dims == (256 << 16 | 256)
         && fmt == TextureFormat::A4
         && (registers[REG_PRIMITIVE_CONFIG] >> 8 & 3) == 0
     {
         for tri in shaded.chunks_exact_mut(3) {
             let pts = [to_top_xy(&tri[0]), to_top_xy(&tri[1]), to_top_xy(&tri[2])];
-            if pts.iter().all(|&[x, y]| x >= 252.0 && y <= 56.0) {
+            if pts.iter().all(|&[x, y]| x >= 249.0 && y <= 60.0) {
                 for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
-                    let nx = 255.5 + (sx - 255.5) * 0.62;
+                    let nx = 257.0 + (sx - 255.5) * 0.62;
                     let ny = 12.0 + (sy - 5.0) * 0.62;
                     set_top_xy(v, nx, ny);
                 }
@@ -2844,7 +2865,7 @@ fn adjust_cauldron_bot(
 /// keeping every Chapter Card, laurel, and glyph at 1:1 unstretched aspect.
 pub const CHAPTER_BOT_KX: f32 = 0.450;
 
-fn needs_chapter_top_adjust(registers: &[u32]) -> bool {
+fn needs_chapter_top_adjust(registers: &[u32], chapter_palutena: bool) -> bool {
     if registers[REG_TEXTURE_CONFIG] & 1 == 0 {
         return false;
     }
@@ -2854,6 +2875,7 @@ fn needs_chapter_top_adjust(registers: &[u32]) -> bool {
     (dims == (256 << 16 | 256) && fmt == TextureFormat::A4)
         || (dims == (256 << 16 | 128) && fmt == TextureFormat::La4)
         || (dims == (32 << 16 | 32) && fmt == TextureFormat::La4)
+        || (chapter_palutena && dims == (128 << 16 | 128) && fmt == TextureFormat::Etc1A4)
 }
 
 fn adjust_chapter_top(
@@ -2875,6 +2897,29 @@ fn adjust_chapter_top(
         v.clip[0] = ((240.0 - ny) / 120.0 - 1.0) * w;
         v.clip[1] = ((400.0 - nx) / 200.0 - 1.0) * w;
     };
+
+    // On Palutena's Domain (`010.zrc`), omit the top-left `MenSselUp0006` corner arch
+    // (`128x128 Etc1A4`, wholly in the top-left quadrant) which otherwise collides with
+    // the 16:9 rainbow ribbon and `"Chapter XX"` laurel, while keeping the top-right
+    // autumn laurel sprig (`x > 250`) and bottom-right sweeping arch + Pit (`y > 100`).
+    if portraits.chapter_palutena
+        && dims == (128 << 16 | 128)
+        && fmt == TextureFormat::Etc1A4
+        && !shaded.is_empty()
+        && shaded.iter().all(|v| v.clip[3].is_finite() && v.clip[3] > 1e-4)
+    {
+        let (mut min_x, mut max_x, mut max_y) = (f32::MAX, f32::MIN, f32::MIN);
+        for v in &shaded {
+            let [sx, sy] = to_top_xy(v);
+            min_x = min_x.min(sx);
+            max_x = max_x.max(sx);
+            max_y = max_y.max(sy);
+        }
+        if min_x < 60.0 && max_x < 160.0 && max_y < 160.0 {
+            return None;
+        }
+        return Some(shaded);
+    }
 
     // Pull the Laurel Wreath (`32x32 La4`, 2 quads: wreath + drop-shadow) up and
     // inward around the live `"Chapter X"` / `"Chapter XX"` bounds so it hugs the
@@ -3258,7 +3303,11 @@ fn needs_solo_top_adjust(registers: &[u32]) -> bool {
     let dims = registers[base + 1];
     let fmt = TextureFormat::from_raw(registers[base + 13]);
     (dims == (128 << 16 | 128) && fmt == TextureFormat::L4)
-        || (dims == (64 << 16 | 64) && fmt == TextureFormat::Rgba4)
+        || (fmt == TextureFormat::Rgba4
+            && (dims == (64 << 16 | 64)
+                || dims == (32 << 16 | 32)
+                || dims == (128 << 16 | 64)
+                || dims == (128 << 16 | 128)))
         || (dims == (256 << 16 | 256) && fmt == TextureFormat::A4)
         || (dims == (256 << 16 | 128) && fmt == TextureFormat::La4)
 }
@@ -3319,32 +3368,40 @@ fn adjust_solo_top(
         return None;
     }
 
-    // Shared 1:1 unstretched transform moving the Total Hearts pouch + digits
-    // from lower-right (`357.0, 177.0`) to top-left (`46.0, 42.0` on `400x240`).
-    const POUCH_SY: f32 = 0.78;
+    // Shared 1:1 unstretched transform moving the Total Hearts pouch + 8-bit hearts + digits
+    // from lower-right (`357.0, 177.0`) to top-left (`64.0, 46.0` on `400x240`).
+    // Sized and offset so even giant 6-7 digit heart sacks (`left ~ 265..275`) stay fully
+    // inside `[6..93, 2..79]` without clipping off the left edge or overlapping Practice Range.
+    const POUCH_SY: f32 = 0.72;
     const POUCH_SX: f32 = POUCH_SY * (400.0 / 426.66666);
+    const POUCH_DST_X: f32 = 64.0;
+    const POUCH_DST_Y: f32 = 46.0;
 
-    // 3. Relocate Total Hearts white pouch + drop shadow (`64x64 Rgba4`, `v == 6`,
-    //    `[314..402, 131..223]`), leaving the bottom bar vignette (`v == 12`) untouched.
-    if dims == (64 << 16 | 64)
-        && fmt == TextureFormat::Rgba4
-        && shaded.len() == 6
-        && left >= 300.0
-        && upper >= 120.0
+    // 3. Relocate Total Hearts white pouch, drop shadow, and animated 8-bit hearts
+    //    (all `Rgba4` quads in lower-right `left >= 245, upper >= 95`), leaving the
+    //    full-width bottom bar vignette (`left < 50`) untouched.
+    if fmt == TextureFormat::Rgba4
+        && (dims == (64 << 16 | 64)
+            || dims == (32 << 16 | 32)
+            || dims == (128 << 16 | 64)
+            || dims == (128 << 16 | 128))
+        && left >= 245.0
+        && upper >= 95.0
     {
         for v in &mut shaded {
             let [sx, sy] = to_top_xy(v);
             set_top_xy(
                 v,
-                46.0 + (sx - 357.0) * POUCH_SX,
-                42.0 + (sy - 177.0) * POUCH_SY,
+                POUCH_DST_X + (sx - 357.0) * POUCH_SX,
+                POUCH_DST_Y + (sy - 177.0) * POUCH_SY,
             );
         }
         return Some(shaded);
     }
 
     // 4. `256x256 A4` text batches:
-    //    - Hearts-pouch digits (`x >= 308, y in 180..=206.5`) follow the pouch to top-left!
+    //    - Hearts-pouch digits (`x >= 245, y in 155..=206.5`, covering up to 7-digit counts)
+    //      follow the pouch to top-left!
     //    - Bottom-center description blurbs (`y >= 207`) scale neatly at 1:1 aspect in the
     //      center gap (`x_center = 200, y_center = 225.5`) between `Idol Toss` and `Gear`.
     if dims == (256 << 16 | 256) && fmt == TextureFormat::A4 {
@@ -3352,12 +3409,12 @@ fn adjust_solo_top(
         const BLURB_SX: f32 = BLURB_SY * (400.0 / 426.66666);
         for tri in shaded.chunks_exact_mut(3) {
             let pts = [to_top_xy(&tri[0]), to_top_xy(&tri[1]), to_top_xy(&tri[2])];
-            if pts.iter().all(|&[x, y]| x >= 308.0 && (180.0..=206.5).contains(&y)) {
+            if pts.iter().all(|&[x, y]| x >= 245.0 && (155.0..=206.5).contains(&y)) {
                 for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
                     set_top_xy(
                         v,
-                        46.0 + (sx - 357.0) * POUCH_SX,
-                        42.0 + (sy - 177.0) * POUCH_SY,
+                        POUCH_DST_X + (sx - 357.0) * POUCH_SX,
+                        POUCH_DST_Y + (sy - 177.0) * POUCH_SY,
                     );
                 }
             } else if pts.iter().all(|&[_, y]| y >= 207.0) {
@@ -4597,9 +4654,48 @@ fn draw_weapon_bot<M: GpuMemory>(
     res
 }
 
+/// Gear Hub (`140.zrc` Palutena & `141.zrc` Viridi) draws Pit's winged rainbow
+/// silhouette (`MenEqipUp0005`, `256x256 Etc1`) multi-textured with texunit 1
+/// `MenEqipUp0006` (`32x8 Rgb565`), which is unique to `MenEquipUp0000` across
+/// all 65 KIU menu archives. Require a valid non-zero texunit 1 address and at
+/// least one TEV stage actively sourcing `TEX1` (`0x4`) so stale PICA200
+/// registers or Stereo 3D eye switches can never false-trigger Gear Hub.
+fn is_gear_hub_silhouette(registers: &[u32], dims: u32, fmt: TextureFormat) -> bool {
+    if dims != (256 << 16 | 256) || fmt != TextureFormat::Etc1 {
+        return false;
+    }
+    if registers[REG_TEXTURE_CONFIG] & (1 << 1) == 0 {
+        return false;
+    }
+    let base1 = TEXTURE_UNIT_BASES[1];
+    let dims1 = registers[base1 + 1] & 0x07FF_07FF;
+    let fmt1 = TextureFormat::from_raw(registers[base1 + 5]);
+    if dims1 != (32 << 16 | 8)
+        || fmt1 != TextureFormat::Rgb565
+        || loc_register(registers, base1 + 4) == 0
+    {
+        return false;
+    }
+    TEV_STAGES.iter().any(|&stage| {
+        let source = registers[stage];
+        let combiner = registers[stage + 2];
+        let color_op = combiner & 0xF;
+        let alpha_op = (combiner >> 16) & 0xF;
+        let op_inputs = |op: u32| match op {
+            0 => 1,
+            4 | 8 | 9 => 3,
+            _ => 2,
+        };
+        let color_reads = (0..op_inputs(color_op)).any(|i| ((source >> (i * 4)) & 0xF) == 0x4);
+        let alpha_reads = color_op != 7
+            && (0..op_inputs(alpha_op)).any(|i| ((source >> (16 + i * 4)) & 0xF) == 0x4);
+        color_reads || alpha_reads
+    })
+}
+
 /// tracks when the title screen's top-screen sky or bottom-screen logo pass is
 /// being drawn, as well as Fuse Weapons' A/B card headers.
-fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
+pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vertex_count: u32) {
     if portraits.in_battle {
         if portraits.battle_cleared {
             return;
@@ -4623,8 +4719,10 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
         portraits.cauldron_fade_buf = 0;
         portraits.cauldron_missed = 0;
         portraits.chapter_step = 0;
+        portraits.chapter_crest_count = 0;
         portraits.chapter_top_seen = false;
         portraits.chapter_active = false;
+        portraits.chapter_palutena = false;
         portraits.chapter_missed = 0;
         portraits.chapter_frame_title_right = 0.0;
         portraits.chapter_frame_num_bounds = (0.0, 0.0);
@@ -4637,6 +4735,10 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
         portraits.mode_missed = 0;
         portraits.solo_top_step = 0;
         portraits.solo_top_seen = false;
+        portraits.solo_top_latched = false;
+        portraits.solo_top_missed = 0;
+        portraits.solo_bot_seen = false;
+        portraits.solo_pending_active = false;
         portraits.solo_active = false;
         portraits.solo_missed = 0;
         portraits.file_top_step = 0;
@@ -4648,6 +4750,7 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
         portraits.file_missed = 0;
         portraits.weapon_step = 0;
         portraits.gear_step = 0;
+        portraits.last_top_color_addr = 0;
         portraits.power_step = 0;
         portraits.power_bot_etc1 = false;
         portraits.power_bot_latched = false;
@@ -4666,6 +4769,52 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
     if read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0
         && read_float24(registers, REG_VIEWPORT_HEIGHT) == 200.0
     {
+        // Reset intra-pass sequence matchers when the top color buffer changes
+        // (e.g. Stereo 3D left -> right eye) so the last draw of the left eye
+        // can never pair with the first draw of the right eye.
+        let top_color_addr = registers[REG_COLOR_BUFFER_ADDRESS];
+        if top_color_addr != 0
+            && portraits.last_top_color_addr != 0
+            && portraits.last_top_color_addr != top_color_addr
+        {
+            portraits.file_top_step = 0;
+            portraits.cauldron_mural_step = 0;
+            portraits.chapter_step = 0;
+            portraits.chapter_crest_count = 0;
+            portraits.mode_top_step = 0;
+            portraits.solo_top_step = 0;
+            portraits.weapon_step = 0;
+            portraits.gear_step = 0;
+            portraits.power_step = 0;
+        }
+        if top_color_addr != 0 {
+            portraits.last_top_color_addr = top_color_addr;
+        }
+
+        // Promote Frame-0 confirmed Solo Hub right at draw 0 of Frame 1's top pass so
+        // Frame 0 stays clean `LargeTop` (zero un-adjusted-top vs warped-bottom collision)
+        // and Frame 1 runs both `adjust_solo_top` and `draw_solo_bot` cleanly from draw 0.
+        if std::mem::take(&mut portraits.solo_pending_active) && portraits.solo_top_latched {
+            portraits.solo_active = true;
+            portraits.solo_missed = 0;
+            portraits.fuse_active = false;
+            portraits.fuse_reveal = false;
+            portraits.cauldron_active = false;
+            portraits.cauldron_hud_active = false;
+            portraits.chapter_active = false;
+            portraits.chapter_palutena = false;
+            portraits.mode_active = false;
+            portraits.mode_top_latched = false;
+            portraits.file_active = false;
+            portraits.file_modal_active = false;
+            portraits.weapon_active = false;
+            portraits.weapon_sub = 0;
+            portraits.weapon_modal_top = false;
+            portraits.power_set_overlay = false;
+            portraits.power_set_two_cols = false;
+            portraits.frontend_menu_seen = true;
+        }
+
         portraits.title_bottom_drawing = false;
         portraits.title_bottom_counted = false;
         if !portraits.fuse_active && registers[REG_TEXTURE_CONFIG] & 1 != 0 {
@@ -4703,9 +4852,15 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                 portraits.cauldron_active = false;
                 portraits.cauldron_hud_active = false;
                 portraits.chapter_active = false;
+                portraits.chapter_palutena = false;
                 portraits.mode_active = false;
                 portraits.mode_top_latched = false;
                 portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
                 portraits.weapon_active = false;
                 portraits.weapon_modal_top = false;
                 portraits.power_set_overlay = false;
@@ -4739,9 +4894,15 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                 portraits.cauldron_hud_active = true;
                 portraits.cauldron_missed = 0;
                 portraits.chapter_active = false;
+                portraits.chapter_palutena = false;
                 portraits.mode_active = false;
                 portraits.mode_top_latched = false;
                 portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
                 portraits.file_active = false;
                 portraits.weapon_active = false;
                 portraits.weapon_modal_top = false;
@@ -4753,16 +4914,20 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
 
             if dims == (512 << 16 | 256) && fmt == TextureFormat::Etc1 {
                 portraits.chapter_step = 1;
+                portraits.chapter_crest_count = 0;
                 portraits.cauldron_active = false;
                 portraits.cauldron_hud_active = false;
-            } else if portraits.chapter_step == 1
+            } else if matches!(portraits.chapter_step, 1 | 2)
                 && dims == (128 << 16 | 128)
                 && fmt == TextureFormat::Etc1A4
             {
                 // Do NOT activate `chapter_active` yet: Arms Altar's Redeem Hearts
                 // preview also draws `512x256 Etc1` followed by a `128x128 Etc1A4`
                 // weapon texture. Wait for Chapter Select's `256x64 Etc1` stage banner.
+                // Viridi's Domain (`011.zrc`) draws 1 `128x128 Etc1A4` rose crest;
+                // Palutena's Domain (`010.zrc`) draws 3 `128x128 Etc1A4` gold ornament meshes.
                 portraits.chapter_step = 2;
+                portraits.chapter_crest_count = portraits.chapter_crest_count.saturating_add(1);
             } else if portraits.chapter_step == 2
                 && dims == (32 << 16 | 32)
                 && fmt == TextureFormat::La4
@@ -4775,16 +4940,23 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                 portraits.chapter_step = 3;
                 portraits.chapter_top_seen = true;
                 portraits.chapter_active = true;
+                portraits.chapter_palutena = portraits.chapter_crest_count >= 2;
                 portraits.chapter_missed = 0;
                 portraits.cauldron_active = false;
                 portraits.cauldron_hud_active = false;
                 portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
                 portraits.weapon_active = false;
                 portraits.mode_active = false;
                 portraits.mode_top_latched = false;
                 portraits.file_active = false;
             } else {
                 portraits.chapter_step = 0;
+                portraits.chapter_crest_count = 0;
             }
 
             // Mode Select's top screen draws:
@@ -4825,7 +4997,13 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                     portraits.cauldron_active = false;
                     portraits.cauldron_hud_active = false;
                     portraits.chapter_active = false;
+                    portraits.chapter_palutena = false;
                     portraits.solo_active = false;
+                    portraits.solo_pending_active = false;
+                    portraits.solo_bot_seen = false;
+                    portraits.solo_top_latched = false;
+                    portraits.solo_top_missed = 0;
+                    portraits.solo_missed = 0;
                     portraits.file_active = false;
                     portraits.weapon_active = false;
                     portraits.weapon_modal_top = false;
@@ -4835,13 +5013,15 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                 portraits.mode_top_step = 0;
             }
 
-            // Solo Hub's top screen (both Palutena's Temple and Viridi's Sanctuary) draws:
+            // Solo Hub's top screen (both Palutena's Temple `030.zrc` and Viridi's Sanctuary `031.zrc`) draws:
             //   - Viridi's Sanctuary: `16x32 Rgb565` -> `64x64 Rgba4` (bottom vignette)
             //     -> `128x128 L4` (lower-right black swirl) -> `64x64 Rgba4` (Total Hearts pouch)
             //   - Palutena's Temple: `64x64 Rgba4` (bottom vignette) -> `64x64 Rgba4` (Total Hearts pouch)
-            // Matching the 2D HUD pair (`64x64 Rgba4 -> [128x128 L4] -> 64x64 Rgba4`) handles
-            // both domains independently of 3D room meshes and camera frustum culling, while
-            // keeping the Viridi `16x32 Rgb565` fast path so its swirl is hidden on frame 1.
+            // Arm `solo_top_seen` + `solo_top_latched` here and require bottom-screen confirmation
+            // (`MenSgHomeBt0000` 6-vertex `256x256 Etc1` floor quad) before promoting `solo_active`
+            // on the next top pass, so Convert to Hearts (`370/371`) and Options -> Button Controls
+            // (`200`) never false-trigger `SoloHub` and Frame 0 never mixes un-adjusted top with
+            // warped bottom.
             if dims == (16 << 16 | 32) && fmt == TextureFormat::Rgb565 {
                 portraits.solo_top_step = 1;
                 portraits.cauldron_active = false;
@@ -4857,34 +5037,16 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
             {
                 portraits.solo_top_step = 3;
                 portraits.solo_top_seen = true;
-                portraits.solo_active = true;
-                portraits.solo_missed = 0;
-                portraits.cauldron_active = false;
-                portraits.cauldron_hud_active = false;
-                portraits.chapter_active = false;
-                portraits.mode_active = false;
-                portraits.mode_top_latched = false;
-                portraits.file_active = false;
-                portraits.weapon_active = false;
-                portraits.weapon_modal_top = false;
-                portraits.frontend_menu_seen = true;
+                portraits.solo_top_latched = true;
+                portraits.solo_top_missed = 0;
             } else if matches!(portraits.solo_top_step, 2 | 4 | 5)
                 && dims == (64 << 16 | 64)
                 && fmt == TextureFormat::Rgba4
             {
                 portraits.solo_top_step = 3;
                 portraits.solo_top_seen = true;
-                portraits.solo_active = true;
-                portraits.solo_missed = 0;
-                portraits.cauldron_active = false;
-                portraits.cauldron_hud_active = false;
-                portraits.chapter_active = false;
-                portraits.mode_active = false;
-                portraits.mode_top_latched = false;
-                portraits.file_active = false;
-                portraits.weapon_active = false;
-                portraits.weapon_modal_top = false;
-                portraits.frontend_menu_seen = true;
+                portraits.solo_top_latched = true;
+                portraits.solo_top_missed = 0;
             } else if portraits.solo_top_step == 4
                 && dims == (128 << 16 | 128)
                 && fmt == TextureFormat::L4
@@ -4918,9 +5080,15 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                 portraits.cauldron_active = false;
                 portraits.cauldron_hud_active = false;
                 portraits.chapter_active = false;
+                portraits.chapter_palutena = false;
                 portraits.mode_active = false;
                 portraits.mode_top_latched = false;
                 portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
                 portraits.file_active = false;
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
@@ -4938,9 +5106,15 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                 portraits.cauldron_active = false;
                 portraits.cauldron_hud_active = false;
                 portraits.chapter_active = false;
+                portraits.chapter_palutena = false;
                 portraits.mode_active = false;
                 portraits.mode_top_latched = false;
                 portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
                 portraits.file_active = false;
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
@@ -4949,12 +5123,17 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                 portraits.weapon_step = 0;
             }
 
-            // Gear Hub (`256x256 L4` -> `256x256 Etc1` Pit rainbow silhouette):
+            // Gear Hub (`141.zrc` Viridi: `256x256 L4` -> `256x256 Etc1` + tex1 `32x8 Rgb565`;
+            // `140.zrc` Palutena: `8x16 L4` -> `128x256 L4` -> `256x256 Etc1` + tex1 `32x8 Rgb565`
+            // Pit rainbow silhouette). Requiring BOTH `gear_step` (`1` or `3`) AND
+            // `is_gear_hub_silhouette` (tex1 `32x8 Rgb565` with non-zero address + TEV sourcing
+            // `TEX1`) prevents Vault, Options (2D & Stereo 3D), and Help from false-triggering.
             if dims == (256 << 16 | 256) && fmt == TextureFormat::L4 {
                 portraits.gear_step = 1;
-            } else if portraits.gear_step == 1
-                && dims == (256 << 16 | 256)
-                && fmt == TextureFormat::Etc1
+            } else if dims == (128 << 16 | 256) && fmt == TextureFormat::L4 {
+                portraits.gear_step = 3;
+            } else if matches!(portraits.gear_step, 1 | 3)
+                && is_gear_hub_silhouette(registers, dims, fmt)
             {
                 portraits.gear_step = 2;
                 portraits.power_bot_latched = true;
@@ -4966,9 +5145,15 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                 portraits.cauldron_active = false;
                 portraits.cauldron_hud_active = false;
                 portraits.chapter_active = false;
+                portraits.chapter_palutena = false;
                 portraits.mode_active = false;
                 portraits.mode_top_latched = false;
                 portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
                 portraits.file_active = false;
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
@@ -4998,9 +5183,15 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                     portraits.cauldron_active = false;
                     portraits.cauldron_hud_active = false;
                     portraits.chapter_active = false;
+                    portraits.chapter_palutena = false;
                     portraits.mode_active = false;
                     portraits.mode_top_latched = false;
                     portraits.solo_active = false;
+                    portraits.solo_pending_active = false;
+                    portraits.solo_bot_seen = false;
+                    portraits.solo_top_latched = false;
+                    portraits.solo_top_missed = 0;
+                    portraits.solo_missed = 0;
                     portraits.file_active = false;
                     portraits.frontend_menu_seen = true;
                 }
@@ -5010,6 +5201,7 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
         } else {
             portraits.cauldron_mural_step = 0;
             portraits.chapter_step = 0;
+            portraits.chapter_crest_count = 0;
             portraits.mode_top_step = 0;
             portraits.solo_top_step = 0;
             portraits.weapon_step = 0;
@@ -5027,6 +5219,11 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
             portraits.mode_active = false;
             portraits.mode_top_latched = false;
             portraits.solo_active = false;
+            portraits.solo_pending_active = false;
+            portraits.solo_bot_seen = false;
+            portraits.solo_top_latched = false;
+            portraits.solo_top_missed = 0;
+            portraits.solo_missed = 0;
             portraits.file_active = false;
             portraits.top = Some([
                 registers[REG_COLOR_BUFFER_ADDRESS],
@@ -5040,6 +5237,12 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
                     portraits.fuse_first_header = addr;
                 } else if portraits.fuse_first_header != addr {
                     portraits.fuse_frame_seen = true;
+                    portraits.solo_active = false;
+                    portraits.solo_pending_active = false;
+                    portraits.solo_bot_seen = false;
+                    portraits.solo_top_latched = false;
+                    portraits.solo_top_missed = 0;
+                    portraits.solo_missed = 0;
                     if !portraits.fuse_reveal {
                         portraits.fuse_active = true;
                         portraits.fuse_missed = 0;
@@ -5083,8 +5286,56 @@ fn note_title_draw(registers: &[u32], portraits: &mut Portraits) {
             portraits.mode_active = true;
             portraits.mode_missed = 0;
             portraits.solo_active = false;
+            portraits.solo_pending_active = false;
+            portraits.solo_bot_seen = false;
+            portraits.solo_top_latched = false;
+            portraits.solo_top_missed = 0;
+            portraits.solo_missed = 0;
             portraits.power_bot_etc1 = false;
             portraits.power_bot_latched = false;
+        }
+        // Solo Hub bottom confirmation (`MenSgHomeBt0000` 6-vertex `256x256 Etc1` floor quad in
+        // both Palutena `030.zrc` and Viridi `031.zrc`), gated strictly against current-frame
+        // conflicting menus and requiring an active/recent `solo_top` latch (never `solo_active`
+        // alone, so Arms Altar & Idol Toss exit cleanly once `solo_top` disappears).
+        let solo_top_ready = portraits.solo_top_seen
+            || (portraits.solo_top_latched && (portraits.solo_active || portraits.solo_top_missed == 0));
+        if !portraits.in_battle
+            && !portraits.fuse_frame_seen
+            && !portraits.cauldron_top_seen
+            && !portraits.chapter_top_seen
+            && !portraits.file_top_seen
+            && portraits.weapon_sub_seen == 0
+            && !portraits.mode_top_seen
+            && !portraits.mode_bot_seen
+            && !portraits.title_sky_active
+            && solo_top_ready
+            && vertex_count == 6
+            && dims == (256 << 16 | 256)
+            && fmt == TextureFormat::Etc1
+            && !is_portrait(registers)
+        {
+            portraits.solo_bot_seen = true;
+            portraits.solo_missed = 0;
+            portraits.fuse_active = false;
+            portraits.fuse_reveal = false;
+            portraits.cauldron_active = false;
+            portraits.cauldron_hud_active = false;
+            portraits.chapter_active = false;
+            portraits.chapter_palutena = false;
+            portraits.mode_active = false;
+            portraits.mode_top_latched = false;
+            portraits.file_active = false;
+            portraits.file_modal_active = false;
+            portraits.weapon_active = false;
+            portraits.weapon_sub = 0;
+            portraits.weapon_modal_top = false;
+            portraits.power_set_overlay = false;
+            portraits.power_set_two_cols = false;
+            portraits.frontend_menu_seen = true;
+            if !portraits.solo_active {
+                portraits.solo_pending_active = true;
+            }
         }
         if !portraits.in_battle && !portraits.mode_active {
             if dims == (64 << 16 | 64) && fmt == TextureFormat::Etc1 {
@@ -5334,8 +5585,8 @@ fn note_battle_display(registers: &[u32], resources: &mut Resources, vertices: &
     let Some((low, high)) = bottom_box(&vertices) else { return };
     let [left, upper, right, lower] = [320.0 - high[1], 240.0 - high[0], 320.0 - low[1], 240.0 - low[0]];
     const SLACK: f32 = 2.0;
-    for (index, island) in ISLANDS.iter().enumerate() {
-        let [x0, y0, x1, y1] = island.from;
+    for (index, rect) in [COUNTERS_ISLAND.from, POWERS_DETECT_RECT].iter().enumerate() {
+        let [x0, y0, x1, y1] = *rect;
         if left >= x0 - SLACK && upper >= y0 - SLACK && right <= x1 + SLACK && lower <= y1 + SLACK {
             resources.portraits.hud_islands |= 1 << index;
         }
@@ -5514,15 +5765,7 @@ fn split_triangles(triangles: &[Vertex], plane: impl Fn(&Vertex) -> f32) -> Vec<
     out
 }
 
-/// a part of the bottom screen's battle display shown on the top screen:
-/// where it is on the bottom screen, left, top, right and bottom from its
-/// top left, where its top left goes on the top screen, and its scale.
-#[derive(Clone, Copy)]
-struct Island {
-    from: [f32; 4],
-    to: [f32; 2],
-    scale: f32,
-}
+type Island = crate::hud::HudIslandSpec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HudKind {
@@ -5541,45 +5784,27 @@ impl HudKind {
             Self::Powers => HudPreviewKind::Powers,
         }
     }
+
+    const fn island_kind(self) -> crate::hud::HudIslandKind {
+        match self {
+            Self::Counters => crate::hud::HudIslandKind::Counters,
+            Self::ItemCard => crate::hud::HudIslandKind::ItemCard,
+            Self::Buffs => crate::hud::HudIslandKind::Buffs,
+            Self::Powers => crate::hud::HudIslandKind::Powers,
+        }
+    }
 }
 
-/// Kid Icarus Uprising's persistent battle display islands: the counters
-/// (intensity, monsters defeated, hearts) beside SCORE on the top bar, and the
-/// powers (air-battle orbs, land-battle power selector bar & callout) below
-/// Pit's health bar.
-// ponytail: fixed places for this one title, a per-title table when another
-// game needs islands.
-const ISLANDS: [Island; 2] = [
-    Island { from: [196.0, 0.0, 320.0, 52.0], to: [232.0, 3.0], scale: 0.56 },
-    Island { from: [0.0, 135.0, 215.0, 240.0], to: [8.0, 24.0], scale: 0.46 },
-];
-
-/// Land-battle item collection toast card (9-slice La4 backing, item/weapon/power
-/// icon, crimson title + black description), placed compactly along the mid-right
-/// edge well clear of SCORE above and character portraits/subtitles below.
-const ITEM_CARD_ISLAND: Island = Island {
-    from: [23.0, 106.0, 301.0, 203.0],
-    to: [269.0, 74.0],
-    scale: 0.44,
+use crate::hud::{
+    powers_island_spec, resolve_island_rect, BUFFS_ISLAND, COUNTERS_ISLAND,
+    ITEM_CARD_CONDENSED_ISLAND, ITEM_CARD_ISLAND, POWERS_DETECT_RECT,
 };
 
-/// Compact icon-only item/weapon/power pickup island (`item_card_condensed == true`).
-/// Tightly frames the left-side pickup icon box (`[32..104, 117..189]`, 72x72 centered
-/// at `(68, 153)`) and docks right-aligned beneath SCORE & active Buffs, clear of
-/// SCORE above and character portraits below.
-const ITEM_CARD_CONDENSED_ISLAND: Island = Island {
-    from: [32.0, 117.0, 104.0, 189.0],
-    to: [360.0, 64.0],
-    scale: 0.44,
-};
+#[cfg(test)]
+use crate::hud::{AIR_ORBS_ISLAND, POWERS_ABOVE_BAR_ISLAND, POWERS_TRAY_ISLAND};
 
-/// Active buff / held-item status icons on the right edge of the bottom screen,
-/// tucked neatly under SCORE and above the item pickup card.
-const BUFFS_ISLAND: Island = Island {
-    from: [280.0, 52.0, 320.0, 160.0],
-    to: [374.0, 40.0],
-    scale: 0.50,
-};
+#[cfg(test)]
+const ISLANDS: [Island; 2] = [COUNTERS_ISLAND, POWERS_TRAY_ISLAND];
 
 pub use crate::hud::{
     capture_top_screen_preview, hud_config, hud_preview_capture_mask, power_label_mode,
@@ -5588,113 +5813,35 @@ pub use crate::hud::{
 };
 
 /// Resolves the top-screen scale and `[to_x, to_y]` origin (in `400x240` screen
-/// coordinates, origin top-left) for a mirrored Battle HUD island.
-///
-/// - For [`HudAnchor::Default`]: preserves the exact default alignment while
-///   keeping right-edge elements (`Counters`, `Buffs`, `ItemCard`) right-anchored
-///   so scaling up never clips past `x = 400`, and `Powers` left-anchored
-///   beneath Pit's health bar.
-/// - For corner anchors (`TopLeft`, `TopRight`, `BottomLeft`, `BottomRight`):
-///   places the island with an 8px margin and clamps `[to_x, to_x + w]` inside
-///   `[4.0..=396.0]` and `[to_y, to_y + h]` inside `[4.0..=236.0]`.
-/// - For [`HudAnchor::Custom`]: places the island at `custom_pos` clamped
-///   strictly so `[to_x, to_x + w]` fits inside `[4.0..=396.0]` and
-///   `[to_y, to_y + h]` fits inside `[4.0..=236.0]`.
-fn resolve_island_placement(
-    kind: HudKind,
-    base: Island,
-    anchor: HudAnchor,
-    custom_pos: [f32; 2],
-    hud_scale: f32,
-    label_mode: PowerLabelMode,
-) -> (f32, [f32; 2]) {
-    resolve_island_placement_scaled(
-        kind,
-        base,
-        anchor,
-        custom_pos,
-        hud_scale,
-        label_mode,
-        crate::widescreen_scale_x(),
-    )
-}
-
-/// Pure widescreen-aware island placement solver parameterized by `scale_x`
-/// (`1.0` at 5:3, `0.9375` at 16:9, `5/7` at 21:9) so left-side islands stay
-/// left-anchored, right-side islands stay right-anchored, and widths shrink
-/// horizontally by `scale_x` in the `400x240` top framebuffer.
+/// coordinates, origin top-left) for a mirrored Battle HUD island, delegating to
+/// the shared [`crate::hud::resolve_island_rect`] solver so in-game rasterization
+/// and the HUD Layout Designer agree 1:1 across every anchor, scale, and aspect.
+#[allow(clippy::too_many_arguments)]
 fn resolve_island_placement_scaled(
     kind: HudKind,
     base: Island,
     anchor: HudAnchor,
     custom_pos: [f32; 2],
-    hud_scale: f32,
-    label_mode: PowerLabelMode,
+    eff_scale: f32,
+    show_health: bool,
+    health_eff_scale: f32,
+    show_score: bool,
+    score_eff_scale: f32,
     scale_x: f32,
 ) -> (f32, [f32; 2]) {
-    let hud_scale = if hud_scale.is_finite() {
-        hud_scale.clamp(crate::hud::HUD_SCALE_MIN, crate::hud::HUD_SCALE_MAX)
-    } else {
-        1.0
-    };
-    let scale_x = if scale_x.is_finite() { scale_x.clamp(0.4, 1.0) } else { 1.0 };
-    let [x0, y0, x1, y1] = base.from;
-    let (src_w, src_h) = (x1 - x0, y1 - y0);
-    let base_w = src_w * base.scale;
-    let scale = base.scale * hud_scale;
-    let (w, h) = (src_w * scale * scale_x, src_h * scale);
-
-    match anchor {
-        HudAnchor::Default => {
-            let to_x = match kind {
-                HudKind::Counters | HudKind::Buffs | HudKind::ItemCard => {
-                    let right_margin = (400.0 - (base.to[0] + base_w)) * scale_x;
-                    (400.0 - right_margin) - w
-                }
-                HudKind::Powers => base.to[0] * scale_x,
-            };
-            let to_y = if kind == HudKind::Powers && label_mode != PowerLabelMode::AboveBar {
-                // without the speech bubble above the slots, dock the power bar
-                // snugly right beneath Pit's HP wing
-                12.0
-            } else {
-                base.to[1]
-            };
-            (
-                scale,
-                [
-                    to_x.clamp(0.0, (400.0 - w).max(0.0)),
-                    to_y.clamp(0.0, (240.0 - h).max(0.0)),
-                ],
-            )
-        }
-        HudAnchor::TopLeft | HudAnchor::TopRight | HudAnchor::BottomLeft | HudAnchor::BottomRight => {
-            const MARGIN_X: f32 = 8.0;
-            const MARGIN_Y: f32 = 8.0;
-            let margin_x = MARGIN_X * scale_x;
-            let clamp_min_x = 4.0 * scale_x;
-            let clamp_max_x = (400.0 - 4.0 * scale_x - w).max(clamp_min_x);
-            let (raw_x, raw_y) = match anchor {
-                HudAnchor::TopLeft => (margin_x, MARGIN_Y),
-                HudAnchor::TopRight => (400.0 - margin_x - w, MARGIN_Y),
-                HudAnchor::BottomLeft => (margin_x, 240.0 - MARGIN_Y - h),
-                HudAnchor::BottomRight => (400.0 - margin_x - w, 240.0 - MARGIN_Y - h),
-                HudAnchor::Default | HudAnchor::Custom => unreachable!(),
-            };
-            let clamped_x = raw_x.clamp(clamp_min_x, clamp_max_x);
-            let clamped_y = raw_y.clamp(4.0, (236.0 - h).max(4.0));
-            (scale, [clamped_x, clamped_y])
-        }
-        HudAnchor::Custom => {
-            let clamp_min_x = 4.0 * scale_x;
-            let clamp_max_x = (400.0 - 4.0 * scale_x - w).max(clamp_min_x);
-            let raw_x = if custom_pos[0].is_finite() { custom_pos[0] } else { base.to[0] };
-            let raw_y = if custom_pos[1].is_finite() { custom_pos[1] } else { base.to[1] };
-            let clamped_x = raw_x.clamp(clamp_min_x, clamp_max_x);
-            let clamped_y = raw_y.clamp(4.0, (236.0 - h).max(4.0));
-            (scale, [clamped_x, clamped_y])
-        }
-    }
+    let (scale, [to_x, to_y, _, _]) = resolve_island_rect(
+        kind.island_kind(),
+        base,
+        anchor,
+        custom_pos,
+        eff_scale,
+        show_health,
+        health_eff_scale,
+        show_score,
+        score_eff_scale,
+        scale_x,
+    );
+    (scale, [to_x, to_y])
 }
 
 /// Screen-space (`400x240`, origin top-left, `+x` right, `+y` down) bounds of
@@ -5744,6 +5891,65 @@ fn can_cull_top_battle_hud(portraits: &Portraits) -> bool {
         && !portraits.solo_active
         && !portraits.file_active
         && !portraits.weapon_active
+}
+
+/// Fast register-only pre-filter for KIU's 3DS top-right battery indicator drawn
+/// from `common_imsg` (`256x128` `La4`, orthographic quad in `[378..402, -2..16]`).
+fn may_be_top_battery_draw(registers: &[u32], vertex_count: usize) -> bool {
+    registers[REG_VIEWPORT_XY] == 0
+        && (3..=24).contains(&vertex_count)
+        && (registers[REG_TEXTURE_CONFIG] & 1) != 0
+        && registers[TEXTURE_UNIT_BASES[0] + 1] == (256 << 16 | 128)
+        && TextureFormat::from_raw(registers[TEXTURE_UNIT_BASES[0] + 13]) == TextureFormat::La4
+}
+
+/// Removes KIU's 3DS top-right battery indicator (`[378..402, -2..16]`) from top-screen
+/// `common_imsg` (`256x128` `La4`) draws while preserving any adjacent icons (e.g. Wi-Fi
+/// signal strength or multiplayer timer) if batched in the same draw call.
+fn filter_top_battery_triangles(shaded: &[Vertex], topology: u32) -> (TopHudFilter, bool) {
+    if shaded.len() < 3 {
+        return (TopHudFilter::KeepAll, false);
+    }
+    let mut kept = Vec::with_capacity(shaded.len());
+    let mut culled = 0usize;
+    let mut total = 0usize;
+    for (a, b, c) in assemble(topology, shaded.len()) {
+        total += 1;
+        let tri = [shaded[a], shaded[b], shaded[c]];
+        let mut ortho = true;
+        let (mut l, mut u, mut r, mut d) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for v in &tri {
+            let w = v.clip[3];
+            if !w.is_finite() || (w - 1.0).abs() > 0.02 {
+                ortho = false;
+                break;
+            }
+            let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+            let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
+            let (sx, sy) = (400.0 - by, 240.0 - bx);
+            if !(sx.is_finite() && sy.is_finite()) {
+                ortho = false;
+                break;
+            }
+            l = l.min(sx);
+            u = u.min(sy);
+            r = r.max(sx);
+            d = d.max(sy);
+        }
+        if ortho && l >= 378.0 && r <= 402.0 && u >= -2.0 && d <= 16.0 {
+            culled += 1;
+        } else {
+            kept.extend_from_slice(&tri);
+        }
+    }
+    if total == 0 || culled == 0 {
+        return (TopHudFilter::KeepAll, false);
+    }
+    if kept.is_empty() {
+        (TopHudFilter::CullAll, true)
+    } else {
+        (TopHudFilter::KeepSubset(kept), true)
+    }
 }
 
 /// Register-only fast pre-filter for native top-screen 2D battle HUD draws so
@@ -5823,10 +6029,16 @@ fn transform_top_battle_hud_triangles(
     scale_x: f32,
 ) -> TopHudFilter {
     let scale_x = if scale_x.is_finite() { scale_x.clamp(0.4, 1.15) } else { 1.0 };
+    let hud_cfg = hud_config();
     let hud_s = crate::hud_scale();
+    let health_s = (hud_s * hud_cfg.health_scale).clamp(0.40, 2.0);
+    let score_s = (hud_s * hud_cfg.score_scale).clamp(0.40, 2.0);
     let ret_s = crate::reticle_scale();
-    let need_scale =
-        (scale_x - 1.0).abs() > 1e-4 || (hud_s - 1.0).abs() > 1e-4 || (ret_s - 1.0).abs() > 1e-4;
+    let need_scale = (scale_x - 1.0).abs() > 1e-4
+        || (hud_s - 1.0).abs() > 1e-4
+        || (health_s - 1.0).abs() > 1e-4
+        || (score_s - 1.0).abs() > 1e-4
+        || (ret_s - 1.0).abs() > 1e-4;
     let need_cull = !show_health || !show_score;
     if (!need_cull && !need_scale) || shaded.len() < 3 {
         return TopHudFilter::KeepAll;
@@ -5976,8 +6188,8 @@ fn transform_top_battle_hud_triangles(
     for (mut tri, role) in items {
         if need_scale {
             let params = match role {
-                TriRole::Health => Some((0.0, 0.0, scale_x * hud_s, hud_s)),
-                TriRole::Score => Some((400.0, 0.0, scale_x * hud_s, hud_s)),
+                TriRole::Health => Some((0.0, 0.0, scale_x * health_s, health_s)),
+                TriRole::Score => Some((400.0, 0.0, scale_x * score_s, score_s)),
                 TriRole::Other if !other_is_fullscreen => {
                     let s = if other_is_reticle { ret_s } else { hud_s };
                     Some((other_pivot_sx, other_pivot_sy, scale_x * s, s))
@@ -6587,7 +6799,7 @@ fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[
     let Some(top) = resources.portraits.top else { return };
     let Some((low, high)) = bottom_box(vertices) else { return };
     const BASE_SCALE: f32 = 1.28;
-    let scale = BASE_SCALE * crate::hud_scale();
+    let scale = BASE_SCALE * (cfg.hud_scale * cfg.powers_scale).clamp(0.40, 2.0);
     let scale_x = crate::widescreen_scale_x();
     let hud_opacity = cfg.hud_opacity.clamp(crate::hud::HUD_OPACITY_MIN, crate::hud::HUD_OPACITY_MAX);
     let pop_slide = ((low[0] - 61.5) * 0.35).clamp(-6.0, 2.0);
@@ -6673,8 +6885,8 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
                 && right <= 140.0
                 && upper <= 165.0
                 && lower <= 204.0));
-    let (kind, mut island) = if within(ISLANDS[0].from) {
-        (HudKind::Counters, ISLANDS[0])
+    let (kind, mut island) = if within(COUNTERS_ISLAND.from) {
+        (HudKind::Counters, COUNTERS_ISLAND)
     } else if is_item_card {
         let base_island = if cfg.item_card_condensed {
             ITEM_CARD_CONDENSED_ISLAND
@@ -6684,18 +6896,18 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
         (HudKind::ItemCard, base_island)
     } else if within(BUFFS_ISLAND.from) {
         (HudKind::Buffs, BUFFS_ISLAND)
-    } else if within(ISLANDS[1].from)
+    } else if within(POWERS_DETECT_RECT)
         && (!is_subtitle(registers) || is_power_label_text(&resources.portraits, &vertices))
     {
-        (HudKind::Powers, ISLANDS[1])
+        (HudKind::Powers, powers_island_spec(cfg.air_mode, label_mode))
     } else {
         return;
     };
-    let (visible, anchor, custom_pos) = match kind {
-        HudKind::Counters => (cfg.show_counters, cfg.counters_anchor, cfg.counters_pos),
-        HudKind::Powers => (cfg.show_powers, cfg.powers_anchor, cfg.powers_pos),
-        HudKind::Buffs => (cfg.show_buffs, cfg.buffs_anchor, cfg.buffs_pos),
-        HudKind::ItemCard => (cfg.show_item_cards, cfg.item_card_anchor, cfg.item_card_pos),
+    let (visible, anchor, custom_pos, elem_scale) = match kind {
+        HudKind::Counters => (cfg.show_counters, cfg.counters_anchor, cfg.counters_pos, cfg.counters_scale),
+        HudKind::Powers => (cfg.show_powers, cfg.powers_anchor, cfg.powers_pos, cfg.powers_scale),
+        HudKind::Buffs => (cfg.show_buffs, cfg.buffs_anchor, cfg.buffs_pos, cfg.buffs_scale),
+        HudKind::ItemCard => (cfg.show_item_cards, cfg.item_card_anchor, cfg.item_card_pos, cfg.item_card_scale),
     };
     let keep_for_display = if kind == HudKind::ItemCard && cfg.item_card_condensed {
         // In condensed mode show ONLY the picked-up item/weapon/power icon draw(s)
@@ -6714,8 +6926,21 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
     if (!visible || !keep_for_display) && !want_capture {
         return;
     }
-    let (resolved_scale, resolved_to) =
-        resolve_island_placement(kind, island, anchor, custom_pos, cfg.hud_scale, label_mode);
+    let eff_scale = (cfg.hud_scale * elem_scale).clamp(0.40, 2.0);
+    let health_eff = (cfg.hud_scale * cfg.health_scale).clamp(0.40, 2.0);
+    let score_eff = (cfg.hud_scale * cfg.score_scale).clamp(0.40, 2.0);
+    let (resolved_scale, resolved_to) = resolve_island_placement_scaled(
+        kind,
+        island,
+        anchor,
+        custom_pos,
+        eff_scale,
+        cfg.show_health,
+        health_eff,
+        cfg.show_score,
+        score_eff,
+        crate::widescreen_scale_x(),
+    );
     island.scale = resolved_scale;
     island.to = resolved_to;
 
@@ -7123,6 +7348,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         }
     }
     resources.portraits.chapter_step = 0;
+    resources.portraits.chapter_crest_count = 0;
     let chapter_top = std::mem::take(&mut resources.portraits.chapter_top_seen);
     let frame_title_r = std::mem::take(&mut resources.portraits.chapter_frame_title_right);
     if frame_title_r > 0.0 {
@@ -7138,6 +7364,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.title_sky_active
     {
         resources.portraits.chapter_active = false;
+        resources.portraits.chapter_palutena = false;
         resources.portraits.chapter_missed = 0;
     } else if chapter_top {
         resources.portraits.chapter_active = true;
@@ -7146,6 +7373,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         resources.portraits.chapter_missed = resources.portraits.chapter_missed.saturating_add(1);
         if resources.portraits.chapter_missed > 2 {
             resources.portraits.chapter_active = false;
+            resources.portraits.chapter_palutena = false;
         }
     }
     resources.portraits.mode_top_step = 0;
@@ -7153,9 +7381,12 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     resources.portraits.file_top_step = 0;
     resources.portraits.weapon_step = 0;
     resources.portraits.gear_step = 0;
+    resources.portraits.last_top_color_addr = 0;
+    resources.portraits.power_step = 0;
     let mode_top = std::mem::take(&mut resources.portraits.mode_top_seen);
     let mode_bot = std::mem::take(&mut resources.portraits.mode_bot_seen);
     let solo_top = std::mem::take(&mut resources.portraits.solo_top_seen);
+    let solo_bot = std::mem::take(&mut resources.portraits.solo_bot_seen);
     let file_top = std::mem::take(&mut resources.portraits.file_top_seen);
     let weapon_sub_seen = std::mem::take(&mut resources.portraits.weapon_sub_seen);
     if mode_top {
@@ -7167,7 +7398,9 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.cauldron_active
         || resources.portraits.chapter_active
         || resources.portraits.title_sky_active
-        || solo_top
+        || (solo_bot && !mode_top)
+        || resources.portraits.solo_pending_active
+        || (solo_top && resources.portraits.solo_active)
         || file_top
     {
         resources.portraits.mode_active = false;
@@ -7197,23 +7430,56 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         }
     }
 
-    if resources.portraits.in_battle
-        || resources.portraits.fuse_active
-        || resources.portraits.cauldron_active
-        || resources.portraits.chapter_active
-        || resources.portraits.title_sky_active
-        || resources.portraits.mode_active
+    // Only clear `solo_top_latched` / `solo_active` for menus actually seen on this transfer
+    // (never for stale `mode_active` / `chapter_active` / `weapon_active` hysteresis from the
+    // previous screen), and track `solo_top` expiry independently of `solo_bot` so sub-menus
+    // sharing a `256x256 Etc1` bottom floor (Arms Altar / Idol Toss) exit `SoloHub` cleanly.
+    let solo_conflict = resources.portraits.in_battle
+        || fuse_headers
+        || cauldron_top
+        || chapter_top
         || file_top
-    {
+        || mode_top
+        || (mode_bot && !solo_top)
+        || weapon_sub_seen != 0
+        || resources.portraits.title_sky_seen
+        || resources.portraits.title_sky_active;
+    if solo_conflict {
         resources.portraits.solo_active = false;
+        resources.portraits.solo_pending_active = false;
+        resources.portraits.solo_top_latched = false;
+        resources.portraits.solo_top_missed = 0;
         resources.portraits.solo_missed = 0;
-    } else if solo_top {
-        resources.portraits.solo_active = true;
-        resources.portraits.solo_missed = 0;
-    } else if resources.portraits.solo_active {
-        resources.portraits.solo_missed = resources.portraits.solo_missed.saturating_add(1);
-        if resources.portraits.solo_missed > 2 {
+    } else {
+        if solo_top {
+            resources.portraits.solo_top_latched = true;
+            resources.portraits.solo_top_missed = 0;
+        } else if resources.portraits.solo_top_latched {
+            resources.portraits.solo_top_missed =
+                resources.portraits.solo_top_missed.saturating_add(1);
+            if resources.portraits.solo_top_missed > 2 {
+                resources.portraits.solo_top_latched = false;
+                resources.portraits.solo_top_missed = 0;
+                resources.portraits.solo_active = false;
+                resources.portraits.solo_pending_active = false;
+                resources.portraits.solo_missed = 0;
+            }
+        }
+
+        if !resources.portraits.solo_top_latched {
             resources.portraits.solo_active = false;
+            resources.portraits.solo_pending_active = false;
+            resources.portraits.solo_missed = 0;
+        } else if solo_bot {
+            resources.portraits.solo_missed = 0;
+        } else if resources.portraits.solo_active || resources.portraits.solo_pending_active {
+            resources.portraits.solo_missed =
+                resources.portraits.solo_missed.saturating_add(1);
+            if resources.portraits.solo_missed > 2 {
+                resources.portraits.solo_active = false;
+                resources.portraits.solo_pending_active = false;
+                resources.portraits.solo_missed = 0;
+            }
         }
     }
 
@@ -7224,6 +7490,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.title_sky_active
         || resources.portraits.mode_active
         || resources.portraits.solo_active
+        || resources.portraits.solo_pending_active
     {
         resources.portraits.file_active = false;
         resources.portraits.file_modal_active = false;
@@ -7250,6 +7517,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.title_sky_active
         || resources.portraits.mode_active
         || resources.portraits.solo_active
+        || resources.portraits.solo_pending_active
         || resources.portraits.file_active
     {
         resources.portraits.weapon_active = false;
@@ -9363,7 +9631,7 @@ pub fn draw<M: GpuMemory>(
             }
         }
     }
-    note_title_draw(registers, &mut resources.portraits);
+    note_title_draw(registers, &mut resources.portraits, vertex_count);
     let on_title = is_on_title(&resources.portraits);
     let capturing_title = is_capturing_title(&resources.portraits);
     let title_ready = resources.portraits.title_sizzle_active
@@ -9655,7 +9923,7 @@ pub fn draw_immediate<M: GpuMemory>(
     resources: &mut Resources,
     vertices: &[[Vec4; 16]],
 ) -> u32 {
-    note_title_draw(registers, &mut resources.portraits);
+    note_title_draw(registers, &mut resources.portraits, vertices.len() as u32);
     let on_title = is_on_title(&resources.portraits);
     let capturing_title = is_capturing_title(&resources.portraits);
     let title_ready = resources.portraits.title_sizzle_active
@@ -9872,7 +10140,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
             }
             if resources.portraits.chapter_active
                 && !resources.portraits.menu_override
-                && needs_chapter_top_adjust(registers)
+                && needs_chapter_top_adjust(registers, resources.portraits.chapter_palutena)
             {
                 #[cfg(feature = "vulkan")]
                 if matches!(vertices, Vertices::Raw { .. }) {
@@ -9953,31 +10221,33 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                 if let Some(shaded) = shaded_in_order(registers, vertices) {
                     return draw_weapon_top(registers, memory, resources, shaded);
                 }
-            } else if !resources.portraits.in_battle
-                && !resources.portraits.frontend_menu_seen
-                && vertices.len() == 6
-                && registers[REG_TEXTURE_CONFIG] & 1 != 0
-                && registers[TEXTURE_UNIT_BASES[0] + 1] == (256 << 16 | 128)
-                && TextureFormat::from_raw(registers[TEXTURE_UNIT_BASES[0] + 13]) == TextureFormat::La4
-            {
+            }
+            // Globally remove the 3DS top-right battery indicator (`common_imsg` 256x128 La4
+            // in `[378..402, -2..16]`) across battles and menus while still recording
+            // `frontend_menu_seen` outside of battle.
+            if may_be_top_battery_draw(registers, vertices.len()) {
                 #[cfg(feature = "vulkan")]
                 if matches!(vertices, Vertices::Raw { .. }) {
                     return None;
                 }
                 if let Some(shaded) = shaded_in_order(registers, vertices.clone()) {
-                    let (mut l, mut u, mut r, mut d) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                    for v in &shaded {
-                        let w = v.clip[3];
-                        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
-                        let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
-                        let (sx, sy) = (400.0 - by, 240.0 - bx);
-                        l = l.min(sx);
-                        u = u.min(sy);
-                        r = r.max(sx);
-                        d = d.max(sy);
-                    }
-                    if l >= 378.0 && r <= 402.0 && u >= -2.0 && d <= 16.0 {
+                    let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 3;
+                    let (filter, saw_battery) = filter_top_battery_triangles(&shaded, topology);
+                    if saw_battery && !resources.portraits.in_battle {
                         resources.portraits.frontend_menu_seen = true;
+                    }
+                    match filter {
+                        TopHudFilter::KeepAll => {}
+                        TopHudFilter::CullAll => return Some(0),
+                        TopHudFilter::KeepSubset(kept) => {
+                            let mut regs_buf = copy_regs(registers);
+                            let regs = &mut regs_buf[..registers.len()];
+                            regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
+                            resources.portraits.adding = true;
+                            let res = rasterize(regs, memory, resources, Vertices::Shaded(&kept));
+                            resources.portraits.adding = false;
+                            return res;
+                        }
                     }
                 }
             }
@@ -10043,8 +10313,13 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
             let capture_health = (capture_mask & HudPreviewKind::Health.bit()) != 0;
             let capture_score = (capture_mask & HudPreviewKind::Score.bit()) != 0;
             let scale_x = crate::widescreen_scale_x();
-            let hud_scaled =
-                (crate::hud_scale() - 1.0).abs() > 1e-4 || (crate::reticle_scale() - 1.0).abs() > 1e-4;
+            let hud_s = crate::hud_scale();
+            let health_s = (hud_s * hud_cfg.health_scale).clamp(0.40, 2.0);
+            let score_s = (hud_s * hud_cfg.score_scale).clamp(0.40, 2.0);
+            let hud_scaled = (hud_s - 1.0).abs() > 1e-4
+                || (health_s - 1.0).abs() > 1e-4
+                || (score_s - 1.0).abs() > 1e-4
+                || (crate::reticle_scale() - 1.0).abs() > 1e-4;
             let need_top_transform = (scale_x - 1.0).abs() > 1e-4 || hud_scaled;
             if (!hud_cfg.show_health
                 || !hud_cfg.show_score
@@ -10832,7 +11107,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
 
@@ -14417,8 +14692,8 @@ mod tests {
         assert_eq!(resources.portraits.dialogue.len(), 1);
         assert_eq!(resources.portraits.hud.len(), 3);
         let icon_screen = to_screen(&resources.portraits.hud[2].vertices[0], (0.0, 0.0, 240.0, 400.0)).unwrap();
-        // bottom-right of `[36..100, 118..182]` -> `x_top < 395`, `y_top` in `74..120` (`screen.x` in `120..166`)
-        assert!(icon_screen.x > 120.0 && icon_screen.x < 166.0 && icon_screen.y < 130.0, "icon at {:?}", icon_screen);
+        // bottom-right of `[36..100, 118..182]` -> `x_top < 395`, `y_top` in `100..145` (`screen.x` in `95..140`)
+        assert!(icon_screen.x > 95.0 && icon_screen.x < 140.0 && icon_screen.y < 130.0, "icon at {:?}", icon_screen);
 
         // 4. Standalone tutorial (`active_battle == false`) sets `tutorial_dialogue_hold = 120`
         //    and squeezes dialogue to the left (`y_buf ~ 277`), whereas entering active battle
@@ -14785,15 +15060,8 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second), "second miss in TextureCache reuses TITLE_CACHE entry");
     }
 
-    fn top_tex_regs(width: u32, height: u32, fmt: TextureFormat) -> Vec<u32> {
-        let mut regs = vec![0u32; 0x300];
-        regs[REG_FRAMEBUFFER_DIMENSIONS] = 240 | (399 << 12);
-        regs[REG_VIEWPORT_WIDTH] = float24(120.0);
-        regs[REG_VIEWPORT_HEIGHT] = float24(200.0);
-        regs[REG_TEXTURE_CONFIG] = 1;
-        let base = TEXTURE_UNIT_BASES[0];
-        regs[base + 1] = (width << 16) | height;
-        regs[base + 13] = match fmt {
+    fn raw_tex_fmt(fmt: TextureFormat) -> u32 {
+        match fmt {
             TextureFormat::Rgb565 => 3,
             TextureFormat::Rgba4 => 4,
             TextureFormat::La4 => 9,
@@ -14801,8 +15069,72 @@ mod tests {
             TextureFormat::Etc1 => 12,
             TextureFormat::Etc1A4 => 13,
             _ => unreachable!("unused test format {fmt:?}"),
-        };
+        }
+    }
+
+    pub(crate) fn top_tex_regs(width: u32, height: u32, fmt: TextureFormat) -> Vec<u32> {
+        let mut regs = vec![0u32; 0x300];
+        regs[REG_FRAMEBUFFER_DIMENSIONS] = 240 | (399 << 12);
+        regs[REG_VIEWPORT_WIDTH] = float24(120.0);
+        regs[REG_VIEWPORT_HEIGHT] = float24(200.0);
+        regs[REG_TEXTURE_CONFIG] = 1;
+        let base = TEXTURE_UNIT_BASES[0];
+        regs[base + 1] = (width << 16) | height;
+        regs[base + 13] = raw_tex_fmt(fmt);
         regs
+    }
+
+    fn top_tex01_regs(
+        w0: u32,
+        h0: u32,
+        fmt0: TextureFormat,
+        w1: u32,
+        h1: u32,
+        fmt1: TextureFormat,
+    ) -> Vec<u32> {
+        let mut regs = top_tex_regs(w0, h0, fmt0);
+        regs[REG_TEXTURE_CONFIG] |= 1 << 1;
+        let base1 = TEXTURE_UNIT_BASES[1];
+        regs[base1 + 1] = (w1 << 16) | h1;
+        regs[base1 + 4] = 0x1810_0000 >> 3;
+        regs[base1 + 5] = raw_tex_fmt(fmt1);
+        // TEV stage 0: RGB = Modulate(TEX0, TEX1), Alpha = Replace(TEX0)
+        regs[TEV_STAGES[0]] = 0x0003_0043;
+        regs[TEV_STAGES[0] + 2] = 0x0000_0001;
+        regs
+    }
+
+    pub(crate) fn bot_tex_regs(width: u32, height: u32, fmt: TextureFormat) -> Vec<u32> {
+        let mut regs = vec![0u32; 0x300];
+        regs[REG_FRAMEBUFFER_DIMENSIONS] = 240 | (319 << 12);
+        regs[REG_VIEWPORT_WIDTH] = float24(120.0);
+        regs[REG_VIEWPORT_HEIGHT] = float24(160.0);
+        regs[REG_TEXTURE_CONFIG] = 1;
+        let base = TEXTURE_UNIT_BASES[0];
+        regs[base + 1] = (width << 16) | height;
+        regs[base + 13] = raw_tex_fmt(fmt);
+        regs
+    }
+
+    fn top_quad_vertices(left: f32, upper: f32, right: f32, lower: f32) -> Vec<Vertex> {
+        let make = |sx: f32, sy: f32| {
+            let mut v = Vertex::default();
+            v.clip = [
+                (240.0 - sy) / 120.0 - 1.0,
+                (400.0 - sx) / 200.0 - 1.0,
+                0.5,
+                1.0,
+            ];
+            v
+        };
+        vec![
+            make(left, upper),
+            make(right, upper),
+            make(right, lower),
+            make(left, upper),
+            make(right, lower),
+            make(left, lower),
+        ]
     }
 
     #[test]
@@ -14817,13 +15149,13 @@ mod tests {
         ];
         for &(name, silhouettes) in cases {
             let mut portraits = Portraits::default();
-            note_title_draw(&top_tex_regs(256, 32, TextureFormat::Etc1), &mut portraits);
+            note_title_draw(&top_tex_regs(256, 32, TextureFormat::Etc1), &mut portraits, 6);
             for &(w, h, fmt) in silhouettes {
-                note_title_draw(&top_tex_regs(w, h, fmt), &mut portraits);
+                note_title_draw(&top_tex_regs(w, h, fmt), &mut portraits, 6);
             }
-            note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut portraits);
-            note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut portraits);
-            note_title_draw(&top_tex_regs(32, 8, TextureFormat::Rgb565), &mut portraits);
+            note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut portraits, 6);
+            note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut portraits, 6);
+            note_title_draw(&top_tex_regs(32, 8, TextureFormat::Rgb565), &mut portraits, 6);
             assert!(
                 portraits.mode_active && portraits.mode_top_seen && portraits.mode_top_latched,
                 "Mode Select should activate immediately when hovering {name}"
@@ -14832,62 +15164,506 @@ mod tests {
     }
 
     #[test]
-    fn solo_hub_detects_both_viridi_and_palutena_domains() {
-        // Viridi's Sanctuary: `16x32 Rgb565 -> 64x64 Rgba4 -> 128x128 L4`
-        let mut viridi = Portraits::default();
-        note_title_draw(&top_tex_regs(16, 32, TextureFormat::Rgb565), &mut viridi);
-        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut viridi);
-        note_title_draw(&top_tex_regs(128, 128, TextureFormat::L4), &mut viridi);
-        assert!(viridi.solo_active && viridi.solo_top_seen, "Viridi Solo Hub detected");
+    fn solo_hub_detects_both_viridi_and_palutena_domains_with_bottom_confirmation() {
+        let mut memory = ConsoleMemory::default();
+        let bot_floor = bot_tex_regs(256, 256, TextureFormat::Etc1);
 
-        // Palutena's Temple: `16x16 Etc1 -> 64x64 Rgba4 (vignette) -> 64x64 Rgba4 (hearts pouch)`
-        let mut palutena = Portraits::default();
-        note_title_draw(&top_tex_regs(16, 16, TextureFormat::Etc1), &mut palutena);
-        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut palutena);
-        assert!(!palutena.solo_active, "single 64x64 Rgba4 must not trigger Solo Hub");
-        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut palutena);
-        assert!(palutena.solo_active && palutena.solo_top_seen, "Palutena Solo Hub detected");
+        // Viridi's Sanctuary (`031.zrc`): `16x32 Rgb565 -> 64x64 Rgba4 -> 128x128 L4` + bottom floor
+        let mut viridi = Resources::default();
+        note_title_draw(&top_tex_regs(16, 32, TextureFormat::Rgb565), &mut viridi.portraits, 6);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut viridi.portraits, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::L4), &mut viridi.portraits, 12);
+        assert!(viridi.portraits.solo_top_seen && viridi.portraits.solo_top_latched);
+        assert!(!viridi.portraits.solo_active, "must wait for bottom-screen floor confirmation");
+        note_title_draw(&bot_floor, &mut viridi.portraits, 6);
+        assert!(
+            !viridi.portraits.solo_active && viridi.portraits.solo_pending_active && viridi.portraits.solo_bot_seen,
+            "Frame 0 stays unwarped LargeTop and queues promotion for Frame 1"
+        );
+        flush_portraits(&mut memory, &mut viridi);
+        assert!(!viridi.portraits.solo_active && viridi.portraits.solo_pending_active);
+        // Frame 1 TOP draw 0 promotes `solo_active` before rasterization
+        note_title_draw(&top_tex_regs(16, 32, TextureFormat::Rgb565), &mut viridi.portraits, 6);
+        assert!(viridi.portraits.solo_active, "Viridi Solo Hub promotes cleanly at Frame 1 TOP draw 0");
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut viridi.portraits, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::L4), &mut viridi.portraits, 12);
+        note_title_draw(&bot_floor, &mut viridi.portraits, 6);
+        flush_portraits(&mut memory, &mut viridi);
+        assert!(viridi.portraits.solo_active, "Viridi Solo Hub persists across flush");
 
-        // Viridi fallback if `16x32 Rgb565` is frustum-culled: `64x64 Rgba4 -> 128x128 L4 -> 64x64 Rgba4`
-        let mut viridi_culled = Portraits::default();
-        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut viridi_culled);
-        note_title_draw(&top_tex_regs(128, 128, TextureFormat::L4), &mut viridi_culled);
-        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut viridi_culled);
-        assert!(viridi_culled.solo_active && viridi_culled.solo_top_seen, "Viridi fallback detected");
+        // Palutena's Temple (`030.zrc`): `16x16 Etc1 -> 64x64 Rgba4 (vignette) -> 64x64 Rgba4 (hearts pouch)` + bottom floor
+        let mut palutena = Resources::default();
+        note_title_draw(&top_tex_regs(16, 16, TextureFormat::Etc1), &mut palutena.portraits, 6);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut palutena.portraits, 6);
+        assert!(!palutena.portraits.solo_top_latched, "single 64x64 Rgba4 must not arm Solo Hub");
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut palutena.portraits, 6);
+        assert!(palutena.portraits.solo_top_seen && palutena.portraits.solo_top_latched);
+        assert!(!palutena.portraits.solo_active, "must not activate before bottom floor confirmation");
+        note_title_draw(&bot_floor, &mut palutena.portraits, 6);
+        assert!(!palutena.portraits.solo_active && palutena.portraits.solo_pending_active);
+        flush_portraits(&mut memory, &mut palutena);
+        note_title_draw(&top_tex_regs(16, 16, TextureFormat::Etc1), &mut palutena.portraits, 6);
+        assert!(palutena.portraits.solo_active, "Palutena Solo Hub promotes cleanly at Frame 1 TOP draw 0");
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut palutena.portraits, 6);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut palutena.portraits, 6);
+        note_title_draw(&bot_floor, &mut palutena.portraits, 6);
+        flush_portraits(&mut memory, &mut palutena);
+        assert!(palutena.portraits.solo_active, "Palutena Solo Hub persists across flush");
+
+        // Viridi fallback if `16x32 Rgb565` is frustum-culled: `64x64 Rgba4 -> 128x128 L4 -> 64x64 Rgba4` + bottom floor
+        let mut viridi_culled = Resources::default();
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut viridi_culled.portraits, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::L4), &mut viridi_culled.portraits, 12);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut viridi_culled.portraits, 6);
+        assert!(!viridi_culled.portraits.solo_active, "must wait for bottom floor");
+        note_title_draw(&bot_floor, &mut viridi_culled.portraits, 6);
+        flush_portraits(&mut memory, &mut viridi_culled);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut viridi_culled.portraits, 6);
+        assert!(viridi_culled.portraits.solo_active, "Viridi fallback confirmed on Frame 1");
+
+        // Dialogue portrait on bottom (`256x256 Etc1` with portrait TEV signature) must NOT confirm Solo Hub
+        let mut portrait_regs = bot_tex_regs(256, 256, TextureFormat::Etc1);
+        portrait_regs[REG_ALPHA_TEST] = 1;
+        portrait_regs[0x0CA] = 0x0002_0001;
+        portrait_regs[0x0D2] = 0x0009_0001;
+        let mut dialogue = Resources::default();
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut dialogue.portraits, 6);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut dialogue.portraits, 6);
+        note_title_draw(&portrait_regs, &mut dialogue.portraits, 6);
+        assert!(!dialogue.portraits.solo_active && !dialogue.portraits.solo_pending_active, "dialogue portrait must not confirm Solo Hub");
+
+        // Convert to Hearts (`370.zrc` / `371.zrc`): two `64x64 Rgba4` on top, NO `256x256 Etc1` on bottom
+        let mut convert = Resources::default();
+        for frame in 0..5 {
+            note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut convert.portraits, 6);
+            note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut convert.portraits, 6);
+            note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut convert.portraits, 6);
+            note_title_draw(&bot_tex_regs(128, 64, TextureFormat::Etc1A4), &mut convert.portraits, 6);
+            assert!(!convert.portraits.solo_active && !convert.portraits.solo_pending_active, "Convert to Hearts must never activate Solo Hub (frame {frame})");
+            flush_portraits(&mut memory, &mut convert);
+            assert!(!convert.portraits.solo_active && !convert.portraits.solo_pending_active, "Convert to Hearts stays LargeTop after flush (frame {frame})");
+        }
+
+        // Returning from Convert to Hearts -> Solo Hub activates cleanly on Frame 1
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut convert.portraits, 6);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut convert.portraits, 6);
+        note_title_draw(&bot_floor, &mut convert.portraits, 6);
+        flush_portraits(&mut memory, &mut convert);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut convert.portraits, 6);
+        assert!(convert.portraits.solo_active, "Solo Hub activates cleanly after leaving Convert to Hearts");
+
+        // Options -> Button Controls (`200.zrc`): `64x64 Rgba4` x2 + `128x256 L4 -> 256x256 Etc1` on top, `512x256 Etc1A4` on bottom
+        let mut options_btn = Resources::default();
+        for frame in 0..5 {
+            note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut options_btn.portraits, 6);
+            note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut options_btn.portraits, 6);
+            note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut options_btn.portraits, 6);
+            note_title_draw(&top_tex_regs(128, 256, TextureFormat::L4), &mut options_btn.portraits, 6);
+            note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut options_btn.portraits, 6);
+            note_title_draw(&bot_tex_regs(512, 256, TextureFormat::Etc1A4), &mut options_btn.portraits, 6);
+            assert!(!options_btn.portraits.solo_active && !options_btn.portraits.solo_pending_active, "Options Button Controls must never activate Solo Hub (frame {frame})");
+            assert!(!options_btn.portraits.weapon_active, "Options Button Controls must never activate Gear Hub (frame {frame})");
+            flush_portraits(&mut memory, &mut options_btn);
+            assert!(!options_btn.portraits.solo_active, "Options Button Controls stays LargeTop after flush (frame {frame})");
+        }
 
         // File Select must not false-trigger Solo Hub
         let mut file_select = Portraits::default();
         file_select.file_top_seen = true;
-        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut file_select);
-        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut file_select);
-        assert!(!file_select.solo_active, "File Select must not trigger Solo Hub");
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut file_select, 6);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut file_select, 6);
+        assert!(!file_select.solo_active && !file_select.solo_top_latched, "File Select must not arm Solo Hub");
     }
 
     #[test]
-    fn chapter_select_does_not_false_trigger_on_arms_altar_redeem_hearts() {
+    fn solo_hub_exits_cleanly_into_arms_altar_and_idol_toss() {
+        let mut memory = ConsoleMemory::default();
+        let bot_floor = bot_tex_regs(256, 256, TextureFormat::Etc1);
+        let mut res = Resources::default();
+
+        // Enter steady-state Palutena Solo Hub (Frame 0 -> Frame 1)
+        for _ in 0..2 {
+            note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut res.portraits, 6);
+            note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut res.portraits, 6);
+            note_title_draw(&bot_floor, &mut res.portraits, 6);
+            flush_portraits(&mut memory, &mut res);
+        }
+        assert!(res.portraits.solo_active && res.portraits.solo_top_latched);
+
+        // Transition to Arms Altar / Idol Toss: top stops drawing `solo_top`, while bottom
+        // keeps drawing a 6-vertex `256x256 Etc1` floor quad every frame!
+        for _ in 0..3 {
+            note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut res.portraits, 6);
+            note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut res.portraits, 36);
+            note_title_draw(&bot_floor, &mut res.portraits, 6);
+            flush_portraits(&mut memory, &mut res);
+        }
+        assert!(
+            !res.portraits.solo_active && !res.portraits.solo_top_latched && !res.portraits.solo_pending_active,
+            "Arms Altar / Idol Toss must cleanly clear solo_active once solo_top stops appearing"
+        );
+
+        // Subsequent frames on Arms Altar / Idol Toss must NEVER re-arm Solo Hub
+        for frame in 0..6 {
+            note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut res.portraits, 6);
+            note_title_draw(&bot_floor, &mut res.portraits, 6);
+            assert!(!res.portraits.solo_active && !res.portraits.solo_pending_active, "must stay out of SoloHub (frame {frame})");
+            flush_portraits(&mut memory, &mut res);
+            assert!(!res.portraits.solo_active && !res.portraits.solo_pending_active, "must stay out of SoloHub after flush (frame {frame})");
+        }
+    }
+
+    #[test]
+    fn solo_hub_transitions_cleanly_from_mode_chapter_and_gear_hub_with_zero_blank_frames() {
+        let mut memory = ConsoleMemory::default();
+        let bot_floor = bot_tex_regs(256, 256, TextureFormat::Etc1);
+        let pit_silhouette = top_tex01_regs(256, 256, TextureFormat::Etc1, 32, 8, TextureFormat::Rgb565);
+
+        // Test both Order 1 (TOP -> BOT -> flush) and Order 2 (TOP -> flush -> BOT)
+        for &top_flush_before_bot in &[false, true] {
+            for &prev in &["ModeSelect", "ChapterSelect", "GearHub"] {
+                let mut res = Resources::default();
+                match prev {
+                    "ModeSelect" => {
+                        note_title_draw(&top_tex_regs(256, 32, TextureFormat::Etc1), &mut res.portraits, 6);
+                        note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut res.portraits, 6);
+                        note_title_draw(&top_tex_regs(32, 8, TextureFormat::Rgb565), &mut res.portraits, 6);
+                        if top_flush_before_bot {
+                            flush_portraits(&mut memory, &mut res);
+                        }
+                        note_title_draw(&bot_tex_regs(256, 256, TextureFormat::Rgba4), &mut res.portraits, 6);
+                        if !top_flush_before_bot {
+                            flush_portraits(&mut memory, &mut res);
+                        }
+                        assert!(res.portraits.mode_active, "{prev} active before cut");
+                    }
+                    "ChapterSelect" => {
+                        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut res.portraits, 6);
+                        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut res.portraits, 6);
+                        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut res.portraits, 6);
+                        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut res.portraits, 6);
+                        note_title_draw(&top_tex_regs(256, 64, TextureFormat::Etc1), &mut res.portraits, 6);
+                        flush_portraits(&mut memory, &mut res);
+                        assert!(res.portraits.chapter_active && res.portraits.chapter_palutena, "{prev} active before cut");
+                    }
+                    "GearHub" => {
+                        note_title_draw(&top_tex_regs(128, 256, TextureFormat::L4), &mut res.portraits, 6);
+                        note_title_draw(&pit_silhouette, &mut res.portraits, 6);
+                        flush_portraits(&mut memory, &mut res);
+                        assert!(res.portraits.weapon_active && res.portraits.weapon_sub == 3, "{prev} active before cut");
+                    }
+                    _ => unreachable!(),
+                }
+
+                // Frame 0 of SoloHub (ZERO blank frames after `prev`!)
+                note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut res.portraits, 6);
+                note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut res.portraits, 6);
+                if top_flush_before_bot {
+                    flush_portraits(&mut memory, &mut res);
+                    assert!(
+                        res.portraits.solo_top_latched,
+                        "{prev} -> SoloHub (Order 2): stale hysteresis must not wipe solo_top_latched"
+                    );
+                }
+                note_title_draw(&bot_floor, &mut res.portraits, 6);
+                assert!(
+                    !res.portraits.solo_active && res.portraits.solo_pending_active,
+                    "{prev} -> SoloHub Frame 0 BOT must queue promotion without warping Frame 0 (order2={top_flush_before_bot})"
+                );
+                assert!(
+                    !res.portraits.mode_active
+                        && !res.portraits.chapter_active
+                        && !res.portraits.chapter_palutena
+                        && !res.portraits.weapon_active,
+                    "{prev} -> SoloHub Frame 0 BOT must immediately clear stale previous-menu flags (order2={top_flush_before_bot})"
+                );
+                if !top_flush_before_bot {
+                    flush_portraits(&mut memory, &mut res);
+                    assert!(!res.portraits.solo_active && res.portraits.solo_pending_active);
+                }
+
+                // Frame 1 of SoloHub: promotes cleanly at draw 0 with ZERO 2-3 frame stall!
+                note_title_draw(&top_tex_regs(16, 16, TextureFormat::Etc1), &mut res.portraits, 6);
+                assert!(
+                    res.portraits.solo_active && !res.portraits.solo_pending_active,
+                    "{prev} -> SoloHub must be active on Frame 1 draw 0 (order2={top_flush_before_bot})"
+                );
+                note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut res.portraits, 6);
+                note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut res.portraits, 6);
+                if top_flush_before_bot {
+                    flush_portraits(&mut memory, &mut res);
+                }
+                note_title_draw(&bot_floor, &mut res.portraits, 6);
+                if !top_flush_before_bot {
+                    flush_portraits(&mut memory, &mut res);
+                }
+                assert!(
+                    res.portraits.solo_active,
+                    "{prev} -> SoloHub stays active after Frame 1 flush (order2={top_flush_before_bot})"
+                );
+
+                // Reverse transition: SoloHub -> ModeSelect with ZERO blank frames!
+                // In Order 2 (`TOP -> flush -> BOT`), the last SoloHub frame ends on BOT, leaving
+                // `solo_bot_seen == true` right before Frame 0 of ModeSelect draws TOP and flushes.
+                note_title_draw(&top_tex_regs(256, 32, TextureFormat::Etc1), &mut res.portraits, 6);
+                note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut res.portraits, 6);
+                note_title_draw(&top_tex_regs(32, 8, TextureFormat::Rgb565), &mut res.portraits, 6);
+                assert!(
+                    res.portraits.mode_active && !res.portraits.solo_active && !res.portraits.solo_bot_seen,
+                    "SoloHub -> ModeSelect TOP must clear stale solo_bot_seen (order2={top_flush_before_bot})"
+                );
+                if top_flush_before_bot {
+                    flush_portraits(&mut memory, &mut res);
+                    assert!(
+                        res.portraits.mode_active && res.portraits.mode_top_latched && !res.portraits.solo_active,
+                        "SoloHub -> ModeSelect (Order 2): stale solo_bot_seen must not wipe ModeSelect on top flush"
+                    );
+                }
+                note_title_draw(&bot_tex_regs(256, 256, TextureFormat::Rgba4), &mut res.portraits, 6);
+                if !top_flush_before_bot {
+                    flush_portraits(&mut memory, &mut res);
+                }
+                assert!(
+                    res.portraits.mode_active && !res.portraits.solo_active,
+                    "SoloHub -> ModeSelect stays cleanly active with 0 blank frames (order2={top_flush_before_bot})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn solo_hub_frame_zero_entry_prevents_top_bottom_collision_and_promotes_on_frame_one() {
+        let mut memory = ConsoleMemory::default();
+        let bot_floor = bot_tex_regs(256, 256, TextureFormat::Etc1);
+        let mut res = Resources::default();
+
+        // Frame 0 TOP: unwarped (`solo_active == false`)
+        note_title_draw(&top_tex_regs(16, 32, TextureFormat::Rgb565), &mut res.portraits, 6);
+        note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut res.portraits, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::L4), &mut res.portraits, 12);
+        assert!(!res.portraits.solo_active);
+
+        // Frame 0 BOT: `MenSgHomeBt0000` confirms without flipping `solo_active` mid-frame
+        note_title_draw(&bot_floor, &mut res.portraits, 6);
+        assert!(!res.portraits.solo_active, "Frame 0 BOT must not warp mid-frame while Frame 0 TOP was un-adjusted");
+        assert!(res.portraits.solo_pending_active);
+
+        // End of Frame 0 transfer: still `solo_active == false` so Frame 0 presents as clean LargeTop
+        flush_portraits(&mut memory, &mut res);
+        assert!(!res.portraits.solo_active && res.portraits.solo_pending_active);
+
+        // Frame 1 TOP draw 0: promotes `solo_active = true` BEFORE draw 0 rasterizes
+        note_title_draw(&top_tex_regs(16, 32, TextureFormat::Rgb565), &mut res.portraits, 6);
+        assert!(res.portraits.solo_active && !res.portraits.solo_pending_active);
+    }
+
+    #[test]
+    fn solo_hub_bottom_confirmation_rejects_non_six_vertex_3d_meshes() {
+        let bot_etc1 = bot_tex_regs(256, 256, TextureFormat::Etc1);
+        for &vcount in &[0u32, 3, 4, 12, 36, 240] {
+            let mut portraits = Portraits::default();
+            note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut portraits, 6);
+            note_title_draw(&top_tex_regs(64, 64, TextureFormat::Rgba4), &mut portraits, 6);
+            assert!(portraits.solo_top_seen && portraits.solo_top_latched);
+            note_title_draw(&bot_etc1, &mut portraits, vcount);
+            assert!(
+                !portraits.solo_bot_seen && !portraits.solo_pending_active && !portraits.solo_active,
+                "3D/non-quad bottom draw (vertex_count={vcount}) must never confirm Solo Hub"
+            );
+        }
+    }
+
+    #[test]
+    fn chapter_select_detects_both_palutena_and_viridi_and_rejects_arms_altar() {
         // Arms Altar hovering Redeem Hearts draws `512x256 Etc1` (temple backdrop)
-        // followed by a `128x128 Etc1A4` 3D weapon texture, without Chapter Select's
+        // followed by 1..=3 `128x128 Etc1A4` 3D weapon textures, without Chapter Select's
         // `256x64 Etc1` stage banner.
         let mut altar = Portraits::default();
-        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut altar);
-        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut altar);
+        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut altar, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut altar, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut altar, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut altar, 6);
         assert!(!altar.chapter_active && !altar.chapter_top_seen, "Arms Altar Redeem Hearts must not trigger Chapter Select");
 
-        // Real Chapter Select (cleared chapter with optional `32x32 La4` laurel wreath):
-        let mut chap_cleared = Portraits::default();
-        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut chap_cleared);
-        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut chap_cleared);
-        note_title_draw(&top_tex_regs(32, 32, TextureFormat::La4), &mut chap_cleared);
-        assert!(!chap_cleared.chapter_active, "must wait for 256x64 Etc1 stage banner");
-        note_title_draw(&top_tex_regs(256, 64, TextureFormat::Etc1), &mut chap_cleared);
-        assert!(chap_cleared.chapter_active && chap_cleared.chapter_top_seen, "cleared Chapter Select detected");
+        // Viridi's Domain (`011.zrc`, cleared chapter: 1 crest + optional `32x32 La4` laurel + `256x64 Etc1` banner):
+        let mut viridi_cleared = Portraits::default();
+        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut viridi_cleared, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut viridi_cleared, 6);
+        note_title_draw(&top_tex_regs(32, 32, TextureFormat::La4), &mut viridi_cleared, 12);
+        assert!(!viridi_cleared.chapter_active, "must wait for 256x64 Etc1 stage banner");
+        note_title_draw(&top_tex_regs(256, 64, TextureFormat::Etc1), &mut viridi_cleared, 6);
+        assert!(viridi_cleared.chapter_active && viridi_cleared.chapter_top_seen, "Viridi cleared Chapter Select detected");
+        assert!(!viridi_cleared.chapter_palutena, "Viridi Chapter Select keeps rose-thorn vine framing");
 
-        // Real Chapter Select (uncleared chapter without laurel wreath):
-        let mut chap_uncleared = Portraits::default();
-        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut chap_uncleared);
-        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut chap_uncleared);
-        note_title_draw(&top_tex_regs(256, 64, TextureFormat::Etc1), &mut chap_uncleared);
-        assert!(chap_uncleared.chapter_active && chap_uncleared.chapter_top_seen, "uncleared Chapter Select detected");
+        // Viridi's Domain (`011.zrc`, uncleared chapter without laurel wreath):
+        let mut viridi_uncleared = Portraits::default();
+        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut viridi_uncleared, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut viridi_uncleared, 6);
+        note_title_draw(&top_tex_regs(256, 64, TextureFormat::Etc1), &mut viridi_uncleared, 6);
+        assert!(viridi_uncleared.chapter_active && viridi_uncleared.chapter_top_seen, "Viridi uncleared Chapter Select detected");
+        assert!(!viridi_uncleared.chapter_palutena);
+
+        // Palutena's Domain (`010.zrc`, cleared chapter: 3 `128x128 Etc1A4` ornament meshes + optional `32x32 La4` + `256x64 Etc1`):
+        let mut palutena_cleared = Portraits::default();
+        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut palutena_cleared, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut palutena_cleared, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut palutena_cleared, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut palutena_cleared, 6);
+        note_title_draw(&top_tex_regs(32, 32, TextureFormat::La4), &mut palutena_cleared, 12);
+        assert!(!palutena_cleared.chapter_active, "must wait for 256x64 Etc1 stage banner");
+        note_title_draw(&top_tex_regs(256, 64, TextureFormat::Etc1), &mut palutena_cleared, 6);
+        assert!(palutena_cleared.chapter_active && palutena_cleared.chapter_top_seen, "Palutena cleared Chapter Select detected");
+        assert!(palutena_cleared.chapter_palutena, "Palutena Chapter Select selects clean parchment + autumn sprig framing");
+
+        // Palutena's Domain (`010.zrc`, uncleared chapter without laurel wreath):
+        let mut palutena_uncleared = Portraits::default();
+        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut palutena_uncleared, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut palutena_uncleared, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut palutena_uncleared, 6);
+        note_title_draw(&top_tex_regs(128, 128, TextureFormat::Etc1A4), &mut palutena_uncleared, 6);
+        note_title_draw(&top_tex_regs(256, 64, TextureFormat::Etc1), &mut palutena_uncleared, 6);
+        assert!(palutena_uncleared.chapter_active && palutena_uncleared.chapter_top_seen, "Palutena uncleared Chapter Select detected");
+        assert!(palutena_uncleared.chapter_palutena);
+    }
+
+    #[test]
+    fn palutena_chapter_select_omits_top_left_corner_arch_and_keeps_right_ornaments() {
+        let ornament_regs = top_tex_regs(128, 128, TextureFormat::Etc1A4);
+        assert!(needs_chapter_top_adjust(&ornament_regs, true), "Palutena inspects 128x128 Etc1A4 ornaments");
+        assert!(!needs_chapter_top_adjust(&ornament_regs, false), "Viridi skips 128x128 Etc1A4 CPU adjustment");
+
+        let mut palutena = Portraits::default();
+        palutena.chapter_active = true;
+        palutena.chapter_palutena = true;
+
+        // Top-left corner arch (`0..44, 0..59` or full `0..128, 0..128` quad): omitted!
+        assert!(
+            adjust_chapter_top(&ornament_regs, top_quad_vertices(0.0, 0.0, 44.0, 59.0), &mut palutena).is_none(),
+            "Palutena top-left corner arch must be suppressed"
+        );
+        assert!(
+            adjust_chapter_top(&ornament_regs, top_quad_vertices(-4.0, -4.0, 124.0, 124.0), &mut palutena).is_none(),
+            "Palutena 128x128 top-left arch quad must be suppressed"
+        );
+
+        // Top-right autumn laurel sprig (`315..400, 0..140`): preserved!
+        assert!(
+            adjust_chapter_top(&ornament_regs, top_quad_vertices(315.0, 0.0, 400.0, 140.0), &mut palutena).is_some(),
+            "Palutena top-right autumn laurel sprig must be preserved"
+        );
+
+        // Bottom-right sweeping arch + Pit (`325..400, 135..240`): preserved!
+        assert!(
+            adjust_chapter_top(&ornament_regs, top_quad_vertices(325.0, 135.0, 400.0, 240.0), &mut palutena).is_some(),
+            "Palutena bottom-right sweeping arch + Pit must be preserved"
+        );
+
+        // Viridi (`chapter_palutena == false`): never suppresses `128x128 Etc1A4`
+        let mut viridi = Portraits::default();
+        viridi.chapter_active = true;
+        viridi.chapter_palutena = false;
+        assert!(
+            adjust_chapter_top(&ornament_regs, top_quad_vertices(0.0, 0.0, 44.0, 59.0), &mut viridi).is_some(),
+            "Viridi must never suppress 128x128 Etc1A4 draws"
+        );
+    }
+
+    #[test]
+    fn gear_hub_and_power_configurator_detect_both_palutena_and_viridi_domains() {
+        let pit_silhouette = top_tex01_regs(256, 256, TextureFormat::Etc1, 32, 8, TextureFormat::Rgb565);
+
+        // Palutena's Domain Gear Hub (`140.zrc`): `8x16 L4 -> 128x256 L4 -> 256x256 Etc1 (+ tex1 32x8 Rgb565)`
+        let mut palutena = Portraits::default();
+        note_title_draw(&top_tex_regs(8, 16, TextureFormat::L4), &mut palutena, 6);
+        note_title_draw(&top_tex_regs(8, 16, TextureFormat::L4), &mut palutena, 6);
+        note_title_draw(&top_tex_regs(128, 256, TextureFormat::L4), &mut palutena, 6);
+        assert!(!palutena.weapon_active);
+        note_title_draw(&pit_silhouette, &mut palutena, 6);
+        assert!(palutena.weapon_active && palutena.weapon_sub == 3 && palutena.power_bot_latched, "Palutena Gear Hub detected");
+
+        // Entering Palutena Power Configurator (`180.zrc`) from Gear Hub (`power_bot_latched` armed):
+        note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut palutena, 6);
+        note_title_draw(&top_tex_regs(128, 64, TextureFormat::L4), &mut palutena, 6);
+        assert!(palutena.weapon_active && palutena.weapon_sub == 4, "Palutena Power Configurator detected");
+
+        // Viridi's Domain Gear Hub (`141.zrc`): `256x256 L4 -> 256x256 Etc1 (+ tex1 32x8 Rgb565)`
+        let mut viridi = Portraits::default();
+        note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut viridi, 6);
+        note_title_draw(&pit_silhouette, &mut viridi, 6);
+        assert!(viridi.weapon_active && viridi.weapon_sub == 3 && viridi.power_bot_latched, "Viridi Gear Hub detected");
+
+        // Vault / Options / Sound Test (`128x256 L4 -> 256x256 Etc1` WITHOUT tex1 `32x8 Rgb565`) must NOT trigger Gear Hub
+        let mut vault = Portraits::default();
+        note_title_draw(&top_tex_regs(128, 256, TextureFormat::L4), &mut vault, 6);
+        note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut vault, 6);
+        assert!(!vault.weapon_active && vault.weapon_sub == 0 && !vault.power_bot_latched, "Vault/Options/Help must not trigger Gear Hub");
+
+        // Wrong tex1 format/size must also NOT trigger Gear Hub
+        let mut wrong_tex1 = Portraits::default();
+        note_title_draw(&top_tex_regs(128, 256, TextureFormat::L4), &mut wrong_tex1, 6);
+        note_title_draw(
+            &top_tex01_regs(256, 256, TextureFormat::Etc1, 16, 16, TextureFormat::Etc1),
+            &mut wrong_tex1,
+            6,
+        );
+        assert!(!wrong_tex1.weapon_active && !wrong_tex1.power_bot_latched);
+    }
+
+    #[test]
+    fn stereo_3d_options_and_stale_tex1_do_not_trigger_gear_hub() {
+        // 1. Stereo 3D Options: left eye ends with `256x256 L4`, right eye starts with `256x256 Etc1`
+        //    (without tex1 `32x8 Rgb565`). Must NEVER trigger Gear Hub regardless of color buffer addr!
+        for &distinct_eye_addr in &[false, true] {
+            let mut options = Portraits::default();
+            let mut left_bg = top_tex_regs(256, 256, TextureFormat::Etc1);
+            let mut left_flourish = top_tex_regs(256, 256, TextureFormat::L4);
+            let mut right_bg = top_tex_regs(256, 256, TextureFormat::Etc1);
+            if distinct_eye_addr {
+                left_bg[REG_COLOR_BUFFER_ADDRESS] = 0x1800_0000 >> 3;
+                left_flourish[REG_COLOR_BUFFER_ADDRESS] = 0x1800_0000 >> 3;
+                right_bg[REG_COLOR_BUFFER_ADDRESS] = 0x1810_0000 >> 3;
+            }
+            note_title_draw(&left_bg, &mut options, 6);
+            note_title_draw(&left_flourish, &mut options, 6);
+            note_title_draw(&right_bg, &mut options, 6);
+            assert!(
+                !options.weapon_active && options.weapon_sub == 0 && !options.power_bot_latched,
+                "Stereo 3D Options must never false-trigger Gear Hub (distinct_eye_addr={distinct_eye_addr})"
+            );
+        }
+
+        // 2. Null texunit 1 address (`base1 + 4 == 0`) must NOT trigger Gear Hub
+        let mut null_addr = Portraits::default();
+        let mut bad_addr_regs = top_tex01_regs(256, 256, TextureFormat::Etc1, 32, 8, TextureFormat::Rgb565);
+        bad_addr_regs[TEXTURE_UNIT_BASES[1] + 4] = 0;
+        note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut null_addr, 6);
+        note_title_draw(&bad_addr_regs, &mut null_addr, 6);
+        assert!(!null_addr.weapon_active && !null_addr.power_bot_latched, "null tex1 address must be rejected");
+
+        // 3. Stale texunit 1 enabled but NO TEV stage actively sourcing `TEX1` (`0x4`) must NOT trigger
+        let mut no_tev_tex1 = Portraits::default();
+        let mut stale_tev_regs = top_tex01_regs(256, 256, TextureFormat::Etc1, 32, 8, TextureFormat::Rgb565);
+        stale_tev_regs[TEV_STAGES[0]] = 0x0003_0003; // Replace(TEX0) only, TEX1 unused!
+        stale_tev_regs[TEV_STAGES[0] + 2] = 0;
+        note_title_draw(&top_tex_regs(256, 256, TextureFormat::L4), &mut no_tev_tex1, 6);
+        note_title_draw(&stale_tev_regs, &mut no_tev_tex1, 6);
+        assert!(!no_tev_tex1.weapon_active && !no_tev_tex1.power_bot_latched, "unused tex1 in TEV must be rejected");
+
+        // 4. Silhouette regs without preceding `256x256 L4` or `128x256 L4` (`gear_step == 0`) must NOT trigger
+        let mut no_step = Portraits::default();
+        let pit_silhouette = top_tex01_regs(256, 256, TextureFormat::Etc1, 32, 8, TextureFormat::Rgb565);
+        note_title_draw(&pit_silhouette, &mut no_step, 6);
+        assert!(!no_step.weapon_active && !no_step.power_bot_latched, "must require gear_step 1 or 3");
+
+        // 5. Stereo eye address change resets `gear_step` so left-eye L4 cannot pair with right-eye silhouette
+        let mut eye_reset = Portraits::default();
+        let mut left_l4 = top_tex_regs(256, 256, TextureFormat::L4);
+        left_l4[REG_COLOR_BUFFER_ADDRESS] = 0x1800_0000 >> 3;
+        let mut right_sil = top_tex01_regs(256, 256, TextureFormat::Etc1, 32, 8, TextureFormat::Rgb565);
+        right_sil[REG_COLOR_BUFFER_ADDRESS] = 0x1810_0000 >> 3;
+        note_title_draw(&left_l4, &mut eye_reset, 6);
+        note_title_draw(&right_sil, &mut eye_reset, 6);
+        assert!(!eye_reset.weapon_active && !eye_reset.power_bot_latched, "stereo eye switch must reset gear_step");
     }
 
     #[test]
@@ -14913,10 +15689,13 @@ mod tests {
     #[test]
     fn resolve_island_placement_covers_all_kinds_anchors_and_extreme_scales() {
         let islands = [
-            (HudKind::Counters, ISLANDS[0]),
-            (HudKind::Powers, ISLANDS[1]),
+            (HudKind::Counters, COUNTERS_ISLAND),
+            (HudKind::Powers, AIR_ORBS_ISLAND),
+            (HudKind::Powers, POWERS_TRAY_ISLAND),
+            (HudKind::Powers, POWERS_ABOVE_BAR_ISLAND),
             (HudKind::Buffs, BUFFS_ISLAND),
             (HudKind::ItemCard, ITEM_CARD_ISLAND),
+            (HudKind::ItemCard, ITEM_CARD_CONDENSED_ISLAND),
         ];
         let anchors = [
             HudAnchor::Default,
@@ -14925,8 +15704,7 @@ mod tests {
             HudAnchor::BottomLeft,
             HudAnchor::BottomRight,
         ];
-        let scales = [0.60_f32, 1.00, 1.40];
-        let label_modes = [PowerLabelMode::Bottom, PowerLabelMode::AboveBar, PowerLabelMode::Off];
+        let scales = [0.50_f32, 1.00, 1.50];
 
         for (kind, base) in islands {
             let [x0, y0, x1, y1] = base.from;
@@ -14934,14 +15712,18 @@ mod tests {
             let default_right = base.to[0] + src_w * base.scale;
             for &anchor in &anchors {
                 for &hud_scale in &scales {
-                    for &label_mode in &label_modes {
-                        let (scale, [to_x, to_y]) = resolve_island_placement(
+                    for &show_top_bars in &[false, true] {
+                        let (scale, [to_x, to_y]) = resolve_island_placement_scaled(
                             kind,
                             base,
                             anchor,
                             base.to,
                             hud_scale,
-                            label_mode,
+                            show_top_bars,
+                            1.0,
+                            show_top_bars,
+                            1.0,
+                            1.0,
                         );
                         let expected_scale = base.scale * hud_scale;
                         assert!(
@@ -14976,12 +15758,11 @@ mod tests {
                                     }
                                     HudKind::Powers => {
                                         assert!((to_x - base.to[0]).abs() < 1e-4, "Powers stays left-anchored");
-                                        let expected_y = if label_mode == PowerLabelMode::AboveBar {
-                                            base.to[1]
-                                        } else {
-                                            12.0
-                                        };
-                                        assert!((to_y - expected_y).abs() < 1e-4);
+                                        let expected_y = if show_top_bars { base.to[1] } else { 8.0 };
+                                        assert!(
+                                            (to_y - expected_y).abs() < 1e-4,
+                                            "Powers default y={to_y}, expected {expected_y} (scale={hud_scale})"
+                                        );
                                     }
                                 }
                             }
@@ -14990,33 +15771,44 @@ mod tests {
                             | HudAnchor::BottomLeft
                             | HudAnchor::BottomRight => {
                                 assert!(
-                                    to_x >= 4.0 - 1e-4 && to_x + w <= 396.0 + 1e-4,
-                                    "{kind:?} {anchor:?} x out of [4..396] at {hud_scale}: [{to_x}, {}]",
+                                    to_x >= -1e-4 && to_x + w <= 400.0 + 1e-4,
+                                    "{kind:?} {anchor:?} x out of [0..400] at {hud_scale}: [{to_x}, {}]",
                                     to_x + w
                                 );
                                 assert!(
-                                    to_y >= 4.0 - 1e-4 && to_y + h <= 236.0 + 1e-4,
-                                    "{kind:?} {anchor:?} y out of [4..236] at {hud_scale}: [{to_y}, {}]",
+                                    to_y >= -1e-4 && to_y + h <= 240.0 + 1e-4,
+                                    "{kind:?} {anchor:?} y out of [0..240] at {hud_scale}: [{to_y}, {}]",
                                     to_y + h
                                 );
+                                let expected_tl_y = if show_top_bars {
+                                    crate::hud::HEALTH_BASE_BOTTOM + 2.5
+                                } else {
+                                    2.0
+                                };
+                                let expected_tr_y = if show_top_bars {
+                                    crate::hud::SCORE_BASE_BOTTOM + 2.5
+                                } else {
+                                    2.0
+                                };
                                 match anchor {
                                     HudAnchor::TopLeft => {
-                                        assert!((to_x - 8.0).abs() < 1e-3 && (to_y - 8.0).abs() < 1e-3);
+                                        assert!((to_x - 2.0).abs() < 1e-3 && (to_y - expected_tl_y).abs() < 1e-3);
                                     }
                                     HudAnchor::TopRight => {
                                         assert!(
-                                            ((to_x + w) - 392.0).abs() < 1e-3 && (to_y - 8.0).abs() < 1e-3
+                                            ((to_x + w) - 398.0).abs() < 1e-3
+                                                && (to_y - expected_tr_y).abs() < 1e-3
                                         );
                                     }
                                     HudAnchor::BottomLeft => {
                                         assert!(
-                                            (to_x - 8.0).abs() < 1e-3 && ((to_y + h) - 232.0).abs() < 1e-3
+                                            (to_x - 2.0).abs() < 1e-3 && ((to_y + h) - 238.0).abs() < 1e-3
                                         );
                                     }
                                     HudAnchor::BottomRight => {
                                         assert!(
-                                            ((to_x + w) - 392.0).abs() < 1e-3
-                                                && ((to_y + h) - 232.0).abs() < 1e-3
+                                            ((to_x + w) - 398.0).abs() < 1e-3
+                                                && ((to_y + h) - 238.0).abs() < 1e-3
                                         );
                                     }
                                     HudAnchor::Default | HudAnchor::Custom => unreachable!(),
@@ -15315,6 +16107,52 @@ mod tests {
     }
 
     #[test]
+    fn top_screen_battery_indicator_is_culled_globally() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        let top_rect = |left: f32, upper: f32, right: f32, lower: f32| {
+            rect(240.0 - lower, 400.0 - right, 240.0 - upper, 400.0 - left, (240.0, 400.0))
+        };
+        let battery_q = top_rect(382.0, 1.0, 398.0, 12.0);
+        let wifi_q = top_rect(360.0, 1.0, 376.0, 12.0);
+        let score_q = top_rect(308.0, 0.0, 400.0, 42.0);
+
+        let mut imsg_regs = target_registers();
+        sized(&mut imsg_regs, 240, 400);
+        imsg_regs[REG_TEXTURE_CONFIG] = 1;
+        imsg_regs[TEXTURE_UNIT_BASES[0] + 1] = 256 << 16 | 128;
+        imsg_regs[TEXTURE_UNIT_BASES[0] + 13] = 9; // TextureFormat::La4
+
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+
+        // 1. Outside battle: battery icon is culled AND still marks `frontend_menu_seen`.
+        assert!(!resources.portraits.frontend_menu_seen);
+        let res_menu = rasterize(&imsg_regs, &mut memory, &mut resources, Vertices::Shaded(&battery_q));
+        assert_eq!(res_menu, Some(0), "menu battery indicator must be culled");
+        assert!(resources.portraits.frontend_menu_seen, "menu battery draw must still set frontend_menu_seen");
+
+        // 2. During battle: battery icon is culled even when show_score is true.
+        resources.portraits.in_battle = true;
+        resources.portraits.active_battle = true;
+        set_hud_config(HudConfig { show_score: true, ..HudConfig::default() });
+        let res_battle = rasterize(&imsg_regs, &mut memory, &mut resources, Vertices::Shaded(&battery_q));
+        assert_eq!(res_battle, Some(0), "battle battery indicator must be culled");
+
+        // 3. Adjacent Wi-Fi icon batched with battery: battery is dropped, Wi-Fi (16x11 = 176 px) stays.
+        let mut batched = Vec::new();
+        batched.extend_from_slice(&wifi_q);
+        batched.extend_from_slice(&battery_q);
+        let res_batched = rasterize(&imsg_regs, &mut memory, &mut resources, Vertices::Shaded(&batched));
+        assert_eq!(res_batched, Some(176), "batched draw should cull only battery and keep Wi-Fi");
+
+        // 4. Native SCORE badge (`256x256` atlas) is untouched.
+        let mut score_regs = imsg_regs.clone();
+        score_regs[TEXTURE_UNIT_BASES[0] + 1] = 256 << 16 | 256;
+        let res_score = rasterize(&score_regs, &mut memory, &mut resources, Vertices::Shaded(&score_q));
+        assert_eq!(res_score, Some(92 * 42), "SCORE badge must never be culled by battery filter");
+    }
+
+    #[test]
     fn resolve_island_placement_custom_anchor_and_clamping() {
         let islands = [
             (HudKind::Counters, ISLANDS[0]),
@@ -15331,51 +16169,64 @@ mod tests {
 
                 // In-bounds custom position is honored verbatim
                 let target_pos = [90.0_f32, 80.0_f32];
-                let (scale, [to_x, to_y]) = resolve_island_placement(
+                let (scale, [to_x, to_y]) = resolve_island_placement_scaled(
                     kind,
                     base,
                     HudAnchor::Custom,
                     target_pos,
                     hud_scale,
-                    PowerLabelMode::Bottom,
+                    true,
+                    1.0,
+                    true,
+                    1.0,
+                    1.0,
                 );
                 assert!((scale - expected_scale).abs() < 1e-5);
                 assert!((to_x - target_pos[0]).abs() < 1e-4, "{kind:?} custom x={to_x}");
                 assert!((to_y - target_pos[1]).abs() < 1e-4, "{kind:?} custom y={to_y}");
 
-                // Extreme negative / positive coordinates clamp strictly inside [4..=396, 4..=236]
+                // Extreme negative / positive coordinates clamp strictly inside [0..=400, 0..=240]
+                // so players can hug any screen edge completely flush with zero forced border gap.
                 for extreme in [[-500.0, -500.0], [0.0, 0.0], [400.0, 240.0], [999.0, 999.0]] {
-                    let (_, [cx, cy]) = resolve_island_placement(
+                    let (_, [cx, cy]) = resolve_island_placement_scaled(
                         kind,
                         base,
                         HudAnchor::Custom,
                         extreme,
                         hud_scale,
-                        PowerLabelMode::Bottom,
+                        true,
+                        1.0,
+                        true,
+                        1.0,
+                        1.0,
                     );
                     assert!(
-                        cx >= 4.0 - 1e-4 && cx + w <= 396.0 + 1e-4,
+                        cx >= -1e-4 && cx + w <= 400.0 + 1e-4,
                         "{kind:?} extreme {extreme:?} at scale {hud_scale}: x=[{cx}, {}]",
                         cx + w
                     );
                     assert!(
-                        cy >= 4.0 - 1e-4 && cy + h <= 236.0 + 1e-4,
+                        cy >= -1e-4 && cy + h <= 240.0 + 1e-4,
                         "{kind:?} extreme {extreme:?} at scale {hud_scale}: y=[{cy}, {}]",
                         cy + h
                     );
                 }
 
                 // Non-finite custom coords fall back to base.to and clamp cleanly
-                let (_, [fx, fy]) = resolve_island_placement(
+                let (_, [fx, fy]) = resolve_island_placement_scaled(
                     kind,
                     base,
                     HudAnchor::Custom,
                     [f32::NAN, f32::INFINITY],
                     hud_scale,
-                    PowerLabelMode::Bottom,
+                    true,
+                    1.0,
+                    true,
+                    1.0,
+                    1.0,
                 );
-                assert!(fx >= 4.0 - 1e-4 && fx + w <= 396.0 + 1e-4);
-                assert!(fy >= 4.0 - 1e-4 && fy + h <= 236.0 + 1e-4);
+                assert!(fx >= -1e-4 && fx + w <= 400.0 + 1e-4);
+                assert!(fy >= -1e-4 && fy + h <= 240.0 + 1e-4);
             }
         }
 
@@ -15613,7 +16464,7 @@ mod tests {
 
         assert_eq!(resources.portraits.hud.len(), 6);
         let (card_x0, card_y0, card_x1, card_y1) = top_bounds(&resources.portraits.hud[0]);
-        assert!(card_x0 >= 268.0 && card_x1 <= 393.0 && card_y0 >= 74.0 && card_y1 <= 120.0);
+        assert!(card_x0 >= 268.0 && card_x1 <= 393.0 && card_y0 >= 98.0 && card_y1 <= 145.0);
 
         // Every pickup icon / border / star draw must land strictly INSIDE the top-screen card box!
         for (idx, label) in [(1, "power icon"), (2, "weapon icon"), (3, "icon border"), (4, "weapon stars")] {
@@ -15719,7 +16570,7 @@ mod tests {
 
         let (x0, y0, x1, y1) = top_bounds(&resources.portraits.hud[0]);
         assert!(
-            x0 >= 358.0 && x1 <= 394.0 && y0 >= 62.0 && y1 <= 98.0,
+            x0 >= 358.0 && x1 <= 394.0 && y0 >= 98.0 && y1 <= 134.0,
             "condensed icon should dock cleanly on right edge beneath SCORE/Buffs: ({x0:.1}..{x1:.1}, {y0:.1}..{y1:.1})"
         );
         let alpha = (resources.portraits.hud[0].registers[0x0FB] >> 24) as i32;
@@ -15839,7 +16690,10 @@ mod tests {
             HudAnchor::Default,
             [0.0, 0.0],
             1.0,
-            PowerLabelMode::Off,
+            true,
+            1.0,
+            true,
+            1.0,
             scale_21x9,
         );
         assert!((powers_pos[0] - ISLANDS[1].to[0] * scale_21x9).abs() < 1e-2);
@@ -15850,11 +16704,211 @@ mod tests {
             HudAnchor::Default,
             [0.0, 0.0],
             1.0,
-            PowerLabelMode::Off,
+            true,
+            1.0,
+            true,
+            1.0,
             scale_21x9,
         );
         let counters_w = (ISLANDS[0].from[2] - ISLANDS[0].from[0]) * ISLANDS[0].scale * scale_21x9;
         let expected_right = 400.0 - (400.0 - (ISLANDS[0].to[0] + (ISLANDS[0].from[2] - ISLANDS[0].from[0]) * ISLANDS[0].scale)) * scale_21x9;
         assert!(((counters_pos[0] + counters_w) - expected_right).abs() < 1e-2);
+    }
+
+    #[test]
+    fn per_element_scales_transform_health_score_and_islands_independently() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        crate::set_hud_scale(1.0);
+        crate::set_reticle_scale(1.0);
+
+        let top_rect = |left: f32, upper: f32, right: f32, lower: f32| -> Vec<Vertex> {
+            let v = |sx: f32, sy: f32| -> Vertex {
+                let bx = 240.0 - sy;
+                let by = 400.0 - sx;
+                Vertex {
+                    clip: [bx / 120.0 - 1.0, by / 200.0 - 1.0, -0.5, 1.0],
+                    color: RED,
+                    texcoords: [[0.0; 2]; 3],
+                    quaternion: [0.0, 0.0, 0.0, 1.0],
+                    view: [0.0; 3],
+                    ..Default::default()
+                }
+            };
+            vec![
+                v(left, upper),
+                v(right, upper),
+                v(right, lower),
+                v(left, upper),
+                v(right, lower),
+                v(left, lower),
+            ]
+        };
+        let bounds = |verts: &[Vertex]| -> (f32, f32, f32, f32) {
+            let (mut l, mut u, mut r, mut d) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for v in verts {
+                let bx = (v.clip[0] / v.clip[3] * 0.5 + 0.5) * 240.0;
+                let by = (v.clip[1] / v.clip[3] * 0.5 + 0.5) * 400.0;
+                let (sx, sy) = (400.0 - by, 240.0 - bx);
+                l = l.min(sx);
+                u = u.min(sy);
+                r = r.max(sx);
+                d = d.max(sy);
+            }
+            (l, u, r, d)
+        };
+
+        // Independent Health (1.40x) and Score (0.65x) scales at 1.0 aspect / 1.0 master scale.
+        set_hud_config(HudConfig {
+            health_scale: 1.40,
+            score_scale: 0.65,
+            ..HudConfig::default()
+        });
+
+        let health = top_rect(10.0, 4.0, 110.0, 24.0);
+        match transform_top_battle_hud_triangles(&health, 0, true, true, 1.0) {
+            TopHudFilter::KeepSubset(out) => {
+                let (l, u, r, d) = bounds(&out);
+                assert!((l - 14.0).abs() < 1e-2, "health left {l}");
+                assert!((u - 5.6).abs() < 1e-2, "health upper {u}");
+                assert!((r - 154.0).abs() < 1e-2, "health right {r}");
+                assert!((d - 33.6).abs() < 1e-2, "health lower {d}");
+            }
+            _ => panic!("expected KeepSubset for scaled Health"),
+        }
+
+        let score = top_rect(320.0, 0.0, 400.0, 40.0);
+        match transform_top_battle_hud_triangles(&score, 0, true, true, 1.0) {
+            TopHudFilter::KeepSubset(out) => {
+                let (l, u, r, d) = bounds(&out);
+                assert!((r - 400.0).abs() < 1e-2, "score right edge must stay anchored at 400, got {r}");
+                assert!((l - (400.0 - 80.0 * 0.65)).abs() < 1e-2, "score left {l}");
+                assert!(u.abs() < 1e-2, "score top {u}");
+                assert!((d - 40.0 * 0.65).abs() < 1e-2, "score lower {d}");
+            }
+            _ => panic!("expected KeepSubset for scaled Score"),
+        }
+
+        // Mirrored islands scale independently up to 1.60x (and clamp safely at 2.0x inside 400x240).
+        for &(eff, expected_eff) in &[(0.50_f32, 0.50_f32), (1.25, 1.25), (1.60, 1.60), (2.50, 2.00)] {
+            for (kind, base) in [
+                (HudKind::Counters, ISLANDS[0]),
+                (HudKind::Powers, ISLANDS[1]),
+                (HudKind::Buffs, BUFFS_ISLAND),
+                (HudKind::ItemCard, ITEM_CARD_ISLAND),
+            ] {
+                let (scale, [x, y]) = resolve_island_placement_scaled(
+                    kind,
+                    base,
+                    HudAnchor::Custom,
+                    [390.0, 230.0],
+                    eff,
+                    true,
+                    1.0,
+                    true,
+                    1.0,
+                    1.0,
+                );
+                assert!((scale - base.scale * expected_eff).abs() < 1e-5);
+                let w = (base.from[2] - base.from[0]) * scale;
+                let h = (base.from[3] - base.from[1]) * scale;
+                assert!(x >= -1e-4 && x + w <= 400.0 + 1e-4, "{kind:?} x=[{x}, {}]", x + w);
+                assert!(y >= -1e-4 && y + h <= 240.0 + 1e-4, "{kind:?} y=[{y}, {}]", y + h);
+            }
+        }
+    }
+
+    #[test]
+    fn shrinking_air_orbs_powers_counters_buffs_item_card_preserves_exact_anchors_at_50_100_150() {
+        let scale_16x9 = 15.0_f32 / 16.0;
+        for &eff in &[0.50_f32, 1.00, 1.50] {
+            // 1. Air Orbs: tight [8..136, 195..235] stays pinned at (8 * scale_x, 36.0) at ALL scales!
+            let (air_s, [ax, ay]) = resolve_island_placement_scaled(
+                HudKind::Powers,
+                powers_island_spec(true, PowerLabelMode::Off),
+                HudAnchor::Default,
+                [0.0, 0.0],
+                eff,
+                true,
+                1.0,
+                true,
+                1.0,
+                scale_16x9,
+            );
+            assert!((air_s - 0.46 * eff).abs() < 1e-5);
+            assert!((ax - 8.0 * scale_16x9).abs() < 1e-3, "Air Orbs x={ax}");
+            assert!((ay - 36.0).abs() < 1e-3, "Air Orbs y={ay} must stay at 36.0 at scale {eff}");
+
+            // 2. Ground Powers (Bottom/Off): tight [0..136, 198..238] stays pinned at (8 * scale_x, 36.0)!
+            let (pow_s, [px, py]) = resolve_island_placement_scaled(
+                HudKind::Powers,
+                powers_island_spec(false, PowerLabelMode::Bottom),
+                HudAnchor::Default,
+                [0.0, 0.0],
+                eff,
+                true,
+                1.0,
+                true,
+                1.0,
+                scale_16x9,
+            );
+            assert!((pow_s - 0.46 * eff).abs() < 1e-5);
+            assert!((px - 8.0 * scale_16x9).abs() < 1e-3);
+            assert!((py - 36.0).abs() < 1e-3, "Land Powers y={py} must stay at 36.0 at scale {eff}");
+
+            // 3. Counters: right-anchored to 400 - (400 - 301.44) * scale_x, y = 3.0!
+            let (cnt_s, [cx, cy]) = resolve_island_placement_scaled(
+                HudKind::Counters,
+                COUNTERS_ISLAND,
+                HudAnchor::Default,
+                [0.0, 0.0],
+                eff,
+                true,
+                1.0,
+                true,
+                1.0,
+                scale_16x9,
+            );
+            let cnt_w = (COUNTERS_ISLAND.from[2] - COUNTERS_ISLAND.from[0]) * cnt_s * scale_16x9;
+            let expected_cnt_right = 400.0 - (400.0 - 301.44) * scale_16x9;
+            assert!(((cx + cnt_w) - expected_cnt_right).abs() < 1e-2, "Counters right={} expected {expected_cnt_right}", cx + cnt_w);
+            assert!((cy - 3.0).abs() < 1e-3);
+
+            // 4. Buffs: right-anchored to 400 - 6.0 * scale_x, y = 40.0!
+            let (buf_s, [bx, by]) = resolve_island_placement_scaled(
+                HudKind::Buffs,
+                BUFFS_ISLAND,
+                HudAnchor::Default,
+                [0.0, 0.0],
+                eff,
+                true,
+                1.0,
+                true,
+                1.0,
+                scale_16x9,
+            );
+            let buf_w = (BUFFS_ISLAND.from[2] - BUFFS_ISLAND.from[0]) * buf_s * scale_16x9;
+            assert!(((bx + buf_w) - (400.0 - 6.0 * scale_16x9)).abs() < 1e-2);
+            assert!((by - 40.0).abs() < 1e-3);
+
+            // 5. ItemCard: right-anchored cleanly below Buffs at y = 100.0!
+            let (itm_s, [ix, iy]) = resolve_island_placement_scaled(
+                HudKind::ItemCard,
+                ITEM_CARD_ISLAND,
+                HudAnchor::Default,
+                [0.0, 0.0],
+                eff,
+                true,
+                1.0,
+                true,
+                1.0,
+                scale_16x9,
+            );
+            let itm_w = (ITEM_CARD_ISLAND.from[2] - ITEM_CARD_ISLAND.from[0]) * itm_s * scale_16x9;
+            let expected_itm_right = 400.0
+                - (400.0 - (ITEM_CARD_ISLAND.to[0] + (ITEM_CARD_ISLAND.from[2] - ITEM_CARD_ISLAND.from[0]) * ITEM_CARD_ISLAND.scale))
+                    * scale_16x9;
+            assert!(((ix + itm_w) - expected_itm_right).abs() < 1e-2);
+            assert!((iy - 100.0).abs() < 1e-3);
+        }
     }
 }

@@ -11,8 +11,37 @@ use ash::vk;
 pub use crate::backend::VulkanCompatInfo;
 
 static CUSTOM_DRIVER: RwLock<(Option<PathBuf>, Option<String>)> = RwLock::new((None, None));
+static ANDROID_DRIVER_DIRS: RwLock<(Option<PathBuf>, Option<PathBuf>)> = RwLock::new((None, None));
 static ACTIVE_CUSTOM_DRIVER_NAME: RwLock<Option<String>> = RwLock::new(None);
 static FORCE_VK11_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+/// Configures Android's `applicationInfo.nativeLibraryDir` and writable internal
+/// driver directory (e.g. `<internal_files_dir>/drivers`) for `libadrenotools`.
+pub fn set_android_driver_dirs(native_lib_dir: Option<PathBuf>, driver_tmp_dir: Option<PathBuf>) {
+    if let Ok(mut guard) = ANDROID_DRIVER_DIRS.write() {
+        *guard = (native_lib_dir, driver_tmp_dir);
+    }
+}
+
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn configured_android_driver_dirs() -> (Option<PathBuf>, Option<PathBuf>) {
+    let (mut native_lib_dir, mut driver_tmp_dir) = ANDROID_DRIVER_DIRS
+        .read()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or((None, None));
+    if native_lib_dir.is_none() {
+        native_lib_dir = std::env::var_os("ZAKURO_ANDROID_NATIVE_LIB_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+    }
+    if driver_tmp_dir.is_none() {
+        driver_tmp_dir = std::env::var_os("ZAKURO_ANDROID_DRIVER_TMP_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+    }
+    (native_lib_dir, driver_tmp_dir)
+}
 
 /// Configures an optional custom Vulkan driver `.so` path (e.g. Adreno Turnip on Android).
 pub fn set_custom_vulkan_driver(path: Option<PathBuf>) {
@@ -183,14 +212,39 @@ pub(crate) fn load_vulkan_entry() -> Result<ash::Entry, String> {
     #[cfg(not(target_os = "horizon"))]
     {
         if let Some((path, friendly_name)) = configured_custom_driver() {
-            // SAFETY: attempting to load user-specified Vulkan ICD / driver `.so` (e.g. Turnip on Android).
+            let display_name = friendly_name.unwrap_or_else(|| {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string())
+            });
+            #[cfg(target_os = "android")]
+            {
+                let (native_lib_dir, driver_tmp_dir) = configured_android_driver_dirs();
+                match crate::adrenotools::open_custom_vulkan(
+                    &path,
+                    native_lib_dir.as_deref(),
+                    driver_tmp_dir.as_deref(),
+                ) {
+                    Ok(entry) => {
+                        set_active_custom_driver_name(Some(display_name.clone()));
+                        log::info!(
+                            "loaded custom Vulkan driver '{}' via libadrenotools from {}",
+                            display_name,
+                            path.display()
+                        );
+                        return Ok(entry);
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "libadrenotools custom Vulkan driver load failed for {} ({error}); trying direct load_from fallback",
+                            path.display()
+                        );
+                    }
+                }
+            }
+            // SAFETY: attempting to load user-specified Vulkan ICD / driver `.so` directly.
             match unsafe { ash::Entry::load_from(&path) } {
                 Ok(entry) => {
-                    let display_name = friendly_name.unwrap_or_else(|| {
-                        path.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string())
-                    });
                     set_active_custom_driver_name(Some(display_name.clone()));
                     log::info!(
                         "loaded custom Vulkan driver '{}' from {}",
@@ -404,5 +458,16 @@ mod tests {
             .summary(),
             "Custom driver: Turnip (Vulkan 1.3)"
         );
+    }
+
+    #[test]
+    fn android_driver_dirs_roundtrip() {
+        use super::{configured_android_driver_dirs, set_android_driver_dirs};
+
+        let native = PathBuf::from("/data/app/uprising/lib/arm64");
+        let tmp = PathBuf::from("/data/user/0/uprising/files/drivers");
+        set_android_driver_dirs(Some(native.clone()), Some(tmp.clone()));
+        assert_eq!(configured_android_driver_dirs(), (Some(native), Some(tmp)));
+        set_android_driver_dirs(None, None);
     }
 }

@@ -6,9 +6,9 @@
   <a href="https://playported.com/ports/2603-kid-icarus-uprising/"><img alt="Listed on PlayPorted" src="https://playported.com/badge.svg" height="28"></a>
 </p>
 
-A native static recompilation of *Kid Icarus: Uprising* for **Windows**, **macOS (Apple Silicon)**, **Linux / Steam Deck / SteamOS**, and **Nintendo Switch** *(formerly **UprisingNX**)*.
+A native static recompilation of *Kid Icarus: Uprising* for **Windows**, **macOS (Apple Silicon)**, **Linux / Steam Deck / SteamOS**, **Nintendo Switch**, and **Android (Beta)** *(formerly **UprisingNX**)*.
 
-No emulator setup, no external C compiler, and no copyrighted game files shipped—just drop in your own decrypted USA ROM on first launch and it compiles to native machine code in seconds.
+No emulator setup, no external C compiler, and no copyrighted game files shipped—just drop in your own decrypted USA or European ROM on first launch and it compiles to native machine code in seconds.
 
 - **Widescreen & Ultra HD:** Native **16:9 Widescreen** & **21:9 Ultrawide**, single-screen menus/HUD, **4× vector HD fonts**, and up to **16× resolution (6400×3840)** with **16× AF**
 - **High-FPS Playback:** Smooth GPU frame interpolation up to **240+ FPS / Uncapped** with authentic 1× game physics and audio
@@ -47,9 +47,9 @@ No emulator setup, no external C compiler, and no copyrighted game files shipped
 
 ## What You Need Before Installing
 
-> **Game File Required (All Platforms):** You need a legally dumped, **decrypted USA 1.0** copy of *Kid Icarus: Uprising* (`.3ds`, `.cci`, or `.cia` — Title ID `0004000000030100`).
+> **Game File Required (All Platforms):** You need a legally dumped, **decrypted USA or European** copy of *Kid Icarus: Uprising* (`.3ds`, `.cci`, `.zcci`, or `.cia` — USA Title ID `0004000000030100`, EU Title ID `0004000000030200`).
 > - Encrypted dumps won't work—decrypt them on your 3DS first using GodMode9.
-> - EU and Japanese ROMs are not supported yet.
+> - Japanese ROMs are not supported yet.
 
 ---
 
@@ -86,6 +86,22 @@ No emulator setup, no external C compiler, and no copyrighted game files shipped
 - When started through **[RecompLauncher](https://recomplauncher.com/game/uprisingrecompiled)**, all saves, settings, mods, caches, and logs automatically stay in the launcher's managed data folder (`RECOMPLAUNCHER_DATA`), your ROM is read directly in place (Easy Setup), and updates are handled cleanly by the launcher.
 
 </details>
+
+---
+
+### Android *(Beta)*
+
+> **Beta Status:** Android support is currently in **Beta** — performance and visual accuracy vary across SoCs and Vulkan drivers. Please share device compatibility notes, feedback, and bug reports in the **[Android Beta Testing & Feedback Discussion (#37)](https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37)**.
+
+1. **Download the Beta APK:** Grab `uprising-recompiled-android-arm64-v8a.apk` (Android 11+, `arm64-v8a`, 16 KB page-size aligned) from the rolling **[Beta Builds Pre-release](https://github.com/Angle-Brackets/UprisingRecompiled/releases/tag/beta-builds)** *(kept off stable releases so desktop updaters and RecompLauncher don't pick it up)*.
+2. **Install & import your ROM:** Open the `.apk` on your Android phone or handheld, launch **Kid Icarus: Uprising Recompiled**, and select your legally dumped, **decrypted USA or European** ROM (`.cci`, `.3ds`, `.zcci`, or `.cia`) through the file picker—it compiles once on first launch.
+3. *(Optional — Snapdragon / Adreno devices)* Open **`☰` → Settings → Graphics → Pick Custom Driver (`.zip` / `.so`)** to load a Mesa Turnip driver via `libadrenotools`.
+
+**What's supported in the Android Beta:**
+- **Native Vulkan & Custom Drivers:** Native Vulkan rendering with persistent pipeline caching, in-app Turnip / custom `.zip` & `.so` driver loading (`libadrenotools`), and **Match Display (Fill Screen)** edge-to-edge widescreen for 19.5:9 / 20:9 / 21:9 screens.
+- **Multi-Touch Battle Controls:** Floating virtual stick, Fire+Aim ring (or **Separate Fire** pill), **Toggle Sprint** by default, optional **Free Cam** toggle, display-cutout safe areas, customizable scale/opacity/left-handed mirroring, a physically centered top utility bar (**`Pause`** = real 3DS `START`, **`☰`** = Recomp Settings, **`Recenter`**, **`Bottom`**), and **direct tap/swipe on the live Powers tablet (`‹` / center / `›`) & Air Special Attack Orbs**.
+- **Visual HUD Layout Designer:** Reposition and resize individual HUD elements (`50%–160%`) with separate **Ground Combat** and **Air Combat** profiles and a side-by-side landscape mobile layout.
+- **Controllers, Gyro & Dual-Screen Handhelds:** USB & Bluetooth gamepads (automatically hides touch overlay in `Auto` mode), API 31+ external controller gyro and device gyro, **Stacked Portrait** orientation, **Secondary Display** (`Presentation`) output with touch input, frontend launch intents (**ES-DE**, **Daijishō**, **Beacon**), soft-keyboard (IME) input, haptics, automatic audio recovery, and built-in `beta-builds` update notifications (**Settings → System → Updates**).
 
 ---
 
@@ -234,7 +250,7 @@ On Nintendo Switch, Handheld and Docked settings are stored separately and switc
 
 ## Good to Know (v0.3 Limitations)
 
-- **USA 1.0 ROM only:** Only decrypted USA 1.0 (`0004000000030100`) dumps are supported right now.
+- **USA & European ROMs only:** Decrypted USA (`0004000000030100`) and European (`0004000000030200`, Multi-5) dumps are supported; Japanese ROMs are not supported yet.
 - **Vulkan 1.3 required on PC:** Windows and Linux need a Vulkan 1.3-capable GPU driver (macOS Apple Silicon bundles MoltenVK over Metal automatically).
 - **Switch requires Title Override:** Hold `R` while opening a game to enter Homebrew Menu; Album (Applet) mode doesn't have enough memory/JIT permissions.
 - **Single-player / offline only:** Online multiplayer and StreetPass aren't implemented.

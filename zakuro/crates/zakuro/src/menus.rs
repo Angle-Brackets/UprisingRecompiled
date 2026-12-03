@@ -173,7 +173,13 @@ impl SettingsTab {
             SettingsTab::Graphics => "Graphics",
             SettingsTab::Hud => "HUD",
             SettingsTab::AudioWindow => "Audio & Window",
-            SettingsTab::Controls => "Controls",
+            SettingsTab::Controls => {
+                if cfg!(target_os = "android") {
+                    "Touch Controls"
+                } else {
+                    "Keyboard & Mouse"
+                }
+            }
             SettingsTab::Controller => "Controller",
             SettingsTab::Mods => "Mods",
             SettingsTab::System => "System",
@@ -217,6 +223,8 @@ pub struct Menus {
     pub options_open: bool,
     /// Full-window interactive 16:9 drag-and-drop HUD layout editor overlay.
     pub hud_editor_open: bool,
+    /// Active combat HUD profile selected in Settings -> HUD and the HUD Layout Designer.
+    pub hud_combat_mode: crate::settings::HudCombatMode,
     /// Active tab in the unified parchment settings page.
     pub settings_tab: SettingsTab,
     /// Page navigation animation progress: 0.0 = Setup/Pause, 1.0 = Settings page.
@@ -407,17 +415,18 @@ pub(crate) fn parchment_frame(margin: i8, alpha: f32) -> egui::Frame {
 }
 
 pub(crate) fn parchment_button(ui: &mut egui::Ui, label: &str, size: Vec2, primary: bool) -> egui::Response {
+    let enabled = ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-        let active = response.is_pointer_button_down_on();
+        let hovered = enabled && response.hovered();
+        let active = enabled && response.is_pointer_button_down_on();
         let round = egui::CornerRadius::same(6);
         let painter = ui.painter();
 
         // Subtle parchment drop shadow matching the game's pill buttons; presses down on click.
         let press_y = if active { 1.5 } else { 0.0 };
         let btn_rect = rect.translate(Vec2::new(0.0, press_y));
-        if !active {
+        if enabled && !active {
             painter.rect_filled(
                 rect.translate(Vec2::new(0.0, 2.5)),
                 round,
@@ -425,7 +434,13 @@ pub(crate) fn parchment_button(ui: &mut egui::Ui, label: &str, size: Vec2, prima
             );
         }
 
-        let (fill, stroke, text_color) = if primary {
+        let (fill, stroke, text_color) = if !enabled {
+            (
+                Color32::from_rgb(218, 214, 206),
+                egui::Stroke::new(1.2, Color32::from_rgb(156, 150, 142)),
+                Color32::from_rgb(132, 128, 122),
+            )
+        } else if primary {
             let fill = if active {
                 Color32::from_rgb(184, 24, 28)
             } else if hovered {
@@ -465,15 +480,70 @@ pub(crate) fn parchment_button(ui: &mut egui::Ui, label: &str, size: Vec2, prima
         );
         let text_pos = btn_rect.center() - galley.size() / 2.0;
         painter.galley(text_pos, galley.clone(), text_color);
-        if primary {
+        if primary && enabled {
             // Slight ink boldness matching `heavy_title`.
             painter.galley(text_pos + Vec2::new(0.5, 0.0), galley, text_color);
         }
     }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// Draws a crisp vector warning triangle (`!` inside an amber-gold triangle with ink outline;
+/// never relies on emoji fonts).
+pub(crate) fn paint_warning_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.01 {
+        return;
+    }
+    let top = egui::pos2(center.x, center.y - size * 0.50);
+    let br = egui::pos2(center.x + size * 0.52, center.y + size * 0.42);
+    let bl = egui::pos2(center.x - size * 0.52, center.y + size * 0.42);
+    let tri = vec![top, br, bl];
+
+    // Subtle ink shadow so the icon pops off parchment and crimson alike.
+    let shadow_off = Vec2::new(0.8, 1.2);
+    let shadow_tri: Vec<egui::Pos2> = tri.iter().map(|p| *p + shadow_off).collect();
+    painter.add(egui::Shape::convex_polygon(
+        shadow_tri,
+        SHADOW.gamma_multiply(a * 0.8),
+        egui::Stroke::NONE,
+    ));
+
+    painter.add(egui::Shape::convex_polygon(
+        tri,
+        ORANGE.gamma_multiply(a),
+        egui::Stroke::new((size * 0.095).max(1.2), INK.gamma_multiply(a)),
+    ));
+
+    // Crisp exclamation stem + dot.
+    let stem_w = (size * 0.135).max(1.6);
+    painter.line_segment(
+        [
+            egui::pos2(center.x, center.y - size * 0.18),
+            egui::pos2(center.x, center.y + size * 0.09),
+        ],
+        egui::Stroke::new(stem_w, INK.gamma_multiply(a)),
+    );
+    painter.circle_filled(
+        egui::pos2(center.x, center.y + size * 0.25),
+        (size * 0.075).max(1.05),
+        INK.gamma_multiply(a),
+    );
 }
 
 impl Menus {
+    /// Whether an in-app update is available to download or ready to restart.
+    pub(crate) fn has_pending_update(&self) -> bool {
+        matches!(
+            self.update_state,
+            crate::updater::UpdateState::Available(_) | crate::updater::UpdateState::ReadyToRestart { .. }
+        )
+    }
+
     /// Whether the unified Kid Icarus parchment settings page is open (or requested).
     pub(crate) fn parchment_settings_target(&self) -> bool {
         self.options_open || (self.kiu_mode && self.settings_open)
@@ -527,6 +597,7 @@ impl Menus {
             .frame(egui::Frame::new().fill(Color32::from_rgb(18, 16, 22)))
             .show(ui, |_ui| {});
 
+        self.draw_toast(&ctx);
         let eased = self.step_settings_anim(&ctx);
         let setup_vis = (1.0 - eased * 2.0).clamp(0.0, 1.0);
         if setup_vis <= 0.01 {
@@ -787,9 +858,8 @@ impl Menus {
                     if ui.button("Settings").clicked() {
                         self.settings_open = true;
                     }
-                    if ui.button("Multiplayer").clicked() {
-                        self.multiplayer_open = true;
-                    }
+                    ui.add_enabled(false, egui::Button::new("Multiplayer"))
+                        .on_disabled_hover_text("Multiplayer is currently under development.");
                     if ui.add_enabled(settings.games.is_some(), egui::Button::new("Refresh")).clicked() {
                         actions.push(Action::Rescan);
                     }
@@ -937,38 +1007,12 @@ impl Menus {
     ) -> Vec<Action> {
         let mut actions = Vec::new();
         let ctx = ui.ctx().clone();
-        if let Some((text, since)) = &self.toast {
-            if since.elapsed() < std::time::Duration::from_millis(2500) {
-                egui::Area::new(egui::Id::new("toast"))
-                    .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
-                    .interactable(false)
-                    .show(&ctx, |ui| {
-                        egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.label(text);
-                        });
-                    });
-                ctx.request_repaint();
-            } else {
-                self.toast = None;
-            }
-        }
+        self.draw_toast(&ctx);
         if fast {
-            egui::Area::new(egui::Id::new("fast forward"))
-                .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-8.0, 8.0))
-                .interactable(false)
-                .show(&ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.label(RichText::new("» fast forward").monospace());
-                    });
-                });
+            self.draw_fast_forward_badge(&ctx);
         }
         if let Some(fps) = fps {
-            // clicks go through to the screen under it
-            egui::Area::new(egui::Id::new("fps")).fixed_pos(egui::pos2(8.0, 8.0)).interactable(false).show(&ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.label(RichText::new(format!("{fps:.0} fps")).monospace());
-                });
-            });
+            self.draw_fps_badge(&ctx, fps);
         }
         if !self.menu_open {
             return actions;
@@ -982,6 +1026,7 @@ impl Menus {
             }
             let screen = ctx.content_rect();
             let width = (screen.width() - 32.0).clamp(280.0, 390.0);
+            let max_height = (screen.height() - 28.0).max(220.0);
             let slide = (screen.width() * 0.24).clamp(120.0, 300.0);
             let offset_x = -slide * eased;
             let frame = parchment_frame(18, pause_vis);
@@ -996,6 +1041,7 @@ impl Menus {
                 .frame(frame)
                 .min_width(width)
                 .max_width(width)
+                .max_height(max_height)
                 .show(&ctx, |ui| {
                     ui.multiply_opacity(pause_vis);
                     setup_parchment_visuals(ui.visuals_mut());
@@ -1019,123 +1065,165 @@ impl Menus {
                     });
                     ui.add_space(10.0);
 
-                    if parchment_button(ui, "Resume", Vec2::new(inner_w, 36.0), true).clicked() {
-                        actions.push(Action::Resume);
-                    }
-                    ui.add_space(10.0);
-
-                    let gap = 10.0_f32;
-                    let half = ((inner_w - gap) * 0.5).floor();
-                    let pair = |ui: &mut egui::Ui, a: &str, b: &str| -> (bool, bool) {
-                        let mut res = (false, false);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            res.0 = parchment_button(ui, a, Vec2::new(half, 30.0), false).clicked();
-                            ui.add_space(gap);
-                            res.1 = parchment_button(ui, b, Vec2::new(half, 30.0), false).clicked();
-                        });
-                        res
-                    };
-
-                    let (settings_clicked, fs_clicked) = pair(ui, "Settings", "Fullscreen");
-                    if settings_clicked {
-                        self.settings_open = true;
-                    }
-                    if fs_clicked {
-                        actions.push(Action::Fullscreen);
-                    }
-                    ui.add_space(8.0);
-
-                    // Compact parchment Save / Load State bar with slot selector.
-                    egui::Frame::new()
-                        .fill(PAPER_LINE)
-                        .stroke(egui::Stroke::new(1.0, PAPER_SHADOW))
-                        .corner_radius(6)
-                        .inner_margin(egui::Margin::symmetric(10, 7))
+                    // Leave room for the pinned PAUSED header (~66 dp), margins (~36 dp),
+                    // and pinned dark footer strip (~32 dp). On desktop the scroll area
+                    // auto-shrinks to content with zero scrollbar; on short phones it
+                    // scrolls cleanly instead of clipping off the top/bottom.
+                    let body_max_h = (max_height - 144.0).max(110.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("kiu_pause_scroll")
+                        .max_height(body_max_h)
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut self.slot).range(1..=9).prefix("Slot "));
-                                ui.label(
-                                    RichText::new(saved.unwrap_or("Empty slot"))
-                                        .small()
-                                        .color(Color32::from_rgb(84, 74, 66)),
-                                );
-                            });
-                            ui.add_space(6.0);
-                            let slot_half = ((ui.available_width() - 8.0) * 0.5).floor();
+                            let content_w = ui.available_width().min(inner_w);
+                            ui.set_width(content_w);
+
+                            if parchment_button(ui, "Resume", Vec2::new(content_w, 36.0), true).clicked() {
+                                actions.push(Action::Resume);
+                            }
+                            ui.add_space(10.0);
+
+                            let gap = 10.0_f32;
+                            let half = ((content_w - gap) * 0.5).floor();
+                            let pair = |ui: &mut egui::Ui, a: &str, b: &str| -> (bool, bool) {
+                                let mut res = (false, false);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    res.0 = parchment_button(ui, a, Vec2::new(half, 30.0), false).clicked();
+                                    ui.add_space(gap);
+                                    res.1 = parchment_button(ui, b, Vec2::new(half, 30.0), false).clicked();
+                                });
+                                res
+                            };
+
+                            let has_update = self.has_pending_update();
+                            let mut settings_clicked = false;
+                            let mut fs_clicked = false;
+                            let mut share_log_clicked = false;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
-                                if parchment_button(ui, "Save State", Vec2::new(slot_half, 28.0), false)
-                                    .on_hover_text("F5 saves to this slot while playing.")
-                                    .clicked()
-                                {
-                                    actions.push(Action::SaveState);
+                                let mut settings_resp = parchment_button(ui, "Settings", Vec2::new(half, 30.0), false);
+                                if has_update {
+                                    let badge_pos = egui::pos2(
+                                        settings_resp.rect.right() - 12.0,
+                                        settings_resp.rect.center().y,
+                                    );
+                                    paint_warning_icon(ui.painter(), badge_pos, 15.0, pause_vis);
+                                    settings_resp = settings_resp
+                                        .on_hover_text("Update available — open Settings → System to install.");
                                 }
-                                ui.add_space(8.0);
-                                let load_enabled = saved.is_some();
-                                ui.add_enabled_ui(load_enabled, |ui| {
-                                    if parchment_button(ui, "Load State", Vec2::new(slot_half, 28.0), false)
-                                        .on_hover_text("F8 loads this slot while playing.")
-                                        .clicked()
-                                    {
-                                        actions.push(Action::LoadState);
-                                    }
-                                });
+                                settings_clicked = settings_resp.clicked();
+                                ui.add_space(gap);
+                                if cfg!(target_os = "android") {
+                                    share_log_clicked =
+                                        parchment_button(ui, "Share Log", Vec2::new(half, 30.0), false).clicked();
+                                } else {
+                                    fs_clicked =
+                                        parchment_button(ui, "Fullscreen", Vec2::new(half, 30.0), false).clicked();
+                                }
                             });
+                            if settings_clicked {
+                                self.settings_open = true;
+                            }
+                            if fs_clicked {
+                                actions.push(Action::Fullscreen);
+                            }
+                            if share_log_clicked {
+                                actions.push(Action::ShareDiagnosticLog);
+                            }
+                            ui.add_space(8.0);
+
+                            // Compact parchment Save / Load State bar with slot selector.
+                            egui::Frame::new()
+                                .fill(PAPER_LINE)
+                                .stroke(egui::Stroke::new(1.0, PAPER_SHADOW))
+                                .corner_radius(6)
+                                .inner_margin(egui::Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::DragValue::new(&mut self.slot).range(1..=9).prefix("Slot "));
+                                        ui.label(
+                                            RichText::new(saved.unwrap_or("Empty slot"))
+                                                .small()
+                                                .color(Color32::from_rgb(84, 74, 66)),
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                    let slot_half = ((ui.available_width() - 8.0) * 0.5).floor();
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        if parchment_button(ui, "Save State", Vec2::new(slot_half, 28.0), false)
+                                            .on_hover_text("F5 saves to this slot while playing.")
+                                            .clicked()
+                                        {
+                                            actions.push(Action::SaveState);
+                                        }
+                                        ui.add_space(8.0);
+                                        let load_enabled = saved.is_some();
+                                        ui.add_enabled_ui(load_enabled, |ui| {
+                                            if parchment_button(ui, "Load State", Vec2::new(slot_half, 28.0), false)
+                                                .on_hover_text("F8 loads this slot while playing.")
+                                                .clicked()
+                                            {
+                                                actions.push(Action::LoadState);
+                                            }
+                                        });
+                                    });
+                                });
+                            ui.add_space(8.0);
+
+                            let (reset_clicked, cheats_clicked) = pair(ui, "Reset Game", "Cheats");
+                            if reset_clicked {
+                                actions.push(Action::Reset);
+                            }
+                            if cheats_clicked {
+                                self.cheats_open = true;
+                            }
+                            ui.add_space(6.0);
+
+                            let mut cam_clicked = false;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.add_enabled_ui(false, |ui| {
+                                    parchment_button(ui, "Multiplayer", Vec2::new(half, 30.0), false)
+                                        .on_disabled_hover_text("Multiplayer is currently under development.");
+                                });
+                                ui.add_space(gap);
+                                cam_clicked = parchment_button(ui, "Camera Image", Vec2::new(half, 30.0), false).clicked();
+                            });
+                            if cam_clicked {
+                                actions.push(Action::ChooseCameraPicture);
+                            }
+                            ui.add_space(6.0);
+
+                            let (rom_clicked, cache_clicked) = pair(ui, "Change ROM...", "Rebuild Cache");
+                            if rom_clicked {
+                                actions.push(Action::ChangeRom);
+                            }
+                            if cache_clicked {
+                                actions.push(Action::RebuildAotCache);
+                            }
+
+                            ui.add_space(10.0);
+                            let (rule_rect, _) = ui.allocate_exact_size(Vec2::new(content_w, 2.0), egui::Sense::hover());
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(rule_rect.min.x + 6.0, rule_rect.center().y),
+                                    egui::pos2(rule_rect.max.x - 6.0, rule_rect.center().y),
+                                ],
+                                egui::Stroke::new(1.0, PAPER_SHADOW),
+                            );
+                            ui.add_space(8.0);
+
+                            let (report_clicked, quit_clicked) = pair(ui, "Copy Report", "Quit");
+                            if report_clicked {
+                                actions.push(Action::CopyReport);
+                            }
+                            if quit_clicked {
+                                actions.push(Action::Quit);
+                            }
                         });
-                    ui.add_space(8.0);
-
-                    let (reset_clicked, cheats_clicked) = pair(ui, "Reset Game", "Cheats");
-                    if reset_clicked {
-                        actions.push(Action::Reset);
-                    }
-                    if cheats_clicked {
-                        self.cheats_open = true;
-                    }
-                    ui.add_space(6.0);
-
-                    let (mp_clicked, cam_clicked) = pair(ui, "Multiplayer", "Camera Image");
-                    if mp_clicked {
-                        self.multiplayer_open = true;
-                    }
-                    if cam_clicked {
-                        actions.push(Action::ChooseCameraPicture);
-                    }
-                    ui.add_space(6.0);
-
-                    let (rom_clicked, cache_clicked) = pair(ui, "Change ROM...", "Rebuild Cache");
-                    if rom_clicked {
-                        actions.push(Action::ChangeRom);
-                    }
-                    if cache_clicked {
-                        actions.push(Action::RebuildAotCache);
-                    }
-
-                    ui.add_space(10.0);
-                    let (rule_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 2.0), egui::Sense::hover());
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(rule_rect.min.x + 6.0, rule_rect.center().y),
-                            egui::pos2(rule_rect.max.x - 6.0, rule_rect.center().y),
-                        ],
-                        egui::Stroke::new(1.0, PAPER_SHADOW),
-                    );
-                    ui.add_space(8.0);
-
-                    let (report_clicked, quit_clicked) = pair(ui, "Copy Report", "Quit");
-                    if report_clicked {
-                        actions.push(Action::CopyReport);
-                    }
-                    if quit_clicked {
-                        actions.push(Action::Quit);
-                    }
-                    if cfg!(target_os = "android") {
-                        ui.add_space(6.0);
-                        if parchment_button(ui, "Share / Export Log", Vec2::new(inner_w, 28.0), false).clicked() {
-                            actions.push(Action::ShareDiagnosticLog);
-                        }
-                    }
                     ui.add_space(10.0);
 
                     // Dark ink footer strip matching the unified Settings page.
@@ -1148,11 +1236,12 @@ impl Menus {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new("Esc resumes · F5 Save · F8 Load · F11 Fullscreen")
-                                        .color(Color32::WHITE)
-                                        .small(),
-                                );
+                                let hint = if cfg!(target_os = "android") {
+                                    "Back resumes · Tap Resume to continue"
+                                } else {
+                                    "Esc resumes · F5 Save · F8 Load · F11 Fullscreen"
+                                };
+                                ui.label(RichText::new(hint).color(Color32::WHITE).small());
                             });
                         });
 
@@ -1219,9 +1308,8 @@ impl Menus {
                 if wide(ui, "Cheats") {
                     self.cheats_open = true;
                 }
-                if wide(ui, "Multiplayer") {
-                    self.multiplayer_open = true;
-                }
+                ui.add_enabled(false, egui::Button::new("Multiplayer").min_size(Vec2::new(200.0, 28.0)))
+                    .on_disabled_hover_text("Multiplayer is currently under development.");
                 if ui
                     .add_sized([200.0, 28.0], egui::Button::new("Show the camera a picture"))
                     .on_hover_text("Pick a picture for the console's cameras to see, a QR code's say, in place of the computer's camera.")
@@ -1619,7 +1707,7 @@ impl Menus {
 
 
                 ui.separator();
-                ui.heading("Controls");
+                ui.heading("Keyboard & Mouse");
                 let mut pending_lmb_rebind = None;
                 egui::Grid::new("controls").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
                     for (i, (name, key)) in settings.keys.all_mut().into_iter().enumerate() {
@@ -1754,6 +1842,230 @@ impl Menus {
                 });
             });
         action
+    }
+
+    fn draw_toast(&mut self, ctx: &egui::Context) {
+        let Some((text, since)) = self.toast.clone() else {
+            return;
+        };
+        let is_prerelease_update = text.starts_with("Test build available");
+        let is_update = is_prerelease_update || text.starts_with("Update available");
+        let total_secs = if is_update { 4.5_f32 } else { 2.5_f32 };
+        let elapsed = since.elapsed().as_secs_f32();
+        if elapsed >= total_secs {
+            self.toast = None;
+            return;
+        }
+        let fade_in = (elapsed / 0.16).clamp(0.0, 1.0);
+        let fade_out = ((total_secs - elapsed) / 0.35).clamp(0.0, 1.0);
+        let alpha = smootherstep(fade_in.min(fade_out));
+        let slide_y = (1.0 - smootherstep(fade_in)) * -6.0;
+
+        egui::Area::new(egui::Id::new("toast"))
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 10.0 + slide_y))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                if self.kiu_mode {
+                    let frame = egui::Frame::new()
+                        .fill(PAPER.gamma_multiply(0.96 * alpha))
+                        .stroke(egui::Stroke::new(
+                            1.5,
+                            if is_update {
+                                RED.gamma_multiply(alpha)
+                            } else {
+                                INK.gamma_multiply(alpha)
+                            },
+                        ))
+                        .corner_radius(7)
+                        .inner_margin(egui::Margin::symmetric(12, 7))
+                        .shadow(egui::Shadow {
+                            offset: [2, 3],
+                            blur: 0,
+                            spread: 0,
+                            color: SHADOW.gamma_multiply(alpha),
+                        });
+                    frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if is_update {
+                                let badge_label = if is_prerelease_update { "TEST BUILD" } else { "UPDATE" };
+                                egui::Frame::new()
+                                    .fill(RED.gamma_multiply(alpha))
+                                    .stroke(egui::Stroke::new(1.0, ORANGE.gamma_multiply(alpha)))
+                                    .corner_radius(4)
+                                    .inner_margin(egui::Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(badge_label)
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE.gamma_multiply(alpha)),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                        );
+                                    });
+                                let trimmed = text
+                                    .split(" — ")
+                                    .next()
+                                    .unwrap_or(text.as_str())
+                                    .trim();
+                                let body = if let Some(ver) = trimmed.strip_prefix("Update available: ") {
+                                    format!("New version {ver} available")
+                                } else {
+                                    trimmed.to_owned()
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(body)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(INK.gamma_multiply(alpha)),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("· Settings → System")
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(108, 94, 82).gamma_multiply(alpha)),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("◆")
+                                            .size(11.0)
+                                            .color(RED.gamma_multiply(alpha)),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&text)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(INK.gamma_multiply(alpha)),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            }
+                        });
+                    });
+                } else {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.add(egui::Label::new(&text).wrap_mode(egui::TextWrapMode::Extend));
+                    });
+                }
+            });
+        ctx.request_repaint();
+    }
+
+    fn draw_fps_badge(&self, ctx: &egui::Context, fps: f32) {
+        // Clicks go through to the screen under it; `TextWrapMode::Extend` prevents the
+        // cached Area width from wrapping "fps" onto a second line when digits expand (e.g. 60 -> 120).
+        egui::Area::new(egui::Id::new("fps"))
+            .fixed_pos(egui::pos2(10.0, 10.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                if self.kiu_mode {
+                    let frame = egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(26, 20, 18, 205))
+                        .stroke(egui::Stroke::new(
+                            1.2,
+                            Color32::from_rgba_unmultiplied(235, 175, 72, 215),
+                        ))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(9, 4))
+                        .shadow(egui::Shadow {
+                            offset: [2, 2],
+                            blur: 0,
+                            spread: 0,
+                            color: Color32::from_black_alpha(120),
+                        });
+                    frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(18.0);
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{fps:.0}"))
+                                        .monospace()
+                                        .size(13.0)
+                                        .strong()
+                                        .color(PAPER),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("FPS")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(ORANGE),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+                        });
+                    });
+                } else {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(format!("{fps:.0} fps")).monospace())
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    });
+                }
+            });
+    }
+
+    fn draw_fast_forward_badge(&self, ctx: &egui::Context) {
+        egui::Area::new(egui::Id::new("fast forward"))
+            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-10.0, 10.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                if self.kiu_mode {
+                    let frame = egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(26, 20, 18, 205))
+                        .stroke(egui::Stroke::new(
+                            1.2,
+                            Color32::from_rgba_unmultiplied(235, 175, 72, 215),
+                        ))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(9, 4))
+                        .shadow(egui::Shadow {
+                            offset: [2, 2],
+                            blur: 0,
+                            spread: 0,
+                            color: Color32::from_black_alpha(120),
+                        });
+                    frame.show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("» FAST FORWARD")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(ORANGE),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    });
+                } else {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new("» fast forward").monospace())
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    });
+                }
+            });
     }
 
     pub fn message(&mut self, ctx: &egui::Context) {
@@ -2334,5 +2646,43 @@ mod tests {
             &mut pad_focus,
         );
         assert!(matches!(cancelled, Some(Action::Keyboard(_, 0))));
+    }
+
+    #[test]
+    fn fps_badge_and_update_toast_stay_single_line_across_digit_growth() {
+        let ctx = egui::Context::default();
+        let mut menus = Menus { kiu_mode: true, ..Menus::default() };
+        menus.toast = Some(("Update available: v0.3.5".to_owned(), std::time::Instant::now()));
+
+        let mut render = |fps: f32| -> (f32, f32) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1280.0, 720.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                menus.draw_toast(ui.ctx());
+                menus.draw_fps_badge(ui.ctx(), fps);
+            })
+            .drop_without_applying_deltas();
+            let fps_h = ctx
+                .memory(|m| m.area_rect(egui::Id::new("fps")))
+                .map(|r| r.height())
+                .unwrap_or(0.0);
+            let toast_h = ctx
+                .memory(|m| m.area_rect(egui::Id::new("toast")))
+                .map(|r| r.height())
+                .unwrap_or(0.0);
+            (fps_h, toast_h)
+        };
+
+        let (h60, toast_h) = render(60.0);
+        let (h120, _) = render(120.0);
+        let (h240, _) = render(240.0);
+        assert!(h60 > 0.0 && h60 < 36.0, "60 fps badge must be single-line, got height {h60}");
+        assert!(
+            (h120 - h60).abs() < 1.0 && (h240 - h60).abs() < 1.0,
+            "FPS badge must not wrap onto a second line when digits grow (60={h60}, 120={h120}, 240={h240})"
+        );
+        assert!(toast_h > 0.0 && toast_h < 44.0, "update toast must stay compact single-line, got height {toast_h}");
     }
 }
