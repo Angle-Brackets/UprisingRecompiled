@@ -2005,6 +2005,24 @@ pub struct Settings {
     pub touch_overlay: TouchOverlayMode,
     /// Whether dragging on the right aim zone also fires pit's weapon automatically.
     pub touch_fire_while_aiming: bool,
+    /// Global touch overlay control scale multiplier (`0.65..=1.50`, default `1.0`).
+    #[serde(default = "default_unit_scale")]
+    pub touch_scale: f32,
+    /// Global touch overlay opacity (`0.20..=1.00`, default `0.75`).
+    #[serde(default = "default_touch_opacity")]
+    pub touch_opacity: f32,
+    /// Mirrors touch overlay stick/aim zones and left/right pills for left-handed play.
+    #[serde(default)]
+    pub touch_left_handed: bool,
+    /// Replaces the Fire+Aim ring with a dedicated Fire pill + pure-aim drag zone (for tablet/claw play).
+    #[serde(default)]
+    pub touch_separate_fire: bool,
+    /// Shows a dedicated on-foot Sprint / Dodge pill on the touch overlay.
+    #[serde(default = "default_true")]
+    pub touch_show_sprint_pill: bool,
+    /// Shows an optional on-foot Free Camera toggle pill (`MOUSE_LOOK_FREE`) on the touch overlay.
+    #[serde(default)]
+    pub touch_show_free_cam_pill: bool,
     /// User-selected Android custom Vulkan driver `.so` path (e.g. extracted Turnip).
     pub android_custom_driver_path: Option<PathBuf>,
     /// Friendly name of the selected Android custom Vulkan driver.
@@ -2093,6 +2111,12 @@ impl Default for Settings {
             update_prereleases: false,
             touch_overlay: TouchOverlayMode::Auto,
             touch_fire_while_aiming: true,
+            touch_scale: default_unit_scale(),
+            touch_opacity: default_touch_opacity(),
+            touch_left_handed: false,
+            touch_separate_fire: false,
+            touch_show_sprint_pill: true,
+            touch_show_free_cam_pill: false,
             android_custom_driver_path: None,
             android_custom_driver_name: None,
         }
@@ -2104,6 +2128,10 @@ impl Default for Settings {
 /// the others.
 fn default_unit_scale() -> f32 {
     1.0
+}
+
+fn default_touch_opacity() -> f32 {
+    0.75
 }
 
 fn default_dsu_host() -> String {
@@ -2128,6 +2156,11 @@ where
 }
 
 impl Settings {
+    pub const TOUCH_SCALE_MIN: f32 = 0.65;
+    pub const TOUCH_SCALE_MAX: f32 = 1.50;
+    pub const TOUCH_OPACITY_MIN: f32 = 0.20;
+    pub const TOUCH_OPACITY_MAX: f32 = 1.00;
+
     /// where the console's 3D slider is, down while the 3D is off, so games
     /// do not draw a picture nobody sees.
     pub fn slider_3d(&self) -> f32 {
@@ -2190,6 +2223,17 @@ impl Settings {
                 .hud_scale
                 .clamp(HudSettings::HUD_SCALE_MIN, HudSettings::HUD_SCALE_MAX);
         }
+        // Clamp touch overlay customization ranges so hand-edited configs remain valid.
+        settings.touch_scale = if settings.touch_scale.is_finite() {
+            settings.touch_scale.clamp(Self::TOUCH_SCALE_MIN, Self::TOUCH_SCALE_MAX)
+        } else {
+            default_unit_scale()
+        };
+        settings.touch_opacity = if settings.touch_opacity.is_finite() {
+            settings.touch_opacity.clamp(Self::TOUCH_OPACITY_MIN, Self::TOUCH_OPACITY_MAX)
+        } else {
+            default_touch_opacity()
+        };
         Ok(settings)
     }
 
@@ -2765,5 +2809,54 @@ powers_pos = [22.0, 140.0]
         let saved = toml::to_string_pretty(&s).unwrap();
         let loaded = Settings::from_toml_str(&saved).unwrap();
         assert_eq!(loaded.hud, hud);
+    }
+
+    #[test]
+    fn touch_customization_defaults_clamping_and_toml_roundtrip() {
+        // Legacy settings.toml without the new touch customization fields deserializes to exact defaults.
+        let legacy_toml = r#"
+touch_overlay = "auto"
+touch_fire_while_aiming = true
+"#;
+        let legacy = Settings::from_toml_str(legacy_toml).unwrap();
+        assert_eq!(legacy.touch_overlay, TouchOverlayMode::Auto);
+        assert!(legacy.touch_fire_while_aiming);
+        assert!((legacy.touch_scale - 1.0).abs() < 1e-6);
+        assert!((legacy.touch_opacity - 0.75).abs() < 1e-6);
+        assert!(!legacy.touch_left_handed);
+        assert!(!legacy.touch_separate_fire);
+        assert!(legacy.touch_show_sprint_pill);
+        assert!(!legacy.touch_show_free_cam_pill);
+
+        // Out-of-range values are clamped to supported ergonomic bounds on load.
+        let clamped_low = Settings::from_toml_str("touch_scale = 0.1\ntouch_opacity = 0.0\n").unwrap();
+        assert!((clamped_low.touch_scale - Settings::TOUCH_SCALE_MIN).abs() < 1e-6);
+        assert!((clamped_low.touch_opacity - Settings::TOUCH_OPACITY_MIN).abs() < 1e-6);
+
+        let clamped_high = Settings::from_toml_str("touch_scale = 4.0\ntouch_opacity = 2.5\n").unwrap();
+        assert!((clamped_high.touch_scale - Settings::TOUCH_SCALE_MAX).abs() < 1e-6);
+        assert!((clamped_high.touch_opacity - Settings::TOUCH_OPACITY_MAX).abs() < 1e-6);
+
+        // Full roundtrip preserves all custom touch ergonomics settings.
+        let mut custom = Settings::default();
+        custom.touch_overlay = TouchOverlayMode::AlwaysOn;
+        custom.touch_fire_while_aiming = false;
+        custom.touch_scale = 1.25;
+        custom.touch_opacity = 0.55;
+        custom.touch_left_handed = true;
+        custom.touch_separate_fire = true;
+        custom.touch_show_sprint_pill = false;
+        custom.touch_show_free_cam_pill = true;
+
+        let saved = toml::to_string_pretty(&custom).unwrap();
+        let loaded = Settings::from_toml_str(&saved).unwrap();
+        assert_eq!(loaded.touch_overlay, TouchOverlayMode::AlwaysOn);
+        assert!(!loaded.touch_fire_while_aiming);
+        assert!((loaded.touch_scale - 1.25).abs() < 1e-6);
+        assert!((loaded.touch_opacity - 0.55).abs() < 1e-6);
+        assert!(loaded.touch_left_handed);
+        assert!(loaded.touch_separate_fire);
+        assert!(!loaded.touch_show_sprint_pill);
+        assert!(loaded.touch_show_free_cam_pill);
     }
 }

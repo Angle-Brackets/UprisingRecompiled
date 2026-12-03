@@ -1059,6 +1059,13 @@ enum MoveSource {
     Gamepad,
 }
 
+/// Display cutout / rounded-corner safe-area insets `[left, top, right, bottom]` in logical points.
+/// Wire to `android_bridge::safe_insets()` (divided by `scale_factor` if physical px) once available.
+#[inline]
+fn touch_safe_insets(_scale_factor: f32) -> [f32; 4] {
+    [0.0; 4]
+}
+
 /// Resolves the active on-foot Sprint / Dodge mode and whether its dedicated sprint
 /// button is currently held, keeping Keyboard & Mouse (`kb_mode`) and Controller
 /// (`pad_mode`) completely independent.
@@ -5089,15 +5096,24 @@ impl App {
                 self.gamepads.is_active(),
                 overlay_blocking,
             );
-        let logical_size = match &self.window {
+        let (logical_size, scale_factor) = match &self.window {
             Some(w) => {
                 let s = w.inner_size();
                 let sf = w.scale_factor().max(0.25) as f32;
-                (s.width as f32 / sf, s.height as f32 / sf)
+                ((s.width as f32 / sf, s.height as f32 / sf), sf)
             }
-            None => (960.0, 540.0),
+            None => ((960.0, 540.0), 1.0),
         };
-        self.touch_overlay.sync_state(visible, logical_size, game_mode);
+        let layout = touch_overlay::TouchLayoutConfig {
+            safe_insets: touch_safe_insets(scale_factor),
+            scale: self.settings.touch_scale,
+            opacity: self.settings.touch_opacity,
+            left_handed: self.settings.touch_left_handed,
+            separate_fire: self.settings.touch_separate_fire,
+            show_sprint_pill: self.settings.touch_show_sprint_pill,
+            show_free_cam_pill: self.settings.touch_show_free_cam_pill,
+        };
+        self.touch_overlay.sync_state(visible, logical_size, game_mode, layout);
     }
 
     fn step(&mut self, event_loop: &ActiveEventLoop) {
@@ -5640,6 +5656,11 @@ impl App {
                 self.gamepads.sprint_held(),
                 &mut self.last_move_source,
             );
+            let active_sprint_mode = if touch_out.sprint_held && !active_sprint_mode.is_dedicated() {
+                settings::SprintMode::HoldButton
+            } else {
+                active_sprint_mode
+            };
             let sprint_button_held = sprint_button_held || touch_out.sprint_held;
             let moving = input.circle_x.hypot(input.circle_y) >= 0.2;
             if let Some(latched) = self.sprint.step(

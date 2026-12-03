@@ -4048,9 +4048,55 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                 );
                 row(
                     ui,
+                    "Control scale",
+                    "Scales virtual stick, Fire ring/pill, and battle action pills (65%-150%) to fit phones and tablets comfortably.",
+                    |ui| {
+                        ui.add(
+                            egui::Slider::new(&mut settings.touch_scale, Settings::TOUCH_SCALE_MIN..=Settings::TOUCH_SCALE_MAX)
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                        )
+                    },
+                );
+                row(
+                    ui,
+                    "Overlay opacity",
+                    "Adjusts translucency of the virtual touch controls (20%-100%).",
+                    |ui| {
+                        ui.add(
+                            egui::Slider::new(&mut settings.touch_opacity, Settings::TOUCH_OPACITY_MIN..=Settings::TOUCH_OPACITY_MAX)
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                        )
+                    },
+                );
+                row(
+                    ui,
+                    "Left-handed layout",
+                    "Mirrors the virtual stick, Fire/Aim zones, and side pills horizontally for left-handed play.",
+                    |ui| ui.checkbox(&mut settings.touch_left_handed, ""),
+                );
+                row(
+                    ui,
+                    "Separate Fire button",
+                    "Replaces the combined Fire+Aim ring with a dedicated Fire button pill and a separate pure-aim drag zone for tablet or claw-grip play.",
+                    |ui| ui.checkbox(&mut settings.touch_separate_fire, ""),
+                );
+                row(
+                    ui,
                     "Touch drag fires while aiming",
-                    "Dragging across the right aim area fires Pit's weapon automatically; quick-tapping still fires melee/confirm.",
-                    |ui| ui.checkbox(&mut settings.touch_fire_while_aiming, ""),
+                    "Dragging across the aim area fires Pit's weapon automatically (applies when Separate Fire button is off); quick-tapping still fires melee/confirm.",
+                    |ui| ui.add_enabled(!settings.touch_separate_fire, egui::Checkbox::without_text(&mut settings.touch_fire_while_aiming)),
+                );
+                row(
+                    ui,
+                    "Dedicated Sprint / Dodge pill",
+                    "Shows a dedicated on-foot Sprint / Dodge pill that integrates with your Sprint mode (Classic, Hold, Toggle, or Persistent Toggle).",
+                    |ui| ui.checkbox(&mut settings.touch_show_sprint_pill, ""),
+                );
+                row(
+                    ui,
+                    "Free Camera pill",
+                    "Shows an optional on-foot Free Camera toggle pill to pan and tilt Pit's camera directly without moving the reticle.",
+                    |ui| ui.checkbox(&mut settings.touch_show_free_cam_pill, ""),
                 );
             });
     };
