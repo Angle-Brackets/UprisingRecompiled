@@ -338,6 +338,7 @@ pub fn current_version() -> String {
 pub fn platform_asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some("uprising-recompiled-linux-x64.tar.gz"),
+        ("linux", "aarch64") => Some("uprising-recompiled-linux-arm64.tar.gz"),
         ("windows", "x86_64") => Some("uprising-recompiled-windows-x64.exe"),
         ("macos", "aarch64") => Some("uprising-recompiled-macos-arm64.dmg"),
         _ => None,

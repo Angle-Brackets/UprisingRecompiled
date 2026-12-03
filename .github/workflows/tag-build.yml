@@ -96,8 +96,8 @@ jobs:
           print(f"VERSION={ver_raw} HEAD={head_sha[:7]} event={event} active_tag={active_tag or '-'}")
 
           if active_tag:
-              if active_tag == "snapshots":
-                  print("OK: Rolling snapshots archive release.")
+              if active_tag in ("snapshots", "beta-builds", "android-beta"):
+                  print(f"OK: Rolling pre-release archive ({active_tag}).")
               elif CLEAN_TAG_RE.match(active_tag):
                   expected_tag = f"v{ver_raw}"
                   if active_tag != expected_tag:
@@ -188,7 +188,10 @@ jobs:
 
   desktop-build:
     name: Desktop Release (${{ matrix.target_name }})
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    if: >-
+      (startsWith(github.ref, 'refs/tags/v') ||
+       (github.event_name == 'release' && github.event.release.tag_name != 'beta-builds' && github.event.release.tag_name != 'android-beta') ||
+       github.event_name == 'workflow_dispatch')
     needs: [verify-version, test, macos-aot-test]
     env:
       HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE_P12 != '' && 'true' || 'false' }}
