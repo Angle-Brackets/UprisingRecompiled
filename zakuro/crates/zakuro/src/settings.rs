@@ -132,7 +132,7 @@ impl Screens {
 
     pub fn name(self) -> &'static str {
         match self {
-            Screens::Stacked => "Top over bottom",
+            Screens::Stacked => "Top over bottom (Stacked)",
             Screens::SideBySide => "Screens side by side",
             Screens::TopOnly => "Top screen only",
             Screens::BottomOnly => "Bottom screen only",
@@ -173,6 +173,91 @@ impl Screens {
             Screens::TopOnly => Screens::BottomOnly,
             Screens::BottomOnly => Screens::TopOnly,
             both => both,
+        }
+    }
+}
+
+/// Android screen orientation policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AndroidOrientation {
+    /// Follows the chosen screen layout: Landscape normally, or Auto-rotate
+    /// (allowing Portrait) when using the Stacked ("Top over bottom") layout.
+    #[default]
+    Auto,
+    Landscape,
+    Portrait,
+    Sensor,
+}
+
+impl AndroidOrientation {
+    pub const ALL: [AndroidOrientation; 4] = [
+        AndroidOrientation::Auto,
+        AndroidOrientation::Landscape,
+        AndroidOrientation::Portrait,
+        AndroidOrientation::Sensor,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AndroidOrientation::Auto => "Auto (follows layout)",
+            AndroidOrientation::Landscape => "Landscape",
+            AndroidOrientation::Portrait => "Portrait (Stacked)",
+            AndroidOrientation::Sensor => "Auto-rotate (Sensor)",
+        }
+    }
+
+    /// Resolves to the concrete JNI orientation code sent to `UprisingActivity`:
+    /// `0` = sensorLandscape, `1` = sensorPortrait, `2` = fullUser (auto-rotate).
+    pub fn resolve_jni_code(self, layout: Screens) -> i32 {
+        match self {
+            AndroidOrientation::Auto => {
+                if layout == Screens::Stacked {
+                    2
+                } else {
+                    0
+                }
+            }
+            AndroidOrientation::Landscape => 0,
+            AndroidOrientation::Portrait => 1,
+            AndroidOrientation::Sensor => 2,
+        }
+    }
+}
+
+/// How a second physical Android display (AYN Thor, Ayaneo Pocket DS, Retroid
+/// Dual Screen Add-on, LG Dual Screen, Surface Duo, USB-C/HDMI monitor) is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondaryDisplayMode {
+    #[default]
+    Off,
+    /// Primary display shows Top screen; secondary physical display shows Bottom screen (+ touch).
+    BottomScreen,
+    /// Primary display shows Bottom screen (+ touch); secondary physical display shows Top screen.
+    TopScreen,
+}
+
+impl SecondaryDisplayMode {
+    pub const ALL: [SecondaryDisplayMode; 3] = [
+        SecondaryDisplayMode::Off,
+        SecondaryDisplayMode::BottomScreen,
+        SecondaryDisplayMode::TopScreen,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SecondaryDisplayMode::Off => "Off (Single display)",
+            SecondaryDisplayMode::BottomScreen => "Bottom screen on 2nd display",
+            SecondaryDisplayMode::TopScreen => "Top screen on 2nd display",
+        }
+    }
+
+    pub fn jni_code(self) -> i32 {
+        match self {
+            SecondaryDisplayMode::Off => 0,
+            SecondaryDisplayMode::BottomScreen => 1,
+            SecondaryDisplayMode::TopScreen => 2,
         }
     }
 }
@@ -218,10 +303,19 @@ pub enum TopShape {
     #[default]
     Wide16x9,
     Wide21x9,
+    /// Dynamically matches the display / window aspect ratio (up to 21:9) so
+    /// 19.5:9 / 20:9 / 21:9 phones and ultrawide monitors fill edge-to-edge in 3D battles.
+    MatchDisplay,
 }
 
 impl TopShape {
-    pub const ALL: [TopShape; 4] = [TopShape::Console, TopShape::Wide16x10, TopShape::Wide16x9, TopShape::Wide21x9];
+    pub const ALL: [TopShape; 5] = [
+        TopShape::Console,
+        TopShape::Wide16x10,
+        TopShape::Wide16x9,
+        TopShape::Wide21x9,
+        TopShape::MatchDisplay,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -229,6 +323,7 @@ impl TopShape {
             TopShape::Wide16x10 => "16:10 (Steam Deck / Widescreen)",
             TopShape::Wide16x9 => "16:9 Widescreen",
             TopShape::Wide21x9 => "21:9 Ultrawide",
+            TopShape::MatchDisplay => "Match Display (Fill Screen)",
         }
     }
 
@@ -237,8 +332,19 @@ impl TopShape {
         match self {
             TopShape::Console => 400.0,
             TopShape::Wide16x10 => 240.0 * 16.0 / 10.0,
-            TopShape::Wide16x9 => 240.0 * 16.0 / 9.0,
+            TopShape::Wide16x9 | TopShape::MatchDisplay => 240.0 * 16.0 / 9.0,
             TopShape::Wide21x9 => 560.0,
+        }
+    }
+
+    /// Resolves top-screen logical width at 240p height for the given physical viewport,
+    /// allowing `MatchDisplay` to fill 19.5:9 / 20:9 / 21:9 displays edge-to-edge in battles.
+    pub fn width_for_viewport(self, viewport_w: u32, viewport_h: u32) -> f32 {
+        if self == TopShape::MatchDisplay && viewport_w > 0 && viewport_h > 0 {
+            let aspect = viewport_w as f32 / viewport_h as f32;
+            (aspect * 240.0).clamp(240.0 * 16.0 / 10.0, 560.0)
+        } else {
+            self.width()
         }
     }
 }
@@ -2027,6 +2133,12 @@ pub struct Settings {
     pub android_custom_driver_path: Option<PathBuf>,
     /// Friendly name of the selected Android custom Vulkan driver.
     pub android_custom_driver_name: Option<String>,
+    /// Android orientation preference (unlocks Portrait/Auto-rotate for Stacked layout).
+    #[serde(default)]
+    pub android_orientation: AndroidOrientation,
+    /// Dual-screen Android handheld / external monitor routing (Bottom or Top on 2nd display).
+    #[serde(default)]
+    pub android_secondary_display: SecondaryDisplayMode,
 }
 
 impl Default for Settings {
@@ -2119,6 +2231,8 @@ impl Default for Settings {
             touch_show_free_cam_pill: false,
             android_custom_driver_path: None,
             android_custom_driver_name: None,
+            android_orientation: AndroidOrientation::Auto,
+            android_secondary_display: SecondaryDisplayMode::Off,
         }
     }
 }

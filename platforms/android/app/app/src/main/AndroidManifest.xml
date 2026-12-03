@@ -23,7 +23,7 @@
 
         <activity
             android:name=".UprisingActivity"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen|uiMode|density|layoutDirection|fontScale|mcc|mnc|locale"
             android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="sensorLandscape">

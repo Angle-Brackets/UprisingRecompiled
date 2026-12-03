@@ -1,23 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Clean-room golden sun ring + stylized ascending twin wings emblem -->
-    <path
-        android:fillColor="#E9B949"
-        android:pathData="M54,24a12,12 0 1,1 0,24a12,12 0 1,1 0,-24z" />
-    <path
-        android:fillColor="#FFF4D6"
-        android:pathData="M54,28a8,8 0 1,1 0,16a8,8 0 1,1 0,-16z" />
-    <path
-        android:fillColor="#F5F7FC"
-        android:pathData="M48,54 C36,48 25,40 20,28 C25,42 30,52 44,61 C31,59 23,53 20,45 C24,57 32,66 47,70 L50,78 L54,66 Z" />
-    <path
-        android:fillColor="#F5F7FC"
-        android:pathData="M60,54 C72,48 83,40 88,28 C83,42 78,52 64,61 C77,59 85,53 88,45 C84,57 76,66 61,70 L58,78 L54,66 Z" />
-    <path
-        android:fillColor="#E9B949"
-        android:pathData="M54,48 L58,78 L54,84 L50,78 Z" />
+    <!-- Soaring celestial wing matching platforms/pc/assets/icon.svg, framed in the 72dp adaptive safe zone -->
+    <group
+        android:translateX="20.5"
+        android:translateY="28.4"
+        android:scaleX="0.107"
+        android:scaleY="0.107">
+        <path
+            android:pathData="M74,218 C196,232 382,184 558,18 C576,98 512,174 402,224 C464,200 522,174 566,134 C560,212 488,266 380,294 C438,282 488,268 524,242 C498,304 424,338 336,344 C388,342 430,336 460,320 C428,368 362,388 288,384 C334,388 370,386 396,376 C358,412 298,422 232,412 C272,424 304,428 328,424 C274,456 176,454 104,408 C40,366 26,272 74,218 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:startX="70"
+                    android:startY="430"
+                    android:endX="540"
+                    android:endY="30"
+                    android:type="linear">
+                    <item android:offset="0.0" android:color="#FF4094F4" />
+                    <item android:offset="0.48" android:color="#FF9AC6F7" />
+                    <item android:offset="0.76" android:color="#FFFACE5C" />
+                    <item android:offset="1.0" android:color="#FFFFF6D6" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
 </vector>

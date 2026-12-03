@@ -1,13 +1,21 @@
 package io.github.anglebrackets.uprisingrecompiled
 
+import android.app.ActivityManager
+import android.app.Presentation
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
 import android.net.Uri
 import android.os.Build
@@ -18,13 +26,17 @@ import android.os.VibratorManager
 import android.provider.OpenableColumns
 import android.text.InputType
 import android.util.Log
+import android.view.Display
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
+import java.nio.ByteBuffer
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.OnBackPressedCallback
@@ -41,7 +53,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.zip.ZipInputStream
 
-class UprisingActivity : GameActivity(), SensorEventListener, InputManager.InputDeviceListener {
+class UprisingActivity : GameActivity(), SensorEventListener, InputManager.InputDeviceListener, DisplayManager.DisplayListener {
 
     private sealed class PickerRequest {
         data class Document(val requestId: Int, val subdirHint: String) : PickerRequest()
@@ -67,10 +79,16 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
     private var activeGyroDeviceId: Int = -1
     private var lastGyroTimestampNs: Long = 0L
     private var inputManager: InputManager? = null
+    private var displayManager: DisplayManager? = null
+    @Volatile
+    private var secondaryDisplayMode: Int = 0
+    private var secondaryPresentation: SecondaryScreenPresentation? = null
 
     private external fun nativeSetDataDir(path: String)
     private external fun nativeSetDriverDirs(nativeLibDir: String, driverTmpDir: String)
     private external fun nativeSetSafeInsets(left: Float, top: Float, right: Float, bottom: Float)
+    private external fun nativeSetSecondaryDisplayInfo(connected: Boolean, width: Int, height: Int)
+    private external fun nativeOnSecondaryTouch(down: Boolean, normX: Float, normY: Float)
     private external fun nativeSetLaunchRom(path: String)
     private external fun nativeOnTextInput(text: String)
     private external fun nativeOnSpecialKey(code: Int)
@@ -141,6 +159,10 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         inputManager?.registerInputDeviceListener(this, null)
         syncPhysicalGamepads()
 
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        displayManager?.registerDisplayListener(this, null)
+        syncSecondaryDisplay()
+
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 nativeOnGamepadButton(KeyEvent.KEYCODE_BACK, true)
@@ -161,16 +183,20 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         reportSafeInsets(null)
         updateGyroRegistration(forceRebind = true)
         syncPhysicalGamepads()
+        syncSecondaryDisplay()
     }
 
     override fun onPause() {
         imeActive = false
         unregisterActiveGyro()
+        dismissSecondaryPresentation()
         super.onPause()
     }
 
     override fun onDestroy() {
         inputManager?.unregisterInputDeviceListener(this)
+        displayManager?.unregisterDisplayListener(this)
+        dismissSecondaryPresentation()
         unregisterActiveGyro()
         super.onDestroy()
     }
@@ -202,6 +228,18 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         if (gyroRequestedByGame) {
             updateGyroRegistration(forceRebind = false)
         }
+    }
+
+    override fun onDisplayAdded(displayId: Int) {
+        syncSecondaryDisplay()
+    }
+
+    override fun onDisplayRemoved(displayId: Int) {
+        syncSecondaryDisplay()
+    }
+
+    override fun onDisplayChanged(displayId: Int) {
+        syncSecondaryDisplay()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -438,6 +476,242 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         }
     }
 
+    // Called from Rust JNI (`android_bridge.rs`):
+    // 0 = sensorLandscape, 1 = sensorPortrait, 2 = fullUser (auto-rotate / stacked portrait+landscape).
+    fun setOrientationMode(mode: Int) {
+        runOnUiThread {
+            val target = when (mode) {
+                1 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                2 -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+            if (requestedOrientation != target) {
+                requestedOrientation = target
+            }
+        }
+    }
+
+    // Called from Rust JNI (`android_bridge.rs`):
+    // 0 = Off, 1 = Bottom screen on 2nd display, 2 = Top screen on 2nd display.
+    fun setSecondaryDisplayMode(mode: Int) {
+        secondaryDisplayMode = mode
+        runOnUiThread {
+            syncSecondaryDisplay()
+        }
+    }
+
+    // Called from Rust JNI (`android_bridge.rs`) on the render thread when dual-screen presentation is active.
+    fun pushSecondaryScreenFrame(rgba: ByteArray, width: Int, height: Int) {
+        secondaryPresentation?.presentRgba(rgba, width, height)
+    }
+
+    // Called from Rust JNI (`android_bridge.rs`) once the ROM icon is composed on the fly.
+    // Updates the Android Recents / App Switcher card icon with Pit's composed ROM icon.
+    fun setTaskIcon(rgba: ByteArray, width: Int, height: Int) {
+        if (width <= 0 || height <= 0 || rgba.size < width * height * 4) return
+        val copy = rgba.copyOf(width * height * 4)
+        runOnUiThread {
+            try {
+                val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                bmp.copyPixelsFromBuffer(ByteBuffer.wrap(copy))
+                @Suppress("DEPRECATION")
+                val desc = ActivityManager.TaskDescription(
+                    getString(R.string.app_name),
+                    bmp,
+                    Color.rgb(15, 22, 48),
+                )
+                setTaskDescription(desc)
+            } catch (t: Throwable) {
+                Log.w(TAG, "setTaskIcon failed", t)
+            }
+        }
+    }
+
+    private fun findSecondaryDisplay(): Display? {
+        val dm = displayManager ?: return null
+        val primaryId = display?.displayId ?: Display.DEFAULT_DISPLAY
+        val isRealExternal = { d: Display ->
+            d.displayId != Display.DEFAULT_DISPLAY &&
+                d.displayId != primaryId &&
+                d.state != Display.STATE_OFF &&
+                (d.flags and Display.FLAG_PRIVATE) == 0 &&
+                !d.name.equals("scrcpy", ignoreCase = true)
+        }
+        val presentationDisplays = dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
+        presentationDisplays.firstOrNull(isRealExternal)?.let { return it }
+        return dm.displays.firstOrNull(isRealExternal)
+    }
+
+    private fun syncSecondaryDisplay() {
+        val secondary = findSecondaryDisplay()
+        if (secondary == null) {
+            nativeSetSecondaryDisplayInfo(false, 0, 0)
+            dismissSecondaryPresentation()
+            return
+        }
+        val mode = secondary.mode
+        val w = mode?.physicalWidth ?: 0
+        val h = mode?.physicalHeight ?: 0
+        nativeSetSecondaryDisplayInfo(true, w, h)
+        if (secondaryDisplayMode == 0) {
+            dismissSecondaryPresentation()
+            return
+        }
+        val current = secondaryPresentation
+        if (current != null && current.display.displayId == secondary.displayId && current.isShowing) {
+            return
+        }
+        dismissSecondaryPresentation()
+        try {
+            val pres = SecondaryScreenPresentation(this, secondary) { down, nx, ny ->
+                nativeOnSecondaryTouch(down, nx, ny)
+            }
+            pres.show()
+            secondaryPresentation = pres
+            Log.i(TAG, "Opened secondary 3DS screen presentation on display ${secondary.displayId} (${w}x${h})")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to open secondary display presentation", t)
+            secondaryPresentation = null
+        }
+    }
+
+    private fun dismissSecondaryPresentation() {
+        val pres = secondaryPresentation
+        secondaryPresentation = null
+        if (pres != null) {
+            nativeOnSecondaryTouch(false, 0f, 0f)
+            try {
+                pres.dismiss()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private class SecondaryScreenPresentation(
+        outerContext: Context,
+        display: Display,
+        private val onTouchNormalized: (down: Boolean, nx: Float, ny: Float) -> Unit,
+    ) : Presentation(outerContext, display), SurfaceHolder.Callback {
+
+        private var surfaceView: SurfaceView? = null
+        @Volatile
+        private var surfaceReady: Boolean = false
+        private val drawLock = Any()
+        private var reusableBitmap: Bitmap? = null
+        private var reusableW: Int = 0
+        private var reusableH: Int = 0
+        private val srcRect = Rect()
+        private val dstRect = Rect()
+        private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+        override fun onCreate(savedInstanceState: Bundle?) {
+            super.onCreate(savedInstanceState)
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            val view = SurfaceView(context)
+            view.holder.addCallback(this)
+            view.setOnTouchListener { _, ev ->
+                handleTouch(ev)
+                true
+            }
+            surfaceView = view
+            setContentView(view)
+        }
+
+        override fun surfaceCreated(holder: SurfaceHolder) {
+            surfaceReady = true
+        }
+
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+            surfaceReady = width > 0 && height > 0
+        }
+
+        override fun surfaceDestroyed(holder: SurfaceHolder) {
+            surfaceReady = false
+            onTouchNormalized(false, 0f, 0f)
+        }
+
+        private fun computeDstRect(viewW: Int, viewH: Int, imgW: Int, imgH: Int, out: Rect) {
+            if (viewW <= 0 || viewH <= 0 || imgW <= 0 || imgH <= 0) {
+                out.set(0, 0, viewW.coerceAtLeast(0), viewH.coerceAtLeast(0))
+                return
+            }
+            val scale = minOf(viewW.toFloat() / imgW.toFloat(), viewH.toFloat() / imgH.toFloat())
+            val dw = (imgW * scale).toInt().coerceAtLeast(1)
+            val dh = (imgH * scale).toInt().coerceAtLeast(1)
+            val left = (viewW - dw) / 2
+            val top = (viewH - dh) / 2
+            out.set(left, top, left + dw, top + dh)
+        }
+
+        private fun handleTouch(ev: MotionEvent) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN,
+                MotionEvent.ACTION_MOVE -> {
+                    val r = dstRect
+                    val w = r.width()
+                    val h = r.height()
+                    if (w > 0 && h > 0) {
+                        val nx = ((ev.x - r.left) / w.toFloat()).coerceIn(0f, 1f)
+                        val ny = ((ev.y - r.top) / h.toFloat()).coerceIn(0f, 1f)
+                        onTouchNormalized(true, nx, ny)
+                    }
+                }
+                MotionEvent.ACTION_UP,
+                MotionEvent.ACTION_CANCEL -> {
+                    onTouchNormalized(false, 0f, 0f)
+                }
+            }
+        }
+
+        fun presentRgba(rgba: ByteArray, width: Int, height: Int) {
+            if (!surfaceReady || width <= 0 || height <= 0) return
+            val expected = width * height * 4
+            if (rgba.size < expected) return
+            val holder = surfaceView?.holder ?: return
+            synchronized(drawLock) {
+                if (!surfaceReady) return
+                var bmp = reusableBitmap
+                if (bmp == null || reusableW != width || reusableH != height) {
+                    bmp?.recycle()
+                    bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                    reusableBitmap = bmp
+                    reusableW = width
+                    reusableH = height
+                }
+                bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba, 0, expected))
+                val canvas = try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        holder.lockHardwareCanvas()
+                    } else {
+                        holder.lockCanvas()
+                    }
+                } catch (_: Throwable) {
+                    null
+                } ?: return
+                try {
+                    canvas.drawColor(Color.BLACK)
+                    srcRect.set(0, 0, width, height)
+                    computeDstRect(canvas.width, canvas.height, width, height, dstRect)
+                    canvas.drawBitmap(bmp, srcRect, dstRect, paint)
+                } finally {
+                    try {
+                        holder.unlockCanvasAndPost(canvas)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+
+        override fun dismiss() {
+            surfaceReady = false
+            synchronized(drawLock) {
+                reusableBitmap?.recycle()
+                reusableBitmap = null
+            }
+            super.dismiss()
+        }
+    }
+
     private fun resolveAppDataDir(): File {
         val dir = getExternalFilesDir(null) ?: filesDir
         if (!dir.exists()) dir.mkdirs()
@@ -452,7 +726,12 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
 
     private fun applyImmersiveMode() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES

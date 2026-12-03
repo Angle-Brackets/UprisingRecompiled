@@ -371,6 +371,9 @@ fn init_app(
         window: None,
         surface_suspended: false,
         android_ime_open: false,
+        android_orientation_code: -1,
+        android_secondary_mode_code: -1,
+        android_secondary_active: None,
         touch_overlay: touch_overlay::TouchOverlay::default(),
         audio: None,
         mouse_down: false,
@@ -1135,11 +1138,15 @@ enum MoveSource {
     Gamepad,
 }
 
-/// Display cutout / rounded-corner safe-area insets `[left, top, right, bottom]` in logical points
-/// (already converted from pixels via display density in `UprisingActivity.kt`).
+/// Display cutout / rounded-corner safe-area insets `[left, top, right, bottom]` in egui logical points.
+/// Android reports insets in native density-independent pixels (`px / native_scale`), so when egui
+/// applies an adaptive UI zoom (`ui_scale = native_scale * zoom`), we rescale accordingly so the
+/// cutout clearance matches the exact physical notch/punch-hole edges.
 #[inline]
-fn touch_safe_insets(_scale_factor: f32) -> [f32; 4] {
-    android_bridge::safe_insets()
+fn touch_safe_insets(native_scale: f32, ui_scale: f32) -> [f32; 4] {
+    let raw = android_bridge::safe_insets();
+    let ratio = if ui_scale > 0.01 { (native_scale / ui_scale).clamp(0.5, 2.5) } else { 1.0 };
+    [raw[0] * ratio, raw[1] * ratio, raw[2] * ratio, raw[3] * ratio]
 }
 
 /// Resolves the active on-foot Sprint / Dodge mode and whether its dedicated sprint
@@ -1197,6 +1204,12 @@ struct App {
     surface_suspended: bool,
     /// Tracks whether the Android soft keyboard (IME) is currently shown for 3DS `swkbd`.
     android_ime_open: bool,
+    /// Last Android screen-orientation code pushed to `UprisingActivity` (`-1` = unset).
+    android_orientation_code: i32,
+    /// Last Android secondary-display mode code pushed to `UprisingActivity` (`-1` = unset).
+    android_secondary_mode_code: i32,
+    /// Cached active secondary physical display target (`Some(Bottom/Top)` when dual-screen is active).
+    android_secondary_active: Option<Screen>,
     /// Multi-touch battle overlay (Android virtual left stick, Fire+Aim ring, power pills).
     touch_overlay: touch_overlay::TouchOverlay,
     keyboard: Keyboard,
@@ -1720,8 +1733,7 @@ impl ApplicationHandler for App {
         self.sprint.reset();
         self.gamepads.discard_gyro_delta();
         if let Some(audio) = &self.audio {
-            audio.hold();
-            audio.clear();
+            audio.suspend();
         }
         if self.game.is_some() && self.room.is_none() && !self.paused {
             self.away.paused = true;
@@ -1747,7 +1759,7 @@ impl ApplicationHandler for App {
                 }
             }
             if let Some(audio) = &self.audio {
-                audio.clear();
+                audio.force_reopen();
             }
             self.focused = true;
             self.gamepads.discard_gyro_delta();
@@ -1860,7 +1872,9 @@ impl ApplicationHandler for App {
                         monitor_height,
                         monitor_logical_height,
                     );
-                    if self.settings.top_shape == crate::settings::TopShape::Wide16x9
+                    if cfg!(target_os = "android") {
+                        self.settings.top_shape = crate::settings::TopShape::MatchDisplay;
+                    } else if self.settings.top_shape == crate::settings::TopShape::Wide16x9
                         && monitor
                             .as_ref()
                             .is_some_and(|m| prefer_wide16x10(m.size().width, m.size().height))
@@ -1979,7 +1993,12 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::Touch(touch) => {
                 if self.touch_overlay.is_visible() {
-                    let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor() as f32);
+                    let scale = self
+                        .gui
+                        .as_ref()
+                        .map(Gui::pixels_per_point)
+                        .or_else(|| self.window.as_ref().map(|w| w.scale_factor() as f32))
+                        .unwrap_or(1.0);
                     let _ = self.touch_overlay.handle_winit_touch(touch, scale);
                 } else {
                     self.cursor = (touch.location.x as f32, touch.location.y as f32);
@@ -2024,6 +2043,9 @@ impl ApplicationHandler for App {
                     if size.width > 0 && size.height > 0 {
                         if let Some(backend) = &mut self.backend {
                             backend.resize(size.width, size.height);
+                        }
+                        if self.settings.top_shape == settings::TopShape::MatchDisplay {
+                            self.apply_layout();
                         }
                     }
                     return;
@@ -3280,10 +3302,14 @@ impl App {
                     }
                     composed
                 });
-            if let Some(window) = &self.window {
-                let icon = icon_rgba
-                    .and_then(|(rgba, w, h)| winit::window::Icon::from_rgba(rgba, w, h).ok());
-                window.set_window_icon(icon);
+            if let Some((rgba, w, h)) = icon_rgba {
+                android_bridge::set_task_icon(&rgba, w, h);
+                if let Some(window) = &self.window {
+                    let icon = winit::window::Icon::from_rgba(rgba, w, h).ok();
+                    window.set_window_icon(icon);
+                }
+            } else if let Some(window) = &self.window {
+                window.set_window_icon(None);
             }
         } else if let Some(smdh_icon) = smdh.as_ref().map(|s| &s.icon) {
             let side = library::ICON_SIZE as u32;
@@ -4468,11 +4494,30 @@ impl App {
         self.camera = Some(wanted);
     }
 
+    /// Returns which 3DS screen is currently routed to a secondary physical Android
+    /// display (AYN Thor, Ayaneo Pocket DS, Retroid Dual Screen, LG Dual Screen, USB-C/HDMI).
+    fn active_secondary_screen(&self) -> Option<Screen> {
+        if !cfg!(target_os = "android") || android_bridge::secondary_display_info().is_none() {
+            return None;
+        }
+        match self.settings.android_secondary_display {
+            settings::SecondaryDisplayMode::Off => None,
+            settings::SecondaryDisplayMode::BottomScreen => Some(Screen::Bottom),
+            settings::SecondaryDisplayMode::TopScreen => Some(Screen::Top),
+        }
+    }
+
     /// puts the screens' arrangement and the window scale to use, sizing
     /// the window to them.
     /// the screens shown now, the automatic layout's by whether the game is
     /// in play; before a game runs, as in menus.
     fn screens(&self) -> zakuro_gpu::ScreenLayout {
+        if let Some(sec) = self.active_secondary_screen() {
+            return match sec {
+                Screen::Bottom => zakuro_gpu::ScreenLayout::TopOnly,
+                Screen::Top => zakuro_gpu::ScreenLayout::BottomOnly,
+            };
+        }
         if let Some(game) = &self.game {
             if game.is_kiu && self.layout == Screens::Auto {
                 return game.kiu.layout;
@@ -4482,18 +4527,48 @@ impl App {
         self.layout.screens_in(false)
     }
 
+    /// Preferred top-screen logical width (at 240p height), resolving `MatchDisplay`
+    /// against the active window's physical aspect ratio.
+    fn preferred_top_width(&self) -> f32 {
+        match &self.window {
+            Some(window) => {
+                let s = window.inner_size();
+                self.settings.top_shape.width_for_viewport(s.width, s.height)
+            }
+            None => self.settings.top_shape.width(),
+        }
+    }
+
     /// Effective top-screen logical width (at 240p height), expanding battles
     /// to 16:9 / 21:9 while keeping scripted / merged menus and the title screen
     /// cleanly proportioned at <= 16:9.
     fn effective_top_width(&self) -> f32 {
         let screens = self.screens();
         let on_title = self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.on_title);
-        kiu_common::effective_top_width(self.settings.top_shape.width(), screens, on_title)
+        kiu_common::effective_top_width(self.preferred_top_width(), screens, on_title)
     }
 
     fn apply_layout(&mut self) {
+        if cfg!(target_os = "android") {
+            let orient_code = self.settings.android_orientation.resolve_jni_code(self.settings.layout);
+            if orient_code != self.android_orientation_code {
+                self.android_orientation_code = orient_code;
+                android_bridge::set_orientation_mode(orient_code);
+            }
+            let sec_code = self.settings.android_secondary_display.jni_code();
+            if sec_code != self.android_secondary_mode_code {
+                self.android_secondary_mode_code = sec_code;
+                android_bridge::set_secondary_display_mode(sec_code);
+            }
+        }
+        let sec_active = self.active_secondary_screen();
+        let sec_changed = sec_active != self.android_secondary_active;
+        if sec_changed {
+            self.android_secondary_active = sec_active;
+        }
         let eff_width = self.effective_top_width();
         let eff_aspect = eff_width / 240.0;
+        let cur_screens = sec_changed.then(|| self.screens());
         zakuro_gpu::set_top_aspect(eff_aspect);
         kiu_common::set_target_aspect(eff_aspect);
         if let Some(backend) = &mut self.backend {
@@ -4501,6 +4576,9 @@ impl App {
             backend.set_scaling(self.settings.filter.screens(), self.settings.integer_scale);
             backend.set_stereo(self.settings.stereo());
             backend.set_vsync(self.settings.vsync);
+            if let Some(screens) = cur_screens {
+                backend.set_layout(screens);
+            }
         }
         if self.active_window_mode != self.settings.window_mode {
             self.apply_window_mode(self.settings.window_mode);
@@ -5217,16 +5295,17 @@ impl App {
                 self.gamepads.is_active(),
                 overlay_blocking,
             );
-        let (logical_size, scale_factor) = match &self.window {
+        let (logical_size, native_scale, ui_scale) = match &self.window {
             Some(w) => {
                 let s = w.inner_size();
-                let sf = w.scale_factor().max(0.25) as f32;
-                ((s.width as f32 / sf, s.height as f32 / sf), sf)
+                let native_sf = w.scale_factor().max(0.25) as f32;
+                let ui_sf = self.gui.as_ref().map(Gui::pixels_per_point).unwrap_or(native_sf).max(0.25);
+                ((s.width as f32 / ui_sf, s.height as f32 / ui_sf), native_sf, ui_sf)
             }
-            None => ((960.0, 540.0), 1.0),
+            None => ((960.0, 540.0), 1.0, 1.0),
         };
         let layout = touch_overlay::TouchLayoutConfig {
-            safe_insets: touch_safe_insets(scale_factor),
+            safe_insets: touch_safe_insets(native_scale, ui_scale),
             scale: self.settings.touch_scale,
             opacity: self.settings.touch_opacity,
             left_handed: self.settings.touch_left_handed,
@@ -5803,6 +5882,12 @@ impl App {
                 };
                 self.menus.toast = Some((msg.to_owned(), Instant::now()));
             }
+            if input.touch.is_none()
+                && !menu_blocks_pad
+                && self.android_secondary_active == Some(Screen::Bottom)
+            {
+                input.touch = android_bridge::secondary_touch();
+            }
             self.keyboard.frame_done();
             game.system.set_input(input);
             let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
@@ -5848,8 +5933,12 @@ impl App {
                 } else {
                     self.layout.screens_in(game.out_of_play <= IN_PLAY_QUIET)
                 };
+                let pref_top_w = match win_size {
+                    Some(size) => self.settings.top_shape.width_for_viewport(size.width, size.height),
+                    None => self.settings.top_shape.width(),
+                };
                 let cauldron_top_w = kiu_common::effective_top_width(
-                    self.settings.top_shape.width(),
+                    pref_top_w,
                     cur_screens,
                     game.kiu.on_title,
                 );
@@ -5878,7 +5967,7 @@ impl App {
                     game.system.reset_interpolation();
                 }
                 let eff_width = kiu_common::effective_top_width(
-                    self.settings.top_shape.width(),
+                    pref_top_w,
                     post.layout,
                     game.kiu.on_title,
                 );
@@ -6204,7 +6293,10 @@ impl App {
         // where the controls can go, the window's pixels no screen covers, while
         // a game runs without the 3D, which places the screens otherwise
         let eff_top_width = kiu_common::effective_top_width(
-            self.settings.top_shape.width(),
+            {
+                let s = window.inner_size();
+                self.settings.top_shape.width_for_viewport(s.width, s.height)
+            },
             screens,
             self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.on_title),
         );
@@ -6276,6 +6368,22 @@ impl App {
             .game
             .as_ref()
             .is_some_and(|g| matches!(g.kiu.layout, zakuro_gpu::ScreenLayout::BottomOverTop | zakuro_gpu::ScreenLayout::BottomOnly));
+        let show_android_menu_btn = cfg!(target_os = "android")
+            && self.game.is_some()
+            && !self.touch_overlay.is_visible()
+            && !self.menus.menu_open
+            && !self.menus.settings_open
+            && !self.menus.options_open
+            && !self.menus.cheats_open
+            && !self.menus.multiplayer_open
+            && keyboard.is_none();
+        let android_menu_insets = if show_android_menu_btn {
+            let native_sf = window.scale_factor().max(0.25) as f32;
+            let ui_sf = gui.pixels_per_point().max(0.25);
+            touch_safe_insets(native_sf, ui_sf)
+        } else {
+            [0.0; 4]
+        };
         let touch_overlay = &self.touch_overlay;
         let (menus, library, settings, jobs, hud_preview) =
             (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &mut self.hud_preview);
@@ -6293,8 +6401,53 @@ impl App {
             zakuro_gpu::set_hud_preview_capture_mask(hud_preview.missing_mask());
         }
         let mut actions = Vec::new();
+        let mut open_android_menu = false;
         let overlay = gui.frame(window, |ui| {
             touch_overlay.draw(ui.ctx(), draw_game_mode, bottom_peeking);
+            if show_android_menu_btn {
+                let inset_right = android_menu_insets[2];
+                let inset_top = android_menu_insets[1];
+                egui::Area::new(egui::Id::new("android_floating_menu_btn"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-(10.0 + inset_right), 10.0 + inset_top))
+                    .show(ui.ctx(), |ui| {
+                        let btn_size = egui::vec2(40.0, 32.0);
+                        let (rect, resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
+                        let fill = if resp.is_pointer_button_down_on() {
+                            egui::Color32::from_rgba_unmultiplied(46, 36, 28, 220)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(20, 15, 12, 165)
+                        };
+                        let stroke = egui::Stroke::new(
+                            1.2,
+                            egui::Color32::from_rgba_unmultiplied(228, 198, 114, 185),
+                        );
+                        let painter = ui.painter();
+                        painter.rect(
+                            rect,
+                            egui::CornerRadius::same(7),
+                            fill,
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        // Crisp 3-line vector menu icon (no emojis).
+                        let bar_stroke = egui::Stroke::new(
+                            2.0,
+                            egui::Color32::from_rgba_unmultiplied(243, 235, 221, 235),
+                        );
+                        let cx = rect.center().x;
+                        let cy = rect.center().y;
+                        for dy in [-5.5_f32, 0.0, 5.5] {
+                            painter.line_segment(
+                                [egui::pos2(cx - 8.5, cy + dy), egui::pos2(cx + 8.5, cy + dy)],
+                                bar_stroke,
+                            );
+                        }
+                        if resp.clicked() {
+                            open_android_menu = true;
+                        }
+                    });
+            }
             // the code still coming in from disk, which can hitch until it is
             if let Some(percent) = warming {
                 egui::Area::new(egui::Id::new("warming"))
@@ -6369,6 +6522,11 @@ impl App {
             menus.message(ui.ctx());
         });
         self.library.changed = false;
+        if open_android_menu {
+            self.menus.menu_open = true;
+            self.keyboard.release();
+            self.touch_overlay.reset();
+        }
         for action in actions {
             self.act(action, event_loop);
         }
@@ -6403,6 +6561,7 @@ impl App {
         let mut last_replay_rendered = self.last_replay_rendered;
         let uncapped_nonblocking = self.settings.fps_limit == FpsLimit::Uncapped
             && !self.backend.as_ref().is_some_and(Backend::waits_for_display);
+        let active_sec = self.active_secondary_screen();
         let (top, bottom, right) = match &mut self.game {
             Some(game) => {
                 if high_fps_replay && game.system.replay_ready() {
@@ -6424,6 +6583,14 @@ impl App {
                 } else {
                     game.system.clear_replay_showing();
                     last_replay_rendered = None;
+                }
+                if let Some(sec_screen) = active_sec {
+                    let rgba = game.system.read_screen(sec_screen);
+                    android_bridge::push_secondary_screen_frame(
+                        &rgba,
+                        sec_screen.width(),
+                        sec_screen.height(),
+                    );
                 }
                 (
                     shown(&mut game.system, Screen::Top),

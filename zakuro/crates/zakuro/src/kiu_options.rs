@@ -10,9 +10,9 @@ use crate::menus::{
     CONTROLS_HINT_ENABLED, INK, ORANGE, PAPER, PAPER_LINE, PAPER_SHADOW, RED,
 };
 use crate::settings::{
-    ButtonLabels, CameraPanMode, CameraSource, Filter, FpsLimit, HudCombatMode, HudCorner, HudPowerLabel, HudPreset,
-    HudSettings, KeyBind, Keys, Language, MouseBind, PadButtons, Renderer, Screens, Settings, SprintMode, Stereo3d,
-    TopShape, TouchOverlayMode, WindowMode,
+    AndroidOrientation, ButtonLabels, CameraPanMode, CameraSource, Filter, FpsLimit, HudCombatMode, HudCorner,
+    HudPowerLabel, HudPreset, HudSettings, KeyBind, Keys, Language, MouseBind, PadButtons, Renderer, Screens,
+    SecondaryDisplayMode, Settings, SprintMode, Stereo3d, TopShape, TouchOverlayMode, WindowMode,
 };
 
 /// Parchment inner margin around the unified settings page.
@@ -405,19 +405,21 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
         .min_col_width(col_w)
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
-            row(ui, "Window mode", "Windowed, Windowed Borderless (instant Alt+Tab), or Fullscreen. Press F11 or Alt+Enter anytime to toggle.", |ui| {
-                egui::ComboBox::from_id_salt("kiu_window_mode")
-                    .width(cw)
-                    .selected_text(settings.window_mode.name())
-                    .show_ui(ui, |ui| {
-                        for mode in WindowMode::ALL {
-                            if ui.selectable_value(&mut settings.window_mode, mode, mode.name()).clicked() {
-                                settings.fullscreen = mode.is_fullscreen_like();
+            if !cfg!(target_os = "android") {
+                row(ui, "Window mode", "Windowed, Windowed Borderless (instant Alt+Tab), or Fullscreen. Press F11 or Alt+Enter anytime to toggle.", |ui| {
+                    egui::ComboBox::from_id_salt("kiu_window_mode")
+                        .width(cw)
+                        .selected_text(settings.window_mode.name())
+                        .show_ui(ui, |ui| {
+                            for mode in WindowMode::ALL {
+                                if ui.selectable_value(&mut settings.window_mode, mode, mode.name()).clicked() {
+                                    settings.fullscreen = mode.is_fullscreen_like();
+                                }
                             }
-                        }
-                    })
-                    .response
-            });
+                        })
+                        .response
+                });
+            }
             row(ui, "Aspect ratio", "Native 3D widescreen projection with crisp unstretched HUD, reticles, and portraits. Updates live without restarting.", |ui| {
                 egui::ComboBox::from_id_salt("kiu_top_shape")
                     .width(cw)
@@ -441,17 +443,73 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                 )
             });
-            row(ui, "Screen layout", "How the dual screens are arranged. Press F9 while playing to cycle, F10 to swap.", |ui| {
-                egui::ComboBox::from_id_salt("kiu_screens")
-                    .width(cw)
-                    .selected_text(settings.layout.name())
-                    .show_ui(ui, |ui| {
-                        for layout in Screens::ALL {
-                            ui.selectable_value(&mut settings.layout, layout, layout.name());
-                        }
-                    })
-                    .response
-            });
+            row(
+                ui,
+                "Screen layout",
+                if cfg!(target_os = "android") {
+                    "How the dual 3DS screens are arranged. Pick 'Top over bottom (Stacked)' for stacked dual-screen/portrait play, or 'Automatic 16:9 single-screen (KIU)' for widescreen."
+                } else {
+                    "How the dual screens are arranged. Press F9 while playing to cycle, F10 to swap."
+                },
+                |ui| {
+                    egui::ComboBox::from_id_salt("kiu_screens")
+                        .width(cw)
+                        .selected_text(settings.layout.name())
+                        .show_ui(ui, |ui| {
+                            for layout in Screens::ALL {
+                                ui.selectable_value(&mut settings.layout, layout, layout.name());
+                            }
+                        })
+                        .response
+                },
+            );
+            if cfg!(target_os = "android") {
+                row(
+                    ui,
+                    "Screen orientation",
+                    "Controls portrait vs landscape rotation. 'Auto (follows layout)' unlocks portrait rotation when Screen layout is set to Top over bottom (Stacked).",
+                    |ui| {
+                        egui::ComboBox::from_id_salt("kiu_android_orientation")
+                            .width(cw)
+                            .selected_text(settings.android_orientation.name())
+                            .show_ui(ui, |ui| {
+                                for orient in AndroidOrientation::ALL {
+                                    ui.selectable_value(&mut settings.android_orientation, orient, orient.name());
+                                }
+                            })
+                            .response
+                    },
+                );
+                let sec_info = crate::android_bridge::secondary_display_info();
+                row(
+                    ui,
+                    "Dual-screen display",
+                    "Routes the second 3DS screen (with direct touch) to a secondary physical display on dual-screen devices (AYN Thor, Ayaneo Pocket DS, Retroid Dual Screen, LG Dual Screen, or USB-C/HDMI).",
+                    |ui| {
+                        ui.vertical(|ui| {
+                            egui::ComboBox::from_id_salt("kiu_android_secondary_display")
+                                .width(cw)
+                                .selected_text(settings.android_secondary_display.name())
+                                .show_ui(ui, |ui| {
+                                    for mode in SecondaryDisplayMode::ALL {
+                                        ui.selectable_value(&mut settings.android_secondary_display, mode, mode.name());
+                                    }
+                                });
+                            let status = match sec_info {
+                                Some((w, h)) => format!("2nd display connected ({w}×{h})"),
+                                None => "No 2nd display detected".to_owned(),
+                            };
+                            let color = if sec_info.is_some() {
+                                Color32::from_rgb(36, 118, 56)
+                            } else {
+                                MUTED_INK
+                            };
+                            ui.label(RichText::new(status).small().color(color));
+                        })
+                        .response
+                    },
+                );
+            }
             row(ui, "Upscaling filter", "How screen pixels are filtered when scaled to your window.", |ui| {
                 egui::ComboBox::from_id_salt("kiu_filter")
                     .width(cw)
@@ -463,9 +521,11 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                     })
                     .response
             });
-            row(ui, "Window scale", "Default window size multiplier.", |ui| {
-                ui.add(egui::Slider::new(&mut settings.scale, 1..=9))
-            });
+            if !cfg!(target_os = "android") {
+                row(ui, "Window scale", "Default window size multiplier.", |ui| {
+                    ui.add(egui::Slider::new(&mut settings.scale, 1..=9))
+                });
+            }
             row(ui, "Whole pixels only", "Scale by integer multiples only, adding clean borders when needed.", |ui| {
                 ui.checkbox(&mut settings.integer_scale, "")
             });
@@ -3952,35 +4012,39 @@ fn tab_audio_window(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Acti
         .min_col_width(col_w)
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
-            row(ui, "Window mode", "Choose Windowed, Windowed Borderless, or Fullscreen (F11 / Alt+Enter toggles anytime).", |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    egui::ComboBox::from_id_salt("kiu_audio_window_mode")
-                        .width((cw - 96.0).max(130.0))
-                        .selected_text(settings.window_mode.name())
-                        .show_ui(ui, |ui| {
-                            for mode in WindowMode::ALL {
-                                if ui.selectable_value(&mut settings.window_mode, mode, mode.name()).clicked() {
-                                    settings.fullscreen = mode.is_fullscreen_like();
+            if !cfg!(target_os = "android") {
+                row(ui, "Window mode", "Choose Windowed, Windowed Borderless, or Fullscreen (F11 / Alt+Enter toggles anytime).", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        egui::ComboBox::from_id_salt("kiu_audio_window_mode")
+                            .width((cw - 96.0).max(130.0))
+                            .selected_text(settings.window_mode.name())
+                            .show_ui(ui, |ui| {
+                                for mode in WindowMode::ALL {
+                                    if ui.selectable_value(&mut settings.window_mode, mode, mode.name()).clicked() {
+                                        settings.fullscreen = mode.is_fullscreen_like();
+                                    }
                                 }
-                            }
-                        });
-                    let toggle_label = if settings.window_mode.is_fullscreen_like() { "Windowed" } else { "Fullscreen" };
-                    if parchment_button(ui, toggle_label, vec2(88.0, 26.0), false).clicked() {
-                        actions.push(Action::Fullscreen);
-                    }
-                })
-                .response
-            });
+                            });
+                        let toggle_label = if settings.window_mode.is_fullscreen_like() { "Windowed" } else { "Fullscreen" };
+                        if parchment_button(ui, toggle_label, vec2(88.0, 26.0), false).clicked() {
+                            actions.push(Action::Fullscreen);
+                        }
+                    })
+                    .response
+                });
+            }
             row(ui, "Pause in background", "Pause automatically when another window takes focus (disabled in multiplayer).", |ui| {
                 ui.checkbox(&mut settings.pause_unfocused, "")
             });
-            row(ui, "Recapture mouse", "Restore active mouse-aim mode when returning focus to the game window.", |ui| {
-                ui.checkbox(&mut settings.recapture_mouse, "")
-            });
-            row(ui, "Discord status", "Show your live chapter, battle phase (Air / Land / Vehicle), or menu activity on Discord.", |ui| {
-                ui.checkbox(&mut settings.discord_presence, "")
-            });
+            if !cfg!(target_os = "android") {
+                row(ui, "Recapture mouse", "Restore active mouse-aim mode when returning focus to the game window.", |ui| {
+                    ui.checkbox(&mut settings.recapture_mouse, "")
+                });
+                row(ui, "Discord status", "Show your live chapter, battle phase (Air / Land / Vehicle), or menu activity on Discord.", |ui| {
+                    ui.checkbox(&mut settings.discord_presence, "")
+                });
+            }
             row(ui, "Show frame rate", "Display the live FPS counter in the top-left corner.", |ui| {
                 ui.checkbox(&mut settings.show_fps, "")
             });

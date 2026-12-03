@@ -124,6 +124,8 @@ struct BridgeState {
     native_lib_dir: Option<PathBuf>,
     driver_tmp_dir: Option<PathBuf>,
     safe_insets: [f32; 4],
+    secondary_display_info: Option<(u32, u32)>,
+    secondary_touch: Option<(u16, u16)>,
     launch_rom: Option<PathBuf>,
     text_input: Vec<String>,
     special_keys: Vec<i32>,
@@ -141,6 +143,8 @@ impl BridgeState {
             native_lib_dir: None,
             driver_tmp_dir: None,
             safe_insets: [0.0; 4],
+            secondary_display_info: None,
+            secondary_touch: None,
             launch_rom: None,
             text_input: Vec::new(),
             special_keys: Vec::new(),
@@ -232,6 +236,41 @@ pub fn set_safe_insets(left: f32, top: f32, right: f32, bottom: f32) {
 /// Returns Android display cutout safe-area insets in logical dp `[left, top, right, bottom]`.
 pub fn safe_insets() -> [f32; 4] {
     with_state(|s| s.safe_insets)
+}
+
+/// Records whether a secondary physical Android display (dual-screen handheld or
+/// external monitor) is currently attached, along with its pixel dimensions.
+pub fn set_secondary_display_info(connected: bool, width: u32, height: u32) {
+    with_state(|s| {
+        s.secondary_display_info = (connected && width > 0 && height > 0).then_some((width, height));
+        if !connected {
+            s.secondary_touch = None;
+        }
+    });
+}
+
+/// Returns `(width, height)` in pixels of the connected secondary Android display, if any.
+pub fn secondary_display_info() -> Option<(u32, u32)> {
+    with_state(|s| s.secondary_display_info)
+}
+
+/// Records direct touch input on the secondary physical display (`norm_x`, `norm_y` in `0.0..=1.0`),
+/// mapped to the Nintendo 3DS bottom touchscreen (`0..=319`, `0..=239`).
+pub fn on_secondary_touch(down: bool, norm_x: f32, norm_y: f32) {
+    with_state(|s| {
+        if !down || !norm_x.is_finite() || !norm_y.is_finite() {
+            s.secondary_touch = None;
+        } else {
+            let x = (norm_x.clamp(0.0, 1.0) * 319.0).round() as u16;
+            let y = (norm_y.clamp(0.0, 1.0) * 239.0).round() as u16;
+            s.secondary_touch = Some((x.min(319), y.min(239)));
+        }
+    });
+}
+
+/// Returns the current 3DS bottom-screen touch coordinate from the secondary physical display, if active.
+pub fn secondary_touch() -> Option<(u16, u16)> {
+    with_state(|s| s.secondary_touch)
 }
 
 /// Queues a ROM path delivered by a handheld frontend / `ACTION_VIEW` launch intent.
@@ -413,9 +452,10 @@ mod imp {
     use jni::{JNIEnv, JavaVM};
 
     use super::{
-        on_gamepad_axes, on_gamepad_button, on_gyro_sample, on_special_key, on_text_input,
-        record_custom_driver_result, record_picked_file, set_data_dir, set_driver_dirs,
-        set_gamepad_connection, set_launch_rom, set_safe_insets,
+        on_gamepad_axes, on_gamepad_button, on_gyro_sample, on_secondary_touch, on_special_key,
+        on_text_input, record_custom_driver_result, record_picked_file, set_data_dir,
+        set_driver_dirs, set_gamepad_connection, set_launch_rom, set_safe_insets,
+        set_secondary_display_info,
     };
 
     struct JvmHandle {
@@ -568,6 +608,62 @@ mod imp {
         });
     }
 
+    pub fn set_orientation_mode(mode: i32) {
+        let _ = with_activity(|env, act| {
+            env.call_method(act, "setOrientationMode", "(I)V", &[JValue::Int(mode as jint)])?;
+            Ok(())
+        });
+    }
+
+    pub fn set_secondary_display_mode(mode: i32) {
+        let _ = with_activity(|env, act| {
+            env.call_method(act, "setSecondaryDisplayMode", "(I)V", &[JValue::Int(mode as jint)])?;
+            Ok(())
+        });
+    }
+
+    pub fn push_secondary_screen_frame(rgba: &[u8], width: u32, height: u32) {
+        if rgba.is_empty() || width == 0 || height == 0 {
+            return;
+        }
+        let _ = with_activity(|env, act| {
+            let jbytes = env.byte_array_from_slice(rgba)?;
+            let obj = jni::objects::JObject::from(jbytes);
+            env.call_method(
+                act,
+                "pushSecondaryScreenFrame",
+                "([BII)V",
+                &[
+                    JValue::Object(&obj),
+                    JValue::Int(width as jint),
+                    JValue::Int(height as jint),
+                ],
+            )?;
+            Ok(())
+        });
+    }
+
+    pub fn set_task_icon(rgba: &[u8], width: u32, height: u32) {
+        if rgba.is_empty() || width == 0 || height == 0 {
+            return;
+        }
+        let _ = with_activity(|env, act| {
+            let jbytes = env.byte_array_from_slice(rgba)?;
+            let obj = jni::objects::JObject::from(jbytes);
+            env.call_method(
+                act,
+                "setTaskIcon",
+                "([BII)V",
+                &[
+                    JValue::Object(&obj),
+                    JValue::Int(width as jint),
+                    JValue::Int(height as jint),
+                ],
+            )?;
+            Ok(())
+        });
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetDataDir(
         mut env: JNIEnv<'_>,
@@ -713,6 +809,29 @@ mod imp {
         let drv_name = jstring_opt(&mut env, &name);
         record_custom_driver_result(drv_path, drv_name);
     }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetSecondaryDisplayInfo(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+        connected: jboolean,
+        width: jint,
+        height: jint,
+    ) {
+        register_activity(&mut env, &thiz);
+        set_secondary_display_info(connected == JNI_TRUE, width.max(0) as u32, height.max(0) as u32);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeOnSecondaryTouch(
+        _env: JNIEnv<'_>,
+        _thiz: JObject<'_>,
+        down: jboolean,
+        norm_x: jfloat,
+        norm_y: jfloat,
+    ) {
+        on_secondary_touch(down == JNI_TRUE, norm_x, norm_y);
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -744,11 +863,20 @@ mod imp {
     pub fn set_soft_keyboard_visible(_show: bool) {}
 
     pub fn vibrate_ms(_ms: u32) {}
+
+    pub fn set_orientation_mode(_mode: i32) {}
+
+    pub fn set_secondary_display_mode(_mode: i32) {}
+
+    pub fn push_secondary_screen_frame(_rgba: &[u8], _width: u32, _height: u32) {}
+
+    pub fn set_task_icon(_rgba: &[u8], _width: u32, _height: u32) {}
 }
 
 pub use imp::{
-    copy_to_clipboard, open_custom_driver_picker, open_saf_document, set_gyro_enabled, set_soft_keyboard_visible,
-    share_log_file, system_property, vibrate_ms,
+    copy_to_clipboard, open_custom_driver_picker, open_saf_document, push_secondary_screen_frame,
+    set_gyro_enabled, set_orientation_mode, set_secondary_display_mode, set_soft_keyboard_visible,
+    set_task_icon, share_log_file, system_property, vibrate_ms,
 };
 
 #[cfg(test)]

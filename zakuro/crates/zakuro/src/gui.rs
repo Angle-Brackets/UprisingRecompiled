@@ -18,6 +18,7 @@ impl Gui {
     pub fn new(window: &Window) -> Gui {
         let ctx = egui::Context::default();
         ctx.set_fonts(fonts(system_fonts()));
+        ctx.set_zoom_factor(adaptive_ui_zoom(window));
         let state = egui_winit::State::new(
             ctx.clone(),
             ViewportId::ROOT,
@@ -27,6 +28,11 @@ impl Gui {
             Some(8192),
         );
         Gui { ctx, state, pad_focus: crate::pad_nav::PadFocusState::default() }
+    }
+
+    /// Current effective pixels-per-point (native DPI scale × adaptive UI zoom).
+    pub fn pixels_per_point(&self) -> f32 {
+        self.ctx.pixels_per_point()
     }
 
     /// hands egui an event, true when it wants it for itself.
@@ -87,6 +93,10 @@ impl Gui {
 
     /// runs the interface for a frame and returns what to draw.
     pub fn frame(&mut self, window: &Window, mut ui: impl FnMut(&mut egui::Ui)) -> Overlay {
+        let zoom = adaptive_ui_zoom(window);
+        if (self.ctx.zoom_factor() - zoom).abs() > 0.005 {
+            self.ctx.set_zoom_factor(zoom);
+        }
         let mut input = self.state.take_egui_input(window);
         self.pad_focus.inject_into_raw_input(&self.ctx, &mut input);
         let pad_focus = &mut self.pad_focus;
@@ -144,6 +154,29 @@ impl Gui {
             .collect();
         let free = std::mem::take(&mut output.textures_delta.free).into_iter().map(texture).collect();
         Overlay { textures, meshes, free }
+    }
+}
+
+/// Computes a gentle UI zoom factor on short mobile screens so menus, tabs,
+/// and the Pause sheet stay readable without clipping off the top/bottom.
+pub fn adaptive_ui_zoom(window: &Window) -> f32 {
+    #[cfg(target_os = "android")]
+    {
+        let sf = window.scale_factor().max(1.0) as f32;
+        let size = window.inner_size();
+        let logical_w = size.width as f32 / sf;
+        let logical_h = size.height as f32 / sf;
+        if logical_w <= 0.0 || logical_h <= 0.0 {
+            return 1.0;
+        }
+        let z_h = (logical_h / 540.0).clamp(0.62, 1.0);
+        let z_w = (logical_w / 460.0).clamp(0.62, 1.0);
+        z_h.min(z_w)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = window;
+        1.0
     }
 }
 
