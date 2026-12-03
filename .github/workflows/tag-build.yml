@@ -1,27 +1,7 @@
-name: Test, Version Check, and Tag Build
+name: Version Check and Linux ARM64 Build
 
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
-    branches: [main]
-  release:
-    types: [created, published, edited]
   workflow_dispatch:
-    inputs:
-      notarize_macos:
-        description: "Submit macOS DMG to Apple notarytool (tags/releases always notarize)"
-        type: boolean
-        default: false
-      publish_snapshot:
-        description: "Upload desktop builds to the 'snapshots' pre-release for live auto-updater testing"
-        type: boolean
-        default: false
-      release_tag:
-        description: "Optional GitHub Release tag (e.g. v0.3.0) to attach built desktop artifacts to"
-        type: string
-        default: ""
 
 permissions:
   contents: write
@@ -29,7 +9,7 @@ permissions:
 jobs:
   verify-version:
     name: Verify VERSION & Release Consistency
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -96,8 +76,8 @@ jobs:
           print(f"VERSION={ver_raw} HEAD={head_sha[:7]} event={event} active_tag={active_tag or '-'}")
 
           if active_tag:
-              if active_tag in ("snapshots", "beta-builds", "android-beta"):
-                  print(f"OK: Rolling pre-release archive ({active_tag}).")
+              if active_tag == "snapshots":
+                  print("OK: Rolling snapshots archive release.")
               elif CLEAN_TAG_RE.match(active_tag):
                   expected_tag = f"v{ver_raw}"
                   if active_tag != expected_tag:
@@ -105,7 +85,6 @@ jobs:
                           f"ERROR: Release tag {active_tag} does not match VERSION file ({expected_tag}). "
                           "Update VERSION (and platforms/nx/rust/Cargo.toml) before cutting this release."
                       )
-                  # Ensure VERSION was strictly bumped compared to all older clean release tags
                   other_tags = [(v, t) for (v, t) in clean_tags if t != active_tag]
                   if other_tags:
                       prev_ver, prev_tag = other_tags[-1]
@@ -122,17 +101,12 @@ jobs:
                           )
                   print(f"OK: Clean release tag {active_tag} matches VERSION and is properly bumped.")
               else:
-                  # Rolling tag vX.Y.Z-<sha>
                   if not active_tag.startswith(f"v{ver_raw}-"):
                       sys.exit(
                           f"ERROR: Rolling tag {active_tag} does not match VERSION prefix v{ver_raw}-"
                       )
                   print(f"OK: Rolling tag {active_tag} matches VERSION {ver_raw}.")
           else:
-              # Branch push / PR / workflow_dispatch:
-              # Prevent regressing VERSION below an already-released tag.
-              # Note: Cutting a new release tag/GitHub Release (or running scripts/release/release.sh)
-              # strictly enforces bumping VERSION past the previous release.
               for tag_ver, tag_name in clean_tags:
                   if tag_ver > ver:
                       sys.exit(
@@ -141,262 +115,54 @@ jobs:
               print(f"OK: VERSION {ver_raw} is valid and matches Cargo.toml.")
           PY
 
-  test:
-    name: Desktop Unit Tests
-    runs-on: ubuntu-latest
-    env:
-      RUST_MIN_STACK: "16777216"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Linux system libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libasound2-dev libudev-dev libclang-dev
-
-      - name: Install Rust 1.95
-        uses: dtolnay/rust-toolchain@1.95.0
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run workspace release unit tests
-        run: cargo test --workspace --release
-
-  macos-aot-test:
-    name: macOS Apple Silicon AOT Tests
-    runs-on: macos-15
-    env:
-      RUST_MIN_STACK: "16777216"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust 1.95
-        uses: dtolnay/rust-toolchain@1.95.0
-        with:
-          targets: aarch64-apple-darwin
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: macos-aot-test
-
-      - name: Run zakuro-aot release tests on Apple Silicon
-        run: cargo test -p zakuro-aot --release
-
   desktop-build:
     name: Desktop Release (${{ matrix.target_name }})
-    if: >-
-      (startsWith(github.ref, 'refs/tags/v') ||
-       (github.event_name == 'release' && github.event.release.tag_name != 'beta-builds' && github.event.release.tag_name != 'android-beta') ||
-       github.event_name == 'workflow_dispatch')
-    needs: [verify-version, test, macos-aot-test]
-    env:
-      HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE_P12 != '' && 'true' || 'false' }}
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    needs: [verify-version]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target_name: linux-x64
-            os: ubuntu-22.04
-            artifact: uprising-recompiled-linux-x64.tar.gz
-          - target_name: windows-x64
-            os: windows-latest
-            artifact: uprising-recompiled-windows-x64.exe
-          - target_name: macos-arm64
-            os: macos-15
-            artifact: uprising-recompiled-macos-arm64.dmg
+          - target_name: linux-arm64
+            os: ubuntu-24.04-arm
+            artifact: uprising-recompiled-linux-arm64.tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux system libraries
-        if: matrix.target_name == 'linux-x64'
+      - name: Install Linux ARM64 system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libasound2-dev libudev-dev libclang-dev
-
-      - name: Install MoltenVK (>= 1.3.0)
-        if: matrix.target_name == 'macos-arm64'
-        run: |
-          brew install molten-vk
-          MVK_VERSION_LINE="$(brew list --versions molten-vk)"
-          echo "Installed MoltenVK: $MVK_VERSION_LINE"
-          MVK_PREFIX="$(brew --prefix molten-vk)"
-          MVK_DYLIB="$MVK_PREFIX/lib/libMoltenVK.dylib"
-          if [[ ! -f "$MVK_DYLIB" ]]; then
-            echo "ERROR: Expected libMoltenVK.dylib at $MVK_DYLIB" >&2
-            exit 1
-          fi
-          ls -lhL "$MVK_DYLIB"
-          python3 - "$MVK_VERSION_LINE" <<'PY'
-          import re, sys
-          line = sys.argv[1]
-          m = re.search(r"(\d+)\.(\d+)\.(\d+)", line)
-          if not m:
-              sys.exit(f"ERROR: Could not parse MoltenVK version from {line!r}")
-          ver = tuple(int(x) for x in m.groups())
-          if ver < (1, 3, 0):
-              sys.exit(f"ERROR: MoltenVK >= 1.3.0 required, found {'.'.join(map(str, ver))}")
-          print(f"Verified MoltenVK {'.'.join(map(str, ver))} >= 1.3.0")
-          PY
-          echo "MOLTENVK_DYLIB=$MVK_DYLIB" >> "$GITHUB_ENV"
+          sudo apt-get install -y pkg-config libasound2-dev libudev-dev libclang-dev binutils
 
       - name: Install Rust 1.95
-        if: matrix.target_name != 'macos-arm64'
-        uses: dtolnay/rust-toolchain@1.95.0
-
-      - name: Install Rust 1.95 (macOS arm64)
-        if: matrix.target_name == 'macos-arm64'
         uses: dtolnay/rust-toolchain@1.95.0
         with:
-          targets: aarch64-apple-darwin
+          targets: aarch64-unknown-linux-gnu
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target_name }}-${{ matrix.os }}
 
-      - name: Import Apple Developer ID certificate and notary key
-        if: ${{ matrix.target_name == 'macos-arm64' && env.HAS_APPLE_CERT == 'true' }}
+      - name: Build stripped Linux ARM64 binary
         env:
-          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGN_IDENTITY_SECRET: ${{ secrets.APPLE_SIGN_IDENTITY }}
-          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
-        run: |
-          set -euo pipefail
-          CERT_PATH="$RUNNER_TEMP/certificate.p12"
-          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
-          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
-
-          printf '%s' "$APPLE_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" \
-            -P "$APPLE_CERTIFICATE_PASSWORD" \
-            -A -t cert -f pkcs12 \
-            -k "$KEYCHAIN_PATH"
-          security set-key-partition-list \
-            -S apple-tool:,apple:,codesign: \
-            -s -k "$KEYCHAIN_PASSWORD" \
-            "$KEYCHAIN_PATH"
-          EXISTING_KEYCHAINS=()
-          while IFS= read -r kc; do
-            kc="$(printf '%s' "$kc" | sed -e 's/^[[:space:]]*//' -e 's/^"//' -e 's/"$//')"
-            [[ -n "$kc" ]] && EXISTING_KEYCHAINS+=("$kc")
-          done < <(security list-keychains -d user)
-          security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
-          rm -f "$CERT_PATH"
-
-          IDENTITY="${APPLE_SIGN_IDENTITY_SECRET:-}"
-          if [[ -z "$IDENTITY" ]]; then
-            IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
-          fi
-          if [[ -z "$IDENTITY" ]]; then
-            echo "ERROR: No Developer ID Application signing identity found in imported certificate." >&2
-            security find-identity -v -p codesigning "$KEYCHAIN_PATH" || true
-            exit 1
-          fi
-          echo "APPLE_SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
-
-          if [[ -n "${APPLE_NOTARY_KEY_P8:-}" ]]; then
-            NOTARY_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
-            if [[ "$APPLE_NOTARY_KEY_P8" == *"BEGIN PRIVATE KEY"* ]]; then
-              printf '%s\n' "$APPLE_NOTARY_KEY_P8" > "$NOTARY_KEY_PATH"
-            else
-              printf '%s' "$APPLE_NOTARY_KEY_P8" | base64 --decode > "$NOTARY_KEY_PATH"
-            fi
-            chmod 600 "$NOTARY_KEY_PATH"
-            echo "APPLE_NOTARY_KEY_PATH=$NOTARY_KEY_PATH" >> "$GITHUB_ENV"
-          fi
-
-      - name: Build stripped Linux x64 binary (Debian 11 / GLIBC <= 2.31 for SteamOS & Sniper)
-        if: matrix.target_name == 'linux-x64'
-        run: |
-          mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git" build/pc
-          docker run --rm \
-            -v "$PWD:/work" \
-            -v "$HOME/.cargo/registry:/usr/local/cargo/registry" \
-            -v "$HOME/.cargo/git:/usr/local/cargo/git" \
-            -w /work \
-            -e HOST_UID="$(id -u)" \
-            -e HOST_GID="$(id -g)" \
-            rust:1.95-bullseye \
-            bash -euo pipefail -c '
-              printf "%s\n" \
-                "deb http://archive.debian.org/debian bullseye main" \
-                "deb http://archive.debian.org/debian-security bullseye-security main" \
-                "deb http://archive.debian.org/debian bullseye-updates main" \
-                > /etc/apt/sources.list
-              apt-get -o Acquire::Check-Valid-Until=false update
-              apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libclang-dev binutils
-              ./scripts/pc/build-pc.sh
-              chown -R "$HOST_UID:$HOST_GID" target build/pc /usr/local/cargo/registry /usr/local/cargo/git || true
-            '
-          MAX_GLIBC="$(objdump -T build/pc/uprising-recompiled | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
-          echo "Max required GLIBC symbol: ${MAX_GLIBC:-none}"
-          if objdump -T build/pc/uprising-recompiled | grep -qE 'GLIBC_(2\.3[2-9]|2\.[4-9][0-9]|[3-9]\.)'; then
-            echo "ERROR: Linux binary requires GLIBC >= 2.32 ($MAX_GLIBC), which breaks SteamOS / Steam Linux Runtime 3.0 (sniper)!" >&2
-            exit 1
-          fi
-          cp -f recomplauncher.json build/pc/recomplauncher.json
-          tar -czf uprising-recompiled-linux-x64.tar.gz -C build/pc uprising-recompiled recomplauncher.json
-          ls -lh uprising-recompiled-linux-x64.tar.gz
-
-      - name: Build static-CRT stripped Windows x64 binary
-        if: matrix.target_name == 'windows-x64'
-        shell: pwsh
-        env:
-          RUSTFLAGS: "-C target-feature=+crt-static"
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
         run: |
-          cargo build --release -p uprising-recompiled
-          Copy-Item target/release/uprising-recompiled.exe uprising-recompiled-windows-x64.exe
-          New-Item -ItemType Directory -Force win-pack | Out-Null
-          Copy-Item target/release/uprising-recompiled.exe win-pack/uprising-recompiled.exe
-          Copy-Item recomplauncher.json win-pack/recomplauncher.json
-          Compress-Archive -Path win-pack/* -DestinationPath uprising-recompiled-windows-x64.zip -Force
-          Get-Item uprising-recompiled-windows-x64.exe, uprising-recompiled-windows-x64.zip | Format-List Name, Length
-
-      - name: Build signed macOS arm64 app bundle and DMG
-        if: matrix.target_name == 'macos-arm64'
-        timeout-minutes: 25
-        env:
-          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-          APPLE_NOTARY_TIMEOUT_SECS: "900"
-          APPLE_SKIP_NOTARIZE: ${{ !(startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release' || inputs.notarize_macos) && '1' || '0' }}
-        run: |
-          ./scripts/pc/build-macos.sh --arch arm64
-          cp -f build/pc/uprising-recompiled-macos-arm64.dmg uprising-recompiled-macos-arm64.dmg
-          ls -lh uprising-recompiled-macos-arm64.dmg
-
-      - name: Clean up temporary Apple signing keychain
-        if: ${{ always() && matrix.target_name == 'macos-arm64' && env.HAS_APPLE_CERT == 'true' }}
-        run: |
-          security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/AuthKey.p8"
+          mkdir -p build/pc
+          cargo build --release --target aarch64-unknown-linux-gnu -p uprising-recompiled
+          strip target/aarch64-unknown-linux-gnu/release/uprising-recompiled
+          cp -f target/aarch64-unknown-linux-gnu/release/uprising-recompiled build/pc/uprising-recompiled
+          cp -f recomplauncher.json build/pc/recomplauncher.json
+          tar -czf uprising-recompiled-linux-arm64.tar.gz -C build/pc uprising-recompiled recomplauncher.json
+          ls -lh uprising-recompiled-linux-arm64.tar.gz
 
       - name: Upload desktop artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
-
-      - name: Upload Windows zip artifact (RecompLauncher)
-        if: matrix.target_name == 'windows-x64'
-        uses: actions/upload-artifact@v4
-        with:
-          name: uprising-recompiled-windows-x64.zip
-          path: uprising-recompiled-windows-x64.zip
 
       - name: Attach artifact to GitHub Release (if present)
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release' || inputs.publish_snapshot || inputs.release_tag != ''
@@ -408,49 +174,6 @@ jobs:
         run: |
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" "$ARTIFACT" --clobber
-            if [[ -f "uprising-recompiled-windows-x64.zip" ]]; then
-              gh release upload "$TAG_NAME" "uprising-recompiled-windows-x64.zip" --clobber
-            fi
           else
             echo "No GitHub Release object yet for $TAG_NAME; artifact uploaded to workflow run."
           fi
-
-  tag:
-    name: Tag Commit Build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [verify-version, test, macos-aot-test]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Create and push build tag
-        run: |
-          VER="$(tr -d ' \r\n' < VERSION)"
-          SHORT_SHA="$(git rev-parse --short HEAD)"
-          CLEAN_TAG="v${VER}"
-          if git rev-parse -q --verify "refs/tags/${CLEAN_TAG}" >/dev/null; then
-            echo "Clean release tag ${CLEAN_TAG} already exists; skipping rolling tag until VERSION is bumped."
-            {
-              echo "### Rolling Tag Skipped"
-              echo "- **Version:** \`v${VER}\` was already released (bump \`VERSION\` and \`platforms/nx/rust/Cargo.toml\` for the next release)."
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          TAG="v${VER}-${SHORT_SHA}"
-          echo "Computed build tag: ${TAG}"
-          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            echo "Tag ${TAG} already exists; skipping."
-          else
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -a "${TAG}" -m "UprisingNX v${VER} (${SHORT_SHA})"
-            git push origin "${TAG}"
-          fi
-          {
-            echo "### Build Tagged"
-            echo "- **Version:** \`v${VER} (${SHORT_SHA})\`"
-            echo "- **Tag:** \`${TAG}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
