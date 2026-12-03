@@ -12,14 +12,17 @@ use crate::input::{
 use crate::settings::{ButtonLabels, CameraPanMode, PadButtons, SprintMode};
 
 /// On Windows, `gilrs` WGI `RawGameController` drops wired DualSense input and misreads
-/// Switch Pro / 8BitDo Switch-mode `0x30` full-mode stick packets. Native HID gamepad decoding
-/// in `gyro.rs` handles DualSense, DualShock 4, and Switch Pro / 8BitDo Switch mode directly
-/// while keeping Linux (`evdev`) and macOS untouched (overridable via `ZAKURO_HID_GAMEPAD=1/0`).
+/// Switch Pro / 8BitDo Switch-mode `0x30` full-mode stick packets. On macOS, `gilrs` uses
+/// `IOHIDManager` (which cannot parse Switch Pro / Joy-Con `0x30` Bluetooth full reports once
+/// gyro/full mode is enabled, drops Bluetooth pads missing `kIOHIDLocationIDKey`, and cannot
+/// merge Joy-Con L+R pairs). Native HID gamepad decoding in `gyro.rs` handles DualSense,
+/// DualShock 4, Switch Pro, and single/paired Joy-Cons directly on Windows and macOS while
+/// keeping Linux (`evdev`) untouched (overridable via `ZAKURO_HID_GAMEPAD=1/0`).
 fn default_use_hid_gamepad() -> bool {
     match std::env::var("ZAKURO_HID_GAMEPAD").ok().as_deref() {
         Some("1" | "true" | "yes") => true,
         Some("0" | "false" | "no") => false,
-        _ => cfg!(target_os = "windows"),
+        _ => cfg!(any(target_os = "windows", target_os = "macos", target_os = "android")),
     }
 }
 
@@ -108,7 +111,9 @@ pub(crate) fn decode_xinput_gamepad(raw: RawXInputGamepad) -> XInputPadState {
 
 #[inline]
 fn is_split_nintendo_hid(h: &HidGamepadState) -> bool {
-    h.vid == 0x057E && matches!(h.pid, 0x2006 | 0x2007 | 0x0306 | 0x0330)
+    h.vid == 0x057E
+        && h.companion_pid.is_none()
+        && matches!(h.pid, 0x2006 | 0x2007 | 0x0306 | 0x0330)
 }
 
 #[inline]
@@ -244,7 +249,9 @@ fn matches_hid_shadow(
     hid: Option<&HidGamepadState>,
 ) -> bool {
     let Some(h) = hid else { return false };
-    if pad_vid == Some(h.vid) && pad_pid == Some(h.pid) {
+    if pad_vid == Some(h.vid)
+        && (pad_pid == Some(h.pid) || h.companion_pid.is_some_and(|cp| pad_pid == Some(cp)))
+    {
         return true;
     }
     let lower = pad_name.to_ascii_lowercase();
@@ -258,6 +265,9 @@ fn matches_hid_shadow(
     // garbled Switch Pro / DualSense WGI readings cannot overwrite or double-fire native HID.
     if matches!(pad_vid, None | Some(0)) {
         match (h.vid, h.pid) {
+            (0x057E, 0x2006 | 0x2007) if h.companion_pid.is_some() => {
+                lower.contains("joy-con") || lower.contains("joycon")
+            }
             (0x057E, 0x2006) => lower.contains("joy-con (l)") || lower.contains("joy-con left"),
             (0x057E, 0x2007) => lower.contains("joy-con (r)") || lower.contains("joy-con right"),
             (0x057E, 0x0306 | 0x0330) => {
@@ -529,28 +539,37 @@ impl Gamepads {
             return;
         }
         self.gilrs_initialized = true;
-        // Disable gilrs' default Jitter and hardcoded 10% deadzone filters so fine right-stick
-        // deflections reach our single configurable `pad_deadzone` without double-deadzoning.
-        self.gilrs = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            GilrsBuilder::new()
-                .with_default_filters(false)
-                .set_update_state(false)
-                .build()
-        })) {
-            Ok(Ok(gilrs)) => Some(gilrs),
-            Ok(Err(error)) => {
-                log::warn!("controllers are not available, {error}");
-                None
-            }
-            Err(_) => {
-                log::warn!("gilrs controller backend panicked during init; continuing with native HID");
-                None
-            }
-        };
+        #[cfg(target_os = "android")]
+        {
+            // Android receives physical controllers directly through UprisingActivity JNI events
+            // (`crate::android_bridge::gamepad_state`), avoiding Linux `evdev` scanning.
+            self.gilrs = None;
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            // Disable gilrs' default Jitter and hardcoded 10% deadzone filters so fine right-stick
+            // deflections reach our single configurable `pad_deadzone` without double-deadzoning.
+            self.gilrs = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                GilrsBuilder::new()
+                    .with_default_filters(false)
+                    .set_update_state(false)
+                    .build()
+            })) {
+                Ok(Ok(gilrs)) => Some(gilrs),
+                Ok(Err(error)) => {
+                    log::warn!("controllers are not available, {error}");
+                    None
+                }
+                Err(_) => {
+                    log::warn!("gilrs controller backend panicked during init; continuing with native HID");
+                    None
+                }
+            };
+        }
     }
 
-    /// Returns the active native HID gamepad snapshot when native HID gamepad mode is enabled
-    /// (Windows by default; always `None` on Linux unless `ZAKURO_HID_GAMEPAD=1`).
+    /// Returns the active native HID gamepad snapshot (or Android JNI controller snapshot).
     fn active_hid_gamepad(&self) -> Option<HidGamepadState> {
         if !self.use_hid_gamepad {
             return None;
@@ -559,6 +578,11 @@ impl Gamepads {
         if let Some(state) = &self.test_hid_state {
             return Some(state.clone());
         }
+        #[cfg(target_os = "android")]
+        {
+            return crate::android_bridge::gamepad_state();
+        }
+        #[cfg(not(target_os = "android"))]
         self.gyro.as_ref().and_then(|g| g.gamepad_state())
     }
 
@@ -617,6 +641,13 @@ impl Gamepads {
     pub fn set_gyro_enabled(&self, enabled: bool) {
         if let Some(gyro) = &self.gyro {
             gyro.set_enabled(enabled);
+        }
+    }
+
+    /// Updates Cemuhook / DSU UDP gyro server settings (DS4Windows, BetterJoy, etc.).
+    pub fn set_dsu_config(&self, config: crate::gyro::DsuConfig) {
+        if let Some(gyro) = &self.gyro {
+            gyro.set_dsu_config(config);
         }
     }
 
@@ -719,8 +750,13 @@ impl Gamepads {
         if let Some(h) = &hid {
             let rising = h.buttons.rising_edges(self.hid_prev_buttons);
             self.hid_prev_buttons = h.buttons;
-            if !rising.is_empty() {
+            if !rising.is_empty()
+                || h.left_stick.0.hypot(h.left_stick.1) > self.deadzone
+                || h.right_stick.0.hypot(h.right_stick.1) > self.deadzone
+            {
                 self.active = true;
+            }
+            if !rising.is_empty() {
                 pressed.extend(rising);
             }
         } else {
@@ -1061,6 +1097,8 @@ impl Gamepads {
         // Only contribute controller gyro/stick when the player has actually touched the
         // controller (buttons or sticks past deadzone), so an idle plugged-in controller
         // on a desk never drifts a pure-KBM player's aim.
+        // Exception: on Android, the device's built-in gyroscope can aim alongside touch
+        // controls even when no physical controller is connected.
         if !self.active || self.game == 0 {
             self.recenter_held = false;
             self.center_held = false;
@@ -1071,6 +1109,38 @@ impl Gamepads {
             self.vehicle_a_held = false;
             self.vehicle_b_held = false;
             self.vehicle_tap = None;
+            #[cfg(target_os = "android")]
+            if self.game != 0 && aim.gyro && (gyro_delta.yaw_right_turns != 0.0 || gyro_delta.pitch_up_turns != 0.0) {
+                let is_air = self.game == kiu_common::GAME_FLYING;
+                let (invert_x, invert_y) = if is_air {
+                    (aim.invert_air_x, aim.invert_air_y)
+                } else {
+                    (aim.invert_land_x, aim.invert_land_y)
+                };
+                let sign_x = if invert_x { -1.0 } else { 1.0 };
+                let sign_y = if invert_y { 1.0 } else { -1.0 };
+                let gyro_mult = aim.gyro_speed.clamp(0.2, 3.0);
+                let gyro_yaw_rate = gyro_delta.yaw_right_turns * 60.0;
+                let gyro_pitch_rate = gyro_delta.pitch_up_turns * 60.0;
+                let (dx, dy, cam_dx, cam_dy, mark) = if is_air {
+                    (
+                        gyro_yaw_rate * sign_x * AIR_GYRO_PX_PER_TURN_RATE * gyro_mult,
+                        gyro_pitch_rate * sign_y * AIR_GYRO_PX_PER_TURN_RATE * gyro_mult,
+                        0.0,
+                        0.0,
+                        MOUSE_AIM,
+                    )
+                } else {
+                    let gx = gyro_yaw_rate * sign_x * LAND_GYRO_X_PX_PER_TURN_RATE * gyro_mult;
+                    let gy = gyro_pitch_rate * sign_y * LAND_GYRO_Y_PX_PER_TURN_RATE * gyro_mult;
+                    if aim.gyro_camera_mode == CameraPanMode::AlwaysOn {
+                        (0.0, 0.0, gx, gy, MOUSE_LOOK_FREE)
+                    } else {
+                        (gx, gy, 0.0, 0.0, MOUSE_LOOK)
+                    }
+                };
+                return Some(AimContribution { mark, dx, dy, cam_dx, cam_dy });
+            }
             return None;
         }
 
@@ -1470,6 +1540,19 @@ mod tests {
         assert!(!matches_hid_shadow(None, None, "Joy-Con (L)", Some(&jc_r)));
         assert!(!matches_hid_shadow(None, None, "Steam Virtual Gamepad", Some(&jc_r)));
 
+        // Once Joy-Con (L) + (R) are paired natively, both halves and Steam Virtual are shadowed.
+        let jc_pair = HidGamepadState {
+            vid: 0x057E,
+            pid: 0x2007,
+            companion_pid: Some(0x2006),
+            name: "Nintendo Joy-Con (L+R)".into(),
+            ..Default::default()
+        };
+        assert!(matches_hid_shadow(Some(0x057E), Some(0x2007), "Joy-Con (R)", Some(&jc_pair)));
+        assert!(matches_hid_shadow(Some(0x057E), Some(0x2006), "Joy-Con (L)", Some(&jc_pair)));
+        assert!(matches_hid_shadow(None, None, "Joy-Con (L/R)", Some(&jc_pair)));
+        assert!(matches_hid_shadow(None, None, "Steam Virtual Gamepad", Some(&jc_pair)));
+
         let wii = HidGamepadState { vid: 0x057E, pid: 0x0330, name: "Nintendo Wii Remote".into(), ..Default::default() };
         assert!(matches_hid_shadow(None, None, "Nintendo Wii Remote", Some(&wii)));
         assert!(!matches_hid_shadow(None, None, "Nintendo Wii Remote Nunchuk", Some(&wii)));
@@ -1627,6 +1710,7 @@ mod tests {
         let mut state = HidGamepadState {
             vid: 0x054C,
             pid: 0x0CE6,
+            companion_pid: None,
             name: "DualSense Wireless Controller".to_owned(),
             buttons: btns,
             left_stick: (0.90, 0.20),

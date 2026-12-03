@@ -136,6 +136,7 @@ pub struct VulkanPresenter {
     /// the device and instance, when the renderer draws on them too, which
     /// go with the last of the two rather than with this.
     shared: Option<Arc<SharedDevice>>,
+    compat: super::VulkanCompatInfo,
     /// whether a present waits for the display, as FIFO does.
     waits: bool,
     vsync: bool,
@@ -191,13 +192,13 @@ impl VulkanPresenter {
 
     fn create(source: SurfaceSource, size: (u32, u32)) -> Result<VulkanPresenter, PresentError> {
         let entry = crate::device::load_vulkan_entry().map_err(fail)?;
+        let api_version = crate::device::query_instance_api_version(&entry);
 
-        // 1.3, which the renderer needs to share the device
         let application = vk::ApplicationInfo::default()
             .application_name(c"Zakuro")
             .application_version(vk::make_api_version(0, 0, 1, 0))
             .engine_name(c"Zakuro")
-            .api_version(vk::API_VERSION_1_3);
+            .api_version(api_version);
 
         let mut extensions = match source {
             SurfaceSource::Window(display, _) => ash_window::enumerate_required_extensions(display)
@@ -207,9 +208,11 @@ impl VulkanPresenter {
             SurfaceSource::Vi(_) => vec![ash::khr::surface::NAME.as_ptr(), ash::nn::vi_surface::NAME.as_ptr()],
         };
         let instance_flags = crate::device::enable_portability_enumeration(&entry, &mut extensions);
+        let layers = crate::device::validation_layers(&entry);
 
         let instance_info = vk::InstanceCreateInfo::default()
             .application_info(&application)
+            .enabled_layer_names(&layers)
             .enabled_extension_names(&extensions)
             .flags(instance_flags);
         let instance = unsafe { entry.create_instance(&instance_info, None) }
@@ -398,15 +401,10 @@ impl VulkanPresenter {
         .map_err(vk_fail("allocating command buffers"))?;
 
         let mut image_available = Vec::with_capacity(FRAMES_IN_FLIGHT);
-        let mut render_finished = Vec::with_capacity(FRAMES_IN_FLIGHT);
         let mut in_flight = Vec::with_capacity(FRAMES_IN_FLIGHT);
         for _ in 0..FRAMES_IN_FLIGHT {
             let semaphore_info = vk::SemaphoreCreateInfo::default();
             image_available.push(
-                unsafe { device.create_semaphore(&semaphore_info, None) }
-                    .map_err(vk_fail("creating a semaphore"))?,
-            );
-            render_finished.push(
                 unsafe { device.create_semaphore(&semaphore_info, None) }
                     .map_err(vk_fail("creating a semaphore"))?,
             );
@@ -453,6 +451,22 @@ impl VulkanPresenter {
                 240,
             )?,
         ];
+
+        let compat = shared.as_deref().map_or_else(
+            || {
+                let effective_ver = properties.api_version.min(api_version);
+                super::VulkanCompatInfo {
+                    api_version: (
+                        vk::api_version_major(effective_ver),
+                        vk::api_version_minor(effective_ver),
+                    ),
+                    using_compat_fallback: effective_ver < vk::API_VERSION_1_3,
+                    using_descriptor_pool_fallback: false,
+                    custom_driver_name: crate::device::active_custom_driver_name(),
+                }
+            },
+            |s| s.compat.clone(),
+        );
 
         let mut presenter = VulkanPresenter {
             _entry: entry,
@@ -501,12 +515,13 @@ impl VulkanPresenter {
             sampler,
             gpu_sets,
             shared: ManuallyDrop::into_inner(shared),
+            compat,
             waits: true,
             vsync: true,
             command_pool,
             command_buffers,
             image_available,
-            render_finished,
+            render_finished: Vec::new(),
             in_flight,
             frame: 0,
             screens,
@@ -615,6 +630,15 @@ impl VulkanPresenter {
         .into_iter()
         .find(|&flag| capabilities.supported_composite_alpha.contains(flag))
         .unwrap_or(vk::CompositeAlphaFlagsKHR::OPAQUE);
+        let pre_transform = if cfg!(target_os = "android")
+            && capabilities
+                .supported_transforms
+                .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
+        {
+            vk::SurfaceTransformFlagsKHR::IDENTITY
+        } else {
+            capabilities.current_transform
+        };
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
             .min_image_count(image_count)
@@ -624,7 +648,7 @@ impl VulkanPresenter {
             .image_array_layers(1)
             .image_usage(usage)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .pre_transform(capabilities.current_transform)
+            .pre_transform(pre_transform)
             .composite_alpha(composite_alpha)
             .present_mode(present_mode)
             .clipped(true)
@@ -678,8 +702,15 @@ impl VulkanPresenter {
             }
             .map_err(vk_fail("creating a framebuffer"))?;
 
+            let semaphore = unsafe {
+                self.device
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+            }
+            .map_err(vk_fail("creating a swapchain semaphore"))?;
+
             self.image_views.push(view);
             self.framebuffers.push(framebuffer);
+            self.render_finished.push(semaphore);
         }
 
         self.stale = false;
@@ -708,6 +739,9 @@ impl VulkanPresenter {
     fn destroy_swapchain_resources(&mut self) {
         self.swapchain_images.clear();
         unsafe {
+            for semaphore in self.render_finished.drain(..) {
+                self.device.destroy_semaphore(semaphore, None);
+            }
             for framebuffer in self.framebuffers.drain(..) {
                 self.device.destroy_framebuffer(framebuffer, None);
             }
@@ -789,7 +823,75 @@ impl VulkanPresenter {
             device_local_mb: device_local_bytes / (1024 * 1024),
             max_anisotropy,
             name,
+            compat: self.compat.clone(),
         }
+    }
+
+    /// Destroys the swapchain and surface while keeping `SharedDevice` and
+    /// compiled pipelines alive across Android background/suspend transitions.
+    pub fn suspend_surface(&mut self) {
+        if self.surface == vk::SurfaceKHR::null() && self.swapchain == vk::SwapchainKHR::null() {
+            return;
+        }
+        let queue_lock = self.shared.as_ref().map(|shared| shared.queue_lock.clone());
+        let _queue = queue_lock.as_ref().map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        unsafe {
+            let _ = self.device.device_wait_idle();
+        }
+        drop(_queue);
+        self.destroy_swapchain_resources();
+        unsafe {
+            if self.swapchain != vk::SwapchainKHR::null() {
+                self.swapchain_device.destroy_swapchain(self.swapchain, None);
+                self.swapchain = vk::SwapchainKHR::null();
+            }
+            if self.surface != vk::SurfaceKHR::null() {
+                self.surface_instance.destroy_surface(self.surface, None);
+                self.surface = vk::SurfaceKHR::null();
+            }
+        }
+        self.stale = true;
+    }
+
+    /// Recreates the Vulkan surface and swapchain on resume after `suspend_surface()`.
+    pub fn resume_surface(
+        &mut self,
+        window: &(impl HasDisplayHandle + HasWindowHandle),
+        size: (u32, u32),
+    ) -> Result<(), PresentError> {
+        self.suspend_surface();
+        let display = window
+            .display_handle()
+            .map_err(|e| fail(format!("no display handle: {e}")))?;
+        let window_handle = window
+            .window_handle()
+            .map_err(|e| fail(format!("no window handle: {e}")))?;
+        let surface = unsafe {
+            ash_window::create_surface(
+                &self._entry,
+                &self.instance,
+                display.as_raw(),
+                window_handle.as_raw(),
+                None,
+            )
+        }
+        .map_err(vk_fail("recreating the surface"))?;
+        let supported = unsafe {
+            self.surface_instance.get_physical_device_surface_support(
+                self.physical_device,
+                self.queue_family,
+                surface,
+            )
+        }
+        .unwrap_or(false);
+        if !supported {
+            unsafe { self.surface_instance.destroy_surface(surface, None) };
+            return Err(fail("recreated surface does not support the active Vulkan queue family"));
+        }
+        self.surface = surface;
+        self.window = (size.0.max(1), size.1.max(1));
+        self.build_swapchain()?;
+        Ok(())
     }
 
     /// the window's size in pixels as the swapchain has it, what overlay
@@ -1291,6 +1393,10 @@ impl Presenter for VulkanPresenter {
         right: ScreenImage<'_>,
         overlay: &Overlay,
     ) -> Result<(), PresentError> {
+        if self.surface == vk::SurfaceKHR::null() {
+            self.defer(overlay);
+            return Ok(());
+        }
         if self.stale {
             // the swapchain no longer matches the window. rebuilding it is
             // what lets a minimized window come back: while minimized the
@@ -1437,7 +1543,7 @@ impl Presenter for VulkanPresenter {
         }
 
         let wait = [self.image_available[frame]];
-        let signal = [self.render_finished[frame]];
+        let signal = [self.render_finished[image_index as usize]];
         let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
         let buffers = [command_buffer];
         let submit = vk::SubmitInfo::default()
@@ -1467,8 +1573,9 @@ impl Presenter for VulkanPresenter {
 
         self.frame = (self.frame + 1) % FRAMES_IN_FLIGHT;
 
+        let ignore_suboptimal = cfg!(target_os = "android");
         match result {
-            Ok(false) if !suboptimal => Ok(()),
+            Ok(suboptimal_present) if ignore_suboptimal || (!suboptimal && !suboptimal_present) => Ok(()),
             Ok(_) => {
                 self.stale = true;
                 Ok(())
@@ -1594,7 +1701,9 @@ impl Drop for VulkanPresenter {
             if self.shared.is_none() {
                 self.device.destroy_device(None);
             }
-            self.surface_instance.destroy_surface(self.surface, None);
+            if self.surface != vk::SurfaceKHR::null() {
+                self.surface_instance.destroy_surface(self.surface, None);
+            }
             if self.shared.is_none() {
                 self.instance.destroy_instance(None);
             }

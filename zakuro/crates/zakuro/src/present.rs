@@ -1,15 +1,23 @@
 //! wiring a presentation backend to a winit window.
 
+#[cfg(not(target_os = "android"))]
 use glutin::config::ConfigTemplateBuilder;
+#[cfg(not(target_os = "android"))]
 use glutin::context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext, Version};
+#[cfg(not(target_os = "android"))]
 use glutin::display::GetGlDisplay;
+#[cfg(not(target_os = "android"))]
 use glutin::prelude::*;
+#[cfg(not(target_os = "android"))]
 use glutin::surface::{Surface, SwapInterval, WindowSurface};
+#[cfg(not(target_os = "android"))]
 use glutin_winit::{DisplayBuilder, GlWindow};
+#[cfg(not(target_os = "android"))]
 use raw_window_handle::HasWindowHandle;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
+#[cfg(not(target_os = "android"))]
 use zakuro_gpu::backend::gl::GlPresenter;
 use zakuro_gpu::backend::vulkan::VulkanPresenter;
 use zakuro_gpu::{Overlay, PresentError, Presenter, RendererKind, ScreenImage, ScreenLayout, SharedDevice};
@@ -18,6 +26,7 @@ use zakuro_gpu::{Overlay, PresentError, Presenter, RendererKind, ScreenImage, Sc
 // is not worth an extra allocation to avoid.
 #[allow(clippy::large_enum_variant)]
 pub enum Backend {
+    #[cfg(not(target_os = "android"))]
     OpenGl {
         presenter: GlPresenter,
         context: PossiblyCurrentContext,
@@ -36,7 +45,10 @@ impl Backend {
         kind: RendererKind,
     ) -> Result<(Window, Backend), String> {
         match kind {
+            #[cfg(not(target_os = "android"))]
             RendererKind::OpenGl => create_opengl(event_loop, attributes),
+            #[cfg(target_os = "android")]
+            RendererKind::OpenGl => create_vulkan(event_loop, attributes),
             RendererKind::Vulkan => create_vulkan(event_loop, attributes),
             RendererKind::Software => {
                 let window = event_loop
@@ -49,6 +61,7 @@ impl Backend {
 
     pub fn name(&self) -> &'static str {
         match self {
+            #[cfg(not(target_os = "android"))]
             Backend::OpenGl { presenter, .. } => presenter.name(),
             Backend::Vulkan(presenter) => presenter.name(),
             Backend::None => "none",
@@ -58,6 +71,7 @@ impl Backend {
     pub fn resize(&mut self, width: u32, height: u32) {
         let (width, height) = (width.max(1), height.max(1));
         match self {
+            #[cfg(not(target_os = "android"))]
             Backend::OpenGl {
                 presenter,
                 context,
@@ -79,6 +93,7 @@ impl Backend {
     /// for the vertical blank.
     pub fn waits_for_display(&self) -> bool {
         match self {
+            #[cfg(not(target_os = "android"))]
             Backend::OpenGl { .. } => true,
             Backend::Vulkan(presenter) => presenter.waits_for_display(),
             Backend::None => false,
@@ -98,17 +113,27 @@ impl Backend {
     pub fn gpu_profile(&self) -> zakuro_gpu::GpuProfile {
         match self {
             Backend::Vulkan(presenter) => presenter.gpu_profile(),
-            Backend::OpenGl { .. } | Backend::None => zakuro_gpu::GpuProfile {
+            #[cfg(not(target_os = "android"))]
+            Backend::OpenGl { .. } => zakuro_gpu::GpuProfile {
                 tier: zakuro_gpu::GpuTier::Software,
                 device_local_mb: 0,
                 max_anisotropy: 1,
                 name: self.name().to_owned(),
+                compat: zakuro_gpu::VulkanCompatInfo::default(),
+            },
+            Backend::None => zakuro_gpu::GpuProfile {
+                tier: zakuro_gpu::GpuTier::Software,
+                device_local_mb: 0,
+                max_anisotropy: 1,
+                name: self.name().to_owned(),
+                compat: zakuro_gpu::VulkanCompatInfo::default(),
             },
         }
     }
 
     pub fn set_scaling(&mut self, filter: zakuro_gpu::ScreenFilter, integer: bool) {
         match self {
+            #[cfg(not(target_os = "android"))]
             Backend::OpenGl { presenter, .. } => presenter.set_scaling(filter, integer),
             Backend::Vulkan(presenter) => presenter.set_scaling(filter, integer),
             Backend::None => {}
@@ -117,6 +142,7 @@ impl Backend {
 
     pub fn set_stereo(&mut self, stereo: zakuro_gpu::Stereo) {
         match self {
+            #[cfg(not(target_os = "android"))]
             Backend::OpenGl { presenter, .. } => presenter.set_stereo(stereo),
             Backend::Vulkan(presenter) => presenter.set_stereo(stereo),
             Backend::None => {}
@@ -125,6 +151,7 @@ impl Backend {
 
     pub fn set_vsync(&mut self, vsync: bool) {
         match self {
+            #[cfg(not(target_os = "android"))]
             Backend::OpenGl { context, surface, .. } => {
                 let interval = if vsync {
                     SwapInterval::Wait(std::num::NonZeroU32::new(1).unwrap())
@@ -140,6 +167,7 @@ impl Backend {
 
     pub fn set_layout(&mut self, arrangement: ScreenLayout) {
         match self {
+            #[cfg(not(target_os = "android"))]
             Backend::OpenGl { presenter, .. } => presenter.set_layout(arrangement),
             Backend::Vulkan(presenter) => presenter.set_layout(arrangement),
             Backend::None => {}
@@ -148,10 +176,24 @@ impl Backend {
 
     pub fn set_top_width(&mut self, width: f32) {
         match self {
+            #[cfg(not(target_os = "android"))]
             Backend::OpenGl { presenter, .. } => presenter.set_top_width(width),
             Backend::Vulkan(presenter) => presenter.set_top_width(width),
             Backend::None => {}
         }
+    }
+
+    pub fn suspend_surface(&mut self) {
+        if let Backend::Vulkan(presenter) = self {
+            presenter.suspend_surface();
+        }
+    }
+
+    pub fn resume_surface(&mut self, window: &Window, size: (u32, u32)) -> Result<(), PresentError> {
+        if let Backend::Vulkan(presenter) = self {
+            return presenter.resume_surface(window, size);
+        }
+        Ok(())
     }
 
     /// whether this backend is Vulkan (used for GPU-shared `skip_screen_sync`).
@@ -161,11 +203,19 @@ impl Backend {
 
     /// whether this backend supports the merged 16:9 KIU single-screen hub shaders.
     pub fn supports_merged_hubs(&self) -> bool {
-        matches!(self, Backend::Vulkan(_) | Backend::OpenGl { .. })
+        #[cfg(not(target_os = "android"))]
+        {
+            matches!(self, Backend::Vulkan(_) | Backend::OpenGl { .. })
+        }
+        #[cfg(target_os = "android")]
+        {
+            matches!(self, Backend::Vulkan(_))
+        }
     }
 
     pub fn set_cauldron_state(&mut self, cursor_x: f32, opacity: f32, hud_flags: u32) {
         match self {
+            #[cfg(not(target_os = "android"))]
             Backend::OpenGl { presenter, .. } => presenter.set_cauldron_state(cursor_x, opacity, hud_flags),
             Backend::Vulkan(presenter) => presenter.set_cauldron_state(cursor_x, opacity, hud_flags),
             Backend::None => {}
@@ -174,6 +224,7 @@ impl Backend {
 
     pub fn set_chapter_state(&mut self, title_right: f32) {
         match self {
+            #[cfg(not(target_os = "android"))]
             Backend::OpenGl { presenter, .. } => presenter.set_chapter_state(title_right),
             Backend::Vulkan(presenter) => presenter.set_chapter_state(title_right),
             Backend::None => {}
@@ -191,6 +242,7 @@ impl Backend {
 
     pub fn set_weapon_state(&mut self, sub: u8) {
         match self {
+            #[cfg(not(target_os = "android"))]
             Backend::OpenGl { presenter, .. } => presenter.set_weapon_state(sub),
             Backend::Vulkan(presenter) => presenter.set_weapon_state(sub),
             Backend::None => {}
@@ -199,6 +251,7 @@ impl Backend {
 
     pub fn set_pause_state(&mut self, sub: u8) {
         match self {
+            #[cfg(not(target_os = "android"))]
             Backend::OpenGl { presenter, .. } => presenter.set_pause_state(sub),
             Backend::Vulkan(presenter) => presenter.set_pause_state(sub),
             Backend::None => {}
@@ -213,6 +266,7 @@ impl Backend {
         overlay: &Overlay,
     ) -> Result<(), PresentError> {
         match self {
+            #[cfg(not(target_os = "android"))]
             Backend::OpenGl {
                 presenter,
                 context,
@@ -229,6 +283,7 @@ impl Backend {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn create_opengl(
     event_loop: &ActiveEventLoop,
     attributes: WindowAttributes,

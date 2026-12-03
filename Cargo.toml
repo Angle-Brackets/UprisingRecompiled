@@ -13,6 +13,7 @@ members = [
 ]
 exclude = [
     "platforms/nx/rust",
+    "platforms/android/rust",
     "docs/archive/probes",
 ]
 

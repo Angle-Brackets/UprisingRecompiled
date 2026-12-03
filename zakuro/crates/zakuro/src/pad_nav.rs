@@ -675,6 +675,7 @@ mod tests {
         // Forward cycle through every SettingsTab variant and wrap back to Graphics.
         let mut tab = SettingsTab::Graphics;
         let expected_forward = [
+            SettingsTab::Hud,
             SettingsTab::AudioWindow,
             SettingsTab::Controls,
             SettingsTab::Controller,
@@ -707,6 +708,7 @@ mod tests {
             SettingsTab::Controller,
             SettingsTab::Controls,
             SettingsTab::AudioWindow,
+            SettingsTab::Hud,
             SettingsTab::Graphics,
         ];
         for (i, &want) in expected_back.iter().enumerate() {
@@ -739,7 +741,7 @@ mod tests {
             t0 + Duration::from_millis(400),
         );
         assert_eq!(pressed_keys(&out_popup.events), vec![(Key::Escape, Modifiers::NONE)]);
-        assert_eq!(out_popup.commands, vec![PadNavCommand::SelectTab { tab: SettingsTab::AudioWindow, dir: 1.0 }]);
+        assert_eq!(out_popup.commands, vec![PadNavCommand::SelectTab { tab: SettingsTab::Hud, dir: 1.0 }]);
 
         // Pressing L/R on Pause menu jumps straight into Settings!
         let from_pause = nav.update(
@@ -966,7 +968,8 @@ mod tests {
             let mut actions = Vec::new();
             ctx.run_ui(raw, |ui| {
                 actions.extend(menus.game(ui, "Kid Icarus: Uprising", None, true, false, &[], None));
-                actions.extend(menus.options(ui.ctx(), settings, None));
+                let mut hud_preview = crate::hud_preview::HudPreviewCache::default();
+                actions.extend(menus.options(ui.ctx(), settings, None, &mut hud_preview));
                 focus.post_frame(ui.ctx());
             })
             .drop_without_applying_deltas();
@@ -1039,7 +1042,8 @@ mod tests {
             let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
             focus.inject_into_raw_input(&ctx, &mut raw);
             ctx.run_ui(raw, |ui| {
-                menus.options(ui.ctx(), settings, None);
+                let mut hud_preview = crate::hud_preview::HudPreviewCache::default();
+                menus.options(ui.ctx(), settings, None, &mut hud_preview);
                 focus.post_frame(ui.ctx());
             })
             .drop_without_applying_deltas();

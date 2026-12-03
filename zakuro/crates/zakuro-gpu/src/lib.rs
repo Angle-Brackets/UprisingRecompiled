@@ -3,11 +3,14 @@
 pub mod backend;
 pub mod blend;
 #[cfg(feature = "vulkan")]
+mod adrenotools;
+#[cfg(feature = "vulkan")]
 mod device;
 mod pattern;
 pub mod proctex;
 pub mod fog;
 pub mod format;
+pub mod hud;
 mod interpolation;
 pub mod lighting;
 pub mod pack;
@@ -55,11 +58,19 @@ pub mod texture;
 use format::ColorFormat;
 pub use interpolation::Matches;
 use registers::*;
-pub use backend::{layout, place, GpuProfile, GpuScreen, GpuTier, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport};
+pub use backend::{layout, place, GpuProfile, GpuScreen, GpuTier, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport, VulkanCompatInfo};
 pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
-pub use raster::{power_label_mode, set_power_label_mode, PowerLabelMode};
+pub use hud::{
+    capture_top_screen_preview, hud_config, hud_preview_capture_mask, power_label_mode,
+    set_hud_config, set_hud_preview_capture_mask, set_power_label_mode,
+    take_hud_preview_captures, HudAnchor, HudConfig, HudPreviewCapture, HudPreviewKind,
+    PowerLabelMode,
+};
 #[cfg(feature = "vulkan")]
-pub use device::SharedDevice;
+pub use device::{
+    set_android_driver_dirs, set_custom_vulkan_driver, set_custom_vulkan_driver_with_name,
+    set_force_vk11_fallback, SharedDevice,
+};
 
 /// Native 3DS top screen aspect ratio (`400 / 240 = 5:3`).
 pub const CONSOLE_ASPECT: f32 = 400.0 / 240.0;
@@ -558,6 +569,7 @@ impl Gpu {
             if !std::mem::take(&mut self.resources.portraits.flushed) {
                 raster::flush_portraits(memory, &mut self.resources);
             }
+            raster::flush_top_hud_preview_captures(memory, &mut self.resources);
         }
         let bottom = [self.framebuffers[1].address_a_left, self.framebuffers[1].address_b_left].contains(&output_paddr)
             || (linear_screen_out && out_size == (240, 320));
@@ -749,6 +761,27 @@ impl Gpu {
         }
 
         memory.write(output_base, &output);
+        if top
+            && !output_tiled
+            && output_width == 240
+            && output_height == 400
+            && raster::can_capture_battle_backdrop(&self.resources.portraits)
+            && (hud::hud_preview_capture_mask() & hud::HudPreviewKind::Backdrop.bit()) != 0
+        {
+            let mut upright = vec![0u8; 400 * 240 * 4];
+            for ux in 0..400usize {
+                for uy in 0..240usize {
+                    let src = (ux * 240 + (239 - uy)) * output_bpp;
+                    if src + output_bpp <= output.len() {
+                        let mut px = output_format.decode(&output[src..src + output_bpp]);
+                        px[3] = 255;
+                        let dst = (uy * 400 + ux) * 4;
+                        upright[dst..dst + 4].copy_from_slice(&px);
+                    }
+                }
+            }
+            let _ = hud::capture_top_screen_preview(&upright, 400, 240);
+        }
         self.transfers += 1;
     }
 

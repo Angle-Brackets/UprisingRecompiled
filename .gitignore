@@ -32,6 +32,18 @@ platforms/nx/c/*.map
 platforms/pc/target/
 zakuro/target/
 
+# Android build outputs (never commit APKs, .so, Gradle caches, or build dirs)
+platforms/android/rust/target/
+platforms/android/app/.gradle/
+platforms/android/app/.kotlin/
+platforms/android/app/build/
+platforms/android/app/app/build/
+platforms/android/app/app/src/main/jniLibs/
+platforms/android/app/app/src/debug/jniLibs/
+*.apk
+*.aab
+*.so
+
 # Tutorial voiceover / mod tooling & datasets
 tools/
 mods/

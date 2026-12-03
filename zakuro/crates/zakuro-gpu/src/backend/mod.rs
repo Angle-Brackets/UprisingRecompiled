@@ -16,13 +16,52 @@ pub enum GpuTier {
     Software,
 }
 
-/// Summary of the active presentation GPU's class, VRAM, and anisotropy limit.
+/// Vulkan API / driver compatibility summary reported for the active GPU device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VulkanCompatInfo {
+    pub api_version: (u32, u32),
+    pub using_compat_fallback: bool,
+    pub using_descriptor_pool_fallback: bool,
+    pub custom_driver_name: Option<String>,
+}
+
+impl Default for VulkanCompatInfo {
+    fn default() -> Self {
+        Self {
+            api_version: (1, 3),
+            using_compat_fallback: false,
+            using_descriptor_pool_fallback: false,
+            custom_driver_name: None,
+        }
+    }
+}
+
+impl VulkanCompatInfo {
+    /// Clear user-facing status string describing the active Vulkan driver and path.
+    pub fn summary(&self) -> String {
+        let (maj, min) = self.api_version;
+        if let Some(driver) = &self.custom_driver_name {
+            if self.using_compat_fallback {
+                format!("Custom driver: {driver} (Vulkan {maj}.{min}, compatibility fallback)")
+            } else {
+                format!("Custom driver: {driver} (Vulkan {maj}.{min})")
+            }
+        } else if self.using_compat_fallback {
+            format!("Vulkan {maj}.{min} (compatibility fallback)")
+        } else {
+            format!("Vulkan {maj}.{min} (native)")
+        }
+    }
+}
+
+/// Summary of the active presentation GPU's class, VRAM, anisotropy limit, and Vulkan compat status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuProfile {
     pub tier: GpuTier,
     pub device_local_mb: u64,
     pub max_anisotropy: u32,
     pub name: String,
+    pub compat: VulkanCompatInfo,
 }
 
 /// one screen's pixels, already converted to straight RGBA8, or where they

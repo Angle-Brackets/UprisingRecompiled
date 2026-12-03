@@ -2,6 +2,33 @@
 
 All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
 
+## [0.3.5] - 2026-12-02
+
+### Added
+- **Visual HUD Layout Designer & Per-Element HUD Customization (Fixes #6, PC + Android):**
+  - Added an interactive parchment HUD Layout Designer with authentic ROM-extracted HUD assets (Pit health bar, KIU counters plaque, Air Special Attack Orbs, frosted pickup cards with item names, and clean air combat backdrop).
+  - Added Photoshop-style per-element corner resizing (`50%–160%`), separate **Ground Combat** and **Air Combat** HUD profiles (with one-click Copy Ground ↔ Air), unified Designer ↔ GPU scale/position math, independent `[✓]` show/hide checkboxes vs. element selection, and a side-by-side landscape layout for phones and handhelds.
+- **Android Beta Port (`beta-builds` Pre-Release):**
+  - Added the native Android `GameActivity` beta port (`arm64-v8a` with 16 KB ELF LOAD alignment + `x86_64`), published automatically alongside releases to the rolling [`beta-builds`](https://github.com/Angle-Brackets/UprisingRecompiled/releases/tag/beta-builds) pre-release ([Android Beta Testing & Feedback Discussion #37](https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37)).
+  - Includes `libadrenotools` custom Vulkan / Turnip driver loading, **Match Display (Fill Screen)** widescreen, full multi-touch battle controls (floating stick, Fire+Aim or Separate Fire, Toggle Sprint default, physically centered top utility bar with real 3DS `START` Pause + `☰` Recomp menu, direct tap/swipe on the live Powers tablet `‹` / center / `›` & Air Special Orbs, cutout safe-area insets), USB/Bluetooth controllers & external gyro, Stacked Portrait & Secondary Display (`Presentation`) modes, IME bridge, frontend launch intents, haptics, and automatic audio disconnect recovery.
+- **Match Display (Fill Screen) Widescreen (PC + Android):**
+  - Added `Match Display (Fill Screen)` aspect ratio option to fill 19.5:9 / 20:9 / 21:9 displays edge-to-edge in 3D battles while keeping 2D menus proportioned ≤16:9.
+- **DS4Windows DSU UDP Gyro & macOS Bluetooth Switch Controllers (Fixes #35, PC + macOS):**
+  - Added DS4Windows / Cemuhook DSU UDP gyro server support.
+  - Enabled native HID gamepad decoding & paired Joy-Con (L+R) support for Bluetooth Switch controllers on macOS.
+
+### Fixed
+- **Persistent Toggle Sprint & Battle Fire Hardening (Fixes #32, #34, PC + Android):**
+  - Consolidated on-foot Sprint modes into `Classic`, `Dedicated Button (Hold)`, and `Dedicated Button (Toggle)` (stays latched between Walking and Sprinting across stops & pauses; Android defaults to `Toggle`).
+  - Hardened battle Left-Click and save-state-load fire handling.
+- **Global 3DS Battery Icon Removal & Solo Hub Large Heart Pouch Fix (PC + Android + NX):**
+  - Globally removed the 3DS top-right battery indicator across battles and menus.
+  - Fixed giant 6–7 digit heart sacks in Solo Hub splitting apart so the heart pouch and all digits relocate cleanly together to the top-left.
+- **Vulkan Pipeline Cache Persistence & Boot Warmup (PC + Android + NX):**
+  - Fixed on-draw Vulkan pipelines not marking the pipeline cache dirty so `.keys` and `vkPipelineCache` persist across launches, and added async boot warmup for core 3DS static blend modes on GPUs without dynamic blend.
+- **UI & Updater Polish (PC + Android):**
+  - Renamed the desktop `Controls` tab to `Keyboard & Mouse` (fitting all 7 tabs cleanly on one row), greyed out the placeholder `Multiplayer` button, stylized single-line FPS & update/prerelease toasts, and added custom vector update warning triangle icons.
+
 ## [0.3.4] - 2026-12-01
 
 ### Added

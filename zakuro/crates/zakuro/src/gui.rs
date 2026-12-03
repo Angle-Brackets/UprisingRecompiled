@@ -18,6 +18,7 @@ impl Gui {
     pub fn new(window: &Window) -> Gui {
         let ctx = egui::Context::default();
         ctx.set_fonts(fonts(system_fonts()));
+        ctx.set_zoom_factor(adaptive_ui_zoom(window));
         let state = egui_winit::State::new(
             ctx.clone(),
             ViewportId::ROOT,
@@ -27,6 +28,11 @@ impl Gui {
             Some(8192),
         );
         Gui { ctx, state, pad_focus: crate::pad_nav::PadFocusState::default() }
+    }
+
+    /// Current effective pixels-per-point (native DPI scale × adaptive UI zoom).
+    pub fn pixels_per_point(&self) -> f32 {
+        self.ctx.pixels_per_point()
     }
 
     /// hands egui an event, true when it wants it for itself.
@@ -87,6 +93,10 @@ impl Gui {
 
     /// runs the interface for a frame and returns what to draw.
     pub fn frame(&mut self, window: &Window, mut ui: impl FnMut(&mut egui::Ui)) -> Overlay {
+        let zoom = adaptive_ui_zoom(window);
+        if (self.ctx.zoom_factor() - zoom).abs() > 0.005 {
+            self.ctx.set_zoom_factor(zoom);
+        }
         let mut input = self.state.take_egui_input(window);
         self.pad_focus.inject_into_raw_input(&self.ctx, &mut input);
         let pad_focus = &mut self.pad_focus;
@@ -147,6 +157,29 @@ impl Gui {
     }
 }
 
+/// Computes a gentle UI zoom factor on short mobile screens so menus, tabs,
+/// and the Pause sheet stay readable without clipping off the top/bottom.
+pub fn adaptive_ui_zoom(window: &Window) -> f32 {
+    #[cfg(target_os = "android")]
+    {
+        let sf = window.scale_factor().max(1.0) as f32;
+        let size = window.inner_size();
+        let logical_w = size.width as f32 / sf;
+        let logical_h = size.height as f32 / sf;
+        if logical_w <= 0.0 || logical_h <= 0.0 {
+            return 1.0;
+        }
+        let z_h = (logical_h / 540.0).clamp(0.62, 1.0);
+        let z_w = (logical_w / 460.0).clamp(0.62, 1.0);
+        z_h.min(z_w)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = window;
+        1.0
+    }
+}
+
 /// egui's two kinds of texture in one space of ids.
 fn texture(id: TextureId) -> u64 {
     match id {
@@ -179,11 +212,16 @@ fn system_fonts() -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// the first of fonts with a glyph for character. fontconfig names a font
-/// even when the system has none for the language asked for.
+/// the first of fonts with a glyph for character (checking TTC subfont faces too).
+/// fontconfig names a font even when the system has none for the language asked for.
 fn first_drawing(character: char, fonts: impl IntoIterator<Item = Vec<u8>>) -> Option<Vec<u8>> {
     use ab_glyph::Font;
-    fonts.into_iter().find(|font| ab_glyph::FontRef::try_from_slice_and_index(font, 0).is_ok_and(|font| font.glyph_id(character).0 != 0))
+    fonts.into_iter().find(|font| {
+        (0..8u32).any(|idx| {
+            ab_glyph::FontRef::try_from_slice_and_index(font, idx)
+                .is_ok_and(|face| face.glyph_id(character).0 != 0)
+        })
+    })
 }
 
 /// where Windows keeps fonts for Japanese, Korean and Chinese, each kind
@@ -211,16 +249,22 @@ fn font_candidates() -> Vec<(char, Vec<std::path::PathBuf>)> {
 /// Japanese.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn font_candidates() -> Vec<(char, Vec<std::path::PathBuf>)> {
-    let mut paths: Vec<std::path::PathBuf> = [
+    let paths: Vec<std::path::PathBuf> = [
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/system/fonts/NotoSansCJK-Regular.ttc",
+        "/system/fonts/NotoSerifCJK-Regular.ttc",
+        "/system/fonts/DroidSansFallback.ttf",
     ]
     .iter()
     .map(std::path::PathBuf::from)
     .collect();
+    #[cfg(not(target_os = "android"))]
+    let mut paths = paths;
+    #[cfg(not(target_os = "android"))]
     if !paths.iter().any(|path| path.exists()) {
         let matched = std::process::Command::new("fc-match").args(["--format=%{file}", ":lang=ja"]).output();
         if let Some(output) = matched.ok().filter(|output| output.status.success()) {

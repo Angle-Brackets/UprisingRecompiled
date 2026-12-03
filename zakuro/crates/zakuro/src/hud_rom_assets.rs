@@ -1,12 +1,101 @@
-//! Deterministic, copyright-safe runtime ROM icon composer for Kid Icarus: Uprising.
-#![allow(dead_code)]
+//! Deterministic, copyright-safe runtime extractor for official Kid Icarus: Uprising
+//! HUD & dialogue portrait preview sprites from the user's own loaded ROM.
+//!
+//! No game artwork is ever committed to this repository. Instead, when the user
+//! provides their own decrypted Kid Icarus: Uprising ROM (`.cci`/`.3ds`/`.cia`/`.cxi`),
+//! [`ensure_official_hud_preview_assets`] opens its RomFS via `zakuro_fs`, decompresses
+//! the standard CTR LZ11 / `darc` / `CGFX` (`TXOB`) UI containers, decodes the PICA200
+//! textures via `zakuro_gpu::texture::decode_texture`, composites the canonical battle
+//! HUD elements into crisp transparent RGBA8 PNGs under `<cache_dir>/`, and writes a
+//! versioned stamp (`rom_extracted_v1.stamp`) so subsequent launches return in `<1 ms`.
 
 use std::collections::VecDeque;
+use std::path::Path;
+
 use zakuro_fs::{RomFs, RomImage, Title};
 use zakuro_gpu::texture::{decode_texture, TextureFormat};
 
+use crate::hud_preview::PreviewAssetKind;
+
+/// Versioned stamp written once all official ROM HUD preview sprites are cached.
+pub const STAMP_FILENAME: &str = "rom_extracted_v8.stamp";
+const STAMP_CONTENTS: &str = "kiu-official-hud-preview-v8\n";
+
 /// Safety cap on LZ11 decompression output (32 MiB).
 const MAX_LZ11_OUTPUT: usize = 32 * 1024 * 1024;
+
+/// Ensures that the canonical official Kid Icarus: Uprising HUD & portrait preview
+/// PNGs exist under `cache_dir`, extracting them deterministically from `rom_path`
+/// only when the versioned stamp or any expected PNG is missing.
+///
+/// Returns the number of official HUD preview sprites present/extracted (`0..=9`).
+pub fn ensure_official_hud_preview_assets(rom_path: &Path, cache_dir: &Path) -> Result<usize, String> {
+    if is_cache_populated(cache_dir) {
+        return Ok(PreviewAssetKind::COUNT);
+    }
+
+    let started = std::time::Instant::now();
+    let title = Title::load(rom_path)
+        .map_err(|err| format!("failed to open ROM {}: {err}", rom_path.display()))?;
+    let romfs = title
+        .romfs
+        .as_ref()
+        .ok_or_else(|| format!("ROM {} has no RomFS", rom_path.display()))?;
+    let image = title.image();
+
+    let count = extract_from_romfs(image, romfs, cache_dir)?;
+    if count == PreviewAssetKind::COUNT {
+        write_stamp_atomic(cache_dir)?;
+    }
+
+    log::info!(
+        "hud_rom_assets: prepared {count}/{} official KIU HUD preview sprites in {:.0} ms ({})",
+        PreviewAssetKind::COUNT,
+        started.elapsed().as_secs_f64() * 1000.0,
+        cache_dir.display(),
+    );
+    Ok(count)
+}
+
+/// Fast `<1 ms` check for whether the versioned stamp and all 9 expected PNGs exist.
+pub fn is_cache_populated(cache_dir: &Path) -> bool {
+    let stamp = cache_dir.join(STAMP_FILENAME);
+    if !stamp.is_file() {
+        return false;
+    }
+    PreviewAssetKind::ALL
+        .iter()
+        .all(|kind| cache_dir.join(kind.filename()).is_file())
+}
+
+fn write_stamp_atomic(cache_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
+    let final_path = cache_dir.join(STAMP_FILENAME);
+    let tmp_path = cache_dir.join(format!("{STAMP_FILENAME}.tmp"));
+    std::fs::write(&tmp_path, STAMP_CONTENTS).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        e.to_string()
+    })
+}
+
+fn save_canvas_atomic(cache_dir: &Path, kind: PreviewAssetKind, canvas: &RgbaCanvas) -> Result<(), String> {
+    std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
+    let img = image::RgbaImage::from_raw(canvas.width, canvas.height, canvas.pixels.clone())
+        .ok_or_else(|| format!("invalid RGBA buffer for {:?}", kind))?;
+    let final_path = cache_dir.join(kind.filename());
+    let tmp_path = cache_dir.join(format!("{}.png.tmp", kind.file_stem()));
+    img.save_with_format(&tmp_path, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        e.to_string()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// RomFS region detection & reading
+// ---------------------------------------------------------------------------
 
 fn detect_region_prefix(romfs: &RomFs) -> Option<String> {
     for candidate in ["us", "eu_en", "eu", "jp", "us_en"] {
@@ -62,6 +151,92 @@ fn load_romfs_archive(image: &RomImage, romfs: &RomFs, path: &str) -> Result<Vec
 // ---------------------------------------------------------------------------
 // Core extraction pipeline
 // ---------------------------------------------------------------------------
+
+fn extract_from_romfs(image: &RomImage, romfs: &RomFs, cache_dir: &Path) -> Result<usize, String> {
+    let region = detect_region_prefix(romfs)
+        .ok_or_else(|| "could not locate Kid Icarus: Uprising info/common.zrc in RomFS".to_owned())?;
+
+    // 1. Common Battle HUD archive (`<region>/info/common.zrc` -> `info/00.bcres`).
+    let common_path = format!("{region}/info/common.zrc");
+    let common_arc = load_romfs_archive(image, romfs, &common_path)?;
+    let common_bcres = darc_find_entry(&common_arc, "info/00.bcres")
+        .ok_or_else(|| format!("missing info/00.bcres inside {common_path}"))?;
+
+    let gc_00 = cgfx_decode_texture(common_bcres, "gc_00")?;
+    let gm_00 = cgfx_decode_texture(common_bcres, "gm_00")?;
+    let gm_01 = cgfx_decode_texture(common_bcres, "gm_01")?;
+    let gm_02 = cgfx_decode_texture(common_bcres, "gm_02")?;
+    let mr = cgfx_decode_texture(common_bcres, "mr")?;
+    let ie_00 = cgfx_decode_texture(common_bcres, "ie_00")?;
+    let tgt = cgfx_decode_texture(common_bcres, "tgt").ok();
+
+    // 2. Chapter 1 Dialogue Portraits (`<region>/info/a010.zrc` -> `info/00.bcres`).
+    let a010_path = format!("{region}/info/a010.zrc");
+    let a010_arc = load_romfs_archive(image, romfs, &a010_path)?;
+    let a010_bcres = darc_find_entry(&a010_arc, "info/00.bcres")
+        .ok_or_else(|| format!("missing info/00.bcres inside {a010_path}"))?;
+
+    let pit_raw = cgfx_decode_texture(a010_bcres, "FB_000")
+        .or_else(|_| cgfx_decode_texture(a010_bcres, "FB_001"))
+        .or_else(|_| cgfx_decode_texture(a010_bcres, "FB_004"))?;
+    let palutena_raw = cgfx_decode_texture(a010_bcres, "FB_030")
+        .or_else(|_| cgfx_decode_texture(a010_bcres, "FB_031"))
+        .or_else(|_| cgfx_decode_texture(a010_bcres, "FB_033"))?;
+
+    // 3. Official First Blade artwork (`<region>/menu/wpn/001.bctex`, optional fallback to `tgt`).
+    let wpn_path = format!("{region}/menu/wpn/001.bctex");
+    let first_blade = read_romfs_file(image, romfs, &wpn_path)
+        .ok()
+        .and_then(|bytes| cgfx_decode_first_texture(&bytes).ok());
+
+    // 4. Official Chapter 1 Angel Land skybox & clouds (`<region>/stage/a0101.zrc`, optional).
+    let sky_textures = load_chapter1_sky(image, romfs, &region);
+
+    let mut written = 0usize;
+
+    // Build and save all 10 canonical official HUD preview assets.
+    let portrait_left = build_portrait_sprite(&pit_raw, true, true);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::PortraitLeft, &portrait_left)?;
+    written += 1;
+
+    let portrait_right = build_portrait_sprite(&palutena_raw, true, false);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::PortraitRight, &portrait_right)?;
+    written += 1;
+
+    let health = build_health_sprite(&gc_00, &gm_00, &gm_02);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::Health, &health)?;
+    written += 1;
+
+    let score = build_score_sprite(&gm_00);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::Score, &score)?;
+    written += 1;
+
+    let counters = build_counters_sprite(&gc_00, &gm_00);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::Counters, &counters)?;
+    written += 1;
+
+    let powers = build_powers_sprite(&mr, &gc_00, &gm_01);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::Powers, &powers)?;
+    written += 1;
+
+    let air_orbs = build_air_orbs_sprite(&gc_00, &gm_00);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::AirOrbs, &air_orbs)?;
+    written += 1;
+
+    let buffs = build_buffs_sprite(&ie_00);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::Buffs, &buffs)?;
+    written += 1;
+
+    let item_card = build_item_card_sprite(first_blade.as_ref(), tgt.as_ref());
+    save_canvas_atomic(cache_dir, PreviewAssetKind::ItemCard, &item_card)?;
+    written += 1;
+
+    let backdrop = build_backdrop_sprite(sky_textures.as_ref(), &gc_00);
+    save_canvas_atomic(cache_dir, PreviewAssetKind::Backdrop, &backdrop)?;
+    written += 1;
+
+    Ok(written)
+}
 
 struct SkyTextures {
     sky_bg: RgbaCanvas,
@@ -254,67 +429,58 @@ fn clean_portrait_alpha(src: &RgbaCanvas) -> RgbaCanvas {
     out
 }
 
-/// Official Pit Wing Health Bar (`240x48`, matches `layout.health` `[0, 0, 198, 40]`).
-fn build_health_sprite(gc_00: &RgbaCanvas, gm_00: &RgbaCanvas, gm_02: &RgbaCanvas) -> RgbaCanvas {
-    let mut canvas = RgbaCanvas::new(240, 48);
+/// Official Pit Wing Health Bar (`292x60`, matches sleek in-game laurel-leaf winged HP bar).
+fn build_health_sprite(gc_00: &RgbaCanvas, gm_00: &RgbaCanvas, _gm_02: &RgbaCanvas) -> RgbaCanvas {
+    let mut canvas = RgbaCanvas::new(292, 60);
 
-    // 1. Official dark filigree wing health frame from `gm_00 (96, 8, 86, 23)`.
-    let frame_raw = gm_00.crop(96, 8, 86, 23);
-    let frame_scaled = frame_raw.resize_bilinear(214, 42);
-    canvas.composite_over(&frame_scaled, 22, 3, [255, 255, 255, 248]);
+    // 1. Official Pit laurel-leaf spearhead health frame from `gm_00 (6, 7, 80, 24)`.
+    let frame_raw = gm_00.crop(6, 7, 80, 24);
+    let frame_scaled = frame_raw.resize_bilinear(252, 54);
+    canvas.composite_over(&frame_scaled, 34, 3, [46, 50, 58, 242]);
 
-    // 2. Official interior bar mask from `gm_00 (2, 146, 90, 32)` tinted dark backing
-    //    for the empty ~15% tail, plus bright Pit emerald-green health gradient for ~85%.
-    let mask = gm_00.crop(4, 152, 86, 20).resize_bilinear(180, 18);
-    // Dark recessed track across full bar.
-    canvas.composite_over(&mask, 42, 15, [22, 32, 26, 210]);
+    // 2. Slim tapered spearhead channel aligned dead-center inside `gm_00`'s body (`y = 26..39`),
+    //    matching Kid Icarus: Uprising's real pointed-tip HP bar proportions.
+    let bar_x0 = 60i32;
+    let bar_y0 = 26i32;
+    let bar_w = 194i32;
+    let bar_h = 13i32;
+    let tip_len = 11i32;
+    let half_h = bar_h as f32 * 0.5;
+    let fill_end_x = (bar_w as f32 * 0.84).round() as i32;
 
-    // Luminous emerald-green KIU health fill across 86% of the mask width with a soft tapered right cap.
-    let fill_w = 156u32;
-    let mut fill = RgbaCanvas::new(fill_w, mask.height);
-    for y in 0..mask.height {
-        let ty = y as f32 / (mask.height.saturating_sub(1).max(1)) as f32;
-        // Bright highlight on top ridge -> vibrant emerald mid -> deep forest bottom.
-        let (r, g, b) = if ty < 0.45 {
-            let k = ty / 0.45;
-            (
-                lerp_u8(162, 54, k),
-                lerp_u8(255, 228, k),
-                lerp_u8(122, 68, k),
-            )
+    let mut bar = RgbaCanvas::new(bar_w as u32, bar_h as u32);
+    for dy in 0..bar_h {
+        let cy = (dy as f32 + 0.5 - half_h).abs() / half_h;
+        let max_dx = bar_w - (cy * tip_len as f32).round() as i32;
+        let ty = dy as f32 / (bar_h - 1).max(1) as f32;
+        // Smooth, clean KIU emerald-green glossy fill gradient (no polka-dot status pattern).
+        let (fr, fg, fb) = if ty < 0.42 {
+            let k = ty / 0.42;
+            (lerp_u8(152, 52, k), lerp_u8(252, 224, k), lerp_u8(118, 74, k))
         } else {
-            let k = (ty - 0.45) / 0.55;
-            (
-                lerp_u8(54, 18, k),
-                lerp_u8(228, 154, k),
-                lerp_u8(68, 36, k),
-            )
+            let k = (ty - 0.42) / 0.58;
+            (lerp_u8(52, 20, k), lerp_u8(224, 158, k), lerp_u8(74, 46, k))
         };
-        for x in 0..fill_w {
-            let m = mask.pixel(x, y);
-            // Smooth bevelled right cap over final 4 px so the fill doesn't look hard-sliced.
-            let right_taper = if x + 4 >= fill_w {
-                ((fill_w - x) as f32 / 4.0).clamp(0.0, 1.0)
+        for dx in 0..max_dx {
+            let on_outer_border = dy == 0 || dy == bar_h - 1 || dx + 2 >= max_dx;
+            let color = if on_outer_border {
+                // Crisp subtle dark-silver rim framing the tapered channel.
+                [176, 184, 192, 220]
+            } else if dx < fill_end_x {
+                [fr, fg, fb, 255]
             } else {
-                1.0
+                // Smooth recessed dark track for the empty tail.
+                [50, 56, 64, 228]
             };
-            let a = (((m[0] as u32 * m[3] as u32) as f32 / 255.0) * right_taper)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            fill.set_pixel(x, y, [r, g, b, a]);
+            bar.set_pixel(dx as u32, dy as u32, color);
         }
     }
-    canvas.composite_over(&fill, 42, 15, [255, 255, 255, 255]);
+    canvas.composite_over(&bar, bar_x0, bar_y0, [255, 255, 255, 255]);
 
-    // 3. Subtle official segmented ticks overlay from `gm_02 (1, 130, 149, 24)` along top.
-    let segs = gm_02.crop(1, 130, 149, 24).resize_bilinear(154, 12);
-    canvas.composite_over(&segs, 44, 17, [230, 255, 220, 72]);
-
-    // 4. Official White Angel Wing emblem from `gc_00 (2, 4, 29, 21)` crowning the left side.
-    let wing = gc_00.crop(2, 4, 29, 21).resize_bilinear(48, 35);
-    // Soft dark drop shadow behind the wing so it pops cleanly over bright Angel Land sky.
-    canvas.composite_over(&wing, 4, 9, [16, 22, 34, 170]);
-    canvas.composite_over(&wing, 2, 7, [255, 255, 255, 255]);
+    // 3. Official White Angel Wing emblem from `gc_00 (2, 4, 32, 21)` crowning the left side.
+    let wing = gc_00.crop(2, 4, 32, 21).resize_bilinear(66, 44);
+    canvas.composite_over(&wing, 4, 12, [18, 24, 36, 175]);
+    canvas.composite_over(&wing, 2, 10, [255, 255, 255, 255]);
 
     canvas
 }
@@ -337,137 +503,203 @@ fn build_score_sprite(gm_00: &RgbaCanvas) -> RgbaCanvas {
     canvas
 }
 
-/// Official Battle Counters (`140x58`, exact `69.5:29.0` aspect of `layout.counters`):
-/// Row 1 = Fiend's Cauldron Intensity `5.0`, Row 2 = Hearts `1250`.
-fn build_counters_sprite(gc_00: &RgbaCanvas, gm_00: &RgbaCanvas, gm_01: &RgbaCanvas) -> RgbaCanvas {
-    let mut canvas = RgbaCanvas::new(140, 58);
-
-    // Official glossy dark pill track from `gm_01 (14, 179, 102, 33)` — strictly below DISPLAY
-    // text (y <= 175) and left of the crosshair icon (x >= 122).
-    let pill = gm_01.crop(14, 179, 102, 33).resize_bilinear(134, 26);
-    canvas.composite_over(&pill, 3, 2, [255, 255, 255, 236]);
-    canvas.composite_over(&pill, 3, 30, [255, 255, 255, 236]);
-
-    // Row 1: Official Fiend's Cauldron icon (`gc_00 (78, 64, 21, 29)`) with subtle lavender glow + `5.0`.
-    let cauldron = gc_00.crop(78, 64, 21, 29).resize_bilinear(18, 24);
-    canvas.fill_rounded_rect(10, 4, 22, 22, 11, [168, 118, 255, 92]);
-    canvas.composite_over(&cauldron, 12, 3, [255, 240, 255, 255]);
-    let intensity_digits = render_gm00_bold_digits(gm_00, "5.0", [255, 226, 118, 255]);
-    let intensity_scaled = intensity_digits.resize_bilinear(46, 19);
-    canvas.composite_over(&intensity_scaled, 78, 6, [255, 255, 255, 255]);
-
-    // Row 2: Official Red Heart icon (`gc_00 (210, 32, 21, 22)`) + `1250` in crisp white bold digits.
-    let heart = gc_00.crop(210, 32, 21, 22).resize_bilinear(20, 21);
-    canvas.composite_over(&heart, 11, 33, [255, 255, 255, 255]);
-    let hearts_digits = render_gm00_bold_digits(gm_00, "1250", [255, 252, 242, 255]);
-    let hearts_scaled = hearts_digits.resize_bilinear(68, 19);
-    canvas.composite_over(&hearts_scaled, 56, 34, [255, 255, 255, 255]);
-
-    canvas
+/// Applies a smooth right-edge horizontal alpha fade matching KIU's in-game Counters banner.
+fn fade_right_edge(canvas: &mut RgbaCanvas, fade_px: u32) {
+    let w = canvas.width;
+    if w == 0 || fade_px == 0 {
+        return;
+    }
+    let start_x = w.saturating_sub(fade_px);
+    for y in 0..canvas.height {
+        for x in start_x..w {
+            let t = 1.0 - ((x - start_x) as f32 + 0.5) / fade_px as f32;
+            let factor = t.clamp(0.0, 1.0).powf(1.25);
+            let mut p = canvas.pixel(x, y);
+            p[3] = (p[3] as f32 * factor).round().clamp(0.0, 255.0) as u8;
+            canvas.set_pixel(x, y, p);
+        }
+    }
 }
 
-/// Official Battle Powers Carousel (`198x48`, matches `layout.powers` `[8, 28, 99, 24]`).
+/// Official Battle Counters (`168x70`, exact `69.5:29.0` aspect of `layout.counters`):
+/// Translucent frosted-white ornate filigree plaque (`gm_00`) with the top-left purple
+/// Intensity pill (`gc_00`, `5.0`), Row 1 = Fiend's Cauldron + plum hearts (`2440`),
+/// Row 2 = Red Heart Pouch + crimson total hearts (`12500`).
+fn build_counters_sprite(gc_00: &RgbaCanvas, gm_00: &RgbaCanvas) -> RgbaCanvas {
+    let mut canvas = RgbaCanvas::new(168, 70);
+
+    // 1. Official frosted-white ornate filigree plaque bars from `gm_00` (`x=2..87`):
+    //    top plaque `(2, 149, 85, 28)` + bottom plaque `(4, 178, 83, 32)` with KIU's
+    //    signature right-edge soft fade-out.
+    let mut top_plaque = gm_00.crop(2, 149, 85, 28).resize_bilinear(128, 34);
+    fade_right_edge(&mut top_plaque, 22);
+    canvas.composite_over(&top_plaque, 40, 0, [246, 240, 254, 198]);
+
+    let mut bot_plaque = gm_00.crop(4, 178, 83, 32).resize_bilinear(126, 36);
+    fade_right_edge(&mut bot_plaque, 22);
+    canvas.composite_over(&bot_plaque, 42, 34, [246, 240, 254, 198]);
+
+    // 2. Official purple Intensity pill badge with right-pointing pointer notch from
+    //    `gc_00 (225, 1, 31, 17)` + official crisp white intensity digits `5.0` from `gm_00`.
+    let intensity_pill = gc_00.crop(225, 1, 31, 17).resize_bilinear(52, 28);
+    // Subtle 1px pale-lavender rim matching KIU's in-game pill border.
+    for &(ox, oy) in &[(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        canvas.composite_over(&intensity_pill, 1 + ox, 6 + oy, [232, 224, 248, 175]);
+    }
+    canvas.composite_over(&intensity_pill, 1, 6, [255, 255, 255, 255]);
+
+    let intensity_digits = render_gm00_intensity_digits(gm_00, "5.0", [255, 255, 255, 255]);
+    let intensity_scaled = intensity_digits.resize_bilinear(30, 14);
+    canvas.composite_over(&intensity_scaled, 8, 13, [255, 255, 255, 255]);
+
+    // 3. Row 1: Official purple Fiend's Cauldron icon (`gc_00 (79, 74, 18, 19)`) + dark plum digits `2440`.
+    let cauldron = gc_00.crop(79, 74, 18, 19).resize_bilinear(26, 27);
+    canvas.composite_over(&cauldron, 53, 4, [255, 255, 255, 255]);
+    let cauldron_digits = render_gm00_clean_serif_digits(gm_00, "2440", [66, 50, 94, 255]);
+    let cauldron_scaled = cauldron_digits.resize_bilinear(52, 17);
+    canvas.composite_over(&cauldron_scaled, 94, 10, [255, 255, 255, 255]);
+
+    // 4. Row 2: Official Red Heart Pouch icon (`gc_00 (43, 74, 18, 21)`) + crimson digits `12500`.
+    let heart_pouch = gc_00.crop(43, 74, 18, 21).resize_bilinear(25, 29);
+    canvas.composite_over(&heart_pouch, 54, 35, [255, 255, 255, 255]);
+    let hearts_digits = render_gm00_clean_serif_digits(gm_00, "12500", [170, 42, 46, 255]);
+    let hearts_scaled = hearts_digits.resize_bilinear(65, 17);
+    canvas.composite_over(&hearts_scaled, 86, 41, [255, 255, 255, 255]);
+
+    crop_tight_alpha(&canvas, 8)
+}
+
+/// Official Ground Battle 3-Slot Power Selector Bar (`164x48`, exact `136:40` aspect of
+/// `POWERS_TRAY_ISLAND` matching KIU's real 3-slot bottom-screen power tray).
 fn build_powers_sprite(mr: &RgbaCanvas, gc_00: &RgbaCanvas, gm_01: &RgbaCanvas) -> RgbaCanvas {
-    let mut canvas = RgbaCanvas::new(198, 48);
+    let mut canvas = RgbaCanvas::new(164, 48);
 
-    // 1. Official glossy dark tray backing from `gm_01 (14, 179, 102, 33)`.
-    let bar = gm_01.crop(14, 179, 102, 33).resize_bilinear(194, 42);
-    canvas.composite_over(&bar, 2, 3, [255, 255, 255, 236]);
+    // 1. Official glossy translucent grey tray backing from `gm_01 (14, 179, 102, 33)` cropped flush.
+    let bar_tight = crop_tight_alpha(&gm_01.crop(14, 179, 102, 33), 12);
+    let bar = bar_tight.resize_bilinear(164, 44);
+    canvas.composite_over(&bar, 0, 2, [255, 255, 255, 236]);
 
-    // 2. Official left & right gold selector arrows from `gc_00 (40, 90, 14, 21)` and `(54, 90, 14, 21)`.
-    let arrow_l = gc_00.crop(40, 90, 14, 21).resize_bilinear(12, 18);
-    let arrow_r = gc_00.crop(54, 90, 14, 21).resize_bilinear(12, 18);
-    canvas.composite_over(&arrow_l, 5, 15, [255, 255, 255, 245]);
-    canvas.composite_over(&arrow_r, 181, 15, [255, 255, 255, 245]);
+    // 2. Official left & right gold selector arrows from `gc_00 (44, 95, 11, 15)` and `(57, 95, 11, 15)`.
+    let arrow_l = gc_00.crop(44, 95, 11, 15).resize_bilinear(10, 14);
+    let arrow_r = gc_00.crop(57, 95, 11, 15).resize_bilinear(10, 14);
+    canvas.composite_over(&arrow_l, 4, 17, [255, 255, 255, 245]);
+    canvas.composite_over(&arrow_r, 150, 17, [255, 255, 255, 245]);
 
-    // 3. Four iconic official 32x32 battle power tiles from `mr`:
-    //    Aries Armor (0,0), Auto Reticle (64,0) [selected], Health Recovery (160,0), Mega Laser (0,64).
-    let aries = mr.crop(0, 0, 32, 32).resize_bilinear(30, 30);
-    let reticle = mr.crop(64, 0, 32, 32).resize_bilinear(38, 38);
-    let recovery = mr.crop(160, 0, 32, 32).resize_bilinear(30, 30);
-    let laser = mr.crop(0, 64, 32, 32).resize_bilinear(30, 30);
+    // 3. Three iconic official 32x32 battle power tiles from `mr`:
+    //    Aries Armor (0,0), Auto Reticle (64,0) [center selected], Health Recovery (160,0).
+    let aries = mr.crop(0, 0, 32, 32).resize_bilinear(32, 32);
+    let reticle = mr.crop(64, 0, 32, 32).resize_bilinear(36, 36);
+    let recovery = mr.crop(160, 0, 32, 32).resize_bilinear(32, 32);
 
-    // Golden selection highlight box behind the active Auto Reticle power.
-    canvas.fill_rounded_rect(57, 3, 44, 42, 6, [255, 216, 78, 228]);
-    canvas.fill_rounded_rect(59, 5, 40, 38, 5, [34, 28, 16, 235]);
+    // Warm gold active-slot band behind the center selected power (matches in-game KIU tray).
+    canvas.fill_rounded_rect(59, 3, 46, 42, 4, [218, 178, 42, 232]);
+    canvas.fill_rounded_rect(61, 5, 42, 38, 4, [30, 26, 16, 235]);
 
-    canvas.composite_over(&aries, 22, 9, [230, 230, 230, 235]);
-    canvas.composite_over(&reticle, 60, 5, [255, 255, 255, 255]);
-    canvas.composite_over(&recovery, 106, 9, [230, 230, 230, 235]);
-    canvas.composite_over(&laser, 142, 9, [230, 230, 230, 235]);
+    canvas.composite_over(&aries, 20, 8, [235, 235, 235, 240]);
+    canvas.composite_over(&reticle, 64, 6, [255, 255, 255, 255]);
+    canvas.composite_over(&recovery, 112, 8, [235, 235, 235, 240]);
 
-    canvas
+    crop_tight_alpha(&canvas, 8)
+}
+
+/// Official Air Battle Special Attack Orbs (`256x80`, exact `128:40` aspect of
+/// `AIR_ORBS_ISLAND`): two ready glowing blue swirling Special Attack Orbs decoded
+/// straight from `gc_00 (1, 74, 40, 40)` plus one half-charged circular Special
+/// Attack gauge from `gm_00 (89, 207, 44, 44)`, floating bare with zero synthetic
+/// capsule or gold border — 1:1 with Kid Icarus: Uprising's real Air Battle HUD.
+fn build_air_orbs_sprite(gc_00: &RgbaCanvas, gm_00: &RgbaCanvas) -> RgbaCanvas {
+    let mut canvas = RgbaCanvas::new(256, 80);
+
+    // Real glowing blue swirling orb from `gc_00` (`40x40`, strictly clear of the
+    // adjacent heart-bag at x>=42 and gold border at y>=116).
+    let orb_raw = crop_tight_alpha(&gc_00.crop(1, 74, 40, 40), 8);
+    let orb = orb_raw.resize_bilinear(76, 76);
+
+    // Composite two ready Special Attack Orbs with KIU's subtle soft dark drop-shadow.
+    for orb_x in [0i32, 88i32] {
+        canvas.composite_over(&orb, orb_x + 2, 3, [14, 22, 42, 92]);
+        canvas.composite_over(&orb, orb_x, 1, [255, 255, 255, 255]);
+    }
+
+    // Third slot: real circular charge meter mask from `gm_00 (89, 207, 44, 44)` (La4 disc
+    // with peak alpha 68), tinted cool translucent slate-grey above and luminous icy-white
+    // below (~45% charged) exactly like KIU's in-game Air Battle Special Attack charge orb.
+    let disc_mask = gm_00.crop(89, 207, 44, 44).resize_bilinear(76, 76);
+    let mut charging = RgbaCanvas::new(76, 76);
+    let fill_line_y = 42u32;
+    for y in 0..76 {
+        for x in 0..76 {
+            let raw_a = disc_mask.pixel(x, y)[3];
+            if raw_a == 0 {
+                continue;
+            }
+            let cov = (raw_a as f32 / 68.0).clamp(0.0, 1.0);
+            let (r, g, b, base_a) = if y >= fill_line_y {
+                (226u8, 238u8, 250u8, 224.0_f32)
+            } else {
+                (62u8, 74u8, 108u8, 178.0_f32)
+            };
+            let a = (cov * base_a).round().clamp(0.0, 255.0) as u8;
+            charging.set_pixel(x, y, [r, g, b, a]);
+        }
+    }
+    canvas.composite_over(&charging, 176, 1, [255, 255, 255, 255]);
+
+    crop_tight_alpha(&canvas, 8)
 }
 
 /// Official Active Buffs Column (`40x108`, exact `20:54` aspect of `layout.buffs`).
 fn build_buffs_sprite(ie_00: &RgbaCanvas) -> RgbaCanvas {
-    let mut canvas = RgbaCanvas::new(40, 108);
+    let mut canvas = RgbaCanvas::new(36, 106);
 
     // 3 iconic official 32x32 battle buff icons from `ie_00`:
     // Aries Armor (32,64), Lightweight (192,64), Angel Wing Recovery (0,0).
     let slots = [
-        (ie_00.crop(32, 64, 32, 32), 2i32, 26u32, [255, 196, 64, 240]),
-        (ie_00.crop(192, 64, 32, 32), 38i32, 20u32, [96, 226, 255, 240]),
-        (ie_00.crop(0, 0, 32, 32), 74i32, 29u32, [120, 245, 132, 240]),
+        (ie_00.crop(32, 64, 32, 32), 0i32, 26u32, [255, 196, 64, 240]),
+        (ie_00.crop(192, 64, 32, 32), 36i32, 20u32, [96, 226, 255, 240]),
+        (ie_00.crop(0, 0, 32, 32), 72i32, 29u32, [120, 245, 132, 240]),
     ];
 
     for (icon, y, gauge_fill, gauge_color) in slots {
-        canvas.fill_rounded_rect(3, y as u32, 34, 34, 5, [16, 20, 32, 205]);
+        canvas.fill_rounded_rect(1, y as u32, 34, 34, 5, [16, 20, 32, 205]);
         let scaled = icon.resize_bilinear(28, 28);
-        canvas.composite_over(&scaled, 6, y + 1, [255, 255, 255, 255]);
+        canvas.composite_over(&scaled, 4, y + 1, [255, 255, 255, 255]);
         // Small clean remaining-duration gauge bar directly under each active buff icon.
-        canvas.fill_rect(6, (y + 30) as u32, 28, 3, [20, 26, 36, 230]);
-        canvas.fill_rect(6, (y + 30) as u32, gauge_fill, 3, gauge_color);
+        canvas.fill_rect(4, (y + 30) as u32, 28, 3, [20, 26, 36, 230]);
+        canvas.fill_rect(4, (y + 30) as u32, gauge_fill, 3, gauge_color);
     }
 
-    canvas
+    crop_tight_alpha(&canvas, 8)
 }
 
-/// Official Weapon / Item Pickup Toast Card (`192x64`, `3.0:1` aspect ratio):
-/// - Full Card mode renders the complete toast banner + First Blade emblem + weapon value `245`.
-/// - Condensed Pickups mode crops `u in [0.03..0.333], v in [0.04..0.96]`, framing the exact
-///   `[6..62, 4..60]` square First Blade emblem on the left cleanly!
+/// Official Weapon / Item Pickup Icon Sheet (`208x52`, exact `4.0:1` aspect ratio of
+/// KIU's slim `260x64` `ITEM_CARD_ISLAND` frosted pickup bar):
+/// - Places the bare floating official First Blade icon inside `[6..50, 4..48]` on a
+///   transparent canvas (no dark square or gold frame), matching KIU's real in-game pickup
+///   toast where the bare item icon floats cleanly inside a translucent frosted light-grey
+///   rounded card (full mode) or completely bare on screen (condensed mode).
+/// - In full mode, `kiu_options.rs` draws KIU's frosted translucent rounded card backing +
+///   item name alongside this icon; in Condensed Pickups mode it crops `u in [0.02..0.26]`
+///   directly so ONLY the bare floating weapon icon appears!
 fn build_item_card_sprite(
     first_blade: Option<&RgbaCanvas>,
     tgt: Option<&RgbaCanvas>,
-    gm_00: &RgbaCanvas,
-    gm_01: &RgbaCanvas,
-    gm_02: &RgbaCanvas,
 ) -> RgbaCanvas {
-    let mut canvas = RgbaCanvas::new(192, 64);
+    let mut canvas = RgbaCanvas::new(208, 54);
 
-    // 1. Right toast banner backing (`[58..190, 7..57]`) built from clean `gm_01 (14, 179, 102, 33)` pill.
-    let pill = gm_01.crop(14, 179, 102, 33).resize_bilinear(134, 50);
-    canvas.composite_over(&pill, 56, 7, [255, 255, 255, 238]);
-    let ribbon = gm_01.crop(1, 119, 173, 27).resize_bilinear(122, 16);
-    canvas.composite_over(&ribbon, 64, 9, [255, 232, 160, 110]);
-
-    // 2. Left square emblem (`[5..63, 3..61]`, centered for Condensed Pickups UV crop!).
-    canvas.fill_rounded_rect(5, 3, 58, 58, 9, [238, 198, 96, 248]);
-    canvas.fill_rounded_rect(7, 5, 54, 54, 7, [24, 34, 56, 245]);
-    // Official card glow/frame accent from `gm_02 (4, 4, 96, 34)` softly blended inside badge.
-    let glow = gm_02.crop(4, 4, 96, 34).resize_bilinear(50, 18);
-    canvas.composite_over(&glow, 9, 7, [255, 255, 255, 42]);
-
-    // Official First Blade icon fitted cleanly inside `[8..60, 6..58]`.
+    // Official bare First Blade icon centered cleanly inside `[6..50, 5..49]` with a soft shadow.
     if let Some(blade) = first_blade {
         let cropped = crop_tight_alpha(blade, 16);
-        let fitted = fit_aspect_bilinear(&cropped, 50, 50);
-        let bx = 34 - (fitted.width as i32) / 2;
-        let by = 32 - (fitted.height as i32) / 2;
+        let fitted = fit_aspect_bilinear(&cropped, 44, 44);
+        let bx = 28 - (fitted.width as i32) / 2;
+        let by = 27 - (fitted.height as i32) / 2;
+        canvas.composite_over(&fitted, bx + 1, by + 2, [16, 18, 24, 96]);
         canvas.composite_over(&fitted, bx, by, [255, 255, 255, 255]);
     } else if let Some(tgt_atlas) = tgt {
-        let mini_blade = tgt_atlas.crop(0, 0, 18, 18).resize_bilinear(44, 44);
-        canvas.composite_over(&mini_blade, 12, 10, [255, 255, 255, 255]);
+        let mini_blade = tgt_atlas.crop(0, 0, 18, 18).resize_bilinear(40, 40);
+        canvas.composite_over(&mini_blade, 10, 9, [16, 18, 24, 96]);
+        canvas.composite_over(&mini_blade, 9, 7, [255, 255, 255, 255]);
     }
-
-    // 3. Official Treasure Chest + Weapon Value `245` inside right half of card.
-    let chest = gm_00.crop(120, 162, 31, 29).resize_bilinear(26, 24);
-    canvas.composite_over(&chest, 70, 20, [255, 224, 120, 255]);
-
-    let val_digits = render_gm00_serif_digits(gm_00, "245", [255, 248, 220, 255]);
-    let val_scaled = val_digits.resize_bilinear(66, 25);
-    canvas.composite_over(&val_scaled, 104, 19, [255, 255, 255, 255]);
 
     canvas
 }
@@ -698,38 +930,34 @@ fn box_blur_2d(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
 // Official `gm_00` digit glyph stitchers
 // ---------------------------------------------------------------------------
 
-/// Official bold outlined digits `0..9` (`y = 95..112`) and crisp matching decimal point `.` in `gm_00`.
-fn render_gm00_bold_digits(gm_00: &RgbaCanvas, text: &str, tint: [u8; 4]) -> RgbaCanvas {
-    const BOLD_SPANS: [(u32, u32); 10] = [
-        (1, 12),
-        (15, 24),
-        (27, 38),
-        (40, 51),
-        (53, 64),
-        (66, 77),
-        (79, 90),
-        (92, 103),
-        (105, 116),
-        (118, 129),
-    ];
+/// Official small white Intensity digits `0..9` & `.` (`x = 0..75, y = 86..95`) in `gm_00`.
+fn render_gm00_intensity_digits(gm_00: &RgbaCanvas, text: &str, tint: [u8; 4]) -> RgbaCanvas {
     let mut glyphs: Vec<RgbaCanvas> = Vec::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
             '0'..='9' => {
-                let (x0, x1) = BOLD_SPANS[(ch as usize) - ('0' as usize)];
-                glyphs.push(gm_00.crop(x0, 95, x1 - x0, 17));
+                let idx = (ch as u32) - ('0' as u32);
+                glyphs.push(gm_00.crop(idx * 7, 86, 7, 9));
             }
             '.' => {
-                // Crisp baseline decimal point matching the weight & dark outline of `gm_00` bold digits.
-                let mut dot = RgbaCanvas::new(6, 17);
-                dot.fill_rect(1, 11, 4, 4, [16, 16, 20, 235]);
-                dot.fill_rect(2, 12, 2, 2, [255, 255, 255, 255]);
-                glyphs.push(dot);
+                glyphs.push(gm_00.crop(70, 86, 5, 9));
             }
             _ => {}
         }
     }
     stitch_glyphs(&glyphs, 1, tint)
+}
+
+/// Official clean un-outlined serif Counter digits `0..9` (`x = 130..230, y = 117..130`) in `gm_00`.
+fn render_gm00_clean_serif_digits(gm_00: &RgbaCanvas, text: &str, tint: [u8; 4]) -> RgbaCanvas {
+    let mut glyphs: Vec<RgbaCanvas> = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        if let '0'..='9' = ch {
+            let idx = (ch as u32) - ('0' as u32);
+            glyphs.push(gm_00.crop(130 + idx * 10, 117, 10, 13));
+        }
+    }
+    stitch_glyphs(&glyphs, 0, tint)
 }
 
 /// Official serif outlined SCORE digits `0..9` (`y = 116..132`, full unclipped serifs) in `gm_00`.
@@ -1464,10 +1692,31 @@ mod tests {
     }
 
     #[test]
+    fn stamp_cache_check_short_circuits_when_all_assets_exist() {
+        let dir = temp_dir("stamp_fast_path");
+        assert!(!is_cache_populated(&dir));
+
+        for kind in PreviewAssetKind::ALL {
+            std::fs::write(dir.join(kind.filename()), b"stub").unwrap();
+        }
+        assert!(!is_cache_populated(&dir), "missing stamp must require extraction");
+
+        write_stamp_atomic(&dir).unwrap();
+        assert!(is_cache_populated(&dir));
+
+        // Even with a non-existent ROM path, populated cache short-circuits in <1 ms!
+        let fake_rom = dir.join("does_not_exist.cci");
+        let count = ensure_official_hud_preview_assets(&fake_rom, &dir).unwrap();
+        assert_eq!(count, PreviewAssetKind::COUNT);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[ignore = "requires local KIU ROM to verify runtime 256x256 ROM icon composition"]
     fn compose_kiu_rom_icon_from_real_rom() {
         let rom_path = std::env::var("KIU_VERIFY_ROM").expect("set KIU_VERIFY_ROM");
-        let title = Title::load(std::path::Path::new(&rom_path)).expect("load KIU ROM");
+        let title = Title::load(Path::new(&rom_path)).expect("load KIU ROM");
         let started = std::time::Instant::now();
         let (rgba, w, h) = compose_kiu_rom_icon_from_title(&title).expect("compose KIU ROM icon");
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;

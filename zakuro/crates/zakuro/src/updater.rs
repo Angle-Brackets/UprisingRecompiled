@@ -22,6 +22,12 @@ const GITHUB_LATEST_URL: &str =
     "https://api.github.com/repos/Angle-Brackets/UprisingRecompiled/releases/latest";
 const GITHUB_RELEASES_URL: &str =
     "https://api.github.com/repos/Angle-Brackets/UprisingRecompiled/releases?per_page=10";
+pub const BETA_BUILDS_PAGE_URL: &str =
+    "https://github.com/Angle-Brackets/UprisingRecompiled/releases/tag/beta-builds";
+const BETA_BUILDS_TAG: &str = "beta-builds";
+/// Grace window for `beta-builds` timestamp comparison on the same base semver so a Linux ARM64
+/// tarball whose compile mtime is ~5–10 min earlier than CI upload does not immediately re-prompt.
+const BETA_SAME_VER_GRACE_SECS: u64 = 20 * 60;
 
 const RAW_VERSION: &str = include_str!("../../../../VERSION");
 const MIN_VALID_ASSET_BYTES: u64 = 512 * 1024;
@@ -206,6 +212,8 @@ impl Updater {
     }
 
     /// Starts downloading & installing the currently available update in the background.
+    /// On Android, opens the direct APK download URL in the system browser/downloader so Android's
+    /// package installer can update in place without requiring `REQUEST_INSTALL_PACKAGES`.
     pub fn start_install(&mut self, data_dir: Option<&Path>) {
         if is_managed_by_recomplauncher() {
             return;
@@ -213,29 +221,47 @@ impl Updater {
         let UpdateState::Available(info) = self.state.clone() else {
             return;
         };
-        let Some(data_dir) = data_dir.map(Path::to_path_buf) else {
-            self.state = UpdateState::Failed("No data directory configured for update download.".to_owned());
+        #[cfg(target_os = "android")]
+        {
+            if crate::android_bridge::open_url(&info.download_url) {
+                self.state = UpdateState::ReadyToRestart {
+                    tag: info.tag.clone(),
+                    message: "Opened APK download in your browser — tap the finished APK to update in place."
+                        .to_owned(),
+                    relaunch_target: None,
+                };
+            } else {
+                self.state = UpdateState::Failed("Could not open browser for APK download.".to_owned());
+            }
+            let _ = data_dir;
             return;
-        };
-        let progress = Arc::new(AtomicU64::new(0));
-        self.state = UpdateState::Downloading {
-            info: info.clone(),
-            downloaded: 0,
-            total: info.asset_size,
-        };
-        self.download_progress = Some((info.clone(), Arc::clone(&progress)));
-        let (tx, rx) = mpsc::channel();
-        self.worker_rx = Some(rx);
-        let spawn = std::thread::Builder::new()
-            .name("kiu-update-install".to_owned())
-            .spawn(move || {
-                let res = download_and_install_blocking(&info, &data_dir, &progress);
-                let _ = tx.send(WorkerMsg::Installed(res));
-            });
-        if let Err(err) = spawn {
-            self.worker_rx = None;
-            self.download_progress = None;
-            self.state = UpdateState::Failed(format!("Could not start update installer: {err}"));
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let Some(data_dir) = data_dir.map(Path::to_path_buf) else {
+                self.state = UpdateState::Failed("No data directory configured for update download.".to_owned());
+                return;
+            };
+            let progress = Arc::new(AtomicU64::new(0));
+            self.state = UpdateState::Downloading {
+                info: info.clone(),
+                downloaded: 0,
+                total: info.asset_size,
+            };
+            self.download_progress = Some((info.clone(), Arc::clone(&progress)));
+            let (tx, rx) = mpsc::channel();
+            self.worker_rx = Some(rx);
+            let spawn = std::thread::Builder::new()
+                .name("kiu-update-install".to_owned())
+                .spawn(move || {
+                    let res = download_and_install_blocking(&info, &data_dir, &progress);
+                    let _ = tx.send(WorkerMsg::Installed(res));
+                });
+            if let Err(err) = spawn {
+                self.worker_rx = None;
+                self.download_progress = None;
+                self.state = UpdateState::Failed(format!("Could not start update installer: {err}"));
+            }
         }
     }
 
@@ -280,12 +306,19 @@ impl Updater {
                 let key = format!("{}@{}", info.tag, info.asset_updated_at);
                 let toast = if self.announced_tag.as_deref() != Some(key.as_str()) {
                     self.announced_tag = Some(key);
-                    let label = if info.prerelease {
+                    let label = if info.tag == BETA_BUILDS_TAG {
+                        "Beta update available".to_owned()
+                    } else if info.prerelease {
                         format!("Test build available ({})", info.tag)
                     } else {
                         format!("Update available: {}", info.tag)
                     };
-                    Some(format!("{label} — open Settings → System to install"))
+                    let verb = if cfg!(target_os = "android") {
+                        "download"
+                    } else {
+                        "install"
+                    };
+                    Some(format!("{label} — open Settings → System to {verb}"))
                 } else {
                     None
                 };
@@ -334,14 +367,32 @@ pub fn current_version() -> String {
     RAW_VERSION.trim().to_owned()
 }
 
-/// Expected GitHub Release asset name for the current desktop OS/architecture.
+/// Expected GitHub Release asset name for the current OS/architecture.
 pub fn platform_asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some("uprising-recompiled-linux-x64.tar.gz"),
+        ("linux", "aarch64") => Some("uprising-recompiled-linux-arm64.tar.gz"),
         ("windows", "x86_64") => Some("uprising-recompiled-windows-x64.exe"),
         ("macos", "aarch64") => Some("uprising-recompiled-macos-arm64.dmg"),
+        ("android", "aarch64") => Some("uprising-recompiled-android-arm64-v8a.apk"),
+        ("android", "x86_64") => Some("uprising-recompiled-android-x86_64.apk"),
         _ => None,
     }
+}
+
+/// Whether this platform's builds are distributed through the rolling `beta-builds` pre-release
+/// (Android and Linux ARM64) rather than the stable `/releases/latest` release.
+pub const fn is_beta_channel_platform() -> bool {
+    cfg!(target_os = "android") || cfg!(all(target_os = "linux", target_arch = "aarch64"))
+}
+
+fn is_beta_channel_asset(asset_name: &str) -> bool {
+    matches!(
+        asset_name,
+        "uprising-recompiled-linux-arm64.tar.gz"
+            | "uprising-recompiled-android-arm64-v8a.apk"
+            | "uprising-recompiled-android-x86_64.apk"
+    )
 }
 
 /// Launches the updated binary/app bundle (captured BEFORE the swap, since on
@@ -448,11 +499,31 @@ fn parse_rfc3339_unix(s: &str) -> Option<u64> {
     Some((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
 }
 
+/// Extracts an embedded `(major, minor, patch)` version from a rolling beta release title such as
+/// `"Beta Test Builds — Android & Linux ARM64 (v0.3.5-beta · abc1234)"`.
+fn parse_title_semver(title: &str) -> Option<(u32, u32, u32)> {
+    for token in title.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-')) {
+        if let Some(rest) = token.strip_prefix(['v', 'V']) {
+            if let Some(ver) = parse_semver(rest) {
+                return Some(ver);
+            }
+        }
+    }
+    None
+}
+
 fn current_exe_mtime_unix() -> Option<u64> {
-    let exe = std::env::current_exe().ok()?;
-    let meta = fs::metadata(exe).ok()?;
-    let mtime = meta.modified().ok()?;
-    mtime.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+    #[cfg(target_os = "android")]
+    {
+        return crate::android_bridge::app_installed_unix_secs();
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let exe = std::env::current_exe().ok()?;
+        let meta = fs::metadata(exe).ok()?;
+        let mtime = meta.modified().ok()?;
+        mtime.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+    }
 }
 
 fn installed_record_path(data_dir: &Path) -> PathBuf {
@@ -500,6 +571,7 @@ fn select_update_from_releases(
     exe_mtime_unix: Option<u64>,
 ) -> CheckOutcome {
     let cur_semver = parse_semver(current_ver).unwrap_or((0, 0, 0));
+    let beta_channel = is_beta_channel_asset(asset_name);
 
     let mut best_stable: Option<UpdateInfo> = None;
     let mut best_prerelease: Option<UpdateInfo> = None;
@@ -508,7 +580,8 @@ fn select_update_from_releases(
         if rel.draft {
             continue;
         }
-        if rel.prerelease && !include_prereleases {
+        let is_beta_builds = rel.tag_name == BETA_BUILDS_TAG;
+        if rel.prerelease && !include_prereleases && !(beta_channel && is_beta_builds) {
             continue;
         }
         let Some(asset) = rel.assets.iter().find(|a| a.name == asset_name).or_else(|| {
@@ -542,7 +615,7 @@ fn select_update_from_releases(
             }
         }
 
-        if rel.prerelease && include_prereleases && best_prerelease.is_none() {
+        if rel.prerelease && (include_prereleases || (beta_channel && is_beta_builds)) && best_prerelease.is_none() {
             best_prerelease = Some(info);
         }
     }
@@ -564,18 +637,37 @@ fn select_update_from_releases(
                 short_timestamp(&pre.asset_updated_at)
             ));
         }
+        if pre.tag == BETA_BUILDS_TAG {
+            if let Some(title_ver) = parse_title_semver(&pre.title) {
+                if title_ver > cur_semver {
+                    return CheckOutcome::Available(pre);
+                }
+                if title_ver < cur_semver {
+                    return CheckOutcome::UpToDate(format!("Up to date (v{current_ver} · Beta)"));
+                }
+            }
+        }
+        let grace_secs = if pre.tag == BETA_BUILDS_TAG {
+            BETA_SAME_VER_GRACE_SECS
+        } else {
+            60
+        };
         let asset_ts = parse_rfc3339_unix(&pre.asset_updated_at);
         let is_newer_than_exe = match (asset_ts, exe_mtime_unix) {
-            // Allow a 60s grace window so a locally built binary isn't treated as older than an earlier snapshot.
-            (Some(asset_t), Some(exe_t)) => asset_t > exe_t.saturating_add(60),
+            (Some(asset_t), Some(exe_t)) => asset_t > exe_t.saturating_add(grace_secs),
             (Some(_), None) => true,
             _ => true,
         };
         if is_newer_than_exe {
             return CheckOutcome::Available(pre);
         }
+        let suffix = if pre.tag == BETA_BUILDS_TAG {
+            "latest beta"
+        } else {
+            "latest test build"
+        };
         return CheckOutcome::UpToDate(format!(
-            "Up to date (v{current_ver} · latest test build {})",
+            "Up to date (v{current_ver} · {suffix} {})",
             short_timestamp(&pre.asset_updated_at)
         ));
     }
@@ -600,50 +692,58 @@ fn new_command(program: &str) -> Command {
 }
 
 fn http_get_text(url: &str, timeout_secs: u32) -> Result<String, String> {
-    let curl = new_command("curl")
-        .args([
-            "-fSL",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            &timeout_secs.to_string(),
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            &format!("User-Agent: {USER_AGENT}"),
-            url,
-        ])
-        .output();
-    match curl {
-        Ok(out) if out.status.success() => String::from_utf8(out.stdout)
-            .map_err(|e| format!("Invalid UTF-8 in release response: {e}")),
-        Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            Err(if err.is_empty() {
-                format!("HTTP request failed ({})", out.status)
-            } else {
-                err
-            })
-        }
-        Err(_) => {
-            // Fallback to wget on minimal Linux installations without curl.
-            let wget = new_command("wget")
-                .args([
-                    "--quiet",
-                    "--timeout=15",
-                    &format!("--user-agent={USER_AGENT}"),
-                    "--header=Accept: application/vnd.github+json",
-                    "-O",
-                    "-",
-                    url,
-                ])
-                .output()
-                .map_err(|e| format!("Neither curl nor wget is available ({e})"))?;
-            if wget.status.success() {
-                String::from_utf8(wget.stdout)
-                    .map_err(|e| format!("Invalid UTF-8 in release response: {e}"))
-            } else {
-                Err(format!("Release check failed ({})", wget.status))
+    #[cfg(target_os = "android")]
+    {
+        let _ = timeout_secs;
+        return crate::android_bridge::http_get_text(url);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let curl = new_command("curl")
+            .args([
+                "-fSL",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                &timeout_secs.to_string(),
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                &format!("User-Agent: {USER_AGENT}"),
+                url,
+            ])
+            .output();
+        match curl {
+            Ok(out) if out.status.success() => String::from_utf8(out.stdout)
+                .map_err(|e| format!("Invalid UTF-8 in release response: {e}")),
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Err(if err.is_empty() {
+                    format!("HTTP request failed ({})", out.status)
+                } else {
+                    err
+                })
+            }
+            Err(_) => {
+                // Fallback to wget on minimal Linux installations without curl.
+                let wget = new_command("wget")
+                    .args([
+                        "--quiet",
+                        "--timeout=15",
+                        &format!("--user-agent={USER_AGENT}"),
+                        "--header=Accept: application/vnd.github+json",
+                        "-O",
+                        "-",
+                        url,
+                    ])
+                    .output()
+                    .map_err(|e| format!("Neither curl nor wget is available ({e})"))?;
+                if wget.status.success() {
+                    String::from_utf8(wget.stdout)
+                        .map_err(|e| format!("Invalid UTF-8 in release response: {e}"))
+                } else {
+                    Err(format!("Release check failed ({})", wget.status))
+                }
             }
         }
     }
@@ -722,16 +822,17 @@ fn check_for_update_blocking(
     include_prereleases: bool,
     data_dir: Option<&Path>,
 ) -> Result<CheckOutcome, String> {
+    let fetch_all = include_prereleases || is_beta_channel_asset(asset_name);
     let url = if let Ok(custom) = std::env::var("KIU_UPDATE_API_URL") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             trimmed.to_owned()
-        } else if include_prereleases {
+        } else if fetch_all {
             GITHUB_RELEASES_URL.to_owned()
         } else {
             GITHUB_LATEST_URL.to_owned()
         }
-    } else if include_prereleases {
+    } else if fetch_all {
         GITHUB_RELEASES_URL.to_owned()
     } else {
         GITHUB_LATEST_URL.to_owned()
@@ -1197,5 +1298,43 @@ mod tests {
             select_update_from_releases(&releases, primary, "0.3.2", false, None, Some(1_795_880_000)),
             CheckOutcome::Available(info) if info.tag == "v0.3.3" && info.asset_name == fallback_zip
         ));
+    }
+
+    #[test]
+    fn beta_channel_assets_track_beta_builds_without_opt_in_and_respect_title_semver() {
+        for asset in [
+            "uprising-recompiled-linux-arm64.tar.gz",
+            "uprising-recompiled-android-arm64-v8a.apk",
+        ] {
+            let mut beta_rel = mk_release("beta-builds", true, asset, "2026-12-03T12:15:00Z");
+            beta_rel.name = Some("Beta Test Builds — Android & Linux ARM64 (v0.3.6-beta · deadbee)".to_owned());
+            let releases = vec![beta_rel];
+            let now_ts = parse_rfc3339_unix("2026-12-03T12:10:00Z").unwrap();
+
+            // Even with `include_prereleases = false`, beta-channel platforms detect newer beta-builds semver.
+            assert!(matches!(
+                select_update_from_releases(&releases, asset, "0.3.5", false, None, Some(now_ts)),
+                CheckOutcome::Available(info) if info.tag == "beta-builds" && info.asset_name == asset
+            ));
+
+            // Same base semver within 20-minute CI compile-to-upload grace window is UpToDate.
+            assert!(matches!(
+                select_update_from_releases(&releases, asset, "0.3.6", false, None, Some(now_ts)),
+                CheckOutcome::UpToDate(_)
+            ));
+
+            // Same base semver uploaded a full day later IS detected as a new beta rebuild.
+            let old_install_ts = parse_rfc3339_unix("2026-12-02T12:00:00Z").unwrap();
+            assert!(matches!(
+                select_update_from_releases(&releases, asset, "0.3.6", false, None, Some(old_install_ts)),
+                CheckOutcome::Available(info) if info.tag == "beta-builds"
+            ));
+
+            // Newer local semver is never downgraded to an older beta-builds release.
+            assert!(matches!(
+                select_update_from_releases(&releases, asset, "0.3.7", false, None, Some(old_install_ts)),
+                CheckOutcome::UpToDate(_)
+            ));
+        }
     }
 }

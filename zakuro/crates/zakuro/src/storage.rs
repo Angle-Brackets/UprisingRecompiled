@@ -153,6 +153,10 @@ impl StoragePaths {
 /// The OS's standard location for Zakuro's data (`%APPDATA%\zakuro`,
 /// `~/Library/Application Support/zakuro`, or `$XDG_DATA_HOME/zakuro` / `~/.local/share/zakuro`).
 pub fn default_data_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    if let Some(dir) = crate::android_bridge::data_dir() {
+        return Some(dir);
+    }
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let dir = if cfg!(windows) {
         var("APPDATA")
@@ -165,8 +169,13 @@ pub fn default_data_dir() -> Option<PathBuf> {
 }
 
 /// The OS's standard location for Zakuro's config (`%APPDATA%\zakuro`,
-/// `~/Library/Application Support/zakuro`, or `$XDG_CONFIG_HOME/zakuro` / `~/.config/zakuro`).
+/// `~/Library/Application Support/zakuro`, `$XDG_CONFIG_HOME/zakuro` / `~/.config/zakuro`,
+/// or the Android app data directory from [`crate::android_bridge::data_dir`]).
 pub fn default_config_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    if let Some(dir) = crate::android_bridge::data_dir() {
+        return Some(dir);
+    }
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let dir = if cfg!(windows) {
         var("APPDATA")

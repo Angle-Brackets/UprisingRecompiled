@@ -47,3 +47,6 @@ cranelift-module = { version = "0.135", optional = true }
 
 [target.'cfg(target_os = "horizon")'.dependencies]
 ash = { version = "0.38", optional = true, default-features = false, features = ["linked", "std"] }
+
+[build-dependencies]
+cc = "1"
