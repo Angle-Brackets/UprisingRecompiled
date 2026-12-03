@@ -5734,16 +5734,8 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
         ui.add_space(12.0);
         plate(ui, "UPDATES");
         let cur_ver = crate::updater::current_version();
-        if cfg!(target_os = "android") {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("v{cur_ver} · Android Beta")).strong().color(INK));
-                ui.label(
-                    RichText::new("— Update by installing a newer APK.")
-                        .small()
-                        .color(MUTED_INK),
-                );
-            });
-        } else if crate::updater::is_managed_by_recomplauncher() {
+        let is_beta_platform = crate::updater::is_beta_channel_platform();
+        if crate::updater::is_managed_by_recomplauncher() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("v{cur_ver}")).strong().color(INK));
                 ui.label(
@@ -5760,6 +5752,20 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                 | crate::updater::UpdateState::Downloading { .. }
                 | crate::updater::UpdateState::Installing { .. }
         );
+        let ver_badge = if cfg!(target_os = "android") {
+            format!("v{cur_ver} · Android Beta")
+        } else if is_beta_platform {
+            format!("v{cur_ver} · Linux ARM64 Beta")
+        } else {
+            format!("v{cur_ver}")
+        };
+        let updates_desc = if cfg!(target_os = "android") {
+            "Check GitHub Beta Builds (beta-builds) and open the latest Android APK download."
+        } else if is_beta_platform {
+            "Check GitHub Beta Builds (beta-builds) and self-update in place."
+        } else {
+            "Check GitHub Releases (Angle-Brackets/UprisingRecompiled) and self-update in place."
+        };
         egui::Grid::new("kiu_sys_updates")
             .num_columns(2)
             .min_col_width(col_w)
@@ -5768,12 +5774,12 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                 row(
                     ui,
                     "App updates",
-                    "Check GitHub Releases (Angle-Brackets/UprisingRecompiled) and self-update in place.",
+                    updates_desc,
                     |ui| {
                         ui.vertical(|ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    RichText::new(format!("v{cur_ver}"))
+                                    RichText::new(&ver_badge)
                                         .strong()
                                         .color(INK),
                                 );
@@ -5785,7 +5791,12 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                                 });
                                 match &update_state {
                                     crate::updater::UpdateState::Available(_) => {
-                                        if parchment_button(ui, "Download & Install", vec2(148.0, 28.0), true).clicked() {
+                                        let install_label = if cfg!(target_os = "android") {
+                                            "Download APK"
+                                        } else {
+                                            "Download & Install"
+                                        };
+                                        if parchment_button(ui, install_label, vec2(148.0, 28.0), true).clicked() {
                                             actions.push(Action::InstallUpdate);
                                         }
                                     }
@@ -5795,6 +5806,11 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                                         }
                                     }
                                     _ => {}
+                                }
+                                if cfg!(target_os = "android") {
+                                    if parchment_button(ui, "Beta Builds", vec2(106.0, 28.0), false).clicked() {
+                                        crate::android_bridge::open_url(crate::updater::BETA_BUILDS_PAGE_URL);
+                                    }
                                 }
                             });
 
@@ -5877,21 +5893,27 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                 row(
                     ui,
                     "Check on startup",
-                    "Silently check GitHub Releases a few seconds after launching.",
+                    if is_beta_platform {
+                        "Silently check GitHub Beta Builds a few seconds after launching."
+                    } else {
+                        "Silently check GitHub Releases a few seconds after launching."
+                    },
                     |ui| ui.checkbox(&mut settings.check_updates_on_startup, ""),
                 );
-                row(
-                    ui,
-                    "Include pre-release test builds",
-                    "Also check snapshot / pre-release builds uploaded during testing.",
-                    |ui| {
-                        let resp = ui.checkbox(&mut settings.update_prereleases, "");
-                        if resp.changed() && !busy {
-                            actions.push(Action::CheckForUpdates);
-                        }
-                        resp
-                    },
-                );
+                if !is_beta_platform {
+                    row(
+                        ui,
+                        "Include pre-release test builds",
+                        "Also check snapshot / pre-release builds uploaded during testing.",
+                        |ui| {
+                            let resp = ui.checkbox(&mut settings.update_prereleases, "");
+                            if resp.changed() && !busy {
+                                actions.push(Action::CheckForUpdates);
+                            }
+                            resp
+                        },
+                    );
+                }
             });
         }
     }

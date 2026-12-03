@@ -671,6 +671,48 @@ mod imp {
         });
     }
 
+    pub fn http_get_text(url: &str) -> Result<String, String> {
+        let mut out: Option<String> = None;
+        let ok = with_activity(|env, act| {
+            let jurl = env.new_string(url)?;
+            let res = env.call_method(
+                act,
+                "httpGetText",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&jurl)],
+            )?;
+            if let Ok(obj) = res.l() {
+                if !obj.is_null() {
+                    let jstr = JString::from(obj);
+                    out = jstring_opt(env, &jstr);
+                }
+            }
+            Ok(())
+        });
+        if !ok {
+            return Err("Android Activity unavailable for network request".to_owned());
+        }
+        out.ok_or_else(|| "Could not fetch release info from GitHub".to_owned())
+    }
+
+    pub fn open_url(url: &str) -> bool {
+        with_activity(|env, act| {
+            let jurl = env.new_string(url)?;
+            env.call_method(act, "openUrl", "(Ljava/lang/String;)V", &[JValue::Object(&jurl)])?;
+            Ok(())
+        })
+    }
+
+    pub fn app_installed_unix_secs() -> Option<u64> {
+        let mut ts: i64 = 0;
+        let ok = with_activity(|env, act| {
+            let res = env.call_method(act, "appInstalledUnixSecs", "()J", &[])?;
+            ts = res.j()?;
+            Ok(())
+        });
+        (ok && ts > 0).then_some(ts as u64)
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetDataDir(
         mut env: JNIEnv<'_>,
@@ -880,13 +922,25 @@ mod imp {
     pub fn set_task_icon(_rgba: &[u8], _width: u32, _height: u32) {}
 
     pub fn finish_and_exit() {}
+
+    pub fn http_get_text(_url: &str) -> Result<String, String> {
+        Err("Not running on Android".to_owned())
+    }
+
+    pub fn open_url(_url: &str) -> bool {
+        false
+    }
+
+    pub fn app_installed_unix_secs() -> Option<u64> {
+        None
+    }
 }
 
 pub use imp::{
-    copy_to_clipboard, finish_and_exit, open_custom_driver_picker, open_saf_document,
-    push_secondary_screen_frame, set_gyro_enabled, set_orientation_mode,
-    set_secondary_display_mode, set_soft_keyboard_visible, set_task_icon, share_log_file,
-    system_property, vibrate_ms,
+    app_installed_unix_secs, copy_to_clipboard, finish_and_exit, http_get_text, open_custom_driver_picker,
+    open_saf_document, open_url, push_secondary_screen_frame, set_gyro_enabled, set_orientation_mode,
+    set_secondary_display_mode, set_soft_keyboard_visible, set_task_icon, share_log_file, system_property,
+    vibrate_ms,
 };
 
 #[cfg(test)]

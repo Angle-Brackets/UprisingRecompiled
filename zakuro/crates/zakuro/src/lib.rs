@@ -5376,17 +5376,15 @@ impl App {
         }
         if self.kiu_mode {
             self.poll_kiu_compile();
-            if !cfg!(target_os = "android") {
-                self.updater.maybe_auto_check(
-                    self.settings.check_updates_on_startup,
-                    self.settings.update_prereleases,
-                    self.data_dir.as_deref(),
-                );
-                if let Some(toast) = self.updater.poll() {
-                    self.menus.toast = Some((toast, Instant::now()));
-                }
-                self.menus.update_state = self.updater.state().clone();
+            self.updater.maybe_auto_check(
+                self.settings.check_updates_on_startup,
+                self.settings.update_prereleases,
+                self.data_dir.as_deref(),
+            );
+            if let Some(toast) = self.updater.poll() {
+                self.menus.toast = Some((toast, Instant::now()));
             }
+            self.menus.update_state = self.updater.state().clone();
         } else {
             self.library.poll();
         }

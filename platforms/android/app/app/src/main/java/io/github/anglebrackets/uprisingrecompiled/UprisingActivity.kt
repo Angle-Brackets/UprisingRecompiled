@@ -528,6 +528,66 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         }
     }
 
+    // Called from Rust JNI (`android_bridge.rs`) on a background thread for GitHub Releases update checks.
+    fun httpGetText(urlStr: String): String? {
+        var conn: java.net.HttpURLConnection? = null
+        return try {
+            val url = java.net.URL(urlStr)
+            conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 15_000
+                readTimeout = 20_000
+                instanceFollowRedirects = true
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "UprisingRecompiled-Updater")
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                Log.w(TAG, "httpGetText($urlStr) HTTP $code")
+                return null
+            }
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } catch (t: Throwable) {
+            Log.w(TAG, "httpGetText($urlStr) failed", t)
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    // Called from Rust JNI (`android_bridge.rs`) to open a URL (e.g. APK download or beta-builds page).
+    fun openUrl(urlStr: String) {
+        runOnUiThread {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(urlStr)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+            } catch (t: Throwable) {
+                Log.w(TAG, "openUrl($urlStr) failed", t)
+            }
+        }
+    }
+
+    // Called from Rust JNI (`android_bridge.rs`) so the beta updater compares against this APK's
+    // real install/update timestamp instead of `/system/bin/app_process64`.
+    fun appInstalledUnixSecs(): Long {
+        return try {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(
+                    packageName,
+                    android.content.pm.PackageManager.PackageInfoFlags.of(0),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            (info.lastUpdateTime / 1000L).coerceAtLeast(0L)
+        } catch (_: Throwable) {
+            0L
+        }
+    }
+
     // Called from Rust JNI (`android_bridge.rs`) once the ROM icon is composed on the fly.
     // Updates the Android Recents / App Switcher card icon with Pit's composed ROM icon.
     fun setTaskIcon(rgba: ByteArray, width: Int, height: Int) {
