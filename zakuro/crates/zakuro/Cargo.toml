@@ -40,6 +40,15 @@ cpal = "0.16"
 egui-winit = { version = "0.36", default-features = false, features = ["clipboard", "wayland", "x11"] }
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal", "wayland"] }
 hidapi = { version = "2.6", default-features = false, features = ["linux-native", "windows-native", "macos-shared-device"] }
+sdl3-sys = { version = "0.7.4", default-features = false, features = [
+    "build-from-source-static",
+    "no-default-subsystems",
+    "sdl-unix-console-build",
+    "sdl-joystick",
+    "sdl-hidapi",
+    "sdl-sensor",
+    "sdl-haptic",
+] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 zakuro-gpu = { workspace = true, default-features = false, features = ["vulkan"] }

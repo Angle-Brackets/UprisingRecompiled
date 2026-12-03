@@ -147,7 +147,7 @@ jobs:
       - name: Install Linux ARM64 system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libasound2-dev libudev-dev libclang-dev binutils-multiarch
+          sudo apt-get install -y cmake pkg-config libasound2-dev libudev-dev libclang-dev binutils-multiarch
 
       - name: Install Rust stable (aarch64)
         uses: dtolnay/rust-toolchain@stable
@@ -182,7 +182,7 @@ jobs:
                 "deb http://archive.debian.org/debian bullseye-updates main" \
                 > /etc/apt/sources.list
               apt-get -o Acquire::Check-Valid-Until=false update
-              apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libclang-dev binutils
+              apt-get install -y --no-install-recommends cmake pkg-config libasound2-dev libudev-dev libclang-dev binutils
               ./scripts/pc/build-pc.sh
               chown -R "$HOST_UID:$HOST_GID" target-bullseye build/pc /usr/local/cargo/registry /usr/local/cargo/git || true
             '

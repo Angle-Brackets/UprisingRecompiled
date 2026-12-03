@@ -70,9 +70,9 @@ struct RawXInputState {
     gamepad: RawXInputGamepad,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(not(target_os = "android"), test))]
 #[inline]
-fn norm_i16_axis(v: i16) -> f32 {
+pub(crate) fn norm_i16_axis(v: i16) -> f32 {
     if v < 0 {
         (v as f32 / 32768.0).clamp(-1.0, 1.0)
     } else {
@@ -279,6 +279,7 @@ fn matches_hid_shadow(
                     && !lower.contains("wii")
             }
             (0x054C, _) => lower.contains("dualsense") || lower.contains("dualshock") || lower.contains("wireless controller"),
+            (0x2DC8, _) => lower.contains("8bitdo"),
             _ => false,
         }
     } else {
@@ -443,6 +444,16 @@ pub struct Gamepads {
     hid_prev_buttons: HidButtons,
     #[cfg(test)]
     test_hid_state: Option<HidGamepadState>,
+    /// Opt-in SDL3 controller + gyro backend (`Settings::use_sdl_controller`).
+    use_sdl_controller: bool,
+    gyro_enabled: bool,
+    dsu_prefer: bool,
+    #[cfg(not(target_os = "android"))]
+    sdl_pad: Option<crate::sdl_pad::SdlGamepadBackend>,
+    #[cfg(not(target_os = "android"))]
+    sdl_state: crate::sdl_pad::SdlPollState,
+    #[cfg(not(target_os = "android"))]
+    sdl_prev_buttons: HidButtons,
     /// true on Windows (or `ZAKURO_XINPUT=1`) for zero-sleep synchronous `XInputGetStateEx` polling.
     use_xinput: bool,
     xinput: XInputPoller,
@@ -502,6 +513,15 @@ impl Gamepads {
             hid_prev_buttons: HidButtons::default(),
             #[cfg(test)]
             test_hid_state: None,
+            use_sdl_controller: false,
+            gyro_enabled: true,
+            dsu_prefer: false,
+            #[cfg(not(target_os = "android"))]
+            sdl_pad: None,
+            #[cfg(not(target_os = "android"))]
+            sdl_state: crate::sdl_pad::SdlPollState::default(),
+            #[cfg(not(target_os = "android"))]
+            sdl_prev_buttons: HidButtons::default(),
             use_xinput,
             xinput: XInputPoller::new(use_xinput),
             xinput_prev_buttons: [HidButtons::default(); 4],
@@ -569,21 +589,39 @@ impl Gamepads {
         }
     }
 
+    /// Returns the active opt-in SDL3 controller snapshot on desktop when enabled and active.
+    #[cfg(not(target_os = "android"))]
+    #[inline]
+    fn active_sdl_state(&self) -> Option<&crate::sdl_pad::SdlPollState> {
+        (self.use_sdl_controller && self.sdl_pad.is_some()).then_some(&self.sdl_state)
+    }
+
     /// Returns the active native HID gamepad snapshot (or Android JNI controller snapshot).
     fn active_hid_gamepad(&self) -> Option<HidGamepadState> {
-        if !self.use_hid_gamepad {
+        #[cfg(not(target_os = "android"))]
+        if self.active_sdl_state().is_some() {
             return None;
         }
         #[cfg(test)]
         if let Some(state) = &self.test_hid_state {
-            return Some(state.clone());
+            return (self.use_hid_gamepad || state.vid == 0x2DC8).then(|| state.clone());
+        }
+        if !self.use_hid_gamepad && cfg!(target_os = "android") {
+            return None;
         }
         #[cfg(target_os = "android")]
         {
             return crate::android_bridge::gamepad_state();
         }
         #[cfg(not(target_os = "android"))]
-        self.gyro.as_ref().and_then(|g| g.gamepad_state())
+        {
+            let state = self.gyro.as_ref().and_then(|g| g.gamepad_state())?;
+            if self.use_hid_gamepad || state.vid == 0x2DC8 {
+                Some(state)
+            } else {
+                None
+            }
+        }
     }
 
     /// Suppresses Steam Input's virtual XInput device when a full native HID controller is active
@@ -633,19 +671,72 @@ impl Gamepads {
     /// Starts the background HID gyro reader for DualSense / DualShock 4 / Switch Pro / Steam Deck.
     pub fn start_gyro(&mut self) {
         if self.gyro.is_none() {
-            self.gyro = Some(crate::gyro::GyroReader::start());
+            let gyro = crate::gyro::GyroReader::start();
+            gyro.set_enabled(self.gyro_enabled);
+            gyro.set_native_hid_paused(self.use_sdl_controller);
+            self.gyro = Some(gyro);
+        }
+    }
+
+    /// Switches between the legacy (`gilrs` + XInput + `hidapi`) and opt-in SDL3 controller layers.
+    pub fn set_use_sdl_controller(&mut self, enabled: bool) {
+        #[cfg(target_os = "android")]
+        {
+            let _ = enabled;
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            if enabled == self.use_sdl_controller && (!enabled || self.sdl_pad.is_some()) {
+                if let Some(gyro) = &self.gyro {
+                    gyro.set_native_hid_paused(enabled);
+                }
+                return;
+            }
+            if enabled {
+                if let Some(gyro) = &self.gyro {
+                    gyro.set_native_hid_paused(true);
+                }
+                self.hid_prev_buttons = HidButtons::default();
+                self.gilrs_held = HidButtons::default();
+                self.lt_analog_held = false;
+                self.rt_analog_held = false;
+                self.xinput_prev_buttons = [HidButtons::default(); 4];
+                if let Some(sdl) = crate::sdl_pad::SdlGamepadBackend::new() {
+                    self.sdl_pad = Some(sdl);
+                    self.use_sdl_controller = true;
+                    self.sdl_state = crate::sdl_pad::SdlPollState::default();
+                    self.sdl_prev_buttons = HidButtons::default();
+                } else {
+                    self.sdl_pad = None;
+                    self.use_sdl_controller = false;
+                    if let Some(gyro) = &self.gyro {
+                        gyro.set_native_hid_paused(false);
+                    }
+                }
+            } else {
+                self.sdl_pad = None;
+                self.use_sdl_controller = false;
+                self.sdl_state = crate::sdl_pad::SdlPollState::default();
+                self.sdl_prev_buttons = HidButtons::default();
+                if let Some(gyro) = &self.gyro {
+                    gyro.set_native_hid_paused(false);
+                }
+            }
         }
     }
 
     /// Informs the background HID reader whether gyro aiming is enabled by the user.
-    pub fn set_gyro_enabled(&self, enabled: bool) {
+    pub fn set_gyro_enabled(&mut self, enabled: bool) {
+        self.gyro_enabled = enabled;
         if let Some(gyro) = &self.gyro {
             gyro.set_enabled(enabled);
         }
     }
 
     /// Updates Cemuhook / DSU UDP gyro server settings (DS4Windows, BetterJoy, etc.).
-    pub fn set_dsu_config(&self, config: crate::gyro::DsuConfig) {
+    pub fn set_dsu_config(&mut self, config: crate::gyro::DsuConfig) {
+        self.dsu_prefer = config.prefer;
         if let Some(gyro) = &self.gyro {
             gyro.set_dsu_config(config);
         }
@@ -653,16 +744,24 @@ impl Gamepads {
 
     /// Discards any gyro rotation integrated while paused, in menus, or unfocused so resuming
     /// never causes a sudden camera whiplash snap.
-    pub fn discard_gyro_delta(&self) {
+    pub fn discard_gyro_delta(&mut self) {
         if let Some(gyro) = &self.gyro {
             let _ = gyro.take_delta();
+        }
+        #[cfg(not(target_os = "android"))]
+        if let Some(sdl) = &mut self.sdl_pad {
+            let _ = sdl.take_gyro_delta();
         }
     }
 
     /// Resets the gyro zero-drift calibration bias immediately.
-    pub fn recalibrate_gyro(&self) {
+    pub fn recalibrate_gyro(&mut self) {
         if let Some(gyro) = &self.gyro {
             gyro.recalibrate();
+        }
+        #[cfg(not(target_os = "android"))]
+        if let Some(sdl) = &mut self.sdl_pad {
+            sdl.recalibrate_gyro();
         }
     }
 
@@ -692,6 +791,21 @@ impl Gamepads {
     /// Live connected controller info, gyro availability, and stick deflections for the settings UI.
     pub fn snapshot(&self) -> GamepadSnapshot {
         let gyro_device = self.gyro.as_ref().and_then(|g| g.active_device());
+        #[cfg(not(target_os = "android"))]
+        if let Some(sdl) = self.active_sdl_state() {
+            let picked_gyro = if self.dsu_prefer {
+                gyro_device.or_else(|| sdl.active_gyro_device.clone())
+            } else {
+                sdl.active_gyro_device.clone().or(gyro_device)
+            };
+            return GamepadSnapshot {
+                connected: sdl.connected.clone(),
+                detected_style: sdl.detected_style,
+                gyro_device: picked_gyro,
+                left_stick: sdl.left_stick,
+                right_stick: sdl.right_stick,
+            };
+        }
         let hid = self.active_hid_gamepad();
         let xinput_slots = self.active_xinput_slots(hid.as_ref());
         let xinput_active = xinput_slots.iter().any(Option::is_some);
@@ -745,6 +859,24 @@ impl Gamepads {
     /// takes in what the controllers did since the last call, and returns the
     /// buttons pressed meanwhile (including analog trigger pulls past threshold).
     pub fn poll(&mut self) -> Vec<Button> {
+        #[cfg(not(target_os = "android"))]
+        if self.use_sdl_controller {
+            if let Some(sdl) = self.sdl_pad.as_mut() {
+                let state = sdl.poll(self.gyro_enabled);
+                let rising = state.buttons.rising_edges(self.sdl_prev_buttons);
+                self.sdl_prev_buttons = state.buttons;
+                if state.connected.is_empty() && state.active_gyro_device.is_none() {
+                    self.active = false;
+                } else if !rising.is_empty()
+                    || state.left_stick.0.hypot(state.left_stick.1) > self.deadzone
+                    || state.right_stick.0.hypot(state.right_stick.1) > self.deadzone
+                {
+                    self.active = true;
+                }
+                self.sdl_state = state;
+                return rising;
+            }
+        }
         let mut pressed = Vec::new();
         let hid = self.active_hid_gamepad();
         if let Some(h) = &hid {
@@ -879,6 +1011,10 @@ impl Gamepads {
         if button == Button::Unknown {
             return false;
         }
+        #[cfg(not(target_os = "android"))]
+        if let Some(sdl) = self.active_sdl_state() {
+            return sdl.buttons.contains(button);
+        }
         let hid = self.active_hid_gamepad();
         if hid.as_ref().is_some_and(|h| h.buttons.contains(button)) {
             return true;
@@ -913,6 +1049,14 @@ impl Gamepads {
     /// Reads combined D-pad + Left Stick menu navigation directions `(up, down, left, right)`
     /// without disturbing gameplay input state.
     pub fn nav_directions(&self) -> (bool, bool, bool, bool) {
+        #[cfg(not(target_os = "android"))]
+        if let Some(sdl) = self.active_sdl_state() {
+            let up = sdl.buttons.contains(Button::DPadUp) || sdl.buttons.contains(self.buttons.up);
+            let down = sdl.buttons.contains(Button::DPadDown) || sdl.buttons.contains(self.buttons.down);
+            let left = sdl.buttons.contains(Button::DPadLeft) || sdl.buttons.contains(self.buttons.left);
+            let right = sdl.buttons.contains(Button::DPadRight) || sdl.buttons.contains(self.buttons.right);
+            return crate::pad_nav::stick_and_dpad_to_dirs((up, down, left, right), sdl.left_stick);
+        }
         let hid = self.active_hid_gamepad();
         let xinput_slots = self.active_xinput_slots(hid.as_ref());
         let xinput_active = xinput_slots.iter().any(Option::is_some);
@@ -996,11 +1140,16 @@ impl Gamepads {
 
     /// raw left-stick axes `(x, y)` (up positive) from the controller with largest deflection.
     pub fn left_stick(&self, deadzone: f32) -> (f32, f32) {
+        let mut best = (0.0f32, 0.0f32);
+        let mut best_mag = deadzone;
+        #[cfg(not(target_os = "android"))]
+        if let Some(sdl) = self.active_sdl_state() {
+            fold_stick_max(&mut best, &mut best_mag, sdl.left_stick);
+            return best;
+        }
         let hid = self.active_hid_gamepad();
         let xinput_slots = self.active_xinput_slots(hid.as_ref());
         let xinput_active = xinput_slots.iter().any(Option::is_some);
-        let mut best = (0.0f32, 0.0f32);
-        let mut best_mag = deadzone;
         if let Some(h) = &hid {
             fold_stick_max(&mut best, &mut best_mag, h.left_stick);
         }
@@ -1020,11 +1169,16 @@ impl Gamepads {
 
     /// raw right-stick axes `(x, y)` (up positive) from the controller with largest deflection.
     pub fn right_stick(&self, deadzone: f32) -> (f32, f32) {
+        let mut best = (0.0f32, 0.0f32);
+        let mut best_mag = deadzone;
+        #[cfg(not(target_os = "android"))]
+        if let Some(sdl) = self.active_sdl_state() {
+            fold_stick_max(&mut best, &mut best_mag, sdl.right_stick);
+            return best;
+        }
         let hid = self.active_hid_gamepad();
         let xinput_slots = self.active_xinput_slots(hid.as_ref());
         let xinput_active = xinput_slots.iter().any(Option::is_some);
-        let mut best = (0.0f32, 0.0f32);
-        let mut best_mag = deadzone;
         if let Some(h) = &hid {
             fold_stick_max(&mut best, &mut best_mag, h.right_stick);
         }
@@ -1053,10 +1207,28 @@ impl Gamepads {
         aim: PadAimSettings,
         input: &mut InputState,
     ) -> Option<AimContribution> {
-        if self.use_xinput {
-            self.xinput.refresh_connected_only();
-        }
-        let gyro_delta = self.gyro.as_ref().map(|g| g.take_delta()).unwrap_or_default();
+        let dsu_delta = self.gyro.as_ref().map(|g| g.take_delta()).unwrap_or_default();
+        #[cfg(not(target_os = "android"))]
+        let gyro_delta = if self.use_sdl_controller {
+            let sdl_delta = self
+                .sdl_pad
+                .as_mut()
+                .map(|s| s.take_gyro_delta())
+                .unwrap_or_default();
+            let dsu_active = self.gyro.as_ref().and_then(|g| g.active_device()).is_some();
+            if dsu_active && (self.dsu_prefer || self.sdl_state.active_gyro_device.is_none()) {
+                dsu_delta
+            } else {
+                sdl_delta
+            }
+        } else {
+            if self.use_xinput {
+                self.xinput.refresh_connected_only();
+            }
+            dsu_delta
+        };
+        #[cfg(target_os = "android")]
+        let gyro_delta = dsu_delta;
         let dz = aim.deadzone.clamp(0.03, 0.30);
         let left_stick = self.left_stick(dz);
         let right_stick = self.right_stick(dz);
@@ -1339,18 +1511,18 @@ impl Gamepads {
         suppress_sprint_button: bool,
     ) -> InputState {
         let dz = self.deadzone.max(0.05);
-        let hid = self.active_hid_gamepad();
-        let xinput_slots = self.active_xinput_slots(hid.as_ref());
-        let xinput_active = xinput_slots.iter().any(Option::is_some);
         let mut best_l = (state.circle_x, state.circle_y);
         let mut best_l_mag = best_l.0.hypot(best_l.1).max(dz);
         let mut best_r = (state.c_stick_x, state.c_stick_y);
         let mut best_r_mag = best_r.0.hypot(best_r.1).max(dz);
-        for (btns, lstick, rstick) in hid
-            .iter()
-            .map(|h| (h.buttons, h.left_stick, h.right_stick))
-            .chain(xinput_slots.iter().flatten().map(|s| (s.buttons, s.left_stick, s.right_stick)))
-        {
+        let apply_btns_and_sticks = |state: &mut InputState,
+                                     best_l: &mut (f32, f32),
+                                     best_l_mag: &mut f32,
+                                     best_r: &mut (f32, f32),
+                                     best_r_mag: &mut f32,
+                                     btns: HidButtons,
+                                     lstick: (f32, f32),
+                                     rstick: (f32, f32)| {
             for (button, bound) in self.buttons.map() {
                 if suppress_select_button && bound == Button::Select {
                     continue;
@@ -1368,8 +1540,45 @@ impl Gamepads {
                     state.buttons.set(button, true);
                 }
             }
-            fold_stick_max(&mut best_l, &mut best_l_mag, lstick);
-            fold_stick_max(&mut best_r, &mut best_r_mag, rstick);
+            fold_stick_max(best_l, best_l_mag, lstick);
+            fold_stick_max(best_r, best_r_mag, rstick);
+        };
+        #[cfg(not(target_os = "android"))]
+        if let Some(sdl) = self.active_sdl_state() {
+            apply_btns_and_sticks(
+                &mut state,
+                &mut best_l,
+                &mut best_l_mag,
+                &mut best_r,
+                &mut best_r_mag,
+                sdl.buttons,
+                sdl.left_stick,
+                sdl.right_stick,
+            );
+            state.circle_x = best_l.0;
+            state.circle_y = best_l.1;
+            state.c_stick_x = best_r.0;
+            state.c_stick_y = best_r.1;
+            return state;
+        }
+        let hid = self.active_hid_gamepad();
+        let xinput_slots = self.active_xinput_slots(hid.as_ref());
+        let xinput_active = xinput_slots.iter().any(Option::is_some);
+        for (btns, lstick, rstick) in hid
+            .iter()
+            .map(|h| (h.buttons, h.left_stick, h.right_stick))
+            .chain(xinput_slots.iter().flatten().map(|s| (s.buttons, s.left_stick, s.right_stick)))
+        {
+            apply_btns_and_sticks(
+                &mut state,
+                &mut best_l,
+                &mut best_l_mag,
+                &mut best_r,
+                &mut best_r_mag,
+                btns,
+                lstick,
+                rstick,
+            );
         }
         if let Some(gilrs) = &self.gilrs {
             for (_, pad) in gilrs.gamepads() {
@@ -2168,5 +2377,21 @@ mod tests {
                 .mark,
             MOUSE_LOOK
         );
+    }
+
+    #[test]
+    fn matches_hid_shadow_covers_8bitdo_dinput() {
+        let eightbitdo = HidGamepadState {
+            vid: 0x2DC8,
+            pid: 0x6012,
+            companion_pid: None,
+            name: "8BitDo Ultimate 2 Wireless".to_owned(),
+            buttons: HidButtons::default(),
+            left_stick: (0.0, 0.0),
+            right_stick: (0.0, 0.0),
+        };
+        assert!(matches_hid_shadow(Some(0x2DC8), Some(0x6012), "8BitDo Ultimate 2", Some(&eightbitdo)));
+        assert!(matches_hid_shadow(None, None, "8BitDo Ultimate 2 Wireless Controller", Some(&eightbitdo)));
+        assert!(!matches_hid_shadow(Some(0x045E), Some(0x02EA), "Xbox Controller", Some(&eightbitdo)));
     }
 }

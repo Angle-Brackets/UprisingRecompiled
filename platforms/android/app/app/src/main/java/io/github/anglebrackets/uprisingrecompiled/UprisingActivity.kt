@@ -709,7 +709,9 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         }
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
-            surfaceReady = false
+            synchronized(drawLock) {
+                surfaceReady = false
+            }
             onTouchNormalized(false, 0f, 0f)
         }
 
@@ -763,11 +765,7 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
                 }
                 bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba, 0, expected))
                 val canvas = try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        holder.lockHardwareCanvas()
-                    } else {
-                        holder.lockCanvas()
-                    }
+                    holder.lockCanvas()
                 } catch (_: Throwable) {
                     null
                 } ?: return
@@ -786,8 +784,8 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         }
 
         override fun dismiss() {
-            surfaceReady = false
             synchronized(drawLock) {
+                surfaceReady = false
                 reusableBitmap?.recycle()
                 reusableBitmap = null
             }

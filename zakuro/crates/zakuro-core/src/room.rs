@@ -487,6 +487,20 @@ impl Link {
         let second_link = Link { outbox: carry(second.clone(), first.clone()), shared: second };
         (first_link, second_link)
     }
+
+    /// A virtual local-wireless link with no network room behind it, allowing solo UDS
+    /// host sessions (such as Kid Icarus: Uprising `Together -> Nearby` bot matches).
+    pub fn local_only() -> Link {
+        let shared = Arc::new(Shared {
+            mac: [0x02, 0x5A, 0x4B, 0x00, 0x00, 0x01],
+            room: "local".into(),
+            open: AtomicBool::new(true),
+            members: Mutex::new(Vec::new()),
+            inbox: Mutex::new(VecDeque::new()),
+        });
+        let (outbox, _rx) = channel::<ToRoom>();
+        Link { outbox, shared }
+    }
 }
 
 #[cfg(test)]
@@ -534,5 +548,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(server.members().len(), 1);
+    }
+
+    #[test]
+    fn local_only_link_reports_open_and_drops_outgoing_packets() {
+        let link = Link::local_only();
+        assert!(link.open());
+        link.send(BROADCAST, b"beacon".to_vec());
+        assert!(link.receive().is_empty());
     }
 }

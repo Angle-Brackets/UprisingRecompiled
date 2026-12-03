@@ -578,10 +578,14 @@ fn host(system: &mut System, mut network: Vec<u8>, passphrase: Vec<u8>) -> u32 {
     }
     network[0x0C..0x0F].copy_from_slice(&NINTENDO_OUI);
     network[0x0F] = 21;
+    let tick = system.cpu.cycles;
+    if network[0x18..0x1C] == [0; 4] {
+        let id = ((tick as u32) ^ 0x5A4B_0001).max(1);
+        network[0x18..0x1C].copy_from_slice(&id.to_be_bytes());
+    }
     network[0x1C] = 1;
     network[0x1D] = max;
     network[0x3F] = network[0x3F].min(APPLICATION_DATA as u8);
-    let tick = system.cpu.cycles;
     let uds = &mut system.services.uds;
     let me = Peer { node_id: HOST_NODE, mac, node: uds.node.clone() };
     uds.peers = vec![me];
@@ -1176,5 +1180,32 @@ mod tests {
         words.extend([0u32; 10]);
         words.extend([0x400, 0, 0]);
         assert_eq!(request(&mut system, &buffer, &words), zakuro_common::result::errors::UDS_WIRELESS_OFF.0);
+    }
+
+    #[test]
+    fn solo_local_only_hosts_with_non_zero_network_id_and_destroys_cleanly() {
+        let (mut host, host_buffer) = console(Link::local_only());
+        initialize(&mut host, &host_buffer, 'S');
+        let mut network = vec![0u8; NETWORK_SIZE];
+        network[0x10..0x14].copy_from_slice(&0xCAFEu32.to_be_bytes());
+        network[0x14] = 1;
+        // Leave network[0x18..0x1C] zeroed to exercise defensive ID assignment.
+        network[0x1D] = 4;
+        host.memory.write_bytes(0x0800_0000, &network);
+        host.memory.write_bytes(0x0800_0200, b"solo");
+        let passphrase = Descriptor::static_buffer(4, 0);
+        assert_eq!(
+            request(
+                &mut host,
+                &host_buffer,
+                &[0x001D_0044, 4, Descriptor::static_buffer(0x108, 1), 0x0800_0000, passphrase, 0x0800_0200]
+            ),
+            0
+        );
+        assert_eq!(host.services.uds.status.status, HOST);
+        assert_eq!(host.services.uds.status.node_id, HOST_NODE);
+        assert_ne!(host.services.uds.network_id(), 0);
+        assert_eq!(request(&mut host, &host_buffer, &[0x0008_0000]), 0);
+        assert_eq!(host.services.uds.status.status, NOT_CONNECTED);
     }
 }

@@ -437,12 +437,6 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                 )
             });
-            row(ui, "Reticle scale", "Scales targeting reticle size in battle (50%-150%).", |ui| {
-                ui.add(
-                    egui::Slider::new(&mut settings.reticle_scale, 0.5..=1.5)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                )
-            });
             row(
                 ui,
                 "Screen layout",
@@ -4319,6 +4313,21 @@ fn tab_hud(
         settings.hud.sync_preset_for(mode);
     }
 
+    ui.add_space(10.0);
+    plate(ui, "RETICLE");
+    egui::Grid::new("kiu_hud_reticle")
+        .num_columns(2)
+        .min_col_width(col_w)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            row(ui, "Reticle size", "Scales the targeting reticle size in battle (50%–150%).", |ui| {
+                ui.add(
+                    egui::Slider::new(&mut settings.reticle_scale, 0.5..=1.5)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                )
+            });
+        });
+
     ui.add_space(6.0);
     ui.label(
         RichText::new("Air Combat and Ground Combat HUDs switch automatically in-game. Drag any element's corners in the Designer to resize.")
@@ -4756,6 +4765,12 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
             .small()
             .color(MUTED_INK),
     );
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new("Tip: Firing requires Kid Icarus: Uprising's in-game Options → Controls to stay on the default layout (imported saves may change it).")
+            .small()
+            .color(MUTED_INK),
+    );
 }
 
 fn stick_scope(ui: &mut Ui, tag: &str, stick: (f32, f32), deadzone: f32) {
@@ -4882,6 +4897,14 @@ fn tab_controller(
         .min_col_width(col_w)
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
+            if !cfg!(target_os = "android") {
+                row(
+                    ui,
+                    "Use SDL Layer",
+                    "Opt-in SDL3 controller & gyro backend (fixes 8BitDo D-Input, PS5 labels/triggers, and third-party controllers). Unchecked uses the default legacy backend.",
+                    |ui| ui.checkbox(&mut settings.use_sdl_controller, ""),
+                );
+            }
             let auto_suffix = if settings.pad_labels == ButtonLabels::Auto {
                 match snap.detected_style {
                     ButtonLabels::Xbox => "Auto (Xbox / Deck)",
@@ -4973,8 +4996,13 @@ fn tab_controller(
                                         .range(1..=65535)
                                         .speed(1),
                                 );
+                                ui.checkbox(&mut settings.dsu_prefer, "Prefer DSU")
+                                    .on_hover_text("Use DSU UDP gyro even when a native HID or SDL controller gyro is also present (e.g. DS4Windows custom curve).");
                             });
-                        })
+                        });
+                        if let Some(active_gyro) = &snap.gyro_device {
+                            ui.label(RichText::new(format!("Active gyro: {active_gyro}")).small().color(MUTED_INK));
+                        }
                     })
                     .response
                 },
@@ -5104,6 +5132,12 @@ fn tab_controller(
         "Press Esc to cancel rebinding, or Backspace to unbind. Fixed sticks: Left = Move, Right = Aim, L3 (Click) = Center camera, R3 (Click) = Bottom screen, Home = Pause."
     };
     ui.label(RichText::new(pad_hint).small().color(MUTED_INK));
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new("Tip: Firing requires Kid Icarus: Uprising's in-game Options → Controls to stay on the default layout (imported saves may change it).")
+            .small()
+            .color(MUTED_INK),
+    );
 }
 
 fn format_mod_size(bytes: u64) -> String {
@@ -5966,6 +6000,12 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                             .hint_text("Player"),
                     )
                 },
+            );
+            row(
+                ui,
+                "Local wireless switch",
+                "Enables the virtual 3DS local wireless switch so solo Together → Nearby matches against bots work without joining a room.",
+                |ui| ui.checkbox(&mut settings.local_wireless, ""),
             );
             let (lang_desc, supported_langs, shown_lang) = match menus.kiu_program_id {
                 Some(pid) if pid == kiu_common::KIU_USA_PROGRAM_ID => (

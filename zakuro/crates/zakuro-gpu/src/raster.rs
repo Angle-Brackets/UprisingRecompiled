@@ -2144,6 +2144,9 @@ impl PortraitDraw {
 /// top screen. On by default unless ZAKURO_PORTRAITS=0.
 pub(crate) fn portraits_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if crate::dual_screen_active() {
+        return false;
+    }
     *ON.get_or_init(|| std::env::var("ZAKURO_PORTRAITS").map_or(true, |value| value != "0"))
 }
 
@@ -2166,6 +2169,9 @@ fn skip_bottom_in_play(
     title_ready: bool,
     vertex_count: u32,
 ) -> bool {
+    if crate::dual_screen_active() {
+        return false;
+    }
     if !on_bottom(registers) {
         return true;
     }
@@ -16910,5 +16916,14 @@ pub(crate) mod tests {
             assert!(((ix + itm_w) - expected_itm_right).abs() < 1e-2);
             assert!((iy - 100.0).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn dual_screen_active_disables_portrait_override_and_bottom_culling() {
+        crate::set_dual_screen_active(true);
+        assert!(!portraits_on());
+        let regs = [0u32; 0x300];
+        assert!(!skip_bottom_in_play(&regs, true, false, false, 64));
+        crate::set_dual_screen_active(false);
     }
 }

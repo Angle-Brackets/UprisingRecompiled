@@ -23,6 +23,8 @@ mod present;
 mod recompile;
 mod report;
 mod saves;
+#[cfg(not(target_os = "android"))]
+mod sdl_pad;
 mod settings;
 mod storage;
 mod touch_overlay;
@@ -613,6 +615,7 @@ struct Running {
     /// place of the keyboard's and the controllers', and the frames run.
     replay: Option<zakuro_core::replay::Replay>,
     frame: u64,
+    last_secondary_frame: u64,
     /// frames run since counting_since, for the frame rate.
     frames: u32,
     counting_since: Instant,
@@ -659,6 +662,7 @@ impl Running {
             recorder: None,
             replay: None,
             frame: 0,
+            last_secondary_frame: u64::MAX,
             frames: 0,
             counting_since: Instant::now(),
             fps: 0.0,
@@ -1932,11 +1936,13 @@ impl ApplicationHandler for App {
                 // the window exists so Windows Gaming Input attaches cleanly to the live HWND.
                 self.gamepads.ensure_initialized();
                 self.gamepads.start_gyro();
+                self.gamepads.set_use_sdl_controller(self.settings.use_sdl_controller);
                 self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
                 self.gamepads.set_dsu_config(gyro::DsuConfig {
                     enabled: self.settings.dsu_gyro,
                     host: self.settings.dsu_host.clone(),
                     port: self.settings.dsu_port,
+                    prefer: self.settings.dsu_prefer,
                 });
                 if self.settings.window_mode != WindowMode::Windowed {
                     // Window launched straight into fullscreen/borderless without a prior
@@ -3162,6 +3168,7 @@ impl App {
 
     fn stop_active_game(&mut self) {
         self.game = None;
+        zakuro_gpu::set_dual_screen_active(false);
         if let Some(window) = &self.window {
             window.set_window_icon(None);
         }
@@ -4462,12 +4469,15 @@ impl App {
         self.sprint.reset();
         self.gamepads.set_buttons(self.settings.pad.clone());
         self.gamepads.set_deadzone(self.settings.pad_deadzone);
+        self.gamepads.set_use_sdl_controller(self.settings.use_sdl_controller);
         self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
         self.gamepads.set_dsu_config(gyro::DsuConfig {
             enabled: self.settings.dsu_gyro,
             host: self.settings.dsu_host.clone(),
             port: self.settings.dsu_port,
+            prefer: self.settings.dsu_prefer,
         });
+        self.link_room();
         zakuro_gpu::set_reticle_scale(self.settings.reticle_scale);
         kiu_common::set_expand_land_pitch(self.settings.expand_land_pitch);
         self.apply_volume();
@@ -4570,7 +4580,11 @@ impl App {
         let sec_changed = sec_active != self.android_secondary_active;
         if sec_changed {
             self.android_secondary_active = sec_active;
+            if let Some(game) = &mut self.game {
+                game.last_secondary_frame = u64::MAX;
+            }
         }
+        zakuro_gpu::set_dual_screen_active(sec_active.is_some());
         let eff_width = self.effective_top_width();
         let eff_aspect = eff_width / 240.0;
         let cur_screens = sec_changed.then(|| self.screens());
@@ -5663,10 +5677,11 @@ impl App {
     fn emulate(&mut self) {
         // what game overrides say the game is doing picks the mouse aim mode,
         // see input::GAME_ON_FOOT; not while the window or a menu has it
+        let has_secondary = self.active_secondary_screen().is_some();
         let (said, is_kiu, kiu_pre) = match &mut self.game {
             Some(game) => {
                 let said = std::mem::take(&mut game.system.memory.host_mailbox[3]);
-                let kiu_pre = if game.is_kiu && self.layout == Screens::Auto {
+                let kiu_pre = if game.is_kiu && self.layout == Screens::Auto && !has_secondary {
                     let toggle = std::mem::take(&mut game.toggle_bottom_pressed);
                     let flags = game.system.gpu.flags();
                     let pre = game.kiu.pre_frame(&flags, &mut game.system.memory, said, toggle);
@@ -6128,7 +6143,11 @@ impl App {
     /// the game.
     fn link_room(&mut self) {
         let Some(game) = &mut self.game else { return };
-        game.system.room = self.room.as_ref().map(|room| room.link());
+        game.system.room = self.room.as_ref().map(|room| room.link()).or_else(|| {
+            self.settings
+                .local_wireless
+                .then(zakuro_core::room::Link::local_only)
+        });
         if let Some(room) = &self.room {
             room.playing(&game.name);
         }
@@ -6171,9 +6190,7 @@ impl App {
         self.dlp_guest = None;
         self.room = None;
         self.room_server = None;
-        if let Some(game) = &mut self.game {
-            game.system.room = None;
-        }
+        self.link_room();
     }
 
     /// Download Play as a guest: hears the offers in the room while no game
@@ -6646,12 +6663,17 @@ impl App {
                     last_replay_rendered = None;
                 }
                 if let Some(sec_screen) = active_sec {
-                    let rgba = game.system.read_screen(sec_screen);
-                    android_bridge::push_secondary_screen_frame(
-                        &rgba,
-                        sec_screen.width(),
-                        sec_screen.height(),
-                    );
+                    if game.frame != game.last_secondary_frame {
+                        game.last_secondary_frame = game.frame;
+                        let rgba = game.system.read_screen(sec_screen);
+                        android_bridge::push_secondary_screen_frame(
+                            &rgba,
+                            sec_screen.width(),
+                            sec_screen.height(),
+                        );
+                    }
+                } else {
+                    game.last_secondary_frame = u64::MAX;
                 }
                 (
                     shown(&mut game.system, Screen::Top),

@@ -2081,6 +2081,15 @@ pub struct Settings {
     /// Port of the Cemuhook DSU UDP server (default `26760`, DS4Windows default).
     #[serde(default = "default_dsu_port")]
     pub dsu_port: u16,
+    /// Prefer Cemuhook / DSU UDP gyro over native HID gyro when both are available (useful with DS4Windows).
+    #[serde(default)]
+    pub dsu_prefer: bool,
+    /// Opt-in desktop SDL3 controller + gyro backend ("Use SDL Layer" in Settings -> Controller).
+    #[serde(default)]
+    pub use_sdl_controller: bool,
+    /// Enable the virtual 3DS local wireless switch so solo `Together -> Nearby` / LAN rooms work.
+    #[serde(default = "default_true")]
+    pub local_wireless: bool,
     /// the enhancements turned on, by name, for each game by its title id.
     /// Customizable Kid Icarus: Uprising battle HUD & dialogue portrait layout.
     #[serde(default)]
@@ -2204,6 +2213,9 @@ impl Default for Settings {
             pad_invert_land_y: false,
             pad_gyro: true,
             pad_gyro_speed: 1.0,
+            dsu_prefer: false,
+            use_sdl_controller: false,
+            local_wireless: true,
             dsu_gyro: true,
             dsu_host: default_dsu_host(),
             dsu_port: default_dsu_port(),
@@ -2985,5 +2997,30 @@ touch_fire_while_aiming = true
         assert!(loaded.touch_separate_fire);
         assert!(!loaded.touch_show_sprint_pill);
         assert!(loaded.touch_show_free_cam_pill);
+    }
+
+    #[test]
+    fn v036_bugfix_settings_defaults_and_legacy_deserialization() {
+        let defaults = Settings::default();
+        assert!(!defaults.use_sdl_controller);
+        assert!(!defaults.dsu_prefer);
+        assert!(defaults.local_wireless);
+        assert!(defaults.dsu_gyro);
+
+        // Existing configs written before v0.3.6 deserialize with safe defaults.
+        let legacy = Settings::from_toml_str("pad_gyro = true\ndsu_port = 26760\n").unwrap();
+        assert!(!legacy.use_sdl_controller);
+        assert!(!legacy.dsu_prefer);
+        assert!(legacy.local_wireless);
+
+        let mut custom = Settings::default();
+        custom.use_sdl_controller = true;
+        custom.dsu_prefer = true;
+        custom.local_wireless = false;
+        let saved = toml::to_string_pretty(&custom).unwrap();
+        let loaded = Settings::from_toml_str(&saved).unwrap();
+        assert!(loaded.use_sdl_controller);
+        assert!(loaded.dsu_prefer);
+        assert!(!loaded.local_wireless);
     }
 }

@@ -81,6 +81,8 @@ static HUD_SCALE_BITS: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
 static RETICLE_SCALE_BITS: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static DUAL_SCREEN_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Sets the active top-screen display aspect ratio (e.g. `16/10`, `5/3`, `16/9`, `21/9`).
 /// 2D battle HUD & portraits horizontally scale by `CONSOLE_ASPECT / aspect` so they
@@ -123,6 +125,17 @@ pub fn set_reticle_scale(scale: f32) {
 pub fn reticle_scale() -> f32 {
     let v = f32::from_bits(RETICLE_SCALE_BITS.load(std::sync::atomic::Ordering::Relaxed));
     if v.is_finite() { v.clamp(0.5, 1.5) } else { 1.0 }
+}
+
+/// Sets whether a physical secondary display is rendering the second 3DS screen natively.
+/// When active, 16:9 single-screen portrait mirroring and bottom-screen play culling pause.
+pub fn set_dual_screen_active(active: bool) {
+    DUAL_SCREEN_ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns `true` when dual-screen native secondary output is active.
+pub fn dual_screen_active() -> bool {
+    DUAL_SCREEN_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Maximum internal 3D resolution scale factor supported (`16x` = 6400x3840).
