@@ -1745,7 +1745,8 @@ impl Menus {
         let Some((text, since)) = self.toast.clone() else {
             return;
         };
-        let is_update = text.starts_with("Update available");
+        let is_prerelease_update = text.starts_with("Test build available");
+        let is_update = is_prerelease_update || text.starts_with("Update available");
         let total_secs = if is_update { 4.5_f32 } else { 2.5_f32 };
         let elapsed = since.elapsed().as_secs_f32();
         if elapsed >= total_secs {
@@ -1786,6 +1787,7 @@ impl Menus {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             if is_update {
+                                let badge_label = if is_prerelease_update { "TEST BUILD" } else { "UPDATE" };
                                 egui::Frame::new()
                                     .fill(RED.gamma_multiply(alpha))
                                     .stroke(egui::Stroke::new(1.0, ORANGE.gamma_multiply(alpha)))
@@ -1794,7 +1796,7 @@ impl Menus {
                                     .show(ui, |ui| {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new("UPDATE")
+                                                RichText::new(badge_label)
                                                     .size(10.5)
                                                     .strong()
                                                     .color(Color32::WHITE.gamma_multiply(alpha)),
@@ -1802,10 +1804,16 @@ impl Menus {
                                             .wrap_mode(egui::TextWrapMode::Extend),
                                         );
                                     });
-                                let body = text
-                                    .strip_prefix("Update available: ")
-                                    .map(|ver| format!("New version {ver} available"))
-                                    .unwrap_or_else(|| text.clone());
+                                let trimmed = text
+                                    .split(" — ")
+                                    .next()
+                                    .unwrap_or(text.as_str())
+                                    .trim();
+                                let body = if let Some(ver) = trimmed.strip_prefix("Update available: ") {
+                                    format!("New version {ver} available")
+                                } else {
+                                    trimmed.to_owned()
+                                };
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(body)
