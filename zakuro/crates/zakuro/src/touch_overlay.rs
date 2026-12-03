@@ -27,9 +27,9 @@ const TAP_MAX_DURATION: Duration = Duration::from_millis(240);
 const TAP_PULSE_FRAMES: u8 = 3;
 const POWER_PULSE_GAP_FRAMES: u8 = 2;
 /// Generous thumb hit padding around the live Powers tablet / Air Special Orbs HUD rect (pt).
-const POWERS_HUD_SLOP_PT: f32 = 12.0;
+const POWERS_HUD_SLOP_PT: f32 = 14.0;
 /// Horizontal drag distance (pt) across the Ground Powers tablet per D-Pad scroll notch.
-const POWERS_SWIPE_STEP_PT: f32 = 26.0;
+const POWERS_SWIPE_STEP_PT: f32 = 16.0;
 /// Logical touch-point to KIU 320x240 bottom-screen delta conversion at default 0.3 aim speed.
 /// Calibrated so a natural thumb drag produces smooth, controlled reticle & camera motion instead
 /// of whipping across the entire screen on tiny movements.
@@ -233,8 +233,12 @@ impl OverlayGeometry {
             peek_w *= k;
         }
         let top_total_w = pause_w + menu_w + rec_w_top + peek_w + top_gap * 3.0;
-        let mut tx = (safe_x0 + (safe_w - top_total_w) * 0.5)
+        // Center on the true physical screen midpoint `w * 0.5` (clamped inside safe_rect so an
+        // asymmetric left/right camera punch-hole cutout never pulls the top bar off-center).
+        let mut tx = ((w - top_total_w) * 0.5)
             .clamp(safe_x0 + margin, (safe_x1 - margin - top_total_w).max(safe_x0 + margin));
+        let top_bar_x0 = tx;
+        let top_bar_x1 = (tx + top_total_w).min(safe_x1 - margin);
 
         pills.push(PillButton {
             kind: PillKind::Pause,
@@ -256,7 +260,7 @@ impl OverlayGeometry {
         tx += rec_w_top + top_gap;
         pills.push(PillButton {
             kind: PillKind::BottomPeek,
-            rect: [tx, top_y0, (tx + peek_w).min(safe_x1 - margin), top_y1],
+            rect: [tx, top_y0, top_bar_x1, top_y1],
             label: "Bottom",
         });
 
@@ -378,14 +382,21 @@ impl OverlayGeometry {
             }
         }
 
-        // Mirror horizontally around `safe_rect` center for left-handed layout so asymmetric
-        // cutouts on either edge are strictly respected.
+        // Mirror horizontally around `safe_rect` center for left-handed layout (and mirror the
+        // top-center utility bar around its own physical-center midpoint so it stays dead-center).
         let zone_split_x = if cfg.left_handed {
             let mirror_x = |x: f32| safe_x0 + safe_x1 - x;
+            let mirror_top_x = |x: f32| top_bar_x0 + top_bar_x1 - x;
             stick_cx = mirror_x(stick_cx);
             fire_cx = mirror_x(fire_cx);
             for pill in &mut pills {
-                if !matches!(pill.kind, PillKind::PowerLeft | PillKind::PowerUse | PillKind::PowerRight) {
+                if matches!(
+                    pill.kind,
+                    PillKind::Pause | PillKind::Menu | PillKind::Recenter | PillKind::BottomPeek
+                ) {
+                    let [x0, y0, x1, y1] = pill.rect;
+                    pill.rect = [mirror_top_x(x1), y0, mirror_top_x(x0), y1];
+                } else if !matches!(pill.kind, PillKind::PowerLeft | PillKind::PowerUse | PillKind::PowerRight) {
                     let [x0, y0, x1, y1] = pill.rect;
                     pill.rect = [mirror_x(x1), y0, mirror_x(x0), y1];
                 }
@@ -470,9 +481,17 @@ struct ActiveRightAim {
     dragging: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowersZone {
+    Left,
+    Center,
+    Right,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ActivePowersTouch {
     id: u64,
+    start_zone: PowersZone,
     last_step_x: f32,
     swiped: bool,
     is_air: bool,
@@ -526,7 +545,7 @@ pub struct TouchOverlay {
     left: Option<ActiveLeftStick>,
     right: Option<ActiveRightAim>,
     powers_touch: Option<ActivePowersTouch>,
-    powers_feedback_until: Option<Instant>,
+    powers_feedback: Option<(PowersZone, Instant)>,
     held_pills: Vec<(u64, PillKind)>,
     pending_aim_dx: f32,
     pending_aim_dy: f32,
@@ -599,7 +618,7 @@ impl TouchOverlay {
         self.left = None;
         self.right = None;
         self.powers_touch = None;
-        self.powers_feedback_until = None;
+        self.powers_feedback = None;
         self.held_pills.clear();
         self.pending_aim_dx = 0.0;
         self.pending_aim_dy = 0.0;
@@ -623,14 +642,28 @@ impl TouchOverlay {
     }
 
     #[inline]
-    fn hits_powers_hud(&self, pos: (f32, f32)) -> bool {
-        let Some([x0, y0, x1, y1]) = self.layout.powers_hud_rect else {
-            return false;
-        };
-        pos.0 >= x0 - POWERS_HUD_SLOP_PT
-            && pos.0 <= x1 + POWERS_HUD_SLOP_PT
-            && pos.1 >= y0 - POWERS_HUD_SLOP_PT
-            && pos.1 <= y1 + POWERS_HUD_SLOP_PT
+    fn powers_hud_zone(&self, pos: (f32, f32)) -> Option<PowersZone> {
+        let [x0, y0, x1, y1] = self.layout.powers_hud_rect?;
+        if pos.0 < x0 - POWERS_HUD_SLOP_PT
+            || pos.0 > x1 + POWERS_HUD_SLOP_PT
+            || pos.1 < y0 - POWERS_HUD_SLOP_PT
+            || pos.1 > y1 + POWERS_HUD_SLOP_PT
+        {
+            return None;
+        }
+        if self.game_mode == GAME_FLYING {
+            return Some(PowersZone::Center);
+        }
+        let w = (x1 - x0).max(1.0);
+        let left_split = x0 + w * 0.28;
+        let right_split = x0 + w * 0.72;
+        if pos.0 < left_split {
+            Some(PowersZone::Left)
+        } else if pos.0 > right_split {
+            Some(PowersZone::Right)
+        } else {
+            Some(PowersZone::Center)
+        }
     }
 
     /// Consumes a `winit` touch event converted to logical points (`physical / scale_factor`).
@@ -688,15 +721,18 @@ impl TouchOverlay {
 
                 // 2. Direct touch/swipe on the live Powers tablet (Ground) or Special Attack Orbs (Air)
                 // wherever the player positioned it in the HUD Layout Designer (disabled if hidden).
-                if self.powers_touch.is_none() && self.hits_powers_hud(pos) {
-                    self.powers_touch = Some(ActivePowersTouch {
-                        id,
-                        last_step_x: pos.0,
-                        swiped: false,
-                        is_air: self.game_mode == GAME_FLYING,
-                    });
-                    self.powers_feedback_until = Some(now + Duration::from_millis(220));
-                    return true;
+                if self.powers_touch.is_none() {
+                    if let Some(zone) = self.powers_hud_zone(pos) {
+                        self.powers_touch = Some(ActivePowersTouch {
+                            id,
+                            start_zone: zone,
+                            last_step_x: pos.0,
+                            swiped: false,
+                            is_air: self.game_mode == GAME_FLYING,
+                        });
+                        self.powers_feedback = Some((zone, now + Duration::from_millis(220)));
+                        return true;
+                    }
                 }
 
                 // 3. Stick zone (~45%, left in right-handed mode, right in left-handed mode):
@@ -752,15 +788,15 @@ impl TouchOverlay {
                             // (swipe left -> next power on the right; swipe right -> previous power on the left).
                             let mut dx = pos.0 - pt.last_step_x;
                             while dx.abs() >= POWERS_SWIPE_STEP_PT {
-                                let step_btn = if dx < 0.0 {
-                                    PadState::RIGHT
+                                let (step_btn, zone) = if dx < 0.0 {
+                                    (PadState::RIGHT, PowersZone::Right)
                                 } else {
-                                    PadState::LEFT
+                                    (PadState::LEFT, PowersZone::Left)
                                 };
                                 self.enqueue_power(step_btn);
                                 pt.last_step_x += POWERS_SWIPE_STEP_PT.copysign(dx);
                                 pt.swiped = true;
-                                self.powers_feedback_until = Some(now + Duration::from_millis(220));
+                                self.powers_feedback = Some((zone, now + Duration::from_millis(220)));
                                 dx = pos.0 - pt.last_step_x;
                             }
                         }
@@ -806,9 +842,19 @@ impl TouchOverlay {
             TouchPhase::Ended | TouchPhase::Cancelled => {
                 if let Some(pt) = self.powers_touch.take_if(|p| p.id == id) {
                     if matches!(phase, TouchPhase::Ended) && !pt.swiped {
-                        // Clean tap on Powers tablet (Ground) or Special Attack Orbs (Air) activates it!
-                        self.enqueue_power(PadState::DOWN);
-                        self.powers_feedback_until = Some(now + Duration::from_millis(200));
+                        // Ground Powers tablet: tap left ‹ -> scroll Left, tap center -> activate,
+                        // tap right › -> scroll Right. Air Special Orbs: tap anywhere -> Special Attack.
+                        let btn = if pt.is_air {
+                            PadState::DOWN
+                        } else {
+                            match pt.start_zone {
+                                PowersZone::Left => PadState::LEFT,
+                                PowersZone::Center => PadState::DOWN,
+                                PowersZone::Right => PadState::RIGHT,
+                            }
+                        };
+                        self.enqueue_power(btn);
+                        self.powers_feedback = Some((pt.start_zone, now + Duration::from_millis(200)));
                     }
                     return true;
                 }
@@ -1192,14 +1238,64 @@ impl TouchOverlay {
             }
         }
 
-        // 4. Subtle tactile feedback highlight around the live Powers tablet / Air Special Orbs
-        // ONLY while actively touching/swiping it (or briefly after a tap/swipe).
+        // 4. Subtle ‹ / › tap cues on the Ground Powers tablet + tactile zone glow on tap/swipe.
         if let Some([x0, y0, x1, y1]) = self.layout.powers_hud_rect {
-            let feedback_active = self.powers_touch.is_some()
-                || self.powers_feedback_until.is_some_and(|until| Instant::now() < until);
-            if feedback_active {
-                let hud_rect = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1)).expand(4.0);
-                let is_air = game_mode == GAME_FLYING;
+            let is_air = game_mode == GAME_FLYING;
+            let w = (x1 - x0).max(1.0);
+            let h = (y1 - y0).max(1.0);
+            let active_zone = self
+                .powers_touch
+                .map(|p| p.start_zone)
+                .or_else(|| self.powers_feedback.and_then(|(z, until)| (Instant::now() < until).then_some(z)));
+
+            if !is_air {
+                // Sleek translucent ‹ and › edge tap badges hugging the left & right slots of the
+                // Powers tablet so scrolling requires only a single effortless tap (or light swipe).
+                let badge_w = (w * 0.22).clamp(16.0, 26.0);
+                let badge_h = (h * 0.72).clamp(16.0, 28.0);
+                let cy = (y0 + y1) * 0.5;
+                let left_badge = egui::Rect::from_center_size(
+                    egui::pos2((x0 + badge_w * 0.35).max(geom.safe_rect[0] + badge_w * 0.5 + 2.0), cy),
+                    egui::vec2(badge_w, badge_h),
+                );
+                let right_badge = egui::Rect::from_center_size(
+                    egui::pos2((x1 - badge_w * 0.35).min(geom.safe_rect[2] - badge_w * 0.5 - 2.0), cy),
+                    egui::vec2(badge_w, badge_h),
+                );
+                let chev_font = egui::FontId::proportional((badge_h * 0.70).clamp(11.0, 17.0));
+                for (zone, badge, glyph) in [
+                    (PowersZone::Left, left_badge, "‹"),
+                    (PowersZone::Right, right_badge, "›"),
+                ] {
+                    let lit = active_zone == Some(zone);
+                    let (bg, border, fg) = if lit {
+                        (
+                            rgba_opacity(246, 204, 96, 155, opacity),
+                            rgba_opacity(255, 238, 170, 245, opacity),
+                            rgba_opacity(30, 22, 16, 255, opacity),
+                        )
+                    } else {
+                        (
+                            rgba_opacity(20, 18, 24, 92, opacity),
+                            rgba_opacity(242, 224, 176, 130, opacity),
+                            rgba_opacity(252, 244, 220, 220, opacity),
+                        )
+                    };
+                    painter.rect(badge, 6.0, bg, egui::Stroke::new(1.1, border), egui::StrokeKind::Inside);
+                    painter.text(badge.center(), egui::Align2::CENTER_CENTER, glyph, chev_font.clone(), fg);
+                }
+            }
+
+            if let Some(zone) = active_zone {
+                let highlight_rect = if is_air {
+                    egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1)).expand(4.0)
+                } else {
+                    match zone {
+                        PowersZone::Left => egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x0 + w * 0.30, y1)).expand(2.0),
+                        PowersZone::Center => egui::Rect::from_min_max(egui::pos2(x0 + w * 0.28, y0), egui::pos2(x0 + w * 0.72, y1)).expand(3.0),
+                        PowersZone::Right => egui::Rect::from_min_max(egui::pos2(x0 + w * 0.70, y0), egui::pos2(x1, y1)).expand(2.0),
+                    }
+                };
                 let (fill, stroke) = if is_air {
                     (
                         rgba_opacity(110, 200, 255, 58, opacity),
@@ -1207,11 +1303,11 @@ impl TouchOverlay {
                     )
                 } else {
                     (
-                        rgba_opacity(250, 212, 110, 56, opacity),
+                        rgba_opacity(250, 212, 110, 58, opacity),
                         rgba_opacity(255, 232, 150, 235, opacity),
                     )
                 };
-                painter.rect(hud_rect, 8.0, fill, egui::Stroke::new(2.0, stroke), egui::StrokeKind::Inside);
+                painter.rect(highlight_rect, 7.0, fill, egui::Stroke::new(2.0, stroke), egui::StrokeKind::Inside);
             }
         }
     }
@@ -1654,18 +1750,60 @@ mod tests {
         overlay.sync_state(true, size, GAME_ON_FOOT, cfg);
         let t0 = Instant::now();
 
-        // 1. Clean tap on the Powers tablet activates the selected Power (`PadState::DOWN`) without moving stick.
-        overlay.handle_pointer(50, TouchPhase::Started, (90.0, 105.0), t0);
-        overlay.handle_pointer(50, TouchPhase::Ended, (94.0, 106.0), t0 + Duration::from_millis(60));
+        // 1. Clean tap on center of Powers tablet activates the selected Power (`PadState::DOWN`) without moving stick.
+        overlay.handle_pointer(50, TouchPhase::Started, (98.0, 105.0), t0);
+        overlay.handle_pointer(50, TouchPhase::Ended, (100.0, 106.0), t0 + Duration::from_millis(60));
         let mut tap_in = InputState::default();
         overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut tap_in);
-        assert!(tap_in.buttons.contains(PadState::DOWN), "tap on Powers tablet activates Power");
+        assert!(tap_in.buttons.contains(PadState::DOWN), "center tap on Powers tablet activates Power");
         assert_eq!((tap_in.circle_x, tap_in.circle_y), (0.0, 0.0), "Powers tap must not steer left stick");
 
         // Drain pulse + gap.
         for _ in 0..(TAP_PULSE_FRAMES + POWER_PULSE_GAP_FRAMES + 1) {
             overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut InputState::default());
         }
+
+        // 1b. Tap left ‹ edge scrolls Left (`PadState::LEFT`), tap right › edge scrolls Right (`PadState::RIGHT`).
+        overlay.handle_pointer(55, TouchPhase::Started, (30.0, 105.0), t0);
+        overlay.handle_pointer(55, TouchPhase::Ended, (30.0, 105.0), t0 + Duration::from_millis(50));
+        let mut left_in = InputState::default();
+        overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut left_in);
+        assert!(left_in.buttons.contains(PadState::LEFT), "left-edge tap scrolls Powers Left");
+        for _ in 0..(TAP_PULSE_FRAMES + POWER_PULSE_GAP_FRAMES + 1) {
+            overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut InputState::default());
+        }
+        overlay.handle_pointer(56, TouchPhase::Started, (165.0, 105.0), t0);
+        overlay.handle_pointer(56, TouchPhase::Ended, (165.0, 105.0), t0 + Duration::from_millis(50));
+        let mut right_in = InputState::default();
+        overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut right_in);
+        assert!(right_in.buttons.contains(PadState::RIGHT), "right-edge tap scrolls Powers Right");
+        for _ in 0..(TAP_PULSE_FRAMES + POWER_PULSE_GAP_FRAMES + 1) {
+            overlay.apply_frame(GAME_ON_FOOT, &TouchAimSettings::default(), &mut InputState::default());
+        }
+
+        // 1c. Asymmetric left cutout still keeps the top utility bar centered on physical screen center.
+        let notch_geom = OverlayGeometry::compute(
+            (1200.0, 540.0),
+            GAME_ON_FOOT,
+            &TouchLayoutConfig {
+                safe_insets: [64.0, 0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+        );
+        let top_min_x = notch_geom
+            .pills
+            .iter()
+            .filter(|p| matches!(p.kind, PillKind::Pause | PillKind::Menu | PillKind::Recenter | PillKind::BottomPeek))
+            .map(|p| p.rect[0])
+            .fold(f32::INFINITY, f32::min);
+        let top_max_x = notch_geom
+            .pills
+            .iter()
+            .filter(|p| matches!(p.kind, PillKind::Pause | PillKind::Menu | PillKind::Recenter | PillKind::BottomPeek))
+            .map(|p| p.rect[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let bar_mid = (top_min_x + top_max_x) * 0.5;
+        assert!((bar_mid - 600.0).abs() < 1.5, "top bar should be physically centered at 600.0, got {bar_mid}");
 
         // 2. Horizontal swipe left across Powers tablet queues two `PadState::RIGHT` scroll notches
         // and does NOT activate `PadState::DOWN` on release.

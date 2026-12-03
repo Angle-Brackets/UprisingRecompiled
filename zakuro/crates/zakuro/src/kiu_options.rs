@@ -4418,7 +4418,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                         .color(MUTED_INK),
                 );
                 ui.label(
-                    RichText::new("Tap Powers tablet (or Air Special Orbs) directly to activate · Swipe Powers left/right to scroll")
+                    RichText::new("Tap Powers center (or Air Special Orbs) to use · Tap ‹ / › edges or swipe to scroll Powers")
                         .small()
                         .color(MUTED_INK),
                 );
