@@ -549,20 +549,17 @@ pub enum SprintMode {
     Classic,
     /// Disables stick-flick dash; hold the dedicated Sprint / Dodge button to dash & sprint.
     HoldButton,
-    /// Disables stick-flick dash; tap the dedicated Sprint / Dodge button to toggle sprint & dodge
-    /// (automatically turns off when you stop moving).
+    /// Disables stick-flick dash; press the dedicated Sprint / Dodge button to toggle default
+    /// movement between Walking and Sprinting (stays toggled until pressed again).
+    #[serde(alias = "persistent_toggle")]
     ToggleButton,
-    /// Disables stick-flick dash; tap the dedicated Sprint / Dodge button to persistently switch
-    /// between Always Sprint and Always Walk (stays latched even when you stop moving).
-    PersistentToggle,
 }
 
 impl SprintMode {
-    pub const ALL: [SprintMode; 4] = [
+    pub const ALL: [SprintMode; 3] = [
         SprintMode::Classic,
         SprintMode::HoldButton,
         SprintMode::ToggleButton,
-        SprintMode::PersistentToggle,
     ];
 
     pub fn name(self) -> &'static str {
@@ -570,7 +567,6 @@ impl SprintMode {
             SprintMode::Classic => "Classic (Stick Flick)",
             SprintMode::HoldButton => "Dedicated Button (Hold)",
             SprintMode::ToggleButton => "Dedicated Button (Toggle)",
-            SprintMode::PersistentToggle => "Walk / Sprint Toggle (Persistent)",
         }
     }
 
@@ -2037,7 +2033,7 @@ pub struct Settings {
     pub keys: Keys,
     pub pad: PadButtons,
     /// Keyboard & Mouse / Touch on-foot sprint / dodge mode: Classic, dedicated Hold button, or Toggle button.
-    /// Defaults to `PersistentToggle` on Android (one-tap Sprint/Walk toggle on touch controls) and `Classic` on desktop.
+    /// Defaults to `ToggleButton` on Android (one-tap Sprint/Walk toggle on touch controls) and `Classic` on desktop.
     #[serde(default = "default_sprint_mode", deserialize_with = "or_default_sprint_mode")]
     pub sprint_mode: SprintMode,
     /// Controller on-foot sprint / dodge mode (independent of Keyboard & Mouse): Classic, Hold, or Toggle.
@@ -2251,7 +2247,7 @@ fn default_touch_opacity() -> f32 {
 
 fn default_sprint_mode() -> SprintMode {
     if cfg!(target_os = "android") {
-        SprintMode::PersistentToggle
+        SprintMode::ToggleButton
     } else {
         SprintMode::Classic
     }
@@ -2596,13 +2592,16 @@ mod tests {
         assert_eq!(unknown.sprint_mode, SprintMode::Classic);
         assert_eq!(unknown.pad_sprint_mode, SprintMode::Classic);
 
+        // Legacy `persistent_toggle` values deserialize seamlessly into `ToggleButton`.
+        let alias = Settings::from_toml_str("sprint_mode = \"persistent_toggle\"\n").unwrap();
+        assert_eq!(alias.sprint_mode, SprintMode::ToggleButton);
+
         // Keyboard & Controller sprint modes roundtrip independently through TOML.
         for mode in SprintMode::ALL {
             let other = match mode {
                 SprintMode::Classic => SprintMode::ToggleButton,
-                SprintMode::HoldButton => SprintMode::PersistentToggle,
+                SprintMode::HoldButton => SprintMode::Classic,
                 SprintMode::ToggleButton => SprintMode::HoldButton,
-                SprintMode::PersistentToggle => SprintMode::Classic,
             };
             let mut s = Settings { sprint_mode: mode, pad_sprint_mode: other, ..Settings::default() };
             s.keys.sprint = KeyBind::Key(KeyCode::KeyV);

@@ -8,10 +8,6 @@ use crate::settings::{CameraPanMode, KeyBind, Keys, MouseBind, SprintMode};
 /// Frames (at 60 Hz) a dedicated Sprint / Dodge button press stays buffered waiting
 /// for KIU's 30 Hz input tick (or for the player to start moving right after pressing).
 const SPRINT_TRIGGER_BUFFER_FRAMES: u8 = 6;
-/// Consecutive non-moving frames (at 60 Hz, ~133 ms) before Toggle Sprint turns itself
-/// off automatically — short enough to stop cleanly, long enough that WASD direction
-/// swaps (`W -> D`) don't drop toggle sprint.
-const SPRINT_TOGGLE_STOP_FRAMES: u8 = 8;
 
 /// Drives the dedicated on-foot Sprint / Dodge mailbox word (`host_mailbox[4]`) for
 /// both keyboard and controller inputs.
@@ -22,8 +18,6 @@ const SPRINT_TOGGLE_STOP_FRAMES: u8 = 8;
 pub struct SprintController {
     prev_held: bool,
     toggled: bool,
-    toggle_saw_move: bool,
-    idle_frames: u8,
     was_moving: bool,
     trigger_ttl: u8,
     trigger_sent: bool,
@@ -42,7 +36,7 @@ impl SprintController {
     /// bitmask into `mailbox_word` (`host_mailbox[kiu_common::MAILBOX_SPRINT_WORD]`).
     ///
     /// Returns `Some(latched_sprint)` on the exact press edge when
-    /// [`SprintMode::PersistentToggle`] flips between Always Sprint (`true`) and Always Walk (`false`).
+    /// [`SprintMode::ToggleButton`] flips between Always Sprint (`true`) and Walk (`false`).
     pub fn step(
         &mut self,
         mode: SprintMode,
@@ -52,11 +46,9 @@ impl SprintController {
         mailbox_word: &mut u32,
     ) -> Option<bool> {
         if !on_foot || !mode.is_dedicated() {
-            if mode != SprintMode::PersistentToggle {
+            if mode != SprintMode::ToggleButton {
                 self.toggled = false;
             }
-            self.toggle_saw_move = false;
-            self.idle_frames = 0;
             self.was_moving = false;
             self.trigger_ttl = 0;
             self.trigger_sent = false;
@@ -75,14 +67,12 @@ impl SprintController {
 
         let pressed_edge = button_held && !self.prev_held;
         let started_moving = moving && !self.was_moving;
-        let mut persistent_flip = None;
+        let mut toggle_flip = None;
 
         let active = match mode {
             SprintMode::Classic => false,
             SprintMode::HoldButton => {
                 self.toggled = false;
-                self.toggle_saw_move = false;
-                self.idle_frames = 0;
                 if pressed_edge || (button_held && started_moving) {
                     self.trigger_ttl = SPRINT_TRIGGER_BUFFER_FRAMES;
                 }
@@ -91,40 +81,7 @@ impl SprintController {
             SprintMode::ToggleButton => {
                 if pressed_edge {
                     self.toggled = !self.toggled;
-                    if self.toggled {
-                        self.toggle_saw_move = moving;
-                        self.idle_frames = 0;
-                        self.trigger_ttl = SPRINT_TRIGGER_BUFFER_FRAMES;
-                    } else {
-                        self.toggle_saw_move = false;
-                        self.idle_frames = 0;
-                        self.trigger_ttl = 0;
-                    }
-                } else if self.toggled {
-                    if moving {
-                        if !self.was_moving {
-                            self.trigger_ttl = SPRINT_TRIGGER_BUFFER_FRAMES;
-                        }
-                        self.toggle_saw_move = true;
-                        self.idle_frames = 0;
-                    } else if self.toggle_saw_move {
-                        self.idle_frames = self.idle_frames.saturating_add(1);
-                        if self.idle_frames >= SPRINT_TOGGLE_STOP_FRAMES {
-                            self.toggled = false;
-                            self.toggle_saw_move = false;
-                            self.idle_frames = 0;
-                            self.trigger_ttl = 0;
-                        }
-                    }
-                }
-                self.toggled
-            }
-            SprintMode::PersistentToggle => {
-                self.idle_frames = 0;
-                self.toggle_saw_move = false;
-                if pressed_edge {
-                    self.toggled = !self.toggled;
-                    persistent_flip = Some(self.toggled);
+                    toggle_flip = Some(self.toggled);
                     if self.toggled && moving {
                         self.trigger_ttl = SPRINT_TRIGGER_BUFFER_FRAMES;
                     } else if !self.toggled {
@@ -152,7 +109,7 @@ impl SprintController {
             self.trigger_sent = false;
         }
         *mailbox_word = flags;
-        persistent_flip
+        toggle_flip
     }
 }
 
@@ -1274,11 +1231,14 @@ mod tests {
         sc.step(SprintMode::Classic, true, false, true, &mut word);
         assert_eq!(word, 0);
 
-        // Even in Hold / Toggle modes, Menus / Air Battles / Vehicles write 0 and reset toggle.
+        // In Hold mode, Menus / Air Battles / Vehicles write 0; in Toggle mode, mailbox clears while preserving toggle.
         sc.step(SprintMode::ToggleButton, true, true, true, &mut word);
         assert!(sc.is_toggled());
         assert_ne!(word, 0);
         sc.step(SprintMode::ToggleButton, false, false, true, &mut word);
+        assert_eq!(word, 0);
+        assert!(sc.is_toggled());
+        sc.step(SprintMode::Classic, false, false, true, &mut word);
         assert_eq!(word, 0);
         assert!(!sc.is_toggled());
     }
@@ -1316,50 +1276,7 @@ mod tests {
     }
 
     #[test]
-    fn sprint_controller_toggle_mode_toggles_and_auto_cancels_on_stop() {
-        use kiu_common::{
-            SPRINT_FLAG_ACTIVE, SPRINT_FLAG_CONSUMED, SPRINT_FLAG_SUPPRESS_FLICK, SPRINT_FLAG_TRIGGER_DASH,
-        };
-        let mut sc = SprintController::default();
-        let mut word = 0u32;
-
-        // Tap Sprint while moving -> toggles ON and fires dash trigger.
-        sc.step(SprintMode::ToggleButton, true, true, true, &mut word);
-        assert!(sc.is_toggled());
-        assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK | SPRINT_FLAG_ACTIVE | SPRINT_FLAG_TRIGGER_DASH);
-
-        // Release button after guest marks CONSUMED -> stays sprinting without re-triggering.
-        word |= SPRINT_FLAG_CONSUMED;
-        sc.step(SprintMode::ToggleButton, true, false, true, &mut word);
-        assert!(sc.is_toggled());
-        assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK | SPRINT_FLAG_ACTIVE);
-
-        // Brief 2-frame direction swap gap does NOT cancel toggle sprint.
-        for _ in 0..2 {
-            sc.step(SprintMode::ToggleButton, true, false, false, &mut word);
-            assert!(sc.is_toggled());
-        }
-        sc.step(SprintMode::ToggleButton, true, false, true, &mut word);
-        assert!(sc.is_toggled());
-
-        // Stopping movement for SPRINT_TOGGLE_STOP_FRAMES cancels toggle sprint automatically.
-        for _ in 0..SPRINT_TOGGLE_STOP_FRAMES {
-            sc.step(SprintMode::ToggleButton, true, false, false, &mut word);
-        }
-        assert!(!sc.is_toggled());
-        assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK);
-
-        // Tapping again turns ON, tapping a second time turns OFF immediately.
-        sc.step(SprintMode::ToggleButton, true, true, true, &mut word);
-        assert!(sc.is_toggled());
-        sc.step(SprintMode::ToggleButton, true, false, true, &mut word);
-        sc.step(SprintMode::ToggleButton, true, true, true, &mut word);
-        assert!(!sc.is_toggled());
-        assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK);
-    }
-
-    #[test]
-    fn sprint_controller_persistent_toggle_stays_latched_across_stops_and_pauses() {
+    fn sprint_controller_toggle_mode_stays_latched_across_stops_and_pauses() {
         use kiu_common::{
             SPRINT_FLAG_ACTIVE, SPRINT_FLAG_CONSUMED, SPRINT_FLAG_SUPPRESS_FLICK,
             SPRINT_FLAG_TRIGGER_DASH,
@@ -1367,46 +1284,46 @@ mod tests {
         let mut sc = SprintController::default();
         let mut word = 0u32;
 
-        // Starts in Always Walk: moving suppresses stick-flick dashes without activating sprint.
-        assert_eq!(sc.step(SprintMode::PersistentToggle, true, false, true, &mut word), None);
+        // Starts in Walk: moving suppresses stick-flick dashes without activating sprint.
+        assert_eq!(sc.step(SprintMode::ToggleButton, true, false, true, &mut word), None);
         assert!(!sc.is_toggled());
         assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK);
 
-        // First press while standing still latches Always Sprint without emitting a dash yet.
-        assert_eq!(sc.step(SprintMode::PersistentToggle, true, true, false, &mut word), Some(true));
+        // First press while standing still toggles Always Sprint without emitting a dash yet.
+        assert_eq!(sc.step(SprintMode::ToggleButton, true, true, false, &mut word), Some(true));
         assert!(sc.is_toggled());
         assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK | SPRINT_FLAG_ACTIVE);
-        sc.step(SprintMode::PersistentToggle, true, false, false, &mut word);
+        sc.step(SprintMode::ToggleButton, true, false, false, &mut word);
 
         // Starting to move immediately fires the dash trigger into sprint.
-        sc.step(SprintMode::PersistentToggle, true, false, true, &mut word);
+        sc.step(SprintMode::ToggleButton, true, false, true, &mut word);
         assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK | SPRINT_FLAG_ACTIVE | SPRINT_FLAG_TRIGGER_DASH);
         word |= SPRINT_FLAG_CONSUMED;
-        sc.step(SprintMode::PersistentToggle, true, false, true, &mut word);
+        sc.step(SprintMode::ToggleButton, true, false, true, &mut word);
         assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK | SPRINT_FLAG_ACTIVE);
 
-        // Stopping for 60 frames (~1 second) does NOT cancel PersistentToggle.
+        // Stopping for 60 frames (~1 second) does NOT cancel ToggleButton.
         for _ in 0..60 {
-            sc.step(SprintMode::PersistentToggle, true, false, false, &mut word);
+            sc.step(SprintMode::ToggleButton, true, false, false, &mut word);
             assert!(sc.is_toggled());
             assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK | SPRINT_FLAG_ACTIVE);
         }
 
-        // Resuming movement automatically re-triggers dash into sprint!
-        sc.step(SprintMode::PersistentToggle, true, false, true, &mut word);
+        // Resuming movement automatically re-triggers dash into sprint.
+        sc.step(SprintMode::ToggleButton, true, false, true, &mut word);
         assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK | SPRINT_FLAG_ACTIVE | SPRINT_FLAG_TRIGGER_DASH);
 
         // Brief pause / off-foot clears mailbox word while preserving the latched Always Sprint state.
-        sc.step(SprintMode::PersistentToggle, false, false, false, &mut word);
+        sc.step(SprintMode::ToggleButton, false, false, false, &mut word);
         assert_eq!(word, 0);
         assert!(sc.is_toggled());
 
         // Returning on foot & moving immediately sprints again.
-        sc.step(SprintMode::PersistentToggle, true, false, true, &mut word);
+        sc.step(SprintMode::ToggleButton, true, false, true, &mut word);
         assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK | SPRINT_FLAG_ACTIVE | SPRINT_FLAG_TRIGGER_DASH);
 
-        // Second press switches back to Always Walk immediately.
-        assert_eq!(sc.step(SprintMode::PersistentToggle, true, true, true, &mut word), Some(false));
+        // Second press switches back to Walk immediately.
+        assert_eq!(sc.step(SprintMode::ToggleButton, true, true, true, &mut word), Some(false));
         assert!(!sc.is_toggled());
         assert_eq!(word, SPRINT_FLAG_SUPPRESS_FLICK);
     }

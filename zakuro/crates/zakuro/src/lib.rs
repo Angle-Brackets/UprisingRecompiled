@@ -5908,8 +5908,8 @@ impl App {
                 &mut self.last_move_source,
             );
             let touch_sprint_input = match active_sprint_mode {
-                settings::SprintMode::ToggleButton | settings::SprintMode::PersistentToggle => {
-                    // In Toggle modes, only the dedicated Sprint touch pill flips Sprint <-> Walk
+                settings::SprintMode::ToggleButton => {
+                    // In Toggle mode, only the dedicated Sprint touch pill flips Sprint <-> Walk
                     // so pushing the virtual stick forward never spam-toggles Sprint.
                     touch_out.sprint_pill_held
                 }

@@ -503,7 +503,7 @@ pub struct TouchFrameOutput {
     pub menu_pressed: bool,
     pub bottom_peek_pressed: bool,
     /// True when the dedicated `Sprint` touch pill is held or tapped this frame.
-    /// Used for Toggle / PersistentToggle / Hold sprint without radial stick pushes spam-toggling.
+    /// Used for Toggle / Hold sprint without radial stick pushes spam-toggling.
     pub sprint_pill_held: bool,
     /// True when the virtual left stick is pushed past the 92% outer sprint ring (used in Hold mode).
     pub stick_radial_sprint: bool,
@@ -1612,7 +1612,7 @@ mod tests {
 
         let mut sc = SprintController::default();
         let mut word = 0u32;
-        let flip = sc.step(SprintMode::PersistentToggle, true, out.sprint_pill_held, true, &mut word);
+        let flip = sc.step(SprintMode::ToggleButton, true, out.sprint_pill_held, true, &mut word);
         assert_eq!(flip, Some(true));
         assert_ne!(word & kiu_common::SPRINT_FLAG_ACTIVE, 0);
 

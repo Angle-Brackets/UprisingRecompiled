@@ -4514,7 +4514,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                 row(
                     ui,
                     "Dedicated Sprint / Dodge pill",
-                    "Shows a dedicated on-foot Sprint / Dodge pill that integrates with your Sprint mode (Classic, Hold, Toggle, or Persistent Toggle).",
+                    "Shows a dedicated on-foot Sprint / Dodge pill that integrates with your Sprint mode (Classic, Hold, or Toggle).",
                     |ui| ui.checkbox(&mut settings.touch_show_sprint_pill, ""),
                 );
                 row(
@@ -4612,9 +4612,9 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                 ui,
                 "Sprint / Dodge mode",
                 if cfg!(target_os = "android") {
-                    "Controls how on-foot sprinting and the Touch Sprint pill behave (independent of Controller). Classic uses stick flick. Hold, Toggle, or Persistent Toggle map sprinting directly to the Sprint pill."
+                    "Controls how on-foot sprinting and the Touch Sprint pill behave (independent of Controller). Classic uses stick flick. Hold sprints while holding the Sprint pill; Toggle switches default movement between Walking and Sprinting."
                 } else {
-                    "Keyboard & Mouse sprint mode (independent of Controller). Classic uses WASD snap. Dedicated Button (Hold / Toggle) maps dashing & sprinting to the Sprint / Dodge binding. Walk / Sprint Toggle (Persistent) stays latched between Always Sprint and Always Walk even when you stop moving."
+                    "Keyboard & Mouse sprint mode (independent of Controller). Classic uses WASD snap. Dedicated Button (Hold) sprints while holding the Sprint key; Dedicated Button (Toggle) toggles default movement between Walking and Sprinting."
                 },
                 |ui| {
                     egui::ComboBox::from_id_salt("kiu_kb_sprint_mode_combo")
@@ -5043,7 +5043,7 @@ fn tab_controller(
             row(
                 ui,
                 "Sprint / Dodge mode",
-                "Controller sprint mode (independent of Keyboard & Mouse). Classic dashes on Left Stick flick. Dedicated Button (Hold / Toggle) uses the Sprint / Dodge button below. Walk / Sprint Toggle (Persistent) stays latched between Always Sprint and Always Walk even when you stop moving.",
+                "Controller sprint mode (independent of Keyboard & Mouse). Classic dashes on Left Stick flick. Dedicated Button (Hold) sprints while holding the Sprint button; Dedicated Button (Toggle) toggles default movement between Walking and Sprinting.",
                 |ui| {
                     egui::ComboBox::from_id_salt("kiu_pad_sprint_mode_combo")
                         .width(cw)
