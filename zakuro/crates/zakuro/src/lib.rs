@@ -1135,11 +1135,11 @@ enum MoveSource {
     Gamepad,
 }
 
-/// Display cutout / rounded-corner safe-area insets `[left, top, right, bottom]` in logical points.
-/// Wire to `android_bridge::safe_insets()` (divided by `scale_factor` if physical px) once available.
+/// Display cutout / rounded-corner safe-area insets `[left, top, right, bottom]` in logical points
+/// (already converted from pixels via display density in `UprisingActivity.kt`).
 #[inline]
 fn touch_safe_insets(_scale_factor: f32) -> [f32; 4] {
-    [0.0; 4]
+    android_bridge::safe_insets()
 }
 
 /// Resolves the active on-foot Sprint / Dodge mode and whether its dedicated sprint
