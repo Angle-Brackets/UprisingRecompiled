@@ -270,6 +270,7 @@ pub(crate) fn load_vulkan_entry() -> Result<ash::Entry, String> {
                 ("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1"),
                 ("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0"),
                 ("MVK_CONFIG_RESUME_LOST_DEVICE", "1"),
+                ("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1"),
             ] {
                 if std::env::var_os(key).is_none() {
                     // SAFETY: called once on the main thread before Vulkan/MoltenVK initialization.

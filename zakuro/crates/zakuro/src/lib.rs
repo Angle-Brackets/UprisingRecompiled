@@ -149,6 +149,141 @@ impl Drop for HighResTimerGuard {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_QOS_USER_INTERACTIVE: u32 = 0x21;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_QOS_USER_INITIATED: u32 = 0x19;
+
+/// Maps Zakuro worker roles onto macOS Darwin QoS classes so emulation, GPU, and
+/// shader JIT threads stay on Performance cores while background PSO warmup yields gently.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_qos_for_role(role: &str) -> u32 {
+    match role {
+        "gpu" | "shader" | "shade" => MACOS_QOS_USER_INTERACTIVE,
+        _ => MACOS_QOS_USER_INITIATED,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_set_current_thread_qos(qos: u32) {
+    extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: `pthread_set_qos_class_self_np` only adjusts the calling thread's scheduling class.
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(qos, 0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_thread_role(role: &str, _index: usize) {
+    macos_set_current_thread_qos(macos_qos_for_role(role));
+}
+
+#[cfg(target_os = "macos")]
+mod macos_objc {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "Foundation", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "objc")]
+    extern "C" {
+        pub fn objc_getClass(name: *const c_char) -> *mut c_void;
+        pub fn sel_registerName(name: *const c_char) -> *mut c_void;
+        pub fn objc_msgSend();
+        pub fn objc_autoreleasePoolPush() -> *mut c_void;
+        pub fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+}
+
+/// RAII guard promoting macOS threads to `QOS_CLASS_USER_INTERACTIVE` (P-cores) and holding an
+/// `NSProcessInfo` `NSActivityUserInitiated | NSActivityLatencyCritical` assertion against App Nap.
+#[cfg(target_os = "macos")]
+struct MacOsPerfGuard {
+    process_info: *mut std::ffi::c_void,
+    activity: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "macos")]
+impl MacOsPerfGuard {
+    fn acquire() -> Self {
+        use std::ffi::{c_char, c_void};
+
+        type MsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+        type MsgSend1Ptr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
+        type MsgSendU64Ptr = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, *mut c_void) -> *mut c_void;
+
+        macos_set_current_thread_qos(MACOS_QOS_USER_INTERACTIVE);
+        let _ = zakuro_gpu::THREAD_ROLE.set(macos_thread_role);
+
+        // SAFETY: All Objective-C runtime lookups and non-variadic `objc_msgSend` casts follow
+        // Apple's Foundation ABI inside an explicit autorelease pool.
+        unsafe {
+            let pool = macos_objc::objc_autoreleasePoolPush();
+            let mut process_info = std::ptr::null_mut();
+            let mut activity = std::ptr::null_mut();
+
+            let ns_process_info_cls = macos_objc::objc_getClass(c"NSProcessInfo".as_ptr());
+            let ns_string_cls = macos_objc::objc_getClass(c"NSString".as_ptr());
+            if !ns_process_info_cls.is_null() && !ns_string_cls.is_null() {
+                let msg_send = macos_objc::objc_msgSend as *const c_void;
+                let send0: MsgSend0 = std::mem::transmute(msg_send);
+                let send_cstr: MsgSend1Ptr = std::mem::transmute(msg_send);
+                let send_begin: MsgSendU64Ptr = std::mem::transmute(msg_send);
+
+                let sel_process_info = macos_objc::sel_registerName(c"processInfo".as_ptr());
+                let sel_str = macos_objc::sel_registerName(c"stringWithUTF8String:".as_ptr());
+                let sel_begin = macos_objc::sel_registerName(c"beginActivityWithOptions:reason:".as_ptr());
+                let sel_retain = macos_objc::sel_registerName(c"retain".as_ptr());
+
+                process_info = send0(ns_process_info_cls, sel_process_info);
+                let reason = send_cstr(
+                    ns_string_cls,
+                    sel_str,
+                    c"Kid Icarus: Uprising Recompiled emulation".as_ptr(),
+                );
+                if !process_info.is_null() && !reason.is_null() {
+                    // NSActivityUserInitiated (0x00FFFFFF) | NSActivityLatencyCritical (0xFF00000000)
+                    const ACTIVITY_OPTIONS: u64 = 0x0000_00FF_00FF_FFFF;
+                    let tok = send_begin(process_info, sel_begin, ACTIVITY_OPTIONS, reason);
+                    if !tok.is_null() {
+                        activity = send0(tok, sel_retain);
+                    }
+                }
+            }
+            macos_objc::objc_autoreleasePoolPop(pool);
+            Self { process_info, activity }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacOsPerfGuard {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+
+        type MsgSendVoid = unsafe extern "C" fn(*mut c_void, *mut c_void);
+        type MsgSendVoidPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+
+        if self.process_info.is_null() || self.activity.is_null() {
+            return;
+        }
+        // SAFETY: Matches the retained activity token returned by `beginActivityWithOptions:reason:`.
+        unsafe {
+            let pool = macos_objc::objc_autoreleasePoolPush();
+            let msg_send = macos_objc::objc_msgSend as *const c_void;
+            let send_end: MsgSendVoidPtr = std::mem::transmute(msg_send);
+            let send_release: MsgSendVoid = std::mem::transmute(msg_send);
+            let sel_end = macos_objc::sel_registerName(c"endActivity:".as_ptr());
+            let sel_release = macos_objc::sel_registerName(c"release".as_ptr());
+            send_end(self.process_info, sel_end, self.activity);
+            send_release(self.activity, sel_release);
+            macos_objc::objc_autoreleasePoolPop(pool);
+        }
+    }
+}
+
 fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'static [u8]>) {
     report::init();
 
@@ -171,6 +306,8 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
 
     #[cfg(windows)]
     let _high_res_timer = HighResTimerGuard::acquire();
+    #[cfg(target_os = "macos")]
+    let _macos_perf = MacOsPerfGuard::acquire();
     let mut app = init_app(linked, kiu_mode, window_icon, options);
 
     if let Some(frames) = app.options.headless {
@@ -1471,11 +1608,11 @@ fn apply_hardware_kiu_defaults(
             // via WDDM, and pushing them to 5x-6x + 16x AF makes them fillrate-bound.
             let lower = profile.name.to_ascii_lowercase();
             let is_apple_silicon = lower.contains("apple m");
-            let base_apple_m1_m2 = (lower.contains("apple m1") || lower.contains("apple m2"))
+            let base_apple_silicon = is_apple_silicon
                 && !lower.contains("pro")
                 && !lower.contains("max")
                 && !lower.contains("ultra");
-            let high_end_igpu = (is_apple_silicon && !base_apple_m1_m2)
+            let high_end_igpu = (is_apple_silicon && !base_apple_silicon)
                 || lower.contains("780m")
                 || lower.contains("880m")
                 || lower.contains("890m")
@@ -1483,7 +1620,7 @@ fn apply_hardware_kiu_defaults(
                 || lower.contains("8060s")
                 || lower.contains("intel(r) arc")
                 || lower.contains("intel arc");
-            let mid_igpu = base_apple_m1_m2
+            let mid_igpu = base_apple_silicon
                 || lower.contains("680m")
                 || lower.contains("760m")
                 || lower.contains("740m")
@@ -7098,7 +7235,7 @@ mod tests {
         );
         assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (6, 3, 16, true));
 
-        // Base Apple M1/M2 (7-10 GPU cores over MoltenVK) -> 4x (960p), 8x AF, 60fps interp.
+        // Base Apple M1-M4 (7-10 GPU cores / fanless laptops over MoltenVK) -> 4x (960p), 8x AF, 60fps interp.
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
@@ -7107,6 +7244,38 @@ mod tests {
             Some(800),
         );
         assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
+
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M3".into(), compat: compat.clone() },
+            Some(1964),
+            Some(982),
+        );
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
+
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M4".into(), compat: compat.clone() },
+            Some(1964),
+            Some(982),
+        );
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
+
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 24576, max_anisotropy: 16, name: "Apple M4 Pro".into(), compat: compat.clone() },
+            Some(1964),
+            Some(982),
+        );
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (6, 16, true));
+
+        assert_eq!(macos_qos_for_role("gpu"), MACOS_QOS_USER_INTERACTIVE);
+        assert_eq!(macos_qos_for_role("shader"), MACOS_QOS_USER_INTERACTIVE);
+        assert_eq!(macos_qos_for_role("shade"), MACOS_QOS_USER_INTERACTIVE);
+        assert_eq!(macos_qos_for_role("compiler"), MACOS_QOS_USER_INITIATED);
 
         // High-RAM Windows laptop with older generic Radeon Vega iGPU exposing >=8 GiB WDDM memory
         // must stay at 3x (720p) + 8x AF instead of getting pushed to 5x-6x + 16x AF.

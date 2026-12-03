@@ -1851,6 +1851,8 @@ impl Compiler {
         let (sent, made) = mpsc::channel();
         let count = if cfg!(target_os = "horizon") {
             2
+        } else if cfg!(target_os = "macos") {
+            thread::available_parallelism().map_or(2, |cores| cores.get().saturating_sub(2).clamp(2, 6))
         } else {
             thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(2).clamp(1, 3))
         };
