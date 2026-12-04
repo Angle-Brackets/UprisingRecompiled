@@ -1508,6 +1508,33 @@ pub struct Resources {
     hud_cfg_gen: u64,
 }
 
+/// Snapshot of the exact mirrored overlays composited by the primary eye's
+/// `flush_portraits`, so Stereo 3D's second eye can render the identical
+/// combined HUD, portraits, dialogue, and title logo into its own color buffer
+/// without re-advancing fade, visibility, or title state machines.
+#[derive(Default)]
+struct MirroredEyeSnapshot {
+    /// Color buffer register address (`REG_COLOR_BUFFER_ADDRESS`) of the eye
+    /// that already received this frame's `flush_portraits` draws.
+    primary_addr: Option<u32>,
+    title: Vec<PortraitDraw>,
+    title_alpha: f32,
+    portraits: Vec<(PortraitDraw, f32)>,
+    hud: Vec<PortraitDraw>,
+    power_label: Vec<PortraitDraw>,
+    dialogue: Vec<PortraitDraw>,
+}
+
+impl MirroredEyeSnapshot {
+    fn is_empty(&self) -> bool {
+        self.title.is_empty()
+            && self.portraits.is_empty()
+            && self.hud.is_empty()
+            && self.power_label.is_empty()
+            && self.dialogue.is_empty()
+    }
+}
+
 /// what mirror_portrait needs to put the bottom screen's portraits on the
 /// top screen.
 #[derive(Default)]
@@ -1517,6 +1544,9 @@ pub(crate) struct Portraits {
     /// the top screen's color buffer registers, address, format and size,
     /// from the last draw into the buffer that transfer read.
     pub(crate) top: Option<[u32; 3]>,
+    /// recently seen `240x400` top-screen color buffer descriptors `[addr, fmt, dims]`
+    /// (left and right eye double buffers), used to resolve exact Stereo 3D eye targets.
+    top_buffers: Vec<[u32; 3]>,
     /// the right corner's portrait and the left one's.
     sides: [Side; 2],
     /// the battle display's draws the bottom screen made this frame that lie
@@ -1777,6 +1807,11 @@ pub(crate) struct Portraits {
     /// whether this frame's portraits already went into the top screen,
     /// under the subtitles; else they go in before it goes out.
     pub(crate) flushed: bool,
+    /// whether this frame's mirrored portraits/HUD already went into Stereo 3D's
+    /// right-eye buffer under its subtitles; else they replay before right-eye transfer.
+    pub(crate) right_flushed: bool,
+    /// mirrored overlays flushed to the primary eye this frame, for Stereo 3D right-eye replay.
+    last_eye_snapshot: MirroredEyeSnapshot,
     /// while the portraits or a shadow are being drawn, which are not the
     /// game's draws to look at.
     adding: bool,
@@ -1787,6 +1822,37 @@ pub(crate) struct Portraits {
 }
 
 impl Portraits {
+    fn record_top_buffer(&mut self, desc: [u32; 3]) {
+        if let Some(pos) = self.top_buffers.iter().position(|d| d[0] == desc[0]) {
+            self.top_buffers.remove(pos);
+        } else if self.top_buffers.len() >= 6 {
+            self.top_buffers.remove(0);
+        }
+        self.top_buffers.push(desc);
+    }
+
+    /// Resolves the `[REG_COLOR_BUFFER_ADDRESS, REG_COLOR_BUFFER_FORMAT, REG_FRAMEBUFFER_DIMENSIONS]`
+    /// descriptor for a top-screen `display_transfer` reading from `input_paddr` (left or right eye).
+    pub(crate) fn top_target_for_source(&self, input_paddr: u32) -> Option<[u32; 3]> {
+        for &desc in self.top_buffers.iter().rev() {
+            let start = desc[0] << 3;
+            let dimensions = desc[2];
+            let (width, height) = (dimensions & 0x7FF, ((dimensions >> 12) & 0x3FF) + 1);
+            let format = ColorFormat::from_color_buffer((desc[1] >> 16) & 7);
+            let end = start.saturating_add(width.saturating_mul(height).saturating_mul(format.bytes_per_pixel() as u32));
+            if (start..end).contains(&input_paddr) {
+                return Some(desc);
+            }
+        }
+        let mut fallback = self.top?;
+        if (0x1800_0000..0x1860_0000).contains(&input_paddr) {
+            fallback[0] = (input_paddr & !0x7_FFFF) >> 3;
+        } else {
+            fallback[0] = input_paddr >> 3;
+        }
+        Some(fallback)
+    }
+
     fn text_lines_for(&self, tex_addr: u32) -> Vec<TextLine> {
         if self.text_line_addrs.len() != self.text_lines.len() || tex_addr == 0 {
             return self.text_lines.clone();
@@ -5466,11 +5532,13 @@ fn note_top_buffer(registers: &[u32], resources: &mut Resources) {
         (start..start + width * height * format.bytes_per_pixel() as u32).contains(&source)
     });
     if in_vram_top || matches_source {
-        resources.portraits.top = Some([
+        let desc = [
             registers[REG_COLOR_BUFFER_ADDRESS],
             registers[REG_COLOR_BUFFER_FORMAT],
             dimensions,
-        ]);
+        ];
+        resources.portraits.top = Some(desc);
+        resources.portraits.record_top_buffer(desc);
     }
 }
 
@@ -7603,6 +7671,10 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         }
     }
     let mut drew_title = false;
+    let mut eye_snapshot = MirroredEyeSnapshot {
+        primary_addr: resources.portraits.top.map(|[address, ..]| address),
+        ..Default::default()
+    };
     // Pit flies in across the top screen for the first ~248 title-screen guest
     // frames (~8.3s) and disappears in a starburst at the top-right as the
     // Triumphal trumpets sound. Only composite onto frames that actually rendered
@@ -7643,6 +7715,8 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
                     draw_title_faded(memory, resources, draw, alpha, 0.0, false);
                     drew_title = true;
                 }
+                eye_snapshot.title = title;
+                eye_snapshot.title_alpha = alpha;
             }
         }
     }
@@ -7666,6 +7740,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         for draws in &mut resources.portraits.preview_captures {
             draws.clear();
         }
+        resources.portraits.last_eye_snapshot = eye_snapshot;
         return drew_title;
     }
     let mut sides = std::mem::take(&mut resources.portraits.sides);
@@ -7700,6 +7775,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         for faded in [&side.leaving, &side.shown].into_iter().flatten() {
             for draw in &faded.draws {
                 draw_faded(memory, resources, draw, faded.alpha);
+                eye_snapshot.portraits.push((draw.clone(), faded.alpha));
                 drew = true;
             }
         }
@@ -7732,6 +7808,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
             draw.registers[REG_FRAMEBUFFER_DIMENSIONS] = dimensions;
         }
         rasterize(&draw.registers, memory, resources, Vertices::Shaded(&draw.vertices));
+        eye_snapshot.hud.push(draw);
         drew = true;
     }
     let power_label = if bottom_seen || !resources.portraits.power_label.is_empty() {
@@ -7790,6 +7867,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
             }
             draw_power_label_outline(&draw.registers, memory, resources, &draw.vertices);
             rasterize(&draw.registers, memory, resources, Vertices::Shaded(&draw.vertices));
+            eye_snapshot.power_label.push(draw);
             drew = true;
         }
     }
@@ -7801,10 +7879,77 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         }
         draw_subtitle_shadow(&draw.registers, memory, resources, Vertices::Shaded(&draw.vertices));
         rasterize(&draw.registers, memory, resources, Vertices::Shaded(&draw.vertices));
+        eye_snapshot.dialogue.push(draw);
         drew = true;
     }
     resources.portraits.adding = false;
+    resources.portraits.last_eye_snapshot = eye_snapshot;
     flush_bottom_hud_preview_captures(memory, resources);
+    drew
+}
+
+/// Replays the primary eye's latest flushed mirrored overlays (title logo,
+/// dialogue portraits, battle HUD islands, bottom power label, and mirrored
+/// dialogue text) into Stereo 3D's second-eye color buffer `target` without
+/// re-advancing any fade, visibility, or title state machines.
+pub(crate) fn replay_portraits_to_eye<M: GpuMemory>(
+    memory: &mut M,
+    resources: &mut Resources,
+    target: [u32; 3],
+) -> bool {
+    if resources.portraits.last_eye_snapshot.primary_addr == Some(target[0])
+        || resources.portraits.last_eye_snapshot.is_empty()
+    {
+        return false;
+    }
+    let snap = std::mem::take(&mut resources.portraits.last_eye_snapshot);
+    let prev_top = resources.portraits.top.replace(target);
+    let mut drew = false;
+    if snap.title_alpha > 0.004 {
+        for draw in &snap.title {
+            draw_title_faded(memory, resources, draw, snap.title_alpha, 0.0, false);
+            drew = true;
+        }
+    }
+    for (draw, alpha) in &snap.portraits {
+        draw_faded(memory, resources, draw, *alpha);
+        drew = true;
+    }
+    resources.portraits.adding = true;
+    let [address, format, dimensions] = target;
+    let mut regs_buf = [0u32; 0x300];
+    for draw in &snap.hud {
+        let len = draw.registers.len().min(regs_buf.len());
+        regs_buf[..len].copy_from_slice(&draw.registers[..len]);
+        regs_buf[REG_COLOR_BUFFER_ADDRESS] = address;
+        regs_buf[REG_COLOR_BUFFER_FORMAT] = format;
+        regs_buf[REG_FRAMEBUFFER_DIMENSIONS] = dimensions;
+        rasterize(&regs_buf[..len], memory, resources, Vertices::Shaded(&draw.vertices));
+        drew = true;
+    }
+    for draw in &snap.power_label {
+        let len = draw.registers.len().min(regs_buf.len());
+        regs_buf[..len].copy_from_slice(&draw.registers[..len]);
+        regs_buf[REG_COLOR_BUFFER_ADDRESS] = address;
+        regs_buf[REG_COLOR_BUFFER_FORMAT] = format;
+        regs_buf[REG_FRAMEBUFFER_DIMENSIONS] = dimensions;
+        draw_power_label_outline(&regs_buf[..len], memory, resources, &draw.vertices);
+        rasterize(&regs_buf[..len], memory, resources, Vertices::Shaded(&draw.vertices));
+        drew = true;
+    }
+    for draw in &snap.dialogue {
+        let len = draw.registers.len().min(regs_buf.len());
+        regs_buf[..len].copy_from_slice(&draw.registers[..len]);
+        regs_buf[REG_COLOR_BUFFER_ADDRESS] = address;
+        regs_buf[REG_COLOR_BUFFER_FORMAT] = format;
+        regs_buf[REG_FRAMEBUFFER_DIMENSIONS] = dimensions;
+        draw_subtitle_shadow(&regs_buf[..len], memory, resources, Vertices::Shaded(&draw.vertices));
+        rasterize(&regs_buf[..len], memory, resources, Vertices::Shaded(&draw.vertices));
+        drew = true;
+    }
+    resources.portraits.adding = false;
+    resources.portraits.top = prev_top;
+    resources.portraits.last_eye_snapshot = snap;
     drew
 }
 
@@ -10417,11 +10562,22 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     resources.portraits.tutorial_dialogue_hold = 0;
                     resources.portraits.adding = true;
                     // the portraits go under the subtitles, in the buffer that
-                    // goes out, once a frame
+                    // goes out, once a frame per eye in Stereo 3D
+                    let cur_target = [
+                        registers[REG_COLOR_BUFFER_ADDRESS],
+                        registers[REG_COLOR_BUFFER_FORMAT],
+                        registers[REG_FRAMEBUFFER_DIMENSIONS],
+                    ];
                     let top = resources.portraits.top.map(|[address, ..]| address);
-                    if top == Some(registers[REG_COLOR_BUFFER_ADDRESS]) && !resources.portraits.flushed {
+                    if top == Some(cur_target[0]) && !resources.portraits.flushed {
                         resources.portraits.flushed = true;
                         flush_portraits(memory, resources);
+                    } else if resources.portraits.flushed
+                        && !resources.portraits.right_flushed
+                        && resources.portraits.last_eye_snapshot.primary_addr.is_some_and(|a| a != cur_target[0])
+                    {
+                        resources.portraits.right_flushed = true;
+                        replay_portraits_to_eye(memory, resources, cur_target);
                     }
                     let tex_addr = loc_register(registers, TEXTURE_UNIT_BASES[0] + 4);
                     let buf_lines = resources.portraits.text_lines_for(tex_addr);
@@ -17199,5 +17355,72 @@ pub(crate) mod tests {
             TopHudFilter::KeepAll
         ));
         crate::set_reticle_scale(1.0);
+    }
+
+    #[test]
+    fn stereo_3d_replays_mirrored_hud_to_right_eye_without_double_stepping_state() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        set_hud_config(HudConfig::default());
+        crate::set_hud_scale(1.0);
+        crate::set_top_aspect(400.0 / 240.0);
+
+        // Two distinct 240x400 RGBA8 eye buffers inside `ConsoleMemory`'s flat 4 MiB range.
+        const LEFT_PADDR: u32 = 0x0010_0000;
+        const RIGHT_PADDR: u32 = 0x0020_0000;
+        let dims = 240u32 | ((400u32 - 1) << 12);
+        let fmt = 0u32; // RGBA8
+        let left_desc = [LEFT_PADDR >> 3, fmt, dims];
+        let right_desc = [RIGHT_PADDR >> 3, fmt, dims];
+
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+        resources.portraits.in_play = true;
+        resources.portraits.in_battle = true;
+        resources.portraits.top = Some(left_desc);
+        resources.portraits.record_top_buffer(left_desc);
+        resources.portraits.record_top_buffer(right_desc);
+
+        // Non-512KiB-aligned right-eye lookup also resolves cleanly via `top_buffers`.
+        let unaligned_right = [0x180C_0000 >> 3, fmt, dims];
+        resources.portraits.record_top_buffer(unaligned_right);
+        assert_eq!(resources.portraits.top_target_for_source(0x180C_0100), Some(unaligned_right));
+        assert_eq!(resources.portraits.top_target_for_source(RIGHT_PADDR), Some(right_desc));
+
+        // Mirror a battle HUD counters quad from the bottom screen (240x320).
+        let mut bot_regs = target_registers();
+        sized(&mut bot_regs, 240, 320);
+        let counters_q = rect(
+            240.0 - COUNTERS_ISLAND.from[3],
+            320.0 - COUNTERS_ISLAND.from[2],
+            240.0 - COUNTERS_ISLAND.from[1],
+            320.0 - COUNTERS_ISLAND.from[0],
+            (240.0, 320.0),
+        );
+        resources.portraits.bottom_seen = true;
+        mirror_hud(&bot_regs, &mut resources, Vertices::Shaded(&counters_q));
+        assert!(!resources.portraits.hud.is_empty(), "counters quad should queue for mirroring");
+
+        // Flush primary (left) eye and verify pixels landed in LEFT_PADDR but not yet RIGHT_PADDR.
+        assert!(flush_portraits(&mut memory, &mut resources));
+        let quiet_after_left = resources.portraits.top_subtitle_quiet;
+        let left_bytes = memory.slice(LEFT_PADDR, 240 * 400 * 4).unwrap().to_vec();
+        let right_before = memory.slice(RIGHT_PADDR, 240 * 400 * 4).unwrap().to_vec();
+        assert!(left_bytes.iter().any(|&b| b != 0), "left eye must contain mirrored HUD pixels");
+        assert!(right_before.iter().all(|&b| b == 0), "right eye starts empty before replay");
+
+        // Replaying onto the primary eye is a no-op.
+        assert!(!replay_portraits_to_eye(&mut memory, &mut resources, left_desc));
+
+        // Replaying onto the right eye composites identical pixels without advancing state.
+        assert!(replay_portraits_to_eye(&mut memory, &mut resources, right_desc));
+        assert_eq!(
+            resources.portraits.top_subtitle_quiet, quiet_after_left,
+            "right-eye replay must not advance top_subtitle_quiet"
+        );
+        let right_after = memory.slice(RIGHT_PADDR, 240 * 400 * 4).unwrap().to_vec();
+        assert_eq!(
+            left_bytes, right_after,
+            "Stereo 3D right eye must receive the exact same mirrored HUD pixels as the left eye"
+        );
     }
 }

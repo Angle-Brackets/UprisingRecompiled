@@ -577,15 +577,22 @@ impl Gpu {
         let top = left_eye || (!right_eye && linear_screen_out && out_size == (240, 400));
         if raster::portraits_on() && top {
             self.resources.portraits.top_source = Some(input_paddr);
-            if (0x1800_0000..0x1860_0000).contains(&input_paddr) {
-                if let Some(top_buf) = self.resources.portraits.top.as_mut() {
-                    top_buf[0] = (input_paddr & !0x7_FFFF) >> 3;
-                }
+            if let Some(target) = self.resources.portraits.top_target_for_source(input_paddr) {
+                self.resources.portraits.top = Some(target);
             }
             if !std::mem::take(&mut self.resources.portraits.flushed) {
                 raster::flush_portraits(memory, &mut self.resources);
             }
             raster::flush_top_hud_preview_captures(memory, &mut self.resources);
+        } else if raster::portraits_on() && right_eye {
+            // Stereo 3D right-eye transfer: replay the exact combined HUD, portraits,
+            // dialogue, and title overlays composited onto the left eye without
+            // re-advancing fade or visibility state machines (#53).
+            if !std::mem::take(&mut self.resources.portraits.right_flushed) {
+                if let Some(right_target) = self.resources.portraits.top_target_for_source(input_paddr) {
+                    raster::replay_portraits_to_eye(memory, &mut self.resources, right_target);
+                }
+            }
         }
         let bottom = [self.framebuffers[1].address_a_left, self.framebuffers[1].address_b_left].contains(&output_paddr)
             || (linear_screen_out && out_size == (240, 320));
