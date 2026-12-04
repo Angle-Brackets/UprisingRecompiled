@@ -101,6 +101,18 @@ pub const SPRINT_FLAG_ACTIVE: u32 = 1 << 2;
 /// into the current 30 Hz KIU tick so all 60 Hz HID samples within that same
 /// tick receive the dash trigger while the host clears it before the next tick.
 pub const SPRINT_FLAG_CONSUMED: u32 = 1 << 3;
+/// Suppress KIU's native Air Battle 120-degree stick-reversal barrel roll
+/// detector (`fn_air_barrel_roll`: `0x004E3774` USA / `0x004E3844` EUR) so
+/// normal flying strafes never trigger accidental barrel rolls.
+pub const SPRINT_FLAG_AIR_SUPPRESS_ROLL: u32 = 1 << 4;
+/// One-shot Air Battle barrel roll trigger requested by the Sprint / Dodge
+/// binding while `air_manual_barrel_roll` is enabled. Rolls Pit in the
+/// direction currently held on the Circle Pad / WASD.
+pub const SPRINT_FLAG_AIR_TRIGGER_ROLL: u32 = 1 << 5;
+/// Set by `override_004e3774` once `SPRINT_FLAG_AIR_TRIGGER_ROLL` has been
+/// written into `[roll_state + 0x18]` so the host stops re-sending the trigger
+/// immediately and a single button press never double-rolls.
+pub const SPRINT_FLAG_AIR_ROLL_CONSUMED: u32 = 1 << 6;
 
 /// Host mailbox sixth and seventh words (`HOST_MAILBOX_VADDR + 20` / `+ 24`)
 /// holding direct on-foot free-camera pan deltas `(dx, dy)` in bottom-screen pixels.

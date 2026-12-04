@@ -119,18 +119,27 @@ impl SprintController {
         toggle_flip
     }
 
-    /// Drives the Air Battle manual barrel roll state through the same `host_mailbox[4]`
-    /// flick-override word when `enabled` is true (Air Battle with `air_manual_barrel_roll`).
+    /// Drives the Air Battle manual barrel roll state through dedicated bits
+    /// (`SPRINT_FLAG_AIR_*`) of `host_mailbox[4]` when `enabled` is true
+    /// (Air Battle with `air_manual_barrel_roll`).
     ///
-    /// Suppresses accidental Circle Pad stick-flick barrel rolls while flying and triggers
-    /// a single native KIU barrel roll in the direction currently held on each rising edge
-    /// of the Sprint / Dodge binding, preserving the on-foot `toggled` sprint latch untouched.
+    /// Suppresses accidental stick-reversal barrel rolls inside KIU's flight
+    /// roll handler (`0x004E3774` USA / `0x004E3844` EUR) and triggers a single
+    /// native KIU barrel roll in the direction currently held on each rising
+    /// edge of the Sprint / Dodge binding, preserving the on-foot `toggled`
+    /// sprint latch untouched.
     pub fn step_air_barrel_roll(
         &mut self,
         enabled: bool,
         button_held: bool,
         mailbox_word: &mut u32,
     ) {
+        /// 4 host 60 Hz frames (~67 ms) guarantees the rising edge spans at least
+        /// two 30 Hz KIU flight logic ticks even under slight frame-pacing jitter,
+        /// while `SPRINT_FLAG_AIR_ROLL_CONSUMED` cancels any remaining frames as
+        /// soon as KIU accepts the barrel roll.
+        const AIR_ROLL_TRIGGER_BUFFER_FRAMES: u8 = 4;
+
         if !enabled {
             self.was_moving = false;
             self.air_mode = false;
@@ -146,22 +155,22 @@ impl SprintController {
             self.trigger_sent = false;
         }
 
-        if self.trigger_sent && (*mailbox_word & kiu_common::SPRINT_FLAG_CONSUMED) != 0 {
+        if self.trigger_sent && (*mailbox_word & kiu_common::SPRINT_FLAG_AIR_ROLL_CONSUMED) != 0 {
             self.trigger_ttl = 0;
             self.trigger_sent = false;
         }
 
         let pressed_edge = button_held && !self.prev_held;
         if pressed_edge {
-            self.trigger_ttl = SPRINT_TRIGGER_BUFFER_FRAMES;
+            self.trigger_ttl = AIR_ROLL_TRIGGER_BUFFER_FRAMES;
         }
 
         self.prev_held = button_held;
         self.was_moving = false;
 
-        let mut flags = kiu_common::SPRINT_FLAG_SUPPRESS_FLICK;
+        let mut flags = kiu_common::SPRINT_FLAG_AIR_SUPPRESS_ROLL;
         if self.trigger_ttl > 0 {
-            flags |= kiu_common::SPRINT_FLAG_TRIGGER_DASH;
+            flags |= kiu_common::SPRINT_FLAG_AIR_TRIGGER_ROLL;
             self.trigger_ttl -= 1;
             self.trigger_sent = true;
         } else {
@@ -1674,25 +1683,32 @@ mod tests {
         sc.step(SprintMode::ToggleButton, true, false, true, &mut word);
 
         // Enter Air Battle with manual barrel roll enabled and button released:
-        // stick flicks are suppressed, no trigger is emitted yet, and Land toggle stays latched.
+        // stick-reversal rolls are suppressed via dedicated Air bits, no trigger
+        // is emitted yet, and Land toggle stays latched.
         sc.step_air_barrel_roll(true, false, &mut word);
-        assert_eq!(word, kiu_common::SPRINT_FLAG_SUPPRESS_FLICK);
+        assert_eq!(word, kiu_common::SPRINT_FLAG_AIR_SUPPRESS_ROLL);
         assert!(sc.is_toggled());
 
-        // Pressing Sprint / Dodge emits TRIGGER_DASH alongside SUPPRESS_FLICK.
+        // Pressing Sprint / Dodge emits AIR_TRIGGER_ROLL alongside AIR_SUPPRESS_ROLL.
         sc.step_air_barrel_roll(true, true, &mut word);
-        assert_eq!(word, kiu_common::SPRINT_FLAG_SUPPRESS_FLICK | kiu_common::SPRINT_FLAG_TRIGGER_DASH);
+        assert_eq!(
+            word,
+            kiu_common::SPRINT_FLAG_AIR_SUPPRESS_ROLL | kiu_common::SPRINT_FLAG_AIR_TRIGGER_ROLL
+        );
 
-        // Once the guest AOT override marks CONSUMED, holding the button does NOT double-roll.
-        word |= kiu_common::SPRINT_FLAG_CONSUMED;
+        // Once the guest AOT override marks AIR_ROLL_CONSUMED, holding the button does NOT double-roll.
+        word |= kiu_common::SPRINT_FLAG_AIR_ROLL_CONSUMED;
         sc.step_air_barrel_roll(true, true, &mut word);
-        assert_eq!(word, kiu_common::SPRINT_FLAG_SUPPRESS_FLICK);
+        assert_eq!(word, kiu_common::SPRINT_FLAG_AIR_SUPPRESS_ROLL);
 
         // Releasing and pressing again triggers a fresh barrel roll cleanly.
         sc.step_air_barrel_roll(true, false, &mut word);
-        assert_eq!(word, kiu_common::SPRINT_FLAG_SUPPRESS_FLICK);
+        assert_eq!(word, kiu_common::SPRINT_FLAG_AIR_SUPPRESS_ROLL);
         sc.step_air_barrel_roll(true, true, &mut word);
-        assert_eq!(word, kiu_common::SPRINT_FLAG_SUPPRESS_FLICK | kiu_common::SPRINT_FLAG_TRIGGER_DASH);
+        assert_eq!(
+            word,
+            kiu_common::SPRINT_FLAG_AIR_SUPPRESS_ROLL | kiu_common::SPRINT_FLAG_AIR_TRIGGER_ROLL
+        );
 
         // Turning manual barrel roll off clears the mailbox word cleanly.
         sc.step_air_barrel_roll(false, false, &mut word);
