@@ -7,6 +7,8 @@
 <p align="center">
   <a href="https://recomplauncher.com/game/uprisingrecompiled"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="28"></picture></a>
   &nbsp;
+  <a href="https://quiverlauncher.com/apps/kid-icarus-uprising-kid-icarus-uprising-recompiled"><img alt="Get it on Quiver" src="https://img.shields.io/badge/Get_it_on-Quiver-38BDF8?style=for-the-badge&labelColor=04121B" height="28"></a>
+  &nbsp;
   <a href="https://playported.com/ports/2603-kid-icarus-uprising/"><img alt="Listed on PlayPorted" src="https://playported.com/badge.svg" height="28"></a>
   &nbsp;
   <a href="https://discord.gg/tuH9AXZ5bU"><img alt="Discord — Updates & Releases" src="https://img.shields.io/badge/Discord-Updates%20%26%20Releases-5865F2?style=for-the-badge&logo=discord&logoColor=white" height="28"></a>
