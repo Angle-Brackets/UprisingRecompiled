@@ -1,6 +1,7 @@
 //! the PICA200's shader units, which run both vertex and geometry shaders.
 
 pub mod isa;
+#[allow(dead_code)]
 mod batch;
 #[cfg(feature = "vulkan")]
 pub(crate) mod glsl;
@@ -11,6 +12,41 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// per-thread lazily synchronized SIMD-splatted float uniforms for CPU batch
+/// shading, so GPU-shaded draws and float uniform uploads pay zero splat work.
+struct WideCache {
+    wide: Box<[batch::Wide; FLOAT_UNIFORMS]>,
+    source: Box<[[u32; 4]; FLOAT_UNIFORMS]>,
+}
+
+impl WideCache {
+    fn new() -> Self {
+        Self {
+            wide: Box::new([batch::ZERO; FLOAT_UNIFORMS]),
+            source: Box::new([[0u32; 4]; FLOAT_UNIFORMS]),
+        }
+    }
+
+    #[inline]
+    fn sync(&mut self, float_uniforms: &[Vec4; FLOAT_UNIFORMS]) -> batch::Uniforms<'_> {
+        for i in 0..FLOAT_UNIFORMS {
+            let now = float_uniforms[i];
+            let bits = now.map(f32::to_bits);
+            if bits != self.source[i] {
+                self.wide[i] = now.map(wide::f32x8::splat);
+                self.source[i] = bits;
+            }
+        }
+        batch::Uniforms(&self.wide)
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    fn uniforms(&self) -> batch::Uniforms<'_> {
+        batch::Uniforms(&self.wide)
+    }
+}
+
 thread_local! {
     static SHADER_SCRATCH: RefCell<(batch::Batch, Vec<Block>, Vec<batch::Fork>, [[Vec4; OUTPUT_REGISTERS]; batch::LANES])> = RefCell::new((
         batch::Batch::new(),
@@ -18,6 +54,7 @@ thread_local! {
         Vec::with_capacity(8),
         [[ZERO; OUTPUT_REGISTERS]; batch::LANES],
     ));
+    static WIDE_UNIFORMS: RefCell<WideCache> = RefCell::new(WideCache::new());
 }
 
 use isa::{Instruction, OpCode, OperandDescriptor};
@@ -155,7 +192,6 @@ impl ShaderUnit {
         self.program.copy_from_slice(&state.program);
         self.descriptors.copy_from_slice(&state.descriptors);
         self.float_uniforms.copy_from_slice(&state.float_uniforms);
-        self.sync_wide_uniforms();
         self.int_uniforms = state.int_uniforms;
         self.bool_uniforms = state.bool_uniforms;
         self.entry_point = state.entry_point;
@@ -192,7 +228,6 @@ impl ShaderUnit {
     /// decodes the program, if it changed, before running it on many
     /// vertices.
     pub fn prepare(&mut self) {
-        self.sync_wide_uniforms();
         if self.decoded.is_some() {
             return;
         }
@@ -319,7 +354,9 @@ impl ShaderUnit {
             ]
         };
 
-        if value.iter().any(|c| c.is_nan()) {
+        if log::log_enabled!(target: "zakuro_gpu::shader::nan", log::Level::Trace)
+            && value.iter().any(|c| c.is_nan())
+        {
             log::trace!(
                 target: "zakuro_gpu::shader::nan",
                 "uniform c{} set to NaN {value:?} from {:08X?} ({} bit)",
@@ -330,8 +367,6 @@ impl ShaderUnit {
         }
         if self.float_uniform_index < FLOAT_UNIFORMS {
             self.float_uniforms[self.float_uniform_index] = value;
-            self.wide_uniforms[self.float_uniform_index] = value.map(wide::f32x8::splat);
-            self.wide_source[self.float_uniform_index] = value;
         }
         self.float_uniform_index += 1;
     }
@@ -343,7 +378,7 @@ impl ShaderUnit {
         // made again, and the others left
         for i in 0..FLOAT_UNIFORMS {
             let now = self.float_uniforms[i];
-            if now != self.wide_source[i] {
+            if now.map(f32::to_bits) != self.wide_source[i].map(f32::to_bits) {
                 self.wide_uniforms[i] = now.map(wide::f32x8::splat);
                 self.wide_source[i] = now;
             }
@@ -784,35 +819,44 @@ pub fn run_vertices_mapped<T>(
         let mut outputs = vec![[ZERO; OUTPUT_REGISTERS]; inputs.len()];
         let mut batch = batch::Batch::new();
         let (mut blocks, mut forks) = (Vec::with_capacity(16), Vec::new());
-        let mut uniforms = None;
+        let mut wide_synced = false;
         jit::run_vertices(&compiled, unit, program, inputs, &mut outputs, |inputs, outputs| {
-            let uniforms = uniforms.get_or_insert_with(|| batch::Uniforms::new(unit));
-            batch::run(unit, uniforms, program, inputs, outputs, &mut batch, &mut blocks, &mut forks);
+            WIDE_UNIFORMS.with_borrow_mut(|cache| {
+                let uniforms = if wide_synced {
+                    cache.uniforms()
+                } else {
+                    wide_synced = true;
+                    cache.sync(&unit.float_uniforms)
+                };
+                batch::run(unit, &uniforms, program, inputs, outputs, &mut batch, &mut blocks, &mut forks);
+            });
         });
         return outputs.iter().map(&mut map).collect();
     }
 
     let mut outputs = Vec::with_capacity(inputs.len());
-    let uniforms = batch::Uniforms::new(unit);
+    if trace_nan {
+        let mut state = ShaderState::new();
+        for input in inputs {
+            state.input = *input;
+            execute(unit, program, &mut state, None);
+            outputs.push(map(&state.output));
+        }
+        return outputs;
+    }
 
-    SHADER_SCRATCH.with_borrow_mut(|(batch, blocks, forks, batch_outputs)| {
-        blocks.clear();
-        forks.clear();
-        for chunk in inputs.chunks(batch::LANES) {
-            if !trace_nan {
+    WIDE_UNIFORMS.with_borrow_mut(|cache| {
+        let uniforms = cache.sync(&unit.float_uniforms);
+        SHADER_SCRATCH.with_borrow_mut(|(batch, blocks, forks, batch_outputs)| {
+            blocks.clear();
+            forks.clear();
+            for chunk in inputs.chunks(batch::LANES) {
                 batch::run(unit, &uniforms, program, chunk, &mut batch_outputs[..chunk.len()], batch, blocks, forks);
                 for output in &batch_outputs[..chunk.len()] {
                     outputs.push(map(output));
                 }
-            } else {
-                let mut state = ShaderState::new();
-                for input in chunk {
-                    state.input = *input;
-                    execute(unit, program, &mut state, None);
-                    outputs.push(map(&state.output));
-                }
             }
-        }
+        });
     });
     outputs
 }
@@ -847,10 +891,17 @@ pub fn run_vertices_into<T>(
             SHADER_SCRATCH.with_borrow_mut(|(batch, blocks, forks, _)| {
                 blocks.clear();
                 forks.clear();
-                let mut uniforms = None;
+                let mut wide_synced = false;
                 jit::run_vertices(&compiled, unit, program, inputs, shaded, |inputs, outputs| {
-                    let uniforms = uniforms.get_or_insert_with(|| batch::Uniforms::new(unit));
-                    batch::run(unit, uniforms, program, inputs, outputs, batch, blocks, forks);
+                    WIDE_UNIFORMS.with_borrow_mut(|cache| {
+                        let uniforms = if wide_synced {
+                            cache.uniforms()
+                        } else {
+                            wide_synced = true;
+                            cache.sync(&unit.float_uniforms)
+                        };
+                        batch::run(unit, &uniforms, program, inputs, outputs, batch, blocks, forks);
+                    });
                 });
             });
             for (slot, output) in outputs.iter_mut().zip(shaded.iter()) {
@@ -859,29 +910,30 @@ pub fn run_vertices_into<T>(
         });
         return;
     }
-    let uniforms = batch::Uniforms::new(unit);
+    if trace_nan {
+        let mut state = ShaderState::new();
+        for (slot, input) in outputs.iter_mut().zip(inputs.iter()) {
+            state.input = *input;
+            execute(unit, program, &mut state, None);
+            *slot = map(&state.output);
+        }
+        return;
+    }
 
     let mut idx = 0;
-    SHADER_SCRATCH.with_borrow_mut(|(batch, blocks, forks, batch_outputs)| {
-        blocks.clear();
-        forks.clear();
-        for chunk in inputs.chunks(batch::LANES) {
-            if !trace_nan {
+    WIDE_UNIFORMS.with_borrow_mut(|cache| {
+        let uniforms = cache.sync(&unit.float_uniforms);
+        SHADER_SCRATCH.with_borrow_mut(|(batch, blocks, forks, batch_outputs)| {
+            blocks.clear();
+            forks.clear();
+            for chunk in inputs.chunks(batch::LANES) {
                 batch::run(unit, &uniforms, program, chunk, &mut batch_outputs[..chunk.len()], batch, blocks, forks);
                 for output in &batch_outputs[..chunk.len()] {
                     outputs[idx] = map(output);
                     idx += 1;
                 }
-            } else {
-                let mut state = ShaderState::new();
-                for input in chunk {
-                    state.input = *input;
-                    execute(unit, program, &mut state, None);
-                    outputs[idx] = map(&state.output);
-                    idx += 1;
-                }
             }
-        }
+        });
     });
 }
 
@@ -939,31 +991,40 @@ pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) 
     let mut batch = batch::Batch::new();
     #[cfg(feature = "jit")]
     if let Some(compiled) = unit.decoded.as_ref().filter(|_| !trace_nan).and_then(|program| jit::compiled(unit, program)) {
-        let mut uniforms = None;
+        let mut wide_synced = false;
         jit::run_geometry(&compiled, unit, program, inputs, &mut triangles, |inputs, triangles| {
-            let uniforms = uniforms.get_or_insert_with(|| batch::Uniforms::new(unit));
-            let mut emitters = batch::Emitters::new();
-            batch::run_geometry(unit, uniforms, program, inputs, &mut batch, &mut emitters, &mut blocks, &mut forks);
-            triangles.extend(emitters.triangles.into_iter().take(inputs.len()));
+            WIDE_UNIFORMS.with_borrow_mut(|cache| {
+                let uniforms = if wide_synced {
+                    cache.uniforms()
+                } else {
+                    wide_synced = true;
+                    cache.sync(&unit.float_uniforms)
+                };
+                let mut emitters = batch::Emitters::new();
+                batch::run_geometry(unit, &uniforms, program, inputs, &mut batch, &mut emitters, &mut blocks, &mut forks);
+                triangles.extend(emitters.triangles.into_iter().take(inputs.len()));
+            });
         });
         return triangles;
     }
-    let uniforms = batch::Uniforms::new(unit);
-    for inputs in inputs.chunks(batch::LANES) {
-        if trace_nan {
-            for input in inputs {
-                let mut state = ShaderState::new();
-                state.input = *input;
-                let mut emitter = Emitter::default();
-                execute(unit, program, &mut state, Some(&mut emitter));
-                triangles.push(emitter.triangles);
-            }
-            continue;
+    if trace_nan {
+        for input in inputs {
+            let mut state = ShaderState::new();
+            state.input = *input;
+            let mut emitter = Emitter::default();
+            execute(unit, program, &mut state, Some(&mut emitter));
+            triangles.push(emitter.triangles);
         }
-        let mut emitters = batch::Emitters::new();
-        batch::run_geometry(unit, &uniforms, program, inputs, &mut batch, &mut emitters, &mut blocks, &mut forks);
-        triangles.extend(emitters.triangles.into_iter().take(inputs.len()));
+        return triangles;
     }
+    WIDE_UNIFORMS.with_borrow_mut(|cache| {
+        let uniforms = cache.sync(&unit.float_uniforms);
+        for inputs in inputs.chunks(batch::LANES) {
+            let mut emitters = batch::Emitters::new();
+            batch::run_geometry(unit, &uniforms, program, inputs, &mut batch, &mut emitters, &mut blocks, &mut forks);
+            triangles.extend(emitters.triangles.into_iter().take(inputs.len()));
+        }
+    });
     triangles
 }
 
@@ -1467,10 +1528,12 @@ mod tests {
         let mut outputs = vec![[ZERO; OUTPUT_REGISTERS]; inputs.len()];
         let (mut blocks, mut forks) = (Vec::new(), Vec::new());
         let mut batch = batch::Batch::new();
-        let uniforms = batch::Uniforms::new(unit);
-        for (inputs, outputs) in inputs.chunks(batch::LANES).zip(outputs.chunks_mut(batch::LANES)) {
-            batch::run(unit, &uniforms, program, inputs, outputs, &mut batch, &mut blocks, &mut forks);
-        }
+        WIDE_UNIFORMS.with_borrow_mut(|cache| {
+            let uniforms = cache.sync(&unit.float_uniforms);
+            for (inputs, outputs) in inputs.chunks(batch::LANES).zip(outputs.chunks_mut(batch::LANES)) {
+                batch::run(unit, &uniforms, program, inputs, outputs, &mut batch, &mut blocks, &mut forks);
+            }
+        });
         outputs
     }
 

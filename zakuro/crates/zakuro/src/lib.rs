@@ -6443,6 +6443,7 @@ impl App {
             let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
             let before = interpreted(&game.system);
             let faults = warm::page_faults();
+            zakuro_gpu::stats::set_timing_enabled(self.settings.show_fps);
             let started = Instant::now();
             let outcome = game.system.run_frame();
             // a frame far over its 16.7 ms is a hitch the player feels; the log

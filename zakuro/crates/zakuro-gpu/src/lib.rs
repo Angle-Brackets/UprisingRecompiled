@@ -998,6 +998,7 @@ impl Gpu {
         self.resources.portraits.pause_active = self.flags.on_pause.load(Relaxed);
         self.resources.portraits.menu_override = self.flags.menu_override.load(Relaxed);
         self.resources.self_chunks = self.flags.self_chunks.load(Relaxed);
+        self.resources.refresh_hud_cfg();
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
             hardware.set_anisotropy(self.flags.anisotropy.load(Relaxed));
@@ -1852,7 +1853,28 @@ fn repeat(pattern: &[u8], bytes: &mut [u8]) {
 /// reads a command buffer as words, into words.
 fn read_command_buffer<M: GpuMemory>(memory: &mut M, paddr: u32, size: u32, words: &mut Vec<u32>) {
     let addr = memory.translate(paddr);
+    let word_count = (size as usize) / 4;
     words.clear();
+    #[cfg(target_endian = "little")]
+    {
+        words.resize(word_count, 0);
+        let byte_len = word_count * 4;
+        // SAFETY: `words` owns `word_count` initialized `u32` values (`byte_len` bytes),
+        // and on little-endian targets their byte representation matches guest PICA words.
+        let dst = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, byte_len) };
+        match memory.slice(addr, byte_len) {
+            Some(bytes) if bytes.len() == byte_len => dst.copy_from_slice(bytes),
+            Some(bytes) => {
+                let n = bytes.len().min(byte_len);
+                dst[..n].copy_from_slice(&bytes[..n]);
+                if n < byte_len {
+                    memory.read(addr + n as u32, &mut dst[n..]);
+                }
+            }
+            None => memory.read(addr, dst),
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
     match memory.slice(addr, size as usize) {
         Some(bytes) => words.extend(bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c))),
         None => {

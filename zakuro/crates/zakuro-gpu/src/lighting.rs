@@ -219,15 +219,21 @@ pub(crate) struct LastLighting {
 
 impl LastLighting {
     /// the lighting set up in the registers, or None when it is off.
-    pub(crate) fn read(&mut self, registers: &[u32]) -> Option<Lighting> {
+    pub(crate) fn read(&mut self, registers: &[u32]) -> Option<&Lighting> {
+        if registers[REG_ENABLE] & 1 == 0 || registers[REG_DISABLE] & 1 != 0 {
+            return None;
+        }
         let read = Lighting::registers_read(registers);
         if self.read != Some(read) {
             self.lighting = Lighting::read(registers);
             self.read = Some(read);
         }
-        self.lighting.clone()
+        self.lighting.as_ref()
     }
 }
+
+/// words in the hardware renderer's lighting uniform block.
+const PACKED_WORDS: usize = 328;
 
 /// the lighting of a draw, decoded from the registers once.
 #[derive(Debug, Clone)]
@@ -252,6 +258,10 @@ pub struct Lighting {
     needs_view: bool,
     bump: Bump,
     shadow: Option<Shadow>,
+    /// cached pipeline specialization constants and hardware uniform words,
+    /// computed once on register change so per-draw `shape()` / `pack()` are O(1).
+    shape: [u32; 2],
+    packed: [u32; PACKED_WORDS],
 }
 
 impl Lighting {
@@ -351,7 +361,7 @@ impl Lighting {
         let needs_half = on.iter().any(|light| light.geometric0 || light.geometric1) || half_input;
         let needs_view = needs_half || view_input;
 
-        Some(Lighting {
+        let mut lighting = Lighting {
             lights,
             light_count,
             global_ambient: color(registers[REG_GLOBAL_AMBIENT]),
@@ -368,7 +378,12 @@ impl Lighting {
             needs_view,
             bump,
             shadow,
-        })
+            shape: [0; 2],
+            packed: [0; PACKED_WORDS],
+        };
+        lighting.shape = lighting.compute_shape();
+        lighting.packed = lighting.compute_packed();
+        Some(lighting)
     }
 
     /// the registers read takes, of all the lights whichever it decodes,
@@ -392,7 +407,12 @@ impl Lighting {
     /// vector, 25-26 the bump mode, 27 the shadow, 28 and 29 the fresnel
     /// into the primary and secondary alpha, 30 clamping highlights; then
     /// each table's input, three bits each.
+    #[inline]
     pub(crate) fn shape(&self) -> [u32; 2] {
+        self.shape
+    }
+
+    fn compute_shape(&self) -> [u32; 2] {
         let tables = [self.distribution0, self.distribution1, self.fresnel]
             .into_iter()
             .chain(self.reflect)
@@ -427,7 +447,18 @@ impl Lighting {
 
     /// the lighting as the words of the hardware renderer's uniform block,
     /// in the order its shader declares them.
+    #[inline]
     pub(crate) fn pack(&self, words: &mut Vec<u32>) {
+        words.extend_from_slice(&self.packed);
+    }
+
+    fn compute_packed(&self) -> [u32; PACKED_WORDS] {
+        let mut out = [0u32; PACKED_WORDS];
+        let mut pos = 0usize;
+        let push4 = |out: &mut [u32; PACKED_WORDS], pos: &mut usize, vals: [u32; 4]| {
+            out[*pos..*pos + 4].copy_from_slice(&vals);
+            *pos += 4;
+        };
         let bump = match self.bump {
             Bump::None => 0,
             Bump::Normal(unit, rebuild) => 1 | (unit as u32) << 4 | (rebuild as u32) << 8,
@@ -440,8 +471,8 @@ impl Lighting {
                 | (shadow.secondary as u32) << 10
                 | (shadow.alpha as u32) << 11
         });
-        words.extend([self.config, self.light_count as u32, bump, shadow]);
-        words.extend([
+        push4(&mut out, &mut pos, [self.config, self.light_count as u32, bump, shadow]);
+        push4(&mut out, &mut pos, [
             self.fresnel_primary as u32,
             self.fresnel_secondary as u32,
             self.clamp_highlights as u32,
@@ -455,20 +486,20 @@ impl Lighting {
             .chain(self.reflect)
             .chain([Some(self.spotlight)])
         {
-            words.extend(lookup(table));
+            push4(&mut out, &mut pos, lookup(table));
         }
         let vector = |v: [f32; 3]| [v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), 0];
-        words.extend(vector(self.global_ambient));
+        push4(&mut out, &mut pos, vector(self.global_ambient));
         for slot in 0..8 {
             let Some(light) = self.lights().get(slot) else {
-                words.extend([0; 36]);
+                pos += 36;
                 continue;
             };
             for v in [light.specular0, light.specular1, light.diffuse, light.ambient, light.position, light.direction, light.spot] {
-                words.extend(vector(v));
+                push4(&mut out, &mut pos, vector(v));
             }
             let (bias, scale) = light.distance.unwrap_or((0.0, 0.0));
-            words.extend([bias.to_bits(), scale.to_bits(), 0, 0]);
+            push4(&mut out, &mut pos, [bias.to_bits(), scale.to_bits(), 0, 0]);
             let flags = light.directional as u32
                 | (light.two_sided as u32) << 1
                 | (light.geometric0 as u32) << 2
@@ -476,8 +507,10 @@ impl Lighting {
                 | (light.distance.is_some() as u32) << 4
                 | (light.spotlight as u32) << 5
                 | (light.shadowed as u32) << 6;
-            words.extend([flags, light.number as u32, 0, 0]);
+            push4(&mut out, &mut pos, [flags, light.number as u32, 0, 0]);
         }
+        debug_assert_eq!(pos, PACKED_WORDS);
+        out
     }
 
     /// the primary and secondary fragment colors of a fragment whose
@@ -710,5 +743,27 @@ mod tests {
         let half = std::f32::consts::FRAC_1_SQRT_2;
         let turned = rotate([0.0, 0.0, half, half], [1.0, 0.0, 0.0]);
         assert!((turned[0]).abs() < 1e-6 && (turned[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn packed_lighting_has_exact_uniform_block_length() {
+        let mut registers = vec![0u32; 0x200];
+        registers[REG_ENABLE] = 1;
+        registers[REG_LIGHT_COUNT] = 2;
+        registers[REG_LIGHT_SLOTS] = 0x210;
+        let mut kept = LastLighting::default();
+        let lighting = kept.read(&registers).expect("lighting enabled");
+        let mut words = Vec::new();
+        lighting.pack(&mut words);
+        assert_eq!(words.len(), PACKED_WORDS);
+        assert_eq!(words[1], 3);
+        // disabling lighting returns None without losing cached enabled state
+        registers[REG_ENABLE] = 0;
+        assert!(kept.read(&registers).is_none());
+        registers[REG_ENABLE] = 1;
+        let again = kept.read(&registers).expect("lighting re-enabled");
+        let mut words2 = Vec::new();
+        again.pack(&mut words2);
+        assert_eq!(words, words2);
     }
 }
