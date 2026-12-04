@@ -529,6 +529,8 @@ fn init_app(
         tilting_from: None,
         cursor: (0.0, 0.0),
         cursor_inside: false,
+        cursor_visible: true,
+        gamepad_hid_cursor: false,
         has_cursor: false,
         last_relative_motion: None,
         absolute_pointer_aim: false,
@@ -1416,6 +1418,10 @@ struct App {
     /// whether the mouse pointer is currently inside the window (avoids grabbing cursor
     /// for windowed gamepad players when moving the mouse outside the window).
     cursor_inside: bool,
+    /// cached OS cursor visibility state passed to `window.set_cursor_visible`.
+    cursor_visible: bool,
+    /// whether recent gamepad input hid the cursor outside battle (cleared on mouse movement/clicks).
+    gamepad_hid_cursor: bool,
     has_cursor: bool,
     /// Last timestamp a raw relative `DeviceEvent::MouseMotion` arrived; used to distinguish
     /// regular mice from absolute pointing devices (Wii Remote IR / DolphinBar, `xwiimote`,
@@ -1861,6 +1867,32 @@ fn step_coupled_60_pacing(
     unshown
 }
 
+/// Whether the OS mouse cursor should be hidden right now.
+///
+/// Always hidden while mouse aim is engaged, and also hidden (without locking/grabbing
+/// the pointer) while a focused gamepad is driving unpaused gameplay with no overlay or
+/// KIU pause menu open and no manual aim release (`manual_aim_off`).
+#[allow(clippy::too_many_arguments)]
+fn should_hide_cursor(
+    aiming: bool,
+    focused: bool,
+    playing_game: bool,
+    kiu_paused: bool,
+    overlay_open: bool,
+    gamepad_active: bool,
+    in_battle: bool,
+    gamepad_hid_cursor: bool,
+    manual_aim_off: bool,
+) -> bool {
+    if aiming {
+        return true;
+    }
+    if !focused || !playing_game || kiu_paused || overlay_open || manual_aim_off {
+        return false;
+    }
+    gamepad_active && (in_battle || gamepad_hid_cursor)
+}
+
 /// the window's title: the game's name and how it runs, which a port made of
 /// one game shows alone.
 fn window_title(port: bool, game: Option<(&str, &str)>) -> String {
@@ -2279,6 +2311,7 @@ impl ApplicationHandler for App {
                 if away.aim.is_some() && self.game.is_some() && !self.menus.menu_open {
                     self.set_mouse_aim(away.aim);
                 }
+                self.sync_cursor_visibility();
             }
             WindowEvent::Resized(size) => {
                 if cfg!(target_os = "android") {
@@ -2368,6 +2401,10 @@ impl ApplicationHandler for App {
                     return;
                 }
                 let is_kiu = self.game.as_ref().is_some_and(|game| game.is_kiu);
+                if state == ElementState::Pressed {
+                    self.gamepad_hid_cursor = false;
+                    self.sync_cursor_visibility();
+                }
                 let in_top_only_battle = self.game.as_ref().is_some_and(|g| {
                     g.is_kiu
                         && !g.kiu.on_title
@@ -2558,6 +2595,10 @@ impl ApplicationHandler for App {
                         self.set_mouse_aim(Some(mode));
                     }
                 }
+                if moved {
+                    self.gamepad_hid_cursor = false;
+                    self.sync_cursor_visibility();
+                }
                 if moved && !self.pointer_taken(consumed) {
                     self.maybe_engage_battle_mouse_aim();
                     if let Some(delta) = abs_delta {
@@ -2607,6 +2648,7 @@ impl ApplicationHandler for App {
         if let DeviceEvent::MouseMotion { delta } = event {
             if delta.0 != 0.0 || delta.1 != 0.0 {
                 self.last_relative_motion = Some(Instant::now());
+                self.gamepad_hid_cursor = false;
                 if self.absolute_pointer_aim {
                     self.absolute_pointer_aim = false;
                     // Upgrade back to locked cursor grab once a standard relative mouse moves.
@@ -2617,6 +2659,7 @@ impl ApplicationHandler for App {
                 if self.cursor_inside || self.active_window_mode.is_fullscreen_like() {
                     self.maybe_engage_battle_mouse_aim();
                 }
+                self.sync_cursor_visibility();
             }
             let (speed, inv_x, inv_y) = self.mouse_aim_params();
             let (x, y) = aim_delta(delta, speed, inv_x, inv_y);
@@ -3960,6 +4003,9 @@ impl App {
         } else {
             (false, false, false, false)
         };
+        if !pressed.is_empty() || up || down || left || right {
+            self.gamepad_hid_cursor = true;
+        }
         let mut nav_input = pad_nav::PadNavInput {
             up,
             down,
@@ -4242,7 +4288,42 @@ impl App {
             if window.set_cursor_grab(grab).is_err() && on && !self.absolute_pointer_aim {
                 let _ = window.set_cursor_grab(CursorGrabMode::Confined);
             }
-            window.set_cursor_visible(!on);
+        }
+        self.sync_cursor_visibility();
+    }
+
+    /// Synchronizes OS cursor visibility with active mouse aim, menu/pause overlays,
+    /// and active gamepad gameplay (#49) without locking/grabbing the cursor when
+    /// playing on a controller.
+    fn sync_cursor_visibility(&mut self) {
+        let kiu_paused = self.game.as_ref().is_some_and(|g| {
+            g.is_kiu && g.kiu.layout == zakuro_gpu::ScreenLayout::Pause
+        });
+        let in_battle = self.game.as_ref().is_some_and(|g| {
+            g.is_kiu
+                && !g.kiu.on_title
+                && g.out_of_play <= IN_PLAY_QUIET
+                && g.game_mode != 0
+        });
+        let overlay_open = self.menus_blocking_game() || self.overlay_open();
+        let playing_game = self.game.is_some() && !self.paused;
+        let hide = should_hide_cursor(
+            self.keyboard.aiming(),
+            self.focused,
+            playing_game,
+            kiu_paused,
+            overlay_open,
+            self.gamepads.is_active(),
+            in_battle,
+            self.gamepad_hid_cursor,
+            self.manual_aim_off,
+        );
+        let want_visible = !hide;
+        if want_visible != self.cursor_visible {
+            if let Some(window) = &self.window {
+                window.set_cursor_visible(want_visible);
+            }
+            self.cursor_visible = want_visible;
         }
     }
 
@@ -5917,6 +5998,7 @@ impl App {
             }
         }
         self.sync_touch_overlay();
+        self.sync_cursor_visibility();
         // a room that went away takes the game's local wireless with it
         if self.room.as_ref().is_some_and(|room| !room.open()) {
             self.leave_room();
@@ -7223,6 +7305,7 @@ impl App {
     }
 
     fn present(&mut self, event_loop: &ActiveEventLoop, high_fps_replay: bool) {
+        self.sync_cursor_visibility();
         let overlay = self.interface(event_loop);
         let blank = |screen: Screen| ((std::sync::Arc::new(Vec::new()), screen.width(), screen.height()), None);
         // the right eye's picture only while the 3D shows
@@ -8073,6 +8156,28 @@ mod tests {
         now += Duration::from_millis(90);
         assert!(!step_coupled_60_pacing(now, &mut next_frame, true, false, 0, true, true));
         assert_eq!(next_frame, now, "MAILBOX must re-anchor after a > 2 * FRAME_TIME hitch");
+    }
+
+    #[test]
+    fn cursor_visibility_hides_for_active_gamepad_after_closing_pause_and_settings() {
+        // Active battle with gamepad: cursor hidden even when mouse aim is not engaged.
+        assert!(should_hide_cursor(false, true, true, false, false, true, true, false, false));
+        // Entering KIU pause menu or port settings/menu reveals cursor.
+        assert!(!should_hide_cursor(false, true, true, true, false, true, true, true, false));
+        assert!(!should_hide_cursor(false, true, true, false, true, true, true, true, false));
+        // Closing KIU pause menu or port settings returns to battle -> cursor hides again (#49).
+        assert!(should_hide_cursor(false, true, true, false, false, true, true, true, false));
+        // Outside battle (Solo/Chapter menus) with gamepad: hidden after gamepad input,
+        // immediately revealed once the player moves the mouse (`gamepad_hid_cursor == false`).
+        assert!(should_hide_cursor(false, true, true, false, false, true, false, true, false));
+        assert!(!should_hide_cursor(false, true, true, false, false, true, false, false, false));
+        // Unfocused, paused, or manual aim release (`1`) always keeps cursor visible.
+        assert!(!should_hide_cursor(false, false, true, false, false, true, true, true, false));
+        assert!(!should_hide_cursor(false, true, false, false, false, true, true, true, false));
+        assert!(!should_hide_cursor(false, true, true, false, false, true, true, true, true));
+        // Pure keyboard/mouse user (no active gamepad): visible unless mouse aim is active.
+        assert!(!should_hide_cursor(false, true, true, false, false, false, true, false, false));
+        assert!(should_hide_cursor(true, true, true, false, false, false, true, false, false));
     }
 
     #[test]
