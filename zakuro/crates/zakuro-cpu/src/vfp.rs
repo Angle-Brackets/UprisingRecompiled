@@ -228,33 +228,99 @@ enum Arithmetic {
     Divide,
 }
 
-impl Arithmetic {
-    /// a and b are the operands, acc the destination's old value.
-    fn apply<T>(self, a: T, b: T, acc: T, flush: impl Fn(T) -> T) -> T
-    where
-        T: std::ops::Add<Output = T>
-            + std::ops::Sub<Output = T>
-            + std::ops::Mul<Output = T>
-            + std::ops::Div<Output = T>
-            + std::ops::Neg<Output = T>
-            + Copy,
-    {
-        match self {
-            Arithmetic::MultiplyAccumulate => acc + flush(a * b),
-            Arithmetic::MultiplySubtract => acc - flush(a * b),
-            Arithmetic::NegateMultiplyAccumulate => -flush(a * b) - acc,
-            Arithmetic::NegateMultiplySubtract => flush(a * b) - acc,
-            Arithmetic::Multiply => a * b,
-            Arithmetic::NegateMultiply => -flush(a * b),
-            Arithmetic::Add => a + b,
-            Arithmetic::Subtract => a - b,
-            Arithmetic::Divide => a / b,
-        }
-    }
+#[inline(always)]
+fn quiet_f32(v: f32) -> f32 {
+    f32::from_bits(v.to_bits() | 0x0040_0000)
+}
 
+#[inline(always)]
+fn quiet_f64(v: f64) -> f64 {
+    f64::from_bits(v.to_bits() | 0x0008_0000_0000_0000)
+}
+
+/// Deterministic first-operand (`a` before `b`) NaN propagation matching x86_64 SSE2 and ARM
+/// `Vn`-before-`Vm` quiet-NaN order, preventing LLVM from commuting `a + b` / `a * b` and flipping
+/// the propagated NaN's sign bit when both operands are NaN.
+#[inline(always)]
+fn propagate_nan_f32(a: f32, b: f32) -> Option<f32> {
+    if a.is_nan() {
+        Some(quiet_f32(a))
+    } else if b.is_nan() {
+        Some(quiet_f32(b))
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn propagate_nan_f64(a: f64, b: f64) -> Option<f64> {
+    if a.is_nan() {
+        Some(quiet_f64(a))
+    } else if b.is_nan() {
+        Some(quiet_f64(b))
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn add_f32_ordered(a: f32, b: f32) -> f32 {
+    propagate_nan_f32(a, b).unwrap_or_else(|| a + b)
+}
+
+#[inline(always)]
+fn sub_f32_ordered(a: f32, b: f32) -> f32 {
+    propagate_nan_f32(a, b).unwrap_or_else(|| a - b)
+}
+
+#[inline(always)]
+fn mul_f32_ordered(a: f32, b: f32) -> f32 {
+    propagate_nan_f32(a, b).unwrap_or_else(|| a * b)
+}
+
+#[inline(always)]
+fn div_f32_ordered(a: f32, b: f32) -> f32 {
+    propagate_nan_f32(a, b).unwrap_or_else(|| a / b)
+}
+
+#[inline(always)]
+fn add_f64_ordered(a: f64, b: f64) -> f64 {
+    propagate_nan_f64(a, b).unwrap_or_else(|| a + b)
+}
+
+#[inline(always)]
+fn sub_f64_ordered(a: f64, b: f64) -> f64 {
+    propagate_nan_f64(a, b).unwrap_or_else(|| a - b)
+}
+
+#[inline(always)]
+fn mul_f64_ordered(a: f64, b: f64) -> f64 {
+    propagate_nan_f64(a, b).unwrap_or_else(|| a * b)
+}
+
+#[inline(always)]
+fn div_f64_ordered(a: f64, b: f64) -> f64 {
+    propagate_nan_f64(a, b).unwrap_or_else(|| a / b)
+}
+
+impl Arithmetic {
     fn apply_f32(self, a: f32, b: f32, acc: f32, rmode: u32, fz: bool, flush: impl Fn(f32) -> f32) -> f32 {
         if rmode == 0 && !fz {
-            return self.apply(a, b, acc, flush);
+            return match self {
+                Arithmetic::MultiplyAccumulate => add_f32_ordered(acc, flush(mul_f32_ordered(a, b))),
+                Arithmetic::MultiplySubtract => sub_f32_ordered(acc, flush(mul_f32_ordered(a, b))),
+                Arithmetic::NegateMultiplyAccumulate => {
+                    sub_f32_ordered(-flush(mul_f32_ordered(a, b)), acc)
+                }
+                Arithmetic::NegateMultiplySubtract => {
+                    sub_f32_ordered(flush(mul_f32_ordered(a, b)), acc)
+                }
+                Arithmetic::Multiply => mul_f32_ordered(a, b),
+                Arithmetic::NegateMultiply => -flush(mul_f32_ordered(a, b)),
+                Arithmetic::Add => add_f32_ordered(a, b),
+                Arithmetic::Subtract => sub_f32_ordered(a, b),
+                Arithmetic::Divide => div_f32_ordered(a, b),
+            };
         }
         match self {
             Arithmetic::MultiplyAccumulate => {
@@ -279,7 +345,21 @@ impl Arithmetic {
 
     fn apply_f64(self, a: f64, b: f64, acc: f64, rmode: u32, fz: bool, flush: impl Fn(f64) -> f64) -> f64 {
         if rmode == 0 && !fz {
-            return self.apply(a, b, acc, flush);
+            return match self {
+                Arithmetic::MultiplyAccumulate => add_f64_ordered(acc, flush(mul_f64_ordered(a, b))),
+                Arithmetic::MultiplySubtract => sub_f64_ordered(acc, flush(mul_f64_ordered(a, b))),
+                Arithmetic::NegateMultiplyAccumulate => {
+                    sub_f64_ordered(-flush(mul_f64_ordered(a, b)), acc)
+                }
+                Arithmetic::NegateMultiplySubtract => {
+                    sub_f64_ordered(flush(mul_f64_ordered(a, b)), acc)
+                }
+                Arithmetic::Multiply => mul_f64_ordered(a, b),
+                Arithmetic::NegateMultiply => -flush(mul_f64_ordered(a, b)),
+                Arithmetic::Add => add_f64_ordered(a, b),
+                Arithmetic::Subtract => sub_f64_ordered(a, b),
+                Arithmetic::Divide => div_f64_ordered(a, b),
+            };
         }
         match self {
             Arithmetic::MultiplyAccumulate => {
@@ -531,7 +611,10 @@ fn adjust_f32_rmode(rn: f32, diff: f64, positive_exact: bool, rmode: u32) -> f32
 }
 
 fn add_f32_rmode(a: f32, b: f32, rmode: u32, fz: bool) -> f32 {
-    if (rmode == 0 && !fz) || a.is_nan() || b.is_nan() || a.is_infinite() || b.is_infinite() {
+    if let Some(nan) = propagate_nan_f32(a, b) {
+        return nan;
+    }
+    if (rmode == 0 && !fz) || a.is_infinite() || b.is_infinite() {
         return a + b;
     }
     if a == 0.0 && b == 0.0 {
@@ -572,17 +655,18 @@ fn add_f32_rmode(a: f32, b: f32, rmode: u32, fz: bool) -> f32 {
 }
 
 fn sub_f32_rmode(a: f32, b: f32, rmode: u32, fz: bool) -> f32 {
-    if b.is_nan() {
-        a - b
+    if let Some(nan) = propagate_nan_f32(a, b) {
+        nan
     } else {
         add_f32_rmode(a, f32::from_bits(b.to_bits() ^ 0x8000_0000), rmode, fz)
     }
 }
 
 fn mul_f32_rmode(a: f32, b: f32, rmode: u32, fz: bool) -> f32 {
+    if let Some(nan) = propagate_nan_f32(a, b) {
+        return nan;
+    }
     if (rmode == 0 && !fz)
-        || a.is_nan()
-        || b.is_nan()
         || a.is_infinite()
         || b.is_infinite()
         || a == 0.0
@@ -595,9 +679,10 @@ fn mul_f32_rmode(a: f32, b: f32, rmode: u32, fz: bool) -> f32 {
 }
 
 fn div_f32_rmode(a: f32, b: f32, rmode: u32, fz: bool) -> f32 {
+    if let Some(nan) = propagate_nan_f32(a, b) {
+        return nan;
+    }
     if (rmode == 0 && !fz)
-        || a.is_nan()
-        || b.is_nan()
         || a.is_infinite()
         || b.is_infinite()
         || a == 0.0
@@ -771,7 +856,10 @@ fn adjust_f64_rmode(rn: f64, diff_sign: i8, positive_exact: bool, rmode: u32) ->
 }
 
 fn add_f64_rmode(a: f64, b: f64, rmode: u32, fz: bool) -> f64 {
-    if (rmode == 0 && !fz) || a.is_nan() || b.is_nan() || a.is_infinite() || b.is_infinite() {
+    if let Some(nan) = propagate_nan_f64(a, b) {
+        return nan;
+    }
+    if (rmode == 0 && !fz) || a.is_infinite() || b.is_infinite() {
         return a + b;
     }
     if a == 0.0 && b == 0.0 {
@@ -826,17 +914,18 @@ fn add_f64_rmode(a: f64, b: f64, rmode: u32, fz: bool) -> f64 {
 }
 
 fn sub_f64_rmode(a: f64, b: f64, rmode: u32, fz: bool) -> f64 {
-    if b.is_nan() {
-        a - b
+    if let Some(nan) = propagate_nan_f64(a, b) {
+        nan
     } else {
         add_f64_rmode(a, f64::from_bits(b.to_bits() ^ (1u64 << 63)), rmode, fz)
     }
 }
 
 fn mul_f64_rmode(a: f64, b: f64, rmode: u32, fz: bool) -> f64 {
+    if let Some(nan) = propagate_nan_f64(a, b) {
+        return nan;
+    }
     if (rmode == 0 && !fz)
-        || a.is_nan()
-        || b.is_nan()
         || a.is_infinite()
         || b.is_infinite()
         || a == 0.0
@@ -853,9 +942,10 @@ fn mul_f64_rmode(a: f64, b: f64, rmode: u32, fz: bool) -> f64 {
 }
 
 fn div_f64_rmode(a: f64, b: f64, rmode: u32, fz: bool) -> f64 {
+    if let Some(nan) = propagate_nan_f64(a, b) {
+        return nan;
+    }
     if (rmode == 0 && !fz)
-        || a.is_nan()
-        || b.is_nan()
         || a.is_infinite()
         || b.is_infinite()
         || a == 0.0

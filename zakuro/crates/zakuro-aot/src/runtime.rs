@@ -26,7 +26,7 @@ pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOTA2";
 pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOTX2";
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOT00";
-pub const FORMAT_VERSION: u32 = 6;
+pub const FORMAT_VERSION: u32 = 7;
 pub const MAX_OVERRIDES: usize = 16;
 
 #[derive(Debug, Clone, Copy)]
@@ -439,22 +439,35 @@ aot_helper_fn!(unsafe fn vfp_vector_helper(ec: *mut AotExecContext, packed: u32,
                 *ctx.vfp.add(2 * (dd & 15) + 1) = out_hi;
             }
         } else if wide {
+            let prop_d = |x: f64, y: f64| -> Option<f64> {
+                if x.is_nan() {
+                    Some(f64::from_bits(x.to_bits() | 0x0008_0000_0000_0000))
+                } else if y.is_nan() {
+                    Some(f64::from_bits(y.to_bits() | 0x0008_0000_0000_0000))
+                } else {
+                    None
+                }
+            };
+            let add_d = |x: f64, y: f64| prop_d(x, y).unwrap_or_else(|| x + y);
+            let sub_d = |x: f64, y: f64| prop_d(x, y).unwrap_or_else(|| x - y);
+            let mul_d = |x: f64, y: f64| prop_d(x, y).unwrap_or_else(|| x * y);
+            let div_d = |x: f64, y: f64| prop_d(x, y).unwrap_or_else(|| x / y);
             let raw_bits = |vfp: *mut u32, idx: usize| -> f64 { get_d(vfp, idx) };
             let read_d = |vfp: *mut u32, idx: usize| -> f64 { f64::from_bits(flush_d(raw_bits(vfp, idx))) };
             let a = read_d(ctx.vfp, nn & 15);
             let b = read_d(ctx.vfp, mm & 15);
             let acc = read_d(ctx.vfp, dd & 15);
-            let prod = || f64::from_bits(flush_d(a * b));
+            let prod = || f64::from_bits(flush_d(mul_d(a, b)));
             let res = match op {
-                0 => acc + prod(),
-                1 => acc - prod(),
-                2 => prod() - acc,
-                3 => (-prod()) - acc,
+                0 => add_d(acc, prod()),
+                1 => sub_d(acc, prod()),
+                2 => sub_d(prod(), acc),
+                3 => sub_d(-prod(), acc),
                 4 => prod(),
                 5 => -prod(),
-                6 => a + b,
-                7 => a - b,
-                8 => a / b,
+                6 => add_d(a, b),
+                7 => sub_d(a, b),
+                8 => div_d(a, b),
                 _ => b.sqrt(),
             };
             let bits = flush_d(res);
@@ -471,21 +484,34 @@ aot_helper_fn!(unsafe fn vfp_vector_helper(ec: *mut AotExecContext, packed: u32,
             };
             unsafe { *ctx.vfp.add(dd) = out };
         } else {
+            let prop_s = |x: f32, y: f32| -> Option<f32> {
+                if x.is_nan() {
+                    Some(f32::from_bits(x.to_bits() | 0x0040_0000))
+                } else if y.is_nan() {
+                    Some(f32::from_bits(y.to_bits() | 0x0040_0000))
+                } else {
+                    None
+                }
+            };
+            let add_s = |x: f32, y: f32| prop_s(x, y).unwrap_or_else(|| x + y);
+            let sub_s = |x: f32, y: f32| prop_s(x, y).unwrap_or_else(|| x - y);
+            let mul_s = |x: f32, y: f32| prop_s(x, y).unwrap_or_else(|| x * y);
+            let div_s = |x: f32, y: f32| prop_s(x, y).unwrap_or_else(|| x / y);
             let read_s = |idx: usize| -> f32 { f32::from_bits(flush_s(f32::from_bits(unsafe { *ctx.vfp.add(idx) }))) };
             let a = read_s(nn);
             let b = read_s(mm);
             let acc = read_s(dd);
-            let prod = || f32::from_bits(flush_s(a * b));
+            let prod = || f32::from_bits(flush_s(mul_s(a, b)));
             let res = match op {
-                0 => acc + prod(),
-                1 => acc - prod(),
-                2 => prod() - acc,
-                3 => (-prod()) - acc,
+                0 => add_s(acc, prod()),
+                1 => sub_s(acc, prod()),
+                2 => sub_s(prod(), acc),
+                3 => sub_s(-prod(), acc),
                 4 => prod(),
                 5 => -prod(),
-                6 => a + b,
-                7 => a - b,
-                8 => a / b,
+                6 => add_s(a, b),
+                7 => sub_s(a, b),
+                8 => div_s(a, b),
                 _ => b.sqrt(),
             };
             unsafe { *ctx.vfp.add(dd) = flush_s(res) };
