@@ -128,6 +128,18 @@ pub enum Action {
     ShareDiagnosticLog,
     /// Copy diagnostic summary + recent log tail to the system clipboard.
     CopyDiagnosticReport,
+    /// Pick an Undub ROM, Japanese KIU ROM, or LayerFS archive to extract Japanese voices.
+    ImportVoicePack,
+    /// Permanently remove the extracted Japanese voice pack overlay.
+    RemoveVoicePack,
+    /// Delete the source Undub/JP ROM file after extraction to reclaim storage.
+    DeleteVoicePackSourceRom,
+    /// Keep the source ROM file and dismiss the post-import delete prompt.
+    DismissVoicePackDeletePrompt,
+    /// Open an external link (Discord, GitHub, RecompLauncher, etc.) in the system browser.
+    OpenExternalUrl(String),
+    /// Jump straight to Settings -> Mods with the GameBanana catalog opened.
+    OpenModsCatalog,
 }
 
 /// Live UI state for Settings -> Mods (managed mod library, importer worker, and GameBanana browser).
@@ -155,10 +167,11 @@ pub enum SettingsTab {
     Controller,
     Mods,
     System,
+    Community,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 7] = [
+    pub const ALL: [SettingsTab; 8] = [
         SettingsTab::Graphics,
         SettingsTab::Hud,
         SettingsTab::AudioWindow,
@@ -166,6 +179,7 @@ impl SettingsTab {
         SettingsTab::Controller,
         SettingsTab::Mods,
         SettingsTab::System,
+        SettingsTab::Community,
     ];
 
     pub fn label(self) -> &'static str {
@@ -183,6 +197,7 @@ impl SettingsTab {
             SettingsTab::Controller => "Controller",
             SettingsTab::Mods => "Mods",
             SettingsTab::System => "System",
+            SettingsTab::Community => "Community",
         }
     }
 
@@ -212,6 +227,8 @@ pub struct Menus {
     pub storage: crate::storage::StorageUiState,
     /// live state and worker for the per-mod manager, texture pack stacking & GameBanana importer.
     pub mods: ModsUiState,
+    /// live state and worker for the toggleable Japanese Voice Pack (Undub) extractor.
+    pub voice_pack: crate::voice_pack::VoicePackUiState,
     /// the menu over a running game.
     pub menu_open: bool,
     /// the cheats window, and the cheat being written in it.
@@ -533,6 +550,37 @@ pub(crate) fn paint_warning_icon(painter: &egui::Painter, center: egui::Pos2, si
         (size * 0.075).max(1.05),
         INK.gamma_multiply(a),
     );
+}
+
+const DISCORD_BADGE_PNG: &[u8] = include_bytes!("assets/discord_badge.png");
+
+fn discord_badge_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new("kiu_discord_badge_tex_v1");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(tex);
+    }
+    let decoded = image::load_from_memory_with_format(DISCORD_BADGE_PNG, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let (w, h) = decoded.dimensions();
+    let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], decoded.as_raw());
+    let tex = ctx.load_texture("kiu_discord_badge", color_img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}
+
+/// High-resolution supersampled Discord Clyde medallion badge matching [`paint_warning_icon`].
+pub(crate) fn paint_discord_badge(painter: &egui::Painter, center: egui::Pos2, size: f32, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.01 {
+        return;
+    }
+    if let Some(tex) = discord_badge_texture(painter.ctx()) {
+        let rect = egui::Rect::from_center_size(center, Vec2::splat(size));
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        let tint = Color32::WHITE.gamma_multiply(a);
+        painter.image(tex.id(), rect, uv, tint);
+    }
 }
 
 impl Menus {

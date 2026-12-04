@@ -26,8 +26,9 @@ pub use aot_overrides::{
     WIDE_16X9_ASPECT, WIDE_21X9_ASPECT,
 };
 pub use hints::{
-    builtin_hints, default_text_hash, is_kiu_program_id, parse_hints_text, KIU_EUR_PROGRAM_ID,
-    KIU_EUR_TEXT_HASH, KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH,
+    builtin_hints, canonical_kiu_product_code, canonical_kiu_program_id, default_text_hash,
+    is_kiu_program_id, parse_hints_text, KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH, KIU_JPN_PROGRAM_ID,
+    KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH,
 };
 pub use rom::{validate_kiu_rom, validate_kiu_usa_rom, RomNotice};
 
