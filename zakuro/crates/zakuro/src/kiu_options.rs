@@ -5317,7 +5317,7 @@ fn tab_controller(
                 row(
                     ui,
                     "Use SDL Layer",
-                    "Opt-in SDL3 controller & gyro backend (fixes 8BitDo D-Input, PS5 labels/triggers, and third-party controllers). Unchecked uses the default legacy backend.",
+                    "Opt-in trial of the new SDL3 controller & gyro backend to test whether it is more stable for your controller (can help with 8BitDo D-Input, PS5 labels/triggers, and third-party controllers). Unchecked uses the default legacy backend.",
                     |ui| {
                         ui.checkbox(
                             &mut settings.use_sdl_controller,

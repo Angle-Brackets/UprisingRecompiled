@@ -17,8 +17,8 @@ All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **Uprising
   - Enabled European (`0004000000030200`) ROM support on Nintendo Switch.
 - **Community Tab & In-App Changelog Viewer (PC + Android):**
   - Added the **Community** tab in Settings with Discord / Wiki / GitHub / GameBanana links and a built-in parchment **Changelog** viewer accessible from the **System** tab or by clicking the Title Screen version badge (`v0.3.6 — Wings & Voices`).
-- **Opt-In SDL3 Controller Layer & macOS Tuning (PC + macOS):**
-  - Added an opt-in **Use SDL Layer (EXPERIMENTAL: USE IF CONTROLLER IS BROKEN)** controller & gyro backend toggle (off by default) alongside DSU gyro improvements.
+- **Opt-In SDL3 Controller Layer Trial & macOS Tuning (PC + macOS):**
+  - Added an opt-in **Use SDL Layer (EXPERIMENTAL: USE IF CONTROLLER IS BROKEN)** trial toggle (off by default) to test whether the new SDL3 controller & gyro backend is more stable on your setup, alongside DSU gyro improvements.
   - Added macOS Apple Silicon Game Mode, P-core QoS, App Nap inhibition, and MoltenVK tuning.
 
 ### Fixed
