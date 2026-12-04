@@ -240,6 +240,8 @@ pub struct Menus {
     pub options_open: bool,
     /// Full-window interactive 16:9 drag-and-drop HUD layout editor overlay.
     pub hud_editor_open: bool,
+    /// In-app parchment Markdown changelog modal (opened from the Title Screen badge or System tab).
+    pub changelog_open: bool,
     /// Active combat HUD profile selected in Settings -> HUD and the HUD Layout Designer.
     pub hud_combat_mode: crate::settings::HudCombatMode,
     /// Active tab in the unified parchment settings page.

@@ -32,6 +32,9 @@ pub use hints::{
 };
 pub use rom::{validate_kiu_rom, validate_kiu_usa_rom, RomNotice};
 
+/// Release tagline displayed beside the version stamp on the Title Screen and in Settings.
+pub const VERSION_TAGLINE: &str = "Wings & Voices";
+
 /// Logical top-screen width at 240p for `16:10` (`384.0`).
 pub const WIDE_16X10_WIDTH: f32 = 240.0 * WIDE_16X10_ASPECT;
 

@@ -15,6 +15,9 @@ use crate::settings::{
     SecondaryDisplayMode, Settings, SprintMode, Stereo3d, TopShape, TouchOverlayMode, VoiceLanguage, WindowMode,
 };
 
+/// Embedded repository `CHANGELOG.md` rendered by the in-app parchment Changelog viewer.
+pub const RAW_CHANGELOG_MD: &str = include_str!("../../../../CHANGELOG.md");
+
 /// Parchment inner margin around the unified settings page.
 const MARGIN: i8 = 18;
 const MUTED_INK: Color32 = Color32::from_rgb(84, 74, 66);
@@ -6216,11 +6219,11 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                 | crate::updater::UpdateState::Installing { .. }
         );
         let ver_badge = if cfg!(target_os = "android") {
-            format!("v{cur_ver} · Android Beta")
+            format!("v{cur_ver} — {} · Android Beta", kiu_common::VERSION_TAGLINE)
         } else if is_beta_platform {
-            format!("v{cur_ver} · Linux ARM64 Beta")
+            format!("v{cur_ver} — {} · Linux ARM64 Beta", kiu_common::VERSION_TAGLINE)
         } else {
-            format!("v{cur_ver}")
+            format!("v{cur_ver} — {}", kiu_common::VERSION_TAGLINE)
         };
         let updates_desc = if cfg!(target_os = "android") {
             "Check GitHub Beta Builds (beta-builds) and open the latest Android APK download."
@@ -6240,18 +6243,25 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                     updates_desc,
                     |ui| {
                         ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&ver_badge)
+                                    .strong()
+                                    .color(INK),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(
-                                    RichText::new(&ver_badge)
-                                        .strong()
-                                        .color(INK),
-                                );
                                 ui.add_enabled_ui(!busy, |ui| {
                                     if parchment_button(ui, "Check for Updates", vec2(146.0, 28.0), false).clicked() {
                                         actions.push(Action::CheckForUpdates);
                                     }
                                 });
+                                if parchment_button(ui, "Changelog", vec2(96.0, 28.0), false)
+                                    .on_hover_text("View release notes and version history.")
+                                    .clicked()
+                                {
+                                    menus.changelog_open = true;
+                                }
                                 match &update_state {
                                     crate::updater::UpdateState::Available(_) => {
                                         let install_label = if cfg!(target_os = "android") {
@@ -6886,6 +6896,327 @@ fn paper(visuals: &mut egui::Visuals) {
     widgets.noninteractive.fg_stroke = Stroke::new(1.0, INK);
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MdSpan<'a> {
+    Text(&'a str),
+    Bold(&'a str),
+    Italic(&'a str),
+    Code(&'a str),
+    Link { label: &'a str, url: &'a str },
+}
+
+/// Lightweight inline Markdown tokenizer supporting `**bold**`, `*italic*`,
+/// `` `code` ``, and `[label](url)` links without external dependencies.
+fn parse_inline_md(mut s: &str) -> Vec<MdSpan<'_>> {
+    let mut out = Vec::new();
+    while !s.is_empty() {
+        let next_special = s.find(['*', '`', '[']);
+        match next_special {
+            None => {
+                out.push(MdSpan::Text(s));
+                break;
+            }
+            Some(i) if i > 0 => {
+                out.push(MdSpan::Text(&s[..i]));
+                s = &s[i..];
+            }
+            Some(_) => {
+                if let Some(rest) = s.strip_prefix("**") {
+                    if let Some(end) = rest.find("**") {
+                        if end > 0 {
+                            out.push(MdSpan::Bold(&rest[..end]));
+                            s = &rest[end + 2..];
+                            continue;
+                        }
+                    }
+                } else if let Some(rest) = s.strip_prefix('*') {
+                    if let Some(end) = rest.find('*') {
+                        if end > 0 {
+                            out.push(MdSpan::Italic(&rest[..end]));
+                            s = &rest[end + 1..];
+                            continue;
+                        }
+                    }
+                } else if let Some(rest) = s.strip_prefix('`') {
+                    if let Some(end) = rest.find('`') {
+                        if end > 0 {
+                            out.push(MdSpan::Code(&rest[..end]));
+                            s = &rest[end + 1..];
+                            continue;
+                        }
+                    }
+                } else if let Some(rest) = s.strip_prefix('[') {
+                    if let Some(mid) = rest.find("](") {
+                        let after = &rest[mid + 2..];
+                        if let Some(end) = after.find(')') {
+                            let label = &rest[..mid];
+                            let url = &after[..end];
+                            if !label.is_empty() && !url.is_empty() {
+                                out.push(MdSpan::Link { label, url });
+                                s = &after[end + 1..];
+                                continue;
+                            }
+                        }
+                    }
+                }
+                // Literal special character when no matching closing delimiter exists.
+                let ch_len = s.chars().next().map_or(1, char::len_utf8);
+                out.push(MdSpan::Text(&s[..ch_len]));
+                s = &s[ch_len..];
+            }
+        }
+    }
+    out
+}
+
+fn render_inline_md(ui: &mut Ui, text: &str, font_size: f32, default_color: Color32) {
+    let spans = parse_inline_md(text);
+    // Fast path when there are no hyperlinks: pack spans into a single wrapping LayoutJob
+    // so text wraps seamlessly at word boundaries instead of breaking between widgets.
+    let has_link = spans.iter().any(|sp| matches!(sp, MdSpan::Link { .. }));
+    if !has_link {
+        let mut job = egui::text::LayoutJob::default();
+        for span in spans {
+            let (slice, fmt) = match span {
+                MdSpan::Text(t) => (
+                    t,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(font_size),
+                        color: default_color,
+                        ..Default::default()
+                    },
+                ),
+                MdSpan::Bold(t) => (
+                    t,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(font_size),
+                        color: INK,
+                        // Subtle bold emphasis via warm crimson-ink contrast + heavier color.
+                        extra_letter_spacing: 0.15,
+                        ..Default::default()
+                    },
+                ),
+                MdSpan::Italic(t) => (
+                    t,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(font_size),
+                        italics: true,
+                        color: MUTED_INK,
+                        ..Default::default()
+                    },
+                ),
+                MdSpan::Code(t) => (
+                    t,
+                    egui::TextFormat {
+                        font_id: FontId::monospace((font_size - 0.8).max(10.0)),
+                        color: Color32::from_rgb(0x6E, 0x26, 0x16),
+                        background: PAPER_LINE,
+                        ..Default::default()
+                    },
+                ),
+                MdSpan::Link { label, .. } => (
+                    label,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(font_size),
+                        color: RED,
+                        underline: Stroke::new(1.0, RED),
+                        ..Default::default()
+                    },
+                ),
+            };
+            job.append(slice, 0.0, fmt);
+        }
+        ui.label(job);
+        return;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for span in spans {
+            match span {
+                MdSpan::Text(t) => {
+                    ui.label(RichText::new(t).size(font_size).color(default_color));
+                }
+                MdSpan::Bold(t) => {
+                    ui.label(RichText::new(t).size(font_size).strong().color(INK));
+                }
+                MdSpan::Italic(t) => {
+                    ui.label(RichText::new(t).size(font_size).italics().color(MUTED_INK));
+                }
+                MdSpan::Code(t) => {
+                    ui.label(
+                        RichText::new(t)
+                            .monospace()
+                            .size((font_size - 0.8).max(10.0))
+                            .color(Color32::from_rgb(0x6E, 0x26, 0x16))
+                            .background_color(PAPER_LINE),
+                    );
+                }
+                MdSpan::Link { label, url } => {
+                    ui.hyperlink_to(RichText::new(label).size(font_size).color(RED), url);
+                }
+            }
+        }
+    });
+}
+
+fn render_markdown_changelog(ui: &mut Ui, markdown: &str) {
+    let mut first_release = true;
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim_end();
+        if trimmed.trim().is_empty() {
+            ui.add_space(4.0);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            // Top-level `# Changelog` title is already in the modal banner.
+            if rest.eq_ignore_ascii_case("changelog") {
+                continue;
+            }
+            ui.label(RichText::new(rest).size(18.0).strong().color(INK));
+            ui.add_space(4.0);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("## ") {
+            if !first_release {
+                ui.add_space(10.0);
+            }
+            first_release = false;
+            let heading = rest.trim().trim_start_matches('[').replace("] - ", " · ").replace(']', "");
+            plate(ui, &heading.to_uppercase());
+            ui.add_space(4.0);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("### ") {
+            ui.add_space(6.0);
+            ui.label(RichText::new(rest.trim()).size(13.5).strong().color(RED));
+            ui.add_space(2.0);
+            continue;
+        }
+        if trimmed.trim() == "---" {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
+            ui.painter().line_segment(
+                [pos2(r.min.x, r.center().y), pos2(r.max.x, r.center().y)],
+                Stroke::new(1.0, PAPER_SHADOW),
+            );
+            ui.add_space(4.0);
+            continue;
+        }
+        let leading_spaces = raw_line.chars().take_while(|&c| c == ' ').count();
+        let after_indent = &trimmed[leading_spaces.min(trimmed.len())..];
+        if let Some(bullet) = after_indent.strip_prefix("- ").or_else(|| after_indent.strip_prefix("* ")) {
+            let indent = if leading_spaces >= 2 { 20.0 } else { 6.0 };
+            let glyph = if leading_spaces >= 2 { "◦" } else { "•" };
+            ui.horizontal_top(|ui| {
+                ui.add_space(indent);
+                ui.label(RichText::new(glyph).size(12.5).strong().color(RED));
+                ui.vertical(|ui| {
+                    render_inline_md(ui, bullet, 12.5, INK);
+                });
+            });
+            ui.add_space(2.0);
+            continue;
+        }
+        render_inline_md(ui, trimmed, 12.5, MUTED_INK);
+    }
+}
+
+impl Menus {
+    /// Renders the parchment Changelog modal (`CHANGELOG.md`) when `self.changelog_open` is true.
+    pub fn changelog_modal(&mut self, ctx: &egui::Context) {
+        if !self.changelog_open {
+            return;
+        }
+        let screen = ctx.content_rect();
+        // Subtle dim scrim behind the modal so it stands out cleanly over Title Screen or Settings.
+        egui::Area::new(egui::Id::new("kiu changelog scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(12, 9, 7, 150));
+                if resp.clicked() {
+                    self.changelog_open = false;
+                }
+            });
+
+        let outer_pad = 36.0_f32;
+        let width = (screen.width() - outer_pad).clamp(320.0, 740.0);
+        let max_height = (screen.height() - outer_pad).clamp(240.0, 600.0);
+        let cur_ver = crate::updater::current_version();
+        let subtitle = format!("v{cur_ver} — {}", kiu_common::VERSION_TAGLINE);
+        let mut close_requested = false;
+
+        egui::Window::new("kiu changelog")
+            .id(egui::Id::new("kiu changelog"))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .frame(parchment_frame(MARGIN, 1.0))
+            .min_width(width)
+            .max_width(width)
+            .max_height(max_height)
+            .show(ctx, |ui| {
+                paper(ui.visuals_mut());
+                ui.set_width(width - 2.0 * f32::from(MARGIN));
+
+                let (title, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                heavy_title(ui.painter(), "CHANGELOG", title.center().x, title.min.y, 1.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(&subtitle).size(13.0).strong().color(MUTED_INK));
+                });
+                ui.add_space(6.0);
+                let (top_rule, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        pos2(top_rule.min.x + 8.0, top_rule.center().y),
+                        pos2(top_rule.max.x - 8.0, top_rule.center().y),
+                    ],
+                    Stroke::new(1.0, PAPER_SHADOW),
+                );
+                ui.add_space(10.0);
+
+                let scroll_h = (max_height - 196.0).max(110.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("kiu_changelog_scroll")
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let content_w = (ui.available_width() - 8.0).max(220.0);
+                        ui.set_width(content_w);
+                        render_markdown_changelog(ui, RAW_CHANGELOG_MD);
+                        ui.add_space(8.0);
+                    });
+
+                ui.add_space(10.0);
+                let (rule_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        pos2(rule_rect.min.x + 8.0, rule_rect.center().y),
+                        pos2(rule_rect.max.x - 8.0, rule_rect.center().y),
+                    ],
+                    Stroke::new(1.0, PAPER_SHADOW),
+                );
+                ui.add_space(10.0);
+
+                let btn_w = 148.0_f32;
+                let lead = ((ui.available_width() - btn_w) * 0.5).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(lead);
+                    if parchment_button(ui, "Close", vec2(btn_w, 34.0), false).clicked() {
+                        close_requested = true;
+                    }
+                });
+            });
+
+        if close_requested {
+            self.changelog_open = false;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6920,6 +7251,54 @@ mod tests {
     fn the_options_open_tall_enough_to_read_on_a_big_window() {
         let (window, _) = shown(1920.0, 1080.0);
         assert!(window.height() > 300.0, "{window:?}");
+    }
+
+    #[test]
+    fn parse_inline_md_handles_bold_italic_code_and_links() {
+        let spans = parse_inline_md("Added **Undub** (`bcstm`), *smooth* [link](https://example.com)!");
+        assert_eq!(
+            spans,
+            vec![
+                MdSpan::Text("Added "),
+                MdSpan::Bold("Undub"),
+                MdSpan::Text(" ("),
+                MdSpan::Code("bcstm"),
+                MdSpan::Text("), "),
+                MdSpan::Italic("smooth"),
+                MdSpan::Text(" "),
+                MdSpan::Link { label: "link", url: "https://example.com" },
+                MdSpan::Text("!"),
+            ]
+        );
+        // Unclosed delimiters fall back safely to literal text without panicking.
+        assert_eq!(parse_inline_md("a * b ` c [d"), vec![
+            MdSpan::Text("a "),
+            MdSpan::Text("*"),
+            MdSpan::Text(" b "),
+            MdSpan::Text("`"),
+            MdSpan::Text(" c "),
+            MdSpan::Text("["),
+            MdSpan::Text("d"),
+        ]);
+    }
+
+    #[test]
+    fn changelog_modal_renders_cleanly_within_viewport() {
+        assert!(RAW_CHANGELOG_MD.contains("Wings & Voices"));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        let mut menus = Menus::default();
+        menus.changelog_open = true;
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                menus.changelog_modal(ui.ctx());
+            })
+            .drop_without_applying_deltas();
+        }
+        let rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("kiu changelog")))
+            .expect("changelog modal should render");
+        assert!(screen.contains_rect(rect), "changelog modal {rect:?} overflowed {screen:?}");
     }
 
     #[test]

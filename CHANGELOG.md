@@ -2,6 +2,31 @@
 
 All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
 
+## [0.3.6] - 2026-12-03 — Wings & Voices
+
+### Added
+- **Toggleable Japanese Voice Pack (Undub) Support (PC + Android):**
+  - Import a decrypted Undub ROM, retail Japanese KIU ROM, or LayerFS archive in **Settings → Audio & Window** and switch freely between **English** and **Japanese (Undub)** voices without duplicating a 1.6 GB ROM.
+  - Preserves the active voice pack RomFS overlay cleanly across user mods on boot.
+- **Manual Air Battle Barrel Roll (PC + Android):**
+  - Added an optional **Manual barrel roll (Air)** toggle in both **Keyboard & Mouse** and **Controller** settings, backed by a native AOT override (`0x004E3774` USA / `0x004E3844` EUR) that suppresses accidental stick-reversal rolls and lets you barrel roll cleanly in the direction you're holding on pressing **Sprint / Dodge** (while gliding or firing).
+- **Land Battle FOV, Camera Zoom-Out & Scroll-Wheel Zoom (#44, #45, PC):**
+  - Added **Land FOV offset** (`-10°..+30°`), **Land camera distance** (`0.75×..1.75×`), and optional **Scroll-wheel zoom** (`5%` steps, also available anytime with `Ctrl + Scroll`).
+- **Native 3D Reticle Scaling & Switch EU ROM Support (#43, #48, PC + Android + NX):**
+  - Scaled KIU's perspective-projected 3D battle reticle natively (`0.50×..1.50×`) across Land, Air, Vehicle, Melee, and Sniper modes.
+  - Enabled European (`0004000000030200`) ROM support on Nintendo Switch.
+- **Community Tab & In-App Changelog Viewer (PC + Android):**
+  - Added the **Community** tab in Settings with Discord / Wiki / GitHub / GameBanana links and a built-in parchment **Changelog** viewer accessible from the **System** tab or by clicking the Title Screen version badge (`v0.3.6 — Wings & Voices`).
+- **Opt-In SDL3 Controller Layer & macOS Tuning (PC + macOS):**
+  - Added an opt-in **Use SDL Layer (EXPERIMENTAL: USE IF CONTROLLER IS BROKEN)** controller & gyro backend toggle (off by default) alongside DSU gyro improvements.
+  - Added macOS Apple Silicon Game Mode, P-core QoS, App Nap inhibition, and MoltenVK tuning.
+
+### Fixed
+- **Multi-Button Mapping Restored:** Restored the ability to map multiple actions (such as Confirm and Dodge) to the same keyboard key or controller button.
+- **Smoother Z-Target & Behind-Pit Camera Recenter:** Softened the on-foot Z-target and behind-Pit recenter camera slew curve for a smoother, less abrupt turn.
+- **Bottom-Screen Click Release Across Menu Transitions:** Unconditionally releases mouse buttons and bottom-screen touches on mouse-up so clicking a pulled-up bottom-screen menu button (such as **Pause → Exit Chapter**) never leaves a button or touch stuck held down on the next menu.
+- **Dual-Screen Stability, HUD Reticle & Solo Wireless:** Fixed dual-screen stability issues, HUD reticle scaling, and solo Together → Nearby bot match wireless switch handling.
+
 ## [0.3.5] - 2026-12-02
 
 ### Added

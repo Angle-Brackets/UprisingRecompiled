@@ -3761,6 +3761,11 @@ impl App {
         }
         if pressed && !event.repeat {
             match code {
+                // Escape inside the Changelog modal closes it first (returning to Title Screen or System tab).
+                KeyCode::Escape if self.menus.changelog_open => {
+                    self.menus.changelog_open = false;
+                    return;
+                }
                 // Escape inside the expanded interactive HUD editor returns to the HUD settings tab.
                 KeyCode::Escape if self.menus.hud_editor_open => {
                     self.menus.hud_editor_open = false;
@@ -3976,7 +3981,10 @@ impl App {
             menu_open: self.menus.menu_open,
             settings_open: self.menus.settings_open,
             options_open: self.menus.options_open,
-            subwindow_open: self.menus.hud_editor_open || self.menus.cheats_open || self.menus.multiplayer_open,
+            subwindow_open: self.menus.changelog_open
+                || self.menus.hud_editor_open
+                || self.menus.cheats_open
+                || self.menus.multiplayer_open,
             popup_open: self.gui.as_ref().is_some_and(Gui::any_popup_open),
             rebinding_pad: false,
             rebinding_key: self.menus.rebinding.is_some(),
@@ -4001,6 +4009,7 @@ impl App {
                     self.menus.options_open = false;
                     self.menus.settings_open = false;
                     self.menus.hud_editor_open = false;
+                    self.menus.changelog_open = false;
                     self.menus.cheats_open = false;
                     self.menus.multiplayer_open = false;
                     self.menus.rebinding = None;
@@ -4014,11 +4023,14 @@ impl App {
                     self.menus.options_open = false;
                     self.menus.settings_open = false;
                     self.menus.hud_editor_open = false;
+                    self.menus.changelog_open = false;
                     self.menus.rebinding = None;
                     self.menus.rebinding_pad = None;
                 }
                 pad_nav::PadNavCommand::CloseSubwindow => {
-                    if self.menus.hud_editor_open {
+                    if self.menus.changelog_open {
+                        self.menus.changelog_open = false;
+                    } else if self.menus.hud_editor_open {
                         self.menus.hud_editor_open = false;
                     } else {
                         self.menus.cheats_open = false;
@@ -4074,6 +4086,7 @@ impl App {
             || self.menus.settings_open
             || self.menus.options_open
             || self.menus.hud_editor_open
+            || self.menus.changelog_open
             || self.menus.cheats_open
             || self.menus.multiplayer_open
     }
@@ -4088,6 +4101,7 @@ impl App {
             || self.menus.settings_open
             || self.menus.options_open
             || self.menus.hud_editor_open
+            || self.menus.changelog_open
             || self.keyboard_open()
     }
 
@@ -6861,6 +6875,15 @@ impl App {
             _ => (None, false),
         };
         let kiu_mode = self.kiu_mode;
+        let show_title_version_badge = self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.on_title)
+            && !self.menus.menu_open
+            && !self.menus.settings_open
+            && !self.menus.options_open
+            && !self.menus.hud_editor_open
+            && !self.menus.changelog_open
+            && !self.menus.cheats_open
+            && !self.menus.multiplayer_open
+            && keyboard.is_none();
         let show_pause_hide_hint = self.game.as_ref().is_some_and(|g| {
             g.is_kiu
                 && g.kiu.layout == zakuro_gpu::ScreenLayout::Pause
@@ -7004,6 +7027,58 @@ impl App {
                     });
                 ui.ctx().request_repaint();
             }
+            if show_title_version_badge {
+                let badge_text = format!(
+                    "v{} — {}",
+                    updater::current_version(),
+                    kiu_common::VERSION_TAGLINE
+                );
+                egui::Area::new(egui::Id::new("kiu_title_version_badge"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -12.0))
+                    .show(ui.ctx(), |ui| {
+                        let font = egui::FontId::proportional(13.5);
+                        let galley_size = ui.painter().layout_no_wrap(
+                            badge_text.clone(),
+                            font.clone(),
+                            egui::Color32::WHITE,
+                        ).size();
+                        let pad = egui::vec2(6.0, 3.0);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            galley_size + pad * 2.0,
+                            egui::Sense::click(),
+                        );
+                        let hovered = resp.hovered();
+                        if hovered {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let text_pos = rect.min + pad;
+                        let shadow_col = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 190);
+                        let fg_col = if hovered {
+                            egui::Color32::from_rgba_unmultiplied(255, 226, 110, 250)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(245, 248, 255, 225)
+                        };
+                        let painter = ui.painter();
+                        painter.text(
+                            text_pos + egui::vec2(1.4, 1.4),
+                            egui::Align2::LEFT_TOP,
+                            &badge_text,
+                            font.clone(),
+                            shadow_col,
+                        );
+                        painter.text(
+                            text_pos,
+                            egui::Align2::LEFT_TOP,
+                            &badge_text,
+                            font,
+                            fg_col,
+                        );
+                        if resp.on_hover_text("Click to view changelog").clicked() {
+                            menus.changelog_open = true;
+                        }
+                    });
+            }
             if show_pause_hide_hint {
                 egui::Area::new(egui::Id::new("pause_hide_hint"))
                     .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -10.0))
@@ -7053,6 +7128,7 @@ impl App {
             }
             actions.extend(menus.options(ui.ctx(), settings, Some(&pad_snapshot), hud_preview));
             actions.extend(menus.settings(ui.ctx(), settings));
+            menus.changelog_modal(ui.ctx());
             if menus.multiplayer_open {
                 actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));
             }
