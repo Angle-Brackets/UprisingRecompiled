@@ -454,3 +454,151 @@ jobs:
             echo "- **Version:** \`v${VER} (${SHORT_SHA})\`"
             echo "- **Tag:** \`${TAG}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  notify-discord:
+    name: Post Rich Release Embed to Discord
+    needs: [desktop-build]
+    if: >-
+      github.event_name == 'release' &&
+      !github.event.release.prerelease &&
+      github.event.release.tag_name != 'snapshots' &&
+      github.event.release.tag_name != 'beta-builds' &&
+      github.event.release.tag_name != 'android-beta'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Send rich release embed to Discord webhook
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${DISCORD_WEBHOOK_URL:-}" ]]; then
+            echo "DISCORD_WEBHOOK_URL secret not configured; skipping Discord notification."
+            exit 0
+          fi
+
+          python3 - <<'PY'
+          import json, os, re, subprocess, urllib.request
+          from pathlib import Path
+
+          webhook = os.environ["DISCORD_WEBHOOK_URL"].strip()
+          tag = os.environ["TAG_NAME"].strip()
+          repo = os.environ["GITHUB_REPOSITORY"].strip()
+          rel = json.loads(subprocess.check_output(
+              ["gh", "release", "view", tag, "--json", "name,body,url,assets"],
+              text=True,
+          ))
+          title = (rel.get("name") or f"Kid Icarus: Uprising Recompiled {tag}").strip()
+          url = rel.get("url") or f"https://github.com/{repo}/releases/tag/{tag}"
+          body = rel.get("body") or ""
+
+          # Read VERSION_TAGLINE from kiu-common if present.
+          tagline = ""
+          kiu_lib = Path("crates/kiu-common/src/lib.rs")
+          if kiu_lib.is_file():
+              m = re.search(r'pub\s+const\s+VERSION_TAGLINE:\s*&str\s*=\s*"([^"]+)"', kiu_lib.read_text(encoding="utf-8"))
+              if m:
+                  tagline = m.group(1).strip()
+
+          def extract_section_bullets(md: str, heading: str, max_chars: int = 980) -> str:
+              lines = md.splitlines()
+              in_sec = False
+              items = []
+              for ln in lines:
+                  s = ln.strip()
+                  if re.match(r"^#{2,3}\s+", s):
+                      h = re.sub(r"^#{2,3}\s+", "", s).strip().lower()
+                      in_sec = (h == heading.lower())
+                      continue
+                  if in_sec:
+                      if s == "---":
+                          break
+                      # Capture top-level bullets only so Discord embeds stay crisp and scannable.
+                      if ln.startswith("- ") or ln.startswith("* "):
+                          items.append(f"- {ln[2:].strip()}")
+              out = []
+              total = 0
+              for item in items:
+                  if total + len(item) + 1 > max_chars:
+                      break
+                  out.append(item)
+                  total += len(item) + 1
+              return "\n".join(out)
+
+          def extract_summary(md: str) -> str:
+              lines = md.splitlines()
+              in_sum = False
+              paras = []
+              for ln in lines:
+                  s = ln.strip()
+                  if re.match(r"^#{2,3}\s+", s):
+                      h = re.sub(r"^#{2,3}\s+", "", s).strip().lower()
+                      if in_sum:
+                          break
+                      in_sum = (h == "summary")
+                      continue
+                  if in_sum:
+                      if s == "---" or s.startswith(">") or s.startswith("Fixes #"):
+                          continue
+                      if s:
+                          paras.append(s)
+              text = " ".join(paras)
+              if len(text) > 420:
+                  text = text[:417].rstrip() + "..."
+              return text
+
+          summary = extract_summary(body) or (
+              "A new update is out for **Windows**, **macOS (Apple Silicon)**, "
+              "**Linux / Steam Deck**, and **Nintendo Switch**."
+          )
+          added = extract_section_bullets(body, "Added")
+          fixed = extract_section_bullets(body, "Fixed")
+
+          fields = []
+          if added:
+              fields.append({"name": "Highlights", "value": added, "inline": False})
+          if fixed:
+              fields.append({"name": "Fixes & Polish", "value": fixed, "inline": False})
+          fields.append({
+              "name": "Downloads",
+              "value": (
+                  f"[Release Page & Desktop / Switch Builds]({url})  |  "
+                  f"[Android Beta (Discussion #37)](https://github.com/{repo}/discussions/37)"
+              ),
+              "inline": False,
+          })
+
+          logo_url = f"https://raw.githubusercontent.com/{repo}/main/docs/logo.png"
+          footer_left = f"{tag} — {tagline}" if tagline else tag
+          payload = {
+              "username": "Kid Icarus: Uprising Recompiled",
+              "avatar_url": logo_url,
+              "embeds": [
+                  {
+                      "author": {"name": "New Stable Release", "url": url},
+                      "title": title,
+                      "url": url,
+                      "color": 0xE4C672,
+                      "thumbnail": {"url": logo_url},
+                      "description": summary,
+                      "fields": fields,
+                      "footer": {
+                          "text": f"{footer_left} · Update in-app via Settings -> System or download from GitHub"
+                      },
+                  }
+              ],
+          }
+
+          req = urllib.request.Request(
+              webhook,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json", "User-Agent": "UprisingRecompiled-ReleaseBot"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              print(f"Posted rich release embed to Discord (HTTP {resp.status}).")
+          PY
