@@ -482,6 +482,7 @@ pub struct Emitter {
     slots: [[Vec4; OUTPUT_REGISTERS]; 3],
     slot: usize,
     completes_primitive: bool,
+    invert_winding: bool,
     /// finished triangles, as each vertex's output registers.
     pub triangles: Vec<[[Vec4; OUTPUT_REGISTERS]; 3]>,
 }
@@ -1147,13 +1148,19 @@ fn execute_kept(unit: &ShaderUnit, program: &Program, state: &mut ShaderState, m
                 if let Some(emitter) = emitter.as_deref_mut() {
                     emitter.slot = instruction.emit_vertex().min(2);
                     emitter.completes_primitive = instruction.emit_primitive();
+                    emitter.invert_winding = instruction.emit_winding();
                 }
             }
             OpCode::Emit => {
                 if let Some(emitter) = emitter.as_deref_mut() {
                     emitter.slots[emitter.slot] = state.output;
                     if emitter.completes_primitive {
-                        emitter.triangles.push(emitter.slots);
+                        let tri = if emitter.invert_winding {
+                            [emitter.slots[0], emitter.slots[2], emitter.slots[1]]
+                        } else {
+                            emitter.slots
+                        };
+                        emitter.triangles.push(tri);
                     }
                 }
             }
@@ -2366,5 +2373,75 @@ mod tests {
         assert_eq!(v0[0], [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(v1[0], [1.0, 1.0, 0.0, 1.0]);
         assert_eq!(v2[0], [2.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn setemit_winding_bit_inverts_triangle_across_backends() {
+        let mov = |dest: u32, source: u32| (0x13 << 26) | (dest << 21) | (source << 12);
+        let setemit = |slot: u32, primitive: bool, invert: bool| {
+            (0x2B << 26) | (slot << 24) | ((primitive as u32) << 23) | ((invert as u32) << 22)
+        };
+        let emit = 0x2A << 26;
+        // Emits two triangles from 4 vertices: triangle 0 normal (v0, v1, v2),
+        // triangle 1 with SETEMIT bit 22 invert (v3, v2, v1) -> slots [v3, v1, v2] inverted to [v3, v2, v1].
+        let prog = [
+            setemit(0, false, false),
+            mov(0, 0x24),
+            emit,
+            setemit(1, false, false),
+            mov(0, 0x25),
+            emit,
+            setemit(2, true, false),
+            mov(0, 0x26),
+            emit,
+            setemit(0, true, true),
+            mov(0, 0x27),
+            emit,
+            0x22 << 26,
+        ];
+        let mut unit = unit_with(&prog, &[IDENTITY]);
+        unit.float_uniforms[4] = [0.0, 0.0, 0.0, 1.0];
+        unit.float_uniforms[5] = [1.0, 0.0, 0.0, 1.0];
+        unit.float_uniforms[6] = [0.0, 1.0, 0.0, 1.0];
+        unit.float_uniforms[7] = [1.0, 1.0, 0.0, 1.0];
+        unit.prepare();
+
+        // Scalar interpreter
+        let mut state = ShaderState::new();
+        let mut emitter = Emitter::default();
+        continue_geometry(&unit, &mut state, &mut emitter);
+        assert_eq!(emitter.triangles.len(), 2);
+        assert_eq!(emitter.triangles[0].map(|v| v[0]), [unit.float_uniforms[4], unit.float_uniforms[5], unit.float_uniforms[6]]);
+        assert_eq!(emitter.triangles[1].map(|v| v[0]), [unit.float_uniforms[7], unit.float_uniforms[6], unit.float_uniforms[5]]);
+
+        // Batch / JIT path
+        let batched = run_geometry_many(&unit, &[[ZERO; INPUT_REGISTERS]]);
+        assert_eq!(batched[0].len(), 2);
+        assert_eq!(batched[0][0].map(|v| v[0]), emitter.triangles[0].map(|v| v[0]));
+        assert_eq!(batched[0][1].map(|v| v[0]), emitter.triangles[1].map(|v| v[0]));
+
+        // GLSL translation includes emit_invert = true
+        #[cfg(feature = "vulkan")]
+        {
+            let layout = glsl::GeometryLayout {
+                per_invocation: 1,
+                per_vertex: 1,
+                input_map: 0,
+                vertex_mask: 1,
+                slots: 6,
+                fixed: None,
+            };
+            let semantics = [0u32; glsl::SEMANTICS];
+            let src = glsl::translate_geometry(
+                unit.decoded.as_deref().unwrap(),
+                0,
+                unit.decoded.as_deref().unwrap(),
+                0,
+                &layout,
+                &semantics,
+            )
+            .expect("glsl geometry translation");
+            assert!(src.contains("emit_invert = true;"), "GLSL must emit setemit winding bit");
+        }
     }
 }
