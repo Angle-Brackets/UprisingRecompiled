@@ -2239,6 +2239,8 @@ impl ApplicationHandler for App {
                 self.away = leave(pause, self.paused, self.keyboard.aim_mode(), self.settings.recapture_mouse);
                 self.paused |= self.away.paused;
                 self.fast_forward_key = false;
+                self.mouse_down = false;
+                self.tilting_from = None;
                 self.set_mouse_aim(None);
                 self.keyboard.release();
                 self.pad_nav.reset_repeaters();
@@ -2322,10 +2324,20 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
+                // Releasing a mouse button MUST unconditionally clear every input channel
+                // it could have activated on press (explicit `Keys` bind, bottom-screen touch,
+                // fire, menu Cancel `B`, stylus, middle-click, or tilt). Checking current
+                // `aiming()` or `in_top_only_battle` on release causes stuck holds whenever
+                // clicking a pulled-up bottom-screen button (e.g. Pause -> Exit Chapter)
+                // transitions layouts/modes before the physical button is released.
+                if !pressed {
+                    self.release_mouse_button(button);
+                    return;
+                }
                 // Rebinding: any non-left mouse button (Right, Middle, Mouse 4/5, extra buttons)
                 // binds immediately; Left Click is handled safely by egui on the active button
                 // itself so clicking Reset or another action never accidentally binds Left Click.
-                if pressed && button != MouseButton::Left && self.menus.rebinding.is_some() {
+                if button != MouseButton::Left && self.menus.rebinding.is_some() {
                     if let Some(index) = self.menus.rebinding.take() {
                         let mb = MouseBind::from_winit(button);
                         self.settings.keys.rebind(index, KeyBind::Mouse(mb));
@@ -2344,7 +2356,7 @@ impl ApplicationHandler for App {
                 // WITHOUT disabling gamepad sticks/gyro/triggers (simultaneous hybrid play!).
                 // In `TopOnly` battle (where no bottom screen is visible), an explicit click
                 // also clears any accidental `1` (manual_aim_off) latch so LMB always fires.
-                if pressed && !self.pointer_taken(consumed) {
+                if !self.pointer_taken(consumed) {
                     if in_top_only_battle && self.manual_aim_off {
                         self.manual_aim_off = false;
                     }
@@ -2368,10 +2380,7 @@ impl ApplicationHandler for App {
                 };
                 if handled_by_bind {
                     if button == MouseButton::Left && !self.keyboard.aiming() && !in_top_only_battle {
-                        if !pressed {
-                            self.keyboard.mouse_bind(mb, false);
-                        }
-                        self.mouse_down = pressed && !self.pointer_taken(consumed);
+                        self.mouse_down = !self.pointer_taken(consumed);
                         self.touch();
                     } else if button == MouseButton::Right
                         && is_kiu
@@ -2379,59 +2388,51 @@ impl ApplicationHandler for App {
                         && !in_top_only_battle
                         && !non_camera_bound
                     {
-                        if !pressed {
-                            self.keyboard.mouse_bind(mb, false);
-                        }
-                        if to_game || !pressed {
-                            self.keyboard.set_menu_button(PadState::B, pressed && to_game);
+                        if to_game {
+                            self.keyboard.set_menu_button(PadState::B, true);
                         }
                     } else {
-                        if pressed && to_game && self.settings.keys.toggle_bottom == KeyBind::Mouse(mb) {
+                        if to_game && self.settings.keys.toggle_bottom == KeyBind::Mouse(mb) {
                             if let Some(game) = &mut self.game {
                                 if game.is_kiu {
                                     game.toggle_bottom_pressed = true;
                                 }
                             }
                         }
-                        if to_game || !pressed {
-                            self.keyboard.mouse_bind(mb, pressed);
+                        if to_game {
+                            self.keyboard.mouse_bind(mb, true);
                         }
                     }
                     return;
                 }
 
                 if button == MouseButton::Left && (self.keyboard.aiming() || in_top_only_battle) {
-                    self.keyboard.fire(pressed);
+                    self.keyboard.fire(true);
                 } else if button == MouseButton::Left {
-                    self.mouse_down = pressed && !self.pointer_taken(consumed);
+                    self.mouse_down = !self.pointer_taken(consumed);
                     self.touch();
                 }
                 // Non-KIU fallbacks and KIU menu navigation when mouse buttons are unbound from Keys:
                 // (In KIU battle, Free Camera Pan and Center Camera are driven by `Keys::free_camera`
                 // and `Keys::center_camera` above so rebinding or unbinding them takes effect cleanly.)
                 if button == MouseButton::Middle && !is_kiu {
-                    self.keyboard.mouse_button(PadState::DOWN, pressed);
+                    self.keyboard.mouse_button(PadState::DOWN, true);
                 }
                 if button == MouseButton::Right && self.keyboard.aiming() {
                     if !is_kiu {
-                        self.keyboard.stylus(pressed);
+                        self.keyboard.stylus(true);
                     }
                 } else if button == MouseButton::Right {
                     if is_kiu {
-                        if to_game || !pressed {
-                            self.keyboard.set_menu_button(PadState::B, pressed && to_game);
+                        if to_game {
+                            self.keyboard.set_menu_button(PadState::B, true);
                         }
-                    } else {
-                        let tilt_pressed = pressed && !self.pointer_taken(consumed);
-                        self.tilting_from = tilt_pressed.then_some(self.cursor);
+                    } else if !self.pointer_taken(consumed) {
+                        self.tilting_from = Some(self.cursor);
                         self.tilt();
                     }
-                } else if button == MouseButton::Back && is_kiu {
-                    if !self.keyboard.aiming() && (to_game || !pressed) {
-                        self.keyboard.set_menu_button(PadState::B, pressed && to_game);
-                    } else if !pressed {
-                        self.keyboard.set_menu_button(PadState::B, false);
-                    }
+                } else if button == MouseButton::Back && is_kiu && !self.keyboard.aiming() && to_game {
+                    self.keyboard.set_menu_button(PadState::B, true);
                 }
             }
             // Scroll wheel: binds when rebinding, triggers explicit Keys bindings when bound,
@@ -4100,11 +4101,50 @@ impl App {
             || self.paused
             || self.menus_blocking_game()
             || !self.game.as_ref().is_some_and(|g| g.is_kiu)
+            || (self.layout == Screens::Auto
+                && self.game.as_ref().is_some_and(|g| {
+                    g.is_kiu && g.kiu.layout != zakuro_gpu::ScreenLayout::TopOnly
+                }))
         {
             return;
         }
         if let Some(battle_mode) = self.keyboard.game_aim_mode() {
             self.set_mouse_aim(Some(battle_mode));
+        }
+    }
+
+    /// Unconditionally releases every input channel a mouse button could have activated
+    /// when pressed (explicit `Keys` bind, bottom-screen touch, fire, menu Cancel `B`,
+    /// stylus, middle-click, or tilt), so a mid-click screen or aim-mode transition
+    /// (such as clicking Pause -> Exit Chapter on the pulled-up bottom screen) can
+    /// never leave a touch or button stuck held down on the next menu.
+    fn release_mouse_button(&mut self, button: MouseButton) {
+        let mb = MouseBind::from_winit(button);
+        self.keyboard.mouse_bind(mb, false);
+        match button {
+            MouseButton::Left => {
+                self.keyboard.fire(false);
+                if self.mouse_down {
+                    self.mouse_down = false;
+                    self.touch();
+                } else {
+                    self.keyboard.touch(None);
+                }
+            }
+            MouseButton::Right => {
+                self.keyboard.set_menu_button(PadState::B, false);
+                self.keyboard.stylus(false);
+                if self.tilting_from.take().is_some() {
+                    self.tilt();
+                }
+            }
+            MouseButton::Middle => {
+                self.keyboard.mouse_button(PadState::DOWN, false);
+            }
+            MouseButton::Back => {
+                self.keyboard.set_menu_button(PadState::B, false);
+            }
+            _ => {}
         }
     }
 
@@ -4146,7 +4186,16 @@ impl App {
     /// with the cursor hidden so X11/Wayland/Gamescope never freeze `CursorMoved`.
     fn set_mouse_aim(&mut self, mode: Option<AimMode>) {
         let on = mode.is_some();
+        let was_aiming = self.keyboard.aiming();
         self.keyboard.set_aim(mode);
+        if on {
+            self.mouse_down = false;
+            self.keyboard.touch(None);
+            self.keyboard.clear_menu_buttons();
+        } else if was_aiming {
+            self.mouse_down = false;
+            self.keyboard.touch(None);
+        }
         if let Some(window) = &self.window {
             let grab = if on && !self.absolute_pointer_aim {
                 CursorGrabMode::Locked

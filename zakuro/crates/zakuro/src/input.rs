@@ -805,6 +805,11 @@ impl Keyboard {
         }
     }
 
+    /// Releases all held keyboard/mouse menu navigation buttons (e.g. when entering battle aim).
+    pub fn clear_menu_buttons(&mut self) {
+        self.menu_buttons = PadState::default();
+    }
+
     /// ends a frame the game has seen, putting a lifted stylus down again.
     pub fn frame_done(&mut self) {
         self.wrap = match self.wrap {
@@ -1724,5 +1729,37 @@ mod tests {
         let st = kb.state_for(true);
         assert_eq!(st.circle_x, -1.0);
         assert!(kb.sprint_held());
+    }
+
+    #[test]
+    fn release_clears_menu_cancel_touch_and_binds_across_aim_transitions() {
+        let mut kb = Keyboard::new(Keys::default());
+
+        // Press RMB menu cancel (B) and LMB bottom-screen touch while on a menu (not aiming).
+        kb.set_menu_button(PadState::B, true);
+        kb.touch(Some((160, 120)));
+        let menu_st = kb.state();
+        assert!(menu_st.buttons.contains(PadState::B));
+        assert_eq!(menu_st.touch, Some((160, 120)));
+
+        // Transition into aiming mid-click (e.g., exiting Pause back to battle before mouse-up).
+        kb.set_aim(Some(AimMode::Land));
+        // Unconditional release clears menu_buttons and touch even while aiming is active.
+        kb.set_menu_button(PadState::B, false);
+        kb.touch(None);
+        kb.mouse_bind(MouseBind::Left, false);
+        kb.mouse_bind(MouseBind::Right, false);
+
+        // Returning to the next menu must NOT see a stuck B press or stuck bottom-screen touch.
+        kb.set_aim(None);
+        let next_menu_st = kb.state();
+        assert!(!next_menu_st.buttons.contains(PadState::B));
+        assert_eq!(next_menu_st.touch, None);
+
+        // `clear_menu_buttons()` also clears held menu buttons cleanly on aim entry.
+        kb.set_menu_button(PadState::B, true);
+        assert!(kb.state().buttons.contains(PadState::B));
+        kb.clear_menu_buttons();
+        assert!(!kb.state().buttons.contains(PadState::B));
     }
 }
