@@ -4369,8 +4369,19 @@ fn tab_hud(
         .show(ui, |ui| {
             row(ui, "Reticle size", "Scales the targeting reticle size in battle (50%–150%).", |ui| {
                 ui.add(
-                    egui::Slider::new(&mut settings.reticle_scale, 0.5..=1.5)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    egui::Slider::new(
+                        &mut settings.reticle_scale,
+                        kiu_common::RETICLE_SCALE_MIN..=kiu_common::RETICLE_SCALE_MAX,
+                    )
+                    .step_by(0.05)
+                    .custom_formatter(|v, _| {
+                        let pct = (v * 100.0).round();
+                        if (pct - 100.0).abs() < 1.0 {
+                            "100% (Default)".to_owned()
+                        } else {
+                            format!("{pct:.0}%")
+                        }
+                    }),
                 )
             });
         });

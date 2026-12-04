@@ -2,8 +2,9 @@
 //! (USA `0004000000030100`, `.text` hash `0xD6E028C6175A2B07` and
 //! Europe `0004000000030200`, `.text` hash `0xE637090B0A67D52D`).
 //!
-//! Tracks all 6 KIU control, camera, widescreen, sprint/dodge, and reposition-dash
-//! patches directly in git (parametrized at compile time over [`KiuRegion`]):
+//! Tracks all 7 KIU control, camera, widescreen, sprint/dodge, reposition-dash,
+//! and 3D reticle scaling patches directly in git (parametrized at compile time
+//! over [`KiuRegion`]):
 //! 1. `fn_on_foot_mode` & `fn_flying_mode` — On-foot vs air-battle mode reporting (`MAILBOX + 12`).
 //! 2. `fn_air_reticle_keep` & `fn_air_reticle_delta` — Air-battle right-stick / gyro reticle delta,
 //!    rail-center recenter, and reticle/camera-pan widescreen aspect sync (`cam_mgr + 0x2BC`).
@@ -19,6 +20,8 @@
 //! 6. `fn_reposition_dash` — Keeps Pit's ground reticle-active flag (`[fighter_state + 0x94] & 0x10`)
 //!    set while on-foot mouse/controller aiming (`MLK1` et al.) is active without physical
 //!    bottom-screen touch, restoring KIU's native close-range blue reposition dash (`StAround`).
+//! 7. `fn_reticle_visual_transform` — Scales KIU's 3D perspective-projected reticle model
+//!    (`ReticleVisual::UpdateTransform`) cleanly across Land, Air, Vehicle, Melee, and Sniper modes.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -50,6 +53,9 @@ pub const LAND_CAMERA_DISTANCE_MAX: f32 = 1.75;
 /// Minimum and maximum additive on-foot vertical FOV offset in degrees (`0.0` = vanilla KIU).
 pub const LAND_FOV_OFFSET_MIN_DEG: f32 = -10.0;
 pub const LAND_FOV_OFFSET_MAX_DEG: f32 = 30.0;
+/// Minimum and maximum battle 3D targeting reticle scale multipliers (`1.0` = vanilla KIU).
+pub const RETICLE_SCALE_MIN: f32 = 0.50;
+pub const RETICLE_SCALE_MAX: f32 = 1.50;
 
 const LAND_VFOV_MIN_RAD: f32 = 25.0 * std::f32::consts::PI / 180.0;
 const LAND_VFOV_MAX_RAD: f32 = 85.0 * std::f32::consts::PI / 180.0;
@@ -60,6 +66,28 @@ static TARGET_ASPECT_BITS: AtomicU32 = AtomicU32::new(CONSOLE_ASPECT.to_bits());
 static EXPAND_LAND_PITCH: AtomicBool = AtomicBool::new(true);
 static LAND_CAMERA_DISTANCE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static LAND_FOV_OFFSET_DEG_BITS: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
+static RETICLE_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+/// Sets the live battle 3D targeting reticle scale multiplier (`0.50..=1.50`, `1.0` default).
+pub fn set_reticle_scale(scale: f32) {
+    let clamped = if scale.is_finite() {
+        scale.clamp(RETICLE_SCALE_MIN, RETICLE_SCALE_MAX)
+    } else {
+        1.0
+    };
+    RETICLE_SCALE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Returns the active battle 3D targeting reticle scale multiplier (`0.50..=1.50`).
+#[inline]
+pub fn reticle_scale() -> f32 {
+    let val = f32::from_bits(RETICLE_SCALE_BITS.load(Ordering::Relaxed));
+    if val.is_finite() {
+        val.clamp(RETICLE_SCALE_MIN, RETICLE_SCALE_MAX)
+    } else {
+        1.0
+    }
+}
 
 /// Sets the live target on-foot camera distance multiplier (`0.75..=1.75`, `1.0` default).
 pub fn set_land_camera_distance(scale: f32) {
@@ -150,6 +178,7 @@ struct KiuAddresses {
     fn_sprint_flick: u32,
     fn_sprint_exit: u32,
     fn_reposition_dash: u32,
+    fn_reticle_visual_transform: u32,
     enemy_list_guard: u32,
     enemy_list_head: u32,
     fighter_list_guard: u32,
@@ -160,7 +189,7 @@ struct KiuAddresses {
 }
 
 impl KiuAddresses {
-    const fn override_addrs(self) -> [u32; 11] {
+    const fn override_addrs(self) -> [u32; 12] {
         [
             self.fn_on_foot_mode,
             self.fn_flying_mode,
@@ -173,6 +202,7 @@ impl KiuAddresses {
             self.fn_sprint_flick,
             self.fn_sprint_exit,
             self.fn_reposition_dash,
+            self.fn_reticle_visual_transform,
         ]
     }
 }
@@ -189,6 +219,7 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     fn_sprint_flick: 0x0060_F94C,
     fn_sprint_exit: 0x004B_BF34,
     fn_reposition_dash: 0x004E_CC78,
+    fn_reticle_visual_transform: 0x007C_4854,
     enemy_list_guard: 0x00D6_3710,
     enemy_list_head: 0x00F2_5A78,
     fighter_list_guard: 0x00D6_3708,
@@ -210,6 +241,7 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     fn_sprint_flick: 0x0060_FA98,
     fn_sprint_exit: 0x004B_BFCC,
     fn_reposition_dash: 0x004E_CD48,
+    fn_reticle_visual_transform: 0x007C_49EC,
     enemy_list_guard: 0x00D6_3710,
     enemy_list_head: 0x00F2_5A78,
     fighter_list_guard: 0x00D6_3708,
@@ -233,8 +265,8 @@ impl KiuRegion for Eur {
     const ADDRS: KiuAddresses = EUR_ADDRS;
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 11] = USA_ADDRS.override_addrs();
-pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 11] = EUR_ADDRS.override_addrs();
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 12] = USA_ADDRS.override_addrs();
+pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 12] = EUR_ADDRS.override_addrs();
 
 pub fn default_plugin_state() -> PluginState {
     let mut state = PluginState::default();
@@ -251,7 +283,7 @@ pub fn aot_compile_options(program_id: u64) -> CompileOptions {
     }
 }
 
-const USA_OVERRIDES: [(u32, OverrideFn); 11] = [
+const USA_OVERRIDES: [(u32, OverrideFn); 12] = [
     (USA_ADDRS.fn_on_foot_mode, override_006ea040::<Usa>),
     (USA_ADDRS.fn_flying_mode, override_00a3edcc::<Usa>),
     (USA_ADDRS.fn_air_reticle_keep, override_006d269c::<Usa>),
@@ -263,9 +295,10 @@ const USA_OVERRIDES: [(u32, OverrideFn); 11] = [
     (USA_ADDRS.fn_sprint_flick, override_0060f94c::<Usa>),
     (USA_ADDRS.fn_sprint_exit, override_004bbf34::<Usa>),
     (USA_ADDRS.fn_reposition_dash, override_004ecc78::<Usa>),
+    (USA_ADDRS.fn_reticle_visual_transform, override_007c4854::<Usa>),
 ];
 
-const EUR_OVERRIDES: [(u32, OverrideFn); 11] = [
+const EUR_OVERRIDES: [(u32, OverrideFn); 12] = [
     (EUR_ADDRS.fn_on_foot_mode, override_006ea040::<Eur>),
     (EUR_ADDRS.fn_flying_mode, override_00a3edcc::<Eur>),
     (EUR_ADDRS.fn_air_reticle_keep, override_006d269c::<Eur>),
@@ -277,6 +310,7 @@ const EUR_OVERRIDES: [(u32, OverrideFn); 11] = [
     (EUR_ADDRS.fn_sprint_flick, override_0060f94c::<Eur>),
     (EUR_ADDRS.fn_sprint_exit, override_004bbf34::<Eur>),
     (EUR_ADDRS.fn_reposition_dash, override_004ecc78::<Eur>),
+    (EUR_ADDRS.fn_reticle_visual_transform, override_007c4854::<Eur>),
 ];
 
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
@@ -2112,6 +2146,66 @@ def_override!(fn override_004ecc78<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
     }
 });
 
+/// Scales a positive finite 3D reticle world scale by `mul`, returning `None`
+/// if either input or the scaled output is non-positive or non-finite.
+#[inline]
+fn scale_reticle_world_scale(cur: f32, mul: f32) -> Option<f32> {
+    if !(cur.is_finite() && cur > 0.0 && mul.is_finite() && mul > 0.0) {
+        return None;
+    }
+    let scaled = cur * mul;
+    if scaled.is_finite() && scaled > 0.0 {
+        Some(scaled)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. 3D Targeting Reticle Scale Override (`ReticleVisual::UpdateTransform`)
+// ---------------------------------------------------------------------------
+// Every frame in Land, Air, Vehicle, Melee, Ranged, and Sniper modes, KIU calls
+// `ReticleVisual::UpdateTransform(reticle_vis, visible)` (`0x007C_4854` USA /
+// `0x007C_49EC` EUR) to compute perspective billboard world scale (`+0x5C`) and
+// upload TRS `{scale, quat, pos}` to both reticle model slots (`+0x60`, `+0x70`)
+// via `SetModelTRS`. Scaling both `[reticle_vis + 0x5C]` and each active
+// `SceneNode.local_scale` (`[[[handle + 4] + 0x30] + 0x60]`) right after the
+// native function returns scales the true stereoscopic 3D reticle cleanly.
+def_override!(fn override_007c4854<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let (reticle_vis, visible) = {
+            let ctx = &(*aot_ctx).ctx;
+            (ctx.r[0], ctx.r[1])
+        };
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_reticle_visual_transform);
+        if completed && visible != 0 && valid_heap_ptr(reticle_vis) {
+            let scale_mul = reticle_scale();
+            if (scale_mul - 1.0).abs() > 1e-4 {
+                let ec = &mut *aot_ctx;
+                let cur_vis = read_f32(&mut ec.ctx, reticle_vis.wrapping_add(0x5C));
+                if let Some(scaled) = scale_reticle_world_scale(cur_vis, scale_mul) {
+                    mem_write32(&mut ec.ctx, reticle_vis.wrapping_add(0x5C), scaled.to_bits());
+                }
+                for slot in 0..2u32 {
+                    let handle = reticle_vis.wrapping_add(0x60 + slot * 0x10);
+                    let wrap = mem_read32(&mut ec.ctx, handle.wrapping_add(4));
+                    if !valid_heap_ptr(wrap) {
+                        continue;
+                    }
+                    let node = mem_read32(&mut ec.ctx, wrap.wrapping_add(0x30));
+                    if !valid_heap_ptr(node) {
+                        continue;
+                    }
+                    let cur = read_f32(&mut ec.ctx, node.wrapping_add(0x60));
+                    if let Some(scaled) = scale_reticle_world_scale(cur, scale_mul) {
+                        mem_write32(&mut ec.ctx, node.wrapping_add(0x60), scaled.to_bits());
+                    }
+                }
+            }
+        }
+    }
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2459,5 +2553,43 @@ mod tests {
             assert!((cs_after.fov_offset_deg - 12.0).abs() < 1e-6);
             assert_eq!(cs_after.initialized, 1);
         }
+    }
+
+    #[test]
+    fn reticle_transform_addrs_match_usa_and_eur() {
+        assert_eq!(USA_ADDRS.fn_reticle_visual_transform, 0x007C_4854);
+        assert_eq!(EUR_ADDRS.fn_reticle_visual_transform, 0x007C_49EC);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[11], 0x007C_4854);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[11], 0x007C_49EC);
+    }
+
+    #[test]
+    fn reticle_scale_atomics_clamp_and_handle_non_finite() {
+        let prev = reticle_scale();
+
+        set_reticle_scale(2.5);
+        assert!((reticle_scale() - RETICLE_SCALE_MAX).abs() < 1e-6);
+        set_reticle_scale(0.1);
+        assert!((reticle_scale() - RETICLE_SCALE_MIN).abs() < 1e-6);
+        set_reticle_scale(1.25);
+        assert!((reticle_scale() - 1.25).abs() < 1e-6);
+        set_reticle_scale(f32::NAN);
+        assert!((reticle_scale() - 1.0).abs() < 1e-6);
+        set_reticle_scale(f32::INFINITY);
+        assert!((reticle_scale() - 1.0).abs() < 1e-6);
+
+        set_reticle_scale(prev);
+    }
+
+    #[test]
+    fn scale_reticle_world_scale_scales_positive_and_rejects_invalid() {
+        assert!((scale_reticle_world_scale(4.0, 1.5).unwrap() - 6.0).abs() < 1e-6);
+        assert!((scale_reticle_world_scale(2.0, 0.5).unwrap() - 1.0).abs() < 1e-6);
+        assert_eq!(scale_reticle_world_scale(0.0, 1.5), None);
+        assert_eq!(scale_reticle_world_scale(-1.0, 1.5), None);
+        assert_eq!(scale_reticle_world_scale(4.0, 0.0), None);
+        assert_eq!(scale_reticle_world_scale(f32::NAN, 1.5), None);
+        assert_eq!(scale_reticle_world_scale(4.0, f32::INFINITY), None);
+        assert_eq!(scale_reticle_world_scale(f32::MAX, 2.0), None);
     }
 }

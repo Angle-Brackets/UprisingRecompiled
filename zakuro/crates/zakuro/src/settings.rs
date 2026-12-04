@@ -2382,6 +2382,13 @@ impl Settings {
         } else {
             default_touch_opacity()
         };
+        settings.reticle_scale = if settings.reticle_scale.is_finite() {
+            settings
+                .reticle_scale
+                .clamp(kiu_common::RETICLE_SCALE_MIN, kiu_common::RETICLE_SCALE_MAX)
+        } else {
+            default_unit_scale()
+        };
         settings.land_camera_distance = if settings.land_camera_distance.is_finite() {
             settings
                 .land_camera_distance
@@ -2613,6 +2620,28 @@ mod tests {
         // RecompLauncher TOML literal `top_shape = "wide16x10"` parses directly to Wide16x10.
         let deck = Settings::from_toml_str("top_shape = \"wide16x10\"\n").unwrap();
         assert_eq!(deck.top_shape, TopShape::Wide16x10);
+
+        // Out-of-range and non-finite reticle_scale values clamp safely.
+        assert!(
+            (Settings::from_toml_str("reticle_scale = 0.1\n").unwrap().reticle_scale
+                - kiu_common::RETICLE_SCALE_MIN)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (Settings::from_toml_str("reticle_scale = 3.0\n").unwrap().reticle_scale
+                - kiu_common::RETICLE_SCALE_MAX)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (Settings::from_toml_str("reticle_scale = nan\n").unwrap().reticle_scale - 1.0).abs()
+                < 1e-6
+        );
+        assert!(
+            (Settings::from_toml_str("reticle_scale = inf\n").unwrap().reticle_scale - 1.0).abs()
+                < 1e-6
+        );
     }
 
     #[test]

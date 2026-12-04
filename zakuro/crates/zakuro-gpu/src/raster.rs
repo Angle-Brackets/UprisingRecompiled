@@ -6039,12 +6039,10 @@ fn transform_top_battle_hud_triangles(
     let hud_s = crate::hud_scale();
     let health_s = (hud_s * hud_cfg.health_scale).clamp(0.40, 2.0);
     let score_s = (hud_s * hud_cfg.score_scale).clamp(0.40, 2.0);
-    let ret_s = crate::reticle_scale();
     let need_scale = (scale_x - 1.0).abs() > 1e-4
         || (hud_s - 1.0).abs() > 1e-4
         || (health_s - 1.0).abs() > 1e-4
-        || (score_s - 1.0).abs() > 1e-4
-        || (ret_s - 1.0).abs() > 1e-4;
+        || (score_s - 1.0).abs() > 1e-4;
     let need_cull = !show_health || !show_score;
     if (!need_cull && !need_scale) || shaded.len() < 3 {
         return TopHudFilter::KeepAll;
@@ -6172,8 +6170,6 @@ fn transform_top_battle_hud_triangles(
     } else {
         120.0
     };
-    let other_is_reticle =
-        has_other && !other_is_fullscreen && (other_r - other_l) <= 100.0 && (other_d - other_u) <= 100.0;
 
     let mut modified = culled > 0;
     let mut kept = Vec::with_capacity(items.len() * 3);
@@ -6197,8 +6193,7 @@ fn transform_top_battle_hud_triangles(
                 TriRole::Health => Some((0.0, 0.0, scale_x * health_s, health_s)),
                 TriRole::Score => Some((400.0, 0.0, scale_x * score_s, score_s)),
                 TriRole::Other if !other_is_fullscreen => {
-                    let s = if other_is_reticle { ret_s } else { hud_s };
-                    Some((other_pivot_sx, other_pivot_sy, scale_x * s, s))
+                    Some((other_pivot_sx, other_pivot_sy, scale_x * hud_s, hud_s))
                 }
                 TriRole::Other | TriRole::Untouched => None,
             };
@@ -10324,8 +10319,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
             let score_s = (hud_s * hud_cfg.score_scale).clamp(0.40, 2.0);
             let hud_scaled = (hud_s - 1.0).abs() > 1e-4
                 || (health_s - 1.0).abs() > 1e-4
-                || (score_s - 1.0).abs() > 1e-4
-                || (crate::reticle_scale() - 1.0).abs() > 1e-4;
+                || (score_s - 1.0).abs() > 1e-4;
             let need_top_transform = (scale_x - 1.0).abs() > 1e-4 || hud_scaled;
             if (!hud_cfg.show_health
                 || !hud_cfg.show_score
@@ -16925,5 +16919,38 @@ pub(crate) mod tests {
         let regs = [0u32; 0x300];
         assert!(!skip_bottom_in_play(&regs, true, false, false, 64));
         crate::set_dual_screen_active(false);
+    }
+
+    #[test]
+    fn reticle_scale_does_not_distort_small_2d_hud_quads() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        set_hud_config(HudConfig::default());
+        crate::set_hud_scale(1.0);
+        crate::set_reticle_scale(1.5);
+        let v = |sx: f32, sy: f32| -> Vertex {
+            let bx = 240.0 - sy;
+            let by = 400.0 - sx;
+            Vertex {
+                clip: [bx / 120.0 - 1.0, by / 200.0 - 1.0, -0.5, 1.0],
+                color: RED,
+                texcoords: [[0.0; 2]; 3],
+                quaternion: [0.0, 0.0, 0.0, 1.0],
+                view: [0.0; 3],
+                ..Default::default()
+            }
+        };
+        let small_quad = [
+            v(184.0, 104.0),
+            v(216.0, 104.0),
+            v(216.0, 136.0),
+            v(184.0, 104.0),
+            v(216.0, 136.0),
+            v(184.0, 136.0),
+        ];
+        assert!(matches!(
+            transform_top_battle_hud_triangles(&small_quad, 0, true, true, 1.0),
+            TopHudFilter::KeepAll
+        ));
+        crate::set_reticle_scale(1.0);
     }
 }

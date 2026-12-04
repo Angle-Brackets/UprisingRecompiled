@@ -115,13 +115,16 @@ pub fn hud_scale() -> f32 {
     if v.is_finite() { v.clamp(0.5, 1.5) } else { 1.0 }
 }
 
-/// Sets the battle reticle scale factor (`0.50..=1.50`).
+/// Sets the GPU HUD reticle scale override (`0.50..=1.50`).
+/// Note: Kid Icarus: Uprising renders its targeting reticle as a 3D perspective
+/// model scaled natively via `kiu_common::set_reticle_scale`; kept for API stability.
 pub fn set_reticle_scale(scale: f32) {
     let clamped = if scale.is_finite() { scale.clamp(0.5, 1.5) } else { 1.0 };
     RETICLE_SCALE_BITS.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Active battle reticle scale factor (`0.50..=1.50`).
+/// Active GPU HUD reticle scale override (`0.50..=1.50`).
+/// Note: KIU's 3D targeting reticle is scaled natively via `kiu_common::reticle_scale`.
 pub fn reticle_scale() -> f32 {
     let v = f32::from_bits(RETICLE_SCALE_BITS.load(std::sync::atomic::Ordering::Relaxed));
     if v.is_finite() { v.clamp(0.5, 1.5) } else { 1.0 }

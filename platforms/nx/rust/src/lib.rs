@@ -484,6 +484,8 @@ pub struct Unx {
     menu: menu::Menu,
     /// root data directory (`sdmc:/switch/uprisingnx/data`) for live saves & mods
     data_dir: PathBuf,
+    /// active KIU Title ID (USA `0004000000030100` or Europe `0004000000030200`)
+    program_id: u64,
     /// background GitHub Releases auto-updater
     updater: updater::Updater,
     aim: aim::Aim,
@@ -1139,12 +1141,13 @@ pub unsafe extern "C" fn unx_create(nwindow: *mut c_void, rom: *const c_char, da
         Ok(found) => found,
         Err(notice) => return make_notice(presenter, menu, notice),
     };
+    let program_id = title.program_id();
     let rom = rom_path.to_string_lossy().into_owned();
 
     let force_interpret = std::env::var("UNX_INTERPRET").is_ok_and(|v| v == "1");
     let linked = recomp.as_ref().map(|r| {
         log::info!("unx: recompiled code linked in, ABI {}, {} entries, {} modules", r.abi, r.entry_count, r.module_count);
-        zakuro_core::recompiled::Linked::new(0x0004000000030100, r.abi, r.entries, r.entry_count, r.modules, r.module_count)
+        zakuro_core::recompiled::Linked::new(program_id, r.abi, r.entries, r.entry_count, r.modules, r.module_count)
     });
 
     let (loaded_aot, preloaded_code) = if linked.is_none() && !force_interpret {
@@ -1159,7 +1162,7 @@ pub unsafe extern "C" fn unx_create(nwindow: *mut c_void, rom: *const c_char, da
     nx_audio_init();
 
     let data_dir_path = PathBuf::from(&data_dir);
-    if let Some(import_notice) = saves::auto_import_on_boot(&data_dir_path) {
+    if let Some(import_notice) = saves::auto_import_on_boot(&data_dir_path, program_id) {
         menu.notify(import_notice);
     }
 
@@ -1294,6 +1297,7 @@ pub unsafe extern "C" fn unx_create(nwindow: *mut c_void, rom: *const c_char, da
         },
         menu,
         data_dir: data_dir_path,
+        program_id,
         updater: updater::Updater::new(
             env!("UNX_VERSION"),
             env!("UNX_GIT_SHA"),
@@ -1398,7 +1402,10 @@ fn unx_menu(unx: &mut Unx, input: Option<&UnxInput>) -> Option<u32> {
     }
     if !was_open {
         audio_pause(true);
-        unx.menu.set_save_counts(saves::pending_import_count(), saves::live_save_count(&unx.data_dir));
+        unx.menu.set_save_counts(
+            saves::pending_import_count(),
+            saves::live_save_count(&unx.data_dir, unx.program_id),
+        );
     }
     unx.menu.set_update_view(unx.updater.view());
     unx.menu.set_picker_view(unx.updater.picker_view());
@@ -1446,18 +1453,24 @@ fn unx_menu(unx: &mut Unx, input: Option<&UnxInput>) -> Option<u32> {
             unx.menu.set_picker_view(unx.updater.picker_view());
         }
         Some(menu::Changed::ImportSave) => {
-            match saves::import_from_menu(&unx.data_dir) {
+            match saves::import_from_menu(&unx.data_dir, unx.program_id) {
                 Ok(msg) => unx.menu.set_status(msg, false),
                 Err(err) => unx.menu.set_status(err, true),
             }
-            unx.menu.set_save_counts(saves::pending_import_count(), saves::live_save_count(&unx.data_dir));
+            unx.menu.set_save_counts(
+                saves::pending_import_count(),
+                saves::live_save_count(&unx.data_dir, unx.program_id),
+            );
         }
         Some(menu::Changed::ExportSave) => {
-            match saves::export_from_menu(&unx.data_dir) {
+            match saves::export_from_menu(&unx.data_dir, unx.program_id) {
                 Ok(msg) => unx.menu.set_status(msg, false),
                 Err(err) => unx.menu.set_status(err, true),
             }
-            unx.menu.set_save_counts(saves::pending_import_count(), saves::live_save_count(&unx.data_dir));
+            unx.menu.set_save_counts(
+                saves::pending_import_count(),
+                saves::live_save_count(&unx.data_dir, unx.program_id),
+            );
         }
         Some(menu::Changed::Quit) => {
             log::info!("unx: quit from the menu (frame {})", unx.frame);

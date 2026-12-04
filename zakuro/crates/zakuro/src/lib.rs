@@ -2088,6 +2088,7 @@ impl ApplicationHandler for App {
                 kiu_common::set_target_aspect(eff_aspect);
                 zakuro_gpu::set_hud_scale(self.settings.hud_scale);
                 zakuro_gpu::set_reticle_scale(self.settings.reticle_scale);
+                kiu_common::set_reticle_scale(self.settings.reticle_scale);
                 kiu_common::set_expand_land_pitch(self.settings.expand_land_pitch);
                 kiu_common::set_land_camera_distance(self.settings.land_camera_distance);
                 kiu_common::set_land_fov_offset(self.settings.land_fov_offset);
@@ -4670,6 +4671,7 @@ impl App {
         });
         self.link_room();
         zakuro_gpu::set_reticle_scale(self.settings.reticle_scale);
+        kiu_common::set_reticle_scale(self.settings.reticle_scale);
         kiu_common::set_expand_land_pitch(self.settings.expand_land_pitch);
         kiu_common::set_land_camera_distance(self.settings.land_camera_distance);
         kiu_common::set_land_fov_offset(self.settings.land_fov_offset);
