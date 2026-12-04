@@ -555,39 +555,51 @@ jobs:
               "A new update is out for **Windows**, **macOS (Apple Silicon)**, "
               "**Linux / Steam Deck**, and **Nintendo Switch**."
           )
-          added = extract_section_bullets(body, "Added")
-          fixed = extract_section_bullets(body, "Fixed")
+          added = extract_section_bullets(body, "Added", max_chars=950)
+          fixed = extract_section_bullets(body, "Fixed", max_chars=650)
 
-          fields = []
+          # Full-width Markdown body for release notes so nothing gets compressed into a narrow embed box.
+          parts = [f"# {title}", "", summary]
           if added:
-              fields.append({"name": "Highlights", "value": added, "inline": False})
+              parts += ["", "### Highlights", added]
           if fixed:
-              fields.append({"name": "Fixes & Polish", "value": fixed, "inline": False})
-          fields.append({
-              "name": "Downloads",
-              "value": (
-                  f"[Release Page & Desktop / Switch Builds]({url})  |  "
-                  f"[Android Beta (Discussion #37)](https://github.com/{repo}/discussions/37)"
-              ),
-              "inline": False,
-          })
+              parts += ["", "### Fixes & Polish", fixed]
+          content = "\n".join(parts)
+          if len(content) > 1950:
+              content = content[:1947].rstrip() + "..."
 
-          logo_url = f"https://raw.githubusercontent.com/{repo}/main/docs/logo.png"
+          # Compact embed strictly for downloads, links, and feedback with the square wing app icon.
+          icon_url = f"https://raw.githubusercontent.com/{repo}/main/platforms/nx/c/icon.jpg"
           footer_left = f"{tag} — {tagline}" if tagline else tag
           payload = {
-              "username": "Kid Icarus: Uprising Recompiled",
-              "avatar_url": logo_url,
+              "content": content,
               "embeds": [
                   {
-                      "author": {"name": "New Stable Release", "url": url},
-                      "title": title,
+                      "title": f"Downloads & Feedback — {tag}",
                       "url": url,
                       "color": 0xE4C672,
-                      "thumbnail": {"url": logo_url},
-                      "description": summary,
-                      "fields": fields,
+                      "thumbnail": {"url": icon_url},
+                      "fields": [
+                          {
+                              "name": "Downloads",
+                              "value": (
+                                  f"[GitHub Release (Windows / macOS / Linux / Switch)]({url})\n"
+                                  f"[Android Beta APK (Discussion #37)](https://github.com/{repo}/discussions/37)"
+                              ),
+                              "inline": False,
+                          },
+                          {
+                              "name": "Feedback & Links",
+                              "value": (
+                                  f"[Report a Bug](https://github.com/{repo}/issues)  |  "
+                                  f"[Full Changelog](https://github.com/{repo}/blob/main/CHANGELOG.md)  |  "
+                                  "[RecompLauncher](https://recomplauncher.com/game/uprisingrecompiled)"
+                              ),
+                              "inline": False,
+                          },
+                      ],
                       "footer": {
-                          "text": f"{footer_left} · Update in-app via Settings -> System or download from GitHub"
+                          "text": f"{footer_left} · Update in-app via Settings -> System"
                       },
                   }
               ],
