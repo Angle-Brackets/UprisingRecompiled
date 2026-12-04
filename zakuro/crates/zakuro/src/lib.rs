@@ -1818,9 +1818,26 @@ fn coupled_60_behind(now: Instant, next_frame: Instant, interpolating: bool, sho
     now > next_frame + slack
 }
 
+/// Returns whether `coupled_60` should pace to `next_frame` *before* calling
+/// `present()`. Non-blocking presenters (`MAILBOX` / `IMMEDIATE`, `waits == false`)
+/// overwrite queued images instead of holding them until VSync; presenting right
+/// after `emulate()` exposes the asymmetric even/odd 30 Hz work split
+/// (`T_even ~ 5-14 ms` vs `T_odd ~ 0.5 ms`), causing `present(real)` to land
+/// `< 16.67 ms` after `present(between)` and overwrite the interpolated `t = 0.5`
+/// frame in `MAILBOX` for seconds at a time on 60 Hz displays (and adding judder
+/// on higher-refresh displays). Sleeping until `next_frame` before presenting
+/// absorbs `T_even` inside the frame budget so consecutive presents fire at a flat
+/// `FRAME_TIME` cadence. Blocking `FIFO` presenters (`waits == true`) keep
+/// presenting immediately so they queue ahead of hardware VBlank.
+#[inline]
+fn coupled_60_sleep_before_present(waits: bool) -> bool {
+    !waits
+}
+
 /// Evaluates whether `coupled_60` should skip presenting this frame and updates
-/// `next_frame` so genuine FIFO lag re-anchors cleanly without drifting or
-/// piling up debt across subsequent odd/even 60 Hz pairs.
+/// `next_frame` so genuine lag re-anchors cleanly without drifting, piling up
+/// debt across subsequent odd/even 60 Hz pairs, or bursting back-to-back
+/// presents into `MAILBOX` after a hitch.
 fn step_coupled_60_pacing(
     now: Instant,
     next_frame: &mut Instant,
@@ -1833,7 +1850,12 @@ fn step_coupled_60_pacing(
     *next_frame += FRAME_TIME;
     let behind = coupled_60_behind(now, *next_frame, interpolating, showing_between);
     let unshown = skips_showing(playing, behind, waits, skipped);
-    if playing && (interpolating || showing_between) && waits && behind {
+    let reanchor = if waits {
+        (interpolating || showing_between) && behind
+    } else {
+        now > *next_frame + FRAME_TIME
+    };
+    if playing && reanchor {
         *next_frame = now;
     }
     unshown
@@ -5971,6 +5993,7 @@ impl App {
         }
         let fps_limit = self.settings.fps_limit;
         let coupled_60 = !fast && fps_limit == FpsLimit::Fps60;
+        let mut coupled_60_slept = false;
 
         if fast || coupled_60 {
             if playing {
@@ -6016,6 +6039,10 @@ impl App {
             if unshown {
                 self.skipped += 1;
             } else {
+                if coupled_60 && coupled_60_sleep_before_present(waits) {
+                    sleep_until_precise(self.next_frame, playing);
+                    coupled_60_slept = true;
+                }
                 self.skipped = 0;
                 let start = Instant::now();
                 self.present(event_loop, false);
@@ -6028,6 +6055,29 @@ impl App {
         } else {
             // Decoupled emulation (locked to 1x 3DS VBlank rate ~59.83 Hz) and presentation
             // (30, 90, 120, 144, 165, 240 FPS, or Uncapped).
+            let interval = present_interval_for(fps_limit, playing);
+            let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
+            // If a capped high-FPS present is already due right when an emulation
+            // tick also becomes due, present first so a heavy even-VBlank `emulate()`
+            // cannot delay this present into the next present tick and overwrite it in MAILBOX.
+            if playing && fps_limit.is_high_fps() && interval.is_some() {
+                let now = Instant::now();
+                if now >= self.next_present {
+                    let behind = now > self.next_frame + FRAME_TIME / 2;
+                    if skips_showing(playing, behind, waits, self.skipped) {
+                        self.skipped += 1;
+                    } else {
+                        self.skipped = 0;
+                        let start = Instant::now();
+                        self.present(event_loop, true);
+                        if let Some(iv) = interval {
+                            self.next_present = (self.next_present + iv).max(Instant::now() - iv);
+                        }
+                        self.spent.showing.add(start.elapsed());
+                        self.shown += 1;
+                    }
+                }
+            }
             if playing {
                 if Instant::now() >= self.next_frame {
                     let scheduled = self.next_frame;
@@ -6065,11 +6115,9 @@ impl App {
                 }
             }
 
-            let interval = present_interval_for(fps_limit, playing);
             let now = Instant::now();
             let present_due = interval.is_none_or(|_| now >= self.next_present);
             let behind = playing && now > self.next_frame + FRAME_TIME / 2;
-            let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
             if present_due {
                 if skips_showing(playing, behind, waits, self.skipped) {
                     self.skipped += 1;
@@ -6133,7 +6181,9 @@ impl App {
 
         if !fast {
             if coupled_60 {
-                sleep_until_precise(self.next_frame, playing);
+                if !coupled_60_slept {
+                    sleep_until_precise(self.next_frame, playing);
+                }
             } else if let Some(_) = present_interval_for(fps_limit, playing) {
                 let wake = if playing { self.next_frame.min(self.next_present) } else { self.next_present };
                 sleep_until_precise(wake, playing && (fps_limit.is_high_fps() || self.settings.frame_interpolation));
@@ -7912,6 +7962,117 @@ mod tests {
             }
             assert_eq!(lag_next, lag_now, "next_frame must stay re-anchored under sustained FIFO lag");
         }
+    }
+
+    #[test]
+    fn coupled_60_mailbox_pacing_eliminates_60hz_display_overwrites_on_asymmetric_pairs() {
+        assert!(coupled_60_sleep_before_present(false), "MAILBOX/IMMEDIATE must sleep before present");
+        assert!(!coupled_60_sleep_before_present(true), "FIFO must present before sleep");
+
+        // Model 20 seconds (1200 frames = 600 even/odd interpolated KIU pairs) with
+        // realistic asymmetric work (7.0 ms even 3D+twin VBlank, 0.5 ms odd VBlank,
+        // 0.3 ms blit) sampled by a 60.000 Hz display (16.6667 ms VSync, MAILBOX latest-wins).
+        let simulate_60hz_scanout = |sleep_before_present: bool| -> (u32, u32) {
+            let start = Instant::now();
+            let mut now = start;
+            let mut next_frame = start;
+            let mut presents: Vec<(Duration, u32)> = Vec::with_capacity(1200);
+
+            for frame_id in 0..1200u32 {
+                let showing_between = frame_id % 2 == 0;
+                now += if showing_between {
+                    Duration::from_micros(7_000)
+                } else {
+                    Duration::from_micros(500)
+                };
+                let unshown = step_coupled_60_pacing(now, &mut next_frame, true, false, 0, true, showing_between);
+                assert!(!unshown, "MAILBOX never skips frames");
+                if sleep_before_present && next_frame > now {
+                    now = next_frame;
+                }
+                now += Duration::from_micros(300);
+                presents.push((now.duration_since(start), frame_id));
+                if !sleep_before_present && next_frame > now {
+                    now = next_frame;
+                }
+            }
+
+            // Sample at exact 60.000 Hz scanout ticks after warmup and count how many
+            // `between` frames were overwritten before scanout + longest duplicate run.
+            let display_period_ns: u128 = 1_000_000_000 / 60;
+            let mut p_idx = 0usize;
+            let mut last_shown: Option<u32> = None;
+            let mut overwritten_between = 0u32;
+            let mut prev_dup = false;
+            let mut alt_dup_streak = 0u32;
+            let mut max_alt_dup_streak = 0u32;
+
+            for vblank in 5..1190u128 {
+                let t_ns = vblank * display_period_ns;
+                while p_idx + 1 < presents.len() && presents[p_idx + 1].0.as_nanos() <= t_ns {
+                    p_idx += 1;
+                }
+                let shown_id = presents[p_idx].1;
+                if let Some(prev_id) = last_shown {
+                    if shown_id > prev_id + 1 {
+                        for skipped_id in (prev_id + 1)..shown_id {
+                            if skipped_id % 2 == 0 {
+                                overwritten_between += 1;
+                            }
+                        }
+                    }
+                    let is_dup = shown_id == prev_id;
+                    if is_dup != prev_dup {
+                        alt_dup_streak += 1;
+                        max_alt_dup_streak = max_alt_dup_streak.max(alt_dup_streak);
+                    } else {
+                        alt_dup_streak = 0;
+                    }
+                    prev_dup = is_dup;
+                }
+                last_shown = Some(shown_id);
+            }
+            (overwritten_between, max_alt_dup_streak)
+        };
+
+        let (legacy_overwritten, legacy_30fps_streak) = simulate_60hz_scanout(false);
+        assert!(
+            legacy_overwritten >= 200 && legacy_30fps_streak >= 60,
+            "legacy present-before-sleep should reproduce Issue #54's multi-second 30 fps dropouts \
+             (got overwritten={legacy_overwritten}, streak={legacy_30fps_streak})"
+        );
+
+        let (fixed_overwritten, fixed_30fps_streak) = simulate_60hz_scanout(true);
+        assert_eq!(
+            fixed_overwritten, 0,
+            "sleep-before-present must never overwrite t = 0.5 between frames in MAILBOX"
+        );
+        assert!(
+            fixed_30fps_streak <= 2,
+            "sleep-before-present must eliminate sustained 30 fps stretches (got streak={fixed_30fps_streak})"
+        );
+    }
+
+    #[test]
+    fn coupled_60_mailbox_reanchors_after_hitch_without_bursting() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut next_frame = start;
+
+        // Asymmetric 21 ms + 12 ms pairs stay locked to FRAME_TIME without drifting.
+        for i in 0..20u32 {
+            now += if i % 2 == 0 { Duration::from_millis(21) } else { Duration::from_millis(12) };
+            assert!(!step_coupled_60_pacing(now, &mut next_frame, true, false, 0, true, i % 2 == 0));
+            if next_frame > now {
+                now = next_frame;
+            }
+        }
+        assert_eq!(next_frame.duration_since(start), FRAME_TIME * 20);
+
+        // A genuine 90 ms hitch re-anchors `next_frame` so subsequent frames don't rapid-fire into MAILBOX.
+        now += Duration::from_millis(90);
+        assert!(!step_coupled_60_pacing(now, &mut next_frame, true, false, 0, true, true));
+        assert_eq!(next_frame, now, "MAILBOX must re-anchor after a > 2 * FRAME_TIME hitch");
     }
 
     #[test]
