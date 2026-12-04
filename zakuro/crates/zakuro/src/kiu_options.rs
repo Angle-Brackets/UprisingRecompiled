@@ -4825,7 +4825,7 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
     }
     ui.add_space(4.0);
     ui.label(
-        RichText::new("Press Esc to cancel. Press any key, mouse button (LMB, RMB, Middle, Mouse 4/5+), or scroll wheel to bind.")
+        RichText::new("Press Esc to cancel. Press any key, mouse button (LMB, RMB, Middle, Mouse 4/5+), or scroll wheel to bind. Multiple actions can share the same key or button.")
             .small()
             .color(MUTED_INK),
     );
@@ -5191,9 +5191,9 @@ fn tab_controller(
 
     ui.add_space(8.0);
     let pad_hint = if settings.pad_sprint_mode.is_dedicated() && settings.pad.sprint == gilrs::Button::LeftThumb {
-        "Press Esc to cancel rebinding, or Backspace to unbind. Fixed sticks: Left = Move, Right = Aim, L3 (Click) = Sprint / Dodge (On Foot), R3 (Click) = Bottom screen, Home = Pause."
+        "Press Esc to cancel rebinding, or Backspace to unbind. Multiple actions can share the same button (e.g. Confirm + Sprint / Dodge). Fixed sticks: Left = Move, Right = Aim, L3 (Click) = Sprint / Dodge (On Foot), R3 (Click) = Bottom screen, Home = Pause."
     } else {
-        "Press Esc to cancel rebinding, or Backspace to unbind. Fixed sticks: Left = Move, Right = Aim, L3 (Click) = Center camera, R3 (Click) = Bottom screen, Home = Pause."
+        "Press Esc to cancel rebinding, or Backspace to unbind. Multiple actions can share the same button (e.g. Confirm + Sprint / Dodge). Fixed sticks: Left = Move, Right = Aim, L3 (Click) = Center camera, R3 (Click) = Bottom screen, Home = Pause."
     };
     ui.label(RichText::new(pad_hint).small().color(MUTED_INK));
     ui.add_space(2.0);

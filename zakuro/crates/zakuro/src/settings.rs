@@ -849,34 +849,15 @@ impl Keys {
         matches!(index, 16 | 17 | 23 | 24 | 25)
     }
 
-    /// Rebinds action `index` (matching [`Self::all_mut`]) to `bind`, resolving duplicate bindings
-    /// cleanly so camera actions (`Free Camera Pan`, `Center Camera`) or fire/sprint never stay
-    /// double-bound on the same key or mouse button.
+    /// Rebinds action `index` (matching [`Self::all_mut`]) to `bind`.
+    ///
+    /// Preserves all other bindings so multiple actions (such as `Confirm (A)` and
+    /// `Sprint / Dodge`) can intentionally share the same key or mouse button.
     pub fn rebind(&mut self, index: usize, bind: KeyBind) {
         let mut all = self.all_mut();
-        if index >= all.len() {
-            return;
+        if let Some((_, slot)) = all.get_mut(index) {
+            **slot = bind;
         }
-        let old = *all[index].1;
-        if old == bind {
-            return;
-        }
-        if bind != KeyBind::Unbound {
-            let mut old_placed = old == KeyBind::Unbound
-                || all.iter().enumerate().any(|(i, (_, b))| i != index && **b == old);
-            for (i, (_, bound)) in all.iter_mut().enumerate() {
-                if i == index || **bound != bind {
-                    continue;
-                }
-                if !Self::is_optional(i) && !old_placed {
-                    **bound = old;
-                    old_placed = true;
-                } else {
-                    **bound = KeyBind::Unbound;
-                }
-            }
-        }
-        *all[index].1 = bind;
     }
 
     /// Action-first Kid Icarus movement & combat keyboard bindings `(index_in_all_mut, label)`.
@@ -1104,37 +1085,15 @@ impl PadButtons {
         ]
     }
 
-    /// Rebinds action `index` (matching [`Self::all_mut`]) to `button`, resolving any
-    /// duplicate binding so another action (such as `Z-Target / Recenter (R)` or
-    /// `Recenter Reticle (Y)`) never stays stuck on the newly assigned trigger or bumper.
+    /// Rebinds action `index` (matching [`Self::all_mut`]) to `button`.
+    ///
+    /// Preserves all other bindings so multiple actions (such as `Confirm (A)` and
+    /// `Sprint / Dodge`) can intentionally share the same controller button.
     pub fn rebind(&mut self, index: usize, button: Button) {
         let mut all = self.all_mut();
-        if index >= all.len() {
-            return;
+        if let Some((_, slot)) = all.get_mut(index) {
+            **slot = button;
         }
-        let old = *all[index].1;
-        if old == button {
-            return;
-        }
-        if button != Button::Unknown {
-            // Track whether we already gave `old` to a displaced non-optional binding so
-            // we never duplicate `old` across two slots either.
-            let mut old_placed = old == Button::Unknown
-                || all.iter().enumerate().any(|(i, (_, b))| i != index && **b == old);
-            for (i, (_, bound)) in all.iter_mut().enumerate() {
-                if i == index || **bound != button {
-                    continue;
-                }
-                let is_optional = matches!(i, 12 | 13 | 14 | 15);
-                if !is_optional && !old_placed {
-                    **bound = old;
-                    old_placed = true;
-                } else {
-                    **bound = Button::Unknown;
-                }
-            }
-        }
-        *all[index].1 = button;
     }
 }
 
@@ -2816,34 +2775,34 @@ toggle_bottom = "F2"
     }
 
     #[test]
-    fn pad_rebind_swaps_non_optional_and_clears_optional_duplicates() {
-        // Default: L = LB (LeftTrigger), R = RB (RightTrigger), ZL = LT, ZR = RT.
+    fn pad_rebind_allows_multi_button_mapping_and_optional_clear() {
         let mut pad = PadButtons::default();
-        // Rebinding Fire (L, index 4) to RB swaps Z-Target (R, index 5) to LB so RB no longer sticks to camera recenter.
+        let confirm_btn = pad.a;
+        assert_eq!(confirm_btn, Button::East);
+        // Mapping Sprint / Dodge (index 14) to Confirm A's button keeps both bound to it.
+        pad.rebind(14, confirm_btn);
+        assert_eq!(pad.a, confirm_btn);
+        assert_eq!(pad.sprint, confirm_btn);
+
+        // Mapping Fire (L, index 4) to RB does not steal or clear Z-Target (R, index 5).
         pad.rebind(4, Button::RightTrigger);
         assert_eq!(pad.l, Button::RightTrigger);
-        assert_eq!(pad.r, Button::LeftTrigger);
+        assert_eq!(pad.r, Button::RightTrigger);
 
-        // Rebinding Fire (L, index 4) to RT clears optional Fire Alt (ZR, index 13) instead of leaving duplicates.
-        pad.rebind(4, Button::RightTrigger2);
-        assert_eq!(pad.l, Button::RightTrigger2);
-        assert_eq!(pad.zr, Button::Unknown);
-
-        // Rebinding unbound Fire Alt (ZR, index 13) onto R's current button clears R so R never sticks to that trigger.
-        pad.rebind(13, Button::LeftTrigger);
-        assert_eq!(pad.zr, Button::LeftTrigger);
-        assert_eq!(pad.r, Button::Unknown);
-
-        // Optional Free Camera Pan defaults to unbound and can be bound/cleared cleanly.
+        // Optional Free Camera Pan defaults to unbound and can be bound/cleared without affecting other slots.
         assert_eq!(pad.free_camera, Button::Unknown);
-        pad.rebind(15, Button::RightThumb);
-        assert_eq!(pad.free_camera, Button::RightThumb);
+        pad.rebind(15, confirm_btn);
+        assert_eq!(pad.free_camera, confirm_btn);
+        assert_eq!(pad.a, confirm_btn);
+        assert_eq!(pad.sprint, confirm_btn);
         pad.rebind(15, Button::Unknown);
         assert_eq!(pad.free_camera, Button::Unknown);
+        assert_eq!(pad.a, confirm_btn);
+        assert_eq!(pad.sprint, confirm_btn);
     }
 
     #[test]
-    fn keys_camera_binds_rebind_and_unbound_roundtrip() {
+    fn keys_camera_binds_rebind_multi_mapping_and_unbound_roundtrip() {
         let mut keys = Keys::default();
         assert_eq!(keys.free_camera, KeyBind::Mouse(MouseBind::Right));
         assert_eq!(keys.center_camera, KeyBind::Mouse(MouseBind::Middle));
@@ -2851,10 +2810,16 @@ toggle_bottom = "F2"
         assert!(!keys.binds_non_camera(MouseBind::Right));
         assert!(!keys.binds(KeyBind::Unbound));
 
-        // Binding Fire (L, index 4) to Right Click clears optional Free Camera Pan (index 24).
+        // Mapping Sprint / Dodge (index 23) to Confirm A's key keeps both bound to the same key.
+        let confirm_key = keys.a;
+        keys.rebind(23, confirm_key);
+        assert_eq!(keys.a, confirm_key);
+        assert_eq!(keys.sprint, confirm_key);
+
+        // Binding Fire (L, index 4) to Right Click preserves Free Camera Pan (index 24) until explicitly cleared.
         keys.rebind(4, KeyBind::Mouse(MouseBind::Right));
         assert_eq!(keys.l, KeyBind::Mouse(MouseBind::Right));
-        assert_eq!(keys.free_camera, KeyBind::Unbound);
+        assert_eq!(keys.free_camera, KeyBind::Mouse(MouseBind::Right));
 
         // Rebinding Free Camera Pan to Left Alt works and roundtrips through TOML with Unbound center_camera.
         keys.rebind(24, KeyBind::Key(KeyCode::AltLeft));
@@ -2863,6 +2828,8 @@ toggle_bottom = "F2"
         s.keys = keys.clone();
         let saved = toml::to_string_pretty(&s).unwrap();
         let loaded = Settings::from_toml_str(&saved).unwrap();
+        assert_eq!(loaded.keys.a, confirm_key);
+        assert_eq!(loaded.keys.sprint, confirm_key);
         assert_eq!(loaded.keys.free_camera, KeyBind::Key(KeyCode::AltLeft));
         assert_eq!(loaded.keys.center_camera, KeyBind::Unbound);
     }
