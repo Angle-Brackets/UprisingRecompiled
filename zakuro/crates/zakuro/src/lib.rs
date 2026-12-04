@@ -463,6 +463,7 @@ fn init_app(
         keyboard: {
             let mut kb = Keyboard::new(settings.keys.clone());
             kb.set_sprint_mode(settings.sprint_mode);
+            kb.set_air_manual_barrel_roll(settings.air_manual_barrel_roll);
             kb
         },
         sprint: input::SprintController::default(),
@@ -1156,20 +1157,10 @@ fn kiu_cache_path(data_dir: Option<&Path>, program_id: u64, text_hash: u64) -> P
 fn prepare_kiu_rom(
     rom_path: &Path,
     data_dir: Option<&Path>,
-    japanese_voices: bool,
+    _japanese_voices: bool,
 ) -> Result<(zakuro_fs::Title, Vec<u8>, bool, u64), kiu_common::RomNotice> {
     let mut title = kiu_common::validate_kiu_rom(rom_path, KIU_ROM_HINT)?;
-    let extra_overlays: Vec<PathBuf> = data_dir
-        .and_then(|d| voice_pack::active_overlay_dir(d, title.program_id(), japanese_voices))
-        .into_iter()
-        .collect();
-    if !extra_overlays.is_empty() {
-        log::info!(
-            "voice_pack: layering Japanese (Undub) voice pack over {:016X}",
-            title.program_id()
-        );
-    }
-    zakuro_core::mods::lay_with_extra(&mut title, data_dir, &extra_overlays);
+    zakuro_core::mods::apply_exheader(&mut title, data_dir);
     let (code_bytes, modded) = zakuro_core::mods::code(&title, data_dir).map_err(|err| {
         let name = rom_path
             .file_name()
@@ -3481,6 +3472,18 @@ impl App {
         config.wireless_reboot = self.wireless_reboot.take();
         if self.kiu_mode {
             config.language = self.settings.language.clamp_for_kiu_program(program_id).code();
+            let jp_voices = self.settings.voice_language == VoiceLanguage::Japanese;
+            if let Some(overlay) = self
+                .data_dir
+                .as_deref()
+                .and_then(|d| voice_pack::active_overlay_dir(d, program_id, jp_voices))
+            {
+                log::info!(
+                    "voice_pack: layering Japanese (Undub) voice pack over {:016X}",
+                    program_id
+                );
+                config.extra_mod_dirs.push(overlay);
+            }
         }
         if !self.options.interpreter && self.settings.recompiled {
             #[cfg(not(target_os = "horizon"))]
@@ -4744,6 +4747,7 @@ impl App {
         self.apply_camera();
         self.keyboard.set_keys(self.settings.keys.clone());
         self.keyboard.set_sprint_mode(self.settings.sprint_mode);
+        self.keyboard.set_air_manual_barrel_roll(self.settings.air_manual_barrel_roll);
         self.sprint.reset();
         self.gamepads.set_buttons(self.settings.pad.clone());
         self.gamepads.set_deadzone(self.settings.pad_deadzone);
@@ -6193,14 +6197,17 @@ impl App {
             let menu_blocks_pad = (self.menus.menu_open || self.menus.settings_open || self.menus.options_open)
                 && self.menus.rebinding_pad.is_none();
             let suppress_select = self.kiu_mode && self.menus.rebinding_pad.is_none();
-            let on_foot = is_kiu
+            let in_battle_controls = is_kiu
                 && !kiu_paused
                 && !menu_blocks_pad
                 && game.replay.is_none()
-                && game.out_of_play <= IN_PLAY_QUIET
-                && game.game_mode == input::GAME_ON_FOOT;
-            let kb_sprint_dedicated = on_foot && self.settings.sprint_mode.is_dedicated();
-            let pad_sprint_dedicated = on_foot && self.settings.pad_sprint_mode.is_dedicated();
+                && game.out_of_play <= IN_PLAY_QUIET;
+            let on_foot = in_battle_controls && game.game_mode == input::GAME_ON_FOOT;
+            let air_barrel_roll = in_battle_controls
+                && game.game_mode == input::GAME_FLYING
+                && self.settings.air_manual_barrel_roll;
+            let kb_sprint_dedicated = (on_foot && self.settings.sprint_mode.is_dedicated()) || air_barrel_roll;
+            let pad_sprint_dedicated = (on_foot && self.settings.pad_sprint_mode.is_dedicated()) || air_barrel_roll;
             let kb_state = self.keyboard.state_for(kb_sprint_dedicated);
             let kb_moving = kb_state.circle_x.hypot(kb_state.circle_y) >= 0.2;
             let (plx, ply) = self.gamepads.left_stick(self.settings.pad_deadzone);
@@ -6244,6 +6251,7 @@ impl App {
                         gyro: self.settings.pad_gyro,
                         gyro_speed: self.settings.pad_gyro_speed,
                         sprint_mode: self.settings.pad_sprint_mode,
+                        air_manual_barrel_roll: self.settings.air_manual_barrel_roll,
                         stick_camera_mode: self.settings.pad_stick_camera_mode,
                         gyro_camera_mode: self.settings.pad_gyro_camera_mode,
                     },
@@ -6339,7 +6347,15 @@ impl App {
             };
             let sprint_button_held = sprint_button_held || touch_sprint_input;
             let moving = input.circle_x.hypot(input.circle_y) >= 0.2;
-            if let Some(latched) = self.sprint.step(
+            if air_barrel_roll {
+                let air_dodge_held =
+                    self.keyboard.sprint_held() || self.gamepads.sprint_held() || touch_out.sprint_pill_held;
+                self.sprint.step_air_barrel_roll(
+                    true,
+                    air_dodge_held,
+                    &mut game.system.memory.host_mailbox[kiu_common::MAILBOX_SPRINT_WORD],
+                );
+            } else if let Some(latched) = self.sprint.step(
                 active_sprint_mode,
                 on_foot,
                 sprint_button_held,

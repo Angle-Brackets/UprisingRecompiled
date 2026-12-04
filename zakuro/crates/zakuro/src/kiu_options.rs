@@ -5018,7 +5018,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
         });
 
     ui.add_space(12.0);
-    plate(ui, "SPRINT & DODGE (ON FOOT)");
+    plate(ui, "SPRINT, DODGE & BARREL ROLL");
     egui::Grid::new("kiu_kb_sprint_mode")
         .num_columns(2)
         .min_col_width(col_w)
@@ -5043,6 +5043,12 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                         })
                         .response
                 },
+            );
+            row(
+                ui,
+                "Manual barrel roll (Air)",
+                "Disable accidental stick-flick barrel rolls in Air Battles and press Sprint / Dodge to barrel roll in the direction you are holding.",
+                |ui| ui.checkbox(&mut settings.air_manual_barrel_roll, ""),
             );
         });
 
@@ -5469,7 +5475,7 @@ fn tab_controller(
         });
 
     ui.add_space(12.0);
-    plate(ui, "SPRINT & DODGE (ON FOOT)");
+    plate(ui, "SPRINT, DODGE & BARREL ROLL");
     egui::Grid::new("kiu_pad_sprint_mode")
         .num_columns(2)
         .min_col_width(col_w)
@@ -5490,6 +5496,12 @@ fn tab_controller(
                         })
                         .response
                 },
+            );
+            row(
+                ui,
+                "Manual barrel roll (Air)",
+                "Disable accidental stick-flick barrel rolls in Air Battles and press Sprint / Dodge to barrel roll in the direction you are holding.",
+                |ui| ui.checkbox(&mut settings.air_manual_barrel_roll, ""),
             );
         });
 

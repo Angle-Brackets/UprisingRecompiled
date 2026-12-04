@@ -19,6 +19,7 @@ pub struct SprintController {
     prev_held: bool,
     toggled: bool,
     was_moving: bool,
+    air_mode: bool,
     trigger_ttl: u8,
     trigger_sent: bool,
 }
@@ -50,11 +51,17 @@ impl SprintController {
                 self.toggled = false;
             }
             self.was_moving = false;
+            self.air_mode = false;
             self.trigger_ttl = 0;
             self.trigger_sent = false;
             self.prev_held = button_held;
             *mailbox_word = 0;
             return None;
+        }
+        if self.air_mode {
+            self.air_mode = false;
+            self.trigger_ttl = 0;
+            self.trigger_sent = false;
         }
 
         // If `override_0060f94c` marked our pending dash trigger as consumed during the
@@ -111,6 +118,57 @@ impl SprintController {
         *mailbox_word = flags;
         toggle_flip
     }
+
+    /// Drives the Air Battle manual barrel roll state through the same `host_mailbox[4]`
+    /// flick-override word when `enabled` is true (Air Battle with `air_manual_barrel_roll`).
+    ///
+    /// Suppresses accidental Circle Pad stick-flick barrel rolls while flying and triggers
+    /// a single native KIU barrel roll in the direction currently held on each rising edge
+    /// of the Sprint / Dodge binding, preserving the on-foot `toggled` sprint latch untouched.
+    pub fn step_air_barrel_roll(
+        &mut self,
+        enabled: bool,
+        button_held: bool,
+        mailbox_word: &mut u32,
+    ) {
+        if !enabled {
+            self.was_moving = false;
+            self.air_mode = false;
+            self.trigger_ttl = 0;
+            self.trigger_sent = false;
+            self.prev_held = button_held;
+            *mailbox_word = 0;
+            return;
+        }
+        if !self.air_mode {
+            self.air_mode = true;
+            self.trigger_ttl = 0;
+            self.trigger_sent = false;
+        }
+
+        if self.trigger_sent && (*mailbox_word & kiu_common::SPRINT_FLAG_CONSUMED) != 0 {
+            self.trigger_ttl = 0;
+            self.trigger_sent = false;
+        }
+
+        let pressed_edge = button_held && !self.prev_held;
+        if pressed_edge {
+            self.trigger_ttl = SPRINT_TRIGGER_BUFFER_FRAMES;
+        }
+
+        self.prev_held = button_held;
+        self.was_moving = false;
+
+        let mut flags = kiu_common::SPRINT_FLAG_SUPPRESS_FLICK;
+        if self.trigger_ttl > 0 {
+            flags |= kiu_common::SPRINT_FLAG_TRIGGER_DASH;
+            self.trigger_ttl -= 1;
+            self.trigger_sent = true;
+        } else {
+            self.trigger_sent = false;
+        }
+        *mailbox_word = flags;
+    }
 }
 
 /// accumulates key state between frames.
@@ -118,6 +176,7 @@ impl SprintController {
 pub struct Keyboard {
     keys: Keys,
     sprint_mode: SprintMode,
+    air_manual_barrel_roll: bool,
     buttons: PadState,
     /// the circle pad keys held, up, down, left, right.
     circle: [bool; 4],
@@ -400,6 +459,17 @@ impl Keyboard {
         if self.sprint_mode != mode {
             self.sprint_mode = mode;
             if mode.is_dedicated()
+                && matches!(self.keys.sprint, KeyBind::Key(KeyCode::ShiftLeft | KeyCode::ShiftRight))
+            {
+                self.walk = false;
+            }
+        }
+    }
+
+    pub fn set_air_manual_barrel_roll(&mut self, enabled: bool) {
+        if self.air_manual_barrel_roll != enabled {
+            self.air_manual_barrel_roll = enabled;
+            if enabled
                 && matches!(self.keys.sprint, KeyBind::Key(KeyCode::ShiftLeft | KeyCode::ShiftRight))
             {
                 self.walk = false;
@@ -869,7 +939,7 @@ impl Keyboard {
             && bind != self.keys.free_camera
             && bind != self.keys.center_camera
             && matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight)
-            && !(self.sprint_mode.is_dedicated() && is_sprint_key)
+            && !((self.sprint_mode.is_dedicated() || self.air_manual_barrel_roll) && is_sprint_key)
         {
             self.walk = pressed;
         }
@@ -1591,5 +1661,52 @@ mod tests {
         let air = kb.take_aim_contribution(false, CameraPanMode::AlwaysOn).unwrap();
         assert_eq!(air.mark, MOUSE_AIM);
         assert_eq!((air.cam_dx, air.cam_dy), (0.0, 0.0));
+    }
+
+    #[test]
+    fn air_manual_barrel_roll_suppresses_flicks_triggers_once_and_preserves_land_toggle() {
+        let mut sc = SprintController::default();
+        let mut word = 0u32;
+
+        // Latch ToggleButton sprint on foot first so we can verify Air Battle preserves it.
+        assert_eq!(sc.step(SprintMode::ToggleButton, true, true, true, &mut word), Some(true));
+        assert!(sc.is_toggled());
+        sc.step(SprintMode::ToggleButton, true, false, true, &mut word);
+
+        // Enter Air Battle with manual barrel roll enabled and button released:
+        // stick flicks are suppressed, no trigger is emitted yet, and Land toggle stays latched.
+        sc.step_air_barrel_roll(true, false, &mut word);
+        assert_eq!(word, kiu_common::SPRINT_FLAG_SUPPRESS_FLICK);
+        assert!(sc.is_toggled());
+
+        // Pressing Sprint / Dodge emits TRIGGER_DASH alongside SUPPRESS_FLICK.
+        sc.step_air_barrel_roll(true, true, &mut word);
+        assert_eq!(word, kiu_common::SPRINT_FLAG_SUPPRESS_FLICK | kiu_common::SPRINT_FLAG_TRIGGER_DASH);
+
+        // Once the guest AOT override marks CONSUMED, holding the button does NOT double-roll.
+        word |= kiu_common::SPRINT_FLAG_CONSUMED;
+        sc.step_air_barrel_roll(true, true, &mut word);
+        assert_eq!(word, kiu_common::SPRINT_FLAG_SUPPRESS_FLICK);
+
+        // Releasing and pressing again triggers a fresh barrel roll cleanly.
+        sc.step_air_barrel_roll(true, false, &mut word);
+        assert_eq!(word, kiu_common::SPRINT_FLAG_SUPPRESS_FLICK);
+        sc.step_air_barrel_roll(true, true, &mut word);
+        assert_eq!(word, kiu_common::SPRINT_FLAG_SUPPRESS_FLICK | kiu_common::SPRINT_FLAG_TRIGGER_DASH);
+
+        // Turning manual barrel roll off clears the mailbox word cleanly.
+        sc.step_air_barrel_roll(false, false, &mut word);
+        assert_eq!(word, 0);
+        assert!(sc.is_toggled());
+
+        // Keyboard with Classic Land sprint + Air Manual Barrel Roll does not slow Left Shift to 0.5x walk.
+        let mut kb = Keyboard::new(Keys::default());
+        kb.set_sprint_mode(SprintMode::Classic);
+        kb.set_air_manual_barrel_roll(true);
+        kb.key(PhysicalKey::Code(KeyCode::KeyA), true);
+        kb.key(PhysicalKey::Code(KeyCode::ShiftLeft), true);
+        let st = kb.state_for(true);
+        assert_eq!(st.circle_x, -1.0);
+        assert!(kb.sprint_held());
     }
 }

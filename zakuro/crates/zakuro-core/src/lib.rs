@@ -69,6 +69,9 @@ pub struct Config {
     /// where saves and dumped system files live, the working directory
     /// when there is none.
     pub data_dir: Option<std::path::PathBuf>,
+    /// optional low-priority extra RomFS overlay directories (such as a
+    /// toggleable Japanese voice pack) layered beneath normal user mods.
+    pub extra_mod_dirs: Vec<std::path::PathBuf>,
     /// draw on the host's GPU through Vulkan, when there is one that can.
     pub hardware_renderer: bool,
     /// draw the pictures of the texture pack in the title's mods folder in
@@ -128,6 +131,7 @@ impl std::fmt::Debug for Config {
             .field("aot_plugin_state", &self.aot_plugin_state.map(|s| s.0))
             .field("aot_hints_len", &self.aot_hints.len())
             .field("data_dir", &self.data_dir)
+            .field("extra_mod_dirs", &self.extra_mod_dirs)
             .field("hardware_renderer", &self.hardware_renderer)
             .field("texture_packs", &self.texture_packs)
             .field("update", &self.update)
@@ -163,6 +167,7 @@ impl Default for Config {
             aot_plugin_state: None,
             aot_hints: Vec::new(),
             data_dir: None,
+            extra_mod_dirs: Vec::new(),
             hardware_renderer: false,
             texture_packs: true,
             update: None,

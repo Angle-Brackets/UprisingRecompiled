@@ -2032,6 +2032,10 @@ pub struct Settings {
     /// Controller on-foot sprint / dodge mode (independent of Keyboard & Mouse): Classic, Hold, or Toggle.
     #[serde(default, deserialize_with = "or_default")]
     pub pad_sprint_mode: SprintMode,
+    /// Manual Air Battle barrel roll: suppresses accidental Circle Pad flicks while flying and
+    /// triggers a barrel roll in the held direction when pressing the Sprint / Dodge binding.
+    #[serde(default)]
+    pub air_manual_barrel_roll: bool,
     /// Controller Right Stick on-foot camera pan mode (Hold/Toggle or Always-On Direct Camera).
     #[serde(default, deserialize_with = "or_default")]
     pub pad_stick_camera_mode: CameraPanMode,
@@ -2196,6 +2200,7 @@ impl Default for Settings {
             pad: PadButtons::default(),
             sprint_mode: default_sprint_mode(),
             pad_sprint_mode: SprintMode::Classic,
+            air_manual_barrel_roll: false,
             pad_stick_camera_mode: CameraPanMode::Hold,
             pad_gyro_camera_mode: CameraPanMode::Hold,
             pad_labels: ButtonLabels::Auto,
@@ -2674,6 +2679,7 @@ mod tests {
         let legacy = Settings::from_toml_str("show_fps = true\n[keys]\na = \"Enter\"\n[pad]\na = \"East\"\n").unwrap();
         assert_eq!(legacy.sprint_mode, SprintMode::Classic);
         assert_eq!(legacy.pad_sprint_mode, SprintMode::Classic);
+        assert!(!legacy.air_manual_barrel_roll);
         assert!(!legacy.sprint_mode.is_dedicated());
         assert_eq!(legacy.keys.sprint, KeyBind::Key(KeyCode::ShiftLeft));
         assert_eq!(legacy.pad.sprint, Button::LeftThumb);
@@ -2694,13 +2700,19 @@ mod tests {
                 SprintMode::HoldButton => SprintMode::Classic,
                 SprintMode::ToggleButton => SprintMode::HoldButton,
             };
-            let mut s = Settings { sprint_mode: mode, pad_sprint_mode: other, ..Settings::default() };
+            let mut s = Settings {
+                sprint_mode: mode,
+                pad_sprint_mode: other,
+                air_manual_barrel_roll: mode == SprintMode::HoldButton,
+                ..Settings::default()
+            };
             s.keys.sprint = KeyBind::Key(KeyCode::KeyV);
             s.pad.sprint = Button::LeftTrigger;
             let text = toml::to_string_pretty(&s).unwrap();
             let loaded = Settings::from_toml_str(&text).unwrap();
             assert_eq!(loaded.sprint_mode, mode);
             assert_eq!(loaded.pad_sprint_mode, other);
+            assert_eq!(loaded.air_manual_barrel_roll, mode == SprintMode::HoldButton);
             assert_eq!(loaded.keys.sprint, KeyBind::Key(KeyCode::KeyV));
             assert_eq!(loaded.pad.sprint, Button::LeftTrigger);
         }

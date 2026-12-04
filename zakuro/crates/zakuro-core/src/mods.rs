@@ -298,6 +298,17 @@ fn decompressed(bytes: Vec<u8>, title: &Title) -> Vec<u8> {
     lz77::decompress(&bytes).unwrap_or(bytes)
 }
 
+/// Applies a modded `exheader.bin` (if any active mod provides one) without
+/// scanning or layering RomFS files yet.
+pub fn apply_exheader(title: &mut Title, data_dir: Option<&Path>) {
+    if let Some(data_dir) = data_dir {
+        if let Some((path, _, exheader)) = exheader_with_path(title, data_dir) {
+            log::info!("mods: the game's exheader is {}", path.display());
+            title.exheader = exheader;
+        }
+    }
+}
+
 /// lays the title's active mods over it, saying in the log what they changed,
 /// and returns a summary of all RomFS changes.
 pub fn lay(title: &mut Title, data_dir: Option<&Path>) -> LaySummary {

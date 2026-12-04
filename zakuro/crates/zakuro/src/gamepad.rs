@@ -336,6 +336,7 @@ pub struct PadAimSettings {
     pub gyro: bool,
     pub gyro_speed: f32,
     pub sprint_mode: SprintMode,
+    pub air_manual_barrel_roll: bool,
     pub stick_camera_mode: CameraPanMode,
     pub gyro_camera_mode: CameraPanMode,
 }
@@ -353,6 +354,7 @@ impl Default for PadAimSettings {
             gyro: true,
             gyro_speed: 1.0,
             sprint_mode: SprintMode::Classic,
+            air_manual_barrel_roll: false,
             stick_camera_mode: CameraPanMode::Hold,
             gyro_camera_mode: CameraPanMode::Hold,
         }
@@ -1316,8 +1318,8 @@ impl Gamepads {
             return None;
         }
 
-        let sprint_owns = self.game == kiu_common::GAME_ON_FOOT
-            && aim.sprint_mode.is_dedicated()
+        let sprint_owns = ((self.game == kiu_common::GAME_ON_FOOT && aim.sprint_mode.is_dedicated())
+            || (self.game == kiu_common::GAME_FLYING && aim.air_manual_barrel_roll))
             && self.buttons.sprint != Button::Unknown;
         let sprint_btn = self.buttons.sprint;
         // If an older saved config bound a fire trigger/bumper (L / ZL / ZR) to the same
