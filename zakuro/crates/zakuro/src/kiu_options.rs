@@ -5315,7 +5315,12 @@ fn tab_controller(
                     ui,
                     "Use SDL Layer",
                     "Opt-in SDL3 controller & gyro backend (fixes 8BitDo D-Input, PS5 labels/triggers, and third-party controllers). Unchecked uses the default legacy backend.",
-                    |ui| ui.checkbox(&mut settings.use_sdl_controller, ""),
+                    |ui| {
+                        ui.checkbox(
+                            &mut settings.use_sdl_controller,
+                            "(EXPERIMENTAL: USE IF CONTROLLER IS BROKEN)",
+                        )
+                    },
                 );
             }
             let auto_suffix = if settings.pad_labels == ButtonLabels::Auto {

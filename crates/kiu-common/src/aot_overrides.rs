@@ -375,10 +375,10 @@ const ZTARGET_MIN_DIST_VEHICLE: f32 = 1.8;
 /// Tier-1 forward on-screen cone half-angle: 65 deg (`cos(65 deg)`).
 const ZTARGET_FOV_RAD: f32 = 65.0 * PI_F / 180.0;
 const ZTARGET_MIN_FWD_DOT: f32 = 0.422_618_27;
-const ZTARGET_TAP_TICKS: i16 = 14;
-const ZTARGET_SLEW_GAIN: f32 = 0.65;
-const ZTARGET_MIN_STEP: f32 = 0.09;
-const ZTARGET_MAX_STEP: f32 = 1.00;
+const ZTARGET_TAP_TICKS: i16 = 18;
+const ZTARGET_SLEW_GAIN: f32 = 0.42;
+const ZTARGET_MIN_STEP: f32 = 0.03;
+const ZTARGET_MAX_STEP: f32 = 0.55;
 /// Angular threshold (~18 deg) under which held Z-target switches from initial
 /// snap slew to 1:1 tight Zelda lock tracking so circle-strafing never lags.
 const ZTARGET_TIGHT_LOCK_RAD: f32 = 0.32;

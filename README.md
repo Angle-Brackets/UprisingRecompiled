@@ -1,6 +1,10 @@
-# Kid Icarus: Uprising Recompiled
+<p align="center">
+  <img src="docs/logo.png" alt="Kid Icarus: Uprising Recompiled" width="460">
+</p>
 
-<p>
+<h1 align="center">Kid Icarus: Uprising Recompiled</h1>
+
+<p align="center">
   <a href="https://recomplauncher.com/game/uprisingrecompiled"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="28"></picture></a>
   &nbsp;
   <a href="https://playported.com/ports/2603-kid-icarus-uprising/"><img alt="Listed on PlayPorted" src="https://playported.com/badge.svg" height="28"></a>
@@ -373,3 +377,9 @@ This project is an independent, clean-room reimplementation and ahead-of-time re
 ## AI Disclosure
 
 This project was developed with the help of AI tools. Pull requests that use AI assistance are welcome as long as they follow our [AI Policy](AI_POLICY.md).
+
+---
+
+## Credits
+
+- **Logo:** [@suirenrose](https://x.com/suirenrose) on Twitter / X
