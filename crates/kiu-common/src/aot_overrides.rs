@@ -44,8 +44,64 @@ pub const WIDE_16X9_ASPECT: f32 = 16.0 / 9.0;
 /// Native 21:9 ultrawide aspect ratio.
 pub const WIDE_21X9_ASPECT: f32 = 21.0 / 9.0;
 
+/// Minimum and maximum on-foot camera boom distance multipliers (`1.0` = vanilla KIU).
+pub const LAND_CAMERA_DISTANCE_MIN: f32 = 0.75;
+pub const LAND_CAMERA_DISTANCE_MAX: f32 = 1.75;
+/// Minimum and maximum additive on-foot vertical FOV offset in degrees (`0.0` = vanilla KIU).
+pub const LAND_FOV_OFFSET_MIN_DEG: f32 = -10.0;
+pub const LAND_FOV_OFFSET_MAX_DEG: f32 = 30.0;
+
+const LAND_VFOV_MIN_RAD: f32 = 25.0 * std::f32::consts::PI / 180.0;
+const LAND_VFOV_MAX_RAD: f32 = 85.0 * std::f32::consts::PI / 180.0;
+const LAND_DIST_MIN_UNITS: f32 = 2.0;
+const LAND_DIST_MAX_UNITS: f32 = 120.0;
+
 static TARGET_ASPECT_BITS: AtomicU32 = AtomicU32::new(CONSOLE_ASPECT.to_bits());
 static EXPAND_LAND_PITCH: AtomicBool = AtomicBool::new(true);
+static LAND_CAMERA_DISTANCE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static LAND_FOV_OFFSET_DEG_BITS: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
+
+/// Sets the live target on-foot camera distance multiplier (`0.75..=1.75`, `1.0` default).
+pub fn set_land_camera_distance(scale: f32) {
+    let clamped = if scale.is_finite() {
+        scale.clamp(LAND_CAMERA_DISTANCE_MIN, LAND_CAMERA_DISTANCE_MAX)
+    } else {
+        1.0
+    };
+    LAND_CAMERA_DISTANCE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Returns the active target on-foot camera distance multiplier (`0.75..=1.75`).
+#[inline]
+pub fn land_camera_distance() -> f32 {
+    let val = f32::from_bits(LAND_CAMERA_DISTANCE_BITS.load(Ordering::Relaxed));
+    if val.is_finite() {
+        val.clamp(LAND_CAMERA_DISTANCE_MIN, LAND_CAMERA_DISTANCE_MAX)
+    } else {
+        1.0
+    }
+}
+
+/// Sets the live additive on-foot vertical FOV offset in degrees (`-10.0..=30.0`, `0.0` default).
+pub fn set_land_fov_offset(degrees: f32) {
+    let clamped = if degrees.is_finite() {
+        degrees.clamp(LAND_FOV_OFFSET_MIN_DEG, LAND_FOV_OFFSET_MAX_DEG)
+    } else {
+        0.0
+    };
+    LAND_FOV_OFFSET_DEG_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Returns the active additive on-foot vertical FOV offset in degrees (`-10.0..=30.0`).
+#[inline]
+pub fn land_fov_offset() -> f32 {
+    let val = f32::from_bits(LAND_FOV_OFFSET_DEG_BITS.load(Ordering::Relaxed));
+    if val.is_finite() {
+        val.clamp(LAND_FOV_OFFSET_MIN_DEG, LAND_FOV_OFFSET_MAX_DEG)
+    } else {
+        0.0
+    }
+}
 
 /// Enables or disables the +10 deg vertical look pitch expansion on foot (`f_007462A4`).
 pub fn set_expand_land_pitch(enabled: bool) {
@@ -332,9 +388,21 @@ impl Default for ZTargetState {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CameraSmoothState {
+    dist_scale: f32,
+    fov_offset_deg: f32,
+    initialized: u8,
+    _pad: [u8; 7],
+}
+
 const _: () = assert!(
-    std::mem::size_of::<ZTargetState>() <= std::mem::size_of::<PluginState>()
+    std::mem::size_of::<ZTargetState>() <= 16
+        && std::mem::size_of::<CameraSmoothState>() <= 16
+        && std::mem::size_of::<PluginState>() >= 32
         && std::mem::align_of::<ZTargetState>() <= std::mem::align_of::<PluginState>()
+        && std::mem::align_of::<CameraSmoothState>() <= std::mem::align_of::<PluginState>()
 );
 
 #[inline(always)]
@@ -344,6 +412,61 @@ unsafe fn zstate(state: &mut PluginState) -> &mut ZTargetState {
         *s = ZTargetState::default();
     }
     s
+}
+
+#[inline(always)]
+unsafe fn cam_smooth_state(state: &mut PluginState) -> &mut CameraSmoothState {
+    unsafe { &mut *(state.0.as_mut_ptr().add(2) as *mut CameraSmoothState) }
+}
+
+/// Exponentially smooths on-foot camera zoom/FOV changes at 30 Hz (matching KIU's native damper).
+#[inline]
+pub fn step_land_camera_smooth(cur: f32, target: f32, initialized: bool, snap_eps: f32) -> f32 {
+    if !initialized || !cur.is_finite() || (target - cur).abs() <= snap_eps {
+        target
+    } else {
+        cur + (target - cur) * 0.25
+    }
+}
+
+/// Computes the overridden land-battle `(new_dist, new_vfov_rad)` given native values and sniper `scope_t`.
+///
+/// Attenuates both adjustments by `1.0 - scope_t` when `scope_t` is in `0.0..=1.0` so Staff
+/// sniper zoom-in stays true to vanilla KIU while normal / dash / vehicle cameras scale smoothly.
+#[inline]
+pub fn compute_effective_land_camera(
+    orig_dist: f32,
+    orig_vfov_rad: f32,
+    dist_scale: f32,
+    fov_offset_deg: f32,
+    scope_t: f32,
+) -> (Option<f32>, Option<f32>) {
+    let attenuation = if scope_t.is_finite() && (0.0..=1.0).contains(&scope_t) {
+        1.0 - scope_t
+    } else {
+        1.0
+    };
+    let eff_dist_scale = 1.0 + (dist_scale - 1.0) * attenuation;
+    let new_dist = if (eff_dist_scale - 1.0).abs() > 1e-4
+        && orig_dist.is_finite()
+        && (0.5..=200.0).contains(&orig_dist)
+    {
+        Some((orig_dist * eff_dist_scale).clamp(LAND_DIST_MIN_UNITS, LAND_DIST_MAX_UNITS))
+    } else {
+        None
+    };
+
+    let eff_fov_deg = fov_offset_deg * attenuation;
+    let new_vfov = if eff_fov_deg.abs() > 1e-3
+        && orig_vfov_rad.is_finite()
+        && (0.15..=1.90).contains(&orig_vfov_rad)
+    {
+        Some((orig_vfov_rad + eff_fov_deg.to_radians()).clamp(LAND_VFOV_MIN_RAD, LAND_VFOV_MAX_RAD))
+    } else {
+        None
+    };
+
+    (new_dist, new_vfov)
 }
 
 macro_rules! def_override {
@@ -704,7 +827,12 @@ unsafe fn read_crosshair_pitch_offset(ctx: &mut Context, cam: u32) -> f32 {
         return 0.0;
     }
     let disabled = unsafe { mem_read8(ctx, cam_mgr + 0xC08) == 1 && mem_read8(ctx, cam_mgr + 0xC04) == 1 };
-    let vfov_raw = unsafe { read_f32(ctx, cam_mgr + 0x358) };
+    let cam_vfov = unsafe { read_f32(ctx, cam + 0x40) };
+    let vfov_raw = if cam_vfov.is_finite() && (0.15..=1.90).contains(&cam_vfov) {
+        cam_vfov
+    } else {
+        unsafe { read_f32(ctx, cam_mgr + 0x358) }
+    };
     let offset_raw = unsafe { read_f32(ctx, cam_mgr + 0x44C) };
     crosshair_pitch_offset_from_fields(vfov_raw, offset_raw, disabled)
 }
@@ -1154,6 +1282,39 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
         let in_vehicle = cam_ok && mem_read8(&mut ec.ctx, cam - 0xFF) != 0xFF;
         mem_write32(&mut ec.ctx, MAILBOX + 12, if in_vehicle { 3 } else { 1 });
 
+        let mut dist_modified = false;
+        if cam_ok {
+            let (smooth_dist, smooth_fov) = {
+                let target_dist = land_camera_distance();
+                let target_fov = land_fov_offset();
+                let cs = cam_smooth_state(&mut ec.plugin_state);
+                let init = cs.initialized != 0;
+                cs.dist_scale = step_land_camera_smooth(cs.dist_scale, target_dist, init, 0.002);
+                cs.fov_offset_deg =
+                    step_land_camera_smooth(cs.fov_offset_deg, target_fov, init, 0.05);
+                cs.initialized = 1;
+                (cs.dist_scale, cs.fov_offset_deg)
+            };
+            let orig_dist = read_f32(&mut ec.ctx, cam + 0x30);
+            let orig_vfov = read_f32(&mut ec.ctx, cam + 0x40);
+            let cam_mgr = cam - 0x278;
+            let scope_t = read_f32(&mut ec.ctx, cam_mgr + 0x358 + 0x18);
+            let (new_dist, new_vfov) = compute_effective_land_camera(
+                orig_dist,
+                orig_vfov,
+                smooth_dist,
+                smooth_fov,
+                scope_t,
+            );
+            if let Some(vfov) = new_vfov {
+                mem_write32(&mut ec.ctx, cam + 0x40, vfov.to_bits());
+            }
+            if let Some(dist) = new_dist {
+                mem_write32(&mut ec.ctx, cam + 0x30, dist.to_bits());
+                dist_modified = true;
+            }
+        }
+
         let mut direct_angles: Option<(f32, f32)> = None;
         let mark = mem_read32(&mut ec.ctx, MAILBOX);
         let mut free_dx = f32::from_bits(mem_read32(&mut ec.ctx, FREE_CAM_DX));
@@ -1593,14 +1754,34 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
             mem_write32(ctx, limits + 0x14, orig_up_bits);
         }
         if completed {
+            let ec = &mut *aot_ctx;
             if let Some((new_yaw, new_pitch)) = direct_angles {
-                let ec = &mut *aot_ctx;
                 if valid_heap_ptr(ctrl) {
                     mem_write32(&mut ec.ctx, ctrl + 0x24, 0);
                     mem_write32(&mut ec.ctx, ctrl + 0x38, 0);
                 }
                 suppress_native_recenter(&mut ec.ctx, cam);
                 apply_cam_angles(&mut ec.ctx, cam, new_yaw, new_pitch);
+            } else if cam_ok && dist_modified {
+                let dist = read_f32(&mut ec.ctx, cam + 0x30);
+                let fx = read_f32(&mut ec.ctx, cam + 0x0C);
+                let fy = read_f32(&mut ec.ctx, cam + 0x10);
+                let fz = read_f32(&mut ec.ctx, cam + 0x14);
+                let px = read_f32(&mut ec.ctx, cam + 0x24);
+                let py = read_f32(&mut ec.ctx, cam + 0x28);
+                let pz = read_f32(&mut ec.ctx, cam + 0x2C);
+                if dist.is_finite()
+                    && fx.is_finite()
+                    && fy.is_finite()
+                    && fz.is_finite()
+                    && px.is_finite()
+                    && py.is_finite()
+                    && pz.is_finite()
+                {
+                    mem_write32(&mut ec.ctx, cam + 0x00, (px - fx * dist).to_bits());
+                    mem_write32(&mut ec.ctx, cam + 0x04, (py - fy * dist).to_bits());
+                    mem_write32(&mut ec.ctx, cam + 0x08, (pz - fz * dist).to_bits());
+                }
             }
         }
     }
@@ -1642,7 +1823,7 @@ fn is_top_screen_aspect(aspect: f32) -> bool {
 /// Updates `nw_cam`'s attached `PerspectiveProjection.aspect` (`[proj + 0x14]`)
 /// to `target_aspect()` and invalidates its cached projection matrix, frustum
 /// planes, and aspect cache (`[nw_cam + 0x08] &= !0x7C`) whenever the active
-/// aspect setting changes (including live mid-battle switches and 5:3 savestates).
+/// aspect or `fovy` changes (including live mid-battle switches and 5:3 savestates).
 #[inline]
 unsafe fn sync_camera_aspect(ctx: &mut Context, addrs: &KiuAddresses, nw_cam: u32) {
     if !valid_guest_ptr(nw_cam) {
@@ -1660,10 +1841,26 @@ unsafe fn sync_camera_aspect(ctx: &mut Context, addrs: &KiuAddresses, nw_cam: u3
         return;
     }
     let want = target_aspect();
+    let mut dirty = false;
     if (cur - want).abs() > 1e-4 {
         unsafe {
             mem_write32(ctx, proj + 0x14, want.to_bits());
-            let flags = mem_read32(ctx, nw_cam + 0x08);
+        }
+        dirty = true;
+    }
+    let flags = unsafe { mem_read32(ctx, nw_cam + 0x08) };
+    if !dirty && (flags & 0x20) != 0 {
+        let cached_fovy = unsafe { read_f32(ctx, nw_cam + 0x11C) };
+        let proj_fovy = unsafe { read_f32(ctx, proj + 0x10) };
+        if cached_fovy.is_finite()
+            && proj_fovy.is_finite()
+            && (cached_fovy - proj_fovy).abs() > 1e-4
+        {
+            dirty = true;
+        }
+    }
+    if dirty {
+        unsafe {
             mem_write32(ctx, nw_cam + 0x08, flags & !NW_CAM_PROJ_CACHE_MASK);
         }
     }
@@ -2171,5 +2368,96 @@ mod tests {
             false,
             true,
         ));
+    }
+
+    #[test]
+    fn land_camera_atomics_clamp_and_handle_non_finite() {
+        let prev_dist = land_camera_distance();
+        let prev_fov = land_fov_offset();
+
+        set_land_camera_distance(2.5);
+        assert!((land_camera_distance() - LAND_CAMERA_DISTANCE_MAX).abs() < 1e-6);
+        set_land_camera_distance(0.1);
+        assert!((land_camera_distance() - LAND_CAMERA_DISTANCE_MIN).abs() < 1e-6);
+        set_land_camera_distance(f32::NAN);
+        assert!((land_camera_distance() - 1.0).abs() < 1e-6);
+
+        set_land_fov_offset(60.0);
+        assert!((land_fov_offset() - LAND_FOV_OFFSET_MAX_DEG).abs() < 1e-6);
+        set_land_fov_offset(-30.0);
+        assert!((land_fov_offset() - LAND_FOV_OFFSET_MIN_DEG).abs() < 1e-6);
+        set_land_fov_offset(f32::INFINITY);
+        assert!((land_fov_offset() - 0.0).abs() < 1e-6);
+
+        set_land_camera_distance(prev_dist);
+        set_land_fov_offset(prev_fov);
+    }
+
+    #[test]
+    fn land_camera_smoothing_snaps_on_first_tick_and_converges() {
+        assert!((step_land_camera_smooth(0.0, 1.35, false, 0.002) - 1.35).abs() < 1e-6);
+        assert!((step_land_camera_smooth(f32::NAN, 1.35, true, 0.002) - 1.35).abs() < 1e-6);
+        let next = step_land_camera_smooth(1.0, 1.4, true, 0.002);
+        assert!((next - 1.1).abs() < 1e-6);
+        assert!((step_land_camera_smooth(1.399, 1.4, true, 0.002) - 1.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn effective_land_camera_scales_dist_fov_and_preserves_scope_zoom() {
+        let base_vfov = 45.0_f32.to_radians();
+        let base_dist = 10.0;
+
+        // Neutral defaults leave vanilla KIU untouched.
+        assert_eq!(compute_effective_land_camera(base_dist, base_vfov, 1.0, 0.0, 0.0), (None, None));
+
+        // Zoom out 150% + +15 deg FOV with no scope active.
+        let (d, f) = compute_effective_land_camera(base_dist, base_vfov, 1.5, 15.0, 0.0);
+        assert!((d.unwrap() - 15.0).abs() < 1e-5);
+        assert!((f.unwrap() - 60.0_f32.to_radians()).abs() < 1e-5);
+
+        // Staff scope halfway in (scope_t = 0.5) attenuates both offsets by half.
+        let (d_half, f_half) = compute_effective_land_camera(base_dist, base_vfov, 1.5, 15.0, 0.5);
+        assert!((d_half.unwrap() - 12.5).abs() < 1e-5);
+        assert!((f_half.unwrap() - 52.5_f32.to_radians()).abs() < 1e-5);
+
+        // Full sniper scope (scope_t = 1.0) disables both modifications cleanly.
+        assert_eq!(compute_effective_land_camera(base_dist, base_vfov, 1.5, 15.0, 1.0), (None, None));
+
+        // Output clamps cleanly to safe physical limits.
+        let (d_hi, f_hi) = compute_effective_land_camera(90.0, 75.0_f32.to_radians(), 1.75, 30.0, 0.0);
+        assert!((d_hi.unwrap() - LAND_DIST_MAX_UNITS).abs() < 1e-5);
+        assert!((f_hi.unwrap() - LAND_VFOV_MAX_RAD).abs() < 1e-5);
+        let (d_lo, f_lo) = compute_effective_land_camera(2.0, 28.0_f32.to_radians(), 0.75, -10.0, 0.0);
+        assert!((d_lo.unwrap() - LAND_DIST_MIN_UNITS).abs() < 1e-5);
+        assert!((f_lo.unwrap() - LAND_VFOV_MIN_RAD).abs() < 1e-5);
+    }
+
+    #[test]
+    fn plugin_state_keeps_ztarget_and_camera_smooth_disjoint() {
+        let mut ps = default_plugin_state();
+        unsafe {
+            let cs = cam_smooth_state(&mut ps);
+            cs.dist_scale = 1.45;
+            cs.fov_offset_deg = 12.0;
+            cs.initialized = 1;
+
+            *zstate(&mut ps) = ZTargetState {
+                locked_entity: 0xDEAD_BEEF,
+                active: 1,
+                locked_on: 1,
+                lost_ticks: 2,
+                locked_part: 3,
+                snap_ticks: 5,
+                switch_cd: 4,
+                _pad: 0,
+                fallback_yaw: 1.25,
+            };
+            *zstate(&mut ps) = ZTargetState::default();
+
+            let cs_after = cam_smooth_state(&mut ps);
+            assert!((cs_after.dist_scale - 1.45).abs() < 1e-6);
+            assert!((cs_after.fov_offset_deg - 12.0).abs() < 1e-6);
+            assert_eq!(cs_after.initialized, 1);
+        }
     }
 }

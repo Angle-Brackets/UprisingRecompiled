@@ -2017,6 +2017,15 @@ pub struct Settings {
     /// Expand ground-battle vertical look limits by +10 deg each way (`-25..+22` deg).
     #[serde(default = "default_true")]
     pub expand_land_pitch: bool,
+    /// On-foot camera boom distance multiplier (`0.75..=1.75`, `1.0` default = vanilla KIU).
+    #[serde(default = "default_unit_scale")]
+    pub land_camera_distance: f32,
+    /// Additive on-foot vertical FOV offset in degrees (`-10..=30`, `0` default = vanilla KIU).
+    #[serde(default)]
+    pub land_fov_offset: f32,
+    /// When enabled, scrolling the mouse wheel directly zooms the Land Battle camera in/out.
+    #[serde(default)]
+    pub scroll_wheel_zoom: bool,
     /// On-foot camera pan mode for Mouse / Keyboard (Box Aim + Hold/Toggle or Always-On Direct Camera).
     #[serde(default, deserialize_with = "or_default")]
     pub land_camera_mode: CameraPanMode,
@@ -2189,6 +2198,9 @@ impl Default for Settings {
             invert_land_aim_x: false,
             invert_land_aim_y: false,
             expand_land_pitch: true,
+            land_camera_distance: 1.0,
+            land_fov_offset: 0.0,
+            scroll_wheel_zoom: false,
             land_camera_mode: CameraPanMode::Hold,
             pause_unfocused: true,
             recapture_mouse: true,
@@ -2369,6 +2381,20 @@ impl Settings {
             settings.touch_opacity.clamp(Self::TOUCH_OPACITY_MIN, Self::TOUCH_OPACITY_MAX)
         } else {
             default_touch_opacity()
+        };
+        settings.land_camera_distance = if settings.land_camera_distance.is_finite() {
+            settings
+                .land_camera_distance
+                .clamp(kiu_common::LAND_CAMERA_DISTANCE_MIN, kiu_common::LAND_CAMERA_DISTANCE_MAX)
+        } else {
+            default_unit_scale()
+        };
+        settings.land_fov_offset = if settings.land_fov_offset.is_finite() {
+            settings
+                .land_fov_offset
+                .clamp(kiu_common::LAND_FOV_OFFSET_MIN_DEG, kiu_common::LAND_FOV_OFFSET_MAX_DEG)
+        } else {
+            0.0
         };
         Ok(settings)
     }
@@ -2587,6 +2613,45 @@ mod tests {
         // RecompLauncher TOML literal `top_shape = "wide16x10"` parses directly to Wide16x10.
         let deck = Settings::from_toml_str("top_shape = \"wide16x10\"\n").unwrap();
         assert_eq!(deck.top_shape, TopShape::Wide16x10);
+    }
+
+    #[test]
+    fn land_camera_distance_fov_and_wheel_zoom_roundtrip_and_clamp() {
+        let def = Settings::default();
+        assert!((def.land_camera_distance - 1.0).abs() < 1e-6);
+        assert!((def.land_fov_offset - 0.0).abs() < 1e-6);
+        assert!(!def.scroll_wheel_zoom);
+
+        // Legacy TOML without the new keys defaults cleanly.
+        let legacy = Settings::from_toml_str("show_fps = true\n").unwrap();
+        assert!((legacy.land_camera_distance - 1.0).abs() < 1e-6);
+        assert!((legacy.land_fov_offset - 0.0).abs() < 1e-6);
+        assert!(!legacy.scroll_wheel_zoom);
+
+        // Out-of-range and NaN TOML values clamp safely.
+        let bad = Settings::from_toml_str(
+            "land_camera_distance = 9.0\nland_fov_offset = -99.0\nscroll_wheel_zoom = true\n",
+        )
+        .unwrap();
+        assert!((bad.land_camera_distance - kiu_common::LAND_CAMERA_DISTANCE_MAX).abs() < 1e-6);
+        assert!((bad.land_fov_offset - kiu_common::LAND_FOV_OFFSET_MIN_DEG).abs() < 1e-6);
+        assert!(bad.scroll_wheel_zoom);
+
+        let nan_vals =
+            Settings::from_toml_str("land_camera_distance = nan\nland_fov_offset = inf\n").unwrap();
+        assert!((nan_vals.land_camera_distance - 1.0).abs() < 1e-6);
+        assert!((nan_vals.land_fov_offset - 0.0).abs() < 1e-6);
+
+        // Round-trip serialization preserves explicit custom choices.
+        let mut custom = Settings::default();
+        custom.land_camera_distance = 1.45;
+        custom.land_fov_offset = 14.0;
+        custom.scroll_wheel_zoom = true;
+        let text = toml::to_string_pretty(&custom).unwrap();
+        let loaded = Settings::from_toml_str(&text).unwrap();
+        assert!((loaded.land_camera_distance - 1.45).abs() < 1e-6);
+        assert!((loaded.land_fov_offset - 14.0).abs() < 1e-6);
+        assert!(loaded.scroll_wheel_zoom);
     }
 
     #[test]

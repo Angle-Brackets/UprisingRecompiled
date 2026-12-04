@@ -17,10 +17,12 @@ pub mod hints;
 pub mod rom;
 
 pub use aot_overrides::{
-    aot_compile_options, default_plugin_state, expand_land_pitch, overrides_for,
-    set_expand_land_pitch, set_target_aspect, target_aspect, CONSOLE_ASPECT,
-    KIU_EUR_OVERRIDE_ADDRS, KIU_USA_OVERRIDE_ADDRS, WIDE_16X10_ASPECT, WIDE_16X9_ASPECT,
-    WIDE_21X9_ASPECT,
+    aot_compile_options, default_plugin_state, expand_land_pitch, land_camera_distance,
+    land_fov_offset, overrides_for, set_expand_land_pitch, set_land_camera_distance,
+    set_land_fov_offset, set_target_aspect, target_aspect, CONSOLE_ASPECT,
+    KIU_EUR_OVERRIDE_ADDRS, KIU_USA_OVERRIDE_ADDRS, LAND_CAMERA_DISTANCE_MAX,
+    LAND_CAMERA_DISTANCE_MIN, LAND_FOV_OFFSET_MAX_DEG, LAND_FOV_OFFSET_MIN_DEG,
+    WIDE_16X10_ASPECT, WIDE_16X9_ASPECT, WIDE_21X9_ASPECT,
 };
 pub use hints::{
     builtin_hints, default_text_hash, is_kiu_program_id, parse_hints_text, KIU_EUR_PROGRAM_ID,

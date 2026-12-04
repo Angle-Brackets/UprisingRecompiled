@@ -431,6 +431,53 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                     })
                     .response
             });
+            row(
+                ui,
+                "Land FOV",
+                "Adjusts Field of View in Land Battles (-10° to +30° around KIU's ~45° walk / 60° sprint FOV). Staff sniper scope zoom, Air Battles, and cutscenes are unaffected.",
+                |ui| {
+                    ui.add(
+                        egui::Slider::new(
+                            &mut settings.land_fov_offset,
+                            kiu_common::LAND_FOV_OFFSET_MIN_DEG..=kiu_common::LAND_FOV_OFFSET_MAX_DEG,
+                        )
+                        .step_by(1.0)
+                        .custom_formatter(|v, _| {
+                            let rounded = v.round();
+                            let approx = 45.0 + rounded;
+                            if rounded.abs() < 0.5 {
+                                "Default (45°)".to_owned()
+                            } else if rounded > 0.0 {
+                                format!("+{rounded:.0}° ({approx:.0}°)")
+                            } else {
+                                format!("{rounded:.0}° ({approx:.0}°)")
+                            }
+                        }),
+                    )
+                },
+            );
+            row(
+                ui,
+                "Land camera zoom",
+                "Pulls the camera farther behind Pit or zooms closer during Land Battles (75%-175%). Preserves wall/ceiling collision and sniper zoom. Hold Ctrl + Scroll Wheel in battle to adjust live.",
+                |ui| {
+                    ui.add(
+                        egui::Slider::new(
+                            &mut settings.land_camera_distance,
+                            kiu_common::LAND_CAMERA_DISTANCE_MIN..=kiu_common::LAND_CAMERA_DISTANCE_MAX,
+                        )
+                        .step_by(0.05)
+                        .custom_formatter(|v, _| {
+                            let pct = (v * 100.0).round();
+                            if (pct - 100.0).abs() < 1.0 {
+                                "100% (Default)".to_owned()
+                            } else {
+                                format!("{pct:.0}%")
+                            }
+                        }),
+                    )
+                },
+            );
             row(ui, "HUD scale", "Scales health bar, score, powers, and pickup cards in battle (50%-150%).", |ui| {
                 ui.add(
                     egui::Slider::new(&mut settings.hud.hud_scale, HudSettings::HUD_SCALE_MIN..=HudSettings::HUD_SCALE_MAX)
@@ -4606,6 +4653,12 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                             })
                             .response
                     },
+                );
+                row(
+                    ui,
+                    "Scroll wheel zooms camera (Land)",
+                    "Scroll up/down during Land Battles to zoom the camera closer or farther out cleanly instead of cycling powers (Air Battles still cycle powers, and Ctrl + Scroll Wheel always zooms on land).",
+                    |ui| ui.checkbox(&mut settings.scroll_wheel_zoom, ""),
                 );
             }
         });

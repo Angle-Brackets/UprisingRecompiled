@@ -567,6 +567,7 @@ fn init_app(
         pending_dialog: None,
         updater: updater::Updater::new(),
         last_hud_flying: None,
+        zoom_save_deadline: None,
     };
     app.sync_hud_config();
     if app.storage.mode == storage::StorageMode::Portable {
@@ -1499,6 +1500,8 @@ struct App {
     hud_preview: hud_preview::HudPreviewCache,
     hud_preview_extract_rx: Option<std::sync::mpsc::Receiver<PathBuf>>,
     hud_preview_extracted_rom: Option<PathBuf>,
+    /// Debounce deadline for saving `land_camera_distance` after scroll-wheel zoom adjustments.
+    zoom_save_deadline: Option<Instant>,
 }
 
 enum PendingDialogKind {
@@ -1863,6 +1866,29 @@ fn leave(pause: bool, already_paused: bool, aim: Option<AimMode>, recapture: boo
     Away { paused: pause && !already_paused, aim: aim.filter(|_| recapture) }
 }
 
+/// Steps the on-foot Land Battle camera distance scale by ±5% per scroll notch
+/// (scroll down zooms out `+0.05`, scroll up zooms in `-0.05`), snapping cleanly
+/// to exact 5% increments within `[LAND_CAMERA_DISTANCE_MIN, LAND_CAMERA_DISTANCE_MAX]`.
+fn step_land_camera_zoom(current: f32, wheel_dy: f32) -> f32 {
+    let base = if current.is_finite() {
+        current
+    } else {
+        1.0
+    };
+    let delta = if wheel_dy < 0.0 {
+        0.05
+    } else if wheel_dy > 0.0 {
+        -0.05
+    } else {
+        0.0
+    };
+    let stepped = ((base + delta) * 20.0).round() / 20.0;
+    stepped.clamp(
+        kiu_common::LAND_CAMERA_DISTANCE_MIN,
+        kiu_common::LAND_CAMERA_DISTANCE_MAX,
+    )
+}
+
 impl ApplicationHandler for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         log::info!("android lifecycle: suspended — tearing down Vulkan surface and pausing audio");
@@ -2063,6 +2089,8 @@ impl ApplicationHandler for App {
                 zakuro_gpu::set_hud_scale(self.settings.hud_scale);
                 zakuro_gpu::set_reticle_scale(self.settings.reticle_scale);
                 kiu_common::set_expand_land_pitch(self.settings.expand_land_pitch);
+                kiu_common::set_land_camera_distance(self.settings.land_camera_distance);
+                kiu_common::set_land_fov_offset(self.settings.land_fov_offset);
                 backend.set_scaling(self.settings.filter.screens(), self.settings.integer_scale);
                 backend.set_stereo(self.settings.stereo());
                 backend.set_vsync(self.settings.vsync);
@@ -2157,7 +2185,10 @@ impl ApplicationHandler for App {
                     self.touch();
                 }
             }
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.flush_pending_zoom_save();
+                event_loop.exit();
+            }
             // keys let go while another window has the keyboard never come
             WindowEvent::Focused(false) => {
                 self.focused = false;
@@ -2384,6 +2415,28 @@ impl ApplicationHandler for App {
                     && !self.menus_blocking_game()
                     && (self.keyboard.aiming() || !self.pointer_taken(consumed));
                 if !to_game {
+                    return;
+                }
+                let in_kiu_land_battle = self.game.as_ref().is_some_and(|g| {
+                    g.is_kiu
+                        && !g.kiu.on_title
+                        && !self.paused
+                        && (g.game_mode == kiu_common::GAME_ON_FOOT
+                            || g.game_mode == kiu_common::GAME_VEHICLE)
+                        && g.out_of_play <= IN_PLAY_QUIET
+                });
+                let want_wheel_zoom = in_kiu_land_battle
+                    && (self.modifiers.control_key()
+                        || (self.settings.scroll_wheel_zoom && !self.settings.keys.binds(mb)));
+                if want_wheel_zoom {
+                    self.settings.land_camera_distance =
+                        step_land_camera_zoom(self.settings.land_camera_distance, dy);
+                    kiu_common::set_land_camera_distance(self.settings.land_camera_distance);
+                    self.zoom_save_deadline = Some(Instant::now() + Duration::from_millis(600));
+                    self.menus.toast = Some((
+                        format!("Land camera zoom: {:.0}%", self.settings.land_camera_distance * 100.0),
+                        Instant::now(),
+                    ));
                     return;
                 }
                 if self.settings.keys.binds(mb) {
@@ -4560,6 +4613,7 @@ impl App {
 
     fn apply_settings(&mut self) {
         self.ensure_data_dir_initialized();
+        self.zoom_save_deadline = None;
         self.settings.save();
         let wanted_res = self.settings.resolution.clamp(1, zakuro_gpu::MAX_SCALE);
         let cli_res_pinned = self.options.resolution.is_some();
@@ -4617,8 +4671,18 @@ impl App {
         self.link_room();
         zakuro_gpu::set_reticle_scale(self.settings.reticle_scale);
         kiu_common::set_expand_land_pitch(self.settings.expand_land_pitch);
+        kiu_common::set_land_camera_distance(self.settings.land_camera_distance);
+        kiu_common::set_land_fov_offset(self.settings.land_fov_offset);
         self.apply_volume();
         self.apply_layout();
+    }
+
+    /// Saves pending scroll-wheel camera zoom adjustments once debouncing settles or on exit.
+    fn flush_pending_zoom_save(&mut self) {
+        if self.zoom_save_deadline.take().is_some() {
+            self.ensure_data_dir_initialized();
+            self.settings.save();
+        }
     }
 
     /// gives the running game's cameras what the settings say they see,
@@ -5047,6 +5111,7 @@ impl App {
                 self.menus.update_state = self.updater.state().clone();
             }
             Action::RestartToUpdate => {
+                self.flush_pending_zoom_save();
                 let target = match self.updater.state() {
                     updater::UpdateState::ReadyToRestart { relaunch_target, .. } => relaunch_target.clone(),
                     _ => None,
@@ -5334,7 +5399,10 @@ impl App {
                 self.menus.rebinding = None;
                 self.menus.rebinding_pad = None;
             }
-            Action::Quit => event_loop.exit(),
+            Action::Quit => {
+                self.flush_pending_zoom_save();
+                event_loop.exit();
+            }
             Action::Settings => self.apply_settings(),
             Action::Keyboard(text, button) => {
                 if let Some(game) = &mut self.game {
@@ -5515,6 +5583,7 @@ impl App {
 
     fn step(&mut self, event_loop: &ActiveEventLoop) {
         if self.stop {
+            self.flush_pending_zoom_save();
             event_loop.exit();
             return;
         }
@@ -5522,6 +5591,9 @@ impl App {
             return;
         }
         let now = Instant::now();
+        if self.zoom_save_deadline.is_some_and(|d| now >= d) {
+            self.flush_pending_zoom_save();
+        }
         if now > self.next_frame + CATCH_UP_LIMIT {
             self.next_frame = now;
         }
@@ -7506,5 +7578,30 @@ mod tests {
             }
             assert_eq!(lag_next, lag_now, "next_frame must stay re-anchored under sustained FIFO lag");
         }
+    }
+
+    #[test]
+    fn step_land_camera_zoom_steps_five_percent_clamps_and_avoids_drift() {
+        // Scroll down (dy < 0) zooms out by +5%; scroll up (dy > 0) zooms in by -5%.
+        let out = step_land_camera_zoom(1.0, -1.0);
+        assert!((out - 1.05).abs() < 1e-6);
+        let back = step_land_camera_zoom(out, 1.0);
+        assert!((back - 1.0).abs() < 1e-6);
+
+        // Zero dy and non-finite input remain safe.
+        assert!((step_land_camera_zoom(1.25, 0.0) - 1.25).abs() < 1e-6);
+        assert!((step_land_camera_zoom(f32::NAN, -1.0) - 1.05).abs() < 1e-6);
+
+        // Repeated steps accumulate cleanly to max and min limits without drift.
+        let mut cur = 1.0;
+        for _ in 0..30 {
+            cur = step_land_camera_zoom(cur, -1.0);
+        }
+        assert!((cur - kiu_common::LAND_CAMERA_DISTANCE_MAX).abs() < 1e-6);
+
+        for _ in 0..40 {
+            cur = step_land_camera_zoom(cur, 1.0);
+        }
+        assert!((cur - kiu_common::LAND_CAMERA_DISTANCE_MIN).abs() < 1e-6);
     }
 }
