@@ -370,6 +370,7 @@ jobs:
           } elseif ((Test-Path "$vcpkgPrefix\lib\usb-1.0.lib") -and -not (Test-Path "$vcpkgPrefix\lib\libusb-1.0.lib")) {
             Copy-Item "$vcpkgPrefix\lib\usb-1.0.lib" "$vcpkgPrefix\lib\libusb-1.0.lib"
           }
+          $env:LibUSB_ROOT = $vcpkgPrefix
           $env:CMAKE_PREFIX_PATH = $vcpkgPrefix
           $env:PKG_CONFIG_PATH = "$vcpkgPrefix\lib\pkgconfig"
           $env:LIB = "$vcpkgPrefix\lib;$env:LIB"

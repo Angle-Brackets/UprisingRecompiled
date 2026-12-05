@@ -262,10 +262,21 @@ cp -fL "$MVK_DYLIB" "$APP_DIR/Contents/Frameworks/libMoltenVK.dylib"
 chmod 755 "$APP_DIR/Contents/Frameworks/libMoltenVK.dylib"
 
 # Bundle libusb-1.0.0.dylib alongside MoltenVK when present so SDL3's Switch 2 USB driver loads it.
+# Create the libusb-1.0.dylib alias too because SDL3's target_get_dynamic_library() on Apple selects
+# libusb-1.0.dylib over libusb-1.0.0.dylib when both exist in Homebrew's prefix.
 if [[ -n "${LIBUSB_DYLIB_PATH:-}" ]]; then
   cp -fL "$LIBUSB_DYLIB_PATH" "$APP_DIR/Contents/Frameworks/libusb-1.0.0.dylib"
   chmod 755 "$APP_DIR/Contents/Frameworks/libusb-1.0.0.dylib"
   install_name_tool -id "@rpath/libusb-1.0.0.dylib" "$APP_DIR/Contents/Frameworks/libusb-1.0.0.dylib"
+  ln -sf libusb-1.0.0.dylib "$APP_DIR/Contents/Frameworks/libusb-1.0.dylib"
+  SDL_LIBUSB_NAME="$(grep -h '#define SDL_LIBUSB_DYNAMIC ' "$ROOT"/target/*/release/build/sdl3-sys-*/out/build/include-config-*/build_config/SDL_build_config.h 2>/dev/null | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+  if [[ -n "$SDL_LIBUSB_NAME" ]]; then
+    echo "SDL3 dynamic libusb target: $SDL_LIBUSB_NAME"
+    if [[ ! -e "$APP_DIR/Contents/Frameworks/$SDL_LIBUSB_NAME" ]]; then
+      echo "ERROR: Bundled Frameworks/ is missing $SDL_LIBUSB_NAME expected by SDL_LIBUSB_DYNAMIC!" >&2
+      exit 1
+    fi
+  fi
 fi
 
 # Render Info.plist with the version from VERSION.
