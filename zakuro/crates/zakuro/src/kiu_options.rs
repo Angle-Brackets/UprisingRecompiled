@@ -11,7 +11,7 @@ use crate::menus::{
 };
 use crate::settings::{
     AndroidOrientation, ButtonLabels, CameraPanMode, CameraSource, Filter, FpsLimit, HudCombatMode, HudCorner,
-    HudPowerLabel, HudPreset, HudSettings, KeyBind, Keys, Language, MouseBind, PadButtons, Renderer, Screens,
+    HudPowerLabel, HudPreset, HudSettings, InputAtom, KeyBind, Keys, Language, MouseBind, PadButtons, Renderer, Screens,
     SecondaryDisplayMode, Settings, SprintMode, Stereo3d, TopShape, TouchOverlayMode, VoiceLanguage, WindowMode,
 };
 
@@ -41,6 +41,7 @@ impl Menus {
             if !self.parchment_settings_target() {
                 self.hud_editor_open = false;
                 self.rebinding = None;
+                self.rebind_capture.clear();
                 self.rebinding_pad = None;
             }
             return actions;
@@ -179,6 +180,7 @@ impl Menus {
             self.settings_open = false;
             self.hud_editor_open = false;
             self.rebinding = None;
+            self.rebind_capture.clear();
             self.rebinding_pad = None;
         }
         if *settings != before {
@@ -234,6 +236,7 @@ impl Menus {
                         self.settings_tab = tab;
                         self.tab_anim = 0.0;
                         self.rebinding = None;
+                        self.rebind_capture.clear();
                         self.rebinding_pad = None;
                     }
                 }
@@ -249,6 +252,7 @@ impl Menus {
                         self.settings_tab = tab;
                         self.tab_anim = 0.0;
                         self.rebinding = None;
+                        self.rebind_capture.clear();
                         self.rebinding_pad = None;
                     }
                 }
@@ -5014,7 +5018,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                 row(
                     ui,
                     "Scroll wheel zooms camera (Land)",
-                    "Scroll up/down during Land Battles to zoom the camera closer or farther out cleanly instead of cycling powers (Air Battles still cycle powers, and Ctrl + Scroll Wheel always zooms on land).",
+                    "Scroll up/down during Land Battles to zoom the camera closer or farther out without holding a modifier (Air Battles still cycle powers; you can also customize Camera Zoom In / Out below).",
                     |ui| ui.checkbox(&mut settings.scroll_wheel_zoom, ""),
                 );
             }
@@ -5103,19 +5107,23 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
                         let active = menus.rebinding == Some(idx);
                         let bound = *all[idx].1;
                         let text = if active {
-                            "Press any key / button...".to_owned()
+                            menus
+                                .rebind_capture
+                                .preview_label()
+                                .unwrap_or_else(|| "Press key / combo...".to_owned())
                         } else {
                             bind_name(bound)
                         };
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            if parchment_button(ui, &text, vec2(168.0, 26.0), active).clicked() {
+                            if parchment_button(ui, &text, vec2(188.0, 26.0), active).clicked() {
                                 rebind_btn_clicked = true;
                                 if active {
                                     pending_lmb_rebind = Some(idx);
                                     menus.rebinding = None;
                                 } else {
                                     menus.rebinding = Some(idx);
+                                    menus.rebind_capture.clear();
                                     menus.rebinding_pad = None;
                                 }
                             }
@@ -5128,6 +5136,7 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
                                     pending_unbind = Some(idx);
                                     if menus.rebinding == Some(idx) {
                                         menus.rebinding = None;
+                                        menus.rebind_capture.clear();
                                     }
                                 }
                             }
@@ -5155,7 +5164,8 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
             });
     }
     if let Some(idx) = pending_lmb_rebind {
-        settings.keys.rebind(idx, KeyBind::Mouse(MouseBind::Left));
+        let bind = menus.rebind_capture.commit_with(InputAtom::Mouse(MouseBind::Left));
+        settings.keys.rebind(idx, bind);
     }
     if let Some(idx) = pending_unbind {
         settings.keys.rebind(idx, KeyBind::Unbound);
@@ -5167,9 +5177,10 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
         reset_clicked = true;
         settings.keys = Keys::default();
         menus.rebinding = None;
+        menus.rebind_capture.clear();
     }
-    // Also bind Left Click if the user left-clicks outside the settings panel while listening,
-    // without interfering with sliders, checkboxes, tabs, Reset, or Back inside the panel.
+    // Also bind Left Click (or e.g. Ctrl + Left Click) if the user left-clicks outside the settings panel
+    // while listening, without interfering with sliders, checkboxes, tabs, Reset, or Back inside the panel.
     if let Some(idx) = was_rebinding {
         if menus.rebinding == Some(idx)
             && !rebind_btn_clicked
@@ -5177,13 +5188,14 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
             && ui.input(|i| i.pointer.primary_clicked())
             && !ui.ctx().is_pointer_over_egui()
         {
-            settings.keys.rebind(idx, KeyBind::Mouse(MouseBind::Left));
+            let bind = menus.rebind_capture.commit_with(InputAtom::Mouse(MouseBind::Left));
+            settings.keys.rebind(idx, bind);
             menus.rebinding = None;
         }
     }
     ui.add_space(4.0);
     ui.label(
-        RichText::new("Press Esc to cancel. Press any key, mouse button (LMB, RMB, Middle, Mouse 4/5+), or scroll wheel to bind. Multiple actions can share the same key or button.")
+        RichText::new("Press Esc to cancel. Press any key, mouse button (LMB, RMB, Middle, Mouse 4/5+), scroll wheel, or hold multiple keys together (e.g. Ctrl + Scroll Up, Shift + E, Q + E) to bind a combo. Multiple actions can share the same binding.")
             .small()
             .color(MUTED_INK),
     );
@@ -5547,6 +5559,7 @@ fn tab_controller(
                     if parchment_button(ui, text, vec2(138.0, 26.0), active).clicked() {
                         menus.rebinding_pad = Some(idx);
                         menus.rebinding = None;
+                        menus.rebind_capture.clear();
                     }
                     if optional && bound != gilrs::Button::Unknown {
                         if parchment_button(ui, "×", vec2(28.0, 26.0), false)

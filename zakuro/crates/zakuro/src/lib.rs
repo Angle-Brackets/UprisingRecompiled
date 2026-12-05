@@ -54,7 +54,7 @@ use menus::{Action, Menus};
 use present::Backend;
 use recompile::{Job, Stage, Toolchain};
 use settings::{
-    CameraSource, FpsLimit, KeyBind, MouseBind, Renderer, Screens, Settings, TouchOverlayMode,
+    CameraSource, FpsLimit, InputAtom, MouseBind, Renderer, Screens, Settings, TouchOverlayMode,
     VoiceLanguage, WindowMode,
 };
 
@@ -2244,7 +2244,6 @@ impl ApplicationHandler for App {
                 WindowEvent::KeyboardInput { .. }
                     | WindowEvent::MouseWheel { .. }
                     | WindowEvent::MouseInput {
-                        state: ElementState::Pressed,
                         button: MouseButton::Right
                             | MouseButton::Middle
                             | MouseButton::Back
@@ -2297,6 +2296,8 @@ impl ApplicationHandler for App {
                 self.mouse_down = false;
                 self.tilting_from = None;
                 self.set_mouse_aim(None);
+                self.modifiers = ModifiersState::empty();
+                self.menus.rebind_capture.clear();
                 self.keyboard.release();
                 self.pad_nav.reset_repeaters();
                 self.sprint.reset();
@@ -2376,10 +2377,31 @@ impl ApplicationHandler for App {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
+                self.keyboard.set_modifiers(self.modifiers);
             }
             WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
+                let mb = MouseBind::from_winit(button);
+                // Rebinding: capture non-left mouse buttons (including multi-key combos like
+                // `Ctrl + Right Click` or `Shift + Mouse 4`) cleanly across press and release.
+                if button != MouseButton::Left && self.menus.rebinding.is_some() {
+                    let committed = if pressed {
+                        self.menus.rebind_capture.on_press(InputAtom::Mouse(mb))
+                    } else {
+                        self.menus.rebind_capture.on_release(InputAtom::Mouse(mb))
+                    };
+                    if let Some(bind) = committed {
+                        if let Some(index) = self.menus.rebinding.take() {
+                            self.settings.keys.rebind(index, bind);
+                            self.apply_settings();
+                        }
+                    }
+                    if !pressed {
+                        self.release_mouse_button(button);
+                    }
+                    return;
+                }
                 // Releasing a mouse button MUST unconditionally clear every input channel
                 // it could have activated on press (explicit `Keys` bind, bottom-screen touch,
                 // fire, menu Cancel `B`, stylus, middle-click, or tilt). Checking current
@@ -2388,17 +2410,6 @@ impl ApplicationHandler for App {
                 // transitions layouts/modes before the physical button is released.
                 if !pressed {
                     self.release_mouse_button(button);
-                    return;
-                }
-                // Rebinding: any non-left mouse button (Right, Middle, Mouse 4/5, extra buttons)
-                // binds immediately; Left Click is handled safely by egui on the active button
-                // itself so clicking Reset or another action never accidentally binds Left Click.
-                if button != MouseButton::Left && self.menus.rebinding.is_some() {
-                    if let Some(index) = self.menus.rebinding.take() {
-                        let mb = MouseBind::from_winit(button);
-                        self.settings.keys.rebind(index, KeyBind::Mouse(mb));
-                        self.apply_settings();
-                    }
                     return;
                 }
                 let is_kiu = self.game.as_ref().is_some_and(|game| game.is_kiu);
@@ -2422,27 +2433,79 @@ impl ApplicationHandler for App {
                     }
                     self.maybe_engage_battle_mouse_aim();
                 }
-                let mb = MouseBind::from_winit(button);
                 let to_game = self.game.is_some()
                     && !self.menus_blocking_game()
                     && (self.keyboard.aiming() || !self.pointer_taken(consumed));
+                let in_land = self.in_kiu_land_battle();
+                self.keyboard.set_zoom_context(in_land);
 
-                // Explicit mouse button bindings take full precedence over default mouse shortcuts
-                // with zero double-triggering. Keep bottom-screen menu clicks working for Left Click
-                // and menu Cancel (B) working for Right Click (when only bound to camera pan) while
-                // not aiming — except in `TopOnly` battle where no bottom screen exists and LMB
-                // must always dispatch its combat bind (Fire / L).
-                let non_camera_bound = self.settings.keys.binds_non_camera(mb);
+                let mut next_mouse = self.keyboard.held_mouse().to_vec();
+                if !next_mouse.contains(&mb) {
+                    next_mouse.push(mb);
+                }
+                let held_keys = self.keyboard.held_keys().to_vec();
+
+                if to_game && in_land {
+                    let atom = InputAtom::Mouse(mb);
+                    let zoom_in = self.settings.keys.camera_zoom_in.contains_atom(atom)
+                        && self.settings.keys.is_active_held(
+                            self.settings.keys.camera_zoom_in,
+                            &held_keys,
+                            &next_mouse,
+                            self.modifiers,
+                            true,
+                        );
+                    let zoom_out = self.settings.keys.camera_zoom_out.contains_atom(atom)
+                        && self.settings.keys.is_active_held(
+                            self.settings.keys.camera_zoom_out,
+                            &held_keys,
+                            &next_mouse,
+                            self.modifiers,
+                            true,
+                        );
+                    if zoom_in || zoom_out {
+                        self.keyboard.mouse_bind(mb, true);
+                        self.apply_land_camera_zoom_step(if zoom_in { 1.0 } else { -1.0 });
+                        return;
+                    }
+                }
+
+                // Explicit mouse button / combo bindings take full precedence over default mouse
+                // shortcuts with zero double-triggering. Keep bottom-screen menu clicks working for
+                // bare Left Click and menu Cancel (B) working for bare Right Click (when only bound
+                // to camera pan) while not aiming — except in `TopOnly` battle where no bottom
+                // screen exists and LMB must always dispatch its combat bind (Fire / L).
+                let atom = InputAtom::Mouse(mb);
+                let non_camera_bound = self.settings.keys.matches_non_camera_held(
+                    atom,
+                    &held_keys,
+                    &next_mouse,
+                    self.modifiers,
+                );
                 let handled_by_bind = if is_kiu {
-                    self.settings.keys.binds(mb)
+                    self.settings.keys.matches_any_held(
+                        atom,
+                        &held_keys,
+                        &next_mouse,
+                        self.modifiers,
+                        in_land,
+                    )
                 } else {
                     non_camera_bound
                 };
+                let combo_matched = self.settings.keys.matches_combo_held(
+                    atom,
+                    &held_keys,
+                    &next_mouse,
+                    self.modifiers,
+                    in_land,
+                );
                 if handled_by_bind {
-                    if button == MouseButton::Left && !self.keyboard.aiming() && !in_top_only_battle {
+                    if !combo_matched && button == MouseButton::Left && !self.keyboard.aiming() && !in_top_only_battle {
                         self.mouse_down = !self.pointer_taken(consumed);
                         self.touch();
-                    } else if button == MouseButton::Right
+                    } else if !combo_matched
+                        && button == MouseButton::Right
                         && is_kiu
                         && !self.keyboard.aiming()
                         && !in_top_only_battle
@@ -2452,7 +2515,16 @@ impl ApplicationHandler for App {
                             self.keyboard.set_menu_button(PadState::B, true);
                         }
                     } else {
-                        if to_game && self.settings.keys.toggle_bottom == KeyBind::Mouse(mb) {
+                        if to_game
+                            && self.settings.keys.toggle_bottom.contains_atom(atom)
+                            && self.settings.keys.is_active_held(
+                                self.settings.keys.toggle_bottom,
+                                &held_keys,
+                                &next_mouse,
+                                self.modifiers,
+                                in_land,
+                            )
+                        {
                             if let Some(game) = &mut self.game {
                                 if game.is_kiu {
                                     game.toggle_bottom_pressed = true;
@@ -2464,6 +2536,12 @@ impl ApplicationHandler for App {
                         }
                     }
                     return;
+                }
+
+                // Track unbound mouse buttons as held while playing so multi-key mouse combos
+                // (e.g. `Mouse 4 + E`) can see them held even when bare `Mouse 4` is unbound.
+                if to_game {
+                    self.keyboard.mouse_bind(mb, true);
                 }
 
                 if button == MouseButton::Left && (self.keyboard.aiming() || in_top_only_battle) {
@@ -2495,8 +2573,9 @@ impl ApplicationHandler for App {
                     self.keyboard.set_menu_button(PadState::B, true);
                 }
             }
-            // Scroll wheel: binds when rebinding, triggers explicit Keys bindings when bound,
-            // otherwise cycles powers (D-Left / D-Right) while aiming.
+            // Scroll wheel: binds (single or combo like `Ctrl + Scroll Up`) when rebinding,
+            // triggers explicit Keys / camera zoom bindings when matched, otherwise cycles powers
+            // (D-Left / D-Right) while aiming or zooms when `scroll_wheel_zoom` is enabled on land.
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
@@ -2506,9 +2585,13 @@ impl ApplicationHandler for App {
                     return;
                 }
                 let mb = if dy > 0.0 { MouseBind::WheelUp } else { MouseBind::WheelDown };
-                if let Some(index) = self.menus.rebinding.take() {
-                    self.settings.keys.rebind(index, KeyBind::Mouse(mb));
-                    self.apply_settings();
+                if self.menus.rebinding.is_some() {
+                    if let Some(bind) = self.menus.rebind_capture.on_press(InputAtom::Mouse(mb)) {
+                        if let Some(index) = self.menus.rebinding.take() {
+                            self.settings.keys.rebind(index, bind);
+                            self.apply_settings();
+                        }
+                    }
                     return;
                 }
                 let to_game = self.game.is_some()
@@ -2517,30 +2600,47 @@ impl ApplicationHandler for App {
                 if !to_game {
                     return;
                 }
-                let in_kiu_land_battle = self.game.as_ref().is_some_and(|g| {
-                    g.is_kiu
-                        && !g.kiu.on_title
-                        && !self.paused
-                        && (g.game_mode == kiu_common::GAME_ON_FOOT
-                            || g.game_mode == kiu_common::GAME_VEHICLE)
-                        && g.out_of_play <= IN_PLAY_QUIET
-                });
-                let want_wheel_zoom = in_kiu_land_battle
-                    && (self.modifiers.control_key()
-                        || (self.settings.scroll_wheel_zoom && !self.settings.keys.binds(mb)));
-                if want_wheel_zoom {
-                    self.settings.land_camera_distance =
-                        step_land_camera_zoom(self.settings.land_camera_distance, dy);
-                    kiu_common::set_land_camera_distance(self.settings.land_camera_distance);
-                    self.zoom_save_deadline = Some(Instant::now() + Duration::from_millis(600));
-                    self.menus.toast = Some((
-                        format!("Land camera zoom: {:.0}%", self.settings.land_camera_distance * 100.0),
-                        Instant::now(),
-                    ));
-                    return;
+                let in_kiu_land_battle = self.in_kiu_land_battle();
+                self.keyboard.set_zoom_context(in_kiu_land_battle);
+                let held_keys = self.keyboard.held_keys();
+                let held_mouse = self.keyboard.held_mouse();
+                if in_kiu_land_battle {
+                    let zoom_in = self.settings.keys.is_active_wheel(
+                        self.settings.keys.camera_zoom_in,
+                        mb,
+                        held_keys,
+                        held_mouse,
+                        self.modifiers,
+                        true,
+                    );
+                    let zoom_out = self.settings.keys.is_active_wheel(
+                        self.settings.keys.camera_zoom_out,
+                        mb,
+                        held_keys,
+                        held_mouse,
+                        self.modifiers,
+                        true,
+                    );
+                    if zoom_in || zoom_out {
+                        self.apply_land_camera_zoom_step(if zoom_in { 1.0 } else { -1.0 });
+                        return;
+                    }
                 }
-                if self.settings.keys.binds(mb) {
-                    if self.settings.keys.toggle_bottom == KeyBind::Mouse(mb) {
+                if self.settings.keys.matches_any_wheel(
+                    mb,
+                    held_keys,
+                    held_mouse,
+                    self.modifiers,
+                    in_kiu_land_battle,
+                ) {
+                    if self.settings.keys.is_active_wheel(
+                        self.settings.keys.toggle_bottom,
+                        mb,
+                        held_keys,
+                        held_mouse,
+                        self.modifiers,
+                        in_kiu_land_battle,
+                    ) {
                         if let Some(game) = &mut self.game {
                             if game.is_kiu {
                                 game.toggle_bottom_pressed = true;
@@ -2548,6 +2648,8 @@ impl ApplicationHandler for App {
                         }
                     }
                     self.keyboard.mouse_wheel_bind(mb);
+                } else if in_kiu_land_battle && self.settings.scroll_wheel_zoom {
+                    self.apply_land_camera_zoom_step(dy);
                 } else if self.keyboard.aiming() || !self.game.as_ref().is_some_and(|g| g.is_kiu) {
                     self.keyboard.wheel(if dy > 0.0 { PadState::LEFT } else { PadState::RIGHT });
                 } else {
@@ -3792,6 +3894,28 @@ impl App {
         }
     }
 
+    fn in_kiu_land_battle(&self) -> bool {
+        self.game.as_ref().is_some_and(|g| {
+            g.is_kiu
+                && !g.kiu.on_title
+                && !self.paused
+                && (g.game_mode == kiu_common::GAME_ON_FOOT
+                    || g.game_mode == kiu_common::GAME_VEHICLE)
+                && g.out_of_play <= IN_PLAY_QUIET
+        })
+    }
+
+    fn apply_land_camera_zoom_step(&mut self, wheel_dy: f32) {
+        self.settings.land_camera_distance =
+            step_land_camera_zoom(self.settings.land_camera_distance, wheel_dy);
+        kiu_common::set_land_camera_distance(self.settings.land_camera_distance);
+        self.zoom_save_deadline = Some(Instant::now() + Duration::from_millis(600));
+        self.menus.toast = Some((
+            format!("Land camera zoom: {:.0}%", self.settings.land_camera_distance * 100.0),
+            Instant::now(),
+        ));
+    }
+
     fn key(&mut self, event: KeyEvent, consumed: bool) {
         let pressed = event.state == ElementState::Pressed;
         let PhysicalKey::Code(code) = event.physical_key else { return };
@@ -3811,21 +3935,105 @@ impl App {
                 return;
             }
         }
-        // a binding waiting for a key takes it, Escape leaves it as it was
-        if let (true, Some(index)) = (pressed, self.menus.rebinding) {
-            self.menus.rebinding = None;
-            if code != KeyCode::Escape {
-                self.settings.keys.rebind(index, KeyBind::Key(code));
-                self.apply_settings();
+        // Interactive keyboard / multi-key combo rebinding: Escape cancels immediately;
+        // holding multiple keys and releasing commits the chord (or tapping one key binds it singly).
+        if self.menus.rebinding.is_some() {
+            if pressed && code == KeyCode::Escape {
+                self.menus.rebinding = None;
+                self.menus.rebind_capture.clear();
+                return;
+            }
+            if event.repeat {
+                return;
+            }
+            let committed = if pressed {
+                self.menus.rebind_capture.on_press(InputAtom::Key(code))
+            } else {
+                self.menus.rebind_capture.on_release(InputAtom::Key(code))
+            };
+            if let Some(bind) = committed {
+                if let Some(index) = self.menus.rebinding.take() {
+                    self.settings.keys.rebind(index, bind);
+                    self.apply_settings();
+                }
             }
             return;
         }
         let keyboard_open = self.keyboard_open();
-        if code == KeyCode::Tab && !event.repeat && !self.settings.keys.binds(KeyCode::Tab) {
+        let in_land = self.in_kiu_land_battle();
+        self.keyboard.set_zoom_context(in_land);
+
+        let mut next_keys = self.keyboard.held_keys().to_vec();
+        if pressed && !next_keys.contains(&code) {
+            next_keys.push(code);
+        }
+        let held_mouse = self.keyboard.held_mouse().to_vec();
+        let atom = InputAtom::Key(code);
+        let combo_matched = pressed
+            && self.settings.keys.matches_combo_held(
+                atom,
+                &next_keys,
+                &held_mouse,
+                self.modifiers,
+                in_land,
+            );
+        let to_game = self.game.is_some()
+            && !self.menus.menu_open
+            && !self.menus.settings_open
+            && !keyboard_open
+            && !consumed
+            && !self.gui.as_ref().is_some_and(Gui::wants_keyboard);
+
+        if code == KeyCode::Tab
+            && !event.repeat
+            && !self.settings.keys.binds(KeyCode::Tab)
+            && !combo_matched
+        {
             // fast forward while it is held (never during 3DS software keyboard typing)
             self.fast_forward_key = pressed && self.game.is_some() && !keyboard_open;
         }
+        if pressed && to_game && in_land {
+            let zoom_in = self.settings.keys.camera_zoom_in.contains_atom(atom)
+                && self.settings.keys.is_active_held(
+                    self.settings.keys.camera_zoom_in,
+                    &next_keys,
+                    &held_mouse,
+                    self.modifiers,
+                    true,
+                );
+            let zoom_out = self.settings.keys.camera_zoom_out.contains_atom(atom)
+                && self.settings.keys.is_active_held(
+                    self.settings.keys.camera_zoom_out,
+                    &next_keys,
+                    &held_mouse,
+                    self.modifiers,
+                    true,
+                );
+            if zoom_in || zoom_out {
+                self.apply_land_camera_zoom_step(if zoom_in { 1.0 } else { -1.0 });
+                if !event.repeat {
+                    self.keyboard.key(event.physical_key, true);
+                }
+                return;
+            }
+        }
         if pressed && !event.repeat {
+            if to_game
+                && self.settings.keys.toggle_bottom.contains_atom(atom)
+                && self.settings.keys.is_active_held(
+                    self.settings.keys.toggle_bottom,
+                    &next_keys,
+                    &held_mouse,
+                    self.modifiers,
+                    in_land,
+                )
+            {
+                if let Some(game) = &mut self.game {
+                    if game.is_kiu {
+                        game.toggle_bottom_pressed = true;
+                    }
+                }
+            }
             match code {
                 // Escape inside the Changelog modal closes it first (returning to Title Screen or System tab).
                 KeyCode::Escape if self.menus.changelog_open => {
@@ -3843,6 +4051,7 @@ impl App {
                     self.menus.settings_open = false;
                     self.menus.hud_editor_open = false;
                     self.menus.rebinding = None;
+                    self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
                     return;
                 }
@@ -3856,19 +4065,6 @@ impl App {
                     self.paused = !self.paused;
                     log::info!("{}", if self.paused { "paused" } else { "resumed" });
                 }
-                code if KeyBind::Key(code) == self.settings.keys.toggle_bottom
-                    && !self.menus.menu_open
-                    && !self.menus.settings_open
-                    && !keyboard_open
-                    && !consumed
-                    && !self.gui.as_ref().is_some_and(Gui::wants_keyboard) =>
-                {
-                    if let Some(game) = &mut self.game {
-                        if game.is_kiu {
-                            game.toggle_bottom_pressed = true;
-                        }
-                    }
-                }
                 KeyCode::KeyH
                     if !self.menus.menu_open
                         && !self.menus.settings_open
@@ -3876,6 +4072,7 @@ impl App {
                         && !keyboard_open
                         && !consumed
                         && !self.settings.keys.binds(KeyCode::KeyH)
+                        && !combo_matched
                         && !self.gui.as_ref().is_some_and(Gui::wants_keyboard) =>
                 {
                     if let Some(game) = &mut self.game {
@@ -3911,7 +4108,11 @@ impl App {
                 }
                 // mouse aim: 1 off, for menus, 2 for flying, 3 on foot
                 KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3
-                    if self.game.is_some() && !keyboard_open && !self.menus.menu_open && !self.settings.keys.binds(code) =>
+                    if self.game.is_some()
+                        && !keyboard_open
+                        && !self.menus.menu_open
+                        && !self.settings.keys.binds(code)
+                        && !combo_matched =>
                 {
                     let mode = match code {
                         KeyCode::Digit2 => Some(AimMode::Air),
@@ -3926,15 +4127,9 @@ impl App {
                 _ => {}
             }
         }
-        let to_game = self.game.is_some()
-            && !self.menus.menu_open
-            && !self.menus.settings_open
-            && !keyboard_open
-            && !consumed
-            && !self.gui.as_ref().is_some_and(Gui::wants_keyboard);
         if self.game.as_ref().is_some_and(|g| g.is_kiu) {
             if let PhysicalKey::Code(code) = event.physical_key {
-                if !self.settings.keys.binds(code) {
+                if !self.settings.keys.binds(code) && !combo_matched {
                     let btn = match code {
                         KeyCode::ArrowUp => Some(PadState::UP),
                         KeyCode::ArrowDown => Some(PadState::DOWN),
@@ -4082,6 +4277,7 @@ impl App {
                     self.menus.cheats_open = false;
                     self.menus.multiplayer_open = false;
                     self.menus.rebinding = None;
+                    self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
                     self.set_mouse_aim(None);
                     self.keyboard.release();
@@ -4094,6 +4290,7 @@ impl App {
                     self.menus.hud_editor_open = false;
                     self.menus.changelog_open = false;
                     self.menus.rebinding = None;
+                    self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
                 }
                 pad_nav::PadNavCommand::CloseSubwindow => {
@@ -4108,6 +4305,7 @@ impl App {
                 }
                 pad_nav::PadNavCommand::CancelKeyRebind => {
                     self.menus.rebinding = None;
+                    self.menus.rebind_capture.clear();
                 }
                 pad_nav::PadNavCommand::OpenSettings(tab) => {
                     self.menus.settings_tab = tab;
@@ -4118,6 +4316,7 @@ impl App {
                         self.menus.options_open = true;
                     }
                     self.menus.rebinding = None;
+                    self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
                 }
                 pad_nav::PadNavCommand::SelectTab { tab, dir } => {
@@ -4125,6 +4324,7 @@ impl App {
                     self.menus.settings_tab = tab;
                     self.menus.tab_anim = 0.0;
                     self.menus.rebinding = None;
+                    self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
                 }
             }
@@ -5726,6 +5926,7 @@ impl App {
                 self.menus.settings_tab = menus::SettingsTab::Mods;
                 self.menus.tab_anim = 0.0;
                 self.menus.rebinding = None;
+                self.menus.rebind_capture.clear();
                 self.menus.rebinding_pad = None;
             }
             Action::Quit => {

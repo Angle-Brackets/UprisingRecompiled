@@ -7,7 +7,7 @@ use gilrs::Button;
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use winit::event::MouseButton;
-use winit::keyboard::KeyCode;
+use winit::keyboard::{KeyCode, ModifiersState};
 use zakuro_core::services::hid::PadState;
 use zakuro_gpu::ScreenLayout;
 
@@ -633,7 +633,7 @@ impl CameraPanMode {
 }
 
 /// A bindable mouse button or scroll wheel notch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MouseBind {
     Left,
     Right,
@@ -656,14 +656,407 @@ impl MouseBind {
             MouseButton::Other(n) => MouseBind::Other(n),
         }
     }
+
+    pub const fn is_wheel(self) -> bool {
+        matches!(self, MouseBind::WheelUp | MouseBind::WheelDown)
+    }
+
+    pub fn serialize_token(self) -> String {
+        match self {
+            MouseBind::Left => "MouseLeft".to_owned(),
+            MouseBind::Right => "MouseRight".to_owned(),
+            MouseBind::Middle => "MouseMiddle".to_owned(),
+            MouseBind::Back => "MouseBack".to_owned(),
+            MouseBind::Forward => "MouseForward".to_owned(),
+            MouseBind::WheelUp => "MouseWheelUp".to_owned(),
+            MouseBind::WheelDown => "MouseWheelDown".to_owned(),
+            MouseBind::Other(n) => format!("MouseOther{n}"),
+        }
+    }
+
+    pub fn parse_token(s: &str) -> Result<Option<Self>, String> {
+        match s {
+            "MouseLeft" => Ok(Some(MouseBind::Left)),
+            "MouseRight" => Ok(Some(MouseBind::Right)),
+            "MouseMiddle" => Ok(Some(MouseBind::Middle)),
+            "MouseBack" => Ok(Some(MouseBind::Back)),
+            "MouseForward" => Ok(Some(MouseBind::Forward)),
+            "MouseWheelUp" => Ok(Some(MouseBind::WheelUp)),
+            "MouseWheelDown" => Ok(Some(MouseBind::WheelDown)),
+            other => {
+                if let Some(rest) = other.strip_prefix("MouseOther") {
+                    let n = rest
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid mouse button binding `{other}`"))?;
+                    Ok(Some(MouseBind::Other(n)))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
 }
 
-/// A keyboard key or mouse button / scroll wheel binding (or `Unbound`).
+/// Side-agnostic keyboard modifier family used inside multi-key combos
+/// (e.g. `Ctrl + Scroll Up` matches either Left Ctrl or Right Ctrl).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ModifierKey {
+    Ctrl,
+    Shift,
+    Alt,
+    Super,
+}
+
+impl ModifierKey {
+    pub const fn from_key_code(code: KeyCode) -> Option<Self> {
+        match code {
+            KeyCode::ControlLeft | KeyCode::ControlRight => Some(ModifierKey::Ctrl),
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => Some(ModifierKey::Shift),
+            KeyCode::AltLeft | KeyCode::AltRight => Some(ModifierKey::Alt),
+            KeyCode::SuperLeft | KeyCode::SuperRight => Some(ModifierKey::Super),
+            _ => None,
+        }
+    }
+
+    pub const fn left_key(self) -> KeyCode {
+        match self {
+            ModifierKey::Ctrl => KeyCode::ControlLeft,
+            ModifierKey::Shift => KeyCode::ShiftLeft,
+            ModifierKey::Alt => KeyCode::AltLeft,
+            ModifierKey::Super => KeyCode::SuperLeft,
+        }
+    }
+
+    pub const fn matches_key(self, code: KeyCode) -> bool {
+        match (self, code) {
+            (ModifierKey::Ctrl, KeyCode::ControlLeft | KeyCode::ControlRight)
+            | (ModifierKey::Shift, KeyCode::ShiftLeft | KeyCode::ShiftRight)
+            | (ModifierKey::Alt, KeyCode::AltLeft | KeyCode::AltRight)
+            | (ModifierKey::Super, KeyCode::SuperLeft | KeyCode::SuperRight) => true,
+            _ => false,
+        }
+    }
+
+    pub fn matches_modifiers(self, mods: ModifiersState) -> bool {
+        match self {
+            ModifierKey::Ctrl => mods.control_key(),
+            ModifierKey::Shift => mods.shift_key(),
+            ModifierKey::Alt => mods.alt_key(),
+            ModifierKey::Super => mods.super_key(),
+        }
+    }
+
+    pub const fn as_token(self) -> &'static str {
+        match self {
+            ModifierKey::Ctrl => "Ctrl",
+            ModifierKey::Shift => "Shift",
+            ModifierKey::Alt => "Alt",
+            ModifierKey::Super => "Super",
+        }
+    }
+
+    pub fn parse_token(s: &str) -> Option<Self> {
+        match s {
+            "Ctrl" | "Control" => Some(ModifierKey::Ctrl),
+            "Shift" => Some(ModifierKey::Shift),
+            "Alt" => Some(ModifierKey::Alt),
+            "Super" | "Meta" | "Cmd" | "Win" => Some(ModifierKey::Super),
+            _ => None,
+        }
+    }
+}
+
+/// A single component of a [`KeyBind`] (modifier family, physical key, or mouse button/wheel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InputAtom {
+    Mod(ModifierKey),
+    Key(KeyCode),
+    Mouse(MouseBind),
+}
+
+impl InputAtom {
+    pub const fn is_wheel(self) -> bool {
+        matches!(self, InputAtom::Mouse(mb) if mb.is_wheel())
+    }
+
+    pub const fn is_modifier(self) -> bool {
+        match self {
+            InputAtom::Mod(_) => true,
+            InputAtom::Key(code) => ModifierKey::from_key_code(code).is_some(),
+            InputAtom::Mouse(_) => false,
+        }
+    }
+
+    /// Normalizes side-specific modifier keys (`ControlLeft`, `ShiftRight`, …) to their
+    /// side-agnostic [`ModifierKey`] for multi-key combos.
+    pub const fn normalize_for_combo(self) -> Self {
+        match self {
+            InputAtom::Key(code) => match ModifierKey::from_key_code(code) {
+                Some(m) => InputAtom::Mod(m),
+                None => InputAtom::Key(code),
+            },
+            other => other,
+        }
+    }
+
+    /// Whether `self` matches/covers `other` (including `Mod(Ctrl)` covering `ControlLeft`/`ControlRight`).
+    pub const fn covers(self, other: InputAtom) -> bool {
+        match (self, other) {
+            (InputAtom::Mod(a), InputAtom::Mod(b)) => a as u8 == b as u8,
+            (InputAtom::Mod(m), InputAtom::Key(code)) => m.matches_key(code),
+            (InputAtom::Key(a), InputAtom::Key(b)) => a as u32 == b as u32,
+            (InputAtom::Mouse(a), InputAtom::Mouse(b)) => match (a, b) {
+                (MouseBind::Left, MouseBind::Left)
+                | (MouseBind::Right, MouseBind::Right)
+                | (MouseBind::Middle, MouseBind::Middle)
+                | (MouseBind::Back, MouseBind::Back)
+                | (MouseBind::Forward, MouseBind::Forward)
+                | (MouseBind::WheelUp, MouseBind::WheelUp)
+                | (MouseBind::WheelDown, MouseBind::WheelDown) => true,
+                (MouseBind::Other(x), MouseBind::Other(y)) => x == y,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Canonical sort order inside a combo: modifiers first (`Ctrl, Shift, Alt, Super`),
+    /// then physical keys, then mouse buttons, then scroll wheel notches last.
+    fn canonical_order(self) -> (u8, u32) {
+        match self {
+            InputAtom::Mod(m) => (0, m as u32),
+            InputAtom::Key(code) => (1, code as u32),
+            InputAtom::Mouse(mb) if !mb.is_wheel() => (
+                2,
+                match mb {
+                    MouseBind::Left => 0,
+                    MouseBind::Right => 1,
+                    MouseBind::Middle => 2,
+                    MouseBind::Back => 3,
+                    MouseBind::Forward => 4,
+                    MouseBind::Other(n) => 100 + n as u32,
+                    MouseBind::WheelUp | MouseBind::WheelDown => unreachable!(),
+                },
+            ),
+            InputAtom::Mouse(MouseBind::WheelUp) => (3, 0),
+            InputAtom::Mouse(MouseBind::WheelDown) => (3, 1),
+            InputAtom::Mouse(_) => unreachable!(),
+        }
+    }
+
+    pub fn is_held(self, held_keys: &[KeyCode], held_mouse: &[MouseBind], modifiers: ModifiersState) -> bool {
+        match self {
+            InputAtom::Mod(m) => {
+                m.matches_modifiers(modifiers) || held_keys.iter().any(|&code| m.matches_key(code))
+            }
+            InputAtom::Key(code) => held_keys.contains(&code),
+            InputAtom::Mouse(mb) => !mb.is_wheel() && held_mouse.contains(&mb),
+        }
+    }
+
+    fn serialize_token(self) -> Result<String, String> {
+        match self {
+            InputAtom::Mod(m) => Ok(m.as_token().to_owned()),
+            InputAtom::Mouse(mb) => Ok(mb.serialize_token()),
+            InputAtom::Key(code) => match toml::Value::try_from(code) {
+                Ok(toml::Value::String(s)) => Ok(s),
+                Ok(_) => Err("key code did not serialize as string".to_owned()),
+                Err(e) => Err(e.to_string()),
+            },
+        }
+    }
+
+    fn parse_token(s: &str) -> Result<Self, String> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err("empty input token in binding".to_owned());
+        }
+        if let Some(m) = ModifierKey::parse_token(trimmed) {
+            return Ok(InputAtom::Mod(m));
+        }
+        if let Some(mb) = MouseBind::parse_token(trimmed)? {
+            return Ok(InputAtom::Mouse(mb));
+        }
+        KeyCode::deserialize(trimmed.into_deserializer())
+            .map(InputAtom::Key)
+            .map_err(|e: serde::de::value::Error| e.to_string())
+    }
+}
+
+/// Maximum number of simultaneous keys/buttons in a single combo binding.
+pub const MAX_COMBO_PARTS: usize = 4;
+
+const COMBO_PAD: InputAtom = InputAtom::Mod(ModifierKey::Ctrl);
+
+/// A keyboard key, mouse button / scroll wheel notch, multi-key combo, or `Unbound`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyBind {
     Key(KeyCode),
     Mouse(MouseBind),
+    /// Multi-key / modifier combo of `2..=MAX_COMBO_PARTS` canonically ordered atoms
+    /// (e.g. `Ctrl + Scroll Up`, `Shift + E`, `Q + E`).
+    Combo {
+        parts: [InputAtom; MAX_COMBO_PARTS],
+        len: u8,
+    },
     Unbound,
+}
+
+impl KeyBind {
+    /// Builds a canonical [`KeyBind`] from raw atoms (deduplicating, sorting, and collapsing
+    /// 0 atoms to `Unbound` and 1 atom to `Key`/`Mouse`).
+    pub fn from_atoms(raw: &[InputAtom]) -> Self {
+        let mut buf = [COMBO_PAD; MAX_COMBO_PARTS];
+        let mut len = 0usize;
+        for &atom in raw {
+            if len >= MAX_COMBO_PARTS {
+                break;
+            }
+            // Skip duplicate or already-covered atoms (e.g. `ControlLeft` when `Mod(Ctrl)` is present).
+            if buf[..len].iter().any(|&existing| existing.covers(atom)) {
+                continue;
+            }
+            // If `Mod(m)` arrives after a side-specific `Key(ControlLeft)`, upgrade that slot in place.
+            if let Some(pos) = buf[..len].iter().position(|&existing| atom.covers(existing)) {
+                buf[pos] = atom;
+                continue;
+            }
+            buf[len] = atom;
+            len += 1;
+        }
+        buf[..len].sort_by_key(|a| a.canonical_order());
+        match len {
+            0 => KeyBind::Unbound,
+            1 => match buf[0] {
+                InputAtom::Key(code) => KeyBind::Key(code),
+                InputAtom::Mouse(mb) => KeyBind::Mouse(mb),
+                InputAtom::Mod(m) => KeyBind::Key(m.left_key()),
+            },
+            n => KeyBind::Combo { parts: buf, len: n as u8 },
+        }
+    }
+
+    /// Builds a [`KeyBind`] from live rebinding capture: single modifier keys stay side-specific
+    /// (e.g. `ShiftLeft`), while multi-key chords normalize modifier keys (`Ctrl`, `Shift`, `Alt`, `Super`).
+    pub fn from_capture(raw: &[InputAtom]) -> Self {
+        if raw.len() <= 1 {
+            return Self::from_atoms(raw);
+        }
+        let mut normalized = [COMBO_PAD; MAX_COMBO_PARTS];
+        let mut count = 0usize;
+        for &atom in raw {
+            let norm = atom.normalize_for_combo();
+            if normalized[..count].iter().any(|&existing| existing.covers(norm)) {
+                continue;
+            }
+            if count < MAX_COMBO_PARTS {
+                normalized[count] = norm;
+                count += 1;
+            }
+        }
+        // If two same-family modifiers collapsed to a single modifier (e.g. ControlLeft + ControlRight),
+        // preserve the first physical key rather than a 1-atom Mod.
+        if count == 1 {
+            return Self::from_atoms(&raw[..1]);
+        }
+        Self::from_atoms(&normalized[..count])
+    }
+
+    /// Convenience constructor for a multi-key combo binding.
+    pub fn combo<const N: usize>(atoms: [InputAtom; N]) -> Self {
+        Self::from_atoms(&atoms)
+    }
+
+    pub const fn len(self) -> usize {
+        match self {
+            KeyBind::Unbound => 0,
+            KeyBind::Key(_) | KeyBind::Mouse(_) => 1,
+            KeyBind::Combo { len, .. } => len as usize,
+        }
+    }
+
+    pub const fn is_combo(self) -> bool {
+        matches!(self, KeyBind::Combo { .. })
+    }
+
+    /// Returns `(parts_array, active_len)` without heap allocation.
+    pub const fn atoms(self) -> ([InputAtom; MAX_COMBO_PARTS], usize) {
+        match self {
+            KeyBind::Unbound => ([COMBO_PAD; MAX_COMBO_PARTS], 0),
+            KeyBind::Key(code) => ([InputAtom::Key(code), COMBO_PAD, COMBO_PAD, COMBO_PAD], 1),
+            KeyBind::Mouse(mb) => ([InputAtom::Mouse(mb), COMBO_PAD, COMBO_PAD, COMBO_PAD], 1),
+            KeyBind::Combo { parts, len } => (parts, len as usize),
+        }
+    }
+
+    /// Returns the scroll wheel direction if this binding triggers on a scroll wheel notch.
+    pub fn wheel_part(self) -> Option<MouseBind> {
+        let (parts, len) = self.atoms();
+        for &atom in &parts[..len] {
+            if let InputAtom::Mouse(mb) = atom {
+                if mb.is_wheel() {
+                    return Some(mb);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn has_wheel(self) -> bool {
+        self.wheel_part().is_some()
+    }
+
+    /// Whether every atom of `other` is covered by an atom of `self`.
+    pub fn covers(self, other: KeyBind) -> bool {
+        let (self_parts, self_len) = self.atoms();
+        let (other_parts, other_len) = other.atoms();
+        if other_len == 0 || self_len < other_len {
+            return false;
+        }
+        other_parts[..other_len]
+            .iter()
+            .all(|&o| self_parts[..self_len].iter().any(|&s| s.covers(o)))
+    }
+
+    /// Whether any atom in `self` covers `target`.
+    pub fn contains_atom(self, target: InputAtom) -> bool {
+        let (parts, len) = self.atoms();
+        parts[..len].iter().any(|&a| a.covers(target))
+    }
+
+    /// Whether all atoms of this non-wheel binding are currently held.
+    pub fn is_satisfied_held(
+        self,
+        held_keys: &[KeyCode],
+        held_mouse: &[MouseBind],
+        modifiers: ModifiersState,
+    ) -> bool {
+        let (parts, len) = self.atoms();
+        if len == 0 || self.has_wheel() {
+            return false;
+        }
+        parts[..len]
+            .iter()
+            .all(|&atom| atom.is_held(held_keys, held_mouse, modifiers))
+    }
+
+    /// Whether this wheel binding fires for `wheel` given the currently held keys/mouse buttons.
+    pub fn is_satisfied_wheel(
+        self,
+        wheel: MouseBind,
+        held_keys: &[KeyCode],
+        held_mouse: &[MouseBind],
+        modifiers: ModifiersState,
+    ) -> bool {
+        if self.wheel_part() != Some(wheel) {
+            return false;
+        }
+        let (parts, len) = self.atoms();
+        parts[..len]
+            .iter()
+            .filter(|&&atom| !atom.is_wheel())
+            .all(|&atom| atom.is_held(held_keys, held_mouse, modifiers))
+    }
 }
 
 impl From<KeyCode> for KeyBind {
@@ -682,14 +1075,15 @@ impl Serialize for KeyBind {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match *self {
             KeyBind::Key(code) => code.serialize(serializer),
-            KeyBind::Mouse(MouseBind::Left) => serializer.serialize_str("MouseLeft"),
-            KeyBind::Mouse(MouseBind::Right) => serializer.serialize_str("MouseRight"),
-            KeyBind::Mouse(MouseBind::Middle) => serializer.serialize_str("MouseMiddle"),
-            KeyBind::Mouse(MouseBind::Back) => serializer.serialize_str("MouseBack"),
-            KeyBind::Mouse(MouseBind::Forward) => serializer.serialize_str("MouseForward"),
-            KeyBind::Mouse(MouseBind::WheelUp) => serializer.serialize_str("MouseWheelUp"),
-            KeyBind::Mouse(MouseBind::WheelDown) => serializer.serialize_str("MouseWheelDown"),
-            KeyBind::Mouse(MouseBind::Other(n)) => serializer.serialize_str(&format!("MouseOther{n}")),
+            KeyBind::Mouse(mb) => serializer.serialize_str(&mb.serialize_token()),
+            KeyBind::Combo { parts, len } => {
+                let mut tokens = Vec::with_capacity(len as usize);
+                for &atom in &parts[..len as usize] {
+                    let tok = atom.serialize_token().map_err(serde::ser::Error::custom)?;
+                    tokens.push(tok);
+                }
+                serializer.serialize_str(&tokens.join("+"))
+            }
             KeyBind::Unbound => serializer.serialize_str("Unbound"),
         }
     }
@@ -698,30 +1092,44 @@ impl Serialize for KeyBind {
 impl<'de> Deserialize<'de> for KeyBind {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
-        match s.as_str() {
-            "MouseLeft" => Ok(KeyBind::Mouse(MouseBind::Left)),
-            "MouseRight" => Ok(KeyBind::Mouse(MouseBind::Right)),
-            "MouseMiddle" => Ok(KeyBind::Mouse(MouseBind::Middle)),
-            "MouseBack" => Ok(KeyBind::Mouse(MouseBind::Back)),
-            "MouseForward" => Ok(KeyBind::Mouse(MouseBind::Forward)),
-            "MouseWheelUp" => Ok(KeyBind::Mouse(MouseBind::WheelUp)),
-            "MouseWheelDown" => Ok(KeyBind::Mouse(MouseBind::WheelDown)),
-            "Unbound" => Ok(KeyBind::Unbound),
-            other => {
-                if let Some(rest) = other.strip_prefix("MouseOther") {
-                    let n = rest.parse::<u16>().map_err(|_| {
-                        serde::de::Error::custom(format!("invalid mouse button binding `{other}`"))
-                    })?;
-                    return Ok(KeyBind::Mouse(MouseBind::Other(n)));
-                }
-                KeyCode::deserialize(other.into_deserializer()).map(KeyBind::Key)
-            }
+        let trimmed = s.trim();
+        if trimmed == "Unbound" {
+            return Ok(KeyBind::Unbound);
         }
+        if !trimmed.contains('+') {
+            if let Some(mb) = MouseBind::parse_token(trimmed).map_err(serde::de::Error::custom)? {
+                return Ok(KeyBind::Mouse(mb));
+            }
+            if let Some(m) = ModifierKey::parse_token(trimmed) {
+                return Ok(KeyBind::Key(m.left_key()));
+            }
+            return KeyCode::deserialize(trimmed.into_deserializer()).map(KeyBind::Key);
+        }
+        let mut atoms = Vec::new();
+        let mut wheel_count = 0usize;
+        for part in trimmed.split('+') {
+            let atom = InputAtom::parse_token(part).map_err(serde::de::Error::custom)?;
+            if atom.is_wheel() {
+                wheel_count += 1;
+                if wheel_count > 1 {
+                    return Err(serde::de::Error::custom(format!(
+                        "combo binding `{s}` cannot combine multiple scroll wheel directions"
+                    )));
+                }
+            }
+            atoms.push(atom);
+        }
+        if atoms.len() > MAX_COMBO_PARTS {
+            return Err(serde::de::Error::custom(format!(
+                "combo binding `{s}` exceeds maximum of {MAX_COMBO_PARTS} inputs"
+            )));
+        }
+        Ok(KeyBind::from_atoms(&atoms))
     }
 }
 
-/// the keys (or mouse buttons / scroll wheel notches) the console's buttons,
-/// circle pad and C-stick are on.
+/// the keys (or mouse buttons / scroll wheel notches / multi-key combos) the console's
+/// buttons, circle pad, C-stick, and camera controls are on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Keys {
@@ -755,6 +1163,10 @@ pub struct Keys {
     pub free_camera: KeyBind,
     /// Dedicated behind-Pit camera level & center (default Middle Click).
     pub center_camera: KeyBind,
+    /// Step the Land Battle camera closer to Pit (default Ctrl + Scroll Up).
+    pub camera_zoom_in: KeyBind,
+    /// Step the Land Battle camera farther from Pit (default Ctrl + Scroll Down).
+    pub camera_zoom_out: KeyBind,
 }
 
 impl Default for Keys {
@@ -789,17 +1201,21 @@ impl Default for Keys {
             sprint: KeyBind::Key(KeyCode::ShiftLeft),
             free_camera: KeyBind::Mouse(MouseBind::Right),
             center_camera: KeyBind::Mouse(MouseBind::Middle),
+            camera_zoom_in: KeyBind::combo([
+                InputAtom::Mod(ModifierKey::Ctrl),
+                InputAtom::Mouse(MouseBind::WheelUp),
+            ]),
+            camera_zoom_out: KeyBind::combo([
+                InputAtom::Mod(ModifierKey::Ctrl),
+                InputAtom::Mouse(MouseBind::WheelDown),
+            ]),
         }
     }
 }
 
 impl Keys {
-    /// whether any non-camera console action (buttons, sticks, sprint, toggle bottom) is bound to `bind`.
-    pub fn binds_non_camera(&self, bind: impl Into<KeyBind>) -> bool {
-        let target = bind.into();
-        if target == KeyBind::Unbound {
-            return false;
-        }
+    /// All 28 configured bindings (indices match [`Self::all_mut`]).
+    pub fn all(&self) -> [KeyBind; 28] {
         [
             self.a,
             self.b,
@@ -825,21 +1241,153 @@ impl Keys {
             self.c_right,
             self.toggle_bottom,
             self.sprint,
+            self.free_camera,
+            self.center_camera,
+            self.camera_zoom_in,
+            self.camera_zoom_out,
         ]
-        .contains(&target)
     }
 
-    /// whether any console or camera action is bound to `bind` (a keyboard key or mouse button/wheel).
+    /// whether any non-camera console action (buttons, sticks, sprint, toggle bottom) is bound to `bind`.
+    pub fn binds_non_camera(&self, bind: impl Into<KeyBind>) -> bool {
+        let target = bind.into();
+        if target == KeyBind::Unbound {
+            return false;
+        }
+        self.all()[..24].contains(&target)
+    }
+
+    /// whether any console or camera action is bound to `bind` (a keyboard key, mouse button/wheel, or combo).
     pub fn binds(&self, bind: impl Into<KeyBind>) -> bool {
         let target = bind.into();
         if target == KeyBind::Unbound {
             return false;
         }
-        self.binds_non_camera(target) || self.free_camera == target || self.center_camera == target
+        self.all().contains(&target)
+    }
+
+    /// Whether `bind` is strictly shadowed by a longer, currently satisfied non-wheel binding.
+    pub fn is_shadowed_held(
+        &self,
+        bind: KeyBind,
+        held_keys: &[KeyCode],
+        held_mouse: &[MouseBind],
+        modifiers: ModifiersState,
+        include_zoom: bool,
+    ) -> bool {
+        if bind == KeyBind::Unbound {
+            return false;
+        }
+        let slots = self.all();
+        let limit = if include_zoom { slots.len() } else { 26 };
+        slots[..limit].iter().any(|&other| {
+            other.len() > bind.len()
+                && other.covers(bind)
+                && other.is_satisfied_held(held_keys, held_mouse, modifiers)
+        })
+    }
+
+    /// Whether non-wheel binding `bind` is currently satisfied and not shadowed by a longer combo.
+    pub fn is_active_held(
+        &self,
+        bind: KeyBind,
+        held_keys: &[KeyCode],
+        held_mouse: &[MouseBind],
+        modifiers: ModifiersState,
+        include_zoom: bool,
+    ) -> bool {
+        bind.is_satisfied_held(held_keys, held_mouse, modifiers)
+            && !self.is_shadowed_held(bind, held_keys, held_mouse, modifiers, include_zoom)
+    }
+
+    /// Whether any non-camera binding containing `trigger` is currently satisfied (non-wheel).
+    pub fn matches_non_camera_held(
+        &self,
+        trigger: InputAtom,
+        held_keys: &[KeyCode],
+        held_mouse: &[MouseBind],
+        modifiers: ModifiersState,
+    ) -> bool {
+        self.all()[..24].iter().any(|&b| {
+            b.contains_atom(trigger) && b.is_satisfied_held(held_keys, held_mouse, modifiers)
+        })
+    }
+
+    /// Whether any binding (optionally including Land Battle zoom) containing `trigger` is
+    /// currently satisfied (non-wheel).
+    pub fn matches_any_held(
+        &self,
+        trigger: InputAtom,
+        held_keys: &[KeyCode],
+        held_mouse: &[MouseBind],
+        modifiers: ModifiersState,
+        include_zoom: bool,
+    ) -> bool {
+        let slots = self.all();
+        let limit = if include_zoom { slots.len() } else { 26 };
+        slots[..limit].iter().any(|&b| {
+            b.contains_atom(trigger) && b.is_satisfied_held(held_keys, held_mouse, modifiers)
+        })
+    }
+
+    /// Whether any multi-key combo (`len >= 2`) containing `trigger` is currently satisfied (non-wheel).
+    pub fn matches_combo_held(
+        &self,
+        trigger: InputAtom,
+        held_keys: &[KeyCode],
+        held_mouse: &[MouseBind],
+        modifiers: ModifiersState,
+        include_zoom: bool,
+    ) -> bool {
+        let slots = self.all();
+        let limit = if include_zoom { slots.len() } else { 26 };
+        slots[..limit].iter().any(|&b| {
+            b.is_combo()
+                && b.contains_atom(trigger)
+                && b.is_satisfied_held(held_keys, held_mouse, modifiers)
+        })
+    }
+
+    /// Whether wheel binding `bind` is satisfied for `wheel` and not shadowed by a longer wheel combo.
+    pub fn is_active_wheel(
+        &self,
+        bind: KeyBind,
+        wheel: MouseBind,
+        held_keys: &[KeyCode],
+        held_mouse: &[MouseBind],
+        modifiers: ModifiersState,
+        include_zoom: bool,
+    ) -> bool {
+        if !bind.is_satisfied_wheel(wheel, held_keys, held_mouse, modifiers) {
+            return false;
+        }
+        let slots = self.all();
+        let limit = if include_zoom { slots.len() } else { 26 };
+        !slots[..limit].iter().any(|&other| {
+            other.len() > bind.len()
+                && other.covers(bind)
+                && other.is_satisfied_wheel(wheel, held_keys, held_mouse, modifiers)
+        })
+    }
+
+    /// Whether any binding (optionally including Land Battle zoom) fires on `wheel`.
+    pub fn matches_any_wheel(
+        &self,
+        wheel: MouseBind,
+        held_keys: &[KeyCode],
+        held_mouse: &[MouseBind],
+        modifiers: ModifiersState,
+        include_zoom: bool,
+    ) -> bool {
+        let slots = self.all();
+        let limit = if include_zoom { slots.len() } else { 26 };
+        slots[..limit]
+            .iter()
+            .any(|&b| b.is_satisfied_wheel(wheel, held_keys, held_mouse, modifiers))
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyBind); 26] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyBind); 28] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -867,18 +1415,20 @@ impl Keys {
             ("Sprint / Dodge", &mut self.sprint),
             ("Free camera pan", &mut self.free_camera),
             ("Center camera", &mut self.center_camera),
+            ("Camera zoom in", &mut self.camera_zoom_in),
+            ("Camera zoom out", &mut self.camera_zoom_out),
         ]
     }
 
     /// Whether keyboard/mouse binding `index` (matching [`Self::all_mut`]) is optional and can be cleared to `Unbound`.
     pub const fn is_optional(index: usize) -> bool {
-        matches!(index, 16 | 17 | 23 | 24 | 25)
+        matches!(index, 16 | 17 | 23 | 24 | 25 | 26 | 27)
     }
 
     /// Rebinds action `index` (matching [`Self::all_mut`]) to `bind`.
     ///
     /// Preserves all other bindings so multiple actions (such as `Confirm (A)` and
-    /// `Sprint / Dodge`) can intentionally share the same key or mouse button.
+    /// `Sprint / Dodge`) can intentionally share the same key, mouse button, or combo.
     pub fn rebind(&mut self, index: usize, bind: KeyBind) {
         let mut all = self.all_mut();
         if let Some((_, slot)) = all.get_mut(index) {
@@ -887,7 +1437,7 @@ impl Keys {
     }
 
     /// Action-first Kid Icarus movement & combat keyboard bindings `(index_in_all_mut, label)`.
-    pub const KIU_COMBAT_ACTIONS: [(usize, &'static str); 15] = [
+    pub const KIU_COMBAT_ACTIONS: [(usize, &'static str); 17] = [
         (12, "Move Forward (Circle Up)"),
         (13, "Move Backward (Circle Down)"),
         (14, "Move Left (Circle Left)"),
@@ -898,6 +1448,8 @@ impl Keys {
         (5, "Z-Target / Level Camera (R)"),
         (24, "Free Camera Pan (Hold)"),
         (25, "Center Camera"),
+        (26, "Camera Zoom In (Land)"),
+        (27, "Camera Zoom Out (Land)"),
         (3, "Center Reticle (Y)"),
         (8, "Alt Fire / D-Pad Up (D-Up)"),
         (9, "Use Power (D-Down)"),
@@ -3137,5 +3689,90 @@ touch_fire_while_aiming = true
         assert!(loaded.use_sdl_controller);
         assert!(loaded.dsu_prefer);
         assert!(!loaded.local_wireless);
+    }
+
+    #[test]
+    fn multi_key_combo_bindings_and_camera_zoom_defaults_roundtrip() {
+        let defaults = Keys::default();
+        assert_eq!(
+            defaults.camera_zoom_in,
+            KeyBind::combo([InputAtom::Mod(ModifierKey::Ctrl), InputAtom::Mouse(MouseBind::WheelUp)])
+        );
+        assert_eq!(
+            defaults.camera_zoom_out,
+            KeyBind::combo([InputAtom::Mod(ModifierKey::Ctrl), InputAtom::Mouse(MouseBind::WheelDown)])
+        );
+        assert!(Keys::is_optional(26) && Keys::is_optional(27));
+        // Bare WheelUp is NOT matched as an exact single-key bind by default Ctrl+WheelUp.
+        assert!(!defaults.binds(MouseBind::WheelUp));
+        assert!(defaults.binds(defaults.camera_zoom_in));
+
+        // Legacy settings.toml without camera_zoom_in / camera_zoom_out loads default Ctrl + Scroll.
+        let legacy = Settings::from_toml_str("[keys]\na = \"KeyZ\"\n").unwrap();
+        assert_eq!(legacy.keys.a, KeyBind::Key(KeyCode::KeyZ));
+        assert_eq!(legacy.keys.camera_zoom_in, defaults.camera_zoom_in);
+        assert_eq!(legacy.keys.camera_zoom_out, defaults.camera_zoom_out);
+
+        // Canonical order: atom order does not affect equality or serialization.
+        let qe1 = KeyBind::combo([InputAtom::Key(KeyCode::KeyQ), InputAtom::Key(KeyCode::KeyE)]);
+        let qe2 = KeyBind::combo([InputAtom::Key(KeyCode::KeyE), InputAtom::Key(KeyCode::KeyQ)]);
+        assert_eq!(qe1, qe2);
+        let cw1 = KeyBind::combo([InputAtom::Mouse(MouseBind::WheelUp), InputAtom::Mod(ModifierKey::Ctrl)]);
+        assert_eq!(cw1, defaults.camera_zoom_in);
+
+        // Full TOML roundtrip across modifier+wheel, modifier+key, multi-key chord, and modifier+mouse.
+        let mut s = Settings::default();
+        s.keys.camera_zoom_in = KeyBind::combo([InputAtom::Mod(ModifierKey::Alt), InputAtom::Mouse(MouseBind::WheelUp)]);
+        s.keys.camera_zoom_out = KeyBind::combo([
+            InputAtom::Mod(ModifierKey::Ctrl),
+            InputAtom::Mod(ModifierKey::Shift),
+            InputAtom::Key(KeyCode::Minus),
+        ]);
+        s.keys.toggle_bottom = qe1;
+        s.keys.center_camera = KeyBind::combo([InputAtom::Mod(ModifierKey::Shift), InputAtom::Mouse(MouseBind::Right)]);
+        let saved = toml::to_string_pretty(&s).unwrap();
+        assert!(saved.contains("camera_zoom_in = \"Alt+MouseWheelUp\""), "{saved}");
+        assert!(saved.contains("camera_zoom_out = \"Ctrl+Shift+Minus\""), "{saved}");
+        let loaded = Settings::from_toml_str(&saved).unwrap();
+        assert_eq!(loaded.keys, s.keys);
+
+        // Hand-edited whitespace around '+' parses cleanly.
+        let spaced = Settings::from_toml_str("[keys]\ncamera_zoom_in = \"Ctrl + MouseWheelUp\"\n").unwrap();
+        assert_eq!(spaced.keys.camera_zoom_in, defaults.camera_zoom_in);
+
+        // Invalid combos are rejected cleanly.
+        assert!(Settings::from_toml_str("[keys]\ncamera_zoom_in = \"MouseWheelUp+MouseWheelDown\"\n").is_err());
+        assert!(Settings::from_toml_str("[keys]\ncamera_zoom_in = \"Ctrl+\"\n").is_err());
+        assert!(Settings::from_toml_str("[keys]\ncamera_zoom_in = \"Ctrl+Shift+Alt+Super+KeyA\"\n").is_err());
+
+        // Wheel combo precedence: Ctrl+WheelUp works with either Left or Right Ctrl (or ModifiersState)
+        // and shadows bare WheelUp only when zoom context is active (Land Battle).
+        let mut keys_overlap = Keys::default();
+        keys_overlap.left = KeyBind::Mouse(MouseBind::WheelUp);
+        assert!(keys_overlap.is_active_wheel(
+            keys_overlap.camera_zoom_in,
+            MouseBind::WheelUp,
+            &[KeyCode::ControlRight],
+            &[],
+            ModifiersState::empty(),
+            true,
+        ));
+        assert!(!keys_overlap.is_active_wheel(
+            keys_overlap.left,
+            MouseBind::WheelUp,
+            &[KeyCode::ControlRight],
+            &[],
+            ModifiersState::empty(),
+            true,
+        ));
+        // Outside Land Battle (include_zoom = false), bare WheelUp still activates cleanly.
+        assert!(keys_overlap.is_active_wheel(
+            keys_overlap.left,
+            MouseBind::WheelUp,
+            &[KeyCode::ControlRight],
+            &[],
+            ModifiersState::empty(),
+            false,
+        ));
     }
 }
