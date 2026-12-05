@@ -381,7 +381,7 @@ jobs:
           $env:CMAKE_PREFIX_PATH = $vcpkgPrefix
           $env:PKG_CONFIG_PATH = "$vcpkgPrefix\lib\pkgconfig"
           $env:LIB = "$vcpkgPrefix\lib;$env:LIB"
-          cargo build --release -p uprising-recompiled
+          cargo rustc --release -p uprising-recompiled -- -L "native=$vcpkgPrefix\lib" -l "static=libusb-1.0"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $sdlCfg = Get-ChildItem -Path target\release\build -Recurse -Filter SDL_build_config.h -ErrorAction SilentlyContinue
           if (-not ($sdlCfg | Select-String -Pattern '#define HAVE_LIBUSB 1' -Quiet)) {
