@@ -260,7 +260,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target_name }}-${{ matrix.os }}-libusb
+          key: ${{ matrix.target_name }}-${{ matrix.os }}-libusb-static
 
       - name: Import Apple Developer ID certificate and notary key
         if: ${{ matrix.target_name == 'macos-arm64' && env.HAS_APPLE_CERT == 'true' }}
@@ -374,6 +374,9 @@ jobs:
           } elseif ((Test-Path "$vcpkgPrefix\lib\usb-1.0.lib") -and -not (Test-Path "$vcpkgPrefix\lib\libusb-1.0.lib")) {
             Copy-Item "$vcpkgPrefix\lib\usb-1.0.lib" "$vcpkgPrefix\lib\libusb-1.0.lib"
           }
+          $toolchainFile = Join-Path $env:RUNNER_TEMP "sdl3-static-libusb.cmake"
+          Set-Content -Path $toolchainFile -Value 'set(SDL_HIDAPI_LIBUSB_SHARED OFF CACHE BOOL "Link libusb statically into SDL3" FORCE)' -Encoding Ascii
+          $env:CMAKE_TOOLCHAIN_FILE = $toolchainFile
           $env:LibUSB_ROOT = $vcpkgPrefix
           $env:CMAKE_PREFIX_PATH = $vcpkgPrefix
           $env:PKG_CONFIG_PATH = "$vcpkgPrefix\lib\pkgconfig"
@@ -387,7 +390,12 @@ jobs:
             Write-Error "SDL3 built without HAVE_LIBUSB (Switch 2 USB driver would be disabled)!"
             exit 1
           }
-          Write-Host "Verified SDL3 libusb config ($($sdlCfg[0].FullName)):"
+          if ($sdlCfg | Select-String -Pattern '#define SDL_LIBUSB_DYNAMIC' -Quiet) {
+            $sdlCfg | Select-String -Pattern 'LIBUSB' | ForEach-Object { Write-Host $_.Line }
+            Write-Error "Windows SDL3 must link libusb statically (SDL_LIBUSB_DYNAMIC must be undefined, not a .lib/.dll name)!"
+            exit 1
+          }
+          Write-Host "Verified SDL3 static libusb config ($($sdlCfg[0].FullName)):"
           $sdlCfg | Select-String -Pattern 'LIBUSB' | ForEach-Object { Write-Host $_.Line }
           Copy-Item target/release/uprising-recompiled.exe uprising-recompiled-windows-x64.exe
           New-Item -ItemType Directory -Force win-pack | Out-Null
@@ -492,12 +500,11 @@ jobs:
     name: Post Rich Release Embed to Discord
     needs: [desktop-build]
     if: >-
-      (github.event_name == 'release' &&
-       !github.event.release.prerelease &&
-       github.event.release.tag_name != 'snapshots' &&
-       github.event.release.tag_name != 'beta-builds' &&
-       github.event.release.tag_name != 'android-beta') ||
-      (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+      github.event_name == 'release' &&
+      !github.event.release.prerelease &&
+      github.event.release.tag_name != 'snapshots' &&
+      github.event.release.tag_name != 'beta-builds' &&
+      github.event.release.tag_name != 'android-beta'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -507,7 +514,7 @@ jobs:
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ inputs.release_tag != '' && inputs.release_tag || github.event.release.tag_name }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
           if [[ -z "${DISCORD_WEBHOOK_URL:-}" ]]; then
