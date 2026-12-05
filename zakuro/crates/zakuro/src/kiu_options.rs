@@ -470,6 +470,8 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                             let approx = 45.0 + rounded;
                             if rounded.abs() < 0.5 {
                                 "Default (45°)".to_owned()
+                            } else if rounded >= f64::from(kiu_common::LAND_FOV_OFFSET_MAX_DEG) - 0.5 {
+                                format!("{approx:.0}° (Quake Pro)")
                             } else if rounded > 0.0 {
                                 format!("+{rounded:.0}° ({approx:.0}°)")
                             } else {
