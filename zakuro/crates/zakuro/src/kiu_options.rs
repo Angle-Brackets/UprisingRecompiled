@@ -5334,12 +5334,12 @@ fn tab_controller(
             if !cfg!(target_os = "android") {
                 row(
                     ui,
-                    "Use SDL Layer",
-                    "Opt-in trial of the new SDL3 controller & gyro backend to test whether it is more stable for your controller (can help with 8BitDo D-Input, PS5 labels/triggers, and third-party controllers). Unchecked uses the default legacy backend.",
+                    "Use SDL3 controller backend",
+                    "Uses SDL3's unified Gamepad + HIDAPI backend for Xbox, PlayStation, Switch / Switch 2 (USB), 8BitDo, Steam Deck, and third-party controllers with built-in gyro. Uncheck to fall back to the legacy controller backend.",
                     |ui| {
                         ui.checkbox(
                             &mut settings.use_sdl_controller,
-                            "(EXPERIMENTAL: USE IF CONTROLLER IS BROKEN)",
+                            "Enabled (Recommended)",
                         )
                     },
                 );

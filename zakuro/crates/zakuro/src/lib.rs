@@ -2191,11 +2191,11 @@ impl ApplicationHandler for App {
                 self.gui = Some(Gui::new(&window));
                 self.window = Some(window);
                 self.backend = Some(backend);
-                // Initialize gilrs (Windows WGI) and native HID gyro/gamepad reader *after*
-                // the window exists so Windows Gaming Input attaches cleanly to the live HWND.
+                // Initialize SDL3 controller backend before starting the legacy HID/DSU reader
+                // so native HID stays paused from startup when SDL3 is active (no HID handle race).
                 self.gamepads.ensure_initialized();
-                self.gamepads.start_gyro();
                 self.gamepads.set_use_sdl_controller(self.settings.use_sdl_controller);
+                self.gamepads.start_gyro();
                 self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
                 self.gamepads.set_dsu_config(gyro::DsuConfig {
                     enabled: self.settings.dsu_gyro,

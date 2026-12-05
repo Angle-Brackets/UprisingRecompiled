@@ -2642,8 +2642,8 @@ pub struct Settings {
     /// Prefer Cemuhook / DSU UDP gyro over native HID gyro when both are available (useful with DS4Windows).
     #[serde(default)]
     pub dsu_prefer: bool,
-    /// Opt-in desktop SDL3 controller + gyro backend ("Use SDL Layer" in Settings -> Controller).
-    #[serde(default)]
+    /// Desktop SDL3 controller + gyro backend (default `true`; uncheck to use the legacy backend).
+    #[serde(default = "default_true")]
     pub use_sdl_controller: bool,
     /// Enable the virtual 3DS local wireless switch so solo `Together -> Nearby` / LAN rooms work.
     #[serde(default = "default_true")]
@@ -2778,7 +2778,7 @@ impl Default for Settings {
             pad_gyro: true,
             pad_gyro_speed: 1.0,
             dsu_prefer: false,
-            use_sdl_controller: false,
+            use_sdl_controller: true,
             local_wireless: true,
             dsu_gyro: true,
             dsu_host: default_dsu_host(),
@@ -3669,24 +3669,24 @@ touch_fire_while_aiming = true
     #[test]
     fn v036_bugfix_settings_defaults_and_legacy_deserialization() {
         let defaults = Settings::default();
-        assert!(!defaults.use_sdl_controller);
+        assert!(defaults.use_sdl_controller);
         assert!(!defaults.dsu_prefer);
         assert!(defaults.local_wireless);
         assert!(defaults.dsu_gyro);
 
-        // Existing configs written before v0.3.6 deserialize with safe defaults.
+        // Existing configs without `use_sdl_controller` adopt SDL3 by default.
         let legacy = Settings::from_toml_str("pad_gyro = true\ndsu_port = 26760\n").unwrap();
-        assert!(!legacy.use_sdl_controller);
+        assert!(legacy.use_sdl_controller);
         assert!(!legacy.dsu_prefer);
         assert!(legacy.local_wireless);
 
         let mut custom = Settings::default();
-        custom.use_sdl_controller = true;
+        custom.use_sdl_controller = false;
         custom.dsu_prefer = true;
         custom.local_wireless = false;
         let saved = toml::to_string_pretty(&custom).unwrap();
         let loaded = Settings::from_toml_str(&saved).unwrap();
-        assert!(loaded.use_sdl_controller);
+        assert!(!loaded.use_sdl_controller);
         assert!(loaded.dsu_prefer);
         assert!(!loaded.local_wireless);
     }
