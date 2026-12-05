@@ -365,6 +365,11 @@ jobs:
           & "$vcpkgRoot\vcpkg.exe" install libusb:x64-windows-static
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $vcpkgPrefix = "$vcpkgRoot\installed\x64-windows-static"
+          if ((Test-Path "$vcpkgPrefix\lib\libusb-1.0.lib") -and -not (Test-Path "$vcpkgPrefix\lib\usb-1.0.lib")) {
+            Copy-Item "$vcpkgPrefix\lib\libusb-1.0.lib" "$vcpkgPrefix\lib\usb-1.0.lib"
+          } elseif ((Test-Path "$vcpkgPrefix\lib\usb-1.0.lib") -and -not (Test-Path "$vcpkgPrefix\lib\libusb-1.0.lib")) {
+            Copy-Item "$vcpkgPrefix\lib\usb-1.0.lib" "$vcpkgPrefix\lib\libusb-1.0.lib"
+          }
           $env:CMAKE_PREFIX_PATH = $vcpkgPrefix
           $env:PKG_CONFIG_PATH = "$vcpkgPrefix\lib\pkgconfig"
           $env:LIB = "$vcpkgPrefix\lib;$env:LIB"
