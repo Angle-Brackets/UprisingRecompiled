@@ -384,13 +384,13 @@ jobs:
           cargo rustc --release -p uprising-recompiled -- -L "native=$vcpkgPrefix\lib" -l "static=libusb-1.0"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $sdlCfg = Get-ChildItem -Path target\release\build -Recurse -Filter SDL_build_config.h -ErrorAction SilentlyContinue
-          if (-not ($sdlCfg | Select-String -Pattern '#define HAVE_LIBUSB 1' -Quiet)) {
+          if (-not ($sdlCfg | Select-String -Pattern '#define HAVE_LIBUSB 1')) {
             Write-Host "Found SDL_build_config.h files: $($sdlCfg.FullName -join ', ')"
             if ($sdlCfg) { $sdlCfg | Select-String -Pattern 'LIBUSB' | ForEach-Object { Write-Host $_.Line } }
             Write-Error "SDL3 built without HAVE_LIBUSB (Switch 2 USB driver would be disabled)!"
             exit 1
           }
-          if ($sdlCfg | Select-String -Pattern '#define SDL_LIBUSB_DYNAMIC' -Quiet) {
+          if ($sdlCfg | Select-String -Pattern '#define SDL_LIBUSB_DYNAMIC') {
             $sdlCfg | Select-String -Pattern 'LIBUSB' | ForEach-Object { Write-Host $_.Line }
             Write-Error "Windows SDL3 must link libusb statically (SDL_LIBUSB_DYNAMIC must be undefined, not a .lib/.dll name)!"
             exit 1
