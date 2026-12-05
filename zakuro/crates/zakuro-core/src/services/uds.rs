@@ -253,9 +253,14 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         }
         // Scrap / Finalize
         0x0002 | 0x0003 => {
-            leave(system);
+            log::info!("uds: shutdown (cmd 0x{command:04X})");
+            leave_with_reason(system, 0);
             cancel_scan(system);
             clear_binds(system);
+            signal_status(system);
+            if let Some(event) = system.services.uds.status_event.take() {
+                system.kernel.objects.release(event);
+            }
             let uds = &mut system.services.uds;
             uds.initialized = false;
             uds.beacons.clear();
@@ -286,7 +291,10 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 reply_result(system, buffer, command, result(WRONG_STATUS, Summary::InvalidState, Level::Status));
                 return true;
             }
-            leave(system);
+            log::info!("uds: destroying network {:08X}", system.services.uds.network_id());
+            leave_with_reason(system, 0);
+            clear_binds(system);
+            signal_status(system);
             reply_result(system, buffer, command, 0);
         }
         // DisconnectNetwork, which a host may not
@@ -295,18 +303,47 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 reply_result(system, buffer, command, result(WRONG_STATUS, Summary::InvalidState, Level::Status));
                 return true;
             }
-            leave(system);
+            log::info!("uds: disconnecting from network {:08X}", system.services.uds.network_id());
+            leave_with_reason(system, 0);
+            clear_binds(system);
+            signal_status(system);
             reply_result(system, buffer, command, 0);
         }
         // EjectClient(node)
         0x0005 => {
             let node_id = word(system, 1) as u16;
-            if system.services.uds.status.status == HOST {
-                if let Some(peer) = system.services.uds.peers.iter().find(|peer| peer.node_id == node_id && node_id != HOST_NODE).cloned() {
-                    let channel = system.services.uds.channel();
-                    send_frame(system, peer.mac, WifiPacketType::Deauthentication, channel, &[]);
-                    drop_peer(system, peer.mac);
+            if node_id == HOST_NODE {
+                reply_result(system, buffer, command, result(NOT_AUTHORIZED, Summary::WrongArgument, Level::Usage));
+                return true;
+            }
+            if system.services.uds.status.status != HOST {
+                reply_result(system, buffer, command, result(NOT_AUTHORIZED, Summary::InvalidState, Level::Usage));
+                return true;
+            }
+            let channel = system.services.uds.channel();
+            if node_id == BROADCAST_NODE {
+                let targets: Vec<Mac> = system
+                    .services
+                    .uds
+                    .peers
+                    .iter()
+                    .filter(|peer| peer.node_id != HOST_NODE)
+                    .map(|peer| peer.mac)
+                    .collect();
+                for mac in targets {
+                    send_frame(system, mac, WifiPacketType::Deauthentication, channel, &[]);
+                    drop_peer(system, mac);
                 }
+            } else if let Some(peer) = system
+                .services
+                .uds
+                .peers
+                .iter()
+                .find(|peer| peer.node_id == node_id)
+                .cloned()
+            {
+                send_frame(system, peer.mac, WifiPacketType::Deauthentication, channel, &[]);
+                drop_peer(system, peer.mac);
             }
             reply_result(system, buffer, command, 0);
         }
@@ -442,6 +479,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             }
             if let Some(index) = system.services.uds.binds.iter().position(|bind| bind.id == id) {
                 let old = system.services.uds.binds.remove(index);
+                system.kernel.signal_event(old.event);
                 system.kernel.objects.release(old.event);
             }
             let event = system.kernel.objects.insert(KObject::Event(crate::kernel::sync::Event::new(ResetType::OneShot, "UDS bind")));
@@ -457,11 +495,16 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         // Unbind(bind id)
         0x0013 => {
             let id = word(system, 1);
+            if id == 0 {
+                reply_result(system, buffer, command, result(NOT_AUTHORIZED, Summary::WrongArgument, Level::Usage));
+                return true;
+            }
             if let Some(index) = system.services.uds.binds.iter().position(|bind| bind.id == id) {
                 let bind = system.services.uds.binds.remove(index);
+                system.kernel.signal_event(bind.event);
                 system.kernel.objects.release(bind.event);
             }
-            buffer.reply(&mut system.memory, command, &[0, 0, 0, 0]);
+            buffer.reply(&mut system.memory, command, &[id, 0, 0, 0]);
         }
         // PullPacket(bind id, buffer words, buffer size)
         0x0014 => {
@@ -610,6 +653,7 @@ fn thread_waiting_on(system: &System, thread_id: ThreadId, event: ObjectId) -> b
 fn clear_binds(system: &mut System) {
     let binds = std::mem::take(&mut system.services.uds.binds);
     for bind in binds {
+        system.kernel.signal_event(bind.event);
         system.kernel.objects.release(bind.event);
     }
 }
@@ -663,7 +707,10 @@ fn initialize(system: &mut System, node: Vec<u8>) -> ObjectId {
     cancel_scan(system);
     clear_binds(system);
     let event = match system.services.uds.status_event {
-        Some(event) => event,
+        Some(event) => {
+            system.kernel.clear_event(event);
+            event
+        }
         None => {
             let event = system.kernel.objects.insert(KObject::Event(crate::kernel::sync::Event::new(ResetType::OneShot, "UDS status")));
             // signalled whenever the status changes, kept whatever the
@@ -871,20 +918,28 @@ fn end_with_join_reply(system: &mut System, status: u32, reason: u32, join_code:
         system.kernel.signal_event(joining.event);
         system.kernel.objects.release(joining.event);
     }
-    let uds = &mut system.services.uds;
-    uds.peers.clear();
-    uds.spectators.clear();
-    uds.node_map.clear();
-    uds.tx_sequence = 0;
-    uds.network.clear();
-    uds.host = None;
-    uds.next_beacon = None;
-    uds.passphrase.clear();
-    for bind in &mut uds.binds {
-        bind.queue.clear();
+    let bind_events: Vec<ObjectId> = {
+        let uds = &mut system.services.uds;
+        uds.peers.clear();
+        uds.spectators.clear();
+        uds.node_map.clear();
+        uds.tx_sequence = 0;
+        uds.network.clear();
+        uds.host = None;
+        uds.next_beacon = None;
+        uds.passphrase.clear();
+        let mut events = Vec::with_capacity(uds.binds.len());
+        for bind in &mut uds.binds {
+            bind.queue.clear();
+            events.push(bind.event);
+        }
+        let node_id = uds.status.node_id;
+        uds.status = Status { status, reason, node_id, ..Status::default() };
+        events
+    };
+    for event in bind_events {
+        system.kernel.signal_event(event);
     }
-    let node_id = uds.status.node_id;
-    uds.status = Status { status, reason, node_id, ..Status::default() };
     if was != status {
         signal_status(system);
     }
@@ -3049,5 +3104,82 @@ mod tests {
         assert_ne!(host.services.uds.network_id(), 0);
         assert_eq!(request(&mut host, &host_buffer, &[0x0008_0000]), 0);
         assert_eq!(host.services.uds.status.status, NOT_CONNECTED);
+    }
+
+    #[test]
+    fn teardown_signals_bind_and_status_events_and_eject_broadcast_works() {
+        let (first, second) = Link::pair();
+        let (mut host, host_buffer) = console(first);
+        let (mut client, client_buffer) = console(second);
+        initialize(&mut host, &host_buffer, 'H');
+        initialize(&mut client, &client_buffer, 'C');
+
+        let is_signaled = |system: &System, id: ObjectId| {
+            matches!(system.kernel.objects.get(id), Some(KObject::Event(ev)) if ev.signaled)
+        };
+
+        let network = make_network(0xABCD, 1, 0xFACE_0001, 11);
+        assert_eq!(host_network(&mut host, &host_buffer, &network, b"pw"), 0);
+        connect_client(&mut client, &client_buffer, host.room.as_ref().unwrap().mac(), &network, b"pw", 1);
+        settle(&mut [&mut host, &mut client]);
+        assert_eq!(client.services.uds.status.status, CLIENT);
+
+        // Bind on both consoles and clear their status events so we can observe teardown signals.
+        assert_eq!(request(&mut host, &host_buffer, &[0x0012_0100, 7, 0x5F4, 1, BROADCAST_NODE as u32]), 0);
+        let host_bind_event = host.services.uds.binds[0].event;
+        assert!(!is_signaled(&host, host_bind_event));
+        // Unbind(0) must be rejected; Unbind(7) must signal bind.event and return bind_node_id in word 2.
+        assert_eq!(
+            request(&mut host, &host_buffer, &[0x0013_0040, 0]),
+            result(NOT_AUTHORIZED, Summary::WrongArgument, Level::Usage)
+        );
+        assert_eq!(request(&mut host, &host_buffer, &[0x0013_0040, 7]), 0);
+        assert_eq!(host_buffer.get(&mut host.memory, 2), 7);
+        assert!(is_signaled(&host, host_bind_event), "Unbind must signal bind.event to wake receive threads");
+
+        // Re-bind on both host and client, then test EjectClient(HOST_NODE) rejection & EjectClient(BROADCAST_NODE).
+        assert_eq!(request(&mut host, &host_buffer, &[0x0012_0100, 1, 0x5F4, 1, BROADCAST_NODE as u32]), 0);
+        assert_eq!(request(&mut client, &client_buffer, &[0x0012_0100, 1, 0x5F4, 1, BROADCAST_NODE as u32]), 0);
+        let host_bind2 = host.services.uds.binds[0].event;
+        let client_bind = client.services.uds.binds[0].event;
+        let client_status = client.services.uds.status_event.unwrap();
+        client.kernel.clear_event(client_status);
+
+        assert_eq!(
+            request(&mut host, &host_buffer, &[0x0005_0040, HOST_NODE as u32]),
+            result(NOT_AUTHORIZED, Summary::WrongArgument, Level::Usage)
+        );
+        assert_eq!(request(&mut host, &host_buffer, &[0x0005_0040, BROADCAST_NODE as u32]), 0);
+        settle(&mut [&mut host, &mut client]);
+        assert_eq!(host.services.uds.peers.len(), 1, "EjectClient(0xFFFF) must drop all non-host peers");
+        assert_eq!(client.services.uds.status.status, NOT_CONNECTED);
+        assert!(is_signaled(&client, client_bind), "Deauthentication must signal client bind.event");
+        assert!(is_signaled(&client, client_status), "Deauthentication must signal client status_event");
+
+        // Even after already NOT_CONNECTED, DisconnectNetwork must still signal status_event and clear binds.
+        client.kernel.clear_event(client_status);
+        client.kernel.clear_event(client_bind);
+        assert_eq!(request(&mut client, &client_buffer, &[0x000A_0000]), 0);
+        assert!(is_signaled(&client, client_status), "DisconnectNetwork must signal status_event");
+        assert!(is_signaled(&client, client_bind), "DisconnectNetwork must signal bind.event");
+        assert!(client.services.uds.binds.is_empty());
+
+        // DestroyNetwork on host must signal host's bind.event and status_event and clear binds.
+        let host_status = host.services.uds.status_event.unwrap();
+        host.kernel.clear_event(host_status);
+        assert!(!is_signaled(&host, host_bind2));
+        assert_eq!(request(&mut host, &host_buffer, &[0x0008_0000]), 0);
+        assert!(is_signaled(&host, host_bind2), "DestroyNetwork must signal bind.event");
+        assert!(is_signaled(&host, host_status), "DestroyNetwork must signal status_event");
+        assert!(host.services.uds.binds.is_empty());
+
+        // Shutdown must signal status_event even when already NOT_CONNECTED, and next Initialize gets a fresh unsignaled event.
+        host.kernel.clear_event(host_status);
+        assert_eq!(request(&mut host, &host_buffer, &[0x0003_0000]), 0);
+        assert!(is_signaled(&host, host_status), "Shutdown must signal old status_event");
+        assert!(host.services.uds.status_event.is_none());
+        initialize(&mut host, &host_buffer, 'H');
+        let fresh_status = host.services.uds.status_event.unwrap();
+        assert!(!is_signaled(&host, fresh_status), "Re-initialized UDS status_event must start unsignaled");
     }
 }
