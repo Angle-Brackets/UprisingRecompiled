@@ -5,6 +5,12 @@
 //! windows, OS event loops, and process signal handlers.
 
 use std::ffi::{c_char, CStr};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::{mpsc, Arc, Mutex};
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use gilrs::Button;
@@ -103,8 +109,9 @@ pub struct SdlPollState {
     pub active_gyro_device: Option<String>,
 }
 
-/// SDL3 gamepad + IMU driver wrapper kept isolated behind `Settings::use_sdl_controller`.
-pub struct SdlGamepadBackend {
+/// Synchronous SDL3 gamepad + IMU driver state (owned on the calling thread on Linux/Windows,
+/// and exclusively on the dedicated `zakuro-sdl-pad` worker thread on macOS).
+struct SdlGamepadInner {
     pads: Vec<SdlPadEntry>,
     last_rescan: Instant,
     pending_yaw_turns: f32,
@@ -113,9 +120,9 @@ pub struct SdlGamepadBackend {
     last_gyro_at: Option<Instant>,
 }
 
-impl SdlGamepadBackend {
+impl SdlGamepadInner {
     /// Initializes SDL3's gamepad subsystem with HIDAPI drivers enabled and no video/audio hooks.
-    pub fn new() -> Option<Self> {
+    fn new() -> Option<Self> {
         let hints: [(*const c_char, *const c_char); 16] = [
             (SDL_HINT_NO_SIGNAL_HANDLERS, c"1".as_ptr()),
             (SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, c"1".as_ptr()),
@@ -424,11 +431,317 @@ impl SdlGamepadBackend {
     }
 }
 
-impl Drop for SdlGamepadBackend {
+impl Drop for SdlGamepadInner {
     fn drop(&mut self) {
         self.pads.clear();
         // SAFETY: Matches our `SDL_InitSubSystem(SDL_INIT_GAMEPAD)` call.
         unsafe { SDL_QuitSubSystem(SDL_INIT_GAMEPAD) };
+    }
+}
+
+/// Shared snapshot & gyro accumulator exchanged between the macOS SDL3 worker thread
+/// and the `winit` main thread without ever pumping `CFRunLoopGetMain()`.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct SdlWorkerShared {
+    state: SdlPollState,
+    pending_yaw_turns: f32,
+    pending_pitch_turns: f32,
+}
+
+#[cfg(any(target_os = "macos", test))]
+enum SdlWorkerCmd {
+    Enable(mpsc::Sender<bool>),
+    Disable(mpsc::Sender<()>),
+    Recalibrate,
+    #[cfg(test)]
+    Shutdown,
+}
+
+#[cfg(any(target_os = "macos", test))]
+trait SdlDriverOps: Sized {
+    fn init() -> Option<Self>;
+    fn poll(&mut self, gyro_enabled: bool) -> SdlPollState;
+    fn recalibrate_gyro(&mut self);
+    fn take_gyro_delta(&mut self) -> GyroDelta;
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl SdlDriverOps for SdlGamepadInner {
+    fn init() -> Option<Self> {
+        SdlGamepadInner::new()
+    }
+    fn poll(&mut self, gyro_enabled: bool) -> SdlPollState {
+        SdlGamepadInner::poll(self, gyro_enabled)
+    }
+    fn recalibrate_gyro(&mut self) {
+        SdlGamepadInner::recalibrate_gyro(self)
+    }
+    fn take_gyro_delta(&mut self) -> GyroDelta {
+        SdlGamepadInner::take_gyro_delta(self)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+struct SdlWorkerHandle {
+    tx: Mutex<mpsc::Sender<SdlWorkerCmd>>,
+    gyro_enabled: Arc<AtomicBool>,
+    shared: Arc<Mutex<SdlWorkerShared>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(4);
+#[cfg(any(target_os = "macos", test))]
+const WORKER_INIT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(any(target_os = "macos", test))]
+const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(any(target_os = "macos", test))]
+impl SdlWorkerHandle {
+    /// Spawns a persistent worker thread that owns all SDL3 calls (`SDL_InitSubSystem`,
+    /// `SDL_UpdateGamepads`, `SDL_PollEvent`, `SDL_hid_enumerate`, `SDL_QuitSubSystem`).
+    ///
+    /// On macOS, SDL3's vendored `hidapi/mac/hid.c` calls
+    /// `CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.001, FALSE)` on the calling thread.
+    /// Running SDL3 on the macOS main thread inside `winit`'s `resumed()` / `about_to_wait()`
+    /// re-enters AppKit and panics `winit::platform_impl::macos::event_handler`. Keeping all
+    /// SDL3 calls on a dedicated thread gives `IOHIDManager` its own private `CFRunLoop` and
+    /// sets `SDL_MainThreadID`/`SDL_EventsThreadID` to this thread (since `SDL_INIT_VIDEO`
+    /// is never used).
+    fn spawn<D: SdlDriverOps + 'static>(name: &str) -> Option<Self> {
+        let (tx, rx) = mpsc::channel::<SdlWorkerCmd>();
+        let gyro_enabled = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Mutex::new(SdlWorkerShared::default()));
+        let worker_gyro = Arc::clone(&gyro_enabled);
+        let worker_shared = Arc::clone(&shared);
+
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let mut active: Option<D> = None;
+                let handle_cmd = |cmd: SdlWorkerCmd, active: &mut Option<D>| -> bool {
+                    match cmd {
+                        SdlWorkerCmd::Enable(reply) => {
+                            if active.is_none() {
+                                *active = D::init();
+                            }
+                            let ok = active.is_some();
+                            if let Some(drv) = active.as_mut() {
+                                let gyro = worker_gyro.load(Ordering::Relaxed);
+                                let polled = drv.poll(gyro);
+                                let _ = drv.take_gyro_delta();
+                                if let Ok(mut guard) = worker_shared.lock() {
+                                    guard.state = polled;
+                                    guard.pending_yaw_turns = 0.0;
+                                    guard.pending_pitch_turns = 0.0;
+                                }
+                            }
+                            let _ = reply.send(ok);
+                            true
+                        }
+                        SdlWorkerCmd::Disable(reply) => {
+                            *active = None;
+                            if let Ok(mut guard) = worker_shared.lock() {
+                                *guard = SdlWorkerShared::default();
+                            }
+                            let _ = reply.send(());
+                            true
+                        }
+                        SdlWorkerCmd::Recalibrate => {
+                            if let Some(drv) = active.as_mut() {
+                                drv.recalibrate_gyro();
+                            }
+                            if let Ok(mut guard) = worker_shared.lock() {
+                                guard.pending_yaw_turns = 0.0;
+                                guard.pending_pitch_turns = 0.0;
+                            }
+                            true
+                        }
+                        #[cfg(test)]
+                        SdlWorkerCmd::Shutdown => {
+                            *active = None;
+                            false
+                        }
+                    }
+                };
+
+                loop {
+                    if active.is_none() {
+                        match rx.recv() {
+                            Ok(cmd) => {
+                                if !handle_cmd(cmd, &mut active) {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                        continue;
+                    }
+
+                    match rx.recv_timeout(WORKER_POLL_INTERVAL) {
+                        Ok(cmd) => {
+                            if !handle_cmd(cmd, &mut active) {
+                                break;
+                            }
+                            while let Ok(cmd) = rx.try_recv() {
+                                if !handle_cmd(cmd, &mut active) {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+
+                    if let Some(drv) = active.as_mut() {
+                        let gyro = worker_gyro.load(Ordering::Relaxed);
+                        let polled = drv.poll(gyro);
+                        let delta = drv.take_gyro_delta();
+                        if let Ok(mut guard) = worker_shared.lock() {
+                            guard.state = polled;
+                            if gyro {
+                                guard.pending_yaw_turns =
+                                    (guard.pending_yaw_turns + delta.yaw_right_turns).clamp(-1.0, 1.0);
+                                guard.pending_pitch_turns =
+                                    (guard.pending_pitch_turns + delta.pitch_up_turns).clamp(-1.0, 1.0);
+                            } else {
+                                guard.pending_yaw_turns = 0.0;
+                                guard.pending_pitch_turns = 0.0;
+                            }
+                        }
+                    }
+                }
+            })
+            .ok()?;
+
+        Some(Self {
+            tx: Mutex::new(tx),
+            gyro_enabled,
+            shared,
+        })
+    }
+
+    fn send(&self, cmd: SdlWorkerCmd) -> bool {
+        self.tx
+            .lock()
+            .ok()
+            .is_some_and(|tx| tx.send(cmd).is_ok())
+    }
+
+    fn enable(&self) -> bool {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if !self.send(SdlWorkerCmd::Enable(reply_tx)) {
+            return false;
+        }
+        reply_rx.recv_timeout(WORKER_INIT_TIMEOUT).unwrap_or(false)
+    }
+
+    fn disable(&self) {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self.send(SdlWorkerCmd::Disable(reply_tx)) {
+            let _ = reply_rx.recv_timeout(WORKER_STOP_TIMEOUT);
+        }
+    }
+
+    fn poll(&self, gyro_enabled: bool) -> SdlPollState {
+        self.gyro_enabled.store(gyro_enabled, Ordering::Relaxed);
+        if let Ok(mut guard) = self.shared.lock() {
+            if !gyro_enabled {
+                guard.pending_yaw_turns = 0.0;
+                guard.pending_pitch_turns = 0.0;
+            }
+            guard.state.clone()
+        } else {
+            SdlPollState::default()
+        }
+    }
+
+    fn recalibrate_gyro(&self) {
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.pending_yaw_turns = 0.0;
+            guard.pending_pitch_turns = 0.0;
+        }
+        let _ = self.send(SdlWorkerCmd::Recalibrate);
+    }
+
+    fn take_gyro_delta(&self) -> GyroDelta {
+        if let Ok(mut guard) = self.shared.lock() {
+            let delta = GyroDelta {
+                yaw_right_turns: guard.pending_yaw_turns,
+                pitch_up_turns: guard.pending_pitch_turns,
+            };
+            guard.pending_yaw_turns = 0.0;
+            guard.pending_pitch_turns = 0.0;
+            delta
+        } else {
+            GyroDelta::default()
+        }
+    }
+}
+
+/// SDL3 gamepad + IMU driver wrapper kept isolated behind `Settings::use_sdl_controller`.
+#[cfg(not(target_os = "macos"))]
+pub struct SdlGamepadBackend(SdlGamepadInner);
+
+#[cfg(not(target_os = "macos"))]
+impl SdlGamepadBackend {
+    pub fn new() -> Option<Self> {
+        SdlGamepadInner::new().map(Self)
+    }
+
+    pub fn poll(&mut self, gyro_enabled: bool) -> SdlPollState {
+        self.0.poll(gyro_enabled)
+    }
+
+    pub fn recalibrate_gyro(&mut self) {
+        self.0.recalibrate_gyro();
+    }
+
+    pub fn take_gyro_delta(&mut self) -> GyroDelta {
+        self.0.take_gyro_delta()
+    }
+}
+
+/// macOS SDL3 gamepad + IMU backend backed by a persistent background thread so SDL3's
+/// `IOHIDManager` / `CFRunLoopRunInMode` never re-enters `winit`'s main-thread AppKit handler.
+#[cfg(target_os = "macos")]
+pub struct SdlGamepadBackend {
+    worker: &'static SdlWorkerHandle,
+}
+
+#[cfg(target_os = "macos")]
+static MACOS_SDL_WORKER: OnceLock<Option<SdlWorkerHandle>> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+impl SdlGamepadBackend {
+    pub fn new() -> Option<Self> {
+        let worker = MACOS_SDL_WORKER
+            .get_or_init(|| SdlWorkerHandle::spawn::<SdlGamepadInner>("zakuro-sdl-pad"))
+            .as_ref()?;
+        if worker.enable() {
+            Some(Self { worker })
+        } else {
+            None
+        }
+    }
+
+    pub fn poll(&mut self, gyro_enabled: bool) -> SdlPollState {
+        self.worker.poll(gyro_enabled)
+    }
+
+    pub fn recalibrate_gyro(&mut self) {
+        self.worker.recalibrate_gyro();
+    }
+
+    pub fn take_gyro_delta(&mut self) -> GyroDelta {
+        self.worker.take_gyro_delta()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SdlGamepadBackend {
+    fn drop(&mut self) {
+        self.worker.disable();
     }
 }
 
@@ -585,5 +898,117 @@ mod tests {
         assert_eq!(map_sdl_button(SDL_GAMEPAD_BUTTON_START), Some(Button::Start));
         // Triggers are sampled from axes, not SDL_GamepadButton entries.
         let _: SDL_GamepadAxis = SDL_GAMEPAD_AXIS_LEFT_TRIGGER;
+    }
+
+    #[test]
+    fn worker_handle_runs_all_sdl_calls_off_main_thread_and_preserves_thread_affinity() {
+        use std::sync::atomic::AtomicUsize;
+        use std::thread::ThreadId;
+
+        static CALLER_THREAD: Mutex<Option<ThreadId>> = Mutex::new(None);
+        static WORKER_THREAD: Mutex<Option<ThreadId>> = Mutex::new(None);
+        static INIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static DROP_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static RECAL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+        *CALLER_THREAD.lock().unwrap() = Some(std::thread::current().id());
+        *WORKER_THREAD.lock().unwrap() = None;
+        INIT_COUNT.store(0, Ordering::SeqCst);
+        DROP_COUNT.store(0, Ordering::SeqCst);
+        RECAL_COUNT.store(0, Ordering::SeqCst);
+
+        struct FakeDriver {
+            ticks: usize,
+        }
+
+        impl FakeDriver {
+            fn assert_on_worker() {
+                let cur = std::thread::current().id();
+                assert_ne!(
+                    Some(cur),
+                    *CALLER_THREAD.lock().unwrap(),
+                    "SDL driver call must never run on the winit/main thread"
+                );
+                let mut slot = WORKER_THREAD.lock().unwrap();
+                if let Some(prev) = *slot {
+                    assert_eq!(prev, cur, "SDL driver must keep single-thread affinity across toggles");
+                } else {
+                    *slot = Some(cur);
+                }
+            }
+        }
+
+        impl SdlDriverOps for FakeDriver {
+            fn init() -> Option<Self> {
+                Self::assert_on_worker();
+                INIT_COUNT.fetch_add(1, Ordering::SeqCst);
+                Some(Self { ticks: 0 })
+            }
+
+            fn poll(&mut self, gyro_enabled: bool) -> SdlPollState {
+                Self::assert_on_worker();
+                self.ticks += 1;
+                SdlPollState {
+                    connected: vec!["Switch 2 Pro Controller".to_owned()],
+                    detected_style: ButtonLabels::Nintendo,
+                    active_gyro_device: gyro_enabled.then(|| "Switch 2 Pro Controller".to_owned()),
+                    ..SdlPollState::default()
+                }
+            }
+
+            fn recalibrate_gyro(&mut self) {
+                Self::assert_on_worker();
+                RECAL_COUNT.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn take_gyro_delta(&mut self) -> GyroDelta {
+                Self::assert_on_worker();
+                GyroDelta {
+                    yaw_right_turns: 0.01,
+                    pitch_up_turns: -0.005,
+                }
+            }
+        }
+
+        impl Drop for FakeDriver {
+            fn drop(&mut self) {
+                Self::assert_on_worker();
+                DROP_COUNT.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn assert_sync<T: Send + Sync>() {}
+        assert_sync::<SdlWorkerHandle>();
+
+        let worker = SdlWorkerHandle::spawn::<FakeDriver>("test-sdl-worker").expect("spawn worker");
+        assert!(worker.enable());
+        assert_eq!(INIT_COUNT.load(Ordering::SeqCst), 1);
+
+        let polled = worker.poll(true);
+        assert_eq!(polled.connected, vec!["Switch 2 Pro Controller"]);
+        assert_eq!(polled.detected_style, ButtonLabels::Nintendo);
+
+        // Wait briefly for at least one 4ms worker poll cycle to accumulate gyro delta.
+        std::thread::sleep(Duration::from_millis(20));
+        let delta = worker.take_gyro_delta();
+        assert!(delta.yaw_right_turns > 0.0, "expected accumulated yaw delta");
+        assert!(delta.pitch_up_turns < 0.0, "expected accumulated pitch delta");
+
+        // Recalibrate resets pending gyro on the worker thread.
+        worker.recalibrate_gyro();
+        std::thread::sleep(Duration::from_millis(12));
+        assert!(RECAL_COUNT.load(Ordering::SeqCst) >= 1);
+
+        // Disable & re-enable must tear down and re-init on the exact same worker thread.
+        worker.disable();
+        assert_eq!(DROP_COUNT.load(Ordering::SeqCst), 1);
+        assert!(worker.poll(false).connected.is_empty());
+
+        assert!(worker.enable());
+        assert_eq!(INIT_COUNT.load(Ordering::SeqCst), 2);
+        worker.disable();
+        assert_eq!(DROP_COUNT.load(Ordering::SeqCst), 2);
+
+        let _ = worker.send(SdlWorkerCmd::Shutdown);
     }
 }
