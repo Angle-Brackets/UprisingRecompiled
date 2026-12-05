@@ -10588,8 +10588,20 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                             centered = shaded;
                         }
                         if let Some(ref mut verts) = centered {
+                            let max_abs_y = verts
+                                .iter()
+                                .filter(|v| v.clip[3].abs() > 1e-6)
+                                .map(|v| (v.clip[1] / v.clip[3]).abs())
+                                .fold(0.0f32, f32::max);
+                            // On narrow 4:3 CRTs (`scale_x = 1.25`), fit extra-wide subtitle
+                            // lines cleanly inside ±0.96 so outer letters never clip off-screen.
+                            let sub_sx = if scale_x > 1.0 && max_abs_y > 1e-4 {
+                                scale_x.min(0.96 / max_abs_y)
+                            } else {
+                                scale_x
+                            };
                             for v in verts.iter_mut() {
-                                v.clip[1] *= scale_x;
+                                v.clip[1] *= sub_sx;
                             }
                         }
                     }

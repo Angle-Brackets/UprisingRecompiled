@@ -84,23 +84,23 @@ static RETICLE_SCALE_BITS: std::sync::atomic::AtomicU32 =
 static DUAL_SCREEN_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Sets the active top-screen display aspect ratio (e.g. `16/10`, `5/3`, `16/9`, `21/9`).
+/// Sets the active top-screen display aspect ratio (e.g. `4/3`, `16/10`, `5/3`, `16/9`, `21/9`).
 /// 2D battle HUD & portraits horizontally scale by `CONSOLE_ASPECT / aspect` so they
-/// render unstretched across widescreen and 16:10 aspect ratios.
+/// render unstretched across 4:3 CRT, 16:10, and widescreen aspect ratios.
 pub fn set_top_aspect(aspect: f32) {
-    let clamped = if aspect.is_finite() { aspect.clamp(1.6, 2.5) } else { CONSOLE_ASPECT };
+    let clamped = if aspect.is_finite() { aspect.clamp(4.0 / 3.0, 2.5) } else { CONSOLE_ASPECT };
     TOP_ASPECT_BITS.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Active top-screen display aspect ratio (`>= 1.6`).
+/// Active top-screen display aspect ratio (`>= 4/3`).
 pub fn top_aspect() -> f32 {
     f32::from_bits(TOP_ASPECT_BITS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Horizontal 2D aspect-compensation scale for top-screen HUD elements:
-/// `~1.0417` at 16:10, `1.0` at 5:3, `0.9375` at 16:9, `~0.714` at 21:9.
+/// `1.25` at 4:3, `~1.0417` at 16:10, `1.0` at 5:3, `0.9375` at 16:9, `~0.714` at 21:9.
 pub fn widescreen_scale_x() -> f32 {
-    (CONSOLE_ASPECT / top_aspect()).clamp(0.4, 1.15)
+    (CONSOLE_ASPECT / top_aspect()).clamp(0.4, 1.30)
 }
 
 /// Sets the battle HUD element scale factor (`0.50..=1.50`).

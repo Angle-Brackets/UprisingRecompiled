@@ -5053,6 +5053,12 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                 "Disable accidental stick-flick barrel rolls in Air Battles and press Sprint / Dodge to barrel roll in the direction you are holding.",
                 |ui| ui.checkbox(&mut settings.air_manual_barrel_roll, ""),
             );
+            row(
+                ui,
+                "Lock-on only reposition dash",
+                "Only trigger Pit's close-range blue reposition dash while actively locked onto a target (prevents accidental reposition dashes when sweeping the reticle over nearby enemies).",
+                |ui| ui.checkbox(&mut settings.reposition_dash_lock_on_only, ""),
+            );
         });
 
     if cfg!(target_os = "android") {
@@ -5510,6 +5516,12 @@ fn tab_controller(
                 "Manual barrel roll (Air)",
                 "Disable accidental stick-flick barrel rolls in Air Battles and press Sprint / Dodge to barrel roll in the direction you are holding.",
                 |ui| ui.checkbox(&mut settings.air_manual_barrel_roll, ""),
+            );
+            row(
+                ui,
+                "Lock-on only reposition dash",
+                "Only trigger Pit's close-range blue reposition dash while actively locked onto a target (prevents accidental reposition dashes when sweeping the reticle over nearby enemies).",
+                |ui| ui.checkbox(&mut settings.reposition_dash_lock_on_only, ""),
             );
         });
 

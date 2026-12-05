@@ -2182,6 +2182,7 @@ impl ApplicationHandler for App {
                 zakuro_gpu::set_reticle_scale(self.settings.reticle_scale);
                 kiu_common::set_reticle_scale(self.settings.reticle_scale);
                 kiu_common::set_expand_land_pitch(self.settings.expand_land_pitch);
+                kiu_common::set_reposition_dash_lock_on_only(self.settings.reposition_dash_lock_on_only);
                 kiu_common::set_land_camera_distance(self.settings.land_camera_distance);
                 kiu_common::set_land_fov_offset(self.settings.land_fov_offset);
                 backend.set_scaling(self.settings.filter.screens(), self.settings.integer_scale);
@@ -4929,6 +4930,7 @@ impl App {
         zakuro_gpu::set_reticle_scale(self.settings.reticle_scale);
         kiu_common::set_reticle_scale(self.settings.reticle_scale);
         kiu_common::set_expand_land_pitch(self.settings.expand_land_pitch);
+        kiu_common::set_reposition_dash_lock_on_only(self.settings.reposition_dash_lock_on_only);
         kiu_common::set_land_camera_distance(self.settings.land_camera_distance);
         kiu_common::set_land_fov_offset(self.settings.land_fov_offset);
         self.apply_volume();

@@ -44,6 +44,8 @@ use crate::{
     SPRINT_FLAG_TRIGGER_DASH,
 };
 
+/// Classic 4:3 CRT aspect ratio (`320 / 240`).
+pub const CLASSIC_4X3_ASPECT: f32 = 4.0 / 3.0;
 /// Native 16:10 widescreen aspect ratio (Steam Deck / 16:10 laptops).
 pub const WIDE_16X10_ASPECT: f32 = 16.0 / 10.0;
 /// Original 3DS top-screen aspect ratio (`400 / 240 = 5:3`).
@@ -70,6 +72,7 @@ const LAND_DIST_MAX_UNITS: f32 = 120.0;
 
 static TARGET_ASPECT_BITS: AtomicU32 = AtomicU32::new(CONSOLE_ASPECT.to_bits());
 static EXPAND_LAND_PITCH: AtomicBool = AtomicBool::new(true);
+static REPOSITION_DASH_LOCK_ON_ONLY: AtomicBool = AtomicBool::new(false);
 static LAND_CAMERA_DISTANCE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static LAND_FOV_OFFSET_DEG_BITS: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
 static RETICLE_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
@@ -148,12 +151,25 @@ pub fn expand_land_pitch() -> bool {
     EXPAND_LAND_PITCH.load(Ordering::Relaxed)
 }
 
+/// Controls whether Pit's close-range blue reposition dash (`StAround`) only
+/// triggers while actively locked onto a target via Lock-On (`R` / `L3`),
+/// preventing accidental reposition dashes when sweeping the reticle past enemies (#50).
+pub fn set_reposition_dash_lock_on_only(enabled: bool) {
+    REPOSITION_DASH_LOCK_ON_ONLY.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether blue reposition dash is restricted to active Lock-On (#50).
+#[inline]
+pub fn reposition_dash_lock_on_only() -> bool {
+    REPOSITION_DASH_LOCK_ON_ONLY.load(Ordering::Relaxed)
+}
+
 /// Sets the live target 3D camera aspect ratio for KIU top-screen cameras
-/// (`16/10` for Steam Deck, `5/3` for Console, `16/9` for Widescreen, `21/9` for Ultrawide).
-/// Takes effect on the very next rendered frame without restarting.
+/// (`4/3` for CRT, `16/10` for Steam Deck, `5/3` for Console, `16/9` for Widescreen,
+/// `21/9` for Ultrawide). Takes effect on the very next rendered frame without restarting.
 pub fn set_target_aspect(aspect: f32) {
-    let clamped = if aspect.is_finite() && aspect >= WIDE_16X10_ASPECT - 1e-4 {
-        aspect.clamp(WIDE_16X10_ASPECT, 3.0)
+    let clamped = if aspect.is_finite() && aspect >= CLASSIC_4X3_ASPECT - 1e-4 {
+        aspect.clamp(CLASSIC_4X3_ASPECT, 3.0)
     } else {
         CONSOLE_ASPECT
     };
@@ -164,7 +180,7 @@ pub fn set_target_aspect(aspect: f32) {
 #[inline]
 pub fn target_aspect() -> f32 {
     let val = f32::from_bits(TARGET_ASPECT_BITS.load(Ordering::Relaxed));
-    if val.is_finite() && val >= WIDE_16X10_ASPECT - 1e-4 {
+    if val.is_finite() && val >= CLASSIC_4X3_ASPECT - 1e-4 {
         val
     } else {
         CONSOLE_ASPECT
@@ -642,7 +658,7 @@ def_override!(fn override_006d2abc<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
             let ctx = &mut (*aot_ctx).ctx;
             let cur_aspect = read_f32(ctx, cam_mgr + 0x2BC);
             let want_aspect = target_aspect();
-            if is_top_screen_aspect(cur_aspect) && (cur_aspect - want_aspect).abs() > 1e-4 {
+            if is_top_screen_camera_aspect(cam_mgr, cur_aspect) && (cur_aspect - want_aspect).abs() > 1e-4 {
                 mem_write32(ctx, cam_mgr + 0x2BC, want_aspect.to_bits());
             }
         }
@@ -1849,21 +1865,70 @@ fn valid_guest_ptr(p: u32) -> bool {
     (p & 3) == 0 && ((0x00D3_0000..0x0200_0000).contains(&p) || (0x0800_0000..0x1800_0000).contains(&p))
 }
 
-/// Returns true iff `aspect` belongs to a top-screen 3D camera (`5:3` original,
-/// `16:9` widescreen, `21:9` ultrawide, or the currently active target aspect),
-/// strictly excluding bottom-screen (`4:3 = 1.333`) and offscreen shadow/env-map
-/// (`1:1 = 1.0`) cameras.
+/// Small lock-free ring of `nw::gfx::Camera` guest pointers already identified as
+/// top-screen 3D cameras (`aspect >= 1.55`), allowing live `4:3 <-> 5:3 <-> 16:9`
+/// switches without ever modifying bottom-screen `4:3` 3D cameras or `1:1` shadow cameras.
+static TOP_SCREEN_CAMS: [AtomicU32; 8] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+static TOP_SCREEN_CAM_CURSOR: AtomicU32 = AtomicU32::new(0);
+
 #[inline]
+fn note_top_screen_camera(nw_cam: u32) {
+    if nw_cam == 0 {
+        return;
+    }
+    for slot in &TOP_SCREEN_CAMS {
+        if slot.load(Ordering::Relaxed) == nw_cam {
+            return;
+        }
+    }
+    let idx = (TOP_SCREEN_CAM_CURSOR.fetch_add(1, Ordering::Relaxed) as usize) % TOP_SCREEN_CAMS.len();
+    TOP_SCREEN_CAMS[idx].store(nw_cam, Ordering::Relaxed);
+}
+
+#[inline]
+fn is_known_top_screen_camera(nw_cam: u32) -> bool {
+    nw_cam != 0 && TOP_SCREEN_CAMS.iter().any(|slot| slot.load(Ordering::Relaxed) == nw_cam)
+}
+
+#[inline]
+#[cfg(test)]
 fn is_top_screen_aspect(aspect: f32) -> bool {
-    if !aspect.is_finite() || aspect < 1.55 {
+    is_top_screen_camera_aspect(0, aspect)
+}
+
+/// Returns true iff `(nw_cam, aspect)` belongs to a top-screen 3D camera (`5:3`,
+/// `16:10`, `16:9`, `21:9`, the active target aspect, or `4:3` on a camera already
+/// identified as top-screen), strictly excluding bottom-screen (`4:3`) and
+/// offscreen shadow/env-map (`1:1`) cameras.
+#[inline]
+fn is_top_screen_camera_aspect(nw_cam: u32, aspect: f32) -> bool {
+    if !aspect.is_finite() {
         return false;
     }
-    let want = target_aspect();
-    (aspect - CONSOLE_ASPECT).abs() < 0.02
-        || (aspect - WIDE_16X10_ASPECT).abs() < 0.02
-        || (aspect - WIDE_16X9_ASPECT).abs() < 0.02
-        || (aspect - WIDE_21X9_ASPECT).abs() < 0.02
-        || (aspect - want).abs() < 0.02
+    if aspect >= 1.55 {
+        let want = target_aspect();
+        let matched = (aspect - CONSOLE_ASPECT).abs() < 0.02
+            || (aspect - WIDE_16X10_ASPECT).abs() < 0.02
+            || (aspect - WIDE_16X9_ASPECT).abs() < 0.02
+            || (aspect - WIDE_21X9_ASPECT).abs() < 0.02
+            || (want >= 1.55 && (aspect - want).abs() < 0.02);
+        if matched {
+            note_top_screen_camera(nw_cam);
+        }
+        return matched;
+    }
+    // Allow 4:3 only for cameras previously seen with a native top-screen aspect
+    // so bottom-screen 4:3 3D cameras and 1:1 shadow maps are never altered.
+    (aspect - CLASSIC_4X3_ASPECT).abs() < 0.02 && is_known_top_screen_camera(nw_cam)
 }
 
 /// Updates `nw_cam`'s attached `PerspectiveProjection.aspect` (`[proj + 0x14]`)
@@ -1883,7 +1948,7 @@ unsafe fn sync_camera_aspect(ctx: &mut Context, addrs: &KiuAddresses, nw_cam: u3
         return;
     }
     let cur = unsafe { read_f32(ctx, proj + 0x14) };
-    if !is_top_screen_aspect(cur) {
+    if !is_top_screen_camera_aspect(nw_cam, cur) {
         return;
     }
     let want = target_aspect();
@@ -2098,12 +2163,39 @@ pub fn should_force_reticle_active_flag(
     reticle_disabled: bool,
     reticle_input_suppressed: bool,
 ) -> bool {
+    should_force_reticle_active_flag_for_lock_on(
+        mask,
+        enable,
+        mailbox_mark,
+        is_pit,
+        reticle_disabled,
+        reticle_input_suppressed,
+        false,
+        false,
+    )
+}
+
+/// Same as [`should_force_reticle_active_flag`], additionally gating the blue
+/// reposition dash flag behind an active Z-target lock when `lock_on_only` is enabled (#50).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn should_force_reticle_active_flag_for_lock_on(
+    mask: u32,
+    enable: u32,
+    mailbox_mark: u32,
+    is_pit: bool,
+    reticle_disabled: bool,
+    reticle_input_suppressed: bool,
+    lock_on_only: bool,
+    z_locked: bool,
+) -> bool {
     mask == FIGHTER_FLAG_RETICLE_ACTIVE
         && enable == 0
         && is_pit
         && is_land_aim_mailbox(mailbox_mark)
         && !reticle_disabled
         && !reticle_input_suppressed
+        && (!lock_on_only || z_locked)
 }
 
 // `f_004ECC78(entity, mask, enable)` — sets or clears bits in `[fighter_state + 0x94]`.
@@ -2112,12 +2204,14 @@ pub fn should_force_reticle_active_flag(
 // `f_004E928C` tests `[fighter_state + 0x94] & 0x10` for `StAround` (blue reposition dash).
 // Under mouse/controller land look (`MLK1` et al.), the physical 3DS touchscreen is up
 // (`stylus_down == 0`), so KIU cleared bit 4 right before every dash check. Keeping bit 4
-// enabled for Pit whenever land aim is active and KIU has not disabled/suppressed the
+// enabled for Pit whenever land aim is active (or only while locked onto a target when
+// `reposition_dash_lock_on_only` is enabled) and KIU has not disabled/suppressed the
 // reticle restores native `StAround` across KB+M, controller, Classic, and Dedicated Sprint
 // without synthesizing fake bottom-screen touches or affecting AI fighters / cutscenes.
 def_override!(fn override_004ecc78<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
-        let ctx = &mut (*aot_ctx).ctx;
+        let ec = &mut *aot_ctx;
+        let ctx = &mut ec.ctx;
         let entity = ctx.r[0];
         let mask = ctx.r[1];
         let enable = ctx.r[2];
@@ -2142,13 +2236,19 @@ def_override!(fn override_004ecc78<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                         (false, false)
                     }
                 };
-                if should_force_reticle_active_flag(
+                let lock_on_only = reposition_dash_lock_on_only();
+                let z = zstate(&mut ec.plugin_state);
+                let z_locked = z.locked_entity != 0
+                    && (mark == MOUSE_LOOK_HOLD || mark == MOUSE_LOOK_RECENTER || z.active != 0);
+                if should_force_reticle_active_flag_for_lock_on(
                     mask,
                     enable,
                     mark,
                     true,
                     reticle_disabled,
                     reticle_input_suppressed,
+                    lock_on_only,
+                    z_locked,
                 ) {
                     ctx.r[2] = 1;
                 }
@@ -2816,5 +2916,95 @@ mod tests {
             air_barrel_roll_override_decision(trig, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
             (KIU_AIR_ROLL_NONE, trig)
         );
+    }
+
+    #[test]
+    fn classic_4x3_aspect_tracks_top_cameras_without_affecting_bottom_4x3_cameras() {
+        let prev = target_aspect();
+        set_target_aspect(CLASSIC_4X3_ASPECT);
+        assert!((target_aspect() - CLASSIC_4X3_ASPECT).abs() < 1e-6);
+
+        let top_cam = 0x08AB_0100;
+        let bottom_cam = 0x08AB_0200;
+        let shadow_cam = 0x08AB_0300;
+
+        // Fresh bottom-screen 4:3 camera and 1:1 shadow camera are NEVER matched.
+        assert!(!is_top_screen_camera_aspect(bottom_cam, CLASSIC_4X3_ASPECT));
+        assert!(!is_top_screen_camera_aspect(shadow_cam, 1.0));
+
+        // Top-screen camera initially arrives at 5:3, gets registered, then keeps matching
+        // after switching to 4:3 and later back to 16:9.
+        assert!(is_top_screen_camera_aspect(top_cam, CONSOLE_ASPECT));
+        assert!(is_top_screen_camera_aspect(top_cam, CLASSIC_4X3_ASPECT));
+        set_target_aspect(WIDE_16X9_ASPECT);
+        assert!(is_top_screen_camera_aspect(top_cam, CLASSIC_4X3_ASPECT));
+        assert!(!is_top_screen_camera_aspect(bottom_cam, CLASSIC_4X3_ASPECT));
+
+        set_target_aspect(prev);
+    }
+
+    #[test]
+    fn reposition_dash_lock_on_only_gates_st_around_behind_active_z_lock() {
+        let prev = reposition_dash_lock_on_only();
+        set_reposition_dash_lock_on_only(false);
+        assert!(!reposition_dash_lock_on_only());
+        set_reposition_dash_lock_on_only(true);
+        assert!(reposition_dash_lock_on_only());
+
+        // Default (lock_on_only = false): enabled on land aim regardless of lock-on.
+        assert!(should_force_reticle_active_flag_for_lock_on(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_LOOK,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ));
+        // Lock-on only enabled: blocked without active Z-target lock, allowed when locked on.
+        assert!(!should_force_reticle_active_flag_for_lock_on(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_LOOK,
+            true,
+            false,
+            false,
+            true,
+            false,
+        ));
+        assert!(should_force_reticle_active_flag_for_lock_on(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_LOOK_HOLD,
+            true,
+            false,
+            false,
+            true,
+            true,
+        ));
+        // Even with lock-on active, disabled or suppressed reticle still blocks it.
+        assert!(!should_force_reticle_active_flag_for_lock_on(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_LOOK_HOLD,
+            true,
+            true,
+            false,
+            true,
+            true,
+        ));
+        assert!(!should_force_reticle_active_flag_for_lock_on(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_LOOK_HOLD,
+            true,
+            false,
+            true,
+            true,
+            true,
+        ));
+
+        set_reposition_dash_lock_on_only(prev);
     }
 }

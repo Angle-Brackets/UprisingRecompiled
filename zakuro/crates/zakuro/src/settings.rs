@@ -320,18 +320,20 @@ impl Filter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TopShape {
+    Classic4x3,
     Console,
     Wide16x10,
     #[default]
     Wide16x9,
     Wide21x9,
-    /// Dynamically matches the display / window aspect ratio (up to 21:9) so
-    /// 19.5:9 / 20:9 / 21:9 phones and ultrawide monitors fill edge-to-edge in 3D battles.
+    /// Dynamically matches the display / window aspect ratio (4:3 up to 21:9) so
+    /// 4:3 CRTs, 19.5:9 / 20:9 / 21:9 phones, and ultrawide monitors fill edge-to-edge in 3D battles.
     MatchDisplay,
 }
 
 impl TopShape {
-    pub const ALL: [TopShape; 5] = [
+    pub const ALL: [TopShape; 6] = [
+        TopShape::Classic4x3,
         TopShape::Console,
         TopShape::Wide16x10,
         TopShape::Wide16x9,
@@ -341,6 +343,7 @@ impl TopShape {
 
     pub fn name(self) -> &'static str {
         match self {
+            TopShape::Classic4x3 => "4:3 (CRT / Classic)",
             TopShape::Console => "5:3 (Original 3DS)",
             TopShape::Wide16x10 => "16:10 (Steam Deck / Widescreen)",
             TopShape::Wide16x9 => "16:9 Widescreen",
@@ -352,6 +355,7 @@ impl TopShape {
     /// the top screen's width at its height of 240.
     pub fn width(self) -> f32 {
         match self {
+            TopShape::Classic4x3 => 240.0 * 4.0 / 3.0,
             TopShape::Console => 400.0,
             TopShape::Wide16x10 => 240.0 * 16.0 / 10.0,
             TopShape::Wide16x9 | TopShape::MatchDisplay => 240.0 * 16.0 / 9.0,
@@ -360,11 +364,11 @@ impl TopShape {
     }
 
     /// Resolves top-screen logical width at 240p height for the given physical viewport,
-    /// allowing `MatchDisplay` to fill 19.5:9 / 20:9 / 21:9 displays edge-to-edge in battles.
+    /// allowing `MatchDisplay` to fill 4:3 CRTs through 21:9 ultrawide displays edge-to-edge in battles.
     pub fn width_for_viewport(self, viewport_w: u32, viewport_h: u32) -> f32 {
         if self == TopShape::MatchDisplay && viewport_w > 0 && viewport_h > 0 {
             let aspect = viewport_w as f32 / viewport_h as f32;
-            (aspect * 240.0).clamp(240.0 * 16.0 / 10.0, 560.0)
+            (aspect * 240.0).clamp(240.0 * 4.0 / 3.0, 560.0)
         } else {
             self.width()
         }
@@ -2036,6 +2040,11 @@ pub struct Settings {
     /// triggers a barrel roll in the held direction when pressing the Sprint / Dodge binding.
     #[serde(default)]
     pub air_manual_barrel_roll: bool,
+    /// When enabled, Pit's close-range blue reposition dash (`StAround`) only triggers while
+    /// actively locked onto a nearby enemy via Lock-On (`R` / `L3`), preventing accidental
+    /// reposition dashes when sweeping the reticle across enemies (#50).
+    #[serde(default)]
+    pub reposition_dash_lock_on_only: bool,
     /// Controller Right Stick on-foot camera pan mode (Hold/Toggle or Always-On Direct Camera).
     #[serde(default, deserialize_with = "or_default")]
     pub pad_stick_camera_mode: CameraPanMode,
@@ -2201,6 +2210,7 @@ impl Default for Settings {
             sprint_mode: default_sprint_mode(),
             pad_sprint_mode: SprintMode::Classic,
             air_manual_barrel_roll: false,
+            reposition_dash_lock_on_only: false,
             pad_stick_camera_mode: CameraPanMode::Hold,
             pad_gyro_camera_mode: CameraPanMode::Hold,
             pad_labels: ButtonLabels::Auto,
@@ -2576,14 +2586,17 @@ mod tests {
         assert_eq!(Settings::default().hud_scale, 1.0);
         assert_eq!(Settings::default().reticle_scale, 1.0);
         assert!(Settings::default().expand_land_pitch);
+        assert_eq!(TopShape::Classic4x3.name(), "4:3 (CRT / Classic)");
         assert_eq!(TopShape::Console.name(), "5:3 (Original 3DS)");
         assert_eq!(TopShape::Wide16x10.name(), "16:10 (Steam Deck / Widescreen)");
         assert_eq!(TopShape::Wide16x9.name(), "16:9 Widescreen");
         assert_eq!(TopShape::Wide21x9.name(), "21:9 Ultrawide");
+        assert!((TopShape::Classic4x3.width() - 320.0).abs() < 1e-4);
         assert!((TopShape::Console.width() - 400.0).abs() < 1e-4);
         assert!((TopShape::Wide16x10.width() - (240.0 * 16.0 / 10.0)).abs() < 1e-4);
         assert!((TopShape::Wide16x9.width() - (240.0 * 16.0 / 9.0)).abs() < 1e-4);
         assert!((TopShape::Wide21x9.width() - 560.0).abs() < 1e-4);
+        assert!((TopShape::MatchDisplay.width_for_viewport(1024, 768) - 320.0).abs() < 1e-4);
 
         // Legacy v0.2.x settings.toml with `top_shape = "console"` and no migration flag upgrades once to 16:9.
         let legacy = Settings::from_toml_str("top_shape = \"console\"\n").unwrap();
@@ -2680,6 +2693,7 @@ mod tests {
         assert_eq!(legacy.sprint_mode, SprintMode::Classic);
         assert_eq!(legacy.pad_sprint_mode, SprintMode::Classic);
         assert!(!legacy.air_manual_barrel_roll);
+        assert!(!legacy.reposition_dash_lock_on_only);
         assert!(!legacy.sprint_mode.is_dedicated());
         assert_eq!(legacy.keys.sprint, KeyBind::Key(KeyCode::ShiftLeft));
         assert_eq!(legacy.pad.sprint, Button::LeftThumb);
@@ -2704,6 +2718,7 @@ mod tests {
                 sprint_mode: mode,
                 pad_sprint_mode: other,
                 air_manual_barrel_roll: mode == SprintMode::HoldButton,
+                reposition_dash_lock_on_only: mode == SprintMode::ToggleButton,
                 ..Settings::default()
             };
             s.keys.sprint = KeyBind::Key(KeyCode::KeyV);
@@ -2713,6 +2728,7 @@ mod tests {
             assert_eq!(loaded.sprint_mode, mode);
             assert_eq!(loaded.pad_sprint_mode, other);
             assert_eq!(loaded.air_manual_barrel_roll, mode == SprintMode::HoldButton);
+            assert_eq!(loaded.reposition_dash_lock_on_only, mode == SprintMode::ToggleButton);
             assert_eq!(loaded.keys.sprint, KeyBind::Key(KeyCode::KeyV));
             assert_eq!(loaded.pad.sprint, Button::LeftTrigger);
         }
