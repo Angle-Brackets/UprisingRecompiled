@@ -1315,7 +1315,7 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "uprising_nx"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "ab_glyph",
  "kiu-common",
