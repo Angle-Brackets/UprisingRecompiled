@@ -1804,13 +1804,14 @@ pub(crate) struct Portraits {
     /// frame while the game was thought to be out of play, see
     /// note_battle_display.
     hud_islands: u8,
-    /// whether this frame's portraits already went into the top screen,
-    /// under the subtitles; else they go in before it goes out.
-    pub(crate) flushed: bool,
-    /// whether this frame's mirrored portraits/HUD already went into Stereo 3D's
-    /// right-eye buffer under its subtitles; else they replay before right-eye transfer.
-    pub(crate) right_flushed: bool,
-    /// mirrored overlays flushed to the primary eye this frame, for Stereo 3D right-eye replay.
+    /// `REG_COLOR_BUFFER_ADDRESS` of the primary eye that already ran `flush_portraits` this frame.
+    pub(crate) primary_flushed_addr: Option<u32>,
+    /// `REG_COLOR_BUFFER_ADDRESS` of Stereo 3D's second eye that already ran `replay_portraits_to_eye` this frame.
+    pub(crate) secondary_flushed_addr: Option<u32>,
+    /// Whether the left/right top-screen eyes have completed `display_transfer` for the current frame.
+    pub(crate) left_eye_transferred: bool,
+    pub(crate) right_eye_transferred: bool,
+    /// mirrored overlays flushed to the primary eye this frame, for Stereo 3D second-eye replay.
     last_eye_snapshot: MirroredEyeSnapshot,
     /// while the portraits or a shadow are being drawn, which are not the
     /// game's draws to look at.
@@ -1822,6 +1823,18 @@ pub(crate) struct Portraits {
 }
 
 impl Portraits {
+    pub(crate) fn is_top_buffer(&self, color_addr: u32) -> bool {
+        self.top.is_some_and(|[a, ..]| a == color_addr)
+            || self.top_buffers.iter().any(|&[a, ..]| a == color_addr)
+    }
+
+    pub(crate) fn reset_eye_frame(&mut self) {
+        self.primary_flushed_addr = None;
+        self.secondary_flushed_addr = None;
+        self.left_eye_transferred = false;
+        self.right_eye_transferred = false;
+    }
+
     fn record_top_buffer(&mut self, desc: [u32; 3]) {
         if let Some(pos) = self.top_buffers.iter().position(|d| d[0] == desc[0]) {
             self.top_buffers.remove(pos);
@@ -7888,6 +7901,34 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     drew
 }
 
+/// Ensures this frame's mirrored overlays (title, portraits, battle HUD, power
+/// label, and dialogue) are composited into `target` exactly once per eye, in
+/// either Left-then-Right or Right-then-Left order (via subtitles or `display_transfer`).
+///
+/// The first eye calls [`flush_portraits`] (advancing state once and capturing
+/// `last_eye_snapshot`); the second eye calls [`replay_portraits_to_eye`] without
+/// double-stepping any fade or visibility state machines.
+pub(crate) fn ensure_portraits_on_eye<M: GpuMemory>(
+    memory: &mut M,
+    resources: &mut Resources,
+    target: [u32; 3],
+) -> bool {
+    let addr = target[0];
+    if resources.portraits.primary_flushed_addr == Some(addr)
+        || resources.portraits.secondary_flushed_addr == Some(addr)
+    {
+        return false;
+    }
+    if resources.portraits.primary_flushed_addr.is_none() {
+        resources.portraits.top = Some(target);
+        resources.portraits.primary_flushed_addr = Some(addr);
+        flush_portraits(memory, resources)
+    } else {
+        resources.portraits.secondary_flushed_addr = Some(addr);
+        replay_portraits_to_eye(memory, resources, target)
+    }
+}
+
 /// Replays the primary eye's latest flushed mirrored overlays (title logo,
 /// dialogue portraits, battle HUD islands, bottom power label, and mirrored
 /// dialogue text) into Stereo 3D's second-eye color buffer `target` without
@@ -10562,22 +10603,14 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     resources.portraits.tutorial_dialogue_hold = 0;
                     resources.portraits.adding = true;
                     // the portraits go under the subtitles, in the buffer that
-                    // goes out, once a frame per eye in Stereo 3D
+                    // goes out, once a frame per eye in Stereo 3D (order-independent).
                     let cur_target = [
                         registers[REG_COLOR_BUFFER_ADDRESS],
                         registers[REG_COLOR_BUFFER_FORMAT],
                         registers[REG_FRAMEBUFFER_DIMENSIONS],
                     ];
-                    let top = resources.portraits.top.map(|[address, ..]| address);
-                    if top == Some(cur_target[0]) && !resources.portraits.flushed {
-                        resources.portraits.flushed = true;
-                        flush_portraits(memory, resources);
-                    } else if resources.portraits.flushed
-                        && !resources.portraits.right_flushed
-                        && resources.portraits.last_eye_snapshot.primary_addr.is_some_and(|a| a != cur_target[0])
-                    {
-                        resources.portraits.right_flushed = true;
-                        replay_portraits_to_eye(memory, resources, cur_target);
+                    if resources.portraits.is_top_buffer(cur_target[0]) {
+                        ensure_portraits_on_eye(memory, resources, cur_target);
                     }
                     let tex_addr = loc_register(registers, TEXTURE_UNIT_BASES[0] + 4);
                     let buf_lines = resources.portraits.text_lines_for(tex_addr);
@@ -17433,6 +17466,30 @@ pub(crate) mod tests {
         assert_eq!(
             left_bytes, right_after,
             "Stereo 3D right eye must receive the exact same mirrored HUD pixels as the left eye"
+        );
+
+        // Order-independent check: if Right eye flushes first (e.g., subtitles drew on Right
+        // while `portraits.top` pointed to Right), Left eye still receives identical pixels via replay.
+        let mut memory_rev = ConsoleMemory::default();
+        let mut resources_rev = Resources::default();
+        resources_rev.portraits.in_play = true;
+        resources_rev.portraits.in_battle = true;
+        resources_rev.portraits.top = Some(right_desc);
+        resources_rev.portraits.record_top_buffer(left_desc);
+        resources_rev.portraits.record_top_buffer(right_desc);
+        resources_rev.portraits.bottom_seen = true;
+        mirror_hud(&bot_regs, &mut resources_rev, Vertices::Shaded(&counters_q));
+        assert!(ensure_portraits_on_eye(&mut memory_rev, &mut resources_rev, right_desc));
+        // Duplicate call on the same eye is a no-op.
+        assert!(!ensure_portraits_on_eye(&mut memory_rev, &mut resources_rev, right_desc));
+        // Left eye receives the exact mirrored HUD via replay.
+        assert!(ensure_portraits_on_eye(&mut memory_rev, &mut resources_rev, left_desc));
+        assert!(!ensure_portraits_on_eye(&mut memory_rev, &mut resources_rev, left_desc));
+        let left_rev = memory_rev.slice(LEFT_PADDR, 240 * 400 * 4).unwrap().to_vec();
+        let right_rev = memory_rev.slice(RIGHT_PADDR, 240 * 400 * 4).unwrap().to_vec();
+        assert_eq!(
+            left_rev, right_rev,
+            "Right-first Stereo 3D ordering must composite identical mirrored HUD to Left eye"
         );
     }
 }

@@ -574,24 +574,39 @@ impl Gpu {
         let left_eye = [self.framebuffers[0].address_a_left, self.framebuffers[0].address_b_left].contains(&output_paddr);
         let right_eye = output_paddr != 0
             && [self.framebuffers[0].address_a_right, self.framebuffers[0].address_b_right].contains(&output_paddr);
+        let stereo_active = !self.should_skip_right_eye()
+            && self.framebuffers[0].address_a_right != 0
+            && self.framebuffers[0].address_a_right != self.framebuffers[0].address_a_left;
         let top = left_eye || (!right_eye && linear_screen_out && out_size == (240, 400));
         if raster::portraits_on() && top {
+            if self.resources.portraits.left_eye_transferred {
+                self.resources.portraits.reset_eye_frame();
+            }
             self.resources.portraits.top_source = Some(input_paddr);
             if let Some(target) = self.resources.portraits.top_target_for_source(input_paddr) {
                 self.resources.portraits.top = Some(target);
-            }
-            if !std::mem::take(&mut self.resources.portraits.flushed) {
+                raster::ensure_portraits_on_eye(memory, &mut self.resources, target);
+            } else if self.resources.portraits.primary_flushed_addr.is_none() {
                 raster::flush_portraits(memory, &mut self.resources);
             }
             raster::flush_top_hud_preview_captures(memory, &mut self.resources);
+            self.resources.portraits.left_eye_transferred = true;
+            if !stereo_active || self.resources.portraits.right_eye_transferred {
+                self.resources.portraits.reset_eye_frame();
+            }
         } else if raster::portraits_on() && right_eye {
-            // Stereo 3D right-eye transfer: replay the exact combined HUD, portraits,
-            // dialogue, and title overlays composited onto the left eye without
-            // re-advancing fade or visibility state machines (#53).
-            if !std::mem::take(&mut self.resources.portraits.right_flushed) {
-                if let Some(right_target) = self.resources.portraits.top_target_for_source(input_paddr) {
-                    raster::replay_portraits_to_eye(memory, &mut self.resources, right_target);
-                }
+            // Stereo 3D right-eye transfer: order-independently flushes (if right transferred
+            // first) or replays the exact combined HUD, portraits, dialogue, and title overlays
+            // composited onto the left eye without double-advancing state machines (#53).
+            if self.resources.portraits.right_eye_transferred {
+                self.resources.portraits.reset_eye_frame();
+            }
+            if let Some(right_target) = self.resources.portraits.top_target_for_source(input_paddr) {
+                raster::ensure_portraits_on_eye(memory, &mut self.resources, right_target);
+            }
+            self.resources.portraits.right_eye_transferred = true;
+            if self.resources.portraits.left_eye_transferred {
+                self.resources.portraits.reset_eye_frame();
             }
         }
         let bottom = [self.framebuffers[1].address_a_left, self.framebuffers[1].address_b_left].contains(&output_paddr)
