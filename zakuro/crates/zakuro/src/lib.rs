@@ -7363,6 +7363,7 @@ impl App {
                 self.link_room();
             }
             Ok(Err(error)) => {
+                log::warn!("multiplayer: connection failed: {error}");
                 self.room_connecting = None;
                 self.menus.message = Some(format!("Multiplayer connection failed: {error}"));
             }

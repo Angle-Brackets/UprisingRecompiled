@@ -283,10 +283,17 @@ impl P2pHost {
                 let hub = accept_hub.clone();
                 let stop = accept_stop.clone();
                 tokio::spawn(async move {
-                    let Ok(conn) = tokio::time::timeout(PATIENCE, incoming).await else {
-                        return;
+                    let conn = match tokio::time::timeout(PATIENCE, incoming).await {
+                        Ok(Ok(conn)) => conn,
+                        Ok(Err(e)) => {
+                            log::warn!("p2p host: incoming QUIC handshake failed: {e}");
+                            return;
+                        }
+                        Err(_) => {
+                            log::warn!("p2p host: incoming QUIC handshake timed out");
+                            return;
+                        }
                     };
-                    let Ok(conn) = conn else { return };
                     serve_iroh_peer(conn, hub, stop).await;
                 });
             }
@@ -361,18 +368,39 @@ async fn serve_iroh_peer(
     hub: Arc<Mutex<HubCore>>,
     stop: Arc<AtomicBool>,
 ) {
-    let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(PATIENCE, conn.accept_bi()).await
-    else {
-        conn.close(0u32.into(), b"handshake timeout");
-        return;
+    let (mut send, mut recv) = match tokio::time::timeout(PATIENCE, conn.accept_bi()).await {
+        Ok(Ok(streams)) => streams,
+        Ok(Err(e)) => {
+            log::warn!("p2p host: accept_bi failed: {e}");
+            conn.close(0u32.into(), b"handshake failed");
+            return;
+        }
+        Err(_) => {
+            log::warn!("p2p host: accept_bi timed out");
+            conn.close(0u32.into(), b"handshake timeout");
+            return;
+        }
     };
 
-    let Ok(Ok(ToRoom::Hello { version, nickname, password })) =
-        tokio::time::timeout(PATIENCE, read_frame::<ToRoom>(&mut recv)).await
-    else {
-        conn.close(0u32.into(), b"invalid hello");
-        return;
-    };
+    let (version, nickname, password) =
+        match tokio::time::timeout(PATIENCE, read_frame::<ToRoom>(&mut recv)).await {
+            Ok(Ok(ToRoom::Hello { version, nickname, password })) => (version, nickname, password),
+            Ok(Ok(_)) => {
+                log::warn!("p2p host: peer sent non-Hello first frame");
+                conn.close(0u32.into(), b"invalid hello");
+                return;
+            }
+            Ok(Err(e)) => {
+                log::warn!("p2p host: failed to read Hello frame: {e}");
+                conn.close(0u32.into(), b"invalid hello");
+                return;
+            }
+            Err(_) => {
+                log::warn!("p2p host: Hello read timed out");
+                conn.close(0u32.into(), b"hello timeout");
+                return;
+            }
+        };
 
     if stop.load(Ordering::Acquire) {
         conn.close(0u32.into(), b"room closed");
@@ -398,7 +426,11 @@ async fn serve_iroh_peer(
     let (mac, failed_on_join) = match joined {
         Ok(res) => res,
         Err(reason) => {
+            log::warn!("p2p host: refused '{nickname}': {reason}");
             let _ = write_frame(&mut send, &FromRoom::Refused(reason)).await;
+            let _ = send.finish();
+            // Let the peer read and acknowledge the Refused frame before closing the QUIC connection.
+            let _ = tokio::time::timeout(Duration::from_millis(400), send.stopped()).await;
             conn.close(0u32.into(), b"refused");
             return;
         }
@@ -551,42 +583,56 @@ impl P2pConnection {
                 .bind()
                 .await
                 .map_err(|e| format!("could not start P2P endpoint: {e}"))?;
-            let conn = tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                endpoint.connect(ticket.endpoint_addr().clone(), ROOM_ALPN),
-            )
-            .await
-            .map_err(|_| "timed out connecting to host".to_owned())?
-            .map_err(|e| format!("could not connect to host: {e}"))?;
 
-            let (mut send, mut recv) = tokio::time::timeout(PATIENCE, conn.open_bi())
+            let handshake = async {
+                let conn = tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    endpoint.connect(ticket.endpoint_addr().clone(), ROOM_ALPN),
+                )
                 .await
-                .map_err(|_| "timed out opening room stream".to_owned())?
-                .map_err(|e| format!("could not open room stream: {e}"))?;
+                .map_err(|_| "timed out connecting to host".to_owned())?
+                .map_err(|e| format!("could not connect to host: {e}"))?;
 
-            let hello = ToRoom::Hello {
-                version: PROTOCOL_VERSION,
-                nickname: nick,
-                password: pass,
-            };
-            tokio::time::timeout(PATIENCE, write_frame(&mut send, &hello))
-                .await
-                .map_err(|_| "timed out sending greeting".to_owned())?
-                .map_err(|e| format!("could not greet the room: {e}"))?;
+                let (mut send, mut recv) = tokio::time::timeout(PATIENCE, conn.open_bi())
+                    .await
+                    .map_err(|_| "timed out opening room stream".to_owned())?
+                    .map_err(|e| format!("could not open room stream: {e}"))?;
 
-            let reply = tokio::time::timeout(PATIENCE, read_frame::<FromRoom>(&mut recv))
-                .await
-                .map_err(|_| "the room did not answer in time".to_owned())?
-                .map_err(|e| format!("the room did not answer: {e}"))?;
+                let hello = ToRoom::Hello {
+                    version: PROTOCOL_VERSION,
+                    nickname: nick,
+                    password: pass,
+                };
+                tokio::time::timeout(PATIENCE, write_frame(&mut send, &hello))
+                    .await
+                    .map_err(|_| "timed out sending greeting".to_owned())?
+                    .map_err(|e| format!("could not greet the room: {e}"))?;
 
-            let (mac, room_name) = match reply {
-                FromRoom::Welcome { mac, name } => (mac, name),
-                FromRoom::Refused(reason) => {
-                    return Err(format!("the room turned you away, {reason}"));
+                let reply = tokio::time::timeout(PATIENCE, read_frame::<FromRoom>(&mut recv))
+                    .await
+                    .map_err(|_| "the room did not answer in time".to_owned())?
+                    .map_err(|e| format!("the room did not answer: {e}"))?;
+
+                let (mac, room_name) = match reply {
+                    FromRoom::Welcome { mac, name } => (mac, name),
+                    FromRoom::Refused(reason) => {
+                        return Err(format!("the room turned you away: {reason}"));
+                    }
+                    _ => return Err("the room answered something unexpected".to_owned()),
+                };
+                Ok::<_, String>((conn, send, recv, mac, room_name))
+            }
+            .await;
+
+            match handshake {
+                Ok((conn, send, recv, mac, room_name)) => {
+                    Ok((endpoint, conn, send, recv, mac, room_name))
                 }
-                _ => return Err("the room answered something unexpected".to_owned()),
-            };
-            Ok::<_, String>((endpoint, conn, send, recv, mac, room_name))
+                Err(err) => {
+                    let _ = tokio::time::timeout(Duration::from_millis(300), endpoint.close()).await;
+                    Err(err)
+                }
+            }
         })?;
 
         let shared = Arc::new(P2pShared {
@@ -995,5 +1041,25 @@ mod tests {
         let mut got_client = [0u8; 8];
         client.memory.read_bytes(0x0800_3000, &mut got_client);
         assert_eq!(&got_client, b"pit-wins");
+    }
+
+    #[test]
+    fn p2p_refused_wrong_password_and_duplicate_nick_return_clear_reason() {
+        let host = P2pHost::start("Locked Room", "secret", "Pit", 6).expect("p2p host");
+        let err_pw = P2pConnection::join(host.invite_code(), "DarkPit", "wrong")
+            .err()
+            .expect("wrong password must be refused");
+        assert!(
+            err_pw.contains("password is wrong"),
+            "expected clear wrong-password reason, got: {err_pw}"
+        );
+
+        let err_nick = P2pConnection::join(host.invite_code(), "Pit", "secret")
+            .err()
+            .expect("duplicate nickname must be refused");
+        assert!(
+            err_nick.contains("nickname"),
+            "expected clear duplicate-nickname reason, got: {err_nick}"
+        );
     }
 }
