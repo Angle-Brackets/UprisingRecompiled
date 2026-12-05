@@ -51,6 +51,16 @@ export class RoomDO extends DurableObject<Env> {
   private readonly controlRateLimits = new WeakMap<WebSocket, number[]>();
   private wrongPasswordWindow: number[] = [];
   private destroyed = false;
+  private directoryQueue: Promise<unknown> = Promise.resolve();
+
+  private enqueueDirectory<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.directoryQueue.then(fn, fn);
+    this.directoryQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
 
   private getDirectoryStub(): DurableObjectStub {
     return this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName("global"));
@@ -201,52 +211,59 @@ export class RoomDO extends DurableObject<Env> {
     }
   }
 
-  private async upsertDirectory(
+  private upsertDirectory(
     cfg: RoomConfig,
     playerCount: number,
     now: number,
     readErrorBody = false,
   ): Promise<DirectoryUpsertResult> {
-    const summary: RoomSummary = {
-      id: cfg.id,
-      name: cfg.name,
-      description: cfg.description,
-      region: cfg.region,
-      region_label: cfg.region_label,
-      host_nickname: cfg.host_nickname,
-      has_password: cfg.has_password,
-      player_count: playerCount,
-      max_players: cfg.max_players,
-      protocol_version: PROTOCOL_VERSION,
-      created_at: cfg.created_at,
-      updated_at: now,
-    };
-    const stub = this.getDirectoryStub();
-    const res = await stub.fetch("https://directory.internal/upsert", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(summary),
-    });
-    if (!res.ok && readErrorBody) {
-      const errorBody = await res.text();
-      return { ok: false, status: res.status, errorBody };
-    }
-    await res.body?.cancel();
-    return { ok: res.ok, status: res.status };
-  }
-
-  private async removeFromDirectory(roomId: string): Promise<void> {
-    try {
+    return this.enqueueDirectory(async () => {
+      if (this.destroyed) {
+        return { ok: true, status: 200 };
+      }
+      const summary: RoomSummary = {
+        id: cfg.id,
+        name: cfg.name,
+        description: cfg.description,
+        region: cfg.region,
+        region_label: cfg.region_label,
+        host_nickname: cfg.host_nickname,
+        has_password: cfg.has_password,
+        player_count: playerCount,
+        max_players: cfg.max_players,
+        protocol_version: PROTOCOL_VERSION,
+        created_at: cfg.created_at,
+        updated_at: now,
+      };
       const stub = this.getDirectoryStub();
-      const res = await stub.fetch("https://directory.internal/remove", {
+      const res = await stub.fetch("https://directory.internal/upsert", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: roomId }),
+        body: JSON.stringify(summary),
       });
+      if (!res.ok && readErrorBody) {
+        const errorBody = await res.text();
+        return { ok: false, status: res.status, errorBody };
+      }
       await res.body?.cancel();
-    } catch {
-      // Best-effort cleanup; DirectoryDO's 120s stale TTL is a fallback safety net.
-    }
+      return { ok: res.ok, status: res.status };
+    });
+  }
+
+  private removeFromDirectory(roomId: string): Promise<void> {
+    return this.enqueueDirectory(async () => {
+      try {
+        const stub = this.getDirectoryStub();
+        const res = await stub.fetch("https://directory.internal/remove", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: roomId }),
+        });
+        await res.body?.cancel();
+      } catch {
+        // Best-effort cleanup; DirectoryDO's 120s stale TTL is a fallback safety net.
+      }
+    });
   }
 
   private async destroyRoom(roomId?: string): Promise<void> {
