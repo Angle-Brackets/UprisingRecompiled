@@ -50,6 +50,7 @@ pub struct MpUiState {
     pub tab: MpTab,
     pub invite_input: String,
     pub join_password: String,
+    pub reveal_invite_code: bool,
     pub direct_drawer_open: bool,
     pub citra_direct_open: bool,
     pub copied_until: Option<Instant>,
@@ -134,7 +135,7 @@ pub fn draw_multiplayer_modal(
     let panel_w = (screen.width() - 28.0).clamp(320.0, 568.0);
     let scroll_max_h = (screen.height() - 185.0).clamp(140.0, 420.0);
 
-    egui::Area::new(egui::Id::new("kiu_multiplayer_modal"))
+    let modal_resp = egui::Area::new(egui::Id::new("kiu_multiplayer_modal"))
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
@@ -298,6 +299,9 @@ pub fn draw_multiplayer_modal(
                 });
             });
         });
+    // Always keep the Multiplayer panel strictly above its dark scrim in `Order::Foreground`
+    // so clicking the scrim or refocusing the window never paints the scrim over the modal.
+    ctx.move_to_top(modal_resp.response.layer_id);
 
     if *settings != before {
         actions.push(Action::Settings);
@@ -384,18 +388,30 @@ fn draw_connected_room(
 
                 if let Some(code) = &room.invite_code {
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Invite Code").strong().size(12.5).color(INK));
+                    ui.label(
+                        RichText::new("Invite Code (hidden by default for stream privacy)")
+                            .strong()
+                            .size(12.5)
+                            .color(INK),
+                    );
                     ui.add_space(3.0);
                     ui.horizontal(|ui| {
-                        let copy_w = 128.0;
-                        let field_w = (ui.available_width() - copy_w - 8.0).max(120.0);
+                        let copy_w = 104.0;
+                        let toggle_w = 56.0;
+                        let field_w = (ui.available_width() - copy_w - toggle_w - 12.0).max(100.0);
                         let mut preview = code.clone();
                         ui.add_sized(
                             vec2(field_w, 26.0),
                             egui::TextEdit::singleline(&mut preview)
                                 .font(egui::TextStyle::Monospace)
+                                .password(!menus.mp_ui.reveal_invite_code)
                                 .interactive(true),
                         );
+                        ui.add_space(4.0);
+                        let toggle_label = if menus.mp_ui.reveal_invite_code { "Hide" } else { "Show" };
+                        if parchment_button(ui, toggle_label, vec2(toggle_w, 28.0), false).clicked() {
+                            menus.mp_ui.reveal_invite_code = !menus.mp_ui.reveal_invite_code;
+                        }
                         ui.add_space(4.0);
                         let copy_label = if copied_active {
                             "Copied!"
@@ -419,10 +435,10 @@ fn draw_connected_room(
                     );
                 }
 
-                if let Some(addr) = &room.address {
+                if room.address.is_some() {
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new(format!("Server: {addr} (ENet UDP)"))
+                        RichText::new("Connected via Citra / Azahar Room (ENet UDP · IP hidden)")
                             .small()
                             .color(Color32::from_rgb(84, 74, 66)),
                     );

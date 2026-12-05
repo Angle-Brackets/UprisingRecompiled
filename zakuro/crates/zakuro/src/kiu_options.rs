@@ -7174,7 +7174,7 @@ impl Menus {
         let subtitle = format!("v{cur_ver} — {}", kiu_common::VERSION_TAGLINE);
         let mut close_requested = false;
 
-        egui::Window::new("kiu changelog")
+        let win_resp = egui::Window::new("kiu changelog")
             .id(egui::Id::new("kiu changelog"))
             .order(egui::Order::Foreground)
             .title_bar(false)
@@ -7237,6 +7237,9 @@ impl Menus {
                     }
                 });
             });
+        if let Some(resp) = win_resp {
+            ctx.move_to_top(resp.response.layer_id);
+        }
 
         if close_requested {
             self.changelog_open = false;
