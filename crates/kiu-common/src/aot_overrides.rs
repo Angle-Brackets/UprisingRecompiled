@@ -2055,10 +2055,74 @@ unsafe fn read_pit_fighter_entity(ctx: &mut Context, addrs: &KiuAddresses) -> u3
     if valid_heap_ptr(ent) { ent } else { 0 }
 }
 
+/// Canonical right-handed Circle-Pad + Touch-Screen button-to-action table emitted by
+/// KIU's `FillKeyConfigTable(move_mode=0, reticle_mode=2)` (`0x003A70C4` USA):
+/// - `[0..4]`  (`Y, B, A, X`)             = `[13, 13, 13, 17]` (Attack, Attack, Attack, Special)
+/// - `[4..8]`  (`L, R, START, SELECT`)    = `[13, 18, 24, 25]` (Attack, Recenter, Pause, Select)
+/// - `[8..12]` (`D-Up, D-Down, D-Right, D-Left`) = `[13, 14, 16, 15]` (Alt Attack, Use/Next/Prev Power)
+const KIU_CANONICAL_KEY_TABLE_BYTES: [u8; 12] = [13, 13, 13, 17, 13, 18, 24, 25, 13, 14, 16, 15];
+const KIU_CANONICAL_KEY_TABLE: [u32; 3] = [
+    u32::from_le_bytes([
+        KIU_CANONICAL_KEY_TABLE_BYTES[0],
+        KIU_CANONICAL_KEY_TABLE_BYTES[1],
+        KIU_CANONICAL_KEY_TABLE_BYTES[2],
+        KIU_CANONICAL_KEY_TABLE_BYTES[3],
+    ]),
+    u32::from_le_bytes([
+        KIU_CANONICAL_KEY_TABLE_BYTES[4],
+        KIU_CANONICAL_KEY_TABLE_BYTES[5],
+        KIU_CANONICAL_KEY_TABLE_BYTES[6],
+        KIU_CANONICAL_KEY_TABLE_BYTES[7],
+    ]),
+    u32::from_le_bytes([
+        KIU_CANONICAL_KEY_TABLE_BYTES[8],
+        KIU_CANONICAL_KEY_TABLE_BYTES[9],
+        KIU_CANONICAL_KEY_TABLE_BYTES[10],
+        KIU_CANONICAL_KEY_TABLE_BYTES[11],
+    ]),
+];
+
+/// Enforces KIU's canonical right-handed Circle-Pad + Touch-Screen control layout in
+/// `PlayerInput` (`ctrl_state`), ignoring non-default in-game `Options -> Controls`
+/// presets (e.g. D-Pad/ABXY reticle, Left-Handed, or custom button remaps saved inside
+/// imported 3DS/Citra/Azahar `01.SAV` files; fixes #34, #46, #47, #61).
+///
+/// Only touches the live `PlayerInput` struct in RAM — never mutates `01.SAV` on disk
+/// and requires no AOT cache rebuild.
+#[inline]
+unsafe fn enforce_canonical_kiu_controls(ctx: &mut Context, ctrl_state: u32) {
+    if !valid_data_ptr(ctrl_state) {
+        return;
+    }
+    unsafe {
+        for (i, &word) in KIU_CANONICAL_KEY_TABLE.iter().enumerate() {
+            let off = (i as u32) * 4;
+            // Land table (`+0x00..+0x0C`) and Air table (`+0x0C..+0x18`).
+            if mem_read32(ctx, ctrl_state + off) != word {
+                mem_write32(ctx, ctrl_state + off, word);
+            }
+            if mem_read32(ctx, ctrl_state + 12 + off) != word {
+                mem_write32(ctx, ctrl_state + 12 + off, word);
+            }
+        }
+        // Move mode (`+0x1A8`): 0 = Circle Pad (never ABXY).
+        if mem_read8(ctx, ctrl_state + 0x1A8) != 0 {
+            mem_write8(ctx, ctrl_state + 0x1A8, 0);
+        }
+        // Reticle mode (`+0x1A9`): 0 = Touch Screen (never D-Pad/ABXY/Circle Pad).
+        if mem_read8(ctx, ctrl_state + 0x1A9) != 0 {
+            mem_write8(ctx, ctrl_state + 0x1A9, 0);
+        }
+    }
+}
+
 def_override!(fn override_0060f94c<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let ctrl_state = (*aot_ctx).ctx.r[0];
         let stick_ptr = (*aot_ctx).ctx.r[1];
+        // Enforce canonical Circle-Pad + Touch-Screen + L-to-Fire controls in `PlayerInput`
+        // unconditionally on every active gameplay tick (both Classic and Dedicated Sprint).
+        enforce_canonical_kiu_controls(&mut (*aot_ctx).ctx, ctrl_state);
         // Always run KIU's original flick detector so `ControllerState`'s
         // 15-sample stick history ages normally if the user switches back to
         // Classic mode mid-battle.
@@ -3006,5 +3070,55 @@ mod tests {
         ));
 
         set_reposition_dash_lock_on_only(prev);
+    }
+
+    #[test]
+    fn enforce_canonical_kiu_controls_overrides_non_default_in_game_presets() {
+        let mut backing = vec![0u8; 0x1000];
+        let mut pages = vec![std::ptr::null_mut::<u8>(); 1 << 20];
+        let base_vaddr: u32 = 0x0800_0000;
+        let page_idx = (base_vaddr >> 12) as usize;
+        pages[page_idx] = backing.as_mut_ptr();
+
+        let mut ctx: Context = unsafe { std::mem::zeroed() };
+        ctx.read_pages = pages.as_ptr();
+        ctx.write_pages = pages.as_ptr();
+
+        let ctrl_state = base_vaddr + 0x100;
+        // Seed PlayerInput with issue #34's exact D-Pad reticle preset (`01.SAV @ 0x001AC`:
+        // L=18 Recenter, A=13 Fire, B=14 Use Power, D-Pad=26/Reticle, reticle_mode=1)
+        // and Left-Handed ABXY preset on air table (`move_mode=1`).
+        let broken_dpad_reticle: [u8; 12] = [16, 14, 13, 17, 18, 13, 24, 25, 26, 26, 26, 26];
+        let broken_left_handed: [u8; 12] = [26, 26, 26, 26, 18, 13, 24, 25, 17, 14, 16, 15];
+        for (i, &b) in broken_dpad_reticle.iter().enumerate() {
+            backing[0x100 + i] = b;
+        }
+        for (i, &b) in broken_left_handed.iter().enumerate() {
+            backing[0x100 + 12 + i] = b;
+        }
+        // Adjacent held-bits word at +0x18 and trailing bytes must remain untouched.
+        backing[0x118..0x11C].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        backing[0x100 + 0x1A8] = 1; // move_mode = ABXY
+        backing[0x100 + 0x1A9] = 1; // reticle_mode = D-Pad
+        backing[0x100 + 0x1AA] = 0x77;
+
+        unsafe {
+            // Null / out-of-range pointers are safe no-ops.
+            enforce_canonical_kiu_controls(&mut ctx, 0);
+            enforce_canonical_kiu_controls(&mut ctx, 0xFFFF_0000);
+            // Valid PlayerInput is rewritten to canonical Right-Handed Touch Screen.
+            enforce_canonical_kiu_controls(&mut ctx, ctrl_state);
+        }
+
+        assert_eq!(&backing[0x100..0x10C], &KIU_CANONICAL_KEY_TABLE_BYTES);
+        assert_eq!(&backing[0x10C..0x118], &KIU_CANONICAL_KEY_TABLE_BYTES);
+        assert_eq!(backing[0x100 + 0x1A8], 0, "move_mode must be Circle Pad (0)");
+        assert_eq!(backing[0x100 + 0x1A9], 0, "reticle_mode must be Touch Screen (0)");
+        assert_eq!(
+            u32::from_le_bytes(backing[0x118..0x11C].try_into().unwrap()),
+            0xDEAD_BEEF,
+            "held_bits at +0x18 must not be disturbed"
+        );
+        assert_eq!(backing[0x100 + 0x1AA], 0x77, "trailing byte at +0x1AA must not be disturbed");
     }
 }

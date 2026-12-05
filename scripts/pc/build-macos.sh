@@ -424,5 +424,17 @@ if [[ -n "${APPLE_SIGN_IDENTITY:-}" ]]; then
   codesign --force --timestamp --sign "$APPLE_SIGN_IDENTITY" "$DMG_PATH"
 fi
 
+# Also package a RecompLauncher-ready .zip containing the signed/notarized .app
+# and recomplauncher.json at the archive root (preserving framework symlinks & signatures).
+ZIP_PATH="$OUT_DIR/uprising-recompiled-macos-${ARCH}.zip"
+ZIP_STAGE="$WORK_TMP/zip-staging"
+mkdir -p "$ZIP_STAGE"
+cp -a "$APP_DIR" "$ZIP_STAGE/"
+if [[ -f "$ROOT/recomplauncher.json" ]]; then
+  cp -f "$ROOT/recomplauncher.json" "$ZIP_STAGE/recomplauncher.json"
+fi
+rm -f "$ZIP_PATH"
+ditto -c -k --sequesterRsrc "$ZIP_STAGE" "$ZIP_PATH"
+
 echo "Built macOS bundle: $APP_DIR"
-ls -lh "$DMG_PATH"
+ls -lh "$DMG_PATH" "$ZIP_PATH"

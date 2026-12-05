@@ -200,7 +200,7 @@ EOF
 
 DIST_DIR="$REPO_ROOT/build/release/${TAG}"
 mkdir -p "$DIST_DIR"
-ZIP_PATH="${DIST_DIR}/UprisingNX-${TAG}.zip"
+ZIP_PATH="${DIST_DIR}/UprisingNX-${TAG}-switch.zip"
 NRO_OUT="${DIST_DIR}/uprising_nx.nro"
 rm -f "$ZIP_PATH" "$NRO_OUT"
 cp "$NRO" "$NRO_OUT"
@@ -219,7 +219,9 @@ TITLE="${TITLE:-UprisingNX ${TAG}}"
 git tag -a "$TAG" -m "UprisingNX ${TAG}"
 git push origin "$TAG"
 
-GH_ARGS=(release create "$TAG" "$ZIP_PATH" "$NRO_OUT" --title "$TITLE")
+# Create as a draft first so RecompLauncher never crawls a half-uploaded release
+# before tag-build.yml attaches the Linux, Windows, and macOS desktop archives.
+GH_ARGS=(release create "$TAG" "$ZIP_PATH" "$NRO_OUT" --title "$TITLE" --draft)
 if [[ -n "$NOTES_FILE" ]]; then
   GH_ARGS+=(--notes-file "$NOTES_FILE")
 else
@@ -227,7 +229,7 @@ else
 fi
 
 gh "${GH_ARGS[@]}"
-echo "[release] Published GitHub Release ${TAG}!"
+echo "[release] Created draft GitHub Release ${TAG} (tag-build.yml will publish once desktop archives attach)!"
 
 # 5. Update versions.json manifest with this official release and sync to `snapshots`
 COMMIT_SHORT="$(git rev-parse --short HEAD)"
@@ -256,7 +258,7 @@ versions.insert(0, {
     "size": len(data),
     "sha256": sha256,
     "nro_url": f"https://github.com/Angle-Brackets/UprisingRecompiled/releases/download/{tag}/uprising_nx.nro",
-    "zip_url": f"https://github.com/Angle-Brackets/UprisingRecompiled/releases/download/{tag}/UprisingNX-{tag}.zip",
+    "zip_url": f"https://github.com/Angle-Brackets/UprisingRecompiled/releases/download/{tag}/UprisingNX-{tag}-switch.zip",
     "notes": summary,
 })
 manifest["versions"] = versions

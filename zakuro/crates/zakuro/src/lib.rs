@@ -383,17 +383,31 @@ fn init_app(
             settings.android_custom_driver_name.clone(),
         );
     }
+    let preconfigured_keys = settings::existing_top_level_keys();
     let fresh_kiu_defaults = (linked.is_some() || kiu_mode) && (!settings::exists() || !settings.kiu_defaults_applied);
     // A dedicated port (Kid Icarus: Uprising Recompiled) boots into the flagship
     // 16:9 single-screen Auto merged layout at 1280x720; exact GPU/display quality
     // defaults are selected once the presentation backend probes the active GPU.
+    // Preserve any keys already written by RecompLauncher or the user before first launch.
     if fresh_kiu_defaults {
-        settings.layout = Screens::Auto;
-        settings.resolution = 3;
-        settings.anisotropy = 8;
-        settings.scale = 3;
-        settings.frame_interpolation = false;
-        settings.show_controls = false;
+        if !preconfigured_keys.contains("layout") {
+            settings.layout = Screens::Auto;
+        }
+        if !preconfigured_keys.contains("resolution") {
+            settings.resolution = 3;
+        }
+        if !preconfigured_keys.contains("anisotropy") {
+            settings.anisotropy = 8;
+        }
+        if !preconfigured_keys.contains("scale") {
+            settings.scale = 3;
+        }
+        if !preconfigured_keys.contains("frame_interpolation") {
+            settings.frame_interpolation = false;
+        }
+        if !preconfigured_keys.contains("show_controls") {
+            settings.show_controls = false;
+        }
     }
     // the code and the game into memory before play reaches them
     let warm_rom = options.rom.clone().or_else(|| {
@@ -439,7 +453,9 @@ fn init_app(
     if !defer_first_run_writes {
         if let Some(dir) = &data_dir {
             report::to_file(dir);
-            bring_saves(dir);
+            if !updater::is_managed_by_recomplauncher() {
+                bring_saves(dir);
+            }
             log_file_opened = true;
         }
     }
@@ -2125,6 +2141,12 @@ impl ApplicationHandler for App {
                 );
                 if self.fresh_kiu_defaults {
                     self.fresh_kiu_defaults = false;
+                    let preconfigured = settings::existing_top_level_keys();
+                    let saved_resolution = self.settings.resolution;
+                    let saved_anisotropy = self.settings.anisotropy;
+                    let saved_scale = self.settings.scale;
+                    let saved_interp = self.settings.frame_interpolation;
+                    let saved_top_shape = self.settings.top_shape;
                     let monitor = window.current_monitor().or_else(|| window.primary_monitor());
                     let monitor_height = monitor.as_ref().map(|m| m.size().height);
                     let monitor_logical_height = monitor
@@ -2138,16 +2160,28 @@ impl ApplicationHandler for App {
                     );
                     if cfg!(target_os = "android") {
                         self.settings.top_shape = crate::settings::TopShape::MatchDisplay;
-                    } else if self.settings.top_shape == crate::settings::TopShape::Wide16x9
+                    } else if !preconfigured.contains("top_shape")
+                        && self.settings.top_shape == crate::settings::TopShape::Wide16x9
                         && monitor
                             .as_ref()
                             .is_some_and(|m| prefer_wide16x10(m.size().width, m.size().height))
                     {
                         self.settings.top_shape = crate::settings::TopShape::Wide16x10;
                     }
-                    if std::env::var("RECOMPLAUNCHER_MODE").ok().as_deref() == Some("bigpicture") {
-                        self.settings.window_mode = WindowMode::Borderless;
-                        self.settings.fullscreen = true;
+                    if preconfigured.contains("resolution") {
+                        self.settings.resolution = saved_resolution;
+                    }
+                    if preconfigured.contains("anisotropy") {
+                        self.settings.anisotropy = saved_anisotropy;
+                    }
+                    if preconfigured.contains("scale") {
+                        self.settings.scale = saved_scale;
+                    }
+                    if preconfigured.contains("frame_interpolation") {
+                        self.settings.frame_interpolation = saved_interp;
+                    }
+                    if preconfigured.contains("top_shape") {
+                        self.settings.top_shape = saved_top_shape;
                     }
                     self.settings.kiu_defaults_applied = true;
                     if !self.defer_first_run_writes {
@@ -2203,11 +2237,18 @@ impl ApplicationHandler for App {
                     port: self.settings.dsu_port,
                     prefer: self.settings.dsu_prefer,
                 });
-                if self.settings.window_mode != WindowMode::Windowed {
+                let launch_window_mode = if std::env::var("RECOMPLAUNCHER_MODE").ok().as_deref()
+                    == Some("bigpicture")
+                {
+                    WindowMode::Borderless
+                } else {
+                    self.settings.window_mode
+                };
+                if launch_window_mode != WindowMode::Windowed {
                     // Window launched straight into fullscreen/borderless without a prior
                     // windowed configure; force a proper size when later returning to Windowed.
                     self.resize_after_full_screen = true;
-                    self.apply_window_mode(self.settings.window_mode);
+                    self.apply_window_mode(launch_window_mode);
                 }
                 // the game the command line names starts on the device the
                 // presenter may lend the renderer, once there is one
@@ -4862,7 +4903,9 @@ impl App {
         if !self.log_file_opened {
             if let Some(dir) = &self.data_dir {
                 report::to_file(dir);
-                bring_saves(dir);
+                if !updater::is_managed_by_recomplauncher() {
+                    bring_saves(dir);
+                }
                 self.log_file_opened = true;
             }
         }

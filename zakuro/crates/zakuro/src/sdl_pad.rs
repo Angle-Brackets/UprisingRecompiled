@@ -123,9 +123,14 @@ struct SdlGamepadInner {
 impl SdlGamepadInner {
     /// Initializes SDL3's gamepad subsystem with HIDAPI drivers enabled and no video/audio hooks.
     fn new() -> Option<Self> {
+        let allow_bg = if crate::updater::is_managed_by_recomplauncher() {
+            c"0".as_ptr()
+        } else {
+            c"1".as_ptr()
+        };
         let hints: [(*const c_char, *const c_char); 16] = [
             (SDL_HINT_NO_SIGNAL_HANDLERS, c"1".as_ptr()),
-            (SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, c"1".as_ptr()),
+            (SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, allow_bg),
             (SDL_HINT_JOYSTICK_ENHANCED_REPORTS, c"1".as_ptr()),
             (SDL_HINT_JOYSTICK_HIDAPI, c"1".as_ptr()),
             (SDL_HINT_JOYSTICK_HIDAPI_PS4, c"1".as_ptr()),

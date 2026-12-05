@@ -88,7 +88,8 @@ impl log::Log for Logger {
 /// logs what RUST_LOG asks for, info and up without it, and puts a panic in
 /// the file as well, the terminal shows it as it always has.
 pub fn init() {
-    let terminal = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build();
+    let default_filter = "info,cranelift_jit=warn,cranelift_codegen=warn";
+    let terminal = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_filter)).build();
     let level = terminal.filter();
     #[cfg(target_os = "android")]
     let level = level.max(log::LevelFilter::Info);
@@ -189,6 +190,11 @@ pub fn diagnostic_summary(game: Option<(&str, &System)>, compat_summary: Option<
     if let Some(compat) = compat_summary {
         out.push_str(&format!("Vulkan: {compat}\n"));
     }
+    out.push_str(&format!(
+        "Uprising Recompiled version: v{} ({})\n",
+        crate::updater::current_version(),
+        kiu_common::VERSION_TAGLINE
+    ));
     out.push_str(&format!("Zakuro version: v{}\n", env!("CARGO_PKG_VERSION")));
     out.push_str("\n```\n");
     for line in &recent[recent.len().saturating_sub(REPORT_LINES)..] {
@@ -217,6 +223,8 @@ pub fn text(name: &str, system: &System) -> String {
     field("OS", &os());
     field("CPU", &cpu());
     field("GPU", &gpu);
+    let app_ver = format!("v{} ({})", crate::updater::current_version(), kiu_common::VERSION_TAGLINE);
+    field("Uprising Recompiled version", &app_ver);
     field("Zakuro version", concat!("v", env!("CARGO_PKG_VERSION")));
     field("Recompiled", if system.recompiled.is_some() { "yes" } else { "no" });
     field("Status", "");

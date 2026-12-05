@@ -3027,6 +3027,21 @@ pub fn exists() -> bool {
     active_path().is_some_and(|path| path.exists())
 }
 
+/// Top-level keys already present in the saved `settings.toml` (if any), so first-launch
+/// hardware defaults never clobber settings pre-configured by RecompLauncher or the user.
+pub fn existing_top_level_keys() -> std::collections::HashSet<String> {
+    let Some(path) = active_path() else {
+        return std::collections::HashSet::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return std::collections::HashSet::new();
+    };
+    toml::from_str::<toml::Value>(&text)
+        .ok()
+        .and_then(|v| v.as_table().map(|t| t.keys().cloned().collect()))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
