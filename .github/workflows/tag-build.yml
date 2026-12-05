@@ -338,10 +338,14 @@ jobs:
               apt-get -o Acquire::Check-Valid-Until=false update
               apt-get install -y --no-install-recommends cmake pkg-config libasound2-dev libudev-dev libusb-1.0-0-dev libclang-dev binutils
               ./scripts/pc/build-pc.sh
-              grep -rq "#define HAVE_LIBUSB 1" target/release/build/sdl3-sys-*/out/build/include-config-*/build_config/SDL_build_config.h || {
-                echo "ERROR: SDL3 built without HAVE_LIBUSB (Switch 2 USB driver would be disabled)!" >&2
+              SDL_CFG="$(find target/release/build -name SDL_build_config.h 2>/dev/null | head -n 1 || true)"
+              if [[ -z "$SDL_CFG" ]] || ! grep -q "#define HAVE_LIBUSB 1" "$SDL_CFG"; then
+                echo "ERROR: SDL3 built without HAVE_LIBUSB (found: ${SDL_CFG:-none})!" >&2
+                [[ -n "$SDL_CFG" ]] && grep -E "LIBUSB" "$SDL_CFG" >&2 || true
                 exit 1
-              }
+              fi
+              echo "Verified SDL3 libusb config ($SDL_CFG):"
+              grep -E "LIBUSB" "$SDL_CFG" || true
               chown -R "$HOST_UID:$HOST_GID" target build/pc /usr/local/cargo/registry /usr/local/cargo/git || true
             '
           MAX_GLIBC="$(objdump -T build/pc/uprising-recompiled | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
@@ -376,11 +380,15 @@ jobs:
           $env:LIB = "$vcpkgPrefix\lib;$env:LIB"
           cargo build --release -p uprising-recompiled
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $sdlCfg = Get-ChildItem -Path target\release\build\sdl3-sys-*\out\build -Recurse -Filter SDL_build_config.h -ErrorAction SilentlyContinue
+          $sdlCfg = Get-ChildItem -Path target\release\build -Recurse -Filter SDL_build_config.h -ErrorAction SilentlyContinue
           if (-not ($sdlCfg | Select-String -Pattern '#define HAVE_LIBUSB 1' -Quiet)) {
+            Write-Host "Found SDL_build_config.h files: $($sdlCfg.FullName -join ', ')"
+            if ($sdlCfg) { $sdlCfg | Select-String -Pattern 'LIBUSB' | ForEach-Object { Write-Host $_.Line } }
             Write-Error "SDL3 built without HAVE_LIBUSB (Switch 2 USB driver would be disabled)!"
             exit 1
           }
+          Write-Host "Verified SDL3 libusb config ($($sdlCfg[0].FullName)):"
+          $sdlCfg | Select-String -Pattern 'LIBUSB' | ForEach-Object { Write-Host $_.Line }
           Copy-Item target/release/uprising-recompiled.exe uprising-recompiled-windows-x64.exe
           New-Item -ItemType Directory -Force win-pack | Out-Null
           Copy-Item target/release/uprising-recompiled.exe win-pack/uprising-recompiled.exe
@@ -484,11 +492,12 @@ jobs:
     name: Post Rich Release Embed to Discord
     needs: [desktop-build]
     if: >-
-      github.event_name == 'release' &&
-      !github.event.release.prerelease &&
-      github.event.release.tag_name != 'snapshots' &&
-      github.event.release.tag_name != 'beta-builds' &&
-      github.event.release.tag_name != 'android-beta'
+      (github.event_name == 'release' &&
+       !github.event.release.prerelease &&
+       github.event.release.tag_name != 'snapshots' &&
+       github.event.release.tag_name != 'beta-builds' &&
+       github.event.release.tag_name != 'android-beta') ||
+      (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -498,7 +507,7 @@ jobs:
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.event.release.tag_name }}
+          TAG_NAME: ${{ inputs.release_tag != '' && inputs.release_tag || github.event.release.tag_name }}
         run: |
           set -euo pipefail
           if [[ -z "${DISCORD_WEBHOOK_URL:-}" ]]; then
@@ -580,11 +589,14 @@ jobs:
               "A new update is out for **Windows**, **macOS (Apple Silicon)**, "
               "**Linux / Steam Deck**, and **Nintendo Switch**."
           )
-          added = extract_section_bullets(body, "Added", max_chars=950)
-          fixed = extract_section_bullets(body, "Fixed", max_chars=650)
+          perf = extract_section_bullets(body, "Performance", max_chars=450)
+          added = extract_section_bullets(body, "Added", max_chars=800)
+          fixed = extract_section_bullets(body, "Fixed", max_chars=550)
 
           # Full-width Markdown body for release notes so nothing gets compressed into a narrow embed box.
           parts = [f"# {title}", "", summary]
+          if perf:
+              parts += ["", "### Performance", perf]
           if added:
               parts += ["", "### Highlights", added]
           if fixed:

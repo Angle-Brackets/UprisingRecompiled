@@ -217,11 +217,16 @@ case "$ARCH" in
     ;;
 esac
 
+SDL_CFG_PATH=""
 if [[ -n "${LIBUSB_DYLIB_PATH:-}" ]]; then
-  if ! grep -rq "#define HAVE_LIBUSB 1" "$ROOT"/target/*/release/build/sdl3-sys-*/out/build/include-config-*/build_config/SDL_build_config.h 2>/dev/null; then
-    echo "ERROR: SDL3 built without HAVE_LIBUSB despite libusb at $LIBUSB_DYLIB_PATH!" >&2
+  SDL_CFG_PATH="$(find "$ROOT/target" -name SDL_build_config.h 2>/dev/null | head -n 1 || true)"
+  if [[ -z "$SDL_CFG_PATH" ]] || ! grep -q "#define HAVE_LIBUSB 1" "$SDL_CFG_PATH"; then
+    echo "ERROR: SDL3 built without HAVE_LIBUSB despite libusb at $LIBUSB_DYLIB_PATH (found: ${SDL_CFG_PATH:-none})!" >&2
+    [[ -n "$SDL_CFG_PATH" ]] && grep -E "LIBUSB" "$SDL_CFG_PATH" >&2 || true
     exit 1
   fi
+  echo "Verified SDL3 libusb config ($SDL_CFG_PATH):"
+  grep -E "LIBUSB" "$SDL_CFG_PATH" || true
 fi
 
 WORK_TMP="$(mktemp -d)"
@@ -269,7 +274,7 @@ if [[ -n "${LIBUSB_DYLIB_PATH:-}" ]]; then
   chmod 755 "$APP_DIR/Contents/Frameworks/libusb-1.0.0.dylib"
   install_name_tool -id "@rpath/libusb-1.0.0.dylib" "$APP_DIR/Contents/Frameworks/libusb-1.0.0.dylib"
   ln -sf libusb-1.0.0.dylib "$APP_DIR/Contents/Frameworks/libusb-1.0.dylib"
-  SDL_LIBUSB_NAME="$(grep -h '#define SDL_LIBUSB_DYNAMIC ' "$ROOT"/target/*/release/build/sdl3-sys-*/out/build/include-config-*/build_config/SDL_build_config.h 2>/dev/null | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+  SDL_LIBUSB_NAME="$(grep -h '#define SDL_LIBUSB_DYNAMIC ' "$SDL_CFG_PATH" 2>/dev/null | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
   if [[ -n "$SDL_LIBUSB_NAME" ]]; then
     echo "SDL3 dynamic libusb target: $SDL_LIBUSB_NAME"
     if [[ ! -e "$APP_DIR/Contents/Frameworks/$SDL_LIBUSB_NAME" ]]; then

@@ -185,10 +185,14 @@ jobs:
               apt-get -o Acquire::Check-Valid-Until=false update
               apt-get install -y --no-install-recommends cmake pkg-config libasound2-dev libudev-dev libusb-1.0-0-dev libclang-dev binutils
               ./scripts/pc/build-pc.sh
-              grep -rq "#define HAVE_LIBUSB 1" /work/target-bullseye/release/build/sdl3-sys-*/out/build/include-config-*/build_config/SDL_build_config.h || {
-                echo "ERROR: SDL3 ARM64 built without HAVE_LIBUSB!" >&2
+              SDL_CFG="$(find /work/target-bullseye/release/build -name SDL_build_config.h 2>/dev/null | head -n 1 || true)"
+              if [[ -z "$SDL_CFG" ]] || ! grep -q "#define HAVE_LIBUSB 1" "$SDL_CFG"; then
+                echo "ERROR: SDL3 ARM64 built without HAVE_LIBUSB (found: ${SDL_CFG:-none})!" >&2
+                [[ -n "$SDL_CFG" ]] && grep -E "LIBUSB" "$SDL_CFG" >&2 || true
                 exit 1
-              }
+              fi
+              echo "Verified SDL3 ARM64 libusb config ($SDL_CFG):"
+              grep -E "LIBUSB" "$SDL_CFG" || true
               chown -R "$HOST_UID:$HOST_GID" target-bullseye build/pc /usr/local/cargo/registry /usr/local/cargo/git || true
             '
           MAX_GLIBC="$(objdump -T build/pc/uprising-recompiled | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
