@@ -2040,6 +2040,31 @@ fn step_coupled_60_pacing(
     unshown
 }
 
+/// Whether the emulated 3DS should advance frames on this tick.
+///
+/// In single-player, opening the Recomp overlay (`Esc` / Settings / Options) or pressing `F1`
+/// pauses emulation. While connected to a live multiplayer room (`in_multiplayer`), emulation
+/// keeps running continuously (Minecraft-style) so opening menus never makes the player
+/// invincible or causes a UDS heartbeat disconnect; gameplay inputs are still blocked while
+/// any overlay is open.
+fn should_step_emulation(
+    game_running: bool,
+    paused: bool,
+    menu_open: bool,
+    settings_open: bool,
+    options_open: bool,
+    typing: bool,
+    in_multiplayer: bool,
+) -> bool {
+    if !game_running || typing {
+        return false;
+    }
+    if in_multiplayer {
+        return true;
+    }
+    !paused && !menu_open && !settings_open && !options_open
+}
+
 /// Whether the OS mouse cursor should be hidden right now.
 ///
 /// Always hidden while mouse aim is engaged, and also hidden (without locking/grabbing
@@ -4235,7 +4260,7 @@ impl App {
                     self.keyboard.release();
                     return;
                 }
-                KeyCode::F1 if !keyboard_open => {
+                KeyCode::F1 if !keyboard_open && !self.in_multiplayer_session() => {
                     self.paused = !self.paused;
                     log::info!("{}", if self.paused { "paused" } else { "resumed" });
                 }
@@ -4539,12 +4564,18 @@ impl App {
     }
 
     /// whether an overlay menu/settings page or active 3DS software keyboard is currently blocking gameplay input.
+    fn in_multiplayer_session(&self) -> bool {
+        self.room.is_some()
+    }
+
     fn menus_blocking_game(&self) -> bool {
         self.menus.menu_open
             || self.menus.settings_open
             || self.menus.options_open
             || self.menus.hud_editor_open
             || self.menus.changelog_open
+            || self.menus.cheats_open
+            || self.menus.multiplayer_open
             || self.keyboard_open()
     }
 
@@ -5602,7 +5633,9 @@ impl App {
                 }
             }
             Action::HostP2pRoom => self.host_p2p_room(),
-            Action::JoinP2pRoom(invite) => self.join_p2p_room(&invite),
+            Action::JoinP2pRoom { invite_code, password } => {
+                self.join_p2p_room(&invite_code, &password);
+            }
             Action::CopyInviteCode(code) => {
                 if let Some(gui) = &self.gui {
                     gui.ctx.copy_text(code.clone());
@@ -6441,12 +6474,19 @@ impl App {
             self.android_ime_open = typing;
             android_bridge::set_soft_keyboard_visible(typing);
         }
-        let playing = self.game.is_some()
-            && !self.paused
-            && !self.menus.menu_open
-            && !self.menus.settings_open
-            && !self.menus.options_open
-            && !typing;
+        let mp_live = self.in_multiplayer_session();
+        if mp_live && self.paused {
+            self.paused = false;
+        }
+        let playing = should_step_emulation(
+            self.game.is_some(),
+            self.paused,
+            self.menus.menu_open,
+            self.menus.settings_open,
+            self.menus.options_open,
+            typing,
+            mp_live,
+        );
         if !playing {
             self.gamepads.discard_gyro_delta();
         }
@@ -6458,7 +6498,9 @@ impl App {
                 && self.settings.pad.map().iter().all(|&(_, bound)| bound != button)
         };
         let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
-        let fast = playing && (self.fast_forward_key || trigger.is_some_and(|trigger| self.gamepads.holding(trigger)));
+        let fast = playing
+            && !mp_live
+            && (self.fast_forward_key || trigger.is_some_and(|trigger| self.gamepads.holding(trigger)));
         if fast {
             // the output waits out fast forward rather than run dry
             if let Some(audio) = &self.audio {
@@ -6791,7 +6833,13 @@ impl App {
                     }
                 }
             }
-            let menu_blocks_pad = (self.menus.menu_open || self.menus.settings_open || self.menus.options_open)
+            let menu_blocks_pad = (self.menus.menu_open
+                || self.menus.settings_open
+                || self.menus.options_open
+                || self.menus.hud_editor_open
+                || self.menus.changelog_open
+                || self.menus.cheats_open
+                || self.menus.multiplayer_open)
                 && self.menus.rebinding_pad.is_none();
             let suppress_select = self.kiu_mode && self.menus.rebinding_pad.is_none();
             let in_battle_controls = is_kiu
@@ -7221,13 +7269,13 @@ impl App {
     }
 
     /// Joins an Iroh P2P room using an invite code.
-    fn join_p2p_room(&mut self, invite_code: &str) {
+    fn join_p2p_room(&mut self, invite_code: &str, password: &str) {
         let invite_code = invite_code.trim().to_owned();
         if invite_code.is_empty() {
             return;
         }
         let nickname = self.nickname();
-        let password = self.menus.room_password.clone();
+        let password = password.to_owned();
         self.start_room_task("Connecting over P2P...", move || {
             let conn = p2p::P2pConnection::join(&invite_code, &nickname, &password)?;
             Ok(ActiveRoom::P2pClient(conn))
@@ -7476,6 +7524,10 @@ impl App {
 
     /// loads the running game's state from the slot chosen.
     fn load_state(&mut self) {
+        if self.in_multiplayer_session() {
+            self.menus.message = Some("Save states cannot be loaded while connected to a multiplayer room.".into());
+            return;
+        }
         zakuro_core::services::shared_font::ensure_hd_sheets_registered();
         let slot = self.menus.slot;
         let Some(path) = self.state_path(slot) else { return };
@@ -8861,5 +8913,25 @@ mod tests {
             cur = step_land_camera_zoom(cur, 1.0);
         }
         assert!((cur - kiu_common::LAND_CAMERA_DISTANCE_MIN).abs() < 1e-6);
+    }
+
+    #[test]
+    fn multiplayer_keeps_emulation_running_when_overlays_or_pause_are_open() {
+        // Single-player: Esc menu, Settings, Options, and F1 pause all halt emulation.
+        assert!(should_step_emulation(true, false, false, false, false, false, false));
+        assert!(!should_step_emulation(true, true, false, false, false, false, false));
+        assert!(!should_step_emulation(true, false, true, false, false, false, false));
+        assert!(!should_step_emulation(true, false, false, true, false, false, false));
+        assert!(!should_step_emulation(true, false, false, false, true, false, false));
+
+        // Live multiplayer room: emulation keeps running (Minecraft-style) across overlays & F1.
+        assert!(should_step_emulation(true, true, false, false, false, false, true));
+        assert!(should_step_emulation(true, false, true, false, false, false, true));
+        assert!(should_step_emulation(true, false, false, true, false, false, true));
+        assert!(should_step_emulation(true, false, false, false, true, false, true));
+
+        // Software keyboard or no running game still halts stepping.
+        assert!(!should_step_emulation(false, false, false, false, false, false, true));
+        assert!(!should_step_emulation(true, false, false, false, false, true, true));
     }
 }

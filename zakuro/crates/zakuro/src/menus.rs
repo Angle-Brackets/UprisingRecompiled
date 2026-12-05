@@ -40,7 +40,10 @@ pub enum Action {
     /// Host a serverless Iroh P2P room with an invite code.
     HostP2pRoom,
     /// Join an Iroh P2P room using an invite code.
-    JoinP2pRoom(String),
+    JoinP2pRoom {
+        invite_code: String,
+        password: String,
+    },
     /// Host a LAN TCP room announced over local discovery.
     HostLanRoom,
     /// Join a discovered LAN or direct TCP room at `host:port`.

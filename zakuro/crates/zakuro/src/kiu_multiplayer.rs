@@ -49,6 +49,7 @@ const LVD_BG_ASPECT: f32 = 520.0 / 1136.0;
 pub struct MpUiState {
     pub tab: MpTab,
     pub invite_input: String,
+    pub join_password: String,
     pub direct_drawer_open: bool,
     pub citra_direct_open: bool,
     pub copied_until: Option<Instant>,
@@ -691,26 +692,47 @@ fn draw_invite_friends_tab(
                 .color(INK),
         );
         ui.label(
-            RichText::new("Paste the host's Invite Code (and room password above if set).")
+            RichText::new("Paste the host's Invite Code and enter the room password if one was set.")
                 .small()
                 .color(Color32::from_rgb(88, 78, 70)),
         );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let btn_w = 104.0;
-            let field_w = (ui.available_width() - btn_w - 8.0).max(120.0);
+            let label_w = 82.0;
+            ui.add_sized(
+                vec2(label_w, 22.0),
+                egui::Label::new(RichText::new("Invite Code").color(INK)),
+            );
+            let field_w = (ui.available_width() - 6.0).max(120.0);
             ui.add_sized(
                 vec2(field_w, 26.0),
                 egui::TextEdit::singleline(&mut menus.mp_ui.invite_input)
                     .font(egui::TextStyle::Monospace)
                     .hint_text("endpoint..."),
             );
+        });
+        ui.add_space(5.0);
+        ui.horizontal(|ui| {
+            let label_w = 82.0;
+            let btn_w = 104.0;
+            ui.add_sized(
+                vec2(label_w, 22.0),
+                egui::Label::new(RichText::new("Password").color(INK)),
+            );
+            let field_w = (ui.available_width() - btn_w - 10.0).max(100.0);
+            ui.add_sized(
+                vec2(field_w, 24.0),
+                egui::TextEdit::singleline(&mut menus.mp_ui.join_password)
+                    .password(true)
+                    .hint_text("Optional"),
+            );
             ui.add_space(4.0);
             let can_join = !menus.mp_ui.invite_input.trim().is_empty();
             ui.add_enabled_ui(can_join, |ui| {
                 if parchment_button(ui, "Join Room", vec2(btn_w, 28.0), true).clicked() {
-                    let ticket = menus.mp_ui.invite_input.trim().to_owned();
-                    actions.push(Action::JoinP2pRoom(ticket));
+                    let invite_code = menus.mp_ui.invite_input.trim().to_owned();
+                    let password = menus.mp_ui.join_password.clone();
+                    actions.push(Action::JoinP2pRoom { invite_code, password });
                 }
             });
         });

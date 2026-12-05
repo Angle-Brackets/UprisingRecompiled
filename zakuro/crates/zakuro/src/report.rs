@@ -88,7 +88,8 @@ impl log::Log for Logger {
 /// logs what RUST_LOG asks for, info and up without it, and puts a panic in
 /// the file as well, the terminal shows it as it always has.
 pub fn init() {
-    let terminal = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build();
+    let default_filter = "info,iroh=warn,iroh_relay=warn,noq=warn,noq_proto=warn,netwatch=warn,portmapper=warn,tracing::span=warn";
+    let terminal = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_filter)).build();
     let level = terminal.filter();
     #[cfg(target_os = "android")]
     let level = level.max(log::LevelFilter::Info);
