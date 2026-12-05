@@ -516,11 +516,11 @@ jobs:
           TAG_NAME: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
         run: |
           echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
-          if gh release view "$TAG_NAME" --json isDraft,isPrerelease >/tmp/rel.json 2>/dev/null; then
+          if gh release view "$TAG_NAME" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease >/tmp/rel.json 2>/dev/null; then
             IS_DRAFT="$(python3 -c 'import json; print(str(json.load(open("/tmp/rel.json")).get("isDraft", False)).lower())')"
             IS_PRE="$(python3 -c 'import json; print(str(json.load(open("/tmp/rel.json")).get("isPrerelease", False)).lower())')"
             if [[ "$IS_DRAFT" == "true" ]]; then
-              gh release edit "$TAG_NAME" --draft=false
+              gh release edit "$TAG_NAME" -R "$GITHUB_REPOSITORY" --draft=false
               echo "Published draft release ${TAG_NAME} with all desktop archives attached."
               if [[ "$IS_PRE" != "true" ]]; then
                 echo "published=true" >> "$GITHUB_OUTPUT"
