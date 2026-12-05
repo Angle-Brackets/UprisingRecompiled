@@ -298,19 +298,47 @@ fn decompressed(bytes: Vec<u8>, title: &Title) -> Vec<u8> {
     lz77::decompress(&bytes).unwrap_or(bytes)
 }
 
+/// Applies a modded `exheader.bin` (if any active mod provides one) without
+/// scanning or layering RomFS files yet.
+pub fn apply_exheader(title: &mut Title, data_dir: Option<&Path>) {
+    if let Some(data_dir) = data_dir {
+        if let Some((path, _, exheader)) = exheader_with_path(title, data_dir) {
+            log::info!("mods: the game's exheader is {}", path.display());
+            title.exheader = exheader;
+        }
+    }
+}
+
 /// lays the title's active mods over it, saying in the log what they changed,
 /// and returns a summary of all RomFS changes.
 pub fn lay(title: &mut Title, data_dir: Option<&Path>) -> LaySummary {
-    let Some(data_dir) = data_dir else {
-        return LaySummary::default();
-    };
-    let dirs = active_mod_dirs(data_dir, title.program_id());
+    lay_with_extra(title, data_dir, &[])
+}
+
+/// lays the title's active mods over it, plus optional low-priority extra RomFS
+/// overlay directories (such as a toggleable Japanese Voice Pack) applied beneath
+/// normal user mods so user mods still take priority.
+pub fn lay_with_extra(
+    title: &mut Title,
+    data_dir: Option<&Path>,
+    extra_low_priority: &[PathBuf],
+) -> LaySummary {
+    let mut dirs = data_dir
+        .map(|d| active_mod_dirs(d, title.program_id()))
+        .unwrap_or_default();
+    for dir in extra_low_priority {
+        if dir.is_dir() && !dirs.iter().any(|existing| existing == dir) {
+            dirs.push(dir.clone());
+        }
+    }
     if dirs.is_empty() {
         return LaySummary::default();
     }
-    if let Some((path, _, exheader)) = exheader_with_path(title, data_dir) {
-        log::info!("mods: the game's exheader is {}", path.display());
-        title.exheader = exheader;
+    if let Some(data_dir) = data_dir {
+        if let Some((path, _, exheader)) = exheader_with_path(title, data_dir) {
+            log::info!("mods: the game's exheader is {}", path.display());
+            title.exheader = exheader;
+        }
     }
     let mut summary = LaySummary::default();
     match title.lay_mods_many(&dirs) {

@@ -84,7 +84,7 @@ pub fn load_preloaded(
         attach_update(&mut title, update);
     }
     let t_mods_start = std::time::Instant::now();
-    crate::mods::lay(&mut title, config.data_dir.as_deref());
+    crate::mods::lay_with_extra(&mut title, config.data_dir.as_deref(), &config.extra_mod_dirs);
     let t_mods = t_mods_start.elapsed();
     let dlc = load_dlc(&title, &config.dlc);
 
@@ -646,5 +646,59 @@ mod tests {
         let system = load(&game, Config::default()).unwrap();
         assert!(!system.cheats.iter().find(|cheat| cheat.builtin).unwrap().enabled);
         std::fs::remove_file(game).unwrap();
+    }
+
+    #[test]
+    fn extra_mod_dirs_overlays_survive_load_preloaded_alongside_user_mods() {
+        use zakuro_fs::testing::{ncch, write};
+        let game = write(
+            "loader-extra-mods",
+            "game.cxi",
+            &ncch(
+                PROGRAM_ID,
+                Some(&[1; 8]),
+                &[
+                    ("us/voice/stream/line.bcstm", b"english-voice"),
+                    ("us/music/stream/bgm.bcstm", b"orig-bgm"),
+                ],
+            ),
+        );
+        let base = std::env::temp_dir().join(format!("zakuro-loader-{}-extra-mods", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        // Regular user mod overriding BGM only
+        let user_bgm = crate::mods::dir(&data_dir, PROGRAM_ID).join("romfs/us/music/stream/bgm.bcstm");
+        std::fs::create_dir_all(user_bgm.parent().unwrap()).unwrap();
+        std::fs::write(&user_bgm, b"cd-quality-bgm").unwrap();
+        // Low-priority extra overlay (e.g. Japanese voice pack) overriding voice stream + bgm
+        let voice_pack = base.join("voice_pack");
+        let vp_voice = voice_pack.join("romfs/us/voice/stream/line.bcstm");
+        let vp_bgm = voice_pack.join("romfs/us/music/stream/bgm.bcstm");
+        std::fs::create_dir_all(vp_voice.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(vp_bgm.parent().unwrap()).unwrap();
+        std::fs::write(&vp_voice, b"japanese-voice").unwrap();
+        std::fs::write(&vp_bgm, b"vp-bgm-should-lose").unwrap();
+
+        let title = Title::load(&game).unwrap();
+        let config = Config {
+            data_dir: Some(data_dir),
+            extra_mod_dirs: vec![voice_pack],
+            ..Config::default()
+        };
+        let system = load_preloaded(title, None, config, None).unwrap();
+        let loaded_title = system.title.as_ref().unwrap();
+        let layered = loaded_title.layered.as_ref().expect("layered romfs active");
+        let mut modded = layered.modded_files(|_| true);
+        modded.sort();
+        assert_eq!(
+            modded,
+            vec![
+                ("us/music/stream/bgm.bcstm".to_owned(), b"cd-quality-bgm".to_vec()),
+                ("us/voice/stream/line.bcstm".to_owned(), b"japanese-voice".to_vec()),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_file(&game);
     }
 }

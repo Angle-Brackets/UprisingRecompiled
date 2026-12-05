@@ -20,12 +20,16 @@
 	<string>__VERSION__</string>
 	<key>CFBundleVersion</key>
 	<string>__VERSION__</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.games</string>
+	<key>LSSupportsGameMode</key>
+	<true/>
 	<key>LSMinimumSystemVersion</key>
 	<string>12.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
-	<true/>
+	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>Kid Icarus: Uprising Recompiled uses the camera when scanning AR Idol Cards.</string>
 </dict>

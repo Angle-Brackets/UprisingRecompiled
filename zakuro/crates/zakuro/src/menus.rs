@@ -11,7 +11,10 @@ use zakuro_core::services::keyboard::Request;
 use crate::library::{Library, ICON_SIZE};
 use crate::recompile::{Job, Stage};
 use crate::gamepad::button_name;
-use crate::settings::{CameraSource, Filter, FpsLimit, KeyBind, Keys, Language, MouseBind, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape};
+use crate::settings::{
+    CameraSource, Filter, FpsLimit, InputAtom, KeyBind, Keys, Language, MAX_COMBO_PARTS,
+    ModifierKey, MouseBind, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape,
+};
 
 /// what the user asked for.
 #[derive(Debug, Clone, PartialEq)]
@@ -142,6 +145,18 @@ pub enum Action {
     ShareDiagnosticLog,
     /// Copy diagnostic summary + recent log tail to the system clipboard.
     CopyDiagnosticReport,
+    /// Pick an Undub ROM, Japanese KIU ROM, or LayerFS archive to extract Japanese voices.
+    ImportVoicePack,
+    /// Permanently remove the extracted Japanese voice pack overlay.
+    RemoveVoicePack,
+    /// Delete the source Undub/JP ROM file after extraction to reclaim storage.
+    DeleteVoicePackSourceRom,
+    /// Keep the source ROM file and dismiss the post-import delete prompt.
+    DismissVoicePackDeletePrompt,
+    /// Open an external link (Discord, GitHub, RecompLauncher, etc.) in the system browser.
+    OpenExternalUrl(String),
+    /// Jump straight to Settings -> Mods with the GameBanana catalog opened.
+    OpenModsCatalog,
 }
 
 /// Live UI state for Settings -> Mods (managed mod library, importer worker, and GameBanana browser).
@@ -169,10 +184,11 @@ pub enum SettingsTab {
     Controller,
     Mods,
     System,
+    Community,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 7] = [
+    pub const ALL: [SettingsTab; 8] = [
         SettingsTab::Graphics,
         SettingsTab::Hud,
         SettingsTab::AudioWindow,
@@ -180,6 +196,7 @@ impl SettingsTab {
         SettingsTab::Controller,
         SettingsTab::Mods,
         SettingsTab::System,
+        SettingsTab::Community,
     ];
 
     pub fn label(self) -> &'static str {
@@ -197,11 +214,87 @@ impl SettingsTab {
             SettingsTab::Controller => "Controller",
             SettingsTab::Mods => "Mods",
             SettingsTab::System => "System",
+            SettingsTab::Community => "Community",
         }
     }
 
     pub fn index(self) -> usize {
         Self::ALL.iter().position(|&t| t == self).unwrap_or(0)
+    }
+}
+
+/// Tracks keys and mouse buttons held together during interactive keyboard/mouse rebinding
+/// so both single inputs (`W`, `ShiftLeft`, `Scroll Up`) and multi-key combos
+/// (`Ctrl + Scroll Up`, `Shift + E`, `Q + E`, `Ctrl + Left Click`) capture cleanly.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RebindCapture {
+    atoms: Vec<InputAtom>,
+}
+
+impl RebindCapture {
+    pub fn clear(&mut self) {
+        self.atoms.clear();
+    }
+
+    /// Records a physical key press, mouse button press, or scroll wheel notch during rebinding.
+    /// Returns `Some(bind)` immediately for wheel events (combining any currently held keys/buttons)
+    /// or once [`MAX_COMBO_PARTS`] distinct inputs are held simultaneously.
+    pub fn on_press(&mut self, atom: InputAtom) -> Option<KeyBind> {
+        if atom.is_wheel() {
+            let mut combined = self.atoms.clone();
+            combined.push(atom);
+            self.atoms.clear();
+            return Some(KeyBind::from_capture(&combined));
+        }
+        let dup_mod = !self.atoms.is_empty()
+            && self
+                .atoms
+                .iter()
+                .any(|&a| a.normalize_for_combo() == atom.normalize_for_combo());
+        if !self.atoms.contains(&atom) && !dup_mod {
+            self.atoms.push(atom);
+        }
+        if self.atoms.len() >= MAX_COMBO_PARTS {
+            let bind = KeyBind::from_capture(&self.atoms);
+            self.atoms.clear();
+            return Some(bind);
+        }
+        None
+    }
+
+    /// Records a key or mouse button release during rebinding.
+    /// Commits the captured single key or multi-key chord on the first release of a captured atom.
+    pub fn on_release(&mut self, atom: InputAtom) -> Option<KeyBind> {
+        if self.atoms.is_empty() || !self.atoms.contains(&atom) {
+            return None;
+        }
+        let bind = KeyBind::from_capture(&self.atoms);
+        self.atoms.clear();
+        Some(bind)
+    }
+
+    /// Commits immediately with an additional input atom (used for Left Click / `Ctrl + Left Click`
+    /// when clicking the active rebind button or outside the panel).
+    pub fn commit_with(&mut self, atom: InputAtom) -> KeyBind {
+        if !self.atoms.contains(&atom) {
+            self.atoms.push(atom);
+        }
+        let bind = KeyBind::from_capture(&self.atoms);
+        self.atoms.clear();
+        bind
+    }
+
+    /// Live preview string shown inside the active rebind button while holding keys (e.g. `"Ctrl + ..."`).
+    pub fn preview_label(&self) -> Option<String> {
+        if self.atoms.is_empty() {
+            return None;
+        }
+        let preview = if self.atoms.len() == 1 {
+            atom_name(self.atoms[0].normalize_for_combo())
+        } else {
+            bind_name(KeyBind::from_capture(&self.atoms))
+        };
+        Some(format!("{preview} + ..."))
     }
 }
 
@@ -226,6 +319,8 @@ pub struct Menus {
     pub storage: crate::storage::StorageUiState,
     /// live state and worker for the per-mod manager, texture pack stacking & GameBanana importer.
     pub mods: ModsUiState,
+    /// live state and worker for the toggleable Japanese Voice Pack (Undub) extractor.
+    pub voice_pack: crate::voice_pack::VoicePackUiState,
     /// the menu over a running game.
     pub menu_open: bool,
     /// the cheats window, and the cheat being written in it.
@@ -237,6 +332,8 @@ pub struct Menus {
     pub options_open: bool,
     /// Full-window interactive 16:9 drag-and-drop HUD layout editor overlay.
     pub hud_editor_open: bool,
+    /// In-app parchment Markdown changelog modal (opened from the Title Screen badge or System tab).
+    pub changelog_open: bool,
     /// Active combat HUD profile selected in Settings -> HUD and the HUD Layout Designer.
     pub hud_combat_mode: crate::settings::HudCombatMode,
     /// Active tab in the unified parchment settings page.
@@ -249,6 +346,8 @@ pub struct Menus {
     pub(crate) tab_dir: f32,
     /// the binding waiting for a key, by its place in Keys::all_mut.
     pub rebinding: Option<usize>,
+    /// Live chord buffer while `rebinding.is_some()` so single keys and multi-key combos capture cleanly.
+    pub rebind_capture: RebindCapture,
     /// the controller binding waiting for a button, by its place in
     /// PadButtons::all_mut.
     pub rebinding_pad: Option<usize>,
@@ -562,6 +661,37 @@ pub(crate) fn paint_warning_icon(painter: &egui::Painter, center: egui::Pos2, si
         (size * 0.075).max(1.05),
         INK.gamma_multiply(a),
     );
+}
+
+const DISCORD_BADGE_PNG: &[u8] = include_bytes!("assets/discord_badge.png");
+
+fn discord_badge_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new("kiu_discord_badge_tex_v1");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(tex);
+    }
+    let decoded = image::load_from_memory_with_format(DISCORD_BADGE_PNG, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let (w, h) = decoded.dimensions();
+    let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], decoded.as_raw());
+    let tex = ctx.load_texture("kiu_discord_badge", color_img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}
+
+/// High-resolution supersampled Discord Clyde medallion badge matching [`paint_warning_icon`].
+pub(crate) fn paint_discord_badge(painter: &egui::Painter, center: egui::Pos2, size: f32, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.01 {
+        return;
+    }
+    if let Some(tex) = discord_badge_texture(painter.ctx()) {
+        let rect = egui::Rect::from_center_size(center, Vec2::splat(size));
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        let tint = Color32::WHITE.gamma_multiply(a);
+        painter.image(tex.id(), rect, uv, tint);
+    }
 }
 
 impl Menus {
@@ -1636,13 +1766,20 @@ impl Menus {
                     for (i, (name, key)) in settings.keys.all_mut().into_iter().enumerate() {
                         ui.label(name);
                         let active = self.rebinding == Some(i);
-                        let text = if active { "press key / btn…".to_owned() } else { bind_name(*key) };
-                        if ui.add_sized([110.0, 20.0], egui::Button::new(text)).clicked() {
+                        let text = if active {
+                            self.rebind_capture
+                                .preview_label()
+                                .unwrap_or_else(|| "press key / combo…".to_owned())
+                        } else {
+                            bind_name(*key)
+                        };
+                        if ui.add_sized([130.0, 20.0], egui::Button::new(text)).clicked() {
                             if active {
                                 pending_lmb_rebind = Some(i);
                                 self.rebinding = None;
                             } else {
                                 self.rebinding = Some(i);
+                                self.rebind_capture.clear();
                                 self.rebinding_pad = None;
                             }
                         }
@@ -1652,11 +1789,13 @@ impl Menus {
                     }
                 });
                 if let Some(i) = pending_lmb_rebind {
-                    settings.keys.rebind(i, KeyBind::Mouse(MouseBind::Left));
+                    let bind = self.rebind_capture.commit_with(InputAtom::Mouse(MouseBind::Left));
+                    settings.keys.rebind(i, bind);
                 }
                 if ui.button("Default controls").clicked() {
                     settings.keys = Keys::default();
                     self.rebinding = None;
+                    self.rebind_capture.clear();
                 }
                 ui.label(RichText::new("Drag with the right mouse button to tilt the console, for games that use the motion sensors.").weak());
                 ui.add(egui::Slider::new(&mut settings.air_aim_speed, 0.1..=3.0).text("Mouse aim speed, flying (2)"));
@@ -1671,6 +1810,7 @@ impl Menus {
                         if ui.add_sized([110.0, 20.0], egui::Button::new(text)).clicked() {
                             self.rebinding_pad = Some(i);
                             self.rebinding = None;
+                            self.rebind_capture.clear();
                         }
                         if i % 2 == 1 {
                             ui.end_row();
@@ -1686,6 +1826,7 @@ impl Menus {
         self.settings_open = open;
         if !open {
             self.rebinding = None;
+            self.rebind_capture.clear();
             self.rebinding_pad = None;
         }
         if *settings != before {
@@ -2045,13 +2186,26 @@ fn controls_sections(k: &Keys) -> Vec<(&'static str, Vec<ControlRow>)> {
     let n = bind_name;
     let text = |name: &str| name.to_owned();
     vec![
-        ("MOVE", vec![
-            row(vec![n(k.circle_up), n(k.circle_left), n(k.circle_down), n(k.circle_right)], "Move, twice to dash"),
-            row(vec![text("Shift")], "Walk"),
-            row(vec![n(k.r)], "Z-target / level camera"),
-            row(vec![n(k.free_camera)], "Free camera pan"),
-            row(vec![n(k.center_camera)], "Center camera behind Pit"),
-        ]),
+        ("MOVE", {
+            let mut rows = vec![
+                row(vec![n(k.circle_up), n(k.circle_left), n(k.circle_down), n(k.circle_right)], "Move, twice to dash"),
+                row(vec![text("Shift")], "Walk"),
+                row(vec![n(k.r)], "Z-target / level camera"),
+                row(vec![n(k.free_camera)], "Free camera pan"),
+                row(vec![n(k.center_camera)], "Center camera behind Pit"),
+            ];
+            let mut zoom_keys = Vec::new();
+            if k.camera_zoom_in != KeyBind::Unbound {
+                zoom_keys.push(n(k.camera_zoom_in));
+            }
+            if k.camera_zoom_out != KeyBind::Unbound {
+                zoom_keys.push(n(k.camera_zoom_out));
+            }
+            if !zoom_keys.is_empty() {
+                rows.push(row(zoom_keys, "Camera zoom in / out"));
+            }
+            rows
+        }),
         ("ATTACK", {
             let mut attack_keys = vec![n(k.l)];
             if k.zl != k.l {
@@ -2384,18 +2538,35 @@ pub fn key_name(key: KeyCode) -> String {
     name
 }
 
-/// Human-readable label for a keyboard or mouse/scroll binding.
+/// Human-readable label for a single binding component.
+pub fn atom_name(atom: InputAtom) -> String {
+    match atom {
+        InputAtom::Mod(ModifierKey::Ctrl) => "Ctrl".to_owned(),
+        InputAtom::Mod(ModifierKey::Shift) => "Shift".to_owned(),
+        InputAtom::Mod(ModifierKey::Alt) => "Alt".to_owned(),
+        InputAtom::Mod(ModifierKey::Super) => "Super".to_owned(),
+        InputAtom::Key(code) => key_name(code),
+        InputAtom::Mouse(MouseBind::Left) => "Left Click".to_owned(),
+        InputAtom::Mouse(MouseBind::Right) => "Right Click".to_owned(),
+        InputAtom::Mouse(MouseBind::Middle) => "Middle Click".to_owned(),
+        InputAtom::Mouse(MouseBind::Back) => "Mouse 4".to_owned(),
+        InputAtom::Mouse(MouseBind::Forward) => "Mouse 5".to_owned(),
+        InputAtom::Mouse(MouseBind::WheelUp) => "Scroll Up".to_owned(),
+        InputAtom::Mouse(MouseBind::WheelDown) => "Scroll Down".to_owned(),
+        InputAtom::Mouse(MouseBind::Other(n)) => format!("Mouse {n}"),
+    }
+}
+
+/// Human-readable label for a keyboard, mouse/scroll, or multi-key combo binding.
 pub fn bind_name(bind: KeyBind) -> String {
     match bind {
         KeyBind::Key(code) => key_name(code),
-        KeyBind::Mouse(MouseBind::Left) => "Left Click".to_owned(),
-        KeyBind::Mouse(MouseBind::Right) => "Right Click".to_owned(),
-        KeyBind::Mouse(MouseBind::Middle) => "Middle Click".to_owned(),
-        KeyBind::Mouse(MouseBind::Back) => "Mouse 4".to_owned(),
-        KeyBind::Mouse(MouseBind::Forward) => "Mouse 5".to_owned(),
-        KeyBind::Mouse(MouseBind::WheelUp) => "Scroll Up".to_owned(),
-        KeyBind::Mouse(MouseBind::WheelDown) => "Scroll Down".to_owned(),
-        KeyBind::Mouse(MouseBind::Other(n)) => format!("Mouse {n}"),
+        KeyBind::Mouse(mb) => atom_name(InputAtom::Mouse(mb)),
+        KeyBind::Combo { parts, len } => parts[..len as usize]
+            .iter()
+            .map(|&atom| atom_name(atom))
+            .collect::<Vec<_>>()
+            .join(" + "),
         KeyBind::Unbound => "Unbound".to_owned(),
     }
 }
@@ -2462,6 +2633,96 @@ mod tests {
         assert_eq!(bind_name(KeyBind::Mouse(MouseBind::WheelUp)), "Scroll Up");
         assert_eq!(bind_name(KeyBind::Mouse(MouseBind::WheelDown)), "Scroll Down");
         assert_eq!(bind_name(KeyBind::Mouse(MouseBind::Other(6))), "Mouse 6");
+        assert_eq!(
+            bind_name(KeyBind::combo([
+                InputAtom::Mod(ModifierKey::Ctrl),
+                InputAtom::Mouse(MouseBind::WheelUp),
+            ])),
+            "Ctrl + Scroll Up"
+        );
+        assert_eq!(
+            bind_name(KeyBind::combo([
+                InputAtom::Mod(ModifierKey::Ctrl),
+                InputAtom::Mod(ModifierKey::Shift),
+                InputAtom::Mouse(MouseBind::Left),
+            ])),
+            "Ctrl + Shift + Left Click"
+        );
+    }
+
+    #[test]
+    fn rebind_capture_handles_single_keys_modifiers_combos_and_wheel() {
+        let mut cap = RebindCapture::default();
+
+        // Single regular key commits on release.
+        assert_eq!(cap.on_press(InputAtom::Key(KeyCode::KeyE)), None);
+        assert_eq!(cap.preview_label().as_deref(), Some("E + ..."));
+        assert_eq!(
+            cap.on_release(InputAtom::Key(KeyCode::KeyE)),
+            Some(KeyBind::Key(KeyCode::KeyE))
+        );
+
+        // Single modifier key stays side-specific (e.g. ShiftLeft for Sprint).
+        assert_eq!(cap.on_press(InputAtom::Key(KeyCode::ShiftLeft)), None);
+        assert_eq!(cap.preview_label().as_deref(), Some("Shift + ..."));
+        assert_eq!(
+            cap.on_release(InputAtom::Key(KeyCode::ShiftLeft)),
+            Some(KeyBind::Key(KeyCode::ShiftLeft))
+        );
+
+        // Holding Ctrl and scrolling WheelUp commits immediately as normalized Ctrl + Scroll Up.
+        assert_eq!(cap.on_press(InputAtom::Key(KeyCode::ControlLeft)), None);
+        assert_eq!(
+            cap.on_press(InputAtom::Mouse(MouseBind::WheelUp)),
+            Some(KeyBind::combo([
+                InputAtom::Mod(ModifierKey::Ctrl),
+                InputAtom::Mouse(MouseBind::WheelUp),
+            ]))
+        );
+        assert_eq!(cap.preview_label(), None);
+
+        // Non-modifier multi-key chord (Q + E) commits on first key release.
+        assert_eq!(cap.on_press(InputAtom::Key(KeyCode::KeyQ)), None);
+        assert_eq!(cap.on_press(InputAtom::Key(KeyCode::KeyE)), None);
+        assert_eq!(
+            cap.on_release(InputAtom::Key(KeyCode::KeyE)),
+            Some(KeyBind::combo([
+                InputAtom::Key(KeyCode::KeyQ),
+                InputAtom::Key(KeyCode::KeyE),
+            ]))
+        );
+        // Releasing the trailing Q after commit is ignored cleanly.
+        assert_eq!(cap.on_release(InputAtom::Key(KeyCode::KeyQ)), None);
+
+        // Holding Ctrl and clicking the active rebind button commits Ctrl + Left Click.
+        assert_eq!(cap.on_press(InputAtom::Key(KeyCode::ControlRight)), None);
+        assert_eq!(
+            cap.commit_with(InputAtom::Mouse(MouseBind::Left)),
+            KeyBind::combo([
+                InputAtom::Mod(ModifierKey::Ctrl),
+                InputAtom::Mouse(MouseBind::Left),
+            ])
+        );
+
+        // Bare Left Click with nothing held commits Mouse(Left).
+        assert_eq!(
+            cap.commit_with(InputAtom::Mouse(MouseBind::Left)),
+            KeyBind::Mouse(MouseBind::Left)
+        );
+
+        // 4-part chord auto-commits on the 4th simultaneous press.
+        assert_eq!(cap.on_press(InputAtom::Key(KeyCode::ControlLeft)), None);
+        assert_eq!(cap.on_press(InputAtom::Key(KeyCode::ShiftLeft)), None);
+        assert_eq!(cap.on_press(InputAtom::Key(KeyCode::AltLeft)), None);
+        assert_eq!(
+            cap.on_press(InputAtom::Key(KeyCode::KeyZ)),
+            Some(KeyBind::combo([
+                InputAtom::Mod(ModifierKey::Ctrl),
+                InputAtom::Mod(ModifierKey::Shift),
+                InputAtom::Mod(ModifierKey::Alt),
+                InputAtom::Key(KeyCode::KeyZ),
+            ]))
+        );
     }
 
     #[test]

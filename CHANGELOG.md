@@ -2,6 +2,61 @@
 
 All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
 
+## [0.3.7] - 2026-12-04 — Lightning Chariot
+
+### Added
+- **Multi-Key Combo Bindings & Rebindable Camera Zoom (PC):**
+  - Added multi-key combo support (`2–4` simultaneous keys, mouse buttons, or scroll wheel notches — e.g. `Ctrl + Scroll Up`, `Shift + E`, `Ctrl + Left Click`, `Q + E`) across all Keyboard & Mouse bindings, with live chord preview during rebinding, automatic combo-over-single precedence, and release-order misfire protection.
+  - Added configurable (and clearable) **Camera Zoom In (Land)** and **Camera Zoom Out (Land)** bindings under **Settings → Keyboard & Mouse**, defaulting to **`Ctrl + Scroll Up`** / **`Ctrl + Scroll Down`**.
+- **SDL3 Controller Backend Default & Nintendo Switch 2 USB Support (PC):**
+  - Promoted the unified **SDL3 Gamepad + HIDAPI** layer to the default desktop controller & gyro backend (with a toggle in **Settings → Controller** to fall back to the legacy backend) and eliminated startup HID handle races.
+  - Enabled `libusb-1.0` across Linux, Windows (statically linked into the standalone `.exe`), and macOS (bundled in `Contents/Frameworks/`) builds with `SDL_HINT_JOYSTICK_HIDAPI_SWITCH2`, activating SDL3's native **Switch 2 Pro Controller, Joy-Con 2, and Switch 2 GameCube USB** support (calibrated sticks and 250 Hz gyro).
+- **4:3 CRT / Classic Aspect Ratio Support (#51, PC + Android):**
+  - Added **4:3 (CRT / Classic)** (`320×240`) to top-screen aspect ratios and lowered **Match Display (Fill Screen)** clamping to `4:3`, switching top-screen cameras cleanly without touching bottom-screen 3D cameras, shadow maps, or subtitle alignment.
+- **Lock-On Only Reposition Dash Toggle (#50, PC + Android):**
+  - Added an optional **Lock-on only reposition dash** checkbox in both **Keyboard & Mouse** and **Controller** settings so Pit's close-range blue reposition dash only triggers while actively locked onto a target.
+
+### Performance
+- **Major CPU & GPU Speedup — 22% to 42%+ Higher Framerates (PC + Android + NX):**
+  - **22–42% faster Vulkan rendering in heavy battles** (measured at 3× resolution with pixel-exact output), cutting CPU-to-GPU draw overhead so higher resolution scales and 60/120/144+ FPS interpolation hold much steadier frame times on PC, Steam Deck, macOS, and Android.
+  - **Faster CPU emulation on both x86_64 and ARM64:** Major AOT compiler overhaul (register pinning, VFP caching, fast float-to-int paths, out-of-line cold stubs, and coalesced memory transfers) for lower CPU usage, fewer frame-time spikes, and better handheld/laptop thermals — lockstep verified bit-for-bit across the full ROM.
+  - *Note:* First launch after updating performs a quick automatic one-time AOT cache rebuild (`FORMAT_VERSION` 7).
+
+### Fixed
+- **Grind Rail Sawtooth Cutouts (`SETEMIT` Winding Bit, PC + Android + NX):**
+  - Honored PICA200 `SETEMIT` (`0x2B`) bit 22 triangle winding inversion across all four shader backends (scalar, SIMD, Cranelift JIT, and GLSL), fixing backface-culled sawtooth cutouts on Chapter 11 grind rails and geometry-shader trails.
+- **60 FPS Cap Frame Interpolation Oscillations Under `MAILBOX` (#54, PC):**
+  - Paced non-blocking `MAILBOX`/`IMMEDIATE` presents before submit and re-anchored cleanly after hitches, eliminating periodic 30 ↔ 60 FPS oscillation windows on 60 Hz displays.
+- **Stereo 3D Missing Mirrored HUD & Portraits in Right Eye (#53, PC):**
+  - Replayed mirrored top-screen HUD, dialogue portraits, power labels, and title overlays cleanly to the right eye in Stereo 3D without double-stepping layout state.
+- **Mouse Cursor Staying Visible on Gamepad Resume (#49, PC):**
+  - Automatically hides the mouse cursor (without locking/grabbing) when resuming gameplay with a controller after closing the pause menu or settings, while keeping it visible in menus and on mouse movement.
+
+## [0.3.6] - 2026-12-03 — Wings & Voices
+
+### Added
+- **Toggleable Japanese Voice Pack (Undub) Support (PC + Android):**
+  - Import a decrypted Undub ROM, retail Japanese KIU ROM, or LayerFS archive in **Settings → Audio & Window** and switch freely between **English** and **Japanese (Undub)** voices without duplicating a 1.6 GB ROM.
+  - Preserves the active voice pack RomFS overlay cleanly across user mods on boot.
+- **Manual Air Battle Barrel Roll (PC + Android):**
+  - Added an optional **Manual barrel roll (Air)** toggle in both **Keyboard & Mouse** and **Controller** settings, backed by a native AOT override (`0x004E3774` USA / `0x004E3844` EUR) that suppresses accidental stick-reversal rolls and lets you barrel roll cleanly in the direction you're holding on pressing **Sprint / Dodge** (while gliding or firing).
+- **Land Battle FOV, Camera Zoom-Out & Scroll-Wheel Zoom (#44, #45, PC):**
+  - Added **Land FOV offset** (`-10°..+30°`), **Land camera distance** (`0.75×..1.75×`), and optional **Scroll-wheel zoom** (`5%` steps, also available anytime with `Ctrl + Scroll`).
+- **Native 3D Reticle Scaling & Switch EU ROM Support (#43, #48, PC + Android + NX):**
+  - Scaled KIU's perspective-projected 3D battle reticle natively (`0.50×..1.50×`) across Land, Air, Vehicle, Melee, and Sniper modes.
+  - Enabled European (`0004000000030200`) ROM support on Nintendo Switch.
+- **Community Tab & In-App Changelog Viewer (PC + Android):**
+  - Added the **Community** tab in Settings with Discord / Wiki / GitHub / GameBanana links and a built-in parchment **Changelog** viewer accessible from the **System** tab or by clicking the Title Screen version badge (`v0.3.6 — Wings & Voices`).
+- **Opt-In SDL3 Controller Layer Trial & macOS Tuning (PC + macOS):**
+  - Added an opt-in **Use SDL Layer (EXPERIMENTAL: USE IF CONTROLLER IS BROKEN)** trial toggle (off by default) to test whether the new SDL3 controller & gyro backend is more stable on your setup, alongside DSU gyro improvements.
+  - Added macOS Apple Silicon Game Mode, P-core QoS, App Nap inhibition, and MoltenVK tuning.
+
+### Fixed
+- **Multi-Button Mapping Restored:** Restored the ability to map multiple actions (such as Confirm and Dodge) to the same keyboard key or controller button.
+- **Smoother Z-Target & Behind-Pit Camera Recenter:** Softened the on-foot Z-target and behind-Pit recenter camera slew curve for a smoother, less abrupt turn.
+- **Bottom-Screen Click Release Across Menu Transitions:** Unconditionally releases mouse buttons and bottom-screen touches on mouse-up so clicking a pulled-up bottom-screen menu button (such as **Pause → Exit Chapter**) never leaves a button or touch stuck held down on the next menu.
+- **Dual-Screen Stability, HUD Reticle & Solo Wireless:** Fixed dual-screen stability issues, HUD reticle scaling, and solo Together → Nearby bot match wireless switch handling.
+
 ## [0.3.5] - 2026-12-02
 
 ### Added

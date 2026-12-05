@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kiu_common::{
-    aot_compile_options, builtin_hints, default_plugin_state, overrides_for, KIU_USA_PROGRAM_ID,
+    aot_compile_options, builtin_hints, default_plugin_state, is_kiu_program_id, overrides_for,
+    KIU_EUR_PROGRAM_ID, KIU_USA_PROGRAM_ID,
 };
 use zakuro_aot::{compile_title, AotImage, ExecBuffer, LoadedAot, FORMAT_VERSION};
 use zakuro_fs::{FsError, Title};
@@ -53,7 +54,7 @@ impl SetupNotice {
         Self {
             heading: "ROM Required".to_owned(),
             paragraphs: vec![
-                "Place a decrypted US copy of Kid Icarus: Uprising (.cia, .3ds, or .cci) in:".to_owned(),
+                "Place a decrypted USA or European copy of Kid Icarus: Uprising (.cia, .3ds, or .cci) in:".to_owned(),
                 "sdmc:/switch/uprisingnx/rom/".to_owned(),
                 String::new(),
                 "Any filename works (for example: baserom.cia, baserom.3ds, or baserom.cci).".to_owned(),
@@ -76,7 +77,6 @@ impl SetupNotice {
 
     pub fn wrong_title(name: &str, found_id: u64) -> Self {
         let region_hint = match found_id {
-            0x0004_0000_0003_0200 => " (this is the European release)",
             0x0004_0000_0003_0000 => " (this is the Japanese release)",
             _ => "",
         };
@@ -85,8 +85,8 @@ impl SetupNotice {
             paragraphs: vec![
                 format!("Found '{name}' with Title ID {found_id:016X}{region_hint}."),
                 String::new(),
-                "UprisingNX requires the USA release of Kid Icarus: Uprising (Title ID 0004000000030100, CTR-P-AKDE).".to_owned(),
-                "Place your decrypted US .cia, .3ds, or .cci in:".to_owned(),
+                "UprisingNX supports the USA (0004000000030100, CTR-P-AKDE) and European (0004000000030200, CTR-P-AKDP) releases of Kid Icarus: Uprising.".to_owned(),
+                "Place your decrypted USA or European .cia, .3ds, or .cci in:".to_owned(),
                 "sdmc:/switch/uprisingnx/rom/".to_owned(),
             ],
         }
@@ -117,7 +117,7 @@ fn rom_priority(path: &Path) -> (u8, String) {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
     let rank = if name.starts_with("baserom.") {
         0
-    } else if name.contains("icarus") || name.contains("uprising") || name.contains("akde") {
+    } else if name.contains("icarus") || name.contains("uprising") || name.contains("akde") || name.contains("akdp") {
         1
     } else {
         2
@@ -125,7 +125,7 @@ fn rom_priority(path: &Path) -> (u8, String) {
     (rank, name)
 }
 
-/// Discovers and validates a decrypted US Kid Icarus: Uprising ROM on the SD card.
+/// Discovers and validates a decrypted USA or European Kid Icarus: Uprising ROM on the SD card.
 pub fn discover_rom(explicit_rom: Option<&str>) -> Result<(PathBuf, Title), SetupNotice> {
     ensure_sd_layout();
 
@@ -174,16 +174,17 @@ pub fn discover_rom(explicit_rom: Option<&str>) -> Result<(PathBuf, Title), Setu
             .unwrap_or("rom")
             .to_owned();
         match Title::load(&path) {
-            Ok(title) if title.program_id() == KIU_USA_PROGRAM_ID => {
+            Ok(title) if is_kiu_program_id(title.program_id()) => {
                 log::info!("unx: selected ROM {} ({})", path.display(), title.describe());
                 return Ok((path, title));
             }
             Ok(title) => {
                 log::warn!(
-                    "unx: skipping {} (title_id {:016X} != {:016X})",
+                    "unx: skipping {} (unsupported title_id {:016X}; expected USA {:016X} or EUR {:016X})",
                     path.display(),
                     title.program_id(),
-                    KIU_USA_PROGRAM_ID
+                    KIU_USA_PROGRAM_ID,
+                    KIU_EUR_PROGRAM_ID,
                 );
                 if wrong_id_seen.is_none() {
                     wrong_id_seen = Some((file_name, title.program_id()));
@@ -456,4 +457,29 @@ pub fn load_or_build_aot(
         .with_overrides(overrides_for(program_id, text_hash))
         .with_plugin_state(default_plugin_state());
     Ok((loaded, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rom_priority_prefers_baserom_and_usa_or_eur_product_codes() {
+        assert_eq!(rom_priority(Path::new("/rom/baserom.3ds")).0, 0);
+        assert_eq!(rom_priority(Path::new("/rom/CTR-P-AKDE.cci")).0, 1);
+        assert_eq!(rom_priority(Path::new("/rom/CTR-P-AKDP.3ds")).0, 1);
+        assert_eq!(rom_priority(Path::new("/rom/other.cia")).0, 2);
+    }
+
+    #[test]
+    fn wrong_title_notice_hints_jp_and_lists_usa_and_eur() {
+        let jp = SetupNotice::wrong_title("game.3ds", 0x0004_0000_0003_0000);
+        assert!(jp.paragraphs[0].contains("Japanese release"));
+        assert!(jp.paragraphs[2].contains("0004000000030100"));
+        assert!(jp.paragraphs[2].contains("0004000000030200"));
+
+        let unknown = SetupNotice::wrong_title("other.cia", 0x0004_0000_0012_3400);
+        assert!(!unknown.paragraphs[0].contains("European release"));
+        assert!(!unknown.paragraphs[0].contains("Japanese release"));
+    }
 }

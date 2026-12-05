@@ -1,20 +1,29 @@
-# Kid Icarus: Uprising Recompiled
+<p align="center">
+  <img src="docs/logo.png" alt="Kid Icarus: Uprising Recompiled" width="460">
+</p>
 
-<p>
+<h1 align="center">Kid Icarus: Uprising Recompiled</h1>
+
+<p align="center">
   <a href="https://recomplauncher.com/game/uprisingrecompiled"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="28"></picture></a>
   &nbsp;
+  <a href="https://quiverlauncher.com/apps/kid-icarus-uprising-kid-icarus-uprising-recompiled"><img alt="Get it on Quiver" src="https://img.shields.io/badge/Get_it_on-Quiver-38BDF8?style=for-the-badge&labelColor=04121B" height="28"></a>
+  &nbsp;
   <a href="https://playported.com/ports/2603-kid-icarus-uprising/"><img alt="Listed on PlayPorted" src="https://playported.com/badge.svg" height="28"></a>
+  &nbsp;
+  <a href="https://discord.gg/tuH9AXZ5bU"><img alt="Discord — Updates & Releases" src="https://img.shields.io/badge/Discord-Updates%20%26%20Releases-5865F2?style=for-the-badge&logo=discord&logoColor=white" height="28"></a>
 </p>
 
 A native static recompilation of *Kid Icarus: Uprising* for **Windows**, **macOS (Apple Silicon)**, **Linux / Steam Deck / SteamOS**, **Nintendo Switch**, and **Android (Beta)** *(formerly **UprisingNX**)*.
 
 No emulator setup, no external C compiler, and no copyrighted game files shipped—just drop in your own decrypted USA or European ROM on first launch and it compiles to native machine code in seconds.
 
-- **Widescreen & Ultra HD:** Native **16:9 Widescreen** & **21:9 Ultrawide**, single-screen menus/HUD, **4× vector HD fonts**, and up to **16× resolution (6400×3840)** with **16× AF**
+- **Widescreen & Ultra HD:** Native **16:9 Widescreen** & **21:9 Ultrawide**, **Land Battle FOV & camera zoom-out**, native **3D reticle scaling**, single-screen menus/HUD, **4× vector HD fonts**, and up to **16× resolution (6400×3840)** with **16× AF**
 - **High-FPS Playback:** Smooth GPU frame interpolation up to **240+ FPS / Uncapped** with authentic 1× game physics and audio
-- **Modern Controls:** Native **mouse & keyboard**, twin-stick + hardware **HID gyro** (**DualSense, DS4, Switch Pro, Joy-Con L/R, Wii Remote + Nunchuk, Steam Deck**), **Z-targeting**, and independent KB+M/controller sprint modes
+- **Modern Controls:** Native **mouse & keyboard**, twin-stick + hardware **HID & DSU gyro** (**DualSense, DS4, Switch Pro, Joy-Con L/R, Wii Remote + Nunchuk, Steam Deck**), **Z-targeting**, optional **Manual Air Battle Barrel Roll**, multi-button mapping, and independent KB+M/controller sprint modes
+- **Japanese Voice Pack (Undub) Support:** Import a decrypted **Undub ROM**, retail **Japanese KIU ROM**, or **LayerFS voice pack** in **Settings → Audio & Window** and switch freely between **English** and **Japanese (Undub)** voices without duplicating a 1.6 GB ROM
 - **Built-In Mod & Texture Pack Manager:** Drag-and-drop `.zip`/folder import, priority load order, **live Vulkan texture pack hot-reload**, and a built-in **GameBanana** browser
-- **Quality of Life:** **RecompLauncher** Easy Setup, **Portable / Local Mode**, **3DS save import/export**, **Rich Discord Presence**, and one-click auto-updates
+- **Quality of Life:** **RecompLauncher** & **Quiver Launcher** support, **Portable / Local Mode**, **3DS save import/export**, **Rich Discord Presence**, in-app **Changelog** viewer, and one-click auto-updates
 
 ---
 
@@ -49,7 +58,7 @@ No emulator setup, no external C compiler, and no copyrighted game files shipped
 
 > **Game File Required (All Platforms):** You need a legally dumped, **decrypted USA or European** copy of *Kid Icarus: Uprising* (`.3ds`, `.cci`, `.zcci`, or `.cia` — USA Title ID `0004000000030100`, EU Title ID `0004000000030200`).
 > - Encrypted dumps won't work—decrypt them on your 3DS first using GodMode9.
-> - Japanese ROMs are not supported yet.
+> - **Japanese Voices (Undub) Supported:** While standalone Japanese ROMs aren't supported as the base game yet, you can import a decrypted **Undub ROM**, retail **Japanese KIU ROM** (`0004000000030000`), or **LayerFS voice archive** in **Settings → Audio & Window → Voice Language** to toggle cleanly between English and Japanese voiceovers.
 
 ---
 
@@ -57,7 +66,7 @@ No emulator setup, no external C compiler, and no copyrighted game files shipped
 
 ### Windows, macOS & Linux / Steam Deck
 
-1. **Download the latest release** from **[GitHub Releases](https://github.com/Angle-Brackets/UprisingRecompiled/releases)** *(or install directly through **[RecompLauncher](https://recomplauncher.com/game/uprisingrecompiled)** with Easy Setup, synced settings, and automatic updates)*:
+1. **Download the latest release** from **[GitHub Releases](https://github.com/Angle-Brackets/UprisingRecompiled/releases)** *(or install directly through **[RecompLauncher](https://recomplauncher.com/game/uprisingrecompiled)** or **[Quiver Launcher](https://quiverlauncher.com/apps/kid-icarus-uprising-kid-icarus-uprising-recompiled)** with automatic updates)*:
 
    | Platform | File to Download | How to Run |
    | --- | --- | --- |
@@ -93,7 +102,7 @@ No emulator setup, no external C compiler, and no copyrighted game files shipped
 
 > **Beta Status:** Android support is currently in **Beta** — performance and visual accuracy vary across SoCs and Vulkan drivers. Please share device compatibility notes, feedback, and bug reports in the **[Android Beta Testing & Feedback Discussion (#37)](https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37)**.
 
-1. **Download the Beta APK:** Grab `uprising-recompiled-android-arm64-v8a.apk` (Android 11+, `arm64-v8a`, 16 KB page-size aligned) from the rolling **[Beta Builds Pre-release](https://github.com/Angle-Brackets/UprisingRecompiled/releases/tag/beta-builds)** *(kept off stable releases so desktop updaters and RecompLauncher don't pick it up)*.
+1. **Download the Beta APK:** Grab the latest `uprising-recompiled-android-arm64-v8a.apk` (Android 11+, `arm64-v8a`, 16 KB page-size aligned) from the direct download link posted in **[Android Beta Testing & Feedback Discussion (#37)](https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37)** *(kept off GitHub Releases intentionally while Android remains in beta)*.
 2. **Install & import your ROM:** Open the `.apk` on your Android phone or handheld, launch **Kid Icarus: Uprising Recompiled**, and select your legally dumped, **decrypted USA or European** ROM (`.cci`, `.3ds`, `.zcci`, or `.cia`) through the file picker—it compiles once on first launch.
 3. *(Optional — Snapdragon / Adreno devices)* Open **`☰` → Settings → Graphics → Pick Custom Driver (`.zip` / `.so`)** to load a Mesa Turnip driver via `libadrenotools`.
 
@@ -371,3 +380,9 @@ This project is an independent, clean-room reimplementation and ahead-of-time re
 ## AI Disclosure
 
 This project was developed with the help of AI tools. Pull requests that use AI assistance are welcome as long as they follow our [AI Policy](AI_POLICY.md).
+
+---
+
+## Credits
+
+- **Logo:** [@suirenrose](https://x.com/suirenrose) on Twitter / X

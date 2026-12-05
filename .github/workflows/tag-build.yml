@@ -153,13 +153,15 @@ jobs:
       - name: Install Linux system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libasound2-dev libudev-dev libclang-dev
+          sudo apt-get install -y cmake pkg-config libasound2-dev libudev-dev libusb-1.0-0-dev libclang-dev
 
       - name: Install Rust 1.95
         uses: dtolnay/rust-toolchain@1.95.0
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-test-libusb
 
       - name: Run workspace release unit tests
         run: cargo test --workspace --release
@@ -217,12 +219,12 @@ jobs:
         if: matrix.target_name == 'linux-x64'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libasound2-dev libudev-dev libclang-dev
+          sudo apt-get install -y cmake pkg-config libasound2-dev libudev-dev libusb-1.0-0-dev libclang-dev
 
-      - name: Install MoltenVK (>= 1.3.0)
+      - name: Install MoltenVK (>= 1.3.0) and libusb (Switch 2 USB)
         if: matrix.target_name == 'macos-arm64'
         run: |
-          brew install molten-vk
+          brew install molten-vk libusb
           MVK_VERSION_LINE="$(brew list --versions molten-vk)"
           echo "Installed MoltenVK: $MVK_VERSION_LINE"
           MVK_PREFIX="$(brew --prefix molten-vk)"
@@ -258,7 +260,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target_name }}-${{ matrix.os }}
+          key: ${{ matrix.target_name }}-${{ matrix.os }}-libusb-static
 
       - name: Import Apple Developer ID certificate and notary key
         if: ${{ matrix.target_name == 'macos-arm64' && env.HAS_APPLE_CERT == 'true' }}
@@ -334,8 +336,16 @@ jobs:
                 "deb http://archive.debian.org/debian bullseye-updates main" \
                 > /etc/apt/sources.list
               apt-get -o Acquire::Check-Valid-Until=false update
-              apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libclang-dev binutils
+              apt-get install -y --no-install-recommends cmake pkg-config libasound2-dev libudev-dev libusb-1.0-0-dev libclang-dev binutils
               ./scripts/pc/build-pc.sh
+              SDL_CFG="$(find target/release/build -name SDL_build_config.h 2>/dev/null | head -n 1 || true)"
+              if [[ -z "$SDL_CFG" ]] || ! grep -q "#define HAVE_LIBUSB 1" "$SDL_CFG"; then
+                echo "ERROR: SDL3 built without HAVE_LIBUSB (found: ${SDL_CFG:-none})!" >&2
+                [[ -n "$SDL_CFG" ]] && grep -E "LIBUSB" "$SDL_CFG" >&2 || true
+                exit 1
+              fi
+              echo "Verified SDL3 libusb config ($SDL_CFG):"
+              grep -E "LIBUSB" "$SDL_CFG" || true
               chown -R "$HOST_UID:$HOST_GID" target build/pc /usr/local/cargo/registry /usr/local/cargo/git || true
             '
           MAX_GLIBC="$(objdump -T build/pc/uprising-recompiled | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
@@ -355,7 +365,38 @@ jobs:
           RUSTFLAGS: "-C target-feature=+crt-static"
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
         run: |
-          cargo build --release -p uprising-recompiled
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          & "$vcpkgRoot\vcpkg.exe" install libusb:x64-windows-static
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $vcpkgPrefix = "$vcpkgRoot\installed\x64-windows-static"
+          if ((Test-Path "$vcpkgPrefix\lib\libusb-1.0.lib") -and -not (Test-Path "$vcpkgPrefix\lib\usb-1.0.lib")) {
+            Copy-Item "$vcpkgPrefix\lib\libusb-1.0.lib" "$vcpkgPrefix\lib\usb-1.0.lib"
+          } elseif ((Test-Path "$vcpkgPrefix\lib\usb-1.0.lib") -and -not (Test-Path "$vcpkgPrefix\lib\libusb-1.0.lib")) {
+            Copy-Item "$vcpkgPrefix\lib\usb-1.0.lib" "$vcpkgPrefix\lib\libusb-1.0.lib"
+          }
+          $toolchainFile = Join-Path $env:RUNNER_TEMP "sdl3-static-libusb.cmake"
+          Set-Content -Path $toolchainFile -Value 'set(SDL_HIDAPI_LIBUSB_SHARED OFF CACHE BOOL "Link libusb statically into SDL3" FORCE)' -Encoding Ascii
+          $env:CMAKE_TOOLCHAIN_FILE = $toolchainFile
+          $env:LibUSB_ROOT = $vcpkgPrefix
+          $env:CMAKE_PREFIX_PATH = $vcpkgPrefix
+          $env:PKG_CONFIG_PATH = "$vcpkgPrefix\lib\pkgconfig"
+          $env:LIB = "$vcpkgPrefix\lib;$env:LIB"
+          cargo rustc --release -p uprising-recompiled -- -L "native=$vcpkgPrefix\lib" -l "static=libusb-1.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sdlCfg = Get-ChildItem -Path target\release\build -Recurse -Filter SDL_build_config.h -ErrorAction SilentlyContinue
+          if (-not ($sdlCfg | Select-String -Pattern '#define HAVE_LIBUSB 1')) {
+            Write-Host "Found SDL_build_config.h files: $($sdlCfg.FullName -join ', ')"
+            if ($sdlCfg) { $sdlCfg | Select-String -Pattern 'LIBUSB' | ForEach-Object { Write-Host $_.Line } }
+            Write-Error "SDL3 built without HAVE_LIBUSB (Switch 2 USB driver would be disabled)!"
+            exit 1
+          }
+          if ($sdlCfg | Select-String -Pattern '#define SDL_LIBUSB_DYNAMIC') {
+            $sdlCfg | Select-String -Pattern 'LIBUSB' | ForEach-Object { Write-Host $_.Line }
+            Write-Error "Windows SDL3 must link libusb statically (SDL_LIBUSB_DYNAMIC must be undefined, not a .lib/.dll name)!"
+            exit 1
+          }
+          Write-Host "Verified SDL3 static libusb config ($($sdlCfg[0].FullName)):"
+          $sdlCfg | Select-String -Pattern 'LIBUSB' | ForEach-Object { Write-Host $_.Line }
           Copy-Item target/release/uprising-recompiled.exe uprising-recompiled-windows-x64.exe
           New-Item -ItemType Directory -Force win-pack | Out-Null
           Copy-Item target/release/uprising-recompiled.exe win-pack/uprising-recompiled.exe
@@ -454,3 +495,166 @@ jobs:
             echo "- **Version:** \`v${VER} (${SHORT_SHA})\`"
             echo "- **Tag:** \`${TAG}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  notify-discord:
+    name: Post Rich Release Embed to Discord
+    needs: [desktop-build]
+    if: >-
+      github.event_name == 'release' &&
+      !github.event.release.prerelease &&
+      github.event.release.tag_name != 'snapshots' &&
+      github.event.release.tag_name != 'beta-builds' &&
+      github.event.release.tag_name != 'android-beta'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Send rich release embed to Discord webhook
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${DISCORD_WEBHOOK_URL:-}" ]]; then
+            echo "DISCORD_WEBHOOK_URL secret not configured; skipping Discord notification."
+            exit 0
+          fi
+
+          python3 - <<'PY'
+          import json, os, re, subprocess, urllib.request
+          from pathlib import Path
+
+          webhook = os.environ["DISCORD_WEBHOOK_URL"].strip()
+          tag = os.environ["TAG_NAME"].strip()
+          repo = os.environ["GITHUB_REPOSITORY"].strip()
+          rel = json.loads(subprocess.check_output(
+              ["gh", "release", "view", tag, "--json", "name,body,url,assets"],
+              text=True,
+          ))
+          title = (rel.get("name") or f"Kid Icarus: Uprising Recompiled {tag}").strip()
+          url = rel.get("url") or f"https://github.com/{repo}/releases/tag/{tag}"
+          body = rel.get("body") or ""
+
+          # Read VERSION_TAGLINE from kiu-common if present.
+          tagline = ""
+          kiu_lib = Path("crates/kiu-common/src/lib.rs")
+          if kiu_lib.is_file():
+              m = re.search(r'pub\s+const\s+VERSION_TAGLINE:\s*&str\s*=\s*"([^"]+)"', kiu_lib.read_text(encoding="utf-8"))
+              if m:
+                  tagline = m.group(1).strip()
+
+          def extract_section_bullets(md: str, heading: str, max_chars: int = 980) -> str:
+              lines = md.splitlines()
+              in_sec = False
+              items = []
+              for ln in lines:
+                  s = ln.strip()
+                  if re.match(r"^#{2,3}\s+", s):
+                      h = re.sub(r"^#{2,3}\s+", "", s).strip().lower()
+                      in_sec = (h == heading.lower())
+                      continue
+                  if in_sec:
+                      if s == "---":
+                          break
+                      # Capture top-level bullets only so Discord embeds stay crisp and scannable.
+                      if ln.startswith("- ") or ln.startswith("* "):
+                          items.append(f"- {ln[2:].strip()}")
+              out = []
+              total = 0
+              for item in items:
+                  if total + len(item) + 1 > max_chars:
+                      break
+                  out.append(item)
+                  total += len(item) + 1
+              return "\n".join(out)
+
+          def extract_summary(md: str) -> str:
+              lines = md.splitlines()
+              in_sum = False
+              paras = []
+              for ln in lines:
+                  s = ln.strip()
+                  if re.match(r"^#{2,3}\s+", s):
+                      h = re.sub(r"^#{2,3}\s+", "", s).strip().lower()
+                      if in_sum:
+                          break
+                      in_sum = (h == "summary")
+                      continue
+                  if in_sum:
+                      if s == "---" or s.startswith(">") or s.startswith("Fixes #"):
+                          continue
+                      if s:
+                          paras.append(s)
+              text = " ".join(paras)
+              if len(text) > 420:
+                  text = text[:417].rstrip() + "..."
+              return text
+
+          summary = extract_summary(body) or (
+              "A new update is out for **Windows**, **macOS (Apple Silicon)**, "
+              "**Linux / Steam Deck**, and **Nintendo Switch**."
+          )
+          perf = extract_section_bullets(body, "Performance", max_chars=450)
+          added = extract_section_bullets(body, "Added", max_chars=800)
+          fixed = extract_section_bullets(body, "Fixed", max_chars=550)
+
+          # Full-width Markdown body for release notes so nothing gets compressed into a narrow embed box.
+          parts = [f"# {title}", "", summary]
+          if perf:
+              parts += ["", "### Performance", perf]
+          if added:
+              parts += ["", "### Highlights", added]
+          if fixed:
+              parts += ["", "### Fixes & Polish", fixed]
+          content = "\n".join(parts)
+          if len(content) > 1950:
+              content = content[:1947].rstrip() + "..."
+
+          # Compact embed strictly for downloads, links, and feedback with the square wing app icon.
+          icon_url = f"https://raw.githubusercontent.com/{repo}/main/platforms/nx/c/icon.jpg"
+          footer_left = f"{tag} — {tagline}" if tagline else tag
+          payload = {
+              "content": content,
+              "embeds": [
+                  {
+                      "title": f"Downloads & Feedback — {tag}",
+                      "url": url,
+                      "color": 0xE4C672,
+                      "thumbnail": {"url": icon_url},
+                      "fields": [
+                          {
+                              "name": "Downloads",
+                              "value": (
+                                  f"[GitHub Release (Windows / macOS / Linux / Switch)]({url})\n"
+                                  f"[Android Beta APK (Discussion #37)](https://github.com/{repo}/discussions/37)"
+                              ),
+                              "inline": False,
+                          },
+                          {
+                              "name": "Feedback & Links",
+                              "value": (
+                                  f"[Report a Bug](https://github.com/{repo}/issues)  |  "
+                                  f"[Full Changelog](https://github.com/{repo}/blob/main/CHANGELOG.md)  |  "
+                                  "[RecompLauncher](https://recomplauncher.com/game/uprisingrecompiled)"
+                              ),
+                              "inline": False,
+                          },
+                      ],
+                      "footer": {
+                          "text": f"{footer_left} · Update in-app via Settings -> System"
+                      },
+                  }
+              ],
+          }
+
+          req = urllib.request.Request(
+              webhook,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json", "User-Agent": "UprisingRecompiled-ReleaseBot"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              print(f"Posted rich release embed to Discord (HTTP {resp.status}).")
+          PY

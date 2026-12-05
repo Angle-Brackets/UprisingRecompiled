@@ -1,4 +1,5 @@
-//! Save file import/export helpers for Kid Icarus: Uprising (USA `0004000000030100`).
+//! Save file import/export helpers for Kid Icarus: Uprising (USA `0004000000030100`
+//! and Europe `0004000000030200`).
 //!
 //! Decrypted 3DS saves dumped with Checkpoint, JKSM, Citra, or Azahar (`00.SAV`,
 //! `01.SAV`, `02.SAV`, `03.SAV`) are binary-compatible with Zakuro's host archive.
@@ -15,7 +16,13 @@ pub const SAVE_ROOT: &str = "sdmc:/switch/uprisingnx/save";
 pub const SAVE_IMPORT_DIR: &str = "sdmc:/switch/uprisingnx/save/import";
 pub const SAVE_EXPORT_DIR: &str = "sdmc:/switch/uprisingnx/save/export";
 
+#[allow(dead_code)]
 pub const KIU_TITLE_ID_HEX: &str = "0004000000030100";
+
+/// Returns the 16-digit uppercase hex Title ID directory name for `program_id`.
+pub fn title_id_hex(program_id: u64) -> String {
+    format!("{program_id:016X}")
+}
 
 /// Exact 16-byte archive format metadata expected by Kid Icarus: Uprising
 /// (`total_size = 0x0004_0000` / 256 KiB, `directories = 1`, `files = 4`,
@@ -44,15 +51,15 @@ impl SaveOpReport {
     }
 }
 
-pub fn live_save_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("user").join("savedata").join(KIU_TITLE_ID_HEX)
+pub fn live_save_dir(data_dir: &Path, program_id: u64) -> PathBuf {
+    data_dir.join("user").join("savedata").join(title_id_hex(program_id))
 }
 
-pub fn live_format_file(data_dir: &Path) -> PathBuf {
+pub fn live_format_file(data_dir: &Path, program_id: u64) -> PathBuf {
     data_dir
         .join("user")
         .join("savedata")
-        .join(format!("{KIU_TITLE_ID_HEX}.format"))
+        .join(format!("{}.format", title_id_hex(program_id)))
 }
 
 fn is_valid_sav_file(path: &Path) -> bool {
@@ -142,8 +149,8 @@ pub fn pending_import_count_in(save_root: &Path) -> usize {
 }
 
 /// Counts `.SAV` files currently in the live Switch save directory.
-pub fn live_save_count(data_dir: &Path) -> usize {
-    direct_sav_files(&live_save_dir(data_dir)).len()
+pub fn live_save_count(data_dir: &Path, program_id: u64) -> usize {
+    direct_sav_files(&live_save_dir(data_dir, program_id)).len()
 }
 
 pub fn pending_import_count() -> usize {
@@ -167,8 +174,12 @@ fn unique_stamped_dir(parent: &Path, prefix: &str) -> PathBuf {
     base
 }
 
-fn backup_live_saves(data_dir: &Path, save_root: &Path) -> Result<Option<PathBuf>, String> {
-    let live_dir = live_save_dir(data_dir);
+fn backup_live_saves(
+    data_dir: &Path,
+    program_id: u64,
+    save_root: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let live_dir = live_save_dir(data_dir, program_id);
     let existing = direct_sav_files(&live_dir);
     if existing.is_empty() {
         return Ok(None);
@@ -183,9 +194,9 @@ fn backup_live_saves(data_dir: &Path, save_root: &Path) -> Result<Option<PathBuf
         let dst = backup_dir.join(name.to_ascii_uppercase());
         fs::copy(src, &dst).map_err(|e| format!("Backup failed for {name}: {e}"))?;
     }
-    let fmt = live_format_file(data_dir);
+    let fmt = live_format_file(data_dir, program_id);
     if fmt.is_file() {
-        let _ = fs::copy(&fmt, backup_dir.join(format!("{KIU_TITLE_ID_HEX}.format")));
+        let _ = fs::copy(&fmt, backup_dir.join(format!("{}.format", title_id_hex(program_id))));
     }
     Ok(Some(backup_dir))
 }
@@ -213,6 +224,7 @@ fn prune_empty_parents(mut dir: PathBuf, stop_at: &Path) {
 /// `save/imported/` so future boots never overwrite new progress.
 pub fn import_saves_in(
     data_dir: &Path,
+    program_id: u64,
     save_root: &Path,
     check_root_fallback: bool,
 ) -> Result<Option<SaveOpReport>, String> {
@@ -220,9 +232,9 @@ pub fn import_saves_in(
         return Ok(None);
     };
 
-    let backup_dir = backup_live_saves(data_dir, save_root)?;
+    let backup_dir = backup_live_saves(data_dir, program_id, save_root)?;
 
-    let live_dir = live_save_dir(data_dir);
+    let live_dir = live_save_dir(data_dir, program_id);
     fs::create_dir_all(&live_dir).map_err(|e| format!("Could not create save folder: {e}"))?;
 
     // Clear old live .SAV files now that they are safely backed up so an
@@ -243,7 +255,7 @@ pub fn import_saves_in(
         imported_names.push(name);
     }
 
-    let fmt_path = live_format_file(data_dir);
+    let fmt_path = live_format_file(data_dir, program_id);
     if let Some(parent) = fmt_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -272,8 +284,12 @@ pub fn import_saves_in(
 }
 
 /// Core save export routine: copies all live `.SAV` files into `save/export/`.
-pub fn export_saves_in(data_dir: &Path, save_root: &Path) -> Result<SaveOpReport, String> {
-    let live_dir = live_save_dir(data_dir);
+pub fn export_saves_in(
+    data_dir: &Path,
+    program_id: u64,
+    save_root: &Path,
+) -> Result<SaveOpReport, String> {
+    let live_dir = live_save_dir(data_dir, program_id);
     let live_files = direct_sav_files(&live_dir);
     if live_files.is_empty() {
         return Err("No live Switch save files found yet.".to_owned());
@@ -302,8 +318,8 @@ pub fn export_saves_in(data_dir: &Path, save_root: &Path) -> Result<SaveOpReport
 
 /// Called during startup before `loader::load` to auto-import any saves dropped
 /// into `sdmc:/switch/uprisingnx/save/import/`.
-pub fn auto_import_on_boot(data_dir: &Path) -> Option<String> {
-    match import_saves_in(data_dir, Path::new(SAVE_ROOT), false) {
+pub fn auto_import_on_boot(data_dir: &Path, program_id: u64) -> Option<String> {
+    match import_saves_in(data_dir, program_id, Path::new(SAVE_ROOT), false) {
         Ok(Some(report)) => {
             let n = report.count();
             let s = if n == 1 { "" } else { "s" };
@@ -323,8 +339,8 @@ pub fn auto_import_on_boot(data_dir: &Path) -> Option<String> {
 }
 
 /// Called from the in-game Settings menu's `Save & System` tab.
-pub fn import_from_menu(data_dir: &Path) -> Result<String, String> {
-    match import_saves_in(data_dir, Path::new(SAVE_ROOT), true)? {
+pub fn import_from_menu(data_dir: &Path, program_id: u64) -> Result<String, String> {
+    match import_saves_in(data_dir, program_id, Path::new(SAVE_ROOT), true)? {
         Some(report) => {
             let n = report.count();
             let s = if n == 1 { "" } else { "s" };
@@ -345,8 +361,8 @@ pub fn import_from_menu(data_dir: &Path) -> Result<String, String> {
 }
 
 /// Called from the in-game Settings menu's `Save & System` tab.
-pub fn export_from_menu(data_dir: &Path) -> Result<String, String> {
-    let report = export_saves_in(data_dir, Path::new(SAVE_ROOT))?;
+pub fn export_from_menu(data_dir: &Path, program_id: u64) -> Result<String, String> {
+    let report = export_saves_in(data_dir, program_id, Path::new(SAVE_ROOT))?;
     let n = report.count();
     let s = if n == 1 { "" } else { "s" };
     log::info!("unx: exported {n} save file{s} ({:?}) to {SAVE_EXPORT_DIR}", report.files);
@@ -377,7 +393,7 @@ mod tests {
         fs::create_dir_all(&import_dir).unwrap();
 
         // Seed an existing live Switch save
-        let live = live_save_dir(&data_dir);
+        let live = live_save_dir(&data_dir, kiu_common::KIU_USA_PROGRAM_ID);
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("00.SAV"), b"OLD_SAVE_00").unwrap();
         fs::write(live.join("02.SAV"), b"OLD_SAVE_02").unwrap();
@@ -388,9 +404,9 @@ mod tests {
         fs::write(import_dir.join("._00.sav"), b"MACOS_JUNK").unwrap();
 
         assert_eq!(pending_import_count_in(&save_root), 2);
-        assert_eq!(live_save_count(&data_dir), 2);
+        assert_eq!(live_save_count(&data_dir, kiu_common::KIU_USA_PROGRAM_ID), 2);
 
-        let report = import_saves_in(&data_dir, &save_root, false)
+        let report = import_saves_in(&data_dir, kiu_common::KIU_USA_PROGRAM_ID, &save_root, false)
             .unwrap()
             .expect("should import");
         assert_eq!(report.files, vec!["00.SAV", "01.SAV"]);
@@ -402,7 +418,10 @@ mod tests {
         assert_eq!(fs::read(live.join("00.SAV")).unwrap(), b"NEW_3DS_00");
         assert_eq!(fs::read(live.join("01.SAV")).unwrap(), b"NEW_3DS_01");
         assert!(!live.join("02.SAV").exists());
-        assert_eq!(fs::read(live_format_file(&data_dir)).unwrap(), KIU_SAVE_FORMAT_BYTES);
+        assert_eq!(
+            fs::read(live_format_file(&data_dir, kiu_common::KIU_USA_PROGRAM_ID)).unwrap(),
+            KIU_SAVE_FORMAT_BYTES
+        );
 
         // Consumed import files should be archived out of import/
         assert_eq!(pending_import_count_in(&save_root), 0);
@@ -422,14 +441,14 @@ mod tests {
         fs::write(nested.join("00.SAV"), b"SLOT_A_DATA").unwrap();
         fs::write(nested.join("01.sav"), b"SLOT_B_DATA").unwrap();
 
-        let report = import_saves_in(&data_dir, &save_root, false)
+        let report = import_saves_in(&data_dir, kiu_common::KIU_USA_PROGRAM_ID, &save_root, false)
             .unwrap()
             .expect("should import nested folder");
         assert_eq!(report.files, vec!["00.SAV", "01.SAV"]);
         assert!(report.backup_dir.is_none());
         assert!(!nested.exists(), "empty imported subfolder should be pruned");
 
-        let export = export_saves_in(&data_dir, &save_root).unwrap();
+        let export = export_saves_in(&data_dir, kiu_common::KIU_USA_PROGRAM_ID, &save_root).unwrap();
         assert_eq!(export.files, vec!["00.SAV", "01.SAV"]);
         assert_eq!(
             fs::read(save_root.join("export").join("00.SAV")).unwrap(),
@@ -438,6 +457,50 @@ mod tests {
         assert_eq!(
             fs::read(save_root.join("export").join("01.SAV")).unwrap(),
             b"SLOT_B_DATA"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn eur_title_id_uses_eu_savedata_and_format_path() {
+        let root = temp_root("eur");
+        let data_dir = root.join("data");
+        let save_root = root.join("save");
+        let import_dir = save_root.join("import");
+        fs::create_dir_all(&import_dir).unwrap();
+
+        let eur_id = kiu_common::KIU_EUR_PROGRAM_ID;
+        let eur_live = live_save_dir(&data_dir, eur_id);
+        assert!(eur_live.ends_with("savedata/0004000000030200"));
+        let eur_fmt = live_format_file(&data_dir, eur_id);
+        assert!(eur_fmt.ends_with("savedata/0004000000030200.format"));
+
+        // Seed existing live EU save to verify backup preserves 0004000000030200.format
+        fs::create_dir_all(&eur_live).unwrap();
+        fs::write(eur_live.join("00.SAV"), b"OLD_EU_00").unwrap();
+        fs::write(&eur_fmt, KIU_SAVE_FORMAT_BYTES).unwrap();
+        assert_eq!(live_save_count(&data_dir, eur_id), 1);
+
+        fs::write(import_dir.join("00.sav"), b"NEW_EU_00").unwrap();
+        let report = import_saves_in(&data_dir, eur_id, &save_root, false)
+            .unwrap()
+            .expect("should import EU save");
+        assert_eq!(report.files, vec!["00.SAV"]);
+        let backup = report.backup_dir.expect("should back up existing EU save");
+        assert_eq!(fs::read(backup.join("00.SAV")).unwrap(), b"OLD_EU_00");
+        assert_eq!(
+            fs::read(backup.join("0004000000030200.format")).unwrap(),
+            KIU_SAVE_FORMAT_BYTES
+        );
+        assert_eq!(fs::read(eur_live.join("00.SAV")).unwrap(), b"NEW_EU_00");
+        assert_eq!(fs::read(&eur_fmt).unwrap(), KIU_SAVE_FORMAT_BYTES);
+
+        let exported = export_saves_in(&data_dir, eur_id, &save_root).unwrap();
+        assert_eq!(exported.files, vec!["00.SAV"]);
+        assert_eq!(
+            fs::read(save_root.join("export").join("00.SAV")).unwrap(),
+            b"NEW_EU_00"
         );
 
         let _ = fs::remove_dir_all(&root);

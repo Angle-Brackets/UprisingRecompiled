@@ -6,7 +6,9 @@ use std::path::Path;
 
 use zakuro_fs::{FsError, Title};
 
-use crate::is_kiu_program_id;
+use crate::{
+    canonical_kiu_product_code, canonical_kiu_program_id, is_kiu_program_id, KIU_JPN_PROGRAM_ID,
+};
 
 #[derive(Debug, Clone)]
 pub struct RomNotice {
@@ -42,7 +44,7 @@ impl RomNotice {
 
     pub fn wrong_title(name: &str, found_id: u64, dir_hint: &str) -> Self {
         let region_hint = match found_id {
-            0x0004_0000_0003_0000 => " (this is the Japanese release)",
+            KIU_JPN_PROGRAM_ID => " (this is the Japanese release)",
             _ => "",
         };
         Self {
@@ -68,8 +70,14 @@ impl RomNotice {
     }
 }
 
-/// Validates that `path` is a decrypted Kid Icarus: Uprising ROM (USA `0004000000030100`
-/// or Europe `0004000000030200`).
+/// Validates that `path` is a decrypted Kid Icarus: Uprising ROM (USA `0004000000030100`,
+/// Europe `0004000000030200`, or a custom-Title-ID Undub/ROM-hack whose `.text`
+/// matches retail USA 1.0 or Europe 1.0).
+///
+/// When a custom-Title-ID Undub/ROM-hack matches a supported `.text` hash, its
+/// in-memory `program_id` and `product_code` are normalized to the canonical
+/// USA or European values so AOT caches, overrides, saves, mods, and region
+/// detection all work seamlessly.
 pub fn validate_kiu_rom(path: &Path, dir_hint: &str) -> Result<Title, RomNotice> {
     if !path.is_file() {
         return Err(RomNotice::missing_rom(dir_hint));
@@ -81,7 +89,20 @@ pub fn validate_kiu_rom(path: &Path, dir_hint: &str) -> Result<Title, RomNotice>
         .to_owned();
     match Title::load(path) {
         Ok(title) if is_kiu_program_id(title.program_id()) => Ok(title),
-        Ok(title) => Err(RomNotice::wrong_title(&name, title.program_id(), dir_hint)),
+        Ok(mut title) => {
+            if let Ok(code_bytes) = title.code() {
+                let text_hash =
+                    zakuro_aot::discover::Image::text_hash(&title.exheader, &code_bytes);
+                if let Some(canon_id) = canonical_kiu_program_id(title.program_id(), text_hash) {
+                    title.ncch.program_id = canon_id;
+                    if let Some(code) = canonical_kiu_product_code(canon_id) {
+                        title.ncch.product_code = code.to_owned();
+                    }
+                    return Ok(title);
+                }
+            }
+            Err(RomNotice::wrong_title(&name, title.program_id(), dir_hint))
+        }
         Err(FsError::Encrypted(_) | FsError::EncryptedCia) => {
             Err(RomNotice::encrypted_rom(&name, dir_hint))
         }

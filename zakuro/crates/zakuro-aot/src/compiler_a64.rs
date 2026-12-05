@@ -786,6 +786,26 @@ struct BudgetExit {
     count: u32,
 }
 
+enum ColdMemKind {
+    Read8 { dst: u8, signed: bool },
+    Read16 { dst: u8, signed: bool },
+    Read32Gpr { dst: u8 },
+    Read32Vfp { sd: u8 },
+    Write8 { val_reg: u8 },
+    Write16 { val_reg: u8 },
+    Write32Gpr { val_reg: u8 },
+    Write32Vfp { sn: u8 },
+    WordsSpan { load: bool, regs: Vec<SpanWord> },
+}
+
+struct ColdMemStub {
+    cbz_patch: usize,
+    tbnz_patch: Option<(usize, u8)>,
+    resume_word: usize,
+    flags_dirty: bool,
+    kind: ColdMemKind,
+}
+
 struct FnEmitter<'a> {
     text: &'a Segment,
     known_targets: &'a BTreeSet<u32>,
@@ -798,11 +818,17 @@ struct FnEmitter<'a> {
     epilogue_patches: Vec<usize>,
     depth_overflow_patches: Vec<(usize, u32)>,
     budget_exits: Vec<BudgetExit>,
+    cold_mem_stubs: Vec<ColdMemStub>,
+    oldest_cold_tbnz: Option<usize>,
+    oldest_cold_cbz: Option<usize>,
+    cold_mem_words_est: usize,
     stale_check: Option<(usize, usize, u32, usize)>,
     interpreted_addrs: Vec<u32>,
     folded_spans: Vec<(u32, u32)>,
-    /// True iff hardware `NZCV` is guaranteed to equal `w23` on all paths reaching `buf.pos()`.
+    /// True iff hardware `NZCV` is guaranteed to hold the authoritative guest flags on all paths reaching `buf.pos()`.
     flags_live: bool,
+    /// True iff hardware `NZCV` holds newer guest flags that have NOT yet been flushed to `w23` (`flags_dirty => flags_live`).
+    flags_dirty: bool,
 }
 
 fn compile_one_function(
@@ -852,10 +878,15 @@ fn emit_function_pass(
         epilogue_patches: Vec::new(),
         depth_overflow_patches: Vec::new(),
         budget_exits: Vec::new(),
+        cold_mem_stubs: Vec::new(),
+        oldest_cold_tbnz: None,
+        oldest_cold_cbz: None,
+        cold_mem_words_est: 0,
         stale_check: None,
         interpreted_addrs: Vec::new(),
         folded_spans: Vec::new(),
         flags_live: false,
+        flags_dirty: false,
     };
 
     let thumb = func.mode == Mode::Thumb;
@@ -877,6 +908,7 @@ fn emit_function_pass(
 
     for (i, &address) in insns.iter().enumerate() {
         if em.labels.contains(&address) {
+            em.flush_hw_flags();
             em.flags_live = false;
             label_map.insert(address, em.buf.pos() as u32);
             if address == entry {
@@ -899,16 +931,32 @@ fn emit_function_pass(
             (em.lower_arm(address, op), 4)
         };
 
+        if !continues {
+            debug_assert!(
+                !em.flags_dirty,
+                "non-continuing instruction at {address:#010x} left flags_dirty=true"
+            );
+        }
+
         match spans.last_mut() {
             Some(last) if last.1 == address => last.1 = address + size,
             _ => spans.push((address, address + size)),
         }
 
         let next = address.wrapping_add(size);
-        if continues && insns.get(i + 1) != Some(&next) {
+        let fell_through = if continues && insns.get(i + 1) != Some(&next) {
             em.emit_jump(next, thumb);
+            false
+        } else {
+            continues
+        };
+        if em.should_flush_cold_mem() {
+            em.flush_cold_mem_stubs(fell_through);
         }
     }
+
+    debug_assert!(!em.flags_dirty, "end of function left flags_dirty=true");
+    em.flush_cold_mem_stubs(false);
 
     // Cold stale-function unwind stub (triggers when guest text patched a directly-called callee):
     if let Some((j_stale, resume_entry, entry_addr, f_idx)) = em.stale_check {
@@ -1033,31 +1081,61 @@ fn emit_function_pass(
 
 impl FnEmitter<'_> {
     #[inline]
+    fn flush_hw_flags(&mut self) {
+        if self.flags_dirty {
+            self.buf.emit(a64::mrs_nzcv(23));
+            self.flags_dirty = false;
+        }
+    }
+
+    #[inline]
     fn ensure_hw_flags(&mut self) {
         if !self.flags_live {
+            debug_assert!(!self.flags_dirty);
             self.buf.emit(a64::msr_nzcv(23));
             self.flags_live = true;
         }
     }
 
     #[inline]
-    fn stub_call(&mut self, id: StubId) {
+    fn mark_hw_flags_dirty(&mut self) {
+        self.flags_live = true;
+        self.flags_dirty = true;
+    }
+
+    #[inline]
+    fn clobber_hw_flags(&mut self) {
+        self.flush_hw_flags();
+        self.flags_live = false;
+    }
+
+    #[inline]
+    fn stub_call_raw(&mut self, id: StubId) {
         let at = self.buf.emit(a64::nop());
         self.relocs.push(Reloc { local_word: at as u32, kind: RelocKind::StubBl(id) });
     }
 
     #[inline]
+    fn stub_call(&mut self, id: StubId) {
+        self.flush_hw_flags();
+        self.stub_call_raw(id);
+    }
+
+    #[inline]
     fn stub_jump(&mut self, id: StubId) {
+        self.flush_hw_flags();
         let at = self.buf.emit(a64::nop());
         self.relocs.push(Reloc { local_word: at as u32, kind: RelocKind::StubB(id) });
     }
 
     fn emit_epilogue_jump(&mut self) {
+        self.flush_hw_flags();
         let p = self.buf.emit(a64::nop());
         self.epilogue_patches.push(p);
     }
 
     fn emit_check_unwind(&mut self) {
+        debug_assert!(!self.flags_dirty);
         // Check `w28 != 0`: if within ±1 MiB of epilogue, patched directly as `cbnz w28, epilogue`;
         // to be 100% safe even in giant functions, `cbz w28, +2; b epilogue` is 2 words and unlimited!
         self.buf.emit(a64::cbz32(28, 2));
@@ -1065,13 +1143,13 @@ impl FnEmitter<'_> {
     }
 
     fn emit_block_budget(&mut self, guest_addr: u32, count: u32) {
+        self.clobber_hw_flags();
         if count <= 0xFFF {
             self.buf.emit(a64::subs32_imm(22, 22, count as u16, false));
         } else {
             self.buf.mov_imm32(16, count);
             self.buf.emit(a64::subs32_reg(22, 22, 16, Shift::Lsl, 0));
         }
-        self.flags_live = false;
         // Guard against > ±1 MiB in ultra-huge functions: `b.ge +2; b cold_stub` if needed,
         // or direct `b.lt cold_stub` (40,000 words << 262,144 words!).
         let patch_word = self.buf.emit(a64::nop());
@@ -1089,142 +1167,330 @@ impl FnEmitter<'_> {
     }
 
     // -----------------------------------------------------------------------
+    // Out-of-line Cold Memory Stubs (Range-Safe, Zero Hot NZCV Clobber!)
+    // -----------------------------------------------------------------------
+
+    fn should_flush_cold_mem(&self) -> bool {
+        if self.cold_mem_words_est >= 5_000 {
+            return true;
+        }
+        if let Some(first_tbnz) = self.oldest_cold_tbnz {
+            if self.buf.pos().saturating_sub(first_tbnz) + self.cold_mem_words_est >= 6_000 {
+                return true;
+            }
+        }
+        if let Some(first_cbz) = self.oldest_cold_cbz {
+            if self.buf.pos().saturating_sub(first_cbz) + self.cold_mem_words_est >= 200_000 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn push_cold_mem_stub(&mut self, stub: ColdMemStub) {
+        if self.oldest_cold_cbz.is_none() {
+            self.oldest_cold_cbz = Some(stub.cbz_patch);
+        }
+        if let Some((tbnz_w, _)) = stub.tbnz_patch {
+            if self.oldest_cold_tbnz.is_none() {
+                self.oldest_cold_tbnz = Some(tbnz_w);
+            }
+        }
+        let est = match &stub.kind {
+            ColdMemKind::WordsSpan { regs, .. } => 2 + regs.len() * 4,
+            _ => 5,
+        };
+        self.cold_mem_words_est += est;
+        self.cold_mem_stubs.push(stub);
+    }
+
+    fn flush_cold_mem_stubs(&mut self, emit_skip: bool) {
+        if self.cold_mem_stubs.is_empty() {
+            return;
+        }
+        let skip_patch = if emit_skip { Some(self.buf.emit(a64::nop())) } else { None };
+        let stubs = std::mem::take(&mut self.cold_mem_stubs);
+        self.oldest_cold_tbnz = None;
+        self.oldest_cold_cbz = None;
+        self.cold_mem_words_est = 0;
+
+        // Emit `tbnz`-bearing stubs (±32 KiB range) before `cbz`-only stubs (±1 MiB range)
+        // so accumulated byte-access stubs can never push a `tbnz` stub past ±8,191 words.
+        let (tbnz_stubs, cbz_only_stubs): (Vec<_>, Vec<_>) =
+            stubs.into_iter().partition(|s| s.tbnz_patch.is_some());
+        for stub in tbnz_stubs.into_iter().chain(cbz_only_stubs) {
+            let here = self.buf.pos();
+            let cbz_delta = here as i32 - stub.cbz_patch as i32;
+            assert!(
+                (-0x40000..0x40000).contains(&cbz_delta),
+                "cold memory cbz displacement {cbz_delta} words exceeds ±1 MiB"
+            );
+            self.buf.patch(stub.cbz_patch, a64::cbz64(17, cbz_delta));
+            if let Some((tbnz_patch, reg)) = stub.tbnz_patch {
+                let tbnz_delta = here as i32 - tbnz_patch as i32;
+                assert!(
+                    (-0x2000..0x2000).contains(&tbnz_delta),
+                    "cold memory tbnz displacement {tbnz_delta} words exceeds ±32 KiB"
+                );
+                self.buf.patch(tbnz_patch, a64::tbnz(reg, 12, tbnz_delta));
+            }
+            if stub.flags_dirty {
+                self.buf.emit(a64::mrs_nzcv(23));
+            }
+            match stub.kind {
+                ColdMemKind::Read8 { dst, signed } => {
+                    self.stub_call_raw(StubId::SlowRead8);
+                    if signed {
+                        self.buf.emit(a64::sxtb32(dst, 26));
+                    } else if dst != 26 {
+                        self.buf.emit(a64::mov32(dst, 26));
+                    }
+                }
+                ColdMemKind::Read16 { dst, signed } => {
+                    self.stub_call_raw(StubId::SlowRead16);
+                    if signed {
+                        self.buf.emit(a64::sxth32(dst, 26));
+                    } else if dst != 26 {
+                        self.buf.emit(a64::mov32(dst, 26));
+                    }
+                }
+                ColdMemKind::Read32Gpr { dst } => {
+                    self.stub_call_raw(StubId::SlowRead32);
+                    if dst != 26 {
+                        self.buf.emit(a64::mov32(dst, 26));
+                    }
+                }
+                ColdMemKind::Read32Vfp { sd } => {
+                    self.stub_call_raw(StubId::SlowRead32);
+                    self.buf.emit(a64::fmov_s_from_w(sd, 26));
+                }
+                ColdMemKind::Write8 { val_reg } => {
+                    if val_reg != 26 {
+                        self.buf.emit(a64::mov32(26, val_reg));
+                    }
+                    self.stub_call_raw(StubId::SlowWrite8);
+                }
+                ColdMemKind::Write16 { val_reg } => {
+                    if val_reg != 26 {
+                        self.buf.emit(a64::mov32(26, val_reg));
+                    }
+                    self.stub_call_raw(StubId::SlowWrite16);
+                }
+                ColdMemKind::Write32Gpr { val_reg } => {
+                    if val_reg != 26 {
+                        self.buf.emit(a64::mov32(26, val_reg));
+                    }
+                    self.stub_call_raw(StubId::SlowWrite32);
+                }
+                ColdMemKind::Write32Vfp { sn } => {
+                    self.buf.emit(a64::fmov_w_from_s(26, sn));
+                    self.stub_call_raw(StubId::SlowWrite32);
+                }
+                ColdMemKind::WordsSpan { load, regs } => {
+                    for (i, item) in regs.iter().enumerate() {
+                        let off = (i * 4) as u16;
+                        if off == 0 {
+                            self.buf.emit(a64::mov32(16, 27));
+                        } else {
+                            self.buf.emit(a64::add32_imm(16, 27, off, false));
+                        }
+                        match *item {
+                            SpanWord::Gpr(r) if load => {
+                                self.stub_call_raw(StubId::SlowRead32);
+                                if r != 26 {
+                                    self.buf.emit(a64::mov32(r, 26));
+                                }
+                            }
+                            SpanWord::Gpr(r) => {
+                                if r != 26 {
+                                    self.buf.emit(a64::mov32(26, r));
+                                }
+                                self.stub_call_raw(StubId::SlowWrite32);
+                            }
+                            SpanWord::Const(val) => {
+                                self.buf.mov_imm32(26, val);
+                                self.stub_call_raw(StubId::SlowWrite32);
+                            }
+                            SpanWord::Vfp(s) if load => {
+                                self.stub_call_raw(StubId::SlowRead32);
+                                self.buf.emit(a64::fmov_s_from_w(s, 26));
+                            }
+                            SpanWord::Vfp(s) => {
+                                self.buf.emit(a64::fmov_w_from_s(26, s));
+                                self.stub_call_raw(StubId::SlowWrite32);
+                            }
+                        }
+                    }
+                }
+            }
+            let j_back = self.buf.pos();
+            self.buf.emit(a64::b_rel(stub.resume_word as i32 - j_back as i32));
+        }
+
+        if let Some(skip) = skip_patch {
+            let after = self.buf.pos();
+            self.buf.patch(skip, a64::b_rel(after as i32 - skip as i32));
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Memory Access Emitters (Zero NZCV clobber, x27 always preserved!)
     // -----------------------------------------------------------------------
 
     fn emit_read8(&mut self, dst: u8, signed: bool) {
         // Input: w16 = guest address.
         self.buf.emit(a64::lsr32_imm(17, 16, 12));
-        self.buf.emit(a64::ldr64_reg_lsl3(17, 20, 17));
-        self.buf.emit(a64::cbnz64(17, 4));
-        self.stub_call(StubId::SlowRead8);
-        if signed {
-            self.buf.emit(a64::sxtb32(dst, 26));
-        } else if dst != 26 {
-            self.buf.emit(a64::mov32(dst, 26));
-        } else {
-            self.buf.emit(a64::nop());
-        }
-        self.buf.emit(a64::b_rel(3));
         self.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
+        self.buf.emit(a64::ldr64_reg_lsl3(17, 20, 17));
+        let cbz_patch = self.buf.emit(a64::nop());
         if signed {
             self.buf.emit(a64::ldrsb32_reg_uxtw(dst, 17, 25));
         } else {
             self.buf.emit(a64::ldrb_reg_uxtw(dst, 17, 25));
         }
+        let resume_word = self.buf.pos();
+        self.push_cold_mem_stub(ColdMemStub {
+            cbz_patch,
+            tbnz_patch: None,
+            resume_word,
+            flags_dirty: self.flags_dirty,
+            kind: ColdMemKind::Read8 { dst, signed },
+        });
     }
 
     fn emit_read16(&mut self, dst: u8, signed: bool) {
         // Input: w16 = guest address.
         self.buf.emit(a64::lsr32_imm(17, 16, 12));
-        self.buf.emit(a64::ldr64_reg_lsl3(17, 20, 17));
         self.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
-        self.buf.emit(a64::cbz64(17, 3));
+        self.buf.emit(a64::ldr64_reg_lsl3(17, 20, 17));
         self.buf.emit(a64::add32_imm(26, 25, 1, false));
-        self.buf.emit(a64::tbz(26, 12, 4));
-        self.stub_call(StubId::SlowRead16);
-        if signed {
-            self.buf.emit(a64::sxth32(dst, 26));
-        } else if dst != 26 {
-            self.buf.emit(a64::mov32(dst, 26));
-        } else {
-            self.buf.emit(a64::nop());
-        }
-        self.buf.emit(a64::b_rel(2));
+        let tbnz_patch = self.buf.emit(a64::nop());
+        let cbz_patch = self.buf.emit(a64::nop());
         if signed {
             self.buf.emit(a64::ldrsh32_reg_uxtw(dst, 17, 25));
         } else {
             self.buf.emit(a64::ldrh_reg_uxtw(dst, 17, 25));
         }
+        let resume_word = self.buf.pos();
+        self.push_cold_mem_stub(ColdMemStub {
+            cbz_patch,
+            tbnz_patch: Some((tbnz_patch, 26)),
+            resume_word,
+            flags_dirty: self.flags_dirty,
+            kind: ColdMemKind::Read16 { dst, signed },
+        });
     }
 
     fn emit_read32_gpr(&mut self, dst: u8) {
         // Input: w16 = guest address.
         self.buf.emit(a64::lsr32_imm(17, 16, 12));
-        self.buf.emit(a64::ldr64_reg_lsl3(17, 20, 17));
         self.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
-        self.buf.emit(a64::cbz64(17, 3));
+        self.buf.emit(a64::ldr64_reg_lsl3(17, 20, 17));
         self.buf.emit(a64::add32_imm(26, 25, 3, false));
-        self.buf.emit(a64::tbz(26, 12, 4));
-        self.stub_call(StubId::SlowRead32);
-        if dst != 26 {
-            self.buf.emit(a64::mov32(dst, 26));
-        } else {
-            self.buf.emit(a64::nop());
-        }
-        self.buf.emit(a64::b_rel(2));
+        let tbnz_patch = self.buf.emit(a64::nop());
+        let cbz_patch = self.buf.emit(a64::nop());
         self.buf.emit(a64::ldr32_reg_uxtw(dst, 17, 25));
+        let resume_word = self.buf.pos();
+        self.push_cold_mem_stub(ColdMemStub {
+            cbz_patch,
+            tbnz_patch: Some((tbnz_patch, 26)),
+            resume_word,
+            flags_dirty: self.flags_dirty,
+            kind: ColdMemKind::Read32Gpr { dst },
+        });
     }
 
     fn emit_read32_vfp(&mut self, sd: u8) {
         // Input: w16 = guest address.
         self.buf.emit(a64::lsr32_imm(17, 16, 12));
-        self.buf.emit(a64::ldr64_reg_lsl3(17, 20, 17));
         self.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
-        self.buf.emit(a64::cbz64(17, 3));
+        self.buf.emit(a64::ldr64_reg_lsl3(17, 20, 17));
         self.buf.emit(a64::add32_imm(26, 25, 3, false));
-        self.buf.emit(a64::tbz(26, 12, 4));
-        self.stub_call(StubId::SlowRead32);
-        self.buf.emit(a64::fmov_s_from_w(sd, 26));
-        self.buf.emit(a64::b_rel(2));
+        let tbnz_patch = self.buf.emit(a64::nop());
+        let cbz_patch = self.buf.emit(a64::nop());
         self.buf.emit(a64::ldr_s_reg_uxtw(sd, 17, 25));
+        let resume_word = self.buf.pos();
+        self.push_cold_mem_stub(ColdMemStub {
+            cbz_patch,
+            tbnz_patch: Some((tbnz_patch, 26)),
+            resume_word,
+            flags_dirty: self.flags_dirty,
+            kind: ColdMemKind::Read32Vfp { sd },
+        });
     }
 
     fn emit_write8(&mut self, val_reg: u8) {
         // Input: w16 = guest address, val_reg = value.
-        if val_reg != 26 {
-            self.buf.emit(a64::mov32(26, val_reg));
-        }
+        debug_assert!(val_reg != 16 && val_reg != 17 && val_reg != 25);
         self.buf.emit(a64::lsr32_imm(17, 16, 12));
-        self.buf.emit(a64::ldr64_reg_lsl3(17, 21, 17));
-        self.buf.emit(a64::cbnz64(17, 3));
-        self.stub_call(StubId::SlowWrite8);
-        self.buf.emit(a64::b_rel(3));
         self.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
-        self.buf.emit(a64::strb_reg_uxtw(26, 17, 25));
+        self.buf.emit(a64::ldr64_reg_lsl3(17, 21, 17));
+        let cbz_patch = self.buf.emit(a64::nop());
+        self.buf.emit(a64::strb_reg_uxtw(val_reg, 17, 25));
+        let resume_word = self.buf.pos();
+        self.push_cold_mem_stub(ColdMemStub {
+            cbz_patch,
+            tbnz_patch: None,
+            resume_word,
+            flags_dirty: self.flags_dirty,
+            kind: ColdMemKind::Write8 { val_reg },
+        });
     }
 
     fn emit_write16(&mut self, val_reg: u8) {
-        if val_reg != 26 {
-            self.buf.emit(a64::mov32(26, val_reg));
-        }
+        debug_assert!(val_reg != 16 && val_reg != 17 && val_reg != 25);
         self.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
         self.buf.emit(a64::add32_imm(17, 25, 1, false));
-        self.buf.emit(a64::tbnz(17, 12, 4));
+        let tbnz_patch = self.buf.emit(a64::nop());
         self.buf.emit(a64::lsr32_imm(17, 16, 12));
         self.buf.emit(a64::ldr64_reg_lsl3(17, 21, 17));
-        self.buf.emit(a64::cbnz64(17, 3));
-        self.stub_call(StubId::SlowWrite16);
-        self.buf.emit(a64::b_rel(2));
-        self.buf.emit(a64::strh_reg_uxtw(26, 17, 25));
+        let cbz_patch = self.buf.emit(a64::nop());
+        self.buf.emit(a64::strh_reg_uxtw(val_reg, 17, 25));
+        let resume_word = self.buf.pos();
+        self.push_cold_mem_stub(ColdMemStub {
+            cbz_patch,
+            tbnz_patch: Some((tbnz_patch, 17)),
+            resume_word,
+            flags_dirty: self.flags_dirty,
+            kind: ColdMemKind::Write16 { val_reg },
+        });
     }
 
     fn emit_write32_gpr(&mut self, val_reg: u8) {
-        if val_reg != 26 {
-            self.buf.emit(a64::mov32(26, val_reg));
-        }
+        debug_assert!(val_reg != 16 && val_reg != 17 && val_reg != 25);
         self.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
         self.buf.emit(a64::add32_imm(17, 25, 3, false));
-        self.buf.emit(a64::tbnz(17, 12, 4));
+        let tbnz_patch = self.buf.emit(a64::nop());
         self.buf.emit(a64::lsr32_imm(17, 16, 12));
         self.buf.emit(a64::ldr64_reg_lsl3(17, 21, 17));
-        self.buf.emit(a64::cbnz64(17, 3));
-        self.stub_call(StubId::SlowWrite32);
-        self.buf.emit(a64::b_rel(2));
-        self.buf.emit(a64::str32_reg_uxtw(26, 17, 25));
+        let cbz_patch = self.buf.emit(a64::nop());
+        self.buf.emit(a64::str32_reg_uxtw(val_reg, 17, 25));
+        let resume_word = self.buf.pos();
+        self.push_cold_mem_stub(ColdMemStub {
+            cbz_patch,
+            tbnz_patch: Some((tbnz_patch, 17)),
+            resume_word,
+            flags_dirty: self.flags_dirty,
+            kind: ColdMemKind::Write32Gpr { val_reg },
+        });
     }
 
     fn emit_write32_vfp(&mut self, sn: u8) {
         self.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
         self.buf.emit(a64::add32_imm(17, 25, 3, false));
-        self.buf.emit(a64::tbnz(17, 12, 4));
+        let tbnz_patch = self.buf.emit(a64::nop());
         self.buf.emit(a64::lsr32_imm(17, 16, 12));
         self.buf.emit(a64::ldr64_reg_lsl3(17, 21, 17));
-        self.buf.emit(a64::cbnz64(17, 4));
-        self.buf.emit(a64::fmov_w_from_s(26, sn));
-        self.stub_call(StubId::SlowWrite32);
-        self.buf.emit(a64::b_rel(2));
+        let cbz_patch = self.buf.emit(a64::nop());
         self.buf.emit(a64::str_s_reg_uxtw(sn, 17, 25));
+        let resume_word = self.buf.pos();
+        self.push_cold_mem_stub(ColdMemStub {
+            cbz_patch,
+            tbnz_patch: Some((tbnz_patch, 17)),
+            resume_word,
+            flags_dirty: self.flags_dirty,
+            kind: ColdMemKind::Write32Vfp { sn },
+        });
     }
 
     // -----------------------------------------------------------------------
@@ -1232,6 +1498,7 @@ impl FnEmitter<'_> {
     // -----------------------------------------------------------------------
 
     fn emit_call(&mut self, link: u32, target: u32, callee_thumb: bool) -> bool {
+        self.clobber_hw_flags();
         let caller_thumb = (link & 1) != 0;
         let t_key = target | (callee_thumb as u32);
         let is_direct = self.known_targets.contains(&t_key);
@@ -1281,6 +1548,7 @@ impl FnEmitter<'_> {
     }
 
     fn emit_jump(&mut self, target: u32, target_thumb: bool) -> bool {
+        self.flush_hw_flags();
         let same_mode = (target_thumb && self.mode == Mode::Thumb) || (!target_thumb && self.mode == Mode::Arm);
         if same_mode && self.labels.contains(&target) {
             let p = self.buf.emit(a64::nop());
@@ -1308,6 +1576,7 @@ impl FnEmitter<'_> {
 
     /// `RETURN_TO(val_reg)`: updates `ctx.thumb = val & 1`, `w15 = val & (thumb ? ~1 : ~3)`, returns.
     fn emit_return_to_reg(&mut self, val_reg: u8) -> bool {
+        self.flush_hw_flags();
         if val_reg != 16 {
             self.buf.emit(a64::mov32(16, val_reg));
         }
@@ -1335,6 +1604,7 @@ impl FnEmitter<'_> {
 
     /// `JUMP_TO(val_reg)`: interworking jump through a register (`BX Rm`, `LDR PC, ...`).
     fn emit_jump_to_reg(&mut self, val_reg: u8) -> bool {
+        self.flush_hw_flags();
         if val_reg != 16 {
             self.buf.emit(a64::mov32(16, val_reg));
         }
@@ -1348,6 +1618,7 @@ impl FnEmitter<'_> {
     }
 
     fn emit_svc(&mut self, next_pc: u32, imm: u32) -> bool {
+        self.flush_hw_flags();
         self.buf.mov_imm32(15, next_pc);
         self.buf.mov_imm32(16, imm);
         self.buf.emit(a64::str32_uoff(16, 19, offsets::CTX_SVC));
@@ -1357,18 +1628,22 @@ impl FnEmitter<'_> {
     }
 
     fn emit_interpret(&mut self, addr: u32, op: u32) -> bool {
+        self.flush_hw_flags();
         self.interpreted_addrs.push(addr);
         self.buf.mov_imm32(16, addr);
         self.buf.mov_imm32(26, op);
-        self.stub_call(StubId::Interpret);
+        self.stub_call_raw(StubId::Interpret);
         self.flags_live = true; // `sync_in` executes `msr nzcv, x23`!
+        self.flags_dirty = false;
         self.emit_check_unwind();
         true
     }
 
     /// Updates only `N` and `Z` in `w23` from hardware `NZCV` (preserving `C` and `V`),
     /// or also updates `C` from `carry_reg` (`0` or `1`) when `Some(carry_reg)`.
+    /// Callers MUST call `flush_hw_flags()` BEFORE emitting the `ands`/`bics` that sets N/Z!
     fn update_logical_flags(&mut self, carry_reg: Option<u8>) {
+        debug_assert!(!self.flags_dirty, "must flush_hw_flags() before logical flag update");
         self.buf.emit(a64::mrs_nzcv(16)); // x16[31:30] = N, Z; [29:28] = 0
         match carry_reg {
             None => {
@@ -1387,8 +1662,8 @@ impl FnEmitter<'_> {
     /// Checks if signed 64-bit value in `x_val` overflows `i32`, setting `ctx.q = 1` if so.
     /// Clobbers `w17` and hardware `NZCV`.
     fn emit_accumulate_q(&mut self, rd: u8, x_val: u8) {
+        self.clobber_hw_flags();
         self.buf.emit(a64::cmp64_sxtw(x_val, x_val));
-        self.flags_live = false;
         self.buf.emit(a64::b_cond(cond::EQ, 3));
         self.buf.mov_imm32(17, 1);
         self.buf.emit(a64::strb_uoff(17, 19, offsets::CTX_Q));
@@ -1400,6 +1675,7 @@ impl FnEmitter<'_> {
     /// Saturates signed 64-bit value in `x_val` to `[-(1<<(bits-1)), (1<<(bits-1))-1]` (or
     /// unsigned `[0, (1<<bits)-1]`), setting `ctx.q = 1` on clamp, and writes `rd`.
     fn emit_saturate(&mut self, rd: u8, x_val: u8, bits: u32, unsigned: bool) {
+        self.clobber_hw_flags();
         let (min_v, max_v): (i64, i64) = if unsigned {
             let max = if bits >= 32 { 0xFFFF_FFFF } else { (1i64 << bits) - 1 };
             (0, max)
@@ -1409,7 +1685,6 @@ impl FnEmitter<'_> {
         // Check > max_v:
         self.buf.mov_imm64(17, max_v as u64);
         self.buf.emit(a64::subs64_reg(ZR, x_val, 17, Shift::Lsl, 0));
-        self.flags_live = false;
         let j_le = self.buf.emit(a64::nop());
         self.buf.mov_imm32(25, 1);
         self.buf.emit(a64::strb_uoff(25, 19, offsets::CTX_Q));
@@ -1454,6 +1729,7 @@ impl FnEmitter<'_> {
             let off = (((op & 0x00FF_FFFF) << 8) as i32 >> 8) as u32;
             let target = a.wrapping_add(8).wrapping_add(off << 2);
             if self.mode == Mode::Arm && self.labels.contains(&target) {
+                self.flush_hw_flags();
                 self.ensure_hw_flags();
                 let p = self.buf.emit(a64::nop());
                 self.local_patches.push(LocalPatch { at_word: p, target_label: target, cond: Some(condition) });
@@ -1461,13 +1737,24 @@ impl FnEmitter<'_> {
             }
         }
         self.ensure_hw_flags();
+        let dirty_before = self.flags_dirty;
         let skip_patch = self.buf.emit(a64::nop());
-        let _ = self.arm_body(a, op);
+        let body_continues = self.arm_body(a, op);
+        if !body_continues {
+            debug_assert!(!self.flags_dirty);
+            // Taken path exited/jumped (and already flushed); only skipped path reaches `end`.
+            self.flags_live = true;
+            self.flags_dirty = dirty_before;
+        } else if dirty_before {
+            // Skipped path reaches `end` with `hw_nzcv == guest_NZCV` and stale `w23`.
+            // Ensure taken path also reaches `end` with `hw_nzcv == guest_NZCV`.
+            self.ensure_hw_flags();
+            self.flags_live = true;
+            self.flags_dirty = true;
+        }
         let end = self.buf.pos();
         let delta = end as i32 - skip_patch as i32;
         self.buf.patch(skip_patch, a64::b_cond(cond::invert(condition), delta));
-        // On skipped path `hw_nzcv == w23` held at `skip_patch`; on executed path it holds iff
-        // `self.flags_live` is still true at `end`!
         true
     }
 
@@ -1581,6 +1868,7 @@ impl FnEmitter<'_> {
             if rd == 15 {
                 return self.emit_interpret(a, op);
             }
+            self.flush_hw_flags();
             let d = rd as u8;
             self.buf.mov_imm32(16, 0x1F);
             self.buf.emit(a64::orr32_reg(16, 16, 23, Shift::Lsl, 0));
@@ -1606,6 +1894,7 @@ impl FnEmitter<'_> {
             self.buf.emit(a64::and32_imm(23, val, 0xF000_0000).unwrap());
             self.buf.emit(a64::ubfx32(17, val, 27, 1));
             self.buf.emit(a64::strb_uoff(17, 19, offsets::CTX_Q));
+            self.flags_dirty = false;
             self.flags_live = false;
         }
         if (mask & 0b0100) != 0 {
@@ -1649,8 +1938,8 @@ impl FnEmitter<'_> {
                 2 => StubId::ShiftAsrC,
                 _ => StubId::ShiftRorC,
             };
-            self.stub_call(stub);
-            self.flags_live = false;
+            self.clobber_hw_flags();
+            self.stub_call_raw(stub);
             return (16, if need_carry { Some(25) } else { None });
         }
 
@@ -1695,6 +1984,7 @@ impl FnEmitter<'_> {
             }
             (_, 0) => {
                 // RRX: `(old_c << 31) | (m >> 1)`, carry_out = `m & 1`
+                self.flush_hw_flags();
                 if need_carry {
                     self.buf.emit(a64::and32_imm(25, m, 1).unwrap());
                 }
@@ -1762,6 +2052,9 @@ impl FnEmitter<'_> {
                 _ => { self.buf.emit(a64::mvn32(out_reg, b_reg)); }
             }
         } else {
+            if logical {
+                self.flush_hw_flags();
+            }
             match opcode {
                 0 | 8 => {
                     self.buf.emit(a64::ands32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0));
@@ -1777,36 +2070,30 @@ impl FnEmitter<'_> {
                 }
                 2 | 10 => {
                     self.buf.emit(a64::subs32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0));
-                    self.buf.emit(a64::mrs_nzcv(23));
-                    self.flags_live = true;
+                    self.mark_hw_flags_dirty();
                 }
                 3 => {
                     self.buf.emit(a64::subs32_reg(out_reg, b_reg, a_reg, Shift::Lsl, 0));
-                    self.buf.emit(a64::mrs_nzcv(23));
-                    self.flags_live = true;
+                    self.mark_hw_flags_dirty();
                 }
                 4 | 11 => {
                     self.buf.emit(a64::adds32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0));
-                    self.buf.emit(a64::mrs_nzcv(23));
-                    self.flags_live = true;
+                    self.mark_hw_flags_dirty();
                 }
                 5 => {
                     self.ensure_hw_flags();
                     self.buf.emit(a64::adcs32(out_reg, a_reg, b_reg));
-                    self.buf.emit(a64::mrs_nzcv(23));
-                    self.flags_live = true;
+                    self.mark_hw_flags_dirty();
                 }
                 6 => {
                     self.ensure_hw_flags();
                     self.buf.emit(a64::sbcs32(out_reg, a_reg, b_reg));
-                    self.buf.emit(a64::mrs_nzcv(23));
-                    self.flags_live = true;
+                    self.mark_hw_flags_dirty();
                 }
                 7 => {
                     self.ensure_hw_flags();
                     self.buf.emit(a64::sbcs32(out_reg, b_reg, a_reg));
-                    self.buf.emit(a64::mrs_nzcv(23));
-                    self.flags_live = true;
+                    self.mark_hw_flags_dirty();
                 }
                 12 => {
                     self.buf.emit(a64::orr32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0));
@@ -1905,6 +2192,7 @@ impl FnEmitter<'_> {
                 (2, 0) => { self.buf.emit(a64::asr32_imm(17, m, 31)); }
                 (2, n) => { self.buf.emit(a64::asr32_imm(17, m, n)); }
                 (_, 0) => {
+                    self.flush_hw_flags();
                     self.buf.emit(a64::lsr32_imm(17, m, 1));
                     self.buf.emit(a64::ubfx32(26, 23, 29, 1));
                     self.buf.emit(a64::orr32_reg(17, 17, 26, Shift::Lsl, 31));
@@ -2111,15 +2399,41 @@ impl FnEmitter<'_> {
         let pages_reg = if load { 20 } else { 21 };
         self.buf.emit(a64::and32_imm(25, 27, 0xFFF).unwrap());
         self.buf.emit(a64::add32_imm(17, 25, bytes - 1, false));
-        let j_slow1 = self.buf.emit(a64::nop()); // tbnz w17, #12, slow
+        let tbnz_patch = self.buf.emit(a64::nop()); // tbnz w17, #12, cold
         self.buf.emit(a64::lsr32_imm(17, 27, 12));
         self.buf.emit(a64::ldr64_reg_lsl3(17, pages_reg, 17));
-        let j_slow2 = self.buf.emit(a64::nop()); // cbz x17, slow
+        let cbz_patch = self.buf.emit(a64::nop()); // cbz x17, cold
         self.buf.emit(a64::add64_uxtw(17, 17, 25, 0));
 
-        for (i, item) in regs.iter().enumerate() {
+        let mut i = 0usize;
+        while i < regs.len() {
             let off = (i * 4) as u16;
-            match *item {
+            if i + 1 < regs.len() && off <= 252 {
+                match (regs[i], regs[i + 1]) {
+                    (SpanWord::Gpr(r1), SpanWord::Gpr(r2))
+                        if !load || (r1 != r2 && r1 != 17 && r2 != 17) =>
+                    {
+                        if load {
+                            self.buf.emit(a64::ldp32_off(r1, r2, 17, off as i16));
+                        } else {
+                            self.buf.emit(a64::stp32_off(r1, r2, 17, off as i16));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    (SpanWord::Vfp(s1), SpanWord::Vfp(s2)) if !load || s1 != s2 => {
+                        if load {
+                            self.buf.emit(a64::ldp_s_off(s1, s2, 17, off as i16));
+                        } else {
+                            self.buf.emit(a64::stp_s_off(s1, s2, 17, off as i16));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            match regs[i] {
                 SpanWord::Gpr(r) if load => { self.buf.emit(a64::ldr32_uoff(r, 17, off)); }
                 SpanWord::Gpr(r) => { self.buf.emit(a64::str32_uoff(r, 17, off)); }
                 SpanWord::Const(val) => {
@@ -2129,48 +2443,16 @@ impl FnEmitter<'_> {
                 SpanWord::Vfp(s) if load => { self.buf.emit(a64::ldr_s_uoff(s, 17, off)); }
                 SpanWord::Vfp(s) => { self.buf.emit(a64::str_s_uoff(s, 17, off)); }
             }
+            i += 1;
         }
-        let j_done = self.buf.emit(a64::nop());
-
-        let slow_pos = self.buf.pos();
-        self.buf.patch(j_slow1, a64::tbnz(17, 12, slow_pos as i32 - j_slow1 as i32));
-        self.buf.patch(j_slow2, a64::cbz64(17, slow_pos as i32 - j_slow2 as i32));
-        for (i, item) in regs.iter().enumerate() {
-            let off = (i * 4) as u16;
-            if off == 0 {
-                self.buf.emit(a64::mov32(16, 27));
-            } else {
-                self.buf.emit(a64::add32_imm(16, 27, off, false));
-            }
-            match *item {
-                SpanWord::Gpr(r) if load => {
-                    self.stub_call(StubId::SlowRead32);
-                    if r != 26 {
-                        self.buf.emit(a64::mov32(r, 26));
-                    }
-                }
-                SpanWord::Gpr(r) => {
-                    if r != 26 {
-                        self.buf.emit(a64::mov32(26, r));
-                    }
-                    self.stub_call(StubId::SlowWrite32);
-                }
-                SpanWord::Const(val) => {
-                    self.buf.mov_imm32(26, val);
-                    self.stub_call(StubId::SlowWrite32);
-                }
-                SpanWord::Vfp(s) if load => {
-                    self.stub_call(StubId::SlowRead32);
-                    self.buf.emit(a64::fmov_s_from_w(s, 26));
-                }
-                SpanWord::Vfp(s) => {
-                    self.buf.emit(a64::fmov_w_from_s(26, s));
-                    self.stub_call(StubId::SlowWrite32);
-                }
-            }
-        }
-        let done_pos = self.buf.pos();
-        self.buf.patch(j_done, a64::b_rel(done_pos as i32 - j_done as i32));
+        let resume_word = self.buf.pos();
+        self.push_cold_mem_stub(ColdMemStub {
+            cbz_patch,
+            tbnz_patch: Some((tbnz_patch, 17)),
+            resume_word,
+            flags_dirty: self.flags_dirty,
+            kind: ColdMemKind::WordsSpan { load, regs: regs.to_vec() },
+        });
     }
 
     fn arm_block_transfer(&mut self, a: u32, op: u32) -> bool {
@@ -2347,6 +2629,7 @@ impl FnEmitter<'_> {
             self.buf.emit(a64::mul32(rd as u8, m, s));
         }
         if (op & (1 << 20)) != 0 {
+            self.flush_hw_flags();
             self.buf.emit(a64::ands32_reg(ZR, rd as u8, rd as u8, Shift::Lsl, 0));
             self.update_logical_flags(None);
         }
@@ -2390,6 +2673,7 @@ impl FnEmitter<'_> {
         self.buf.emit(a64::lsr64_imm(hi as u8, 25, 32));
         if kind != 0b010 && (op & (1 << 20)) != 0 {
             // 64-bit N and Z (`tst x25, x25` clears C=0, V=0 for `update_logical_flags`):
+            self.flush_hw_flags();
             self.buf.emit(a64::ands64_reg(ZR, 25, 25, Shift::Lsl, 0));
             self.update_logical_flags(None);
         }
@@ -2489,6 +2773,7 @@ impl FnEmitter<'_> {
         let rm = op & 0xF;
         if ((op >> 4) & 0xF) == 0b0011 {
             // BLX Rm
+            self.clobber_hw_flags();
             let v = self.get_reg(rm, a + 8, 16);
             if v != 16 {
                 self.buf.emit(a64::mov32(16, v));
@@ -2593,8 +2878,10 @@ impl FnEmitter<'_> {
             self.buf.emit(a64::mov32(26, m));
         }
         self.buf.mov_imm32(16, packed);
-        self.stub_call(StubId::MediaParallel);
+        self.flush_hw_flags();
+        self.stub_call_raw(StubId::MediaParallel);
         self.flags_live = true;
+        self.flags_dirty = false;
         if rd as u8 != 26 {
             self.buf.emit(a64::mov32(rd as u8, 26));
         }
@@ -2831,6 +3118,7 @@ impl FnEmitter<'_> {
         if rd == 15 {
             return self.emit_interpret(a, op);
         }
+        self.clobber_hw_flags();
         let m = self.get_reg(op & 0xF, a + 8, 16);
         let s = self.get_reg((op >> 8) & 0xF, a + 8, 17);
         self.buf.mov_imm32(25, 0);
@@ -2843,7 +3131,6 @@ impl FnEmitter<'_> {
             self.buf.emit(a64::sub32_reg(26, ZR, 26, Shift::Lsl, 0));
             self.buf.emit(a64::add32_reg(25, 25, 26, Shift::Lsl, 0));
         }
-        self.flags_live = false;
         if ra == 15 {
             self.buf.emit(a64::mov32(rd as u8, 25));
         } else {
@@ -2917,14 +3204,16 @@ impl FnEmitter<'_> {
 
         let vec_pos = self.buf.pos();
         self.buf.patch(j_vec, a64::cbnz32(16, vec_pos as i32 - j_vec as i32));
+        if self.flags_dirty {
+            self.buf.emit(a64::mrs_nzcv(23));
+        }
         let packed = ((double as u32) << 20)
             | ((op_code & 0xF) << 16)
             | (((rd as u32) & 31) << 10)
             | (((rn as u32) & 31) << 5)
             | ((rm as u32) & 31);
         self.buf.mov_imm32(16, packed);
-        self.stub_call(StubId::VfpVector);
-        self.flags_live = false;
+        self.stub_call_raw(StubId::VfpVector);
 
         let done_pos = self.buf.pos();
         self.buf.patch(j_done, a64::b_rel(done_pos as i32 - j_done as i32));
@@ -3062,6 +3351,7 @@ impl FnEmitter<'_> {
                 })
             }
             (0b0100 | 0b0101, _) => {
+                self.clobber_hw_flags();
                 let cmp_zero = ((op >> 16) & 0xF) == 0b0101;
                 if !double {
                     if cmp_zero {
@@ -3081,7 +3371,6 @@ impl FnEmitter<'_> {
                     self.buf.emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
                 }
                 self.buf.emit(a64::mrs_nzcv(16));
-                self.flags_live = false;
                 self.buf.emit(a64::ldr64_uoff(17, 19, offsets::CTX_FPSCR));
                 self.buf.emit(a64::ldr32_uoff(25, 17, 0));
                 self.buf.emit(a64::and32_imm(25, 25, 0x0FFF_FFFF).unwrap());
@@ -3201,6 +3490,7 @@ impl FnEmitter<'_> {
                     self.buf.emit(a64::and32_imm(23, 16, 0xF000_0000).unwrap());
                     self.buf.emit(a64::msr_nzcv(23));
                     self.flags_live = true;
+                    self.flags_dirty = false;
                 } else {
                     self.buf.emit(a64::ldr64_uoff(17, 19, offsets::CTX_FPSCR));
                     self.buf.emit(a64::ldr32_uoff(rt as u8, 17, 0));
@@ -3364,8 +3654,7 @@ impl FnEmitter<'_> {
                 } else {
                     self.buf.emit(a64::adds32_reg(rd, rn, field, Shift::Lsl, 0));
                 }
-                self.buf.emit(a64::mrs_nzcv(23));
-                self.flags_live = true;
+                self.mark_hw_flags_dirty();
                 true
             }
             0b000 => {
@@ -3406,6 +3695,7 @@ impl FnEmitter<'_> {
                         Some(25)
                     }
                 };
+                self.flush_hw_flags();
                 self.buf.emit(a64::ands32_reg(ZR, rd, rd, Shift::Lsl, 0));
                 self.update_logical_flags(carry);
                 true
@@ -3416,24 +3706,22 @@ impl FnEmitter<'_> {
                 let imm = (op & 0xFF) as u16;
                 match (op >> 11) & 3 {
                     0 => {
+                        self.flush_hw_flags();
                         self.buf.mov_imm32(rd, imm as u32);
                         self.buf.emit(a64::ands32_reg(ZR, rd, rd, Shift::Lsl, 0));
                         self.update_logical_flags(None);
                     }
                     1 => {
                         self.buf.emit(a64::subs32_imm(ZR, rd, imm, false));
-                        self.buf.emit(a64::mrs_nzcv(23));
-                        self.flags_live = true;
+                        self.mark_hw_flags_dirty();
                     }
                     2 => {
                         self.buf.emit(a64::adds32_imm(rd, rd, imm, false));
-                        self.buf.emit(a64::mrs_nzcv(23));
-                        self.flags_live = true;
+                        self.mark_hw_flags_dirty();
                     }
                     _ => {
                         self.buf.emit(a64::subs32_imm(rd, rd, imm, false));
-                        self.buf.emit(a64::mrs_nzcv(23));
-                        self.flags_live = true;
+                        self.mark_hw_flags_dirty();
                     }
                 }
                 true
@@ -3532,6 +3820,7 @@ impl FnEmitter<'_> {
                     c => {
                         let s8 = (((op & 0xFF) << 24) as i32 >> 24) as u32;
                         let target = (a + 4).wrapping_add(s8 << 1);
+                        self.flush_hw_flags();
                         self.ensure_hw_flags();
                         if self.mode == Mode::Thumb && self.labels.contains(&target) {
                             let p = self.buf.emit(a64::nop());
@@ -3588,15 +3877,18 @@ impl FnEmitter<'_> {
         let rs = ((op >> 3) & 7) as u8;
         match (op >> 6) & 0xF {
             0x0 => {
+                self.flush_hw_flags();
                 self.buf.emit(a64::ands32_reg(rd, rd, rs, Shift::Lsl, 0));
                 self.update_logical_flags(None);
             }
             0x1 => {
+                self.flush_hw_flags();
                 self.buf.emit(a64::eor32_reg(rd, rd, rs, Shift::Lsl, 0));
                 self.buf.emit(a64::ands32_reg(ZR, rd, rd, Shift::Lsl, 0));
                 self.update_logical_flags(None);
             }
             kind @ (0x2 | 0x3 | 0x4 | 0x7) => {
+                self.clobber_hw_flags();
                 self.buf.emit(a64::mov32(16, rd));
                 self.buf.emit(a64::mov32(17, rs));
                 let stub = match kind {
@@ -3605,7 +3897,7 @@ impl FnEmitter<'_> {
                     0x4 => StubId::ShiftAsrC,
                     _ => StubId::ShiftRorC,
                 };
-                self.stub_call(stub);
+                self.stub_call_raw(stub);
                 self.buf.emit(a64::mov32(rd, 16));
                 self.buf.emit(a64::ands32_reg(ZR, rd, rd, Shift::Lsl, 0));
                 self.update_logical_flags(Some(25));
@@ -3613,49 +3905,49 @@ impl FnEmitter<'_> {
             0x5 => {
                 self.ensure_hw_flags();
                 self.buf.emit(a64::adcs32(rd, rd, rs));
-                self.buf.emit(a64::mrs_nzcv(23));
-                self.flags_live = true;
+                self.mark_hw_flags_dirty();
             }
             0x6 => {
                 self.ensure_hw_flags();
                 self.buf.emit(a64::sbcs32(rd, rd, rs));
-                self.buf.emit(a64::mrs_nzcv(23));
-                self.flags_live = true;
+                self.mark_hw_flags_dirty();
             }
             0x8 => {
+                self.flush_hw_flags();
                 self.buf.emit(a64::ands32_reg(ZR, rd, rs, Shift::Lsl, 0));
                 self.update_logical_flags(None);
             }
             0x9 => {
                 self.buf.emit(a64::subs32_reg(rd, ZR, rs, Shift::Lsl, 0));
-                self.buf.emit(a64::mrs_nzcv(23));
-                self.flags_live = true;
+                self.mark_hw_flags_dirty();
             }
             0xA => {
                 self.buf.emit(a64::subs32_reg(ZR, rd, rs, Shift::Lsl, 0));
-                self.buf.emit(a64::mrs_nzcv(23));
-                self.flags_live = true;
+                self.mark_hw_flags_dirty();
             }
             0xB => {
                 self.buf.emit(a64::adds32_reg(ZR, rd, rs, Shift::Lsl, 0));
-                self.buf.emit(a64::mrs_nzcv(23));
-                self.flags_live = true;
+                self.mark_hw_flags_dirty();
             }
             0xC => {
+                self.flush_hw_flags();
                 self.buf.emit(a64::orr32_reg(rd, rd, rs, Shift::Lsl, 0));
                 self.buf.emit(a64::ands32_reg(ZR, rd, rd, Shift::Lsl, 0));
                 self.update_logical_flags(None);
             }
             0xD => {
+                self.flush_hw_flags();
                 self.buf.emit(a64::mul32(rd, rd, rs));
                 self.buf.emit(a64::ands32_reg(ZR, rd, rd, Shift::Lsl, 0));
                 self.update_logical_flags(None);
             }
             0xE => {
+                self.flush_hw_flags();
                 self.buf.emit(a64::bics32_reg(rd, rd, rs, Shift::Lsl, 0));
                 self.update_logical_flags(None);
             }
             _ => {
+                self.flush_hw_flags();
                 self.buf.emit(a64::mvn32(rd, rs));
                 self.buf.emit(a64::ands32_reg(ZR, rd, rd, Shift::Lsl, 0));
                 self.update_logical_flags(None);
@@ -3683,8 +3975,7 @@ impl FnEmitter<'_> {
             1 => {
                 let d_val = self.get_reg(rd, a + 4, 17);
                 self.buf.emit(a64::subs32_reg(ZR, d_val, src, Shift::Lsl, 0));
-                self.buf.emit(a64::mrs_nzcv(23));
-                self.flags_live = true;
+                self.mark_hw_flags_dirty();
                 true
             }
             2 if rd == 15 && rs == 14 => {
@@ -3705,6 +3996,7 @@ impl FnEmitter<'_> {
             }
             _ if (op & (1 << 7)) != 0 => {
                 // Thumb BLX Rm
+                self.clobber_hw_flags();
                 if src != 16 {
                     self.buf.emit(a64::mov32(16, src));
                 }
@@ -3861,5 +4153,111 @@ mod size_tests {
             image.origins.pieces.len(),
         );
         assert!(mib < 96.0, "expected <= 96 MiB, got {mib:.2} MiB");
+    }
+
+    fn compile_arm_snippet(arm_insns: &[u32]) -> CompiledFunc {
+        let base = 0x0010_0000u32;
+        let bytes: Vec<u8> = arm_insns.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let text = Segment { base, bytes };
+        let program = Program {
+            text,
+            seeds: Vec::new(),
+            slots: None,
+        };
+        let instructions: Vec<u32> = (0..arm_insns.len()).map(|i| base + (i as u32) * 4).collect();
+        let mut labels = BTreeSet::new();
+        labels.insert(base);
+        let func = Function {
+            source: discover::Source::Hint,
+            mode: Mode::Arm,
+            instructions,
+            labels,
+        };
+        let mut known = BTreeSet::new();
+        known.insert(key(base, Mode::Arm));
+        compile_one_function(&program, &known, base, &func, 0, CompileOptions::default())
+    }
+
+    #[test]
+    fn deferred_mrs_nzcv_eliminates_dead_flushes() {
+        // ADDS r0, r0, r1; ADCS r2, r2, r3; SUBS r4, r4, #1; CMP r4, #0; BX lr
+        let cf = compile_arm_snippet(&[
+            0xE090_0001, // ADDS r0, r0, r1
+            0xE0B2_2003, // ADCS r2, r2, r3
+            0xE254_4001, // SUBS r4, r4, #1
+            0xE354_0000, // CMP  r4, #0
+            0xE12F_FF1E, // BX   lr
+        ]);
+        let mrs_count = cf.buf.words.iter().filter(|&&w| w == a64::mrs_nzcv(23)).count();
+        let msr_count = cf.buf.words.iter().filter(|&&w| w == a64::msr_nzcv(23)).count();
+        assert_eq!(mrs_count, 1, "expected only 1 final mrs x23, nzcv at BX lr, got {mrs_count}");
+        assert_eq!(msr_count, 0, "expected 0 msr nzcv, x23 across ADDS->ADCS, got {msr_count}");
+    }
+
+    #[test]
+    fn giant_function_cold_mem_islands_respect_tbnz_range() {
+        // CMP r0, r1 followed by 2500 LDR r2, [r3] (>17,500 A64 words > ±8,192 tbnz range!) + BX lr.
+        let mut code = Vec::with_capacity(2502);
+        code.push(0xE150_0001); // CMP r0, r1
+        for _ in 0..2500 {
+            code.push(0xE593_2000); // LDR r2, [r3, #0]
+        }
+        code.push(0xE12F_FF1E); // BX lr
+        let cf = compile_arm_snippet(&code);
+        // Must have flushed cold stubs cleanly with mrs x23, nzcv in each cold stub + 1 at BX lr.
+        let mrs_count = cf.buf.words.iter().filter(|&&w| w == a64::mrs_nzcv(23)).count();
+        assert_eq!(mrs_count, 2501, "expected 2500 cold-stub mrs + 1 at BX lr, got {mrs_count}");
+    }
+
+    #[test]
+    fn giant_ldrb_run_before_ldr_respects_tbnz_range() {
+        // BUG A64-1 regression: >2,100 cbz-only byte accesses (`LDRB`/`STRB`, `tbnz_patch: None`)
+        // preceding a `tbnz`-bearing 32-bit `LDR`/`STR` must never push the `tbnz` stub past ±32 KiB.
+        // Case 1: 2,800 x LDRB r2, [r3, #0] + 1 x LDR r2, [r3, #0] + BX lr
+        let mut code1 = Vec::with_capacity(2802);
+        for _ in 0..2800 {
+            code1.push(0xE5D3_2000); // LDRB r2, [r3, #0]
+        }
+        code1.push(0xE593_2000); // LDR r2, [r3, #0]
+        code1.push(0xE12F_FF1E); // BX lr
+        let cf1 = compile_arm_snippet(&code1);
+        assert!(!cf1.buf.words.is_empty());
+
+        // Case 2: CMP r0, r1 + 2,100 x LDRB r2, [r3, #0] + 1 x LDR r2, [r3, #0] + BX lr
+        let mut code2 = Vec::with_capacity(2103);
+        code2.push(0xE150_0001); // CMP r0, r1
+        for _ in 0..2100 {
+            code2.push(0xE5D3_2000); // LDRB r2, [r3, #0]
+        }
+        code2.push(0xE593_2000); // LDR r2, [r3, #0]
+        code2.push(0xE12F_FF1E); // BX lr
+        let cf2 = compile_arm_snippet(&code2);
+        let mrs_count = cf2.buf.words.iter().filter(|&&w| w == a64::mrs_nzcv(23)).count();
+        assert_eq!(mrs_count, 2102, "expected 2101 cold-stub mrs + 1 at BX lr, got {mrs_count}");
+    }
+
+    #[test]
+    fn words_span_coalesces_ldp_stp_safely() {
+        let cf = compile_arm_snippet(&[
+            0xE92D_40F0, // STMFD sp!, {r4-r7, lr}
+            0xED2D_8B08, // VPUSH {d8-d11} (s16..s23)
+            0xECBD_8B08, // VPOP  {d8-d11}
+            0xE8BD_80F0, // LDMFD sp!, {r4-r7, pc}
+        ]);
+        assert!(cf.buf.words.contains(&a64::stp32_off(4, 5, 17, 0)));
+        assert!(cf.buf.words.contains(&a64::stp32_off(6, 7, 17, 8)));
+        assert!(cf.buf.words.contains(&a64::stp_s_off(16, 17, 17, 0)));
+        assert!(cf.buf.words.contains(&a64::ldp_s_off(16, 17, 17, 0)));
+        assert!(cf.buf.words.contains(&a64::ldp32_off(4, 5, 17, 0)));
+        assert!(cf.buf.words.contains(&a64::ldp32_off(6, 7, 17, 8)));
+        // Ensure zero ldp instructions with duplicate target registers (ARMv8 UNPREDICTABLE).
+        for &w in &cf.buf.words {
+            let is_ldp_off = (w & 0x3BC0_0000) == 0x2940_0000;
+            if is_ldp_off {
+                let rt1 = w & 31;
+                let rt2 = (w >> 10) & 31;
+                assert_ne!(rt1, rt2, "found illegal ldp with duplicate target reg w{rt1}/s{rt1}");
+            }
+        }
     }
 }

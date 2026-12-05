@@ -23,6 +23,7 @@ pub const PICK_IMAGE: i32 = 4;
 pub const PICK_BACKGROUND: i32 = 5;
 pub const PICK_SAVE_FILES: i32 = 6;
 pub const PICK_MOD_FOLDER: i32 = 7;
+pub const PICK_VOICE_PACK: i32 = 8;
 
 const TRIGGER_AXIS_THRESHOLD: f32 = 0.40;
 const AXIS_WAKE_THRESHOLD: f32 = 0.15;
@@ -468,6 +469,7 @@ mod imp {
     unsafe impl Sync for JvmHandle {}
 
     static JVM: OnceLock<JvmHandle> = OnceLock::new();
+    static SECONDARY_FRAME_BUF: Mutex<Option<(GlobalRef, usize)>> = Mutex::new(None);
 
     unsafe extern "C" {
         fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
@@ -509,6 +511,9 @@ mod imp {
         let Some(handle) = JVM.get() else {
             return false;
         };
+        let Ok(mut env) = handle.vm.attach_current_thread() else {
+            return false;
+        };
         let activity = match handle.activity.lock() {
             Ok(guard) => match guard.as_ref() {
                 Some(r) => r.clone(),
@@ -516,10 +521,10 @@ mod imp {
             },
             Err(_) => return false,
         };
-        let Ok(mut env) = handle.vm.attach_current_thread() else {
-            return false;
-        };
-        f(&mut env, activity.as_obj()).is_ok()
+        let res = env.with_local_frame(16, |env| f(env, activity.as_obj()));
+        // Drop the GlobalRef while this thread is still attached to the JVM.
+        drop(activity);
+        res.is_ok()
     }
 
     fn jstring_opt(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Option<String> {
@@ -617,6 +622,11 @@ mod imp {
 
     pub fn set_secondary_display_mode(mode: i32) {
         let _ = with_activity(|env, act| {
+            if mode == 0 {
+                if let Ok(mut cached) = SECONDARY_FRAME_BUF.lock() {
+                    *cached = None;
+                }
+            }
             env.call_method(act, "setSecondaryDisplayMode", "(I)V", &[JValue::Int(mode as jint)])?;
             Ok(())
         });
@@ -627,18 +637,38 @@ mod imp {
             return;
         }
         let _ = with_activity(|env, act| {
-            let jbytes = env.byte_array_from_slice(rgba)?;
-            let obj = jni::objects::JObject::from(jbytes);
-            env.call_method(
+            let global_arr = {
+                let mut cached = SECONDARY_FRAME_BUF.lock().unwrap_or_else(|e| e.into_inner());
+                let reused = cached
+                    .as_ref()
+                    .and_then(|(ref_arr, len)| (*len == rgba.len()).then(|| ref_arr.clone()));
+                if let Some(arr) = reused {
+                    arr
+                } else {
+                    let local = env.new_byte_array(rgba.len() as jni::sys::jsize)?;
+                    let global = env.new_global_ref(local)?;
+                    *cached = Some((global.clone(), rgba.len()));
+                    global
+                }
+            };
+            let jarr: &jni::objects::JByteArray<'_> = global_arr.as_obj().into();
+            // SAFETY: `jbyte` (`i8`) and `u8` share identical layout and alignment (`1`).
+            let signed = unsafe {
+                std::slice::from_raw_parts(rgba.as_ptr().cast::<jni::sys::jbyte>(), rgba.len())
+            };
+            env.set_byte_array_region(jarr, 0, signed)?;
+            let call_res = env.call_method(
                 act,
                 "pushSecondaryScreenFrame",
                 "([BII)V",
                 &[
-                    JValue::Object(&obj),
+                    JValue::Object(global_arr.as_obj()),
                     JValue::Int(width as jint),
                     JValue::Int(height as jint),
                 ],
-            )?;
+            );
+            drop(global_arr);
+            call_res?;
             Ok(())
         });
     }

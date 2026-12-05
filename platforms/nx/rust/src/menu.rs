@@ -945,16 +945,17 @@ impl Menu {
                 painter.text(x + 18.0 * k, y + (h - atlas.px * size * 1.2) / 2.0, &text, size, color(235, 238, 245, a(255)));
             }
             if show_version {
+                let title_ver = format!("{VERSION_LABEL} - {}", kiu_common::VERSION_TAGLINE);
                 let size = 0.78;
-                let tw = atlas.width(VERSION_LABEL) * size;
+                let tw = atlas.width(&title_ver) * size;
                 let th = atlas.px * size;
                 let pad_x = 18.0 * k;
                 let pad_y = 14.0 * k;
                 let x = (width as f32 - tw - pad_x).max(0.0);
                 let y = (height as f32 - th - pad_y).max(0.0);
                 let sh = (1.5 * k).max(1.0);
-                painter.text(x + sh, y + sh, VERSION_LABEL, size, color(0, 0, 0, 175));
-                painter.text(x, y, VERSION_LABEL, size, color(245, 248, 255, 220));
+                painter.text(x + sh, y + sh, &title_ver, size, color(0, 0, 0, 175));
+                painter.text(x, y, &title_ver, size, color(245, 248, 255, 220));
                 if let Some(badge) = update_badge {
                     let bw = atlas.width(badge) * size;
                     let bx = (width as f32 - bw - pad_x).max(0.0);

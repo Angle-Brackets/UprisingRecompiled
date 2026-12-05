@@ -1066,6 +1066,25 @@ impl Link {
         }));
         (first_link, second_link)
     }
+
+    /// A virtual local-wireless link with no network room behind it, allowing solo UDS
+    /// host sessions (such as Kid Icarus: Uprising `Together -> Nearby` bot matches).
+    pub fn local_only() -> Link {
+        struct LocalOnlyBackend;
+        impl RoomBackend for LocalOnlyBackend {
+            fn room_name(&self) -> String { "local".to_owned() }
+            fn mac(&self) -> Mac { [0x02, 0x5A, 0x4B, 0x00, 0x00, 0x01] }
+            fn open(&self) -> bool { true }
+            fn members(&self) -> Vec<Member> { Vec::new() }
+            fn member_macs(&self) -> Option<Vec<Mac>> { Some(Vec::new()) }
+            fn playing(&self, _game: &str) {}
+            fn send(&self, _to: Mac, _body: Vec<u8>) {}
+            fn receive(&self) -> Vec<(Mac, Vec<u8>)> { Vec::new() }
+            fn clear_inbox(&self) {}
+            fn ping_ms(&self) -> Option<u32> { Some(0) }
+        }
+        Link::from_backend(Arc::new(LocalOnlyBackend))
+    }
 }
 
 #[cfg(test)]
@@ -1386,5 +1405,13 @@ mod tests {
         let b_msgs = b.0.lock().unwrap();
         assert!(b_msgs.iter().any(|m| matches!(m, FromRoom::Packet { from, body } if *from == mac_a && body == b"hi")));
         assert!(b_msgs.iter().any(|m| matches!(m, FromRoom::Pong(42))));
+    }
+
+    #[test]
+    fn local_only_link_reports_open_and_drops_outgoing_packets() {
+        let link = Link::local_only();
+        assert!(link.open());
+        link.send(BROADCAST, b"beacon".to_vec());
+        assert!(link.receive().is_empty());
     }
 }

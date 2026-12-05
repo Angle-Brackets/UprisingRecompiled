@@ -21,16 +21,17 @@ on:
         type: boolean
         default: true
       publish_prerelease:
-        description: "Upload built beta assets to the rolling 'beta-builds' GitHub Pre-release (never marked Latest; invisible to RecompLauncher)"
+        description: "Publish Linux ARM64 to 'beta-builds' Pre-release and post Android APK link to Discussion #37 (never uploads APK to Releases)"
         type: boolean
         default: true
       release_notes:
-        description: "Optional tester notes appended to the beta-builds pre-release description"
+        description: "Optional tester notes appended to the beta-builds pre-release & Discussion #37 post"
         type: string
         default: ""
 
 permissions:
   contents: write
+  discussions: write
 
 jobs:
   android-beta:
@@ -74,8 +75,8 @@ jobs:
             "ndk;${ANDROID_NDK_VERSION}"
           echo "ANDROID_NDK_HOME=$SDK/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
 
-      - name: Install Rust 1.95 (Android targets)
-        uses: dtolnay/rust-toolchain@1.95.0
+      - name: Install Rust stable (Android targets)
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ env.ANDROID_ABI == 'all' && 'aarch64-linux-android,x86_64-linux-android' || 'aarch64-linux-android' }}
 
@@ -107,6 +108,11 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          # Ensure active rust-toolchain.toml toolchain has required Android target(s) installed.
+          rustup target add aarch64-linux-android
+          if [[ "${ANDROID_ABI}" == "all" ]]; then
+            rustup target add x86_64-linux-android
+          fi
           ./scripts/android/build-android.sh release "${ANDROID_ABI}"
           APK_NAME="uprising-recompiled-android-${ANDROID_ABI}.apk"
           mkdir -p beta-out
@@ -123,7 +129,7 @@ jobs:
         with:
           name: beta-android
           path: beta-out/*.apk
-          retention-days: 30
+          retention-days: 90
 
   linux-arm64-beta:
     name: Linux ARM64 Beta (aarch64)
@@ -142,15 +148,15 @@ jobs:
       - name: Install Linux ARM64 system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libasound2-dev libudev-dev libclang-dev
+          sudo apt-get install -y cmake pkg-config libasound2-dev libudev-dev libusb-1.0-0-dev libclang-dev binutils-multiarch
 
-      - name: Install Rust 1.95 (aarch64)
-        uses: dtolnay/rust-toolchain@1.95.0
+      - name: Install Rust stable (aarch64)
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: linux-arm64
+          key: linux-arm64-libusb
 
       - name: Run native ARM64 Linux AOT & frontend tests
         run: |
@@ -166,6 +172,7 @@ jobs:
             -v "$HOME/.cargo/registry:/usr/local/cargo/registry" \
             -v "$HOME/.cargo/git:/usr/local/cargo/git" \
             -w /work \
+            -e CARGO_TARGET_DIR=/work/target-bullseye \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
             rust:1.95-bullseye \
@@ -176,9 +183,17 @@ jobs:
                 "deb http://archive.debian.org/debian bullseye-updates main" \
                 > /etc/apt/sources.list
               apt-get -o Acquire::Check-Valid-Until=false update
-              apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libclang-dev binutils
+              apt-get install -y --no-install-recommends cmake pkg-config libasound2-dev libudev-dev libusb-1.0-0-dev libclang-dev binutils
               ./scripts/pc/build-pc.sh
-              chown -R "$HOST_UID:$HOST_GID" target build/pc /usr/local/cargo/registry /usr/local/cargo/git || true
+              SDL_CFG="$(find /work/target-bullseye/release/build -name SDL_build_config.h 2>/dev/null | head -n 1 || true)"
+              if [[ -z "$SDL_CFG" ]] || ! grep -q "#define HAVE_LIBUSB 1" "$SDL_CFG"; then
+                echo "ERROR: SDL3 ARM64 built without HAVE_LIBUSB (found: ${SDL_CFG:-none})!" >&2
+                [[ -n "$SDL_CFG" ]] && grep -E "LIBUSB" "$SDL_CFG" >&2 || true
+                exit 1
+              fi
+              echo "Verified SDL3 ARM64 libusb config ($SDL_CFG):"
+              grep -E "LIBUSB" "$SDL_CFG" || true
+              chown -R "$HOST_UID:$HOST_GID" target-bullseye build/pc /usr/local/cargo/registry /usr/local/cargo/git || true
             '
           MAX_GLIBC="$(objdump -T build/pc/uprising-recompiled | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
           echo "Max required GLIBC symbol: ${MAX_GLIBC:-none}"
@@ -197,7 +212,7 @@ jobs:
           retention-days: 30
 
   publish-beta-prerelease:
-    name: Publish to 'beta-builds' Pre-release
+    name: Publish Beta Builds (Discussion #37 & Linux ARM64)
     needs: [android-beta, linux-arm64-beta]
     if: >-
       always() &&
@@ -214,7 +229,72 @@ jobs:
           path: beta-assets
           merge-multiple: true
 
-      - name: Create or update rolling 'beta-builds' Pre-release
+      - name: Post Android Beta APK download link to Discussion #37
+        if: ${{ needs.android-beta.result == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXTRA_NOTES: ${{ github.event_name == 'workflow_dispatch' && inputs.release_notes || '' }}
+          TRIGGER_RELEASE: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
+          DISCUSSION_NUMBER: "37"
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          APKS=(beta-assets/*.apk)
+          if [[ "${#APKS[@]}" -eq 0 ]]; then
+            echo "No Android APK found; skipping Discussion #37 comment."
+            exit 0
+          fi
+
+          VER="$(tr -d ' \r\n' < VERSION)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          APK_BASENAME="$(basename "${APKS[0]}")"
+          APK_SIZE="$(du -h "${APKS[0]}" | awk '{print $1}')"
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          REPO="${GITHUB_REPOSITORY##*/}"
+          NIGHTLY_URL="https://nightly.link/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/beta-android.zip"
+          RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          DISC_ID="$(gh api graphql \
+            -f query='query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { discussion(number: $number) { id } } }' \
+            -f owner="$OWNER" \
+            -f repo="$REPO" \
+            -F number="$DISCUSSION_NUMBER" \
+            --jq '.data.repository.discussion.id')"
+
+          if [[ -z "$DISC_ID" || "$DISC_ID" == "null" ]]; then
+            echo "WARNING: Could not look up Discussion #${DISCUSSION_NUMBER}; skipping comment."
+            exit 0
+          fi
+
+          COMMENT_FILE="$RUNNER_TEMP/android-discussion-comment.md"
+          cat > "$COMMENT_FILE" <<EOF
+          ### Android Beta APK — \`v${VER}-beta\` (Build #${GITHUB_RUN_NUMBER}, \`${SHORT_SHA}\`$([ -n "$TRIGGER_RELEASE" ] && printf ', synced with `%s`' "$TRIGGER_RELEASE"))
+
+          - **Direct Download (no GitHub login required):** [**\`beta-android.zip\`** (\`${APK_BASENAME}\`, ${APK_SIZE})](${NIGHTLY_URL}) — unzip and install the \`.apk\`
+          - **GitHub Actions Fallback (signed-in users, retained 90 days):** [Workflow Run #${GITHUB_RUN_NUMBER}](${RUN_URL})
+          EOF
+          if [[ -n "${EXTRA_NOTES}" ]]; then
+            printf '\n**Tester Notes:**\n%s\n' "${EXTRA_NOTES}" >> "$COMMENT_FILE"
+          fi
+          cat >> "$COMMENT_FILE" <<'EOF'
+
+          > Kept off GitHub Releases intentionally while Android is in beta so desktop launchers (RecompLauncher) don't advertise Android as a stable platform yet. Please reply below with your device/SoC, Android version, Vulkan/Turnip driver, and `zakuro.log` (via **Share / Export Log** in Settings → System).
+          EOF
+
+          gh api graphql \
+            -f query='mutation($discussionId: ID!, $body: String!) { addDiscussionComment(input: { discussionId: $discussionId, body: $body }) { comment { url } } }' \
+            -f discussionId="$DISC_ID" \
+            -F body="@${COMMENT_FILE}" \
+            --jq '.data.addDiscussionComment.comment.url'
+
+          {
+            echo "### Android Beta APK Posted to Discussion #${DISCUSSION_NUMBER}"
+            echo "- **Direct download:** ${NIGHTLY_URL}"
+            echo "- **APK:** \`${APK_BASENAME}\` (${APK_SIZE}, NOT uploaded to GitHub Releases)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update rolling 'beta-builds' Pre-release (Linux ARM64 only — no Android APK)
+        if: ${{ needs.linux-arm64-beta.result == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
           EXTRA_NOTES: ${{ github.event_name == 'workflow_dispatch' && inputs.release_notes || '' }}
@@ -222,20 +302,23 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          FILES=(beta-assets/*)
+          # Intentionally upload ONLY non-APK assets (Linux ARM64) so RecompLauncher never
+          # detects an Android .apk on GitHub Releases while Android remains in beta.
+          FILES=(beta-assets/*.tar.gz)
           if [[ "${#FILES[@]}" -eq 0 ]]; then
-            echo "No beta artifacts produced; skipping pre-release update."
+            echo "No Linux ARM64 beta artifacts produced; skipping pre-release update."
             exit 0
           fi
 
           VER="$(tr -d ' \r\n' < VERSION)"
           SHORT_SHA="$(git rev-parse --short HEAD)"
           TAG="beta-builds"
-          TITLE="Beta Test Builds — Android & Linux ARM64 (v${VER}-beta · ${SHORT_SHA})"
+          TITLE="Beta Test Builds — Linux ARM64 (v${VER}-beta · ${SHORT_SHA})"
           NOTES_FILE="$RUNNER_TEMP/beta-builds-notes.md"
 
           cat > "$NOTES_FILE" <<EOF
-          > **Pre-release tester builds for Android & Linux ARM64** — kept off stable releases so RecompLauncher and desktop stable users never install them by mistake.
+          > **Pre-release tester builds for Linux ARM64** — kept off stable releases so desktop stable users never install them by mistake.
+          > **Looking for the Android Beta APK?** Android beta builds are posted directly in [Android Beta Testing & Feedback Discussion (#37)](https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37) (kept off GitHub Releases while in beta).
 
           - **Base version:** \`v${VER}\` (build #${GITHUB_RUN_NUMBER}, commit \`${SHORT_SHA}\`$([ -n "$TRIGGER_RELEASE" ] && printf ', synced with `%s`' "$TRIGGER_RELEASE"))
           - **Included assets:**
@@ -249,8 +332,8 @@ jobs:
           cat >> "$NOTES_FILE" <<'EOF'
 
           ### Reporting Issues & Feedback
-          Post feedback, device compatibility notes, and bug reports in the [Android Beta Testing & Feedback Discussion (#37)](https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37).
-          Please include your device/SoC, OS version, Vulkan driver (or Turnip `.zip` if using one on Android), and `zakuro.log` (use **Share Log** in the pause menu on Android, or **Copy Report** on Linux ARM64).
+          Post feedback, device compatibility notes, and bug reports in [Discussion #37](https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37).
+          Please include your device/SoC, OS version, Vulkan driver, and `zakuro.log` (use **Copy Diagnostic Report** in Settings → System).
           EOF
 
           # Always keep --prerelease and --latest=false so RecompLauncher and stable desktop updaters ignore this release.
@@ -273,9 +356,8 @@ jobs:
           gh release upload "$TAG" "${FILES[@]}" --clobber
 
           {
-            echo "### Beta Builds Published (\`${TAG}\`)"
+            echo "### Linux ARM64 Beta Published (\`${TAG}\`)"
             echo "- **Base version:** \`v${VER}\` (\`${SHORT_SHA}\`)"
-            echo "- **Pre-release flags:** \`prerelease=true\`, \`latest=false\` (invisible to RecompLauncher)"
             for f in "${FILES[@]}"; do
               echo "- Uploaded \`$(basename "$f")\`"
             done

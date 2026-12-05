@@ -2,8 +2,9 @@
 //! (USA `0004000000030100`, `.text` hash `0xD6E028C6175A2B07` and
 //! Europe `0004000000030200`, `.text` hash `0xE637090B0A67D52D`).
 //!
-//! Tracks all 6 KIU control, camera, widescreen, sprint/dodge, and reposition-dash
-//! patches directly in git (parametrized at compile time over [`KiuRegion`]):
+//! Tracks all 8 KIU control, camera, widescreen, sprint/dodge, reposition-dash,
+//! 3D reticle scaling, and Air Battle manual barrel roll patches directly in git
+//! (parametrized at compile time over [`KiuRegion`]):
 //! 1. `fn_on_foot_mode` & `fn_flying_mode` — On-foot vs air-battle mode reporting (`MAILBOX + 12`).
 //! 2. `fn_air_reticle_keep` & `fn_air_reticle_delta` — Air-battle right-stick / gyro reticle delta,
 //!    rail-center recenter, and reticle/camera-pan widescreen aspect sync (`cam_mgr + 0x2BC`).
@@ -19,6 +20,12 @@
 //! 6. `fn_reposition_dash` — Keeps Pit's ground reticle-active flag (`[fighter_state + 0x94] & 0x10`)
 //!    set while on-foot mouse/controller aiming (`MLK1` et al.) is active without physical
 //!    bottom-screen touch, restoring KIU's native close-range blue reposition dash (`StAround`).
+//! 7. `fn_reticle_visual_transform` — Scales KIU's 3D perspective-projected reticle model
+//!    (`ReticleVisual::UpdateTransform`) cleanly across Land, Air, Vehicle, Melee, and Sniper modes.
+//! 8. `fn_air_barrel_roll` — Optional manual Air Battle barrel roll (`MAILBOX + 16`, `SPRINT_FLAG_AIR_*`):
+//!    suppresses KIU's native 120-degree stick-reversal detector in `StGlide`/`StAirShootWait`
+//!    (`0x004E3774` USA / `0x004E3844` EUR) and triggers a crisp native barrel roll in the
+//!    currently held movement direction when the Sprint / Dodge binding is pressed.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -32,9 +39,13 @@ use crate::hints::{
     KIU_USA_TEXT_HASH,
 };
 use crate::{
-    SPRINT_FLAG_ACTIVE, SPRINT_FLAG_CONSUMED, SPRINT_FLAG_SUPPRESS_FLICK, SPRINT_FLAG_TRIGGER_DASH,
+    SPRINT_FLAG_ACTIVE, SPRINT_FLAG_AIR_ROLL_CONSUMED, SPRINT_FLAG_AIR_SUPPRESS_ROLL,
+    SPRINT_FLAG_AIR_TRIGGER_ROLL, SPRINT_FLAG_CONSUMED, SPRINT_FLAG_SUPPRESS_FLICK,
+    SPRINT_FLAG_TRIGGER_DASH,
 };
 
+/// Classic 4:3 CRT aspect ratio (`320 / 240`).
+pub const CLASSIC_4X3_ASPECT: f32 = 4.0 / 3.0;
 /// Native 16:10 widescreen aspect ratio (Steam Deck / 16:10 laptops).
 pub const WIDE_16X10_ASPECT: f32 = 16.0 / 10.0;
 /// Original 3DS top-screen aspect ratio (`400 / 240 = 5:3`).
@@ -44,8 +55,90 @@ pub const WIDE_16X9_ASPECT: f32 = 16.0 / 9.0;
 /// Native 21:9 ultrawide aspect ratio.
 pub const WIDE_21X9_ASPECT: f32 = 21.0 / 9.0;
 
+/// Minimum and maximum on-foot camera boom distance multipliers (`1.0` = vanilla KIU).
+pub const LAND_CAMERA_DISTANCE_MIN: f32 = 0.75;
+pub const LAND_CAMERA_DISTANCE_MAX: f32 = 1.75;
+/// Minimum and maximum additive on-foot vertical FOV offset in degrees (`0.0` = vanilla KIU).
+pub const LAND_FOV_OFFSET_MIN_DEG: f32 = -10.0;
+pub const LAND_FOV_OFFSET_MAX_DEG: f32 = 30.0;
+/// Minimum and maximum battle 3D targeting reticle scale multipliers (`1.0` = vanilla KIU).
+pub const RETICLE_SCALE_MIN: f32 = 0.50;
+pub const RETICLE_SCALE_MAX: f32 = 1.50;
+
+const LAND_VFOV_MIN_RAD: f32 = 25.0 * std::f32::consts::PI / 180.0;
+const LAND_VFOV_MAX_RAD: f32 = 85.0 * std::f32::consts::PI / 180.0;
+const LAND_DIST_MIN_UNITS: f32 = 2.0;
+const LAND_DIST_MAX_UNITS: f32 = 120.0;
+
 static TARGET_ASPECT_BITS: AtomicU32 = AtomicU32::new(CONSOLE_ASPECT.to_bits());
 static EXPAND_LAND_PITCH: AtomicBool = AtomicBool::new(true);
+static REPOSITION_DASH_LOCK_ON_ONLY: AtomicBool = AtomicBool::new(false);
+static LAND_CAMERA_DISTANCE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static LAND_FOV_OFFSET_DEG_BITS: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
+static RETICLE_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+/// Sets the live battle 3D targeting reticle scale multiplier (`0.50..=1.50`, `1.0` default).
+pub fn set_reticle_scale(scale: f32) {
+    let clamped = if scale.is_finite() {
+        scale.clamp(RETICLE_SCALE_MIN, RETICLE_SCALE_MAX)
+    } else {
+        1.0
+    };
+    RETICLE_SCALE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Returns the active battle 3D targeting reticle scale multiplier (`0.50..=1.50`).
+#[inline]
+pub fn reticle_scale() -> f32 {
+    let val = f32::from_bits(RETICLE_SCALE_BITS.load(Ordering::Relaxed));
+    if val.is_finite() {
+        val.clamp(RETICLE_SCALE_MIN, RETICLE_SCALE_MAX)
+    } else {
+        1.0
+    }
+}
+
+/// Sets the live target on-foot camera distance multiplier (`0.75..=1.75`, `1.0` default).
+pub fn set_land_camera_distance(scale: f32) {
+    let clamped = if scale.is_finite() {
+        scale.clamp(LAND_CAMERA_DISTANCE_MIN, LAND_CAMERA_DISTANCE_MAX)
+    } else {
+        1.0
+    };
+    LAND_CAMERA_DISTANCE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Returns the active target on-foot camera distance multiplier (`0.75..=1.75`).
+#[inline]
+pub fn land_camera_distance() -> f32 {
+    let val = f32::from_bits(LAND_CAMERA_DISTANCE_BITS.load(Ordering::Relaxed));
+    if val.is_finite() {
+        val.clamp(LAND_CAMERA_DISTANCE_MIN, LAND_CAMERA_DISTANCE_MAX)
+    } else {
+        1.0
+    }
+}
+
+/// Sets the live additive on-foot vertical FOV offset in degrees (`-10.0..=30.0`, `0.0` default).
+pub fn set_land_fov_offset(degrees: f32) {
+    let clamped = if degrees.is_finite() {
+        degrees.clamp(LAND_FOV_OFFSET_MIN_DEG, LAND_FOV_OFFSET_MAX_DEG)
+    } else {
+        0.0
+    };
+    LAND_FOV_OFFSET_DEG_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Returns the active additive on-foot vertical FOV offset in degrees (`-10.0..=30.0`).
+#[inline]
+pub fn land_fov_offset() -> f32 {
+    let val = f32::from_bits(LAND_FOV_OFFSET_DEG_BITS.load(Ordering::Relaxed));
+    if val.is_finite() {
+        val.clamp(LAND_FOV_OFFSET_MIN_DEG, LAND_FOV_OFFSET_MAX_DEG)
+    } else {
+        0.0
+    }
+}
 
 /// Enables or disables the +10 deg vertical look pitch expansion on foot (`f_007462A4`).
 pub fn set_expand_land_pitch(enabled: bool) {
@@ -58,12 +151,25 @@ pub fn expand_land_pitch() -> bool {
     EXPAND_LAND_PITCH.load(Ordering::Relaxed)
 }
 
+/// Controls whether Pit's close-range blue reposition dash (`StAround`) only
+/// triggers while actively locked onto a target via Lock-On (`R` / `L3`),
+/// preventing accidental reposition dashes when sweeping the reticle past enemies (#50).
+pub fn set_reposition_dash_lock_on_only(enabled: bool) {
+    REPOSITION_DASH_LOCK_ON_ONLY.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether blue reposition dash is restricted to active Lock-On (#50).
+#[inline]
+pub fn reposition_dash_lock_on_only() -> bool {
+    REPOSITION_DASH_LOCK_ON_ONLY.load(Ordering::Relaxed)
+}
+
 /// Sets the live target 3D camera aspect ratio for KIU top-screen cameras
-/// (`16/10` for Steam Deck, `5/3` for Console, `16/9` for Widescreen, `21/9` for Ultrawide).
-/// Takes effect on the very next rendered frame without restarting.
+/// (`4/3` for CRT, `16/10` for Steam Deck, `5/3` for Console, `16/9` for Widescreen,
+/// `21/9` for Ultrawide). Takes effect on the very next rendered frame without restarting.
 pub fn set_target_aspect(aspect: f32) {
-    let clamped = if aspect.is_finite() && aspect >= WIDE_16X10_ASPECT - 1e-4 {
-        aspect.clamp(WIDE_16X10_ASPECT, 3.0)
+    let clamped = if aspect.is_finite() && aspect >= CLASSIC_4X3_ASPECT - 1e-4 {
+        aspect.clamp(CLASSIC_4X3_ASPECT, 3.0)
     } else {
         CONSOLE_ASPECT
     };
@@ -74,7 +180,7 @@ pub fn set_target_aspect(aspect: f32) {
 #[inline]
 pub fn target_aspect() -> f32 {
     let val = f32::from_bits(TARGET_ASPECT_BITS.load(Ordering::Relaxed));
-    if val.is_finite() && val >= WIDE_16X10_ASPECT - 1e-4 {
+    if val.is_finite() && val >= CLASSIC_4X3_ASPECT - 1e-4 {
         val
     } else {
         CONSOLE_ASPECT
@@ -94,6 +200,8 @@ struct KiuAddresses {
     fn_sprint_flick: u32,
     fn_sprint_exit: u32,
     fn_reposition_dash: u32,
+    fn_reticle_visual_transform: u32,
+    fn_air_barrel_roll: u32,
     enemy_list_guard: u32,
     enemy_list_head: u32,
     fighter_list_guard: u32,
@@ -104,7 +212,7 @@ struct KiuAddresses {
 }
 
 impl KiuAddresses {
-    const fn override_addrs(self) -> [u32; 11] {
+    const fn override_addrs(self) -> [u32; 13] {
         [
             self.fn_on_foot_mode,
             self.fn_flying_mode,
@@ -117,6 +225,8 @@ impl KiuAddresses {
             self.fn_sprint_flick,
             self.fn_sprint_exit,
             self.fn_reposition_dash,
+            self.fn_reticle_visual_transform,
+            self.fn_air_barrel_roll,
         ]
     }
 }
@@ -133,6 +243,8 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     fn_sprint_flick: 0x0060_F94C,
     fn_sprint_exit: 0x004B_BF34,
     fn_reposition_dash: 0x004E_CC78,
+    fn_reticle_visual_transform: 0x007C_4854,
+    fn_air_barrel_roll: 0x004E_3774,
     enemy_list_guard: 0x00D6_3710,
     enemy_list_head: 0x00F2_5A78,
     fighter_list_guard: 0x00D6_3708,
@@ -154,6 +266,8 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     fn_sprint_flick: 0x0060_FA98,
     fn_sprint_exit: 0x004B_BFCC,
     fn_reposition_dash: 0x004E_CD48,
+    fn_reticle_visual_transform: 0x007C_49EC,
+    fn_air_barrel_roll: 0x004E_3844,
     enemy_list_guard: 0x00D6_3710,
     enemy_list_head: 0x00F2_5A78,
     fighter_list_guard: 0x00D6_3708,
@@ -177,8 +291,8 @@ impl KiuRegion for Eur {
     const ADDRS: KiuAddresses = EUR_ADDRS;
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 11] = USA_ADDRS.override_addrs();
-pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 11] = EUR_ADDRS.override_addrs();
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 13] = USA_ADDRS.override_addrs();
+pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 13] = EUR_ADDRS.override_addrs();
 
 pub fn default_plugin_state() -> PluginState {
     let mut state = PluginState::default();
@@ -195,7 +309,7 @@ pub fn aot_compile_options(program_id: u64) -> CompileOptions {
     }
 }
 
-const USA_OVERRIDES: [(u32, OverrideFn); 11] = [
+const USA_OVERRIDES: [(u32, OverrideFn); 13] = [
     (USA_ADDRS.fn_on_foot_mode, override_006ea040::<Usa>),
     (USA_ADDRS.fn_flying_mode, override_00a3edcc::<Usa>),
     (USA_ADDRS.fn_air_reticle_keep, override_006d269c::<Usa>),
@@ -207,9 +321,11 @@ const USA_OVERRIDES: [(u32, OverrideFn); 11] = [
     (USA_ADDRS.fn_sprint_flick, override_0060f94c::<Usa>),
     (USA_ADDRS.fn_sprint_exit, override_004bbf34::<Usa>),
     (USA_ADDRS.fn_reposition_dash, override_004ecc78::<Usa>),
+    (USA_ADDRS.fn_reticle_visual_transform, override_007c4854::<Usa>),
+    (USA_ADDRS.fn_air_barrel_roll, override_004e3774::<Usa>),
 ];
 
-const EUR_OVERRIDES: [(u32, OverrideFn); 11] = [
+const EUR_OVERRIDES: [(u32, OverrideFn); 13] = [
     (EUR_ADDRS.fn_on_foot_mode, override_006ea040::<Eur>),
     (EUR_ADDRS.fn_flying_mode, override_00a3edcc::<Eur>),
     (EUR_ADDRS.fn_air_reticle_keep, override_006d269c::<Eur>),
@@ -221,6 +337,8 @@ const EUR_OVERRIDES: [(u32, OverrideFn); 11] = [
     (EUR_ADDRS.fn_sprint_flick, override_0060f94c::<Eur>),
     (EUR_ADDRS.fn_sprint_exit, override_004bbf34::<Eur>),
     (EUR_ADDRS.fn_reposition_dash, override_004ecc78::<Eur>),
+    (EUR_ADDRS.fn_reticle_visual_transform, override_007c4854::<Eur>),
+    (EUR_ADDRS.fn_air_barrel_roll, override_004e3774::<Eur>),
 ];
 
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
@@ -273,10 +391,10 @@ const ZTARGET_MIN_DIST_VEHICLE: f32 = 1.8;
 /// Tier-1 forward on-screen cone half-angle: 65 deg (`cos(65 deg)`).
 const ZTARGET_FOV_RAD: f32 = 65.0 * PI_F / 180.0;
 const ZTARGET_MIN_FWD_DOT: f32 = 0.422_618_27;
-const ZTARGET_TAP_TICKS: i16 = 14;
-const ZTARGET_SLEW_GAIN: f32 = 0.65;
-const ZTARGET_MIN_STEP: f32 = 0.09;
-const ZTARGET_MAX_STEP: f32 = 1.00;
+const ZTARGET_TAP_TICKS: i16 = 18;
+const ZTARGET_SLEW_GAIN: f32 = 0.42;
+const ZTARGET_MIN_STEP: f32 = 0.03;
+const ZTARGET_MAX_STEP: f32 = 0.55;
 /// Angular threshold (~18 deg) under which held Z-target switches from initial
 /// snap slew to 1:1 tight Zelda lock tracking so circle-strafing never lags.
 const ZTARGET_TIGHT_LOCK_RAD: f32 = 0.32;
@@ -332,9 +450,21 @@ impl Default for ZTargetState {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CameraSmoothState {
+    dist_scale: f32,
+    fov_offset_deg: f32,
+    initialized: u8,
+    _pad: [u8; 7],
+}
+
 const _: () = assert!(
-    std::mem::size_of::<ZTargetState>() <= std::mem::size_of::<PluginState>()
+    std::mem::size_of::<ZTargetState>() <= 16
+        && std::mem::size_of::<CameraSmoothState>() <= 16
+        && std::mem::size_of::<PluginState>() >= 32
         && std::mem::align_of::<ZTargetState>() <= std::mem::align_of::<PluginState>()
+        && std::mem::align_of::<CameraSmoothState>() <= std::mem::align_of::<PluginState>()
 );
 
 #[inline(always)]
@@ -344,6 +474,61 @@ unsafe fn zstate(state: &mut PluginState) -> &mut ZTargetState {
         *s = ZTargetState::default();
     }
     s
+}
+
+#[inline(always)]
+unsafe fn cam_smooth_state(state: &mut PluginState) -> &mut CameraSmoothState {
+    unsafe { &mut *(state.0.as_mut_ptr().add(2) as *mut CameraSmoothState) }
+}
+
+/// Exponentially smooths on-foot camera zoom/FOV changes at 30 Hz (matching KIU's native damper).
+#[inline]
+pub fn step_land_camera_smooth(cur: f32, target: f32, initialized: bool, snap_eps: f32) -> f32 {
+    if !initialized || !cur.is_finite() || (target - cur).abs() <= snap_eps {
+        target
+    } else {
+        cur + (target - cur) * 0.25
+    }
+}
+
+/// Computes the overridden land-battle `(new_dist, new_vfov_rad)` given native values and sniper `scope_t`.
+///
+/// Attenuates both adjustments by `1.0 - scope_t` when `scope_t` is in `0.0..=1.0` so Staff
+/// sniper zoom-in stays true to vanilla KIU while normal / dash / vehicle cameras scale smoothly.
+#[inline]
+pub fn compute_effective_land_camera(
+    orig_dist: f32,
+    orig_vfov_rad: f32,
+    dist_scale: f32,
+    fov_offset_deg: f32,
+    scope_t: f32,
+) -> (Option<f32>, Option<f32>) {
+    let attenuation = if scope_t.is_finite() && (0.0..=1.0).contains(&scope_t) {
+        1.0 - scope_t
+    } else {
+        1.0
+    };
+    let eff_dist_scale = 1.0 + (dist_scale - 1.0) * attenuation;
+    let new_dist = if (eff_dist_scale - 1.0).abs() > 1e-4
+        && orig_dist.is_finite()
+        && (0.5..=200.0).contains(&orig_dist)
+    {
+        Some((orig_dist * eff_dist_scale).clamp(LAND_DIST_MIN_UNITS, LAND_DIST_MAX_UNITS))
+    } else {
+        None
+    };
+
+    let eff_fov_deg = fov_offset_deg * attenuation;
+    let new_vfov = if eff_fov_deg.abs() > 1e-3
+        && orig_vfov_rad.is_finite()
+        && (0.15..=1.90).contains(&orig_vfov_rad)
+    {
+        Some((orig_vfov_rad + eff_fov_deg.to_radians()).clamp(LAND_VFOV_MIN_RAD, LAND_VFOV_MAX_RAD))
+    } else {
+        None
+    };
+
+    (new_dist, new_vfov)
 }
 
 macro_rules! def_override {
@@ -473,7 +658,7 @@ def_override!(fn override_006d2abc<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
             let ctx = &mut (*aot_ctx).ctx;
             let cur_aspect = read_f32(ctx, cam_mgr + 0x2BC);
             let want_aspect = target_aspect();
-            if is_top_screen_aspect(cur_aspect) && (cur_aspect - want_aspect).abs() > 1e-4 {
+            if is_top_screen_camera_aspect(cam_mgr, cur_aspect) && (cur_aspect - want_aspect).abs() > 1e-4 {
                 mem_write32(ctx, cam_mgr + 0x2BC, want_aspect.to_bits());
             }
         }
@@ -704,7 +889,12 @@ unsafe fn read_crosshair_pitch_offset(ctx: &mut Context, cam: u32) -> f32 {
         return 0.0;
     }
     let disabled = unsafe { mem_read8(ctx, cam_mgr + 0xC08) == 1 && mem_read8(ctx, cam_mgr + 0xC04) == 1 };
-    let vfov_raw = unsafe { read_f32(ctx, cam_mgr + 0x358) };
+    let cam_vfov = unsafe { read_f32(ctx, cam + 0x40) };
+    let vfov_raw = if cam_vfov.is_finite() && (0.15..=1.90).contains(&cam_vfov) {
+        cam_vfov
+    } else {
+        unsafe { read_f32(ctx, cam_mgr + 0x358) }
+    };
     let offset_raw = unsafe { read_f32(ctx, cam_mgr + 0x44C) };
     crosshair_pitch_offset_from_fields(vfov_raw, offset_raw, disabled)
 }
@@ -1154,6 +1344,39 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
         let in_vehicle = cam_ok && mem_read8(&mut ec.ctx, cam - 0xFF) != 0xFF;
         mem_write32(&mut ec.ctx, MAILBOX + 12, if in_vehicle { 3 } else { 1 });
 
+        let mut dist_modified = false;
+        if cam_ok {
+            let (smooth_dist, smooth_fov) = {
+                let target_dist = land_camera_distance();
+                let target_fov = land_fov_offset();
+                let cs = cam_smooth_state(&mut ec.plugin_state);
+                let init = cs.initialized != 0;
+                cs.dist_scale = step_land_camera_smooth(cs.dist_scale, target_dist, init, 0.002);
+                cs.fov_offset_deg =
+                    step_land_camera_smooth(cs.fov_offset_deg, target_fov, init, 0.05);
+                cs.initialized = 1;
+                (cs.dist_scale, cs.fov_offset_deg)
+            };
+            let orig_dist = read_f32(&mut ec.ctx, cam + 0x30);
+            let orig_vfov = read_f32(&mut ec.ctx, cam + 0x40);
+            let cam_mgr = cam - 0x278;
+            let scope_t = read_f32(&mut ec.ctx, cam_mgr + 0x358 + 0x18);
+            let (new_dist, new_vfov) = compute_effective_land_camera(
+                orig_dist,
+                orig_vfov,
+                smooth_dist,
+                smooth_fov,
+                scope_t,
+            );
+            if let Some(vfov) = new_vfov {
+                mem_write32(&mut ec.ctx, cam + 0x40, vfov.to_bits());
+            }
+            if let Some(dist) = new_dist {
+                mem_write32(&mut ec.ctx, cam + 0x30, dist.to_bits());
+                dist_modified = true;
+            }
+        }
+
         let mut direct_angles: Option<(f32, f32)> = None;
         let mark = mem_read32(&mut ec.ctx, MAILBOX);
         let mut free_dx = f32::from_bits(mem_read32(&mut ec.ctx, FREE_CAM_DX));
@@ -1593,14 +1816,34 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
             mem_write32(ctx, limits + 0x14, orig_up_bits);
         }
         if completed {
+            let ec = &mut *aot_ctx;
             if let Some((new_yaw, new_pitch)) = direct_angles {
-                let ec = &mut *aot_ctx;
                 if valid_heap_ptr(ctrl) {
                     mem_write32(&mut ec.ctx, ctrl + 0x24, 0);
                     mem_write32(&mut ec.ctx, ctrl + 0x38, 0);
                 }
                 suppress_native_recenter(&mut ec.ctx, cam);
                 apply_cam_angles(&mut ec.ctx, cam, new_yaw, new_pitch);
+            } else if cam_ok && dist_modified {
+                let dist = read_f32(&mut ec.ctx, cam + 0x30);
+                let fx = read_f32(&mut ec.ctx, cam + 0x0C);
+                let fy = read_f32(&mut ec.ctx, cam + 0x10);
+                let fz = read_f32(&mut ec.ctx, cam + 0x14);
+                let px = read_f32(&mut ec.ctx, cam + 0x24);
+                let py = read_f32(&mut ec.ctx, cam + 0x28);
+                let pz = read_f32(&mut ec.ctx, cam + 0x2C);
+                if dist.is_finite()
+                    && fx.is_finite()
+                    && fy.is_finite()
+                    && fz.is_finite()
+                    && px.is_finite()
+                    && py.is_finite()
+                    && pz.is_finite()
+                {
+                    mem_write32(&mut ec.ctx, cam + 0x00, (px - fx * dist).to_bits());
+                    mem_write32(&mut ec.ctx, cam + 0x04, (py - fy * dist).to_bits());
+                    mem_write32(&mut ec.ctx, cam + 0x08, (pz - fz * dist).to_bits());
+                }
             }
         }
     }
@@ -1622,27 +1865,76 @@ fn valid_guest_ptr(p: u32) -> bool {
     (p & 3) == 0 && ((0x00D3_0000..0x0200_0000).contains(&p) || (0x0800_0000..0x1800_0000).contains(&p))
 }
 
-/// Returns true iff `aspect` belongs to a top-screen 3D camera (`5:3` original,
-/// `16:9` widescreen, `21:9` ultrawide, or the currently active target aspect),
-/// strictly excluding bottom-screen (`4:3 = 1.333`) and offscreen shadow/env-map
-/// (`1:1 = 1.0`) cameras.
+/// Small lock-free ring of `nw::gfx::Camera` guest pointers already identified as
+/// top-screen 3D cameras (`aspect >= 1.55`), allowing live `4:3 <-> 5:3 <-> 16:9`
+/// switches without ever modifying bottom-screen `4:3` 3D cameras or `1:1` shadow cameras.
+static TOP_SCREEN_CAMS: [AtomicU32; 8] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+static TOP_SCREEN_CAM_CURSOR: AtomicU32 = AtomicU32::new(0);
+
 #[inline]
+fn note_top_screen_camera(nw_cam: u32) {
+    if nw_cam == 0 {
+        return;
+    }
+    for slot in &TOP_SCREEN_CAMS {
+        if slot.load(Ordering::Relaxed) == nw_cam {
+            return;
+        }
+    }
+    let idx = (TOP_SCREEN_CAM_CURSOR.fetch_add(1, Ordering::Relaxed) as usize) % TOP_SCREEN_CAMS.len();
+    TOP_SCREEN_CAMS[idx].store(nw_cam, Ordering::Relaxed);
+}
+
+#[inline]
+fn is_known_top_screen_camera(nw_cam: u32) -> bool {
+    nw_cam != 0 && TOP_SCREEN_CAMS.iter().any(|slot| slot.load(Ordering::Relaxed) == nw_cam)
+}
+
+#[inline]
+#[cfg(test)]
 fn is_top_screen_aspect(aspect: f32) -> bool {
-    if !aspect.is_finite() || aspect < 1.55 {
+    is_top_screen_camera_aspect(0, aspect)
+}
+
+/// Returns true iff `(nw_cam, aspect)` belongs to a top-screen 3D camera (`5:3`,
+/// `16:10`, `16:9`, `21:9`, the active target aspect, or `4:3` on a camera already
+/// identified as top-screen), strictly excluding bottom-screen (`4:3`) and
+/// offscreen shadow/env-map (`1:1`) cameras.
+#[inline]
+fn is_top_screen_camera_aspect(nw_cam: u32, aspect: f32) -> bool {
+    if !aspect.is_finite() {
         return false;
     }
-    let want = target_aspect();
-    (aspect - CONSOLE_ASPECT).abs() < 0.02
-        || (aspect - WIDE_16X10_ASPECT).abs() < 0.02
-        || (aspect - WIDE_16X9_ASPECT).abs() < 0.02
-        || (aspect - WIDE_21X9_ASPECT).abs() < 0.02
-        || (aspect - want).abs() < 0.02
+    if aspect >= 1.55 {
+        let want = target_aspect();
+        let matched = (aspect - CONSOLE_ASPECT).abs() < 0.02
+            || (aspect - WIDE_16X10_ASPECT).abs() < 0.02
+            || (aspect - WIDE_16X9_ASPECT).abs() < 0.02
+            || (aspect - WIDE_21X9_ASPECT).abs() < 0.02
+            || (want >= 1.55 && (aspect - want).abs() < 0.02);
+        if matched {
+            note_top_screen_camera(nw_cam);
+        }
+        return matched;
+    }
+    // Allow 4:3 only for cameras previously seen with a native top-screen aspect
+    // so bottom-screen 4:3 3D cameras and 1:1 shadow maps are never altered.
+    (aspect - CLASSIC_4X3_ASPECT).abs() < 0.02 && is_known_top_screen_camera(nw_cam)
 }
 
 /// Updates `nw_cam`'s attached `PerspectiveProjection.aspect` (`[proj + 0x14]`)
 /// to `target_aspect()` and invalidates its cached projection matrix, frustum
 /// planes, and aspect cache (`[nw_cam + 0x08] &= !0x7C`) whenever the active
-/// aspect setting changes (including live mid-battle switches and 5:3 savestates).
+/// aspect or `fovy` changes (including live mid-battle switches and 5:3 savestates).
 #[inline]
 unsafe fn sync_camera_aspect(ctx: &mut Context, addrs: &KiuAddresses, nw_cam: u32) {
     if !valid_guest_ptr(nw_cam) {
@@ -1656,14 +1948,30 @@ unsafe fn sync_camera_aspect(ctx: &mut Context, addrs: &KiuAddresses, nw_cam: u3
         return;
     }
     let cur = unsafe { read_f32(ctx, proj + 0x14) };
-    if !is_top_screen_aspect(cur) {
+    if !is_top_screen_camera_aspect(nw_cam, cur) {
         return;
     }
     let want = target_aspect();
+    let mut dirty = false;
     if (cur - want).abs() > 1e-4 {
         unsafe {
             mem_write32(ctx, proj + 0x14, want.to_bits());
-            let flags = mem_read32(ctx, nw_cam + 0x08);
+        }
+        dirty = true;
+    }
+    let flags = unsafe { mem_read32(ctx, nw_cam + 0x08) };
+    if !dirty && (flags & 0x20) != 0 {
+        let cached_fovy = unsafe { read_f32(ctx, nw_cam + 0x11C) };
+        let proj_fovy = unsafe { read_f32(ctx, proj + 0x10) };
+        if cached_fovy.is_finite()
+            && proj_fovy.is_finite()
+            && (cached_fovy - proj_fovy).abs() > 1e-4
+        {
+            dirty = true;
+        }
+    }
+    if dirty {
+        unsafe {
             mem_write32(ctx, nw_cam + 0x08, flags & !NW_CAM_PROJ_CACHE_MASK);
         }
     }
@@ -1855,12 +2163,39 @@ pub fn should_force_reticle_active_flag(
     reticle_disabled: bool,
     reticle_input_suppressed: bool,
 ) -> bool {
+    should_force_reticle_active_flag_for_lock_on(
+        mask,
+        enable,
+        mailbox_mark,
+        is_pit,
+        reticle_disabled,
+        reticle_input_suppressed,
+        false,
+        false,
+    )
+}
+
+/// Same as [`should_force_reticle_active_flag`], additionally gating the blue
+/// reposition dash flag behind an active Z-target lock when `lock_on_only` is enabled (#50).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn should_force_reticle_active_flag_for_lock_on(
+    mask: u32,
+    enable: u32,
+    mailbox_mark: u32,
+    is_pit: bool,
+    reticle_disabled: bool,
+    reticle_input_suppressed: bool,
+    lock_on_only: bool,
+    z_locked: bool,
+) -> bool {
     mask == FIGHTER_FLAG_RETICLE_ACTIVE
         && enable == 0
         && is_pit
         && is_land_aim_mailbox(mailbox_mark)
         && !reticle_disabled
         && !reticle_input_suppressed
+        && (!lock_on_only || z_locked)
 }
 
 // `f_004ECC78(entity, mask, enable)` — sets or clears bits in `[fighter_state + 0x94]`.
@@ -1869,12 +2204,14 @@ pub fn should_force_reticle_active_flag(
 // `f_004E928C` tests `[fighter_state + 0x94] & 0x10` for `StAround` (blue reposition dash).
 // Under mouse/controller land look (`MLK1` et al.), the physical 3DS touchscreen is up
 // (`stylus_down == 0`), so KIU cleared bit 4 right before every dash check. Keeping bit 4
-// enabled for Pit whenever land aim is active and KIU has not disabled/suppressed the
+// enabled for Pit whenever land aim is active (or only while locked onto a target when
+// `reposition_dash_lock_on_only` is enabled) and KIU has not disabled/suppressed the
 // reticle restores native `StAround` across KB+M, controller, Classic, and Dedicated Sprint
 // without synthesizing fake bottom-screen touches or affecting AI fighters / cutscenes.
 def_override!(fn override_004ecc78<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
-        let ctx = &mut (*aot_ctx).ctx;
+        let ec = &mut *aot_ctx;
+        let ctx = &mut ec.ctx;
         let entity = ctx.r[0];
         let mask = ctx.r[1];
         let enable = ctx.r[2];
@@ -1899,19 +2236,232 @@ def_override!(fn override_004ecc78<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                         (false, false)
                     }
                 };
-                if should_force_reticle_active_flag(
+                let lock_on_only = reposition_dash_lock_on_only();
+                let z = zstate(&mut ec.plugin_state);
+                let z_locked = z.locked_entity != 0
+                    && (mark == MOUSE_LOOK_HOLD || mark == MOUSE_LOOK_RECENTER || z.active != 0);
+                if should_force_reticle_active_flag_for_lock_on(
                     mask,
                     enable,
                     mark,
                     true,
                     reticle_disabled,
                     reticle_input_suppressed,
+                    lock_on_only,
+                    z_locked,
                 ) {
                     ctx.r[2] = 1;
                 }
             }
         }
         let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_reposition_dash);
+    }
+});
+
+/// Scales a positive finite 3D reticle world scale by `mul`, returning `None`
+/// if either input or the scaled output is non-positive or non-finite.
+#[inline]
+fn scale_reticle_world_scale(cur: f32, mul: f32) -> Option<f32> {
+    if !(cur.is_finite() && cur > 0.0 && mul.is_finite() && mul > 0.0) {
+        return None;
+    }
+    let scaled = cur * mul;
+    if scaled.is_finite() && scaled > 0.0 {
+        Some(scaled)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. 3D Targeting Reticle Scale Override (`ReticleVisual::UpdateTransform`)
+// ---------------------------------------------------------------------------
+// Every frame in Land, Air, Vehicle, Melee, Ranged, and Sniper modes, KIU calls
+// `ReticleVisual::UpdateTransform(reticle_vis, visible)` (`0x007C_4854` USA /
+// `0x007C_49EC` EUR) to compute perspective billboard world scale (`+0x5C`) and
+// upload TRS `{scale, quat, pos}` to both reticle model slots (`+0x60`, `+0x70`)
+// via `SetModelTRS`. Scaling both `[reticle_vis + 0x5C]` and each active
+// `SceneNode.local_scale` (`[[[handle + 4] + 0x30] + 0x60]`) right after the
+// native function returns scales the true stereoscopic 3D reticle cleanly.
+def_override!(fn override_007c4854<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let (reticle_vis, visible) = {
+            let ctx = &(*aot_ctx).ctx;
+            (ctx.r[0], ctx.r[1])
+        };
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_reticle_visual_transform);
+        if completed && visible != 0 && valid_heap_ptr(reticle_vis) {
+            let scale_mul = reticle_scale();
+            if (scale_mul - 1.0).abs() > 1e-4 {
+                let ec = &mut *aot_ctx;
+                let cur_vis = read_f32(&mut ec.ctx, reticle_vis.wrapping_add(0x5C));
+                if let Some(scaled) = scale_reticle_world_scale(cur_vis, scale_mul) {
+                    mem_write32(&mut ec.ctx, reticle_vis.wrapping_add(0x5C), scaled.to_bits());
+                }
+                for slot in 0..2u32 {
+                    let handle = reticle_vis.wrapping_add(0x60 + slot * 0x10);
+                    let wrap = mem_read32(&mut ec.ctx, handle.wrapping_add(4));
+                    if !valid_heap_ptr(wrap) {
+                        continue;
+                    }
+                    let node = mem_read32(&mut ec.ctx, wrap.wrapping_add(0x30));
+                    if !valid_heap_ptr(node) {
+                        continue;
+                    }
+                    let cur = read_f32(&mut ec.ctx, node.wrapping_add(0x60));
+                    if let Some(scaled) = scale_reticle_world_scale(cur, scale_mul) {
+                        mem_write32(&mut ec.ctx, node.wrapping_add(0x60), scaled.to_bits());
+                    }
+                }
+            }
+        }
+    }
+});
+
+/// Native KIU Air Battle barrel roll trigger values written to `[roll_state + 0x18]`:
+/// `0` = none, `1` = Roll Left (`anmRollingL_` / `anmShotRollingL_`), `2` = Roll Right
+/// (`anmRollingR_` / `anmShotRollingR_`).
+const KIU_AIR_ROLL_NONE: u8 = 0;
+const KIU_AIR_ROLL_LEFT: u8 = 1;
+const KIU_AIR_ROLL_RIGHT: u8 = 2;
+
+/// Pure decision helper for [`override_004e3774`] (Air Battle manual barrel roll).
+///
+/// When `SPRINT_FLAG_AIR_SUPPRESS_ROLL` is set in `ctrl`:
+/// - Always suppresses KIU's native 120-degree stick-reversal barrel roll (`0`).
+/// - When `SPRINT_FLAG_AIR_TRIGGER_ROLL` is set (and not yet `SPRINT_FLAG_AIR_ROLL_CONSUMED`),
+///   native roll cooldown (`[glide + 0x80]`) is `<= 0.0`, the player is holding a movement
+///   direction (`stick_x^2 + stick_y^2 >= SPRINT_MIN_STICK_SQ`), and Pit's glide velocity
+///   vector `[glide + 0x48..0x50]` is non-zero (preventing `1.0 / sqrt(0)` NaN inside
+///   `StGlide`/`StAirShootWait` normalization), returns `(1 | 2, ctrl | SPRINT_FLAG_AIR_ROLL_CONSUMED)`
+///   matching KIU's native animation direction (`stick_x > 0.0 => Right (2)`, else `Left (1)`).
+#[inline]
+fn air_barrel_roll_override_decision(
+    ctrl: u32,
+    stick_x: f32,
+    stick_y: f32,
+    cooldown: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+) -> (u8, u32) {
+    if (ctrl & SPRINT_FLAG_AIR_SUPPRESS_ROLL) == 0 {
+        return (KIU_AIR_ROLL_NONE, ctrl);
+    }
+    if (ctrl & SPRINT_FLAG_AIR_TRIGGER_ROLL) == 0 || (ctrl & SPRINT_FLAG_AIR_ROLL_CONSUMED) != 0 {
+        return (KIU_AIR_ROLL_NONE, ctrl);
+    }
+    if !cooldown.is_finite() || cooldown > 0.0 {
+        return (KIU_AIR_ROLL_NONE, ctrl);
+    }
+    if !stick_x.is_finite()
+        || !stick_y.is_finite()
+        || stick_x * stick_x + stick_y * stick_y < SPRINT_MIN_STICK_SQ
+    {
+        return (KIU_AIR_ROLL_NONE, ctrl);
+    }
+    if !vx.is_finite()
+        || !vy.is_finite()
+        || !vz.is_finite()
+        || vx * vx + vy * vy + vz * vz <= 1e-6
+    {
+        return (KIU_AIR_ROLL_NONE, ctrl);
+    }
+    let cmd = if stick_x > 0.0 { KIU_AIR_ROLL_RIGHT } else { KIU_AIR_ROLL_LEFT };
+    (cmd, ctrl | SPRINT_FLAG_AIR_ROLL_CONSUMED)
+}
+
+// KIU Air Battle glide input & barrel roll handler (`0x004E3774` USA / `0x004E3844` EUR),
+// entered from `StGlide` (`0x004E376C` fallthrough) and `StAirShootWait` / all other
+// air flight states (`0x004C4BC4..0x004C4BF0` thunks).
+//
+// Native KIU checks for a >120-degree stick direction reversal within `rollingInputTime_`
+// (12 frames) and writes `1` (Roll Left) or `2` (Roll Right) to `[roll_state + 0x18]`,
+// which `StGlide` (`0x004E36AC`) and `StAirShootWait` (`0x004E1AF4` / `0x004E1CAC`)
+// immediately consume to transition Pit into `StPerform` (`anmRollingL_/R_` or
+// `anmShotRollingL_/R_`) along his normalized glide velocity `[glide + 0x48..0x50]`.
+def_override!(fn override_004e3774<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let ec = &mut *aot_ctx;
+        let ctrl_before = mem_read32(&mut ec.ctx, SPRINT_CTRL);
+        if (ctrl_before & SPRINT_FLAG_AIR_SUPPRESS_ROLL) == 0 {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_air_barrel_roll);
+            return;
+        }
+
+        let glide_ptr = ec.ctx.r[0];
+        let roll_state_ptr = ec.ctx.r[1];
+        let input_ctx_ptr = ec.ctx.r[2];
+        let time_ctx_ptr = ec.ctx.r[3];
+
+        let state_valid = valid_guest_ptr(roll_state_ptr);
+        let (old_timer, old_dir) = if state_valid {
+            (
+                mem_read32(&mut ec.ctx, roll_state_ptr.wrapping_add(0x04)),
+                mem_read32(&mut ec.ctx, roll_state_ptr.wrapping_add(0x14)),
+            )
+        } else {
+            (0, 0)
+        };
+
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_air_barrel_roll);
+        if !completed || !state_valid {
+            return;
+        }
+
+        let ec = &mut *aot_ctx;
+        let ctrl = mem_read32(&mut ec.ctx, SPRINT_CTRL);
+        if (ctrl & SPRINT_FLAG_AIR_SUPPRESS_ROLL) == 0 {
+            return;
+        }
+
+        // Always suppress any native stick-reversal barrel roll trigger written by `orig_body`.
+        mem_write8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18), KIU_AIR_ROLL_NONE);
+
+        if !valid_guest_ptr(glide_ptr)
+            || !valid_guest_ptr(input_ctx_ptr)
+            || !valid_guest_ptr(time_ctx_ptr)
+        {
+            return;
+        }
+
+        let new_timer_bits = mem_read32(&mut ec.ctx, roll_state_ptr.wrapping_add(0x04));
+        let new_dir = mem_read32(&mut ec.ctx, roll_state_ptr.wrapping_add(0x14));
+        let dt = read_f32(&mut ec.ctx, time_ctx_ptr.wrapping_add(12));
+        // Only trigger when `0x004E3774` passed every native guard (not paused/cutscene,
+        // input enabled, Pit not dead/stunned, flight movement not locked) and reached the
+        // active glide velocity + roll-detector block (`0x004E3AE0..0x004E3C34`), which
+        // strictly updates either `timer` (`+0x04`) or `prev_dir` (`+0x14`) whenever `dt > 0`.
+        let reached_flight_input =
+            dt.is_finite() && dt > 0.0 && (new_timer_bits != old_timer || new_dir != old_dir);
+        if !reached_flight_input {
+            return;
+        }
+
+        // Keep `timer` bounded so `timer + dt` can never lose float32 precision after hours of flight.
+        if f32::from_bits(new_timer_bits) > 1000.0 {
+            mem_write32(&mut ec.ctx, roll_state_ptr.wrapping_add(0x04), 0.0_f32.to_bits());
+        }
+
+        let stick_ptr = mem_read32(&mut ec.ctx, input_ctx_ptr.wrapping_add(0x30));
+        if !valid_guest_ptr(stick_ptr) {
+            return;
+        }
+        let stick_x = read_f32(&mut ec.ctx, stick_ptr.wrapping_add(0x08));
+        let stick_y = read_f32(&mut ec.ctx, stick_ptr.wrapping_add(0x0C));
+        let cooldown = read_f32(&mut ec.ctx, glide_ptr.wrapping_add(0x80));
+        let vx = read_f32(&mut ec.ctx, glide_ptr.wrapping_add(0x48));
+        let vy = read_f32(&mut ec.ctx, glide_ptr.wrapping_add(0x4C));
+        let vz = read_f32(&mut ec.ctx, glide_ptr.wrapping_add(0x50));
+
+        let (roll_cmd, new_ctrl) =
+            air_barrel_roll_override_decision(ctrl, stick_x, stick_y, cooldown, vx, vy, vz);
+        if roll_cmd != KIU_AIR_ROLL_NONE {
+            mem_write8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18), roll_cmd);
+            if new_ctrl != ctrl {
+                mem_write32(&mut ec.ctx, SPRINT_CTRL, new_ctrl);
+            }
+        }
     }
 });
 
@@ -2171,5 +2721,290 @@ mod tests {
             false,
             true,
         ));
+    }
+
+    #[test]
+    fn land_camera_atomics_clamp_and_handle_non_finite() {
+        let prev_dist = land_camera_distance();
+        let prev_fov = land_fov_offset();
+
+        set_land_camera_distance(2.5);
+        assert!((land_camera_distance() - LAND_CAMERA_DISTANCE_MAX).abs() < 1e-6);
+        set_land_camera_distance(0.1);
+        assert!((land_camera_distance() - LAND_CAMERA_DISTANCE_MIN).abs() < 1e-6);
+        set_land_camera_distance(f32::NAN);
+        assert!((land_camera_distance() - 1.0).abs() < 1e-6);
+
+        set_land_fov_offset(60.0);
+        assert!((land_fov_offset() - LAND_FOV_OFFSET_MAX_DEG).abs() < 1e-6);
+        set_land_fov_offset(-30.0);
+        assert!((land_fov_offset() - LAND_FOV_OFFSET_MIN_DEG).abs() < 1e-6);
+        set_land_fov_offset(f32::INFINITY);
+        assert!((land_fov_offset() - 0.0).abs() < 1e-6);
+
+        set_land_camera_distance(prev_dist);
+        set_land_fov_offset(prev_fov);
+    }
+
+    #[test]
+    fn land_camera_smoothing_snaps_on_first_tick_and_converges() {
+        assert!((step_land_camera_smooth(0.0, 1.35, false, 0.002) - 1.35).abs() < 1e-6);
+        assert!((step_land_camera_smooth(f32::NAN, 1.35, true, 0.002) - 1.35).abs() < 1e-6);
+        let next = step_land_camera_smooth(1.0, 1.4, true, 0.002);
+        assert!((next - 1.1).abs() < 1e-6);
+        assert!((step_land_camera_smooth(1.399, 1.4, true, 0.002) - 1.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn effective_land_camera_scales_dist_fov_and_preserves_scope_zoom() {
+        let base_vfov = 45.0_f32.to_radians();
+        let base_dist = 10.0;
+
+        // Neutral defaults leave vanilla KIU untouched.
+        assert_eq!(compute_effective_land_camera(base_dist, base_vfov, 1.0, 0.0, 0.0), (None, None));
+
+        // Zoom out 150% + +15 deg FOV with no scope active.
+        let (d, f) = compute_effective_land_camera(base_dist, base_vfov, 1.5, 15.0, 0.0);
+        assert!((d.unwrap() - 15.0).abs() < 1e-5);
+        assert!((f.unwrap() - 60.0_f32.to_radians()).abs() < 1e-5);
+
+        // Staff scope halfway in (scope_t = 0.5) attenuates both offsets by half.
+        let (d_half, f_half) = compute_effective_land_camera(base_dist, base_vfov, 1.5, 15.0, 0.5);
+        assert!((d_half.unwrap() - 12.5).abs() < 1e-5);
+        assert!((f_half.unwrap() - 52.5_f32.to_radians()).abs() < 1e-5);
+
+        // Full sniper scope (scope_t = 1.0) disables both modifications cleanly.
+        assert_eq!(compute_effective_land_camera(base_dist, base_vfov, 1.5, 15.0, 1.0), (None, None));
+
+        // Output clamps cleanly to safe physical limits.
+        let (d_hi, f_hi) = compute_effective_land_camera(90.0, 75.0_f32.to_radians(), 1.75, 30.0, 0.0);
+        assert!((d_hi.unwrap() - LAND_DIST_MAX_UNITS).abs() < 1e-5);
+        assert!((f_hi.unwrap() - LAND_VFOV_MAX_RAD).abs() < 1e-5);
+        let (d_lo, f_lo) = compute_effective_land_camera(2.0, 28.0_f32.to_radians(), 0.75, -10.0, 0.0);
+        assert!((d_lo.unwrap() - LAND_DIST_MIN_UNITS).abs() < 1e-5);
+        assert!((f_lo.unwrap() - LAND_VFOV_MIN_RAD).abs() < 1e-5);
+    }
+
+    #[test]
+    fn plugin_state_keeps_ztarget_and_camera_smooth_disjoint() {
+        let mut ps = default_plugin_state();
+        unsafe {
+            let cs = cam_smooth_state(&mut ps);
+            cs.dist_scale = 1.45;
+            cs.fov_offset_deg = 12.0;
+            cs.initialized = 1;
+
+            *zstate(&mut ps) = ZTargetState {
+                locked_entity: 0xDEAD_BEEF,
+                active: 1,
+                locked_on: 1,
+                lost_ticks: 2,
+                locked_part: 3,
+                snap_ticks: 5,
+                switch_cd: 4,
+                _pad: 0,
+                fallback_yaw: 1.25,
+            };
+            *zstate(&mut ps) = ZTargetState::default();
+
+            let cs_after = cam_smooth_state(&mut ps);
+            assert!((cs_after.dist_scale - 1.45).abs() < 1e-6);
+            assert!((cs_after.fov_offset_deg - 12.0).abs() < 1e-6);
+            assert_eq!(cs_after.initialized, 1);
+        }
+    }
+
+    #[test]
+    fn reticle_transform_addrs_match_usa_and_eur() {
+        assert_eq!(USA_ADDRS.fn_reticle_visual_transform, 0x007C_4854);
+        assert_eq!(EUR_ADDRS.fn_reticle_visual_transform, 0x007C_49EC);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[11], 0x007C_4854);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[11], 0x007C_49EC);
+    }
+
+    #[test]
+    fn reticle_scale_atomics_clamp_and_handle_non_finite() {
+        let prev = reticle_scale();
+
+        set_reticle_scale(2.5);
+        assert!((reticle_scale() - RETICLE_SCALE_MAX).abs() < 1e-6);
+        set_reticle_scale(0.1);
+        assert!((reticle_scale() - RETICLE_SCALE_MIN).abs() < 1e-6);
+        set_reticle_scale(1.25);
+        assert!((reticle_scale() - 1.25).abs() < 1e-6);
+        set_reticle_scale(f32::NAN);
+        assert!((reticle_scale() - 1.0).abs() < 1e-6);
+        set_reticle_scale(f32::INFINITY);
+        assert!((reticle_scale() - 1.0).abs() < 1e-6);
+
+        set_reticle_scale(prev);
+    }
+
+    #[test]
+    fn scale_reticle_world_scale_scales_positive_and_rejects_invalid() {
+        assert!((scale_reticle_world_scale(4.0, 1.5).unwrap() - 6.0).abs() < 1e-6);
+        assert!((scale_reticle_world_scale(2.0, 0.5).unwrap() - 1.0).abs() < 1e-6);
+        assert_eq!(scale_reticle_world_scale(0.0, 1.5), None);
+        assert_eq!(scale_reticle_world_scale(-1.0, 1.5), None);
+        assert_eq!(scale_reticle_world_scale(4.0, 0.0), None);
+        assert_eq!(scale_reticle_world_scale(f32::NAN, 1.5), None);
+        assert_eq!(scale_reticle_world_scale(4.0, f32::INFINITY), None);
+        assert_eq!(scale_reticle_world_scale(f32::MAX, 2.0), None);
+    }
+
+    #[test]
+    fn air_barrel_roll_addrs_match_usa_and_eur() {
+        assert_eq!(USA_ADDRS.fn_air_barrel_roll, 0x004E_3774);
+        assert_eq!(EUR_ADDRS.fn_air_barrel_roll, 0x004E_3844);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[12], 0x004E_3774);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[12], 0x004E_3844);
+    }
+
+    #[test]
+    fn air_barrel_roll_decision_handles_direction_cooldown_velocity_and_consumption() {
+        let suppress = SPRINT_FLAG_AIR_SUPPRESS_ROLL;
+        let trig = suppress | SPRINT_FLAG_AIR_TRIGGER_ROLL;
+        let consumed = trig | SPRINT_FLAG_AIR_ROLL_CONSUMED;
+
+        // Without suppress flag, never overrides.
+        assert_eq!(air_barrel_roll_override_decision(0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0), (0, 0));
+
+        // Suppress only (no button press) suppresses native roll.
+        assert_eq!(
+            air_barrel_roll_override_decision(suppress, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+            (KIU_AIR_ROLL_NONE, suppress)
+        );
+
+        // Holding Right / Up-Right triggers Roll Right (2) and marks consumed.
+        assert_eq!(
+            air_barrel_roll_override_decision(trig, 1.0, 0.0, 0.0, 10.0, 0.0, 0.0),
+            (KIU_AIR_ROLL_RIGHT, consumed)
+        );
+        assert_eq!(
+            air_barrel_roll_override_decision(trig, 0.5, -0.5, 0.0, 5.0, 5.0, 0.0),
+            (KIU_AIR_ROLL_RIGHT, consumed)
+        );
+
+        // Holding Left / Down-Left / pure Up triggers Roll Left (1) and marks consumed.
+        assert_eq!(
+            air_barrel_roll_override_decision(trig, -1.0, 0.0, 0.0, -10.0, 0.0, 0.0),
+            (KIU_AIR_ROLL_LEFT, consumed)
+        );
+        assert_eq!(
+            air_barrel_roll_override_decision(trig, 0.0, -1.0, 0.0, 0.0, 10.0, 0.0),
+            (KIU_AIR_ROLL_LEFT, consumed)
+        );
+
+        // Already consumed does NOT re-trigger.
+        assert_eq!(
+            air_barrel_roll_override_decision(consumed, 1.0, 0.0, 0.0, 10.0, 0.0, 0.0),
+            (KIU_AIR_ROLL_NONE, consumed)
+        );
+
+        // Native cooldown > 0 blocks trigger without consuming (allows buffered press).
+        assert_eq!(
+            air_barrel_roll_override_decision(trig, 1.0, 0.0, 5.0, 10.0, 0.0, 0.0),
+            (KIU_AIR_ROLL_NONE, trig)
+        );
+
+        // Neutral stick or zero velocity blocks trigger without consuming (prevents 1/sqrt(0) NaN).
+        assert_eq!(
+            air_barrel_roll_override_decision(trig, 0.05, 0.05, 0.0, 1.0, 0.0, 0.0),
+            (KIU_AIR_ROLL_NONE, trig)
+        );
+        assert_eq!(
+            air_barrel_roll_override_decision(trig, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            (KIU_AIR_ROLL_NONE, trig)
+        );
+    }
+
+    #[test]
+    fn classic_4x3_aspect_tracks_top_cameras_without_affecting_bottom_4x3_cameras() {
+        let prev = target_aspect();
+        set_target_aspect(CLASSIC_4X3_ASPECT);
+        assert!((target_aspect() - CLASSIC_4X3_ASPECT).abs() < 1e-6);
+
+        let top_cam = 0x08AB_0100;
+        let bottom_cam = 0x08AB_0200;
+        let shadow_cam = 0x08AB_0300;
+
+        // Fresh bottom-screen 4:3 camera and 1:1 shadow camera are NEVER matched.
+        assert!(!is_top_screen_camera_aspect(bottom_cam, CLASSIC_4X3_ASPECT));
+        assert!(!is_top_screen_camera_aspect(shadow_cam, 1.0));
+
+        // Top-screen camera initially arrives at 5:3, gets registered, then keeps matching
+        // after switching to 4:3 and later back to 16:9.
+        assert!(is_top_screen_camera_aspect(top_cam, CONSOLE_ASPECT));
+        assert!(is_top_screen_camera_aspect(top_cam, CLASSIC_4X3_ASPECT));
+        set_target_aspect(WIDE_16X9_ASPECT);
+        assert!(is_top_screen_camera_aspect(top_cam, CLASSIC_4X3_ASPECT));
+        assert!(!is_top_screen_camera_aspect(bottom_cam, CLASSIC_4X3_ASPECT));
+
+        set_target_aspect(prev);
+    }
+
+    #[test]
+    fn reposition_dash_lock_on_only_gates_st_around_behind_active_z_lock() {
+        let prev = reposition_dash_lock_on_only();
+        set_reposition_dash_lock_on_only(false);
+        assert!(!reposition_dash_lock_on_only());
+        set_reposition_dash_lock_on_only(true);
+        assert!(reposition_dash_lock_on_only());
+
+        // Default (lock_on_only = false): enabled on land aim regardless of lock-on.
+        assert!(should_force_reticle_active_flag_for_lock_on(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_LOOK,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ));
+        // Lock-on only enabled: blocked without active Z-target lock, allowed when locked on.
+        assert!(!should_force_reticle_active_flag_for_lock_on(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_LOOK,
+            true,
+            false,
+            false,
+            true,
+            false,
+        ));
+        assert!(should_force_reticle_active_flag_for_lock_on(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_LOOK_HOLD,
+            true,
+            false,
+            false,
+            true,
+            true,
+        ));
+        // Even with lock-on active, disabled or suppressed reticle still blocks it.
+        assert!(!should_force_reticle_active_flag_for_lock_on(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_LOOK_HOLD,
+            true,
+            true,
+            false,
+            true,
+            true,
+        ));
+        assert!(!should_force_reticle_active_flag_for_lock_on(
+            FIGHTER_FLAG_RETICLE_ACTIVE,
+            0,
+            MOUSE_LOOK_HOLD,
+            true,
+            false,
+            true,
+            true,
+            true,
+        ));
+
+        set_reposition_dash_lock_on_only(prev);
     }
 }

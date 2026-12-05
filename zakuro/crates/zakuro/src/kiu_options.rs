@@ -11,9 +11,12 @@ use crate::menus::{
 };
 use crate::settings::{
     AndroidOrientation, ButtonLabels, CameraPanMode, CameraSource, Filter, FpsLimit, HudCombatMode, HudCorner,
-    HudPowerLabel, HudPreset, HudSettings, KeyBind, Keys, Language, MouseBind, PadButtons, Renderer, Screens,
-    SecondaryDisplayMode, Settings, SprintMode, Stereo3d, TopShape, TouchOverlayMode, WindowMode,
+    HudPowerLabel, HudPreset, HudSettings, InputAtom, KeyBind, Keys, Language, MouseBind, PadButtons, Renderer, Screens,
+    SecondaryDisplayMode, Settings, SprintMode, Stereo3d, TopShape, TouchOverlayMode, VoiceLanguage, WindowMode,
 };
+
+/// Embedded repository `CHANGELOG.md` rendered by the in-app parchment Changelog viewer.
+pub const RAW_CHANGELOG_MD: &str = include_str!("../../../../CHANGELOG.md");
 
 /// Parchment inner margin around the unified settings page.
 const MARGIN: i8 = 18;
@@ -38,6 +41,7 @@ impl Menus {
             if !self.parchment_settings_target() {
                 self.hud_editor_open = false;
                 self.rebinding = None;
+                self.rebind_capture.clear();
                 self.rebinding_pad = None;
             }
             return actions;
@@ -46,7 +50,7 @@ impl Menus {
         let before = settings.clone();
         let screen = ctx.content_rect();
         let outer_pad = 32.0_f32;
-        let width = (screen.width() - outer_pad).clamp(320.0, 684.0);
+        let width = (screen.width() - outer_pad).clamp(320.0, 756.0);
         let max_height = (screen.height() - outer_pad).clamp(240.0, 610.0);
         let slide = (screen.width() * 0.24).clamp(120.0, 300.0);
         let offset_x = slide * (1.0 - eased);
@@ -124,11 +128,12 @@ impl Menus {
                                         hud_preview,
                                         &mut open_hud_editor,
                                     ),
-                                    SettingsTab::AudioWindow => tab_audio_window(ui, settings, &mut actions),
+                                    SettingsTab::AudioWindow => tab_audio_window(ui, self, settings, &mut actions),
                                     SettingsTab::Controls => tab_controls(ui, self, settings),
                                     SettingsTab::Controller => tab_controller(ui, self, settings, pad_snapshot, &mut actions),
                                     SettingsTab::Mods => tab_mods(ui, self, settings, &mut actions),
                                     SettingsTab::System => tab_system(ui, self, settings, &mut actions),
+                                    SettingsTab::Community => tab_community(ui, &mut actions),
                                 }
                                 ui.add_space(6.0);
                             });
@@ -175,6 +180,7 @@ impl Menus {
             self.settings_open = false;
             self.hud_editor_open = false;
             self.rebinding = None;
+            self.rebind_capture.clear();
             self.rebinding_pad = None;
         }
         if *settings != before {
@@ -184,9 +190,18 @@ impl Menus {
     }
 
     fn draw_tab_bar(&mut self, ui: &mut Ui, vis: f32) {
-        let gap = 6.0_f32;
+        let gap = 5.0_f32;
         let has_update = self.has_pending_update();
-        let widths = [76.0_f32, 50.0, 118.0, 134.0, 86.0, 56.0, if has_update { 76.0 } else { 68.0 }];
+        let widths = [
+            72.0_f32,
+            46.0,
+            112.0,
+            128.0,
+            82.0,
+            52.0,
+            if has_update { 74.0 } else { 66.0 },
+            86.0,
+        ];
         let total_row_w: f32 = widths.iter().sum::<f32>() + gap * (widths.len() as f32 - 1.0);
         let avail = ui.available_width();
 
@@ -197,6 +212,11 @@ impl Menus {
                 let painter = ui.painter().with_clip_rect(ui.ctx().content_rect());
                 crate::menus::paint_warning_icon(&painter, badge_pos, 15.0, vis);
                 resp = resp.on_hover_text("Update available — open System to install.");
+            } else if tab == SettingsTab::Community {
+                let badge_pos = pos2(resp.rect.right() - 3.0, resp.rect.top() + 2.0);
+                let painter = ui.painter().with_clip_rect(ui.ctx().content_rect());
+                crate::menus::paint_discord_badge(&painter, badge_pos, 20.0, vis);
+                resp = resp.on_hover_text("Join the Discord server for release & beta announcements.");
             }
             resp.clicked() && !active
         };
@@ -216,6 +236,7 @@ impl Menus {
                         self.settings_tab = tab;
                         self.tab_anim = 0.0;
                         self.rebinding = None;
+                        self.rebind_capture.clear();
                         self.rebinding_pad = None;
                     }
                 }
@@ -231,6 +252,7 @@ impl Menus {
                         self.settings_tab = tab;
                         self.tab_anim = 0.0;
                         self.rebinding = None;
+                        self.rebind_capture.clear();
                         self.rebinding_pad = None;
                     }
                 }
@@ -375,15 +397,16 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
             });
             let interpolates = gpu && settings.renderer == Renderer::Vulkan && settings.fps_limit != FpsLimit::Fps30;
             row(ui, "Frame interpolation", "Interpolates 3D motion between Kid Icarus's 30 fps frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). Requires GPU + Vulkan.", |ui| {
-                ui.add_enabled(interpolates, egui::Checkbox::without_text(&mut settings.frame_interpolation))
+                ui.add_enabled(interpolates, egui::Checkbox::new(&mut settings.frame_interpolation, ""))
             });
             row(ui, "VSync", "Syncs frames to display refresh. Disable for lowest mouse-aim latency or uncapped FPS above your monitor's refresh rate.", |ui| {
                 ui.checkbox(&mut settings.vsync, "")
             });
             row(ui, "Texture packs", "Load custom HD texture packs (updates live). Manage packs & RomFS mods in Settings -> Mods.", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_enabled(gpu, egui::Checkbox::without_text(&mut settings.texture_packs));
-                    if parchment_button(ui, "Manage Mods ->", vec2(126.0, 24.0), false).clicked() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add_enabled(gpu, egui::Checkbox::new(&mut settings.texture_packs, ""));
+                    if parchment_button(ui, "Manage Mods →", vec2(132.0, 26.0), false).clicked() {
                         actions.push(Action::OpenModsTab);
                     }
                     if settings.texture_packs && menus.mods.active_texture_count > 0 {
@@ -431,15 +454,58 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                     })
                     .response
             });
+            row(
+                ui,
+                "Land FOV",
+                "Adjusts Field of View in Land Battles (-10° to +30° around KIU's ~45° walk / 60° sprint FOV). Staff sniper scope zoom, Air Battles, and cutscenes are unaffected.",
+                |ui| {
+                    ui.add(
+                        egui::Slider::new(
+                            &mut settings.land_fov_offset,
+                            kiu_common::LAND_FOV_OFFSET_MIN_DEG..=kiu_common::LAND_FOV_OFFSET_MAX_DEG,
+                        )
+                        .step_by(1.0)
+                        .custom_formatter(|v, _| {
+                            let rounded = v.round();
+                            let approx = 45.0 + rounded;
+                            if rounded.abs() < 0.5 {
+                                "Default (45°)".to_owned()
+                            } else if rounded >= f64::from(kiu_common::LAND_FOV_OFFSET_MAX_DEG) - 0.5 {
+                                format!("{approx:.0}° (Quake Pro)")
+                            } else if rounded > 0.0 {
+                                format!("+{rounded:.0}° ({approx:.0}°)")
+                            } else {
+                                format!("{rounded:.0}° ({approx:.0}°)")
+                            }
+                        }),
+                    )
+                },
+            );
+            row(
+                ui,
+                "Land camera zoom",
+                "Pulls the camera farther behind Pit or zooms closer during Land Battles (75%-175%). Preserves wall/ceiling collision and sniper zoom. Hold Ctrl + Scroll Wheel in battle to adjust live.",
+                |ui| {
+                    ui.add(
+                        egui::Slider::new(
+                            &mut settings.land_camera_distance,
+                            kiu_common::LAND_CAMERA_DISTANCE_MIN..=kiu_common::LAND_CAMERA_DISTANCE_MAX,
+                        )
+                        .step_by(0.05)
+                        .custom_formatter(|v, _| {
+                            let pct = (v * 100.0).round();
+                            if (pct - 100.0).abs() < 1.0 {
+                                "100% (Default)".to_owned()
+                            } else {
+                                format!("{pct:.0}%")
+                            }
+                        }),
+                    )
+                },
+            );
             row(ui, "HUD scale", "Scales health bar, score, powers, and pickup cards in battle (50%-150%).", |ui| {
                 ui.add(
                     egui::Slider::new(&mut settings.hud.hud_scale, HudSettings::HUD_SCALE_MIN..=HudSettings::HUD_SCALE_MAX)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                )
-            });
-            row(ui, "Reticle scale", "Scales targeting reticle size in battle (50%-150%).", |ui| {
-                ui.add(
-                    egui::Slider::new(&mut settings.reticle_scale, 0.5..=1.5)
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                 )
             });
@@ -4319,6 +4385,32 @@ fn tab_hud(
         settings.hud.sync_preset_for(mode);
     }
 
+    ui.add_space(10.0);
+    plate(ui, "RETICLE");
+    egui::Grid::new("kiu_hud_reticle")
+        .num_columns(2)
+        .min_col_width(col_w)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            row(ui, "Reticle size", "Scales the targeting reticle size in battle (50%–150%).", |ui| {
+                ui.add(
+                    egui::Slider::new(
+                        &mut settings.reticle_scale,
+                        kiu_common::RETICLE_SCALE_MIN..=kiu_common::RETICLE_SCALE_MAX,
+                    )
+                    .step_by(0.05)
+                    .custom_formatter(|v, _| {
+                        let pct = (v * 100.0).round();
+                        if (pct - 100.0).abs() < 1.0 {
+                            "100% (Default)".to_owned()
+                        } else {
+                            format!("{pct:.0}%")
+                        }
+                    }),
+                )
+            });
+        });
+
     ui.add_space(6.0);
     ui.label(
         RichText::new("Air Combat and Ground Combat HUDs switch automatically in-game. Drag any element's corners in the Designer to resize.")
@@ -4327,7 +4419,7 @@ fn tab_hud(
     );
 }
 
-fn tab_audio_window(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>) {
+fn tab_audio_window(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: &mut Vec<Action>) {
     let col_w = label_col_width(ui);
     let cw = combo_width(ui);
 
@@ -4344,6 +4436,178 @@ fn tab_audio_window(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Acti
                 )
             });
             row(ui, "Mute", "Silence all game audio.", |ui| ui.checkbox(&mut settings.mute, ""));
+
+            let has_pack = menus.voice_pack.installed.is_some();
+            let busy = menus.voice_pack.worker.is_busy();
+            if busy {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+            }
+            let voice_desc = if has_pack {
+                "Switch between English voices and your imported Japanese (Undub) voice pack. Applies on Reset or next launch."
+            } else {
+                "Import a decrypted Undub ROM, Japanese KIU ROM, or LayerFS .zip below to enable Japanese (Undub) voices."
+            };
+            row(ui, "Voice language", voice_desc, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let prev = settings.voice_language;
+                    let btn_w = 110.0_f32;
+                    let combo_w = if menus.voice_pack.restart_needed && !busy {
+                        (cw - btn_w - 8.0).max(140.0)
+                    } else {
+                        cw
+                    };
+                    ui.add_enabled_ui(has_pack && !busy, |ui| {
+                        let shown = if has_pack {
+                            settings.voice_language.name()
+                        } else {
+                            VoiceLanguage::English.name()
+                        };
+                        egui::ComboBox::from_id_salt("kiu_voice_lang")
+                            .width(combo_w)
+                            .selected_text(shown)
+                            .show_ui(ui, |ui| {
+                                for lang in VoiceLanguage::ALL {
+                                    ui.selectable_value(&mut settings.voice_language, lang, lang.name());
+                                }
+                            });
+                    });
+                    if settings.voice_language != prev {
+                        menus.voice_pack.restart_needed = true;
+                    }
+                    if menus.voice_pack.restart_needed && !busy {
+                        if parchment_button(ui, "Apply & Reset", vec2(btn_w, 26.0), true).clicked() {
+                            actions.push(Action::Reset);
+                        }
+                    }
+                })
+                .response
+            });
+
+            row(
+                ui,
+                "Japanese voice pack",
+                "Extracts only the Japanese voice files (~220–360 MB) so you can toggle English/Japanese anytime and optionally delete the extra 1.6 GB ROM.",
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.add_space(2.0);
+                        if busy {
+                            let prog = menus.voice_pack.worker.progress();
+                            ui.label(RichText::new(&prog.stage).small().italics().color(INK));
+                            if prog.total > 0 {
+                                let frac = (prog.done as f32 / prog.total as f32).clamp(0.0, 1.0);
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width(cw)
+                                        .show_percentage(),
+                                );
+                            }
+                        } else {
+                            if let Some(meta) = &menus.voice_pack.installed {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Installed · {} files ({}) · {}",
+                                        meta.file_count,
+                                        crate::voice_pack::format_size(meta.size_bytes),
+                                        meta.source_kind
+                                    ))
+                                    .small()
+                                    .strong()
+                                    .color(INK),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Not installed (or boot an Undub ROM directly as your primary ROM)")
+                                        .small()
+                                        .color(MUTED_INK),
+                                );
+                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let remove_w = 110.0_f32;
+                                let import_w = if has_pack {
+                                    (cw - remove_w - 8.0).max(160.0)
+                                } else {
+                                    cw.min(220.0)
+                                };
+                                let import_lbl = if has_pack {
+                                    "Re-import Undub / JP ROM..."
+                                } else {
+                                    "Import Undub / JP ROM..."
+                                };
+                                if parchment_button(ui, import_lbl, vec2(import_w, 28.0), false).clicked() {
+                                    actions.push(Action::ImportVoicePack);
+                                }
+                                if has_pack
+                                    && parchment_button(ui, "Remove", vec2(remove_w, 28.0), false).clicked()
+                                {
+                                    actions.push(Action::RemoveVoicePack);
+                                }
+                            });
+                        }
+
+                        if let Some((src_path, src_bytes)) = menus.voice_pack.pending_delete.clone() {
+                            let fname = src_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("source ROM");
+                            let size_str = crate::voice_pack::format_size(src_bytes);
+                            egui::Frame::new()
+                                .fill(PAPER_LINE)
+                                .stroke(Stroke::new(1.2, ORANGE))
+                                .corner_radius(6)
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    let inner_w = (cw - 20.0).max(240.0);
+                                    ui.set_width(inner_w);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Delete source ROM '{fname}' ({size_str}) to free up storage?"
+                                        ))
+                                        .small()
+                                        .strong()
+                                        .color(INK),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "The Japanese voices have already been extracted into your data folder.",
+                                        )
+                                        .small()
+                                        .color(MUTED_INK),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let keep_w = 104.0_f32;
+                                        let del_w = (inner_w - keep_w - 8.0).max(140.0);
+                                        if parchment_button(
+                                            ui,
+                                            &format!("Delete ROM ({size_str})"),
+                                            vec2(del_w, 26.0),
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(Action::DeleteVoicePackSourceRom);
+                                        }
+                                        if parchment_button(ui, "Keep File", vec2(keep_w, 26.0), false)
+                                            .clicked()
+                                        {
+                                            actions.push(Action::DismissVoicePackDeletePrompt);
+                                        }
+                                    });
+                                });
+                        }
+
+                        if let Some((is_err, msg)) = &menus.voice_pack.notice {
+                            let color = if *is_err { RED } else { INK };
+                            ui.label(RichText::new(msg).small().color(color));
+                        }
+                    })
+                    .response
+                },
+            );
         });
 
     ui.add_space(12.0);
@@ -4357,8 +4621,9 @@ fn tab_audio_window(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Acti
                 row(ui, "Window mode", "Choose Windowed, Windowed Borderless, or Fullscreen (F11 / Alt+Enter toggles anytime).", |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
+                        let btn_w = 110.0_f32;
                         egui::ComboBox::from_id_salt("kiu_audio_window_mode")
-                            .width((cw - 96.0).max(130.0))
+                            .width((cw - btn_w - 8.0).max(140.0))
                             .selected_text(settings.window_mode.name())
                             .show_ui(ui, |ui| {
                                 for mode in WindowMode::ALL {
@@ -4368,7 +4633,7 @@ fn tab_audio_window(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Acti
                                 }
                             });
                         let toggle_label = if settings.window_mode.is_fullscreen_like() { "Windowed" } else { "Fullscreen" };
-                        if parchment_button(ui, toggle_label, vec2(88.0, 26.0), false).clicked() {
+                        if parchment_button(ui, toggle_label, vec2(btn_w, 26.0), false).clicked() {
                             actions.push(Action::Fullscreen);
                         }
                     })
@@ -4394,6 +4659,160 @@ fn tab_audio_window(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Acti
                     ui.checkbox(&mut settings.show_controls, "")
                 });
             }
+        });
+}
+
+fn tab_community(ui: &mut Ui, actions: &mut Vec<Action>) {
+    let col_w = label_col_width(ui);
+    const LEFT_BTN_W: f32 = 164.0;
+    const RIGHT_BTN_W: f32 = 154.0;
+
+    plate(ui, "DISCORD & ANNOUNCEMENTS");
+    egui::Grid::new("kiu_community_discord")
+        .num_columns(2)
+        .min_col_width(col_w)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            row(
+                ui,
+                "Discord server",
+                "Join the announcement hub for instant pings whenever new stable releases, Android/ARM64 beta builds, and future multiplayer updates drop.",
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let btn = parchment_button(ui, "      Join Discord", vec2(LEFT_BTN_W, 28.0), true);
+                        crate::menus::paint_discord_badge(
+                            ui.painter(),
+                            pos2(btn.rect.left() + 20.0, btn.rect.center().y + 0.5),
+                            21.0,
+                            1.0,
+                        );
+                        if btn.clicked() {
+                            actions.push(Action::OpenExternalUrl(
+                                "https://discord.gg/tuH9AXZ5bU".to_owned(),
+                            ));
+                        }
+                        ui.label(
+                            RichText::new("discord.gg/tuH9AXZ5bU")
+                                .small()
+                                .color(MUTED_INK),
+                        );
+                    })
+                    .response
+                },
+            );
+        });
+
+    ui.add_space(12.0);
+    plate(ui, "GITHUB & FEEDBACK");
+    egui::Grid::new("kiu_community_github")
+        .num_columns(2)
+        .min_col_width(col_w)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            row(
+                ui,
+                "Project repository",
+                "Source code, changelogs, build guides, and stable releases on GitHub.",
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if parchment_button(ui, "Open GitHub", vec2(LEFT_BTN_W, 28.0), false).clicked() {
+                            actions.push(Action::OpenExternalUrl(
+                                "https://github.com/Angle-Brackets/UprisingRecompiled".to_owned(),
+                            ));
+                        }
+                        if parchment_button(ui, "Releases", vec2(RIGHT_BTN_W, 28.0), false).clicked() {
+                            actions.push(Action::OpenExternalUrl(
+                                "https://github.com/Angle-Brackets/UprisingRecompiled/releases"
+                                    .to_owned(),
+                            ));
+                        }
+                    })
+                    .response
+                },
+            );
+            row(
+                ui,
+                "Bug reports & beta",
+                "File issues with your zakuro.log, or post device/Turnip driver reports in the Android & ARM64 Beta thread.",
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if parchment_button(ui, "Report Issue", vec2(LEFT_BTN_W, 28.0), false).clicked()
+                        {
+                            actions.push(Action::OpenExternalUrl(
+                                "https://github.com/Angle-Brackets/UprisingRecompiled/issues"
+                                    .to_owned(),
+                            ));
+                        }
+                        if parchment_button(ui, "Android Beta (#37)", vec2(RIGHT_BTN_W, 28.0), false)
+                            .clicked()
+                        {
+                            actions.push(Action::OpenExternalUrl(
+                                "https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37"
+                                    .to_owned(),
+                            ));
+                        }
+                    })
+                    .response
+                },
+            );
+        });
+
+    ui.add_space(12.0);
+    plate(ui, "MODS & LAUNCHERS");
+    egui::Grid::new("kiu_community_mods")
+        .num_columns(2)
+        .min_col_width(col_w)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            row(
+                ui,
+                "GameBanana mods",
+                "Browse texture packs, audio replacements, and gameplay mods directly inside Settings -> Mods.",
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if parchment_button(ui, "Browse Mod Catalog", vec2(LEFT_BTN_W, 28.0), false)
+                            .clicked()
+                        {
+                            actions.push(Action::OpenModsCatalog);
+                        }
+                        if parchment_button(ui, "GameBanana Web", vec2(RIGHT_BTN_W, 28.0), false)
+                            .clicked()
+                        {
+                            actions.push(Action::OpenExternalUrl(
+                                "https://gamebanana.com/games/6144".to_owned(),
+                            ));
+                        }
+                    })
+                    .response
+                },
+            );
+            row(
+                ui,
+                "Launchers & hubs",
+                "Install with Easy Setup on RecompLauncher or discover other native static recompilations on PlayPorted.",
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if parchment_button(ui, "RecompLauncher", vec2(LEFT_BTN_W, 28.0), false)
+                            .clicked()
+                        {
+                            actions.push(Action::OpenExternalUrl(
+                                "https://recomplauncher.com/game/uprisingrecompiled".to_owned(),
+                            ));
+                        }
+                        if parchment_button(ui, "PlayPorted", vec2(RIGHT_BTN_W, 28.0), false).clicked() {
+                            actions.push(Action::OpenExternalUrl(
+                                "https://playported.com/ports/2603-kid-icarus-uprising/".to_owned(),
+                            ));
+                        }
+                    })
+                    .response
+                },
+            );
         });
 }
 
@@ -4598,11 +5017,17 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                             .response
                     },
                 );
+                row(
+                    ui,
+                    "Scroll wheel zooms camera (Land)",
+                    "Scroll up/down during Land Battles to zoom the camera closer or farther out without holding a modifier (Air Battles still cycle powers; you can also customize Camera Zoom In / Out below).",
+                    |ui| ui.checkbox(&mut settings.scroll_wheel_zoom, ""),
+                );
             }
         });
 
     ui.add_space(12.0);
-    plate(ui, "SPRINT & DODGE (ON FOOT)");
+    plate(ui, "SPRINT, DODGE & BARREL ROLL");
     egui::Grid::new("kiu_kb_sprint_mode")
         .num_columns(2)
         .min_col_width(col_w)
@@ -4627,6 +5052,18 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                         })
                         .response
                 },
+            );
+            row(
+                ui,
+                "Manual barrel roll (Air)",
+                "Disable accidental stick-flick barrel rolls in Air Battles and press Sprint / Dodge to barrel roll in the direction you are holding.",
+                |ui| ui.checkbox(&mut settings.air_manual_barrel_roll, ""),
+            );
+            row(
+                ui,
+                "Lock-on only reposition dash",
+                "Only trigger Pit's close-range blue reposition dash while actively locked onto a target (prevents accidental reposition dashes when sweeping the reticle over nearby enemies).",
+                |ui| ui.checkbox(&mut settings.reposition_dash_lock_on_only, ""),
             );
         });
 
@@ -4672,19 +5109,23 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
                         let active = menus.rebinding == Some(idx);
                         let bound = *all[idx].1;
                         let text = if active {
-                            "Press any key / button...".to_owned()
+                            menus
+                                .rebind_capture
+                                .preview_label()
+                                .unwrap_or_else(|| "Press key / combo...".to_owned())
                         } else {
                             bind_name(bound)
                         };
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            if parchment_button(ui, &text, vec2(168.0, 26.0), active).clicked() {
+                            if parchment_button(ui, &text, vec2(188.0, 26.0), active).clicked() {
                                 rebind_btn_clicked = true;
                                 if active {
                                     pending_lmb_rebind = Some(idx);
                                     menus.rebinding = None;
                                 } else {
                                     menus.rebinding = Some(idx);
+                                    menus.rebind_capture.clear();
                                     menus.rebinding_pad = None;
                                 }
                             }
@@ -4697,6 +5138,7 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
                                     pending_unbind = Some(idx);
                                     if menus.rebinding == Some(idx) {
                                         menus.rebinding = None;
+                                        menus.rebind_capture.clear();
                                     }
                                 }
                             }
@@ -4724,7 +5166,8 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
             });
     }
     if let Some(idx) = pending_lmb_rebind {
-        settings.keys.rebind(idx, KeyBind::Mouse(MouseBind::Left));
+        let bind = menus.rebind_capture.commit_with(InputAtom::Mouse(MouseBind::Left));
+        settings.keys.rebind(idx, bind);
     }
     if let Some(idx) = pending_unbind {
         settings.keys.rebind(idx, KeyBind::Unbound);
@@ -4736,9 +5179,10 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
         reset_clicked = true;
         settings.keys = Keys::default();
         menus.rebinding = None;
+        menus.rebind_capture.clear();
     }
-    // Also bind Left Click if the user left-clicks outside the settings panel while listening,
-    // without interfering with sliders, checkboxes, tabs, Reset, or Back inside the panel.
+    // Also bind Left Click (or e.g. Ctrl + Left Click) if the user left-clicks outside the settings panel
+    // while listening, without interfering with sliders, checkboxes, tabs, Reset, or Back inside the panel.
     if let Some(idx) = was_rebinding {
         if menus.rebinding == Some(idx)
             && !rebind_btn_clicked
@@ -4746,27 +5190,34 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
             && ui.input(|i| i.pointer.primary_clicked())
             && !ui.ctx().is_pointer_over_egui()
         {
-            settings.keys.rebind(idx, KeyBind::Mouse(MouseBind::Left));
+            let bind = menus.rebind_capture.commit_with(InputAtom::Mouse(MouseBind::Left));
+            settings.keys.rebind(idx, bind);
             menus.rebinding = None;
         }
     }
     ui.add_space(4.0);
     ui.label(
-        RichText::new("Press Esc to cancel. Press any key, mouse button (LMB, RMB, Middle, Mouse 4/5+), or scroll wheel to bind.")
+        RichText::new("Press Esc to cancel. Press any key, mouse button (LMB, RMB, Middle, Mouse 4/5+), scroll wheel, or hold multiple keys together (e.g. Ctrl + Scroll Up, Shift + E, Q + E) to bind a combo. Multiple actions can share the same binding.")
+            .small()
+            .color(MUTED_INK),
+    );
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new("Tip: Firing requires Kid Icarus: Uprising's in-game Options → Controls to stay on the default layout (imported saves may change it).")
             .small()
             .color(MUTED_INK),
     );
 }
 
 fn stick_scope(ui: &mut Ui, tag: &str, stick: (f32, f32), deadzone: f32) {
-    let size = 46.0_f32;
+    let size = 48.0_f32;
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
     let painter = ui.painter();
-    let center = rect.center();
-    let radius = size * 0.5 - 2.0;
+    let center = pos2(rect.center().x + 2.0, rect.center().y + 2.0);
+    let radius = size * 0.5 - 4.5;
 
     // Outer parchment dial + crosshair.
     painter.circle_filled(center, radius, PAPER);
@@ -4779,9 +5230,9 @@ fn stick_scope(ui: &mut Ui, tag: &str, stick: (f32, f32), deadzone: f32) {
     painter.circle_filled(center, dz_r, Color32::from_rgba_unmultiplied(222, 32, 36, 26));
     painter.circle_stroke(center, dz_r, Stroke::new(1.0, Color32::from_rgba_unmultiplied(222, 32, 36, 140)));
 
-    // Tiny corner tag (`L` / `R`).
+    // Clean corner tag (`L` / `R`) positioned clear of the dial border.
     let label = painter.layout_no_wrap(tag.to_owned(), FontId::proportional(9.5), MUTED_INK);
-    painter.galley(pos2(rect.min.x + 2.0, rect.min.y), label, MUTED_INK);
+    painter.galley(pos2(rect.min.x, rect.min.y - 1.0), label, MUTED_INK);
 
     // Live stick dot (up is +Y from gilrs -> -Y on screen).
     let mag = stick.0.hypot(stick.1);
@@ -4882,6 +5333,19 @@ fn tab_controller(
         .min_col_width(col_w)
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
+            if !cfg!(target_os = "android") {
+                row(
+                    ui,
+                    "Use SDL3 controller backend",
+                    "Uses SDL3's unified Gamepad + HIDAPI backend for Xbox, PlayStation, Switch / Switch 2 (USB), 8BitDo, Steam Deck, and third-party controllers with built-in gyro. Uncheck to fall back to the legacy controller backend.",
+                    |ui| {
+                        ui.checkbox(
+                            &mut settings.use_sdl_controller,
+                            "Enabled (Recommended)",
+                        )
+                    },
+                );
+            }
             let auto_suffix = if settings.pad_labels == ButtonLabels::Auto {
                 match snap.detected_style {
                     ButtonLabels::Xbox => "Auto (Xbox / Deck)",
@@ -4973,8 +5437,13 @@ fn tab_controller(
                                         .range(1..=65535)
                                         .speed(1),
                                 );
+                                ui.checkbox(&mut settings.dsu_prefer, "Prefer DSU")
+                                    .on_hover_text("Use DSU UDP gyro even when a native HID or SDL controller gyro is also present (e.g. DS4Windows custom curve).");
                             });
-                        })
+                        });
+                        if let Some(active_gyro) = &snap.gyro_device {
+                            ui.label(RichText::new(format!("Active gyro: {active_gyro}")).small().color(MUTED_INK));
+                        }
                     })
                     .response
                 },
@@ -5034,7 +5503,7 @@ fn tab_controller(
         });
 
     ui.add_space(12.0);
-    plate(ui, "SPRINT & DODGE (ON FOOT)");
+    plate(ui, "SPRINT, DODGE & BARREL ROLL");
     egui::Grid::new("kiu_pad_sprint_mode")
         .num_columns(2)
         .min_col_width(col_w)
@@ -5055,6 +5524,18 @@ fn tab_controller(
                         })
                         .response
                 },
+            );
+            row(
+                ui,
+                "Manual barrel roll (Air)",
+                "Disable accidental stick-flick barrel rolls in Air Battles and press Sprint / Dodge to barrel roll in the direction you are holding.",
+                |ui| ui.checkbox(&mut settings.air_manual_barrel_roll, ""),
+            );
+            row(
+                ui,
+                "Lock-on only reposition dash",
+                "Only trigger Pit's close-range blue reposition dash while actively locked onto a target (prevents accidental reposition dashes when sweeping the reticle over nearby enemies).",
+                |ui| ui.checkbox(&mut settings.reposition_dash_lock_on_only, ""),
             );
         });
 
@@ -5080,6 +5561,7 @@ fn tab_controller(
                     if parchment_button(ui, text, vec2(138.0, 26.0), active).clicked() {
                         menus.rebinding_pad = Some(idx);
                         menus.rebinding = None;
+                        menus.rebind_capture.clear();
                     }
                     if optional && bound != gilrs::Button::Unknown {
                         if parchment_button(ui, "×", vec2(28.0, 26.0), false)
@@ -5099,11 +5581,17 @@ fn tab_controller(
 
     ui.add_space(8.0);
     let pad_hint = if settings.pad_sprint_mode.is_dedicated() && settings.pad.sprint == gilrs::Button::LeftThumb {
-        "Press Esc to cancel rebinding, or Backspace to unbind. Fixed sticks: Left = Move, Right = Aim, L3 (Click) = Sprint / Dodge (On Foot), R3 (Click) = Bottom screen, Home = Pause."
+        "Press Esc to cancel rebinding, or Backspace to unbind. Multiple actions can share the same button (e.g. Confirm + Sprint / Dodge). Fixed sticks: Left = Move, Right = Aim, L3 (Click) = Sprint / Dodge (On Foot), R3 (Click) = Bottom screen, Home = Pause."
     } else {
-        "Press Esc to cancel rebinding, or Backspace to unbind. Fixed sticks: Left = Move, Right = Aim, L3 (Click) = Center camera, R3 (Click) = Bottom screen, Home = Pause."
+        "Press Esc to cancel rebinding, or Backspace to unbind. Multiple actions can share the same button (e.g. Confirm + Sprint / Dodge). Fixed sticks: Left = Move, Right = Aim, L3 (Click) = Center camera, R3 (Click) = Bottom screen, Home = Pause."
     };
     ui.label(RichText::new(pad_hint).small().color(MUTED_INK));
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new("Tip: Firing requires Kid Icarus: Uprising's in-game Options → Controls to stay on the default layout (imported saves may change it).")
+            .small()
+            .color(MUTED_INK),
+    );
 }
 
 fn format_mod_size(bytes: u64) -> String {
@@ -5180,10 +5668,13 @@ fn tab_mods(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: &m
     let edit_w = (avail_w - btn_w - 10.0).max(140.0);
     let mut trigger_fetch = false;
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         ui.add_enabled_ui(!busy, |ui| {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut menus.mods.worker.url_input)
                     .desired_width(edit_w)
+                    .min_size(vec2(edit_w, 26.0))
+                    .vertical_align(egui::Align::Center)
                     .hint_text("GameBanana URL (e.g. gamebanana.com/mods/734332), GitHub, or .zip link..."),
             );
             let url_nonempty = !menus.mods.worker.url_input.trim().is_empty();
@@ -5691,11 +6182,12 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                     "Import decrypted 00.SAV–03.SAV files or a Checkpoint / JKSM / Citra / Azahar / Switch save folder. Replaces active save after backing it up to save_backups/.",
                     |ui| {
                         ui.add_enabled_ui(!menus.dialog_open, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                if parchment_button(ui, "Import .SAV Files...", vec2(148.0, 28.0), true).clicked() {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if parchment_button(ui, "Import .SAV Files...", vec2(152.0, 28.0), true).clicked() {
                                     actions.push(Action::ImportSaveFiles);
                                 }
-                                if parchment_button(ui, "Import Folder...", vec2(126.0, 28.0), false).clicked() {
+                                if parchment_button(ui, "Import Folder...", vec2(146.0, 28.0), false).clicked() {
                                     actions.push(Action::ImportSaveFolder);
                                 }
                             });
@@ -5708,13 +6200,14 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                     "Backup & folder",
                     "Export a 3DS/Switch-compatible backup or open the live save folder.",
                     |ui| {
-                        ui.horizontal_wrapped(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             ui.add_enabled_ui(!menus.dialog_open, |ui| {
-                                if parchment_button(ui, "Export Backup...", vec2(134.0, 28.0), false).clicked() {
+                                if parchment_button(ui, "Export Backup...", vec2(152.0, 28.0), false).clicked() {
                                     actions.push(Action::ExportSave);
                                 }
                             });
-                            if parchment_button(ui, "Open Save Folder", vec2(134.0, 28.0), false).clicked() {
+                            if parchment_button(ui, "Open Save Folder", vec2(146.0, 28.0), false).clicked() {
                                 actions.push(Action::OpenSaveFolder);
                             }
                         })
@@ -5753,11 +6246,11 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                 | crate::updater::UpdateState::Installing { .. }
         );
         let ver_badge = if cfg!(target_os = "android") {
-            format!("v{cur_ver} · Android Beta")
+            format!("v{cur_ver} — {} · Android Beta", kiu_common::VERSION_TAGLINE)
         } else if is_beta_platform {
-            format!("v{cur_ver} · Linux ARM64 Beta")
+            format!("v{cur_ver} — {} · Linux ARM64 Beta", kiu_common::VERSION_TAGLINE)
         } else {
-            format!("v{cur_ver}")
+            format!("v{cur_ver} — {}", kiu_common::VERSION_TAGLINE)
         };
         let updates_desc = if cfg!(target_os = "android") {
             "Check GitHub Beta Builds (beta-builds) and open the latest Android APK download."
@@ -5777,18 +6270,25 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                     updates_desc,
                     |ui| {
                         ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(&ver_badge)
+                                    .strong()
+                                    .color(INK),
+                            );
+                            ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(&ver_badge)
-                                        .strong()
-                                        .color(INK),
-                                );
-                                ui.add_space(6.0);
+                                ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.add_enabled_ui(!busy, |ui| {
-                                    if parchment_button(ui, "Check for Updates", vec2(142.0, 28.0), false).clicked() {
+                                    if parchment_button(ui, "Check for Updates", vec2(146.0, 28.0), false).clicked() {
                                         actions.push(Action::CheckForUpdates);
                                     }
                                 });
+                                if parchment_button(ui, "Changelog", vec2(96.0, 28.0), false)
+                                    .on_hover_text("View release notes and version history.")
+                                    .clicked()
+                                {
+                                    menus.changelog_open = true;
+                                }
                                 match &update_state {
                                     crate::updater::UpdateState::Available(_) => {
                                         let install_label = if cfg!(target_os = "android") {
@@ -5967,6 +6467,12 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                     )
                 },
             );
+            row(
+                ui,
+                "Local wireless switch",
+                "Enables the virtual 3DS local wireless switch so solo Together → Nearby matches against bots work without joining a room.",
+                |ui| ui.checkbox(&mut settings.local_wireless, ""),
+            );
             let (lang_desc, supported_langs, shown_lang) = match menus.kiu_program_id {
                 Some(pid) if pid == kiu_common::KIU_USA_PROGRAM_ID => (
                     "In-game text and subtitles (USA ROM supports English, French, and Spanish with English voiceovers; German and Italian require the European release). Applies on next launch or Reset.",
@@ -6102,8 +6608,9 @@ fn draw_storage_section(ui: &mut Ui, menus: &mut Menus, col_w: f32, actions: &mu
                     .on_hover_text(&folder_hint);
 
                     ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if parchment_button(ui, "Open Folder", vec2(106.0, 26.0), false).clicked() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if parchment_button(ui, "Open Folder", vec2(112.0, 28.0), false).clicked() {
                             actions.push(Action::OpenDataFolder);
                         }
                         if can_switch {
@@ -6113,7 +6620,7 @@ fn draw_storage_section(ui: &mut Ui, menus: &mut Menus, col_w: f32, actions: &mu
                                     StorageMode::Portable => ("Switch to Standard Mode...", 192.0),
                                     StorageMode::Custom => ("", 0.0),
                                 };
-                                if parchment_button(ui, label, vec2(btn_w, 26.0), false).clicked() {
+                                if parchment_button(ui, label, vec2(btn_w, 28.0), false).clicked() {
                                     let opening = !menus.storage.switch_panel_open;
                                     menus.storage.switch_panel_open = opening;
                                     if opening {
@@ -6354,9 +6861,12 @@ fn draw_storage_section(ui: &mut Ui, menus: &mut Menus, col_w: f32, actions: &mu
     }
 }
 
-/// A single settings row: label on the left, control on the right, both with hover explanation.
+/// A single settings row: top-aligned label on the left, control on the right, both with hover explanation.
 fn row(ui: &mut Ui, name: &str, hint: &str, add: impl FnOnce(&mut Ui) -> egui::Response) {
-    ui.label(name).on_hover_text(hint);
+    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+        ui.add_space(4.0);
+        ui.label(name).on_hover_text(hint);
+    });
     add(ui).on_hover_text(hint);
     ui.end_row();
 }
@@ -6413,6 +6923,327 @@ fn paper(visuals: &mut egui::Visuals) {
     widgets.noninteractive.fg_stroke = Stroke::new(1.0, INK);
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MdSpan<'a> {
+    Text(&'a str),
+    Bold(&'a str),
+    Italic(&'a str),
+    Code(&'a str),
+    Link { label: &'a str, url: &'a str },
+}
+
+/// Lightweight inline Markdown tokenizer supporting `**bold**`, `*italic*`,
+/// `` `code` ``, and `[label](url)` links without external dependencies.
+fn parse_inline_md(mut s: &str) -> Vec<MdSpan<'_>> {
+    let mut out = Vec::new();
+    while !s.is_empty() {
+        let next_special = s.find(['*', '`', '[']);
+        match next_special {
+            None => {
+                out.push(MdSpan::Text(s));
+                break;
+            }
+            Some(i) if i > 0 => {
+                out.push(MdSpan::Text(&s[..i]));
+                s = &s[i..];
+            }
+            Some(_) => {
+                if let Some(rest) = s.strip_prefix("**") {
+                    if let Some(end) = rest.find("**") {
+                        if end > 0 {
+                            out.push(MdSpan::Bold(&rest[..end]));
+                            s = &rest[end + 2..];
+                            continue;
+                        }
+                    }
+                } else if let Some(rest) = s.strip_prefix('*') {
+                    if let Some(end) = rest.find('*') {
+                        if end > 0 {
+                            out.push(MdSpan::Italic(&rest[..end]));
+                            s = &rest[end + 1..];
+                            continue;
+                        }
+                    }
+                } else if let Some(rest) = s.strip_prefix('`') {
+                    if let Some(end) = rest.find('`') {
+                        if end > 0 {
+                            out.push(MdSpan::Code(&rest[..end]));
+                            s = &rest[end + 1..];
+                            continue;
+                        }
+                    }
+                } else if let Some(rest) = s.strip_prefix('[') {
+                    if let Some(mid) = rest.find("](") {
+                        let after = &rest[mid + 2..];
+                        if let Some(end) = after.find(')') {
+                            let label = &rest[..mid];
+                            let url = &after[..end];
+                            if !label.is_empty() && !url.is_empty() {
+                                out.push(MdSpan::Link { label, url });
+                                s = &after[end + 1..];
+                                continue;
+                            }
+                        }
+                    }
+                }
+                // Literal special character when no matching closing delimiter exists.
+                let ch_len = s.chars().next().map_or(1, char::len_utf8);
+                out.push(MdSpan::Text(&s[..ch_len]));
+                s = &s[ch_len..];
+            }
+        }
+    }
+    out
+}
+
+fn render_inline_md(ui: &mut Ui, text: &str, font_size: f32, default_color: Color32) {
+    let spans = parse_inline_md(text);
+    // Fast path when there are no hyperlinks: pack spans into a single wrapping LayoutJob
+    // so text wraps seamlessly at word boundaries instead of breaking between widgets.
+    let has_link = spans.iter().any(|sp| matches!(sp, MdSpan::Link { .. }));
+    if !has_link {
+        let mut job = egui::text::LayoutJob::default();
+        for span in spans {
+            let (slice, fmt) = match span {
+                MdSpan::Text(t) => (
+                    t,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(font_size),
+                        color: default_color,
+                        ..Default::default()
+                    },
+                ),
+                MdSpan::Bold(t) => (
+                    t,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(font_size),
+                        color: INK,
+                        // Subtle bold emphasis via warm crimson-ink contrast + heavier color.
+                        extra_letter_spacing: 0.15,
+                        ..Default::default()
+                    },
+                ),
+                MdSpan::Italic(t) => (
+                    t,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(font_size),
+                        italics: true,
+                        color: MUTED_INK,
+                        ..Default::default()
+                    },
+                ),
+                MdSpan::Code(t) => (
+                    t,
+                    egui::TextFormat {
+                        font_id: FontId::monospace((font_size - 0.8).max(10.0)),
+                        color: Color32::from_rgb(0x6E, 0x26, 0x16),
+                        background: PAPER_LINE,
+                        ..Default::default()
+                    },
+                ),
+                MdSpan::Link { label, .. } => (
+                    label,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(font_size),
+                        color: RED,
+                        underline: Stroke::new(1.0, RED),
+                        ..Default::default()
+                    },
+                ),
+            };
+            job.append(slice, 0.0, fmt);
+        }
+        ui.label(job);
+        return;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for span in spans {
+            match span {
+                MdSpan::Text(t) => {
+                    ui.label(RichText::new(t).size(font_size).color(default_color));
+                }
+                MdSpan::Bold(t) => {
+                    ui.label(RichText::new(t).size(font_size).strong().color(INK));
+                }
+                MdSpan::Italic(t) => {
+                    ui.label(RichText::new(t).size(font_size).italics().color(MUTED_INK));
+                }
+                MdSpan::Code(t) => {
+                    ui.label(
+                        RichText::new(t)
+                            .monospace()
+                            .size((font_size - 0.8).max(10.0))
+                            .color(Color32::from_rgb(0x6E, 0x26, 0x16))
+                            .background_color(PAPER_LINE),
+                    );
+                }
+                MdSpan::Link { label, url } => {
+                    ui.hyperlink_to(RichText::new(label).size(font_size).color(RED), url);
+                }
+            }
+        }
+    });
+}
+
+fn render_markdown_changelog(ui: &mut Ui, markdown: &str) {
+    let mut first_release = true;
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim_end();
+        if trimmed.trim().is_empty() {
+            ui.add_space(4.0);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            // Top-level `# Changelog` title is already in the modal banner.
+            if rest.eq_ignore_ascii_case("changelog") {
+                continue;
+            }
+            ui.label(RichText::new(rest).size(18.0).strong().color(INK));
+            ui.add_space(4.0);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("## ") {
+            if !first_release {
+                ui.add_space(10.0);
+            }
+            first_release = false;
+            let heading = rest.trim().trim_start_matches('[').replace("] - ", " · ").replace(']', "");
+            plate(ui, &heading.to_uppercase());
+            ui.add_space(4.0);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("### ") {
+            ui.add_space(6.0);
+            ui.label(RichText::new(rest.trim()).size(13.5).strong().color(RED));
+            ui.add_space(2.0);
+            continue;
+        }
+        if trimmed.trim() == "---" {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
+            ui.painter().line_segment(
+                [pos2(r.min.x, r.center().y), pos2(r.max.x, r.center().y)],
+                Stroke::new(1.0, PAPER_SHADOW),
+            );
+            ui.add_space(4.0);
+            continue;
+        }
+        let leading_spaces = raw_line.chars().take_while(|&c| c == ' ').count();
+        let after_indent = &trimmed[leading_spaces.min(trimmed.len())..];
+        if let Some(bullet) = after_indent.strip_prefix("- ").or_else(|| after_indent.strip_prefix("* ")) {
+            let indent = if leading_spaces >= 2 { 20.0 } else { 6.0 };
+            let glyph = if leading_spaces >= 2 { "◦" } else { "•" };
+            ui.horizontal_top(|ui| {
+                ui.add_space(indent);
+                ui.label(RichText::new(glyph).size(12.5).strong().color(RED));
+                ui.vertical(|ui| {
+                    render_inline_md(ui, bullet, 12.5, INK);
+                });
+            });
+            ui.add_space(2.0);
+            continue;
+        }
+        render_inline_md(ui, trimmed, 12.5, MUTED_INK);
+    }
+}
+
+impl Menus {
+    /// Renders the parchment Changelog modal (`CHANGELOG.md`) when `self.changelog_open` is true.
+    pub fn changelog_modal(&mut self, ctx: &egui::Context) {
+        if !self.changelog_open {
+            return;
+        }
+        let screen = ctx.content_rect();
+        // Subtle dim scrim behind the modal so it stands out cleanly over Title Screen or Settings.
+        egui::Area::new(egui::Id::new("kiu changelog scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(12, 9, 7, 150));
+                if resp.clicked() {
+                    self.changelog_open = false;
+                }
+            });
+
+        let outer_pad = 36.0_f32;
+        let width = (screen.width() - outer_pad).clamp(320.0, 740.0);
+        let max_height = (screen.height() - outer_pad).clamp(240.0, 600.0);
+        let cur_ver = crate::updater::current_version();
+        let subtitle = format!("v{cur_ver} — {}", kiu_common::VERSION_TAGLINE);
+        let mut close_requested = false;
+
+        egui::Window::new("kiu changelog")
+            .id(egui::Id::new("kiu changelog"))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .frame(parchment_frame(MARGIN, 1.0))
+            .min_width(width)
+            .max_width(width)
+            .max_height(max_height)
+            .show(ctx, |ui| {
+                paper(ui.visuals_mut());
+                ui.set_width(width - 2.0 * f32::from(MARGIN));
+
+                let (title, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                heavy_title(ui.painter(), "CHANGELOG", title.center().x, title.min.y, 1.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(&subtitle).size(13.0).strong().color(MUTED_INK));
+                });
+                ui.add_space(6.0);
+                let (top_rule, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        pos2(top_rule.min.x + 8.0, top_rule.center().y),
+                        pos2(top_rule.max.x - 8.0, top_rule.center().y),
+                    ],
+                    Stroke::new(1.0, PAPER_SHADOW),
+                );
+                ui.add_space(10.0);
+
+                let scroll_h = (max_height - 196.0).max(110.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("kiu_changelog_scroll")
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let content_w = (ui.available_width() - 8.0).max(220.0);
+                        ui.set_width(content_w);
+                        render_markdown_changelog(ui, RAW_CHANGELOG_MD);
+                        ui.add_space(8.0);
+                    });
+
+                ui.add_space(10.0);
+                let (rule_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        pos2(rule_rect.min.x + 8.0, rule_rect.center().y),
+                        pos2(rule_rect.max.x - 8.0, rule_rect.center().y),
+                    ],
+                    Stroke::new(1.0, PAPER_SHADOW),
+                );
+                ui.add_space(10.0);
+
+                let btn_w = 148.0_f32;
+                let lead = ((ui.available_width() - btn_w) * 0.5).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(lead);
+                    if parchment_button(ui, "Close", vec2(btn_w, 34.0), false).clicked() {
+                        close_requested = true;
+                    }
+                });
+            });
+
+        if close_requested {
+            self.changelog_open = false;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6447,6 +7278,54 @@ mod tests {
     fn the_options_open_tall_enough_to_read_on_a_big_window() {
         let (window, _) = shown(1920.0, 1080.0);
         assert!(window.height() > 300.0, "{window:?}");
+    }
+
+    #[test]
+    fn parse_inline_md_handles_bold_italic_code_and_links() {
+        let spans = parse_inline_md("Added **Undub** (`bcstm`), *smooth* [link](https://example.com)!");
+        assert_eq!(
+            spans,
+            vec![
+                MdSpan::Text("Added "),
+                MdSpan::Bold("Undub"),
+                MdSpan::Text(" ("),
+                MdSpan::Code("bcstm"),
+                MdSpan::Text("), "),
+                MdSpan::Italic("smooth"),
+                MdSpan::Text(" "),
+                MdSpan::Link { label: "link", url: "https://example.com" },
+                MdSpan::Text("!"),
+            ]
+        );
+        // Unclosed delimiters fall back safely to literal text without panicking.
+        assert_eq!(parse_inline_md("a * b ` c [d"), vec![
+            MdSpan::Text("a "),
+            MdSpan::Text("*"),
+            MdSpan::Text(" b "),
+            MdSpan::Text("`"),
+            MdSpan::Text(" c "),
+            MdSpan::Text("["),
+            MdSpan::Text("d"),
+        ]);
+    }
+
+    #[test]
+    fn changelog_modal_renders_cleanly_within_viewport() {
+        assert!(RAW_CHANGELOG_MD.contains("Wings & Voices"));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        let mut menus = Menus::default();
+        menus.changelog_open = true;
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                menus.changelog_modal(ui.ctx());
+            })
+            .drop_without_applying_deltas();
+        }
+        let rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("kiu changelog")))
+            .expect("changelog modal should render");
+        assert!(screen.contains_rect(rect), "changelog modal {rect:?} overflowed {screen:?}");
     }
 
     #[test]
@@ -7393,5 +8272,195 @@ mod tests {
         if keep_dir.is_none() {
             let _ = std::fs::remove_dir_all(&cache_dir);
         }
+    }
+
+    #[test]
+    #[ignore = "renders Audio & Window (Undub) and Community tabs for visual QA"]
+    fn render_undub_and_community_tabs() {
+        use std::collections::HashMap;
+        const W: u32 = 1280;
+        const H: u32 = 720;
+
+        let out_dir = std::path::PathBuf::from(
+            std::env::var("KIU_QA_OUT_DIR").expect("set KIU_QA_OUT_DIR"),
+        );
+
+        let render_tab = |tab: SettingsTab, save_to: &std::path::Path| {
+            let ctx = egui::Context::default();
+            for candidate in [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ] {
+                if let Ok(bytes) = std::fs::read(candidate) {
+                    let mut fonts = egui::FontDefinitions::default();
+                    fonts
+                        .font_data
+                        .insert("sys_fallback".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                        fonts.families.entry(family).or_default().push("sys_fallback".to_owned());
+                    }
+                    ctx.set_fonts(fonts);
+                    break;
+                }
+            }
+            let mut hud_preview = HudPreviewCache::default();
+            let mut settings = Settings::default();
+            settings.voice_language = VoiceLanguage::Japanese;
+            let mut menus = Menus::default();
+            menus.kiu_mode = true;
+            menus.settings_open = true;
+            menus.settings_anim = 1.0;
+            menus.tab_anim = 1.0;
+            menus.settings_tab = tab;
+            menus.voice_pack.installed = Some(crate::voice_pack::VoicePackMeta {
+                source_kind: "Undub ROM (full audio diff)".to_owned(),
+                file_count: 1375,
+                size_bytes: 375_797_701,
+                installed_at_unix: 1_700_000_000,
+            });
+            menus.voice_pack.pending_delete = Some((
+                std::path::PathBuf::from("roms/Kid Icarus Uprising Undub.cia"),
+                1_690_764_224,
+            ));
+            menus.voice_pack.restart_needed = true;
+
+            let mut textures: HashMap<egui::TextureId, (u32, u32, Vec<[u8; 4]>)> = HashMap::new();
+            let mut final_primitives = Vec::new();
+            for frame in 0..6 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W as f32, H as f32))),
+                        time: Some(frame as f64 * 0.15),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let _ = menus.options(ui.ctx(), &mut settings, None, &mut hud_preview);
+                    },
+                );
+                for (id, deltas) in std::mem::take(&mut out.textures_delta.set) {
+                    for delta in deltas {
+                        let egui::ImageData::Color(img) = delta.image;
+                        let (tw, th) = (img.width() as u32, img.height() as u32);
+                        if let Some([ox, oy]) = delta.pos {
+                            if let Some((ew, _eh, pix)) = textures.get_mut(&id) {
+                                for y in 0..th {
+                                    for x in 0..tw {
+                                        let dst = ((oy as u32 + y) * *ew + (ox as u32 + x)) as usize;
+                                        if dst < pix.len() {
+                                            pix[dst] = img.pixels[(y * tw + x) as usize].to_array();
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let pix = img.pixels.iter().map(|c| c.to_array()).collect();
+                            textures.insert(id, (tw, th, pix));
+                        }
+                    }
+                }
+                let _ = std::mem::take(&mut out.textures_delta.free);
+                if frame == 5 {
+                    final_primitives = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+                }
+            }
+
+            let mut fb = vec![[18u8, 18, 22, 255]; (W * H) as usize];
+            let sample_tex = |id: egui::TextureId, u: f32, v: f32| -> [f32; 4] {
+                let Some((tw, th, pix)) = textures.get(&id) else {
+                    return [1.0, 1.0, 1.0, 1.0];
+                };
+                let fx = (u.clamp(0.0, 1.0) * (*tw as f32) - 0.5).clamp(0.0, (*tw - 1) as f32);
+                let fy = (v.clamp(0.0, 1.0) * (*th as f32) - 0.5).clamp(0.0, (*th - 1) as f32);
+                let x0 = fx.floor() as u32;
+                let y0 = fy.floor() as u32;
+                let x1 = (x0 + 1).min(*tw - 1);
+                let y1 = (y0 + 1).min(*th - 1);
+                let tx = fx - x0 as f32;
+                let ty = fy - y0 as f32;
+                let p00 = pix[(y0 * *tw + x0) as usize];
+                let p10 = pix[(y0 * *tw + x1) as usize];
+                let p01 = pix[(y1 * *tw + x0) as usize];
+                let p11 = pix[(y1 * *tw + x1) as usize];
+                let mut out = [0.0f32; 4];
+                for c in 0..4 {
+                    let top = p00[c] as f32 * (1.0 - tx) + p10[c] as f32 * tx;
+                    let bot = p01[c] as f32 * (1.0 - tx) + p11[c] as f32 * tx;
+                    out[c] = (top * (1.0 - ty) + bot * ty) / 255.0;
+                }
+                out
+            };
+
+            for clipped in final_primitives {
+                let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive else {
+                    continue;
+                };
+                let cx0 = (clipped.clip_rect.min.x.floor() as i32).clamp(0, W as i32);
+                let cy0 = (clipped.clip_rect.min.y.floor() as i32).clamp(0, H as i32);
+                let cx1 = (clipped.clip_rect.max.x.ceil() as i32).clamp(0, W as i32);
+                let cy1 = (clipped.clip_rect.max.y.ceil() as i32).clamp(0, H as i32);
+                for tri in mesh.indices.chunks_exact(3) {
+                    let v0 = mesh.vertices[tri[0] as usize];
+                    let v1 = mesh.vertices[tri[1] as usize];
+                    let v2 = mesh.vertices[tri[2] as usize];
+                    let bx0 = (v0.pos.x.min(v1.pos.x).min(v2.pos.x).floor() as i32).max(cx0);
+                    let bx1 = (v0.pos.x.max(v1.pos.x).max(v2.pos.x).ceil() as i32).min(cx1 - 1);
+                    let by0 = (v0.pos.y.min(v1.pos.y).min(v2.pos.y).floor() as i32).max(cy0);
+                    let by1 = (v0.pos.y.max(v1.pos.y).max(v2.pos.y).ceil() as i32).min(cy1 - 1);
+                    if bx0 > bx1 || by0 > by1 {
+                        continue;
+                    }
+                    let area = (v1.pos.x - v0.pos.x) * (v2.pos.y - v0.pos.y)
+                        - (v2.pos.x - v0.pos.x) * (v1.pos.y - v0.pos.y);
+                    if area.abs() < 1e-5 {
+                        continue;
+                    }
+                    let inv_area = 1.0 / area;
+                    let c0 = v0.color.to_array();
+                    let c1 = v1.color.to_array();
+                    let c2 = v2.color.to_array();
+                    for py in by0..=by1 {
+                        let y = py as f32 + 0.5;
+                        for px in bx0..=bx1 {
+                            let x = px as f32 + 0.5;
+                            let w0 = ((v1.pos.x - x) * (v2.pos.y - y) - (v2.pos.x - x) * (v1.pos.y - y)) * inv_area;
+                            let w1 = ((v2.pos.x - x) * (v0.pos.y - y) - (v0.pos.x - x) * (v2.pos.y - y)) * inv_area;
+                            let w2 = 1.0 - w0 - w1;
+                            if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                                continue;
+                            }
+                            let u = w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x;
+                            let v = w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y;
+                            let tex = sample_tex(mesh.texture_id, u, v);
+                            let mut sr = [0.0f32; 4];
+                            for i in 0..4 {
+                                let vc = (w0 * c0[i] as f32 + w1 * c1[i] as f32 + w2 * c2[i] as f32) / 255.0;
+                                sr[i] = vc * tex[i];
+                            }
+                            let dst = &mut fb[(py as u32 * W + px as u32) as usize];
+                            let inv_a = (1.0 - sr[3]).clamp(0.0, 1.0);
+                            dst[0] = ((sr[0] + (dst[0] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[1] = ((sr[1] + (dst[1] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[2] = ((sr[2] + (dst[2] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[3] = 255;
+                        }
+                    }
+                }
+            }
+            let raw: Vec<u8> = fb.into_iter().flat_map(|p| p).collect();
+            image::RgbaImage::from_raw(W, H, raw)
+                .expect("valid buffer")
+                .save(save_to)
+                .expect("saved QA PNG");
+        };
+
+        render_tab(SettingsTab::Graphics, &out_dir.join("qa_tab_01_graphics.png"));
+        render_tab(SettingsTab::Hud, &out_dir.join("qa_tab_02_hud.png"));
+        render_tab(SettingsTab::AudioWindow, &out_dir.join("qa_tab_03_audio.png"));
+        render_tab(SettingsTab::Controls, &out_dir.join("qa_tab_04_controls.png"));
+        render_tab(SettingsTab::Controller, &out_dir.join("qa_tab_05_controller.png"));
+        render_tab(SettingsTab::Mods, &out_dir.join("qa_tab_06_mods.png"));
+        render_tab(SettingsTab::System, &out_dir.join("qa_tab_07_system.png"));
+        render_tab(SettingsTab::Community, &out_dir.join("qa_tab_08_community.png"));
     }
 }

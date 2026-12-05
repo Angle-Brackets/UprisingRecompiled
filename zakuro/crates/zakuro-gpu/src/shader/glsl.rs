@@ -255,13 +255,13 @@ pub(crate) fn translate_geometry(
     // an emitted vertex's values, placed by the semantics
     let component = |which: usize, missing: &str| semantic(semantics[which], missing);
     let vector = |range: std::ops::Range<usize>, missing: &str| range.map(|which| component(which, missing)).collect::<Vec<_>>().join(", ");
-    out.push_str("void fill_chosen() {\n");
-    let _ = writeln!(out, "    chosen_position = vec4({});", vector(0..4, "0.0"));
-    let _ = writeln!(out, "    chosen_color = vec4({});", vector(4..8, "1.0"));
-    let _ = writeln!(out, "    chosen_texcoords01 = vec4({});", vector(8..12, "0.0"));
-    let _ = writeln!(out, "    chosen_texcoord2 = vec3({}, {});", vector(12..14, "0.0"), component(21, "1.0"));
-    let _ = writeln!(out, "    chosen_quaternion = vec4({});", vector(14..18, "0.0"));
-    let _ = writeln!(out, "    chosen_view = vec3({});", vector(18..21, "0.0"));
+    out.push_str("void fill_slot(uint s) {\n");
+    let _ = writeln!(out, "    slot_position[s] = vec4({});", vector(0..4, "0.0"));
+    let _ = writeln!(out, "    slot_color[s] = vec4({});", vector(4..8, "1.0"));
+    let _ = writeln!(out, "    slot_texcoords01[s] = vec4({});", vector(8..12, "0.0"));
+    let _ = writeln!(out, "    slot_texcoord2[s] = vec3({}, {});", vector(12..14, "0.0"), component(21, "1.0"));
+    let _ = writeln!(out, "    slot_quaternion[s] = vec4({});", vector(14..18, "0.0"));
+    let _ = writeln!(out, "    slot_view[s] = vec3({});", vector(18..21, "0.0"));
     out.push_str("}\n\n");
     out.push_str(EMIT);
 
@@ -319,9 +319,9 @@ pub(crate) fn translate_geometry(
     if geometry_flows {
         out.push_str("    blocks = 0;\n");
     }
-    // the wanted corner's slot starts as zero registers make it
-    out.push_str("    fill_chosen();\n");
-    out.push_str("    emit_slot = 0u;\n    emit_completes = false;\n    triangles_made = 0u;\n    found = false;\n");
+    // the three emitter slots start as zero registers make them
+    out.push_str("    fill_slot(0u);\n    fill_slot(1u);\n    fill_slot(2u);\n");
+    out.push_str("    emit_slot = 0u;\n    emit_completes = false;\n    emit_invert = false;\n    triangles_made = 0u;\n    found = false;\n");
     out.push_str("    run_geometry();\n");
     out.push_str(GEOMETRY_EPILOGUE);
     out.push_str(EPILOGUE);
@@ -346,10 +346,17 @@ const GEOMETRY_HEADER: &str = r#"vec4 g_uniform_at(int index) {
 vec4 gs_in[16];
 uint emit_slot;
 bool emit_completes;
+bool emit_invert;
 uint triangles_made;
 uint want_triangle;
 uint want_corner;
 bool found;
+vec4 slot_position[3];
+vec4 slot_color[3];
+vec4 slot_texcoords01[3];
+vec3 slot_texcoord2[3];
+vec4 slot_quaternion[3];
+vec3 slot_view[3];
 vec4 chosen_position;
 vec4 chosen_color;
 vec4 chosen_texcoords01;
@@ -359,15 +366,20 @@ vec3 chosen_view;
 
 "#;
 
-/// an emit, as batch.rs's emit does it: the outputs into the wanted
-/// corner's slot when emit_slot names it, and the triangle picked once
-/// emit_completes reaches want_triangle.
+/// an emit, as batch.rs's emit does it: the outputs into the emitter's
+/// slot, and the triangle picked once emit_completes reaches want_triangle,
+/// swapping corners 1 and 2 when setemit asked for inverted winding.
 const EMIT: &str = r#"void emit_vertex() {
-    if (emit_slot == want_corner) {
-        fill_chosen();
-    }
+    fill_slot(emit_slot);
     if (emit_completes) {
         if (triangles_made == want_triangle) {
+            uint pick = (emit_invert && want_corner != 0u) ? (3u - want_corner) : want_corner;
+            chosen_position = slot_position[pick];
+            chosen_color = slot_color[pick];
+            chosen_texcoords01 = slot_texcoords01[pick];
+            chosen_texcoord2 = slot_texcoord2[pick];
+            chosen_quaternion = slot_quaternion[pick];
+            chosen_view = slot_view[pick];
             found = true;
         }
         triangles_made++;
@@ -1042,9 +1054,14 @@ impl Translator<'_> {
         if self.geometry {
             match op.opcode {
                 SetEmit => {
-                    let (slot, completes) = (op.instruction.emit_vertex().min(2), op.instruction.emit_primitive());
+                    let (slot, completes, invert) = (
+                        op.instruction.emit_vertex().min(2),
+                        op.instruction.emit_primitive(),
+                        op.instruction.emit_winding(),
+                    );
                     let _ = writeln!(out, "{indent}emit_slot = {slot}u;");
                     let _ = writeln!(out, "{indent}emit_completes = {completes};");
+                    let _ = writeln!(out, "{indent}emit_invert = {invert};");
                     return;
                 }
                 Emit => {

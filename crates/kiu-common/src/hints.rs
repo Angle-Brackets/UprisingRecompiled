@@ -2,6 +2,8 @@
 //! ROM code) for Kid Icarus: Uprising (USA `0004000000030100` & Europe
 //! `0004000000030200`), plus optional external `.hints` text parsing.
 
+pub const KIU_JPN_PROGRAM_ID: u64 = 0x0004_0000_0003_0000;
+
 pub const KIU_USA_PROGRAM_ID: u64 = 0x0004_0000_0003_0100;
 pub const KIU_USA_TEXT_HASH: u64 = 0xD6E0_28C6_175A_2B07;
 pub const KIU_USA_TEXT_BASE: u32 = 0x0010_0000;
@@ -18,6 +20,37 @@ static KIU_EUR_DELTAS: &[u8] = include_bytes!("hints_kiu_eur.bin");
 #[inline]
 pub const fn is_kiu_program_id(program_id: u64) -> bool {
     matches!(program_id, KIU_USA_PROGRAM_ID | KIU_EUR_PROGRAM_ID)
+}
+
+/// Resolves the canonical supported Kid Icarus: Uprising program ID
+/// (`KIU_USA_PROGRAM_ID` or `KIU_EUR_PROGRAM_ID`) from a ROM's declared
+/// `program_id` and `.text` FNV-1a hash.
+///
+/// Accepts official USA/EUR Title IDs as well as custom-Title-ID ROM hacks and
+/// Undubs (for example `0004000000854200`) whose `.text` matches retail USA 1.0
+/// or EUR 1.0.
+#[inline]
+pub const fn canonical_kiu_program_id(program_id: u64, text_hash: u64) -> Option<u64> {
+    if is_kiu_program_id(program_id) {
+        Some(program_id)
+    } else if text_hash == KIU_USA_TEXT_HASH {
+        Some(KIU_USA_PROGRAM_ID)
+    } else if text_hash == KIU_EUR_TEXT_HASH {
+        Some(KIU_EUR_PROGRAM_ID)
+    } else {
+        None
+    }
+}
+
+/// Canonical 3DS product code for a supported KIU program ID (`CTR-P-AKDE` for
+/// USA, `CTR-P-AKDP` for Europe).
+#[inline]
+pub const fn canonical_kiu_product_code(program_id: u64) -> Option<&'static str> {
+    match program_id {
+        KIU_USA_PROGRAM_ID => Some("CTR-P-AKDE"),
+        KIU_EUR_PROGRAM_ID => Some("CTR-P-AKDP"),
+        _ => None,
+    }
 }
 
 /// Returns the default `.text` FNV-1a hash associated with `program_id`.
@@ -106,8 +139,23 @@ mod tests {
     fn region_helpers_identify_usa_and_eur() {
         assert!(is_kiu_program_id(KIU_USA_PROGRAM_ID));
         assert!(is_kiu_program_id(KIU_EUR_PROGRAM_ID));
-        assert!(!is_kiu_program_id(0x0004_0000_0003_0000));
+        assert!(!is_kiu_program_id(KIU_JPN_PROGRAM_ID));
         assert_eq!(default_text_hash(KIU_USA_PROGRAM_ID), KIU_USA_TEXT_HASH);
         assert_eq!(default_text_hash(KIU_EUR_PROGRAM_ID), KIU_EUR_TEXT_HASH);
+        // Custom rom-hack / Undub Title ID with retail USA/EUR .text hash resolves canonically.
+        assert_eq!(
+            canonical_kiu_program_id(0x0004_0000_0085_4200, KIU_USA_TEXT_HASH),
+            Some(KIU_USA_PROGRAM_ID)
+        );
+        assert_eq!(
+            canonical_kiu_program_id(0x0004_0000_0085_4200, KIU_EUR_TEXT_HASH),
+            Some(KIU_EUR_PROGRAM_ID)
+        );
+        assert_eq!(
+            canonical_kiu_program_id(0x0004_0000_0085_4200, 0x1234),
+            None
+        );
+        assert_eq!(canonical_kiu_product_code(KIU_USA_PROGRAM_ID), Some("CTR-P-AKDE"));
+        assert_eq!(canonical_kiu_product_code(KIU_EUR_PROGRAM_ID), Some("CTR-P-AKDP"));
     }
 }
