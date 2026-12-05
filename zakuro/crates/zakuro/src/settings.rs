@@ -2666,7 +2666,13 @@ pub struct Settings {
     pub room_address: String,
     pub room_name: String,
     pub room_port: u16,
-    /// Base or `/lobby` URL for the Citra/Azahar public rooms directory.
+    /// Base URL for the IP-protected Cloudflare Durable Object public rooms server.
+    #[serde(default = "default_public_room_server_url")]
+    pub public_room_server_url: String,
+    /// Whether Iroh Invite/Friends P2P rooms route strictly through relays to hide player IPs.
+    #[serde(default = "default_true")]
+    pub p2p_hide_ip: bool,
+    /// Base or `/lobby` URL for the legacy Citra/Azahar public rooms directory.
     #[serde(default = "default_lobby_api_url")]
     pub lobby_api_url: String,
     /// Whether to filter the Public Rooms browser to Kid Icarus: Uprising lobbies.
@@ -2804,6 +2810,8 @@ impl Default for Settings {
             room_address: String::new(),
             room_name: String::new(),
             room_port: zakuro_core::room::DEFAULT_PORT,
+            public_room_server_url: default_public_room_server_url(),
+            p2p_hide_ip: true,
             lobby_api_url: default_lobby_api_url(),
             lobby_kiu_only: true,
             citra_room_address: String::new(),
@@ -2860,6 +2868,10 @@ fn default_dsu_port() -> u16 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_public_room_server_url() -> String {
+    crate::ws_room::DEFAULT_PUBLIC_ROOM_URL.to_owned()
 }
 
 fn default_lobby_api_url() -> String {

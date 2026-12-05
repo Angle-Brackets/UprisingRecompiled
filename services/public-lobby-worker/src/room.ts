@@ -1,0 +1,812 @@
+import { DurableObject } from "cloudflare:workers";
+import {
+  PROTOCOL_VERSION,
+  decodeClientBatch,
+  encodeServerPacket,
+  isBroadcastMac,
+  macEquals,
+  makeVirtualMac,
+  sanitizeChat,
+  sanitizeGame,
+  sanitizeNickname,
+  sanitizePassword,
+  verifyPassword,
+} from "./protocol.js";
+import type {
+  ClientAttachment,
+  Env,
+  MacAddress,
+  MemberEntry,
+  RoomConfig,
+  RoomInitPayload,
+  RoomSummary,
+} from "./types.js";
+
+const CONFIG_STORAGE_KEY = "config";
+const INITIAL_EMPTY_GRACE_MS = 25_000;
+const UNAUTH_TIMEOUT_MS = 6_000;
+const HEARTBEAT_AFTER_JOIN_MS = 60_000;
+const HEARTBEAT_ALARM_MS = 45_000;
+const MAX_TEXT_FRAME_CHARS = 8192;
+const MAX_PENDING_UNAUTH_SOCKETS = 16;
+const CONTROL_RATE_WINDOW_MS = 5_000;
+const CONTROL_RATE_MAX_MSGS = 6;
+const WRONG_PASSWORD_WINDOW_MS = 60_000;
+const WRONG_PASSWORD_MAX_ATTEMPTS = 15;
+
+interface AuthenticatedPeer {
+  ws: WebSocket;
+  att: ClientAttachment & { authenticated: true; mac: MacAddress };
+}
+
+interface DirectoryUpsertResult {
+  ok: boolean;
+  status: number;
+  errorBody?: string;
+}
+
+export class RoomDO extends DurableObject<Env> {
+  private readonly handshaking = new WeakSet<WebSocket>();
+  private readonly closedSockets = new WeakSet<WebSocket>();
+  private readonly controlRateLimits = new WeakMap<WebSocket, number[]>();
+  private wrongPasswordWindow: number[] = [];
+  private destroyed = false;
+
+  private getDirectoryStub(): DurableObjectStub {
+    return this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName("global"));
+  }
+
+  private async loadConfig(): Promise<RoomConfig | undefined> {
+    return this.ctx.storage.get<RoomConfig>(CONFIG_STORAGE_KEY);
+  }
+
+  private async saveConfig(cfg: RoomConfig): Promise<void> {
+    await this.ctx.storage.put(CONFIG_STORAGE_KEY, cfg);
+  }
+
+  private getAttachment(ws: WebSocket): ClientAttachment {
+    const raw = ws.deserializeAttachment() as ClientAttachment | null;
+    if (raw && typeof raw === "object") {
+      return raw;
+    }
+    return {
+      authenticated: false,
+      mac: null,
+      nick: "",
+      game: "",
+      connectedAt: Date.now(),
+    };
+  }
+
+  private isSocketOpen(ws: WebSocket): boolean {
+    return (
+      !this.closedSockets.has(ws) &&
+      ws.readyState === WebSocket.READY_STATE_OPEN
+    );
+  }
+
+  private getAuthenticatedPeers(excludeWs?: WebSocket): AuthenticatedPeer[] {
+    const peers: AuthenticatedPeer[] = [];
+    for (const ws of this.ctx.getWebSockets()) {
+      if (excludeWs && ws === excludeWs) {
+        continue;
+      }
+      if (!this.isSocketOpen(ws)) {
+        continue;
+      }
+      const att = this.getAttachment(ws);
+      if (att.authenticated && att.mac !== null) {
+        peers.push({
+          ws,
+          att: att as ClientAttachment & {
+            authenticated: true;
+            mac: MacAddress;
+          },
+        });
+      }
+    }
+    return peers;
+  }
+
+  private countPendingUnauthSockets(): number {
+    let count = 0;
+    for (const ws of this.ctx.getWebSockets()) {
+      if (!this.isSocketOpen(ws)) {
+        continue;
+      }
+      const att = this.getAttachment(ws);
+      if (!att.authenticated) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private getEarliestUnauthConnectedAt(excludeWs?: WebSocket): number | null {
+    let earliest: number | null = null;
+    for (const ws of this.ctx.getWebSockets()) {
+      if (excludeWs && ws === excludeWs) {
+        continue;
+      }
+      if (!this.isSocketOpen(ws)) {
+        continue;
+      }
+      const att = this.getAttachment(ws);
+      if (!att.authenticated) {
+        if (earliest === null || att.connectedAt < earliest) {
+          earliest = att.connectedAt;
+        }
+      }
+    }
+    return earliest;
+  }
+
+  private allowControlMessage(ws: WebSocket, now: number): boolean {
+    const cutoff = now - CONTROL_RATE_WINDOW_MS;
+    const existing = this.controlRateLimits.get(ws) ?? [];
+    const recent = existing.filter((ts) => ts > cutoff);
+    if (recent.length >= CONTROL_RATE_MAX_MSGS) {
+      this.controlRateLimits.set(ws, recent);
+      return false;
+    }
+    recent.push(now);
+    this.controlRateLimits.set(ws, recent);
+    return true;
+  }
+
+  private safeSend(
+    ws: WebSocket,
+    data: string | ArrayBuffer | ArrayBufferView,
+  ): void {
+    try {
+      ws.send(data);
+    } catch {
+      // Peer socket broke; ignore so healthy peers are unaffected.
+    }
+  }
+
+  private safeClose(ws: WebSocket, code = 1000, reason = ""): void {
+    try {
+      ws.close(code, reason);
+    } catch {
+      // Ignore already-closed sockets.
+    }
+  }
+
+  private refuseAndClose(ws: WebSocket, reason: string): void {
+    this.closedSockets.add(ws);
+    this.safeSend(ws, JSON.stringify({ t: "refused", reason }));
+    this.safeClose(ws, 1008, reason.slice(0, 120));
+  }
+
+  private buildMembersList(peers: AuthenticatedPeer[]): MemberEntry[] {
+    return peers
+      .slice()
+      .sort((a, b) => a.att.mac[5] - b.att.mac[5])
+      .map((peer) => ({
+        nick: peer.att.nick,
+        mac: peer.att.mac,
+        game: peer.att.game,
+      }));
+  }
+
+  private broadcastMembers(peers?: AuthenticatedPeer[]): void {
+    const activePeers = peers ?? this.getAuthenticatedPeers();
+    const payload = JSON.stringify({
+      t: "members",
+      list: this.buildMembersList(activePeers),
+    });
+    for (const peer of activePeers) {
+      this.safeSend(peer.ws, payload);
+    }
+  }
+
+  private async upsertDirectory(
+    cfg: RoomConfig,
+    playerCount: number,
+    now: number,
+    readErrorBody = false,
+  ): Promise<DirectoryUpsertResult> {
+    const summary: RoomSummary = {
+      id: cfg.id,
+      name: cfg.name,
+      description: cfg.description,
+      region: cfg.region,
+      region_label: cfg.region_label,
+      host_nickname: cfg.host_nickname,
+      has_password: cfg.has_password,
+      player_count: playerCount,
+      max_players: cfg.max_players,
+      protocol_version: PROTOCOL_VERSION,
+      created_at: cfg.created_at,
+      updated_at: now,
+    };
+    const stub = this.getDirectoryStub();
+    const res = await stub.fetch("https://directory.internal/upsert", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(summary),
+    });
+    if (!res.ok && readErrorBody) {
+      const errorBody = await res.text();
+      return { ok: false, status: res.status, errorBody };
+    }
+    await res.body?.cancel();
+    return { ok: res.ok, status: res.status };
+  }
+
+  private async removeFromDirectory(roomId: string): Promise<void> {
+    try {
+      const stub = this.getDirectoryStub();
+      const res = await stub.fetch("https://directory.internal/remove", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: roomId }),
+      });
+      await res.body?.cancel();
+    } catch {
+      // Best-effort cleanup; DirectoryDO's 120s stale TTL is a fallback safety net.
+    }
+  }
+
+  private async destroyRoom(roomId?: string): Promise<void> {
+    this.destroyed = true;
+    this.wrongPasswordWindow = [];
+
+    for (const ws of this.ctx.getWebSockets()) {
+      this.closedSockets.add(ws);
+      const att = this.getAttachment(ws);
+      if (att.authenticated) {
+        att.authenticated = false;
+        att.mac = null;
+        try {
+          ws.serializeAttachment(att);
+        } catch {
+          // Ignore
+        }
+      }
+      this.safeClose(ws, 1001, "Room closed.");
+    }
+
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+
+    if (roomId) {
+      await this.removeFromDirectory(roomId);
+    }
+  }
+
+  private async scheduleEarliestAlarm(targetMs: number): Promise<void> {
+    const existing = await this.ctx.storage.getAlarm();
+    if (existing === null || existing > targetMs) {
+      await this.ctx.storage.setAlarm(targetMs);
+    }
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (request.method === "POST" && url.pathname === "/init") {
+      let body: RoomInitPayload;
+      try {
+        body = (await request.json()) as RoomInitPayload;
+      } catch {
+        return Response.json({ error: "Invalid JSON" }, { status: 400 });
+      }
+
+      const existingCfg = await this.loadConfig();
+      if (existingCfg?.active) {
+        return Response.json(
+          { error: "Room already initialized." },
+          { status: 409 },
+        );
+      }
+
+      const now = Date.now();
+      const cfg: RoomConfig = {
+        ...body,
+        created_at: now,
+        active: true,
+        had_player: false,
+      };
+
+      const dirRes = await this.upsertDirectory(cfg, 0, now, true);
+      if (!dirRes.ok) {
+        return new Response(
+          dirRes.errorBody ?? JSON.stringify({ error: "Directory rejected room." }),
+          {
+            status: dirRes.status,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+
+      this.destroyed = false;
+      this.wrongPasswordWindow = [];
+      await this.saveConfig(cfg);
+      await this.ctx.storage.setAlarm(now + INITIAL_EMPTY_GRACE_MS);
+
+      return Response.json({ ok: true });
+    }
+
+    if (
+      request.method === "GET" &&
+      (url.pathname === "/ws" || url.pathname.endsWith("/ws"))
+    ) {
+      const upgrade = request.headers.get("Upgrade");
+      if (!upgrade || upgrade.toLowerCase() !== "websocket") {
+        return Response.json(
+          { error: "Expected WebSocket upgrade." },
+          { status: 426 },
+        );
+      }
+
+      const cfg = await this.loadConfig();
+      if (!cfg || !cfg.active || this.destroyed) {
+        return Response.json(
+          { error: "Room is closed or does not exist." },
+          { status: 404 },
+        );
+      }
+
+      if (this.countPendingUnauthSockets() >= MAX_PENDING_UNAUTH_SOCKETS) {
+        return Response.json(
+          { error: "Too many pending connections." },
+          { status: 429 },
+        );
+      }
+
+      const pair = new WebSocketPair();
+      const client = pair[0];
+      const server = pair[1];
+
+      const now = Date.now();
+      const attachment: ClientAttachment = {
+        authenticated: false,
+        mac: null,
+        nick: "",
+        game: "",
+        connectedAt: now,
+      };
+
+      this.ctx.acceptWebSocket(server);
+      server.serializeAttachment(attachment);
+
+      await this.scheduleEarliestAlarm(now + UNAUTH_TIMEOUT_MS);
+
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    return Response.json({ error: "Not found" }, { status: 404 });
+  }
+
+  async webSocketMessage(
+    ws: WebSocket,
+    message: string | ArrayBuffer,
+  ): Promise<void> {
+    if (this.destroyed || this.closedSockets.has(ws) || this.handshaking.has(ws)) {
+      return;
+    }
+
+    const att = this.getAttachment(ws);
+
+    if (typeof message === "string") {
+      if (message.length > MAX_TEXT_FRAME_CHARS) {
+        if (!att.authenticated) {
+          this.refuseAndClose(ws, "Message too large.");
+        }
+        return;
+      }
+
+      let parsed: Record<string, unknown>;
+      try {
+        const raw = JSON.parse(message) as unknown;
+        if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+          if (!att.authenticated) {
+            this.refuseAndClose(ws, "Malformed handshake message.");
+          }
+          return;
+        }
+        parsed = raw as Record<string, unknown>;
+      } catch {
+        if (!att.authenticated) {
+          this.refuseAndClose(ws, "Malformed JSON.");
+        }
+        return;
+      }
+
+      if (!att.authenticated) {
+        await this.handleHello(ws, att, parsed);
+        return;
+      }
+
+      await this.handleAuthenticatedText(ws, att, parsed);
+      return;
+    }
+
+    if (message instanceof ArrayBuffer) {
+      if (!att.authenticated || att.mac === null) {
+        return;
+      }
+      this.handleBinaryBatch(ws, att.mac, new Uint8Array(message));
+    }
+  }
+
+  private async handleHello(
+    ws: WebSocket,
+    att: ClientAttachment,
+    msg: Record<string, unknown>,
+  ): Promise<void> {
+    this.handshaking.add(ws);
+    try {
+      if (msg.t !== "hello") {
+        this.refuseAndClose(ws, "Expected hello handshake.");
+        return;
+      }
+
+      const initialCfg = await this.loadConfig();
+      if (!initialCfg || !initialCfg.active || this.destroyed) {
+        this.refuseAndClose(ws, "Room is closed.");
+        return;
+      }
+
+      if (msg.v !== PROTOCOL_VERSION) {
+        this.refuseAndClose(ws, "Unsupported room protocol version.");
+        return;
+      }
+
+      if (initialCfg.has_password) {
+        const now = Date.now();
+        this.wrongPasswordWindow = this.wrongPasswordWindow.filter(
+          (ts) => ts > now - WRONG_PASSWORD_WINDOW_MS,
+        );
+        if (this.wrongPasswordWindow.length >= WRONG_PASSWORD_MAX_ATTEMPTS) {
+          this.refuseAndClose(
+            ws,
+            "Too many failed password attempts. Try again shortly.",
+          );
+          return;
+        }
+
+        const candidatePw = sanitizePassword(msg.pw);
+        const valid = await verifyPassword(
+          candidatePw,
+          initialCfg.password_salt,
+          initialCfg.password_hash,
+        );
+        if (!valid) {
+          this.wrongPasswordWindow.push(Date.now());
+          this.refuseAndClose(ws, "Wrong room password.");
+          return;
+        }
+        this.wrongPasswordWindow = [];
+      }
+
+      // Re-validate state after async password verification / storage reads.
+      if (
+        this.destroyed ||
+        this.closedSockets.has(ws) ||
+        ws.readyState !== WebSocket.READY_STATE_OPEN
+      ) {
+        return;
+      }
+      if (this.getAttachment(ws).authenticated) {
+        return;
+      }
+
+      const cfg = await this.loadConfig();
+      if (!cfg || !cfg.active || this.destroyed) {
+        this.refuseAndClose(ws, "Room is closed.");
+        return;
+      }
+      if (
+        this.closedSockets.has(ws) ||
+        ws.readyState !== WebSocket.READY_STATE_OPEN ||
+        this.getAttachment(ws).authenticated
+      ) {
+        return;
+      }
+
+      const existingPeers = this.getAuthenticatedPeers(ws);
+      if (existingPeers.length >= cfg.max_players) {
+        this.refuseAndClose(ws, "Room is full.");
+        return;
+      }
+
+      const nickname = sanitizeNickname(msg.nick);
+      const lowerNick = nickname.toLowerCase();
+      const duplicate = existingPeers.some(
+        (peer) => peer.att.nick.toLowerCase() === lowerNick,
+      );
+      if (duplicate) {
+        this.refuseAndClose(
+          ws,
+          "That nickname is already taken in this room.",
+        );
+        return;
+      }
+
+      const usedSlots = new Set<number>(
+        existingPeers.map((peer) => peer.att.mac[5]),
+      );
+      let assignedSlot: number | null = null;
+      for (let slot = 1; slot <= 6; slot++) {
+        if (!usedSlots.has(slot)) {
+          assignedSlot = slot;
+          break;
+        }
+      }
+      if (assignedSlot === null) {
+        this.refuseAndClose(ws, "Room is full.");
+        return;
+      }
+
+      const mac = makeVirtualMac(assignedSlot);
+      att.authenticated = true;
+      att.mac = mac;
+      att.nick = nickname;
+      att.game = "";
+      ws.serializeAttachment(att);
+
+      const now = Date.now();
+      let cfgChanged = false;
+      if (!cfg.had_player) {
+        cfg.had_player = true;
+        cfgChanged = true;
+      }
+      if (existingPeers.length === 0) {
+        cfg.host_nickname = nickname;
+        cfgChanged = true;
+      }
+      if (cfgChanged) {
+        await this.saveConfig(cfg);
+      }
+
+      if (this.destroyed || !this.isSocketOpen(ws)) {
+        return;
+      }
+
+      this.safeSend(
+        ws,
+        JSON.stringify({
+          t: "welcome",
+          mac,
+          room: cfg.name,
+          desc: cfg.description,
+          region: cfg.region,
+          region_label: cfg.region_label,
+        }),
+      );
+
+      const allPeers = this.getAuthenticatedPeers();
+      this.broadcastMembers(allPeers);
+
+      await this.upsertDirectory(cfg, allPeers.length, now);
+
+      if (this.destroyed) {
+        return;
+      }
+
+      const earliestUnauth = this.getEarliestUnauthConnectedAt();
+      const nextAlarm =
+        earliestUnauth !== null
+          ? Math.min(
+              now + HEARTBEAT_AFTER_JOIN_MS,
+              earliestUnauth + UNAUTH_TIMEOUT_MS,
+            )
+          : now + HEARTBEAT_AFTER_JOIN_MS;
+      await this.ctx.storage.setAlarm(nextAlarm);
+    } finally {
+      this.handshaking.delete(ws);
+    }
+  }
+
+  private async handleAuthenticatedText(
+    ws: WebSocket,
+    att: ClientAttachment,
+    msg: Record<string, unknown>,
+  ): Promise<void> {
+    switch (msg.t) {
+      case "playing": {
+        const nextGame = sanitizeGame(msg.game);
+        if (nextGame === att.game) {
+          return;
+        }
+        if (!this.allowControlMessage(ws, Date.now())) {
+          return;
+        }
+        att.game = nextGame;
+        ws.serializeAttachment(att);
+        this.broadcastMembers();
+        break;
+      }
+      case "chat": {
+        const clean = sanitizeChat(msg.text);
+        if (clean === null) {
+          return;
+        }
+        if (!this.allowControlMessage(ws, Date.now())) {
+          return;
+        }
+        const payload = JSON.stringify({
+          t: "chat",
+          from: att.nick,
+          text: clean,
+        });
+        for (const peer of this.getAuthenticatedPeers()) {
+          this.safeSend(peer.ws, payload);
+        }
+        break;
+      }
+      case "ping": {
+        if (typeof msg.n === "number" && Number.isFinite(msg.n)) {
+          this.safeSend(ws, JSON.stringify({ t: "pong", n: msg.n }));
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private handleBinaryBatch(
+    senderWs: WebSocket,
+    srcMac: MacAddress,
+    frame: Uint8Array,
+  ): void {
+    const entries = decodeClientBatch(frame);
+    if (!entries) {
+      return;
+    }
+
+    const otherPeers = this.getAuthenticatedPeers(senderWs);
+    if (otherPeers.length === 0) {
+      return;
+    }
+
+    for (const entry of entries) {
+      const encoded = encodeServerPacket(srcMac, entry.payload);
+      if (isBroadcastMac(entry.destMac)) {
+        for (const peer of otherPeers) {
+          this.safeSend(peer.ws, encoded);
+        }
+      } else {
+        for (const peer of otherPeers) {
+          if (macEquals(peer.att.mac, entry.destMac)) {
+            this.safeSend(peer.ws, encoded);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  private async handleDisconnect(ws: WebSocket): Promise<void> {
+    if (this.closedSockets.has(ws)) {
+      return;
+    }
+    this.closedSockets.add(ws);
+
+    const att = this.getAttachment(ws);
+    const wasAuthenticated = att.authenticated;
+
+    if (wasAuthenticated) {
+      att.authenticated = false;
+      att.mac = null;
+      try {
+        ws.serializeAttachment(att);
+      } catch {
+        // Socket already torn down
+      }
+    }
+
+    this.safeClose(ws, 1000, "");
+
+    if (!wasAuthenticated || this.destroyed) {
+      return;
+    }
+
+    const cfg = await this.loadConfig();
+    if (!cfg || !cfg.active || this.destroyed) {
+      return;
+    }
+
+    const remainingPeers = this.getAuthenticatedPeers(ws);
+    if (remainingPeers.length === 0) {
+      cfg.active = false;
+      await this.destroyRoom(cfg.id);
+      return;
+    }
+
+    if (att.nick === cfg.host_nickname) {
+      const nextHost = remainingPeers
+        .slice()
+        .sort((a, b) => a.att.connectedAt - b.att.connectedAt)[0];
+      if (nextHost) {
+        cfg.host_nickname = nextHost.att.nick;
+        await this.saveConfig(cfg);
+      }
+    }
+
+    if (this.destroyed) {
+      return;
+    }
+
+    this.broadcastMembers(remainingPeers);
+    await this.upsertDirectory(cfg, remainingPeers.length, Date.now());
+  }
+
+  async webSocketClose(
+    ws: WebSocket,
+    _code: number,
+    _reason: string,
+    _wasClean: boolean,
+  ): Promise<void> {
+    await this.handleDisconnect(ws);
+  }
+
+  async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
+    await this.handleDisconnect(ws);
+  }
+
+  async alarm(): Promise<void> {
+    if (this.destroyed) {
+      return;
+    }
+    const now = Date.now();
+    const cfg = await this.loadConfig();
+    if (!cfg || !cfg.active) {
+      await this.destroyRoom(cfg?.id);
+      return;
+    }
+
+    let earliestRemainingUnauth: number | null = null;
+    for (const ws of this.ctx.getWebSockets()) {
+      if (!this.isSocketOpen(ws)) {
+        continue;
+      }
+      const att = this.getAttachment(ws);
+      if (!att.authenticated) {
+        if (now - att.connectedAt >= UNAUTH_TIMEOUT_MS) {
+          this.refuseAndClose(ws, "Handshake timed out.");
+        } else if (
+          earliestRemainingUnauth === null ||
+          att.connectedAt < earliestRemainingUnauth
+        ) {
+          earliestRemainingUnauth = att.connectedAt;
+        }
+      }
+    }
+
+    const authPeers = this.getAuthenticatedPeers();
+    if (authPeers.length === 0) {
+      const graceDeadline = cfg.created_at + INITIAL_EMPTY_GRACE_MS;
+      if (!cfg.had_player && now < graceDeadline) {
+        const nextAlarm =
+          earliestRemainingUnauth !== null
+            ? Math.min(graceDeadline, earliestRemainingUnauth + UNAUTH_TIMEOUT_MS)
+            : graceDeadline;
+        await this.ctx.storage.setAlarm(nextAlarm);
+        return;
+      }
+
+      cfg.active = false;
+      await this.destroyRoom(cfg.id);
+      return;
+    }
+
+    await this.upsertDirectory(cfg, authPeers.length, now);
+    if (this.destroyed) {
+      return;
+    }
+
+    const nextAlarm =
+      earliestRemainingUnauth !== null
+        ? Math.min(
+            now + HEARTBEAT_ALARM_MS,
+            earliestRemainingUnauth + UNAUTH_TIMEOUT_MS,
+          )
+        : now + HEARTBEAT_ALARM_MS;
+    await this.ctx.storage.setAlarm(nextAlarm);
+  }
+}

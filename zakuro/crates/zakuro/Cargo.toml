@@ -37,6 +37,10 @@ socket2 = "0.5"
 rusty_enet = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-websockets = { version = "0.13", default-features = false, features = ["client", "ring", "rustls-bring-your-own-connector", "rustls-tls12", "rand"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+http = "1"
 webpki-roots = "1"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
@@ -69,6 +73,7 @@ jni = "0.21"
 
 [dev-dependencies]
 zakuro-fs = { workspace = true, features = ["testing"] }
+tokio-websockets = { version = "0.13", default-features = false, features = ["client", "server", "ring", "rustls-bring-your-own-connector", "rustls-tls12", "rand"] }
 
 # the computer's camera, for the console's, with the frames turned into
 # pictures here rather than by its C decoder

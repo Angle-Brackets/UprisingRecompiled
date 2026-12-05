@@ -45,14 +45,24 @@ const LVD_BG_PNG: &[u8] = include_bytes!("../assets/light_vs_dark_bg.png");
 const LVD_BG_ASPECT: f32 = 520.0 / 1136.0;
 
 /// Ephemeral UI state for the Multiplayer modal.
-#[derive(Default)]
 pub struct MpUiState {
     pub tab: MpTab,
     pub invite_input: String,
     pub join_password: String,
     pub reveal_invite_code: bool,
     pub direct_drawer_open: bool,
-    pub citra_direct_open: bool,
+    pub legacy_citra_open: bool,
+    pub ws_host_open: bool,
+    pub ws_server_drawer_open: bool,
+    pub ws_room_desc: String,
+    pub ws_region: crate::ws_room::RoomRegion,
+    pub ws_max_players: usize,
+    pub ws_host_password: String,
+    pub ws_join_password: String,
+    pub ws_rooms: Vec<crate::ws_room::WsPublicRoom>,
+    pub ws_rooms_loading: bool,
+    pub ws_rooms_error: Option<String>,
+    pub ws_rooms_fetched: bool,
     pub copied_until: Option<Instant>,
     pub connecting_label: String,
     pub public_rooms: Vec<crate::lobby_directory::PublicRoom>,
@@ -61,6 +71,38 @@ pub struct MpUiState {
     pub public_rooms_fetched: bool,
     pub chat_input: String,
     lvd_bg_tex: Option<egui::TextureHandle>,
+}
+
+impl Default for MpUiState {
+    fn default() -> Self {
+        Self {
+            tab: MpTab::default(),
+            invite_input: String::new(),
+            join_password: String::new(),
+            reveal_invite_code: false,
+            direct_drawer_open: false,
+            legacy_citra_open: false,
+            ws_host_open: false,
+            ws_server_drawer_open: false,
+            ws_room_desc: String::new(),
+            ws_region: crate::ws_room::RoomRegion::Auto,
+            ws_max_players: 6,
+            ws_host_password: String::new(),
+            ws_join_password: String::new(),
+            ws_rooms: Vec::new(),
+            ws_rooms_loading: false,
+            ws_rooms_error: None,
+            ws_rooms_fetched: false,
+            copied_until: None,
+            connecting_label: String::new(),
+            public_rooms: Vec::new(),
+            public_rooms_loading: false,
+            public_rooms_error: None,
+            public_rooms_fetched: false,
+            chat_input: String::new(),
+            lvd_bg_tex: None,
+        }
+    }
 }
 
 fn ensure_lvd_bg_texture<'a>(
@@ -383,6 +425,24 @@ fn draw_connected_room(
                             INK,
                             ORANGE,
                         );
+                        if let Some(region) = &room.region {
+                            draw_pill(
+                                ui,
+                                region,
+                                Color32::from_rgb(234, 242, 252),
+                                Color32::from_rgb(32, 74, 135),
+                                Color32::from_rgb(120, 160, 210),
+                            );
+                        }
+                        if room.ip_protected {
+                            draw_pill(
+                                ui,
+                                "IP Protected",
+                                Color32::from_rgb(232, 245, 232),
+                                Color32::from_rgb(24, 110, 48),
+                                Color32::from_rgb(88, 168, 108),
+                            );
+                        }
                     });
                 });
 
@@ -639,9 +699,9 @@ fn draw_disconnected_tabs(
             MpTab::InviteFriends => draw_invite_friends_tab(ui, menus, settings, actions),
             MpTab::Lan => draw_lan_tab(ui, menus, settings, lan_rooms, actions),
             MpTab::PublicRooms => {
-                if !menus.mp_ui.public_rooms_fetched && !menus.mp_ui.public_rooms_loading {
-                    menus.mp_ui.public_rooms_fetched = true;
-                    actions.push(Action::RefreshPublicRooms);
+                if !menus.mp_ui.ws_rooms_fetched && !menus.mp_ui.ws_rooms_loading {
+                    menus.mp_ui.ws_rooms_fetched = true;
+                    actions.push(Action::RefreshWsPublicRooms);
                 }
                 draw_public_rooms_tab(ui, menus, settings, actions);
             }
@@ -656,10 +716,42 @@ fn draw_invite_friends_tab(
     actions: &mut Vec<Action>,
 ) {
     section_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut settings.p2p_hide_ip, "");
+            ui.label(
+                RichText::new("Hide IP (Relay-Only) for Host & Join")
+                    .strong()
+                    .small()
+                    .color(INK),
+            );
+            if settings.p2p_hide_ip {
+                draw_pill(
+                    ui,
+                    "IP Protected",
+                    Color32::from_rgb(232, 245, 232),
+                    Color32::from_rgb(24, 110, 48),
+                    Color32::from_rgb(88, 168, 108),
+                );
+            }
+        });
+        ui.label(
+            RichText::new(if settings.p2p_hide_ip {
+                "Routes traffic solely through encrypted Iroh relays so neither side sees the other's IP."
+            } else {
+                "Direct hole-punched P2P enabled for lowest ping (trusted friends only)."
+            })
+            .size(11.0)
+            .color(Color32::from_rgb(96, 86, 78)),
+        );
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, |ui| {
         ui.label(RichText::new("Host Private Room").strong().size(14.0).color(INK));
         ui.label(
             RichText::new(
-                "Zero port-forwarding peer-to-peer room using encrypted Iroh QUIC relays.",
+                "Zero port-forwarding peer-to-peer room using encrypted Iroh QUIC.",
             )
             .small()
             .color(Color32::from_rgb(88, 78, 70)),
@@ -1006,126 +1098,224 @@ fn draw_public_rooms_tab(
     settings: &mut Settings,
     actions: &mut Vec<Action>,
 ) {
+    // Primary section: IP-protected Public Rooms hosted on Cloudflare Durable Objects.
     section_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Public Lobby Directory (Citra / Azahar)")
+                RichText::new("Uprising Public Rooms")
                     .strong()
-                    .size(13.5)
+                    .size(14.0)
                     .color(INK),
             );
+            draw_pill(
+                ui,
+                "IP Protected",
+                Color32::from_rgb(232, 245, 232),
+                Color32::from_rgb(24, 110, 48),
+                Color32::from_rgb(88, 168, 108),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if menus.mp_ui.public_rooms_loading {
+                if menus.mp_ui.ws_rooms_loading {
                     ui.spinner();
-                } else if parchment_button(ui, "Refresh", vec2(78.0, 24.0), true).clicked() {
-                    actions.push(Action::RefreshPublicRooms);
+                } else if parchment_button(ui, "Refresh", vec2(74.0, 24.0), false).clicked() {
+                    actions.push(Action::RefreshWsPublicRooms);
                 }
-                if parchment_button(ui, "Reset", vec2(60.0, 24.0), false).clicked() {
-                    settings.lobby_api_url = crate::lobby_directory::DEFAULT_LOBBY_URL.to_owned();
-                    actions.push(Action::RefreshPublicRooms);
+                let host_btn = if menus.mp_ui.ws_host_open {
+                    "Cancel Host"
+                } else {
+                    "+ Host Public"
+                };
+                if parchment_button(ui, host_btn, vec2(106.0, 24.0), !menus.mp_ui.ws_host_open)
+                    .clicked()
+                {
+                    menus.mp_ui.ws_host_open = !menus.mp_ui.ws_host_open;
                 }
             });
         });
+        ui.add_space(3.0);
+        ui.label(
+            RichText::new(
+                "Cloud-relayed rooms — neither hosts nor players ever see each other's IP address.",
+            )
+            .small()
+            .color(Color32::from_rgb(88, 78, 70)),
+        );
+
+        if menus.mp_ui.ws_host_open {
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(PAPER)
+                .stroke(Stroke::new(1.0, PAPER_SHADOW))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Create Public Room").strong().size(13.0).color(INK));
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            vec2(78.0, 22.0),
+                            egui::Label::new(RichText::new("Room Name").small().color(INK)),
+                        );
+                        let w = (ui.available_width() - 4.0).max(120.0);
+                        ui.add_sized(
+                            vec2(w, 24.0),
+                            egui::TextEdit::singleline(&mut settings.room_name)
+                                .hint_text("Skyworld Together"),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            vec2(78.0, 22.0),
+                            egui::Label::new(RichText::new("Note").small().color(INK)),
+                        );
+                        let w = (ui.available_width() - 4.0).max(120.0);
+                        ui.add_sized(
+                            vec2(w, 24.0),
+                            egui::TextEdit::singleline(&mut menus.mp_ui.ws_room_desc)
+                                .hint_text("Optional (e.g. Light vs. Dark, all regions)"),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            vec2(78.0, 22.0),
+                            egui::Label::new(RichText::new("Region").small().color(INK)),
+                        );
+                        egui::ComboBox::from_id_salt("ws_room_region_combo")
+                            .width(124.0)
+                            .selected_text(menus.mp_ui.ws_region.label())
+                            .show_ui(ui, |ui| {
+                                for region in crate::ws_room::RoomRegion::ALL {
+                                    ui.selectable_value(
+                                        &mut menus.mp_ui.ws_region,
+                                        region,
+                                        region.label(),
+                                    );
+                                }
+                            });
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Max").small().color(INK));
+                        egui::ComboBox::from_id_salt("ws_room_max_combo")
+                            .width(56.0)
+                            .selected_text(format!("{}P", menus.mp_ui.ws_max_players.clamp(2, 6)))
+                            .show_ui(ui, |ui| {
+                                for n in 2..=6 {
+                                    ui.selectable_value(
+                                        &mut menus.mp_ui.ws_max_players,
+                                        n,
+                                        format!("{n}P"),
+                                    );
+                                }
+                            });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            vec2(78.0, 22.0),
+                            egui::Label::new(RichText::new("Password").small().color(INK)),
+                        );
+                        let btn_w = 148.0;
+                        let w = (ui.available_width() - btn_w - 8.0).max(90.0);
+                        ui.add_sized(
+                            vec2(w, 24.0),
+                            egui::TextEdit::singleline(&mut menus.mp_ui.ws_host_password)
+                                .password(true)
+                                .hint_text("Optional"),
+                        );
+                        ui.add_space(4.0);
+                        if parchment_button(ui, "Create & Join Room", vec2(btn_w, 26.0), true)
+                            .clicked()
+                        {
+                            actions.push(Action::HostWsPublicRoom {
+                                name: settings.room_name.clone(),
+                                description: menus.mp_ui.ws_room_desc.clone(),
+                                region: menus.mp_ui.ws_region,
+                                max_players: menus.mp_ui.ws_max_players.clamp(2, 6),
+                                password: menus.mp_ui.ws_host_password.clone(),
+                            });
+                        }
+                    });
+                });
+        }
+
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Lobby URL").small().color(INK));
-            let field_w = (ui.available_width() - 4.0).max(140.0);
-            let resp = ui.add_sized(
-                vec2(field_w, 24.0),
-                egui::TextEdit::singleline(&mut settings.lobby_api_url)
-                    .font(egui::TextStyle::Monospace)
-                    .hint_text(crate::lobby_directory::DEFAULT_LOBBY_URL),
-            );
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                actions.push(Action::RefreshPublicRooms);
-            }
-        });
-        ui.add_space(5.0);
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut settings.lobby_kiu_only, "");
-            ui.label(RichText::new("Kid Icarus Only").small().color(INK));
-            ui.add_space(10.0);
-            ui.label(RichText::new("Password").small().color(INK));
-            let pw_w = ui.available_width().max(80.0);
+            ui.label(RichText::new("Join Password").small().color(INK));
+            let pw_w = (ui.available_width() - 120.0).max(100.0);
             ui.add_sized(
                 vec2(pw_w, 22.0),
-                egui::TextEdit::singleline(&mut menus.room_password)
+                egui::TextEdit::singleline(&mut menus.mp_ui.ws_join_password)
                     .password(true)
-                    .hint_text("Optional"),
-            );
-        });
-    });
-
-    ui.add_space(8.0);
-
-    section_card(ui, |ui| {
-        let total = menus.mp_ui.public_rooms.len();
-        let filtered: Vec<&crate::lobby_directory::PublicRoom> = menus
-            .mp_ui
-            .public_rooms
-            .iter()
-            .filter(|r| !settings.lobby_kiu_only || r.is_kiu())
-            .collect();
-
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Discovered Public Rooms")
-                    .strong()
-                    .size(13.5)
-                    .color(INK),
+                    .hint_text("If room is locked"),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let count_label = if total > 0 {
-                    format!("{} of {} rooms", filtered.len(), total)
+                let srv_lbl = if menus.mp_ui.ws_server_drawer_open {
+                    "v Server"
                 } else {
-                    "0 rooms".to_owned()
+                    "> Server"
                 };
-                ui.label(
-                    RichText::new(count_label)
-                        .small()
-                        .color(Color32::from_rgb(86, 76, 68)),
-                );
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(srv_lbl).small().color(INK)).frame(false),
+                    )
+                    .clicked()
+                {
+                    menus.mp_ui.ws_server_drawer_open = !menus.mp_ui.ws_server_drawer_open;
+                }
             });
         });
-        ui.add_space(6.0);
+        if menus.mp_ui.ws_server_drawer_open {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("URL").small().color(INK));
+                let reset_w = 56.0;
+                let w = (ui.available_width() - reset_w - 8.0).max(120.0);
+                let resp = ui.add_sized(
+                    vec2(w, 22.0),
+                    egui::TextEdit::singleline(&mut settings.public_room_server_url)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text(crate::ws_room::DEFAULT_PUBLIC_ROOM_URL),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    actions.push(Action::RefreshWsPublicRooms);
+                }
+                if parchment_button(ui, "Reset", vec2(reset_w, 22.0), false).clicked() {
+                    settings.public_room_server_url =
+                        crate::ws_room::DEFAULT_PUBLIC_ROOM_URL.to_owned();
+                    actions.push(Action::RefreshWsPublicRooms);
+                }
+            });
+        }
 
-        if let Some(err) = &menus.mp_ui.public_rooms_error {
+        ui.add_space(8.0);
+
+        if let Some(err) = &menus.mp_ui.ws_rooms_error {
             ui.label(RichText::new(err).small().color(RED));
             ui.add_space(4.0);
         }
 
-        if menus.mp_ui.public_rooms_loading && total == 0 {
+        if menus.mp_ui.ws_rooms_loading && menus.mp_ui.ws_rooms.is_empty() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Fetching Azahar/Citra public rooms...")
+                    RichText::new("Loading IP-protected public rooms...")
                         .small()
                         .color(Color32::from_rgb(88, 78, 70)),
                 );
             });
-        } else if filtered.is_empty() && total > 0 {
-            ui.label(
-                RichText::new(format!(
-                    "No Kid Icarus: Uprising rooms online right now ({total} other rooms online)."
-                ))
-                .small()
-                .color(Color32::from_rgb(88, 78, 70)),
-            );
-            ui.add_space(6.0);
-            if parchment_button(ui, "Show All Rooms", vec2(138.0, 26.0), false).clicked() {
-                settings.lobby_kiu_only = false;
-            }
-        } else if filtered.is_empty() {
+        } else if menus.mp_ui.ws_rooms.is_empty() {
             ui.label(
                 RichText::new(
-                    "No public rooms found. Check the Lobby URL above or connect directly below.",
+                    "No public rooms open right now. Click '+ Host Public' above to open one!",
                 )
                 .small()
                 .color(Color32::from_rgb(96, 86, 78)),
             );
         } else {
-            for room in filtered {
+            for room in &menus.mp_ui.ws_rooms {
                 egui::Frame::new()
                     .fill(PAPER)
                     .stroke(Stroke::new(1.0, PAPER_SHADOW))
@@ -1137,9 +1327,16 @@ fn draw_public_rooms_tab(
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new(truncate_preview(&room.name, 42))
+                                        RichText::new(truncate_preview(&room.name, 36))
                                             .strong()
                                             .color(INK),
+                                    );
+                                    draw_pill(
+                                        ui,
+                                        room.display_region(),
+                                        Color32::from_rgb(234, 242, 252),
+                                        Color32::from_rgb(32, 74, 135),
+                                        Color32::from_rgb(120, 160, 210),
                                     );
                                     if room.has_password {
                                         draw_pill(
@@ -1150,53 +1347,23 @@ fn draw_public_rooms_tab(
                                             Color32::from_rgb(200, 120, 96),
                                         );
                                     }
-                                    if room.is_kiu() {
-                                        draw_pill(
-                                            ui,
-                                            "KIU",
-                                            Color32::from_rgb(232, 245, 232),
-                                            Color32::from_rgb(24, 110, 48),
-                                            Color32::from_rgb(88, 168, 108),
-                                        );
-                                    }
                                 });
-                                let game_label = if room.preferred_game_name.is_empty() {
-                                    "Any 3DS Title"
-                                } else {
-                                    room.preferred_game_name.as_str()
-                                };
-                                let mut meta = if room.owner.is_empty() {
-                                    format!(
-                                        "{game_label} · {}/{} players",
-                                        room.players.len(),
-                                        room.max_players
-                                    )
+                                let meta = if room.host_nickname.is_empty() {
+                                    format!("{}/{} players", room.player_count, room.max_players)
                                 } else {
                                     format!(
-                                        "{game_label} · Host: {} · {}/{}",
-                                        room.owner,
-                                        room.players.len(),
-                                        room.max_players
+                                        "Host: {} · {}/{} players",
+                                        room.host_nickname, room.player_count, room.max_players
                                     )
                                 };
-                                if !room.players.is_empty() {
-                                    let names: Vec<&str> = room
-                                        .players
-                                        .iter()
-                                        .take(3)
-                                        .map(|p| p.nickname.as_str())
-                                        .collect();
-                                    let suffix = if room.players.len() > 3 { ", …" } else { "" };
-                                    meta.push_str(&format!(" ({}{suffix})", names.join(", ")));
-                                }
                                 ui.label(
-                                    RichText::new(truncate_preview(&meta, 62))
+                                    RichText::new(meta)
                                         .small()
                                         .color(Color32::from_rgb(86, 76, 68)),
                                 );
                                 if !room.description.trim().is_empty() {
                                     ui.label(
-                                        RichText::new(truncate_preview(&room.description, 60))
+                                        RichText::new(truncate_preview(&room.description, 58))
                                             .size(11.0)
                                             .color(Color32::from_rgb(112, 102, 92)),
                                     );
@@ -1211,9 +1378,9 @@ fn draw_public_rooms_tab(
                                         if parchment_button(ui, label, vec2(68.0, 26.0), true)
                                             .clicked()
                                         {
-                                            actions.push(Action::JoinCitraRoom {
-                                                address: room.connect_address(),
-                                                password: menus.room_password.clone(),
+                                            actions.push(Action::JoinWsPublicRoom {
+                                                room_id: room.id.clone(),
+                                                password: menus.mp_ui.ws_join_password.clone(),
                                             });
                                         }
                                     });
@@ -1228,36 +1395,214 @@ fn draw_public_rooms_tab(
 
     ui.add_space(8.0);
 
+    // Collapsible secondary drawer: Legacy Citra / Azahar ENet servers.
     section_card(ui, |ui| {
-        let toggle_label = if menus.mp_ui.citra_direct_open {
-            "v Direct Azahar / Citra Server (UDP ENet)"
-        } else {
-            "> Direct Azahar / Citra Server (UDP ENet)"
-        };
-        if ui
-            .add(
-                egui::Button::new(RichText::new(toggle_label).strong().size(13.0).color(INK))
-                    .frame(false),
-            )
-            .clicked()
-        {
-            menus.mp_ui.citra_direct_open = !menus.mp_ui.citra_direct_open;
-        }
-        if menus.mp_ui.citra_direct_open {
+        ui.horizontal(|ui| {
+            let toggle_label = if menus.mp_ui.legacy_citra_open {
+                "v Legacy Citra / Azahar Servers (UDP ENet)"
+            } else {
+                "> Legacy Citra / Azahar Servers (UDP ENet)"
+            };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(toggle_label).strong().size(13.0).color(INK))
+                        .frame(false),
+                )
+                .clicked()
+            {
+                menus.mp_ui.legacy_citra_open = !menus.mp_ui.legacy_citra_open;
+                if menus.mp_ui.legacy_citra_open
+                    && !menus.mp_ui.public_rooms_fetched
+                    && !menus.mp_ui.public_rooms_loading
+                {
+                    menus.mp_ui.public_rooms_fetched = true;
+                    actions.push(Action::RefreshPublicRooms);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                draw_pill(
+                    ui,
+                    "Direct IP",
+                    Color32::from_rgb(252, 244, 224),
+                    Color32::from_rgb(166, 98, 12),
+                    ORANGE,
+                );
+            });
+        });
+
+        if menus.mp_ui.legacy_citra_open {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Server").color(INK));
-                let btn_w = 104.0;
-                let field_w = (ui.available_width() - btn_w - 8.0).max(120.0);
+                ui.label(RichText::new("Lobby URL").small().color(INK));
+                let reset_w = 54.0;
+                let ref_w = 72.0;
+                let field_w = (ui.available_width() - reset_w - ref_w - 14.0).max(100.0);
+                let resp = ui.add_sized(
+                    vec2(field_w, 22.0),
+                    egui::TextEdit::singleline(&mut settings.lobby_api_url)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text(crate::lobby_directory::DEFAULT_LOBBY_URL),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    actions.push(Action::RefreshPublicRooms);
+                }
+                if parchment_button(ui, "Reset", vec2(reset_w, 22.0), false).clicked() {
+                    settings.lobby_api_url = crate::lobby_directory::DEFAULT_LOBBY_URL.to_owned();
+                    actions.push(Action::RefreshPublicRooms);
+                }
+                if menus.mp_ui.public_rooms_loading {
+                    ui.spinner();
+                } else if parchment_button(ui, "Refresh", vec2(ref_w, 22.0), true).clicked() {
+                    actions.push(Action::RefreshPublicRooms);
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut settings.lobby_kiu_only, "");
+                ui.label(RichText::new("Kid Icarus Only").small().color(INK));
+                ui.add_space(10.0);
+                ui.label(RichText::new("Password").small().color(INK));
+                let pw_w = ui.available_width().max(80.0);
+                ui.add_sized(
+                    vec2(pw_w, 22.0),
+                    egui::TextEdit::singleline(&mut menus.room_password)
+                        .password(true)
+                        .hint_text("Optional"),
+                );
+            });
+            ui.add_space(6.0);
+
+            let total = menus.mp_ui.public_rooms.len();
+            let filtered: Vec<&crate::lobby_directory::PublicRoom> = menus
+                .mp_ui
+                .public_rooms
+                .iter()
+                .filter(|r| !settings.lobby_kiu_only || r.is_kiu())
+                .collect();
+
+            if let Some(err) = &menus.mp_ui.public_rooms_error {
+                ui.label(RichText::new(err).small().color(RED));
+                ui.add_space(4.0);
+            }
+
+            if menus.mp_ui.public_rooms_loading && total == 0 {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Fetching Azahar/Citra public rooms...")
+                            .small()
+                            .color(Color32::from_rgb(88, 78, 70)),
+                    );
+                });
+            } else if filtered.is_empty() && total > 0 {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "No KIU rooms online ({total} other Azahar/Citra rooms)."
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(88, 78, 70)),
+                    );
+                    if parchment_button(ui, "Show All", vec2(78.0, 22.0), false).clicked() {
+                        settings.lobby_kiu_only = false;
+                    }
+                });
+            } else if filtered.is_empty() {
+                ui.label(
+                    RichText::new("No Azahar/Citra rooms found.")
+                        .small()
+                        .color(Color32::from_rgb(96, 86, 78)),
+                );
+            } else {
+                for room in filtered {
+                    egui::Frame::new()
+                        .fill(PAPER)
+                        .stroke(Stroke::new(1.0, PAPER_SHADOW))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(truncate_preview(&room.name, 40))
+                                                .strong()
+                                                .color(INK),
+                                        );
+                                        if room.has_password {
+                                            draw_pill(
+                                                ui,
+                                                "Locked",
+                                                Color32::from_rgb(252, 240, 232),
+                                                Color32::from_rgb(160, 48, 32),
+                                                Color32::from_rgb(200, 120, 96),
+                                            );
+                                        }
+                                        if room.is_kiu() {
+                                            draw_pill(
+                                                ui,
+                                                "KIU",
+                                                Color32::from_rgb(232, 245, 232),
+                                                Color32::from_rgb(24, 110, 48),
+                                                Color32::from_rgb(88, 168, 108),
+                                            );
+                                        }
+                                    });
+                                    let game_label = if room.preferred_game_name.is_empty() {
+                                        "Any 3DS Title"
+                                    } else {
+                                        room.preferred_game_name.as_str()
+                                    };
+                                    let meta = format!(
+                                        "{game_label} · {}/{} players",
+                                        room.players.len(),
+                                        room.max_players
+                                    );
+                                    ui.label(
+                                        RichText::new(truncate_preview(&meta, 56))
+                                            .small()
+                                            .color(Color32::from_rgb(86, 76, 68)),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let can_join = !room.is_full();
+                                        ui.add_enabled_ui(can_join, |ui| {
+                                            let label = if room.is_full() { "Full" } else { "Join" };
+                                            if parchment_button(ui, label, vec2(68.0, 26.0), true)
+                                                .clicked()
+                                            {
+                                                actions.push(Action::JoinCitraRoom {
+                                                    address: room.connect_address(),
+                                                    password: menus.room_password.clone(),
+                                                });
+                                            }
+                                        });
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Direct Server").small().color(INK));
+                let btn_w = 96.0;
+                let field_w = (ui.available_width() - btn_w - 8.0).max(110.0);
                 ui.add_sized(
                     vec2(field_w, 24.0),
                     egui::TextEdit::singleline(&mut settings.citra_room_address)
-                        .hint_text("127.0.0.1:24872"),
+                        .hint_text("host:24872"),
                 );
                 ui.add_space(4.0);
                 let can_join = !settings.citra_room_address.trim().is_empty();
                 ui.add_enabled_ui(can_join, |ui| {
-                    if parchment_button(ui, "Join Azahar", vec2(btn_w, 26.0), true).clicked() {
+                    if parchment_button(ui, "Join Azahar", vec2(btn_w, 24.0), true).clicked() {
                         actions.push(Action::JoinCitraRoom {
                             address: settings.citra_room_address.trim().to_owned(),
                             password: menus.room_password.clone(),
@@ -1665,6 +2010,35 @@ mod tests {
             },
         ];
 
+        let sample_ws_rooms = vec![
+            crate::ws_room::WsPublicRoom {
+                id: "rm_0123456789abcdef".into(),
+                name: "Skyworld Arena · Light vs. Dark".into(),
+                description: "USA + EUR cross-region friendly matches".into(),
+                region: "enam".into(),
+                region_label: "NA-East".into(),
+                host_nickname: "Palutena".into(),
+                has_password: false,
+                player_count: 3,
+                max_players: 6,
+                protocol_version: 2,
+                created_at: 1796460000,
+            },
+            crate::ws_room::WsPublicRoom {
+                id: "rm_fedcba9876543210".into(),
+                name: "Viridi's Reset Bomb FFA".into(),
+                description: "Password in Discord #tourney".into(),
+                region: "weur".into(),
+                region_label: "EU".into(),
+                host_nickname: "Viridi".into(),
+                has_password: true,
+                player_count: 2,
+                max_players: 6,
+                protocol_version: 2,
+                created_at: 1796460100,
+            },
+        ];
+
         for (tab, filename) in [
             (MpTab::InviteFriends, "qa_mp_invite_tab.png"),
             (MpTab::Lan, "qa_mp_lan_tab.png"),
@@ -1676,7 +2050,8 @@ mod tests {
             menus.multiplayer_open = true;
             menus.mp_ui.tab = tab;
             menus.mp_ui.direct_drawer_open = tab == MpTab::Lan;
-            menus.mp_ui.citra_direct_open = tab == MpTab::PublicRooms;
+            menus.mp_ui.ws_rooms_fetched = true;
+            menus.mp_ui.ws_rooms = sample_ws_rooms.clone();
             menus.mp_ui.public_rooms_fetched = true;
             menus.mp_ui.public_rooms = sample_public_rooms.clone();
             let rect = render_scene(&out_dir.join(filename), |ctx| {
@@ -1697,7 +2072,9 @@ mod tests {
             port: None,
             invite_code: Some("endpointaaec1234567890abcdef".into()),
             ping_ms: Some(0),
-            transport: "P2P Invite",
+            transport: "P2P Relay",
+            ip_protected: true,
+            region: None,
             is_host: true,
             chat_lines: Vec::new(),
             supports_chat: false,
@@ -1724,6 +2101,8 @@ mod tests {
             invite_code: None,
             ping_ms: Some(34),
             transport: "Azahar / Citra",
+            ip_protected: false,
+            region: None,
             is_host: false,
             chat_lines: vec![
                 "* Pit_ joined the room".into(),

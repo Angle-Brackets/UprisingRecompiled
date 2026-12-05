@@ -23,6 +23,7 @@ mod lobby_directory;
 mod menus;
 pub mod mod_manager;
 mod p2p;
+mod ws_room;
 mod pad_nav;
 mod present;
 mod recompile;
@@ -562,6 +563,7 @@ fn init_app(
         camera: None,
         room: None,
         room_connecting: None,
+        ws_public_rooms_rx: None,
         public_rooms_rx: None,
         lan_browser: None,
         dlp_guest: None,
@@ -1383,6 +1385,7 @@ enum ActiveRoom {
     },
     P2pHost(p2p::P2pHost),
     P2pClient(p2p::P2pConnection),
+    PublicWs(ws_room::WsRoomConnection),
     Citra {
         conn: citra_room::CitraRoomConnection,
         address: String,
@@ -1395,17 +1398,35 @@ impl ActiveRoom {
             Self::Direct { conn, .. } => conn.room().to_owned(),
             Self::P2pHost(host) => host.room_name(),
             Self::P2pClient(client) => client.room_name(),
+            Self::PublicWs(conn) => conn.room_name(),
             Self::Citra { conn, .. } => conn.room_name(),
         }
     }
 
     fn room_description(&self) -> Option<String> {
         match self {
+            Self::PublicWs(conn) => conn.description(),
             Self::Citra { conn, .. } => {
                 let d = conn.room_description();
                 (!d.is_empty()).then_some(d)
             }
             _ => None,
+        }
+    }
+
+    fn room_region(&self) -> Option<String> {
+        match self {
+            Self::PublicWs(conn) => conn.region_label(),
+            _ => None,
+        }
+    }
+
+    fn ip_protected(&self) -> bool {
+        match self {
+            Self::PublicWs(_) => true,
+            Self::P2pHost(host) => host.is_relay_only(),
+            Self::P2pClient(client) => client.is_relay_only(),
+            Self::Direct { .. } | Self::Citra { .. } => false,
         }
     }
 
@@ -1421,6 +1442,7 @@ impl ActiveRoom {
             Self::Direct { conn, .. } => conn.open(),
             Self::P2pHost(host) => host.open(),
             Self::P2pClient(client) => client.open(),
+            Self::PublicWs(conn) => conn.open(),
             Self::Citra { conn, .. } => conn.open(),
         }
     }
@@ -1430,6 +1452,7 @@ impl ActiveRoom {
             Self::Direct { conn, .. } => conn.members(),
             Self::P2pHost(host) => host.members(),
             Self::P2pClient(client) => client.members(),
+            Self::PublicWs(conn) => conn.members(),
             Self::Citra { conn, .. } => conn.members(),
         }
     }
@@ -1444,6 +1467,7 @@ impl ActiveRoom {
             }
             Self::P2pHost(host) => host.backend().playing(game),
             Self::P2pClient(client) => client.playing(game),
+            Self::PublicWs(conn) => conn.playing(game),
             Self::Citra { conn, .. } => conn.set_game_info(game, title_id),
         }
     }
@@ -1453,6 +1477,7 @@ impl ActiveRoom {
             Self::Direct { conn, .. } => conn.link(),
             Self::P2pHost(host) => host.link(),
             Self::P2pClient(client) => client.link(),
+            Self::PublicWs(conn) => conn.link(),
             Self::Citra { conn, .. } => conn.link(),
         }
     }
@@ -1468,13 +1493,14 @@ impl ActiveRoom {
             }
             Self::P2pHost(_) => Some(0),
             Self::P2pClient(client) => client.ping_ms(),
+            Self::PublicWs(conn) => conn.ping_ms(),
             Self::Citra { conn, .. } => conn.ping_ms(),
         }
     }
 
     fn invite_code(&self) -> Option<&str> {
         match self {
-            Self::Direct { .. } | Self::Citra { .. } => None,
+            Self::Direct { .. } | Self::PublicWs(_) | Self::Citra { .. } => None,
             Self::P2pHost(host) => Some(host.invite_code()),
             Self::P2pClient(client) => Some(client.invite_code()),
         }
@@ -1483,14 +1509,14 @@ impl ActiveRoom {
     fn lan_port(&self) -> Option<u16> {
         match self {
             Self::Direct { server, .. } => server.as_ref().map(|s| s.port()),
-            Self::P2pHost(_) | Self::P2pClient(_) | Self::Citra { .. } => None,
+            Self::P2pHost(_) | Self::P2pClient(_) | Self::PublicWs(_) | Self::Citra { .. } => None,
         }
     }
 
     fn lan_nonce(&self) -> Option<u64> {
         match self {
             Self::Direct { lan, .. } => lan.as_ref().map(|a| a.nonce()),
-            Self::P2pHost(_) | Self::P2pClient(_) | Self::Citra { .. } => None,
+            Self::P2pHost(_) | Self::P2pClient(_) | Self::PublicWs(_) | Self::Citra { .. } => None,
         }
     }
 
@@ -1498,7 +1524,7 @@ impl ActiveRoom {
         match self {
             Self::Direct { server, .. } => server.is_some(),
             Self::P2pHost(_) => true,
-            Self::P2pClient(_) | Self::Citra { .. } => false,
+            Self::PublicWs(_) | Self::P2pClient(_) | Self::Citra { .. } => false,
         }
     }
 
@@ -1506,25 +1532,31 @@ impl ActiveRoom {
         match self {
             Self::Direct { lan: Some(_), .. } => "LAN Host",
             Self::Direct { .. } => "LAN / TCP",
+            Self::P2pHost(host) if host.is_relay_only() => "P2P Relay",
+            Self::P2pClient(client) if client.is_relay_only() => "P2P Relay",
             Self::P2pHost(_) | Self::P2pClient(_) => "P2P Invite",
+            Self::PublicWs(_) => "Public Cloud",
             Self::Citra { .. } => "Azahar / Citra",
         }
     }
 
     fn chat_lines(&self) -> Vec<String> {
         match self {
+            Self::PublicWs(conn) => conn.chat_lines(),
             Self::Citra { conn, .. } => conn.chat_lines(),
             _ => Vec::new(),
         }
     }
 
     fn supports_chat(&self) -> bool {
-        matches!(self, Self::Citra { .. })
+        matches!(self, Self::PublicWs(_) | Self::Citra { .. })
     }
 
     fn send_chat(&self, message: &str) {
-        if let Self::Citra { conn, .. } = self {
-            conn.send_chat(message);
+        match self {
+            Self::PublicWs(conn) => conn.send_chat(message),
+            Self::Citra { conn, .. } => conn.send_chat(message),
+            _ => {}
         }
     }
 
@@ -1651,7 +1683,10 @@ struct App {
     room: Option<ActiveRoom>,
     /// Pending background room host/join worker so connecting never stalls UI/audio.
     room_connecting: Option<std::sync::mpsc::Receiver<Result<ActiveRoom, String>>>,
-    /// Pending background fetch of the Citra/Azahar public rooms directory.
+    /// Pending background fetch of IP-protected Cloudflare Durable Object public rooms.
+    ws_public_rooms_rx:
+        Option<std::sync::mpsc::Receiver<Result<Vec<ws_room::WsPublicRoom>, String>>>,
+    /// Pending background fetch of the legacy Citra/Azahar public rooms directory.
     public_rooms_rx: Option<std::sync::mpsc::Receiver<Result<Vec<lobby_directory::PublicRoom>, String>>>,
     /// Active LAN discovery listener while the Multiplayer dialog is open.
     lan_browser: Option<lan_discovery::LanBrowser>,
@@ -5625,6 +5660,17 @@ impl App {
             Action::LoadState => self.load_state(),
             Action::HostLanRoom => self.host_room(),
             Action::JoinDirectRoom(address) => self.join_room(&address),
+            Action::RefreshWsPublicRooms => self.refresh_ws_public_rooms(),
+            Action::HostWsPublicRoom {
+                name,
+                description,
+                region,
+                max_players,
+                password,
+            } => self.host_ws_public_room(&name, &description, region, max_players, &password),
+            Action::JoinWsPublicRoom { room_id, password } => {
+                self.join_ws_public_room(&room_id, &password);
+            }
             Action::RefreshPublicRooms => self.refresh_public_rooms(),
             Action::JoinCitraRoom { address, password } => self.join_citra_room(&address, &password),
             Action::SendRoomChat(message) => {
@@ -6429,6 +6475,7 @@ impl App {
         }
         self.sync_touch_overlay();
         self.poll_room_connect();
+        self.poll_ws_public_rooms();
         self.poll_public_rooms();
         self.sync_cursor_visibility();
         // a room that went away takes the game's local wireless with it
@@ -7262,8 +7309,18 @@ impl App {
         };
         let nickname = self.nickname();
         let password = self.menus.room_password.clone();
-        self.start_room_task("Starting P2P room & invite code...", move || {
-            let host = p2p::P2pHost::start(&name, &password, &nickname, 16)?;
+        let privacy = if self.settings.p2p_hide_ip {
+            p2p::P2pPrivacyMode::RelayOnly
+        } else {
+            p2p::P2pPrivacyMode::Hybrid
+        };
+        let label = if privacy == p2p::P2pPrivacyMode::RelayOnly {
+            "Starting IP-hidden P2P room..."
+        } else {
+            "Starting P2P room & invite code..."
+        };
+        self.start_room_task(label, move || {
+            let host = p2p::P2pHost::start_with_privacy(&name, &password, &nickname, 16, privacy)?;
             Ok(ActiveRoom::P2pHost(host))
         });
     }
@@ -7276,10 +7333,108 @@ impl App {
         }
         let nickname = self.nickname();
         let password = password.to_owned();
+        let privacy = if self.settings.p2p_hide_ip {
+            p2p::P2pPrivacyMode::RelayOnly
+        } else {
+            p2p::P2pPrivacyMode::Hybrid
+        };
         self.start_room_task("Connecting over P2P...", move || {
-            let conn = p2p::P2pConnection::join(&invite_code, &nickname, &password)?;
+            let conn =
+                p2p::P2pConnection::join_with_privacy(&invite_code, &nickname, &password, privacy)?;
             Ok(ActiveRoom::P2pClient(conn))
         });
+    }
+
+    /// Creates and joins an IP-protected Public Room hosted on Cloudflare Durable Objects.
+    fn host_ws_public_room(
+        &mut self,
+        name: &str,
+        description: &str,
+        region: ws_room::RoomRegion,
+        max_players: usize,
+        password: &str,
+    ) {
+        let base_url = self.settings.public_room_server_url.clone();
+        let nickname = self.nickname();
+        let room_name = match name.trim() {
+            "" => format!("{nickname}'s Room"),
+            s => s.to_owned(),
+        };
+        let req = ws_room::CreateWsRoomRequest {
+            name: room_name,
+            description: description.trim().to_owned(),
+            region: region.code().to_owned(),
+            max_players: max_players.clamp(2, 6),
+            password: password.to_owned(),
+            host_nickname: nickname.clone(),
+        };
+        let pass = password.to_owned();
+        self.start_room_task("Creating IP-protected public room...", move || {
+            let conn = ws_room::WsRoomConnection::create_and_join(&base_url, req, &nickname, &pass)?;
+            Ok(ActiveRoom::PublicWs(conn))
+        });
+    }
+
+    /// Joins an existing IP-protected Public Room on Cloudflare Durable Objects by ID.
+    fn join_ws_public_room(&mut self, room_id: &str, password: &str) {
+        let base_url = self.settings.public_room_server_url.clone();
+        let room_id = room_id.trim().to_owned();
+        if room_id.is_empty() {
+            return;
+        }
+        let nickname = self.nickname();
+        let pass = password.to_owned();
+        self.start_room_task("Joining IP-protected public room...", move || {
+            let conn = ws_room::WsRoomConnection::join(&base_url, &room_id, &nickname, &pass)?;
+            Ok(ActiveRoom::PublicWs(conn))
+        });
+    }
+
+    /// Starts an asynchronous fetch of IP-protected Cloudflare Durable Object public rooms.
+    fn refresh_ws_public_rooms(&mut self) {
+        let url = self.settings.public_room_server_url.clone();
+        self.menus.mp_ui.ws_rooms_loading = true;
+        self.menus.mp_ui.ws_rooms_error = None;
+        self.menus.mp_ui.ws_rooms_fetched = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ws_public_rooms_rx = Some(rx);
+        if std::thread::Builder::new()
+            .name("ws public rooms".into())
+            .spawn(move || {
+                let _ = tx.send(ws_room::fetch_public_rooms(&url));
+            })
+            .is_err()
+        {
+            self.ws_public_rooms_rx = None;
+            self.menus.mp_ui.ws_rooms_loading = false;
+            self.menus.mp_ui.ws_rooms_error =
+                Some("Could not start public room request thread.".into());
+        }
+    }
+
+    /// Polls any pending Cloudflare Durable Object public room directory fetch.
+    fn poll_ws_public_rooms(&mut self) {
+        let Some(rx) = &self.ws_public_rooms_rx else { return };
+        match rx.try_recv() {
+            Ok(Ok(rooms)) => {
+                self.ws_public_rooms_rx = None;
+                self.menus.mp_ui.ws_rooms_loading = false;
+                self.menus.mp_ui.ws_rooms_error = None;
+                self.menus.mp_ui.ws_rooms = rooms;
+            }
+            Ok(Err(err)) => {
+                self.ws_public_rooms_rx = None;
+                self.menus.mp_ui.ws_rooms_loading = false;
+                self.menus.mp_ui.ws_rooms_error = Some(err);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ws_public_rooms_rx = None;
+                self.menus.mp_ui.ws_rooms_loading = false;
+                self.menus.mp_ui.ws_rooms_error =
+                    Some("Public rooms fetch stopped unexpectedly.".into());
+            }
+        }
     }
 
     /// joins the direct/LAN TCP room at `address` (`host:port`).
@@ -7638,6 +7793,8 @@ impl App {
                     invite_code: active.invite_code().map(str::to_owned),
                     ping_ms: active.ping_ms(),
                     transport: active.transport_label(),
+                    ip_protected: active.ip_protected(),
+                    region: active.room_region(),
                     is_host: active.is_host(),
                     chat_lines: active.chat_lines(),
                     supports_chat: active.supports_chat(),

@@ -1,0 +1,328 @@
+import {
+  PROTOCOL_VERSION,
+  generateRoomId,
+  generateSalt,
+  hashPassword,
+  isValidRoomId,
+  resolveRegion,
+  sanitizeDescription,
+  sanitizeMaxPlayers,
+  sanitizeNickname,
+  sanitizePassword,
+  sanitizeRoomName,
+  sha256Hex,
+} from "./protocol.js";
+import type { CfGeoHint } from "./protocol.js";
+import type { Env, RoomInitPayload } from "./types.js";
+
+export { DirectoryDO } from "./directory.js";
+export { RoomDO } from "./room.js";
+
+const CORS_HEADERS: Readonly<Record<string, string>> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+};
+
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_CREATES = 10;
+const RATE_LIMIT_SALT_ROTATION_MS = 10 * 60_000;
+const RATE_LIMIT_MAX_BUCKETS = 5_000;
+const MAX_CREATE_BODY_BYTES = 8_192;
+
+let rateLimitSalt = "";
+let rateLimitSaltCreatedAt = 0;
+const rateLimitBuckets = new Map<string, number[]>();
+
+function ensureRateLimitSalt(now: number): string {
+  if (
+    !rateLimitSalt ||
+    now - rateLimitSaltCreatedAt >= RATE_LIMIT_SALT_ROTATION_MS
+  ) {
+    rateLimitSalt = generateSalt();
+    rateLimitSaltCreatedAt = now;
+    rateLimitBuckets.clear();
+  }
+  return rateLimitSalt;
+}
+
+function pruneRateLimitBuckets(cutoff: number): void {
+  for (const [bucketKey, timestamps] of rateLimitBuckets.entries()) {
+    const recent = timestamps.filter((ts) => ts > cutoff);
+    if (recent.length === 0) {
+      rateLimitBuckets.delete(bucketKey);
+    } else if (recent.length !== timestamps.length) {
+      rateLimitBuckets.set(bucketKey, recent);
+    }
+  }
+  if (rateLimitBuckets.size >= RATE_LIMIT_MAX_BUCKETS) {
+    for (const oldestKey of rateLimitBuckets.keys()) {
+      rateLimitBuckets.delete(oldestKey);
+      if (rateLimitBuckets.size < RATE_LIMIT_MAX_BUCKETS) {
+        break;
+      }
+    }
+  }
+}
+
+async function checkRoomCreateRateLimit(
+  request: Request,
+  now: number,
+): Promise<boolean> {
+  const salt = ensureRateLimitSalt(now);
+  const rawIp = request.headers.get("CF-Connecting-IP") ?? "local";
+  const key = await sha256Hex(`${salt}:${rawIp}`);
+
+  const cutoff = now - RATE_LIMIT_WINDOW_MS;
+  const existing = rateLimitBuckets.get(key) ?? [];
+  const recent = existing.filter((ts) => ts > cutoff);
+
+  if (recent.length >= RATE_LIMIT_MAX_CREATES) {
+    rateLimitBuckets.delete(key);
+    rateLimitBuckets.set(key, recent);
+    return false;
+  }
+
+  recent.push(now);
+  if (
+    !rateLimitBuckets.has(key) &&
+    rateLimitBuckets.size >= RATE_LIMIT_MAX_BUCKETS
+  ) {
+    pruneRateLimitBuckets(cutoff);
+  }
+  rateLimitBuckets.delete(key);
+  rateLimitBuckets.set(key, recent);
+  return true;
+}
+
+async function readBoundedTextBody(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; text: string } | { ok: false; status: 413 }> {
+  const contentLengthHeader = request.headers.get("Content-Length");
+  if (contentLengthHeader !== null) {
+    const declared = Number(contentLengthHeader.trim());
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await request.body?.cancel();
+      return { ok: false, status: 413 };
+    }
+  }
+
+  if (!request.body) {
+    return { ok: true, text: "" };
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel();
+        return { ok: false, status: 413 };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (totalBytes === 0) {
+    return { ok: true, text: "" };
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return { ok: true, text: new TextDecoder().decode(combined) };
+}
+
+function jsonResponse(
+  body: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...CORS_HEADERS,
+      ...extraHeaders,
+    },
+  });
+}
+
+function withCors(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(CORS_HEADERS)) {
+    headers.set(k, v);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+const ROOM_WS_PATH_REGEX = /^\/v1\/rooms\/([^/]+)\/ws$/;
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const url = new URL(request.url);
+    const { pathname } = url;
+
+    if (request.method === "GET" && pathname === "/v1/health") {
+      return jsonResponse({
+        ok: true,
+        protocol_version: PROTOCOL_VERSION,
+      });
+    }
+
+    if (request.method === "GET" && pathname === "/v1/rooms") {
+      const dirStub = env.DIRECTORY.get(env.DIRECTORY.idFromName("global"));
+      const res = await dirStub.fetch("https://directory.internal/rooms", {
+        method: "GET",
+      });
+      return withCors(res);
+    }
+
+    if (request.method === "POST" && pathname === "/v1/rooms") {
+      const allowed = await checkRoomCreateRateLimit(request, Date.now());
+      if (!allowed) {
+        return jsonResponse(
+          { error: "Too many rooms created. Please try again shortly." },
+          429,
+          { "Retry-After": "60" },
+        );
+      }
+
+      const bodyResult = await readBoundedTextBody(
+        request,
+        MAX_CREATE_BODY_BYTES,
+      );
+      if (!bodyResult.ok) {
+        return jsonResponse({ error: "Request body too large." }, 413);
+      }
+
+      const rawText = bodyResult.text;
+      let body: Record<string, unknown> = {};
+      if (rawText.trim().length > 0) {
+        try {
+          const parsed = JSON.parse(rawText) as unknown;
+          if (
+            typeof parsed !== "object" ||
+            parsed === null ||
+            Array.isArray(parsed)
+          ) {
+            return jsonResponse({ error: "Invalid JSON body." }, 400);
+          }
+          body = parsed as Record<string, unknown>;
+        } catch {
+          return jsonResponse({ error: "Invalid JSON body." }, 400);
+        }
+      }
+
+      const name = sanitizeRoomName(body.name);
+      const description = sanitizeDescription(body.description);
+      const rawHostNick = body.host_nickname ?? body.nickname ?? body.nick;
+      const hostNickname =
+        typeof rawHostNick === "string" && rawHostNick.trim().length > 0
+          ? sanitizeNickname(rawHostNick)
+          : "";
+
+      const envMaxPlayers = Number(env.MAX_PLAYERS_PER_ROOM ?? "6");
+      const maxPlayers = sanitizeMaxPlayers(body.max_players, envMaxPlayers);
+
+      const password = sanitizePassword(body.password);
+      const hasPassword = password.length > 0;
+      let passwordSalt = "";
+      let passwordHash = "";
+      if (hasPassword) {
+        const hashed = await hashPassword(password);
+        passwordSalt = hashed.salt;
+        passwordHash = hashed.hash;
+      }
+
+      const cf = (request as Request & { cf?: CfGeoHint }).cf;
+      const { region, regionLabel } = resolveRegion(body.region, cf);
+      const id = generateRoomId();
+
+      const roomInit: RoomInitPayload = {
+        id,
+        name,
+        description,
+        region,
+        region_label: regionLabel,
+        max_players: maxPlayers,
+        password_salt: passwordSalt,
+        password_hash: passwordHash,
+        has_password: hasPassword,
+        host_nickname: hostNickname,
+      };
+
+      const roomStub = env.ROOM.get(env.ROOM.idFromName(id), {
+        locationHint: region,
+      });
+      const initRes = await roomStub.fetch("https://room.internal/init", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(roomInit),
+      });
+
+      if (!initRes.ok) {
+        return withCors(initRes);
+      }
+      await initRes.body?.cancel();
+
+      return jsonResponse(
+        {
+          id,
+          name,
+          region,
+          region_label: regionLabel,
+          ws_path: `/v1/rooms/${id}/ws`,
+        },
+        201,
+      );
+    }
+
+    const wsMatch = pathname.match(ROOM_WS_PATH_REGEX);
+    if (request.method === "GET" && wsMatch) {
+      const roomId = wsMatch[1];
+      if (!isValidRoomId(roomId)) {
+        return jsonResponse({ error: "Invalid room ID." }, 400);
+      }
+
+      const upgrade = request.headers.get("Upgrade");
+      if (!upgrade || upgrade.toLowerCase() !== "websocket") {
+        return jsonResponse({ error: "Expected WebSocket upgrade." }, 426);
+      }
+
+      const roomStub = env.ROOM.get(env.ROOM.idFromName(roomId));
+      const res = await roomStub.fetch(request);
+      if (res.status === 101) {
+        return res;
+      }
+      return withCors(res);
+    }
+
+    return jsonResponse({ error: "Not found" }, 404);
+  },
+} satisfies ExportedHandler<Env>;

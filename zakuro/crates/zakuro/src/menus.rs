@@ -48,7 +48,22 @@ pub enum Action {
     HostLanRoom,
     /// Join a discovered LAN or direct TCP room at `host:port`.
     JoinDirectRoom(String),
-    /// Fetch or refresh the Citra/Azahar public rooms directory.
+    /// Fetch or refresh IP-protected Public Rooms from the Cloudflare Durable Object worker.
+    RefreshWsPublicRooms,
+    /// Create and join a new IP-protected Public Room on the Cloudflare Durable Object worker.
+    HostWsPublicRoom {
+        name: String,
+        description: String,
+        region: crate::ws_room::RoomRegion,
+        max_players: usize,
+        password: String,
+    },
+    /// Join an existing IP-protected Public Room by ID.
+    JoinWsPublicRoom {
+        room_id: String,
+        password: String,
+    },
+    /// Fetch or refresh the legacy Citra/Azahar public rooms directory.
     RefreshPublicRooms,
     /// Join a Citra/Azahar ENet UDP room at `address` (`host:port` or `host`).
     JoinCitraRoom { address: String, password: String },
@@ -392,8 +407,12 @@ pub struct RoomView {
     pub invite_code: Option<String>,
     /// measured round-trip latency in ms.
     pub ping_ms: Option<u32>,
-    /// transport badge label (`"P2P Invite"`, `"LAN"`, `"Direct TCP"`, `"Azahar / Citra"`).
+    /// transport badge label (`"Public Cloud"`, `"P2P Invite"`, `"LAN"`, `"Direct TCP"`, `"Azahar / Citra"`).
     pub transport: &'static str,
+    /// whether both host and clients have their IP addresses hidden on this transport.
+    pub ip_protected: bool,
+    /// optional region label (e.g. `"NA-East"`, `"EU"`, `"APAC"`) for cloud-hosted public rooms.
+    pub region: Option<String>,
     /// whether this console is hosting the active room.
     pub is_host: bool,
     /// recent chat & status messages when connected to a Citra/Azahar room.

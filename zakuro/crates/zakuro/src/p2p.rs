@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use iroh::endpoint::presets;
-use iroh::Endpoint;
+use iroh::endpoint::{presets, PortmapperConfig};
+use iroh::{Endpoint, EndpointAddr, RelayMode, TransportAddr};
 use iroh_tickets::endpoint::EndpointTicket;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -20,6 +20,17 @@ use zakuro_core::room::{
 };
 
 pub const ROOM_ALPN: &[u8] = b"uprising-room/2";
+
+/// Transport privacy mode for Iroh P2P invite rooms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum P2pPrivacyMode {
+    /// Direct hole-punched P2P with automatic relay fallback (lowest ping for trusted friends).
+    #[default]
+    Hybrid,
+    /// Strict relay-only mode (`clear_ip_transports()`, no UDP sockets, no DNS publishing).
+    /// Neither host nor client ever exposes or learns the other's IP address.
+    RelayOnly,
+}
 
 const PATIENCE: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,6 +57,23 @@ pub(crate) fn block_on_p2p<F: std::future::Future>(future: F) -> F::Output {
     } else {
         runtime().block_on(future)
     }
+}
+
+pub(crate) fn spawn_p2p<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    runtime().spawn(future)
+}
+
+/// Strips all direct IP socket addresses from an `EndpointAddr`, keeping only relay URLs.
+pub fn strip_ip_addrs(addr: &EndpointAddr) -> EndpointAddr {
+    let relays = addr
+        .relay_urls()
+        .cloned()
+        .map(TransportAddr::Relay);
+    EndpointAddr::from_parts(addr.id, relays)
 }
 
 async fn write_frame<T: Serialize>(
@@ -229,6 +257,7 @@ impl HubSink for IrohPeerSink {
 /// Hosts a room directly over Iroh QUIC P2P and embeds the host player inside the room.
 pub struct P2pHost {
     invite_code: String,
+    privacy: P2pPrivacyMode,
     endpoint: Option<Endpoint>,
     stop: Arc<AtomicBool>,
     hub: Arc<Mutex<HubCore>>,
@@ -236,11 +265,22 @@ pub struct P2pHost {
 }
 
 impl P2pHost {
+    #[cfg(test)]
     pub fn start(
         name: &str,
         password: &str,
         host_nickname: &str,
         max_members: usize,
+    ) -> Result<Self, String> {
+        Self::start_with_privacy(name, password, host_nickname, max_members, P2pPrivacyMode::Hybrid)
+    }
+
+    pub fn start_with_privacy(
+        name: &str,
+        password: &str,
+        host_nickname: &str,
+        max_members: usize,
+        privacy: P2pPrivacyMode,
     ) -> Result<Self, String> {
         let hub = Arc::new(Mutex::new(HubCore::new(name, password, max_members)));
         let room_name = hub.lock().map(|h| h.name().to_owned()).unwrap_or_else(|_| name.to_owned());
@@ -257,15 +297,59 @@ impl P2pHost {
         local.set_mac(mac);
 
         let (endpoint, invite_code) = block_on_p2p(async {
-            let endpoint = Endpoint::builder(presets::N0)
-                .alpns(vec![ROOM_ALPN.to_vec()])
-                .bind()
-                .await
-                .map_err(|e| format!("could not start P2P endpoint: {e}"))?;
-            // Give relay discovery a short head-start so the generated ticket works across NATs;
-            // on offline networks, direct/LAN socket addresses remain valid.
-            let _ = tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online()).await;
-            let addr = endpoint.addr();
+            let endpoint = match privacy {
+                P2pPrivacyMode::Hybrid => Endpoint::builder(presets::N0)
+                    .alpns(vec![ROOM_ALPN.to_vec()])
+                    .bind()
+                    .await
+                    .map_err(|e| format!("could not start P2P endpoint: {e}"))?,
+                P2pPrivacyMode::RelayOnly => Endpoint::builder(presets::Minimal)
+                    .clear_ip_transports()
+                    .portmapper_config(PortmapperConfig::Disabled)
+                    .relay_mode(RelayMode::Default)
+                    .alpns(vec![ROOM_ALPN.to_vec()])
+                    .bind()
+                    .await
+                    .map_err(|e| format!("could not start relay-only P2P endpoint: {e}"))?,
+            };
+            match privacy {
+                P2pPrivacyMode::Hybrid => {
+                    // Give relay discovery a short head-start so the generated ticket works across NATs;
+                    // on offline networks, direct/LAN socket addresses remain valid.
+                    let _ = tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online()).await;
+                }
+                P2pPrivacyMode::RelayOnly => {
+                    if tokio::time::timeout(CONNECT_TIMEOUT, endpoint.online())
+                        .await
+                        .is_err()
+                    {
+                        let _ = tokio::time::timeout(Duration::from_millis(300), endpoint.close())
+                            .await;
+                        return Err(
+                            "Could not reach Iroh relay server for IP-hidden hosting.".to_owned(),
+                        );
+                    }
+                }
+            }
+            let addr = match privacy {
+                P2pPrivacyMode::Hybrid => endpoint.addr(),
+                P2pPrivacyMode::RelayOnly => {
+                    let raw = endpoint.addr();
+                    debug_assert!(
+                        raw.ip_addrs().next().is_none(),
+                        "relay-only endpoint must never expose direct IP addresses"
+                    );
+                    let clean = strip_ip_addrs(&raw);
+                    if clean.relay_urls().next().is_none() {
+                        let _ = tokio::time::timeout(Duration::from_millis(300), endpoint.close())
+                            .await;
+                        return Err(
+                            "Relay-only endpoint did not obtain a relay URL.".to_owned(),
+                        );
+                    }
+                    clean
+                }
+            };
             let invite_code = EndpointTicket::new(addr).to_string();
             Ok::<_, String>((endpoint, invite_code))
         })?;
@@ -299,14 +383,22 @@ impl P2pHost {
             }
         });
 
-        log::info!("p2p room '{room_name}' hosted (mac={mac:02X?})");
+        log::info!(
+            "p2p room '{room_name}' hosted (mac={mac:02X?}, relay_only={})",
+            privacy == P2pPrivacyMode::RelayOnly
+        );
         Ok(Self {
             invite_code,
+            privacy,
             endpoint: Some(endpoint),
             stop,
             hub,
             local,
         })
+    }
+
+    pub fn is_relay_only(&self) -> bool {
+        self.privacy == P2pPrivacyMode::RelayOnly
     }
 
     pub fn invite_code(&self) -> &str {
@@ -563,31 +655,85 @@ impl RoomBackend for P2pClientBackend {
 /// Client connection to an Iroh QUIC P2P room.
 pub struct P2pConnection {
     invite_code: String,
+    privacy: P2pPrivacyMode,
     conn: iroh::endpoint::Connection,
     endpoint: Option<Endpoint>,
     backend: Arc<P2pClientBackend>,
 }
 
 impl P2pConnection {
+    #[cfg(test)]
     pub fn join(invite_code: &str, nickname: &str, password: &str) -> Result<Self, String> {
+        Self::join_with_privacy(invite_code, nickname, password, P2pPrivacyMode::Hybrid)
+    }
+
+    pub fn join_with_privacy(
+        invite_code: &str,
+        nickname: &str,
+        password: &str,
+        requested_privacy: P2pPrivacyMode,
+    ) -> Result<Self, String> {
         let trimmed = invite_code.trim().to_owned();
         let ticket: EndpointTicket = trimmed
             .parse()
             .map_err(|e| format!("invalid invite code: {e}"))?;
 
+        let ticket_has_ips = ticket.endpoint_addr().ip_addrs().next().is_some();
+        let effective_privacy = if requested_privacy == P2pPrivacyMode::RelayOnly || !ticket_has_ips {
+            P2pPrivacyMode::RelayOnly
+        } else {
+            P2pPrivacyMode::Hybrid
+        };
+        let target_addr = match effective_privacy {
+            P2pPrivacyMode::Hybrid => ticket.endpoint_addr().clone(),
+            P2pPrivacyMode::RelayOnly => strip_ip_addrs(ticket.endpoint_addr()),
+        };
+
+        if effective_privacy == P2pPrivacyMode::RelayOnly
+            && target_addr.relay_urls().next().is_none()
+        {
+            return Err(if ticket_has_ips {
+                "This invite code has no relay server (direct/LAN-only). Disable 'Hide IP (Relay-Only)' if you trust this host."
+                    .to_owned()
+            } else {
+                "This invite code contains no reachable relay or network addresses.".to_owned()
+            });
+        }
+
         let nick = truncate_utf8(nickname, MAX_NICKNAME_LEN);
         let pass = password.to_owned();
 
         let (endpoint, conn, mut send, mut recv, mac, room_name) = block_on_p2p(async move {
-            let endpoint = Endpoint::builder(presets::N0)
-                .bind()
-                .await
-                .map_err(|e| format!("could not start P2P endpoint: {e}"))?;
+            let endpoint = match effective_privacy {
+                P2pPrivacyMode::Hybrid => Endpoint::builder(presets::N0)
+                    .bind()
+                    .await
+                    .map_err(|e| format!("could not start P2P endpoint: {e}"))?,
+                P2pPrivacyMode::RelayOnly => {
+                    let ep = Endpoint::builder(presets::Minimal)
+                        .clear_ip_transports()
+                        .portmapper_config(PortmapperConfig::Disabled)
+                        .relay_mode(RelayMode::Default)
+                        .bind()
+                        .await
+                        .map_err(|e| format!("could not start relay-only P2P endpoint: {e}"))?;
+                    if tokio::time::timeout(CONNECT_TIMEOUT, ep.online())
+                        .await
+                        .is_err()
+                    {
+                        let _ = tokio::time::timeout(Duration::from_millis(300), ep.close()).await;
+                        return Err(
+                            "Could not reach Iroh relay server for IP-hidden join.".to_owned(),
+                        );
+                    }
+                    ep
+                }
+            };
 
             let handshake = async {
                 let conn = tokio::time::timeout(
                     CONNECT_TIMEOUT,
-                    endpoint.connect(ticket.endpoint_addr().clone(), ROOM_ALPN),
+                    endpoint.connect(target_addr, ROOM_ALPN),
                 )
                 .await
                 .map_err(|_| "timed out connecting to host".to_owned())?
@@ -726,10 +872,15 @@ impl P2pConnection {
         let backend = Arc::new(P2pClientBackend { outbox, shared });
         Ok(Self {
             invite_code: trimmed,
+            privacy: effective_privacy,
             conn,
             endpoint: Some(endpoint),
             backend,
         })
+    }
+
+    pub fn is_relay_only(&self) -> bool {
+        self.privacy == P2pPrivacyMode::RelayOnly
     }
 
     pub fn invite_code(&self) -> &str {
@@ -1061,5 +1212,106 @@ mod tests {
             err_nick.contains("nickname"),
             "expected clear duplicate-nickname reason, got: {err_nick}"
         );
+    }
+
+    #[test]
+    fn relay_only_endpoint_and_strip_ip_addrs_never_expose_ips() {
+        let addr = block_on_p2p(async {
+            let ep = Endpoint::builder(presets::Minimal)
+                .clear_ip_transports()
+                .relay_mode(RelayMode::Default)
+                .bind()
+                .await
+                .expect("bind relay-only endpoint");
+            let addr = ep.addr();
+            let _ = tokio::time::timeout(Duration::from_millis(200), ep.close()).await;
+            addr
+        });
+        assert!(
+            addr.ip_addrs().next().is_none(),
+            "clear_ip_transports() endpoint must have zero direct IP addresses"
+        );
+
+        let fake_ip: std::net::SocketAddr = "203.0.113.10:12345".parse().unwrap();
+        let fake_relay: iroh::RelayUrl = "https://use1-1.relay.n0.iroh-canary.iroh.link./"
+            .parse()
+            .unwrap();
+        let mixed = EndpointAddr::from_parts(
+            addr.id,
+            [
+                TransportAddr::Ip(fake_ip),
+                TransportAddr::Relay(fake_relay.clone()),
+            ],
+        );
+        let stripped = strip_ip_addrs(&mixed);
+        assert_eq!(stripped.id, addr.id);
+        assert!(stripped.ip_addrs().next().is_none());
+        let relays: Vec<_> = stripped.relay_urls().cloned().collect();
+        assert_eq!(relays, vec![fake_relay]);
+
+        // Relay-only join against a direct-IP-only ticket must fail fast with a clear message.
+        let ip_only = EndpointAddr::from_parts(addr.id, [TransportAddr::Ip(fake_ip)]);
+        let ip_only_ticket = EndpointTicket::new(ip_only).to_string();
+        let err = P2pConnection::join_with_privacy(
+            &ip_only_ticket,
+            "Pit",
+            "",
+            P2pPrivacyMode::RelayOnly,
+        )
+        .err()
+        .expect("relay-only join against IP-only ticket must fail");
+        assert!(
+            err.contains("no relay server"),
+            "expected clear relay-only error, got: {err}"
+        );
+    }
+
+    #[test]
+    #[ignore = "live network test over Number 0 Iroh relay"]
+    fn relay_only_host_and_client_exchange_packets_over_live_n0_relay() {
+        let host = P2pHost::start_with_privacy(
+            "Relay Only Test",
+            "pw",
+            "Pit",
+            6,
+            P2pPrivacyMode::RelayOnly,
+        )
+        .expect("relay-only host start");
+        assert!(host.is_relay_only());
+        let parsed: EndpointTicket = host.invite_code().parse().expect("valid ticket");
+        assert!(
+            parsed.endpoint_addr().ip_addrs().next().is_none(),
+            "relay-only invite ticket must contain zero IP addresses"
+        );
+        assert!(
+            parsed.endpoint_addr().relay_urls().next().is_some(),
+            "relay-only invite ticket must contain a relay URL"
+        );
+
+        let client = P2pConnection::join_with_privacy(
+            host.invite_code(),
+            "DarkPit",
+            "pw",
+            P2pPrivacyMode::RelayOnly,
+        )
+        .expect("relay-only client join");
+        assert!(client.is_relay_only());
+
+        let host_link = host.link();
+        let client_link = client.link();
+        host_link.send(client.mac(), b"relay-hi".to_vec());
+        let mut received = false;
+        for _ in 0..200 {
+            if client_link
+                .receive()
+                .iter()
+                .any(|(from, body)| *from == host.mac() && body == b"relay-hi")
+            {
+                received = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(received, "packet must arrive over live Iroh relay-only path");
     }
 }
