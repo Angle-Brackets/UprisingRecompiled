@@ -2,6 +2,20 @@
 
 All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
 
+## [0.3.8] - 2026-12-05 — No Clever Name
+
+### Fixed
+- **macOS Startup Crash (`winit` / SDL3 `hidapi` Re-Entrancy, macOS):**
+  - Moved SDL3 gamepad & HIDAPI initialization and polling onto a dedicated persistent worker thread (`zakuro-sdl-pad`) on macOS so SDL3's `IOHIDManager` / `CFRunLoopRunInMode` never re-enters `winit`'s main-thread AppKit event handler during startup or Settings toggles.
+- **Imported Save Control & Fire Lockout (#34, #46, #47, #61, PC + Android + NX):**
+  - Enforced Kid Icarus: Uprising's canonical right-handed Circle-Pad + Touch-Screen + `L`-to-Fire button mapping directly in `PlayerInput` RAM on every active gameplay tick (USA & EUR, without modifying `01.SAV` on disk or rebuilding the AOT cache), so imported 3DS / Citra / Azahar / `Uprisinghack` saves with non-default in-game control presets work immediately with mouse, keyboard, and controller triggers.
+- **RecompLauncher Easy Setup, Packaging & Settings Compliance (PC):**
+  - Packaged Windows releases as a single `uprising-recompiled-windows-x64.zip` (containing `uprising-recompiled.exe` + `recomplauncher.json`), added a RecompLauncher-ready `uprising-recompiled-macos-arm64.zip` alongside the notarized `.dmg`, renamed the Switch archive to `UprisingNX-vX.Y.Z-switch.zip`, and switched release creation to draft-until-desktop-builds-finish so RecompLauncher always indexes `recomplauncher.json` for Easy Setup.
+  - Fixed `recomplauncher.json` `sprint_mode` / `pad_sprint_mode` enum values (`hold_button` / `toggle_button`), `hud/hud_scale` table path, `widescreen_default_migrated` ensure flag, `.zcci` + European ROM support, and macOS `.app` entry.
+  - Preserved pre-configured `settings.toml` keys on first launch, honored `RECOMPLAUNCHER_MODE=bigpicture` on every Big Picture session, disabled SDL background controller polling under `RECOMPLAUNCHER=1` so the launcher's overlay never fights the game, and skipped legacy `./user` save copying when managed by RecompLauncher.
+- **Clean Diagnostic Logs & Reports (PC + Android):**
+  - Silenced `cranelift_jit` / `cranelift_codegen` `INFO` IR dumps in `zakuro.log` and `Copy Report` so bug reports stay concise and readable, and added the Uprising Recompiled app version alongside the internal Zakuro version.
+
 ## [0.3.7] - 2026-12-04 — Lightning Chariot
 
 ### Added
