@@ -75,7 +75,10 @@ const VERTEX_SIZE: usize = 24 * 4;
 const PROCTEX_WORDS: usize = 8;
 /// the fog's color, and room.
 const FOG_WORDS: usize = 4;
-const UNIFORM_WORDS: usize = 12 * 4 + 4 + 3 * 4 + 4 + 328 + PROCTEX_WORDS + FOG_WORDS;
+const UNIFORM_HEADER_WORDS: usize = 12 * 4 + 4 + 3 * 4 + 4;
+const UNIFORM_LIGHTING_WORDS: usize = 328;
+const UNIFORM_TAIL_START: usize = UNIFORM_HEADER_WORDS + UNIFORM_LIGHTING_WORDS;
+const UNIFORM_WORDS: usize = UNIFORM_TAIL_START + PROCTEX_WORDS + FOG_WORDS;
 const UNIFORM_SIZE: u64 = (UNIFORM_WORDS * 4) as u64;
 /// 24 lighting tables of 256 entries, each a value and a step.
 /// the lighting tables, then the procedural texture's, its noise, color
@@ -286,9 +289,29 @@ struct Recorded {
     /// where the program, its uniforms, the inputs and the indices are
     /// staged, for a draw the GPU shades.
     shaded: Option<[(u64, u64); 4]>,
+    /// whether the bound pipeline runs a translated vertex shader (uses
+    /// bindings 7 & 8 only, skipping bindings 5 & 6).
+    translated_vertex: bool,
     /// where the vertices and the indices are, for one the CPU placed.
     placed: (u64, u64),
     count: u32,
+}
+
+/// what a graphics descriptor binding currently holds on `self.commands`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PushedBinding {
+    Image(vk::ImageView, vk::Sampler),
+    Buffer(vk::Buffer, u64, u64),
+}
+
+/// key for caching the last draw's `(color, depth)` target surface lookup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TargetKey {
+    color_addr: u32,
+    color_format: ColorFormat,
+    width: u32,
+    height: u32,
+    depth: Option<(u32, u32)>,
 }
 
 /// what a draw sets besides its pipeline and what it reads, as bits to compare.
@@ -419,6 +442,46 @@ impl Block {
     }
 }
 
+/// the fragment uniform block, keeping lighting words zeroed across
+/// consecutive unlit draws so neither filling nor comparing touches the
+/// 1,312-byte lighting region until a lit draw runs.
+struct UniformBlock {
+    words: Vec<u32>,
+    last: Vec<u32>,
+    words_lit_zeroed: bool,
+    last_lit_zeroed: bool,
+    at: Option<u64>,
+}
+
+impl UniformBlock {
+    fn new() -> Self {
+        Self {
+            words: vec![0; UNIFORM_WORDS],
+            last: vec![0; UNIFORM_WORDS],
+            words_lit_zeroed: true,
+            last_lit_zeroed: true,
+            at: None,
+        }
+    }
+
+    fn staged(&self) -> Option<u64> {
+        self.at.filter(|_| {
+            if self.words_lit_zeroed && self.last_lit_zeroed {
+                self.words[..UNIFORM_HEADER_WORDS] == self.last[..UNIFORM_HEADER_WORDS]
+                    && self.words[UNIFORM_TAIL_START..] == self.last[UNIFORM_TAIL_START..]
+            } else {
+                self.words == self.last
+            }
+        })
+    }
+
+    fn staged_at(&mut self, offset: u64) {
+        std::mem::swap(&mut self.words, &mut self.last);
+        std::mem::swap(&mut self.words_lit_zeroed, &mut self.last_lit_zeroed);
+        self.at = Some(offset);
+    }
+}
+
 fn vk_error(what: &'static str) -> impl Fn(vk::Result) -> String {
     move |error| format!("could not {what}, {error}")
 }
@@ -516,6 +579,11 @@ struct Surface {
     /// initial surface snapshot per replay slot when a twinned surface was not
     /// freshly cleared before its first draw in arbitrary-t replay mode.
     twin_init: [Option<Image>; 2],
+    /// `Hardware::checked_epoch` at which `overdrawn` last invalidated
+    /// overlapping surfaces over `overdrawn_rows` (excluding `overdrawn_pair`).
+    overdrawn_epoch: u64,
+    overdrawn_rows: Option<(u32, u32)>,
+    overdrawn_pair: Option<usize>,
 }
 
 impl Surface {
@@ -2625,7 +2693,7 @@ pub struct Hardware {
     programs: QuickMap<u64, u64>,
     /// the blocks the last draw staged, its uniforms and what else its
     /// vertex shader read.
-    uniforms: Block,
+    uniforms: UniformBlock,
     shading: Block,
     pipelines: QuickMap<PipelineKey, vk::Pipeline>,
     /// the last pipeline a draw found made for its own key, which the next
@@ -2651,9 +2719,9 @@ pub struct Hardware {
     readback: Option<Buffer>,
     surfaces: Vec<Surface>,
     /// by the address of the decoded texels.
-    textures: HashMap<usize, Texture>,
+    textures: QuickMap<usize, Texture>,
     /// textures copied from surfaces, by what they are and the scale copied at.
-    copies: HashMap<(DrawnTexture, u32), Copied>,
+    copies: QuickMap<(DrawnTexture, u32), Copied>,
     /// texture pack pictures, by the hash of the textures they replace.
     replaced: HashMap<u64, Replaced>,
     /// the bytes those take, and how many they may, half the GPU's memory.
@@ -2694,7 +2762,7 @@ pub struct Hardware {
     /// twins once rather than once a draw.
     twin_draws: Vec<Recorded>,
     /// textures copied from twins, as copies has those from surfaces.
-    twin_copies: HashMap<(DrawnTexture, u32), Copied>,
+    twin_copies: QuickMap<(DrawnTexture, u32), Copied>,
     /// the batch the draw a draw in between follows staged its vertices
     /// and its indices in, and where, which the one in between reads too.
     twinned_inputs: Option<(u64, Staged, Staged)>,
@@ -2744,6 +2812,15 @@ pub struct Hardware {
     /// buffer left set, which the next one skips setting again when it is
     /// the same, none after anything that could have changed them.
     last_draw_state: Option<(vk::Pipeline, DrawState)>,
+    /// the graphics descriptors currently pushed/bound on `self.commands`.
+    pushed_descriptors: [Option<PushedBinding>; 9],
+    /// the index buffer currently bound at offset 0 (`UINT32`) on `self.commands`.
+    bound_index_buffer: Option<vk::Buffer>,
+    /// cached `(key, resolved_height, color_idx, depth_idx)` for the last draw
+    /// target lookup, cleared whenever `self.surfaces` changes length/order.
+    last_target: Option<(TargetKey, u32, usize, Option<usize>)>,
+    /// incremented whenever any surface's `checked` flag is set to `true`.
+    checked_epoch: u64,
     /// the vertices of a draw as made, before they go to the staging buffer.
     vertex_scratch: Vec<[f32; 24]>,
     /// the texture units whose coordinate v the next placed vertices flip, for
@@ -2975,7 +3052,7 @@ impl Hardware {
                 blend_state,
                 logic_op_state,
                 programs: QuickMap::default(),
-                uniforms: Block::default(),
+                uniforms: UniformBlock::new(),
                 shading: Block::default(),
                 pipelines: QuickMap::default(),
                 last_pipeline: None,
@@ -2992,8 +3069,8 @@ impl Hardware {
                 used: 0,
                 readback: None,
                 surfaces: Vec::new(),
-                textures: HashMap::new(),
-                copies: HashMap::new(),
+                textures: QuickMap::default(),
+                copies: QuickMap::default(),
                 replaced: HashMap::new(),
                 replaced_bytes: 0,
                 // half the GPU's own memory, up to 4 GiB, and a quarter, up
@@ -3025,7 +3102,7 @@ impl Hardware {
                 pass: Pass::Real,
                 twins: false,
                 twin_draws: Vec::new(),
-                twin_copies: HashMap::new(),
+                twin_copies: QuickMap::default(),
                 twinned_inputs: None,
                 replay_mode: false,
                 pending_delta: None,
@@ -3074,6 +3151,10 @@ impl Hardware {
                 draws: 0,
                 draw_class: u32::MAX,
                 last_draw_state: None,
+                pushed_descriptors: [None; 9],
+                bound_index_buffer: None,
+                last_target: None,
+                checked_epoch: 1,
                 vertex_scratch: Vec::new(),
                 flip_v: 0,
                 pipeline_cache,
@@ -3238,7 +3319,8 @@ impl Hardware {
                 slot.last_batch = None;
             }
             self.rendering = None;
-            self.last_draw_state = None;
+            self.reset_command_state();
+            self.last_target = None;
             let copies = std::mem::take(&mut self.copies);
             let twin_copies = std::mem::take(&mut self.twin_copies);
             for (_, copy) in copies.into_iter().chain(twin_copies) {
@@ -3508,6 +3590,12 @@ impl Hardware {
         }
     }
 
+    fn reset_command_state(&mut self) {
+        self.last_draw_state = None;
+        self.pushed_descriptors = [None; 9];
+        self.bound_index_buffer = None;
+    }
+
     fn begin(&mut self) -> Result<(), String> {
         if !self.recording {
             self.push.ensure_ready(&self.device)?;
@@ -3522,7 +3610,7 @@ impl Hardware {
                     .map_err(vk_error("begin a command buffer"))?;
             }
             self.recording = true;
-            self.last_draw_state = None;
+            self.reset_command_state();
             self.start_timing()?;
             // the batch before may still be running
             self.unfenced = true;
@@ -3915,6 +4003,39 @@ impl Hardware {
         Ok(offset)
     }
 
+    /// stages `self.uniforms` into the ring buffer, reusing the last staged
+    /// offset when unchanged without touching or comparing the zeroed lighting
+    /// slice on consecutive unlit draws.
+    fn stage_uniforms(&mut self) -> Result<u64, String> {
+        debug_assert_eq!(self.uniforms.words.len(), UNIFORM_WORDS);
+        if let Some(at) = self.uniforms.staged() {
+            return Ok(at);
+        }
+        let offset = self.stage(UNIFORM_SIZE, self.uniform_alignment)?;
+        let words = &self.uniforms.words;
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: the ring range was staged for these words
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    words.as_ptr() as *const u8,
+                    self.ring.mapped.add(offset as usize),
+                    UNIFORM_SIZE as usize,
+                );
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            // SAFETY: the ring range was staged for these words
+            let dst = unsafe { std::slice::from_raw_parts_mut(self.ring.mapped.add(offset as usize), UNIFORM_SIZE as usize) };
+            for (out, word) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                *out = word.to_le_bytes();
+            }
+        }
+        self.uniforms.staged_at(offset);
+        Ok(offset)
+    }
+
     fn ring(&mut self, offset: u64, size: u64) -> &mut [u8] {
         // SAFETY: the ring is mapped for its whole size and stage kept the
         // range inside it, the GPU is not reading it while this batch is
@@ -4108,7 +4229,11 @@ impl Hardware {
                     cleared_to: None,
                     twin_upright: None,
                     twin_init: [None, None],
+                    overdrawn_epoch: 0,
+                    overdrawn_rows: None,
+                    overdrawn_pair: None,
                 });
+                self.last_target = None;
                 self.surfaces.len() - 1
             }
         };
@@ -4206,6 +4331,7 @@ impl Hardware {
         }
         self.scratch = bytes;
         self.surfaces[index].checked = true;
+        self.checked_epoch += 1;
         Ok(index)
     }
 
@@ -4215,14 +4341,30 @@ impl Hardware {
     /// is left alone, titles pack color and depth next to each other.
     fn overdrawn(&mut self, index: usize, (start, end): (u32, u32), pair: Option<usize>) {
         let s = &self.surfaces[index];
-        let row = s.row_bytes();
         // whole rows of tiles, as a draw changes tiled memory
-        let (start, end) = (start / 8 * 8, end.div_ceil(8).saturating_mul(8).min(s.height));
-        let (addr, len) = (s.addr + start * row, end.saturating_sub(start) * row);
+        let rows = ((start / 8 * 8).min(s.height), end.div_ceil(8).saturating_mul(8).min(s.height));
+        let same_epoch = s.overdrawn_epoch == self.checked_epoch;
+        let pair_covered = s.overdrawn_pair == pair || s.overdrawn_pair.is_none();
+        if same_epoch && pair_covered && s.overdrawn_rows.is_some_and(|(from, to)| from <= rows.0 && to >= rows.1) {
+            return;
+        }
+        let row = s.row_bytes();
+        let (addr, len) = (s.addr + rows.0 * row, rows.1.saturating_sub(rows.0) * row);
         for i in 0..self.surfaces.len() {
             if i != index && Some(i) != pair && self.surfaces[i].overlaps(addr, len) {
                 self.surfaces[i].checked = false;
             }
+        }
+        let s = &mut self.surfaces[index];
+        if same_epoch && s.overdrawn_pair == pair {
+            s.overdrawn_rows = Some(match s.overdrawn_rows {
+                Some((from, to)) => (from.min(rows.0), to.max(rows.1)),
+                None => rows,
+            });
+        } else {
+            s.overdrawn_epoch = self.checked_epoch;
+            s.overdrawn_rows = Some(rows);
+            s.overdrawn_pair = pair;
         }
     }
 
@@ -4903,28 +5045,29 @@ impl Hardware {
         Err(GEOMETRY_NOT_READY.to_owned())
     }
 
-    fn pipeline_for(&mut self, key: PipelineKey, translating: bool) -> Result<vk::Pipeline, String> {
+    fn pipeline_for(&mut self, key: PipelineKey, translating: bool) -> Result<(vk::Pipeline, bool), String> {
+        let is_translated = matches!(key.vertex, VertexStage::Translated(_));
         let vertex = match key.vertex {
             VertexStage::Placed => VertexStage::Placed,
             _ => VertexStage::Interpreted,
         };
         let generic = PipelineKey { vertex, fragment: generic(&key.fragment), ..key };
         if self.generic {
-            return self.pipeline(generic);
+            return Ok((self.pipeline(generic)?, false));
         }
         if let Some((last, pipeline)) = self.last_pipeline {
             if last == key {
-                return Ok(pipeline);
+                return Ok((pipeline, is_translated));
             }
         }
         if let Some(&pipeline) = self.pipelines.get(&key) {
             self.last_pipeline = Some((key, pipeline));
-            return Ok(pipeline);
+            return Ok((pipeline, is_translated));
         }
         if !translating && self.libraries.is_some() {
             if let Some(pipeline) = self.cached(key) {
                 self.last_pipeline = Some((key, pipeline));
-                return Ok(pipeline);
+                return Ok((pipeline, is_translated));
             }
         }
         if !translating && !self.compiler.asked.contains(&key) {
@@ -4934,25 +5077,25 @@ impl Hardware {
             if self.libraries.is_none() {
                 if let Some(pipeline) = self.cached(key) {
                     self.last_pipeline = Some((key, pipeline));
-                    return Ok(pipeline);
+                    return Ok((pipeline, is_translated));
                 }
             }
             // made right here when waiting for it
             self.hand(Job::Compile(key, self.vertex_module(key.vertex), false));
             if let Some(&pipeline) = self.pipelines.get(&key) {
                 self.last_pipeline = Some((key, pipeline));
-                return Ok(pipeline);
+                return Ok((pipeline, is_translated));
             }
         }
         // meanwhile, or for good when the driver turned it down
         if let VertexStage::Translated(_) = key.vertex {
             let interpreted = PipelineKey { vertex: VertexStage::Interpreted, ..key };
             if self.waits || self.pipelines.contains_key(&interpreted) {
-                return self.pipeline(interpreted);
+                return Ok((self.pipeline(interpreted)?, false));
             }
             if self.libraries.is_some() {
                 if let Some(pipeline) = self.cached(interpreted) {
-                    return Ok(pipeline);
+                    return Ok((pipeline, false));
                 }
             }
         }
@@ -4965,21 +5108,22 @@ impl Hardware {
             fragment[31] = 0;
             for vertex in [key.vertex, VertexStage::Interpreted] {
                 let unspecialized = PipelineKey { vertex, fragment, ..key };
+                let unspec_translated = matches!(vertex, VertexStage::Translated(_));
                 if let Some(&pipeline) = self.pipelines.get(&unspecialized) {
                     crate::stats::fell_back(crate::stats::FALL_UNSPECIALIZED);
-                    return Ok(pipeline);
+                    return Ok((pipeline, unspec_translated));
                 }
                 if self.libraries.is_some() {
                     if let Some(pipeline) = self.cached(unspecialized) {
                         crate::stats::fell_back(crate::stats::FALL_UNSPECIALIZED);
-                        return Ok(pipeline);
+                        return Ok((pipeline, unspec_translated));
                     }
                 }
             }
         }
         crate::stats::fell_back(crate::stats::FALL_GENERIC);
         self.note_stand_in(key, translating);
-        self.pipeline(generic)
+        Ok((self.pipeline(generic)?, false))
     }
 
     /// a draw drawn through the generic pipeline in place of key: told the
@@ -5156,6 +5300,9 @@ impl Hardware {
             surface.checked = cfg!(target_os = "horizon");
             surface.replaced();
             surface.cleared_to = Some((surface.generation, cleared_to));
+            if cfg!(target_os = "horizon") {
+                self.checked_epoch += 1;
+            }
             self.replay_untwin(index);
         }
         Ok(())
@@ -5305,7 +5452,7 @@ impl Hardware {
             _ => self.translation(unit, key),
         };
         self.last_translation = Some((key, translation));
-        {
+        if log::log_enabled!(target: "zakuro_gpu::diag", log::Level::Info) {
             use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
             static COUNTS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
             let slot = match translation {
@@ -5528,25 +5675,36 @@ impl Hardware {
     /// copies what the vertex shader reads into the batch, and says where
     /// the program, the rest of what it reads, the inputs and the indices
     /// went.
-    fn stage_shading<M: GpuMemory>(&mut self, memory: &mut M, shading: &Shading, depth_map: DepthMap) -> Result<[(u64, u64); 4], String> {
+    fn stage_shading<M: GpuMemory>(
+        &mut self,
+        memory: &mut M,
+        shading: &Shading,
+        depth_map: DepthMap,
+        stage_program: bool,
+    ) -> Result<[(u64, u64); 4], String> {
         let unit = shading.unit;
-        let fingerprint = unit.fingerprint();
-        let program = match self.programs.get(&fingerprint) {
-            Some(&offset) => offset,
-            None => {
-                let offset = self.stage(PROGRAM_BYTES, self.storage_alignment)?;
-                // the program, then its descriptors, each a run as fast as
-                // copying, a chain of the two goes a word at a time
-                let (program, descriptors) = self.ring(offset, PROGRAM_BYTES).as_chunks_mut::<4>().0.split_at_mut(unit.program.len());
-                for (out, word) in program.iter_mut().zip(unit.program.iter()) {
-                    *out = word.to_le_bytes();
+        let program = if stage_program {
+            let fingerprint = unit.fingerprint();
+            let offset = match self.programs.get(&fingerprint) {
+                Some(&offset) => offset,
+                None => {
+                    let offset = self.stage(PROGRAM_BYTES, self.storage_alignment)?;
+                    // the program, then its descriptors, each a run as fast as
+                    // copying, a chain of the two goes a word at a time
+                    let (program, descriptors) = self.ring(offset, PROGRAM_BYTES).as_chunks_mut::<4>().0.split_at_mut(unit.program.len());
+                    for (out, word) in program.iter_mut().zip(unit.program.iter()) {
+                        *out = word.to_le_bytes();
+                    }
+                    for (out, word) in descriptors.iter_mut().zip(unit.descriptors.iter()) {
+                        *out = word.to_le_bytes();
+                    }
+                    self.programs.insert(fingerprint, offset);
+                    offset
                 }
-                for (out, word) in descriptors.iter_mut().zip(unit.descriptors.iter()) {
-                    *out = word.to_le_bytes();
-                }
-                self.programs.insert(fingerprint, offset);
-                offset
-            }
+            };
+            (offset, PROGRAM_BYTES)
+        } else {
+            (0, 0)
         };
 
         // only the input registers the program reads are worked out, the
@@ -5628,7 +5786,7 @@ impl Hardware {
         let index_bytes = (shading.indices.len() * 4) as u64;
         if let Some((batch, inputs, indices)) = self.twinned_inputs.filter(|_| self.pass == Pass::Twin) {
             if batch == self.batch && inputs.1 == input_bytes && indices.1 == index_bytes {
-                return Ok([(program, PROGRAM_BYTES), (uniforms, shading_size), inputs, indices]);
+                return Ok([program, (uniforms, shading_size), inputs, indices]);
             }
         }
 
@@ -5656,13 +5814,25 @@ impl Hardware {
         }
 
         let indices = self.stage(index_bytes, 4)?;
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: the ring range was staged for these u32 indices
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    shading.indices.as_ptr() as *const u8,
+                    self.ring(indices, index_bytes).as_mut_ptr(),
+                    index_bytes as usize,
+                );
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
         for (out, index) in self.ring(indices, index_bytes).as_chunks_mut::<4>().0.iter_mut().zip(shading.indices) {
             *out = index.to_le_bytes();
         }
         if self.pass == Pass::Twinned {
             self.twinned_inputs = Some((self.batch, (inputs, input_bytes), (indices, index_bytes)));
         }
-        Ok([(program, PROGRAM_BYTES), (uniforms, shading_size), (inputs, input_bytes), (indices, index_bytes)])
+        Ok([program, (uniforms, shading_size), (inputs, input_bytes), (indices, index_bytes)])
     }
 
     pub(crate) fn take_replay_placed_delta(&mut self) -> Option<crate::interpolation::UniformDelta> {
@@ -5732,24 +5902,44 @@ impl Hardware {
         // start of the top one's memory. a taller buffer over the same memory
         // takes the draw, its first rows of memory are the window's top rows,
         // so the window goes up by the rows it lacks
-        let height = self.taller(draw.target, Kind::Color(draw.format), draw.width, draw.height);
-        let height = match draw.depth {
-            Some((addr, bytes)) if self.taller(addr, Kind::Depth(bytes), draw.width, draw.height) != height => draw.height,
-            _ => height,
+        let target_key = TargetKey {
+            color_addr: draw.target,
+            color_format: draw.format,
+            width: draw.width,
+            height: draw.height,
+            depth: draw.depth,
         };
-        let raise = (height - draw.height) as i32;
-        // a flush looking one of them up drops what the other had checked
-        let (color, depth) = loop {
-            let size = (draw.width, height);
-            let color = self.surface_rows(memory, draw.target, size, Kind::Color(draw.format), true, Some(rows))?;
-            let depth = match draw.depth {
-                Some((addr, bytes)) => Some(self.surface_rows(memory, addr, size, Kind::Depth(bytes), true, Some(rows))?),
-                None => None,
-            };
-            if self.surfaces[color].checked && depth.is_none_or(|d| self.surfaces[d].checked) {
-                break (color, depth);
+        let (height, color, depth) = match self.last_target {
+            Some((cached, height, color, depth))
+                if cached == target_key
+                    && self.surfaces[color].checked
+                    && depth.is_none_or(|d| self.surfaces[d].checked) =>
+            {
+                (height, color, depth)
+            }
+            _ => {
+                let height = self.taller(draw.target, Kind::Color(draw.format), draw.width, draw.height);
+                let height = match draw.depth {
+                    Some((addr, bytes)) if self.taller(addr, Kind::Depth(bytes), draw.width, draw.height) != height => draw.height,
+                    _ => height,
+                };
+                // a flush looking one of them up drops what the other had checked
+                let (color, depth) = loop {
+                    let size = (draw.width, height);
+                    let color = self.surface_rows(memory, draw.target, size, Kind::Color(draw.format), true, Some(rows))?;
+                    let depth = match draw.depth {
+                        Some((addr, bytes)) => Some(self.surface_rows(memory, addr, size, Kind::Depth(bytes), true, Some(rows))?),
+                        None => None,
+                    };
+                    if self.surfaces[color].checked && depth.is_none_or(|d| self.surfaces[d].checked) {
+                        break (color, depth);
+                    }
+                };
+                self.last_target = Some((target_key, height, color, depth));
+                (height, color, depth)
             }
         };
+        let raise = (height - draw.height) as i32;
         let (bottom, top) = (bottom + raise, top + raise);
 
         // frame interpolation draws it into the twins of its buffers too, the
@@ -5964,36 +6154,21 @@ impl Hardware {
         let (width, height) = (draw.width as f32, draw.height as f32);
         let depth_map = draw.depth_map;
         self.collect();
-        let (vertex_count, (vertex_offset, index_offset), shaded, (vertex, translating)) = match draw.geometry {
-            Geometry::Placed { vertices, indices } => {
-                self.flip_v = flip;
-                let offsets = self.place(vertices, indices, (width, height), depth_map)?;
-                (indices.len(), offsets, None, (VertexStage::Placed, false))
-            }
+        let (vertex, translating) = match draw.geometry {
+            Geometry::Placed { .. } => (VertexStage::Placed, false),
             Geometry::Shaded(shading) => {
                 let stage = self.vertex_stage(shading);
                 // a geometry draw has nothing to stand in for its shader
                 if shading.geometry.is_some() && !matches!(stage.0, VertexStage::Translated(_)) {
                     return Err(GEOMETRY_NOT_READY.to_owned());
                 }
-                let staged = self.stage_shading(memory, shading, depth_map)?;
-                (shading.indices.len(), (0, 0), Some(staged), stage)
+                stage
             }
         };
-
+        let is_shaded = matches!(draw.geometry, Geometry::Shaded(_));
 
         let r = draw.registers;
-        let mut block = std::mem::take(&mut self.uniforms);
-        let words = &mut block.words;
-        words.clear();
-        for base in STAGE_REGISTERS {
-            words.extend([r[base], r[base + 1], r[base + 2], r[base + 3], r[base + 4], 0, 0, 0]);
-        }
         let texture_config = (r[REG_TEXTURE_CONFIG] & !7) | enabled;
-        words.extend([r[REG_UPDATE_BUFFER], r[REG_BUFFER_COLOR], r[REG_ALPHA_TEST], texture_config]);
-        for (unit, base) in TEXTURE_UNIT_BASES.into_iter().enumerate() {
-            words.extend([r[base + 2], r[base], (direct >> unit) as u32 & 1, 0]);
-        }
         // what the draw may change
         let color_mask = if r[REG_COLOR_BUFFER_WRITE] != 0 { (r[REG_DEPTH_COLOR_MASK] >> 8) & 0xF } else { 0 };
         let mask = r[REG_DEPTH_COLOR_MASK];
@@ -6010,7 +6185,7 @@ impl Hardware {
         };
         let uses_depth_values = depth.is_some() && (depth_write || (depth_test && depth_compare != vk::CompareOp::ALWAYS));
 
-        let depth_flags = depth_map.w_buffer as u32 | (shaded.is_some() as u32) << 1;
+        let depth_flags = depth_map.w_buffer as u32 | (is_shaded as u32) << 1;
         // the depth map goes through the viewport where it fits, and what
         // the CPU placed carries its depth in its position, so the fragment
         // shader leaves depth alone and the GPU skips what is hidden before
@@ -6042,25 +6217,6 @@ impl Hardware {
                 }
             }
         }
-        words.extend([depth_flags, draw.lighting.is_some() as u32, depth_map.scale.to_bits(), depth_map.offset.to_bits()]);
-        match draw.lighting {
-            Some(lighting) => lighting.pack(words),
-            None => words.resize(UNIFORM_WORDS - PROCTEX_WORDS - FOG_WORDS, 0),
-        }
-        let procedural = [
-            proctex::REG_CONFIG,
-            proctex::REG_CONFIG + 1,
-            proctex::REG_CONFIG + 2,
-            proctex::REG_CONFIG + 3,
-            proctex::REG_CONFIG + 4,
-            proctex::REG_CONFIG + 5,
-        ];
-        words.extend(procedural.map(|register| r[register]));
-        words.extend([0, 0]);
-        words.extend([r[fog::REG_COLOR], 0, 0, 0]);
-        let uniform_offset = self.stage_block(&mut block, UNIFORM_SIZE, self.uniform_alignment);
-        self.uniforms = block;
-        let uniform_offset = uniform_offset?;
         // only the bits compile_pipeline reads, so draws that differ
         // elsewhere share a pipeline
         // blending that adds one of the fragment to none of the pixel is no
@@ -6105,9 +6261,9 @@ impl Hardware {
         }
         fragment[27] = r[REG_ALPHA_TEST] & 0x71;
         fragment[28] = depth_flags | ((writes_depth as u32) * WRITES_DEPTH);
-        // what stands in for a translated program's pipeline, the
-        // interpreter, has the program staged and bound all the same. what
-        // is dynamic is set below rather than held by the pipeline
+        // resolve the pipeline before staging geometry so translated draws skip
+        // staging the 16.5 KiB program SSBO when not standing in with the
+        // interpreter
         let dynamic = self.dynamic;
         let key = PipelineKey {
             blend: blend.filter(|_| !dynamic.blend),
@@ -6118,10 +6274,71 @@ impl Hardware {
             fragment,
         };
         let exact = matches!(draw.geometry, Geometry::Shaded(shading) if shading.geometry.is_some());
-        let pipeline = match exact {
-            true => self.exact_pipeline(key)?,
+        let (pipeline, translated_vertex) = match exact {
+            true => (self.exact_pipeline(key)?, matches!(key.vertex, VertexStage::Translated(_))),
             false => self.pipeline_for(key, translating)?,
         };
+
+        let (vertex_count, (vertex_offset, index_offset), shaded) = match draw.geometry {
+            Geometry::Placed { vertices, indices } => {
+                self.flip_v = flip;
+                let offsets = self.place(vertices, indices, (width, height), depth_map)?;
+                (indices.len(), offsets, None)
+            }
+            Geometry::Shaded(shading) => {
+                let staged = self.stage_shading(memory, shading, depth_map, !translated_vertex)?;
+                (shading.indices.len(), (0, 0), Some(staged))
+            }
+        };
+
+        {
+            let words = &mut self.uniforms.words;
+            debug_assert_eq!(words.len(), UNIFORM_WORDS);
+            let mut at = 0usize;
+            for base in STAGE_REGISTERS {
+                words[at..at + 8].copy_from_slice(&[r[base], r[base + 1], r[base + 2], r[base + 3], r[base + 4], 0, 0, 0]);
+                at += 8;
+            }
+            words[at..at + 4].copy_from_slice(&[r[REG_UPDATE_BUFFER], r[REG_BUFFER_COLOR], r[REG_ALPHA_TEST], texture_config]);
+            at += 4;
+            for (unit, base) in TEXTURE_UNIT_BASES.into_iter().enumerate() {
+                words[at..at + 4].copy_from_slice(&[r[base + 2], r[base], (direct >> unit) as u32 & 1, 0]);
+                at += 4;
+            }
+            words[at..at + 4].copy_from_slice(&[depth_flags, draw.lighting.is_some() as u32, depth_map.scale.to_bits(), depth_map.offset.to_bits()]);
+            debug_assert_eq!(at + 4, UNIFORM_HEADER_WORDS);
+            let tail = [
+                r[proctex::REG_CONFIG],
+                r[proctex::REG_CONFIG + 1],
+                r[proctex::REG_CONFIG + 2],
+                r[proctex::REG_CONFIG + 3],
+                r[proctex::REG_CONFIG + 4],
+                r[proctex::REG_CONFIG + 5],
+                0,
+                0,
+                r[fog::REG_COLOR],
+                0,
+                0,
+                0,
+            ];
+            match draw.lighting {
+                Some(lighting) => {
+                    words.truncate(UNIFORM_HEADER_WORDS);
+                    lighting.pack(words);
+                    debug_assert_eq!(words.len(), UNIFORM_TAIL_START);
+                    words.extend_from_slice(&tail);
+                    self.uniforms.words_lit_zeroed = false;
+                }
+                None => {
+                    if !self.uniforms.words_lit_zeroed {
+                        words[UNIFORM_HEADER_WORDS..UNIFORM_TAIL_START].fill(0);
+                        self.uniforms.words_lit_zeroed = true;
+                    }
+                    words[UNIFORM_TAIL_START..UNIFORM_WORDS].copy_from_slice(&tail);
+                }
+            }
+        }
+        let uniform_offset = self.stage_uniforms()?;
         if self.timing.as_ref().is_some_and(|timing| timing.per_draw) {
             let surface = &self.surfaces[color];
             self.draw_class = (fragment[26] & 1)
@@ -6222,6 +6439,7 @@ impl Hardware {
             uniforms: uniform_offset,
             tables,
             shaded,
+            translated_vertex,
             placed: (vertex_offset, index_offset),
             count: vertex_count as u32,
         };
@@ -6319,44 +6537,57 @@ impl Hardware {
                 [vk::DescriptorBufferInfo::default().buffer(buf).offset(offset).range(range)]
             })
         });
+        let mut wanted: [Option<PushedBinding>; 9] = [None; 9];
+        for unit in 0..3 {
+            wanted[unit] = Some(PushedBinding::Image(r.views[unit], r.samplers[unit]));
+        }
+        wanted[3] = Some(PushedBinding::Buffer(data_buf, r.uniforms, UNIFORM_SIZE));
+        wanted[4] = Some(PushedBinding::Buffer(data_buf, r.tables, TABLES_SIZE));
+        if let Some(staged) = r.shaded {
+            if r.translated_vertex {
+                wanted[7] = Some(PushedBinding::Buffer(data_buf, staged[2].0, staged[2].1));
+                wanted[8] = Some(PushedBinding::Buffer(shading_buf, staged[1].0, staged[1].1));
+            } else {
+                wanted[5] = Some(PushedBinding::Buffer(data_buf, staged[0].0, staged[0].1));
+                wanted[6] = Some(PushedBinding::Buffer(shading_buf, staged[1].0, staged[1].1));
+                wanted[7] = Some(PushedBinding::Buffer(data_buf, staged[2].0, staged[2].1));
+            }
+        }
+        let is_push = self.push.is_push();
+        let any_changed = (0..9).any(|b| wanted[b].is_some() && self.pushed_descriptors[b] != wanted[b]);
         let mut writes = [vk::WriteDescriptorSet::default(); 9];
-        let fixed = [
-            vk::WriteDescriptorSet::default()
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&image_infos[0]),
-            vk::WriteDescriptorSet::default()
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&image_infos[1]),
-            vk::WriteDescriptorSet::default()
-                .dst_binding(2)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&image_infos[2]),
-            vk::WriteDescriptorSet::default()
-                .dst_binding(3)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .buffer_info(&uniform_info),
-            vk::WriteDescriptorSet::default()
-                .dst_binding(4)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&tables_info),
-        ];
-        writes[..fixed.len()].copy_from_slice(&fixed);
-        let mut count = fixed.len();
-        if let Some(infos) = &vertex_infos {
-            for (binding, info) in (5..).zip(&infos[..3]) {
-                writes[count] = vk::WriteDescriptorSet::default()
-                    .dst_binding(binding)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(info);
+        let mut count = 0usize;
+        if any_changed {
+            for b in 0..9 {
+                let Some(binding) = wanted[b] else { continue };
+                if is_push && self.pushed_descriptors[b] == Some(binding) {
+                    continue;
+                }
+                writes[count] = match b {
+                    0..=2 => vk::WriteDescriptorSet::default()
+                        .dst_binding(b as u32)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&image_infos[b]),
+                    3 => vk::WriteDescriptorSet::default()
+                        .dst_binding(3)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .buffer_info(&uniform_info),
+                    4 => vk::WriteDescriptorSet::default()
+                        .dst_binding(4)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&tables_info),
+                    5..=7 => vk::WriteDescriptorSet::default()
+                        .dst_binding(b as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&vertex_infos.as_ref().unwrap()[b - 5]),
+                    8 => vk::WriteDescriptorSet::default()
+                        .dst_binding(8)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .buffer_info(&vertex_infos.as_ref().unwrap()[1]),
+                    _ => unreachable!(),
+                };
                 count += 1;
             }
-            writes[count] = vk::WriteDescriptorSet::default()
-                .dst_binding(8)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .buffer_info(&infos[1]);
-            count += 1;
         }
         let writes = &writes[..count];
         if self.timing.as_ref().is_some_and(|timing| timing.per_draw) {
@@ -6458,31 +6689,51 @@ impl Hardware {
                 }
             }
             self.last_draw_state = Some((r.pipeline, now));
-            if let Err(error) = self.push.push_or_bind(
-                device,
-                commands,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.layout,
-                self.set_layout,
-                writes,
-            ) {
-                log::error!("failed to bind graphics descriptors: {error}");
-                return;
+            if !writes.is_empty() {
+                if let Err(error) = self.push.push_or_bind(
+                    device,
+                    commands,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.layout,
+                    self.set_layout,
+                    writes,
+                ) {
+                    self.pushed_descriptors = [None; 9];
+                    log::error!("failed to bind graphics descriptors: {error}");
+                    return;
+                }
+                if is_push {
+                    for b in 0..9 {
+                        if wanted[b].is_some() {
+                            self.pushed_descriptors[b] = wanted[b];
+                        }
+                    }
+                } else {
+                    self.pushed_descriptors = wanted;
+                }
             }
             self.draws += 1;
             if let Some((pool, query)) = counted {
                 device.cmd_begin_query(commands, pool, query, vk::QueryControlFlags::empty());
             }
-            match vertex_infos {
-                Some(infos) => {
-                    device.cmd_bind_index_buffer(commands, data_buf, infos[3][0].offset, vk::IndexType::UINT32);
-                    device.cmd_draw_indexed(commands, r.count, 1, 0, 0, 0);
-                }
+            let index_offset = match r.shaded {
+                Some(staged) => staged[3].0,
                 None => {
                     device.cmd_bind_vertex_buffers(commands, 0, &[shading_buf], &[r.placed.0]);
-                    device.cmd_bind_index_buffer(commands, data_buf, r.placed.1, vk::IndexType::UINT32);
-                    device.cmd_draw_indexed(commands, r.count, 1, 0, 0, 0);
+                    r.placed.1
                 }
+            };
+            debug_assert_eq!(index_offset % 4, 0);
+            if index_offset % 4 == 0 {
+                if self.bound_index_buffer != Some(data_buf) {
+                    device.cmd_bind_index_buffer(commands, data_buf, 0, vk::IndexType::UINT32);
+                    self.bound_index_buffer = Some(data_buf);
+                }
+                device.cmd_draw_indexed(commands, r.count, 1, (index_offset / 4) as u32, 0, 0);
+            } else {
+                device.cmd_bind_index_buffer(commands, data_buf, index_offset, vk::IndexType::UINT32);
+                self.bound_index_buffer = None;
+                device.cmd_draw_indexed(commands, r.count, 1, 0, 0, 0);
             }
             if let Some((pool, query)) = counted {
                 device.cmd_end_query(commands, pool, query);
@@ -6543,6 +6794,7 @@ impl Hardware {
         self.pending_delta = None;
         self.replay_active = None;
         self.replay_batch = None;
+        self.last_target = None;
         for slot in &mut self.replay_slots {
             slot.reset_recording();
         }
@@ -6598,8 +6850,12 @@ impl Hardware {
         let skip_sync = self.skip_screen_sync || *SKIP.get_or_init(|| std::env::var_os("ZAKURO_SKIP_SCREEN_SYNC").is_some());
         let dirty = if len == 0x5dc00 && skip_sync { Vec::new() } else { dirty };
         self.write_back(memory, dirty)?;
+        let had_overlapping = !overlapping.is_empty();
         for i in overlapping {
             self.surfaces[i].checked = cfg!(target_os = "horizon");
+        }
+        if cfg!(target_os = "horizon") && had_overlapping {
+            self.checked_epoch += 1;
         }
         Ok(())
     }
@@ -6782,14 +7038,16 @@ impl Hardware {
         }
         // turned upright for showing at any scale, at the console's own too
         // that beats the CPU waiting for the GPU and decoding the buffer.
-        // a tiled output is never a screen buffer.
+        // a tiled output is never a screen buffer; keeping tiled-to-tiled
+        // transfers in the active batch avoids extra queue submits and desktop
+        // surface re-checks.
         if !t.output_tiled {
             self.capture_screen(target)?;
             if twinned && self.direct {
                 self.upright_image(target, true)?;
             }
+            self.submit()?;
         }
-        self.submit()?;
         Ok(true)
     }
 
@@ -6917,6 +7175,7 @@ impl Hardware {
         // layout made for storage
         unsafe {
             self.last_draw_state = None;
+            self.pushed_descriptors = [None; 9];
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
             self.push.push_or_bind(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, set_layout, &writes)?;
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
@@ -7214,7 +7473,7 @@ impl Hardware {
     }
 
     /// the textures copied from surfaces, or from their twins.
-    fn copies(&mut self, twin: bool) -> &mut HashMap<(DrawnTexture, u32), Copied> {
+    fn copies(&mut self, twin: bool) -> &mut QuickMap<(DrawnTexture, u32), Copied> {
         match twin {
             true => &mut self.twin_copies,
             false => &mut self.copies,
@@ -7289,6 +7548,7 @@ impl Hardware {
             self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, samples, &regions);
             self.barrier();
             self.last_draw_state = None;
+            self.pushed_descriptors = [None; 9];
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
             self.push.push_or_bind(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, set_layout, &writes)?;
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
@@ -7380,6 +7640,7 @@ impl Hardware {
         // only once this batch is done
         unsafe {
             self.last_draw_state = None;
+            self.pushed_descriptors = [None; 9];
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
             self.push.push_or_bind(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, set_layout, &writes)?;
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
@@ -7446,6 +7707,7 @@ impl Hardware {
         // submission, behind a barrier of its own
         unsafe {
             self.last_draw_state = None;
+            self.pushed_descriptors = [None; 9];
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
             self.push.push_or_bind(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, set_layout, &writes)?;
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
@@ -8435,6 +8697,7 @@ impl Hardware {
             }
         }
         self.recording = false;
+        self.reset_command_state();
         let next = self.free.pop().expect("a frame was freed above");
         let submitted = Frame {
             commands: std::mem::replace(&mut self.commands, next.commands),
@@ -9693,6 +9956,9 @@ mod tests {
                 cleared_to: None,
                 twin_upright: None,
                 twin_init: [None, None],
+                overdrawn_epoch: 0,
+                overdrawn_rows: None,
+                overdrawn_pair: None,
             };
             let (size, bpp, row) = (surface.size() as usize, kind.bytes() as usize, surface.row_bytes() as usize);
             // the bytes the shadow stands for, none before the first upload

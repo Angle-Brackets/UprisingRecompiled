@@ -134,6 +134,7 @@ pub(super) type Triangle = [[Vec4; OUTPUT_REGISTERS]; 3];
 pub(super) struct Emitters {
     slot: [usize; LANES],
     completes: [bool; LANES],
+    invert: [bool; LANES],
     slots: [Triangle; LANES],
     pub(super) triangles: [Vec<Triangle>; LANES],
 }
@@ -143,6 +144,7 @@ impl Emitters {
         Emitters {
             slot: [0; LANES],
             completes: [false; LANES],
+            invert: [false; LANES],
             slots: [[[[0.0; 4]; OUTPUT_REGISTERS]; 3]; LANES],
             triangles: std::array::from_fn(|_| Vec::new()),
         }
@@ -240,7 +242,8 @@ fn emit(batch: &Batch, program: &Program, active: u8, emitters: &mut Emitters) {
     }
     for lane in (0..LANES).filter(|lane| active & (1 << lane) != 0) {
         if emitters.completes[lane] {
-            let triangle = emitters.slots[lane];
+            let s = &emitters.slots[lane];
+            let triangle = if emitters.invert[lane] { [s[0], s[2], s[1]] } else { *s };
             emitters.triangles[lane].push(triangle);
         }
     }
@@ -296,10 +299,15 @@ fn execute(
             // what a vertex shader runs has nothing to emit to
             OpCode::SetEmit => {
                 if let Some(emitters) = emitters.as_deref_mut() {
-                    let (slot, completes) = (op.instruction.emit_vertex().min(2), op.instruction.emit_primitive());
+                    let (slot, completes, invert) = (
+                        op.instruction.emit_vertex().min(2),
+                        op.instruction.emit_primitive(),
+                        op.instruction.emit_winding(),
+                    );
                     for lane in (0..LANES).filter(|lane| active & (1 << lane) != 0) {
                         emitters.slot[lane] = slot;
                         emitters.completes[lane] = completes;
+                        emitters.invert[lane] = invert;
                     }
                 }
                 pc += 1;

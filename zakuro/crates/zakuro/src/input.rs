@@ -1,9 +1,9 @@
 //! keyboard to 3DS button mapping.
 
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use zakuro_core::services::hid::{InputState, PadState};
 
-use crate::settings::{CameraPanMode, KeyBind, Keys, MouseBind, SprintMode};
+use crate::settings::{CameraPanMode, InputAtom, KeyBind, Keys, MouseBind, SprintMode};
 
 /// Frames (at 60 Hz) a dedicated Sprint / Dodge button press stays buffered waiting
 /// for KIU's 30 Hz input tick (or for the player to start moving right after pressing).
@@ -242,6 +242,18 @@ pub struct Keyboard {
     free_camera_held: bool,
     /// Latched state for `CameraPanMode::Toggle` on foot.
     free_camera_toggled: bool,
+    /// Physical keyboard keys currently held while gameplay input is active.
+    held_keys: Vec<KeyCode>,
+    /// Physical mouse buttons currently held while gameplay input is active.
+    held_mouse: Vec<MouseBind>,
+    /// OS modifier state synced from `WindowEvent::ModifiersChanged`.
+    modifiers: ModifiersState,
+    /// Keys / mouse buttons consumed by an active multi-key combo (`len >= 2`) so releasing
+    /// the combo's modifier first does not misfire a single-key binding on the remaining key.
+    combo_consumed_keys: Vec<KeyCode>,
+    combo_consumed_mouse: Vec<MouseBind>,
+    /// Whether Land Battle camera zoom bindings are currently eligible to match & shadow shorter binds.
+    zoom_context_active: bool,
 }
 
 /// frames a wheel notch holds its button, enough for a game to see it.
@@ -496,6 +508,22 @@ impl Keyboard {
         self.game
     }
 
+    pub fn set_modifiers(&mut self, modifiers: ModifiersState) {
+        self.modifiers = modifiers;
+    }
+
+    pub fn set_zoom_context(&mut self, active: bool) {
+        self.zoom_context_active = active;
+    }
+
+    pub fn held_keys(&self) -> &[KeyCode] {
+        &self.held_keys
+    }
+
+    pub fn held_mouse(&self) -> &[MouseBind] {
+        &self.held_mouse
+    }
+
     /// lets go of everything, when the game stops seeing the keyboard.
     pub fn release(&mut self) {
         self.buttons = PadState::default();
@@ -524,6 +552,12 @@ impl Keyboard {
         self.reticle_center_pending = false;
         self.free_camera_held = false;
         self.free_camera_toggled = false;
+        self.held_keys.clear();
+        self.held_mouse.clear();
+        self.modifiers = ModifiersState::empty();
+        self.combo_consumed_keys.clear();
+        self.combo_consumed_mouse.clear();
+        self.zoom_context_active = false;
     }
 
     /// turns mouse aim on in a mode, the stylus down in the middle, or off.
@@ -865,77 +899,253 @@ impl Keyboard {
         mask
     }
 
-    fn apply_bind(&mut self, bind: KeyBind, pressed: bool) {
-        if bind == KeyBind::Unbound {
-            return;
+    fn is_bind_active_held(&self, bind: KeyBind) -> bool {
+        if !self.keys.is_active_held(
+            bind,
+            &self.held_keys,
+            &self.held_mouse,
+            self.modifiers,
+            self.zoom_context_active,
+        ) {
+            return false;
         }
-        let is_sprint = self.keys.sprint == bind;
-        if is_sprint {
-            self.sprint_held = pressed;
-        }
-        let matched = self.buttons_matching(bind);
-        if !matched.is_empty() {
-            self.buttons.set(matched, pressed);
-        }
-        let circle = [self.keys.circle_up, self.keys.circle_down, self.keys.circle_left, self.keys.circle_right];
-        let c_stick = [self.keys.c_up, self.keys.c_down, self.keys.c_left, self.keys.c_right];
-        let mut stick_matched = false;
-        for (held, bound) in self.circle.iter_mut().zip(circle).chain(self.c_stick.iter_mut().zip(c_stick)) {
-            if bound == bind {
-                *held = pressed;
-                stick_matched = true;
-            }
-        }
-        // Only drive camera actions when no non-camera action shares the same physical binding
-        // (protects older configs that bound e.g. Right Click to R before `free_camera` existed).
-        let non_camera_owns = !matched.is_empty() || is_sprint || stick_matched;
-        if self.keys.free_camera == bind && (!pressed || !non_camera_owns) {
-            self.free_camera(pressed);
-        }
-        if self.keys.center_camera == bind && (!pressed || !non_camera_owns) {
-            self.center_camera(pressed);
+        match bind {
+            KeyBind::Key(code) => !self.combo_consumed_keys.contains(&code),
+            KeyBind::Mouse(mb) => !self.combo_consumed_mouse.contains(&mb),
+            _ => true,
         }
     }
 
-    /// Dispatches a mouse button press/release against explicit `Keys` bindings.
-    /// Returns `true` when `bind` is explicitly bound in `Keys` (so callers must not
-    /// also fire default mouse shortcuts for this button).
+    fn recompute_held_actions(&mut self, trigger: Option<InputAtom>) {
+        let slots = self.keys.all();
+        let limit = if self.zoom_context_active { slots.len() } else { 26 };
+        // Any multi-key combo (`len >= 2`) that is currently active consumes its non-modifier
+        // atoms (and its trigger atom) so releasing the modifier first cannot misfire a single-key bind.
+        for &slot in &slots[..limit] {
+            if !slot.is_combo()
+                || !self.keys.is_active_held(
+                    slot,
+                    &self.held_keys,
+                    &self.held_mouse,
+                    self.modifiers,
+                    self.zoom_context_active,
+                )
+            {
+                continue;
+            }
+            let (parts, len) = slot.atoms();
+            for &atom in &parts[..len] {
+                match atom {
+                    InputAtom::Key(code) => {
+                        if (!atom.is_modifier() || trigger == Some(InputAtom::Key(code)))
+                            && !self.combo_consumed_keys.contains(&code)
+                        {
+                            self.combo_consumed_keys.push(code);
+                        }
+                    }
+                    InputAtom::Mouse(mb) if !mb.is_wheel() => {
+                        if !self.combo_consumed_mouse.contains(&mb) {
+                            self.combo_consumed_mouse.push(mb);
+                        }
+                    }
+                    InputAtom::Mod(m) => {
+                        if let Some(InputAtom::Key(code)) = trigger {
+                            if m.matches_key(code) && !self.combo_consumed_keys.contains(&code) {
+                                self.combo_consumed_keys.push(code);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let keys = &self.keys;
+        let mut buttons = PadState::default();
+        for (bound, button) in [
+            (keys.a, PadState::A),
+            (keys.b, PadState::B),
+            (keys.x, PadState::X),
+            (keys.y, PadState::Y),
+            (keys.l, PadState::L),
+            (keys.r, PadState::R),
+            (keys.start, PadState::START),
+            (keys.select, PadState::SELECT),
+            (keys.up, PadState::UP),
+            (keys.down, PadState::DOWN),
+            (keys.left, PadState::LEFT),
+            (keys.right, PadState::RIGHT),
+            (keys.zl, PadState::ZL),
+            (keys.zr, PadState::ZR),
+        ] {
+            if self.is_bind_active_held(bound) {
+                buttons.insert(button);
+            }
+        }
+        self.buttons = buttons;
+
+        let circle_binds = [
+            keys.circle_up,
+            keys.circle_down,
+            keys.circle_left,
+            keys.circle_right,
+        ];
+        for (i, bound) in circle_binds.into_iter().enumerate() {
+            self.circle[i] = self.is_bind_active_held(bound);
+        }
+
+        let c_stick_binds = [keys.c_up, keys.c_down, keys.c_left, keys.c_right];
+        for (i, bound) in c_stick_binds.into_iter().enumerate() {
+            self.c_stick[i] = self.is_bind_active_held(bound);
+        }
+
+        self.sprint_held = self.is_bind_active_held(keys.sprint);
+
+        // Only drive camera actions when no non-camera action shares the exact same binding
+        // (protects older configs that bound e.g. Right Click to R before `free_camera` existed).
+        let free_bind = self.keys.free_camera;
+        let center_bind = self.keys.center_camera;
+        let free_active = self.is_bind_active_held(free_bind) && !self.keys.binds_non_camera(free_bind);
+        let center_active = self.is_bind_active_held(center_bind) && !self.keys.binds_non_camera(center_bind);
+        self.free_camera(free_active);
+        self.center_camera(center_active);
+
+        // Classic walk modifier: Shift walks whenever it is held and not driving a button,
+        // camera bind, active combo, or dedicated sprint / manual barrel roll binding.
+        self.walk = [KeyCode::ShiftLeft, KeyCode::ShiftRight].into_iter().any(|code| {
+            if !self.held_keys.contains(&code) || self.combo_consumed_keys.contains(&code) {
+                return false;
+            }
+            let bind = KeyBind::Key(code);
+            if self.keys.is_shadowed_held(
+                bind,
+                &self.held_keys,
+                &self.held_mouse,
+                self.modifiers,
+                self.zoom_context_active,
+            ) {
+                return false;
+            }
+            let is_sprint_key = bind == self.keys.sprint;
+            self.buttons_matching(bind).is_empty()
+                && bind != self.keys.free_camera
+                && bind != self.keys.center_camera
+                && !((self.sprint_mode.is_dedicated() || self.air_manual_barrel_roll) && is_sprint_key)
+        });
+    }
+
+    /// Dispatches a mouse button press/release against explicit `Keys` bindings (single-button
+    /// and multi-key combos). Returns `true` when `bind` matched an explicit binding (so callers
+    /// must not also fire default mouse shortcuts for this button).
     pub fn mouse_bind(&mut self, bind: MouseBind, pressed: bool) -> bool {
-        let kb = KeyBind::Mouse(bind);
-        if !self.keys.binds(kb) {
+        if bind.is_wheel() {
             return false;
         }
-        self.apply_bind(kb, pressed);
-        true
+        if pressed {
+            if !self.held_mouse.contains(&bind) {
+                self.held_mouse.push(bind);
+            }
+            let matched = self.keys.matches_any_held(
+                InputAtom::Mouse(bind),
+                &self.held_keys,
+                &self.held_mouse,
+                self.modifiers,
+                self.zoom_context_active,
+            );
+            self.recompute_held_actions(Some(InputAtom::Mouse(bind)));
+            matched
+        } else {
+            let was_combo = self.keys.matches_any_held(
+                InputAtom::Mouse(bind),
+                &self.held_keys,
+                &self.held_mouse,
+                self.modifiers,
+                self.zoom_context_active,
+            );
+            self.held_mouse.retain(|&m| m != bind);
+            self.combo_consumed_mouse.retain(|&m| m != bind);
+            self.recompute_held_actions(None);
+            was_combo || self.keys.binds(bind)
+        }
     }
 
     /// Dispatches a scroll wheel notch (`WheelUp` / `WheelDown`) against explicit `Keys`
-    /// bindings, holding the bound action for `WHEEL_FRAMES` ticks so KIU reliably sees it.
-    /// Returns `true` when `bind` is explicitly bound in `Keys` (suppressing the default
-    /// power-cycling wheel shortcut).
+    /// bindings (both bare wheel and multi-key combos like `Shift + WheelUp`), holding the
+    /// bound action for `WHEEL_FRAMES` ticks so KIU reliably sees it.
+    /// Returns `true` when any explicit binding matched (suppressing the default power-cycling
+    /// wheel shortcut).
     pub fn mouse_wheel_bind(&mut self, bind: MouseBind) -> bool {
-        let kb = KeyBind::Mouse(bind);
-        if !self.keys.binds(kb) {
+        if !bind.is_wheel() {
             return false;
         }
-        let is_sprint = self.keys.sprint == kb;
+        if !self.keys.matches_any_wheel(
+            bind,
+            &self.held_keys,
+            &self.held_mouse,
+            self.modifiers,
+            self.zoom_context_active,
+        ) {
+            return false;
+        }
+        let active = |slot: KeyBind| {
+            self.keys.is_active_wheel(
+                slot,
+                bind,
+                &self.held_keys,
+                &self.held_mouse,
+                self.modifiers,
+                self.zoom_context_active,
+            )
+        };
+        let is_sprint = active(self.keys.sprint);
         if is_sprint {
             self.wheel_sprint = WHEEL_FRAMES;
         }
-        let matched = self.buttons_matching(kb);
+        let mut matched = PadState::default();
+        for (bound, button) in [
+            (self.keys.a, PadState::A),
+            (self.keys.b, PadState::B),
+            (self.keys.x, PadState::X),
+            (self.keys.y, PadState::Y),
+            (self.keys.l, PadState::L),
+            (self.keys.r, PadState::R),
+            (self.keys.start, PadState::START),
+            (self.keys.select, PadState::SELECT),
+            (self.keys.up, PadState::UP),
+            (self.keys.down, PadState::DOWN),
+            (self.keys.left, PadState::LEFT),
+            (self.keys.right, PadState::RIGHT),
+            (self.keys.zl, PadState::ZL),
+            (self.keys.zr, PadState::ZR),
+        ] {
+            if active(bound) {
+                matched.insert(button);
+            }
+        }
         if !matched.is_empty() {
             self.wheel = Some((matched, WHEEL_FRAMES));
         }
-        let circle = [self.keys.circle_up, self.keys.circle_down, self.keys.circle_left, self.keys.circle_right];
+        let circle = [
+            self.keys.circle_up,
+            self.keys.circle_down,
+            self.keys.circle_left,
+            self.keys.circle_right,
+        ];
         let c_stick = [self.keys.c_up, self.keys.c_down, self.keys.c_left, self.keys.c_right];
         let mut stick_matched = false;
-        for (rem, bound) in self.wheel_circle.iter_mut().zip(circle).chain(self.wheel_c_stick.iter_mut().zip(c_stick)) {
-            if bound == kb {
-                *rem = WHEEL_FRAMES;
+        for (i, bound) in circle.into_iter().enumerate() {
+            if active(bound) {
+                self.wheel_circle[i] = WHEEL_FRAMES;
                 stick_matched = true;
             }
         }
-        if self.keys.center_camera == kb && matched.is_empty() && !is_sprint && !stick_matched {
+        for (i, bound) in c_stick.into_iter().enumerate() {
+            if active(bound) {
+                self.wheel_c_stick[i] = WHEEL_FRAMES;
+                stick_matched = true;
+            }
+        }
+        if active(self.keys.center_camera) && matched.is_empty() && !is_sprint && !stick_matched {
             self.center_camera(true);
             self.center_camera(false);
         }
@@ -946,18 +1156,16 @@ impl Keyboard {
         let PhysicalKey::Code(code) = key else {
             return;
         };
-        let bind = KeyBind::Key(code);
-        let is_sprint_key = bind == self.keys.sprint;
-        let matched = self.buttons_matching(bind);
-        if matched.is_empty()
-            && bind != self.keys.free_camera
-            && bind != self.keys.center_camera
-            && matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight)
-            && !((self.sprint_mode.is_dedicated() || self.air_manual_barrel_roll) && is_sprint_key)
-        {
-            self.walk = pressed;
+        if pressed {
+            if !self.held_keys.contains(&code) {
+                self.held_keys.push(code);
+            }
+            self.recompute_held_actions(Some(InputAtom::Key(code)));
+        } else {
+            self.held_keys.retain(|&k| k != code);
+            self.combo_consumed_keys.retain(|&k| k != code);
+            self.recompute_held_actions(None);
         }
-        self.apply_bind(bind, pressed);
     }
 
     /// records a click on the bottom screen, in screen pixels, or its release.
@@ -1761,5 +1969,94 @@ mod tests {
         assert!(kb.state().buttons.contains(PadState::B));
         kb.clear_menu_buttons();
         assert!(!kb.state().buttons.contains(PadState::B));
+    }
+
+    #[test]
+    fn multi_key_combos_shadow_single_binds_and_prevent_tail_misfire() {
+        use crate::settings::ModifierKey;
+
+        let keys = Keys {
+            // Bare E = D-Right, Shift + E = R, Q + E = A, Ctrl + WheelUp = X, Bare WheelUp = UP,
+            // MouseBack + G = B (MouseBack is unbound singly!).
+            right: KeyBind::Key(KeyCode::KeyE),
+            left: KeyBind::Key(KeyCode::KeyQ),
+            r: KeyBind::combo([InputAtom::Mod(ModifierKey::Shift), InputAtom::Key(KeyCode::KeyE)]),
+            a: KeyBind::combo([InputAtom::Key(KeyCode::KeyQ), InputAtom::Key(KeyCode::KeyE)]),
+            x: KeyBind::combo([InputAtom::Mod(ModifierKey::Ctrl), InputAtom::Mouse(MouseBind::WheelUp)]),
+            up: KeyBind::Mouse(MouseBind::WheelUp),
+            b: KeyBind::combo([InputAtom::Mouse(MouseBind::Back), InputAtom::Key(KeyCode::KeyG)]),
+            camera_zoom_in: KeyBind::combo([
+                InputAtom::Mod(ModifierKey::Ctrl),
+                InputAtom::Key(KeyCode::Equal),
+            ]),
+            ..Keys::default()
+        };
+        let mut kb = Keyboard::new(keys);
+        kb.set_sprint_mode(SprintMode::HoldButton);
+        kb.set_zoom_context(true);
+
+        // 1. Shift + E activates R and shadows bare E (D-Right).
+        kb.key(PhysicalKey::Code(KeyCode::ShiftLeft), true);
+        kb.key(PhysicalKey::Code(KeyCode::KeyE), true);
+        assert!(kb.state().buttons.contains(PadState::R));
+        assert!(!kb.state().buttons.contains(PadState::RIGHT), "Shift+E must shadow bare E");
+
+        // Releasing Shift BEFORE E releases R and must NOT misfire bare E while E is still held!
+        kb.key(PhysicalKey::Code(KeyCode::ShiftLeft), false);
+        assert!(!kb.state().buttons.contains(PadState::R));
+        assert!(!kb.state().buttons.contains(PadState::RIGHT), "releasing modifier first must not misfire E");
+
+        // Once E is released and tapped fresh, bare E fires D-Right normally.
+        kb.key(PhysicalKey::Code(KeyCode::KeyE), false);
+        kb.key(PhysicalKey::Code(KeyCode::KeyE), true);
+        assert!(kb.state().buttons.contains(PadState::RIGHT));
+        kb.key(PhysicalKey::Code(KeyCode::KeyE), false);
+        assert!(!kb.state().buttons.contains(PadState::RIGHT));
+
+        // 2. Non-modifier chord Q + E activates A and suppresses both Q and E, with no tail misfire.
+        kb.key(PhysicalKey::Code(KeyCode::KeyQ), true);
+        assert!(kb.state().buttons.contains(PadState::LEFT));
+        kb.key(PhysicalKey::Code(KeyCode::KeyE), true);
+        assert!(kb.state().buttons.contains(PadState::A));
+        assert!(!kb.state().buttons.contains(PadState::LEFT));
+        assert!(!kb.state().buttons.contains(PadState::RIGHT));
+        kb.key(PhysicalKey::Code(KeyCode::KeyQ), false);
+        assert!(!kb.state().buttons.contains(PadState::A));
+        assert!(!kb.state().buttons.contains(PadState::RIGHT));
+        kb.key(PhysicalKey::Code(KeyCode::KeyE), false);
+
+        // 3. Holding W (Move Forward) while pressing Ctrl + Equal (Zoom In) keeps Pit moving forward.
+        kb.key(PhysicalKey::Code(KeyCode::KeyW), true);
+        kb.key(PhysicalKey::Code(KeyCode::ControlLeft), true);
+        kb.key(PhysicalKey::Code(KeyCode::Equal), true);
+        assert_eq!(kb.state().circle_y, 1.0);
+        kb.key(PhysicalKey::Code(KeyCode::Equal), false);
+        kb.key(PhysicalKey::Code(KeyCode::ControlLeft), false);
+        kb.key(PhysicalKey::Code(KeyCode::KeyW), false);
+
+        // 4. Wheel combo Ctrl + WheelUp fires X (even with Right Ctrl) and shadows bare WheelUp (UP).
+        kb.key(PhysicalKey::Code(KeyCode::ControlRight), true);
+        assert!(kb.mouse_wheel_bind(MouseBind::WheelUp));
+        assert!(kb.state().buttons.contains(PadState::X));
+        assert!(!kb.state().buttons.contains(PadState::UP));
+        for _ in 0..WHEEL_FRAMES {
+            kb.frame_done();
+        }
+        kb.key(PhysicalKey::Code(KeyCode::ControlRight), false);
+        // Bare WheelUp without Ctrl fires UP cleanly.
+        assert!(kb.mouse_wheel_bind(MouseBind::WheelUp));
+        assert!(kb.state().buttons.contains(PadState::UP));
+        assert!(!kb.state().buttons.contains(PadState::X));
+        for _ in 0..WHEEL_FRAMES {
+            kb.frame_done();
+        }
+
+        // 5. Mouse button + key combo works even when the mouse button is unbound singly.
+        assert!(!kb.mouse_bind(MouseBind::Back, true));
+        kb.key(PhysicalKey::Code(KeyCode::KeyG), true);
+        assert!(kb.state().buttons.contains(PadState::B));
+        kb.key(PhysicalKey::Code(KeyCode::KeyG), false);
+        assert!(!kb.state().buttons.contains(PadState::B));
+        kb.mouse_bind(MouseBind::Back, false);
     }
 }

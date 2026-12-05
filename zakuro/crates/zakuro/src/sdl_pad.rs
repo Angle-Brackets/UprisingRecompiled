@@ -1,4 +1,4 @@
-//! Opt-in desktop SDL3 gamepad and IMU backend (`Settings::use_sdl_controller`).
+//! Default desktop SDL3 gamepad and IMU backend (`Settings::use_sdl_controller`).
 //!
 //! Initializes **only** `SDL_INIT_GAMEPAD` (never `SDL_INIT_VIDEO` or `SDL_INIT_AUDIO`)
 //! with `SDL_HINT_NO_SIGNAL_HANDLERS = "1"` so `winit` retains exclusive ownership of
@@ -16,22 +16,24 @@ use sdl3_sys::events::{
 use sdl3_sys::gamepad::{
     SDL_CloseGamepad, SDL_Gamepad, SDL_GamepadButton, SDL_GamepadConnected,
     SDL_GamepadHasSensor, SDL_GamepadType, SDL_GetGamepadAxis, SDL_GetGamepadButton,
-    SDL_GetGamepadName, SDL_GetGamepadSensorData, SDL_GetGamepadType, SDL_GetGamepads,
-    SDL_OpenGamepad, SDL_SetGamepadSensorEnabled, SDL_UpdateGamepads, SDL_GAMEPAD_AXIS_LEFTX,
-    SDL_GAMEPAD_AXIS_LEFTY, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHTX,
-    SDL_GAMEPAD_AXIS_RIGHTY, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_GAMEPAD_BUTTON_BACK,
-    SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
-    SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_GUIDE,
-    SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_NORTH,
-    SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_STICK, SDL_GAMEPAD_BUTTON_SOUTH,
-    SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_WEST,
+    SDL_GetGamepadName, SDL_GetGamepadProduct, SDL_GetGamepadSensorData, SDL_GetGamepadType,
+    SDL_GetGamepadVendor, SDL_GetGamepads, SDL_OpenGamepad, SDL_SetGamepadSensorEnabled,
+    SDL_UpdateGamepads, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY,
+    SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY,
+    SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_DPAD_DOWN,
+    SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_UP,
+    SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_GUIDE, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
+    SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
+    SDL_GAMEPAD_BUTTON_RIGHT_STICK, SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_START,
+    SDL_GAMEPAD_BUTTON_WEST,
 };
 use sdl3_sys::hints::{
     SDL_SetHint, SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, SDL_HINT_JOYSTICK_ENHANCED_REPORTS,
     SDL_HINT_JOYSTICK_HIDAPI, SDL_HINT_JOYSTICK_HIDAPI_8BITDO,
-    SDL_HINT_JOYSTICK_HIDAPI_COMBINE_JOY_CONS, SDL_HINT_JOYSTICK_HIDAPI_JOY_CONS,
-    SDL_HINT_JOYSTICK_HIDAPI_PS4, SDL_HINT_JOYSTICK_HIDAPI_PS5, SDL_HINT_JOYSTICK_HIDAPI_STEAM,
-    SDL_HINT_JOYSTICK_HIDAPI_STEAMDECK, SDL_HINT_JOYSTICK_HIDAPI_SWITCH,
+    SDL_HINT_JOYSTICK_HIDAPI_COMBINE_JOY_CONS, SDL_HINT_JOYSTICK_HIDAPI_GAMECUBE,
+    SDL_HINT_JOYSTICK_HIDAPI_JOY_CONS, SDL_HINT_JOYSTICK_HIDAPI_PS4, SDL_HINT_JOYSTICK_HIDAPI_PS5,
+    SDL_HINT_JOYSTICK_HIDAPI_STEAM, SDL_HINT_JOYSTICK_HIDAPI_STEAMDECK,
+    SDL_HINT_JOYSTICK_HIDAPI_SWITCH, SDL_HINT_JOYSTICK_HIDAPI_SWITCH2,
     SDL_HINT_JOYSTICK_HIDAPI_WII, SDL_HINT_JOYSTICK_HIDAPI_XBOX, SDL_HINT_NO_SIGNAL_HANDLERS,
 };
 use sdl3_sys::init::{SDL_InitSubSystem, SDL_QuitSubSystem, SDL_INIT_GAMEPAD};
@@ -114,7 +116,7 @@ pub struct SdlGamepadBackend {
 impl SdlGamepadBackend {
     /// Initializes SDL3's gamepad subsystem with HIDAPI drivers enabled and no video/audio hooks.
     pub fn new() -> Option<Self> {
-        let hints: [(*const c_char, *const c_char); 14] = [
+        let hints: [(*const c_char, *const c_char); 16] = [
             (SDL_HINT_NO_SIGNAL_HANDLERS, c"1".as_ptr()),
             (SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, c"1".as_ptr()),
             (SDL_HINT_JOYSTICK_ENHANCED_REPORTS, c"1".as_ptr()),
@@ -122,8 +124,10 @@ impl SdlGamepadBackend {
             (SDL_HINT_JOYSTICK_HIDAPI_PS4, c"1".as_ptr()),
             (SDL_HINT_JOYSTICK_HIDAPI_PS5, c"1".as_ptr()),
             (SDL_HINT_JOYSTICK_HIDAPI_SWITCH, c"1".as_ptr()),
+            (SDL_HINT_JOYSTICK_HIDAPI_SWITCH2, c"1".as_ptr()),
             (SDL_HINT_JOYSTICK_HIDAPI_JOY_CONS, c"1".as_ptr()),
             (SDL_HINT_JOYSTICK_HIDAPI_COMBINE_JOY_CONS, c"1".as_ptr()),
+            (SDL_HINT_JOYSTICK_HIDAPI_GAMECUBE, c"1".as_ptr()),
             (SDL_HINT_JOYSTICK_HIDAPI_8BITDO, c"1".as_ptr()),
             (SDL_HINT_JOYSTICK_HIDAPI_STEAM, c"1".as_ptr()),
             (SDL_HINT_JOYSTICK_HIDAPI_STEAMDECK, c"1".as_ptr()),
@@ -141,7 +145,7 @@ impl SdlGamepadBackend {
                 return None;
             }
         }
-        log::info!("sdl_pad: initialized opt-in SDL3 Gamepad + HIDAPI layer");
+        log::info!("sdl_pad: initialized SDL3 Gamepad + HIDAPI layer (Switch / Switch 2 USB enabled)");
         let mut backend = Self {
             pads: Vec::new(),
             last_rescan: Instant::now() - RESCAN_INTERVAL,
@@ -293,6 +297,8 @@ impl SdlGamepadBackend {
             }
         };
         let sdl_type = unsafe { SDL_GetGamepadType(ptr) };
+        let vid = unsafe { SDL_GetGamepadVendor(ptr) };
+        let pid = unsafe { SDL_GetGamepadProduct(ptr) };
         let style = sdl_type_to_button_labels(sdl_type, &name);
         let has_gyro = unsafe { SDL_GamepadHasSensor(ptr, SDL_SENSOR_GYRO) };
         let mut sensor_enabled = false;
@@ -300,7 +306,7 @@ impl SdlGamepadBackend {
             sensor_enabled = unsafe { SDL_SetGamepadSensorEnabled(ptr, SDL_SENSOR_GYRO, true) };
         }
         log::info!(
-            "sdl_pad: opened '{name}' (id={}, type={}, style={style:?}, gyro={has_gyro})",
+            "sdl_pad: opened '{name}' ({vid:04x}:{pid:04x}, id={}, type={}, style={style:?}, gyro={has_gyro})",
             id.0,
             sdl_type.0
         );

@@ -3,7 +3,7 @@
 //! Backed by lock-free atomics so the frontend UI and the GPU rasterizer thread
 //! can update and read layout settings without contention or frame stalls.
 
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Clamp bounds for [`HudConfig::portrait_scale`].
@@ -435,6 +435,15 @@ static HUD_ITEM_CARD_POS: [AtomicU32; 2] = [
     AtomicU32::new(DEFAULT_ITEM_CARD_POS[1].to_bits()),
 ];
 static POWER_LABEL_MODE: AtomicU8 = AtomicU8::new(255);
+static HUD_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic counter incremented whenever [`set_hud_config`] or
+/// [`set_power_label_mode`] updates HUD settings, allowing hot-path readers
+/// to cache [`hud_config`] with a single atomic load.
+#[inline]
+pub fn hud_config_generation() -> u64 {
+    HUD_CONFIG_GENERATION.load(Ordering::Acquire)
+}
 
 #[inline]
 fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
@@ -474,6 +483,7 @@ fn load_pos(src: &[AtomicU32; 2], fallback: [f32; 2]) -> [f32; 2] {
 /// Updates the active power label placement mode, keeping [`hud_config`] in sync.
 pub fn set_power_label_mode(mode: PowerLabelMode) {
     POWER_LABEL_MODE.store(mode as u8, Ordering::Relaxed);
+    HUD_CONFIG_GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// Reads the active power label placement mode (honoring `ZAKURO_POWER_LABEL`

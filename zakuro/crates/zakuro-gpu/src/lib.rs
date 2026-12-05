@@ -84,23 +84,23 @@ static RETICLE_SCALE_BITS: std::sync::atomic::AtomicU32 =
 static DUAL_SCREEN_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Sets the active top-screen display aspect ratio (e.g. `16/10`, `5/3`, `16/9`, `21/9`).
+/// Sets the active top-screen display aspect ratio (e.g. `4/3`, `16/10`, `5/3`, `16/9`, `21/9`).
 /// 2D battle HUD & portraits horizontally scale by `CONSOLE_ASPECT / aspect` so they
-/// render unstretched across widescreen and 16:10 aspect ratios.
+/// render unstretched across 4:3 CRT, 16:10, and widescreen aspect ratios.
 pub fn set_top_aspect(aspect: f32) {
-    let clamped = if aspect.is_finite() { aspect.clamp(1.6, 2.5) } else { CONSOLE_ASPECT };
+    let clamped = if aspect.is_finite() { aspect.clamp(4.0 / 3.0, 2.5) } else { CONSOLE_ASPECT };
     TOP_ASPECT_BITS.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Active top-screen display aspect ratio (`>= 1.6`).
+/// Active top-screen display aspect ratio (`>= 4/3`).
 pub fn top_aspect() -> f32 {
     f32::from_bits(TOP_ASPECT_BITS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Horizontal 2D aspect-compensation scale for top-screen HUD elements:
-/// `~1.0417` at 16:10, `1.0` at 5:3, `0.9375` at 16:9, `~0.714` at 21:9.
+/// `1.25` at 4:3, `~1.0417` at 16:10, `1.0` at 5:3, `0.9375` at 16:9, `~0.714` at 21:9.
 pub fn widescreen_scale_x() -> f32 {
-    (CONSOLE_ASPECT / top_aspect()).clamp(0.4, 1.15)
+    (CONSOLE_ASPECT / top_aspect()).clamp(0.4, 1.30)
 }
 
 /// Sets the battle HUD element scale factor (`0.50..=1.50`).
@@ -574,18 +574,40 @@ impl Gpu {
         let left_eye = [self.framebuffers[0].address_a_left, self.framebuffers[0].address_b_left].contains(&output_paddr);
         let right_eye = output_paddr != 0
             && [self.framebuffers[0].address_a_right, self.framebuffers[0].address_b_right].contains(&output_paddr);
+        let stereo_active = !self.should_skip_right_eye()
+            && self.framebuffers[0].address_a_right != 0
+            && self.framebuffers[0].address_a_right != self.framebuffers[0].address_a_left;
         let top = left_eye || (!right_eye && linear_screen_out && out_size == (240, 400));
         if raster::portraits_on() && top {
-            self.resources.portraits.top_source = Some(input_paddr);
-            if (0x1800_0000..0x1860_0000).contains(&input_paddr) {
-                if let Some(top_buf) = self.resources.portraits.top.as_mut() {
-                    top_buf[0] = (input_paddr & !0x7_FFFF) >> 3;
-                }
+            if self.resources.portraits.left_eye_transferred {
+                self.resources.portraits.reset_eye_frame();
             }
-            if !std::mem::take(&mut self.resources.portraits.flushed) {
+            self.resources.portraits.top_source = Some(input_paddr);
+            if let Some(target) = self.resources.portraits.top_target_for_source(input_paddr) {
+                self.resources.portraits.top = Some(target);
+                raster::ensure_portraits_on_eye(memory, &mut self.resources, target);
+            } else if self.resources.portraits.primary_flushed_addr.is_none() {
                 raster::flush_portraits(memory, &mut self.resources);
             }
             raster::flush_top_hud_preview_captures(memory, &mut self.resources);
+            self.resources.portraits.left_eye_transferred = true;
+            if !stereo_active || self.resources.portraits.right_eye_transferred {
+                self.resources.portraits.reset_eye_frame();
+            }
+        } else if raster::portraits_on() && right_eye {
+            // Stereo 3D right-eye transfer: order-independently flushes (if right transferred
+            // first) or replays the exact combined HUD, portraits, dialogue, and title overlays
+            // composited onto the left eye without double-advancing state machines (#53).
+            if self.resources.portraits.right_eye_transferred {
+                self.resources.portraits.reset_eye_frame();
+            }
+            if let Some(right_target) = self.resources.portraits.top_target_for_source(input_paddr) {
+                raster::ensure_portraits_on_eye(memory, &mut self.resources, right_target);
+            }
+            self.resources.portraits.right_eye_transferred = true;
+            if self.resources.portraits.left_eye_transferred {
+                self.resources.portraits.reset_eye_frame();
+            }
         }
         let bottom = [self.framebuffers[1].address_a_left, self.framebuffers[1].address_b_left].contains(&output_paddr)
             || (linear_screen_out && out_size == (240, 320));
@@ -998,6 +1020,7 @@ impl Gpu {
         self.resources.portraits.pause_active = self.flags.on_pause.load(Relaxed);
         self.resources.portraits.menu_override = self.flags.menu_override.load(Relaxed);
         self.resources.self_chunks = self.flags.self_chunks.load(Relaxed);
+        self.resources.refresh_hud_cfg();
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
             hardware.set_anisotropy(self.flags.anisotropy.load(Relaxed));
@@ -1852,7 +1875,28 @@ fn repeat(pattern: &[u8], bytes: &mut [u8]) {
 /// reads a command buffer as words, into words.
 fn read_command_buffer<M: GpuMemory>(memory: &mut M, paddr: u32, size: u32, words: &mut Vec<u32>) {
     let addr = memory.translate(paddr);
+    let word_count = (size as usize) / 4;
     words.clear();
+    #[cfg(target_endian = "little")]
+    {
+        words.resize(word_count, 0);
+        let byte_len = word_count * 4;
+        // SAFETY: `words` owns `word_count` initialized `u32` values (`byte_len` bytes),
+        // and on little-endian targets their byte representation matches guest PICA words.
+        let dst = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, byte_len) };
+        match memory.slice(addr, byte_len) {
+            Some(bytes) if bytes.len() == byte_len => dst.copy_from_slice(bytes),
+            Some(bytes) => {
+                let n = bytes.len().min(byte_len);
+                dst[..n].copy_from_slice(&bytes[..n]);
+                if n < byte_len {
+                    memory.read(addr + n as u32, &mut dst[n..]);
+                }
+            }
+            None => memory.read(addr, dst),
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
     match memory.slice(addr, size as usize) {
         Some(bytes) => words.extend(bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c))),
         None => {

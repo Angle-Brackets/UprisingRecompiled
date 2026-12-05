@@ -2,6 +2,36 @@
 
 All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
 
+## [0.3.7] - 2026-12-04 — Lightning Chariot
+
+### Added
+- **Multi-Key Combo Bindings & Rebindable Camera Zoom (PC):**
+  - Added multi-key combo support (`2–4` simultaneous keys, mouse buttons, or scroll wheel notches — e.g. `Ctrl + Scroll Up`, `Shift + E`, `Ctrl + Left Click`, `Q + E`) across all Keyboard & Mouse bindings, with live chord preview during rebinding, automatic combo-over-single precedence, and release-order misfire protection.
+  - Added configurable (and clearable) **Camera Zoom In (Land)** and **Camera Zoom Out (Land)** bindings under **Settings → Keyboard & Mouse**, defaulting to **`Ctrl + Scroll Up`** / **`Ctrl + Scroll Down`**.
+- **SDL3 Controller Backend Default & Nintendo Switch 2 USB Support (PC):**
+  - Promoted the unified **SDL3 Gamepad + HIDAPI** layer to the default desktop controller & gyro backend (with a toggle in **Settings → Controller** to fall back to the legacy backend) and eliminated startup HID handle races.
+  - Enabled `libusb-1.0` across Linux, Windows (statically linked into the standalone `.exe`), and macOS (bundled in `Contents/Frameworks/`) builds with `SDL_HINT_JOYSTICK_HIDAPI_SWITCH2`, activating SDL3's native **Switch 2 Pro Controller, Joy-Con 2, and Switch 2 GameCube USB** support (calibrated sticks and 250 Hz gyro).
+- **4:3 CRT / Classic Aspect Ratio Support (#51, PC + Android):**
+  - Added **4:3 (CRT / Classic)** (`320×240`) to top-screen aspect ratios and lowered **Match Display (Fill Screen)** clamping to `4:3`, switching top-screen cameras cleanly without touching bottom-screen 3D cameras, shadow maps, or subtitle alignment.
+- **Lock-On Only Reposition Dash Toggle (#50, PC + Android):**
+  - Added an optional **Lock-on only reposition dash** checkbox in both **Keyboard & Mouse** and **Controller** settings so Pit's close-range blue reposition dash only triggers while actively locked onto a target.
+
+### Performance
+- **Major CPU & GPU Speedup — 22% to 42%+ Higher Framerates (PC + Android + NX):**
+  - **22–42% faster Vulkan rendering in heavy battles** (measured at 3× resolution with pixel-exact output), cutting CPU-to-GPU draw overhead so higher resolution scales and 60/120/144+ FPS interpolation hold much steadier frame times on PC, Steam Deck, macOS, and Android.
+  - **Faster CPU emulation on both x86_64 and ARM64:** Major AOT compiler overhaul (register pinning, VFP caching, fast float-to-int paths, out-of-line cold stubs, and coalesced memory transfers) for lower CPU usage, fewer frame-time spikes, and better handheld/laptop thermals — lockstep verified bit-for-bit across the full ROM.
+  - *Note:* First launch after updating performs a quick automatic one-time AOT cache rebuild (`FORMAT_VERSION` 7).
+
+### Fixed
+- **Grind Rail Sawtooth Cutouts (`SETEMIT` Winding Bit, PC + Android + NX):**
+  - Honored PICA200 `SETEMIT` (`0x2B`) bit 22 triangle winding inversion across all four shader backends (scalar, SIMD, Cranelift JIT, and GLSL), fixing backface-culled sawtooth cutouts on Chapter 11 grind rails and geometry-shader trails.
+- **60 FPS Cap Frame Interpolation Oscillations Under `MAILBOX` (#54, PC):**
+  - Paced non-blocking `MAILBOX`/`IMMEDIATE` presents before submit and re-anchored cleanly after hitches, eliminating periodic 30 ↔ 60 FPS oscillation windows on 60 Hz displays.
+- **Stereo 3D Missing Mirrored HUD & Portraits in Right Eye (#53, PC):**
+  - Replayed mirrored top-screen HUD, dialogue portraits, power labels, and title overlays cleanly to the right eye in Stereo 3D without double-stepping layout state.
+- **Mouse Cursor Staying Visible on Gamepad Resume (#49, PC):**
+  - Automatically hides the mouse cursor (without locking/grabbing) when resuming gameplay with a controller after closing the pause menu or settings, while keeping it visible in menus and on mouse movement.
+
 ## [0.3.6] - 2026-12-03 — Wings & Voices
 
 ### Added

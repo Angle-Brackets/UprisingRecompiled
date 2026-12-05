@@ -18,9 +18,10 @@ pub mod rom;
 
 pub use aot_overrides::{
     aot_compile_options, default_plugin_state, expand_land_pitch, land_camera_distance,
-    land_fov_offset, overrides_for, reticle_scale, set_expand_land_pitch,
-    set_land_camera_distance, set_land_fov_offset, set_reticle_scale, set_target_aspect,
-    target_aspect, CONSOLE_ASPECT, KIU_EUR_OVERRIDE_ADDRS, KIU_USA_OVERRIDE_ADDRS,
+    land_fov_offset, overrides_for, reposition_dash_lock_on_only, reticle_scale,
+    set_expand_land_pitch, set_land_camera_distance, set_land_fov_offset,
+    set_reposition_dash_lock_on_only, set_reticle_scale, set_target_aspect, target_aspect,
+    CLASSIC_4X3_ASPECT, CONSOLE_ASPECT, KIU_EUR_OVERRIDE_ADDRS, KIU_USA_OVERRIDE_ADDRS,
     LAND_CAMERA_DISTANCE_MAX, LAND_CAMERA_DISTANCE_MIN, LAND_FOV_OFFSET_MAX_DEG,
     LAND_FOV_OFFSET_MIN_DEG, RETICLE_SCALE_MAX, RETICLE_SCALE_MIN, WIDE_16X10_ASPECT,
     WIDE_16X9_ASPECT, WIDE_21X9_ASPECT,
@@ -33,17 +34,20 @@ pub use hints::{
 pub use rom::{validate_kiu_rom, validate_kiu_usa_rom, RomNotice};
 
 /// Release tagline displayed beside the version stamp on the Title Screen and in Settings.
-pub const VERSION_TAGLINE: &str = "Wings & Voices";
+pub const VERSION_TAGLINE: &str = "Lightning Chariot";
 
+/// Logical top-screen width at 240p for `4:3` CRT (`320.0`).
+pub const CLASSIC_4X3_WIDTH: f32 = 240.0 * CLASSIC_4X3_ASPECT;
 /// Logical top-screen width at 240p for `16:10` (`384.0`).
 pub const WIDE_16X10_WIDTH: f32 = 240.0 * WIDE_16X10_ASPECT;
 
 /// Returns the effective top-screen logical width (at 240p console height) for
 /// the active KIU layout and title state.
 ///
-/// - At `16:10` (`384.0`), battles and cutscenes expand natively to `384.0`, while
-///   merged 16:9 hubs use `FUSE_DECK_WIDTH` (`426.67`) so touch hitboxes and 1:1
-///   compositing stay aligned cleanly (lightly letterboxed on 16:10).
+/// - At `4:3` (`320.0`) and `16:10` (`384.0`), battles, cutscenes, and `TopOnly`
+///   render natively at `preferred_top_width`, while merged 16:9 hubs use
+///   `FUSE_DECK_WIDTH` (`426.67`) so touch hitboxes and 1:1 compositing stay
+///   aligned cleanly (lightly letterboxed on 4:3 and 16:10).
 /// - At `5:3` (`400.0`) and `16:9` (`426.67`), returns `preferred_top_width` as-is.
 /// - At `21:9` (`560.0`), battles and cutscenes expand to the full `21:9` width,
 ///   while scripted / merged menus and the title screen cap cleanly to `16:9`
@@ -51,7 +55,7 @@ pub const WIDE_16X10_WIDTH: f32 = 240.0 * WIDE_16X10_ASPECT;
 ///   horizontal stretch.
 pub fn effective_top_width(preferred_top_width: f32, layout: ScreenLayout, on_title: bool) -> f32 {
     let clamped = if preferred_top_width.is_finite() {
-        preferred_top_width.max(WIDE_16X10_WIDTH)
+        preferred_top_width.max(CLASSIC_4X3_WIDTH)
     } else {
         TOP_WIDTH
     };
@@ -68,7 +72,7 @@ pub fn effective_top_width(preferred_top_width: f32, layout: ScreenLayout, on_ti
                 | ScreenLayout::Pause
         );
     if is_scripted_menu {
-        if (clamped - WIDE_16X10_WIDTH).abs() < 1.0 && layout != ScreenLayout::TopOnly {
+        if clamped < TOP_WIDTH - 1.0 && layout != ScreenLayout::TopOnly {
             FUSE_DECK_WIDTH
         } else if clamped > FUSE_DECK_WIDTH {
             FUSE_DECK_WIDTH
@@ -985,16 +989,19 @@ mod tests {
 
     #[test]
     fn effective_top_width_expands_battles_and_caps_21x9_menus_to_16x9() {
+        let w4x3 = CLASSIC_4X3_WIDTH;
         let w16x10 = WIDE_16X10_WIDTH;
         let w16x9 = 240.0 * 16.0 / 9.0;
         let w21x9 = 560.0;
-        // Battles expand natively to 16:10 / 5:3 / 16:9 / 21:9
+        // Battles & TopOnly render natively at 4:3 / 16:10 / 5:3 / 16:9 / 21:9
+        assert!((effective_top_width(w4x3, ScreenLayout::TopOnly, false) - w4x3).abs() < 1e-4);
+        assert!((effective_top_width(w4x3, ScreenLayout::TopOnly, true) - w4x3).abs() < 1e-4);
         assert!((effective_top_width(w16x10, ScreenLayout::TopOnly, false) - w16x10).abs() < 1e-4);
         assert!((effective_top_width(w16x10, ScreenLayout::TopOnly, true) - w16x10).abs() < 1e-4);
         assert!((effective_top_width(TOP_WIDTH, ScreenLayout::TopOnly, false) - TOP_WIDTH).abs() < 1e-4);
         assert!((effective_top_width(w16x9, ScreenLayout::TopOnly, false) - w16x9).abs() < 1e-4);
         assert!((effective_top_width(w21x9, ScreenLayout::TopOnly, false) - w21x9).abs() < 1e-4);
-        // 16:9 fills menus cleanly; 16:10 & 21:9 keep merged 16:9 hubs aligned at FUSE_DECK_WIDTH
+        // 16:9 fills menus cleanly; 4:3, 16:10, & 21:9 keep merged 16:9 hubs aligned at FUSE_DECK_WIDTH
         for menu in [
             ScreenLayout::SoloHub,
             ScreenLayout::ChapterSelect,
@@ -1003,6 +1010,7 @@ mod tests {
             ScreenLayout::Pause,
             ScreenLayout::FuseSplitDeck,
         ] {
+            assert!((effective_top_width(w4x3, menu, false) - FUSE_DECK_WIDTH).abs() < 1e-4);
             assert!((effective_top_width(w16x10, menu, false) - FUSE_DECK_WIDTH).abs() < 1e-4);
             assert!((effective_top_width(TOP_WIDTH, menu, false) - TOP_WIDTH).abs() < 1e-4);
             assert!((effective_top_width(w16x9, menu, false) - w16x9).abs() < 1e-4);

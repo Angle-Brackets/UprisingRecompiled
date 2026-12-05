@@ -1,8 +1,24 @@
 //! the time the GPU's emulation spends in a frame, by what it is on, so a
 //! slow frame can say where its time went.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
+
+/// whether per-draw / per-phase `time()` timers record wall-clock durations.
+/// off by default so normal gameplay and headless runs pay zero `clock_gettime`
+/// syscalls per draw; enabled when a perf HUD/profiler or test requests timings.
+pub static TIMING_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// returns whether `time()` timers are currently recording durations.
+#[inline(always)]
+pub fn timing_enabled() -> bool {
+    TIMING_ENABLED.load(Ordering::Relaxed)
+}
+
+/// enables or disables `time()` wall-clock timers.
+pub fn set_timing_enabled(enabled: bool) {
+    TIMING_ENABLED.store(enabled, Ordering::Relaxed);
+}
 
 /// nanoseconds, since the last take.
 pub static DRAWING: AtomicU64 = AtomicU64::new(0);
@@ -121,16 +137,24 @@ pub fn take() -> Spent {
     }
 }
 
-/// adds the time until it is dropped to a counter.
-pub struct Timer(&'static AtomicU64, Instant);
+/// adds the time until it is dropped to a counter when `TIMING_ENABLED` is true.
+pub struct Timer(Option<(&'static AtomicU64, Instant)>);
 
+#[inline(always)]
 pub fn time(counter: &'static AtomicU64) -> Timer {
-    Timer(counter, Instant::now())
+    if TIMING_ENABLED.load(Ordering::Relaxed) {
+        Timer(Some((counter, Instant::now())))
+    } else {
+        Timer(None)
+    }
 }
 
 impl Drop for Timer {
+    #[inline(always)]
     fn drop(&mut self) {
-        self.0.fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if let Some((counter, started)) = self.0 {
+            counter.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
     }
 }
 
@@ -140,6 +164,15 @@ mod tests {
 
     #[test]
     fn a_timer_adds_to_its_counter_until_taken() {
+        set_timing_enabled(false);
+        take();
+        {
+            let _timer = time(&SHADING);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(take().shading, 0.0);
+
+        set_timing_enabled(true);
         take();
         {
             let _timer = time(&SHADING);
@@ -147,5 +180,6 @@ mod tests {
         }
         assert!(take().shading >= 2.0);
         assert_eq!(take().shading, 0.0);
+        set_timing_enabled(false);
     }
 }

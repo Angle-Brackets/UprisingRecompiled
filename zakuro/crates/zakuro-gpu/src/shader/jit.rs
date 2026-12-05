@@ -172,6 +172,7 @@ pub(super) struct Emitted {
     lanes: usize,
     slot: [usize; LANES],
     completes: [bool; LANES],
+    invert: [bool; LANES],
     slots: [Triangle; LANES],
     triangles: [Vec<Triangle>; LANES],
 }
@@ -183,6 +184,7 @@ impl Emitted {
             lanes,
             slot: [0; LANES],
             completes: [false; LANES],
+            invert: [false; LANES],
             slots: [[[[0.0; 4]; OUTPUT_REGISTERS]; 3]; LANES],
             triangles: std::array::from_fn(|_| Vec::new()),
         }
@@ -222,12 +224,13 @@ extern "C" fn lit(context: *mut Context) {
     scratch[2] = scratch[2].map(|w| w.max(0.0));
 }
 
-extern "C" fn set_emit(context: *mut Context, slot: u32, completes: u32) {
+extern "C" fn set_emit(context: *mut Context, slot: u32, flags: u32) {
     // SAFETY: as in floor, and emitted is the caller's for as long as the
     // program runs, or none
     let Some(emitted) = (unsafe { (*context).emitted.as_mut() }) else { return };
     emitted.slot = [slot as usize; LANES];
-    emitted.completes = [completes != 0; LANES];
+    emitted.completes = [(flags & 1) != 0; LANES];
+    emitted.invert = [(flags & 2) != 0; LANES];
 }
 
 extern "C" fn emit(context: *mut Context) {
@@ -236,13 +239,15 @@ extern "C" fn emit(context: *mut Context) {
     let Some(emitted) = emitted else { return };
     let written = emitted.outputs;
     let live = emitted.lanes;
-    let lanes = emitted.slots.iter_mut().zip(&mut emitted.triangles).zip(emitted.slot.iter().zip(&emitted.completes));
-    for (lane, ((slots, triangles), (&slot, &completes))) in lanes.enumerate().take(live) {
+    for lane in 0..live {
+        let slot = emitted.slot[lane];
         for register in (0..OUTPUT_REGISTERS).filter(|register| written & (1 << register) != 0) {
-            slots[slot][register] = std::array::from_fn(|component| outputs[register][component][lane]);
+            emitted.slots[lane][slot][register] = std::array::from_fn(|component| outputs[register][component][lane]);
         }
-        if completes {
-            triangles.push(*slots);
+        if emitted.completes[lane] {
+            let s = &emitted.slots[lane];
+            let tri = if emitted.invert[lane] { [s[0], s[2], s[1]] } else { *s };
+            emitted.triangles[lane].push(tri);
         }
     }
 }
@@ -1081,8 +1086,9 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
             OpCode::End => self.finish(),
             OpCode::SetEmit => {
                 let slot = self.builder.ins().iconst(types::I32, instruction.emit_vertex().min(2) as i64);
-                let completes = self.builder.ins().iconst(types::I32, instruction.emit_primitive() as i64);
-                self.builder.ins().call(self.helpers.set_emit, &[self.context, slot, completes]);
+                let flags = (instruction.emit_primitive() as i64) | ((instruction.emit_winding() as i64) << 1);
+                let flags_val = self.builder.ins().iconst(types::I32, flags);
+                self.builder.ins().call(self.helpers.set_emit, &[self.context, slot, flags_val]);
                 self.jump(next, frames);
             }
             OpCode::Emit => {

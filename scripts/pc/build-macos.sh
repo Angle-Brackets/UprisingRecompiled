@@ -134,6 +134,48 @@ EOF
 MVK_DYLIB="$(locate_moltenvk)"
 echo "Using MoltenVK: $MVK_DYLIB"
 
+# Locate libusb-1.0.0.dylib so SDL3 compiles with HAVE_LIBUSB (Nintendo Switch 2 USB support)
+# and the .app bundle stays self-contained without requiring Homebrew on end-user Macs.
+locate_libusb() {
+  if [[ -n "${LIBUSB_DYLIB:-}" ]]; then
+    if [[ -f "$LIBUSB_DYLIB" ]]; then
+      echo "$LIBUSB_DYLIB"
+      return 0
+    fi
+    echo "ERROR: LIBUSB_DYLIB is set to '$LIBUSB_DYLIB', but the file does not exist." >&2
+    return 1
+  fi
+  if command -v brew >/dev/null 2>&1; then
+    local brew_prefix
+    brew_prefix="$(brew --prefix libusb 2>/dev/null || true)"
+    if [[ -n "$brew_prefix" && -f "$brew_prefix/lib/libusb-1.0.0.dylib" ]]; then
+      echo "$brew_prefix/lib/libusb-1.0.0.dylib"
+      return 0
+    fi
+  fi
+  for candidate in \
+    "/opt/homebrew/opt/libusb/lib/libusb-1.0.0.dylib" \
+    "/opt/homebrew/lib/libusb-1.0.0.dylib" \
+    "/usr/local/opt/libusb/lib/libusb-1.0.0.dylib" \
+    "/usr/local/lib/libusb-1.0.0.dylib"; do
+    if [[ -f "$candidate" ]]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 0
+}
+
+LIBUSB_DYLIB_PATH="$(locate_libusb)"
+if [[ -n "$LIBUSB_DYLIB_PATH" ]]; then
+  LIBUSB_PREFIX="$(cd "$(dirname "$LIBUSB_DYLIB_PATH")/.." && pwd)"
+  export CMAKE_PREFIX_PATH="${LIBUSB_PREFIX}${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+  export PKG_CONFIG_PATH="${LIBUSB_PREFIX}/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+  echo "Using libusb: $LIBUSB_DYLIB_PATH (prefix: $LIBUSB_PREFIX)"
+else
+  echo "WARNING: libusb-1.0.0.dylib not found (install via 'brew install libusb' for Switch 2 USB support)." >&2
+fi
+
 if command -v brew >/dev/null 2>&1; then
   MVK_BREW_VER="$(brew list --versions molten-vk 2>/dev/null || true)"
   if [[ -n "$MVK_BREW_VER" ]]; then
@@ -175,6 +217,13 @@ case "$ARCH" in
     ;;
 esac
 
+if [[ -n "${LIBUSB_DYLIB_PATH:-}" ]]; then
+  if ! grep -rq "#define HAVE_LIBUSB 1" "$ROOT"/target/*/release/build/sdl3-sys-*/out/build/include-config-*/build_config/SDL_build_config.h 2>/dev/null; then
+    echo "ERROR: SDL3 built without HAVE_LIBUSB despite libusb at $LIBUSB_DYLIB_PATH!" >&2
+    exit 1
+  fi
+fi
+
 WORK_TMP="$(mktemp -d)"
 trap 'rm -rf "$WORK_TMP"' EXIT
 
@@ -204,9 +253,31 @@ esac
 strip -x "$APP_BIN"
 chmod 755 "$APP_BIN"
 
+# Ensure @executable_path/../Frameworks is in the binary's rpath so bundled dylibs
+# (libMoltenVK.dylib, libusb-1.0.0.dylib) resolve cleanly on end-user Macs.
+install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_BIN" 2>/dev/null || true
+
 # Bundle libMoltenVK.dylib (dereferencing symlinks and making it writable for codesign).
 cp -fL "$MVK_DYLIB" "$APP_DIR/Contents/Frameworks/libMoltenVK.dylib"
 chmod 755 "$APP_DIR/Contents/Frameworks/libMoltenVK.dylib"
+
+# Bundle libusb-1.0.0.dylib alongside MoltenVK when present so SDL3's Switch 2 USB driver loads it.
+# Create the libusb-1.0.dylib alias too because SDL3's target_get_dynamic_library() on Apple selects
+# libusb-1.0.dylib over libusb-1.0.0.dylib when both exist in Homebrew's prefix.
+if [[ -n "${LIBUSB_DYLIB_PATH:-}" ]]; then
+  cp -fL "$LIBUSB_DYLIB_PATH" "$APP_DIR/Contents/Frameworks/libusb-1.0.0.dylib"
+  chmod 755 "$APP_DIR/Contents/Frameworks/libusb-1.0.0.dylib"
+  install_name_tool -id "@rpath/libusb-1.0.0.dylib" "$APP_DIR/Contents/Frameworks/libusb-1.0.0.dylib"
+  ln -sf libusb-1.0.0.dylib "$APP_DIR/Contents/Frameworks/libusb-1.0.dylib"
+  SDL_LIBUSB_NAME="$(grep -h '#define SDL_LIBUSB_DYNAMIC ' "$ROOT"/target/*/release/build/sdl3-sys-*/out/build/include-config-*/build_config/SDL_build_config.h 2>/dev/null | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+  if [[ -n "$SDL_LIBUSB_NAME" ]]; then
+    echo "SDL3 dynamic libusb target: $SDL_LIBUSB_NAME"
+    if [[ ! -e "$APP_DIR/Contents/Frameworks/$SDL_LIBUSB_NAME" ]]; then
+      echo "ERROR: Bundled Frameworks/ is missing $SDL_LIBUSB_NAME expected by SDL_LIBUSB_DYNAMIC!" >&2
+      exit 1
+    fi
+  fi
+fi
 
 # Render Info.plist with the version from VERSION.
 sed "s/__VERSION__/${VERSION}/g" "$INFO_PLIST_SRC" > "$APP_DIR/Contents/Info.plist"
@@ -236,6 +307,11 @@ if [[ -n "${APPLE_SIGN_IDENTITY:-}" ]]; then
   codesign --force --options runtime --timestamp \
     --sign "$APPLE_SIGN_IDENTITY" \
     "$APP_DIR/Contents/Frameworks/libMoltenVK.dylib"
+  if [[ -f "$APP_DIR/Contents/Frameworks/libusb-1.0.0.dylib" ]]; then
+    codesign --force --options runtime --timestamp \
+      --sign "$APPLE_SIGN_IDENTITY" \
+      "$APP_DIR/Contents/Frameworks/libusb-1.0.0.dylib"
+  fi
   codesign --force --options runtime --timestamp \
     --entitlements "$ENTITLEMENTS_PLIST" \
     --sign "$APPLE_SIGN_IDENTITY" \

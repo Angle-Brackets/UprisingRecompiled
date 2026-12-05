@@ -1190,9 +1190,6 @@ fn fixed_primitives(
             .iter()
             .flat_map(|primitive| {
                 patched.float_uniforms[start..start + per_primitive].copy_from_slice(primitive);
-                for i in start..start + per_primitive {
-                    patched.wide_uniforms[i] = patched.float_uniforms[i].map(wide::f32x8::splat);
-                }
                 shader::run_geometry_many(&patched, &[[shader::ZERO; shader::INPUT_REGISTERS]]).into_iter().flatten()
             })
             .flatten()
@@ -1506,6 +1503,36 @@ pub struct Resources {
     pub(crate) portraits: Portraits,
     /// dynamic self-sampling chunk count (`0` falls back to 1 unless env overrides).
     pub(crate) self_chunks: u8,
+    /// cached HUD configuration snapshot and the generation it was loaded at.
+    hud_cfg: HudConfig,
+    hud_cfg_gen: u64,
+}
+
+/// Snapshot of the exact mirrored overlays composited by the primary eye's
+/// `flush_portraits`, so Stereo 3D's second eye can render the identical
+/// combined HUD, portraits, dialogue, and title logo into its own color buffer
+/// without re-advancing fade, visibility, or title state machines.
+#[derive(Default)]
+struct MirroredEyeSnapshot {
+    /// Color buffer register address (`REG_COLOR_BUFFER_ADDRESS`) of the eye
+    /// that already received this frame's `flush_portraits` draws.
+    primary_addr: Option<u32>,
+    title: Vec<PortraitDraw>,
+    title_alpha: f32,
+    portraits: Vec<(PortraitDraw, f32)>,
+    hud: Vec<PortraitDraw>,
+    power_label: Vec<PortraitDraw>,
+    dialogue: Vec<PortraitDraw>,
+}
+
+impl MirroredEyeSnapshot {
+    fn is_empty(&self) -> bool {
+        self.title.is_empty()
+            && self.portraits.is_empty()
+            && self.hud.is_empty()
+            && self.power_label.is_empty()
+            && self.dialogue.is_empty()
+    }
 }
 
 /// what mirror_portrait needs to put the bottom screen's portraits on the
@@ -1517,6 +1544,9 @@ pub(crate) struct Portraits {
     /// the top screen's color buffer registers, address, format and size,
     /// from the last draw into the buffer that transfer read.
     pub(crate) top: Option<[u32; 3]>,
+    /// recently seen `240x400` top-screen color buffer descriptors `[addr, fmt, dims]`
+    /// (left and right eye double buffers), used to resolve exact Stereo 3D eye targets.
+    top_buffers: Vec<[u32; 3]>,
     /// the right corner's portrait and the left one's.
     sides: [Side; 2],
     /// the battle display's draws the bottom screen made this frame that lie
@@ -1774,9 +1804,15 @@ pub(crate) struct Portraits {
     /// frame while the game was thought to be out of play, see
     /// note_battle_display.
     hud_islands: u8,
-    /// whether this frame's portraits already went into the top screen,
-    /// under the subtitles; else they go in before it goes out.
-    pub(crate) flushed: bool,
+    /// `REG_COLOR_BUFFER_ADDRESS` of the primary eye that already ran `flush_portraits` this frame.
+    pub(crate) primary_flushed_addr: Option<u32>,
+    /// `REG_COLOR_BUFFER_ADDRESS` of Stereo 3D's second eye that already ran `replay_portraits_to_eye` this frame.
+    pub(crate) secondary_flushed_addr: Option<u32>,
+    /// Whether the left/right top-screen eyes have completed `display_transfer` for the current frame.
+    pub(crate) left_eye_transferred: bool,
+    pub(crate) right_eye_transferred: bool,
+    /// mirrored overlays flushed to the primary eye this frame, for Stereo 3D second-eye replay.
+    last_eye_snapshot: MirroredEyeSnapshot,
     /// while the portraits or a shadow are being drawn, which are not the
     /// game's draws to look at.
     adding: bool,
@@ -1787,6 +1823,49 @@ pub(crate) struct Portraits {
 }
 
 impl Portraits {
+    pub(crate) fn is_top_buffer(&self, color_addr: u32) -> bool {
+        self.top.is_some_and(|[a, ..]| a == color_addr)
+            || self.top_buffers.iter().any(|&[a, ..]| a == color_addr)
+    }
+
+    pub(crate) fn reset_eye_frame(&mut self) {
+        self.primary_flushed_addr = None;
+        self.secondary_flushed_addr = None;
+        self.left_eye_transferred = false;
+        self.right_eye_transferred = false;
+    }
+
+    fn record_top_buffer(&mut self, desc: [u32; 3]) {
+        if let Some(pos) = self.top_buffers.iter().position(|d| d[0] == desc[0]) {
+            self.top_buffers.remove(pos);
+        } else if self.top_buffers.len() >= 6 {
+            self.top_buffers.remove(0);
+        }
+        self.top_buffers.push(desc);
+    }
+
+    /// Resolves the `[REG_COLOR_BUFFER_ADDRESS, REG_COLOR_BUFFER_FORMAT, REG_FRAMEBUFFER_DIMENSIONS]`
+    /// descriptor for a top-screen `display_transfer` reading from `input_paddr` (left or right eye).
+    pub(crate) fn top_target_for_source(&self, input_paddr: u32) -> Option<[u32; 3]> {
+        for &desc in self.top_buffers.iter().rev() {
+            let start = desc[0] << 3;
+            let dimensions = desc[2];
+            let (width, height) = (dimensions & 0x7FF, ((dimensions >> 12) & 0x3FF) + 1);
+            let format = ColorFormat::from_color_buffer((desc[1] >> 16) & 7);
+            let end = start.saturating_add(width.saturating_mul(height).saturating_mul(format.bytes_per_pixel() as u32));
+            if (start..end).contains(&input_paddr) {
+                return Some(desc);
+            }
+        }
+        let mut fallback = self.top?;
+        if (0x1800_0000..0x1860_0000).contains(&input_paddr) {
+            fallback[0] = (input_paddr & !0x7_FFFF) >> 3;
+        } else {
+            fallback[0] = input_paddr >> 3;
+        }
+        Some(fallback)
+    }
+
     fn text_lines_for(&self, tex_addr: u32) -> Vec<TextLine> {
         if self.text_line_addrs.len() != self.text_lines.len() || tex_addr == 0 {
             return self.text_lines.clone();
@@ -5466,11 +5545,13 @@ fn note_top_buffer(registers: &[u32], resources: &mut Resources) {
         (start..start + width * height * format.bytes_per_pixel() as u32).contains(&source)
     });
     if in_vram_top || matches_source {
-        resources.portraits.top = Some([
+        let desc = [
             registers[REG_COLOR_BUFFER_ADDRESS],
             registers[REG_COLOR_BUFFER_FORMAT],
             dimensions,
-        ]);
+        ];
+        resources.portraits.top = Some(desc);
+        resources.portraits.record_top_buffer(desc);
     }
 }
 
@@ -5631,7 +5712,7 @@ fn mirror_portrait(registers: &[u32], resources: &mut Resources, vertices: Verti
     // use the normal full-width left/right corners even if subtitles come from the
     // bottom screen (the default on a fresh save file).
     let tutorial_mode = resources.portraits.tutorial_dialogue_hold > 0 && !resources.portraits.active_battle;
-    let cfg = hud_config();
+    let cfg = resources.hud_cfg();
     let right = (low[1] + high[1]) / 2.0 < 160.0;
     let preview_kind = if right {
         HudPreviewKind::PortraitRight
@@ -6027,6 +6108,7 @@ fn filter_top_battle_hud_triangles(
 /// `Reticle`, boss bars, and 2D icons) stay 100% crisp and unstretched at 16:9
 /// and 21:9 while full-screen fades and sky backdrops continue spanning the
 /// full `400` buffer width.
+#[cfg(test)]
 fn transform_top_battle_hud_triangles(
     shaded: &[Vertex],
     topology: u32,
@@ -6034,8 +6116,18 @@ fn transform_top_battle_hud_triangles(
     show_score: bool,
     scale_x: f32,
 ) -> TopHudFilter {
+    transform_top_battle_hud_triangles_with_cfg(shaded, topology, show_health, show_score, scale_x, hud_config())
+}
+
+fn transform_top_battle_hud_triangles_with_cfg(
+    shaded: &[Vertex],
+    topology: u32,
+    show_health: bool,
+    show_score: bool,
+    scale_x: f32,
+    hud_cfg: HudConfig,
+) -> TopHudFilter {
     let scale_x = if scale_x.is_finite() { scale_x.clamp(0.4, 1.15) } else { 1.0 };
-    let hud_cfg = hud_config();
     let hud_s = crate::hud_scale();
     let health_s = (hud_s * hud_cfg.health_scale).clamp(0.40, 2.0);
     let score_s = (hud_s * hud_cfg.score_scale).clamp(0.40, 2.0);
@@ -6634,7 +6726,7 @@ fn capture_preview_draws<M: GpuMemory>(
                         }
                     }
 
-                    let fragment = lighting.as_ref().map(|light| {
+                    let fragment = lighting.map(|light| {
                         let quaternion = std::array::from_fn(|i| {
                             interpolate(a.quaternion[i], b.quaternion[i], c.quaternion[i])
                         });
@@ -6793,7 +6885,7 @@ fn is_power_label_text(portraits: &Portraits, vertices: &[Vertex]) -> bool {
 /// redirects the selected power's name onto the bottom center of the top screen
 /// at full readable scale in white shadowed text (`PowerLabelMode::Bottom`).
 fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[Vertex]) {
-    let cfg = hud_config();
+    let cfg = resources.hud_cfg();
     if !cfg.show_powers || cfg.power_label != PowerLabelMode::Bottom {
         return;
     }
@@ -6850,7 +6942,7 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
     };
     let tex_base = TEXTURE_UNIT_BASES[0];
     let tex_fmt = TextureFormat::from_raw(registers[tex_base + 13]);
-    let cfg = hud_config();
+    let cfg = resources.hud_cfg();
     let label_mode = cfg.power_label;
     let in_item_card_region = left >= 20.0 - SLACK
         && upper >= 96.0 - SLACK
@@ -7592,6 +7684,10 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         }
     }
     let mut drew_title = false;
+    let mut eye_snapshot = MirroredEyeSnapshot {
+        primary_addr: resources.portraits.top.map(|[address, ..]| address),
+        ..Default::default()
+    };
     // Pit flies in across the top screen for the first ~248 title-screen guest
     // frames (~8.3s) and disappears in a starburst at the top-right as the
     // Triumphal trumpets sound. Only composite onto frames that actually rendered
@@ -7632,6 +7728,8 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
                     draw_title_faded(memory, resources, draw, alpha, 0.0, false);
                     drew_title = true;
                 }
+                eye_snapshot.title = title;
+                eye_snapshot.title_alpha = alpha;
             }
         }
     }
@@ -7655,6 +7753,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         for draws in &mut resources.portraits.preview_captures {
             draws.clear();
         }
+        resources.portraits.last_eye_snapshot = eye_snapshot;
         return drew_title;
     }
     let mut sides = std::mem::take(&mut resources.portraits.sides);
@@ -7689,12 +7788,13 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         for faded in [&side.leaving, &side.shown].into_iter().flatten() {
             for draw in &faded.draws {
                 draw_faded(memory, resources, draw, faded.alpha);
+                eye_snapshot.portraits.push((draw.clone(), faded.alpha));
                 drew = true;
             }
         }
     }
     resources.portraits.sides = sides;
-    let hud_cfg = hud_config();
+    let hud_cfg = resources.hud_cfg();
     let any_hud_visible = hud_cfg.show_counters
         || hud_cfg.show_powers
         || hud_cfg.show_buffs
@@ -7721,6 +7821,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
             draw.registers[REG_FRAMEBUFFER_DIMENSIONS] = dimensions;
         }
         rasterize(&draw.registers, memory, resources, Vertices::Shaded(&draw.vertices));
+        eye_snapshot.hud.push(draw);
         drew = true;
     }
     let power_label = if bottom_seen || !resources.portraits.power_label.is_empty() {
@@ -7779,6 +7880,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
             }
             draw_power_label_outline(&draw.registers, memory, resources, &draw.vertices);
             rasterize(&draw.registers, memory, resources, Vertices::Shaded(&draw.vertices));
+            eye_snapshot.power_label.push(draw);
             drew = true;
         }
     }
@@ -7790,10 +7892,105 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         }
         draw_subtitle_shadow(&draw.registers, memory, resources, Vertices::Shaded(&draw.vertices));
         rasterize(&draw.registers, memory, resources, Vertices::Shaded(&draw.vertices));
+        eye_snapshot.dialogue.push(draw);
         drew = true;
     }
     resources.portraits.adding = false;
+    resources.portraits.last_eye_snapshot = eye_snapshot;
     flush_bottom_hud_preview_captures(memory, resources);
+    drew
+}
+
+/// Ensures this frame's mirrored overlays (title, portraits, battle HUD, power
+/// label, and dialogue) are composited into `target` exactly once per eye, in
+/// either Left-then-Right or Right-then-Left order (via subtitles or `display_transfer`).
+///
+/// The first eye calls [`flush_portraits`] (advancing state once and capturing
+/// `last_eye_snapshot`); the second eye calls [`replay_portraits_to_eye`] without
+/// double-stepping any fade or visibility state machines.
+pub(crate) fn ensure_portraits_on_eye<M: GpuMemory>(
+    memory: &mut M,
+    resources: &mut Resources,
+    target: [u32; 3],
+) -> bool {
+    let addr = target[0];
+    if resources.portraits.primary_flushed_addr == Some(addr)
+        || resources.portraits.secondary_flushed_addr == Some(addr)
+    {
+        return false;
+    }
+    if resources.portraits.primary_flushed_addr.is_none() {
+        resources.portraits.top = Some(target);
+        resources.portraits.primary_flushed_addr = Some(addr);
+        flush_portraits(memory, resources)
+    } else {
+        resources.portraits.secondary_flushed_addr = Some(addr);
+        replay_portraits_to_eye(memory, resources, target)
+    }
+}
+
+/// Replays the primary eye's latest flushed mirrored overlays (title logo,
+/// dialogue portraits, battle HUD islands, bottom power label, and mirrored
+/// dialogue text) into Stereo 3D's second-eye color buffer `target` without
+/// re-advancing any fade, visibility, or title state machines.
+pub(crate) fn replay_portraits_to_eye<M: GpuMemory>(
+    memory: &mut M,
+    resources: &mut Resources,
+    target: [u32; 3],
+) -> bool {
+    if resources.portraits.last_eye_snapshot.primary_addr == Some(target[0])
+        || resources.portraits.last_eye_snapshot.is_empty()
+    {
+        return false;
+    }
+    let snap = std::mem::take(&mut resources.portraits.last_eye_snapshot);
+    let prev_top = resources.portraits.top.replace(target);
+    let mut drew = false;
+    if snap.title_alpha > 0.004 {
+        for draw in &snap.title {
+            draw_title_faded(memory, resources, draw, snap.title_alpha, 0.0, false);
+            drew = true;
+        }
+    }
+    for (draw, alpha) in &snap.portraits {
+        draw_faded(memory, resources, draw, *alpha);
+        drew = true;
+    }
+    resources.portraits.adding = true;
+    let [address, format, dimensions] = target;
+    let mut regs_buf = [0u32; 0x300];
+    for draw in &snap.hud {
+        let len = draw.registers.len().min(regs_buf.len());
+        regs_buf[..len].copy_from_slice(&draw.registers[..len]);
+        regs_buf[REG_COLOR_BUFFER_ADDRESS] = address;
+        regs_buf[REG_COLOR_BUFFER_FORMAT] = format;
+        regs_buf[REG_FRAMEBUFFER_DIMENSIONS] = dimensions;
+        rasterize(&regs_buf[..len], memory, resources, Vertices::Shaded(&draw.vertices));
+        drew = true;
+    }
+    for draw in &snap.power_label {
+        let len = draw.registers.len().min(regs_buf.len());
+        regs_buf[..len].copy_from_slice(&draw.registers[..len]);
+        regs_buf[REG_COLOR_BUFFER_ADDRESS] = address;
+        regs_buf[REG_COLOR_BUFFER_FORMAT] = format;
+        regs_buf[REG_FRAMEBUFFER_DIMENSIONS] = dimensions;
+        draw_power_label_outline(&regs_buf[..len], memory, resources, &draw.vertices);
+        rasterize(&regs_buf[..len], memory, resources, Vertices::Shaded(&draw.vertices));
+        drew = true;
+    }
+    for draw in &snap.dialogue {
+        let len = draw.registers.len().min(regs_buf.len());
+        regs_buf[..len].copy_from_slice(&draw.registers[..len]);
+        regs_buf[REG_COLOR_BUFFER_ADDRESS] = address;
+        regs_buf[REG_COLOR_BUFFER_FORMAT] = format;
+        regs_buf[REG_FRAMEBUFFER_DIMENSIONS] = dimensions;
+        draw_subtitle_shadow(&regs_buf[..len], memory, resources, Vertices::Shaded(&draw.vertices));
+        rasterize(&regs_buf[..len], memory, resources, Vertices::Shaded(&draw.vertices));
+        drew = true;
+    }
+    resources.portraits.adding = false;
+    resources.portraits.top = prev_top;
+    resources.portraits.last_eye_snapshot = snap;
     drew
 }
 
@@ -7843,6 +8040,23 @@ fn float24(value: f32) -> u32 {
 }
 
 impl Resources {
+    /// snapshots the live HUD config if its atomic generation changed.
+    #[inline]
+    pub(crate) fn refresh_hud_cfg(&mut self) {
+        let gen = crate::hud::hud_config_generation();
+        if self.hud_cfg_gen != gen {
+            self.hud_cfg = hud_config();
+            self.hud_cfg_gen = gen;
+        }
+    }
+
+    /// returns the cached HUD config, refreshing with one atomic check if changed.
+    #[inline]
+    fn hud_cfg(&mut self) -> HudConfig {
+        self.refresh_hud_cfg();
+        self.hud_cfg
+    }
+
     /// lets go of the textures decoded, what the last draws left to the
     /// next and what the host's GPU drew, memory having been put back as a
     /// saved state had it.
@@ -7970,20 +8184,86 @@ impl Scratch {
     }
 }
 
+/// fast non-cryptographic hasher for internal cache keys (e.g. `TextureKey`).
+#[derive(Default, Clone, Copy)]
+struct QuickHasher {
+    hash: u64,
+}
+
+impl QuickHasher {
+    const K: u64 = 0xF135_7AEA_2E62_A9C5;
+
+    #[inline(always)]
+    fn add(&mut self, word: u64) {
+        self.hash = self.hash.wrapping_add(word).wrapping_mul(Self::K);
+    }
+}
+
+impl std::hash::Hasher for QuickHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.add(u64::from_le_bytes(*word));
+        }
+        if !rest.is_empty() {
+            let mut last = [0; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(last));
+        }
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, value: u8) {
+        self.add(value as u64);
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, value: u16) {
+        self.add(value as u64);
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, value: u32) {
+        self.add(value as u64);
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let wide = self.hash as u128 * Self::K as u128;
+        wide as u64 ^ (wide >> 64) as u64
+    }
+}
+
+type QuickMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<QuickHasher>>;
+
 /// textures decoded to RGBA, kept across draws for as long as the bytes
 /// they came from stay the same. decoding a texel for every sample, four
 /// of them when filtering, costs far more than looking one up.
 #[derive(Default)]
 pub struct TextureCache {
     /// by address, format and size.
-    entries: HashMap<TextureKey, Decoded>,
+    entries: QuickMap<TextureKey, Decoded>,
     texels: usize,
     /// counts command lists. nothing but drawing changes memory while one
     /// runs, so a texture checked during it is not checked again unless a
     /// draw writes over it.
     list: u64,
-    /// where the draws of this list wrote, as address and length.
-    written: Vec<(u32, u32)>,
+    /// monotonic write epoch within the current command list, bumped on every
+    /// `wrote()` so repeated draws to the same render target update its epoch
+    /// in place instead of growing `written` quadratically.
+    write_epoch: u64,
+    /// unique ranges the draws of this list wrote: `(addr, size, last_write_epoch)`.
+    written: Vec<(u32, u32, u64)>,
     /// the texture pack whose pictures replace textures, and where a
     /// texture is laid out to hash it as Citra did.
     pack: Option<Arc<crate::pack::Pack>>,
@@ -8001,9 +8281,8 @@ struct Decoded {
     hash: u64,
     bytes: Vec<u8>,
     texels: Arc<[[u8; 4]]>,
-    /// the list it was last checked in, and how many writes that list had
-    /// made by then.
-    checked: (u64, usize),
+    /// the list it was last checked in, and the write epoch as of that check.
+    checked: (u64, u64),
     replacement: Option<Arc<crate::pack::Material>>,
 }
 
@@ -8028,26 +8307,42 @@ impl TextureCache {
     /// a new command list starts, and memory may have changed since the last.
     pub fn begin_list(&mut self) {
         self.list += 1;
+        self.write_epoch = 0;
         self.written.clear();
     }
 
     /// a draw writes to size bytes at addr.
     fn wrote(&mut self, addr: u32, size: u32) {
-        if self.written.last() != Some(&(addr, size)) {
-            self.written.push((addr, size));
+        self.write_epoch += 1;
+        let epoch = self.write_epoch;
+        if let Some(entry) = self.written.iter_mut().find(|e| e.0 == addr && e.1 == size) {
+            entry.2 = epoch;
+        } else {
+            self.written.push((addr, size, epoch));
         }
     }
 
     /// the texture, when it was checked during this list and nothing drew
     /// over it since.
-    fn checked(&self, key: TextureKey, size: u32) -> Option<Found> {
-        let decoded = self.entries.get(&key).filter(|d| d.bytes.len() == size as usize)?;
-        let (list, writes) = decoded.checked;
-        let addr = key.0 & !3;
-        let overwritten = self.written[writes.min(self.written.len())..]
-            .iter()
-            .any(|&(start, length)| start < addr.saturating_add(size) && addr < start.saturating_add(length));
-        (list == self.list && !overwritten).then(|| (decoded.texels.clone(), decoded.replacement.clone()))
+    fn checked(&mut self, key: TextureKey, size: u32) -> Option<Found> {
+        let decoded = self.entries.get_mut(&key).filter(|d| d.bytes.len() == size as usize)?;
+        let (list, last_epoch) = decoded.checked;
+        if list != self.list {
+            return None;
+        }
+        if last_epoch != self.write_epoch {
+            let addr = key.0 & !3;
+            let end = addr.saturating_add(size);
+            let overwritten = self
+                .written
+                .iter()
+                .any(|&(start, length, epoch)| epoch > last_epoch && start < end && addr < start.saturating_add(length));
+            if overwritten {
+                return None;
+            }
+            decoded.checked.1 = self.write_epoch;
+        }
+        Some((decoded.texels.clone(), decoded.replacement.clone()))
     }
 
     fn decoded(&mut self, key: TextureKey, data: &[u8]) -> Found {
@@ -8059,7 +8354,7 @@ impl TextureCache {
         let bpp = format.bits_per_pixel() as usize;
         let base_size = (width as usize * height as usize * bpp).div_ceil(8);
         let base_count = (width * height) as usize;
-        let checked = (self.list, self.written.len());
+        let checked = (self.list, self.write_epoch);
         if let Some(decoded) = self.entries.get_mut(&key) {
             if decoded.bytes == data {
                 decoded.checked = checked;
@@ -9132,6 +9427,45 @@ impl FillStats {
     }
 }
 
+/// whether any of the six TEV combiner stages reads fragment lighting colors
+/// (`PrimaryFragmentColor` = 1 or `SecondaryFragmentColor` = 2), computed
+/// directly from the stage registers without decoding the full `TexEnv`.
+#[inline]
+fn tev_reads_lighting(registers: &[u32]) -> bool {
+    const STAGE_REGISTERS: [usize; 6] = [0x0C0, 0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8];
+    let op_inputs = |op: u32| -> u32 {
+        match op {
+            0 => 1,
+            4 | 8..=15 => 3,
+            _ => 2,
+        }
+    };
+    let is_lit = |src: u32| matches!(src, 1 | 2);
+    for base in STAGE_REGISTERS {
+        let source = registers[base];
+        let combiner = registers[base + 2];
+        let color_op = combiner & 0xF;
+        let color_inputs = op_inputs(color_op);
+        if is_lit(source & 0xF)
+            || (color_inputs >= 2 && is_lit((source >> 4) & 0xF))
+            || (color_inputs >= 3 && is_lit((source >> 8) & 0xF))
+        {
+            return true;
+        }
+        // Dot3Rgba (7) writes the color dot product to alpha and ignores the alpha combiner.
+        if color_op != 7 {
+            let alpha_inputs = op_inputs((combiner >> 16) & 0xF);
+            if is_lit((source >> 16) & 0xF)
+                || (alpha_inputs >= 2 && is_lit((source >> 20) & 0xF))
+                || (alpha_inputs >= 3 && is_lit((source >> 24) & 0xF))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// everything about a draw that stays the same from triangle to triangle.
 struct DrawState<'a> {
     target: ColorTarget,
@@ -9146,39 +9480,11 @@ struct DrawState<'a> {
     texture0_projection: bool,
     /// texture unit 2 can read coordinate set 1 instead of its own.
     texture2_uses_coord1: bool,
-    lighting: Option<Lighting>,
+    lighting: Option<&'a Lighting>,
     tables: &'a Tables,
     /// texture 3, made up from its coordinates, and its tables.
     proctex: Option<crate::proctex::ProcTex<'a>>,
-    proctex_tables: &'a crate::proctex::Tables,
     fog: Option<crate::fog::Fog<'a>>,
-    fog_table: &'a crate::fog::Table,
-}
-
-#[cfg(feature = "vulkan")]
-impl DrawState<'_> {
-    /// the draw as the GPU takes it.
-    fn hardware<'a>(&'a self, registers: &'a [u32], geometry: hardware::Geometry<'a>) -> hardware::Draw<'a> {
-        let target = &self.target;
-        hardware::Draw {
-            registers,
-            target: target.addr,
-            format: target.format,
-            width: target.buffer_width,
-            height: target.buffer_height,
-            scissor: [target.left, target.bottom, target.right, target.top],
-            depth: self.depth_stencil.as_ref().map(|d| (d.addr, d.bytes)),
-            depth_map: self.depth_map,
-            geometry,
-            textures: self.textures,
-            lighting: self.lighting.as_ref(),
-            tables: self.tables,
-            proctex: self.proctex.is_some(),
-            proctex_tables: self.proctex_tables,
-            fog: self.fog.is_some(),
-            fog_table: self.fog_table,
-        }
-    }
 }
 
 /// rasterizes one triangle, texturing and the combiners, then the alpha,
@@ -9323,7 +9629,7 @@ fn fill_triangle(
                 }
             }
 
-            let fragment = state.lighting.as_ref().map(|lighting| {
+            let fragment = state.lighting.map(|lighting| {
                 let quaternion = std::array::from_fn(|i| {
                     interpolate(a.quaternion[i], b.quaternion[i], c.quaternion[i])
                 });
@@ -9554,9 +9860,9 @@ pub(crate) fn finish_pending<M: GpuMemory>(memory: &mut M, resources: &mut Resou
 /// draws the oldest of the draws that wait for their vertices. whether there was one.
 fn finish_oldest<M: GpuMemory>(memory: &mut M, resources: &mut Resources) -> bool {
     let Some(pending) = resources.pending.pop_front() else { return false };
-    let waited = std::time::Instant::now();
+    let _wait_timer = crate::stats::time(&crate::stats::SHADE_WAIT);
     let shaded = pending.shaded.recv().unwrap_or_default();
-    crate::stats::SHADE_WAIT.fetch_add(waited.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    drop(_wait_timer);
     if let Some(key) = pending.cache_key {
         if resources.vcache.len() >= 40 {
             resources.vcache_old = std::mem::take(&mut resources.vcache);
@@ -9680,21 +9986,10 @@ pub fn draw<M: GpuMemory>(
     // an index buffer names most vertices several times, fetch and shade
     // each of them once.
     let mut scratch = std::mem::take(&mut resources.scratch);
-    if indexed {
-        // the whole index buffer at once, a read per index costs far more
-        let size = if index_short { 2 } else { 1 };
-        let len = (vertex_count * size) as usize;
-        let bytes = &mut scratch.bytes;
-        bytes.clear();
-        bytes.reserve(len);
-        match memory.slice(index_base, len) {
-            Some(slice) => bytes.extend_from_slice(slice),
-            None => {
-                bytes.resize(len, 0);
-                memory.read(index_base, bytes);
-            }
-        }
-    }
+    let index_len = if indexed { (vertex_count * if index_short { 2 } else { 1 }) as usize } else { 0 };
+    // when guest memory is contiguous (`memory.slice` returns `Some`), read
+    // indices straight from guest memory without copying into `scratch.bytes`.
+    let mut copied_indices = false;
     let plan = scratch.plans.update(registers, fixed_attributes);
     log::trace!(
         "array draw: {vertex_count} vertices from 0x{attribute_base:08X}, indexed {indexed}, formats \
@@ -9708,15 +10003,23 @@ pub fn draw<M: GpuMemory>(
     #[cfg(feature = "vulkan")]
     if resources.hardware.as_ref().is_some_and(|hardware| hardware.shades()) && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2 {
         let (first, span) = if indexed {
+            let slice: &[u8] = if let Some(slice) = memory.slice(index_base, index_len) {
+                slice
+            } else {
+                scratch.bytes.resize(index_len, 0);
+                memory.read(index_base, &mut scratch.bytes);
+                copied_indices = true;
+                &scratch.bytes
+            };
             // over the index buffer's own bytes or halfwords, which the
             // vector units compare many at a time, they have no unsigned
             // comparison of whole words
             let (low, high) = if index_short {
-                let halves = scratch.bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b));
+                let halves = slice.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b));
                 let (low, high) = halves.fold((u16::MAX, 0), |(low, high), index| (low.min(index), high.max(index)));
                 (low as u32, high as u32)
             } else {
-                let (low, high) = scratch.bytes.iter().fold((u8::MAX, 0), |(low, high), &index| (low.min(index), high.max(index)));
+                let (low, high) = slice.iter().fold((u8::MAX, 0), |(low, high), &index| (low.min(index), high.max(index)));
                 (low as u32, high as u32)
             };
             (low, high - low + 1)
@@ -9734,11 +10037,16 @@ pub fn draw<M: GpuMemory>(
             if indexed {
                 // straight from the index buffer, the draw needs its indices
                 // as words only when the CPU decodes its arrays
+                let slice: &[u8] = if copied_indices {
+                    &scratch.bytes
+                } else {
+                    memory.slice(index_base, index_len).expect("contiguous index slice")
+                };
                 if index_short {
-                    let halves = scratch.bytes.as_chunks::<2>().0.iter();
+                    let halves = slice.as_chunks::<2>().0.iter();
                     scratch.relative.extend(halves.map(|b| u16::from_le_bytes(*b) as u32 - first));
                 } else {
-                    scratch.relative.extend(scratch.bytes.iter().map(|&b| b as u32 - first));
+                    scratch.relative.extend(slice.iter().map(|&b| b as u32 - first));
                 }
             } else {
                 scratch.relative.extend(0..vertex_count);
@@ -9751,14 +10059,30 @@ pub fn draw<M: GpuMemory>(
         }
     }
     if indexed {
-        let bytes = std::mem::take(&mut scratch.bytes);
-        if index_short {
-            let chunks = bytes.as_chunks::<2>().0;
-            scratch.unique_indices(chunks.len(), |i| u16::from_le_bytes(chunks[i]) as u32);
-        } else {
-            scratch.unique_indices(bytes.len(), |i| bytes[i] as u32);
+        if !copied_indices {
+            if let Some(slice) = memory.slice(index_base, index_len) {
+                if index_short {
+                    let chunks = slice.as_chunks::<2>().0;
+                    scratch.unique_indices(chunks.len(), |i| u16::from_le_bytes(chunks[i]) as u32);
+                } else {
+                    scratch.unique_indices(slice.len(), |i| slice[i] as u32);
+                }
+            } else {
+                scratch.bytes.resize(index_len, 0);
+                memory.read(index_base, &mut scratch.bytes);
+                copied_indices = true;
+            }
         }
-        scratch.bytes = bytes;
+        if copied_indices {
+            let bytes = std::mem::take(&mut scratch.bytes);
+            if index_short {
+                let chunks = bytes.as_chunks::<2>().0;
+                scratch.unique_indices(chunks.len(), |i| u16::from_le_bytes(chunks[i]) as u32);
+            } else {
+                scratch.unique_indices(bytes.len(), |i| bytes[i] as u32);
+            }
+            scratch.bytes = bytes;
+        }
     } else {
         scratch.unique.clear();
         scratch.unique.extend((0..vertex_count).map(|i| first_vertex + i));
@@ -10279,11 +10603,14 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     resources.portraits.tutorial_dialogue_hold = 0;
                     resources.portraits.adding = true;
                     // the portraits go under the subtitles, in the buffer that
-                    // goes out, once a frame
-                    let top = resources.portraits.top.map(|[address, ..]| address);
-                    if top == Some(registers[REG_COLOR_BUFFER_ADDRESS]) && !resources.portraits.flushed {
-                        resources.portraits.flushed = true;
-                        flush_portraits(memory, resources);
+                    // goes out, once a frame per eye in Stereo 3D (order-independent).
+                    let cur_target = [
+                        registers[REG_COLOR_BUFFER_ADDRESS],
+                        registers[REG_COLOR_BUFFER_FORMAT],
+                        registers[REG_FRAMEBUFFER_DIMENSIONS],
+                    ];
+                    if resources.portraits.is_top_buffer(cur_target[0]) {
+                        ensure_portraits_on_eye(memory, resources, cur_target);
                     }
                     let tex_addr = loc_register(registers, TEXTURE_UNIT_BASES[0] + 4);
                     let buf_lines = resources.portraits.text_lines_for(tex_addr);
@@ -10294,8 +10621,20 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                             centered = shaded;
                         }
                         if let Some(ref mut verts) = centered {
+                            let max_abs_y = verts
+                                .iter()
+                                .filter(|v| v.clip[3].abs() > 1e-6)
+                                .map(|v| (v.clip[1] / v.clip[3]).abs())
+                                .fold(0.0f32, f32::max);
+                            // On narrow 4:3 CRTs (`scale_x = 1.25`), fit extra-wide subtitle
+                            // lines cleanly inside ±0.96 so outer letters never clip off-screen.
+                            let sub_sx = if scale_x > 1.0 && max_abs_y > 1e-4 {
+                                scale_x.min(0.96 / max_abs_y)
+                            } else {
+                                scale_x
+                            };
                             for v in verts.iter_mut() {
-                                v.clip[1] *= scale_x;
+                                v.clip[1] *= sub_sx;
                             }
                         }
                     }
@@ -10309,62 +10648,65 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     return Some(0);
                 }
             }
-            let hud_cfg = hud_config();
-            let capture_mask = hud_preview_capture_mask();
-            let capture_health = (capture_mask & HudPreviewKind::Health.bit()) != 0;
-            let capture_score = (capture_mask & HudPreviewKind::Score.bit()) != 0;
-            let scale_x = crate::widescreen_scale_x();
-            let hud_s = crate::hud_scale();
-            let health_s = (hud_s * hud_cfg.health_scale).clamp(0.40, 2.0);
-            let score_s = (hud_s * hud_cfg.score_scale).clamp(0.40, 2.0);
-            let hud_scaled = (hud_s - 1.0).abs() > 1e-4
-                || (health_s - 1.0).abs() > 1e-4
-                || (score_s - 1.0).abs() > 1e-4;
-            let need_top_transform = (scale_x - 1.0).abs() > 1e-4 || hud_scaled;
-            if (!hud_cfg.show_health
-                || !hud_cfg.show_score
-                || capture_health
-                || capture_score
-                || need_top_transform)
-                && can_cull_top_battle_hud(&resources.portraits)
+            if can_cull_top_battle_hud(&resources.portraits)
                 && registers[REG_VIEWPORT_XY] == 0
                 && resources.portraits.top.is_some_and(|[addr, ..]| addr == registers[REG_COLOR_BUFFER_ADDRESS])
                 && may_be_top_battle_hud_draw(registers, vertices.len())
             {
-                #[cfg(feature = "vulkan")]
-                if matches!(vertices, Vertices::Raw { .. }) {
-                    return None;
-                }
-                if let Some(shaded) = shaded_in_order(registers, vertices) {
-                    let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 3;
-                    if capture_health || capture_score {
-                        collect_top_hud_preview_draws(
-                            registers,
-                            &shaded,
-                            topology,
-                            capture_health,
-                            capture_score,
-                            &mut resources.portraits,
-                        );
+                let hud_cfg = resources.hud_cfg();
+                let capture_mask = hud_preview_capture_mask();
+                let capture_health = (capture_mask & HudPreviewKind::Health.bit()) != 0;
+                let capture_score = (capture_mask & HudPreviewKind::Score.bit()) != 0;
+                let scale_x = crate::widescreen_scale_x();
+                let hud_s = crate::hud_scale();
+                let health_s = (hud_s * hud_cfg.health_scale).clamp(0.40, 2.0);
+                let score_s = (hud_s * hud_cfg.score_scale).clamp(0.40, 2.0);
+                let hud_scaled = (hud_s - 1.0).abs() > 1e-4
+                    || (health_s - 1.0).abs() > 1e-4
+                    || (score_s - 1.0).abs() > 1e-4;
+                let need_top_transform = (scale_x - 1.0).abs() > 1e-4 || hud_scaled;
+                if !hud_cfg.show_health
+                    || !hud_cfg.show_score
+                    || capture_health
+                    || capture_score
+                    || need_top_transform
+                {
+                    #[cfg(feature = "vulkan")]
+                    if matches!(vertices, Vertices::Raw { .. }) {
+                        return None;
                     }
-                    if !hud_cfg.show_health || !hud_cfg.show_score || need_top_transform {
-                        match transform_top_battle_hud_triangles(
-                            &shaded,
-                            topology,
-                            hud_cfg.show_health,
-                            hud_cfg.show_score,
-                            scale_x,
-                        ) {
-                            TopHudFilter::KeepAll => {}
-                            TopHudFilter::CullAll => return Some(0),
-                            TopHudFilter::KeepSubset(kept) => {
-                                let mut regs_buf = copy_regs(registers);
-                                let regs = &mut regs_buf[..registers.len()];
-                                regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
-                                resources.portraits.adding = true;
-                                let res = rasterize(regs, memory, resources, Vertices::Shaded(&kept));
-                                resources.portraits.adding = false;
-                                return res;
+                    if let Some(shaded) = shaded_in_order(registers, vertices) {
+                        let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 3;
+                        if capture_health || capture_score {
+                            collect_top_hud_preview_draws(
+                                registers,
+                                &shaded,
+                                topology,
+                                capture_health,
+                                capture_score,
+                                &mut resources.portraits,
+                            );
+                        }
+                        if !hud_cfg.show_health || !hud_cfg.show_score || need_top_transform {
+                            match transform_top_battle_hud_triangles_with_cfg(
+                                &shaded,
+                                topology,
+                                hud_cfg.show_health,
+                                hud_cfg.show_score,
+                                scale_x,
+                                hud_cfg,
+                            ) {
+                                TopHudFilter::KeepAll => {}
+                                TopHudFilter::CullAll => return Some(0),
+                                TopHudFilter::KeepSubset(kept) => {
+                                    let mut regs_buf = copy_regs(registers);
+                                    let regs = &mut regs_buf[..registers.len()];
+                                    regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
+                                    resources.portraits.adding = true;
+                                    let res = rasterize(regs, memory, resources, Vertices::Shaded(&kept));
+                                    resources.portraits.adding = false;
+                                    return res;
+                                }
                             }
                         }
                     }
@@ -10530,7 +10872,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                             } else if (resources.portraits.in_battle || resources.portraits.active_battle)
                                 && is_power_label_text(&resources.portraits, &shaded)
                             {
-                                let cfg = hud_config();
+                                let cfg = resources.hud_cfg();
                                 if cfg.show_powers {
                                     match cfg.power_label {
                                         PowerLabelMode::Bottom => {
@@ -10633,43 +10975,83 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
     let textures: [Option<BoundTexture>; 3] =
         std::array::from_fn(|unit| bind_texture(registers, memory, &mut resources.textures, unit, drawn[unit], past[unit]));
     log_draw(registers, memory, target_addr, (buffer_width, buffer_height), viewport);
-    let tex_env = resources.tex_env.read(registers);
+    let target = ColorTarget {
+        addr: target_addr,
+        // drawing stays inside the viewport.
+        left: (viewport_x.round() as i32).max(0),
+        bottom: (viewport_y.round() as i32).max(0),
+        right: viewport_right.min(buffer_width as i32),
+        top: viewport_top.min(buffer_height as i32),
+        buffer_width,
+        buffer_height,
+        format: target_format,
+        write: std::array::from_fn(|channel| color_writable && color_mask & (1 << channel) != 0),
+    };
+    let depth_map = DepthMap::read(registers);
+    let depth_stencil = DepthStencil::read(registers, memory);
     // the lighting only matters to a draw whose combiners read it.
-    let lighting = if tex_env.reads_lighting() { resources.lighting.read(registers) } else { None };
-    let state = DrawState {
-        target: ColorTarget {
-            addr: target_addr,
-            // drawing stays inside the viewport.
-            left: (viewport_x.round() as i32).max(0),
-            bottom: (viewport_y.round() as i32).max(0),
-            right: viewport_right.min(buffer_width as i32),
-            top: viewport_top.min(buffer_height as i32),
-            buffer_width,
-            buffer_height,
-            format: target_format,
-            write: std::array::from_fn(|channel| color_writable && color_mask & (1 << channel) != 0),
-        },
-        depth_map: DepthMap::read(registers),
-        depth_stencil: DepthStencil::read(registers, memory),
-        tex_env,
-        alpha_test: AlphaTest::read(registers),
-        blend: crate::blend::Blend::read(registers),
-        logic_op: crate::blend::LogicOp::read(registers),
+    let lighting = if registers[crate::lighting::REG_ENABLE] & 1 != 0 && tev_reads_lighting(registers) {
+        resources.lighting.read(registers)
+    } else {
+        None
+    };
+    #[cfg(feature = "vulkan")]
+    struct HwDrawBase<'a> {
+        registers: &'a [u32],
+        target: &'a ColorTarget,
+        depth: Option<(u32, u32)>,
+        depth_map: DepthMap,
+        textures: &'a [Option<BoundTexture>; 3],
+        lighting: Option<&'a Lighting>,
+        tables: &'a Tables,
+        proctex: bool,
+        proctex_tables: &'a crate::proctex::Tables,
+        fog: bool,
+        fog_table: &'a crate::fog::Table,
+    }
+    #[cfg(feature = "vulkan")]
+    impl<'a> HwDrawBase<'a> {
+        #[inline]
+        fn with<'b>(&'b self, geometry: hardware::Geometry<'b>) -> hardware::Draw<'b> {
+            hardware::Draw {
+                registers: self.registers,
+                target: self.target.addr,
+                format: self.target.format,
+                width: self.target.buffer_width,
+                height: self.target.buffer_height,
+                scissor: [self.target.left, self.target.bottom, self.target.right, self.target.top],
+                depth: self.depth,
+                depth_map: self.depth_map,
+                geometry,
+                textures: self.textures,
+                lighting: self.lighting,
+                tables: self.tables,
+                proctex: self.proctex,
+                proctex_tables: self.proctex_tables,
+                fog: self.fog,
+                fog_table: self.fog_table,
+            }
+        }
+    }
+    #[cfg(feature = "vulkan")]
+    let hw_base = HwDrawBase {
+        registers,
+        target: &target,
+        depth: depth_stencil.as_ref().map(|d| (d.addr, d.bytes)),
+        depth_map,
         textures: &textures,
-        texture0_projection: (registers[TEXTURE_UNIT_BASES[0] + 2] >> 28) & 0x7 == 3,
-        texture2_uses_coord1: registers[REG_TEXTURE_CONFIG] & (1 << 13) != 0,
         lighting,
         tables: &resources.light_tables,
-        proctex: crate::proctex::ProcTex::read(registers, &resources.proctex_tables),
+        proctex: registers[REG_TEXTURE_CONFIG] & (1 << 10) != 0,
         proctex_tables: &resources.proctex_tables,
-        fog: crate::fog::Fog::read(registers, &resources.fog_table),
+        fog: registers[crate::fog::REG_MODE] & 7 == 5,
         fog_table: &resources.fog_table,
     };
     // what the draw writes, which the textures of later draws in the list
     // may be
     let pixels = buffer_width * buffer_height;
     resources.textures.wrote(target_addr, pixels * target_format.bytes_per_pixel() as u32);
-    if let Some(depth) = &state.depth_stencil {
+    if let Some(depth) = &depth_stencil {
         resources.textures.wrote(depth.addr, pixels * depth.bytes);
     }
 
@@ -10685,7 +11067,6 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
     // comes after it
     #[cfg(feature = "vulkan")]
     if let Some(hardware) = resources.hardware.as_mut() {
-        let target = &state.target;
         let whole = target.buffer_width.is_multiple_of(8) && target.buffer_height.is_multiple_of(8);
         let unshaded = match vertices {
             Vertices::Unshaded { vertex_shader, inputs, order, .. } => {
@@ -10774,7 +11155,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                         };
                         let drawn = {
                             let _hardware_timer = crate::stats::time(&crate::stats::HARDWARE);
-                            hardware.draw(memory, &state.hardware(registers, hardware::Geometry::Shaded(&shading)))
+                            hardware.draw(memory, &hw_base.with(hardware::Geometry::Shaded(&shading)))
                         };
                         let triangles = indices.len() as u32 / 3;
                         resources.geometry_inputs = gathered;
@@ -10805,7 +11186,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
             };
             let drawn = {
                 let _hardware_timer = crate::stats::time(&crate::stats::HARDWARE);
-                hardware.draw(memory, &state.hardware(registers, hardware::Geometry::Shaded(&shading)))
+                hardware.draw(memory, &hw_base.with(hardware::Geometry::Shaded(&shading)))
             };
             let triangles = (indices.len() / 3) as u32;
             resources.triangles = assembled;
@@ -10969,7 +11350,6 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
 
     #[cfg(feature = "vulkan")]
     if let Some(hardware) = resources.hardware.as_mut() {
-        let target = &state.target;
         // tiles are whole in any buffer a title really draws into
         if target.buffer_width.is_multiple_of(8) && target.buffer_height.is_multiple_of(8) {
             if indices.is_empty() {
@@ -10986,14 +11366,14 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
             let env_chunks = *CHUNKS.get_or_init(|| std::env::var("ZAKURO_SELF_CHUNKS").ok().and_then(|v| v.parse().ok()));
             let chunks = env_chunks.unwrap_or_else(|| (resources.self_chunks as usize).max(1));
             let own = chunks > 1
-                && state.textures[0].as_ref().and_then(|t| t.drawn).is_some_and(|d| d.addr & 0x00FF_FFFF == (registers[REG_COLOR_BUFFER_ADDRESS] << 3) & 0x00FF_FFFF);
+                && textures[0].as_ref().and_then(|t| t.drawn).is_some_and(|d| d.addr & 0x00FF_FFFF == (registers[REG_COLOR_BUFFER_ADDRESS] << 3) & 0x00FF_FFFF);
             let drawn_on_gpu = if own {
                 let triangles = indices.len() / 3;
                 let per = triangles.div_ceil(chunks).max(1);
                 let mut result = Ok(());
                 for run in indices.chunks(per * 3) {
                     let geometry = hardware::Geometry::Placed { vertices: &placed, indices: run };
-                    result = hardware.draw(memory, &state.hardware(registers, geometry));
+                    result = hardware.draw(memory, &hw_base.with(geometry));
                     if result.is_err() {
                         break;
                     }
@@ -11001,7 +11381,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                 result
             } else {
                 let geometry = hardware::Geometry::Placed { vertices: &placed, indices: &indices };
-                hardware.draw(memory, &state.hardware(registers, geometry))
+                hardware.draw(memory, &hw_base.with(geometry))
             };
             drop(hardware_timer);
             match drawn_on_gpu {
@@ -11040,6 +11420,25 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
             return drawn;
         }
     }
+
+    // software rasterizer state (decoded lazily only when not drawn on hardware)
+    let tex_env = resources.tex_env.read(registers);
+    let state = DrawState {
+        target,
+        depth_map,
+        depth_stencil,
+        tex_env,
+        alpha_test: AlphaTest::read(registers),
+        blend: crate::blend::Blend::read(registers),
+        logic_op: crate::blend::LogicOp::read(registers),
+        textures: &textures,
+        texture0_projection: (registers[TEXTURE_UNIT_BASES[0] + 2] >> 28) & 0x7 == 3,
+        texture2_uses_coord1: registers[REG_TEXTURE_CONFIG] & (1 << 13) != 0,
+        lighting,
+        tables: &resources.light_tables,
+        proctex: crate::proctex::ProcTex::read(registers, &resources.proctex_tables),
+        fog: crate::fog::Fog::read(registers, &resources.fog_table),
+    };
 
     let triangles: Vec<[Screen; 3]> =
         indices.as_chunks::<3>().0.iter().map(|&[a, b, c]| [placed[a as usize], placed[b as usize], placed[c as usize]]).collect();
@@ -11566,6 +11965,55 @@ pub(crate) mod tests {
         assert!(cache.checked(key, 256).is_some(), "checked again after the draw");
         cache.begin_list();
         assert!(cache.checked(key, 256).is_none(), "a new list");
+    }
+
+    #[test]
+    fn texture_cache_written_deduplicates_and_catches_repeated_target_writes() {
+        let mut cache = TextureCache::default();
+        let key = (0x1000, TextureFormat::Rgba8, 8, 8);
+        cache.begin_list();
+        // draw 1 writes target A overlapping key, draw 2 writes target B elsewhere
+        cache.wrote(0x1000, 0x200);
+        cache.wrote(0x5000, 0x200);
+        // decode & validate key at epoch 2
+        cache.decoded(key, &[0x11; 256]);
+        assert!(cache.checked(key, 256).is_some(), "valid right after decode");
+        // alternate writes to B and C (neither overlaps key) many times
+        for _ in 0..200 {
+            cache.wrote(0x5000, 0x200);
+            cache.wrote(0x8000, 0x200);
+        }
+        assert_eq!(cache.written.len(), 3, "written stays bounded to unique ranges");
+        assert!(cache.checked(key, 256).is_some(), "non-overlapping writes keep cache valid");
+        // draw writes target A AGAIN -> must invalidate key even though A was already in written!
+        cache.wrote(0x1000, 0x200);
+        assert_eq!(cache.written.len(), 3, "re-writing A updates epoch in place");
+        assert!(cache.checked(key, 256).is_none(), "re-writing A after check must invalidate");
+    }
+
+    #[test]
+    fn tev_reads_lighting_matches_full_tex_env_decode() {
+        const STAGE_REGISTERS: [usize; 6] = [0x0C0, 0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8];
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+        let mut regs = vec![0u32; 0x200];
+        for step in 0..10_000 {
+            for base in STAGE_REGISTERS {
+                for off in 0..5 {
+                    regs[base + off] = next();
+                }
+            }
+            regs[0x0E0] = next();
+            regs[0x0FD] = next();
+            assert_eq!(
+                tev_reads_lighting(&regs),
+                crate::tev::TexEnv::read(&regs).reads_lighting(),
+                "mismatch at step {step}"
+            );
+        }
     }
 
     /// a few tiles of a texture rewritten, as a title animating sprites in
@@ -16952,5 +17400,96 @@ pub(crate) mod tests {
             TopHudFilter::KeepAll
         ));
         crate::set_reticle_scale(1.0);
+    }
+
+    #[test]
+    fn stereo_3d_replays_mirrored_hud_to_right_eye_without_double_stepping_state() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        set_hud_config(HudConfig::default());
+        crate::set_hud_scale(1.0);
+        crate::set_top_aspect(400.0 / 240.0);
+
+        // Two distinct 240x400 RGBA8 eye buffers inside `ConsoleMemory`'s flat 4 MiB range.
+        const LEFT_PADDR: u32 = 0x0010_0000;
+        const RIGHT_PADDR: u32 = 0x0020_0000;
+        let dims = 240u32 | ((400u32 - 1) << 12);
+        let fmt = 0u32; // RGBA8
+        let left_desc = [LEFT_PADDR >> 3, fmt, dims];
+        let right_desc = [RIGHT_PADDR >> 3, fmt, dims];
+
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+        resources.portraits.in_play = true;
+        resources.portraits.in_battle = true;
+        resources.portraits.top = Some(left_desc);
+        resources.portraits.record_top_buffer(left_desc);
+        resources.portraits.record_top_buffer(right_desc);
+
+        // Non-512KiB-aligned right-eye lookup also resolves cleanly via `top_buffers`.
+        let unaligned_right = [0x180C_0000 >> 3, fmt, dims];
+        resources.portraits.record_top_buffer(unaligned_right);
+        assert_eq!(resources.portraits.top_target_for_source(0x180C_0100), Some(unaligned_right));
+        assert_eq!(resources.portraits.top_target_for_source(RIGHT_PADDR), Some(right_desc));
+
+        // Mirror a battle HUD counters quad from the bottom screen (240x320).
+        let mut bot_regs = target_registers();
+        sized(&mut bot_regs, 240, 320);
+        let counters_q = rect(
+            240.0 - COUNTERS_ISLAND.from[3],
+            320.0 - COUNTERS_ISLAND.from[2],
+            240.0 - COUNTERS_ISLAND.from[1],
+            320.0 - COUNTERS_ISLAND.from[0],
+            (240.0, 320.0),
+        );
+        resources.portraits.bottom_seen = true;
+        mirror_hud(&bot_regs, &mut resources, Vertices::Shaded(&counters_q));
+        assert!(!resources.portraits.hud.is_empty(), "counters quad should queue for mirroring");
+
+        // Flush primary (left) eye and verify pixels landed in LEFT_PADDR but not yet RIGHT_PADDR.
+        assert!(flush_portraits(&mut memory, &mut resources));
+        let quiet_after_left = resources.portraits.top_subtitle_quiet;
+        let left_bytes = memory.slice(LEFT_PADDR, 240 * 400 * 4).unwrap().to_vec();
+        let right_before = memory.slice(RIGHT_PADDR, 240 * 400 * 4).unwrap().to_vec();
+        assert!(left_bytes.iter().any(|&b| b != 0), "left eye must contain mirrored HUD pixels");
+        assert!(right_before.iter().all(|&b| b == 0), "right eye starts empty before replay");
+
+        // Replaying onto the primary eye is a no-op.
+        assert!(!replay_portraits_to_eye(&mut memory, &mut resources, left_desc));
+
+        // Replaying onto the right eye composites identical pixels without advancing state.
+        assert!(replay_portraits_to_eye(&mut memory, &mut resources, right_desc));
+        assert_eq!(
+            resources.portraits.top_subtitle_quiet, quiet_after_left,
+            "right-eye replay must not advance top_subtitle_quiet"
+        );
+        let right_after = memory.slice(RIGHT_PADDR, 240 * 400 * 4).unwrap().to_vec();
+        assert_eq!(
+            left_bytes, right_after,
+            "Stereo 3D right eye must receive the exact same mirrored HUD pixels as the left eye"
+        );
+
+        // Order-independent check: if Right eye flushes first (e.g., subtitles drew on Right
+        // while `portraits.top` pointed to Right), Left eye still receives identical pixels via replay.
+        let mut memory_rev = ConsoleMemory::default();
+        let mut resources_rev = Resources::default();
+        resources_rev.portraits.in_play = true;
+        resources_rev.portraits.in_battle = true;
+        resources_rev.portraits.top = Some(right_desc);
+        resources_rev.portraits.record_top_buffer(left_desc);
+        resources_rev.portraits.record_top_buffer(right_desc);
+        resources_rev.portraits.bottom_seen = true;
+        mirror_hud(&bot_regs, &mut resources_rev, Vertices::Shaded(&counters_q));
+        assert!(ensure_portraits_on_eye(&mut memory_rev, &mut resources_rev, right_desc));
+        // Duplicate call on the same eye is a no-op.
+        assert!(!ensure_portraits_on_eye(&mut memory_rev, &mut resources_rev, right_desc));
+        // Left eye receives the exact mirrored HUD via replay.
+        assert!(ensure_portraits_on_eye(&mut memory_rev, &mut resources_rev, left_desc));
+        assert!(!ensure_portraits_on_eye(&mut memory_rev, &mut resources_rev, left_desc));
+        let left_rev = memory_rev.slice(LEFT_PADDR, 240 * 400 * 4).unwrap().to_vec();
+        let right_rev = memory_rev.slice(RIGHT_PADDR, 240 * 400 * 4).unwrap().to_vec();
+        assert_eq!(
+            left_rev, right_rev,
+            "Right-first Stereo 3D ordering must composite identical mirrored HUD to Left eye"
+        );
     }
 }

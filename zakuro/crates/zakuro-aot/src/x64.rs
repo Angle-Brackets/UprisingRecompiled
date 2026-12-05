@@ -157,6 +157,17 @@ impl X64Buf {
     }
 
     #[inline(always)]
+    pub fn patch_rel8(&mut self, disp_pos: usize, target_pos: usize) {
+        let rel = (target_pos as i64) - ((disp_pos as i64) + 1);
+        let rel8 = i8::try_from(rel).unwrap_or_else(|_| {
+            panic!(
+                "x86_64 rel8 branch displacement {rel} out of range -128..=127 (disp_pos={disp_pos}, target_pos={target_pos})"
+            )
+        });
+        self.bytes[disp_pos] = rel8 as u8;
+    }
+
+    #[inline(always)]
     fn modrm(mod_bits: u8, reg: u8, rm: u8) -> u8 {
         ((mod_bits & 3) << 6) | ((reg & 7) << 3) | (rm & 7)
     }
@@ -341,6 +352,21 @@ impl X64Buf {
     pub fn stc(&mut self) { self.bytes.push(0xF9); }
     pub fn cmc(&mut self) { self.bytes.push(0xF5); }
 
+    pub fn jmp_rel8(&mut self) -> usize {
+        self.bytes.push(0xEB);
+        let disp_pos = self.pos();
+        self.bytes.push(0);
+        disp_pos
+    }
+
+    pub fn jcc_rel8(&mut self, cond: u8) -> usize {
+        debug_assert!(cond < 16);
+        self.bytes.push(0x70 | (cond & 0xF));
+        let disp_pos = self.pos();
+        self.bytes.push(0);
+        disp_pos
+    }
+
     pub fn jmp_rel32(&mut self) -> usize {
         self.bytes.push(0xE9);
         let disp_pos = self.pos();
@@ -515,6 +541,10 @@ impl X64Buf {
         self.emit_mem(None, true, 0x8D, None, dst, base, disp, false);
     }
 
+    pub fn lea_r32_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit_mem(None, false, 0x8D, None, dst, base, disp, false);
+    }
+
     // Memory [base + idx*scale + disp] (`scale` in {1, 2, 4, 8})
     pub fn ldr_r64_sib(&mut self, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) {
         self.emit_sib(None, true, 0x8B, None, dst, base, idx, scale, disp, false);
@@ -558,6 +588,10 @@ impl X64Buf {
 
     pub fn lea_r64_sib(&mut self, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) {
         self.emit_sib(None, true, 0x8D, None, dst, base, idx, scale, disp, false);
+    }
+
+    pub fn lea_r32_sib(&mut self, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        self.emit_sib(None, false, 0x8D, None, dst, base, idx, scale, disp, false);
     }
 
     // Integer ALU
@@ -804,6 +838,38 @@ impl X64Buf {
     pub fn cvtsi2sd_r64(&mut self, dst: u8, src64: u8) {
         self.emit_rr(Some(0xF2), true, 0x0F, Some(0x2A), dst, src64, false);
     }
+
+    pub fn cvttss2si_r32(&mut self, dst: u8, xmm: u8) {
+        self.emit_rr(Some(0xF3), false, 0x0F, Some(0x2C), dst, xmm, false);
+    }
+
+    pub fn cvtss2si_r32(&mut self, dst: u8, xmm: u8) {
+        self.emit_rr(Some(0xF3), false, 0x0F, Some(0x2D), dst, xmm, false);
+    }
+
+    pub fn cvttsd2si_r32(&mut self, dst: u8, xmm: u8) {
+        self.emit_rr(Some(0xF2), false, 0x0F, Some(0x2C), dst, xmm, false);
+    }
+
+    pub fn cvtsd2si_r32(&mut self, dst: u8, xmm: u8) {
+        self.emit_rr(Some(0xF2), false, 0x0F, Some(0x2D), dst, xmm, false);
+    }
+
+    pub fn cvttss2si_r64(&mut self, dst: u8, xmm: u8) {
+        self.emit_rr(Some(0xF3), true, 0x0F, Some(0x2C), dst, xmm, false);
+    }
+
+    pub fn cvtss2si_r64(&mut self, dst: u8, xmm: u8) {
+        self.emit_rr(Some(0xF3), true, 0x0F, Some(0x2D), dst, xmm, false);
+    }
+
+    pub fn cvttsd2si_r64(&mut self, dst: u8, xmm: u8) {
+        self.emit_rr(Some(0xF2), true, 0x0F, Some(0x2C), dst, xmm, false);
+    }
+
+    pub fn cvtsd2si_r64(&mut self, dst: u8, xmm: u8) {
+        self.emit_rr(Some(0xF2), true, 0x0F, Some(0x2D), dst, xmm, false);
+    }
 }
 
 #[cfg(test)]
@@ -1025,6 +1091,8 @@ mod tests {
         c.emit("lea    r8,[r12]", |b| b.lea_r64_mem(R8, R12, 0));
         c.emit("lea    r9,[r13+0x0]", |b| b.lea_r64_mem(R9, R13, 0));
         c.emit("lea    r10,[rbx+0x200]", |b| b.lea_r64_mem(R10, RBX, 0x200));
+        c.emit("lea    r10d,[rdi+0x10]", |b| b.lea_r32_mem(R10, RDI, 0x10));
+        c.emit("lea    edi,[r8-0x4]", |b| b.lea_r32_mem(RDI, R8, -4));
 
         // Memory [base + idx*scale + disp]
         c.emit("mov    rax,QWORD PTR [r12+rax*8]", |b| b.ldr_r64_sib(RAX, R12, RAX, 8, 0));
@@ -1045,6 +1113,10 @@ mod tests {
         c.emit("lea    rax,[r12+rax*8]", |b| b.lea_r64_sib(RAX, R12, RAX, 8, 0));
         c.emit("lea    rax,[r12+r12*8]", |b| b.lea_r64_sib(RAX, R12, R12, 8, 0));
         c.emit("lea    r11,[r13+r14*4+0x0]", |b| b.lea_r64_sib(R11, R13, R14, 4, 0));
+        c.emit("lea    eax,[rcx+rax*2]", |b| b.lea_r32_sib(RAX, RCX, RAX, 2, 0));
+        c.emit("lea    edx,[rsi+rdx*2]", |b| b.lea_r32_sib(RDX, RSI, RDX, 2, 0));
+        c.emit("lea    eax,[rdx+rax*4]", |b| b.lea_r32_sib(RAX, RDX, RAX, 4, 0));
+        c.emit("lea    r8d,[r12+r15*8+0x10]", |b| b.lea_r32_sib(R8, R12, R15, 8, 0x10));
 
         // Integer ALU
         c.emit("add    eax,ecx", |b| b.alu_r32_r32(AluOp::Add, RAX, RCX));
@@ -1167,6 +1239,22 @@ mod tests {
         c.emit("cvtsi2sd xmm8,r12d", |b| b.cvtsi2sd_r32(XMM8, R12));
         c.emit("cvtsi2ss xmm1,rcx", |b| b.cvtsi2ss_r64(XMM1, RCX));
         c.emit("cvtsi2sd xmm15,r13", |b| b.cvtsi2sd_r64(XMM15, R13));
+        c.emit("cvttss2si ecx,xmm0", |b| b.cvttss2si_r32(RCX, XMM0));
+        c.emit("cvttss2si r12d,xmm15", |b| b.cvttss2si_r32(R12, XMM15));
+        c.emit("cvtss2si ecx,xmm0", |b| b.cvtss2si_r32(RCX, XMM0));
+        c.emit("cvtss2si r9d,xmm10", |b| b.cvtss2si_r32(R9, XMM10));
+        c.emit("cvttsd2si ecx,xmm0", |b| b.cvttsd2si_r32(RCX, XMM0));
+        c.emit("cvttsd2si r13d,xmm14", |b| b.cvttsd2si_r32(R13, XMM14));
+        c.emit("cvtsd2si ecx,xmm0", |b| b.cvtsd2si_r32(RCX, XMM0));
+        c.emit("cvtsd2si r8d,xmm11", |b| b.cvtsd2si_r32(R8, XMM11));
+        c.emit("cvttss2si rcx,xmm0", |b| b.cvttss2si_r64(RCX, XMM0));
+        c.emit("cvttss2si r14,xmm12", |b| b.cvttss2si_r64(R14, XMM12));
+        c.emit("cvtss2si rcx,xmm0", |b| b.cvtss2si_r64(RCX, XMM0));
+        c.emit("cvtss2si r10,xmm9", |b| b.cvtss2si_r64(R10, XMM9));
+        c.emit("cvttsd2si rcx,xmm0", |b| b.cvttsd2si_r64(RCX, XMM0));
+        c.emit("cvttsd2si r15,xmm13", |b| b.cvttsd2si_r64(R15, XMM13));
+        c.emit("cvtsd2si rcx,xmm0", |b| b.cvtsd2si_r64(RCX, XMM0));
+        c.emit("cvtsd2si r11,xmm8", |b| b.cvtsd2si_r64(R11, XMM8));
 
         c.verify(objdump, "all-families");
     }
@@ -1201,6 +1289,45 @@ mod tests {
         assert_eq!(disasm[4], (0x11, format!("jmp    {entry:#x}")));
         assert_eq!(disasm[5], (0x16, format!("je     {entry:#x}")));
         assert_eq!(disasm[6], (0x1c, format!("call   {target_fwd:#x}")));
+    }
+
+    #[test]
+    fn rel8_branch_patching_forward_and_backward() {
+        let Some(objdump) = find_objdump() else {
+            eprintln!("skipping x64 GNU objdump test: GNU objdump not found");
+            return;
+        };
+        let mut b = X64Buf::default();
+        let entry = b.pos();
+        let j_fwd = b.jmp_rel8();
+        let jcc_fwd = b.jcc_rel8(cc::NE);
+        let target_fwd = b.pos();
+        b.nop();
+        b.patch_rel8(j_fwd, target_fwd);
+        b.patch_rel8(jcc_fwd, target_fwd);
+
+        let j_back = b.jmp_rel8();
+        let jcc_back = b.jcc_rel8(cc::E);
+        b.patch_rel8(j_back, entry);
+        b.patch_rel8(jcc_back, entry);
+
+        let disasm = disasm_x64(objdump, b.bytes(), "rel8-patch");
+        assert_eq!(disasm.len(), 5);
+        assert_eq!(disasm[0], (0x00, format!("jmp    {target_fwd:#x}")));
+        assert_eq!(disasm[1], (0x02, format!("jne    {target_fwd:#x}")));
+        assert_eq!(disasm[2], (target_fwd, "nop".to_string()));
+        assert_eq!(disasm[3], (0x05, format!("jmp    {entry:#x}")));
+        assert_eq!(disasm[4], (0x07, format!("je     {entry:#x}")));
+    }
+
+    #[test]
+    #[should_panic(expected = "rel8 branch displacement")]
+    fn patch_rel8_overflow_panics_cleanly() {
+        let mut b = X64Buf::default();
+        let j = b.jcc_rel8(cc::Z);
+        b.nop_n(128);
+        let target = b.pos();
+        b.patch_rel8(j, target);
     }
 
     #[test]
