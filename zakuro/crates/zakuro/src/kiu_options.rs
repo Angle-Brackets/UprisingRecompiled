@@ -617,9 +617,14 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                     .response
             });
             let stereo = settings.stereo != Stereo3d::Off;
-            row(ui, "3D depth", "Stereoscopic depth slider intensity.", |ui| {
-                ui.add_enabled(stereo, egui::Slider::new(&mut settings.depth_3d, 0..=100).suffix("%"))
-            });
+            row(
+                ui,
+                "3D depth",
+                "Stereoscopic depth slider intensity (100% is the original 3DS maximum; values above 100% boost stereo separation further).",
+                |ui| {
+                    ui.add_enabled(stereo, egui::Slider::new(&mut settings.depth_3d, 0..=300).suffix("%"))
+                },
+            );
             row(ui, "Swap eyes", "Swap left and right eye views.", |ui| {
                 ui.add_enabled(stereo, egui::Checkbox::without_text(&mut settings.swap_eyes))
             });

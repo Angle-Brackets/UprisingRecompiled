@@ -1427,15 +1427,29 @@ impl System {
             return None;
         }
         let now = self.screen_ref(screen, right)?;
+        let stereo_top = screen == zakuro_common::Screen::Top && self.draws_in_3d();
+        let other_ref = if stereo_top {
+            self.screen_ref(zakuro_common::Screen::Top, !right)
+        } else {
+            None
+        };
         if self.pacing.replay_showing {
-            if let Some(replayed) = self.gpu.replay_image(now) {
-                return Some(replayed);
+            let other_ready = !stereo_top
+                || other_ref.is_some_and(|other| self.gpu.replay_image(other).is_some());
+            if other_ready {
+                if let Some(replayed) = self.gpu.replay_image(now) {
+                    return Some(replayed);
+                }
             }
         }
         // frame interpolation's picture in between, where the screen has one
         if self.pacing.between {
-            if let Some(between) = self.gpu.between_image(now) {
-                return Some(between);
+            let other_ready = !stereo_top
+                || other_ref.is_some_and(|other| self.gpu.between_image(other).is_some());
+            if other_ready {
+                if let Some(between) = self.gpu.between_image(now) {
+                    return Some(between);
+                }
             }
         }
         self.gpu.screen_image(now)
@@ -2356,5 +2370,66 @@ mod pace_tests {
         let twins: Vec<bool> = res.iter().map(|&(_, t)| t).collect();
         assert_eq!(smooth, vec![false, true, false, false, false]);
         assert_eq!(twins, vec![true, true, true, false, false]);
+    }
+
+    #[test]
+    #[ignore]
+    fn real_rom_stereo_3d_replay_interpolation_verify() {
+        let rom = std::env::var("ZAKURO_VERIFY_ROM").expect("set ZAKURO_VERIFY_ROM");
+        let state_path = std::env::var("ZAKURO_VERIFY_STATE").expect("set ZAKURO_VERIFY_STATE");
+        let data_dir = std::env::var_os("ZAKURO_DATA").map(std::path::PathBuf::from);
+        let depth: f32 = std::env::var("ZAKURO_3D").ok().and_then(|v| v.parse().ok()).unwrap_or(2.0);
+        let device = std::sync::Arc::new(zakuro_gpu::SharedDevice::new().expect("vulkan device"));
+        let config = Config {
+            hardware_renderer: true,
+            interpolate: true,
+            compile_aot: true,
+            slider_3d: depth,
+            data_dir,
+            device: Some(device),
+            ..Config::default()
+        };
+        let mut system = crate::loader::load(&rom, config).expect("load rom");
+        let bytes = std::fs::read(&state_path).expect("read state");
+        system.load_state(&bytes).expect("load state");
+        system.set_interpolation_replay(true);
+
+        let mut smooth_commits = 0u32;
+        let mut replay_checks = 0u32;
+        let mut left_drops = 0u32;
+        let mut right_drops = 0u32;
+        let mut last_epoch = 0u64;
+
+        for _ in 0..120 {
+            let outcome = system.run_frame();
+            assert_eq!(outcome, FrameOutcome::Completed, "guest must not crash/svcBreak at 3D depth {depth}");
+            let epoch = system.replay_epoch();
+            if epoch != last_epoch && system.replay_ready() {
+                last_epoch = epoch;
+                smooth_commits += 1;
+                assert!(system.draws_in_3d(), "KIU must draw stereo 3D at depth {depth}");
+                for t in [0.25f32, 0.5, 0.75] {
+                    assert!(system.prepare_replay(t), "prepare_replay({t}) must succeed on committed stereo frame");
+                    replay_checks += 1;
+                    let left_ref = system.screen_ref(zakuro_common::Screen::Top, false).expect("left screen_ref");
+                    let right_ref = system.screen_ref(zakuro_common::Screen::Top, true).expect("right screen_ref");
+                    if system.gpu.replay_image(left_ref).is_none() {
+                        left_drops += 1;
+                    }
+                    if system.gpu.replay_image(right_ref).is_none() {
+                        right_drops += 1;
+                    }
+                    assert!(system.gpu_screen(zakuro_common::Screen::Top).is_some());
+                    assert!(system.gpu_right_eye().is_some());
+                }
+                system.clear_replay_showing();
+            }
+        }
+        eprintln!(
+            "STEREO REPLAY VERIFY (depth={depth}): smooth_commits={smooth_commits}, replay_checks={replay_checks}, left_drops={left_drops}, right_drops={right_drops}"
+        );
+        assert!(smooth_commits >= 50, "expected >= 50 smooth 30Hz stereo commits in 120 VBlanks, got {smooth_commits}");
+        assert_eq!(left_drops, 0, "Left Eye must have ZERO replay_image == None drops");
+        assert_eq!(right_drops, 0, "Right Eye must have ZERO replay_image == None drops");
     }
 }

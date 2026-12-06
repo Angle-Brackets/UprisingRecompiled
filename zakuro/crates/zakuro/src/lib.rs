@@ -2457,7 +2457,9 @@ impl ApplicationHandler for App {
                 backend.set_scaling(self.settings.filter.screens(), self.settings.integer_scale);
                 backend.set_stereo(self.settings.stereo());
                 backend.set_vsync(self.settings.vsync);
-                self.gui = Some(Gui::new(&window));
+                let mut gui = Gui::new(&window);
+                gui.set_stereo(self.settings.stereo());
+                self.gui = Some(gui);
                 self.monitor_refresh_mhz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
                 self.window = Some(window);
                 self.backend = Some(backend);
@@ -4890,30 +4892,37 @@ impl App {
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
         let eff_w = self.effective_top_width();
+        let (win_w, win_h, cursor_x, cursor_y) = zakuro_gpu::stereo_unmap_pointer(
+            size.width,
+            size.height,
+            self.settings.stereo(),
+            self.cursor.0,
+            self.cursor.1,
+        );
         if let Some(game) = &self.game {
             if game.is_kiu && self.layout == Screens::Auto {
                 let hit = self.mouse_down.then(|| {
                     game.kiu.touch(
-                        size.width,
-                        size.height,
+                        win_w,
+                        win_h,
                         eff_w,
                         self.settings.integer_scale,
-                        self.cursor.0,
-                        self.cursor.1,
+                        cursor_x,
+                        cursor_y,
                     )
                 }).flatten();
                 self.keyboard.touch(hit);
                 return;
             }
         }
-        let (_, bottom) = layout(size.width, size.height, self.screens(), eff_w, self.settings.integer_scale);
+        let (_, bottom) = layout(win_w, win_h, self.screens(), eff_w, self.settings.integer_scale);
         // with the top screen alone there is nothing to touch
         let Some(bottom) = bottom else {
             self.keyboard.touch(None);
             return;
         };
-        let x = self.cursor.0 - bottom.x;
-        let y = self.cursor.1 - bottom.y;
+        let x = cursor_x - bottom.x;
+        let y = cursor_y - bottom.y;
         let inside = x >= 0.0 && y >= 0.0 && x < bottom.width && y < bottom.height;
         self.keyboard.touch((self.mouse_down && inside).then(|| {
             ((x / bottom.width * 320.0) as u16, (y / bottom.height * 240.0) as u16)
@@ -5622,12 +5631,17 @@ impl App {
     }
 
     /// Preferred top-screen logical width (at 240p height), resolving `MatchDisplay`
-    /// against the active window's physical aspect ratio.
+    /// against the active eye viewport's physical aspect ratio.
     fn preferred_top_width(&self) -> f32 {
         match &self.window {
             Some(window) => {
                 let s = window.inner_size();
-                self.settings.top_shape.width_for_viewport(s.width, s.height)
+                let eye_w = if self.settings.stereo == settings::Stereo3d::SideBySide {
+                    (s.width / 2).max(1)
+                } else {
+                    s.width
+                };
+                self.settings.top_shape.width_for_viewport(eye_w, s.height)
             }
             None => self.settings.top_shape.width(),
         }
@@ -5677,6 +5691,9 @@ impl App {
             if let Some(screens) = cur_screens {
                 backend.set_layout(screens);
             }
+        }
+        if let Some(gui) = &mut self.gui {
+            gui.set_stereo(self.settings.stereo());
         }
         if self.active_window_mode != self.settings.window_mode {
             self.apply_window_mode(self.settings.window_mode);
@@ -7731,7 +7748,12 @@ impl App {
         let eff_top_width = kiu_common::effective_top_width(
             {
                 let s = window.inner_size();
-                self.settings.top_shape.width_for_viewport(s.width, s.height)
+                let eye_w = if self.settings.stereo == settings::Stereo3d::SideBySide {
+                    (s.width / 2).max(1)
+                } else {
+                    s.width
+                };
+                self.settings.top_shape.width_for_viewport(eye_w, s.height)
             },
             screens,
             self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.on_title),

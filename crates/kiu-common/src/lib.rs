@@ -1095,4 +1095,48 @@ mod tests {
             "LargeTop -> TopOnly F2 toggle during battle must not reset interpolation"
         );
     }
+
+    #[test]
+    fn sbs_and_half_sbs_touch_maps_both_halves_across_all_merged_menus() {
+        use zakuro_gpu::{stereo_unmap_pointer, Stereo, StereoMode};
+        // All 7 KIU 16:9 merged menus + FuseSplitDeck
+        let cases = [
+            (ScreenLayout::FiendsCauldron, 0u8, 0u8, 0.05_f32, 0.90_f32), // Back button
+            (ScreenLayout::ChapterSelect, 0, 0, 0.50, 0.72),
+            (ScreenLayout::ModeSelect, 0, 0, 0.50, 0.50),
+            (ScreenLayout::SoloHub, 0, 0, 0.50, 0.6875),
+            (ScreenLayout::FileSelect, 0, 0, 0.50, 0.72),
+            (ScreenLayout::WeaponSelect, 1, 0, 0.25, 0.65),
+            (ScreenLayout::Pause, 0, 2, 0.50, 0.50),
+            (ScreenLayout::FuseSplitDeck, 0, 0, 0.75, 0.70),
+        ];
+        let sbs = Stereo { mode: StereoMode::SideBySide, swap: false };
+        let hsbs = Stereo { mode: StereoMode::HalfSideBySide, swap: false };
+
+        for (layout, wsub, psub, u, v) in cases {
+            // Baseline single-eye 1920x1080 click
+            let expected = touch_on_bottom(1920, 1080, TOP_WIDTH, false, layout, wsub, psub, u * 1920.0, v * 1080.0)
+                .unwrap_or_else(|| panic!("expected baseline hit for {layout:?}"));
+
+            // Full SBS 3840x1200 (2x 1920x1200): 16:9 stage sits at y = 60..1140 inside each 1920-wide half.
+            let sx = u * 1920.0;
+            let sy = 60.0 + v * 1080.0;
+            for eye_offset in [0.0_f32, 1920.0] {
+                let (ew, eh, ex, ey) = stereo_unmap_pointer(3840, 1200, sbs, eye_offset + sx, sy);
+                let hit = touch_on_bottom(ew, eh, TOP_WIDTH, false, layout, wsub, psub, ex, ey)
+                    .unwrap_or_else(|| panic!("SBS hit missing for {layout:?} offset {eye_offset}"));
+                assert_eq!(hit, expected, "SBS mismatch for {layout:?} offset {eye_offset}");
+            }
+
+            // Half-SBS 1920x1080: each eye squeezed to 960x1080 at x = 0..960 and 960..1920.
+            let hx = u * 960.0;
+            let hy = v * 1080.0;
+            for eye_offset in [0.0_f32, 960.0] {
+                let (ew, eh, ex, ey) = stereo_unmap_pointer(1920, 1080, hsbs, eye_offset + hx, hy);
+                let hit = touch_on_bottom(ew, eh, TOP_WIDTH, false, layout, wsub, psub, ex, ey)
+                    .unwrap_or_else(|| panic!("Half-SBS hit missing for {layout:?} offset {eye_offset}"));
+                assert_eq!(hit, expected, "Half-SBS mismatch for {layout:?} offset {eye_offset}");
+            }
+        }
+    }
 }

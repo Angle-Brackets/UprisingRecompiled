@@ -151,8 +151,9 @@ pub(super) struct Draw<'a> {
 }
 
 /// size of each triple-buffered device-local replay staging buffer used for
-/// arbitrary-t (> 60 FPS) frame interpolation.
-const REPLAY_BUFFER_SIZE: u64 = 32 << 20;
+/// arbitrary-t (> 60 FPS) frame interpolation (64 MiB per slot to accommodate
+/// 2x Stereo 3D draw volume without overflowing).
+const REPLAY_BUFFER_SIZE: u64 = 64 << 20;
 const REPLAY_SLOTS: usize = 3;
 
 /// where something is staged in the ring, and its bytes.
@@ -165,6 +166,10 @@ enum ReplayOp {
     InitTwin {
         surface: usize,
         cleared_to: Option<vk::ClearValue>,
+        /// index into `Surface::twin_init[slot_idx]` when restoring from a snapshot
+        /// (`cleared_to.is_none()`), supporting multiple untwin/retwin passes per frame
+        /// (e.g. Left & Right eyes reusing the same render target in Stereo 3D).
+        init_index: Option<usize>,
     },
     /// clear rows of a twinned surface.
     ClearRows {
@@ -214,6 +219,8 @@ struct ReplaySlot {
     ops: Vec<ReplayOp>,
     twinned: Vec<bool>,
     gen: Vec<u64>,
+    /// number of `Surface::twin_init[slot_idx]` snapshots claimed per surface in this recording.
+    twin_init_used: Vec<usize>,
     copied_gen: HashMap<(DrawnTexture, u32), (usize, u64)>,
     last_batch: Option<u64>,
     has_upright: bool,
@@ -221,6 +228,17 @@ struct ReplaySlot {
 }
 
 impl ReplaySlot {
+    fn twin_init_count(&self, idx: usize) -> usize {
+        self.twin_init_used.get(idx).copied().unwrap_or(0)
+    }
+
+    fn record_twin_init(&mut self, idx: usize, next_count: usize) {
+        if idx >= self.twin_init_used.len() {
+            self.twin_init_used.resize(idx + 1, 0);
+        }
+        self.twin_init_used[idx] = next_count;
+    }
+
     fn is_twinned(&self, idx: usize) -> bool {
         self.twinned.get(idx).copied().unwrap_or(false)
     }
@@ -257,6 +275,7 @@ impl ReplaySlot {
         self.ops.clear();
         self.twinned.clear();
         self.gen.clear();
+        self.twin_init_used.clear();
         self.copied_gen.clear();
         self.has_upright = false;
         self.overflowed = false;
@@ -578,9 +597,10 @@ struct Surface {
     cleared_to: Option<(u64, vk::ClearValue)>,
     /// the twin turned upright, as upright has the image.
     twin_upright: Option<Upright>,
-    /// initial surface snapshot per replay slot when a twinned surface was not
-    /// freshly cleared before its first draw in arbitrary-t replay mode.
-    twin_init: [Option<Image>; REPLAY_SLOTS],
+    /// initial surface snapshots per replay slot when a twinned surface was not
+    /// freshly cleared before its first draw in arbitrary-t replay mode (multiple
+    /// snapshots per slot allow Stereo 3D eyes reusing one render target).
+    twin_init: [Vec<Image>; REPLAY_SLOTS],
     /// `Hardware::checked_epoch` at which `overdrawn` last invalidated
     /// overlapping surfaces over `overdrawn_rows` (excluding `overdrawn_pair`).
     overdrawn_epoch: u64,
@@ -1069,6 +1089,8 @@ fn pixel_offset(tiled: bool, x: u32, y: u32, width: u32, bpp: u32) -> usize {
 struct Upright {
     image: Image,
     batch: u64,
+    /// monotonic `Hardware::replay_gen` when produced by `replay_between_ops` (0 otherwise).
+    replay_gen: u64,
     /// nothing changed the surface since.
     current: bool,
 }
@@ -2835,6 +2857,10 @@ pub struct Hardware {
     replay_build: usize,
     replay_active: Option<usize>,
     replay_batch: Option<u64>,
+    /// monotonic counter incremented at the start of each `replay_between_ops`
+    /// so mid-replay `RING_FLUSH` submits never invalidate an earlier stereo eye's
+    /// `twin_upright` image.
+    replay_gen: u64,
     replaying: bool,
     batch: u64,
     name: String,
@@ -3199,6 +3225,7 @@ impl Hardware {
                 replay_build: 0,
                 replay_active: None,
                 replay_batch: None,
+                replay_gen: 0,
                 replaying: false,
                 batch: 0,
                 name,
@@ -4428,7 +4455,7 @@ impl Hardware {
                     twin_generation: 0,
                     cleared_to: None,
                     twin_upright: None,
-                    twin_init: [const { None }; REPLAY_SLOTS],
+                    twin_init: [const { Vec::new() }; REPLAY_SLOTS],
                     overdrawn_epoch: 0,
                     overdrawn_rows: None,
                     overdrawn_pair: None,
@@ -7287,14 +7314,25 @@ impl Hardware {
         let constants = constants_for(s_scale);
         let unscaled_constants = constants_for(1);
         // and in between, from the input's twin into the output's, which
-        // holds what the output did before
+        // holds what the output did before. For top-screen linear outputs
+        // (`!output_tiled && output_height >= 400 && direct`), always keep
+        // `twin_upright` synchronized even if one Stereo 3D eye had zero
+        // moving draws so both eyes present at the same timestamp.
+        let top_screen_out = !t.output_tiled && t.output_height >= 400 && self.direct;
+        let source_replay_twinned = self.replay_slots[self.replay_build].is_twinned(source);
+        let target_replay_twinned = self.replay_slots[self.replay_build].is_twinned(target);
         let replay_twinned = self.replay_mode
             && self.twins
             && !self.replay_slots[self.replay_build].overflowed
-            && (self.replay_slots[self.replay_build].is_twinned(source)
-                || self.replay_slots[self.replay_build].is_twinned(target));
+            && (source_replay_twinned || target_replay_twinned || top_screen_out);
         let replay_twinned = replay_twinned
-            && match self.replay_ensure_twin(target) {
+            && match (|| -> Result<(), String> {
+                if !source_replay_twinned {
+                    self.replay_ensure_twin(source)?;
+                }
+                self.replay_ensure_twin(target)?;
+                Ok(())
+            })() {
                 Ok(()) => true,
                 Err(error) => {
                     log::error!("the GPU could not prepare replay transfer target, {error}");
@@ -7302,7 +7340,9 @@ impl Hardware {
                     false
                 }
             };
-        let twinned = !self.replay_mode && self.twins && (self.surfaces[source].twinned || self.surfaces[target].twinned);
+        let twinned = !self.replay_mode
+            && self.twins
+            && (self.surfaces[source].twinned || self.surfaces[target].twinned || top_screen_out);
         let twinned = twinned
             && match self.make_twin(target) {
                 Ok(()) => true,
@@ -8010,7 +8050,7 @@ impl Hardware {
             let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
             self.end_rendering();
             let image = self.image(width, height, COLOR_FORMAT, usage, vk::ImageAspectFlags::COLOR)?;
-            let upright = Some(Upright { image, batch: 0, current: false });
+            let upright = Some(Upright { image, batch: 0, replay_gen: 0, current: false });
             match twin {
                 true => self.surfaces[index].twin_upright = upright,
                 false => self.surfaces[index].upright = upright,
@@ -8020,6 +8060,7 @@ impl Hardware {
         self.end_rendering();
         self.barrier();
         let batch = self.batch;
+        let replay_gen = if twin && self.replaying { self.replay_gen } else { 0 };
         let from = self.surface_view(index, twin);
         let surface = &mut self.surfaces[index];
         let upright = match twin {
@@ -8028,6 +8069,7 @@ impl Hardware {
         };
         let Some(upright) = upright else { unreachable!("made above") };
         upright.batch = batch;
+        upright.replay_gen = replay_gen;
         upright.current = true;
         let source = [vk::DescriptorImageInfo::default().image_view(from).image_layout(vk::ImageLayout::GENERAL)];
         let target = [vk::DescriptorImageInfo::default().image_view(upright.image.view).image_layout(vk::ImageLayout::GENERAL)];
@@ -8071,7 +8113,12 @@ impl Hardware {
             true => self.surfaces[index]
                 .twin_upright
                 .as_ref()
-                .filter(|upright| upright.batch == screen.batch || self.replay_batch == Some(upright.batch)),
+                .filter(|upright| {
+                    upright.batch == screen.batch
+                        || (self.replay_batch.is_some()
+                            && ((self.replay_gen != 0 && upright.replay_gen == self.replay_gen)
+                                || self.replay_batch == Some(upright.batch)))
+                }),
             false => self.surfaces[index].upright.as_ref(),
         };
         let image = upright.ok_or("nothing upright")?.image.image;
@@ -8199,18 +8246,19 @@ impl Hardware {
             .cleared_to
             .filter(|&(generation, _)| twin_clear && generation == self.surfaces[index].generation)
             .map(|(_, value)| value);
-        if cleared_to.is_none() {
+        let init_index = if cleared_to.is_none() {
             self.begin()?;
             self.end_rendering();
-            if self.surfaces[index].twin_init[slot_idx].is_none() {
+            let init_idx = self.replay_slots[slot_idx].twin_init_count(index);
+            if init_idx >= self.surfaces[index].twin_init[slot_idx].len() {
                 let (format, usage, aspect) = surface_image(kind, self.depth_format);
                 let init_img = self.image(width, height, format, usage, aspect)?;
-                self.surfaces[index].twin_init[slot_idx] = Some(init_img);
+                self.surfaces[index].twin_init[slot_idx].push(init_img);
             }
             self.mark(Work::Twin, false);
             self.barrier();
             let s = &self.surfaces[index];
-            let Some(init_img) = &s.twin_init[slot_idx] else { unreachable!("made above") };
+            let init_img = &s.twin_init[slot_idx][init_idx];
             let aspect = match kind {
                 Kind::Color(_) => vk::ImageAspectFlags::COLOR,
                 Kind::Depth(_) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
@@ -8254,9 +8302,13 @@ impl Hardware {
                 }
             }
             self.uploads = true;
-        }
+            self.replay_slots[slot_idx].record_twin_init(index, init_idx + 1);
+            Some(init_idx)
+        } else {
+            None
+        };
         let slot = &mut self.replay_slots[slot_idx];
-        slot.ops.push(ReplayOp::InitTwin { surface: index, cleared_to });
+        slot.ops.push(ReplayOp::InitTwin { surface: index, cleared_to, init_index });
         slot.mark_twinned(index);
         Ok(())
     }
@@ -8449,6 +8501,7 @@ impl Hardware {
         let Some(slot_buf) = self.replay_slots[slot_idx].buffer.as_ref().map(|b| b.buffer) else {
             return Ok(false);
         };
+        self.replay_gen = self.replay_gen.wrapping_add(1).max(1);
         // Pre-touch all HD replacement textures referenced by this replay tape
         // with the current batch before any mid-replay `submit()` can run.
         if !self.replaced_by_view.is_empty() {
@@ -8480,7 +8533,7 @@ impl Hardware {
 
         for op in ops {
             match op {
-                ReplayOp::InitTwin { surface, cleared_to } => {
+                ReplayOp::InitTwin { surface, cleared_to, init_index } => {
                     close_pass(self, &mut into);
                     let index = *surface;
                     let (width, height, kind) = {
@@ -8513,7 +8566,7 @@ impl Hardware {
                                 self.device.cmd_clear_depth_stencil_image(self.commands, twin, vk::ImageLayout::GENERAL, &value.depth_stencil, &range);
                             }
                             (None, _) => {
-                                if let Some(init_img) = self.surfaces[index].twin_init[slot_idx].as_ref() {
+                                if let Some(init_img) = init_index.and_then(|i| self.surfaces[index].twin_init[slot_idx].get(i)) {
                                     self.device.cmd_copy_image(
                                         self.commands,
                                         init_img.image,
@@ -8730,12 +8783,17 @@ impl Hardware {
         let Some(replay_batch) = self.replay_batch else {
             return Ok(None);
         };
+        let replay_gen = self.replay_gen;
         let (row_pixels, rows) = screen.size;
         let found = self.surfaces.iter().position(|s| {
             s.addr == screen.addr && s.width == row_pixels && s.height == rows && s.kind == Kind::Color(screen.format) && !s.tiled
         });
         let Some(index) = found else { return Ok(None) };
-        let Some(upright) = self.surfaces[index].twin_upright.as_ref().filter(|u| u.batch == replay_batch) else {
+        let Some(upright) = self.surfaces[index]
+            .twin_upright
+            .as_ref()
+            .filter(|u| (replay_gen != 0 && u.replay_gen == replay_gen) || u.batch == replay_batch)
+        else {
             return Ok(None);
         };
         let view = upright.image.view;
@@ -8754,6 +8812,7 @@ impl Hardware {
     #[cfg(test)]
     pub(crate) fn replay_pixels(&mut self, screen: ScreenRef) -> Result<(Vec<u8>, u32), String> {
         let replay_batch = self.replay_batch.ok_or("no replay frame rendered")?;
+        let replay_gen = self.replay_gen;
         let (row_pixels, rows) = screen.size;
         let index = self
             .surfaces
@@ -8763,7 +8822,7 @@ impl Hardware {
         let upright = self.surfaces[index]
             .twin_upright
             .as_ref()
-            .filter(|u| u.batch == replay_batch)
+            .filter(|u| (replay_gen != 0 && u.replay_gen == replay_gen) || u.batch == replay_batch)
             .ok_or("replay screen has no upright image for replay batch")?;
         let image = upright.image.image;
         let s_scale = self.surfaces[index].twin_scale;
@@ -10666,7 +10725,7 @@ mod tests {
                 twin_generation: 0,
                 cleared_to: None,
                 twin_upright: None,
-                twin_init: [const { None }; REPLAY_SLOTS],
+                twin_init: [const { Vec::new() }; REPLAY_SLOTS],
                 overdrawn_epoch: 0,
                 overdrawn_rows: None,
                 overdrawn_pair: None,
@@ -11150,6 +11209,288 @@ mod tests {
         hw.evict_replaced_to_budget(0);
         assert!(!hw.replaced.contains_key(&pinned_hash), "unpinned view must evict cleanly");
         assert_eq!(hw.replaced_slabs.vk_allocation_count(), 0, "empty slab must be reclaimed");
+    }
+
+    /// Multi-submit replay (`RING_FLUSH` firing between Left Eye and Right Eye
+    /// `DisplayTransfer`s) increments `self.batch` mid-replay. Both Left and Right
+    /// `twin_upright` images are stamped with the same `replay_gen`, so `replay_image()`
+    /// and `replay_pixels()` must succeed for BOTH eyes!
+    #[test]
+    fn stereo_replay_multi_submit_preserves_left_eye_via_replay_gen() {
+        let Ok(device) = own_device() else { return };
+        let mut hw = Hardware::with_device(Arc::new(device), true, None).expect("hardware");
+        hw.set_replay_mode(true);
+        hw.set_twins(true);
+
+        const W: u32 = 16;
+        const H: u32 = 16;
+        const SRC_L: u32 = 0x0010_0000;
+        const SRC_R: u32 = 0x0011_0000;
+        const OUT_L: u32 = 0x0020_0000;
+        const OUT_R: u32 = 0x0021_0000;
+        let red_pixel = [220u8, 30, 40, 255];
+        let green_pixel = [30u8, 210, 50, 255];
+
+        struct Mem(Vec<u8>);
+        impl GpuMemory for Mem {
+            fn read(&mut self, addr: u32, out: &mut [u8]) {
+                let start = addr as usize;
+                for (i, b) in out.iter_mut().enumerate() {
+                    *b = self.0.get(start + i).copied().unwrap_or(0);
+                }
+            }
+            fn write(&mut self, addr: u32, data: &[u8]) {
+                let start = addr as usize;
+                if start + data.len() <= self.0.len() {
+                    self.0[start..start + data.len()].copy_from_slice(data);
+                }
+            }
+        }
+        let mut mem = Mem(vec![0u8; 0x0030_0000]);
+        let fill_tiled = |mem: &mut Mem, base: u32, rgba: [u8; 4]| {
+            let mut enc = [0u8; 4];
+            ColorFormat::Rgba8.encode(rgba, &mut enc);
+            for i in 0..(W * H) as usize {
+                let at = base as usize + i * 4;
+                mem.0[at..at + 4].copy_from_slice(&enc);
+            }
+        };
+        fill_tiled(&mut mem, SRC_L, red_pixel);
+        fill_tiled(&mut mem, SRC_R, green_pixel);
+
+        hw.begin().expect("begin");
+        let src_l = hw.surface(&mut mem, SRC_L, (W, H), Kind::Color(ColorFormat::Rgba8), true).expect("src_l");
+        let src_r = hw.surface(&mut mem, SRC_R, (W, H), Kind::Color(ColorFormat::Rgba8), true).expect("src_r");
+        // Snapshot both sources into replay slot 0 (`cleared_to == None`) and stage a dummy ring copy so `buffer.is_some()`.
+        hw.replay_ensure_twin(src_l).expect("twin src_l");
+        hw.replay_ensure_twin(src_r).expect("twin src_r");
+        let _ = hw.stage(64, 16).expect("stage");
+        hw.replay_slots[hw.replay_build].batch_dirty = true;
+
+        let mk_xfer = |input: u32, output: u32| Transfer {
+            input,
+            output,
+            input_width: W,
+            output_width: W,
+            output_height: H,
+            copy: (W, H),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: false,
+            input_format: ColorFormat::Rgba8,
+            output_format: ColorFormat::Rgba8,
+        };
+        assert!(hw.display_transfer(&mut mem, &mk_xfer(SRC_L, OUT_L)).expect("xfer L"));
+        assert!(hw.display_transfer(&mut mem, &mk_xfer(SRC_R, OUT_R)).expect("xfer R"));
+
+        let screen_l = hw.screen(OUT_L, (W, H), W, ColorFormat::Rgba8, &[]).expect("screen_l");
+        let screen_r = hw.screen(OUT_R, (W, H), W, ColorFormat::Rgba8, &[]).expect("screen_r");
+        assert!(hw.commit_replay_frame(), "commit stereo replay");
+
+        // Force a mid-replay batch boundary between Left Eye's DisplayTransfer and Right Eye's
+        // by verifying `replay_between_ops` with a mid-stream `submit()` (simulated via `used > RING_FLUSH`
+        // before a second draw or explicit submit).
+        let slot_idx = hw.replay_active.expect("active slot");
+        let ops = std::mem::take(&mut hw.replay_slots[slot_idx].ops);
+        assert!(ops.iter().filter(|op| matches!(op, ReplayOp::DisplayTransfer { .. })).count() == 2);
+        // Split ops right after Left Eye's DisplayTransfer and manually bump `self.batch` via `submit()`
+        // inside the same `replay_gen` window to verify multi-submit `replay_gen` acceptance.
+        hw.replaying = true;
+        hw.replay_gen = hw.replay_gen.wrapping_add(1).max(1);
+        let first_xfer = ops.iter().position(|op| matches!(op, ReplayOp::DisplayTransfer { .. })).unwrap();
+        let saved_gen = hw.replay_gen;
+        // Run Left Eye ops in batch B, submit (incrementing batch to B+1), then run Right Eye ops in B+1!
+        hw.replay_gen = saved_gen - 1; // `replay_between_ops` increments once -> saved_gen
+        assert!(hw.replay_between_ops(slot_idx, &ops[..=first_xfer], 0.5).expect("left ops"));
+        let left_batch = hw.replay_batch.unwrap();
+        hw.replay_gen = saved_gen - 1; // keep same `replay_gen` across the mid-replay submit!
+        assert!(hw.replay_between_ops(slot_idx, &ops[first_xfer + 1..], 0.5).expect("right ops"));
+        let right_batch = hw.replay_batch.unwrap();
+        hw.replaying = false;
+        hw.replay_slots[slot_idx].ops = ops;
+
+        assert!(right_batch > left_batch, "mid-replay submit must advance batch ({left_batch} -> {right_batch})");
+        assert!(
+            hw.replay_image(screen_l).expect("replay_image L").is_some(),
+            "Left Eye replay_image must remain valid after mid-replay batch submit"
+        );
+        assert!(
+            hw.replay_image(screen_r).expect("replay_image R").is_some(),
+            "Right Eye replay_image must be valid"
+        );
+        let (px_l, _) = hw.replay_pixels(screen_l).expect("replay_pixels L");
+        let (px_r, _) = hw.replay_pixels(screen_r).expect("replay_pixels R");
+        assert_eq!(&px_l[0..4], &red_pixel, "Left Eye pixels must match red");
+        assert_eq!(&px_r[0..4], &green_pixel, "Right Eye pixels must match green");
+    }
+
+    /// When Left and Right eyes reuse the SAME render target with `cleared_to == None`
+    /// (with an untwin between eyes), `Surface::twin_init[slot_idx]` must keep distinct
+    /// snapshots (`init_index = 0` and `init_index = 1`) so Right Eye never overwrites
+    /// Left Eye's snapshot.
+    #[test]
+    fn stereo_replay_multiple_twin_init_snapshots_per_slot_do_not_overwrite() {
+        let Ok(device) = own_device() else { return };
+        let mut hw = Hardware::with_device(Arc::new(device), true, None).expect("hardware");
+        hw.set_replay_mode(true);
+        hw.set_twins(true);
+
+        const W: u32 = 16;
+        const H: u32 = 16;
+        const SHARED: u32 = 0x0010_0000;
+        const OUT_L: u32 = 0x0020_0000;
+        const OUT_R: u32 = 0x0021_0000;
+        let left_color = [240u8, 40, 20, 255];
+        let right_color = [20u8, 80, 245, 255];
+
+        struct Mem(Vec<u8>);
+        impl GpuMemory for Mem {
+            fn read(&mut self, addr: u32, out: &mut [u8]) {
+                let start = addr as usize;
+                for (i, b) in out.iter_mut().enumerate() {
+                    *b = self.0.get(start + i).copied().unwrap_or(0);
+                }
+            }
+            fn write(&mut self, addr: u32, data: &[u8]) {
+                let start = addr as usize;
+                if start + data.len() <= self.0.len() {
+                    self.0[start..start + data.len()].copy_from_slice(data);
+                }
+            }
+        }
+        let mut mem = Mem(vec![0u8; 0x0030_0000]);
+        let write_solid = |mem: &mut Mem, base: u32, rgba: [u8; 4]| {
+            let mut enc = [0u8; 4];
+            ColorFormat::Rgba8.encode(rgba, &mut enc);
+            for i in 0..(W * H) as usize {
+                let at = base as usize + i * 4;
+                mem.0[at..at + 4].copy_from_slice(&enc);
+            }
+        };
+
+        // Pass 1 (Left Eye): upload left_color into SHARED (cleared_to == None), snapshot 0, transfer to OUT_L.
+        write_solid(&mut mem, SHARED, left_color);
+        hw.begin().expect("begin");
+        let shared = hw.surface(&mut mem, SHARED, (W, H), Kind::Color(ColorFormat::Rgba8), true).expect("shared");
+        assert!(hw.surfaces[shared].cleared_to.is_none());
+        hw.replay_ensure_twin(shared).expect("snapshot 0");
+        let _ = hw.stage(64, 16).expect("stage");
+        hw.replay_slots[hw.replay_build].batch_dirty = true;
+        let xfer_l = Transfer {
+            input: SHARED,
+            output: OUT_L,
+            input_width: W,
+            output_width: W,
+            output_height: H,
+            copy: (W, H),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: false,
+            input_format: ColorFormat::Rgba8,
+            output_format: ColorFormat::Rgba8,
+        };
+        assert!(hw.display_transfer(&mut mem, &xfer_l).expect("xfer L"));
+
+        // Untwin SHARED and change its pixels via memory upload (`cleared_to == None`) for Right Eye!
+        hw.replay_untwin(shared);
+        hw.surfaces[shared].checked = false;
+        hw.surfaces[shared].cleared_to = None;
+        write_solid(&mut mem, SHARED, right_color);
+        hw.begin().expect("begin right eye");
+        let shared2 = hw.surface(&mut mem, SHARED, (W, H), Kind::Color(ColorFormat::Rgba8), true).expect("shared reload");
+        assert_eq!(shared, shared2);
+        assert!(hw.surfaces[shared].cleared_to.is_none());
+        hw.replay_ensure_twin(shared).expect("snapshot 1");
+        assert_eq!(
+            hw.surfaces[shared].twin_init[hw.replay_build].len(),
+            2,
+            "second untwin/retwin in same slot must allocate a second twin_init snapshot"
+        );
+        let xfer_r = Transfer { output: OUT_R, ..xfer_l };
+        assert!(hw.display_transfer(&mut mem, &xfer_r).expect("xfer R"));
+
+        let screen_l = hw.screen(OUT_L, (W, H), W, ColorFormat::Rgba8, &[]).expect("screen_l");
+        let screen_r = hw.screen(OUT_R, (W, H), W, ColorFormat::Rgba8, &[]).expect("screen_r");
+        assert!(hw.commit_replay_frame(), "commit");
+        assert!(hw.replay_between(0.5).expect("replay"));
+        let (px_l, _) = hw.replay_pixels(screen_l).expect("px_l");
+        let (px_r, _) = hw.replay_pixels(screen_r).expect("px_r");
+        assert_eq!(&px_l[0..4], &left_color, "Left Eye snapshot 0 must NOT be overwritten by Right Eye");
+        assert_eq!(&px_r[0..4], &right_color, "Right Eye snapshot 1 must hold right_color");
+    }
+
+    /// Top-screen linear transfers (`240x400`) must still produce `twin_upright`
+    /// even when the source surface was not twinned (e.g. a static/HUD-only eye pass
+    /// in Stereo 3D) so both eyes stay synchronized in `twin_upright`.
+    #[test]
+    fn stereo_top_screen_transfer_syncs_static_eye_twin_upright() {
+        let Ok(device) = own_device() else { return };
+        let mut hw = Hardware::with_device(Arc::new(device), true, None).expect("hardware");
+        hw.set_replay_mode(true);
+        hw.set_twins(true);
+
+        const W: u32 = 240;
+        const H: u32 = 400;
+        const SRC_STATIC: u32 = 0x0010_0000;
+        const OUT_RIGHT: u32 = 0x0020_0000;
+        let cyan = [20u8, 220, 230, 255];
+
+        struct Mem(Vec<u8>);
+        impl GpuMemory for Mem {
+            fn read(&mut self, addr: u32, out: &mut [u8]) {
+                let start = addr as usize;
+                for (i, b) in out.iter_mut().enumerate() {
+                    *b = self.0.get(start + i).copied().unwrap_or(0);
+                }
+            }
+            fn write(&mut self, addr: u32, data: &[u8]) {
+                let start = addr as usize;
+                if start + data.len() <= self.0.len() {
+                    self.0[start..start + data.len()].copy_from_slice(data);
+                }
+            }
+        }
+        let mut mem = Mem(vec![0u8; 0x0030_0000]);
+        let mut enc = [0u8; 4];
+        ColorFormat::Rgba8.encode(cyan, &mut enc);
+        for i in 0..(W * H) as usize {
+            let at = SRC_STATIC as usize + i * 4;
+            mem.0[at..at + 4].copy_from_slice(&enc);
+        }
+
+        hw.begin().expect("begin");
+        let src = hw.surface(&mut mem, SRC_STATIC, (W, H), Kind::Color(ColorFormat::Rgba8), true).expect("src");
+        // Notice: `src` is NOT twinned (simulating zero moving draws on this eye)!
+        assert!(!hw.replay_slots[hw.replay_build].is_twinned(src));
+        let _ = hw.stage(64, 16).expect("stage");
+        hw.replay_slots[hw.replay_build].batch_dirty = true;
+
+        let xfer = Transfer {
+            input: SRC_STATIC,
+            output: OUT_RIGHT,
+            input_width: W,
+            output_width: W,
+            output_height: H,
+            copy: (W, H),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: false,
+            input_format: ColorFormat::Rgba8,
+            output_format: ColorFormat::Rgba8,
+        };
+        assert!(hw.display_transfer(&mut mem, &xfer).expect("static top-screen transfer"));
+        let screen = hw.screen(OUT_RIGHT, (W, H), W, ColorFormat::Rgba8, &[]).expect("screen");
+        assert!(hw.commit_replay_frame(), "commit");
+        assert!(hw.replay_between(0.5).expect("replay"));
+        assert!(
+            hw.replay_image(screen).expect("replay_image").is_some(),
+            "static top-screen eye must still expose twin_upright during replay"
+        );
+        let (px, _) = hw.replay_pixels(screen).expect("replay_pixels");
+        assert_eq!(&px[0..4], &cyan);
     }
 }
 

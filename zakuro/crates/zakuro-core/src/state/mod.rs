@@ -226,6 +226,9 @@ impl System {
             }
         }
         self.gpu.load_state(&saved.gpu)?;
+        // Preserve the user's current 3D slider setting across savestate loads
+        // (since `shared_page` lives inside `axi_wram` restored from the state).
+        crate::memory::config::set_slider_3d(self.memory.phys.shared_page_mut(), self.config.slider_3d);
         // whichever thread should run now is picked again
         self.kernel.reschedule_pending = true;
         let console = saved.console;

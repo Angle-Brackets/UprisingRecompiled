@@ -309,6 +309,9 @@ pub(crate) struct Interpolation {
     moved: u32,
     jumped: u32,
     jumping: u32,
+    /// active stereo eye pass (`0` = left / mono, `1` = right), included in `key()`
+    /// so Left Eye and Right Eye draws never cross-match in Stereo 3D.
+    eye: u8,
 }
 
 /// how the draws of a frame went, see Interpolation::frame_done. of those
@@ -334,6 +337,12 @@ impl Matches {
 }
 
 impl Interpolation {
+    /// sets the active stereo eye pass (`0` = left / mono, `1` = right) mixed
+    /// into draw keys so Stereo 3D left and right eye draws never cross-match.
+    pub(crate) fn set_eye(&mut self, eye: u8) {
+        self.eye = eye;
+    }
+
     /// the uniforms halfway between the draw's and those of the frame
     /// before's draw that matches it, for drawing it again in between, none
     /// when they are the same or it has no match or it jumped, or nothing
@@ -383,7 +392,7 @@ impl Interpolation {
         self.draws += 1;
         let v_fp = self.cached_reachable_fp(vertex);
         let g_fp = geometry.map(|g| self.cached_reachable_fp(g));
-        let key = key(registers, v_fp, vertex.entry_point, g_fp, geometry.map(|g| g.entry_point), indexed);
+        let key = key(registers, v_fp, vertex.entry_point, g_fp, geometry.map(|g| g.entry_point), indexed, self.eye);
         let now_drawn = self.now.entry(key).or_default();
         now_drawn.uniforms.push(*vertex.float_uniforms);
         now_drawn.moves.push([[0.0; 4]; FLOAT_UNIFORMS]);
@@ -714,6 +723,7 @@ impl Interpolation {
         });
         self.now = older;
         (self.draws, self.matched, self.moved, self.jumped, self.jumping) = (0, 0, 0, 0, 0);
+        self.eye = 0;
         matches
     }
 }
@@ -733,6 +743,7 @@ fn key(
     geometry_fp: Option<u64>,
     geometry_entry: Option<u32>,
     indexed: bool,
+    eye: u8,
 ) -> u64 {
     let mix = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517C_C1B7_2722_0A95);
     // from an odd start, so that words of zero still count
@@ -794,6 +805,7 @@ fn key(
     for register in others {
         hash = mix(hash, registers[register] as u64);
     }
+    hash = mix(hash, eye as u64);
     hash
 }
 
@@ -1885,5 +1897,71 @@ mod tests {
             vec![false, false, false, true],
             "teleport frames must be rejected while first smooth frame recovers immediately"
         );
+    }
+
+    /// In Stereo 3D, Left Eye (`eye = 0`) and Right Eye (`eye = 1`) draws with
+    /// identical shader, attributes, texture, and a small horizontal stereo shift
+    /// must NEVER cross-match each other even when camera motion crosses the
+    /// previous frame's other-eye position (which would otherwise cause violent
+    /// stereo-jump flicker and `Matches::smooth()` 30<->60/120 Hz oscillation).
+    #[test]
+    fn stereo_eye_tag_prevents_left_right_cross_matching() {
+        let mut interp = Interpolation::default();
+        let regs = registers(36);
+        let stereo_shift = 0.30_f32;
+        let motion_step = 0.28_f32; // nearly equal to stereo_shift -> without eye tag, Left(t+1) is closer to Right(t) than Left(t)!
+
+        // Frame 0: Left Eye at x = 0.0, Right Eye at x = +0.30.
+        // Also simulate an extra culled mesh that only appears in Left Eye on frame 0
+        // and disappears on frame 1 so `place` indices shift!
+        interp.set_eye(0);
+        assert!(interp.draw(&regs, &unit(0.0), None, true, true).is_none());
+        assert!(interp.draw(&regs, &unit(5.0), None, true, true).is_none());
+        interp.set_eye(1);
+        assert!(interp.draw(&regs, &unit(stereo_shift), None, true, true).is_none());
+        interp.frame_done();
+
+        // Frame 1: Camera pans by +0.28 -> Left Eye is at +0.28 (distance 0.02 from Frame 0 Right Eye,
+        // distance 0.28 from Frame 0 Left Eye!), Right Eye is at +0.58.
+        // Left Eye MUST match Frame 0 Left Eye (0.0 -> 0.28, midpoint 0.14), NOT Frame 0 Right Eye (0.30)!
+        // Right Eye MUST match Frame 0 Right Eye (0.30 -> 0.58, midpoint 0.44)!
+        interp.set_eye(0);
+        let left_mid = interp.draw(&regs, &unit(motion_step), None, true, true).expect("left eye matches left eye");
+        assert!(
+            (left_mid[0][3] - 0.14).abs() < 1e-5,
+            "left eye cross-matched right eye! got {}, expected 0.14",
+            left_mid[0][3]
+        );
+        interp.give_back(left_mid);
+
+        interp.set_eye(1);
+        let right_mid = interp
+            .draw(&regs, &unit(stereo_shift + motion_step), None, true, true)
+            .expect("right eye matches right eye");
+        assert!(
+            (right_mid[0][3] - 0.44).abs() < 1e-5,
+            "right eye cross-matched left eye! got {}, expected 0.44",
+            right_mid[0][3]
+        );
+        interp.give_back(right_mid);
+
+        let m = interp.frame_done();
+        assert!(m.smooth(), "stereo frame must be smooth: {m:?}");
+        assert_eq!(m, Matches { draws: 2, matched: 2, moved: 2, jumped: 0, jumping: 0 });
+
+        // Double-buffering color target addresses must keep matching the exact same eye across frames.
+        let mut regs_b = regs.clone();
+        regs_b[REG_COLOR_BUFFER_ADDRESS] = 0x1808_0000 >> 3;
+        interp.set_eye(0);
+        let left_mid2 = interp.draw(&regs_b, &unit(motion_step * 2.0), None, true, true).expect("left matches across double-buffer");
+        assert!((left_mid2[0][3] - (motion_step * 1.5)).abs() < 1e-5);
+        interp.give_back(left_mid2);
+        interp.set_eye(1);
+        let right_mid2 = interp
+            .draw(&regs_b, &unit(stereo_shift + motion_step * 2.0), None, true, true)
+            .expect("right matches across double-buffer");
+        assert!((right_mid2[0][3] - (stereo_shift + motion_step * 1.5)).abs() < 1e-5);
+        interp.give_back(right_mid2);
+        assert!(interp.frame_done().smooth());
     }
 }

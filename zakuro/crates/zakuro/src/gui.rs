@@ -6,12 +6,13 @@ use egui::{TextureId, ViewportId};
 use winit::event::WindowEvent;
 use winit::window::Window;
 
-use zakuro_gpu::{Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
+use zakuro_gpu::{Overlay, OverlayMesh, OverlayTexture, OverlayVertex, Stereo, StereoMode};
 
 pub struct Gui {
     pub ctx: egui::Context,
     state: egui_winit::State,
     pad_focus: crate::pad_nav::PadFocusState,
+    stereo: Stereo,
 }
 
 impl Gui {
@@ -27,7 +28,19 @@ impl Gui {
             None,
             Some(8192),
         );
-        Gui { ctx, state, pad_focus: crate::pad_nav::PadFocusState::default() }
+        Gui {
+            ctx,
+            state,
+            pad_focus: crate::pad_nav::PadFocusState::default(),
+            stereo: Stereo::default(),
+        }
+    }
+
+    /// Configures the active stereoscopic 3D presentation mode so egui overlays
+    /// duplicate cleanly across both eyes in `SideBySide` / `HalfSideBySide` and
+    /// remap pointer coordinates from either eye half.
+    pub fn set_stereo(&mut self, stereo: Stereo) {
+        self.stereo = stereo;
     }
 
     /// Current effective pixels-per-point (native DPI scale × adaptive UI zoom).
@@ -43,7 +56,32 @@ impl Gui {
         ) {
             self.pad_focus.set_focus_visible(false);
         }
-        self.state.on_window_event(window, event).consumed
+        match event {
+            WindowEvent::CursorMoved { device_id, position }
+                if matches!(self.stereo.mode, StereoMode::SideBySide | StereoMode::HalfSideBySide) =>
+            {
+                let width = window.inner_size().width;
+                let remapped = WindowEvent::CursorMoved {
+                    device_id: *device_id,
+                    position: winit::dpi::PhysicalPosition::new(
+                        remap_pointer_x_for_stereo(position.x, width, self.stereo.mode),
+                        position.y,
+                    ),
+                };
+                self.state.on_window_event(window, &remapped).consumed
+            }
+            WindowEvent::Touch(touch)
+                if matches!(self.stereo.mode, StereoMode::SideBySide | StereoMode::HalfSideBySide) =>
+            {
+                let width = window.inner_size().width;
+                let mut remapped_touch = *touch;
+                remapped_touch.location.x =
+                    remap_pointer_x_for_stereo(touch.location.x, width, self.stereo.mode);
+                let remapped = WindowEvent::Touch(remapped_touch);
+                self.state.on_window_event(window, &remapped).consumed
+            }
+            _ => self.state.on_window_event(window, event).consumed,
+        }
     }
 
     /// whether any egui popup (such as a ComboBox dropdown) is currently open.
@@ -93,11 +131,21 @@ impl Gui {
 
     /// runs the interface for a frame and returns what to draw.
     pub fn frame(&mut self, window: &Window, mut ui: impl FnMut(&mut egui::Ui)) -> Overlay {
-        let zoom = adaptive_ui_zoom(window);
+        let size = window.inner_size();
+        let zoom = adaptive_ui_zoom_with_stereo(window, self.stereo.mode);
         if (self.ctx.zoom_factor() - zoom).abs() > 0.005 {
             self.ctx.set_zoom_factor(zoom);
         }
         let mut input = self.state.take_egui_input(window);
+        if self.stereo.mode == StereoMode::SideBySide && size.width > 1 {
+            let half_ratio = (size.width / 2) as f32 / size.width as f32;
+            if let Some(rect) = input.screen_rect {
+                input.screen_rect = Some(egui::Rect::from_min_size(
+                    rect.min,
+                    egui::vec2(rect.width() * half_ratio, rect.height()),
+                ));
+            }
+        }
         self.pad_focus.inject_into_raw_input(&self.ctx, &mut input);
         let pad_focus = &mut self.pad_focus;
         let mut output = self.ctx.run_ui(input, |frame_ui| {
@@ -106,7 +154,10 @@ impl Gui {
         });
         self.state.handle_platform_output(window, output.platform_output);
         let pixels_per_point = output.pixels_per_point;
-        let size = window.inner_size();
+        let base_width = match self.stereo.mode {
+            StereoMode::SideBySide => (size.width / 2).max(1),
+            _ => size.width,
+        };
 
         let textures = std::mem::take(&mut output.textures_delta.set)
             .into_iter()
@@ -134,9 +185,9 @@ impl Gui {
                 Some(OverlayMesh {
                     texture: texture(mesh.texture_id),
                     clip: [
-                        pixel(rect.min.x, size.width),
+                        pixel(rect.min.x, base_width),
                         pixel(rect.min.y, size.height),
-                        pixel(rect.max.x, size.width),
+                        pixel(rect.max.x, base_width),
                         pixel(rect.max.y, size.height),
                     ],
                     vertices: mesh
@@ -152,19 +203,157 @@ impl Gui {
                 })
             })
             .collect();
+        let meshes = expand_overlay_meshes_for_stereo(meshes, size.width, size.height, self.stereo.mode);
         let free = std::mem::take(&mut output.textures_delta.free).into_iter().map(texture).collect();
         Overlay { textures, meshes, free }
+    }
+}
+
+/// Remaps a physical window X coordinate into egui's single-eye physical X space
+/// for `SideBySide` and `HalfSideBySide`, leaving all other stereo modes unchanged.
+pub(crate) fn remap_pointer_x_for_stereo(x: f64, window_width: u32, mode: StereoMode) -> f64 {
+    if window_width == 0 {
+        return x;
+    }
+    match mode {
+        StereoMode::SideBySide => {
+            let half = (window_width / 2) as f64;
+            if x >= half { x - half } else { x }
+        }
+        StereoMode::HalfSideBySide => {
+            let half = window_width as f64 / 2.0;
+            let local = if x >= half { x - half } else { x };
+            local * 2.0
+        }
+        StereoMode::Off | StereoMode::Anaglyph | StereoMode::Interlaced => x,
+    }
+}
+
+/// Duplicates and transforms tessellated egui `OverlayMesh`es into both eye
+/// halves for `SideBySide` and `HalfSideBySide`, clamping each eye's scissor
+/// clip rect strictly within its half so nothing bleeds across the center seam.
+/// Returns `meshes` untouched for `Off`, `Anaglyph`, and `Interlaced`.
+pub(crate) fn expand_overlay_meshes_for_stereo(
+    meshes: Vec<OverlayMesh>,
+    window_width: u32,
+    window_height: u32,
+    mode: StereoMode,
+) -> Vec<OverlayMesh> {
+    match mode {
+        StereoMode::Off | StereoMode::Anaglyph | StereoMode::Interlaced => meshes,
+        StereoMode::SideBySide => {
+            let half_px = window_width / 2;
+            let half_f = half_px as f32;
+            let mut out = Vec::with_capacity(meshes.len() * 2);
+            for mesh in meshes {
+                let [c0, c1, c2, c3] = mesh.clip;
+                let y0 = c1.min(window_height);
+                let y1 = c3.min(window_height);
+                let lx0 = c0.min(half_px);
+                let lx1 = c2.min(half_px);
+                if lx0 < lx1 && y0 < y1 {
+                    let right_vertices = mesh
+                        .vertices
+                        .iter()
+                        .map(|v| OverlayVertex {
+                            position: [v.position[0] + half_f, v.position[1]],
+                            uv: v.uv,
+                            color: v.color,
+                        })
+                        .collect();
+                    let right_indices = mesh.indices.clone();
+                    let texture_id = mesh.texture;
+                    out.push(OverlayMesh {
+                        texture: texture_id,
+                        clip: [lx0, y0, lx1, y1],
+                        vertices: mesh.vertices,
+                        indices: mesh.indices,
+                    });
+                    let rx0 = (lx0 + half_px).min(window_width);
+                    let rx1 = (lx1 + half_px).min(window_width);
+                    if rx0 < rx1 {
+                        out.push(OverlayMesh {
+                            texture: texture_id,
+                            clip: [rx0, y0, rx1, y1],
+                            vertices: right_vertices,
+                            indices: right_indices,
+                        });
+                    }
+                }
+            }
+            out
+        }
+        StereoMode::HalfSideBySide => {
+            let half_px = window_width / 2;
+            let half_f = window_width as f32 / 2.0;
+            let mut out = Vec::with_capacity(meshes.len() * 2);
+            for mesh in meshes {
+                let [c0, c1, c2, c3] = mesh.clip;
+                let y0 = c1.min(window_height);
+                let y1 = c3.min(window_height);
+                let lx0 = (c0 / 2).min(half_px);
+                let lx1 = c2.div_ceil(2).min(half_px);
+                if lx0 < lx1 && y0 < y1 {
+                    let left_vertices = mesh
+                        .vertices
+                        .iter()
+                        .map(|v| OverlayVertex {
+                            position: [v.position[0] * 0.5, v.position[1]],
+                            uv: v.uv,
+                            color: v.color,
+                        })
+                        .collect();
+                    let right_vertices = mesh
+                        .vertices
+                        .iter()
+                        .map(|v| OverlayVertex {
+                            position: [v.position[0] * 0.5 + half_f, v.position[1]],
+                            uv: v.uv,
+                            color: v.color,
+                        })
+                        .collect();
+                    let right_indices = mesh.indices.clone();
+                    let texture_id = mesh.texture;
+                    out.push(OverlayMesh {
+                        texture: texture_id,
+                        clip: [lx0, y0, lx1, y1],
+                        vertices: left_vertices,
+                        indices: mesh.indices,
+                    });
+                    let rx0 = (lx0 + half_px).min(window_width);
+                    let rx1 = (lx1 + half_px).min(window_width);
+                    if rx0 < rx1 {
+                        out.push(OverlayMesh {
+                            texture: texture_id,
+                            clip: [rx0, y0, rx1, y1],
+                            vertices: right_vertices,
+                            indices: right_indices,
+                        });
+                    }
+                }
+            }
+            out
+        }
     }
 }
 
 /// Computes a gentle UI zoom factor on short mobile screens so menus, tabs,
 /// and the Pause sheet stay readable without clipping off the top/bottom.
 pub fn adaptive_ui_zoom(window: &Window) -> f32 {
+    adaptive_ui_zoom_with_stereo(window, StereoMode::Off)
+}
+
+fn adaptive_ui_zoom_with_stereo(window: &Window, stereo_mode: StereoMode) -> f32 {
     #[cfg(target_os = "android")]
     {
         let sf = window.scale_factor().max(1.0) as f32;
         let size = window.inner_size();
-        let logical_w = size.width as f32 / sf;
+        let eye_width = if stereo_mode == StereoMode::SideBySide {
+            (size.width / 2).max(1)
+        } else {
+            size.width
+        };
+        let logical_w = eye_width as f32 / sf;
         let logical_h = size.height as f32 / sf;
         if logical_w <= 0.0 || logical_h <= 0.0 {
             return 1.0;
@@ -175,7 +364,7 @@ pub fn adaptive_ui_zoom(window: &Window) -> f32 {
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = window;
+        let _ = (window, stereo_mode);
         1.0
     }
 }
@@ -307,5 +496,292 @@ mod tests {
         let latin = egui::FontDefinitions::default().font_data["Ubuntu-Light"].font.to_vec();
         assert_eq!(first_drawing('あ', [latin.clone()]), None);
         assert_eq!(first_drawing('A', [latin.clone()]), Some(latin));
+    }
+
+    #[test]
+    fn sbs_and_half_sbs_duplicate_overlay_meshes_and_remap_pointer_x() {
+        let sample_mesh = |clip: [u32; 4], xs: [f32; 2], ys: [f32; 2]| OverlayMesh {
+            texture: 42,
+            clip,
+            vertices: vec![
+                OverlayVertex { position: [xs[0], ys[0]], uv: [0.0, 0.0], color: [255; 4] },
+                OverlayVertex { position: [xs[1], ys[0]], uv: [1.0, 0.0], color: [255; 4] },
+                OverlayVertex { position: [xs[1], ys[1]], uv: [1.0, 1.0], color: [255; 4] },
+            ],
+            indices: vec![0, 1, 2],
+        };
+
+        // Full SBS 3840x1200 (2x 1920x1200 AR glasses):
+        // Centered menu in one eye [660..1260] + top-right toast [1560..1920]
+        let sbs_out = expand_overlay_meshes_for_stereo(
+            vec![
+                sample_mesh([660, 200, 1260, 1000], [660.0, 1260.0], [200.0, 1000.0]),
+                sample_mesh([1560, 20, 1925, 110], [1560.0, 1925.0], [20.0, 110.0]),
+            ],
+            3840,
+            1200,
+            StereoMode::SideBySide,
+        );
+        assert_eq!(sbs_out.len(), 4);
+        // Menu left & right halves
+        assert_eq!(sbs_out[0].clip, [660, 200, 1260, 1000]);
+        assert_eq!(sbs_out[0].vertices[0].position, [660.0, 200.0]);
+        assert_eq!(sbs_out[1].clip, [2580, 200, 3180, 1000]);
+        assert_eq!(sbs_out[1].vertices[0].position, [2580.0, 200.0]);
+        // Toast clamped strictly to left half [..1920] and right half [..3840]
+        assert_eq!(sbs_out[2].clip, [1560, 20, 1920, 110]);
+        assert_eq!(sbs_out[3].clip, [3480, 20, 3840, 110]);
+
+        // Pointer remapping for Full SBS 3840x1200
+        assert!((remap_pointer_x_for_stereo(960.0, 3840, StereoMode::SideBySide) - 960.0).abs() < 1e-6);
+        assert!((remap_pointer_x_for_stereo(2880.0, 3840, StereoMode::SideBySide) - 960.0).abs() < 1e-6);
+
+        // Half-SBS 1920x1080:
+        let hsbs_out = expand_overlay_meshes_for_stereo(
+            vec![sample_mesh([400, 100, 1520, 900], [400.0, 1520.0], [100.0, 900.0])],
+            1920,
+            1080,
+            StereoMode::HalfSideBySide,
+        );
+        assert_eq!(hsbs_out.len(), 2);
+        assert_eq!(hsbs_out[0].clip, [200, 100, 760, 900]);
+        assert_eq!(hsbs_out[0].vertices[0].position, [200.0, 100.0]);
+        assert_eq!(hsbs_out[0].vertices[1].position, [760.0, 100.0]);
+        assert_eq!(hsbs_out[1].clip, [1160, 100, 1720, 900]);
+        assert_eq!(hsbs_out[1].vertices[0].position, [1160.0, 100.0]);
+        assert_eq!(hsbs_out[1].vertices[1].position, [1720.0, 100.0]);
+
+        // Pointer remapping for Half-SBS 1920x1080
+        assert!((remap_pointer_x_for_stereo(480.0, 1920, StereoMode::HalfSideBySide) - 960.0).abs() < 1e-6);
+        assert!((remap_pointer_x_for_stereo(1440.0, 1920, StereoMode::HalfSideBySide) - 960.0).abs() < 1e-6);
+
+        // Off / Anaglyph / Interlaced pass through unchanged
+        for mode in [StereoMode::Off, StereoMode::Anaglyph, StereoMode::Interlaced] {
+            let untouched = expand_overlay_meshes_for_stereo(
+                vec![sample_mesh([100, 50, 500, 400], [100.0, 500.0], [50.0, 400.0])],
+                1920,
+                1080,
+                mode,
+            );
+            assert_eq!(untouched.len(), 1);
+            assert_eq!(untouched[0].clip, [100, 50, 500, 400]);
+            assert!((remap_pointer_x_for_stereo(1234.0, 1920, mode) - 1234.0).abs() < 1e-6);
+        }
+    }
+
+    /// Renders a real KIU Parchment Settings menu (with the 0..=300% 3D Depth slider
+    /// set to 200% + Side by Side) and an Achievement Toast through `expand_overlay_meshes_for_stereo`
+    /// onto a 3840x1200 Full SBS PNG (written to `ZAKURO_SBS_VERIFY_PNG`) and verifies
+    /// Left [0..1920] and Right [1920..3840] halves are pixel-identical.
+    #[test]
+    #[ignore]
+    fn render_sbs_menu_verification_png() {
+        let out_path = std::env::var("ZAKURO_SBS_VERIFY_PNG")
+            .expect("set ZAKURO_SBS_VERIFY_PNG to output PNG path");
+        let (w, h) = (3840u32, 1200u32);
+        let half = w / 2;
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts(Vec::new()));
+        let mut menus = crate::menus::Menus::default();
+        menus.kiu_mode = true;
+        menus.options_open = true;
+        menus.settings_tab = crate::menus::SettingsTab::Graphics;
+        menus.toast = Some(("3D Depth set to 200% — Full SBS Active".to_owned(), std::time::Instant::now()));
+        let mut settings = crate::settings::Settings::default();
+        settings.stereo = crate::settings::Stereo3d::SideBySide;
+        settings.depth_3d = 200;
+        let mut hud_preview = crate::hud_preview::HudPreviewCache::default();
+
+        // Run 2 frames so egui finishes initial font atlas + layout settlement cleanly.
+        let mut textures_map: std::collections::HashMap<u64, (u32, u32, Vec<u8>)> = std::collections::HashMap::new();
+        let mut final_meshes = Vec::new();
+        for step in 0..2 {
+            let mut input = egui::RawInput::default();
+            input.time = Some(step as f64 * 0.05);
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(half as f32, h as f32),
+            ));
+            let mut output = ctx.run_ui(input, |ui| {
+                let _ = menus.options(ui.ctx(), &mut settings, None, &mut hud_preview);
+                menus.draw_toast(ui.ctx());
+            });
+            for (id, deltas) in std::mem::take(&mut output.textures_delta.set) {
+                let tid = texture(id);
+                for delta in deltas {
+                    let egui::ImageData::Color(img) = &delta.image;
+                    let tw = img.width() as u32;
+                    let th = img.height() as u32;
+                    let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                    match delta.pos {
+                        None => {
+                            textures_map.insert(tid, (tw, th, rgba));
+                        }
+                        Some([ox, oy]) => {
+                            if let Some((ew, _, buf)) = textures_map.get_mut(&tid) {
+                                for row in 0..th {
+                                    let dst_off = (((oy as u32 + row) * *ew + ox as u32) * 4) as usize;
+                                    let src_off = (row * tw * 4) as usize;
+                                    let len = (tw * 4) as usize;
+                                    buf[dst_off..dst_off + len].copy_from_slice(&rgba[src_off..src_off + len]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            output.textures_delta.clear();
+            if step == 1 {
+                let ppp = output.pixels_per_point;
+                let base_meshes: Vec<OverlayMesh> = ctx
+                    .tessellate(output.shapes, ppp)
+                    .into_iter()
+                    .filter_map(|clipped| {
+                        let Primitive::Mesh(mesh) = clipped.primitive else { return None };
+                        let rect = clipped.clip_rect;
+                        let pixel = |v: f32, most: u32| ((v * ppp).round().max(0.0) as u32).min(most);
+                        Some(OverlayMesh {
+                            texture: texture(mesh.texture_id),
+                            clip: [
+                                pixel(rect.min.x, half),
+                                pixel(rect.min.y, h),
+                                pixel(rect.max.x, half),
+                                pixel(rect.max.y, h),
+                            ],
+                            vertices: mesh
+                                .vertices
+                                .iter()
+                                .map(|v| OverlayVertex {
+                                    position: [v.pos.x * ppp, v.pos.y * ppp],
+                                    uv: [v.uv.x, v.uv.y],
+                                    color: v.color.to_array(),
+                                })
+                                .collect(),
+                            indices: mesh.indices,
+                        })
+                    })
+                    .collect();
+                final_meshes = expand_overlay_meshes_for_stereo(base_meshes, w, h, StereoMode::SideBySide);
+            }
+        }
+        assert!(!final_meshes.is_empty(), "expected non-empty SBS overlay meshes");
+
+        // Software-rasterize the exact OverlayMesh list into a 3840x1200 RGBA canvas.
+        let mut fb = vec![0u8; (w * h * 4) as usize];
+        for px in fb.chunks_exact_mut(4) {
+            px.copy_from_slice(&[22, 26, 36, 255]);
+        }
+        let sample = |tex: &(u32, u32, Vec<u8>), u: f32, v: f32| -> [f32; 4] {
+            let (tw, th, data) = tex;
+            let fx = (u.clamp(0.0, 1.0) * (*tw as f32 - 1.0)).max(0.0);
+            let fy = (v.clamp(0.0, 1.0) * (*th as f32 - 1.0)).max(0.0);
+            let x0 = (fx.floor() as u32).min(tw - 1);
+            let y0 = (fy.floor() as u32).min(th - 1);
+            let x1 = (x0 + 1).min(tw - 1);
+            let y1 = (y0 + 1).min(th - 1);
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let get = |x: u32, y: u32| {
+                let i = ((y * *tw + x) * 4) as usize;
+                [data[i] as f32 / 255.0, data[i + 1] as f32 / 255.0, data[i + 2] as f32 / 255.0, data[i + 3] as f32 / 255.0]
+            };
+            let c00 = get(x0, y0);
+            let c10 = get(x1, y0);
+            let c01 = get(x0, y1);
+            let c11 = get(x1, y1);
+            std::array::from_fn(|k| {
+                let a = c00[k] * (1.0 - tx) + c10[k] * tx;
+                let b = c01[k] * (1.0 - tx) + c11[k] * tx;
+                a * (1.0 - ty) + b * ty
+            })
+        };
+        for mesh in &final_meshes {
+            let Some(tex) = textures_map.get(&mesh.texture) else { continue };
+            let [cx0, cy0, cx1, cy1] = mesh.clip;
+            let (cx1, cy1) = (cx1.min(w), cy1.min(h));
+            if cx0 >= cx1 || cy0 >= cy1 {
+                continue;
+            }
+            for tri in mesh.indices.chunks_exact(3) {
+                let v0 = mesh.vertices[tri[0] as usize];
+                let v1 = mesh.vertices[tri[1] as usize];
+                let v2 = mesh.vertices[tri[2] as usize];
+                let min_x = (v0.position[0].min(v1.position[0]).min(v2.position[0]).floor().max(cx0 as f32)) as u32;
+                let max_x = (v0.position[0].max(v1.position[0]).max(v2.position[0]).ceil().min(cx1 as f32)) as u32;
+                let min_y = (v0.position[1].min(v1.position[1]).min(v2.position[1]).floor().max(cy0 as f32)) as u32;
+                let max_y = (v0.position[1].max(v1.position[1]).max(v2.position[1]).ceil().min(cy1 as f32)) as u32;
+                let edge = |a: [f32; 2], b: [f32; 2], p: [f32; 2]| (p[0] - a[0]) * (b[1] - a[1]) - (p[1] - a[1]) * (b[0] - a[0]);
+                let area = edge(v0.position, v1.position, v2.position);
+                if area.abs() < 1e-5 {
+                    continue;
+                }
+                let is_top_left = |a: [f32; 2], b: [f32; 2]| {
+                    (b[1] == a[1] && b[0] < a[0]) || b[1] > a[1]
+                };
+                let (e0_tl, e1_tl, e2_tl) = if area > 0.0 {
+                    (is_top_left(v1.position, v2.position), is_top_left(v2.position, v0.position), is_top_left(v0.position, v1.position))
+                } else {
+                    (is_top_left(v2.position, v1.position), is_top_left(v0.position, v2.position), is_top_left(v1.position, v0.position))
+                };
+                let inv_area = 1.0 / area;
+                for y in min_y..max_y {
+                    for x in min_x..max_x {
+                        let p = [x as f32 + 0.5, y as f32 + 0.5];
+                        let w0 = edge(v1.position, v2.position, p) * inv_area;
+                        let w1 = edge(v2.position, v0.position, p) * inv_area;
+                        let w2 = edge(v0.position, v1.position, p) * inv_area;
+                        let inside = (w0 > 0.0 || (w0 == 0.0 && e0_tl))
+                            && (w1 > 0.0 || (w1 == 0.0 && e1_tl))
+                            && (w2 > 0.0 || (w2 == 0.0 && e2_tl));
+                        if inside {
+                            let u = w0 * v0.uv[0] + w1 * v1.uv[0] + w2 * v2.uv[0];
+                            let v = w0 * v0.uv[1] + w1 * v1.uv[1] + w2 * v2.uv[1];
+                            let tc = sample(tex, u, v);
+                            let vc: [f32; 4] = std::array::from_fn(|k| {
+                                (w0 * v0.color[k] as f32 + w1 * v1.color[k] as f32 + w2 * v2.color[k] as f32) / 255.0
+                            });
+                            let src = [vc[0] * tc[0], vc[1] * tc[1], vc[2] * tc[2], vc[3] * tc[3]];
+                            let dst_i = ((y * w + x) * 4) as usize;
+                            let inv_a = 1.0 - src[3];
+                            for k in 0..3 {
+                                let dst = fb[dst_i + k] as f32 / 255.0;
+                                fb[dst_i + k] = ((src[k] + dst * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            }
+                            fb[dst_i + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify Left half [0..1920] and Right half [1920..3840] match across every pixel!
+        let mut non_bg = 0usize;
+        for y in 0..h {
+            for x in 0..half {
+                let li = ((y * w + x) * 4) as usize;
+                let ri = ((y * w + x + half) * 4) as usize;
+                for c in 0..4 {
+                    let diff = fb[li + c].abs_diff(fb[ri + c]);
+                    assert!(
+                        diff <= 1,
+                        "SBS mismatch at ({x}, {y}) ch {c}: left={:?}, right={:?}",
+                        &fb[li..li + 4],
+                        &fb[ri..ri + 4]
+                    );
+                }
+                if fb[li] != 22 || fb[li + 1] != 26 || fb[li + 2] != 36 {
+                    non_bg += 1;
+                }
+            }
+        }
+        assert!(non_bg > 200_000, "expected full parchment settings menu rendered, got {non_bg} px");
+
+        let out = std::path::Path::new(&out_path);
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let img = image::RgbaImage::from_raw(w, h, fb).unwrap();
+        img.save(out).expect("save SBS menu PNG");
     }
 }

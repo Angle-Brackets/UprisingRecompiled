@@ -2911,12 +2911,13 @@ impl Settings {
     pub const TOUCH_OPACITY_MAX: f32 = 1.00;
 
     /// where the console's 3D slider is, down while the 3D is off, so games
-    /// do not draw a picture nobody sees.
+    /// do not draw a picture nobody sees. Values above 100% (up to 300%) boost
+    /// stereoscopic separation beyond the original 3DS maximum.
     pub fn slider_3d(&self) -> f32 {
         if self.stereo == Stereo3d::Off {
             0.0
         } else {
-            self.depth_3d.min(100) as f32 / 100.0
+            self.depth_3d.min(300) as f32 / 100.0
         }
     }
 
@@ -3858,5 +3859,23 @@ touch_fire_while_aiming = true
             let parsed: Settings = toml::from_str(&raw).unwrap();
             assert_eq!(parsed.achievement_popups, mode);
         }
+    }
+
+    #[test]
+    fn slider_3d_supports_up_to_300_percent() {
+        let mut s = Settings::default();
+        s.stereo = Stereo3d::Off;
+        s.depth_3d = 200;
+        assert_eq!(s.slider_3d(), 0.0, "slider_3d must be 0 when stereo is Off");
+
+        s.stereo = Stereo3d::SideBySide;
+        s.depth_3d = 100;
+        assert!((s.slider_3d() - 1.0).abs() < 1e-6);
+        s.depth_3d = 200;
+        assert!((s.slider_3d() - 2.0).abs() < 1e-6);
+        s.depth_3d = 300;
+        assert!((s.slider_3d() - 3.0).abs() < 1e-6);
+        s.depth_3d = 450;
+        assert!((s.slider_3d() - 3.0).abs() < 1e-6, "slider_3d clamps at 300%");
     }
 }
