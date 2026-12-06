@@ -1399,9 +1399,16 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
             }
             let count = (size as u64).min(total - offset) as usize;
             let mut data = take_buf(system, count);
-            if image.read_at(base + offset, &mut data) != count {
+            let got = image.read_at(base + offset, &mut data);
+            if got != count {
                 put_buf(system, data);
-                log::warn!("fs: read past the end of the ROM image");
+                log::warn!(
+                    "fs: read past the end of the ROM image (offset=0x{:X}, want={} bytes, got={} bytes, rom_len={} bytes)",
+                    base + offset,
+                    count,
+                    got,
+                    image.len()
+                );
                 return 0;
             }
             system.write_from_service(dest, &data);

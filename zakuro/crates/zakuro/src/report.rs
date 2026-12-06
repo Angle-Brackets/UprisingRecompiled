@@ -67,6 +67,8 @@ impl log::Log for Logger {
         let elapsed = self.started.elapsed().as_secs_f64();
         let line = format!("[{elapsed:9.3} {:<5} {}] {}", record.level(), record.target(), record.args());
         let gpu = record.target().starts_with("zakuro_gpu::backend").then(|| device(&record.args().to_string())).flatten();
+        let is_cranelift_ir = record.target().starts_with("cranelift_jit")
+            || record.target().starts_with("cranelift_codegen");
         let mut sink = SINK.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(file) = &mut sink.file {
             let _ = writeln!(file, "{line}");
@@ -74,7 +76,9 @@ impl log::Log for Logger {
         if gpu.is_some() {
             sink.gpu = gpu;
         }
-        sink.keep(line);
+        if !is_cranelift_ir {
+            sink.keep(line);
+        }
     }
 
     fn flush(&self) {
