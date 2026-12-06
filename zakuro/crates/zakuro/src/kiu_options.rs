@@ -705,6 +705,7 @@ impl ResolvedHudTextures {
 struct HudProfileView {
     preset: HudPreset,
     show_portraits: bool,
+    show_subtitles: bool,
     show_counters: bool,
     show_powers: bool,
     show_buffs: bool,
@@ -714,6 +715,8 @@ struct HudProfileView {
     show_score: bool,
     power_label: HudPowerLabel,
     portrait_scale: f32,
+    subtitle_scale: f32,
+    subtitle_offset: [f32; 2],
     hud_scale: f32,
     hud_opacity: f32,
     health_scale: f32,
@@ -727,6 +730,7 @@ impl HudProfileView {
             HudCombatMode::Ground => Self {
                 preset: hud.preset,
                 show_portraits: hud.show_portraits,
+                show_subtitles: hud.show_subtitles,
                 show_counters: hud.show_counters,
                 show_powers: hud.show_powers,
                 show_buffs: hud.show_buffs,
@@ -736,6 +740,8 @@ impl HudProfileView {
                 show_score: hud.show_score,
                 power_label: hud.power_label,
                 portrait_scale: hud.portrait_scale,
+                subtitle_scale: hud.subtitle_scale,
+                subtitle_offset: hud.subtitle_offset,
                 hud_scale: hud.hud_scale,
                 hud_opacity: hud.hud_opacity,
                 health_scale: hud.health_scale,
@@ -745,6 +751,7 @@ impl HudProfileView {
             HudCombatMode::Air => Self {
                 preset: hud.air.preset,
                 show_portraits: hud.air.show_portraits,
+                show_subtitles: hud.air.show_subtitles,
                 show_counters: hud.air.show_counters,
                 show_powers: hud.air.show_powers,
                 show_buffs: false,
@@ -754,6 +761,8 @@ impl HudProfileView {
                 show_score: hud.air.show_score,
                 power_label: HudPowerLabel::Off,
                 portrait_scale: hud.air.portrait_scale,
+                subtitle_scale: hud.air.subtitle_scale,
+                subtitle_offset: hud.air.subtitle_offset,
                 hud_scale: hud.air.hud_scale,
                 hud_opacity: hud.air.hud_opacity,
                 health_scale: hud.air.health_scale,
@@ -783,6 +792,8 @@ fn clamp_island_pos(pos: [f32; 2], size: [f32; 2], min_y: f32) -> [f32; 2] {
 struct HudPreviewLayout {
     portrait_left: [f32; 4],
     portrait_right: [f32; 4],
+    subtitles: [f32; 4],
+    subtitles_eff_scale: f32,
     health: [f32; 4],
     score: [f32; 4],
     counters: [f32; 4],
@@ -840,6 +851,8 @@ impl HudPreviewLayout {
             zakuro_gpu::hud::resolve_island_for_config(zakuro_gpu::hud::HudIslandKind::ItemCard, &gpu_cfg, sx);
         let (_, powers) =
             zakuro_gpu::hud::resolve_island_for_config(zakuro_gpu::hud::HudIslandKind::Powers, &gpu_cfg, sx);
+        let (subtitles_eff_scale, subtitles) =
+            zakuro_gpu::hud::resolve_subtitle_rect(p.subtitle_scale, p.subtitle_offset, sx);
 
         let powers_above_bar = mode == HudCombatMode::Ground && p.power_label == HudPowerLabel::AboveBar;
         let (powers_tray_y, powers_tray_w, powers_tray_h, powers_bubble_h) = if powers_above_bar {
@@ -856,6 +869,8 @@ impl HudPreviewLayout {
         Self {
             portrait_left,
             portrait_right,
+            subtitles,
+            subtitles_eff_scale,
             health,
             score,
             counters,
@@ -1182,9 +1197,19 @@ fn paint_hud_scene(
             if layout.powers_above_bar {
                 draw_preview_power_bubble(painter, c, x, y, w, layout.powers_bubble_h, op);
             } else if p.power_label == HudPowerLabel::Bottom {
-                draw_preview_power_bottom_label(painter, c, op, powers_eff_scale);
+                let lift_y = if p.show_subtitles && layout.subtitles[1] > 140.0 {
+                    (layout.subtitles[1] - 11.0).clamp(40.0, 214.0)
+                } else {
+                    222.0
+                };
+                draw_preview_power_bottom_label(painter, c, op, powers_eff_scale, lift_y);
             }
         }
+    }
+
+    // 9. Dialogue Subtitles (centered between portraits, drawn over portraits with dark drop shadow).
+    if p.show_subtitles {
+        draw_preview_subtitles(painter, c, layout.subtitles, layout.subtitles_eff_scale);
     }
 }
 
@@ -1338,9 +1363,10 @@ fn draw_hud_preview(
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let summary = format!(
-                        "{}  ·  Master {:.0}%  ·  Opacity {:.0}%",
+                        "{}  ·  Master {:.0}%  ·  Text {:.0}%  ·  Opacity {:.0}%",
                         p.preset.name(),
                         p.hud_scale * 100.0,
+                        p.subtitle_scale * 100.0,
                         p.hud_opacity * 100.0,
                     );
                     ui.label(RichText::new(summary).small().color(MUTED_INK));
@@ -1463,10 +1489,11 @@ enum EditorWidget {
     Health,
     Score,
     Portraits,
+    Subtitles,
 }
 
 impl EditorWidget {
-    const ALL: [EditorWidget; 7] = [
+    const ALL: [EditorWidget; 8] = [
         EditorWidget::Counters,
         EditorWidget::Powers,
         EditorWidget::Buffs,
@@ -1474,19 +1501,21 @@ impl EditorWidget {
         EditorWidget::Health,
         EditorWidget::Score,
         EditorWidget::Portraits,
+        EditorWidget::Subtitles,
     ];
 
-    const AIR_ALL: [EditorWidget; 6] = [
+    const AIR_ALL: [EditorWidget; 7] = [
         EditorWidget::Counters,
         EditorWidget::Powers,
         EditorWidget::ItemCard,
         EditorWidget::Health,
         EditorWidget::Score,
         EditorWidget::Portraits,
+        EditorWidget::Subtitles,
     ];
 
     /// Display order for the visibility toggle pills strip beneath the preview canvas.
-    const TOGGLE_ORDER: [EditorWidget; 7] = [
+    const TOGGLE_ORDER: [EditorWidget; 8] = [
         EditorWidget::Health,
         EditorWidget::Score,
         EditorWidget::Counters,
@@ -1494,15 +1523,17 @@ impl EditorWidget {
         EditorWidget::Buffs,
         EditorWidget::ItemCard,
         EditorWidget::Portraits,
+        EditorWidget::Subtitles,
     ];
 
-    const AIR_TOGGLE_ORDER: [EditorWidget; 6] = [
+    const AIR_TOGGLE_ORDER: [EditorWidget; 7] = [
         EditorWidget::Health,
         EditorWidget::Score,
         EditorWidget::Counters,
         EditorWidget::Powers,
         EditorWidget::ItemCard,
         EditorWidget::Portraits,
+        EditorWidget::Subtitles,
     ];
 
     fn for_mode(mode: HudCombatMode) -> &'static [EditorWidget] {
@@ -1528,6 +1559,7 @@ impl EditorWidget {
             EditorWidget::Health => "hud_ed_health",
             EditorWidget::Score => "hud_ed_score",
             EditorWidget::Portraits => "hud_ed_portraits",
+            EditorWidget::Subtitles => "hud_ed_subtitles",
         }
     }
 
@@ -1541,19 +1573,25 @@ impl EditorWidget {
             (EditorWidget::Health, _) => "Health",
             (EditorWidget::Score, _) => "Score",
             (EditorWidget::Portraits, _) => "Portraits",
+            (EditorWidget::Subtitles, _) => "Subtitles",
         }
     }
 
     fn is_movable(self) -> bool {
         matches!(
             self,
-            EditorWidget::Counters | EditorWidget::Powers | EditorWidget::Buffs | EditorWidget::ItemCard
+            EditorWidget::Counters
+                | EditorWidget::Powers
+                | EditorWidget::Buffs
+                | EditorWidget::ItemCard
+                | EditorWidget::Subtitles
         )
     }
 
     fn scale_range(self) -> std::ops::RangeInclusive<f32> {
         match self {
             EditorWidget::Portraits => HudSettings::PORTRAIT_SCALE_MIN..=HudSettings::PORTRAIT_SCALE_MAX,
+            EditorWidget::Subtitles => HudSettings::SUBTITLE_SCALE_MIN..=HudSettings::SUBTITLE_SCALE_MAX,
             _ => HudSettings::ELEMENT_SCALE_MIN..=HudSettings::ELEMENT_SCALE_MAX,
         }
     }
@@ -1568,6 +1606,7 @@ impl EditorWidget {
                 EditorWidget::Buffs => hud.buffs_scale,
                 EditorWidget::ItemCard => hud.item_card_scale,
                 EditorWidget::Portraits => hud.portrait_scale,
+                EditorWidget::Subtitles => hud.subtitle_scale,
             },
             HudCombatMode::Air => match self {
                 EditorWidget::Health => hud.air.health_scale,
@@ -1576,6 +1615,7 @@ impl EditorWidget {
                 EditorWidget::Powers => hud.air.powers_scale,
                 EditorWidget::ItemCard => hud.air.item_card_scale,
                 EditorWidget::Portraits => hud.air.portrait_scale,
+                EditorWidget::Subtitles => hud.air.subtitle_scale,
                 EditorWidget::Buffs => 1.0,
             },
         }
@@ -1591,6 +1631,7 @@ impl EditorWidget {
                 EditorWidget::Buffs => &mut hud.buffs_scale,
                 EditorWidget::ItemCard => &mut hud.item_card_scale,
                 EditorWidget::Portraits => &mut hud.portrait_scale,
+                EditorWidget::Subtitles => &mut hud.subtitle_scale,
             },
             HudCombatMode::Air => match self {
                 EditorWidget::Health => &mut hud.air.health_scale,
@@ -1599,6 +1640,7 @@ impl EditorWidget {
                 EditorWidget::Powers => &mut hud.air.powers_scale,
                 EditorWidget::ItemCard => &mut hud.air.item_card_scale,
                 EditorWidget::Portraits => &mut hud.air.portrait_scale,
+                EditorWidget::Subtitles => &mut hud.air.subtitle_scale,
                 EditorWidget::Buffs => &mut hud.buffs_scale,
             },
         }
@@ -1624,6 +1666,7 @@ impl EditorWidget {
                 EditorWidget::Health => hud.show_health,
                 EditorWidget::Score => hud.show_score,
                 EditorWidget::Portraits => hud.show_portraits,
+                EditorWidget::Subtitles => hud.show_subtitles,
             },
             HudCombatMode::Air => match self {
                 EditorWidget::Counters => hud.air.show_counters,
@@ -1632,6 +1675,7 @@ impl EditorWidget {
                 EditorWidget::Health => hud.air.show_health,
                 EditorWidget::Score => hud.air.show_score,
                 EditorWidget::Portraits => hud.air.show_portraits,
+                EditorWidget::Subtitles => hud.air.show_subtitles,
                 EditorWidget::Buffs => false,
             },
         }
@@ -1647,6 +1691,7 @@ impl EditorWidget {
                 EditorWidget::Health => &mut hud.show_health,
                 EditorWidget::Score => &mut hud.show_score,
                 EditorWidget::Portraits => &mut hud.show_portraits,
+                EditorWidget::Subtitles => &mut hud.show_subtitles,
             },
             HudCombatMode::Air => match self {
                 EditorWidget::Counters => &mut hud.air.show_counters,
@@ -1655,6 +1700,7 @@ impl EditorWidget {
                 EditorWidget::Health => &mut hud.air.show_health,
                 EditorWidget::Score => &mut hud.air.show_score,
                 EditorWidget::Portraits => &mut hud.air.show_portraits,
+                EditorWidget::Subtitles => &mut hud.air.show_subtitles,
                 EditorWidget::Buffs => &mut hud.show_buffs,
             },
         }
@@ -1674,6 +1720,7 @@ impl EditorWidget {
             EditorWidget::Health => layout.health,
             EditorWidget::Score => layout.score,
             EditorWidget::Portraits => layout.portrait_left,
+            EditorWidget::Subtitles => layout.subtitles,
         }
     }
 
@@ -1714,9 +1761,17 @@ impl EditorWidget {
         hud: &mut HudSettings,
         mode: HudCombatMode,
         screen_pos: [f32; 2],
-        screen_w: f32,
+        screen_size: [f32; 2],
     ) {
-        let w_5x3 = (screen_w / PREVIEW_SCALE_X).max(0.0);
+        if self == EditorWidget::Subtitles {
+            let offset = zakuro_gpu::hud::screen_pos_to_subtitle_offset(screen_pos, screen_size);
+            match mode {
+                HudCombatMode::Ground => hud.subtitle_offset = offset,
+                HudCombatMode::Air => hud.air.subtitle_offset = offset,
+            }
+            return;
+        }
+        let w_5x3 = (screen_size[0] / PREVIEW_SCALE_X).max(0.0);
         let canon_x = zakuro_gpu::hud::screen_x_to_custom_x(screen_pos[0], w_5x3, PREVIEW_SCALE_X);
         self.set_custom_pos_in(hud, mode, [canon_x, screen_pos[1]]);
     }
@@ -1740,7 +1795,10 @@ impl EditorWidget {
                     hud.item_card_anchor = HudCorner::Custom;
                     hud.item_card_pos = pos;
                 }
-                EditorWidget::Health | EditorWidget::Score | EditorWidget::Portraits => {}
+                EditorWidget::Health
+                | EditorWidget::Score
+                | EditorWidget::Portraits
+                | EditorWidget::Subtitles => {}
             },
             HudCombatMode::Air => match self {
                 EditorWidget::Counters => {
@@ -1758,7 +1816,8 @@ impl EditorWidget {
                 EditorWidget::Buffs
                 | EditorWidget::Health
                 | EditorWidget::Score
-                | EditorWidget::Portraits => {}
+                | EditorWidget::Portraits
+                | EditorWidget::Subtitles => {}
             },
         }
     }
@@ -1789,6 +1848,9 @@ impl EditorWidget {
                         HudSettings::DEFAULT_ITEM_CARD_POS
                     };
                 }
+                EditorWidget::Subtitles => {
+                    hud.subtitle_offset = zakuro_gpu::hud::DEFAULT_SUBTITLE_OFFSET;
+                }
                 EditorWidget::Health | EditorWidget::Score | EditorWidget::Portraits => {}
             },
             HudCombatMode::Air => match self {
@@ -1808,6 +1870,9 @@ impl EditorWidget {
                         HudSettings::DEFAULT_ITEM_CARD_POS
                     };
                 }
+                EditorWidget::Subtitles => {
+                    hud.air.subtitle_offset = zakuro_gpu::hud::DEFAULT_SUBTITLE_OFFSET;
+                }
                 EditorWidget::Buffs
                 | EditorWidget::Health
                 | EditorWidget::Score
@@ -1824,10 +1889,19 @@ impl EditorWidget {
                 anchor.name().to_owned()
             }
         };
+        let fmt_sub_offset = |off: [f32; 2]| {
+            if off[0].abs() < 0.5 && off[1].abs() < 0.5 {
+                "Bottom-Center".to_owned()
+            } else {
+                format!("Offset ({:+.0}, {:+.0})", off[0], off[1])
+            }
+        };
         match (self, mode) {
             (EditorWidget::Health, _) => "Pinned Top-Left".to_owned(),
             (EditorWidget::Score, _) => "Pinned Top-Right".to_owned(),
             (EditorWidget::Portraits, _) => "Pinned Bottom".to_owned(),
+            (EditorWidget::Subtitles, HudCombatMode::Ground) => fmt_sub_offset(hud.subtitle_offset),
+            (EditorWidget::Subtitles, HudCombatMode::Air) => fmt_sub_offset(hud.air.subtitle_offset),
             (EditorWidget::Counters, HudCombatMode::Ground) => fmt_anchor(hud.counters_anchor, hud.counters_pos),
             (EditorWidget::Powers, HudCombatMode::Ground) => fmt_anchor(hud.powers_anchor, hud.powers_pos),
             (EditorWidget::Buffs, HudCombatMode::Ground) => fmt_anchor(hud.buffs_anchor, hud.buffs_pos),
@@ -1931,6 +2005,22 @@ fn compute_corner_resize(
     let range = widget.scale_range();
     let s0 = start_scale.clamp(*range.start(), *range.end());
     let [x0, y0, w0, h0] = start_rect;
+    if widget == EditorWidget::Subtitles {
+        // Scale dialogue subtitles symmetrically around their bottom-center anchor so
+        // dragging any corner handle resizes text cleanly in place without drifting off-center.
+        let (ax, ay) = (x0 + w0 * 0.5, y0 + h0);
+        let [cx0, cy0] = corner.point_400(start_rect);
+        let vx0 = cx0 - ax;
+        let vy0 = cy0 - ay;
+        let v0_sq = vx0 * vx0 + vy0 * vy0;
+        let ratio = if v0_sq > 1.0 {
+            ((pointer_400[0] - ax) * vx0 + (pointer_400[1] - ay) * vy0) / v0_sq
+        } else {
+            1.0
+        };
+        let new_scale = (s0 * ratio).clamp(*range.start(), *range.end());
+        return (new_scale, None);
+    }
     let anchor_corner = match widget {
         EditorWidget::Health => ResizeCorner::NW,
         EditorWidget::Score => ResizeCorner::NE,
@@ -1941,9 +2031,11 @@ fn compute_corner_resize(
                 ResizeCorner::SW
             }
         }
-        EditorWidget::Counters | EditorWidget::Powers | EditorWidget::Buffs | EditorWidget::ItemCard => {
-            corner.opposite()
-        }
+        EditorWidget::Counters
+        | EditorWidget::Powers
+        | EditorWidget::Buffs
+        | EditorWidget::ItemCard
+        | EditorWidget::Subtitles => corner.opposite(),
     };
 
     let [ax, ay] = anchor_corner.point_400(start_rect);
@@ -2231,9 +2323,9 @@ fn hud_element_toggle_pill(
             );
         }
 
-        let font = FontId::proportional(12.0);
+        let font = FontId::proportional(if size.x < 92.0 { 11.2 } else { 12.0 });
         let galley = painter.layout_no_wrap(label.to_owned(), font, text_color);
-        let text_x = sep_x + 7.0;
+        let text_x = sep_x + if size.x < 92.0 { 5.0 } else { 7.0 };
         let text_clip = Rect::from_min_max(pos2(sep_x + 2.0, btn_rect.min.y), pos2(btn_rect.max.x - 4.0, btn_rect.max.y));
         painter.with_clip_rect(text_clip).galley(
             pos2(text_x, btn_rect.center().y - galley.size().y * 0.5),
@@ -2448,7 +2540,7 @@ fn draw_expanded_hud_editor(
         if (nudge_x != 0.0 || nudge_y != 0.0) && sel.is_movable() {
             let [cx, cy, cw, ch] = sel.rect_400(&key_layout);
             let next = clamp_island_pos([cx + nudge_x, cy + nudge_y], [cw, ch], 0.0);
-            sel.set_custom_screen_pos_in(hud, *mode, next, cw);
+            sel.set_custom_screen_pos_in(hud, *mode, next, [cw, ch]);
             manual_change = true;
         }
     }
@@ -2674,7 +2766,8 @@ fn draw_expanded_hud_editor(
                                                 if let Some(pos) = new_pos {
                                                     let factor = new_scale / state.resize_start_scale.max(1e-4);
                                                     let new_w = state.resize_start_rect[2] * factor;
-                                                    sel.set_custom_screen_pos_in(hud, cur_mode, pos, new_w);
+                                                    let new_h = state.resize_start_rect[3] * factor;
+                                                    sel.set_custom_screen_pos_in(hud, cur_mode, pos, [new_w, new_h]);
                                                 }
                                             }
                                             *manual_change = true;
@@ -2699,8 +2792,8 @@ fn draw_expanded_hud_editor(
                     // 3b. Process widget body hit-testing & drag-and-drop (skipped while resizing a corner).
                     let mut active_guide_x: Option<f32> = None;
                     let mut active_guide_y: Option<f32> = None;
-                    let mut hovered_flags = [false; 7];
-                    let mut dragged_flags = [false; 7];
+                    let mut hovered_flags = [false; EditorWidget::ALL.len()];
+                    let mut dragged_flags = [false; EditorWidget::ALL.len()];
 
                     for (idx, widget) in active_list.iter().copied().enumerate() {
                         let [wx, wy, ww, wh] = widget.rect_400(&hit_layout);
@@ -2765,7 +2858,7 @@ fn draw_expanded_hud_editor(
                                 );
                                 active_guide_x = gx;
                                 active_guide_y = gy;
-                                widget.set_custom_screen_pos_in(hud, cur_mode, snapped, ww);
+                                widget.set_custom_screen_pos_in(hud, cur_mode, snapped, [ww, wh]);
                                 *manual_change = true;
                             }
                             if resp.drag_stopped() && state.drag_widget == Some(widget) {
@@ -3147,6 +3240,11 @@ fn draw_expanded_hud_editor(
                                     let sel_label = sel.label_for(cur_mode);
                                     let sel_pos = sel.position_readout_in(hud, cur_mode);
                                     let sel_range = sel.scale_range();
+                                    let sel_slider_label = if sel == EditorWidget::Subtitles {
+                                        "Text scale"
+                                    } else {
+                                        "Size"
+                                    };
                                     let sel_hint = format!(
                                         "Individual size for {} ({:.0}%–{:.0}%).",
                                         sel_label,
@@ -3172,13 +3270,52 @@ fn draw_expanded_hud_editor(
                                             });
                                             if hud_slider_control(
                                                 ui,
-                                                "Size",
+                                                sel_slider_label,
                                                 sel.scale_mut_in(hud, cur_mode),
                                                 sel_range.clone(),
                                                 &sel_hint,
                                                 box_w,
                                             ) {
                                                 manual_change = true;
+                                            }
+                                            if sel == EditorWidget::Subtitles {
+                                                let off = match cur_mode {
+                                                    HudCombatMode::Ground => &mut hud.subtitle_offset,
+                                                    HudCombatMode::Air => &mut hud.air.subtitle_offset,
+                                                };
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    ui.label(RichText::new("Offset X").small().color(INK));
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut off[0])
+                                                                .speed(1.0)
+                                                                .range(
+                                                                    HudSettings::SUBTITLE_OFFSET_X_MIN
+                                                                        ..=HudSettings::SUBTITLE_OFFSET_X_MAX,
+                                                                )
+                                                                .max_decimals(0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        manual_change = true;
+                                                    }
+                                                    ui.label(RichText::new("Y").small().color(INK));
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut off[1])
+                                                                .speed(1.0)
+                                                                .range(
+                                                                    HudSettings::SUBTITLE_OFFSET_Y_MIN
+                                                                        ..=HudSettings::SUBTITLE_OFFSET_Y_MAX,
+                                                                )
+                                                                .max_decimals(0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        manual_change = true;
+                                                    }
+                                                });
                                             }
                                             if parchment_button(ui, "Reset Element", vec2(box_w, 24.0), false)
                                                 .on_hover_text("Reset this element's size to 100% and position to Default.")
@@ -3320,9 +3457,9 @@ fn draw_expanded_hud_editor(
                             plate_inline(ui, "ELEMENTS");
                             ui.add_space(2.0);
                             let count = toggle_list.len() as f32;
-                            let remaining = (ui.available_width() - (count - 1.0) * 6.0).max(280.0);
-                            let pill_w = (remaining / count).clamp(72.0, 132.0);
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let remaining = (ui.available_width() - (count - 1.0) * 5.0).max(280.0);
+                            let pill_w = (remaining / count).clamp(66.0, 132.0);
+                            ui.spacing_mut().item_spacing.x = 5.0;
                             for &widget in toggle_list {
                                 render_element_pill(
                                     ui,
@@ -3360,6 +3497,11 @@ fn draw_expanded_hud_editor(
                     let sel_label = sel.label_for(cur_mode);
                     let sel_pos = sel.position_readout_in(hud, cur_mode);
                     let sel_range = sel.scale_range();
+                    let sel_slider_label = if sel == EditorWidget::Subtitles {
+                        "Text scale"
+                    } else {
+                        "Size"
+                    };
                     let sel_hint = format!(
                         "Individual size for {} ({:.0}%–{:.0}%). You can also drag any corner handle on the canvas or press + / -.",
                         sel_label,
@@ -3380,10 +3522,11 @@ fn draw_expanded_hud_editor(
                                     if ui.checkbox(sel.visible_mut_in(hud, cur_mode), "Show").changed() {
                                         manual_change = true;
                                     }
-                                    let slider_col_w = (ui.available_width() - 235.0).clamp(168.0, 290.0);
+                                    let right_reserve = if sel == EditorWidget::Subtitles { 280.0 } else { 235.0 };
+                                    let slider_col_w = (ui.available_width() - right_reserve).clamp(168.0, 290.0);
                                     if hud_slider_control(
                                         ui,
-                                        "Size",
+                                        sel_slider_label,
                                         sel.scale_mut_in(hud, cur_mode),
                                         sel_range.clone(),
                                         &sel_hint,
@@ -3391,7 +3534,47 @@ fn draw_expanded_hud_editor(
                                     ) {
                                         manual_change = true;
                                     }
-                                    ui.label(RichText::new(&sel_pos).small().color(MUTED_INK));
+                                    if sel == EditorWidget::Subtitles {
+                                        let off = match cur_mode {
+                                            HudCombatMode::Ground => &mut hud.subtitle_offset,
+                                            HudCombatMode::Air => &mut hud.air.subtitle_offset,
+                                        };
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.label(RichText::new("X").small().color(MUTED_INK));
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut off[0])
+                                                    .speed(1.0)
+                                                    .range(
+                                                        HudSettings::SUBTITLE_OFFSET_X_MIN
+                                                            ..=HudSettings::SUBTITLE_OFFSET_X_MAX,
+                                                    )
+                                                    .max_decimals(0),
+                                            )
+                                            .on_hover_text("Horizontal subtitle offset in top-screen pixels (0 = centered).")
+                                            .changed()
+                                        {
+                                            manual_change = true;
+                                        }
+                                        ui.label(RichText::new("Y").small().color(MUTED_INK));
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut off[1])
+                                                    .speed(1.0)
+                                                    .range(
+                                                        HudSettings::SUBTITLE_OFFSET_Y_MIN
+                                                            ..=HudSettings::SUBTITLE_OFFSET_Y_MAX,
+                                                    )
+                                                    .max_decimals(0),
+                                            )
+                                            .on_hover_text("Vertical subtitle offset in top-screen pixels (negative lifts up).")
+                                            .changed()
+                                        {
+                                            manual_change = true;
+                                        }
+                                    } else {
+                                        ui.label(RichText::new(&sel_pos).small().color(MUTED_INK));
+                                    }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if parchment_button(ui, "Reset Element", vec2(104.0, 24.0), false)
                                             .on_hover_text(
@@ -3413,7 +3596,7 @@ fn draw_expanded_hud_editor(
                                     }
                                     if hud_slider_control(
                                         ui,
-                                        "Size",
+                                        sel_slider_label,
                                         sel.scale_mut_in(hud, cur_mode),
                                         sel_range.clone(),
                                         &sel_hint,
@@ -3421,7 +3604,44 @@ fn draw_expanded_hud_editor(
                                     ) {
                                         manual_change = true;
                                     }
-                                    ui.label(RichText::new(&sel_pos).small().color(MUTED_INK));
+                                    if sel == EditorWidget::Subtitles {
+                                        let off = match cur_mode {
+                                            HudCombatMode::Ground => &mut hud.subtitle_offset,
+                                            HudCombatMode::Air => &mut hud.air.subtitle_offset,
+                                        };
+                                        ui.label(RichText::new("X").small().color(MUTED_INK));
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut off[0])
+                                                    .speed(1.0)
+                                                    .range(
+                                                        HudSettings::SUBTITLE_OFFSET_X_MIN
+                                                            ..=HudSettings::SUBTITLE_OFFSET_X_MAX,
+                                                    )
+                                                    .max_decimals(0),
+                                            )
+                                            .changed()
+                                        {
+                                            manual_change = true;
+                                        }
+                                        ui.label(RichText::new("Y").small().color(MUTED_INK));
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut off[1])
+                                                    .speed(1.0)
+                                                    .range(
+                                                        HudSettings::SUBTITLE_OFFSET_Y_MIN
+                                                            ..=HudSettings::SUBTITLE_OFFSET_Y_MAX,
+                                                    )
+                                                    .max_decimals(0),
+                                            )
+                                            .changed()
+                                        {
+                                            manual_change = true;
+                                        }
+                                    } else {
+                                        ui.label(RichText::new(&sel_pos).small().color(MUTED_INK));
+                                    }
                                     if parchment_button(ui, "Reset Element", vec2(104.0, 24.0), false).clicked() {
                                         sel.reset_element_in(hud, cur_mode);
                                         manual_change = true;
@@ -3894,14 +4114,46 @@ fn draw_preview_air_orbs(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, 
     }
 }
 
-fn draw_preview_power_bottom_label(painter: &egui::Painter, c: &HudPreviewCanvas, op: f32, eff_scale: f32) {
+fn draw_preview_power_bottom_label(painter: &egui::Painter, c: &HudPreviewCanvas, op: f32, eff_scale: f32, y_400: f32) {
     let font = FontId::proportional(c.u((9.6 * eff_scale).clamp(5.5, 18.0)).max(6.5));
-    let pos = c.pt(200.0, 222.0);
+    let pos = c.pt(200.0, y_400);
     // Crisp dark shadow + white label (matching `draw_power_label_outline` in raster.rs).
     for &(dx, dy) in &[(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (0.0, 1.4)] {
         painter.text(pos + vec2(dx, dy), Align2::CENTER_CENTER, "Auto Reticle", font.clone(), rgba_mul(12, 16, 24, 215, op));
     }
     painter.text(pos, Align2::CENTER_CENTER, "Auto Reticle", font, rgba_mul(255, 255, 255, 248, op));
+}
+
+fn draw_preview_subtitles(painter: &egui::Painter, c: &HudPreviewCanvas, rect_400: [f32; 4], eff_scale: f32) {
+    let [x, y, w, h] = rect_400;
+    let cx = x + w * 0.5;
+    let line1_y = y + h * 0.28;
+    let line2_y = y + h * 0.74;
+    let font_px = c.u((11.4 * eff_scale).clamp(5.5, 24.0)).max(6.0);
+    let font = FontId::proportional(font_px);
+    let shadow_d = c.u((1.15 * eff_scale).clamp(0.6, 2.4)).max(0.8);
+    let outline_d = (shadow_d * 0.65).max(0.6);
+    let shadow_col = Color32::from_rgba_unmultiplied(8, 10, 16, 220);
+    let outline_col = Color32::from_rgba_unmultiplied(12, 16, 24, 155);
+    let text_col = Color32::WHITE;
+
+    for (line, ly) in [
+        ("Ready to take to the skies, Pit?", line1_y),
+        ("Always ready, Lady Palutena!", line2_y),
+    ] {
+        let pos = c.pt(cx, ly);
+        // Subtle 4-way halo + proportional drop shadow matching KIU's `draw_subtitle_shadow_scaled`.
+        for &(ox, oy) in &[
+            (-outline_d, 0.0),
+            (outline_d, 0.0),
+            (0.0, -outline_d),
+            (0.0, outline_d),
+        ] {
+            painter.text(pos + vec2(ox, oy), Align2::CENTER_CENTER, line, font.clone(), outline_col);
+        }
+        painter.text(pos + vec2(shadow_d, shadow_d), Align2::CENTER_CENTER, line, font.clone(), shadow_col);
+        painter.text(pos, Align2::CENTER_CENTER, line, font.clone(), text_col);
+    }
 }
 
 fn draw_preview_buffs(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, y: f32, w: f32, h: f32, op: f32) {
@@ -4065,7 +4317,17 @@ fn tab_hud(
         .min_col_width(120.0)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            let (show_health, health_scale, show_score, score_scale, show_portraits, portrait_scale) = match mode {
+            let (
+                show_health,
+                health_scale,
+                show_score,
+                score_scale,
+                show_portraits,
+                portrait_scale,
+                show_subtitles,
+                subtitle_scale,
+                subtitle_offset,
+            ) = match mode {
                 HudCombatMode::Ground => (
                     &mut settings.hud.show_health,
                     &mut settings.hud.health_scale,
@@ -4073,6 +4335,9 @@ fn tab_hud(
                     &mut settings.hud.score_scale,
                     &mut settings.hud.show_portraits,
                     &mut settings.hud.portrait_scale,
+                    &mut settings.hud.show_subtitles,
+                    &mut settings.hud.subtitle_scale,
+                    settings.hud.subtitle_offset,
                 ),
                 HudCombatMode::Air => (
                     &mut settings.hud.air.show_health,
@@ -4081,9 +4346,17 @@ fn tab_hud(
                     &mut settings.hud.air.score_scale,
                     &mut settings.hud.air.show_portraits,
                     &mut settings.hud.air.portrait_scale,
+                    &mut settings.hud.air.show_subtitles,
+                    &mut settings.hud.air.subtitle_scale,
+                    settings.hud.air.subtitle_offset,
                 ),
             };
-            let fixed_rows: [(&str, &str, &str, &mut bool, &mut f32, std::ops::RangeInclusive<f32>); 3] = [
+            let subtitle_pos_note = if subtitle_offset[0].abs() < 0.5 && subtitle_offset[1].abs() < 0.5 {
+                "Bottom-Center".to_owned()
+            } else {
+                format!("Offset ({:+.0}, {:+.0})", subtitle_offset[0], subtitle_offset[1])
+            };
+            let fixed_rows: [(&str, &str, &str, &mut bool, &mut f32, std::ops::RangeInclusive<f32>); 4] = [
                 (
                     "Health bar",
                     "Show Pit's winged health bar in the top-left corner.",
@@ -4107,6 +4380,14 @@ fn tab_hud(
                     show_portraits,
                     portrait_scale,
                     HudSettings::PORTRAIT_SCALE_MIN..=HudSettings::PORTRAIT_SCALE_MAX,
+                ),
+                (
+                    "Dialogue subtitles",
+                    "Show and scale battle dialogue subtitle text (50%–175%). Drag freely in the HUD Layout Designer.",
+                    &subtitle_pos_note,
+                    show_subtitles,
+                    subtitle_scale,
+                    HudSettings::SUBTITLE_SCALE_MIN..=HudSettings::SUBTITLE_SCALE_MAX,
                 ),
             ];
             for (label, hint, pos_note, flag, scale, range) in fixed_rows {
@@ -10042,5 +10323,267 @@ mod tests {
                 }),
             );
         }
+    }
+
+    #[test]
+    fn hud_designer_subtitles_scale_offset_and_reset() {
+        let mut hud = HudSettings::default();
+        let empty_tex = ResolvedHudTextures {
+            is_rom_extracted: false,
+            backdrop: None,
+            health: None,
+            score: None,
+            counters: None,
+            powers: None,
+            air_orbs: None,
+            buffs: None,
+            item_card: None,
+            portrait_left: None,
+            portrait_right: None,
+        };
+
+        for mode in [HudCombatMode::Ground, HudCombatMode::Air] {
+            assert!(EditorWidget::for_mode(mode).contains(&EditorWidget::Subtitles));
+            assert!(EditorWidget::toggle_order(mode).contains(&EditorWidget::Subtitles));
+            assert!(EditorWidget::Subtitles.is_movable());
+            assert!(EditorWidget::Subtitles.is_visible_in(&hud, mode));
+            assert!((EditorWidget::Subtitles.scale_in(&hud, mode) - 1.0).abs() < 1e-6);
+
+            let base_layout = HudPreviewLayout::compute(&hud, mode, &empty_tex);
+            EditorWidget::Subtitles.set_scale_in(&mut hud, mode, 1.35);
+            let scaled_layout = HudPreviewLayout::compute(&hud, mode, &empty_tex);
+            assert!(
+                (scaled_layout.subtitles[2] / base_layout.subtitles[2] - 1.35).abs() < 1e-3,
+                "subtitle preview width must scale live by 1.35x"
+            );
+            assert!(
+                (scaled_layout.subtitles[3] / base_layout.subtitles[3] - 1.35).abs() < 1e-3,
+                "subtitle preview height must scale live by 1.35x"
+            );
+
+            // Corner resize keeps Subtitles centered (no position shift) and updates scale cleanly.
+            let [rx, ry, rw, rh] = scaled_layout.subtitles;
+            let (new_scale, new_pos) = compute_corner_resize(
+                EditorWidget::Subtitles,
+                ResizeCorner::NE,
+                false,
+                scaled_layout.subtitles,
+                1.35,
+                [rx + rw + 16.0, ry - 8.0],
+            );
+            assert!(new_scale > 1.35 && new_scale <= HudSettings::SUBTITLE_SCALE_MAX);
+            assert!(new_pos.is_none());
+
+            // Dragging updates subtitle_offset and round-trips through HudPreviewLayout.
+            EditorWidget::Subtitles.set_custom_screen_pos_in(
+                &mut hud,
+                mode,
+                [rx + 18.0, ry - 24.0],
+                [rw, rh],
+            );
+            let moved_layout = HudPreviewLayout::compute(&hud, mode, &empty_tex);
+            assert!((moved_layout.subtitles[0] - (rx + 18.0)).abs() < 0.5);
+            assert!((moved_layout.subtitles[1] - (ry - 24.0)).abs() < 0.5);
+
+            // Reset Element restores 100% scale and Bottom-Center (0, 0) offset.
+            EditorWidget::Subtitles.reset_element_in(&mut hud, mode);
+            assert!((EditorWidget::Subtitles.scale_in(&hud, mode) - 1.0).abs() < 1e-6);
+            assert_eq!(EditorWidget::Subtitles.position_readout_in(&hud, mode), "Bottom-Center");
+        }
+    }
+
+    #[test]
+    #[ignore = "renders HUD Designer with Subtitles selected at 135% scale for visual QA"]
+    fn render_hud_designer_text_scale_qa() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        const W: u32 = 1280;
+        const H: u32 = 720;
+
+        let out_path = PathBuf::from(
+            std::env::var("KIU_TEXT_SCALE_OUT").expect("set KIU_TEXT_SCALE_OUT to output PNG path"),
+        );
+        let cache_dir = std::env::var("KIU_TEXT_SCALE_CACHE_DIR").ok().map(PathBuf::from);
+        let mut hud_preview = match cache_dir.as_deref() {
+            Some(dir) if dir.is_dir() => HudPreviewCache::load_from_cache_dir(dir),
+            _ => HudPreviewCache::default(),
+        };
+
+        let ctx = egui::Context::default();
+        for candidate in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ] {
+            if let Ok(bytes) = std::fs::read(candidate) {
+                let mut fonts = egui::FontDefinitions::default();
+                fonts
+                    .font_data
+                    .insert("sys_fallback".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                    fonts.families.entry(family).or_default().push("sys_fallback".to_owned());
+                }
+                ctx.set_fonts(fonts);
+                break;
+            }
+        }
+
+        // Pre-select Subtitles at 135% scale so the QA screenshot showcases the bounding box,
+        // live scaled 2-line KIU dialogue text, and the Subtitles Text scale inspector!
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("kiu_hud_editor_state"),
+                HudEditorState {
+                    selected: Some(EditorWidget::Subtitles),
+                    ..HudEditorState::default()
+                },
+            );
+        });
+
+        let mut settings = Settings::default();
+        settings.hud.subtitle_scale = 1.35;
+        settings.hud.preset = settings.hud.detect_preset();
+
+        let mut menus = Menus::default();
+        menus.kiu_mode = true;
+        menus.settings_open = true;
+        menus.settings_anim = 1.0;
+        menus.settings_tab = SettingsTab::Hud;
+        menus.hud_editor_open = true;
+        menus.hud_combat_mode = HudCombatMode::Ground;
+
+        let mut textures: HashMap<egui::TextureId, (u32, u32, Vec<[u8; 4]>)> = HashMap::new();
+        let mut final_primitives = Vec::new();
+        for frame in 0..6 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W as f32, H as f32))),
+                    time: Some(frame as f64 * 0.15),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = menus.options(ui.ctx(), &mut settings, None, &mut hud_preview);
+                },
+            );
+            for (id, deltas) in std::mem::take(&mut out.textures_delta.set) {
+                for delta in deltas {
+                    let egui::ImageData::Color(img) = delta.image;
+                    let (tw, th) = (img.width() as u32, img.height() as u32);
+                    if let Some([ox, oy]) = delta.pos {
+                        if let Some((ew, _eh, pix)) = textures.get_mut(&id) {
+                            for y in 0..th {
+                                for x in 0..tw {
+                                    let dst = ((oy as u32 + y) * *ew + (ox as u32 + x)) as usize;
+                                    if dst < pix.len() {
+                                        pix[dst] = img.pixels[(y * tw + x) as usize].to_array();
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let pix = img.pixels.iter().map(|c| c.to_array()).collect();
+                        textures.insert(id, (tw, th, pix));
+                    }
+                }
+            }
+            let _ = std::mem::take(&mut out.textures_delta.free);
+            if frame == 5 {
+                final_primitives = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+            }
+        }
+
+        let mut fb = vec![[18u8, 18, 22, 255]; (W * H) as usize];
+        let sample_tex = |id: egui::TextureId, u: f32, v: f32| -> [f32; 4] {
+            let Some((tw, th, pix)) = textures.get(&id) else {
+                return [1.0, 1.0, 1.0, 1.0];
+            };
+            let fx = (u.clamp(0.0, 1.0) * (*tw as f32) - 0.5).clamp(0.0, (*tw - 1) as f32);
+            let fy = (v.clamp(0.0, 1.0) * (*th as f32) - 0.5).clamp(0.0, (*th - 1) as f32);
+            let x0 = fx.floor() as u32;
+            let y0 = fy.floor() as u32;
+            let x1 = (x0 + 1).min(*tw - 1);
+            let y1 = (y0 + 1).min(*th - 1);
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let p00 = pix[(y0 * *tw + x0) as usize];
+            let p10 = pix[(y0 * *tw + x1) as usize];
+            let p01 = pix[(y1 * *tw + x0) as usize];
+            let p11 = pix[(y1 * *tw + x1) as usize];
+            let mut out = [0.0f32; 4];
+            for c in 0..4 {
+                let top = p00[c] as f32 * (1.0 - tx) + p10[c] as f32 * tx;
+                let bot = p01[c] as f32 * (1.0 - tx) + p11[c] as f32 * tx;
+                out[c] = (top * (1.0 - ty) + bot * ty) / 255.0;
+            }
+            out
+        };
+
+        for clipped in final_primitives {
+            let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive else {
+                continue;
+            };
+            let cx0 = (clipped.clip_rect.min.x.floor() as i32).clamp(0, W as i32);
+            let cy0 = (clipped.clip_rect.min.y.floor() as i32).clamp(0, H as i32);
+            let cx1 = (clipped.clip_rect.max.x.ceil() as i32).clamp(0, W as i32);
+            let cy1 = (clipped.clip_rect.max.y.ceil() as i32).clamp(0, H as i32);
+            for tri in mesh.indices.chunks_exact(3) {
+                let v0 = mesh.vertices[tri[0] as usize];
+                let v1 = mesh.vertices[tri[1] as usize];
+                let v2 = mesh.vertices[tri[2] as usize];
+                let min_x = v0.pos.x.min(v1.pos.x).min(v2.pos.x).floor() as i32;
+                let max_x = v0.pos.x.max(v1.pos.x).max(v2.pos.x).ceil() as i32;
+                let min_y = v0.pos.y.min(v1.pos.y).min(v2.pos.y).floor() as i32;
+                let max_y = v0.pos.y.max(v1.pos.y).max(v2.pos.y).ceil() as i32;
+                let bx0 = min_x.max(cx0);
+                let bx1 = max_x.min(cx1 - 1);
+                let by0 = min_y.max(cy0);
+                let by1 = max_y.min(cy1 - 1);
+                if bx0 > bx1 || by0 > by1 {
+                    continue;
+                }
+                let area = (v1.pos.x - v0.pos.x) * (v2.pos.y - v0.pos.y)
+                    - (v2.pos.x - v0.pos.x) * (v1.pos.y - v0.pos.y);
+                if area.abs() < 1e-5 {
+                    continue;
+                }
+                let inv_area = 1.0 / area;
+                let c0 = v0.color.to_array();
+                let c1 = v1.color.to_array();
+                let c2 = v2.color.to_array();
+                for py in by0..=by1 {
+                    let y = py as f32 + 0.5;
+                    for px in bx0..=bx1 {
+                        let x = px as f32 + 0.5;
+                        let w0 = ((v1.pos.x - x) * (v2.pos.y - y) - (v2.pos.x - x) * (v1.pos.y - y)) * inv_area;
+                        let w1 = ((v2.pos.x - x) * (v0.pos.y - y) - (v0.pos.x - x) * (v2.pos.y - y)) * inv_area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                            continue;
+                        }
+                        let u = w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x;
+                        let v = w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y;
+                        let tex = sample_tex(mesh.texture_id, u, v);
+                        let mut sr = [0.0f32; 4];
+                        for i in 0..4 {
+                            let vc = (w0 * c0[i] as f32 + w1 * c1[i] as f32 + w2 * c2[i] as f32) / 255.0;
+                            sr[i] = vc * tex[i];
+                        }
+                        let dst = &mut fb[(py as u32 * W + px as u32) as usize];
+                        let inv_a = (1.0 - sr[3]).clamp(0.0, 1.0);
+                        dst[0] = ((sr[0] + (dst[0] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        dst[1] = ((sr[1] + (dst[1] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        dst[2] = ((sr[2] + (dst[2] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        dst[3] = 255;
+                    }
+                }
+            }
+        }
+
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let raw: Vec<u8> = fb.into_iter().flat_map(|p| p).collect();
+        let img = image::RgbaImage::from_raw(W, H, raw).expect("valid 1280x720 buffer");
+        img.save(&out_path).expect("saved QA HUD Designer PNG");
     }
 }

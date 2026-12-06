@@ -1873,6 +1873,8 @@ pub struct AirHudSettings {
     #[serde(deserialize_with = "or_default")]
     pub preset: HudPreset,
     pub show_portraits: bool,
+    #[serde(default = "default_true")]
+    pub show_subtitles: bool,
     pub show_counters: bool,
     pub show_powers: bool,
     pub show_item_cards: bool,
@@ -1880,6 +1882,10 @@ pub struct AirHudSettings {
     pub show_health: bool,
     pub show_score: bool,
     pub portrait_scale: f32,
+    #[serde(default = "default_one")]
+    pub subtitle_scale: f32,
+    #[serde(default)]
+    pub subtitle_offset: [f32; 2],
     pub hud_scale: f32,
     pub hud_opacity: f32,
     #[serde(default = "default_one")]
@@ -1911,6 +1917,7 @@ impl Default for AirHudSettings {
         Self {
             preset: HudPreset::Full,
             show_portraits: true,
+            show_subtitles: true,
             show_counters: true,
             show_powers: true,
             show_item_cards: true,
@@ -1918,6 +1925,8 @@ impl Default for AirHudSettings {
             show_health: true,
             show_score: true,
             portrait_scale: 1.0,
+            subtitle_scale: 1.0,
+            subtitle_offset: zakuro_gpu::hud::DEFAULT_SUBTITLE_OFFSET,
             hud_scale: 1.0,
             hud_opacity: 1.0,
             health_scale: 1.0,
@@ -1945,6 +1954,7 @@ impl AirHudSettings {
                 *self = Self {
                     preset: HudPreset::Clean,
                     show_portraits: true,
+                    show_subtitles: true,
                     show_counters: false,
                     show_powers: true,
                     show_item_cards: false,
@@ -1961,6 +1971,7 @@ impl AirHudSettings {
                 *self = Self {
                     preset: HudPreset::Minimal,
                     show_portraits: false,
+                    show_subtitles: true,
                     show_counters: false,
                     show_powers: true,
                     show_item_cards: false,
@@ -1977,6 +1988,7 @@ impl AirHudSettings {
                 *self = Self {
                     preset: HudPreset::Off,
                     show_portraits: false,
+                    show_subtitles: false,
                     show_counters: false,
                     show_powers: false,
                     show_item_cards: false,
@@ -2003,13 +2015,18 @@ impl AirHudSettings {
         let default_anchors = self.counters_anchor == HudCorner::Default
             && self.powers_anchor == HudCorner::Default
             && self.item_card_anchor == HudCorner::Default;
+        let default_subtitles = approx(self.subtitle_scale, 1.0)
+            && approx(self.subtitle_offset[0], 0.0)
+            && approx(self.subtitle_offset[1], 0.0);
         let default_elem_scales = approx(self.health_scale, 1.0)
             && approx(self.score_scale, 1.0)
             && approx(self.counters_scale, 1.0)
             && approx(self.powers_scale, 1.0)
-            && approx(self.item_card_scale, 1.0);
+            && approx(self.item_card_scale, 1.0)
+            && default_subtitles;
 
         if !self.show_portraits
+            && !self.show_subtitles
             && !self.show_counters
             && !self.show_powers
             && !self.show_item_cards
@@ -2020,6 +2037,7 @@ impl AirHudSettings {
         }
 
         if self.show_portraits
+            && self.show_subtitles
             && self.show_counters
             && self.show_powers
             && self.show_item_cards
@@ -2036,6 +2054,7 @@ impl AirHudSettings {
         }
 
         if self.show_portraits
+            && self.show_subtitles
             && !self.show_counters
             && self.show_powers
             && !self.show_item_cards
@@ -2052,6 +2071,7 @@ impl AirHudSettings {
         }
 
         if !self.show_portraits
+            && self.show_subtitles
             && !self.show_counters
             && self.show_powers
             && !self.show_item_cards
@@ -2080,6 +2100,8 @@ pub struct HudSettings {
     #[serde(deserialize_with = "or_default")]
     pub preset: HudPreset,
     pub show_portraits: bool,
+    #[serde(default = "default_true")]
+    pub show_subtitles: bool,
     pub show_counters: bool,
     pub show_powers: bool,
     pub show_buffs: bool,
@@ -2091,6 +2113,10 @@ pub struct HudSettings {
     #[serde(deserialize_with = "or_default")]
     pub power_label: HudPowerLabel,
     pub portrait_scale: f32,
+    #[serde(default = "default_one")]
+    pub subtitle_scale: f32,
+    #[serde(default)]
+    pub subtitle_offset: [f32; 2],
     pub hud_scale: f32,
     pub hud_opacity: f32,
     #[serde(default = "default_one")]
@@ -2132,6 +2158,7 @@ impl Default for HudSettings {
         HudSettings {
             preset: HudPreset::Full,
             show_portraits: true,
+            show_subtitles: true,
             show_counters: true,
             show_powers: true,
             show_buffs: true,
@@ -2141,6 +2168,8 @@ impl Default for HudSettings {
             show_score: true,
             power_label: HudPowerLabel::Bottom,
             portrait_scale: 1.0,
+            subtitle_scale: 1.0,
+            subtitle_offset: zakuro_gpu::hud::DEFAULT_SUBTITLE_OFFSET,
             hud_scale: 1.0,
             hud_opacity: 1.0,
             health_scale: 1.0,
@@ -2165,6 +2194,12 @@ impl Default for HudSettings {
 impl HudSettings {
     pub const PORTRAIT_SCALE_MIN: f32 = zakuro_gpu::hud::PORTRAIT_SCALE_MIN;
     pub const PORTRAIT_SCALE_MAX: f32 = zakuro_gpu::hud::PORTRAIT_SCALE_MAX;
+    pub const SUBTITLE_SCALE_MIN: f32 = zakuro_gpu::hud::SUBTITLE_SCALE_MIN;
+    pub const SUBTITLE_SCALE_MAX: f32 = zakuro_gpu::hud::SUBTITLE_SCALE_MAX;
+    pub const SUBTITLE_OFFSET_X_MIN: f32 = zakuro_gpu::hud::SUBTITLE_OFFSET_X_MIN;
+    pub const SUBTITLE_OFFSET_X_MAX: f32 = zakuro_gpu::hud::SUBTITLE_OFFSET_X_MAX;
+    pub const SUBTITLE_OFFSET_Y_MIN: f32 = zakuro_gpu::hud::SUBTITLE_OFFSET_Y_MIN;
+    pub const SUBTITLE_OFFSET_Y_MAX: f32 = zakuro_gpu::hud::SUBTITLE_OFFSET_Y_MAX;
     pub const ELEMENT_SCALE_MIN: f32 = zakuro_gpu::hud::ELEMENT_SCALE_MIN;
     pub const ELEMENT_SCALE_MAX: f32 = zakuro_gpu::hud::ELEMENT_SCALE_MAX;
     pub const HUD_SCALE_MIN: f32 = zakuro_gpu::hud::HUD_SCALE_MIN;
@@ -2184,6 +2219,7 @@ impl HudSettings {
         match mode {
             HudCombatMode::Ground => zakuro_gpu::HudConfig {
                 show_portraits: self.show_portraits,
+                show_subtitles: self.show_subtitles,
                 show_counters: self.show_counters,
                 show_powers: self.show_powers,
                 show_buffs: self.show_buffs,
@@ -2194,6 +2230,8 @@ impl HudSettings {
                 air_mode: false,
                 power_label: self.power_label.gpu_mode(),
                 portrait_scale: self.portrait_scale,
+                subtitle_scale: self.subtitle_scale,
+                subtitle_offset: self.subtitle_offset,
                 hud_scale: self.hud_scale,
                 hud_opacity: self.hud_opacity,
                 health_scale: self.health_scale,
@@ -2213,6 +2251,7 @@ impl HudSettings {
             },
             HudCombatMode::Air => zakuro_gpu::HudConfig {
                 show_portraits: self.air.show_portraits,
+                show_subtitles: self.air.show_subtitles,
                 show_counters: self.air.show_counters,
                 show_powers: self.air.show_powers,
                 show_buffs: false,
@@ -2223,6 +2262,8 @@ impl HudSettings {
                 air_mode: true,
                 power_label: zakuro_gpu::PowerLabelMode::Off,
                 portrait_scale: self.air.portrait_scale,
+                subtitle_scale: self.air.subtitle_scale,
+                subtitle_offset: self.air.subtitle_offset,
                 hud_scale: self.air.hud_scale,
                 hud_opacity: self.air.hud_opacity,
                 health_scale: self.air.health_scale,
@@ -2252,6 +2293,7 @@ impl HudSettings {
         match (from, to) {
             (HudCombatMode::Ground, HudCombatMode::Air) => {
                 self.air.show_portraits = self.show_portraits;
+                self.air.show_subtitles = self.show_subtitles;
                 self.air.show_counters = self.show_counters;
                 self.air.show_powers = self.show_powers;
                 self.air.show_item_cards = self.show_item_cards;
@@ -2259,6 +2301,8 @@ impl HudSettings {
                 self.air.show_health = self.show_health;
                 self.air.show_score = self.show_score;
                 self.air.portrait_scale = self.portrait_scale;
+                self.air.subtitle_scale = self.subtitle_scale;
+                self.air.subtitle_offset = self.subtitle_offset;
                 self.air.hud_scale = self.hud_scale;
                 self.air.hud_opacity = self.hud_opacity;
                 self.air.health_scale = self.health_scale;
@@ -2276,6 +2320,7 @@ impl HudSettings {
             }
             (HudCombatMode::Air, HudCombatMode::Ground) => {
                 self.show_portraits = self.air.show_portraits;
+                self.show_subtitles = self.air.show_subtitles;
                 self.show_counters = self.air.show_counters;
                 self.show_powers = self.air.show_powers;
                 self.show_item_cards = self.air.show_item_cards;
@@ -2283,6 +2328,8 @@ impl HudSettings {
                 self.show_health = self.air.show_health;
                 self.show_score = self.air.show_score;
                 self.portrait_scale = self.air.portrait_scale;
+                self.subtitle_scale = self.air.subtitle_scale;
+                self.subtitle_offset = self.air.subtitle_offset;
                 self.hud_scale = self.air.hud_scale;
                 self.hud_opacity = self.air.hud_opacity;
                 self.health_scale = self.air.health_scale;
@@ -2349,6 +2396,7 @@ impl HudSettings {
                 *self = HudSettings {
                     preset: HudPreset::Clean,
                     show_portraits: true,
+                    show_subtitles: true,
                     show_counters: false,
                     show_powers: true,
                     show_buffs: false,
@@ -2367,6 +2415,7 @@ impl HudSettings {
                 *self = HudSettings {
                     preset: HudPreset::Minimal,
                     show_portraits: false,
+                    show_subtitles: true,
                     show_counters: false,
                     show_powers: true,
                     show_buffs: false,
@@ -2385,6 +2434,7 @@ impl HudSettings {
                 *self = HudSettings {
                     preset: HudPreset::Off,
                     show_portraits: false,
+                    show_subtitles: false,
                     show_counters: false,
                     show_powers: false,
                     show_buffs: false,
@@ -2418,14 +2468,19 @@ impl HudSettings {
             && self.powers_anchor == HudCorner::Default
             && self.buffs_anchor == HudCorner::Default
             && self.item_card_anchor == HudCorner::Default;
+        let default_subtitles = approx(self.subtitle_scale, 1.0)
+            && approx(self.subtitle_offset[0], 0.0)
+            && approx(self.subtitle_offset[1], 0.0);
         let default_elem_scales = approx(self.health_scale, 1.0)
             && approx(self.score_scale, 1.0)
             && approx(self.counters_scale, 1.0)
             && approx(self.powers_scale, 1.0)
             && approx(self.buffs_scale, 1.0)
-            && approx(self.item_card_scale, 1.0);
+            && approx(self.item_card_scale, 1.0)
+            && default_subtitles;
 
         if !self.show_portraits
+            && !self.show_subtitles
             && !self.show_counters
             && !self.show_powers
             && !self.show_buffs
@@ -2438,6 +2493,7 @@ impl HudSettings {
         }
 
         if self.show_portraits
+            && self.show_subtitles
             && self.show_counters
             && self.show_powers
             && self.show_buffs
@@ -2456,6 +2512,7 @@ impl HudSettings {
         }
 
         if self.show_portraits
+            && self.show_subtitles
             && !self.show_counters
             && self.show_powers
             && !self.show_buffs
@@ -2474,6 +2531,7 @@ impl HudSettings {
         }
 
         if !self.show_portraits
+            && self.show_subtitles
             && !self.show_counters
             && self.show_powers
             && !self.show_buffs
@@ -3005,6 +3063,26 @@ impl Settings {
         } else {
             0.0
         };
+        settings.hud.subtitle_scale = if settings.hud.subtitle_scale.is_finite() {
+            settings
+                .hud
+                .subtitle_scale
+                .clamp(HudSettings::SUBTITLE_SCALE_MIN, HudSettings::SUBTITLE_SCALE_MAX)
+        } else {
+            1.0
+        };
+        settings.hud.subtitle_offset = zakuro_gpu::hud::clamp_subtitle_offset(settings.hud.subtitle_offset);
+        settings.hud.air.subtitle_scale = if settings.hud.air.subtitle_scale.is_finite() {
+            settings
+                .hud
+                .air
+                .subtitle_scale
+                .clamp(HudSettings::SUBTITLE_SCALE_MIN, HudSettings::SUBTITLE_SCALE_MAX)
+        } else {
+            1.0
+        };
+        settings.hud.air.subtitle_offset =
+            zakuro_gpu::hud::clamp_subtitle_offset(settings.hud.air.subtitle_offset);
         Ok(settings)
     }
 
@@ -3877,5 +3955,74 @@ touch_fire_while_aiming = true
         assert!((s.slider_3d() - 3.0).abs() < 1e-6);
         s.depth_3d = 450;
         assert!((s.slider_3d() - 3.0).abs() < 1e-6, "slider_3d clamps at 300%");
+    }
+
+    #[test]
+    fn hud_subtitle_scale_serde_compat_clamping_presets_and_gpu_config() {
+        // 1. Legacy settings.toml missing subtitle fields loads cleanly with 100% scale, visible, (0, 0) offset.
+        let legacy_toml = r#"
+[hud]
+show_portraits = true
+portrait_scale = 1.10
+hud_scale = 0.95
+
+[hud.air]
+show_portraits = false
+hud_scale = 0.85
+"#;
+        let legacy = Settings::from_toml_str(legacy_toml).expect("legacy hud parses cleanly");
+        assert!(legacy.hud.show_subtitles);
+        assert!((legacy.hud.subtitle_scale - 1.0).abs() < 1e-6);
+        assert_eq!(legacy.hud.subtitle_offset, [0.0, 0.0]);
+        assert!(legacy.hud.air.show_subtitles);
+        assert!((legacy.hud.air.subtitle_scale - 1.0).abs() < 1e-6);
+        assert_eq!(legacy.hud.air.subtitle_offset, [0.0, 0.0]);
+
+        // 2. Out-of-range hand-edited values clamp cleanly on load.
+        let clamped_toml = r#"
+[hud]
+subtitle_scale = 5.0
+subtitle_offset = [999.0, -999.0]
+
+[hud.air]
+subtitle_scale = 0.1
+subtitle_offset = [-500.0, 400.0]
+"#;
+        let clamped = Settings::from_toml_str(clamped_toml).expect("clamped hud parses");
+        assert_eq!(clamped.hud.subtitle_scale, HudSettings::SUBTITLE_SCALE_MAX);
+        assert_eq!(
+            clamped.hud.subtitle_offset,
+            [HudSettings::SUBTITLE_OFFSET_X_MAX, HudSettings::SUBTITLE_OFFSET_Y_MIN]
+        );
+        assert_eq!(clamped.hud.air.subtitle_scale, HudSettings::SUBTITLE_SCALE_MIN);
+        assert_eq!(
+            clamped.hud.air.subtitle_offset,
+            [HudSettings::SUBTITLE_OFFSET_X_MIN, HudSettings::SUBTITLE_OFFSET_Y_MAX]
+        );
+
+        // 3. Preset detection, copy_profile, and to_gpu_config propagate subtitle settings.
+        let mut hud = HudSettings::default();
+        assert_eq!(hud.detect_preset(), HudPreset::Full);
+        hud.subtitle_scale = 1.35;
+        assert_eq!(hud.detect_preset(), HudPreset::Custom);
+        hud.subtitle_offset = [14.0, -28.0];
+        let gpu_g = hud.to_gpu_config(HudCombatMode::Ground);
+        assert!(gpu_g.show_subtitles);
+        assert!((gpu_g.subtitle_scale - 1.35).abs() < 1e-6);
+        assert_eq!(gpu_g.subtitle_offset, [14.0, -28.0]);
+
+        hud.copy_profile(HudCombatMode::Ground, HudCombatMode::Air);
+        let gpu_a = hud.to_gpu_config(HudCombatMode::Air);
+        assert!((gpu_a.subtitle_scale - 1.35).abs() < 1e-6);
+        assert_eq!(gpu_a.subtitle_offset, [14.0, -28.0]);
+
+        hud.apply_preset(HudPreset::Off);
+        assert!(!hud.show_subtitles);
+        assert_eq!(hud.detect_preset(), HudPreset::Off);
+        hud.apply_preset(HudPreset::Full);
+        assert!(hud.show_subtitles);
+        assert!((hud.subtitle_scale - 1.0).abs() < 1e-6);
+        assert_eq!(hud.subtitle_offset, [0.0, 0.0]);
+        assert_eq!(hud.detect_preset(), HudPreset::Full);
     }
 }
