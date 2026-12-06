@@ -617,14 +617,9 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                     .response
             });
             let stereo = settings.stereo != Stereo3d::Off;
-            row(
-                ui,
-                "3D depth",
-                "Stereoscopic depth slider intensity (100% is the original 3DS maximum; values above 100% boost stereo separation further).",
-                |ui| {
-                    ui.add_enabled(stereo, egui::Slider::new(&mut settings.depth_3d, 0..=300).suffix("%"))
-                },
-            );
+            row(ui, "3D depth", "Stereoscopic depth slider intensity.", |ui| {
+                ui.add_enabled(stereo, egui::Slider::new(&mut settings.depth_3d, 0..=100).suffix("%"))
+            });
             row(ui, "Swap eyes", "Swap left and right eye views.", |ui| {
                 ui.add_enabled(stereo, egui::Checkbox::without_text(&mut settings.swap_eyes))
             });
@@ -8029,14 +8024,15 @@ fn tab_achievements(
     actions: &mut Vec<Action>,
 ) {
     use crate::achievements::{
-        format_commas, format_unix_date, total_points, AchievementFilter, CATALOG,
+        format_commas, format_unix_date, AchievementFilter, CATALOG,
     };
     use ach_palette::*;
 
+    let revealed = menus.achievements.store.post_ch9_revealed();
     let unlocked_cnt = menus.achievements.store.unlocked_count();
-    let total_cnt = CATALOG.len();
+    let total_cnt = menus.achievements.store.visible_total_count();
     let unlocked_pts = menus.achievements.store.unlocked_points();
-    let max_pts = total_points();
+    let max_pts = menus.achievements.store.visible_total_points();
     let pct = if total_cnt > 0 {
         unlocked_cnt as f32 / total_cnt as f32
     } else {
@@ -8195,7 +8191,7 @@ fn tab_achievements(
                 AchievementFilter::Collection => 104.0,
                 AchievementFilter::HighScores => 118.0,
             };
-            if parchment_button(ui, filter.label(), vec2(pill_w, 26.0), active).clicked() {
+            if parchment_button(ui, filter.label_for(revealed), vec2(pill_w, 26.0), active).clicked() {
                 menus.achievements.filter = filter;
             }
         }
@@ -8205,12 +8201,15 @@ fn tab_achievements(
 
     // 3. Content View: High Scores Table OR Achievement Cards
     if menus.achievements.filter == AchievementFilter::HighScores {
-        tab_achievements_high_scores(ui, menus);
+        tab_achievements_high_scores(ui, menus, revealed);
         return;
     }
 
     let filter = menus.achievements.filter;
-    for def in CATALOG.iter().filter(|d| filter.matches(d)) {
+    for def in CATALOG
+        .iter()
+        .filter(|d| (revealed || !d.is_post_ch9_spoiler()) && filter.matches(d))
+    {
         let record = menus.achievements.store.unlocked_record(def.id);
         let unlocked = record.is_some();
         let ranked = record.is_none_or(|r| r.ranked);
@@ -8287,7 +8286,7 @@ fn tab_achievements(
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
                             ui.label(
-                                RichText::new(def.title)
+                                RichText::new(def.display_title(revealed))
                                     .size(13.5)
                                     .strong()
                                     .color(if unlocked { INK } else { MUTED_INK }),
@@ -8377,7 +8376,7 @@ fn tab_achievements(
 }
 
 #[cfg(not(target_os = "horizon"))]
-fn tab_achievements_high_scores(ui: &mut Ui, menus: &Menus) {
+fn tab_achievements_high_scores(ui: &mut Ui, menus: &Menus, post_ch9_revealed: bool) {
     use crate::achievements::format_commas;
     use crate::discord::KIU_CHAPTER_TITLES;
     use ach_palette::*;
@@ -8446,7 +8445,12 @@ fn tab_achievements_high_scores(ui: &mut Ui, menus: &Menus) {
 
             ui.add_space(4.0);
 
-            for (idx, title) in KIU_CHAPTER_TITLES.iter().enumerate() {
+            let visible_chapters = if post_ch9_revealed {
+                KIU_CHAPTER_TITLES.len()
+            } else {
+                9
+            };
+            for (idx, title) in KIU_CHAPTER_TITLES.iter().take(visible_chapters).enumerate() {
                 let score = progress.chapter_scores[idx];
                 let inten = progress.chapter_intensities[idx];
                 let (row_rect, _) = ui.allocate_exact_size(vec2(total_w, 26.0), Sense::hover());

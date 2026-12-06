@@ -141,6 +141,25 @@ pub struct AchievementDef {
     pub is_win: bool,
 }
 
+impl AchievementDef {
+    /// Returns `true` if this achievement spoils Kid Icarus: Uprising's post-Chapter-9
+    /// story twist (Chapters 10–25, Viridi's Offering, or Chapters 23–25 Treasure Hunt panels).
+    pub const fn is_post_ch9_spoiler(&self) -> bool {
+        matches!(self.id, 10..=25 | 35..=51 | 60..=64 | 77)
+    }
+
+    /// Returns the display title for this achievement, keeping Chapter 9 (`ch09_clear`)
+    /// innocently titled `"The Final Battle"` until Chapter 9 has been finished, then
+    /// renaming it to `"The Credits Are a Lie"`.
+    pub const fn display_title(&self, post_ch9_revealed: bool) -> &'static str {
+        if self.id == 9 && !post_ch9_revealed {
+            "The Final Battle"
+        } else {
+            self.title
+        }
+    }
+}
+
 const fn story(
     id: u32,
     event: &'static str,
@@ -496,6 +515,9 @@ pub struct AchievementStore {
     unlocked: BTreeMap<u32, UnlockedRecord>,
     progress: LiveProgressStats,
     session_casual: Option<String>,
+    /// True when any local `01.SAV`–`03.SAV` file on disk has cleared Chapter 9+ (read-only
+    /// spoiler-reveal flag; NEVER unlocks any achievement retroactively).
+    save_has_post_ch9: bool,
 }
 
 impl AchievementStore {
@@ -512,6 +534,7 @@ impl AchievementStore {
             unlocked: BTreeMap::new(),
             progress: LiveProgressStats::default(),
             session_casual: None,
+            save_has_post_ch9: false,
         };
         match std::fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<PersistedAchievements>(&text) {
@@ -528,7 +551,84 @@ impl AchievementStore {
                 log::warn!("achievements: could not read {}: {err}", path.display());
             }
         }
+        if let Some(data_dir) = path.parent() {
+            store.scan_savedata_for_post_ch9(data_dir);
+        }
         store
+    }
+
+    /// Scans `{data_dir}/user/savedata/**/0[123].SAV` read-only to check whether any
+    /// save file has cleared Chapter 9 (or any later chapter). Strictly NEVER unlocks
+    /// any achievement — only reveals post-Chapter-9 entries in the UI.
+    pub fn scan_savedata_for_post_ch9(&mut self, data_dir: &Path) {
+        if self.save_has_post_ch9 {
+            return;
+        }
+        let savedata_root = data_dir.join("user").join("savedata");
+        let Ok(title_dirs) = std::fs::read_dir(&savedata_root) else {
+            return;
+        };
+        for entry in title_dirs.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            for slot in ["01.SAV", "02.SAV", "03.SAV"] {
+                let path = dir.join(slot);
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                if let Some(snap) = KiuSaveSnapshot::parse(&bytes) {
+                    if snap.chapter_intensities[8..25]
+                        .iter()
+                        .any(|&v| v.is_finite() && v > 0.0)
+                    {
+                        self.save_has_post_ch9 = true;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when post-Chapter-9 achievements & Chapter 9's post-clear title
+    /// (`"The Credits Are a Lie"`) should be revealed — either because a save file has
+    /// cleared Chapter 9+ or because Chapter 9 (or any post-Ch 9 achievement) is unlocked.
+    pub fn post_ch9_revealed(&self) -> bool {
+        if self.save_has_post_ch9 {
+            return true;
+        }
+        if self.progress.chapter_intensities[8..25]
+            .iter()
+            .any(|&v| v.is_finite() && v > 0.0)
+        {
+            return true;
+        }
+        if self.unlocked.contains_key(&9) {
+            return true;
+        }
+        self.unlocked
+            .keys()
+            .any(|&id| by_id(id).is_some_and(|d| d.is_post_ch9_spoiler()))
+    }
+
+    /// Total number of achievements currently visible (38 pre-Ch 9, 77 once Ch 9 is cleared).
+    pub fn visible_total_count(&self) -> usize {
+        let revealed = self.post_ch9_revealed();
+        CATALOG
+            .iter()
+            .filter(|a| revealed || !a.is_post_ch9_spoiler())
+            .count()
+    }
+
+    /// Total available points across currently visible achievements.
+    pub fn visible_total_points(&self) -> u32 {
+        let revealed = self.post_ch9_revealed();
+        CATALOG
+            .iter()
+            .filter(|a| revealed || !a.is_post_ch9_spoiler())
+            .map(|a| u32::from(a.points))
+            .sum()
     }
 
     /// Binds or reloads the store at a new `data_dir` (e.g. after storage mode migration).
@@ -1004,14 +1104,25 @@ impl AchievementFilter {
         AchievementFilter::HighScores,
     ];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            AchievementFilter::All => "All (77)",
-            AchievementFilter::Story => "Story (25)",
-            AchievementFilter::Intensity9 => "9.0 (26)",
-            AchievementFilter::TreasureHunt => "Treasure Hunt (19)",
-            AchievementFilter::Collection => "Collection (7)",
-            AchievementFilter::HighScores => "High Scores (25)",
+    pub fn label_for(self, post_ch9_revealed: bool) -> &'static str {
+        if post_ch9_revealed {
+            match self {
+                AchievementFilter::All => "All (77)",
+                AchievementFilter::Story => "Story (25)",
+                AchievementFilter::Intensity9 => "9.0 (26)",
+                AchievementFilter::TreasureHunt => "Treasure Hunt (19)",
+                AchievementFilter::Collection => "Collection (7)",
+                AchievementFilter::HighScores => "High Scores (25)",
+            }
+        } else {
+            match self {
+                AchievementFilter::All => "All (38)",
+                AchievementFilter::Story => "Story (9)",
+                AchievementFilter::Intensity9 => "9.0 (9)",
+                AchievementFilter::TreasureHunt => "Treasure Hunt (14)",
+                AchievementFilter::Collection => "Collection (6)",
+                AchievementFilter::HighScores => "High Scores (9)",
+            }
         }
     }
 
@@ -1287,5 +1398,47 @@ mod tests {
         assert_eq!(format_commas(999), "999");
         assert_eq!(format_commas(1_240), "1,240");
         assert_eq!(format_commas(404_381), "404,381");
+    }
+
+    #[test]
+    fn post_ch9_spoilers_hidden_and_medusa_renames_on_clear() {
+        let mut store = AchievementStore::in_memory();
+        let ch9 = by_event("ch09_clear").unwrap();
+        let ch10 = by_event("ch10_clear").unwrap();
+        let viridi = by_event("viridi_offering_100k").unwrap();
+
+        // Fresh player with no save past Chapter 9: spoilers hidden, Medusa titled "The Final Battle".
+        assert!(!store.post_ch9_revealed());
+        assert_eq!(store.visible_total_count(), 38);
+        assert_eq!(ch9.display_title(false), "The Final Battle");
+        assert!(ch10.is_post_ch9_spoiler());
+        assert!(viridi.is_post_ch9_spoiler());
+        assert_eq!(AchievementFilter::Story.label_for(false), "Story (9)");
+        assert_eq!(AchievementFilter::HighScores.label_for(false), "High Scores (9)");
+
+        // Finishing Chapter 9 reveals all 77 achievements and renames Ch 9 to "The Credits Are a Lie"!
+        assert!(store.record_live_event("ch09_clear").is_some());
+        assert!(store.post_ch9_revealed());
+        assert_eq!(store.visible_total_count(), 77);
+        assert_eq!(ch9.display_title(true), "The Credits Are a Lie");
+        assert_eq!(AchievementFilter::Story.label_for(true), "Story (25)");
+        assert_eq!(AchievementFilter::HighScores.label_for(true), "High Scores (25)");
+
+        // Read-only savedata scan reveals post-Ch 9 without unlocking any achievement retroactively.
+        let dir = std::env::temp_dir().join(format!(
+            "zakuro_ach_post_ch9_scan_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let save_dir = dir.join("user").join("savedata").join("0004000000030100");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let mut raw = vec![0u8; crate::recomp_ach::KIU_SAVE_SIZE];
+        raw[0x100EC + 8 * 4..0x100EC + 9 * 4].copy_from_slice(&5.0f32.to_le_bytes());
+        std::fs::write(save_dir.join("01.SAV"), &raw).unwrap();
+
+        let scanned = AchievementStore::load(dir.join("achievements.json"));
+        assert!(scanned.post_ch9_revealed());
+        assert_eq!(scanned.unlocked_count(), 0, "save scan must never retroactively unlock");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

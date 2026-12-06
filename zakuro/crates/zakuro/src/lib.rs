@@ -6213,7 +6213,7 @@ impl App {
             }
             #[cfg(not(target_os = "horizon"))]
             Action::TestAchievementPopup => {
-                if let Some(def) = achievements::by_event("ch09_clear") {
+                if let Some(def) = achievements::by_event("ch01_clear") {
                     let ranked = self.menus.achievements.store.session_casual().is_none();
                     self.menus.achievements.toasts.enqueue_preview(def, ranked);
                 }
