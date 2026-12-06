@@ -27,7 +27,7 @@
 //!    (`0x004E3774` USA / `0x004E3844` EUR) and triggers a crisp native barrel roll in the
 //!    currently held movement direction when the Sprint / Dodge binding is pressed.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use recomp_abi::{Context, EXIT_UNWIND};
 
@@ -39,9 +39,9 @@ use crate::hints::{
     KIU_USA_TEXT_HASH,
 };
 use crate::{
-    SPRINT_FLAG_ACTIVE, SPRINT_FLAG_AIR_ROLL_CONSUMED, SPRINT_FLAG_AIR_SUPPRESS_ROLL,
-    SPRINT_FLAG_AIR_TRIGGER_ROLL, SPRINT_FLAG_CONSUMED, SPRINT_FLAG_SUPPRESS_FLICK,
-    SPRINT_FLAG_TRIGGER_DASH,
+    unpack_menu_hover, MenuHoverMailbox, MAILBOX_MENU_HOVER_WORD, SPRINT_FLAG_ACTIVE,
+    SPRINT_FLAG_AIR_ROLL_CONSUMED, SPRINT_FLAG_AIR_SUPPRESS_ROLL, SPRINT_FLAG_AIR_TRIGGER_ROLL,
+    SPRINT_FLAG_CONSUMED, SPRINT_FLAG_SUPPRESS_FLICK, SPRINT_FLAG_TRIGGER_DASH,
 };
 
 /// Classic 4:3 CRT aspect ratio (`320 / 240`).
@@ -202,17 +202,23 @@ struct KiuAddresses {
     fn_reposition_dash: u32,
     fn_reticle_visual_transform: u32,
     fn_air_barrel_roll: u32,
+    fn_pause_input: u32,
+    fn_dialog_input: u32,
+    fn_menu_touch_update: u32,
+    fn_menu_raycast: u32,
+    fn_menu_dispatch_down: u32,
     enemy_list_guard: u32,
     enemy_list_head: u32,
     fighter_list_guard: u32,
     fighter_list_head: u32,
     target_comp_key: u32,
+    menu_body_name_key: u32,
     air_reticle_vtable: u32,
     perspective_proj_vtable: u32,
 }
 
 impl KiuAddresses {
-    const fn override_addrs(self) -> [u32; 13] {
+    const fn override_addrs(self) -> [u32; 16] {
         [
             self.fn_on_foot_mode,
             self.fn_flying_mode,
@@ -227,6 +233,9 @@ impl KiuAddresses {
             self.fn_reposition_dash,
             self.fn_reticle_visual_transform,
             self.fn_air_barrel_roll,
+            self.fn_pause_input,
+            self.fn_dialog_input,
+            self.fn_menu_touch_update,
         ]
     }
 }
@@ -245,11 +254,17 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     fn_reposition_dash: 0x004E_CC78,
     fn_reticle_visual_transform: 0x007C_4854,
     fn_air_barrel_roll: 0x004E_3774,
+    fn_pause_input: 0x0060_DC7C,
+    fn_dialog_input: 0x0072_26C4,
+    fn_menu_touch_update: 0x00A3_95E0,
+    fn_menu_raycast: 0x00A3_8324,
+    fn_menu_dispatch_down: 0x00A3_8728,
     enemy_list_guard: 0x00D6_3710,
     enemy_list_head: 0x00F2_5A78,
     fighter_list_guard: 0x00D6_3708,
     fighter_list_head: 0x00F2_5A68,
     target_comp_key: 0x00D7_6244,
+    menu_body_name_key: 0x00D7_1744,
     air_reticle_vtable: 0x00CF_1B40,
     perspective_proj_vtable: 0x00D2_0080,
 };
@@ -268,11 +283,17 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     fn_reposition_dash: 0x004E_CD48,
     fn_reticle_visual_transform: 0x007C_49EC,
     fn_air_barrel_roll: 0x004E_3844,
+    fn_pause_input: 0x0060_DDC8,
+    fn_dialog_input: 0x0072_285C,
+    fn_menu_touch_update: 0x00A3_9864,
+    fn_menu_raycast: 0x00A3_85A8,
+    fn_menu_dispatch_down: 0x00A3_89AC,
     enemy_list_guard: 0x00D6_3710,
     enemy_list_head: 0x00F2_5A78,
     fighter_list_guard: 0x00D6_3708,
     fighter_list_head: 0x00F2_5A68,
     target_comp_key: 0x00D7_6244,
+    menu_body_name_key: 0x00D7_1744,
     air_reticle_vtable: 0x00CF_1BE0,
     perspective_proj_vtable: 0x00D2_0120,
 };
@@ -291,8 +312,8 @@ impl KiuRegion for Eur {
     const ADDRS: KiuAddresses = EUR_ADDRS;
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 13] = USA_ADDRS.override_addrs();
-pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 13] = EUR_ADDRS.override_addrs();
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 16] = USA_ADDRS.override_addrs();
+pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 16] = EUR_ADDRS.override_addrs();
 
 pub fn default_plugin_state() -> PluginState {
     let mut state = PluginState::default();
@@ -309,7 +330,7 @@ pub fn aot_compile_options(program_id: u64) -> CompileOptions {
     }
 }
 
-const USA_OVERRIDES: [(u32, OverrideFn); 13] = [
+const USA_OVERRIDES: [(u32, OverrideFn); 16] = [
     (USA_ADDRS.fn_on_foot_mode, override_006ea040::<Usa>),
     (USA_ADDRS.fn_flying_mode, override_00a3edcc::<Usa>),
     (USA_ADDRS.fn_air_reticle_keep, override_006d269c::<Usa>),
@@ -323,9 +344,12 @@ const USA_OVERRIDES: [(u32, OverrideFn); 13] = [
     (USA_ADDRS.fn_reposition_dash, override_004ecc78::<Usa>),
     (USA_ADDRS.fn_reticle_visual_transform, override_007c4854::<Usa>),
     (USA_ADDRS.fn_air_barrel_roll, override_004e3774::<Usa>),
+    (USA_ADDRS.fn_pause_input, override_0060dc7c::<Usa>),
+    (USA_ADDRS.fn_dialog_input, override_007226c4::<Usa>),
+    (USA_ADDRS.fn_menu_touch_update, override_00a395e0::<Usa>),
 ];
 
-const EUR_OVERRIDES: [(u32, OverrideFn); 13] = [
+const EUR_OVERRIDES: [(u32, OverrideFn); 16] = [
     (EUR_ADDRS.fn_on_foot_mode, override_006ea040::<Eur>),
     (EUR_ADDRS.fn_flying_mode, override_00a3edcc::<Eur>),
     (EUR_ADDRS.fn_air_reticle_keep, override_006d269c::<Eur>),
@@ -339,6 +363,9 @@ const EUR_OVERRIDES: [(u32, OverrideFn); 13] = [
     (EUR_ADDRS.fn_reposition_dash, override_004ecc78::<Eur>),
     (EUR_ADDRS.fn_reticle_visual_transform, override_007c4854::<Eur>),
     (EUR_ADDRS.fn_air_barrel_roll, override_004e3774::<Eur>),
+    (EUR_ADDRS.fn_pause_input, override_0060dc7c::<Eur>),
+    (EUR_ADDRS.fn_dialog_input, override_007226c4::<Eur>),
+    (EUR_ADDRS.fn_menu_touch_update, override_00a395e0::<Eur>),
 ];
 
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
@@ -356,6 +383,7 @@ const GAME_MODE: u32 = MAILBOX + 12;
 const SPRINT_CTRL: u32 = MAILBOX + 16;
 const FREE_CAM_DX: u32 = MAILBOX + (crate::MAILBOX_FREE_CAM_DX_WORD as u32) * 4;
 const FREE_CAM_DY: u32 = MAILBOX + (crate::MAILBOX_FREE_CAM_DY_WORD as u32) * 4;
+const MENU_HOVER: u32 = MAILBOX + (MAILBOX_MENU_HOVER_WORD as u32) * 4;
 const GAME_ON_FOOT: u32 = 1;
 const GAME_FLYING: u32 = 2;
 
@@ -2529,6 +2557,543 @@ def_override!(fn override_004e3774<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
     }
 });
 
+// ---------------------------------------------------------------------------
+// 9. Native Menu Mouse Hover Overrides (Pause, Confirmation Dialogs, Frontend)
+// ---------------------------------------------------------------------------
+
+/// Dialog focused button text color (`0x190F_0FFF`, from KIU `0x00722A38`).
+const DIALOG_COLOR_FOCUSED: u32 = 0x190F_0FFF;
+/// Dialog unfocused button text color (`0xC7A7_86FF`, from KIU `0x00722A3C`).
+const DIALOG_COLOR_UNFOCUSED: u32 = 0xC7A7_86FF;
+/// Dialog ready/interactive bit in `[dialog + 0x270]`.
+const DIALOG_FLAG_INTERACTIVE: u32 = 0x0020_0000;
+
+/// Packed last-seen hover state for Pause, Dialog, and Frontend menus:
+/// - `PAUSE_HOVER_SEQ`: last movement `seq` applied to `fn_pause_input`
+/// - `DIALOG_HOVER_SEQ`: last movement `seq` applied to `fn_dialog_input`
+/// - `FRONTEND_HOVER_SEQ`: last movement `seq` applied to `fn_menu_touch_update`
+/// - `FRONTEND_HOVER_TARGET`: `(actor_ptr as u64) << 32 | (part_idx as u64)`
+static PAUSE_HOVER_SEQ: AtomicU32 = AtomicU32::new(0);
+static DIALOG_HOVER_SEQ: AtomicU32 = AtomicU32::new(0);
+static FRONTEND_HOVER_SEQ: AtomicU32 = AtomicU32::new(0);
+static FRONTEND_HOVER_TARGET: AtomicU64 = AtomicU64::new(0);
+
+/// Resets internal guest menu-hover tracking (e.g. on game restart or unit tests).
+pub fn reset_menu_hover_override_state() {
+    PAUSE_HOVER_SEQ.store(0, Ordering::Relaxed);
+    DIALOG_HOVER_SEQ.store(0, Ordering::Relaxed);
+    FRONTEND_HOVER_SEQ.store(0, Ordering::Relaxed);
+    FRONTEND_HOVER_TARGET.store(0, Ordering::Relaxed);
+}
+
+/// Pure decision helper for `override_0060dc7c` (`PauseMenu::UpdateInput`).
+///
+/// Injects synthetic `touch_held = 1, touch_trigger = 0` at `(hover.x, hover.y)`
+/// strictly when:
+/// - hover is active, not clicking, and `hover.seq != 0`,
+/// - pointer actually moved (`hover.seq != last_seq`),
+/// - no real touch/click is active (`real_touch_held == 0 && real_touch_trigger == 0`),
+/// - no D-pad/stick direction is active (`pad_dir == -1`),
+/// - no Pause Options slider is actively being dragged (`!slider_dragging`).
+#[inline]
+pub fn pause_hover_should_inject(
+    hover: MenuHoverMailbox,
+    last_seq: u8,
+    real_touch_held: u32,
+    real_touch_trigger: u32,
+    pad_dir: i32,
+    slider_dragging: bool,
+) -> bool {
+    hover.active
+        && !hover.clicking
+        && hover.seq != 0
+        && hover.seq != last_seq
+        && real_touch_held == 0
+        && real_touch_trigger == 0
+        && pad_dir < 0
+        && !slider_dragging
+}
+
+/// Pure hitbox hit-test helper for `override_007226c4` (`Dialog::UpdateInput`).
+///
+/// Matches KIU's native inclusive hitbox bounds `x0 <= hx <= x1 && y0 <= hy <= y1`.
+#[inline]
+pub fn dialog_hover_hit_index(hx: i32, hy: i32, hitboxes: &[(i16, i16, i16, i16)]) -> Option<usize> {
+    for (idx, &(x0, x1, y0, y1)) in hitboxes.iter().enumerate() {
+        if hx >= x0 as i32 && hx <= x1 as i32 && hy >= y0 as i32 && hy <= y1 as i32 {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Returns `true` when a frontend `MenuTouchController` hit target is a safe
+/// two-tap focusable button (focuses on `OnClick(0x01)` without immediately
+/// confirming/activating) rather than a single-click immediate-action control
+/// (Back arrow, Scrollbar, ON/OFF toggle, Sort/Page/Erase/Copy/SingleClick).
+#[inline]
+pub fn is_safe_frontend_hover_target(body_name: &str, entry_name: &str, hx: u16, hy: u16) -> bool {
+    let body_low = body_name.to_ascii_lowercase();
+    let entry_low = entry_name.to_ascii_lowercase();
+
+    // Reject empty/unidentified targets conservatively unless an explicit body or mesh name exists.
+    if body_low.is_empty() && entry_low.is_empty() {
+        return false;
+    }
+
+    // Never hover-fire immediate ON/OFF toggle switches (`nh_ON` / `nh_OFF`) in Options.
+    if entry_low == "nh_on" || entry_low == "nh_off" {
+        return false;
+    }
+
+    // Never hover-fire Back buttons, Scrollbars, SingleClick immediate buttons,
+    // Page/Sort/Tab/OK/Cancel/Erase/Copy/Cauldron controls.
+    for blocked in [
+        "back",
+        "return",
+        "scroll",
+        "scrbar",
+        "slider",
+        "bar",
+        "singleclick",
+        "single_click",
+        "cauldron",
+        "nabe",
+        "erase",
+        "delete",
+        "copy",
+        "sort",
+        "page",
+        "tab",
+        "arrow",
+        "allow",
+        "okbutton",
+        "howtoplay",
+        "manual",
+        "arcard",
+        "arbutton",
+        "gear_btn",
+        "x_btn",
+        "toggle",
+        "switch",
+        "close",
+        "cancel",
+        "dec",
+        "inc",
+        "plus",
+        "minus",
+    ] {
+        if body_low.contains(blocked) || entry_low.contains(blocked) {
+            return false;
+        }
+    }
+
+    // In KIU's Weapon / Armory list (`WpnBt120` etc.), a single mesh covers the
+    // rows, favorite star column (`x < 52`), and right scrollbar (`x >= 264`).
+    // Restrict hover to the row body so hovering the scrollbar or star never
+    // triggers unintended grabs or favorite toggles.
+    if body_low.starts_with("wpnbt") && (!(52..264).contains(&hx) || !(34..206).contains(&hy)) {
+        return false;
+    }
+
+    true
+}
+
+/// Computes the deduplication key for a hovered frontend menu target.
+///
+/// Multi-row list containers (`WpnBt*`, etc.) share one `(actor, part)` across
+/// all visible rows and resolve the focused row from `(x, y)`, so we include a
+/// coarse vertical band (`hy / 8`) in their key to allow smooth row-by-row hover.
+#[inline]
+pub fn frontend_hover_target_key(actor: u32, hit_part: u32, body_name: &str, hy: u16) -> u64 {
+    let body_low = body_name.to_ascii_lowercase();
+    let band = if body_low.starts_with("wpnbt") || body_low.contains("list") {
+        (hy / 8) as u64
+    } else {
+        0
+    };
+    ((actor as u64) << 32) | (((hit_part & 0xFFFF) as u64) << 16) | (band & 0xFFFF)
+}
+
+#[inline]
+unsafe fn find_actor_component(ctx: &mut Context, entity: u32, comp_key: u32) -> u32 {
+    if !valid_heap_ptr(entity) {
+        return 0;
+    }
+    let end_node = entity + 0x1A8;
+    let mut cur = unsafe { mem_read32(ctx, entity + 0x1AC) };
+    let mut best = end_node;
+    for _ in 0..64 {
+        if !valid_heap_ptr(cur) {
+            break;
+        }
+        if unsafe { mem_read8(ctx, cur + 0x10) } == 0 {
+            break;
+        }
+        let k = unsafe { mem_read32(ctx, cur + 0x14) };
+        if k < comp_key {
+            cur = unsafe { mem_read32(ctx, cur + 0x0C) };
+        } else {
+            best = cur;
+            cur = unsafe { mem_read32(ctx, cur + 0x08) };
+        }
+    }
+    if best == end_node || !valid_heap_ptr(best) {
+        return 0;
+    }
+    if unsafe { mem_read32(ctx, best + 0x14) } > comp_key {
+        return 0;
+    }
+    let found = unsafe { mem_read32(ctx, best) };
+    let end_val = unsafe { mem_read32(ctx, end_node) };
+    if found == end_val || !valid_heap_ptr(found) {
+        return 0;
+    }
+    found
+}
+
+#[inline]
+unsafe fn read_guest_cstr<'a>(ctx: &mut Context, ptr: u32, buf: &'a mut [u8; 64]) -> &'a str {
+    if ptr < 0x0010_0000 || ptr >= 0x1800_0000 {
+        return "";
+    }
+    let mut len = 0usize;
+    while len < buf.len() {
+        let b = unsafe { mem_read8(ctx, ptr.wrapping_add(len as u32)) };
+        if b == 0 {
+            break;
+        }
+        if !(0x20..=0x7E).contains(&b) {
+            break;
+        }
+        buf[len] = b;
+        len += 1;
+    }
+    std::str::from_utf8(&buf[..len]).unwrap_or("")
+}
+
+#[inline]
+unsafe fn call_guest_fn(aot_ctx: *mut AotExecContext, guest_pc: u32) -> bool {
+    let loaded = unsafe { (*aot_ctx).loaded_ptr };
+    if loaded.is_null() {
+        return false;
+    }
+    let Some(body) = (unsafe { &*loaded }).lookup_uncached(guest_pc) else {
+        return false;
+    };
+    unsafe { call_original(aot_ctx, body, guest_pc) }
+}
+
+// In-battle Pause menu hover (`PauseMenu::UpdateInput`, `0x0060DC7C` USA / `0x0060DDC8` EUR).
+//
+// KIU's pause sub-handlers (`0xA129F0`, `0xA01DA0`, `0x9E42D0`) natively treat
+// `touch_held = 1, touch_trigger = 0` as hover-highlight without activating,
+// and activate cleanly on the first real click (`touch_trigger = 1`).
+def_override!(fn override_0060dc7c<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let ec = &mut *aot_ctx;
+        let pause_mgr = ec.ctx.r[0];
+        let pad_dir = ec.ctx.r[2] as i32;
+        let real_touch_held = ec.ctx.r[3];
+        let sp = ec.ctx.r[13];
+        let real_touch_trigger = mem_read32(&mut ec.ctx, sp);
+        let orig_x = mem_read32(&mut ec.ctx, sp.wrapping_add(4));
+        let orig_y = mem_read32(&mut ec.ctx, sp.wrapping_add(8));
+
+        let hover = unpack_menu_hover(mem_read32(&mut ec.ctx, MENU_HOVER));
+        if !hover.active {
+            PAUSE_HOVER_SEQ.store(0, Ordering::Relaxed);
+        }
+        let last_seq = PAUSE_HOVER_SEQ.load(Ordering::Relaxed) as u8;
+        let slider_dragging = valid_guest_ptr(pause_mgr)
+            && (mem_read32(&mut ec.ctx, pause_mgr.wrapping_add(0x243C + 0x704)) & 0x10) != 0;
+
+        let inject = pause_hover_should_inject(
+            hover,
+            last_seq,
+            real_touch_held,
+            real_touch_trigger,
+            pad_dir,
+            slider_dragging,
+        );
+
+        if inject {
+            PAUSE_HOVER_SEQ.store(hover.seq as u32, Ordering::Relaxed);
+            ec.ctx.r[3] = 1; // touch_held = 1 (hover highlight)
+            mem_write32(&mut ec.ctx, sp, 0); // touch_trigger = 0 (do NOT click/activate)
+            mem_write32(&mut ec.ctx, sp.wrapping_add(4), hover.x as u32);
+            mem_write32(&mut ec.ctx, sp.wrapping_add(8), hover.y as u32);
+        } else if real_touch_held != 0 || real_touch_trigger != 0 || pad_dir >= 0 {
+            if hover.seq != 0 {
+                PAUSE_HOVER_SEQ.store(hover.seq as u32, Ordering::Relaxed);
+            }
+        }
+
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_pause_input);
+
+        if inject {
+            let ec = &mut *aot_ctx;
+            mem_write32(&mut ec.ctx, sp, real_touch_trigger);
+            mem_write32(&mut ec.ctx, sp.wrapping_add(4), orig_x);
+            mem_write32(&mut ec.ctx, sp.wrapping_add(8), orig_y);
+        }
+    }
+});
+
+// Confirmation & System Dialog hover (`Dialog::UpdateInput`, `0x007226C4` USA / `0x0072285C` EUR).
+//
+// Runs the original handler first so real clicks and D-pad/A/B inputs always take
+// priority; then, when the pointer has moved over a dialog button hitbox while the
+// dialog is interactive (`[dialog + 0x270] & 0x0020_0000`), updates the highlighted
+// button index (`[dialog + 0x294]`) and button text highlight colors without confirming.
+def_override!(fn override_007226c4<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let dialog = (*aot_ctx).ctx.r[0];
+        let prev_sel = if valid_guest_ptr(dialog) {
+            mem_read32(&mut (*aot_ctx).ctx, dialog.wrapping_add(0x294)) as i32
+        } else {
+            -1
+        };
+
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_dialog_input);
+        if !completed || !valid_guest_ptr(dialog) {
+            return;
+        }
+
+        let ec = &mut *aot_ctx;
+        let hover = unpack_menu_hover(mem_read32(&mut ec.ctx, MENU_HOVER));
+        if !hover.active {
+            DIALOG_HOVER_SEQ.store(0, Ordering::Relaxed);
+            return;
+        }
+        if hover.clicking || hover.seq == 0 {
+            if hover.seq != 0 {
+                DIALOG_HOVER_SEQ.store(hover.seq as u32, Ordering::Relaxed);
+            }
+            return;
+        }
+
+        let cur_sel = mem_read32(&mut ec.ctx, dialog.wrapping_add(0x294)) as i32;
+        if cur_sel != prev_sel {
+            // D-pad or click just changed selection on this tick; defer to it.
+            DIALOG_HOVER_SEQ.store(hover.seq as u32, Ordering::Relaxed);
+            return;
+        }
+
+        let last_seq = DIALOG_HOVER_SEQ.load(Ordering::Relaxed) as u8;
+        if hover.seq == last_seq {
+            return;
+        }
+
+        let flags = mem_read32(&mut ec.ctx, dialog.wrapping_add(0x270));
+        if (flags & DIALOG_FLAG_INTERACTIVE) == 0 {
+            return;
+        }
+
+        let btn_count = mem_read32(&mut ec.ctx, dialog.wrapping_add(0x28C)) as i32;
+        if !(1..=3).contains(&btn_count) {
+            return;
+        }
+
+        DIALOG_HOVER_SEQ.store(hover.seq as u32, Ordering::Relaxed);
+
+        let mut hitboxes = [(0i16, 0i16, 0i16, 0i16); 3];
+        let count = btn_count as usize;
+        for (i, slot) in hitboxes.iter_mut().take(count).enumerate() {
+            let base = dialog.wrapping_add(0x2A8 + (i as u32) * 8);
+            let w0 = mem_read32(&mut ec.ctx, base);
+            let w1 = mem_read32(&mut ec.ctx, base.wrapping_add(4));
+            *slot = (
+                (w0 & 0xFFFF) as i16,
+                (w0 >> 16) as i16,
+                (w1 & 0xFFFF) as i16,
+                (w1 >> 16) as i16,
+            );
+        }
+
+        if let Some(hit) = dialog_hover_hit_index(hover.x as i32, hover.y as i32, &hitboxes[..count]) {
+            let hit_i32 = hit as i32;
+            if hit_i32 != cur_sel {
+                mem_write32(&mut ec.ctx, dialog.wrapping_add(0x294), hit as u32);
+                let vis = mem_read32(&mut ec.ctx, dialog.wrapping_add(0x2C4));
+                mem_write32(&mut ec.ctx, dialog.wrapping_add(0x2C4), vis & !0xE);
+                for k in 0..count {
+                    let color = if k == hit {
+                        DIALOG_COLOR_FOCUSED
+                    } else {
+                        DIALOG_COLOR_UNFOCUSED
+                    };
+                    mem_write32(
+                        &mut ec.ctx,
+                        dialog.wrapping_add(0x314 + (k as u32) * 0x28),
+                        color,
+                    );
+                }
+            }
+        }
+    }
+});
+
+// Frontend 3D Menu Touch hover (`MenuTouchController::Update`, `0x00A395E0` USA / `0x00A39864` EUR).
+//
+// Runs the original update first so real clicks, releases, drags, and 3D model
+// orbiting execute untouched. When no real touch is active and the mouse moved to a
+// new bottom-screen coordinate on a hover-safe frontend screen, raycasts via KIU's
+// own `fn_menu_raycast` (`0x00A38324` USA / `0x00A385A8` EUR), filters out single-click
+// immediate-action widgets (Back, Scrollbar, ON/OFF switches, etc.), and focuses the
+// hovered button via `fn_menu_dispatch_down` (`0x00A38728` USA / `0x00A389AC` EUR)
+// without setting `was_touching` (`[self + 0x2C]`), drag grab, or `OnTouchRelease`.
+def_override!(fn override_00a395e0<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let self_ptr = (*aot_ctx).ctx.r[0];
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_menu_touch_update);
+        if !completed || !valid_guest_ptr(self_ptr) {
+            return;
+        }
+
+        let ec = &mut *aot_ctx;
+        let hover = unpack_menu_hover(mem_read32(&mut ec.ctx, MENU_HOVER));
+        if !hover.active {
+            FRONTEND_HOVER_SEQ.store(0, Ordering::Relaxed);
+            FRONTEND_HOVER_TARGET.store(0, Ordering::Relaxed);
+            return;
+        }
+        if hover.clicking || !hover.frontend_safe || hover.seq == 0 {
+            if hover.clicking {
+                FRONTEND_HOVER_TARGET.store(0, Ordering::Relaxed);
+            }
+            if hover.seq != 0 {
+                FRONTEND_HOVER_SEQ.store(hover.seq as u32, Ordering::Relaxed);
+            }
+            return;
+        }
+
+        let last_seq = FRONTEND_HOVER_SEQ.load(Ordering::Relaxed) as u8;
+        if hover.seq == last_seq {
+            return;
+        }
+
+        // Never inject synthetic hover while any real touch, click, drag, orbit, or disable flag is active.
+        let touch_trigger = mem_read32(&mut ec.ctx, self_ptr.wrapping_add(0x20));
+        let touch_held = mem_read32(&mut ec.ctx, self_ptr.wrapping_add(0x24));
+        let touch_release = mem_read32(&mut ec.ctx, self_ptr.wrapping_add(0x28));
+        let was_touching = mem_read8(&mut ec.ctx, self_ptr.wrapping_add(0x2C));
+        let disabled = mem_read8(&mut ec.ctx, self_ptr.wrapping_add(0x200));
+        let drag_obj = mem_read32(&mut ec.ctx, self_ptr.wrapping_add(0x5FC));
+        let orbit_active = mem_read8(&mut ec.ctx, self_ptr.wrapping_add(0x604));
+        if touch_trigger != 0
+            || touch_held != 0
+            || touch_release != 0
+            || was_touching != 0
+            || disabled != 0
+            || drag_obj != 0
+            || orbit_active != 0
+        {
+            FRONTEND_HOVER_SEQ.store(hover.seq as u32, Ordering::Relaxed);
+            FRONTEND_HOVER_TARGET.store(0, Ordering::Relaxed);
+            return;
+        }
+
+        FRONTEND_HOVER_SEQ.store(hover.seq as u32, Ordering::Relaxed);
+
+        // Save guest register state before invoking KIU's native raycast & focus helpers.
+        let saved_r = ec.ctx.r;
+        let saved_flags = (ec.ctx.n, ec.ctx.z, ec.ctx.c, ec.ctx.v, ec.ctx.q, ec.ctx.ge, ec.ctx.thumb);
+        let mut saved_vfp = [0u32; 16];
+        for (i, slot) in saved_vfp.iter_mut().enumerate() {
+            *slot = *ec.ctx.vfp.add(i);
+        }
+
+        // Allocate 32 bytes of aligned guest scratch stack space:
+        // [scratch + 0..16]  = HitResult { node, part_idx, z, entry }
+        // [scratch + 16..24] = [hover_x as f32, hover_y as f32]
+        let scratch = (saved_r[13].wrapping_sub(32)) & !7;
+        let pos_ptr = scratch.wrapping_add(16);
+        mem_write32(&mut ec.ctx, scratch, 0);
+        mem_write32(&mut ec.ctx, scratch.wrapping_add(4), u32::MAX);
+        mem_write32(&mut ec.ctx, scratch.wrapping_add(8), 0);
+        mem_write32(&mut ec.ctx, scratch.wrapping_add(12), 0);
+        mem_write32(&mut ec.ctx, pos_ptr, (hover.x as f32).to_bits());
+        mem_write32(&mut ec.ctx, pos_ptr.wrapping_add(4), (hover.y as f32).to_bits());
+
+        ec.ctx.r[0] = scratch;
+        ec.ctx.r[1] = self_ptr;
+        ec.ctx.r[2] = pos_ptr;
+        ec.ctx.r[13] = scratch;
+        let ray_ok = call_guest_fn(aot_ctx, R::ADDRS.fn_menu_raycast);
+
+        let mut dispatch_safe = false;
+        let mut target_key: u64 = 0;
+
+        if ray_ok {
+            let ec = &mut *aot_ctx;
+            let hit_node = mem_read32(&mut ec.ctx, scratch);
+            let hit_part = mem_read32(&mut ec.ctx, scratch.wrapping_add(4));
+            let hit_entry = mem_read32(&mut ec.ctx, scratch.wrapping_add(12));
+
+            if valid_guest_ptr(hit_node) && hit_part != u32::MAX && valid_guest_ptr(hit_entry) {
+                let actor = mem_read32(&mut ec.ctx, hit_node.wrapping_add(0x38));
+                if valid_guest_ptr(actor) {
+                    let mut entry_buf = [0u8; 64];
+                    let entry_str_ptr = mem_read32(&mut ec.ctx, hit_entry);
+                    let entry_name = read_guest_cstr(&mut ec.ctx, entry_str_ptr, &mut entry_buf);
+
+                    let mut body_buf = [0u8; 64];
+                    let body_name = {
+                        let comp = find_actor_component(
+                            &mut ec.ctx,
+                            actor,
+                            R::ADDRS.menu_body_name_key,
+                        );
+                        if valid_guest_ptr(comp) {
+                            let body_param = mem_read32(&mut ec.ctx, comp.wrapping_add(0x1C));
+                            if valid_guest_ptr(body_param) {
+                                let name_ptr = mem_read32(&mut ec.ctx, body_param.wrapping_add(0x1C));
+                                read_guest_cstr(&mut ec.ctx, name_ptr, &mut body_buf)
+                            } else {
+                                ""
+                            }
+                        } else {
+                            ""
+                        }
+                    };
+
+                    let safe = is_safe_frontend_hover_target(body_name, entry_name, hover.x, hover.y);
+                    if safe {
+                        target_key = frontend_hover_target_key(actor, hit_part, body_name, hover.y);
+                        if target_key != FRONTEND_HOVER_TARGET.load(Ordering::Relaxed) {
+                            dispatch_safe = true;
+                        }
+                    } else {
+                        FRONTEND_HOVER_TARGET.store(0, Ordering::Relaxed);
+                    }
+                }
+            } else {
+                // Pointer moved onto empty space — clear last hovered target so
+                // re-entering the same button later highlights it immediately.
+                FRONTEND_HOVER_TARGET.store(0, Ordering::Relaxed);
+            }
+        }
+
+        if dispatch_safe {
+            let ec = &mut *aot_ctx;
+            FRONTEND_HOVER_TARGET.store(target_key, Ordering::Relaxed);
+            ec.ctx.r[0] = self_ptr;
+            ec.ctx.r[1] = pos_ptr;
+            ec.ctx.r[13] = scratch;
+            let _ = call_guest_fn(aot_ctx, R::ADDRS.fn_menu_dispatch_down);
+        }
+
+        // Restore guest registers & flags cleanly before returning to caller.
+        let ec = &mut *aot_ctx;
+        ec.ctx.r = saved_r;
+        (ec.ctx.n, ec.ctx.z, ec.ctx.c, ec.ctx.v, ec.ctx.q, ec.ctx.ge, ec.ctx.thumb) = saved_flags;
+        for (i, &val) in saved_vfp.iter().enumerate() {
+            *ec.ctx.vfp.add(i) = val;
+        }
+    }
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3120,5 +3685,95 @@ mod tests {
             "held_bits at +0x18 must not be disturbed"
         );
         assert_eq!(backing[0x100 + 0x1AA], 0x77, "trailing byte at +0x1AA must not be disturbed");
+    }
+
+    #[test]
+    fn menu_hover_override_addrs_match_usa_and_eur() {
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 16);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 16);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[13], 0x0060_DC7C);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[13], 0x0060_DDC8);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[14], 0x0072_26C4);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[14], 0x0072_285C);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[15], 0x00A3_95E0);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[15], 0x00A3_9864);
+        assert_eq!(USA_ADDRS.fn_menu_raycast + 0x284, EUR_ADDRS.fn_menu_raycast);
+        assert_eq!(USA_ADDRS.fn_menu_dispatch_down + 0x284, EUR_ADDRS.fn_menu_dispatch_down);
+        assert_eq!(USA_ADDRS.menu_body_name_key, EUR_ADDRS.menu_body_name_key);
+    }
+
+    #[test]
+    fn pause_hover_should_inject_respects_stationary_cursor_pad_click_and_slider_drag() {
+        let hover = MenuHoverMailbox {
+            x: 160,
+            y: 130,
+            active: true,
+            clicking: false,
+            frontend_safe: false,
+            seq: 5,
+        };
+        assert!(pause_hover_should_inject(hover, 4, 0, 0, -1, false));
+        assert!(!pause_hover_should_inject(hover, 5, 0, 0, -1, false));
+        assert!(!pause_hover_should_inject(hover, 4, 1, 0, -1, false));
+        assert!(!pause_hover_should_inject(hover, 4, 0, 1, -1, false));
+        assert!(!pause_hover_should_inject(
+            MenuHoverMailbox { clicking: true, ..hover },
+            4,
+            0,
+            0,
+            -1,
+            false
+        ));
+        assert!(!pause_hover_should_inject(hover, 4, 0, 0, 2, false));
+        assert!(!pause_hover_should_inject(hover, 4, 0, 0, -1, true));
+        assert!(!pause_hover_should_inject(MenuHoverMailbox::default(), 0, 0, 0, -1, false));
+    }
+
+    #[test]
+    fn dialog_hover_hit_index_matches_inclusive_hitboxes_and_rejects_empty_space() {
+        let boxes = [(30i16, 145i16, 140i16, 190i16), (175, 290, 140, 190)];
+        assert_eq!(dialog_hover_hit_index(95, 165, &boxes), Some(0));
+        assert_eq!(dialog_hover_hit_index(30, 140, &boxes), Some(0));
+        assert_eq!(dialog_hover_hit_index(225, 165, &boxes), Some(1));
+        assert_eq!(dialog_hover_hit_index(290, 190, &boxes), Some(1));
+        assert_eq!(dialog_hover_hit_index(160, 165, &boxes), None);
+        assert_eq!(dialog_hover_hit_index(100, 60, &boxes), None);
+    }
+
+    #[test]
+    fn frontend_hover_target_filter_blocks_single_click_widgets_and_allows_focusable_buttons() {
+        assert!(is_safe_frontend_hover_target("book_01", "Book01", 95, 125));
+        assert!(is_safe_frontend_hover_target("SinglePlay", "BL_B0000", 115, 45));
+        assert!(is_safe_frontend_hover_target("StartMission", "BL_B0000", 160, 185));
+        assert!(is_safe_frontend_hover_target("Alter", "BL_B0000", 270, 130));
+        assert!(is_safe_frontend_hover_target("BtThumbnail", "ML_B0002", 160, 165));
+        assert!(is_safe_frontend_hover_target("WpnBt120", "BL_B0001", 140, 76));
+
+        assert!(!is_safe_frontend_hover_target("Return", "BackN", 18, 220));
+        assert!(!is_safe_frontend_hover_target("return", "BL_B0000", 20, 220));
+        assert!(!is_safe_frontend_hover_target("BtScrBar", "BL_B0000", 110, 228));
+        assert!(!is_safe_frontend_hover_target("WpnPage122", "allow01", 130, 224));
+        assert!(!is_safe_frontend_hover_target("OptionToggle", "nh_ON", 180, 90));
+        assert!(!is_safe_frontend_hover_target("OptionToggle", "nh_OFF", 220, 90));
+        assert!(!is_safe_frontend_hover_target(
+            "MenuEquip02BottomSingleClickButton",
+            "BL_B0000",
+            160,
+            210
+        ));
+        assert!(!is_safe_frontend_hover_target("", "", 160, 120));
+
+        assert!(!is_safe_frontend_hover_target("WpnBt120", "BL_B0001", 40, 76));
+        assert!(!is_safe_frontend_hover_target("WpnBt120", "BL_B0001", 282, 76));
+        assert!(!is_safe_frontend_hover_target("WpnBt120", "BL_B0001", 140, 14));
+
+        assert_ne!(
+            frontend_hover_target_key(0x1405_2C90, 53, "WpnBt120", 52),
+            frontend_hover_target_key(0x1405_2C90, 53, "WpnBt120", 76)
+        );
+        assert_eq!(
+            frontend_hover_target_key(0x1404_3758, 1, "SinglePlay", 40),
+            frontend_hover_target_key(0x1404_3758, 1, "SinglePlay", 55)
+        );
     }
 }
