@@ -346,6 +346,25 @@ pub enum StepOutcome {
 /// pictures a player sees, counted for the frontends' frame rate.
 pub static TOP_SWAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether an idle (no top-screen flip) refresh has waited long enough to tear
+/// down twin rendering. After steady 30 fps (`last_gap == 2`), allow an isolated
+/// 3-VBlank dip before disarming twins so the next `gap == 2` frame immediately
+/// interpolates smoothly instead of suffering a second dropped frame.
+#[inline]
+fn pace_idle_disarms_twins(elapsed: u64, last_gap: u64) -> bool {
+    let max_wait = if last_gap == 2 { 3 } else { 2 };
+    elapsed > max_wait
+}
+
+/// Whether twin rendering should stay armed after a top-screen flip with spacing
+/// `gap` following `prev_gap`. Preserves twins across a single isolated `gap == 3`
+/// dip (`[2, 3, 2]`) or `[3, 1]` catch-up while disarming on sustained slowdowns
+/// (`[3, 3, ...]`, `gap >= 4`, or steady 60 fps `gap == 1`).
+#[inline]
+fn pace_keep_twins(gap: u64, prev_gap: u64) -> bool {
+    gap == 2 || (gap == 3 && prev_gap == 2) || (gap == 1 && prev_gap == 3)
+}
+
 impl System {
     pub fn new(config: Config) -> System {
         let boot_clock = config.clock.unwrap_or_else(memory::config::host_clock);
@@ -957,12 +976,15 @@ impl System {
         let top = self.screen_ref(zakuro_common::Screen::Top, false);
         let pacing = &mut self.pacing;
         if top.is_none() || top == pacing.last {
-            if pacing.refreshes - pacing.new_at > 2 {
+            let elapsed = pacing.refreshes - pacing.new_at;
+            if elapsed > 2 {
                 // the title slowed down or stopped, the pictures in between
                 // of its next frame would be shown too late
                 pacing.replay_ready = false;
                 pacing.replay_showing = false;
-                self.gpu.set_twins(false);
+                if pace_idle_disarms_twins(elapsed, pacing.last_gap) {
+                    self.gpu.set_twins(false);
+                }
             }
             return;
         }
@@ -972,7 +994,7 @@ impl System {
         pacing.last = top;
         let matches = self.gpu.frame_done();
         let smooth = gap == 2 && matches.is_some_and(|matches| matches.smooth());
-        let keep_twins = gap == 2 || (gap == 1 && prev_gap == 3);
+        let keep_twins = pace_keep_twins(gap, prev_gap);
         if replay {
             let committed = smooth && self.gpu.commit_replay_frame();
             if !committed {
@@ -2277,5 +2299,62 @@ impl System {
         }
         let stack: Vec<String> = (0..48u32).map(|i| format!("{:08X}", self.memory.read32(regs[13].wrapping_add(i * 4)))).collect();
         log::warn!("stuck at {pc:08X}: stack at {:08X}: {}", regs[13], stack.join(" "));
+    }
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+
+    /// Simulates the twins & smooth outcomes across a sequence of flip gaps
+    /// (assuming each frame drawn with twins armed reports `matches.smooth() == true`,
+    /// whereas a frame drawn with twins off reports `moved == 0` -> `smooth() == false`).
+    fn simulate_gaps(gaps: &[u64]) -> Vec<(bool, bool)> {
+        let mut refreshes = 0u64;
+        let mut new_at = 0u64;
+        let mut last_gap = 0u64;
+        let mut twins = false;
+        let mut out = Vec::new();
+        for &gap in gaps {
+            for _ in 1..gap {
+                refreshes += 1;
+                let elapsed = refreshes - new_at;
+                if elapsed > 2 && pace_idle_disarms_twins(elapsed, last_gap) {
+                    twins = false;
+                }
+            }
+            refreshes += 1;
+            let actual_gap = refreshes - new_at;
+            assert_eq!(actual_gap, gap);
+            let prev_gap = std::mem::replace(&mut last_gap, actual_gap);
+            new_at = refreshes;
+            let smooth = actual_gap == 2 && twins;
+            twins = pace_keep_twins(actual_gap, prev_gap);
+            out.push((smooth, twins));
+        }
+        out
+    }
+
+    #[test]
+    fn isolated_gap_3_recovers_on_first_subsequent_gap_2_without_double_drop() {
+        // Flip 0 (gap=2) warms up twins; Flip 1 (gap=2) smooth;
+        // Flip 2 (gap=3) single dip -> not smooth, keeps twins armed;
+        // Flip 3 (gap=2) IMMEDIATELY smooth (no double drop!);
+        // Flip 4 (gap=2) smooth.
+        let res = simulate_gaps(&[2, 2, 3, 2, 2]);
+        let smooth: Vec<bool> = res.iter().map(|&(s, _)| s).collect();
+        let twins: Vec<bool> = res.iter().map(|&(_, t)| t).collect();
+        assert_eq!(smooth, vec![false, true, false, true, true]);
+        assert_eq!(twins, vec![true, true, true, true, true]);
+    }
+
+    #[test]
+    fn sustained_20fps_gap_3_disarms_twins_cleanly() {
+        // Sustained 20 fps (`[2, 2, 3, 3, 3]`) disarms twins on the second consecutive gap=3.
+        let res = simulate_gaps(&[2, 2, 3, 3, 3]);
+        let smooth: Vec<bool> = res.iter().map(|&(s, _)| s).collect();
+        let twins: Vec<bool> = res.iter().map(|&(_, t)| t).collect();
+        assert_eq!(smooth, vec![false, true, false, false, false]);
+        assert_eq!(twins, vec![true, true, true, false, false]);
     }
 }

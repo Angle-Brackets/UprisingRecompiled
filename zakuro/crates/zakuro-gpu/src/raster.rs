@@ -15066,6 +15066,21 @@ pub(crate) mod tests {
         for pair in rendered.windows(2) {
             assert_ne!(pair[0], pair[1], "adjacent timestamps must produce distinct interpolated frames");
         }
+
+        // Commit 4 more consecutive frames to exercise full triple-buffered replay-slot
+        // wraparound (slots 0 -> 1 -> 2 -> 0 -> 1) including `twin_init[slot_idx]`.
+        for cycle in 0..4 {
+            rasterize_shaded(&registers, &mut memory, &mut resources, &cover(0.0, BLUE));
+            resources.set_replay_delta(Some(crate::interpolation::UniformDelta {
+                entries: vec![(0, [-1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0])],
+            }));
+            let verts = Vertices::Unshaded { vertex_shader: &u, geometry_shader: &u, inputs: &inputs, order: Some(&order) };
+            assert!(rasterize(&registers, &mut memory, &mut resources, verts).is_some());
+            let hardware = resources.hardware.as_mut().unwrap();
+            assert!(hardware.display_transfer(&mut memory, &transfer).unwrap());
+            assert!(hardware.commit_replay_frame(), "replay frame cycle {cycle} should commit");
+            assert!(hardware.replay_between(0.5).unwrap(), "replay_between(0.5) failed on cycle {cycle}");
+        }
     }
 
     #[cfg(feature = "vulkan")]

@@ -1633,7 +1633,7 @@ impl Gpu {
         let twins = self.resources.twins();
         if self.resources.replay_mode() {
             let delta = match self.interpolation.as_mut() {
-                Some(interpolation) => interpolation.draw_delta(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), twins),
+                Some(interpolation) => interpolation.draw_delta(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), indexed, twins),
                 None => None,
             };
             self.resources.set_replay_delta(delta);
@@ -1678,7 +1678,7 @@ impl Gpu {
             return;
         }
         let between = match self.interpolation.as_mut() {
-            Some(interpolation) => interpolation.draw(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), twins),
+            Some(interpolation) => interpolation.draw(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), indexed, twins),
             None => None,
         };
         self.resources.set_pass(if between.is_some() { raster::Pass::Twinned } else { raster::Pass::Real });

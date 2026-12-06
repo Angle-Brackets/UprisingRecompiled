@@ -681,7 +681,10 @@ impl Program {
                             ranges.push((destination, destination + count));
                         }
                     }
-                    OpCode::JmpC => ranges.push((destination, end)),
+                    OpCode::JmpC => {
+                        let target_end = if destination <= end { end } else { self.ops.len() as u32 };
+                        ranges.push((destination, target_end));
+                    }
                     OpCode::JmpU => {
                         if let Some(bools) = bool_uniforms {
                             let set = (bools & (1 << op.instruction.bool_index())) != 0;
@@ -692,7 +695,8 @@ impl Program {
                                 break;
                             }
                         } else {
-                            ranges.push((destination, end));
+                            let target_end = if destination <= end { end } else { self.ops.len() as u32 };
+                            ranges.push((destination, target_end));
                         }
                     }
                     OpCode::IfC => {
@@ -736,6 +740,44 @@ impl Program {
             }
         }
         reached
+    }
+
+    /// Hashes only the instruction words and operand descriptors reachable from
+    /// `entry`, ignoring stale code/descriptors left past a short shader's `end`
+    /// by earlier draws.
+    pub(crate) fn reachable_fingerprint(&self, entry: u32, descriptors: &[u32; DESCRIPTOR_SIZE]) -> u64 {
+        let reached = self.reached(entry, None);
+        let mix = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517C_C1B7_2722_0A95);
+        let mut hash = 0x9E37_79B9_7F4A_7C15u64;
+        for (pc, (op, &is_reached)) in self.ops.iter().zip(&reached).enumerate() {
+            if !is_reached {
+                continue;
+            }
+            hash = mix(hash, pc as u64);
+            hash = mix(hash, op.instruction.0 as u64);
+            let desc_idx = match op.opcode {
+                OpCode::Mad | OpCode::MadI => Some(op.instruction.mad_descriptor_index() as usize),
+                OpCode::Nop
+                | OpCode::End
+                | OpCode::Emit
+                | OpCode::SetEmit
+                | OpCode::Break
+                | OpCode::BreakC
+                | OpCode::Call
+                | OpCode::CallC
+                | OpCode::CallU
+                | OpCode::JmpC
+                | OpCode::JmpU
+                | OpCode::IfC
+                | OpCode::IfU
+                | OpCode::Loop => None,
+                _ => Some(op.instruction.descriptor_index() as usize),
+            };
+            if let Some(idx) = desc_idx {
+                hash = mix(hash, descriptors[idx % DESCRIPTOR_SIZE] as u64);
+            }
+        }
+        hash
     }
 
     /// Whether this geometry program reads boolean uniform `b15` (non-first
@@ -795,6 +837,16 @@ impl ShaderUnit {
         let indexed_placing = indexed & !(textured | textured_indexed) & !direct_placing;
         let shared = indexed & textured_indexed & !textured & !direct_placing;
         (direct_placing, indexed_placing, shared)
+    }
+
+    /// A fingerprint of only the instructions and operand descriptors reachable
+    /// from `self.entry_point`, immune to stale leftover shader memory past `end`.
+    pub(crate) fn reachable_fingerprint(&self) -> u64 {
+        if let Some(program) = &self.decoded {
+            program.reachable_fingerprint(self.entry_point, &self.descriptors)
+        } else {
+            Program::decode(self).reachable_fingerprint(self.entry_point, &self.descriptors)
+        }
     }
 }
 
@@ -2442,6 +2494,39 @@ mod tests {
             )
             .expect("glsl geometry translation");
             assert!(src.contains("emit_invert = true;"), "GLSL must emit setemit winding bit");
+        }
+    }
+
+    #[test]
+    fn reached_and_fingerprint_follow_forward_jmpc_and_jmpu_out_of_ifc() {
+        for jmp_op in [0x2Cu32 /* JmpC */, 0x2Du32 /* JmpU */] {
+            let make = |tail_insn: u32| {
+                let mut u = ShaderUnit::new();
+                // pc=0: IfC (then=[1..3), else=[3..3), join=3)
+                u.program[0] = (0x28 << 26) | (3 << 10);
+                // pc=1: JmpC/JmpU -> pc=10 (forward past then_end=3!)
+                u.program[1] = (jmp_op << 26) | (10 << 10);
+                // pc=2: NOP
+                u.program[2] = 0x21 << 26;
+                // pc=3: END
+                u.program[3] = 0x22 << 26;
+                // pc=10: target instruction jumped to from inside IfC
+                u.program[10] = tail_insn;
+                // pc=11: END
+                u.program[11] = 0x22 << 26;
+                u.prepare();
+                u
+            };
+            let a = make((0x02 << 26) | (0x20 << 12));
+            let b = make((0x02 << 26) | (0x21 << 12));
+            let reached = a.decoded.as_ref().unwrap().reached(0, None);
+            assert!(reached[10], "forward jump (op=0x{jmp_op:x}) past IfC then_end must be reached");
+            assert!(reached[11], "END after forward jump target must be reached");
+            assert_ne!(
+                a.reachable_fingerprint(),
+                b.reachable_fingerprint(),
+                "changing instruction at forward jump target (op=0x{jmp_op:x}) must change reachable_fingerprint"
+            );
         }
     }
 }

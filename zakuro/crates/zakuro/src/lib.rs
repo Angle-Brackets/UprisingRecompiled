@@ -556,6 +556,8 @@ fn init_app(
         last_emulated: None,
         next_frame: Instant::now(),
         next_present: Instant::now(),
+        last_coupled_present: None,
+        monitor_refresh_mhz: None,
         skipped: 0,
         shown: 0,
         shown_fps: 0.0,
@@ -1459,6 +1461,11 @@ struct App {
     next_frame: Instant,
     /// when the next presented frame is due when `fps_limit` differs from 60 FPS.
     next_present: Instant,
+    /// timestamp of the most recent `coupled_60` present, used to keep `real`
+    /// spaced apart from a slightly-late `between` frame in sleep-before-present mode.
+    last_coupled_present: Option<Instant>,
+    /// cached current monitor refresh rate in millihertz (updated on window creation/move/resize).
+    monitor_refresh_mhz: Option<u32>,
     /// frames in a row not shown while catching up.
     skipped: u32,
     /// frames shown since the title was last updated.
@@ -1847,13 +1854,59 @@ fn coupled_60_behind(now: Instant, next_frame: Instant, interpolating: bool, sho
 /// (`T_even ~ 5-14 ms` vs `T_odd ~ 0.5 ms`), causing `present(real)` to land
 /// `< 16.67 ms` after `present(between)` and overwrite the interpolated `t = 0.5`
 /// frame in `MAILBOX` for seconds at a time on 60 Hz displays (and adding judder
-/// on higher-refresh displays). Sleeping until `next_frame` before presenting
-/// absorbs `T_even` inside the frame budget so consecutive presents fire at a flat
-/// `FRAME_TIME` cadence. Blocking `FIFO` presenters (`waits == true`) keep
-/// presenting immediately so they queue ahead of hardware VBlank.
+/// Only skip sleeping before present when a blocking `FIFO` presenter (`waits == true`)
+/// is running on a ~60 Hz display (`<= 61_000 mHz`). On higher-refresh FIFO displays
+/// (90/120/144/165/240 Hz), unknown refresh rates (e.g. Wayland without monitor
+/// metadata), or non-blocking `MAILBOX`/`IMMEDIATE` presenters (`!waits`), sleep until
+/// the scheduled frame tick before presenting so `between` and `real` stay evenly
+/// spaced at ~16.67 ms instead of exhibiting 1:3 judder or overwriting `between`.
 #[inline]
-fn coupled_60_sleep_before_present(waits: bool) -> bool {
-    !waits
+fn coupled_60_sleep_before_present(waits: bool, refresh_millihertz: Option<u32>) -> bool {
+    !waits || !refresh_millihertz.is_some_and(|mhz| mhz <= 61_000)
+}
+
+/// Computes the sleep target before presenting in `coupled_60` sleep-before-present
+/// mode. In non-blocking `MAILBOX`/`IMMEDIATE` mode (`!waits`), guards against a
+/// slightly-late even-VBlank `emulate()` (`T_even > FRAME_TIME`) causing the
+/// subsequent fast odd-VBlank `real` frame to fire `< 14 ms` after `between` and
+/// crush it inside the same 60 Hz scanout window. Blocking `FIFO` (`waits == true`)
+/// queues frames strictly in order and never overwrites `between`, so it returns
+/// `next_frame` directly without stretching cadence.
+#[inline]
+fn coupled_60_present_target(
+    next_frame: Instant,
+    last_present: Option<Instant>,
+    playing: bool,
+    waits: bool,
+) -> Instant {
+    const MIN_COUPLED_GAP: Duration = Duration::from_millis(14);
+    if playing && !waits {
+        if let Some(prev) = last_present {
+            return next_frame.max(prev + MIN_COUPLED_GAP);
+        }
+    }
+    next_frame
+}
+
+/// Advances a periodic presentation deadline (`next_present`) strictly past `now`
+/// in whole multiples of `iv` while enforcing at least `iv / 2` start-to-start
+/// spacing (`start + iv / 2`), so it is never left in the past (preventing
+/// double-present bursts) and a delayed present cannot create a `< iv / 2`
+/// sawtooth without penalizing fast steady-state high-Hz presents (e.g. 240 Hz).
+#[inline]
+fn advance_present_deadline(prev: Instant, start: Instant, now: Instant, iv: Duration) -> Instant {
+    let min_next = (start + iv / 2).max(now);
+    let next = prev + iv;
+    if next >= min_next && next > now {
+        return next;
+    }
+    let iv_ns = iv.as_nanos().max(1);
+    let behind_ns = now.saturating_duration_since(prev).as_nanos();
+    let steps = (behind_ns / iv_ns) + 1;
+    let delta_ns = steps.saturating_mul(iv_ns).min(u64::MAX as u128) as u64;
+    let advanced = prev + Duration::from_nanos(delta_ns);
+    let target = advanced.max(min_next);
+    if target > now { target } else { now + iv }
 }
 
 /// Evaluates whether `coupled_60` should skip presenting this frame and updates
@@ -2223,6 +2276,7 @@ impl ApplicationHandler for App {
                 backend.set_stereo(self.settings.stereo());
                 backend.set_vsync(self.settings.vsync);
                 self.gui = Some(Gui::new(&window));
+                self.monitor_refresh_mhz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
                 self.window = Some(window);
                 self.backend = Some(backend);
                 // Initialize SDL3 controller backend before starting the legacy HID/DSU reader
@@ -2356,7 +2410,15 @@ impl ApplicationHandler for App {
                 }
                 self.sync_cursor_visibility();
             }
+            WindowEvent::Moved(_) => {
+                if let Some(window) = &self.window {
+                    self.monitor_refresh_mhz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
+                }
+            }
             WindowEvent::Resized(size) => {
+                if let Some(window) = &self.window {
+                    self.monitor_refresh_mhz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
+                }
                 if cfg!(target_os = "android") {
                     if size.width > 0 && size.height > 0 {
                         if let Some(backend) = &mut self.backend {
@@ -6331,6 +6393,7 @@ impl App {
             } else {
                 // a pause is no hitch, the next frame's spacing starts afresh
                 self.last_emulated = None;
+                self.last_coupled_present = None;
                 if let Some(audio) = &self.audio {
                     // the sound stops with the game, which is not falling behind
                     audio.hold();
@@ -6367,13 +6430,18 @@ impl App {
             if unshown {
                 self.skipped += 1;
             } else {
-                if coupled_60 && coupled_60_sleep_before_present(waits) {
-                    sleep_until_precise(self.next_frame, playing);
+                let sleep_before = coupled_60 && coupled_60_sleep_before_present(waits, self.monitor_refresh_mhz);
+                if sleep_before {
+                    let target = coupled_60_present_target(self.next_frame, self.last_coupled_present, playing, waits);
+                    sleep_until_precise(target, playing);
                     coupled_60_slept = true;
                 }
                 self.skipped = 0;
                 let start = Instant::now();
-                self.present(event_loop, false);
+                let _ = self.present(event_loop, false);
+                if coupled_60 {
+                    self.last_coupled_present = Some(start);
+                }
                 // the next one a frame later, or right away after falling
                 // behind, at the console's rate on average
                 self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
@@ -6385,6 +6453,8 @@ impl App {
             // (30, 90, 120, 144, 165, 240 FPS, or Uncapped).
             let interval = present_interval_for(fps_limit, playing);
             let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
+            let mut presented = false;
+            let mut skipped_redundant_present = false;
             // If a capped high-FPS present is already due right when an emulation
             // tick also becomes due, present first so a heavy even-VBlank `emulate()`
             // cannot delay this present into the next present tick and overwrite it in MAILBOX.
@@ -6397,12 +6467,14 @@ impl App {
                     } else {
                         self.skipped = 0;
                         let start = Instant::now();
-                        self.present(event_loop, true);
-                        if let Some(iv) = interval {
-                            self.next_present = (self.next_present + iv).max(Instant::now() - iv);
+                        if self.present(event_loop, true) {
+                            presented = true;
+                            if let Some(iv) = interval {
+                                self.next_present = advance_present_deadline(self.next_present, start, Instant::now(), iv);
+                            }
+                            self.spent.showing.add(start.elapsed());
+                            self.shown += 1;
                         }
-                        self.spent.showing.add(start.elapsed());
-                        self.shown += 1;
                     }
                 }
             }
@@ -6417,25 +6489,20 @@ impl App {
                     if let Some(game) = &self.game {
                         let epoch = game.system.replay_epoch();
                         if epoch != self.replay_epoch {
-                            // Phase-lock `replay_start` to the scheduled 30 Hz frame tick so
-                            // `t` glides continuously across epoch boundaries instead of
-                            // lagging by `emulate()`'s duration and jumping every 33 ms.
-                            let prev_span = scheduled.saturating_duration_since(self.replay_start);
-                            let keep_phase = self.replay_epoch > 0
-                                && prev_span >= FRAME_TIME
-                                && prev_span <= FRAME_TIME * 3;
+                            // Anchor `replay_start` to when the newly committed 30 Hz
+                            // replay tape actually becomes available (`after`), so `t`
+                            // begins cleanly near `0.0` and glides through `0.0 -> 1.0`
+                            // over the next 33.4 ms instead of skipping `[0.0, ~0.35)`
+                            // due to `emulate()` duration.
                             self.replay_epoch = epoch;
-                            self.replay_start = if keep_phase {
-                                scheduled
-                            } else {
-                                scheduled.min(after)
-                            };
+                            self.replay_start = after;
                             self.last_replay_rendered = None;
                         }
                     }
                 }
             } else {
                 self.last_emulated = None;
+                self.last_coupled_present = None;
                 self.next_frame = Instant::now();
                 self.last_replay_rendered = None;
                 if let Some(audio) = &self.audio {
@@ -6446,19 +6513,26 @@ impl App {
             let now = Instant::now();
             let present_due = interval.is_none_or(|_| now >= self.next_present);
             let behind = playing && now > self.next_frame + FRAME_TIME / 2;
-            if present_due {
+            if !presented && present_due {
                 if skips_showing(playing, behind, waits, self.skipped) {
                     self.skipped += 1;
                 } else {
                     self.skipped = 0;
                     let start = Instant::now();
-                    self.present(event_loop, playing && fps_limit.is_high_fps());
-                    if let Some(iv) = interval {
-                        self.next_present = (self.next_present + iv).max(Instant::now() - iv);
+                    if self.present(event_loop, playing && fps_limit.is_high_fps()) {
+                        if let Some(iv) = interval {
+                            self.next_present = advance_present_deadline(self.next_present, start, Instant::now(), iv);
+                        }
+                        self.spent.showing.add(start.elapsed());
+                        self.shown += 1;
+                    } else {
+                        skipped_redundant_present = true;
                     }
-                    self.spent.showing.add(start.elapsed());
-                    self.shown += 1;
                 }
+            }
+            if skipped_redundant_present && playing {
+                let wake = self.next_frame.min(Instant::now() + Duration::from_micros(500));
+                sleep_until_precise(wake, true);
             }
         }
 
@@ -7550,27 +7624,41 @@ impl App {
         overlay
     }
 
-    fn present(&mut self, event_loop: &ActiveEventLoop, high_fps_replay: bool) {
-        self.sync_cursor_visibility();
-        let overlay = self.interface(event_loop);
-        let blank = |screen: Screen| ((std::sync::Arc::new(Vec::new()), screen.width(), screen.height()), None);
-        // the right eye's picture only while the 3D shows
-        let stereo = self.settings.stereo != settings::Stereo3d::Off;
+    fn present(&mut self, event_loop: &ActiveEventLoop, high_fps_replay: bool) -> bool {
         let replay_start = self.replay_start;
         let replay_epoch = self.replay_epoch;
         let mut last_replay_rendered = self.last_replay_rendered;
         let uncapped_nonblocking = self.settings.fps_limit == FpsLimit::Uncapped
             && !self.backend.as_ref().is_some_and(Backend::waits_for_display);
+        // In Uncapped + MAILBOX/IMMEDIATE mode, skip redundant `backend.present()`
+        // calls while the replay fraction `t` has not advanced by at least `min_step`
+        // (0.03 ~= 1.0 ms = ~1000 Hz ceiling, smooth on 240/360/480 Hz displays while
+        // preventing 2500-3500 Hz queue spin and `queue_lock` starvation).
+        let min_step = if uncapped_nonblocking { 0.03 } else { 0.002 };
+        if uncapped_nonblocking && high_fps_replay && !self.menus.menu_open && !self.paused {
+            if let Some(game) = &self.game {
+                if game.system.replay_ready() {
+                    let span = (FRAME_TIME * 2).as_secs_f32();
+                    let t = (Instant::now().saturating_duration_since(replay_start).as_secs_f32() / span).clamp(0.0, 1.0);
+                    if last_replay_rendered
+                        .is_some_and(|(ep, prev_t)| ep == replay_epoch && (t - prev_t).abs() < min_step)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        self.sync_cursor_visibility();
+        let overlay = self.interface(event_loop);
+        let blank = |screen: Screen| ((std::sync::Arc::new(Vec::new()), screen.width(), screen.height()), None);
+        // the right eye's picture only while the 3D shows
+        let stereo = self.settings.stereo != settings::Stereo3d::Off;
         let active_sec = self.active_secondary_screen();
         let (top, bottom, right) = match &mut self.game {
             Some(game) => {
                 if high_fps_replay && game.system.replay_ready() {
                     let span = (FRAME_TIME * 2).as_secs_f32();
                     let t = (Instant::now().saturating_duration_since(replay_start).as_secs_f32() / span).clamp(0.0, 1.0);
-                    // In Uncapped + MAILBOX mode the present loop can spin past 1000 Hz;
-                    // cap replay re-evaluation to ~500 Hz (dt >= 2 ms, well above 360 Hz
-                    // displays) so redundant 6x replay passes cannot flood the GPU queue.
-                    let min_step = if uncapped_nonblocking { 0.06 } else { 0.002 };
                     let reuse = last_replay_rendered
                         .is_some_and(|(ep, prev_t)| ep == replay_epoch && (t - prev_t).abs() < min_step);
                     if !reuse {
@@ -7610,7 +7698,7 @@ impl App {
         };
         self.last_replay_rendered = last_replay_rendered;
         let right = right.unwrap_or_else(|| blank(Screen::Top));
-        let Some(backend) = &mut self.backend else { return };
+        let Some(backend) = &mut self.backend else { return true };
         let (((top, top_width, top_height), top_gpu), ((bottom, bottom_width, bottom_height), bottom_gpu)) = (top, bottom);
         let ((right, right_width, right_height), right_gpu) = right;
         let result = backend.present(
@@ -7626,6 +7714,7 @@ impl App {
                 event_loop.exit();
             }
         }
+        true
     }
 }
 
@@ -8295,8 +8384,13 @@ mod tests {
 
     #[test]
     fn coupled_60_mailbox_pacing_eliminates_60hz_display_overwrites_on_asymmetric_pairs() {
-        assert!(coupled_60_sleep_before_present(false), "MAILBOX/IMMEDIATE must sleep before present");
-        assert!(!coupled_60_sleep_before_present(true), "FIFO must present before sleep");
+        assert!(coupled_60_sleep_before_present(false, Some(60_000)), "MAILBOX/IMMEDIATE must sleep before present");
+        assert!(coupled_60_sleep_before_present(false, Some(120_000)), "MAILBOX/IMMEDIATE on 120 Hz must sleep before present");
+        assert!(!coupled_60_sleep_before_present(true, Some(60_000)), "60 Hz FIFO presents before sleep");
+        assert!(coupled_60_sleep_before_present(true, Some(90_000)), "90 Hz FIFO (e.g. Steam Deck OLED) must sleep before present");
+        assert!(coupled_60_sleep_before_present(true, Some(120_000)), "120 Hz FIFO (e.g. ProMotion / Wayland / Android) must sleep before present");
+        assert!(coupled_60_sleep_before_present(true, Some(144_000)), "144 Hz FIFO must sleep before present");
+        assert!(coupled_60_sleep_before_present(true, None), "unknown refresh FIFO must sleep before present to avoid 1:3 judder");
 
         // Model 20 seconds (1200 frames = 600 even/odd interpolated KIU pairs) with
         // realistic asymmetric work (7.0 ms even 3D+twin VBlank, 0.5 ms odd VBlank,
@@ -8449,5 +8543,66 @@ mod tests {
             cur = step_land_camera_zoom(cur, 1.0);
         }
         assert!((cur - kiu_common::LAND_CAMERA_DISTANCE_MIN).abs() < 1e-6);
+    }
+
+    #[test]
+    fn advance_present_deadline_never_leaves_deadline_in_the_past() {
+        let base = Instant::now();
+        let iv = Duration::from_nanos(1_000_000_000 / 120); // 8.333 ms
+        // Normal on-time present: advances by exactly one interval.
+        let next = advance_present_deadline(base, base, base + Duration::from_millis(1), iv);
+        assert_eq!(next, base + iv);
+        assert!(next > base + Duration::from_millis(1));
+
+        // Present delayed by 22 ms (e.g., slow even VBlank): must advance strictly past `now`
+        // and keep >= `iv / 2` start-to-start spacing so the next tick never double-fires.
+        let late_start = base + Duration::from_millis(21);
+        let late_now = base + Duration::from_millis(22);
+        let next_late = advance_present_deadline(base, late_start, late_now, iv);
+        assert!(next_late > late_now, "deadline must be strictly past now");
+        assert!(next_late >= late_start + iv / 2, "deadline must keep >= half-interval start-to-start spacing");
+        assert!(next_late <= late_now + iv, "deadline must stay phase-locked within one interval");
+
+        // Present delayed by 5 ms into an 8.33 ms interval (leaving only 3.33 ms to `base + iv`):
+        // must push forward to >= `start + iv / 2` instead of triggering a 3.3 ms burst.
+        let mid_start = base + Duration::from_millis(5);
+        let mid_now = base + Duration::from_millis(6);
+        let next_mid = advance_present_deadline(base, mid_start, mid_now, iv);
+        assert!(next_mid >= mid_start + iv / 2, "delayed present must not cause a < iv/2 sawtooth");
+
+        // 240 Hz (4.167 ms) with present taking P = 2.5 ms: start-to-start spacing keeps
+        // exact phase lock at `prev + iv` (240.0 FPS) instead of drifting to 218 FPS.
+        let iv_240 = Duration::from_nanos(1_000_000_000 / 240);
+        let p_240 = Duration::from_micros(2500);
+        let next_240 = advance_present_deadline(base, base, base + p_240, iv_240);
+        assert_eq!(next_240, base + iv_240, "240 Hz present taking 2.5 ms must stay phase-locked at prev + iv");
+    }
+
+    #[test]
+    fn coupled_60_present_target_prevents_late_between_from_being_crushed_by_real() {
+        let start = Instant::now();
+        // In non-blocking MAILBOX (`waits == false`), an even VBlank (`between`) starting
+        // late at +21 ms while next odd VBlank (`real`) is scheduled at +33.4 ms (12.4 ms
+        // later) must wait to at least +35 ms (14 ms gap).
+        let between_at = start + Duration::from_millis(21);
+        let next_frame = start + FRAME_TIME * 2;
+        let target = coupled_60_present_target(next_frame, Some(between_at), true, false);
+        assert!(
+            target.duration_since(between_at) >= Duration::from_millis(14),
+            "MAILBOX real present must keep >= 14 ms spacing after a late between present"
+        );
+        // When `next_frame` is already >= 14 ms after pre-present `start` (even if `present()`
+        // itself took P = 4 ms in MAILBOX), schedule stays locked to exact FRAME_TIME with zero drift.
+        let mail_start = start + FRAME_TIME;
+        let _mail_end = mail_start + Duration::from_millis(4);
+        let on_time_target = coupled_60_present_target(next_frame, Some(mail_start), true, false);
+        assert_eq!(on_time_target, next_frame, "MAILBOX with P=4ms and pre-present start must stay locked to FRAME_TIME");
+
+        // In blocking FIFO (`waits == true`, e.g. 90 Hz Steam Deck OLED with P = 11 ms),
+        // FIFO queues frames in order and never overwrites `between`, so `last_present`
+        // must be ignored and `next_frame` returned directly (no 45 FPS lock).
+        let fifo_last = next_frame - Duration::from_millis(5); // simulated P = 11 ms overshoot
+        let fifo_target = coupled_60_present_target(next_frame, Some(fifo_last), true, true);
+        assert_eq!(fifo_target, next_frame, "FIFO (waits=true) must ignore last_present and return next_frame directly");
     }
 }

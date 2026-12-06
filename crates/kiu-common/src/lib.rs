@@ -816,8 +816,15 @@ impl KiuUiState {
 
         let layout_changed = desired_layout != self.layout;
         if layout_changed {
+            let stays_in_battle_top = matches!(
+                (self.layout, desired_layout),
+                (ScreenLayout::TopOnly, ScreenLayout::LargeTop)
+                    | (ScreenLayout::LargeTop, ScreenLayout::TopOnly)
+            );
             self.layout = desired_layout;
-            reset_interpolation = true;
+            if !stays_in_battle_top {
+                reset_interpolation = true;
+            }
         }
         self.file_modal = on_file_post
             && desired_layout == ScreenLayout::FileSelect
@@ -1056,5 +1063,36 @@ mod tests {
         assert!(ui.toggle_pause_bottom());
         assert_eq!(ui.effective_pause_sub(), 2);
         assert!(ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 640.0, 360.0).is_some());
+    }
+
+    #[test]
+    fn f2_toggle_between_top_only_and_large_top_preserves_interpolation() {
+        let flags = zakuro_gpu::Flags::default();
+        let mut mem = zakuro_core::memory::Memory::new(false, 0x0400_0000);
+        let mut ui = KiuUiState::new();
+        // Enter active battle (`said != 0` -> `TopOnly`).
+        let pre = ui.pre_frame(&flags, &mut mem, 1, false);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::TopOnly);
+
+        // Press F2 (`toggle_bottom_pressed = true`) to switch TopOnly -> LargeTop.
+        let pre_to_large = ui.pre_frame(&flags, &mut mem, 1, true);
+        let post_to_large = ui.post_frame(&flags, &mut mem, pre_to_large, false, true);
+        assert_eq!(post_to_large.layout, ScreenLayout::LargeTop);
+        assert!(post_to_large.layout_changed);
+        assert!(
+            !post_to_large.reset_interpolation,
+            "TopOnly -> LargeTop F2 toggle during battle must not reset interpolation"
+        );
+
+        // Press F2 again to switch LargeTop -> TopOnly.
+        let pre_to_top = ui.pre_frame(&flags, &mut mem, 1, true);
+        let post_to_top = ui.post_frame(&flags, &mut mem, pre_to_top, false, true);
+        assert_eq!(post_to_top.layout, ScreenLayout::TopOnly);
+        assert!(post_to_top.layout_changed);
+        assert!(
+            !post_to_top.reset_interpolation,
+            "LargeTop -> TopOnly F2 toggle during battle must not reset interpolation"
+        );
     }
 }

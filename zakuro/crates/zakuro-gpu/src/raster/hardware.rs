@@ -149,9 +149,10 @@ pub(super) struct Draw<'a> {
     pub(super) fog_table: &'a fog::Table,
 }
 
-/// size of each double-buffered device-local replay staging buffer used for
+/// size of each triple-buffered device-local replay staging buffer used for
 /// arbitrary-t (> 60 FPS) frame interpolation.
 const REPLAY_BUFFER_SIZE: u64 = 32 << 20;
+const REPLAY_SLOTS: usize = 3;
 
 /// where something is staged in the ring, and its bytes.
 type Staged = (u64, u64);
@@ -201,7 +202,7 @@ enum ReplayOp {
     },
 }
 
-/// double-buffered frame tape holding one 30 Hz frame's twin operations and
+/// triple-buffered frame tape holding one 30 Hz frame's twin operations and
 /// GPU-copied staging data for arbitrary-t replay.
 #[derive(Default)]
 struct ReplaySlot {
@@ -578,7 +579,7 @@ struct Surface {
     twin_upright: Option<Upright>,
     /// initial surface snapshot per replay slot when a twinned surface was not
     /// freshly cleared before its first draw in arbitrary-t replay mode.
-    twin_init: [Option<Image>; 2],
+    twin_init: [Option<Image>; REPLAY_SLOTS],
     /// `Hardware::checked_epoch` at which `overdrawn` last invalidated
     /// overlapping surfaces over `overdrawn_rows` (excluding `overdrawn_pair`).
     overdrawn_epoch: u64,
@@ -2766,7 +2767,7 @@ pub struct Hardware {
     /// the batch the draw a draw in between follows staged its vertices
     /// and its indices in, and where, which the one in between reads too.
     twinned_inputs: Option<(u64, Staged, Staged)>,
-    /// arbitrary-t (> 60 FPS) replay interpolation mode: records a double-buffered
+    /// arbitrary-t (> 60 FPS) replay interpolation mode: records a triple-buffered
     /// twin tape during emulation and replays it on demand at any `t` on present.
     replay_mode: bool,
     /// pending sparse uniform delta for the current draw in `replay_mode`.
@@ -2774,8 +2775,9 @@ pub struct Hardware {
     /// `(slot_idx, op_idx, flip)` of a just-recorded moving `Geometry::Placed` draw
     /// awaiting its `t = 0.0` vertex capture.
     replay_placed_pending: Option<(usize, usize, u8)>,
-    /// double-buffered frame tapes (one being built, one frozen for replay).
-    replay_slots: [ReplaySlot; 2],
+    /// triple-buffered frame tapes (one active for replay, one building, one retiring)
+    /// so `commit_replay_frame()` never stalls waiting on a just-replayed slot.
+    replay_slots: [ReplaySlot; REPLAY_SLOTS],
     replay_build: usize,
     replay_active: Option<usize>,
     replay_batch: Option<u64>,
@@ -3107,7 +3109,7 @@ impl Hardware {
                 replay_mode: false,
                 pending_delta: None,
                 replay_placed_pending: None,
-                replay_slots: [ReplaySlot::default(), ReplaySlot::default()],
+                replay_slots: std::array::from_fn(|_| ReplaySlot::default()),
                 replay_build: 0,
                 replay_active: None,
                 replay_batch: None,
@@ -4228,7 +4230,7 @@ impl Hardware {
                     twin_generation: 0,
                     cleared_to: None,
                     twin_upright: None,
-                    twin_init: [None, None],
+                    twin_init: [const { None }; REPLAY_SLOTS],
                     overdrawn_epoch: 0,
                     overdrawn_rows: None,
                     overdrawn_pair: None,
@@ -4385,7 +4387,10 @@ impl Hardware {
             self.pending_delta = None;
             self.replay_active = None;
             self.replay_batch = None;
-            self.replay_slots[self.replay_build].reset_recording();
+            self.replay_placed_pending = None;
+            for slot in &mut self.replay_slots {
+                slot.reset_recording();
+            }
             for surface in &mut self.surfaces {
                 surface.untwin();
             }
@@ -8057,7 +8062,7 @@ impl Hardware {
             return false;
         }
         self.replay_active = Some(build);
-        self.replay_build = build ^ 1;
+        self.replay_build = (build + 1) % self.replay_slots.len();
         let next = self.replay_build;
         if let Some(batch) = self.replay_slots[next].last_batch {
             let _ = self.wait_for(batch);
@@ -8066,12 +8071,14 @@ impl Hardware {
         true
     }
 
-    /// clears the active and building replay tapes (e.g. across a camera cut or menu).
+    /// clears all replay tapes (e.g. across a camera cut or menu).
     pub(crate) fn discard_replay_frame(&mut self) {
         self.replay_active = None;
         self.replay_batch = None;
         self.replay_placed_pending = None;
-        self.replay_slots[self.replay_build].reset_recording();
+        for slot in &mut self.replay_slots {
+            slot.reset_recording();
+        }
     }
 
     /// replays the active 30 Hz frame's twin tape at interpolation fraction `t`
@@ -8719,17 +8726,63 @@ impl Hardware {
         self.batch += 1;
 
         // textures nobody drew with for a while go, long after the GPU
-        // last used them
+        // last used them. Never evict while replaying or while any active/building
+        // replay tape still holds a `vk::ImageView`/`vk::Image` handle to them.
         let batch = self.batch;
-        if batch % 64 == 0 {
-            let stale: Vec<usize> = self.textures.iter().filter(|(_, t)| batch - t.used > 600).map(|(&k, _)| k).collect();
+        if batch % 64 == 0 && !self.replaying {
+            let mut pinned_views = Vec::new();
+            let mut pinned_images = Vec::new();
+            let mut pinned_copy_keys = Vec::new();
+            for slot in &self.replay_slots {
+                for op in &slot.ops {
+                    match op {
+                        ReplayOp::Draw { recorded, .. } => {
+                            for view in recorded.views {
+                                if view != vk::ImageView::null() {
+                                    pinned_views.push(view);
+                                }
+                            }
+                        }
+                        ReplayOp::CopyTexture { copy_key, memory_image, .. } => {
+                            pinned_copy_keys.push(*copy_key);
+                            if let Some(img) = *memory_image {
+                                pinned_images.push(img);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            pinned_views.sort_unstable();
+            pinned_views.dedup();
+            pinned_images.sort_unstable();
+            pinned_images.dedup();
+            let stale: Vec<usize> = self
+                .textures
+                .iter()
+                .filter(|(_, t)| {
+                    batch - t.used > 600
+                        && pinned_views.binary_search(&t.image.view).is_err()
+                        && pinned_images.binary_search(&t.image.image).is_err()
+                })
+                .map(|(&k, _)| k)
+                .collect();
             for key in stale {
                 if let Some(texture) = self.textures.remove(&key) {
                     self.destroy_image(&texture.image);
                 }
             }
             for twin in [false, true] {
-                let stale: Vec<(DrawnTexture, u32)> = self.copies(twin).iter().filter(|(_, c)| batch - c.used > 600).map(|(&k, _)| k).collect();
+                let stale: Vec<(DrawnTexture, u32)> = self
+                    .copies(twin)
+                    .iter()
+                    .filter(|(k, c)| {
+                        batch - c.used > 600
+                            && pinned_views.binary_search(&c.image.view).is_err()
+                            && !pinned_copy_keys.contains(k)
+                    })
+                    .map(|(&k, _)| k)
+                    .collect();
                 for key in stale {
                     if let Some(copy) = self.copies(twin).remove(&key) {
                         self.destroy_image(&copy.image);
@@ -8738,7 +8791,9 @@ impl Hardware {
             }
         }
         self.replacing = (std::time::Duration::ZERO, 0);
-        self.let_go_of_pictures();
+        if !self.replaying {
+            self.let_go_of_pictures();
+        }
         Ok(())
     }
 
@@ -8801,10 +8856,27 @@ impl Hardware {
         if !self.crowded() {
             return;
         }
+        let mut pinned_views = Vec::new();
+        for slot in &self.replay_slots {
+            for op in &slot.ops {
+                if let ReplayOp::Draw { recorded, .. } = op {
+                    for view in recorded.views {
+                        if view != vk::ImageView::null() {
+                            pinned_views.push(view);
+                        }
+                    }
+                }
+            }
+        }
+        pinned_views.sort_unstable();
+        pinned_views.dedup();
         let mut idle: Vec<(u64, u64)> = self
             .replaced
             .iter()
-            .filter(|(_, replaced)| batch - replaced.used > REPLACED_IDLE)
+            .filter(|(_, replaced)| {
+                batch - replaced.used > REPLACED_IDLE
+                    && pinned_views.binary_search(&replaced.image.view).is_err()
+            })
             .map(|(&hash, replaced)| (replaced.used, hash))
             .collect();
         idle.sort_unstable();
@@ -9955,7 +10027,7 @@ mod tests {
                 twin_generation: 0,
                 cleared_to: None,
                 twin_upright: None,
-                twin_init: [None, None],
+                twin_init: [const { None }; REPLAY_SLOTS],
                 overdrawn_epoch: 0,
                 overdrawn_rows: None,
                 overdrawn_pair: None,
