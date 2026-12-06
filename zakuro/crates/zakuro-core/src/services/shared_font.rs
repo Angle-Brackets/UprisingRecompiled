@@ -3,6 +3,10 @@
 //! writes in, or where there is none, printable ASCII from a small bitmap
 //! font of our own.
 
+pub use super::prompt_glyphs::{
+    DpadHighlight, MouseIcon, PromptDevice, PromptGlyph, PromptGlyphSet, PromptLabel, PsSymbol,
+};
+
 /// where the font block a title is handed starts, past the status word and
 /// the rest of the block header.
 pub const FONT_OFFSET: u32 = 0x80;
@@ -220,9 +224,10 @@ fn write(base: u32, face: &Face) -> Vec<u8> {
                     .map(|(cell, g)| (cell as u16, g.code, g.left))
                     .collect();
                 let font_src = std::sync::Arc::clone(hd_font);
+                let default_prompts = PromptGlyphSet::original_3ds();
                 zakuro_gpu::pack::register_builtin(
                     sheet_hash,
-                    std::sync::Arc::new(move || render_hd_sheet(&font_src, &entries)),
+                    std::sync::Arc::new(move || render_hd_sheet(&font_src, &entries, Some(&default_prompts))),
                 );
             }
         }
@@ -536,7 +541,13 @@ fn rasterize_with_fallbacks(data: &[u8], fallbacks: &[&[u8]]) -> Option<Face> {
                 .find_map(|(f, u, s)| raster_one(f, *u, *s, character))
         })
     };
+    let default_prompts = PromptGlyphSet::original_3ds();
     let make_glyph = |&character: &char| {
+        if let Some(pg) = default_prompts.glyph_for_code(character as u16) {
+            let alpha = super::prompt_glyphs::render_prompt_glyph_a4(pg, width, height);
+            let (left, drawn, advance) = super::prompt_glyphs::prompt_glyph_metrics(CELL_WIDTH);
+            return Some(Glyph { code: character as u16, alpha, left, width: drawn, advance });
+        }
         raster_chain(character).or_else(|| {
             let stand_in = pua_stand_in(character)?;
             let mut g = raster_chain(stand_in)?;
@@ -581,6 +592,7 @@ fn rasterize_with_fallbacks(data: &[u8], fallbacks: &[&[u8]]) -> Option<Face> {
 fn render_hd_sheet(
     font_src: &HdFontSource,
     entries: &[(u16, u16, i8)],
+    prompts: Option<&PromptGlyphSet>,
 ) -> Result<(u32, u32, Vec<u8>), String> {
     use ab_glyph::{point, Font, FontRef, PxScale};
 
@@ -661,6 +673,20 @@ fn render_hd_sheet(
     };
 
     for &(cell, code, left_1x) in entries {
+        if let Some(pg) = prompts.and_then(|p| p.glyph_for_code(code)) {
+            let cell_x_hd = (((cell % COLUMNS) * CELL_STRIDE_X + 1) as usize) * HD_SCALE as usize;
+            let cell_y_hd = (((cell / COLUMNS) * CELL_STRIDE_Y + 1) as usize) * HD_SCALE as usize;
+            super::prompt_glyphs::render_prompt_glyph_hd(
+                pg,
+                &mut rgba,
+                HD_SHEET_W as usize,
+                cell_x_hd,
+                cell_y_hd,
+                HD_CELL_W as usize,
+                HD_CELL_H as usize,
+            );
+            continue;
+        }
         let Some(ch) = char::from_u32(code as u32) else { continue };
         if !draw_chain(ch, cell, left_1x, &mut rgba) {
             if let Some(stand_in) = pua_stand_in(ch) {
@@ -975,6 +1001,406 @@ pub fn relocate(memory: &mut crate::memory::Memory, block: u32, paddr: u32) {
     }
 
     log::debug!("relocated the shared font for its mapping at 0x{block:08X}");
+}
+
+/// Snapshot of original PUA prompt glyph pixels & `CWDH` widths captured before
+/// the first live dynamic-prompt patch, so switching back to `Original3ds` on a
+/// dumped console `shared_font.bin` restores its exact bytes bit-for-bit.
+#[derive(Default)]
+pub struct OriginalPromptBackup {
+    /// Whether the mapped font is Zakuro's generated stand-in (false = user dump).
+    pub generated_standin: bool,
+    /// `codepoint -> (cell_w, cell_h, alpha_a4_pixels, cwdh_3bytes)`
+    entries: std::collections::HashMap<u16, (u8, u8, Box<[u8]>, Option<[u8; 3]>)>,
+}
+
+fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
+    let slice = buf.get(off..off + 2)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    let slice = buf.get(off..off + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_cell_a4(
+    sheet: &[u8],
+    sheet_w: u16,
+    cell_w: u8,
+    cell_h: u8,
+    columns: u16,
+    cell: u16,
+) -> Box<[u8]> {
+    let stride_x = cell_w as u16 + 1;
+    let stride_y = cell_h as u16 + 1;
+    let cell_x = (cell % columns) * stride_x + 1;
+    let cell_y = (cell / columns) * stride_y + 1;
+    let mut alpha = vec![0u8; cell_w as usize * cell_h as usize].into_boxed_slice();
+    for row in 0..cell_h as usize {
+        for col in 0..cell_w as usize {
+            let texel = morton_index(
+                (cell_x + col as u16) as u32,
+                (cell_y + row as u16) as u32,
+                sheet_w as u32,
+            );
+            let byte_idx = texel as usize / 2;
+            if let Some(&byte) = sheet.get(byte_idx) {
+                let nibble = if texel.is_multiple_of(2) { byte & 0xF } else { byte >> 4 };
+                alpha[row * cell_w as usize + col] = nibble;
+            }
+        }
+    }
+    alpha
+}
+
+fn write_cell_a4(
+    sheet: &mut [u8],
+    sheet_w: u16,
+    cell_w: u8,
+    cell_h: u8,
+    columns: u16,
+    cell: u16,
+    alpha: &[u8],
+) {
+    let stride_x = cell_w as u16 + 1;
+    let stride_y = cell_h as u16 + 1;
+    let cell_x = (cell % columns) * stride_x + 1;
+    let cell_y = (cell / columns) * stride_y + 1;
+    for row in 0..cell_h as usize {
+        for col in 0..cell_w as usize {
+            let texel = morton_index(
+                (cell_x + col as u16) as u32,
+                (cell_y + row as u16) as u32,
+                sheet_w as u32,
+            );
+            let byte_idx = texel as usize / 2;
+            if let Some(byte) = sheet.get_mut(byte_idx) {
+                let val = alpha.get(row * cell_w as usize + col).copied().unwrap_or(0) & 0xF;
+                if texel.is_multiple_of(2) {
+                    *byte = (*byte & 0xF0) | val;
+                } else {
+                    *byte = (*byte & 0x0F) | (val << 4);
+                }
+            }
+        }
+    }
+}
+
+/// Patches Nintendo 3DS PUA button prompt glyphs in-place inside a raw BCFNT
+/// shared-font block (either generated stand-in or a real console `shared_font.bin`
+/// dump), and registers updated 4× HD vector replacement sheets on desktop/Android.
+///
+/// Returns the list of modified `(byte_offset, byte_len)` ranges inside `block`
+/// so callers can write back only the touched regions (or empty if the block is
+/// not a valid A4 BCFNT).
+#[cfg(not(target_os = "horizon"))]
+pub fn patch_bcfnt_bytes(
+    block: &mut [u8],
+    prompts: &PromptGlyphSet,
+    backup: &mut Option<OriginalPromptBackup>,
+    generated_standin: bool,
+) -> Vec<(usize, usize)> {
+    let header = FONT_OFFSET as usize;
+    let Some(magic) = block.get(header..header + 4) else {
+        return Vec::new();
+    };
+    if magic != b"CFNU" && magic != b"CFNT" {
+        return Vec::new();
+    }
+    let Some(header_size) = read_u16_le(block, header + 6).map(usize::from) else {
+        return Vec::new();
+    };
+    let Some(sections) = read_u32_le(block, header + 16) else {
+        return Vec::new();
+    };
+    let (mut finf, mut tglp) = (None, None);
+    let mut at = header + header_size;
+    for _ in 0..sections.min(16) {
+        let Some(sec_magic) = block.get(at..at + 4) else { break };
+        let Some(sec_size) = read_u32_le(block, at + 4).map(|v| v as usize) else { break };
+        match sec_magic {
+            b"FINF" => finf = finf.or(Some(at)),
+            b"TGLP" => tglp = tglp.or(Some(at)),
+            _ => {}
+        }
+        if sec_size == 0 || (finf.is_some() && tglp.is_some()) {
+            break;
+        }
+        at = at.saturating_add(sec_size);
+    }
+    let (Some(finf), Some(tglp)) = (finf, tglp) else {
+        return Vec::new();
+    };
+
+    let Some(finf_tglp_ptr) = read_u32_le(block, finf + 16) else { return Vec::new() };
+    let Some(finf_cwdh_ptr) = read_u32_le(block, finf + 20) else { return Vec::new() };
+    let Some(finf_cmap_ptr) = read_u32_le(block, finf + 24) else { return Vec::new() };
+
+    let laid_out = finf_tglp_ptr.wrapping_sub(tglp as u32 + SECTION_BODY);
+    let to_off = |ptr: u32| -> Option<usize> {
+        if ptr == 0 {
+            return None;
+        }
+        let off = ptr.wrapping_sub(laid_out) as usize;
+        (off < block.len()).then_some(off)
+    };
+
+    let cell_w = *block.get(tglp + 8).unwrap_or(&0);
+    let cell_h = *block.get(tglp + 9).unwrap_or(&0);
+    let Some(sheet_size) = read_u32_le(block, tglp + 12).map(|v| v as usize) else { return Vec::new() };
+    let Some(sheet_count) = read_u16_le(block, tglp + 16) else { return Vec::new() };
+    let Some(sheet_format) = read_u16_le(block, tglp + 18) else { return Vec::new() };
+    let Some(columns) = read_u16_le(block, tglp + 20) else { return Vec::new() };
+    let Some(rows) = read_u16_le(block, tglp + 22) else { return Vec::new() };
+    let Some(sheet_w) = read_u16_le(block, tglp + 24) else { return Vec::new() };
+    let Some(sheet_h) = read_u16_le(block, tglp + 26) else { return Vec::new() };
+    let Some(sheet_ptr) = read_u32_le(block, tglp + 28) else { return Vec::new() };
+    let Some(sheet_base) = to_off(sheet_ptr) else { return Vec::new() };
+
+    if sheet_format != SHEET_FORMAT_A4 || cell_w == 0 || cell_h == 0 || columns == 0 || rows == 0 {
+        return Vec::new();
+    }
+    let per_sheet = columns as u32 * rows as u32;
+    if per_sheet == 0 || sheet_base + sheet_size * sheet_count as usize > block.len() {
+        return Vec::new();
+    }
+
+    // Walk CMAP chain to build `glyph_index -> code` (for HD sheet regeneration) and
+    // locate all present prompt PUA codepoints.
+    let mut prompt_targets: Vec<(u16, u16)> = Vec::new();
+    let mut glyph_to_code: std::collections::HashMap<u16, u16> = std::collections::HashMap::new();
+    let mut cmap_ptr = finf_cmap_ptr;
+    for _ in 0..256 {
+        let Some(body) = to_off(cmap_ptr) else { break };
+        let Some(begin) = read_u16_le(block, body) else { break };
+        let Some(end) = read_u16_le(block, body + 2) else { break };
+        let Some(method) = read_u16_le(block, body + 4) else { break };
+        let next = read_u32_le(block, body + 8).unwrap_or(0);
+        match method {
+            0 => {
+                if let Some(first) = read_u16_le(block, body + 12) {
+                    for code in begin..=end {
+                        let glyph = first.wrapping_add(code - begin);
+                        glyph_to_code.entry(glyph).or_insert(code);
+                        if PromptGlyphSet::is_prompt_code(code) {
+                            prompt_targets.push((code, glyph));
+                        }
+                    }
+                }
+            }
+            1 => {
+                let count = (end.saturating_sub(begin)) as usize + 1;
+                for i in 0..count {
+                    let Some(glyph) = read_u16_le(block, body + 12 + i * 2) else { break };
+                    if glyph != 0xFFFF {
+                        let code = begin + i as u16;
+                        glyph_to_code.entry(glyph).or_insert(code);
+                        if PromptGlyphSet::is_prompt_code(code) {
+                            prompt_targets.push((code, glyph));
+                        }
+                    }
+                }
+            }
+            2 => {
+                if let Some(count) = read_u16_le(block, body + 12) {
+                    for n in 0..count as usize {
+                        let Some(code) = read_u16_le(block, body + 14 + n * 4) else { break };
+                        let Some(glyph) = read_u16_le(block, body + 16 + n * 4) else { break };
+                        if glyph != 0xFFFF {
+                            glyph_to_code.entry(glyph).or_insert(code);
+                            if PromptGlyphSet::is_prompt_code(code) {
+                                prompt_targets.push((code, glyph));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if next == 0 {
+            break;
+        }
+        cmap_ptr = next;
+    }
+    if prompt_targets.is_empty() {
+        return Vec::new();
+    }
+
+    // Locate CWDH section ranges `(start_glyph, end_glyph, entries_offset)` so we
+    // can inspect/update each glyph's `(left, width, advance)` cleanly.
+    let mut cwdh_sections: Vec<(u16, u16, usize)> = Vec::new();
+    let mut cwdh_ptr = finf_cwdh_ptr;
+    for _ in 0..256 {
+        let Some(body) = to_off(cwdh_ptr) else { break };
+        let Some(start_idx) = read_u16_le(block, body) else { break };
+        let Some(end_idx) = read_u16_le(block, body + 2) else { break };
+        let next = read_u32_le(block, body + 4).unwrap_or(0);
+        cwdh_sections.push((start_idx, end_idx, body + 8));
+        if next == 0 {
+            break;
+        }
+        cwdh_ptr = next;
+    }
+    let block_len = block.len();
+    let cwdh_offset_of = |glyph: u16| -> Option<usize> {
+        for &(s, e, base_off) in &cwdh_sections {
+            if glyph >= s && glyph <= e {
+                let off = base_off + (glyph - s) as usize * 3;
+                if off + 3 <= block_len {
+                    return Some(off);
+                }
+            }
+        }
+        None
+    };
+
+    let is_standin = generated_standin
+        && sheet_w == SHEET_WIDTH
+        && sheet_h == SHEET_HEIGHT
+        && cell_w == CELL_WIDTH
+        && cell_h == CELL_HEIGHT;
+
+    // Capture original pixels + widths once before first modification.
+    let backup_ref = backup.get_or_insert_with(|| OriginalPromptBackup {
+        generated_standin: is_standin,
+        entries: std::collections::HashMap::new(),
+    });
+    for &(code, glyph) in &prompt_targets {
+        if backup_ref.entries.contains_key(&code) {
+            continue;
+        }
+        let sheet_idx = glyph as u32 / per_sheet;
+        let cell = (glyph as u32 % per_sheet) as u16;
+        if sheet_idx >= sheet_count as u32 {
+            continue;
+        }
+        let s_off = sheet_base + sheet_idx as usize * sheet_size;
+        let orig_alpha = read_cell_a4(&block[s_off..s_off + sheet_size], sheet_w, cell_w, cell_h, columns, cell);
+        let orig_cwdh = cwdh_offset_of(glyph).map(|o| [block[o], block[o + 1], block[o + 2]]);
+        backup_ref.entries.insert(code, (cell_w, cell_h, orig_alpha, orig_cwdh));
+    }
+
+    let mut dirty_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut touched_sheets: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+
+    for &(code, glyph) in &prompt_targets {
+        let sheet_idx = glyph as u32 / per_sheet;
+        let cell = (glyph as u32 % per_sheet) as u16;
+        if sheet_idx >= sheet_count as u32 {
+            continue;
+        }
+        let s_off = sheet_base + sheet_idx as usize * sheet_size;
+        let restore_dump = prompts.device == PromptDevice::Original3ds && !backup_ref.generated_standin;
+        if restore_dump {
+            if let Some(&(bw, bh, ref orig_alpha, orig_cwdh)) = backup_ref.entries.get(&code) {
+                if bw == cell_w && bh == cell_h {
+                    write_cell_a4(&mut block[s_off..s_off + sheet_size], sheet_w, cell_w, cell_h, columns, cell, orig_alpha);
+                    touched_sheets.insert(sheet_idx);
+                    if let (Some(off), Some(bytes)) = (cwdh_offset_of(glyph), orig_cwdh) {
+                        block[off..off + 3].copy_from_slice(&bytes);
+                        dirty_ranges.push((off, 3));
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(pg) = prompts.glyph_for_code(code) else {
+            continue;
+        };
+        let alpha = super::prompt_glyphs::render_prompt_glyph_a4(pg, cell_w as usize, cell_h as usize);
+        write_cell_a4(&mut block[s_off..s_off + sheet_size], sheet_w, cell_w, cell_h, columns, cell, &alpha);
+        touched_sheets.insert(sheet_idx);
+        if let Some(off) = cwdh_offset_of(glyph) {
+            let (left, drawn, adv) = super::prompt_glyphs::prompt_glyph_metrics(cell_w);
+            block[off] = left as u8;
+            block[off + 1] = drawn;
+            block[off + 2] = adv;
+            dirty_ranges.push((off, 3));
+        }
+    }
+
+    let mut scratch_rows = Vec::new();
+    for &sheet_idx in &touched_sheets {
+        let s_off = sheet_base + sheet_idx as usize * sheet_size;
+        dirty_ranges.push((s_off, sheet_size));
+
+        // Update the 4× HD native-vector sheet replacement for stand-in 256×256 A4 sheets
+        // so 3×/4×/4K internal resolution gets razor-sharp 96×96 prompt glyphs immediately!
+        if sheet_w == SHEET_WIDTH
+            && sheet_h == SHEET_HEIGHT
+            && cell_w == CELL_WIDTH
+            && cell_h == CELL_HEIGHT
+        {
+            if let Some(hd_font) = host_face().and_then(|f| f.hd_font.as_ref()) {
+                let sheet_slice = &block[s_off..s_off + sheet_size];
+                if let Some(sheet_hash) = zakuro_gpu::pack::hash(
+                    zakuro_gpu::pack::Hashing::Bytes,
+                    sheet_slice,
+                    zakuro_gpu::texture::TextureFormat::A4,
+                    SHEET_WIDTH as u32,
+                    SHEET_HEIGHT as u32,
+                    &mut scratch_rows,
+                ) {
+                    let first_glyph = sheet_idx * per_sheet;
+                    let mut entries: Vec<(u16, u16, i8)> = Vec::with_capacity(per_sheet as usize);
+                    for cell in 0..per_sheet {
+                        let g = (first_glyph + cell) as u16;
+                        if let Some(&code) = glyph_to_code.get(&g) {
+                            let left = cwdh_offset_of(g).map_or(0, |o| block[o] as i8);
+                            entries.push((cell as u16, code, left));
+                        }
+                    }
+                    let font_src = std::sync::Arc::clone(hd_font);
+                    let prompts_owned = prompts.clone();
+                    zakuro_gpu::pack::register_builtin_dynamic(
+                        sheet_idx,
+                        sheet_hash,
+                        std::sync::Arc::new(move || render_hd_sheet(&font_src, &entries, Some(&prompts_owned))),
+                    );
+                }
+            }
+        }
+    }
+
+    dirty_ranges
+}
+
+/// Live-patches Nintendo 3DS PUA button prompt glyphs inside the currently mapped
+/// `SharedFont` physical memory block (`paddr`, `size`), so the GPU picks up the
+/// updated 1× A4 and 4× HD vector glyphs on the very next frame with zero restart.
+///
+/// Zero-overhead no-op on Nintendo Switch (`horizon`).
+pub fn patch_mapped_font(
+    memory: &mut crate::memory::Memory,
+    paddr: u32,
+    size: u32,
+    prompts: &PromptGlyphSet,
+    backup: &mut Option<OriginalPromptBackup>,
+    generated_standin: bool,
+) -> bool {
+    #[cfg(target_os = "horizon")]
+    {
+        let _ = (memory, paddr, size, prompts, backup, generated_standin);
+        false
+    }
+    #[cfg(not(target_os = "horizon"))]
+    {
+        let len = (size as usize).min(BLOCK_LIMIT as usize + 0x1000);
+        if len <= FONT_OFFSET as usize + 0x20 {
+            return false;
+        }
+        let mut block = vec![0u8; len];
+        memory.read_physical(paddr, &mut block);
+        let dirty = patch_bcfnt_bytes(&mut block, prompts, backup, generated_standin);
+        if dirty.is_empty() {
+            return false;
+        }
+        for (off, range_len) in dirty {
+            memory.write_physical(paddr + off as u32, &block[off..off + range_len]);
+        }
+        true
+    }
 }
 
 /// index of a texel in a PICA-tiled image, 8x8 tiles in raster order, and a
@@ -1307,7 +1733,7 @@ mod tests {
                 .enumerate()
                 .map(|(cell, g)| (cell as u16, g.code, g.left))
                 .collect();
-            let (hd_w, hd_h, hd_rgba) = render_hd_sheet(hd_src, &first_sheet_entries).expect("HD sheet renders");
+            let (hd_w, hd_h, hd_rgba) = render_hd_sheet(hd_src, &first_sheet_entries, Some(&PromptGlyphSet::original_3ds())).expect("HD sheet renders");
             assert_eq!((hd_w, hd_h), (1024, 1024));
             assert_eq!(hd_rgba.len(), 1024 * 1024 * 4);
             let lit_hd = hd_rgba.chunks_exact(4).filter(|p| p[3] >= 128).count();
@@ -1346,5 +1772,151 @@ mod tests {
     fn android_system_font_candidates_include_aosp_cjk() {
         assert!(ANDROID_FONT_CANDIDATES.contains(&"/system/fonts/NotoSansCJK-Regular.ttc"));
         assert!(ANDROID_FONT_CANDIDATES.contains(&"/system/fonts/NotoSerifCJK-Regular.ttc"));
+    }
+
+    #[test]
+    fn dynamic_prompt_glyphs_render_for_all_devices_and_hot_swap_cleanly() {
+        use super::super::prompt_glyphs::{
+            render_prompt_glyph_a4, render_prompt_glyph_hd, PROMPT_CODEPOINTS,
+        };
+
+        let sets = [
+            PromptGlyphSet::original_3ds(),
+            PromptGlyphSet::keyboard_mouse_default(),
+            PromptGlyphSet::xbox_default(),
+            PromptGlyphSet::playstation_default(),
+            PromptGlyphSet::nintendo_default(),
+        ];
+
+        // Every PUA codepoint across all 5 devices renders crisp non-empty pixels at 1x and 4x HD.
+        for set in &sets {
+            for &code in &PROMPT_CODEPOINTS {
+                let pg = set.glyph_for_code(code).expect("every prompt codepoint maps to a glyph");
+                let a4 = render_prompt_glyph_a4(pg, CELL_WIDTH as usize, CELL_HEIGHT as usize);
+                let lit_1x = a4.iter().filter(|&&v| v >= 8).count();
+                assert!(
+                    lit_1x >= 20,
+                    "{:?} code 0x{code:04X} ({pg:?}) has too few 1x lit pixels: {lit_1x}",
+                    set.device
+                );
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    let mut hd = vec![0u8; 96 * 96 * 4];
+                    render_prompt_glyph_hd(pg, &mut hd, 96, 0, 0, 96, 96);
+                    let lit_hd = hd.chunks_exact(4).filter(|p| p[3] >= 128).count();
+                    assert!(
+                        lit_hd >= 300,
+                        "{:?} code 0x{code:04X} ({pg:?}) has too few 4x HD lit pixels: {lit_hd}",
+                        set.device
+                    );
+                    assert!(
+                        hd.chunks_exact(4).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0),
+                        "4x HD prompt glyph must stay alpha-only (RGB=0)"
+                    );
+                }
+            }
+        }
+
+        // Verify distinct renders for A (U+E000) across KB+M, Xbox, PlayStation, Nintendo.
+        let a_kbm = render_prompt_glyph_a4(PromptGlyphSet::keyboard_mouse_default().a, 24, 24);
+        let a_xbox = render_prompt_glyph_a4(PromptGlyphSet::xbox_default().a, 24, 24);
+        let a_ps = render_prompt_glyph_a4(PromptGlyphSet::playstation_default().a, 24, 24);
+        let a_nin = render_prompt_glyph_a4(PromptGlyphSet::nintendo_default().a, 24, 24);
+        assert_ne!(a_kbm, a_xbox);
+        assert_ne!(a_xbox, a_ps);
+        assert_ne!(a_ps, a_nin);
+        assert_ne!(a_kbm, a_ps);
+
+        // Live hot-swap on a real generated shared font block:
+        // Original3ds -> KB+M -> PlayStation -> Xbox -> Nintendo -> Original3ds.
+        #[cfg(not(target_os = "horizon"))]
+        {
+            let Some(face) = host_face() else {
+                return;
+            };
+            let mut block = write(BASE, face);
+            let a_glyph_idx = glyph_of(&block, b'A' as u16).expect("Latin A present");
+            let pua_a_idx = glyph_of(&block, 0xE000).expect("PUA A (U+E000) present");
+            let pua_l_idx = glyph_of(&block, 0xE004).expect("PUA L (U+E004) present");
+            let pua_cpad_idx = glyph_of(&block, 0xE077).expect("PUA Circle Pad (U+E077) present");
+
+            let snapshot_glyph = |font: &[u8], glyph_idx: u16| -> Vec<u8> {
+                (0..CELL_HEIGHT as u16)
+                    .flat_map(|y| (0..CELL_WIDTH as u16).map(move |x| pixel(font, glyph_idx, x, y)))
+                    .collect()
+            };
+            let latin_a_before = snapshot_glyph(&block, a_glyph_idx);
+            let pua_a_orig = snapshot_glyph(&block, pua_a_idx);
+
+            let mut backup = None;
+
+            // 1) KB+M
+            let dirty = patch_bcfnt_bytes(&mut block, &PromptGlyphSet::keyboard_mouse_default(), &mut backup, true);
+            assert!(!dirty.is_empty());
+            let pua_a_kbm = snapshot_glyph(&block, pua_a_idx);
+            let pua_l_kbm = snapshot_glyph(&block, pua_l_idx);
+            let pua_cpad_kbm = snapshot_glyph(&block, pua_cpad_idx);
+            assert_ne!(pua_a_kbm, pua_a_orig, "KB+M must update U+E000");
+
+            // 2) PlayStation
+            let dirty = patch_bcfnt_bytes(&mut block, &PromptGlyphSet::playstation_default(), &mut backup, true);
+            assert!(!dirty.is_empty());
+            let pua_a_ps = snapshot_glyph(&block, pua_a_idx);
+            let pua_l_ps = snapshot_glyph(&block, pua_l_idx);
+            assert_ne!(pua_a_ps, pua_a_kbm, "PlayStation must update U+E000");
+            assert_ne!(pua_l_ps, pua_l_kbm, "PlayStation must update U+E004 (L1 vs LMB)");
+
+            // 3) Xbox
+            let dirty = patch_bcfnt_bytes(&mut block, &PromptGlyphSet::xbox_default(), &mut backup, true);
+            assert!(!dirty.is_empty());
+            let pua_a_xbox = snapshot_glyph(&block, pua_a_idx);
+            let pua_cpad_xbox = snapshot_glyph(&block, pua_cpad_idx);
+            assert_ne!(pua_a_xbox, pua_a_ps, "Xbox must update U+E000");
+            assert_ne!(pua_cpad_xbox, pua_cpad_kbm, "Xbox LS must differ from KB+M WASD");
+
+            // 4) Back to KB+M
+            let dirty = patch_bcfnt_bytes(&mut block, &PromptGlyphSet::keyboard_mouse_default(), &mut backup, true);
+            assert!(!dirty.is_empty());
+            assert_eq!(snapshot_glyph(&block, pua_a_idx), pua_a_kbm);
+
+            // Non-PUA Latin glyphs must never be altered by prompt hot-swaps!
+            assert_eq!(snapshot_glyph(&block, a_glyph_idx), latin_a_before);
+
+            // Verify 4x HD dynamic sheet is registered and rasterizes cleanly for the patched sheet!
+            let tglp = read32(&block, FINF + 16) - BASE - SECTION_BODY;
+            let sheet_size = read32(&block, tglp + 12) as usize;
+            let sheet_at = (read32(&block, tglp + 28) - BASE) as usize;
+            let per_sheet = (COLUMNS * ROWS) as u32;
+            let pua_sheet = pua_a_idx as u32 / per_sheet;
+            let sheet_bytes = &block[sheet_at + pua_sheet as usize * sheet_size..][..sheet_size];
+            let mut rows = Vec::new();
+            let mat = zakuro_gpu::pack::find_builtin_for_test(
+                sheet_bytes,
+                zakuro_gpu::texture::TextureFormat::A4,
+                SHEET_WIDTH as u32,
+                SHEET_HEIGHT as u32,
+                &mut rows,
+            )
+            .expect("hot-swapped PUA sheet must resolve to dynamic 4x HD Material");
+            let mut pic = None;
+            for _ in 0..200 {
+                if let Some(p) = mat.picture(4096) {
+                    pic = Some(p);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let pic = pic.expect("4x HD dynamic prompt sheet should finish rasterizing");
+            assert_eq!((pic.width, pic.height), (1024, 1024));
+
+            // 5) Simulated real dumped shared_font.bin restores original bytes bit-for-bit on Original3ds!
+            let mut dump_block = write(BASE, face);
+            let dump_orig = dump_block.clone();
+            let mut dump_backup = None;
+            assert!(!patch_bcfnt_bytes(&mut dump_block, &PromptGlyphSet::playstation_default(), &mut dump_backup, false).is_empty());
+            assert_ne!(dump_block, dump_orig);
+            assert!(!patch_bcfnt_bytes(&mut dump_block, &PromptGlyphSet::original_3ds(), &mut dump_backup, false).is_empty());
+            assert_eq!(dump_block, dump_orig, "switching back to Original3ds must restore dumped font bit-for-bit");
+        }
     }
 }

@@ -21,6 +21,7 @@ mod library;
 mod menus;
 pub mod mod_manager;
 mod pad_nav;
+mod prompts;
 mod present;
 #[cfg(not(target_os = "horizon"))]
 mod recomp_ach;
@@ -565,6 +566,8 @@ fn init_app(
         cursor_inside: false,
         cursor_visible: true,
         gamepad_hid_cursor: false,
+        last_prompt_gamepad: false,
+        last_applied_prompts: None,
         has_cursor: false,
         last_relative_motion: None,
         absolute_pointer_aim: false,
@@ -1628,6 +1631,10 @@ struct App {
     cursor_visible: bool,
     /// whether recent gamepad input hid the cursor outside battle (cleared on mouse movement/clicks).
     gamepad_hid_cursor: bool,
+    /// whether the last active input device was a gamepad (vs keyboard & mouse) for Auto dynamic button prompts.
+    last_prompt_gamepad: bool,
+    /// last dynamic prompt glyph set applied to the running game's `SharedFont`.
+    last_applied_prompts: Option<zakuro_core::services::shared_font::PromptGlyphSet>,
     has_cursor: bool,
     /// Last timestamp a raw relative `DeviceEvent::MouseMotion` arrived; used to distinguish
     /// regular mice from absolute pointing devices (Wii Remote IR / DolphinBar, `xwiimote`,
@@ -2712,6 +2719,9 @@ impl ApplicationHandler for App {
                 let is_kiu = self.game.as_ref().is_some_and(|game| game.is_kiu);
                 if state == ElementState::Pressed {
                     self.gamepad_hid_cursor = false;
+                    if !consumed {
+                        self.last_prompt_gamepad = false;
+                    }
                     self.sync_cursor_visibility();
                 }
                 let in_top_only_battle = self.game.as_ref().is_some_and(|g| {
@@ -3049,6 +3059,9 @@ impl ApplicationHandler for App {
             if delta.0 != 0.0 || delta.1 != 0.0 {
                 self.last_relative_motion = Some(Instant::now());
                 self.gamepad_hid_cursor = false;
+                if delta.0.hypot(delta.1) > 8.0 && !self.overlay_open() {
+                    self.last_prompt_gamepad = false;
+                }
                 if self.absolute_pointer_aim {
                     self.absolute_pointer_aim = false;
                     // Upgrade back to locked cursor grab once a standard relative mouse moves.
@@ -4179,11 +4192,13 @@ impl App {
             self.menus.achievements.rl_connected = game.recomp_ach.is_active();
         }
         self.game = Some(game);
+        self.last_applied_prompts = None;
         self.menus.mods.worker.romfs_restart_needed = false;
         self.menus.voice_pack.restart_needed = false;
         self.refresh_mods_ui();
         self.sync_gpu_flags();
         self.sync_hud_config();
+        self.sync_button_prompts();
         let screens = self.screens();
         if let Some(backend) = &mut self.backend {
             backend.set_layout(screens);
@@ -4280,6 +4295,9 @@ impl App {
     fn key(&mut self, event: KeyEvent, consumed: bool) {
         let pressed = event.state == ElementState::Pressed;
         let PhysicalKey::Code(code) = event.physical_key else { return };
+        if pressed && !consumed && self.menus.rebinding_pad.is_none() && self.menus.rebinding.is_none() {
+            self.last_prompt_gamepad = false;
+        }
         // Escape cancels controller rebinding; Backspace/Delete unbinds the slot.
         if pressed && self.menus.rebinding_pad.is_some() {
             if code == KeyCode::Escape {
@@ -4566,9 +4584,14 @@ impl App {
         } else {
             (false, false, false, false)
         };
-        if !pressed.is_empty() || up || down || left || right {
+        let (ls_x, ls_y) = self.gamepads.left_stick(self.settings.pad_deadzone);
+        let (rs_x, rs_y) = self.gamepads.right_stick(self.settings.pad_deadzone);
+        let stick_active = ls_x.abs() > 0.25 || ls_y.abs() > 0.25 || rs_x.abs() > 0.25 || rs_y.abs() > 0.25;
+        if !pressed.is_empty() || up || down || left || right || stick_active {
             self.gamepad_hid_cursor = true;
+            self.last_prompt_gamepad = true;
         }
+        self.sync_button_prompts();
         let mut nav_input = pad_nav::PadNavInput {
             up,
             down,
@@ -5618,6 +5641,30 @@ impl App {
         kiu_common::set_land_fov_offset(self.settings.land_fov_offset);
         self.apply_volume();
         self.apply_layout();
+        self.sync_button_prompts();
+    }
+
+    /// Synchronizes live dynamic button prompts (3DS `SharedFont` PUA glyphs +
+    /// Dolphin-style `dynamic_input_textures/`) with the active input device and
+    /// live bindings. Zero steady-state cost when unchanged.
+    fn sync_button_prompts(&mut self) {
+        let Some(game) = &mut self.game else {
+            return;
+        };
+        let detected = self.gamepads.snapshot().detected_style;
+        let device = prompts::resolve_prompt_device(
+            self.settings.button_prompts,
+            self.last_prompt_gamepad,
+            self.settings.pad_labels,
+            detected,
+        );
+        let glyph_set = prompts::build_prompt_glyph_set(device, &self.settings.keys, &self.settings.pad);
+        if self.last_applied_prompts.as_ref() == Some(&glyph_set) {
+            return;
+        }
+        let dyn_state = prompts::build_dynamic_input_state(device, &self.settings.keys, &self.settings.pad);
+        game.system.set_button_prompts(glyph_set.clone(), dyn_state);
+        self.last_applied_prompts = Some(glyph_set);
     }
 
     /// Saves pending scroll-wheel camera zoom adjustments once debouncing settles or on exit.

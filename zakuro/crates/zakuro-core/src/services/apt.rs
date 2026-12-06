@@ -154,6 +154,11 @@ fn shared_font(system: &mut System) -> Option<(u32, u32)> {
 
     log::info!("mapped the shared font at 0x{address:08X} ({} KiB)", data.len() / 1024);
     system.services.apt.shared_font = Some((address, handle));
+    system.shared_font_generated = generated;
+    system.prompt_backup = None;
+    if system.active_prompts != super::shared_font::PromptGlyphSet::original_3ds() {
+        system.apply_active_prompts_to_shared_font();
+    }
     Some((address, handle))
 }
 

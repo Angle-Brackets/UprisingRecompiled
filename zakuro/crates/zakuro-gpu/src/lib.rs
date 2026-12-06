@@ -983,6 +983,12 @@ impl Gpu {
         self.active_texture_pack_count
     }
 
+    /// Updates active input device & control bindings for any loaded Dolphin-style
+    /// `dynamic_input_textures/` mod pack. Returns `true` if dynamic textures refreshed.
+    pub fn set_dynamic_input_state(&mut self, state: pack::DynamicInputState) -> bool {
+        self.resources.textures.set_dynamic_input_state(state)
+    }
+
     /// whether the screens the host's GPU draws are shown straight from it,
     /// by a presenter sharing its device, see screen_image.
     pub fn shows_directly(&self) -> bool {
