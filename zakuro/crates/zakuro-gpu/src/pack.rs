@@ -292,6 +292,22 @@ impl Material {
     pub fn refuse(&self) {
         *self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = State::Broken;
     }
+
+    /// Creates a pre-decoded in-memory [`Material`] for tests (with an
+    /// automatic regenerating fallback if `release()` is called after upload
+    /// and the texture is later re-requested following eviction).
+    #[cfg(all(test, feature = "vulkan"))]
+    pub(crate) fn from_picture_for_test(hash: u64, picture: Arc<Picture>) -> Arc<Self> {
+        let fallback = picture.clone();
+        Arc::new(Material {
+            hash,
+            source: MaterialSource::Generated(Arc::new(move || {
+                let top_bytes = (fallback.width as usize) * (fallback.height as usize) * 4;
+                Ok((fallback.width, fallback.height, fallback.texels[..top_bytes].to_vec()))
+            })),
+            state: Mutex::new(State::Read(picture)),
+        })
+    }
 }
 
 /// the threads pictures are read on, half the cores and at most four, so
