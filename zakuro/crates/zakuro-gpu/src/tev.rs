@@ -211,9 +211,10 @@ impl TexEnv {
                 let pick = |source: Source| -> [f32; 4] {
                     match source {
                         Source::PrimaryColor => primary,
-                        Source::PrimaryFragmentColor => fragment.map_or(primary, |(diffuse, _)| diffuse),
-                        // without fragment lighting there is no specular term
-                        Source::SecondaryFragmentColor => fragment.map_or([0.0, 0.0, 0.0, 1.0], |(_, specular)| specular),
+                        // Without fragment lighting (GPUREG_LIGHTING_ENABLE == 0), PICA200
+                        // leaves both fragment lighting outputs at zero, NOT vertex primary.
+                        Source::PrimaryFragmentColor => fragment.map_or([0.0; 4], |(diffuse, _)| diffuse),
+                        Source::SecondaryFragmentColor => fragment.map_or([0.0; 4], |(_, specular)| specular),
                         Source::Texture(unit) => textures[unit.min(3)],
                         Source::PreviousBuffer => buffer,
                         Source::Constant => stage.constant,
@@ -588,5 +589,29 @@ mod tests {
         let out = TexEnv::read(&registers).apply([0.0; 4], [[0.0; 4]; 4], None);
         assert_eq!(&out[..3], &[1.0, 0.0, 0.0]);
         assert_eq!(out[3], 1.0, "alpha must still be the buffer color's");
+    }
+
+    /// With fragment lighting disabled (`fragment = None`), PICA200 supplies
+    /// zero for both PrimaryFragmentColor and SecondaryFragmentColor rather
+    /// than falling back to the vertex primary color.
+    #[test]
+    fn unlit_fragment_colors_are_zero_not_vertex_primary() {
+        let mut registers = passthrough_registers();
+        let stage0 = STAGE_REGISTERS[0];
+        // RGB: ADD(Constant.aaa, PrimaryFragmentColor.rgb); Alpha: REPLACE(PrimaryColor.a)
+        // (exact TEV0 setup of KIU Chapter 9 `Cellophane1` white-flash overlay after fade-out)
+        registers[stage0] = 0x0E30_0E1E;
+        registers[stage0 + 1] = 0x0000_0002;
+        registers[stage0 + 2] = 0x0000_0002;
+        registers[stage0 + 3] = 0x0000_0000;
+        let out = TexEnv::read(&registers).apply([1.0, 1.0, 1.0, 1.0], [[1.0; 4]; 4], None);
+        assert_eq!(out, [0.0, 0.0, 0.0, 1.0]);
+
+        // SecondaryFragmentColor with lighting disabled must also be [0.0; 4].
+        registers[stage0] = 0x0002_0002;
+        registers[stage0 + 1] = 0x0000_0000;
+        registers[stage0 + 2] = 0x0000_0000;
+        let sec = TexEnv::read(&registers).apply([1.0, 1.0, 1.0, 1.0], [[1.0; 4]; 4], None);
+        assert_eq!(sec, [0.0, 0.0, 0.0, 0.0]);
     }
 }

@@ -712,10 +712,11 @@ void main() {
         textures[3] = procedural(set == 0u ? uv0 : (set == 1u ? in_texcoords01.zw : in_texcoord2.xy));
     }
 
-    // without fragment lighting the primary fragment color is the vertex
-    // color and there is no specular term
-    vec4 fragment_primary = primary;
-    vec4 fragment_secondary = vec4(0.0, 0.0, 0.0, 1.0);
+    // Without fragment lighting (GPUREG_LIGHTING_ENABLE == 0), PICA200 leaves
+    // both primary and secondary fragment lighting colors at zero, NOT the
+    // vertex primary color.
+    vec4 fragment_primary = vec4(0.0);
+    vec4 fragment_secondary = vec4(0.0);
     if (LIGHTING != 0u) {
         shade(textures, fragment_primary, fragment_secondary);
     }
