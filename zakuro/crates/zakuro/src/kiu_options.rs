@@ -10,7 +10,8 @@ use crate::menus::{
     CONTROLS_HINT_ENABLED, INK, ORANGE, PAPER, PAPER_LINE, PAPER_SHADOW, RED,
 };
 use crate::settings::{
-    AchievementPopupMode, AndroidOrientation, ButtonLabels, CameraPanMode, CameraSource, Filter,
+    AchievementPopupMode, AndroidOrientation, ButtonLabels, ButtonPromptStyle, CameraPanMode,
+    CameraSource, Filter,
     FpsLimit, HudCombatMode, HudCorner, HudPowerLabel, HudPreset, HudSettings, InputAtom, KeyBind,
     Keys, Language, MouseBind, PadButtons, Renderer, Screens, SecondaryDisplayMode, Settings,
     SprintMode, Stereo3d, TopShape, TouchOverlayMode, VoiceLanguage, WindowMode,
@@ -4296,6 +4297,22 @@ fn tab_hud(
                     .response
                 },
             );
+            row(
+                ui,
+                "Button prompts",
+                "Dynamically replace in-game 3DS button icons (shared font & dynamic_input_textures packs) with Keyboard & Mouse, Xbox, PlayStation, or Nintendo glyphs live with zero restart.",
+                |ui| {
+                    egui::ComboBox::from_id_salt(("kiu_hud_button_prompts", mode as u8))
+                        .width(cw)
+                        .selected_text(settings.button_prompts.name())
+                        .show_ui(ui, |ui| {
+                            for style in ButtonPromptStyle::ALL {
+                                ui.selectable_value(&mut settings.button_prompts, style, style.name());
+                            }
+                        })
+                        .response
+                },
+            );
             let (master_scale, hud_opacity) = match mode {
                 HudCombatMode::Ground => (&mut settings.hud.hud_scale, &mut settings.hud.hud_opacity),
                 HudCombatMode::Air => (&mut settings.hud.air.hud_scale, &mut settings.hud.air.hud_opacity),
@@ -5384,6 +5401,22 @@ fn tab_controller(
                     })
                     .response
             });
+            row(
+                ui,
+                "Button prompts",
+                "Dynamically replace in-game 3DS shared-font button icons to match your active Keyboard & Mouse or Controller bindings live.",
+                |ui| {
+                    egui::ComboBox::from_id_salt("kiu_pad_button_prompts")
+                        .width(cw)
+                        .selected_text(settings.button_prompts.name())
+                        .show_ui(ui, |ui| {
+                            for style in ButtonPromptStyle::ALL {
+                                ui.selectable_value(&mut settings.button_prompts, style, style.name());
+                            }
+                        })
+                        .response
+                },
+            );
         });
 
     ui.add_space(12.0);

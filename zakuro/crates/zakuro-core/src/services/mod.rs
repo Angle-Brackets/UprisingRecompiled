@@ -23,6 +23,7 @@ pub mod ldr_ro;
 pub mod mii_selector;
 pub mod misc;
 pub mod nfc;
+pub mod prompt_glyphs;
 pub mod shared_font;
 pub mod host_archive;
 pub mod srv;

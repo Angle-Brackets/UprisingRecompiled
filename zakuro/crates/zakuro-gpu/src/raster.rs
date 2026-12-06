@@ -8464,6 +8464,9 @@ pub struct TextureCache {
     /// the texture pack whose pictures replace textures, and where a
     /// texture is laid out to hash it as Citra did.
     pack: Option<Arc<crate::pack::Pack>>,
+    /// last seen dynamic input generation on `pack`, so binding/device swaps
+    /// invalidate cached dynamic replacement lookups on the next command list.
+    pack_generation: u64,
     rows: Vec<u8>,
 }
 
@@ -8489,9 +8492,26 @@ const CACHED_TEXELS: usize = 64 * 1024 * 1024;
 impl TextureCache {
     /// replaces textures with the pack's pictures from now on, or with none.
     pub fn set_pack(&mut self, pack: Option<Arc<crate::pack::Pack>>) {
+        self.pack_generation = pack.as_ref().map_or(0, |p| p.dynamic_generation());
         self.pack = pack;
         self.entries.clear();
         self.texels = 0;
+    }
+
+    /// Updates the loaded pack's Dolphin-style `dynamic_input_textures/` state.
+    /// Returns `true` when the active state changed and cached dynamic textures were cleared.
+    pub fn set_dynamic_input_state(&mut self, state: crate::pack::DynamicInputState) -> bool {
+        let Some(pack) = self.pack.as_ref() else {
+            return false;
+        };
+        if pack.set_dynamic_input_state(state) {
+            self.pack_generation = pack.dynamic_generation();
+            self.entries.clear();
+            self.texels = 0;
+            true
+        } else {
+            false
+        }
     }
 
     /// lets go of every texture, memory having been put back as a saved
@@ -8506,6 +8526,14 @@ impl TextureCache {
         self.list += 1;
         self.write_epoch = 0;
         self.written.clear();
+        if let Some(pack) = self.pack.as_ref() {
+            let gen = pack.dynamic_generation();
+            if gen != self.pack_generation {
+                self.pack_generation = gen;
+                self.entries.clear();
+                self.texels = 0;
+            }
+        }
     }
 
     /// a draw writes to size bytes at addr.

@@ -1570,6 +1570,49 @@ impl ButtonLabels {
     }
 }
 
+/// In-game button prompt icon style drawn via dynamic 3DS shared-font glyphs
+/// (and any Dolphin-style `dynamic_input_textures/` mod pack).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ButtonPromptStyle {
+    /// Automatically switch between Keyboard & Mouse and the active controller
+    /// (Xbox / PlayStation / Nintendo) based on the last used input device.
+    #[default]
+    Auto,
+    /// Always show Keyboard & Mouse keycaps & mouse icons matching live bindings.
+    KeyboardMouse,
+    /// Always show Xbox / Steam Deck button prompts matching live bindings.
+    Xbox,
+    /// Always show PlayStation DualSense / DualShock prompts matching live bindings.
+    PlayStation,
+    /// Always show Nintendo Switch / Joy-Con prompts matching live bindings.
+    Nintendo,
+    /// Keep original Nintendo 3DS system font button icons untouched.
+    Original3ds,
+}
+
+impl ButtonPromptStyle {
+    pub const ALL: [ButtonPromptStyle; 6] = [
+        ButtonPromptStyle::Auto,
+        ButtonPromptStyle::KeyboardMouse,
+        ButtonPromptStyle::Xbox,
+        ButtonPromptStyle::PlayStation,
+        ButtonPromptStyle::Nintendo,
+        ButtonPromptStyle::Original3ds,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ButtonPromptStyle::Auto => "Auto (last active input)",
+            ButtonPromptStyle::KeyboardMouse => "Keyboard & Mouse",
+            ButtonPromptStyle::Xbox => "Xbox / Steam Deck",
+            ButtonPromptStyle::PlayStation => "PlayStation",
+            ButtonPromptStyle::Nintendo => "Nintendo",
+            ButtonPromptStyle::Original3ds => "Original 3DS",
+        }
+    }
+}
+
 /// the controller buttons the console's buttons are on, the face buttons
 /// where the 3DS has them rather than by their letters. the circle pad is
 /// the left stick and the C-stick the right one. `Button::Unknown` means unbound.
@@ -2649,6 +2692,9 @@ pub struct Settings {
     /// Glyph / label style for controller button names.
     #[serde(deserialize_with = "or_default")]
     pub pad_labels: ButtonLabels,
+    /// In-game dynamic button prompt icon style (shared font & dynamic_input_textures).
+    #[serde(default, deserialize_with = "or_default")]
+    pub button_prompts: ButtonPromptStyle,
     /// Gamepad right-stick aim speed multipliers (air and land).
     pub pad_air_speed: f32,
     pub pad_land_speed: f32,
@@ -2811,6 +2857,7 @@ impl Default for Settings {
             pad_stick_camera_mode: CameraPanMode::Hold,
             pad_gyro_camera_mode: CameraPanMode::Hold,
             pad_labels: ButtonLabels::Auto,
+            button_prompts: ButtonPromptStyle::Auto,
             pad_air_speed: 1.0,
             pad_land_speed: 1.0,
             pad_deadzone: 0.10,
@@ -3877,5 +3924,25 @@ touch_fire_while_aiming = true
         assert!((s.slider_3d() - 3.0).abs() < 1e-6);
         s.depth_3d = 450;
         assert!((s.slider_3d() - 3.0).abs() < 1e-6, "slider_3d clamps at 300%");
+    }
+
+    #[test]
+    fn button_prompts_setting_is_backward_compatible() {
+        // Legacy settings.toml without `button_prompts` defaults cleanly to Auto.
+        let legacy: Settings = toml::from_str("discord_presence = true\n").unwrap();
+        assert_eq!(legacy.button_prompts, ButtonPromptStyle::Auto);
+
+        // Unknown future enum variant falls back cleanly to Auto via `or_default`.
+        let unknown: Settings = toml::from_str("button_prompts = \"future_controller\"\n").unwrap();
+        assert_eq!(unknown.button_prompts, ButtonPromptStyle::Auto);
+
+        // All 6 prompt styles round-trip cleanly.
+        for style in ButtonPromptStyle::ALL {
+            let mut s = Settings::default();
+            s.button_prompts = style;
+            let raw = toml::to_string(&s).unwrap();
+            let parsed: Settings = toml::from_str(&raw).unwrap();
+            assert_eq!(parsed.button_prompts, style);
+        }
     }
 }
