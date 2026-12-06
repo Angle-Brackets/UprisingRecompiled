@@ -1750,6 +1750,20 @@ pub(crate) struct Portraits {
     pub(crate) file_modal_seen: bool,
     /// whether File Select is currently presenting a sub-prompt modal on the bottom screen.
     pub(crate) file_modal_active: bool,
+    /// whether New File Profile / Birthday Entry's top-screen `512x256 Etc1` draw was seen this frame.
+    profile_top_seen: bool,
+    /// consecutive top-screen transfers without New File Profile draws.
+    profile_missed: u8,
+    /// whether the game is currently rendering KIU's New File Profile / Birthday Entry UI.
+    pub(crate) profile_active: bool,
+    /// whether New File Profile's bottom `#00FFFF` chroma canvas has been painted this frame.
+    pub(crate) profile_bot_painted: bool,
+    /// bottom-screen sub-mode observed in the current pass (`0` = none/blank, `1` = Yes/No,
+    /// `2` = Birthday Entry `256x256 Rgb565`, `3` = Notice dialog).
+    pub(crate) profile_sub_seen: u8,
+    /// latched presenter sub-mode for `ScreenLayout::NewFileProfile` (`1` = Yes/No / blank,
+    /// `2` = Birthday Entry framed card, `3` = Notice dialog framed card).
+    pub(crate) profile_sub: u8,
     /// state machine step (`0..=2`) matching Weapon Select / Category Select's top pass.
     weapon_step: u8,
     /// state machine step (`0..=3`) matching Gear Hub's top pass
@@ -3932,6 +3946,26 @@ fn draw_file_bot<M: GpuMemory>(
     let dims = registers[base + 1];
     let fmt = TextureFormat::from_raw(registers[base + 13]);
 
+    // Seamless Frame-0 handoff when transitioning from FileSelect into New File Profile /
+    // Birthday Entry (whose bottom pass draws before its top pass): `512x256 Etc1`,
+    // `128x128 La4`, and `256x256 Rgb565` never occur on FileSelect's bottom screen.
+    if textured
+        && ((dims == (512 << 16 | 256) && fmt == TextureFormat::Etc1)
+            || (dims == (128 << 16 | 128) && fmt == TextureFormat::La4)
+            || (dims == (256 << 16 | 256) && fmt == TextureFormat::Rgb565))
+    {
+        resources.portraits.file_active = false;
+        resources.portraits.file_modal_active = false;
+        resources.portraits.file_missed = 0;
+        resources.portraits.profile_active = true;
+        resources.portraits.profile_missed = 0;
+        if resources.portraits.profile_sub == 0 {
+            resources.portraits.profile_sub = 1;
+        }
+        resources.portraits.profile_bot_painted = resources.portraits.file_bot_painted;
+        return draw_profile_bot(registers, memory, resources, shaded);
+    }
+
     // 1. Omit KIU's bottom-screen pastel background draws (`v=2280` starburst + `128x256 L4`
     //    vignette) now that the `#00FFFF` chroma canvas sits cleanly underneath the 3D Tomes!
     if (!textured && shaded.len() > 1000)
@@ -4068,6 +4102,359 @@ fn draw_file_bot<M: GpuMemory>(
         let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
         resources.portraits.adding = false;
         res
+}
+
+/// 1:1 unstretched scale factor for New File Profile's `YES / NO` pills in `426.67x240` space.
+pub const PROFILE_YN_SCALE: f32 = 0.56;
+/// Destination center `(x, y)` in `426.67x240` space for the `YES / NO` pill pair
+/// (mapping native bottom-screen center `(160.0, 109.0)`).
+pub const PROFILE_YN_CENTER_X: f32 = 330.0;
+pub const PROFILE_YN_CENTER_Y: f32 = 104.0;
+
+/// Right-hand framed card geometry (in `426.67x240` space) for Birthday Entry (`sub == 2`)
+/// and Notice dialogs (`sub == 3`): exact 4:3 (`180x135`) matching native `320x240` at 1:1 aspect.
+pub const PROFILE_CARD_X: f32 = 238.0;
+pub const PROFILE_CARD_Y: f32 = 37.0;
+pub const PROFILE_CARD_W: f32 = 180.0;
+pub const PROFILE_CARD_H: f32 = 135.0;
+
+fn needs_profile_top_adjust(registers: &[u32], vertex_count: usize) -> bool {
+    if registers[REG_TEXTURE_CONFIG] & 1 == 0 {
+        return vertex_count == 6 || vertex_count == 63;
+    }
+    let base = TEXTURE_UNIT_BASES[0];
+    let dims = registers[base + 1];
+    let fmt = TextureFormat::from_raw(registers[base + 13]);
+    (dims == (64 << 16 | 8) && fmt == TextureFormat::Rgb565)
+        || (dims == (512 << 16 | 256) && fmt == TextureFormat::Etc1)
+        || (dims == (128 << 16 | 128) && fmt == TextureFormat::Rgba8)
+        || (dims == (16 << 16 | 32) && fmt == TextureFormat::La4)
+        || (dims == (32 << 16 | 32) && fmt == TextureFormat::L4)
+        || (dims == (256 << 16 | 256) && fmt == TextureFormat::A4)
+        || (dims == (256 << 16 | 128) && fmt == TextureFormat::La4)
+}
+
+fn adjust_profile_top(
+    registers: &[u32],
+    mut shaded: Vec<Vertex>,
+    portraits: &mut Portraits,
+) -> Option<Vec<Vertex>> {
+    if shaded.iter().any(|v| !v.clip[3].is_finite() || v.clip[3] <= 1e-4) {
+        return Some(shaded);
+    }
+    let textured = registers[REG_TEXTURE_CONFIG] & 1 != 0;
+    let base = TEXTURE_UNIT_BASES[0];
+    let dims = registers[base + 1];
+    let fmt = TextureFormat::from_raw(registers[base + 13]);
+
+    let to_top_xy = |v: &Vertex| -> [f32; 2] {
+        let w = v.clip[3];
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+        let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
+        [400.0 - by, 240.0 - bx]
+    };
+    let set_top_xy = |v: &mut Vertex, nx: f32, ny: f32| {
+        let w = v.clip[3];
+        v.clip[0] = ((240.0 - ny) / 120.0 - 1.0) * w;
+        v.clip[1] = ((400.0 - nx) / 200.0 - 1.0) * w;
+    };
+
+    const ASPECT_X: f32 = 400.0 / 426.66666;
+    const CARD_SY: f32 = 0.62;
+    const CARD_SX: f32 = CARD_SY * ASPECT_X;
+    const CARD_SRC_CX: f32 = 195.3;
+    const CARD_SRC_CY: f32 = 99.0;
+    const CARD_DST_CX: f32 = 117.0 * ASPECT_X;
+    const CARD_DST_CY: f32 = 102.0;
+
+    let map_card = |v: &mut Vertex| {
+        let [sx, sy] = to_top_xy(v);
+        set_top_xy(
+            v,
+            CARD_DST_CX + (sx - CARD_SRC_CX) * CARD_SX,
+            CARD_DST_CY + (sy - CARD_SRC_CY) * CARD_SY,
+        );
+    };
+
+    let (mut left, mut upper, mut right, mut lower) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for v in &shaded {
+        let [sx, sy] = to_top_xy(v);
+        left = left.min(sx);
+        upper = upper.min(sy);
+        right = right.max(sx);
+        lower = lower.max(sy);
+    }
+
+    // 1. Untextured draws: keep full-screen notice dimmers, drop offscreen highlight bars,
+    //    and transform onscreen highlight bars + red numeral crest rings with the Profile Card.
+    if !textured {
+        if shaded.len() == 6 && (right - left) >= 380.0 && (lower - upper) >= 220.0 {
+            return Some(shaded);
+        }
+        if upper > 350.0 || lower < -50.0 {
+            return None;
+        }
+        for v in &mut shaded {
+            map_card(v);
+        }
+        return Some(shaded);
+    }
+
+    // 2. `256x128 La4`: per-quad filter dropping the 3DS top-right battery icon while
+    //    preserving and transforming the yellow `[!]` warning badge beside Birthday.
+    if dims == (256 << 16 | 128) && fmt == TextureFormat::La4 && shaded.len() % 6 == 0 {
+        let mut kept = Vec::with_capacity(shaded.len());
+        for quad in shaded.chunks_exact(6) {
+            let (mut ql, mut qu, mut qr, mut qb) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for v in quad {
+                let [sx, sy] = to_top_xy(v);
+                ql = ql.min(sx);
+                qu = qu.min(sy);
+                qr = qr.max(sx);
+                qb = qb.max(sy);
+            }
+            if ql >= 378.0 && qr <= 402.0 && qu >= -2.0 && qb <= 16.0 {
+                portraits.frontend_menu_seen = true;
+                continue;
+            }
+            for &v in quad {
+                let mut nv = v;
+                map_card(&mut nv);
+                kept.push(nv);
+            }
+        }
+        return (!kept.is_empty()).then_some(kept);
+    }
+
+    // 3. `256x256 A4`: KIU batches both Profile Card labels (`Name:`, `Birthday:`) and the
+    //    bottom wave prompt (`Make changes?`, `Enter your birthday.`) in the same draw call.
+    //    Split per 6-vertex glyph quad so bottom prompts stay centered along the wave!
+    if dims == (256 << 16 | 256) && fmt == TextureFormat::A4 && shaded.len() % 6 == 0 {
+        for quad in shaded.chunks_exact_mut(6) {
+            let mut sum_y = 0.0f32;
+            for v in quad.iter() {
+                sum_y += to_top_xy(v)[1];
+            }
+            let cy = sum_y / 6.0;
+            if cy >= 195.0 {
+                for v in quad.iter_mut() {
+                    let [sx, sy] = to_top_xy(v);
+                    set_top_xy(v, 200.0 + (sx - 200.0) * ASPECT_X, sy);
+                }
+            } else {
+                for v in quad.iter_mut() {
+                    map_card(v);
+                }
+            }
+        }
+        return Some(shaded);
+    }
+
+    // 4. `64x8 Rgb565`: keep full-screen diagonal pastel rainbow washes (`v <= 300`),
+    //    and transform the `v > 300` spiral behind the Profile Cloud.
+    if dims == (64 << 16 | 8) && fmt == TextureFormat::Rgb565 && shaded.len() <= 300 {
+        return Some(shaded);
+    }
+
+    // 5. `512x256 Etc1` ink art:
+    //    - Omit the right-edge cropped silhouette (`left > 350.0 && upper < 100.0`) so the
+    //      right half stays clean for YES/NO and Birthday Entry.
+    //    - Tuck the undulating bottom wave & lower leaves slightly lower (`+14 px`) so they
+    //      frame the bottom prompt cleanly below both halves.
+    //    - Keep the top-left corner vine (`upper < -40.0`) as-is.
+    //    - Transform the black Profile Cloud (`[16..374, 11..187]`) onto the left half.
+    if dims == (512 << 16 | 256) && fmt == TextureFormat::Etc1 {
+        if left > 350.0 && upper < 100.0 {
+            return None;
+        }
+        if (shaded.len() >= 48 && (right - left) > 500.0) || upper > 140.0 || upper < -40.0 {
+            return Some(shaded);
+        }
+    }
+
+    for v in &mut shaded {
+        map_card(v);
+    }
+    Some(shaded)
+}
+
+fn paint_profile_bot_cover<M: GpuMemory>(
+    registers: &[u32],
+    memory: &mut M,
+    resources: &mut Resources,
+    color: [f32; 4],
+) {
+    let mut clear_buf = copy_regs(registers);
+    let clear_regs = &mut clear_buf[..registers.len()];
+    clear_regs[REG_PRIMITIVE_CONFIG] &= !0x300;
+    clear_regs[REG_FACE_CULLING] = 0;
+    clear_regs[0x0065] = 0;
+    clear_regs[REG_TEXTURE_CONFIG] &= !0x7;
+    clear_regs[REG_ALPHA_TEST] = 0;
+    clear_regs[REG_STENCIL_TEST] = 0;
+    clear_regs[REG_COLOR_OPERATION] = 0x00E4_0100;
+    clear_regs[REG_BLEND_FUNC] = 0x0101_0000;
+    clear_regs[REG_COLOR_BUFFER_WRITE] = 0xF;
+    clear_regs[REG_DEPTH_COLOR_MASK] = 0xF << 8;
+    for (stage, &stage_base) in TEV_STAGES.iter().enumerate() {
+        let vals = match stage {
+            0 => [0x000E_000E, 0, 0, 0xFFFF_FF00, 0],
+            _ => [0x000F_000F, 0, 0, 0, 0],
+        };
+        clear_regs[stage_base..stage_base + 5].copy_from_slice(&vals);
+    }
+    let cover: [Vertex; 3] = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]].map(|[x, y]| Vertex {
+        clip: [x, y, 0.0, 1.0],
+        color,
+        quaternion: [0.0, 0.0, 0.0, 1.0],
+        ..Default::default()
+    });
+    resources.portraits.adding = true;
+    let _ = rasterize(clear_regs, memory, resources, Vertices::Shaded(&cover));
+    resources.portraits.adding = false;
+}
+
+fn draw_profile_bot<M: GpuMemory>(
+    registers: &[u32],
+    memory: &mut M,
+    resources: &mut Resources,
+    mut shaded: Vec<Vertex>,
+) -> Option<u32> {
+    let textured = registers[REG_TEXTURE_CONFIG] & 1 != 0;
+    let base = TEXTURE_UNIT_BASES[0];
+    let dims = registers[base + 1];
+    let fmt = TextureFormat::from_raw(registers[base + 13]);
+
+    let to_bot_xy = |v: &Vertex| -> [f32; 2] {
+        let w = v.clip[3];
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+        let by = (v.clip[1] / w * 0.5 + 0.5) * 320.0;
+        [320.0 - by, 240.0 - bx]
+    };
+    let set_wide_xy = |v: &mut Vertex, wx: f32, wy: f32| {
+        let nx = wx * 0.75;
+        let w = v.clip[3];
+        v.clip[0] = ((240.0 - wy) / 120.0 - 1.0) * w;
+        v.clip[1] = ((320.0 - nx) / 160.0 - 1.0) * w;
+    };
+
+    let valid_w = shaded.iter().all(|v| v.clip[3].is_finite() && v.clip[3] > 1e-4);
+    let (mut left, mut upper, mut right, mut lower) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    if valid_w {
+        for v in &shaded {
+            let [sx, sy] = to_bot_xy(v);
+            left = left.min(sx);
+            upper = upper.min(sy);
+            right = right.max(sx);
+            lower = lower.max(sy);
+        }
+    }
+
+    // Detect framed-card sub-modes on the fly:
+    // - `sub == 2`: Birthday Entry (`256x256 Rgb565` full-screen picker)
+    // - `sub == 3`: Notice / Info modal (`0.05..0.90` dimmer or `256x128 La4` cream dialog box)
+    let is_birthday_draw = textured && dims == (256 << 16 | 256) && fmt == TextureFormat::Rgb565;
+    let is_notice_dimmer = !textured
+        && valid_w
+        && shaded.len() == 6
+        && (right - left) >= 300.0
+        && (lower - upper) >= 220.0
+        && shaded[0].color[3] > 0.05
+        && shaded[0].color[3] < 0.90;
+    let is_notice_box = textured
+        && valid_w
+        && dims == (256 << 16 | 128)
+        && fmt == TextureFormat::La4
+        && (right - left) >= 240.0
+        && (lower - upper) >= 160.0;
+
+    if is_birthday_draw {
+        resources.portraits.profile_sub_seen = 2;
+        resources.portraits.profile_sub = 2;
+    } else if is_notice_dimmer || is_notice_box {
+        if resources.portraits.profile_sub_seen != 2 {
+            resources.portraits.profile_sub_seen = 3;
+            resources.portraits.profile_sub = 3;
+            if resources.portraits.profile_bot_painted && is_notice_dimmer {
+                // On Frame 0 of Notice modal (after `#00FFFF` was already painted for YES/NO),
+                // replace cyan with a soft pastel base before rasterizing the dimmer + cream box.
+                paint_profile_bot_cover(registers, memory, resources, [0.92, 0.94, 0.97, 1.0]);
+                resources.portraits.profile_bot_painted = false;
+            }
+        }
+    }
+
+    // Framed-card modes (`2` = Birthday Entry, `3` = Notice dialog) render native uncropped
+    // `320x240` directly; `present_hub.frag` composites them at exact 4:3 (`180x135`) on the right!
+    if resources.portraits.profile_sub >= 2 || resources.portraits.profile_sub_seen >= 2 {
+        resources.portraits.adding = true;
+        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    // Sub-mode 1 (`YES / NO` pills + `Back`, plus blank pastel screens during Name / Mii entry):
+    if !resources.portraits.profile_bot_painted {
+        resources.portraits.profile_bot_painted = true;
+        paint_profile_bot_cover(registers, memory, resources, [0.0, 1.0, 1.0, 1.0]);
+    }
+
+    // 1. Omit pastel starburst (`v > 1000`) & vignette (`128x256 L4`) so the unified 16:9
+    //    parchment shows seamlessly behind `YES / NO` and blank Name/Mii screens stay clean.
+    if (!textured && shaded.len() > 1000)
+        || (textured && dims == (128 << 16 | 256) && fmt == TextureFormat::L4)
+    {
+        return Some(0);
+    }
+    if !valid_w {
+        resources.portraits.adding = true;
+        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    // 2. Pass full-screen black/white fade quads through unmodified so transitions normalize cleanly.
+    if !textured && shaded.len() == 6 && (right - left) >= 300.0 && (lower - upper) >= 220.0 {
+        resources.portraits.adding = true;
+        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    // 3. Omit offscreen draws and the bottom-screen right-edge filigree vine (`128x128 La4` at `x >= 250`).
+    if upper > 350.0 || right < -50.0 {
+        return Some(0);
+    }
+    if textured && dims == (128 << 16 | 128) && fmt == TextureFormat::La4 && left >= 250.0 {
+        return Some(0);
+    }
+
+    // 4. Canonical bottom-left `Back` arrow button (`64x32 La4`, `[3.2, 197.9 .. 50.7, 239.5]`).
+    if textured && dims == (64 << 16 | 32) && fmt == TextureFormat::La4 {
+        for v in &mut shaded {
+            let [sx, sy] = to_bot_xy(v);
+            set_wide_xy(v, 26.0 + (sx - 27.0) * 0.85, 219.5 + (sy - 218.7) * 0.85);
+        }
+        resources.portraits.adding = true;
+        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    // 5. `YES` and `NO` rounded pill buttons (and their highlight glow / labels) on the right half!
+    resources.portraits.profile_sub_seen = 1;
+    for v in &mut shaded {
+        let [sx, sy] = to_bot_xy(v);
+        set_wide_xy(
+            v,
+            PROFILE_YN_CENTER_X + (sx - 160.0) * PROFILE_YN_SCALE,
+            PROFILE_YN_CENTER_Y + (sy - 109.0) * PROFILE_YN_SCALE,
+        );
+    }
+    resources.portraits.adding = true;
+    let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+    resources.portraits.adding = false;
+    res
 }
 
 fn needs_weapon_top_adjust(registers: &[u32], sub: u8, vertex_count: usize) -> bool {
@@ -4983,6 +5370,12 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
         portraits.file_modal_seen = false;
         portraits.file_modal_active = false;
         portraits.file_missed = 0;
+        portraits.profile_top_seen = false;
+        portraits.profile_active = false;
+        portraits.profile_bot_painted = false;
+        portraits.profile_sub_seen = 0;
+        portraits.profile_sub = 0;
+        portraits.profile_missed = 0;
         portraits.weapon_step = 0;
         portraits.gear_step = 0;
         portraits.last_top_color_addr = 0;
@@ -5042,6 +5435,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
             portraits.mode_top_latched = false;
             portraits.file_active = false;
             portraits.file_modal_active = false;
+            portraits.profile_active = false;
+            portraits.profile_sub = 0;
+            portraits.profile_missed = 0;
             portraits.weapon_active = false;
             portraits.weapon_sub = 0;
             portraits.weapon_modal_top = false;
@@ -5083,7 +5479,43 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.file_top_seen = true;
                 portraits.file_active = true;
                 portraits.file_missed = 0;
+                portraits.profile_active = false;
+                portraits.profile_sub = 0;
+                portraits.profile_missed = 0;
                 portraits.reset_title();
+                portraits.cauldron_active = false;
+                portraits.cauldron_hud_active = false;
+                portraits.chapter_active = false;
+                portraits.chapter_palutena = false;
+                portraits.mode_active = false;
+                portraits.mode_top_latched = false;
+                portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
+                portraits.weapon_active = false;
+                portraits.weapon_modal_top = false;
+                portraits.power_set_overlay = false;
+                portraits.power_set_two_cols = false;
+                portraits.power_bot_latched = false;
+                portraits.frontend_menu_seen = true;
+            } else if portraits.file_top_step == 3
+                && dims == (512 << 16 | 256)
+                && fmt == TextureFormat::Etc1
+            {
+                portraits.file_top_step = 5;
+                portraits.profile_top_seen = true;
+                portraits.profile_active = true;
+                portraits.profile_missed = 0;
+                if portraits.profile_sub == 0 {
+                    portraits.profile_sub = 1;
+                }
+                portraits.reset_title();
+                portraits.file_active = false;
+                portraits.file_modal_active = false;
+                portraits.file_missed = 0;
                 portraits.cauldron_active = false;
                 portraits.cauldron_hud_active = false;
                 portraits.chapter_active = false;
@@ -5139,6 +5571,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.solo_top_missed = 0;
                 portraits.solo_missed = 0;
                 portraits.file_active = false;
+                portraits.profile_active = false;
+                portraits.profile_sub = 0;
+                portraits.profile_missed = 0;
                 portraits.weapon_active = false;
                 portraits.weapon_modal_top = false;
                 portraits.power_set_overlay = false;
@@ -5189,6 +5624,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.mode_active = false;
                 portraits.mode_top_latched = false;
                 portraits.file_active = false;
+                portraits.profile_active = false;
+                portraits.profile_sub = 0;
+                portraits.profile_missed = 0;
             } else {
                 portraits.chapter_step = 0;
                 portraits.chapter_crest_count = 0;
@@ -5240,6 +5678,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                     portraits.solo_top_missed = 0;
                     portraits.solo_missed = 0;
                     portraits.file_active = false;
+                    portraits.profile_active = false;
+                    portraits.profile_sub = 0;
+                    portraits.profile_missed = 0;
                     portraits.weapon_active = false;
                     portraits.weapon_modal_top = false;
                 }
@@ -5325,6 +5766,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.solo_top_missed = 0;
                 portraits.solo_missed = 0;
                 portraits.file_active = false;
+                portraits.profile_active = false;
+                portraits.profile_sub = 0;
+                portraits.profile_missed = 0;
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
                 portraits.frontend_menu_seen = true;
@@ -5351,6 +5795,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.solo_top_missed = 0;
                 portraits.solo_missed = 0;
                 portraits.file_active = false;
+                portraits.profile_active = false;
+                portraits.profile_sub = 0;
+                portraits.profile_missed = 0;
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
                 portraits.frontend_menu_seen = true;
@@ -5390,6 +5837,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.solo_top_missed = 0;
                 portraits.solo_missed = 0;
                 portraits.file_active = false;
+                portraits.profile_active = false;
+                portraits.profile_sub = 0;
+                portraits.profile_missed = 0;
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
                 portraits.frontend_menu_seen = true;
@@ -5428,6 +5878,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                     portraits.solo_top_missed = 0;
                     portraits.solo_missed = 0;
                     portraits.file_active = false;
+                    portraits.profile_active = false;
+                    portraits.profile_sub = 0;
+                    portraits.profile_missed = 0;
                     portraits.frontend_menu_seen = true;
                 }
             } else {
@@ -5460,6 +5913,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
             portraits.solo_top_missed = 0;
             portraits.solo_missed = 0;
             portraits.file_active = false;
+            portraits.profile_active = false;
+            portraits.profile_sub = 0;
+            portraits.profile_missed = 0;
             portraits.top = Some([
                 registers[REG_COLOR_BUFFER_ADDRESS],
                 registers[REG_COLOR_BUFFER_FORMAT],
@@ -5540,6 +5996,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
             && !portraits.cauldron_top_seen
             && !portraits.chapter_top_seen
             && !portraits.file_top_seen
+            && !portraits.profile_top_seen
             && portraits.weapon_sub_seen == 0
             && !portraits.mode_top_seen
             && !portraits.mode_bot_seen
@@ -5562,6 +6019,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
             portraits.mode_top_latched = false;
             portraits.file_active = false;
             portraits.file_modal_active = false;
+            portraits.profile_active = false;
+            portraits.profile_sub = 0;
+            portraits.profile_missed = 0;
             portraits.weapon_active = false;
             portraits.weapon_sub = 0;
             portraits.weapon_modal_top = false;
@@ -7639,6 +8099,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     let solo_top = std::mem::take(&mut resources.portraits.solo_top_seen);
     let solo_bot = std::mem::take(&mut resources.portraits.solo_bot_seen);
     let file_top = std::mem::take(&mut resources.portraits.file_top_seen);
+    let profile_top = std::mem::take(&mut resources.portraits.profile_top_seen);
     let weapon_sub_seen = std::mem::take(&mut resources.portraits.weapon_sub_seen);
     if mode_top {
         resources.portraits.mode_top_latched = true;
@@ -7653,6 +8114,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.solo_pending_active
         || (solo_top && resources.portraits.solo_active)
         || file_top
+        || profile_top
     {
         resources.portraits.mode_active = false;
         resources.portraits.mode_top_latched = false;
@@ -7762,6 +8224,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.mode_active
         || resources.portraits.solo_active
         || resources.portraits.solo_pending_active
+        || profile_top
     {
         resources.portraits.file_active = false;
         resources.portraits.file_modal_active = false;
@@ -7780,6 +8243,33 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     resources.portraits.file_bot_home_seen = false;
     resources.portraits.file_modal_seen = false;
 
+    if resources.portraits.in_battle
+        || resources.portraits.fuse_active
+        || resources.portraits.cauldron_active
+        || resources.portraits.chapter_active
+        || resources.portraits.title_sky_active
+        || resources.portraits.mode_active
+        || resources.portraits.solo_active
+        || resources.portraits.solo_pending_active
+        || resources.portraits.file_active
+    {
+        resources.portraits.profile_active = false;
+        resources.portraits.profile_sub = 0;
+        resources.portraits.profile_missed = 0;
+    } else if profile_top {
+        resources.portraits.profile_active = true;
+        resources.portraits.profile_missed = 0;
+        let seen = resources.portraits.profile_sub_seen;
+        resources.portraits.profile_sub = if seen >= 2 { seen } else { 1 };
+    } else if resources.portraits.profile_active {
+        resources.portraits.profile_missed = resources.portraits.profile_missed.saturating_add(1);
+        if resources.portraits.profile_missed > 2 {
+            resources.portraits.profile_active = false;
+            resources.portraits.profile_sub = 0;
+        }
+    }
+    resources.portraits.profile_sub_seen = 0;
+
     resources.portraits.power_bot_etc1 = false;
     if resources.portraits.in_battle
         || resources.portraits.fuse_active
@@ -7790,6 +8280,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.solo_active
         || resources.portraits.solo_pending_active
         || resources.portraits.file_active
+        || resources.portraits.profile_active
     {
         resources.portraits.weapon_active = false;
         resources.portraits.weapon_sub = 0;
@@ -10161,6 +10652,7 @@ pub fn draw<M: GpuMemory>(
         && !resources.portraits.mode_active
         && !resources.portraits.solo_active
         && !resources.portraits.file_active
+        && !resources.portraits.profile_active
         && !resources.portraits.weapon_active
         && skip_bottom_in_play(
             registers,
@@ -10471,6 +10963,7 @@ pub fn draw_immediate<M: GpuMemory>(
         && !resources.portraits.mode_active
         && !resources.portraits.solo_active
         && !resources.portraits.file_active
+        && !resources.portraits.profile_active
         && !resources.portraits.weapon_active
         && skip_bottom_in_play(
             registers,
@@ -10727,6 +11220,24 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                 }
                 if let Some(shaded) = shaded_in_order(registers, vertices) {
                     if let Some(adjusted) = adjust_file_top(registers, shaded, &mut resources.portraits) {
+                        resources.portraits.adding = true;
+                        let res = rasterize(registers, memory, resources, Vertices::Shaded(&adjusted));
+                        resources.portraits.adding = false;
+                        return res;
+                    }
+                    return Some(0);
+                }
+            }
+            if resources.portraits.profile_active
+                && !resources.portraits.menu_override
+                && needs_profile_top_adjust(registers, vertices.len())
+            {
+                #[cfg(feature = "vulkan")]
+                if matches!(vertices, Vertices::Raw { .. }) {
+                    return None;
+                }
+                if let Some(shaded) = shaded_in_order(registers, vertices) {
+                    if let Some(adjusted) = adjust_profile_top(registers, shaded, &mut resources.portraits) {
                         resources.portraits.adding = true;
                         let res = rasterize(registers, memory, resources, Vertices::Shaded(&adjusted));
                         resources.portraits.adding = false;
@@ -11000,6 +11511,19 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     return draw_file_bot(registers, memory, resources, shaded);
                 }
             }
+            if resources.portraits.profile_active
+                && !resources.portraits.menu_override
+                && read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0
+                && read_float24(registers, REG_VIEWPORT_HEIGHT) == 160.0
+            {
+                #[cfg(feature = "vulkan")]
+                if matches!(vertices, Vertices::Raw { .. }) {
+                    return None;
+                }
+                if let Some(shaded) = shaded_in_order(registers, vertices) {
+                    return draw_profile_bot(registers, memory, resources, shaded);
+                }
+            }
             if resources.portraits.weapon_active
                 && !resources.portraits.menu_override
                 && read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0
@@ -11025,6 +11549,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                 || resources.portraits.mode_active
                 || resources.portraits.solo_active
                 || resources.portraits.file_active
+                || resources.portraits.profile_active
                 || resources.portraits.weapon_active;
             #[cfg(feature = "vulkan")]
             if ((resources.portraits.in_play

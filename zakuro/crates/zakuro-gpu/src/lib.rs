@@ -272,6 +272,8 @@ pub struct Flags {
     pub on_solo: std::sync::atomic::AtomicBool,
     pub on_file_select: std::sync::atomic::AtomicBool,
     pub on_file_modal: std::sync::atomic::AtomicBool,
+    pub on_profile: std::sync::atomic::AtomicBool,
+    pub profile_sub: std::sync::atomic::AtomicU8,
     pub on_weapon: std::sync::atomic::AtomicBool,
     pub weapon_sub: std::sync::atomic::AtomicU8,
     pub on_pause: std::sync::atomic::AtomicBool,
@@ -648,6 +650,7 @@ impl Gpu {
             self.resources.portraits.file_bot_painted = false;
             self.resources.portraits.file_bot_home_seen = false;
             self.resources.portraits.file_modal_seen = false;
+            self.resources.portraits.profile_bot_painted = false;
             self.resources.portraits.weapon_bot_painted = false;
         }
         if (self.resources.portraits.in_play || raster::is_capturing_title(&self.resources.portraits))
@@ -657,6 +660,7 @@ impl Gpu {
             && !self.resources.portraits.mode_active
             && !self.resources.portraits.solo_active
             && !self.resources.portraits.file_active
+            && !self.resources.portraits.profile_active
             && !self.resources.portraits.weapon_active
             && !self.resources.portraits.pause_active
             && bottom
@@ -1114,6 +1118,12 @@ impl Gpu {
         self.flags
             .on_file_modal
             .store(self.resources.portraits.file_modal_active, std::sync::atomic::Ordering::Relaxed);
+        self.flags
+            .profile_sub
+            .store(self.resources.portraits.profile_sub, std::sync::atomic::Ordering::Relaxed);
+        self.flags
+            .on_profile
+            .store(self.resources.portraits.profile_active, std::sync::atomic::Ordering::Release);
         self.flags
             .on_weapon
             .store(self.resources.portraits.weapon_active, std::sync::atomic::Ordering::Relaxed);

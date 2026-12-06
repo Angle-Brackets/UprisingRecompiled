@@ -4422,6 +4422,29 @@ impl App {
                     self.menus.rebinding_pad = None;
                     return;
                 }
+                KeyCode::Escape
+                    if !self.menus.menu_open
+                        && !keyboard_open
+                        && self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.how_to_play.is_some()) =>
+                {
+                    if let Some(game) = &mut self.game {
+                        game.kiu.request_how_to_play_skip();
+                    }
+                    return;
+                }
+                KeyCode::Space | KeyCode::Enter | KeyCode::NumpadEnter
+                    if !self.menus.menu_open
+                        && !self.menus.settings_open
+                        && !self.menus.options_open
+                        && !keyboard_open
+                        && !consumed
+                        && self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.how_to_play.is_some()) =>
+                {
+                    if let Some(game) = &mut self.game {
+                        game.kiu.request_how_to_play_skip();
+                    }
+                    return;
+                }
                 KeyCode::Escape if self.game.is_some() && !keyboard_open => {
                     self.menus.menu_open = !self.menus.menu_open;
                     self.set_mouse_aim(None);
@@ -6785,6 +6808,18 @@ impl App {
             }
         }
 
+        // In scripted replay mode, optionally auto-answer the 3DS software keyboard when ZAKURO_KEYBOARD is set.
+        if let Some(game) = &mut self.game {
+            if game.replay.is_some() {
+                if let Some(req) = game.system.keyboard_request() {
+                    if let Ok(typed) = std::env::var("ZAKURO_KEYBOARD") {
+                        let confirm = req.buttons.len().saturating_sub(1);
+                        game.system.answer_keyboard(&typed, confirm);
+                    }
+                }
+            }
+        }
+
         // a game waiting on its keyboard waits for the user, not running
         let typing = self.keyboard_open();
         if cfg!(target_os = "android") && typing != self.android_ime_open {
@@ -7054,6 +7089,13 @@ impl App {
                     }
                     Some(pre)
                 } else {
+                    if game.is_kiu {
+                        let htp = kiu_common::read_guest_how_to_play(&mut game.system.memory);
+                        game.kiu.how_to_play = htp;
+                        if htp.is_none() {
+                            game.kiu.how_to_play_skip_frames = 0;
+                        }
+                    }
                     None
                 };
                 (said, game.is_kiu, kiu_pre)
@@ -7134,6 +7176,7 @@ impl App {
                     || matches!(
                         game.kiu.layout,
                         zakuro_gpu::ScreenLayout::FileSelect
+                            | zakuro_gpu::ScreenLayout::NewFileProfile
                             | zakuro_gpu::ScreenLayout::ModeSelect
                             | zakuro_gpu::ScreenLayout::SoloHub
                             | zakuro_gpu::ScreenLayout::ChapterSelect
@@ -7389,6 +7432,14 @@ impl App {
             {
                 input.touch = android_bridge::secondary_touch();
             }
+            if game.is_kiu && !menu_blocks_pad && game.kiu.how_to_play.is_some() {
+                if input.buttons.intersects(PadState::START | PadState::B) {
+                    game.kiu.request_how_to_play_skip();
+                }
+                if game.kiu.poll_how_to_play_skip_start() {
+                    input.buttons.insert(PadState::START);
+                }
+            }
             self.keyboard.frame_done();
             game.system.set_input(input);
             let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
@@ -7480,6 +7531,9 @@ impl App {
                     backend.set_top_width(eff_width);
                     if let Some(sub) = post.pause_state {
                         backend.set_pause_state(sub);
+                    }
+                    if let Some(sub) = post.profile_state {
+                        backend.set_profile_state(sub);
                     }
                     if let Some(title_r) = post.chapter_title_right {
                         backend.set_chapter_state(title_r);
@@ -7773,6 +7827,7 @@ impl App {
         let screens = self.screens();
         let was_overlay_open = self.overlay_open();
         let keyboard_open = self.keyboard_open();
+        let has_secondary = self.active_secondary_screen().is_some();
         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
         let ime_texts = android_bridge::take_text_input();
         let ime_keys = android_bridge::take_special_keys();
@@ -7865,6 +7920,17 @@ impl App {
             && !self.menus.settings_open
             && !self.menus.options_open
             && !self.settings.keys.binds(KeyCode::KeyH);
+        let show_how_to_play_skip_hint = !has_secondary
+            && self.game.as_ref().is_some_and(|g| {
+                g.is_kiu
+                    && g.kiu.how_to_play.is_some()
+                    && g.kiu.layout == zakuro_gpu::ScreenLayout::TopOnly
+            })
+            && !self.menus.menu_open
+            && !self.menus.settings_open
+            && !self.menus.options_open
+            && keyboard.is_none();
+        let mut how_to_play_skip_clicked = false;
         let was_settings_view = self.menus.settings_open || self.menus.options_open;
         if !was_settings_view {
             self.menus.hud_combat_mode = if self.game.as_ref().is_some_and(|g| g.flying) {
@@ -8084,6 +8150,32 @@ impl App {
                             });
                     });
             }
+            if show_how_to_play_skip_hint {
+                egui::Area::new(egui::Id::new("how_to_play_skip_hint"))
+                    .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -12.0))
+                    .show(ui.ctx(), |ui| {
+                        let resp = egui::Frame::NONE
+                            .fill(egui::Color32::from_rgba_unmultiplied(20, 15, 12, 196))
+                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(228, 198, 114, 185)))
+                            .corner_radius(5)
+                            .inner_margin(egui::Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new("Skip · Start / Space / Esc")
+                                        .small()
+                                        .color(egui::Color32::from_rgb(245, 238, 224)),
+                                );
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            how_to_play_skip_clicked = true;
+                        }
+                    });
+            }
             if !free.is_empty() && !menus.menu_open {
                 let points = ui.ctx().pixels_per_point();
                 let rects: Vec<_> = free
@@ -8132,6 +8224,11 @@ impl App {
             menus.achievement_toast(ui.ctx());
         });
         self.library.changed = false;
+        if how_to_play_skip_clicked {
+            if let Some(game) = &mut self.game {
+                game.kiu.request_how_to_play_skip();
+            }
+        }
         if open_android_menu {
             self.menus.menu_open = true;
             self.keyboard.release();
