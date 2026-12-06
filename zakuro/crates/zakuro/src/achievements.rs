@@ -560,6 +560,16 @@ impl AchievementStore {
         self.unlocked.get(&id)
     }
 
+    /// Returns `true` when all 25 per-chapter Intensity 9.0 achievements have been
+    /// earned live in this store (allows `all_chapters_9_0` to unlock even when replaying
+    /// chapters on an already-completed save file).
+    pub fn all_25_intensity_9_unlocked(&self) -> bool {
+        (1u32..=25).all(|ch| {
+            let ev = format!("ch{ch:02}_intensity_9");
+            by_event(&ev).is_some_and(|def| self.unlocked.contains_key(&def.id))
+        })
+    }
+
     pub fn unlocked_count(&self) -> usize {
         CATALOG
             .iter()
@@ -850,9 +860,9 @@ pub fn format_commas(value: u64) -> String {
 }
 
 /// Duration constants for the top-right slide-out toast animation.
-pub const TOAST_SLIDE_IN_SECS: f32 = 0.35;
+pub const TOAST_SLIDE_IN_SECS: f32 = 0.38;
 pub const TOAST_HOLD_SECS: f32 = 3.80;
-pub const TOAST_SLIDE_OUT_SECS: f32 = 0.35;
+pub const TOAST_SLIDE_OUT_SECS: f32 = 0.42;
 pub const TOAST_GAP_SECS: f32 = 0.25;
 pub const TOAST_TOTAL_SECS: f32 = TOAST_SLIDE_IN_SECS + TOAST_HOLD_SECS + TOAST_SLIDE_OUT_SECS;
 
@@ -925,7 +935,7 @@ impl AchievementToastQueue {
                 return Some(ActiveToastFrame {
                     entry,
                     slide,
-                    alpha: slide,
+                    alpha: 1.0,
                 });
             }
             self.active = None;

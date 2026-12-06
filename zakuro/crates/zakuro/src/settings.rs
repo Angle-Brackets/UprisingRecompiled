@@ -2565,6 +2565,9 @@ pub struct Settings {
     pub swap_eyes: bool,
     /// 0 to 1.
     pub volume: f32,
+    /// Spoken character voice lines volume multiplier (0.0 = muted, 1.0 = default, up to 2.0 = 200%).
+    #[serde(default = "default_voice_volume")]
+    pub voice_volume: f32,
     pub mute: bool,
     /// Spoken voice language (requires an imported Japanese Voice Pack for `Japanese`).
     #[serde(default, deserialize_with = "or_default")]
@@ -2775,6 +2778,7 @@ impl Default for Settings {
             depth_3d: 50,
             swap_eyes: false,
             volume: 1.0,
+            voice_volume: 1.0,
             mute: false,
             voice_language: VoiceLanguage::English,
             show_fps: false,
@@ -2881,6 +2885,10 @@ fn default_dsu_host() -> String {
 
 fn default_dsu_port() -> u16 {
     26760
+}
+
+fn default_voice_volume() -> f32 {
+    1.0
 }
 
 fn default_true() -> bool {

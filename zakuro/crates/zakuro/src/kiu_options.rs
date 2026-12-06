@@ -4436,6 +4436,17 @@ fn tab_audio_window(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, act
                         .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
                 )
             });
+            row(
+                ui,
+                "Voice lines volume",
+                "Scales spoken character dialogue volume (0% mutes voices; up to 200% boosts them above music and SFX).",
+                |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut settings.voice_volume, 0.0..=2.0)
+                            .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
+                    )
+                },
+            );
             row(ui, "Mute", "Silence all game audio.", |ui| ui.checkbox(&mut settings.mute, ""));
 
             let has_pack = menus.voice_pack.installed.is_some();
@@ -7355,7 +7366,7 @@ impl Menus {
             ctx.request_repaint();
         }
         if let Some(active) = frame {
-            if active.alpha > 0.005 {
+            if active.slide > 0.001 && active.alpha > 0.005 {
                 paint_achievement_toast(ctx, active, Some(&mut self.achievements.icons));
             }
         }
@@ -7818,144 +7829,152 @@ pub fn paint_achievement_toast(
     let toast_h = 86.0_f32;
     let margin_top = 16.0_f32;
     let margin_right = 16.0_f32;
-    let slide_offset = (toast_w + 32.0) * (1.0 - frame.slide.clamp(0.0, 1.0));
+    // Slide cleanly all the way past the right viewport edge (including drop shadow)
+    // using a direct foreground layer painter so egui's Area clamping never pins it.
+    let slide_offset = (toast_w + margin_right + 14.0) * (1.0 - frame.slide.clamp(0.0, 1.0));
     let origin = pos2(
         screen.max.x - toast_w - margin_right + slide_offset,
         screen.min.y + margin_top,
     );
+    let rect = Rect::from_min_size(origin, vec2(toast_w, toast_h));
+    if rect.min.x >= screen.max.x + 8.0 {
+        return;
+    }
 
-    egui::Area::new(egui::Id::new("kiu_achievement_toast"))
-        .order(egui::Order::Foreground)
-        .interactable(false)
-        .fixed_pos(origin)
-        .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(toast_w, toast_h), Sense::hover());
-            let painter = ui.painter().with_clip_rect(screen);
-            let round = CornerRadius::same(8);
-            let ranked = frame.entry.ranked;
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("kiu_achievement_toast"),
+        ))
+        .with_clip_rect(screen);
+    let round = CornerRadius::same(8);
+    let ranked = frame.entry.ranked;
 
-            // Crisp offset drop shadow matching `parchment_frame`
-            painter.rect_filled(
-                rect.translate(vec2(3.0, 4.0)),
-                round,
-                Color32::from_rgba_unmultiplied(0, 0, 0, (110.0 * a) as u8),
-            );
+    // Crisp offset drop shadow matching `parchment_frame`
+    painter.rect_filled(
+        rect.translate(vec2(3.0, 4.0)),
+        round,
+        Color32::from_rgba_unmultiplied(0, 0, 0, (110.0 * a) as u8),
+    );
 
-            // Bright ivory PAPER body
-            painter.rect_filled(rect, round, PAPER.gamma_multiply(a));
+    // Bright ivory PAPER body
+    painter.rect_filled(rect, round, PAPER.gamma_multiply(a));
 
-            // Left KIU crimson ribbon bar (muted slate for Casual)
-            let accent = if ranked { RED } else { CASUAL_SLATE }.gamma_multiply(a);
-            let stripe = Rect::from_min_max(rect.min, pos2(rect.min.x + 7.0, rect.max.y));
-            painter.rect_filled(
-                stripe,
-                CornerRadius { nw: 8, ne: 0, sw: 8, se: 0 },
-                accent,
-            );
-            painter.line_segment(
-                [pos2(rect.min.x + 7.0, rect.min.y + 1.0), pos2(rect.min.x + 7.0, rect.max.y - 1.0)],
-                Stroke::new(1.2, INK.gamma_multiply(a)),
-            );
+    // Left KIU crimson ribbon bar (muted slate for Casual)
+    let accent = if ranked { RED } else { CASUAL_SLATE }.gamma_multiply(a);
+    let stripe = Rect::from_min_max(rect.min, pos2(rect.min.x + 7.0, rect.max.y));
+    painter.rect_filled(
+        stripe,
+        CornerRadius { nw: 8, ne: 0, sw: 8, se: 0 },
+        accent,
+    );
+    painter.line_segment(
+        [pos2(rect.min.x + 7.0, rect.min.y + 1.0), pos2(rect.min.x + 7.0, rect.max.y - 1.0)],
+        Stroke::new(1.2, INK.gamma_multiply(a)),
+    );
 
-            // Crisp 2px INK outer border
-            painter.rect_stroke(rect, round, Stroke::new(2.0, INK.gamma_multiply(a)), StrokeKind::Inside);
+    // Crisp 2px INK outer border
+    painter.rect_stroke(rect, round, Stroke::new(2.0, INK.gamma_multiply(a)), StrokeKind::Inside);
 
-            // KIU black ink corner scroll flourish (`vine`) in the top-right corner
-            if a > 0.25 {
-                let vine_painter = painter.with_clip_rect(rect.shrink(2.0).intersect(screen));
-                vine(
-                    &vine_painter,
-                    pos2(rect.max.x - 6.0, rect.min.y + 6.0),
-                    vec2(-1.0, 0.0),
-                    vec2(0.0, 1.0),
-                    24.0,
-                );
-            }
+    // KIU black ink corner scroll flourish (`vine`) in the top-right corner
+    let vine_clip = rect.shrink(2.0).intersect(screen);
+    if vine_clip.is_positive() {
+        let vine_painter = painter.with_clip_rect(vine_clip);
+        vine(
+            &vine_painter,
+            pos2(rect.max.x - 6.0, rect.min.y + 6.0),
+            vec2(-1.0, 0.0),
+            vec2(0.0, 1.0),
+            24.0,
+        );
+    }
 
-            // Left character portrait stamp (or fallback storybook emblem) + INK-bordered points pill
-            let med_center = pos2(rect.min.x + 44.0, rect.min.y + 34.0);
-            paint_achievement_badge(
-                ctx,
-                &painter,
-                med_center,
-                22.0,
-                frame.entry.def,
-                true,
-                ranked,
-                a,
-                icons.as_deref_mut(),
-            );
+    // Left character portrait stamp (or fallback storybook emblem) + INK-bordered points pill
+    let med_center = pos2(rect.min.x + 44.0, rect.min.y + 34.0);
+    paint_achievement_badge(
+        ctx,
+        &painter,
+        med_center,
+        22.0,
+        frame.entry.def,
+        true,
+        ranked,
+        a,
+        icons.as_deref_mut(),
+    );
 
-            let pts_text = format!("+{} PTS", frame.entry.def.points);
-            let pts_galley = painter.layout_no_wrap(
-                pts_text,
-                FontId::proportional(10.5),
-                Color32::WHITE.gamma_multiply(a),
-            );
-            let pill_w = (pts_galley.size().x + 12.0).max(48.0);
-            let pill_h = 16.5_f32;
-            let pill_rect = Rect::from_center_size(
-                pos2(med_center.x, rect.max.y - 16.5),
-                vec2(pill_w, pill_h),
-            );
-            painter.rect_filled(pill_rect, CornerRadius::same(8), accent);
-            painter.rect_stroke(
-                pill_rect,
-                CornerRadius::same(8),
-                Stroke::new(1.2, INK.gamma_multiply(a)),
-                StrokeKind::Inside,
-            );
-            painter.galley(
-                pill_rect.center() - pts_galley.size() * 0.5,
-                pts_galley,
-                Color32::WHITE.gamma_multiply(a),
-            );
+    let pts_text = format!("+{} PTS", frame.entry.def.points);
+    let pts_galley = painter.layout_no_wrap(
+        pts_text,
+        FontId::proportional(10.5),
+        Color32::WHITE.gamma_multiply(a),
+    );
+    let pill_w = (pts_galley.size().x + 12.0).max(48.0);
+    let pill_h = 16.5_f32;
+    let pill_rect = Rect::from_center_size(
+        pos2(med_center.x, rect.max.y - 16.5),
+        vec2(pill_w, pill_h),
+    );
+    painter.rect_filled(pill_rect, CornerRadius::same(8), accent);
+    painter.rect_stroke(
+        pill_rect,
+        CornerRadius::same(8),
+        Stroke::new(1.2, INK.gamma_multiply(a)),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        pill_rect.center() - pts_galley.size() * 0.5,
+        pts_galley,
+        Color32::WHITE.gamma_multiply(a),
+    );
 
-            // Right text stack
-            let text_x = rect.min.x + 80.0;
-            let text_max_w = (rect.max.x - text_x - 22.0).max(120.0);
+    // Right text stack
+    let text_x = rect.min.x + 80.0;
+    let text_max_w = (rect.max.x - text_x - 22.0).max(120.0);
 
-            let eyebrow = if ranked {
-                "ACHIEVEMENT UNLOCKED"
-            } else {
-                "ACHIEVEMENT UNLOCKED  ·  CASUAL"
-            };
-            painter.text(
-                pos2(text_x, rect.min.y + 13.0),
-                Align2::LEFT_TOP,
-                eyebrow,
-                FontId::proportional(10.0),
-                if ranked { RED } else { MUTED_INK }.gamma_multiply(a),
-            );
+    let eyebrow = if ranked {
+        "ACHIEVEMENT UNLOCKED"
+    } else {
+        "ACHIEVEMENT UNLOCKED  ·  CASUAL"
+    };
+    painter.text(
+        pos2(text_x, rect.min.y + 13.0),
+        Align2::LEFT_TOP,
+        eyebrow,
+        FontId::proportional(10.0),
+        if ranked { RED } else { MUTED_INK }.gamma_multiply(a),
+    );
 
-            let title_galley = painter.layout(
-                frame.entry.def.title.to_owned(),
-                FontId::proportional(15.5),
-                INK.gamma_multiply(a),
-                text_max_w,
-            );
-            painter.galley(
-                pos2(text_x, rect.min.y + 27.0),
-                title_galley,
-                INK.gamma_multiply(a),
-            );
+    let title_galley = painter.layout(
+        frame.entry.def.title.to_owned(),
+        FontId::proportional(15.5),
+        INK.gamma_multiply(a),
+        text_max_w,
+    );
+    painter.galley(
+        pos2(text_x, rect.min.y + 27.0),
+        title_galley,
+        INK.gamma_multiply(a),
+    );
 
-            let desc_galley = painter.layout(
-                frame.entry.def.description.to_owned(),
-                FontId::proportional(11.5),
-                MUTED_INK.gamma_multiply(a),
-                text_max_w,
-            );
-            let desc_clip = Rect::from_min_max(
-                pos2(text_x, rect.min.y + 47.0),
-                pos2(rect.max.x - 14.0, rect.max.y - 8.0),
-            );
-            painter.with_clip_rect(desc_clip.intersect(screen)).galley(
-                pos2(text_x, rect.min.y + 48.5),
-                desc_galley,
-                MUTED_INK.gamma_multiply(a),
-            );
-        });
+    let desc_galley = painter.layout(
+        frame.entry.def.description.to_owned(),
+        FontId::proportional(11.5),
+        MUTED_INK.gamma_multiply(a),
+        text_max_w,
+    );
+    let desc_clip = Rect::from_min_max(
+        pos2(text_x, rect.min.y + 47.0),
+        pos2(rect.max.x - 14.0, rect.max.y - 8.0),
+    )
+    .intersect(screen);
+    if desc_clip.is_positive() {
+        painter.with_clip_rect(desc_clip).galley(
+            pos2(text_x, rect.min.y + 48.5),
+            desc_galley,
+            MUTED_INK.gamma_multiply(a),
+        );
+    }
 }
 
 #[cfg(not(target_os = "horizon"))]

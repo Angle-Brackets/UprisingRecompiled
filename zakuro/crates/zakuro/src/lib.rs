@@ -854,10 +854,14 @@ struct Running {
     /// KIU save-slot baseline tracker for live achievement/leaderboard events.
     #[cfg(not(target_os = "horizon"))]
     kiu_save_tracker: recomp_ach::KiuSaveTracker,
+    /// Guest address of KIU's `SoundEngine*` singleton (resolved via `.text` scan at boot).
+    kiu_sound_engine_ptr: Option<u32>,
+    /// True once host Voice Lines volume scaling has modified `nw::snd::SoundPlayer::mVolume`.
+    kiu_voice_vol_active: bool,
 }
 
 impl Running {
-    fn new(system: System, path: PathBuf, name: String) -> Running {
+    fn new(mut system: System, path: PathBuf, name: String) -> Running {
         let is_kiu = system
             .title
             .as_ref()
@@ -870,6 +874,12 @@ impl Running {
                 .unwrap_or_default()
         } else {
             discord::RomChapterIndex::default()
+        };
+        let kiu_sound_engine_ptr = if is_kiu {
+            let text = system.title.as_ref().map(|t| (t.exheader.text.address, t.exheader.text.size));
+            text.and_then(|(addr, size)| find_kiu_sound_engine_ptr(&mut system.memory, addr, size))
+        } else {
+            None
         };
         #[cfg(not(target_os = "horizon"))]
         let mut recomp_ach = recomp_ach::Client::from_env();
@@ -901,6 +911,8 @@ impl Running {
             recomp_ach,
             #[cfg(not(target_os = "horizon"))]
             kiu_save_tracker: recomp_ach::KiuSaveTracker::new(),
+            kiu_sound_engine_ptr,
+            kiu_voice_vol_active: false,
         }
     }
 
@@ -912,6 +924,140 @@ impl Running {
             self.frames = 0;
             self.counting_since = Instant::now();
         }
+    }
+}
+
+/// Scans KIU's loaded `.text` segment once to locate the guest pointer holding the
+/// `SoundEngine*` singleton (e.g. `0x00D638BC` on USA, region-independent across USA/EUR/JPN).
+fn find_kiu_sound_engine_ptr(
+    memory: &mut zakuro_core::memory::Memory,
+    text_addr: u32,
+    text_size: u32,
+) -> Option<u32> {
+    const SIG: [u8; 32] = [
+        0xC8, 0x1A, 0xB4, 0xEE,
+        0x60, 0x9A, 0xB0, 0xEE,
+        0x10, 0xFA, 0xF1, 0xEE,
+        0x03, 0x00, 0x00, 0x3A,
+        0x10, 0x0A, 0x11, 0xEE,
+        0xFE, 0x05, 0x50, 0xE3,
+        0x61, 0x8A, 0xB0, 0xCE,
+        0x41, 0x8A, 0xB0, 0xDE,
+    ];
+    let size = usize::try_from(text_size).ok()?;
+    if size < SIG.len() + 12 || size > 32 * 1024 * 1024 {
+        return None;
+    }
+    let mut code = vec![0u8; size];
+    memory.read_bytes(text_addr, &mut code);
+    let mut off = 0usize;
+    while off + SIG.len() + 4 <= code.len() {
+        if code[off..off + SIG.len()] == SIG {
+            let ldr_off = off + SIG.len();
+            let ldr = u32::from_le_bytes(code[ldr_off..ldr_off + 4].try_into().ok()?);
+            if (ldr & 0xFFFF_F000) == 0xE59F_4000 {
+                let imm = (ldr & 0x0FFF) as usize;
+                let lit_off = ldr_off + 8 + imm;
+                if lit_off + 4 <= code.len() {
+                    let ptr_addr = u32::from_le_bytes(code[lit_off..lit_off + 4].try_into().ok()?);
+                    if (0x0010_0000..0x4000_0000).contains(&ptr_addr) && (ptr_addr & 3) == 0 {
+                        log::info!("kiu: resolved SoundEngine singleton pointer at 0x{ptr_addr:08X}");
+                        return Some(ptr_addr);
+                    }
+                }
+            }
+        }
+        off += 4;
+    }
+    None
+}
+
+#[inline]
+fn mem_read_u32(memory: &mut zakuro_core::memory::Memory, addr: u32) -> u32 {
+    let mut buf = [0u8; 4];
+    memory.read_bytes(addr, &mut buf);
+    u32::from_le_bytes(buf)
+}
+
+#[inline]
+fn mem_read_u8(memory: &mut zakuro_core::memory::Memory, addr: u32) -> u8 {
+    let mut buf = [0u8; 1];
+    memory.read_bytes(addr, &mut buf);
+    buf[0]
+}
+
+#[inline]
+fn mem_write_u32(memory: &mut zakuro_core::memory::Memory, addr: u32, val: u32) {
+    memory.write_bytes(addr, &val.to_le_bytes());
+}
+
+/// Scales KIU's live `nw::snd::SoundPlayer` Voice category (`cat == 1`) volume by
+/// `voice_volume` (`0.0..=2.0`) relative to KIU's own unmodified Voice category setting
+/// (`[engine + 524]`). Works mid-sentence without modifying `01.SAV`, preserving KIU's
+/// in-game Sound Options slider and Dialogue On/Off toggle.
+fn sync_kiu_voice_volume(
+    memory: &mut zakuro_core::memory::Memory,
+    sound_engine_ptr: u32,
+    voice_volume: f32,
+    active: &mut bool,
+) {
+    let scale = voice_volume.clamp(0.0, 2.0);
+    let is_default = (scale - 1.0).abs() < 1e-4;
+    if is_default && !*active {
+        return;
+    }
+
+    let engine = mem_read_u32(memory, sound_engine_ptr);
+    if !(0x0010_0000..0x4000_0000).contains(&engine) || (engine & 3) != 0 {
+        return;
+    }
+    if mem_read_u8(memory, engine.wrapping_add(232)) == 0 {
+        return;
+    }
+
+    let kiu_voice = f32::from_bits(mem_read_u32(memory, engine.wrapping_add(524)));
+    if !kiu_voice.is_finite() || !(0.0..=2.0).contains(&kiu_voice) {
+        return;
+    }
+    let desired_bits = (kiu_voice * scale).clamp(0.0, 2.0).to_bits();
+
+    let sentinel = mem_read_u32(memory, engine.wrapping_add(532));
+    let mut node = mem_read_u32(memory, engine.wrapping_add(536));
+    let mut touched_any = false;
+    for _ in 0..64 {
+        if !(0x0010_0000..0x4000_0000).contains(&node) || (node & 3) != 0 {
+            break;
+        }
+        let entry = mem_read_u32(memory, node);
+        if entry == 0 || entry == sentinel || (entry & 3) != 0 || !(0x0010_0000..0x4000_0000).contains(&entry) {
+            break;
+        }
+        if mem_read_u8(memory, entry.wrapping_add(22)) as i8 == 1 {
+            let count = mem_read_u32(memory, entry.wrapping_add(624)).min(64);
+            let players = mem_read_u32(memory, entry.wrapping_add(628));
+            if (0x0010_0000..0x4000_0000).contains(&players) && (players & 3) == 0 {
+                for i in 0..count {
+                    let vol_addr = players.wrapping_add(i * 72 + 44);
+                    if mem_read_u32(memory, vol_addr) != desired_bits {
+                        mem_write_u32(memory, vol_addr, desired_bits);
+                    }
+                    touched_any = true;
+                }
+            }
+        }
+        let next = mem_read_u32(memory, node.wrapping_add(4));
+        if next == 0 || next == node {
+            break;
+        }
+        node = next;
+    }
+
+    if is_default {
+        if touched_any {
+            *active = false;
+        }
+    } else if touched_any {
+        *active = true;
     }
 }
 
@@ -5342,6 +5488,14 @@ impl App {
         let interp = self.settings.frame_interpolation && self.settings.fps_limit != FpsLimit::Fps30;
         let want_replay = interp && self.settings.fps_limit.is_high_fps();
         if let Some(game) = &mut self.game {
+            if let Some(ptr) = game.kiu_sound_engine_ptr {
+                sync_kiu_voice_volume(
+                    &mut game.system.memory,
+                    ptr,
+                    self.settings.voice_volume,
+                    &mut game.kiu_voice_vol_active,
+                );
+            }
             if !cli_res_pinned && game.system.gpu.scale() != wanted_res {
                 let actual = game.system.set_resolution(wanted_res);
                 log::info!("internal resolution -> {actual}x");
@@ -6915,6 +7069,14 @@ impl App {
                     game.detected_stage = None;
                 }
             }
+            if let Some(ptr) = game.kiu_sound_engine_ptr {
+                sync_kiu_voice_volume(
+                    &mut game.system.memory,
+                    ptr,
+                    self.settings.voice_volume,
+                    &mut game.kiu_voice_vol_active,
+                );
+            }
             #[cfg(not(target_os = "horizon"))]
             if game.is_kiu {
                 let save_events = game.system.services.fs.take_save_fs_events();
@@ -6939,6 +7101,24 @@ impl App {
                                     self.settings.achievement_popups,
                                     rl_connected,
                                 );
+                            }
+                            if ev.ends_with("_intensity_9")
+                                && self.menus.achievements.store.all_25_intensity_9_unlocked()
+                            {
+                                if let Some((def, ranked)) = self
+                                    .menus
+                                    .achievements
+                                    .store
+                                    .record_live_event("all_chapters_9_0")
+                                {
+                                    game.recomp_ach.event("all_chapters_9_0", game.frame);
+                                    self.menus.achievements.toasts.enqueue(
+                                        def,
+                                        ranked,
+                                        self.settings.achievement_popups,
+                                        rl_connected,
+                                    );
+                                }
                             }
                         }
                     }
@@ -8883,5 +9063,79 @@ mod tests {
         let fifo_last = next_frame - Duration::from_millis(5); // simulated P = 11 ms overshoot
         let fifo_target = coupled_60_present_target(next_frame, Some(fifo_last), true, true);
         assert_eq!(fifo_target, next_frame, "FIFO (waits=true) must ignore last_present and return next_frame directly");
+    }
+
+    #[test]
+    fn kiu_voice_volume_sync_scales_only_voice_category_and_restores_cleanly() {
+        let mut mem = zakuro_core::memory::Memory::new(false, 0x0400_0000);
+        mem.map(
+            0x0010_0000,
+            0x2000_0000,
+            0x4000,
+            zakuro_core::memory::Permission::RW,
+            zakuro_core::memory::MemoryState::Private,
+        );
+
+        let sig_addr: u32 = 0x0010_0100;
+        let sig_words: [u32; 8] = [
+            0xEEB4_1AC8, 0xEEB0_9A60, 0xEEF1_FA10, 0x3A00_0003,
+            0xEE11_0A10, 0xE350_05FE, 0xCEB0_8A61, 0xDEB0_8A41,
+        ];
+        for (i, w) in sig_words.iter().enumerate() {
+            mem_write_u32(&mut mem, sig_addr + (i as u32) * 4, *w);
+        }
+        let ldr_addr = sig_addr + 32;
+        mem_write_u32(&mut mem, ldr_addr, 0xE59F_4010);
+        let ptr_addr: u32 = 0x0010_1000;
+        mem_write_u32(&mut mem, ldr_addr + 8 + 0x10, ptr_addr);
+
+        assert_eq!(find_kiu_sound_engine_ptr(&mut mem, 0x0010_0000, 0x1000), Some(ptr_addr));
+
+        let engine: u32 = 0x0010_1200;
+        let sentinel: u32 = 0x0010_1F00;
+        let node_bgm: u32 = 0x0010_1800;
+        let node_voice: u32 = 0x0010_1810;
+        let entry_bgm: u32 = 0x0010_2000;
+        let entry_voice: u32 = 0x0010_2400;
+        let players_bgm: u32 = 0x0010_3000;
+        let players_voice: u32 = 0x0010_3400;
+
+        mem_write_u32(&mut mem, ptr_addr, engine);
+        mem.write_bytes(engine + 232, &[1u8]);
+        mem_write_u32(&mut mem, engine + 524, 0.8f32.to_bits());
+        mem_write_u32(&mut mem, engine + 532, sentinel);
+        mem_write_u32(&mut mem, engine + 536, node_bgm);
+
+        mem_write_u32(&mut mem, node_bgm, entry_bgm);
+        mem_write_u32(&mut mem, node_bgm + 4, node_voice);
+        mem_write_u32(&mut mem, node_voice, entry_voice);
+        mem_write_u32(&mut mem, node_voice + 4, 0);
+
+        mem.write_bytes(entry_bgm + 22, &[0u8]);
+        mem_write_u32(&mut mem, entry_bgm + 624, 1);
+        mem_write_u32(&mut mem, entry_bgm + 628, players_bgm);
+        mem_write_u32(&mut mem, players_bgm + 44, 0.8f32.to_bits());
+
+        mem.write_bytes(entry_voice + 22, &[1u8]);
+        mem_write_u32(&mut mem, entry_voice + 624, 2);
+        mem_write_u32(&mut mem, entry_voice + 628, players_voice);
+        mem_write_u32(&mut mem, players_voice + 44, 0.8f32.to_bits());
+        mem_write_u32(&mut mem, players_voice + 72 + 44, 0.8f32.to_bits());
+
+        let mut active = false;
+        sync_kiu_voice_volume(&mut mem, ptr_addr, 1.5, &mut active);
+        assert!(active);
+        assert!((f32::from_bits(mem_read_u32(&mut mem, players_voice + 44)) - 1.2).abs() < 1e-5);
+        assert!((f32::from_bits(mem_read_u32(&mut mem, players_voice + 72 + 44)) - 1.2).abs() < 1e-5);
+        assert!((f32::from_bits(mem_read_u32(&mut mem, players_bgm + 44)) - 0.8).abs() < 1e-5);
+        assert!((f32::from_bits(mem_read_u32(&mut mem, engine + 524)) - 0.8).abs() < 1e-5);
+
+        sync_kiu_voice_volume(&mut mem, ptr_addr, 0.0, &mut active);
+        assert_eq!(f32::from_bits(mem_read_u32(&mut mem, players_voice + 44)), 0.0);
+        assert!((f32::from_bits(mem_read_u32(&mut mem, players_bgm + 44)) - 0.8).abs() < 1e-5);
+
+        sync_kiu_voice_volume(&mut mem, ptr_addr, 1.0, &mut active);
+        assert!(!active);
+        assert!((f32::from_bits(mem_read_u32(&mut mem, players_voice + 44)) - 0.8).abs() < 1e-5);
     }
 }

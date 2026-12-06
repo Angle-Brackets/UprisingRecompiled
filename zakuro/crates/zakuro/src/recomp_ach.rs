@@ -29,8 +29,13 @@ const PALUTENA_OFFERING_OFFSET: usize = 0x01EC;
 const VIRIDI_OFFERING_OFFSET: usize = 0x01F0;
 const IDOLS_OFFSET: usize = 0x046C;
 const IDOLS_COUNT: usize = 412; // 0x046C..0x0608
+const LAST_SOLO_INTENSITY_OFFSET: usize = 0xFFE8; // f32 LE: ending intensity of last Solo Ch 1-25 run
+const LAST_SOLO_CHAPTER_OFFSET: usize = 0xFFF4; // u32 LE: 0..24 chapter index of last Solo run
+const LAST_SOLO_FLAGS_OFFSET: usize = 0xFFF8; // u8: bit 0 = cleared (1=clear, 0=fail/quit), bit 1 = valid
 const CHAPTER_SCORES_OFFSET: usize = 0x10068;
 const CHAPTER_INTENSITIES_OFFSET: usize = 0x100EC;
+const SOLO_CHAPTERS_CLEARED_OFFSET: usize = 0x1020C; // u32 LE: +1 ONLY on Solo Ch 1-25 clear
+const SOLO_9_0_CLEARS_OFFSET: usize = 0x10214; // u32 LE: +1 ONLY on Solo Ch 1-25 clear at >= 9.0
 const CHAPTER_COUNT: usize = 25;
 
 const CHANNEL_CAPACITY: usize = 256;
@@ -448,6 +453,11 @@ pub struct KiuSaveSnapshot {
     pub idols_owned: usize,
     pub chapter_scores: [i32; CHAPTER_COUNT],
     pub chapter_intensities: [f32; CHAPTER_COUNT],
+    pub solo_chapters_cleared: u32,
+    pub solo_9_0_clears: u32,
+    pub last_solo_chapter: u32,
+    pub last_solo_intensity: f32,
+    pub last_solo_flags: u8,
 }
 
 impl KiuSaveSnapshot {
@@ -473,6 +483,12 @@ impl KiuSaveSnapshot {
             chapter_intensities[ch] = read_f32_le(bytes, CHAPTER_INTENSITIES_OFFSET + ch * 4);
         }
 
+        let solo_chapters_cleared = read_u32_le(bytes, SOLO_CHAPTERS_CLEARED_OFFSET);
+        let solo_9_0_clears = read_u32_le(bytes, SOLO_9_0_CLEARS_OFFSET);
+        let last_solo_chapter = read_u32_le(bytes, LAST_SOLO_CHAPTER_OFFSET);
+        let last_solo_intensity = read_f32_le(bytes, LAST_SOLO_INTENSITY_OFFSET);
+        let last_solo_flags = bytes[LAST_SOLO_FLAGS_OFFSET];
+
         Some(Self {
             th_panels,
             hearts,
@@ -481,6 +497,11 @@ impl KiuSaveSnapshot {
             idols_owned,
             chapter_scores,
             chapter_intensities,
+            solo_chapters_cleared,
+            solo_9_0_clears,
+            last_solo_chapter,
+            last_solo_intensity,
+            last_solo_flags,
         })
     }
 
@@ -509,6 +530,11 @@ impl KiuSaveSnapshot {
 #[inline]
 fn read_i32_le(bytes: &[u8], offset: usize) -> i32 {
     i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+#[inline]
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 
 #[inline]
@@ -595,12 +621,33 @@ impl KiuSaveTracker {
         };
 
         let mut emitted = Vec::new();
+        let mut seen = HashSet::new();
         let mut emit_event = |name: String| {
-            client.event(&name, frame);
-            emitted.push(name);
+            if seen.insert(name.clone()) {
+                client.event(&name, frame);
+                emitted.push(name);
+            }
         };
 
-        // 1. Per-chapter clears & Intensity 9.0 clears
+        // 1a. Live Solo chapter replay/clear detection via `code.bin`-verified clear-only
+        // counters (`0x1020C` / `0x10214`) + Last Solo Run record (`0xFFF4` / `0xFFE8` / `0xFFF8`).
+        // This lets players earn chapter clears & 9.0 clears live even when replaying on an
+        // already-completed save file, while never firing on save load, game over, quit, or menus.
+        if new.solo_chapters_cleared > old.solo_chapters_cleared
+            && (new.last_solo_flags & 0x01) != 0
+            && (new.last_solo_chapter as usize) < CHAPTER_COUNT
+        {
+            let ch = new.last_solo_chapter as usize;
+            emit_event(format!("ch{:02}_clear", ch + 1));
+            if new.solo_9_0_clears > old.solo_9_0_clears
+                && new.last_solo_intensity.is_finite()
+                && new.last_solo_intensity >= 8.99
+            {
+                emit_event(format!("ch{:02}_intensity_9", ch + 1));
+            }
+        }
+
+        // 1b. Per-chapter max-intensity transitions (fresh-save fallback, deduplicated above)
         for ch in 0..CHAPTER_COUNT {
             let old_int = old.chapter_intensities[ch];
             let new_int = new.chapter_intensities[ch];
@@ -1156,6 +1203,82 @@ mod tests {
                 serde_json::json!({"t":"event","name":"th_154","frame":25}),
                 serde_json::json!({"t":"event","name":"th_360","frame":25}),
                 serde_json::json!({"t":"event","name":"th_total_100","frame":25}),
+            ]
+        );
+    }
+
+    #[test]
+    fn completed_save_replay_unlocks_chapter_and_9_0_without_false_positives() {
+        let set_u32 = |buf: &mut [u8], off: usize, val: u32| {
+            buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        };
+
+        // Already-completed 100% save (all 25 chapters already cleared at 9.0, 106 total clears, 3 9.0 clears).
+        let mut s0 = blank_save();
+        for ch in 0..CHAPTER_COUNT {
+            set_chapter_intensity(&mut s0, ch, 9.0);
+        }
+        set_u32(&mut s0, SOLO_CHAPTERS_CLEARED_OFFSET, 106);
+        set_u32(&mut s0, SOLO_9_0_CLEARS_OFFSET, 3);
+        set_u32(&mut s0, LAST_SOLO_CHAPTER_OFFSET, 0);
+        set_f32(&mut s0, LAST_SOLO_INTENSITY_OFFSET, 5.0);
+        s0[LAST_SOLO_FLAGS_OFFSET] = 0x03; // prior clear on record
+
+        // Commit 1: Replay & clear Chapter 22 (idx 21) at Intensity 2.0 on the completed save.
+        let mut s1 = s0.clone();
+        set_u32(&mut s1, SOLO_CHAPTERS_CLEARED_OFFSET, 107);
+        set_u32(&mut s1, LAST_SOLO_CHAPTER_OFFSET, 21);
+        set_f32(&mut s1, LAST_SOLO_INTENSITY_OFFSET, 2.0);
+        s1[LAST_SOLO_FLAGS_OFFSET] = 0x03;
+
+        // Commit 2: Fail / quit Chapter 22 (total clears unchanged, cleared bit = 0).
+        let mut s2 = s1.clone();
+        set_u32(&mut s2, LAST_SOLO_CHAPTER_OFFSET, 21);
+        set_f32(&mut s2, LAST_SOLO_INTENSITY_OFFSET, 9.0);
+        s2[LAST_SOLO_FLAGS_OFFSET] = 0x02;
+
+        // Commit 3: Replay & clear Chapter 22 at Intensity 9.0 on the already-9.0 save.
+        let mut s3 = s2.clone();
+        set_u32(&mut s3, SOLO_CHAPTERS_CLEARED_OFFSET, 108);
+        set_u32(&mut s3, SOLO_9_0_CLEARS_OFFSET, 4);
+        set_u32(&mut s3, LAST_SOLO_CHAPTER_OFFSET, 21);
+        set_f32(&mut s3, LAST_SOLO_INTENSITY_OFFSET, 9.0);
+        s3[LAST_SOLO_FLAGS_OFFSET] = 0x03;
+
+        // Commit 4 (fresh slot): First-time clear of Chapter 1 at 9.0 updates BOTH counters & max intensity.
+        // Must deduplicate so ch01_clear and ch01_intensity_9 are emitted exactly once each!
+        let fresh0 = blank_save();
+        let mut fresh1 = blank_save();
+        set_chapter_intensity(&mut fresh1, 0, 9.0);
+        set_u32(&mut fresh1, SOLO_CHAPTERS_CLEARED_OFFSET, 1);
+        set_u32(&mut fresh1, SOLO_9_0_CLEARS_OFFSET, 1);
+        set_u32(&mut fresh1, LAST_SOLO_CHAPTER_OFFSET, 0);
+        set_f32(&mut fresh1, LAST_SOLO_INTENSITY_OFFSET, 9.0);
+        fresh1[LAST_SOLO_FLAGS_OFFSET] = 0x03;
+
+        let msgs = run_tracker_scenario(|tracker, client| {
+            let slot1 = Path::new("/tmp/01.SAV");
+            let slot2 = Path::new("/tmp/02.SAV");
+            tracker.on_read_snapshot(slot1, KiuSaveSnapshot::parse(&s0).unwrap(), 10, client);
+            tracker.on_commit_snapshot(slot1, KiuSaveSnapshot::parse(&s1).unwrap(), 20, client);
+            tracker.on_commit_snapshot(slot1, KiuSaveSnapshot::parse(&s2).unwrap(), 30, client);
+            tracker.on_commit_snapshot(slot1, KiuSaveSnapshot::parse(&s3).unwrap(), 40, client);
+
+            tracker.on_read_snapshot(slot2, KiuSaveSnapshot::parse(&fresh0).unwrap(), 50, client);
+            tracker.on_commit_snapshot(slot2, KiuSaveSnapshot::parse(&fresh1).unwrap(), 60, client);
+        });
+
+        assert_eq!(
+            msgs,
+            vec![
+                serde_json::json!({"t":"save_loaded","frame":10}),
+                serde_json::json!({"t":"event","name":"ch22_clear","frame":20}),
+                // frame 30 (failed run) emits nothing!
+                serde_json::json!({"t":"event","name":"ch22_clear","frame":40}),
+                serde_json::json!({"t":"event","name":"ch22_intensity_9","frame":40}),
+                serde_json::json!({"t":"save_loaded","frame":50}),
+                serde_json::json!({"t":"event","name":"ch01_clear","frame":60}),
+                serde_json::json!({"t":"event","name":"ch01_intensity_9","frame":60}),
             ]
         );
     }
