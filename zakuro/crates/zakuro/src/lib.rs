@@ -83,6 +83,20 @@ fn prefer_wide16x10(width: u32, height: u32) -> bool {
     height > 0 && (1.54..=1.64).contains(&(f64::from(width) / f64::from(height)))
 }
 
+/// Guards `winit::monitor::MonitorHandle::size()` against `winit` Windows panics when
+/// `GetMonitorInfoW` transiently fails (e.g. Wine, RDP, or monitor wake/hotplug).
+fn safe_monitor_size(m: &winit::monitor::MonitorHandle) -> Option<winit::dpi::PhysicalSize<u32>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.size())).ok()
+}
+
+/// Guards `winit::monitor::MonitorHandle::refresh_rate_millihertz()` against transient
+/// Windows monitor-info panics.
+fn safe_monitor_refresh_mhz(m: &winit::monitor::MonitorHandle) -> Option<u32> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.refresh_rate_millihertz()))
+        .ok()
+        .flatten()
+}
+
 /// runs Kid Icarus: Uprising Recompiled with an embedded window icon (PNG/JPG/ICO bytes).
 pub fn run_kiu_with_icon(window_icon: Option<&'static [u8]>) {
     run_with_mode(None, true, window_icon);
@@ -2403,10 +2417,12 @@ impl ApplicationHandler for App {
                     let saved_interp = self.settings.frame_interpolation;
                     let saved_top_shape = self.settings.top_shape;
                     let monitor = window.current_monitor().or_else(|| window.primary_monitor());
-                    let monitor_height = monitor.as_ref().map(|m| m.size().height);
+                    let monitor_size = monitor.as_ref().and_then(safe_monitor_size);
+                    let monitor_height = monitor_size.map(|s| s.height);
                     let monitor_logical_height = monitor
                         .as_ref()
-                        .map(|m| (m.size().height as f64 / m.scale_factor().max(1.0)).round() as u32);
+                        .zip(monitor_size)
+                        .map(|(m, s)| (s.height as f64 / m.scale_factor().max(1.0)).round() as u32);
                     apply_hardware_kiu_defaults(
                         &mut self.settings,
                         &profile,
@@ -2417,9 +2433,8 @@ impl ApplicationHandler for App {
                         self.settings.top_shape = crate::settings::TopShape::MatchDisplay;
                     } else if !preconfigured.contains("top_shape")
                         && self.settings.top_shape == crate::settings::TopShape::Wide16x9
-                        && monitor
-                            .as_ref()
-                            .is_some_and(|m| prefer_wide16x10(m.size().width, m.size().height))
+                        && monitor_size
+                            .is_some_and(|s| prefer_wide16x10(s.width, s.height))
                     {
                         self.settings.top_shape = crate::settings::TopShape::Wide16x10;
                     }
@@ -2480,7 +2495,7 @@ impl ApplicationHandler for App {
                 let mut gui = Gui::new(&window);
                 gui.set_stereo(self.settings.stereo());
                 self.gui = Some(gui);
-                self.monitor_refresh_mhz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
+                self.monitor_refresh_mhz = window.current_monitor().and_then(|m| safe_monitor_refresh_mhz(&m));
                 self.window = Some(window);
                 self.backend = Some(backend);
                 // Initialize SDL3 controller backend before starting the legacy HID/DSU reader
@@ -2616,12 +2631,12 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Moved(_) => {
                 if let Some(window) = &self.window {
-                    self.monitor_refresh_mhz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
+                    self.monitor_refresh_mhz = window.current_monitor().and_then(|m| safe_monitor_refresh_mhz(&m));
                 }
             }
             WindowEvent::Resized(size) => {
                 if let Some(window) = &self.window {
-                    self.monitor_refresh_mhz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
+                    self.monitor_refresh_mhz = window.current_monitor().and_then(|m| safe_monitor_refresh_mhz(&m));
                 }
                 if cfg!(target_os = "android") {
                     if size.width > 0 && size.height > 0 {
@@ -5106,7 +5121,7 @@ impl App {
     #[cfg(not(any(target_os = "macos", target_os = "android")))]
     fn best_exclusive_mode(window: &Window) -> Option<winit::monitor::VideoModeHandle> {
         let monitor = window.current_monitor().or_else(|| window.primary_monitor())?;
-        let mon_size = monitor.size();
+        let mon_size = safe_monitor_size(&monitor)?;
         monitor.video_modes().max_by_key(|m| {
             let s = m.size();
             let native = u8::from(s == mon_size);
@@ -5123,12 +5138,14 @@ impl App {
         let mut w = desired.width.max(400.0);
         let mut h = desired.height.max(240.0);
         if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
-            let mon = monitor.size().to_logical::<f64>(monitor.scale_factor().max(1.0));
-            let max_w = (mon.width * 0.90).max(400.0);
-            let max_h = (mon.height * 0.88).max(240.0);
-            let shrink = (max_w / w).min(max_h / h).min(1.0);
-            w = (w * shrink).round().max(400.0);
-            h = (h * shrink).round().max(240.0);
+            if let Some(phys) = safe_monitor_size(&monitor) {
+                let mon = phys.to_logical::<f64>(monitor.scale_factor().max(1.0));
+                let max_w = (mon.width * 0.90).max(400.0);
+                let max_h = (mon.height * 0.88).max(240.0);
+                let shrink = (max_w / w).min(max_h / h).min(1.0);
+                w = (w * shrink).round().max(400.0);
+                h = (h * shrink).round().max(240.0);
+            }
         }
         winit::dpi::LogicalSize::new(w, h).into()
     }

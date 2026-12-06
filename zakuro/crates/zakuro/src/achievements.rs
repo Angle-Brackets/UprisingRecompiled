@@ -350,6 +350,7 @@ pub fn by_id(id: u32) -> Option<&'static AchievementDef> {
 }
 
 /// Total available points across all 77 catalog achievements.
+#[allow(dead_code)]
 pub fn total_points() -> u32 {
     CATALOG.iter().map(|a| u32::from(a.points)).sum()
 }
