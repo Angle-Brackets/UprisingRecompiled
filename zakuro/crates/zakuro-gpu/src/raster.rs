@@ -1721,6 +1721,17 @@ pub(crate) struct Portraits {
     solo_missed: u8,
     /// whether the game is currently rendering the Solo Hub UI.
     pub(crate) solo_active: bool,
+    /// whether Solo Hub's `MenSgHomeBt0007` dialogue reveal (`128x128 Etc1` pedestal-cut
+    /// portraits in `031.zrc` Viridi / `030.zrc` Palutena) was seen on the bottom screen since flush.
+    solo_talk_seen: bool,
+    /// consecutive top-screen transfers without Solo Hub dialogue portraits while `solo_talk_active` is set.
+    solo_talk_missed: u8,
+    /// whether Solo Hub's `MenSgHomeBt0007` dialogue reveal is currently active.
+    pub(crate) solo_talk_active: bool,
+    /// mirrored `MenSgHomeBt0007` 128x128 character portraits collected this bottom pass for `flush_portraits`.
+    solo_talk: Vec<PortraitDraw>,
+    /// last flushed `MenSgHomeBt0007` portraits retained across top-only refresh frames.
+    last_solo_talk: Vec<PortraitDraw>,
     /// state machine step (`0..=4`) matching File Select's top-screen draw sequence.
     file_top_step: u8,
     /// whether File Select's top-screen lined paper & speech bubble were seen since last flush.
@@ -3485,11 +3496,30 @@ fn adjust_solo_top(
     }
 
     // 4. `256x256 A4` text batches:
-    //    - Hearts-pouch digits (`x >= 245, y in 155..=206.5`, covering up to 7-digit counts)
-    //      follow the pouch to top-left!
-    //    - Bottom-center description blurbs (`y >= 207`) scale neatly at 1:1 aspect in the
-    //      center gap (`x_center = 200, y_center = 225.5`) between `Idol Toss` and `Gear`.
+    //    - During Solo Hub's `MenSgHomeBt0007` dialogue reveal (`031.zrc` Viridi / `030.zrc` Palutena),
+    //      keep all dialogue lines aligned together at 1:1 unstretched aspect cleanly between the
+    //      mirrored left/right speaker portraits (never splitting line 2 at `y >= 207` or
+    //      relocating `x >= 245` tails to the top-left Hearts pouch).
+    //    - In normal Solo Hub:
+    //      - Hearts-pouch digits (`x >= 245, y in 155..=206.5`, covering up to 7-digit counts)
+    //        follow the pouch to top-left!
+    //      - Bottom-center description blurbs (`y >= 207`) scale neatly at 1:1 aspect in the
+    //        center gap (`x_center = 200, y_center = 225.5`) between `Idol Toss` and `Gear`.
     if dims == (256 << 16 | 256) && fmt == TextureFormat::A4 {
+        if portraits.solo_talk_active {
+            let talk_sx = crate::widescreen_scale_x();
+            const TALK_SRC_X: f32 = 58.0;
+            const TALK_DST_X: f32 = 92.0;
+            for tri in shaded.chunks_exact_mut(3) {
+                let pts = [to_top_xy(&tri[0]), to_top_xy(&tri[1]), to_top_xy(&tri[2])];
+                if pts.iter().all(|&[x, y]| x < 420.0 && y >= 180.0) {
+                    for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                        set_top_xy(v, TALK_DST_X + (sx - TALK_SRC_X) * talk_sx, sy);
+                    }
+                }
+            }
+            return Some(shaded);
+        }
         const BLURB_SY: f32 = 0.80;
         const BLURB_SX: f32 = BLURB_SY * (400.0 / 426.66666);
         for tri in shaded.chunks_exact_mut(3) {
@@ -3516,6 +3546,83 @@ fn adjust_solo_top(
     }
 
     Some(shaded)
+}
+
+/// Solo Hub `MenSgHomeBt0007` dialogue portrait (`031.zrc` Viridi / `030.zrc` Palutena):
+/// `128x128 Etc1` using KIU's two-stage pedestal-cut combiner on TEV stages 0 & 1
+/// (`0x0C2 == 0x0002_0001 && 0x0CA == 0x0009_0001`).
+fn is_solo_talk_portrait(registers: &[u32]) -> bool {
+    let base = TEXTURE_UNIT_BASES[0];
+    registers[REG_TEXTURE_CONFIG] & 1 != 0
+        && registers[base + 1] == (128 << 16 | 128)
+        && TextureFormat::from_raw(registers[base + 13]) == TextureFormat::Etc1
+        && (registers[REG_COLOR_OPERATION] & 0x100 != 0 || registers[REG_ALPHA_TEST] & 1 != 0)
+        && registers[0x0C2] == 0x0002_0001
+        && registers[0x0CA] == 0x0009_0001
+}
+
+/// Mirrors a `MenSgHomeBt0007` 128x128 bottom-screen speaker portrait onto the top
+/// screen's bottom-left or bottom-right corner at 1:1 pixel aspect with true alpha
+/// blending (bypassing `#FF00FF` chroma-keying and `SOLO_PERIMETER_SLOTS` bucketing).
+fn mirror_solo_talk_portrait(
+    registers: &[u32],
+    resources: &mut Resources,
+    shaded: &[Vertex],
+    left: f32,
+    right: f32,
+) {
+    let Some(top) = resources.portraits.top else { return };
+    if !shaded.iter().any(|v| v.color[3] > 0.004) {
+        return;
+    }
+    const SCALE: f32 = 0.72;
+    let scale_h = SCALE * crate::widescreen_scale_x();
+    let right_side = (left + right) * 0.5 >= 160.0;
+
+    let to_bot_xy = |v: &Vertex| -> [f32; 2] {
+        let w = v.clip[3];
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+        let by = (v.clip[1] / w * 0.5 + 0.5) * 320.0;
+        [320.0 - by, 240.0 - bx]
+    };
+    let mut moved = Vec::with_capacity(shaded.len());
+    for &v in shaded {
+        let mut mv = v;
+        let [sx, sy] = to_bot_xy(&mv);
+        let tx = if right_side {
+            400.0 + (sx - 320.0) * scale_h
+        } else {
+            sx * scale_h
+        };
+        let ty = 240.0 + (sy - 240.0) * SCALE;
+        let w = mv.clip[3];
+        mv.clip[0] = ((240.0 - ty) / 120.0 - 1.0) * w;
+        mv.clip[1] = ((400.0 - tx) / 200.0 - 1.0) * w;
+        moved.push(mv);
+    }
+
+    let [address, format, dimensions] = top;
+    let mut top_registers = registers.to_vec();
+    top_registers[REG_COLOR_BUFFER_ADDRESS] = address;
+    top_registers[REG_COLOR_BUFFER_FORMAT] = format;
+    top_registers[REG_FRAMEBUFFER_DIMENSIONS] = dimensions;
+    top_registers[REG_VIEWPORT_WIDTH] = float24(120.0);
+    top_registers[REG_VIEWPORT_HEIGHT] = float24(200.0);
+    top_registers[REG_VIEWPORT_XY] = 0;
+    top_registers[REG_DEPTH_COLOR_MASK] &= !(1 | 1 << 12);
+    top_registers[REG_DEPTH_STENCIL_WRITE] = 0;
+    top_registers[REG_DEPTH_BUFFER_FORMAT] &= !3;
+    top_registers[TEXTURE_UNIT_BASES[0] + 2] |= 0x6;
+    // Rewrite Stage 1 alpha to `TEX0.A * PRIMARY.A` so `load_texture` runs
+    // `clean_portrait_texels`, removing the dark ETC1 pedestal border while
+    // preserving KIU's native fade-in/out and speaker dimming.
+    top_registers[0x0C8] = (top_registers[0x0C8] & 0xFFFF) | 0x0F03_0000;
+    top_registers[0x0CA] = (top_registers[0x0CA] & 0xFFFF) | 0x0001_0000;
+
+    resources.portraits.solo_talk.push(PortraitDraw {
+        registers: top_registers,
+        vertices: moved,
+    });
 }
 
 fn draw_solo_bot<M: GpuMemory>(
@@ -3570,6 +3677,7 @@ fn draw_solo_bot<M: GpuMemory>(
         && upper <= 2.0
         && lower >= 238.0
     {
+        resources.portraits.solo_talk.clear();
         let mut chroma_regs = registers.to_vec();
         chroma_regs[REG_TEXTURE_CONFIG] &= !0x7;
         for (stage, &stage_base) in TEV_STAGES.iter().enumerate() {
@@ -3583,6 +3691,46 @@ fn draw_solo_bot<M: GpuMemory>(
         let res = rasterize(&chroma_regs, memory, resources, Vertices::Shaded(&shaded));
         resources.portraits.adding = false;
         return res;
+    }
+
+    // 1b. Solo Hub `MenSgHomeBt0007` dialogue reveal (`031.zrc` Viridi / `030.zrc` Palutena):
+    //     - Mirror the `128x128 Etc1` pedestal-cut portraits (`MTOB lm04..lm07`) directly onto
+    //       the top screen with clean alpha blending so `#FF00FF` chroma-keying never washes them
+    //       out or keys out Viridi's purple accents, and `SOLO_PERIMETER_SLOTS` never splits or
+    //       misaligns them.
+    //     - Suppress the oversized translucent dimmer backdrop (`MTOB lambert158`, `[-70.9..390.9,
+    //       -30.6..270.6]`) so it never darkens `#FF00FF` into `#7F007F` (which caused
+    //       `present_hub.frag`'s `ref_bg` normalization to blow colors out to opaque near-white).
+    //     - Suppress the additive center crest glow (`MTOB Nm0012`, `128x128 L4`, `blend=0x16160000`)
+    //       so it never lands on top of the subtitles via `Move Out!` slot bucketing.
+    if is_solo_talk_portrait(registers) {
+        resources.portraits.solo_talk_seen = true;
+        resources.portraits.solo_talk_active = true;
+        resources.portraits.solo_talk_missed = 0;
+        mirror_solo_talk_portrait(registers, resources, &shaded, left, right);
+        return Some(0);
+    }
+    if !textured
+        && shaded.len() == 6
+        && left <= -20.0
+        && right >= 340.0
+        && upper <= -15.0
+        && lower >= 255.0
+        && registers[REG_BLEND_FUNC] == 0x7676_0000
+    {
+        resources.portraits.solo_talk_seen = true;
+        resources.portraits.solo_talk_active = true;
+        resources.portraits.solo_talk_missed = 0;
+        return Some(0);
+    }
+    if resources.portraits.solo_talk_active
+        && textured
+        && dims == (128 << 16 | 128)
+        && fmt == TextureFormat::L4
+        && shaded.len() == 6
+        && registers[REG_BLEND_FUNC] == 0x1616_0000
+    {
+        return Some(0);
     }
 
     // 2. Classify any full-screen fade quad (`> 300 x 220`) and pass it through unmodified
@@ -5421,6 +5569,14 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
             if !portraits.solo_active {
                 portraits.solo_pending_active = true;
             }
+        }
+        if !portraits.in_battle
+            && (portraits.solo_active || portraits.solo_pending_active)
+            && is_solo_talk_portrait(registers)
+        {
+            portraits.solo_talk_seen = true;
+            portraits.solo_talk_active = true;
+            portraits.solo_talk_missed = 0;
         }
         if !portraits.in_battle && !portraits.mode_active {
             if dims == (64 << 16 | 64) && fmt == TextureFormat::Etc1 {
@@ -7576,6 +7732,26 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         }
     }
 
+    let solo_talk_seen = std::mem::take(&mut resources.portraits.solo_talk_seen);
+    if !resources.portraits.solo_active || resources.portraits.menu_override {
+        resources.portraits.solo_talk_active = false;
+        resources.portraits.solo_talk_missed = 0;
+        resources.portraits.solo_talk.clear();
+        resources.portraits.last_solo_talk.clear();
+    } else if solo_talk_seen {
+        resources.portraits.solo_talk_active = true;
+        resources.portraits.solo_talk_missed = 0;
+    } else if resources.portraits.solo_talk_active {
+        resources.portraits.solo_talk_missed =
+            resources.portraits.solo_talk_missed.saturating_add(1);
+        if resources.portraits.solo_talk_missed > 2 {
+            resources.portraits.solo_talk_active = false;
+            resources.portraits.solo_talk_missed = 0;
+            resources.portraits.solo_talk.clear();
+            resources.portraits.last_solo_talk.clear();
+        }
+    }
+
     if resources.portraits.in_battle
         || resources.portraits.fuse_active
         || resources.portraits.cauldron_active
@@ -7758,6 +7934,25 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     }
     let mut sides = std::mem::take(&mut resources.portraits.sides);
     let mut drew = false;
+    let solo_talk = if !resources.portraits.solo_active
+        || !resources.portraits.solo_talk_active
+        || resources.portraits.menu_override
+    {
+        resources.portraits.solo_talk.clear();
+        resources.portraits.last_solo_talk.clear();
+        Vec::new()
+    } else if bottom_seen || !resources.portraits.solo_talk.is_empty() {
+        let taken = std::mem::take(&mut resources.portraits.solo_talk);
+        resources.portraits.last_solo_talk = taken.clone();
+        taken
+    } else {
+        resources.portraits.last_solo_talk.clone()
+    };
+    for draw in &solo_talk {
+        draw_faded(memory, resources, draw, 1.0);
+        eye_snapshot.portraits.push((draw.clone(), 1.0));
+        drew = true;
+    }
     for side in &mut sides {
         let incoming = std::mem::take(&mut side.incoming);
         if bottom_seen || !incoming.is_empty() {
@@ -8936,7 +9131,10 @@ fn bind_texture<M: GpuMemory>(
 
     let addr = memory.translate(address);
     log::trace!("texture unit {unit}: 0x{address:08X} -> 0x{addr:08X}, {width}x{height} {format:?}");
-    let portrait = unit == 0 && format == TextureFormat::Etc1 && registers[0x0CA] == 0x0002_0001 && registers[0x0D0] >> 16 == 0x0F03;
+    let portrait = unit == 0
+        && format == TextureFormat::Etc1
+        && ((registers[0x0CA] == 0x0002_0001 && registers[0x0D0] >> 16 == 0x0F03)
+            || (registers[0x0C2] == 0x0002_0001 && registers[0x0C8] >> 16 == 0x0F03));
     let title_sprite = unit == 0
         && format == TextureFormat::Rgba8
         && registers[0x0F8] == 0x00EF_000F
@@ -17490,6 +17688,190 @@ pub(crate) mod tests {
         assert_eq!(
             left_rev, right_rev,
             "Right-first Stereo 3D ordering must composite identical mirrored HUD to Left eye"
+        );
+    }
+
+    #[test]
+    fn solo_hub_talk_portrait_detection_and_mirroring() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        crate::set_top_aspect(16.0 / 9.0);
+
+        let base = TEXTURE_UNIT_BASES[0];
+        let mut portrait_regs = target_registers();
+        sized(&mut portrait_regs, 240, 320);
+        portrait_regs[REG_TEXTURE_CONFIG] = 1;
+        portrait_regs[base + 1] = 128 << 16 | 128;
+        portrait_regs[base + 13] = 12; // TextureFormat::Etc1
+        portrait_regs[REG_COLOR_OPERATION] = 0x00E4_0100;
+        portrait_regs[REG_BLEND_FUNC] = 0x7676_0000;
+        portrait_regs[0x0C0] = 0x0133_0EE3;
+        portrait_regs[0x0C1] = 0x0006_6001;
+        portrait_regs[0x0C2] = 0x0002_0001;
+        portrait_regs[0x0C8] = 0x00FF_0EEF;
+        portrait_regs[0x0C9] = 0x0000_0001;
+        portrait_regs[0x0CA] = 0x0009_0001;
+        assert!(is_solo_talk_portrait(&portrait_regs));
+
+        // Battle 256x256 Etc1 portraits and normal Solo Hub textures must not match.
+        let mut battle_regs = portrait_regs.clone();
+        battle_regs[base + 1] = 256 << 16 | 256;
+        battle_regs[0x0C2] = 0;
+        battle_regs[0x0CA] = 0x0002_0001;
+        assert!(!is_solo_talk_portrait(&battle_regs));
+
+        let mut floor_regs = portrait_regs.clone();
+        floor_regs[base + 1] = 256 << 16 | 256;
+        floor_regs[0x0C2] = 0;
+        floor_regs[0x0CA] = 0;
+        assert!(!is_solo_talk_portrait(&floor_regs));
+
+        let make_bot_quad = |x0: f32, y0: f32, x1: f32, y1: f32, color: [f32; 4]| -> Vec<Vertex> {
+            let v = |sx: f32, sy: f32| -> Vertex {
+                let bx = 240.0 - sy;
+                let by = 320.0 - sx;
+                Vertex {
+                    clip: [bx / 120.0 - 1.0, by / 160.0 - 1.0, -0.5, 1.0],
+                    color,
+                    texcoords: [[0.0; 2]; 3],
+                    quaternion: [0.0, 0.0, 0.0, 1.0],
+                    view: [0.0; 3],
+                    ..Default::default()
+                }
+            };
+            vec![v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y0), v(x1, y1), v(x0, y1)]
+        };
+
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+        let top_desc = [0x0010_0000 >> 3, 0, 240u32 | ((400u32 - 1) << 12)];
+        resources.portraits.solo_active = true;
+        resources.portraits.top = Some(top_desc);
+
+        // Oversized lambert158 dimmer backdrop is suppressed and activates solo_talk_active.
+        let mut backdrop_regs = target_registers();
+        sized(&mut backdrop_regs, 240, 320);
+        backdrop_regs[REG_TEXTURE_CONFIG] = 0;
+        backdrop_regs[REG_COLOR_OPERATION] = 0x00E4_0100;
+        backdrop_regs[REG_BLEND_FUNC] = 0x7676_0000;
+        let backdrop_quad = make_bot_quad(-70.9, -30.6, 390.9, 270.6, [0.17, 0.0, 0.0, 0.6]);
+        assert_eq!(draw_solo_bot(&backdrop_regs, &mut memory, &mut resources, backdrop_quad), Some(0));
+        assert!(resources.portraits.solo_talk_active && resources.portraits.solo_talk_seen);
+
+        // Additive 128x128 L4 center crest glow (`MTOB Nm0012`) is suppressed during solo talk.
+        let mut crest_regs = target_registers();
+        sized(&mut crest_regs, 240, 320);
+        crest_regs[REG_TEXTURE_CONFIG] = 1;
+        crest_regs[base + 1] = 128 << 16 | 128;
+        crest_regs[base + 13] = 10; // TextureFormat::L4
+        crest_regs[REG_COLOR_OPERATION] = 0x00E4_0100;
+        crest_regs[REG_BLEND_FUNC] = 0x1616_0000;
+        let crest_quad = make_bot_quad(121.6, 68.7, 198.4, 145.4, [0.54, 0.67, 0.72, 0.6]);
+        assert_eq!(draw_solo_bot(&crest_regs, &mut memory, &mut resources, crest_quad), Some(0));
+
+        // Left (Viridi) and Right (Pit) visible portraits mirror onto top corners; hidden alpha=0 skips.
+        let hidden_quad = make_bot_quad(-0.8, 113.0, 127.8, 241.6, [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(draw_solo_bot(&portrait_regs, &mut memory, &mut resources, hidden_quad), Some(0));
+        assert!(resources.portraits.solo_talk.is_empty());
+
+        let left_quad = make_bot_quad(-0.8, 113.0, 127.8, 241.6, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(draw_solo_bot(&portrait_regs, &mut memory, &mut resources, left_quad), Some(0));
+        let right_quad = make_bot_quad(192.2, 113.0, 320.8, 241.6, [0.8, 0.8, 0.8, 1.0]);
+        assert_eq!(draw_solo_bot(&portrait_regs, &mut memory, &mut resources, right_quad), Some(0));
+        assert_eq!(resources.portraits.solo_talk.len(), 2);
+
+        let to_top_x = |v: &Vertex| 400.0 - (v.clip[1] / v.clip[3] * 0.5 + 0.5) * 400.0;
+        let to_top_y = |v: &Vertex| 240.0 - (v.clip[0] / v.clip[3] * 0.5 + 0.5) * 240.0;
+
+        let viridi = &resources.portraits.solo_talk[0];
+        assert_eq!(viridi.registers[0x0C8] >> 16, 0x0F03);
+        assert_eq!(viridi.registers[0x0CA] >> 16, 0x0001);
+        let v_min_x = viridi.vertices.iter().map(to_top_x).fold(f32::INFINITY, f32::min);
+        let v_max_x = viridi.vertices.iter().map(to_top_x).fold(f32::NEG_INFINITY, f32::max);
+        let v_max_y = viridi.vertices.iter().map(to_top_y).fold(f32::NEG_INFINITY, f32::max);
+        assert!(v_min_x < 5.0 && v_max_x < 92.0, "left portrait must sit in bottom-left corner: {v_min_x}..{v_max_x}");
+        assert!((v_max_y - 241.15).abs() < 1.0, "left portrait must anchor flush to bottom edge: {v_max_y}");
+
+        let pit = &resources.portraits.solo_talk[1];
+        let p_min_x = pit.vertices.iter().map(to_top_x).fold(f32::INFINITY, f32::min);
+        let p_max_x = pit.vertices.iter().map(to_top_x).fold(f32::NEG_INFINITY, f32::max);
+        assert!(p_min_x > 308.0 && p_max_x > 395.0, "right portrait must sit in bottom-right corner: {p_min_x}..{p_max_x}");
+    }
+
+    #[test]
+    fn solo_hub_talk_preserves_multiline_subtitles_and_resets_cleanly() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        crate::set_top_aspect(16.0 / 9.0);
+
+        let base = TEXTURE_UNIT_BASES[0];
+        let mut text_regs = target_registers();
+        text_regs[REG_TEXTURE_CONFIG] = 1;
+        text_regs[base + 1] = 256 << 16 | 256;
+        text_regs[base + 13] = 11; // TextureFormat::A4
+
+        let make_top_tri = |x0: f32, y0: f32, x1: f32, y1: f32| -> [Vertex; 3] {
+            let v = |sx: f32, sy: f32| Vertex {
+                clip: [(240.0 - sy) / 120.0 - 1.0, (400.0 - sx) / 200.0 - 1.0, -0.5, 1.0],
+                color: [1.0; 4],
+                texcoords: [[0.0; 2]; 3],
+                quaternion: [0.0, 0.0, 0.0, 1.0],
+                view: [0.0; 3],
+                ..Default::default()
+            };
+            [v(x0, y0), v(x1, y0), v(x1, y1)]
+        };
+        let to_top_xy = |v: &Vertex| -> [f32; 2] {
+            [
+                400.0 - (v.clip[1] / v.clip[3] * 0.5 + 0.5) * 400.0,
+                240.0 - (v.clip[0] / v.clip[3] * 0.5 + 0.5) * 240.0,
+            ]
+        };
+
+        // Line 1 starts at x=58, y=192; line 1 tail sits at x=260 (>=245); line 2 starts at x=58, y=212 (>=207).
+        let mut verts = Vec::new();
+        verts.extend_from_slice(&make_top_tri(58.0, 192.0, 70.0, 204.0));
+        verts.extend_from_slice(&make_top_tri(260.0, 192.0, 272.0, 204.0));
+        verts.extend_from_slice(&make_top_tri(58.0, 212.0, 70.0, 224.0));
+
+        let mut portraits = Portraits::default();
+        portraits.solo_active = true;
+        portraits.solo_talk_active = true;
+        let adjusted = adjust_solo_top(&text_regs, verts.clone(), &mut portraits).unwrap();
+        let line1_head = to_top_xy(&adjusted[0]);
+        let line1_tail = to_top_xy(&adjusted[3]);
+        let line2_head = to_top_xy(&adjusted[6]);
+        assert!(
+            (line1_head[0] - line2_head[0]).abs() < 0.01 && line1_head[0] >= 91.5,
+            "line 1 and line 2 must stay left-aligned clear of Viridi: {line1_head:?} vs {line2_head:?}"
+        );
+        assert!(
+            (line1_tail[1] - 192.0).abs() < 0.01 && line1_tail[0] > 270.0 && line1_tail[0] < 310.0,
+            "line 1 tail (x>=245) must stay on subtitle baseline, not jump to Hearts pouch: {line1_tail:?}"
+        );
+        assert!(
+            (line2_head[1] - 212.0).abs() < 0.01,
+            "line 2 (y>=207) must keep its vertical spacing instead of collapsing into blurb slot: {line2_head:?}"
+        );
+
+        // Once solo_talk_active clears after 3 quiet flushes, normal Solo Hub relocates Hearts digits and blurbs.
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+        let top_desc = [0x0010_0000 >> 3, 0, 240u32 | ((400u32 - 1) << 12)];
+        resources.portraits.solo_active = true;
+        resources.portraits.solo_top_seen = true;
+        resources.portraits.solo_bot_seen = true;
+        resources.portraits.solo_talk_active = true;
+        resources.portraits.top = Some(top_desc);
+        for _ in 0..3 {
+            resources.portraits.solo_top_seen = true;
+            resources.portraits.solo_bot_seen = true;
+            flush_portraits(&mut memory, &mut resources);
+        }
+        assert!(!resources.portraits.solo_talk_active, "solo_talk_active must clear after 3 quiet flushes");
+        let normal = adjust_solo_top(&text_regs, verts, &mut resources.portraits).unwrap();
+        let pouch_digit = to_top_xy(&normal[3]);
+        assert!(
+            pouch_digit[0] < 100.0 && pouch_digit[1] < 100.0,
+            "normal Solo Hub must still relocate Hearts-pouch digits to top-left: {pouch_digit:?}"
         );
     }
 }
