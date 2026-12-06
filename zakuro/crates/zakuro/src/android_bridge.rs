@@ -128,6 +128,7 @@ struct BridgeState {
     secondary_display_info: Option<(u32, u32)>,
     secondary_touch: Option<(u16, u16)>,
     launch_rom: Option<PathBuf>,
+    rl_session: Option<String>,
     text_input: Vec<String>,
     special_keys: Vec<i32>,
     back_pressed: bool,
@@ -147,6 +148,7 @@ impl BridgeState {
             secondary_display_info: None,
             secondary_touch: None,
             launch_rom: None,
+            rl_session: None,
             text_input: Vec::new(),
             special_keys: Vec::new(),
             back_pressed: false,
@@ -282,6 +284,19 @@ pub fn set_launch_rom(path: PathBuf) {
 /// Takes any pending ROM path delivered by an Android launch intent.
 pub fn take_launch_rom() -> Option<PathBuf> {
     with_state(|s| s.launch_rom.take())
+}
+
+/// Records the `RL_SESSION` extra delivered by RecompLauncher Android (`tcp:<port>:<key>`).
+pub fn set_rl_session(session: Option<String>) {
+    let cleaned = session
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    with_state(|s| s.rl_session = cleaned);
+}
+
+/// Returns the `RL_SESSION` value received via Android launch intent, if any.
+pub fn rl_session() -> Option<String> {
+    with_state(|s| s.rl_session.clone())
 }
 
 /// Queues UTF-8 text delivered by Android's soft keyboard (IME) or hardware keyboard.
@@ -455,7 +470,7 @@ mod imp {
     use super::{
         on_gamepad_axes, on_gamepad_button, on_gyro_sample, on_secondary_touch, on_special_key,
         on_text_input, record_custom_driver_result, record_picked_file, set_data_dir,
-        set_driver_dirs, set_gamepad_connection, set_launch_rom, set_safe_insets,
+        set_driver_dirs, set_gamepad_connection, set_launch_rom, set_rl_session, set_safe_insets,
         set_secondary_display_info,
     };
 
@@ -794,6 +809,17 @@ mod imp {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetRlSession(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+        session: JString<'_>,
+    ) {
+        register_activity(&mut env, &thiz);
+        let value = jstring_opt(&mut env, &session);
+        set_rl_session(value);
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeOnTextInput(
         mut env: JNIEnv<'_>,
         thiz: JObject<'_>,
@@ -1070,5 +1096,17 @@ mod tests {
         set_launch_rom(PathBuf::from("/sdcard/ROMs/kiu_usa.cci"));
         assert_eq!(take_launch_rom(), Some(PathBuf::from("/sdcard/ROMs/kiu_usa.cci")));
         assert!(take_launch_rom().is_none());
+    }
+
+    #[test]
+    fn android_rl_session_trims_and_clears_blank() {
+        set_rl_session(Some("  tcp:41234:abc123  ".into()));
+        assert_eq!(rl_session().as_deref(), Some("tcp:41234:abc123"));
+
+        set_rl_session(Some("   ".into()));
+        assert_eq!(rl_session(), None);
+
+        set_rl_session(None);
+        assert_eq!(rl_session(), None);
     }
 }

@@ -1578,6 +1578,722 @@ impl RgbaCanvas {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Pastel Duotone Wash Achievement Badges (Row A, Desktop + Android only)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_os = "horizon"))]
+pub const ACH_PORTRAIT_STAMP_FILENAME: &str = "ach_portraits_v3.stamp";
+#[cfg(not(target_os = "horizon"))]
+const ACH_PORTRAIT_STAMP_CONTENTS: &str = "kiu-ach-pastel-duotone-v3\n";
+#[cfg(not(target_os = "horizon"))]
+const ACH_PORTRAIT_SIZE: u32 = 128;
+
+/// Returns `<data_dir>/cache/ach_icons/v3`.
+#[cfg(not(target_os = "horizon"))]
+pub fn ach_icons_cache_dir(data_dir: &Path) -> std::path::PathBuf {
+    data_dir.join("cache").join("ach_icons").join("v3")
+}
+
+/// Fast `<1 ms` check for whether the versioned stamp and all unlocked + locked
+/// achievement portrait badge PNGs exist under `cache_dir`.
+#[cfg(not(target_os = "horizon"))]
+pub fn is_ach_portrait_cache_populated(cache_dir: &Path) -> bool {
+    if !cache_dir.join(ACH_PORTRAIT_STAMP_FILENAME).is_file() {
+        return false;
+    }
+    crate::achievements::PortraitBadge::ALL.iter().all(|badge| {
+        cache_dir.join(badge.filename(true)).is_file()
+            && cache_dir.join(badge.filename(false)).is_file()
+    })
+}
+
+/// Primary-color Pastel Duotone Wash ramp for one character badge:
+/// maps smooth percentile-normalized luminance continuously across
+/// `dark_ink` -> `mid_primary` -> `light_highlight` over warm ivory parchment (`#F9F3E7`)
+/// with a subtle matching radial `aura` (zero Sobel noise, zero quantization banding).
+#[cfg(not(target_os = "horizon"))]
+#[derive(Debug, Clone, Copy)]
+pub struct DuotonePalette {
+    pub dark_ink: [f32; 3],
+    pub mid_primary: [f32; 3],
+    pub light_highlight: [f32; 3],
+    pub aura: [f32; 3],
+}
+
+#[cfg(not(target_os = "horizon"))]
+const fn rgb_f32(r: u8, g: u8, b: u8) -> [f32; 3] {
+    [r as f32, g as f32, b as f32]
+}
+
+#[cfg(not(target_os = "horizon"))]
+pub const fn portrait_duotone_palette(badge: crate::achievements::PortraitBadge) -> DuotonePalette {
+    use crate::achievements::PortraitBadge as P;
+    match badge {
+        // Pit: Sky-blue / cerulean
+        P::Pit => DuotonePalette {
+            dark_ink: rgb_f32(0x1F, 0x4E, 0x78),
+            mid_primary: rgb_f32(0x4B, 0x94, 0xD0),
+            light_highlight: rgb_f32(0xEB, 0xF5, 0xFD),
+            aura: rgb_f32(0xD4, 0xE9, 0xFA),
+        },
+        // Palutena: Emerald-green
+        P::Palutena => DuotonePalette {
+            dark_ink: rgb_f32(0x1D, 0x57, 0x40),
+            mid_primary: rgb_f32(0x3E, 0x9D, 0x76),
+            light_highlight: rgb_f32(0xE8, 0xF8, 0xF0),
+            aura: rgb_f32(0xD2, 0xF0, 0xE2),
+        },
+        // Medusa: Royal purple / violet
+        P::Medusa => DuotonePalette {
+            dark_ink: rgb_f32(0x43, 0x25, 0x5E),
+            mid_primary: rgb_f32(0x86, 0x56, 0xAE),
+            light_highlight: rgb_f32(0xF4, 0xEC, 0xFA),
+            aura: rgb_f32(0xE6, 0xD8, 0xF3),
+        },
+        // Magnus: Crimson-rust / umber
+        P::Magnus => DuotonePalette {
+            dark_ink: rgb_f32(0x5C, 0x23, 0x1D),
+            mid_primary: rgb_f32(0xB4, 0x5C, 0x46),
+            light_highlight: rgb_f32(0xFA, 0xEE, 0xEA),
+            aura: rgb_f32(0xF3, 0xDF, 0xD7),
+        },
+        // Hewdraw: Sea-teal / jade
+        P::Hewdraw => DuotonePalette {
+            dark_ink: rgb_f32(0x1E, 0x50, 0x52),
+            mid_primary: rgb_f32(0x46, 0x96, 0x96),
+            light_highlight: rgb_f32(0xE8, 0xF7, 0xF7),
+            aura: rgb_f32(0xD3, 0xEC, 0xEC),
+        },
+        // Fire Pandora (Ch 5): Electric flame-blue
+        P::Pandora => DuotonePalette {
+            dark_ink: rgb_f32(0x1A, 0x42, 0x78),
+            mid_primary: rgb_f32(0x38, 0x9A, 0xD4),
+            light_highlight: rgb_f32(0xE7, 0xF7, 0xFD),
+            aura: rgb_f32(0xCF, 0xEC, 0xFA),
+        },
+        // Dark Pit: Dark plum-purple
+        P::DarkPit => DuotonePalette {
+            dark_ink: rgb_f32(0x34, 0x21, 0x45),
+            mid_primary: rgb_f32(0x74, 0x55, 0x8E),
+            light_highlight: rgb_f32(0xF1, 0xEC, 0xF6),
+            aura: rgb_f32(0xE3, 0xD9, 0xEC),
+        },
+        // Poseidon: Ocean-blue
+        P::Poseidon => DuotonePalette {
+            dark_ink: rgb_f32(0x1B, 0x3F, 0x6B),
+            mid_primary: rgb_f32(0x40, 0x7E, 0xB8),
+            light_highlight: rgb_f32(0xEA, 0xF3, 0xFC),
+            aura: rgb_f32(0xD3, 0xE6, 0xF7),
+        },
+        // Thanatos: Sinister indigo-purple
+        P::Thanatos => DuotonePalette {
+            dark_ink: rgb_f32(0x2C, 0x29, 0x60),
+            mid_primary: rgb_f32(0x6A, 0x69, 0xB0),
+            light_highlight: rgb_f32(0xEF, 0xEF, 0xFA),
+            aura: rgb_f32(0xDF, 0xDF, 0xF4),
+        },
+        // Arlon: Lunar midnight-blue
+        P::Arlon => DuotonePalette {
+            dark_ink: rgb_f32(0x24, 0x36, 0x56),
+            mid_primary: rgb_f32(0x5E, 0x7C, 0xA6),
+            light_highlight: rgb_f32(0xED, 0xF2, 0xF9),
+            aura: rgb_f32(0xDC, 0xE5, 0xF2),
+        },
+        // Viridi: Pink & Red (rich crimson-red shadows -> vibrant rose-pink -> blush-ivory)
+        P::Viridi => DuotonePalette {
+            dark_ink: rgb_f32(0x7A, 0x1E, 0x32),
+            mid_primary: rgb_f32(0xD9, 0x64, 0x86),
+            light_highlight: rgb_f32(0xFD, 0xF0, 0xF4),
+            aura: rgb_f32(0xF9, 0xDC, 0xE5),
+        },
+        // Phosphora: Electric lightning-gold
+        P::Phosphora => DuotonePalette {
+            dark_ink: rgb_f32(0x6E, 0x4B, 0x16),
+            mid_primary: rgb_f32(0xD4, 0x9E, 0x32),
+            light_highlight: rgb_f32(0xFD, 0xF7, 0xE6),
+            aura: rgb_f32(0xF8, 0xEC, 0xC8),
+        },
+        // Hades: Hellfire crimson-magenta
+        P::Hades => DuotonePalette {
+            dark_ink: rgb_f32(0x69, 0x17, 0x2E),
+            mid_primary: rgb_f32(0xC2, 0x40, 0x66),
+            light_highlight: rgb_f32(0xFC, 0xEC, 0xF1),
+            aura: rgb_f32(0xF7, 0xD6, 0xE0),
+        },
+        // Pyrrhon: Solar flame orange-red
+        P::Pyrrhon => DuotonePalette {
+            dark_ink: rgb_f32(0x75, 0x27, 0x17),
+            mid_primary: rgb_f32(0xDB, 0x69, 0x38),
+            light_highlight: rgb_f32(0xFD, 0xF0, 0xE8),
+            aura: rgb_f32(0xF9, 0xDF, 0xD0),
+        },
+        // Chariot Master: Chariot gold-bronze
+        P::ChariotMaster => DuotonePalette {
+            dark_ink: rgb_f32(0x5C, 0x43, 0x1C),
+            mid_primary: rgb_f32(0xB8, 0x8E, 0x46),
+            light_highlight: rgb_f32(0xFA, 0xF4, 0xE6),
+            aura: rgb_f32(0xF2, 0xE7, 0xCE),
+        },
+        // Amazon Pandora (Ch 22): Royal fuchsia-violet
+        P::AmazonPandora => DuotonePalette {
+            dark_ink: rgb_f32(0x5C, 0x1D, 0x52),
+            mid_primary: rgb_f32(0xB8, 0x4F, 0xA6),
+            light_highlight: rgb_f32(0xFB, 0xEE, 0xF8),
+            aura: rgb_f32(0xF4, 0xDA, 0xF0),
+        },
+        // Dyntos: Forge ember-bronze
+        P::Dyntos => DuotonePalette {
+            dark_ink: rgb_f32(0x4E, 0x35, 0x20),
+            mid_primary: rgb_f32(0xA6, 0x75, 0x46),
+            light_highlight: rgb_f32(0xF9, 0xF2, 0xE8),
+            aura: rgb_f32(0xF0, 0xE3, 0xD1),
+        },
+    }
+}
+
+/// Source specification mapping each [`PortraitBadge`] to its dialogue portrait archive
+/// (`<region>/info/<archive>`), preferred expressive `FB_NNN` textures inside `info/00.bcres`,
+/// and whether to mirror horizontally (`flip_x`) so every character uniformly faces LEFT.
+#[cfg(not(target_os = "horizon"))]
+struct PortraitSourceSpec {
+    badge: crate::achievements::PortraitBadge,
+    archive: &'static str,
+    textures: &'static [&'static str],
+    flip_x: bool,
+}
+
+#[cfg(not(target_os = "horizon"))]
+const PORTRAIT_SOURCES: &[PortraitSourceSpec] = {
+    use crate::achievements::PortraitBadge as P;
+    &[
+        PortraitSourceSpec { badge: P::Pit, archive: "a010.zrc", textures: &["FB_004", "FB_000", "FB_001"], flip_x: false },
+        PortraitSourceSpec { badge: P::Palutena, archive: "a010.zrc", textures: &["FB_030", "FB_031", "FB_033"], flip_x: true },
+        PortraitSourceSpec { badge: P::Medusa, archive: "a010.zrc", textures: &["FB_110", "FB_111", "FB_112"], flip_x: false },
+        PortraitSourceSpec { badge: P::Magnus, archive: "g020.zrc", textures: &["FB_140", "FB_141", "FB_142"], flip_x: false },
+        PortraitSourceSpec { badge: P::Hewdraw, archive: "a030.zrc", textures: &["FB_220", "FB_221", "FB_222"], flip_x: true },
+        PortraitSourceSpec { badge: P::Pandora, archive: "g050.zrc", textures: &["FB_170", "FB_171", "FB_172"], flip_x: false },
+        PortraitSourceSpec { badge: P::DarkPit, archive: "a060.zrc", textures: &["FB_090", "FB_091", "FB_092"], flip_x: false },
+        PortraitSourceSpec { badge: P::Poseidon, archive: "a070.zrc", textures: &["FB_241", "FB_242", "FB_240"], flip_x: true },
+        PortraitSourceSpec { badge: P::Thanatos, archive: "g070.zrc", textures: &["FB_260", "FB_261", "FB_262"], flip_x: true },
+        PortraitSourceSpec { badge: P::Arlon, archive: "a130.zrc", textures: &["FB_190", "FB_191", "FB_192"], flip_x: false },
+        PortraitSourceSpec { badge: P::Viridi, archive: "a140.zrc", textures: &["FB_050", "FB_052", "FB_053"], flip_x: false },
+        PortraitSourceSpec { badge: P::Phosphora, archive: "a140.zrc", textures: &["FB_150", "FB_151", "FB_152"], flip_x: true },
+        PortraitSourceSpec { badge: P::Hades, archive: "a140.zrc", textures: &["FB_072", "FB_073", "FB_071"], flip_x: false },
+        PortraitSourceSpec { badge: P::Pyrrhon, archive: "a150.zrc", textures: &["FB_130", "FB_131", "FB_132"], flip_x: false },
+        PortraitSourceSpec { badge: P::ChariotMaster, archive: "g190.zrc", textures: &["FB_200", "FB_201"], flip_x: false },
+        PortraitSourceSpec { badge: P::AmazonPandora, archive: "g220.zrc", textures: &["FB_180", "FB_181", "FB_182"], flip_x: false },
+        PortraitSourceSpec { badge: P::Dyntos, archive: "a240.zrc", textures: &["FB_160", "FB_161", "FB_162"], flip_x: true },
+    ]
+};
+
+/// Ensures that all Pastel Duotone Wash character achievement badges exist under `cache_dir`,
+/// extracting and rasterizing them deterministically from the user's own loaded KIU ROM only
+/// when the versioned stamp or any expected PNG is missing.
+///
+/// Returns the number of character badges prepared (`0..=PortraitBadge::ALL.len()`).
+#[cfg(not(target_os = "horizon"))]
+pub fn ensure_achievement_portrait_stamps(rom_path: &Path, cache_dir: &Path) -> Result<usize, String> {
+    if is_ach_portrait_cache_populated(cache_dir) {
+        return Ok(crate::achievements::PortraitBadge::ALL.len());
+    }
+
+    let started = std::time::Instant::now();
+    let title = Title::load(rom_path)
+        .map_err(|err| format!("failed to open ROM {}: {err}", rom_path.display()))?;
+    let romfs = title
+        .romfs
+        .as_ref()
+        .ok_or_else(|| format!("ROM {} has no RomFS", rom_path.display()))?;
+    let image = title.image();
+
+    let count = extract_achievement_portraits_from_romfs(image, romfs, cache_dir)?;
+    if count == crate::achievements::PortraitBadge::ALL.len() {
+        write_ach_portrait_stamp_atomic(cache_dir)?;
+    }
+
+    log::info!(
+        "hud_rom_assets: prepared {count}/{} pastel duotone achievement badges in {:.0} ms ({})",
+        crate::achievements::PortraitBadge::ALL.len(),
+        started.elapsed().as_secs_f64() * 1000.0,
+        cache_dir.display(),
+    );
+    Ok(count)
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn extract_achievement_portraits_from_romfs(
+    image: &RomImage,
+    romfs: &RomFs,
+    cache_dir: &Path,
+) -> Result<usize, String> {
+    let region = detect_region_prefix(romfs)
+        .ok_or_else(|| "could not locate Kid Icarus: Uprising info/common.zrc in RomFS".to_owned())?;
+
+    // Cache decompressed `.zrc` archives during this single pass so multi-character archives
+    // (`a010.zrc`, `a140.zrc`) are only LZ11-decoded once.
+    let mut loaded_archives: std::collections::HashMap<&'static str, Vec<u8>> =
+        std::collections::HashMap::new();
+    let mut written = 0usize;
+
+    for spec in PORTRAIT_SOURCES {
+        if !loaded_archives.contains_key(spec.archive) {
+            let path = format!("{region}/info/{}", spec.archive);
+            match load_romfs_archive(image, romfs, &path) {
+                Ok(arc) => {
+                    loaded_archives.insert(spec.archive, arc);
+                }
+                Err(err) => {
+                    log::warn!(
+                        "hud_rom_assets: skipping portrait {:?} (archive {path} unavailable: {err})",
+                        spec.badge
+                    );
+                    continue;
+                }
+            }
+        }
+        let Some(arc) = loaded_archives.get(spec.archive) else {
+            continue;
+        };
+        let Some(bcres) = darc_find_entry(arc, "info/00.bcres") else {
+            log::warn!(
+                "hud_rom_assets: missing info/00.bcres in {region}/info/{}",
+                spec.archive
+            );
+            continue;
+        };
+
+        let mut decoded: Option<RgbaCanvas> = None;
+        for tex_name in spec.textures {
+            if let Ok(tex) = cgfx_decode_texture(bcres, tex_name) {
+                decoded = Some(tex);
+                break;
+            }
+        }
+        if decoded.is_none() && spec.badge == crate::achievements::PortraitBadge::Hades {
+            let fb_path = format!("{region}/info/a120.zrc");
+            if let Ok(fb_arc) = load_romfs_archive(image, romfs, &fb_path) {
+                if let Some(fb_bcres) = darc_find_entry(&fb_arc, "info/00.bcres") {
+                    decoded = cgfx_decode_texture(fb_bcres, "FB_071").ok();
+                }
+            }
+        }
+
+        let Some(raw) = decoded else {
+            log::warn!(
+                "hud_rom_assets: no matching portrait texture {:?} in {}",
+                spec.textures,
+                spec.archive
+            );
+            continue;
+        };
+
+        let palette = portrait_duotone_palette(spec.badge);
+        let (unlocked, locked) = render_pastel_duotone_badge(&raw, palette, spec.flip_x);
+        save_named_canvas_atomic(cache_dir, &spec.badge.filename(true), &unlocked)?;
+        save_named_canvas_atomic(cache_dir, &spec.badge.filename(false), &locked)?;
+        written += 1;
+    }
+
+    Ok(written)
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn write_ach_portrait_stamp_atomic(cache_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
+    let final_path = cache_dir.join(ACH_PORTRAIT_STAMP_FILENAME);
+    let tmp_path = cache_dir.join(format!("{ACH_PORTRAIT_STAMP_FILENAME}.tmp"));
+    std::fs::write(&tmp_path, ACH_PORTRAIT_STAMP_CONTENTS).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        e.to_string()
+    })
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn save_named_canvas_atomic(cache_dir: &Path, filename: &str, canvas: &RgbaCanvas) -> Result<(), String> {
+    std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
+    let img = image::RgbaImage::from_raw(canvas.width, canvas.height, canvas.pixels.clone())
+        .ok_or_else(|| format!("invalid RGBA buffer for {filename}"))?;
+    let final_path = cache_dir.join(filename);
+    let tmp_path = cache_dir.join(format!("{filename}.tmp"));
+    img.save_with_format(&tmp_path, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        e.to_string()
+    })
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let k = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * k,
+        a[1] + (b[1] - a[1]) * k,
+        a[2] + (b[2] - a[2]) * k,
+    ]
+}
+
+/// Premultiplied bilinear RGBA sample from `cleaned` (returns zero outside source bounds,
+/// except when `clamp_bottom` is true and `fy` extends past the flush bottom bust edge so
+/// the bust anchors seamlessly into the bottom rim of the circular badge).
+#[cfg(not(target_os = "horizon"))]
+fn sample_bilinear_premult(src: &RgbaCanvas, fx: f32, fy: f32, clamp_bottom: bool) -> [f32; 4] {
+    if src.width == 0 || src.height == 0 {
+        return [0.0; 4];
+    }
+    if fx < -0.5 || fy < -0.5 || fx > src.width as f32 - 0.5 {
+        return [0.0; 4];
+    }
+    if !clamp_bottom && fy > src.height as f32 - 0.5 {
+        return [0.0; 4];
+    }
+    let sx = fx.clamp(0.0, (src.width - 1) as f32);
+    let sy = fy.clamp(0.0, (src.height - 1) as f32);
+    let x0 = sx.floor() as u32;
+    let y0 = sy.floor() as u32;
+    let x1 = (x0 + 1).min(src.width - 1);
+    let y1 = (y0 + 1).min(src.height - 1);
+    let tx = sx - x0 as f32;
+    let ty = sy - y0 as f32;
+
+    let p00 = src.pixel(x0, y0);
+    let p10 = src.pixel(x1, y0);
+    let p01 = src.pixel(x0, y1);
+    let p11 = src.pixel(x1, y1);
+
+    let a00 = p00[3] as f32 / 255.0;
+    let a10 = p10[3] as f32 / 255.0;
+    let a01 = p01[3] as f32 / 255.0;
+    let a11 = p11[3] as f32 / 255.0;
+
+    let a_top = a00 + (a10 - a00) * tx;
+    let a_bot = a01 + (a11 - a01) * tx;
+    let a = (a_top + (a_bot - a_top) * ty).clamp(0.0, 1.0);
+    let mut out = [0.0f32; 4];
+    out[3] = a;
+    if a > 1e-4 {
+        for c in 0..3 {
+            let c00 = p00[c] as f32 * a00;
+            let c10 = p10[c] as f32 * a10;
+            let c01 = p01[c] as f32 * a01;
+            let c11 = p11[c] as f32 * a11;
+            let top = c00 + (c10 - c00) * tx;
+            let bot = c01 + (c11 - c01) * tx;
+            out[c] = top + (bot - top) * ty;
+        }
+    }
+    out
+}
+
+/// Gentle 3-tap separable Gaussian blur (`sigma ≈ 0.58`) for silky anti-aliased portrait edges.
+#[cfg(not(target_os = "horizon"))]
+fn smooth_alpha_gentle(src: &[f32], size: usize) -> Vec<f32> {
+    const K: [f32; 3] = [0.22, 0.56, 0.22];
+    let mut tmp = vec![0.0f32; size * size];
+    let mut dst = vec![0.0f32; size * size];
+
+    for y in 0..size {
+        let row = y * size;
+        for x in 0..size {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(size - 1);
+            tmp[row + x] = src[row + xm] * K[0] + src[row + x] * K[1] + src[row + xp] * K[2];
+        }
+    }
+    for y in 0..size {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(size - 1);
+        for x in 0..size {
+            dst[y * size + x] =
+                tmp[ym * size + x] * K[0] + tmp[y * size + x] * K[1] + tmp[yp * size + x] * K[2];
+        }
+    }
+    dst
+}
+
+/// Deterministically transforms a decoded Kid Icarus: Uprising dialogue portrait texture into a
+/// **Row A — Pastel Duotone Wash** circular badge pair (`128×128` RGBA):
+/// - **Unlocked (`0`)**: Smooth continuous percentile-normalized luminance ramp
+///   (`dark_ink` -> `mid_primary` -> `light_highlight`) with gentle S-curve contrast over warm
+///   ivory parchment (`#F9F3E7`) and a soft matching radial aura — zero Sobel noise, zero banding.
+/// - **Locked (`1`)**: Smooth muted parchment-gray continuous duotone (`#8A8073 -> #BEB5A7 -> #ECE5D8`)
+///   over neutral warm parchment (`#EFE8DB`).
+#[cfg(not(target_os = "horizon"))]
+pub fn render_pastel_duotone_badge(
+    src: &RgbaCanvas,
+    palette: DuotonePalette,
+    flip_x: bool,
+) -> (RgbaCanvas, RgbaCanvas) {
+    let size = ACH_PORTRAIT_SIZE;
+    let size_usize = size as usize;
+    let n_pix = size_usize * size_usize;
+
+    // Step 1: Preserve native ETC1A4 alpha if present; otherwise key exterior black (ETC1).
+    let total_src = (src.width as usize).saturating_mul(src.height as usize).max(1);
+    let transparent_src = src.pixels.chunks_exact(4).filter(|p| p[3] < 128).count();
+    let mut cleaned = if transparent_src * 20 >= total_src {
+        src.clone()
+    } else {
+        clean_portrait_alpha(src)
+    };
+    if flip_x {
+        cleaned = cleaned.flip_horizontal();
+    }
+
+    // Step 2: Consistent bust framing anchored cleanly to the bottom rim with comfortable
+    // top/side headroom inside the 128x128 circular badge.
+    let (sw, sh) = (cleaned.width, cleaned.height);
+    let mut min_x = sw;
+    let mut min_y = sh;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    for y in 0..sh {
+        for x in 0..sw {
+            if cleaned.pixel(x, y)[3] >= 48 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+
+    let center_f = size as f32 * 0.5;
+    let circle_r = size as f32 * 0.5 - 1.25;
+    let bust_bottom_flush = min_y <= max_y && max_y + 4 >= sh;
+
+    let (src_cx, src_anchor_y, dst_anchor_y, scale) = if min_x <= max_x && min_y <= max_y {
+        let bw = (max_x - min_x + 1) as f32;
+        let bh = (max_y - min_y + 1) as f32;
+
+        let upper_y_end = min_y + ((bh * 0.65).ceil() as u32).max(1);
+        let mut sum_x = 0.0f32;
+        let mut sum_w = 0.0f32;
+        for y in min_y..upper_y_end.min(sh) {
+            for x in min_x..=max_x {
+                let a = cleaned.pixel(x, y)[3] as f32 / 255.0;
+                if a > 0.25 {
+                    sum_x += (x as f32 + 0.5) * a;
+                    sum_w += a;
+                }
+            }
+        }
+        let bbox_cx = (min_x as f32 + max_x as f32 + 1.0) * 0.5;
+        let mass_cx = if sum_w > 0.0 { sum_x / sum_w } else { bbox_cx };
+        let cx = bbox_cx * 0.68 + mass_cx * 0.32;
+
+        let (anchor_src_y, anchor_dst_y) = if bust_bottom_flush {
+            (max_y as f32 + 1.0, center_f + circle_r + 0.5)
+        } else {
+            ((min_y as f32 + max_y as f32 + 1.0) * 0.5, center_f)
+        };
+
+        let check_y_limit = if bust_bottom_flush {
+            min_y + ((bh * 0.62).ceil() as u32).max(1)
+        } else {
+            max_y + 1
+        };
+
+        let mut check_pts: Vec<(f32, f32)> = Vec::new();
+        for y in min_y..check_y_limit.min(sh) {
+            let mut row_l = None;
+            let mut row_r = None;
+            for x in min_x..=max_x {
+                if cleaned.pixel(x, y)[3] >= 64 {
+                    if row_l.is_none() {
+                        row_l = Some(x);
+                    }
+                    row_r = Some(x);
+                }
+            }
+            if let (Some(xl), Some(xr)) = (row_l, row_r) {
+                check_pts.push((xl as f32 + 0.5, y as f32 + 0.5));
+                if xr != xl {
+                    check_pts.push((xr as f32 + 0.5, y as f32 + 0.5));
+                }
+            }
+        }
+
+        let scale_v = if bust_bottom_flush {
+            (1.82 * circle_r) / bh.max(1.0)
+        } else {
+            (1.68 * circle_r) / bh.max(1.0)
+        };
+        let scale_h = (1.76 * circle_r) / bw.max(1.0);
+        let base_scale = scale_v.min(scale_h);
+
+        let safe_r = circle_r * 0.90;
+        let safe_r2 = safe_r * safe_r;
+        let fits_upper = |s: f32| -> bool {
+            for &(px, py) in &check_pts {
+                let rx = (px - cx) * s;
+                let ry = (anchor_dst_y + (py - anchor_src_y) * s) - center_f;
+                if ry <= circle_r * 0.35 && rx * rx + ry * ry > safe_r2 {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let mut chosen = base_scale * 0.80;
+        for step in 0..=16 {
+            let candidate = base_scale * (1.0 - step as f32 * 0.02);
+            if fits_upper(candidate) {
+                chosen = candidate;
+                break;
+            }
+        }
+        (cx, anchor_src_y, anchor_dst_y, chosen)
+    } else {
+        let s = size as f32 / (sw.max(sh).max(1) as f32);
+        (sw as f32 * 0.5, sh as f32 * 0.5, center_f, s)
+    };
+
+    // Step 3: 2x2 supersampled premultiplied bilinear resample into 128x128 luma + alpha buffers.
+    let mut raw_luma = vec![0.0f32; n_pix];
+    let mut raw_alpha = vec![0.0f32; n_pix];
+    let mut opaque_lumas = Vec::with_capacity(n_pix);
+    let inv_scale = 1.0 / scale.max(1e-4);
+
+    for y in 0..size {
+        for x in 0..size {
+            let mut acc_r = 0.0f32;
+            let mut acc_g = 0.0f32;
+            let mut acc_b = 0.0f32;
+            let mut acc_a = 0.0f32;
+            for sy in 0..2 {
+                for sx in 0..2 {
+                    let u = x as f32 + (sx as f32 + 0.5) * 0.5;
+                    let v = y as f32 + (sy as f32 + 0.5) * 0.5;
+                    let fx = src_cx + (u - center_f) * inv_scale - 0.5;
+                    let fy = src_anchor_y + (v - dst_anchor_y) * inv_scale - 0.5;
+                    let s = sample_bilinear_premult(&cleaned, fx, fy, bust_bottom_flush);
+                    acc_r += s[0];
+                    acc_g += s[1];
+                    acc_b += s[2];
+                    acc_a += s[3];
+                }
+            }
+            let a = (acc_a * 0.25).clamp(0.0, 1.0);
+            let luma = if acc_a > 1e-4 {
+                let r = (acc_r / acc_a) / 255.0;
+                let g = (acc_g / acc_a) / 255.0;
+                let b = (acc_b / acc_a) / 255.0;
+                (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let idx = (y * size + x) as usize;
+            raw_luma[idx] = luma;
+            raw_alpha[idx] = a;
+
+            let dx = x as f32 + 0.5 - center_f;
+            let dy = y as f32 + 0.5 - center_f;
+            if a >= 0.5 && (dx * dx + dy * dy).sqrt() <= circle_r - 1.0 {
+                opaque_lumas.push(luma);
+            }
+        }
+    }
+
+    // Step 4: Smooth 5th..95th percentile luminance normalization + gentle S-curve (NO Sobel, NO banding).
+    let (p_lo, p_hi) = if opaque_lumas.len() >= 16 {
+        opaque_lumas.sort_by(|a, b| a.total_cmp(b));
+        let lo_idx = ((opaque_lumas.len() - 1) as f32 * 0.05).round() as usize;
+        let hi_idx = ((opaque_lumas.len() - 1) as f32 * 0.95).round() as usize;
+        let lo = opaque_lumas[lo_idx];
+        let hi = opaque_lumas[hi_idx].max(lo + 0.22);
+        (lo, hi)
+    } else {
+        (0.0, 1.0)
+    };
+
+    let smoothed_alpha = smooth_alpha_gentle(&raw_alpha, size_usize);
+
+    // Warm luminous ivory parchment disc (#F9F3E7) & Locked neutral warm parchment (#EFE8DB)
+    const PAPER_BG: [f32; 3] = rgb_f32(0xF9, 0xF3, 0xE7);
+    const LOCKED_BG: [f32; 3] = rgb_f32(0xEF, 0xE8, 0xDB);
+    const LOCKED_AURA: [f32; 3] = rgb_f32(0xF7, 0xF2, 0xE8);
+    const LOCKED_DARK: [f32; 3] = rgb_f32(0x8A, 0x80, 0x73);
+    const LOCKED_MID: [f32; 3] = rgb_f32(0xBE, 0xB5, 0xA7);
+    const LOCKED_HI: [f32; 3] = rgb_f32(0xEC, 0xE5, 0xD8);
+
+    let mut unlocked = RgbaCanvas::new(size, size);
+    let mut locked = RgbaCanvas::new(size, size);
+
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 + 0.5 - center_f;
+            let dy = y as f32 + 0.5 - center_f;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let circle_cov = (circle_r - dist + 0.5).clamp(0.0, 1.0);
+            if circle_cov <= 0.0 {
+                continue;
+            }
+
+            let idx = (y * size + x) as usize;
+            let mask = smoothstep(0.32, 0.65, smoothed_alpha[idx]);
+
+            // Subtle dreamy radial pastel aura behind the portrait.
+            let aura_d = (dx * dx + (dy - circle_r * 0.06).powi(2)).sqrt() / (circle_r * 0.92);
+            let aura_w = smoothstep(1.0, 0.0, aura_d).powf(1.25);
+
+            let bg_u = lerp_rgb(PAPER_BG, palette.aura, aura_w);
+            let bg_l = lerp_rgb(LOCKED_BG, LOCKED_AURA, aura_w * 0.55);
+
+            let (out_u, out_l) = if mask > 0.001 {
+                let lin = ((raw_luma[idx] - p_lo) / (p_hi - p_lo)).clamp(0.0, 1.0);
+                let v = 0.28 * lin + 0.72 * smoothstep(0.0, 1.0, lin);
+
+                let col_u = if v < 0.52 {
+                    lerp_rgb(palette.dark_ink, palette.mid_primary, v / 0.52)
+                } else {
+                    lerp_rgb(palette.mid_primary, palette.light_highlight, (v - 0.52) / 0.48)
+                };
+                let col_l = if v < 0.52 {
+                    lerp_rgb(LOCKED_DARK, LOCKED_MID, v / 0.52)
+                } else {
+                    lerp_rgb(LOCKED_MID, LOCKED_HI, (v - 0.52) / 0.48)
+                };
+                (lerp_rgb(bg_u, col_u, mask), lerp_rgb(bg_l, col_l, mask))
+            } else {
+                (bg_u, bg_l)
+            };
+
+            let out_a = (circle_cov * 255.0).round().clamp(0.0, 255.0) as u8;
+            unlocked.set_pixel(
+                x,
+                y,
+                [
+                    out_u[0].round().clamp(0.0, 255.0) as u8,
+                    out_u[1].round().clamp(0.0, 255.0) as u8,
+                    out_u[2].round().clamp(0.0, 255.0) as u8,
+                    out_a,
+                ],
+            );
+            locked.set_pixel(
+                x,
+                y,
+                [
+                    out_l[0].round().clamp(0.0, 255.0) as u8,
+                    out_l[1].round().clamp(0.0, 255.0) as u8,
+                    out_l[2].round().clamp(0.0, 255.0) as u8,
+                    out_a,
+                ],
+            );
+        }
+    }
+
+    (unlocked, locked)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1727,5 +2443,109 @@ mod tests {
             img.save(&out).expect("save composed icon");
             eprintln!("Wrote {out} ({w}x{h}) in {elapsed_ms:.1} ms");
         }
+    }
+
+    #[cfg(not(target_os = "horizon"))]
+    #[test]
+    fn pastel_duotone_badge_is_deterministic_128x128_circular_and_supports_flip_x() {
+        // Synthetic asymmetric gradient portrait (dark left half, bright right half) on black bg:
+        // tests determinism, smooth continuous duotone ramp, circular mask, and horizontal flip_x.
+        let mut src = RgbaCanvas::new(128, 128);
+        for y in 0..128u32 {
+            for x in 0..128u32 {
+                let dx = x as f32 - 64.0;
+                let dy = y as f32 - 66.0;
+                if dx * dx + dy * dy <= 42.0 * 42.0 {
+                    let v = if x < 64 { 40u8 } else { 230u8 };
+                    src.set_pixel(x, y, [v, v, v, 255]);
+                } else {
+                    src.set_pixel(x, y, [0, 0, 0, 255]);
+                }
+            }
+        }
+
+        let viridi_pal = portrait_duotone_palette(crate::achievements::PortraitBadge::Viridi);
+        let (u1, l1) = render_pastel_duotone_badge(&src, viridi_pal, false);
+        let (u2, l2) = render_pastel_duotone_badge(&src, viridi_pal, false);
+        let (u_flip, _) = render_pastel_duotone_badge(&src, viridi_pal, true);
+        assert_eq!((u1.width, u1.height), (128, 128));
+        assert_eq!((l1.width, l1.height), (128, 128));
+        assert_eq!(u1.pixels, u2.pixels, "unlocked badge must be deterministic");
+        assert_eq!(l1.pixels, l2.pixels, "locked badge must be deterministic");
+
+        // Corners outside the 128x128 circle MUST be transparent.
+        assert_eq!(u1.pixel(0, 0)[3], 0);
+        assert_eq!(u1.pixel(127, 0)[3], 0);
+        assert_eq!(u1.pixel(0, 127)[3], 0);
+        assert_eq!(u1.pixel(127, 127)[3], 0);
+        assert_eq!(u1.pixel(64, 64)[3], 255);
+
+        // Dark left half maps to deep crimson-red, bright right half maps to blush-ivory;
+        // flip_x swaps left and right cleanly!
+        let left_px = u1.pixel(44, 64);
+        let right_px = u1.pixel(84, 64);
+        assert!(
+            left_px[0] < right_px[0] && left_px[0] > left_px[1],
+            "expected Viridi dark crimson left < bright blush right: left={left_px:?}, right={right_px:?}"
+        );
+        let flip_left = u_flip.pixel(44, 64);
+        let flip_right = u_flip.pixel(84, 64);
+        assert!(
+            flip_left[0] > flip_right[0],
+            "flip_x must mirror dark/light halves: flip_left={flip_left:?}, flip_right={flip_right:?}"
+        );
+        assert_eq!(
+            crate::achievements::PortraitBadge::ALL.len(),
+            17,
+            "all 17 KIU characters (including split Fire Pandora & Amazon Pandora) must be present"
+        );
+    }
+
+    #[cfg(not(target_os = "horizon"))]
+    #[test]
+    fn ach_portrait_stamp_cache_short_circuits_when_populated() {
+        let dir = temp_dir("ach_portrait_fast_path");
+        assert!(!is_ach_portrait_cache_populated(&dir));
+        for badge in crate::achievements::PortraitBadge::ALL {
+            std::fs::write(dir.join(badge.filename(true)), b"stub").unwrap();
+            std::fs::write(dir.join(badge.filename(false)), b"stub").unwrap();
+        }
+        assert!(!is_ach_portrait_cache_populated(&dir), "missing stamp file must require extraction");
+        write_ach_portrait_stamp_atomic(&dir).unwrap();
+        assert!(is_ach_portrait_cache_populated(&dir));
+
+        let fake_rom = dir.join("missing.cci");
+        let count = ensure_achievement_portrait_stamps(&fake_rom, &dir).unwrap();
+        assert_eq!(count, crate::achievements::PortraitBadge::ALL.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "horizon"))]
+    #[test]
+    #[ignore = "requires local KIU ROM to extract & verify minimalist portrait stamps"]
+    fn extract_and_verify_real_rom_portrait_stamps() {
+        let rom_path = std::env::var("KIU_VERIFY_ROM").expect("set KIU_VERIFY_ROM");
+        let cache_dir = std::env::var("KIU_STAMP_CACHE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| temp_dir("real_rom_stamps"));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let started = std::time::Instant::now();
+        let count = ensure_achievement_portrait_stamps(Path::new(&rom_path), &cache_dir)
+            .expect("extract achievement portrait stamps");
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            count,
+            crate::achievements::PortraitBadge::ALL.len(),
+            "all {} character portrait stamps must extract cleanly",
+            crate::achievements::PortraitBadge::ALL.len()
+        );
+        assert!(is_ach_portrait_cache_populated(&cache_dir));
+
+        // Second call must short-circuit via stamp file in <5ms.
+        let t2 = std::time::Instant::now();
+        let count2 = ensure_achievement_portrait_stamps(Path::new(&rom_path), &cache_dir).unwrap();
+        let fast_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(count2, count);
+        eprintln!("Extracted {count} portrait stamps in {elapsed_ms:.0} ms (cached check: {fast_ms:.2} ms)");
     }
 }

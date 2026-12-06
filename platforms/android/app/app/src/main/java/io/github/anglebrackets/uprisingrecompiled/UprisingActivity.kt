@@ -90,6 +90,7 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
     private external fun nativeSetSecondaryDisplayInfo(connected: Boolean, width: Int, height: Int)
     private external fun nativeOnSecondaryTouch(down: Boolean, normX: Float, normY: Float)
     private external fun nativeSetLaunchRom(path: String)
+    private external fun nativeSetRlSession(session: String?)
     private external fun nativeOnTextInput(text: String)
     private external fun nativeOnSpecialKey(code: Int)
     private external fun nativeSetGamepadConnected(connected: Boolean, name: String?)
@@ -859,6 +860,9 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
 
     private fun handleLaunchIntent(intent: Intent?) {
         if (intent == null) return
+        intent.getStringExtra("RL_SESSION")?.trim()?.takeIf { it.isNotEmpty() }?.let { session ->
+            nativeSetRlSession(session)
+        }
         val dataUri = intent.data
         if (dataUri != null && dispatchLaunchUri(dataUri)) {
             return

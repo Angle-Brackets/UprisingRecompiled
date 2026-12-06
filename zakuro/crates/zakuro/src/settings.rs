@@ -19,6 +19,43 @@ pub enum Renderer {
     OpenGl,
 }
 
+/// Controls when the built-in top-right KIU parchment achievement toast appears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AchievementPopupMode {
+    /// Show in-app parchment popups standalone; suppress automatically when RecompLauncher (`RL_SESSION`) is connected.
+    #[default]
+    Auto,
+    /// Always show in-app parchment popups (even alongside RecompLauncher).
+    Always,
+    /// Never show in-app parchment popups (achievements still unlock and save silently).
+    Off,
+}
+
+impl AchievementPopupMode {
+    pub const ALL: [AchievementPopupMode; 3] = [
+        AchievementPopupMode::Auto,
+        AchievementPopupMode::Always,
+        AchievementPopupMode::Off,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AchievementPopupMode::Auto => "Auto",
+            AchievementPopupMode::Always => "Always",
+            AchievementPopupMode::Off => "Off",
+        }
+    }
+
+    pub fn should_show_toast(self, rl_connected: bool) -> bool {
+        match self {
+            AchievementPopupMode::Auto => !rl_connected,
+            AchievementPopupMode::Always => true,
+            AchievementPopupMode::Off => false,
+        }
+    }
+}
+
 /// Voice acting language used when a Japanese Voice Pack (Undub) has been imported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2575,6 +2612,9 @@ pub struct Settings {
     pub recapture_mouse: bool,
     /// show what the game is doing on the player's Discord profile.
     pub discord_presence: bool,
+    /// Controls when in-app top-right parchment achievement popups appear.
+    #[serde(default, deserialize_with = "or_default")]
+    pub achievement_popups: AchievementPopupMode,
     /// a picture behind the library.
     pub background: Option<PathBuf>,
     /// how much of it shows, 0 to 1.
@@ -2755,6 +2795,7 @@ impl Default for Settings {
             pause_unfocused: true,
             recapture_mouse: true,
             discord_presence: false,
+            achievement_popups: AchievementPopupMode::Auto,
             background: None,
             background_opacity: 0.35,
             keys: Keys::default(),
@@ -3789,5 +3830,25 @@ touch_fire_while_aiming = true
             ModifiersState::empty(),
             false,
         ));
+    }
+
+    #[test]
+    fn achievement_popups_setting_is_backward_compatible() {
+        // Legacy settings.toml without `achievement_popups` defaults cleanly to Auto.
+        let legacy: Settings = toml::from_str("discord_presence = true\n").unwrap();
+        assert_eq!(legacy.achievement_popups, AchievementPopupMode::Auto);
+
+        // Unknown value falls back cleanly to Auto via `or_default`.
+        let unknown: Settings = toml::from_str("achievement_popups = \"future_mode\"\n").unwrap();
+        assert_eq!(unknown.achievement_popups, AchievementPopupMode::Auto);
+
+        // Explicit modes round-trip.
+        for mode in AchievementPopupMode::ALL {
+            let mut s = Settings::default();
+            s.achievement_popups = mode;
+            let raw = toml::to_string(&s).unwrap();
+            let parsed: Settings = toml::from_str(&raw).unwrap();
+            assert_eq!(parsed.achievement_popups, mode);
+        }
     }
 }

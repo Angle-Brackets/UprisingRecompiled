@@ -143,6 +143,9 @@ pub enum Action {
     OpenExternalUrl(String),
     /// Jump straight to Settings -> Mods with the GameBanana catalog opened.
     OpenModsCatalog,
+    /// Preview the top-right parchment achievement unlock popup from Settings -> Achievements.
+    #[cfg(not(target_os = "horizon"))]
+    TestAchievementPopup,
 }
 
 /// Live UI state for Settings -> Mods (managed mod library, importer worker, and GameBanana browser).
@@ -307,6 +310,12 @@ pub struct Menus {
     pub mods: ModsUiState,
     /// live state and worker for the toggleable Japanese Voice Pack (Undub) extractor.
     pub voice_pack: crate::voice_pack::VoicePackUiState,
+    /// live state for the built-in Achievements modal, local store, and top-right toast queue.
+    #[cfg(not(target_os = "horizon"))]
+    pub achievements: crate::achievements::AchievementsUiState,
+    /// whether the dedicated KIU parchment Achievements modal is open.
+    #[cfg(not(target_os = "horizon"))]
+    pub achievements_open: bool,
     /// the menu over a running game.
     pub menu_open: bool,
     /// the cheats window, and the cheat being written in it.
@@ -1149,6 +1158,10 @@ impl Menus {
         }
 
         if self.kiu_mode {
+            #[cfg(not(target_os = "horizon"))]
+            if self.achievements_open {
+                return actions;
+            }
             let eased = self.step_settings_anim(&ctx);
             let pause_vis = (1.0 - eased * 2.0).clamp(0.0, 1.0);
             if pause_vis <= 0.01 {
@@ -1312,7 +1325,19 @@ impl Menus {
                             }
                             ui.add_space(6.0);
 
-                            let mut cam_clicked = false;
+                            #[cfg(not(target_os = "horizon"))]
+                            {
+                                let (ach_clicked, cam_clicked) = pair(ui, "Achievements", "Camera Image");
+                                if ach_clicked {
+                                    self.achievements_open = true;
+                                }
+                                if cam_clicked {
+                                    actions.push(Action::ChooseCameraPicture);
+                                }
+                                ui.add_space(6.0);
+                            }
+
+                            let mut rom_clicked = false;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
                                 ui.add_enabled_ui(false, |ui| {
@@ -1320,19 +1345,10 @@ impl Menus {
                                         .on_disabled_hover_text("Multiplayer is currently under development.");
                                 });
                                 ui.add_space(gap);
-                                cam_clicked = parchment_button(ui, "Camera Image", Vec2::new(half, 30.0), false).clicked();
+                                rom_clicked = parchment_button(ui, "Change ROM...", Vec2::new(half, 30.0), false).clicked();
                             });
-                            if cam_clicked {
-                                actions.push(Action::ChooseCameraPicture);
-                            }
-                            ui.add_space(6.0);
-
-                            let (rom_clicked, cache_clicked) = pair(ui, "Change ROM...", "Rebuild Cache");
                             if rom_clicked {
                                 actions.push(Action::ChangeRom);
-                            }
-                            if cache_clicked {
-                                actions.push(Action::RebuildAotCache);
                             }
 
                             ui.add_space(10.0);

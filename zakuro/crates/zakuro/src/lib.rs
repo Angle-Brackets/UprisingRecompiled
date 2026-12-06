@@ -2,6 +2,8 @@
 //! a menu over it, and the loop that drives the emulated console one frame
 //! at a time.
 
+#[cfg(not(target_os = "horizon"))]
+mod achievements;
 pub mod android_bridge;
 mod audio;
 mod camera;
@@ -20,6 +22,8 @@ mod menus;
 pub mod mod_manager;
 mod pad_nav;
 mod present;
+#[cfg(not(target_os = "horizon"))]
+mod recomp_ach;
 mod recompile;
 mod report;
 mod saves;
@@ -507,6 +511,10 @@ fn init_app(
         hud_preview: hud_preview::HudPreviewCache::load_from_data_dir(data_dir.as_deref()),
         hud_preview_extract_rx: None,
         hud_preview_extracted_rom: None,
+        #[cfg(not(target_os = "horizon"))]
+        ach_portrait_extract_rx: None,
+        #[cfg(not(target_os = "horizon"))]
+        ach_portrait_extracted_rom: None,
         data_dir,
         game: None,
         menus: {
@@ -595,6 +603,14 @@ fn init_app(
         zoom_save_deadline: None,
     };
     app.sync_hud_config();
+    #[cfg(not(target_os = "horizon"))]
+    if let Some(dir) = app.data_dir.as_deref() {
+        app.menus.achievements.store = achievements::AchievementStore::load(dir.join("achievements.json"));
+        app.menus
+            .achievements
+            .icons
+            .set_cache_dir(Some(hud_rom_assets::ach_icons_cache_dir(dir)));
+    }
     if app.storage.mode == storage::StorageMode::Portable {
         app.start_leftover_standard_scan();
     }
@@ -832,6 +848,12 @@ struct Running {
     toggle_bottom_pressed: bool,
     /// when the game started, in seconds since 1970, for Discord.
     started: u64,
+    /// RecompLauncher Achievements (`RL_SESSION`) IPC client (inert when unset).
+    #[cfg(not(target_os = "horizon"))]
+    recomp_ach: recomp_ach::Client,
+    /// KIU save-slot baseline tracker for live achievement/leaderboard events.
+    #[cfg(not(target_os = "horizon"))]
+    kiu_save_tracker: recomp_ach::KiuSaveTracker,
 }
 
 impl Running {
@@ -849,6 +871,12 @@ impl Running {
         } else {
             discord::RomChapterIndex::default()
         };
+        #[cfg(not(target_os = "horizon"))]
+        let mut recomp_ach = recomp_ach::Client::from_env();
+        #[cfg(not(target_os = "horizon"))]
+        if system.cheats.iter().any(|cheat| cheat.enabled && !cheat.builtin) {
+            recomp_ach.casual("cheats");
+        }
         Running {
             system,
             path,
@@ -869,6 +897,10 @@ impl Running {
             detected_stage: None,
             toggle_bottom_pressed: false,
             started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs()),
+            #[cfg(not(target_os = "horizon"))]
+            recomp_ach,
+            #[cfg(not(target_os = "horizon"))]
+            kiu_save_tracker: recomp_ach::KiuSaveTracker::new(),
         }
     }
 
@@ -1566,6 +1598,10 @@ struct App {
     hud_preview: hud_preview::HudPreviewCache,
     hud_preview_extract_rx: Option<std::sync::mpsc::Receiver<PathBuf>>,
     hud_preview_extracted_rom: Option<PathBuf>,
+    #[cfg(not(target_os = "horizon"))]
+    ach_portrait_extract_rx: Option<std::sync::mpsc::Receiver<PathBuf>>,
+    #[cfg(not(target_os = "horizon"))]
+    ach_portrait_extracted_rom: Option<PathBuf>,
     /// Debounce deadline for saving `land_camera_distance` after scroll-wheel zoom adjustments.
     zoom_save_deadline: Option<Instant>,
 }
@@ -3706,6 +3742,10 @@ impl App {
 
     fn stop_active_game(&mut self) {
         self.game = None;
+        #[cfg(not(target_os = "horizon"))]
+        {
+            self.menus.achievements.rl_connected = false;
+        }
         zakuro_gpu::set_dual_screen_active(false);
         if let Some(window) = &self.window {
             window.set_window_icon(None);
@@ -3718,6 +3758,10 @@ impl App {
         }
         self.menus.menu_open = false;
         self.menus.options_open = false;
+        #[cfg(not(target_os = "horizon"))]
+        {
+            self.menus.achievements_open = false;
+        }
         self.set_mouse_aim(None);
         self.keyboard.release();
     }
@@ -3888,6 +3932,8 @@ impl App {
         }
         if game.is_kiu {
             self.ensure_hud_preview_assets_for_rom(path);
+            #[cfg(not(target_os = "horizon"))]
+            self.ensure_achievement_portraits_for_rom(path);
         }
         if game.is_kiu && game.system.gpu.interpolates() {
             // Keep frame interpolation off in KIU menus; emulate() enables it automatically
@@ -3919,6 +3965,14 @@ impl App {
                 "{} was recompiled by an older version of Zakuro. Recompile it again from the library to get the newest improvements.",
                 game.name
             ));
+        }
+        #[cfg(not(target_os = "horizon"))]
+        {
+            self.menus.achievements.store.reset_session_casual();
+            if game.system.cheats.iter().any(|cheat| cheat.enabled && !cheat.builtin) {
+                self.menus.achievements.store.mark_session_casual("cheats");
+            }
+            self.menus.achievements.rl_connected = game.recomp_ach.is_active();
         }
         self.game = Some(game);
         self.menus.mods.worker.romfs_restart_needed = false;
@@ -4143,6 +4197,12 @@ impl App {
                     self.menus.changelog_open = false;
                     return;
                 }
+                // Escape inside the Achievements modal returns to the Escape pause menu.
+                #[cfg(not(target_os = "horizon"))]
+                KeyCode::Escape if self.menus.achievements_open => {
+                    self.menus.achievements_open = false;
+                    return;
+                }
                 // Escape inside the expanded interactive HUD editor returns to the HUD settings tab.
                 KeyCode::Escape if self.menus.hud_editor_open => {
                     self.menus.hud_editor_open = false;
@@ -4351,7 +4411,17 @@ impl App {
             subwindow_open: self.menus.changelog_open
                 || self.menus.hud_editor_open
                 || self.menus.cheats_open
-                || self.menus.multiplayer_open,
+                || self.menus.multiplayer_open
+                || {
+                    #[cfg(not(target_os = "horizon"))]
+                    {
+                        self.menus.achievements_open
+                    }
+                    #[cfg(target_os = "horizon")]
+                    {
+                        false
+                    }
+                },
             popup_open: self.gui.as_ref().is_some_and(Gui::any_popup_open),
             rebinding_pad: false,
             rebinding_key: self.menus.rebinding.is_some(),
@@ -4365,6 +4435,10 @@ impl App {
                     self.menus.menu_open = true;
                     self.menus.options_open = false;
                     self.menus.hud_editor_open = false;
+                    #[cfg(not(target_os = "horizon"))]
+                    {
+                        self.menus.achievements_open = false;
+                    }
                     if self.kiu_mode {
                         self.menus.settings_open = false;
                     }
@@ -4379,6 +4453,10 @@ impl App {
                     self.menus.changelog_open = false;
                     self.menus.cheats_open = false;
                     self.menus.multiplayer_open = false;
+                    #[cfg(not(target_os = "horizon"))]
+                    {
+                        self.menus.achievements_open = false;
+                    }
                     self.menus.rebinding = None;
                     self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
@@ -4402,8 +4480,18 @@ impl App {
                     } else if self.menus.hud_editor_open {
                         self.menus.hud_editor_open = false;
                     } else {
-                        self.menus.cheats_open = false;
-                        self.menus.multiplayer_open = false;
+                        #[cfg(not(target_os = "horizon"))]
+                        if self.menus.achievements_open {
+                            self.menus.achievements_open = false;
+                        } else {
+                            self.menus.cheats_open = false;
+                            self.menus.multiplayer_open = false;
+                        }
+                        #[cfg(target_os = "horizon")]
+                        {
+                            self.menus.cheats_open = false;
+                            self.menus.multiplayer_open = false;
+                        }
                     }
                 }
                 pad_nav::PadNavCommand::CancelKeyRebind => {
@@ -4461,6 +4549,16 @@ impl App {
             || self.menus.changelog_open
             || self.menus.cheats_open
             || self.menus.multiplayer_open
+            || {
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    self.menus.achievements_open
+                }
+                #[cfg(target_os = "horizon")]
+                {
+                    false
+                }
+            }
     }
 
     fn keyboard_open(&self) -> bool {
@@ -4474,6 +4572,16 @@ impl App {
             || self.menus.options_open
             || self.menus.hud_editor_open
             || self.menus.changelog_open
+            || {
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    self.menus.achievements_open
+                }
+                #[cfg(target_os = "horizon")]
+                {
+                    false
+                }
+            }
             || self.keyboard_open()
     }
 
@@ -4959,6 +5067,48 @@ impl App {
         }
     }
 
+    /// Ensures the deterministic Pastel Duotone Wash achievement badges are
+    /// extracted from the user's loaded ROM into `<data_dir>/cache/ach_icons/v3/`
+    /// on a lightweight background thread so startup never hitches.
+    #[cfg(not(target_os = "horizon"))]
+    fn ensure_achievement_portraits_for_rom(&mut self, rom_path: &Path) {
+        let Some(data_dir) = self.data_dir.as_deref() else {
+            return;
+        };
+        let cache_dir = hud_rom_assets::ach_icons_cache_dir(data_dir);
+        if hud_rom_assets::is_ach_portrait_cache_populated(&cache_dir) {
+            self.menus.achievements.icons.set_cache_dir(Some(cache_dir));
+            self.ach_portrait_extracted_rom = Some(rom_path.to_path_buf());
+            return;
+        }
+        if self.ach_portrait_extract_rx.is_some()
+            || self.ach_portrait_extracted_rom.as_deref() == Some(rom_path)
+        {
+            return;
+        }
+        self.ach_portrait_extracted_rom = Some(rom_path.to_path_buf());
+        let rom = rom_path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ach_portrait_extract_rx = Some(rx);
+        let spawn = std::thread::Builder::new()
+            .name("kiu-ach-stamps".into())
+            .spawn(move || {
+                match hud_rom_assets::ensure_achievement_portrait_stamps(&rom, &cache_dir) {
+                    Ok(count) if count > 0 => {
+                        let _ = tx.send(cache_dir);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        log::warn!("hud_rom_assets: achievement portrait extraction skipped ({err})");
+                    }
+                }
+            });
+        if let Err(err) = spawn {
+            log::warn!("hud_rom_assets: failed to spawn achievement stamp thread: {err}");
+            self.ach_portrait_extract_rx = None;
+        }
+    }
+
     /// saves the settings and puts to use what can change right away.
     fn ensure_data_dir_initialized(&mut self) {
         self.defer_first_run_writes = false;
@@ -4989,6 +5139,15 @@ impl App {
         self.library = Library::new(self.data_dir.clone());
         self.menus.storage.sync_from_paths(&self.storage);
         self.refresh_mods_ui();
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(new_dir) = self.data_dir.as_deref() {
+            self.menus.achievements.store.reload_from_data_dir(new_dir);
+            self.menus
+                .achievements
+                .icons
+                .set_cache_dir(Some(hud_rom_assets::ach_icons_cache_dir(new_dir)));
+            self.ach_portrait_extracted_rom = None;
+        }
 
         if let Some(new_dir) = &self.data_dir {
             if open_log {
@@ -5543,6 +5702,10 @@ impl App {
             }
             Action::Resume => {
                 self.menus.menu_open = false;
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    self.menus.achievements_open = false;
+                }
                 self.keyboard.release();
             }
             Action::Reset => {
@@ -5821,13 +5984,21 @@ impl App {
                     self.menus.mods.worker.start_catalog_fetch();
                 }
             }
+            #[cfg(not(target_os = "horizon"))]
+            Action::TestAchievementPopup => {
+                if let Some(def) = achievements::by_event("ch09_clear") {
+                    let ranked = self.menus.achievements.store.session_casual().is_none();
+                    self.menus.achievements.toasts.enqueue_preview(def, ranked);
+                }
+            }
             Action::Cheat(index, on) => {
                 let Some(game) = &mut self.game else { return };
                 let program_id = game.system.title.as_ref().map_or(0, |title| title.program_id());
                 let Some(cheat) = game.system.cheats.get_mut(index) else { return };
                 cheat.enabled = on;
-                log::info!("{} {} {}", if cheat.builtin { "enhancement" } else { "cheat" }, cheat.name, if on { "on" } else { "off" });
-                if cheat.builtin {
+                let is_builtin = cheat.builtin;
+                log::info!("{} {} {}", if is_builtin { "enhancement" } else { "cheat" }, cheat.name, if on { "on" } else { "off" });
+                if is_builtin {
                     // an enhancement stays on for the game in the settings
                     let names = self.settings.enhancements.entry(format!("{program_id:016X}")).or_default();
                     names.retain(|name| *name != cheat.name);
@@ -5836,6 +6007,11 @@ impl App {
                     }
                     self.settings.save();
                 } else {
+                    #[cfg(not(target_os = "horizon"))]
+                    if on {
+                        game.recomp_ach.casual("cheats");
+                        self.menus.achievements.store.mark_session_casual("cheats");
+                    }
                     self.save_cheats();
                 }
             }
@@ -5852,6 +6028,11 @@ impl App {
                     let mut cheat = zakuro_core::cheats::Cheat::new(&name, lines, Vec::new());
                     cheat.enabled = true;
                     game.system.cheats.push(cheat);
+                    #[cfg(not(target_os = "horizon"))]
+                    {
+                        game.recomp_ach.casual("cheats");
+                        self.menus.achievements.store.mark_session_casual("cheats");
+                    }
                 }
                 self.save_cheats();
             }
@@ -5860,6 +6041,11 @@ impl App {
                     let enhancements: Vec<_> = game.system.cheats.drain(..).filter(|cheat| cheat.builtin).collect();
                     game.system.cheats = zakuro_core::cheats::load(&path);
                     game.system.cheats.extend(enhancements);
+                    #[cfg(not(target_os = "horizon"))]
+                    if game.system.cheats.iter().any(|cheat| cheat.enabled && !cheat.builtin) {
+                        game.recomp_ach.casual("cheats");
+                        self.menus.achievements.store.mark_session_casual("cheats");
+                    }
                 }
             }
             Action::CheatsFolder => {
@@ -6295,6 +6481,20 @@ impl App {
                 self.menus.options_open = false;
             } else if self.menus.settings_open {
                 self.menus.settings_open = false;
+            } else if {
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    self.menus.achievements_open
+                }
+                #[cfg(target_os = "horizon")]
+                {
+                    false
+                }
+            } {
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    self.menus.achievements_open = false;
+                }
             } else if self.menus.cheats_open {
                 self.menus.cheats_open = false;
             } else if self.menus.multiplayer_open {
@@ -6339,6 +6539,23 @@ impl App {
                 }
             });
             self.presence.show(activity);
+        }
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(game) = &mut self.game {
+            if game.is_kiu && game.recomp_ach.is_active() {
+                let activity = discord::build_kiu_activity(
+                    game.kiu.on_title,
+                    game.kiu.layout,
+                    game.out_of_play <= IN_PLAY_QUIET,
+                    self.paused || self.menus.menu_open || self.menus.settings_open || self.menus.options_open,
+                    game.game_mode,
+                    game.detected_stage,
+                    self.room.is_some(),
+                    game.started,
+                );
+                let text = recomp_ach::format_kiu_presence(&activity);
+                game.recomp_ach.presence(&text);
+            }
         }
 
         // a game waiting on its keyboard waits for the user, not running
@@ -6696,6 +6913,35 @@ impl App {
                     )
                 {
                     game.detected_stage = None;
+                }
+            }
+            #[cfg(not(target_os = "horizon"))]
+            if game.is_kiu {
+                let save_events = game.system.services.fs.take_save_fs_events();
+                let rl_connected = game.recomp_ach.is_active();
+                self.menus.achievements.rl_connected = rl_connected;
+                for event in save_events {
+                    if let Some(update) =
+                        game.kiu_save_tracker
+                            .handle_event(event, game.frame, &game.recomp_ach)
+                    {
+                        self.menus
+                            .achievements
+                            .store
+                            .update_progress_from_snapshot(&update.snapshot);
+                        for ev in update.unlocked_events {
+                            if let Some((def, ranked)) =
+                                self.menus.achievements.store.record_live_event(&ev)
+                            {
+                                self.menus.achievements.toasts.enqueue(
+                                    def,
+                                    ranked,
+                                    self.settings.achievement_popups,
+                                    rl_connected,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             if kiu_pre.is_none() {
@@ -7225,6 +7471,11 @@ impl App {
         match loaded {
             Ok(()) => {
                 log::info!("loaded the state from {}", path.display());
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    game.recomp_ach.casual("save_state");
+                    self.menus.achievements.store.mark_session_casual("save_state");
+                }
                 game.kiu.on_state_loaded();
                 game.game_mode = 0;
                 self.keyboard.clear_game();
@@ -7336,6 +7587,16 @@ impl App {
             && !self.menus.changelog_open
             && !self.menus.cheats_open
             && !self.menus.multiplayer_open
+            && !{
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    self.menus.achievements_open
+                }
+                #[cfg(target_os = "horizon")]
+                {
+                    false
+                }
+            }
             && keyboard.is_none();
         let show_pause_hide_hint = self.game.as_ref().is_some_and(|g| {
             g.is_kiu
@@ -7372,6 +7633,20 @@ impl App {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.hud_preview_extract_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(rx) = &self.ach_portrait_extract_rx {
+            match rx.try_recv() {
+                Ok(dir) => {
+                    self.menus.achievements.icons.set_cache_dir(Some(dir));
+                    self.menus.achievements.icons.invalidate();
+                    self.ach_portrait_extract_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ach_portrait_extract_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -7581,6 +7856,8 @@ impl App {
             }
             actions.extend(menus.options(ui.ctx(), settings, Some(&pad_snapshot), hud_preview));
             actions.extend(menus.settings(ui.ctx(), settings));
+            #[cfg(not(target_os = "horizon"))]
+            actions.extend(menus.achievements_modal(ui.ctx(), settings));
             menus.changelog_modal(ui.ctx());
             if menus.multiplayer_open {
                 actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));
@@ -7593,6 +7870,8 @@ impl App {
             }
             actions.extend(menus.compiler_offer(ui.ctx()));
             menus.message(ui.ctx());
+            #[cfg(not(target_os = "horizon"))]
+            menus.achievement_toast(ui.ctx());
         });
         self.library.changed = false;
         if open_android_menu {
