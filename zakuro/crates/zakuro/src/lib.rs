@@ -318,6 +318,16 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
     let _macos_perf = MacOsPerfGuard::acquire();
     let mut app = init_app(linked, kiu_mode, window_icon, options);
 
+    if app.options.compile_only {
+        if app.kiu_mode {
+            app.compile_kiu_cli_only();
+        } else {
+            eprintln!("zakuro: --compile-only is only supported in Kid Icarus: Uprising Recompiled");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if let Some(frames) = app.options.headless {
         if app.kiu_mode && !app.options.test_pattern {
             app.start_kiu_headless();
@@ -3145,6 +3155,52 @@ impl App {
         }
     }
 
+    fn compile_kiu_cli_only(&mut self) {
+        self.ensure_data_dir_initialized();
+        let imported = self.data_dir.as_deref().and_then(find_imported_kiu_rom);
+        let Some(rom_path) = self
+            .options
+            .rom
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| self.settings.rom_path.as_ref().filter(|p| p.is_file()).cloned())
+            .or(imported)
+        else {
+            eprintln!("{KIU_WINDOW_TITLE}: --compile-only requires a ROM path (pass --rom <path>)");
+            std::process::exit(1);
+        };
+        let jp_voices = self.settings.voice_language == VoiceLanguage::Japanese;
+        let (title, code_bytes, _modded, text_hash) =
+            match prepare_kiu_rom(&rom_path, self.data_dir.as_deref(), jp_voices) {
+                Ok(prepared) => prepared,
+                Err(notice) => {
+                    eprintln!("{KIU_WINDOW_TITLE}: {}", notice.heading);
+                    for line in notice.paragraphs {
+                        if !line.is_empty() {
+                            eprintln!("  {line}");
+                        }
+                    }
+                    std::process::exit(1);
+                }
+            };
+        let program_id = title.program_id();
+        let cache_path = kiu_cache_path(self.data_dir.as_deref(), program_id, text_hash);
+        if load_kiu_aot_cache(&cache_path, program_id, text_hash).is_some() {
+            println!("{KIU_WINDOW_TITLE}: AOT cache already up to date ({})", cache_path.display());
+            return;
+        }
+        println!(
+            "{KIU_WINDOW_TITLE}: compiling AOT cache for {} -> {}",
+            rom_path.display(),
+            cache_path.display()
+        );
+        if let Err(err) = compile_and_cache_kiu_aot(&title, &code_bytes, text_hash, &cache_path, None) {
+            eprintln!("{KIU_WINDOW_TITLE}: AOT compilation failed: {err}");
+            std::process::exit(1);
+        }
+        println!("{KIU_WINDOW_TITLE}: AOT cache ready ({})", cache_path.display());
+    }
+
     fn start_kiu_headless(&mut self) {
         let Some(rom_path) = self
             .options
@@ -3241,10 +3297,10 @@ impl App {
         self.ensure_data_dir_initialized();
         let interpret = self.options.interpreter || !self.settings.recompiled;
         let use_aot = !interpret && self.options.recompiled.is_none();
-        let under_recomplauncher = updater::is_managed_by_recomplauncher();
-        let import_dir = if under_recomplauncher && self.options.rom.is_some() {
-            // RecompLauncher passes the player's ROM via `{input:game}` on every launch;
-            // read it in place instead of duplicating 1.6 GB into `{data}/game/`.
+        let import_dir = if self.options.rom.is_some() {
+            // CLI-provided ROMs (via `--rom <path>`, positional `<path>`, or RecompLauncher's
+            // `{input:game}`) load in place instead of duplicating 1.6 GB into `{data}/game/`,
+            // while still running the full AOT recompilation & caching pipeline.
             None
         } else {
             self.data_dir
