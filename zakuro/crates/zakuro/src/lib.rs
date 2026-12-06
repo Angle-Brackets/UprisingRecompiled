@@ -569,6 +569,7 @@ fn init_app(
         last_prompt_gamepad: false,
         last_applied_prompts: None,
         has_cursor: false,
+        menu_hover: input::MenuHoverTracker::default(),
         last_relative_motion: None,
         absolute_pointer_aim: false,
         manual_aim_off: false,
@@ -1636,6 +1637,8 @@ struct App {
     /// last dynamic prompt glyph set applied to the running game's `SharedFont`.
     last_applied_prompts: Option<zakuro_core::services::shared_font::PromptGlyphSet>,
     has_cursor: bool,
+    /// Mouse hover state tracker for KIU's native menus (Pause, Dialogs, Frontend).
+    menu_hover: input::MenuHoverTracker,
     /// Last timestamp a raw relative `DeviceEvent::MouseMotion` arrived; used to distinguish
     /// regular mice from absolute pointing devices (Wii Remote IR / DolphinBar, `xwiimote`,
     /// Steam Input Mouse Region, lightguns, tablets) that only emit `WindowEvent::CursorMoved`.
@@ -2884,9 +2887,12 @@ impl ApplicationHandler for App {
             // triggers explicit Keys / camera zoom bindings when matched, otherwise cycles powers
             // (D-Left / D-Right) while aiming or zooms when `scroll_wheel_zoom` is enabled on land.
             WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(position) => position.y as f32,
+                let (dy, line_delta) = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => (y, y),
+                    MouseScrollDelta::PixelDelta(position) => {
+                        let px = position.y as f32;
+                        (px, px / input::MENU_WHEEL_PIXELS_PER_STEP)
+                    }
                 };
                 if dy == 0.0 {
                     return;
@@ -2903,11 +2909,14 @@ impl ApplicationHandler for App {
                 }
                 let to_game = self.game.is_some()
                     && !self.menus_blocking_game()
+                    && !self.touch_overlay.is_visible()
                     && (self.keyboard.aiming() || !self.pointer_taken(consumed));
                 if !to_game {
                     return;
                 }
                 let in_kiu_land_battle = self.in_kiu_land_battle();
+                let in_kiu_battle = self.in_kiu_battle();
+                let is_kiu = self.game.as_ref().is_some_and(|g| g.is_kiu);
                 self.keyboard.set_zoom_context(in_kiu_land_battle);
                 let held_keys = self.keyboard.held_keys();
                 let held_mouse = self.keyboard.held_mouse();
@@ -2957,22 +2966,38 @@ impl ApplicationHandler for App {
                     self.keyboard.mouse_wheel_bind(mb);
                 } else if in_kiu_land_battle && self.settings.scroll_wheel_zoom {
                     self.apply_land_camera_zoom_step(dy);
-                } else if self.keyboard.aiming() || !self.game.as_ref().is_some_and(|g| g.is_kiu) {
+                } else if self.keyboard.aiming() || !is_kiu {
                     self.keyboard.wheel(if dy > 0.0 { PadState::LEFT } else { PadState::RIGHT });
-                } else {
-                    let dir = match self.game.as_ref().map(|g| g.kiu.layout) {
-                        Some(
-                            zakuro_gpu::ScreenLayout::ChapterSelect
-                            | zakuro_gpu::ScreenLayout::FiendsCauldron
-                            | zakuro_gpu::ScreenLayout::FileSelect,
-                        ) => {
-                            if dy > 0.0 { PadState::LEFT } else { PadState::RIGHT }
+                } else if input::can_menu_wheel_navigate(
+                    is_kiu,
+                    self.menus_blocking_game(),
+                    self.touch_overlay.is_visible(),
+                    self.keyboard.aiming(),
+                    in_kiu_battle,
+                ) {
+                    // Respect Stereo 3D SBS / Half-SBS pointer mapping so scrolling works
+                    // identically across 2D, SBS, and Half-SBS viewports.
+                    let in_viewport = self.window.as_ref().is_none_or(|w| {
+                        let size = w.inner_size();
+                        let (win_w, win_h, cx, cy) = zakuro_gpu::stereo_unmap_pointer(
+                            size.width,
+                            size.height,
+                            self.settings.stereo(),
+                            self.cursor.0,
+                            self.cursor.1,
+                        );
+                        cx >= 0.0 && cy >= 0.0 && cx <= win_w as f32 && cy <= win_h as f32
+                    });
+                    if in_viewport {
+                        let layout = self
+                            .game
+                            .as_ref()
+                            .map_or(zakuro_gpu::ScreenLayout::LargeTop, |g| g.kiu.layout);
+                        let (dir_up, dir_down) = input::menu_wheel_axes(layout);
+                        if self.keyboard.menu_wheel_delta(dir_up, dir_down, line_delta) {
+                            self.menu_hover.on_non_mouse_nav();
                         }
-                        _ => {
-                            if dy > 0.0 { PadState::UP } else { PadState::DOWN }
-                        }
-                    };
-                    self.keyboard.menu_wheel(dir);
+                    }
                 }
             }
             WindowEvent::CursorEntered { .. } => {
@@ -2980,6 +3005,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_inside = false;
+                self.menu_hover.clear();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let prev = self.cursor;
@@ -3018,6 +3044,16 @@ impl ApplicationHandler for App {
                             self.keyboard.aim_by(x, y);
                         }
                     }
+                }
+                if self.pointer_taken(consumed)
+                    || self.menus_blocking_game()
+                    || self.touch_overlay.is_visible()
+                    || self.keyboard.aiming()
+                {
+                    self.menu_hover.clear();
+                } else if moved && self.game.as_ref().is_some_and(|g| g.is_kiu) {
+                    let mapped = self.map_cursor_to_bottom_touch();
+                    self.menu_hover.on_pointer_move(mapped);
                 }
                 self.touch();
                 self.tilt();
@@ -3959,6 +3995,8 @@ impl App {
 
     fn stop_active_game(&mut self) {
         self.game = None;
+        self.menu_hover.clear();
+        kiu_common::aot_overrides::reset_menu_hover_override_state();
         #[cfg(not(target_os = "horizon"))]
         {
             self.menus.achievements.rl_connected = false;
@@ -4275,9 +4313,20 @@ impl App {
             g.is_kiu
                 && !g.kiu.on_title
                 && !self.paused
+                && g.kiu.layout != zakuro_gpu::ScreenLayout::Pause
                 && (g.game_mode == kiu_common::GAME_ON_FOOT
                     || g.game_mode == kiu_common::GAME_VEHICLE)
                 && g.out_of_play <= IN_PLAY_QUIET
+        })
+    }
+
+    fn in_kiu_battle(&self) -> bool {
+        self.game.as_ref().is_some_and(|g| {
+            g.is_kiu
+                && !g.kiu.on_title
+                && !self.paused
+                && g.kiu.layout != zakuro_gpu::ScreenLayout::Pause
+                && (g.game_mode != 0 || g.out_of_play <= IN_PLAY_QUIET)
         })
     }
 
@@ -4989,9 +5038,11 @@ impl App {
         }
     }
 
-    /// touches the bottom screen while the button is down over it.
-    fn touch(&mut self) {
-        let Some(window) = &self.window else { return };
+    /// Maps the current window cursor coordinate into 3DS bottom-screen touch pixels
+    /// (`0..=319`, `0..=239`), respecting Stereo 3D SBS / Half-SBS pointer unmapping,
+    /// merged 16:9 KIU layouts, aspect ratios, and integer scaling.
+    fn map_cursor_to_bottom_touch(&self) -> Option<(u16, u16)> {
+        let window = self.window.as_ref()?;
         let size = window.inner_size();
         let eff_w = self.effective_top_width();
         let (win_w, win_h, cursor_x, cursor_y) = zakuro_gpu::stereo_unmap_pointer(
@@ -5003,32 +5054,33 @@ impl App {
         );
         if let Some(game) = &self.game {
             if game.is_kiu && self.layout == Screens::Auto {
-                let hit = self.mouse_down.then(|| {
-                    game.kiu.touch(
-                        win_w,
-                        win_h,
-                        eff_w,
-                        self.settings.integer_scale,
-                        cursor_x,
-                        cursor_y,
-                    )
-                }).flatten();
-                self.keyboard.touch(hit);
-                return;
+                return game.kiu.touch(
+                    win_w,
+                    win_h,
+                    eff_w,
+                    self.settings.integer_scale,
+                    cursor_x,
+                    cursor_y,
+                );
             }
         }
         let (_, bottom) = layout(win_w, win_h, self.screens(), eff_w, self.settings.integer_scale);
-        // with the top screen alone there is nothing to touch
-        let Some(bottom) = bottom else {
-            self.keyboard.touch(None);
-            return;
-        };
+        let bottom = bottom?;
         let x = cursor_x - bottom.x;
         let y = cursor_y - bottom.y;
         let inside = x >= 0.0 && y >= 0.0 && x < bottom.width && y < bottom.height;
-        self.keyboard.touch((self.mouse_down && inside).then(|| {
-            ((x / bottom.width * 320.0) as u16, (y / bottom.height * 240.0) as u16)
-        }));
+        inside.then(|| {
+            (
+                ((x / bottom.width) * 320.0).clamp(0.0, 319.0) as u16,
+                ((y / bottom.height) * 240.0).clamp(0.0, 239.0) as u16,
+            )
+        })
+    }
+
+    /// touches the bottom screen while the button is down over it.
+    fn touch(&mut self) {
+        let hit = self.mouse_down.then(|| self.map_cursor_to_bottom_touch()).flatten();
+        self.keyboard.touch(hit);
     }
 
     /// tilts the console while the right button is held, toward where the
@@ -7485,6 +7537,37 @@ impl App {
                 }
                 if game.kiu.poll_how_to_play_skip_start() {
                     input.buttons.insert(PadState::START);
+                }
+            }
+            if is_kiu {
+                if in_kiu_battle
+                    || self.keyboard.aiming()
+                    || menu_blocks_pad
+                    || self.touch_overlay.is_visible()
+                {
+                    self.keyboard.clear_menu_wheel();
+                    self.menu_hover.clear();
+                    game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] = 0;
+                } else {
+                    // Keyboard / gamepad directional nav suppresses stationary mouse hover
+                    // until the user physically moves the pointer again.
+                    if input
+                        .buttons
+                        .intersects(PadState::UP | PadState::DOWN | PadState::LEFT | PadState::RIGHT)
+                        || input.circle_x.abs() > 0.35
+                        || input.circle_y.abs() > 0.35
+                    {
+                        self.menu_hover.on_non_mouse_nav();
+                    }
+                    let eligible = self.cursor_inside
+                        && self.focused
+                        && !self.paused
+                        && !game.kiu.pause_hidden;
+                    let frontend_safe =
+                        kiu_common::menu_hover_frontend_safe(game.kiu.layout, game.kiu.on_title);
+                    let clicking = self.mouse_down || input.touch.is_some();
+                    game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] =
+                        self.menu_hover.mailbox_word(eligible, clicking, frontend_safe);
                 }
             }
             self.keyboard.frame_done();

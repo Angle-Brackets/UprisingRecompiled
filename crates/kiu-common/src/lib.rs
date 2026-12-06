@@ -131,6 +131,100 @@ pub const SPRINT_FLAG_AIR_ROLL_CONSUMED: u32 = 1 << 6;
 pub const MAILBOX_FREE_CAM_DX_WORD: usize = 5;
 pub const MAILBOX_FREE_CAM_DY_WORD: usize = 6;
 
+/// Host mailbox eighth word (`HOST_MAILBOX_VADDR + 28`) carrying PC mouse hover
+/// state for KIU's native menus (in-battle Pause menu, confirmation dialogs, and
+/// frontend 3D touch menus).
+pub const MAILBOX_MENU_HOVER_WORD: usize = 7;
+/// Pointer is actively hovering over a valid 3DS bottom-screen coordinate in a menu.
+pub const MENU_HOVER_FLAG_ACTIVE: u32 = 1 << 17;
+/// Mouse button is currently held down (suppresses synthetic hover during clicks/drags).
+pub const MENU_HOVER_FLAG_CLICKING: u32 = 1 << 18;
+/// Frontend `MenuTouchController` hover dispatch is safe on the current screen
+/// (cleared on Title Screen, Fiend's Cauldron dial, and during active battle).
+pub const MENU_HOVER_FLAG_FRONTEND_SAFE: u32 = 1 << 19;
+
+/// Decoded PC mouse hover payload transferred via `host_mailbox[MAILBOX_MENU_HOVER_WORD]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MenuHoverMailbox {
+    /// Bottom-screen X coordinate (`0..=319`).
+    pub x: u16,
+    /// Bottom-screen Y coordinate (`0..=239`).
+    pub y: u16,
+    /// Pointer is actively hovering over a valid menu coordinate.
+    pub active: bool,
+    /// Mouse button is currently held down.
+    pub clicking: bool,
+    /// Frontend `MenuTouchController` hover is allowed on the current screen.
+    pub frontend_safe: bool,
+    /// Monotonic movement sequence (`1..=63`, `0` when inactive). Incremented
+    /// strictly on actual pointer motion so a stationary cursor never fights
+    /// keyboard or gamepad menu navigation.
+    pub seq: u8,
+}
+
+/// Packs a [`MenuHoverMailbox`] into the 32-bit `host_mailbox[7]` word.
+#[inline]
+pub const fn pack_menu_hover(hover: MenuHoverMailbox) -> u32 {
+    if !hover.active {
+        return 0;
+    }
+    let x = if hover.x > 319 { 319 } else { hover.x } as u32;
+    let y = if hover.y > 239 { 239 } else { hover.y } as u32;
+    let seq = (hover.seq as u32) & 0x3F;
+    let mut word = x | (y << 9) | MENU_HOVER_FLAG_ACTIVE | (seq << 24);
+    if hover.clicking {
+        word |= MENU_HOVER_FLAG_CLICKING;
+    }
+    if hover.frontend_safe {
+        word |= MENU_HOVER_FLAG_FRONTEND_SAFE;
+    }
+    word
+}
+
+/// Unpacks a 32-bit `host_mailbox[7]` word into a [`MenuHoverMailbox`].
+#[inline]
+pub const fn unpack_menu_hover(word: u32) -> MenuHoverMailbox {
+    let active = (word & MENU_HOVER_FLAG_ACTIVE) != 0;
+    if !active {
+        return MenuHoverMailbox {
+            x: 0,
+            y: 0,
+            active: false,
+            clicking: false,
+            frontend_safe: false,
+            seq: 0,
+        };
+    }
+    let raw_x = (word & 0x1FF) as u16;
+    let raw_y = ((word >> 9) & 0xFF) as u16;
+    MenuHoverMailbox {
+        x: if raw_x > 319 { 319 } else { raw_x },
+        y: if raw_y > 239 { 239 } else { raw_y },
+        active: true,
+        clicking: (word & MENU_HOVER_FLAG_CLICKING) != 0,
+        frontend_safe: (word & MENU_HOVER_FLAG_FRONTEND_SAFE) != 0,
+        seq: ((word >> 24) & 0x3F) as u8,
+    }
+}
+
+/// Returns `true` when KIU's frontend `MenuTouchController` hover highlighting
+/// is safe on the given screen layout.
+///
+/// Explicitly excludes the Title Screen, Fiend's Cauldron (where touching grabs
+/// the intensity dial), and active battle (`TopOnly`), while enabling hover on
+/// File Select, Mode Select, Solo Hub, Chapter Select, Weapon Select, Fusion,
+/// and standard menu screens (`LargeTop` — Options, Records, Offering, Vault, etc.).
+#[inline]
+pub const fn menu_hover_frontend_safe(layout: ScreenLayout, on_title: bool) -> bool {
+    if on_title {
+        return false;
+    }
+    !matches!(
+        layout,
+        ScreenLayout::TopOnly | ScreenLayout::FiendsCauldron | ScreenLayout::Pause
+    )
+}
+
 /// Reads KIU in-battle PauseMenu state from guest RAM.
 ///
 /// Addresses (`0x00D6_36C0`, `0x00EE_3158`, `0x00EE_31D8`) are identical across
@@ -1487,5 +1581,76 @@ mod tests {
         assert_eq!(ui.how_to_play_skip_frames, 0);
         assert!(!ui.poll_how_to_play_skip_start());
         assert!(!ui.request_how_to_play_skip());
+    }
+
+    #[test]
+    fn menu_hover_mailbox_packs_unpacks_and_clamps() {
+        // Inactive always packs to 0 regardless of coordinates or flags.
+        assert_eq!(
+            pack_menu_hover(MenuHoverMailbox {
+                x: 160,
+                y: 120,
+                active: false,
+                clicking: true,
+                frontend_safe: true,
+                seq: 17,
+            }),
+            0
+        );
+        assert_eq!(unpack_menu_hover(0), MenuHoverMailbox::default());
+
+        let h = MenuHoverMailbox {
+            x: 270,
+            y: 195,
+            active: true,
+            clicking: false,
+            frontend_safe: true,
+            seq: 42,
+        };
+        let packed = pack_menu_hover(h);
+        assert_ne!(packed & MENU_HOVER_FLAG_ACTIVE, 0);
+        assert_eq!(packed & MENU_HOVER_FLAG_CLICKING, 0);
+        assert_ne!(packed & MENU_HOVER_FLAG_FRONTEND_SAFE, 0);
+        assert_eq!(unpack_menu_hover(packed), h);
+
+        // Out-of-range coordinates clamp to bottom-screen bounds (319, 239).
+        let clamped = unpack_menu_hover(pack_menu_hover(MenuHoverMailbox {
+            x: 999,
+            y: 500,
+            active: true,
+            clicking: true,
+            frontend_safe: false,
+            seq: 63,
+        }));
+        assert_eq!(clamped.x, 319);
+        assert_eq!(clamped.y, 239);
+        assert!(clamped.active);
+        assert!(clamped.clicking);
+        assert!(!clamped.frontend_safe);
+        assert_eq!(clamped.seq, 63);
+    }
+
+    #[test]
+    fn menu_hover_frontend_safe_excludes_battle_title_cauldron_and_pause() {
+        assert!(!menu_hover_frontend_safe(ScreenLayout::TopOnly, false));
+        assert!(!menu_hover_frontend_safe(ScreenLayout::FiendsCauldron, false));
+        assert!(!menu_hover_frontend_safe(ScreenLayout::Pause, false));
+        assert!(!menu_hover_frontend_safe(ScreenLayout::LargeTop, true));
+        assert!(!menu_hover_frontend_safe(ScreenLayout::ModeSelect, true));
+
+        for layout in [
+            ScreenLayout::FileSelect,
+            ScreenLayout::ModeSelect,
+            ScreenLayout::SoloHub,
+            ScreenLayout::ChapterSelect,
+            ScreenLayout::WeaponSelect,
+            ScreenLayout::FuseSplitDeck,
+            ScreenLayout::LargeTop,
+        ] {
+            assert!(
+                menu_hover_frontend_safe(layout, false),
+                "{layout:?} should allow safe frontend hover"
+            );
+        }
     }
 }
