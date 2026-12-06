@@ -14,9 +14,9 @@
   <a href="https://discord.gg/tuH9AXZ5bU"><img alt="Discord — Updates & Releases" src="https://img.shields.io/badge/Discord-Updates%20%26%20Releases-5865F2?style=for-the-badge&logo=discord&logoColor=white" height="28"></a>
 </p>
 
-A native static recompilation of *Kid Icarus: Uprising* for **Windows**, **macOS (Apple Silicon)**, **Linux / Steam Deck / SteamOS**, **Nintendo Switch**, and **Android (Beta)** *(formerly **UprisingNX**)*.
+**Kid Icarus: Uprising Recompiled** (`Angle-Brackets/UprisingRecompiled`) is an open-source, native static recompilation PC, macOS, Linux / Steam Deck, Nintendo Switch, and Android port of *Kid Icarus: Uprising* (Nintendo 3DS).
 
-No emulator setup, no external C compiler, and no copyrighted game files shipped—just drop in your own decrypted USA or European ROM on first launch and it compiles to native machine code in seconds.
+No emulator setup, no external C compiler, and no copyrighted game files shipped—just drop in your own legally dumped, decrypted **USA** or **European** ROM on first launch and it compiles to native machine code in seconds.
 
 - **Widescreen & Ultra HD:** Native **16:9 Widescreen** & **21:9 Ultrawide**, **Land Battle FOV & camera zoom-out**, native **3D reticle scaling**, single-screen menus/HUD, **4× vector HD fonts**, and up to **16× resolution (6400×3840)** with **16× AF**
 - **High-FPS Playback:** Smooth GPU frame interpolation up to **240+ FPS / Uncapped** with authentic 1× game physics and audio
@@ -257,13 +257,22 @@ On Nintendo Switch, Handheld and Docked settings are stored separately and switc
 
 ---
 
-## Good to Know (v0.3 Limitations)
+## Frequently Asked Questions (FAQ)
 
-- **USA & European ROMs only:** Decrypted USA (`0004000000030100`) and European (`0004000000030200`, Multi-5) dumps are supported; Japanese ROMs are not supported yet.
-- **Vulkan 1.3 required on PC:** Windows and Linux need a Vulkan 1.3-capable GPU driver (macOS Apple Silicon bundles MoltenVK over Metal automatically).
-- **Switch requires Title Override:** Hold `R` while opening a game to enter Homebrew Menu; Album (Applet) mode doesn't have enough memory/JIT permissions.
-- **Single-player / offline only:** Online multiplayer and StreetPass aren't implemented.
-- **Brief first-time shader warmup:** A new visual effect seen for the first time may briefly hitch once while its shader compiles and caches to disk.
+- **What is Kid Icarus: Uprising Recompiled?**
+  **Kid Icarus: Uprising Recompiled** (developed at `Angle-Brackets/UprisingRecompiled`, originally launched on Switch as *UprisingNX*) is a standalone ahead-of-time (AOT) static recompilation and Vulkan port of the 2012 Nintendo 3DS game *Kid Icarus: Uprising*. Rather than running as a traditional 3DS emulator, it compiles your legally dumped copy into native x86-64 or ARM64 machine code on first launch and adapts the dual-screen UI into a unified 16:9 / 21:9 experience with native mouse, twin-stick, and gyro controls.
+- **What is the easiest way to install Kid Icarus: Uprising Recompiled?**
+  Install and auto-update with one click via **RecompLauncher** (Easy Setup) or **Quiver**, or download the standalone archive for Windows, macOS (Apple Silicon), Linux / Steam Deck, or Nintendo Switch directly from [GitHub Releases](https://github.com/Angle-Brackets/UprisingRecompiled/releases/latest). On Nintendo Switch, launch Homebrew Menu via **Title Override** (hold `R` while opening a game), as Album (Applet) mode lacks the required memory and JIT permissions.
+- **Which platforms and GPUs are supported?**
+  **Windows** (10/11 64-bit), **macOS** (Apple Silicon, macOS 13+), **Linux & Steam Deck / SteamOS** (x86-64), **Nintendo Switch** (homebrew `.nro`), and **Android** (Beta APK in [Discussion #37](https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37)). Windows and Linux require a **Vulkan 1.3**-capable GPU driver (with an OpenGL fallback); macOS Apple Silicon bundles MoltenVK over Metal 3 automatically.
+- **Which ROM regions and file formats work?**
+  Decrypted **USA** (`0004000000030100`) and **European** (`0004000000030200`, Multi-5) dumps in `.3ds`, `.cci`, `.zcci`, `.cia`, or `.cxi` format. Japanese ROMs are not supported as the base ROM yet, though you can import Japanese voices (from a decrypted Japanese ROM, Undub ROM, or LayerFS voice pack) in **Settings → Audio & Window** and switch between English and Japanese audio anytime.
+- **Does it support mouse & keyboard, controllers, gyro, and Steam Deck?**
+  Yes. It supports full mouse & keyboard aiming (with multi-key combo bindings), twin-stick gamepads, and native SDL3/HID/DSU gyro for **DualSense, DualShock 4, Switch Pro, Joy-Con (L+R), Nintendo Switch 2 USB controllers, Wii Remote + Nunchuk, and Steam Deck**.
+- **Can I import my 3DS / Citra / Azahar saves and install mods?**
+  Yes. Import or export decrypted `00.SAV` / `01.SAV` files directly in **Settings → System** (saves with custom 3DS control presets work automatically without breaking fire or power bindings), and install HD texture packs, RomFS mods, or voice packs via the built-in **GameBanana Mod Manager**.
+- **What are the current limitations?**
+  Online multiplayer and StreetPass are not implemented yet (single-player / offline only), and seeing a new visual effect for the very first time may briefly hitch once while its shader compiles and caches to disk.
 
 ---
 
