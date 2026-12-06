@@ -207,6 +207,7 @@ pub struct GlPresenter {
     chapter_palutena: bool,
     weapon_sub: u8,
     pause_sub: u8,
+    profile_sub: u8,
 }
 
 impl GlPresenter {
@@ -301,6 +302,7 @@ impl GlPresenter {
             chapter_palutena: false,
             weapon_sub: 1,
             pause_sub: 2,
+            profile_sub: 1,
         })
     }
 
@@ -559,6 +561,7 @@ impl Presenter for GlPresenter {
                 | ScreenLayout::FileSelect
                 | ScreenLayout::WeaponSelect
                 | ScreenLayout::Pause
+                | ScreenLayout::NewFileProfile
         ) {
             if both_ready {
                 let kind: i32 = match self.arrangement {
@@ -566,6 +569,7 @@ impl Presenter for GlPresenter {
                     ScreenLayout::FileSelect => 2,
                     ScreenLayout::WeaponSelect => 3,
                     ScreenLayout::Pause => 4,
+                    ScreenLayout::NewFileProfile => 5,
                     _ => 0,
                 };
                 let (pad0, pad1): (f32, f32) = if self.arrangement == ScreenLayout::WeaponSelect {
@@ -577,6 +581,8 @@ impl Presenter for GlPresenter {
                     }
                 } else if self.arrangement == ScreenLayout::Pause {
                     (self.pause_sub as f32, 0.0)
+                } else if self.arrangement == ScreenLayout::NewFileProfile {
+                    (self.profile_sub as f32, 0.0)
                 } else {
                     (0.0, 0.0)
                 };
@@ -668,6 +674,10 @@ impl Presenter for GlPresenter {
 
     fn set_pause_state(&mut self, sub: u8) {
         self.pause_sub = sub;
+    }
+
+    fn set_profile_state(&mut self, sub: u8) {
+        self.profile_sub = sub;
     }
 
     fn set_safe_area(&mut self, factor: f32) {
@@ -1204,12 +1214,14 @@ mod tests {
                 ScreenLayout::FileSelect,
                 ScreenLayout::WeaponSelect,
                 ScreenLayout::Pause,
+                ScreenLayout::NewFileProfile,
             ] {
                 presenter.set_layout(layout_mode);
                 presenter.set_cauldron_state(210.0, 0.85, 1 | (0x201010 << 8));
                 presenter.set_chapter_state(290.0);
                 presenter.set_weapon_state(3);
                 presenter.set_pause_state(3);
+                presenter.set_profile_state(2);
                 for filter in [ScreenFilter::Smooth, ScreenFilter::Pixels, ScreenFilter::Sharp] {
                     presenter.set_scaling(filter, false);
                     presenter.present(
@@ -1232,6 +1244,12 @@ mod tests {
             presenter.set_layout(ScreenLayout::Pause);
             for sub in [1, 3, 5, 9] {
                 presenter.set_pause_state(sub);
+                presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
+            presenter.set_layout(ScreenLayout::NewFileProfile);
+            for sub in [1, 2, 3] {
+                presenter.set_profile_state(sub);
                 presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
                 assert_eq!(gl.get_error(), glow::NO_ERROR);
             }

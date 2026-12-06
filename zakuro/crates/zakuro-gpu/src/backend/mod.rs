@@ -202,6 +202,12 @@ pub enum ScreenLayout {
     /// screen keeping `|| PAUSED` (upper-left) and Options help text (bottom strip) visible,
     /// with the interactive 320x240 bottom pause menu framed cleanly at 1:1 pixel aspect.
     Pause,
+    /// Kid Icarus: Uprising's New File onboarding screens (Profile Card + Yes/No
+    /// Confirmation, Notice dialogs, Name/Mii entry, and Birthday Entry picker)
+    /// merged onto a single 16:9 screen: full-bleed rainbow lined parchment with
+    /// the Profile Card on the left and interactive Yes/No pills or framed 4:3
+    /// Birthday Entry / Notice card on the right.
+    NewFileProfile,
 }
 
 /// how the screens' pixels are drawn when scaled to the window.
@@ -250,7 +256,8 @@ impl ScreenLayout {
             | ScreenLayout::SoloHub
             | ScreenLayout::FileSelect
             | ScreenLayout::WeaponSelect
-            | ScreenLayout::Pause => (FUSE_DECK_WIDTH, 240.0),
+            | ScreenLayout::Pause
+            | ScreenLayout::NewFileProfile => (FUSE_DECK_WIDTH, 240.0),
         }
     }
 }
@@ -336,6 +343,7 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
             | ScreenLayout::FileSelect
             | ScreenLayout::WeaponSelect
             | ScreenLayout::Pause
+            | ScreenLayout::NewFileProfile
     ) {
         let stage = Viewport {
             x: offset_x,
@@ -403,7 +411,8 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
         | ScreenLayout::SoloHub
         | ScreenLayout::FileSelect
         | ScreenLayout::WeaponSelect
-        | ScreenLayout::Pause => unreachable!(),
+        | ScreenLayout::Pause
+        | ScreenLayout::NewFileProfile => unreachable!(),
     };
     (top, bottom)
 }
@@ -842,6 +851,10 @@ pub trait Presenter {
     /// `3` Quit Confirmation modal, `5..=7` Options / Controls / Sound).
     fn set_pause_state(&mut self, _sub: u8) {}
 
+    /// live sub-state for `ScreenLayout::NewFileProfile` (`1` = Profile Yes/No / Name / Mii
+    /// chroma-keyed pills, `2` = Birthday Entry framed card, `3` = Notice dialog framed card).
+    fn set_profile_state(&mut self, _sub: u8) {}
+
     /// fraction (`0.80..=1.0`) of the window/swapchain used for the active
     /// display area, centering it inside black overscan borders on TVs.
     fn set_safe_area(&mut self, _factor: f32) {}
@@ -1045,6 +1058,7 @@ mod tests {
             ScreenLayout::FileSelect,
             ScreenLayout::WeaponSelect,
             ScreenLayout::Pause,
+            ScreenLayout::NewFileProfile,
         ];
         for arrangement in merged {
             // Off / Anaglyph / Interlaced: single centered viewport, left eye only

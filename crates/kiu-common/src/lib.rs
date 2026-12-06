@@ -70,6 +70,7 @@ pub fn effective_top_width(preferred_top_width: f32, layout: ScreenLayout, on_ti
                 | ScreenLayout::FileSelect
                 | ScreenLayout::WeaponSelect
                 | ScreenLayout::Pause
+                | ScreenLayout::NewFileProfile
         );
     if is_scripted_menu {
         if clamped < TOP_WIDTH - 1.0 && layout != ScreenLayout::TopOnly {
@@ -176,6 +177,88 @@ pub fn pause_sub_mode(sub: u8) -> u8 {
     }
 }
 
+/// Active KIU How-to-Play tutorial movie mode read directly from guest RAM (`GameInfo`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HowToPlayMode {
+    /// Standalone How to Play launched from File Select or Mode Select (`0x4000`).
+    Standalone,
+    /// Mandatory first-time How to Play before Chapter 1 (`0x14000`, `HowToPlayStageToStage`).
+    FirstTimeIntro,
+}
+
+/// Reads whether Kid Icarus: Uprising is currently running its How-to-Play tutorial
+/// stage (`HowToPlayStage` or `HowToPlayStageToStage`) from static `GameInfo` RAM.
+///
+/// Addresses (`0x00D6_36B8` init guard and `0x00EB_9770 = GameInfo + 0x1F18`) live
+/// in the shared static BSS table identical across USA & Europe releases:
+/// - bit 14 (`0x0000_4000`): How-to-Play stage active
+/// - bit 16 (`0x0001_0000`): transitions straight into Chapter 1 on completion/skip
+pub fn read_guest_how_to_play(memory: &mut Memory) -> Option<HowToPlayMode> {
+    if (memory.peek32(0x00D6_36B8) & 1) == 0 {
+        return None;
+    }
+    let flags = memory.peek32(0x00EB_9770);
+    if (flags & 0x0000_4000) == 0 {
+        return None;
+    }
+    if (flags & 0x0001_0000) != 0 {
+        Some(HowToPlayMode::FirstTimeIntro)
+    } else {
+        Some(HowToPlayMode::Standalone)
+    }
+}
+
+/// Maps a pointer/touch position `(x, y)` in host window pixels `(win_w x win_h)`
+/// onto the 3DS bottom screen (`320 x 240`) for `ScreenLayout::NewFileProfile`.
+///
+/// - `profile_sub <= 1`: Profile Yes/No Confirmation (`YES`/`NO` pills on the right +
+///   canonical bottom-left `Back` arrow).
+/// - `profile_sub >= 2`: Framed 4:3 Birthday Entry picker (`2`) or Notice dialog (`3`)
+///   positioned at `(PROFILE_CARD_X, PROFILE_CARD_Y, PROFILE_CARD_W, PROFILE_CARD_H)`.
+pub fn touch_on_profile(
+    win_w: u32,
+    win_h: u32,
+    top_width: f32,
+    integer: bool,
+    profile_sub: u8,
+    x: f32,
+    y: f32,
+) -> Option<(u16, u16)> {
+    let (_, bottom_vp) =
+        zakuro_gpu::layout(win_w, win_h, ScreenLayout::NewFileProfile, top_width, integer);
+    let bottom = bottom_vp?;
+    let u = (x - bottom.x) / bottom.width;
+    let v = (y - bottom.y) / bottom.height;
+    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+        return None;
+    }
+    let wx = u * 426.66666;
+    let wy = v * 240.0;
+    if profile_sub >= 2 {
+        let lx = (wx - zakuro_gpu::raster::PROFILE_CARD_X) / zakuro_gpu::raster::PROFILE_CARD_W;
+        let ly = (wy - zakuro_gpu::raster::PROFILE_CARD_Y) / zakuro_gpu::raster::PROFILE_CARD_H;
+        if (0.0..1.0).contains(&lx) && (0.0..1.0).contains(&ly) {
+            return Some((
+                (lx * 320.0).round().clamp(0.0, 319.0) as u16,
+                (ly * 240.0).round().clamp(0.0, 239.0) as u16,
+            ));
+        }
+        return None;
+    }
+    if wx <= 56.0 && wy >= 195.0 {
+        return Some((27, 219));
+    }
+    let bx = 160.0 + (wx - zakuro_gpu::raster::PROFILE_YN_CENTER_X) / zakuro_gpu::raster::PROFILE_YN_SCALE;
+    let by = 109.0 + (wy - zakuro_gpu::raster::PROFILE_YN_CENTER_Y) / zakuro_gpu::raster::PROFILE_YN_SCALE;
+    if (0.0..320.0).contains(&bx) && (0.0..240.0).contains(&by) {
+        return Some((
+            bx.round().clamp(0.0, 319.0) as u16,
+            by.round().clamp(0.0, 239.0) as u16,
+        ));
+    }
+    None
+}
+
 /// Maps a pointer/touch position `(x, y)` in host window pixels `(win_w x win_h)`
 /// onto the 3DS bottom screen (`320 x 240`), inverting each KIU 16:9 merged
 /// hub shader's exact layout transform.
@@ -195,6 +278,10 @@ pub fn touch_on_bottom(
     y: f32,
 ) -> Option<(u16, u16)> {
     let (top_vp, bottom_vp) = zakuro_gpu::layout(win_w, win_h, layout, top_width, integer);
+
+    if layout == ScreenLayout::NewFileProfile {
+        return touch_on_profile(win_w, win_h, top_width, integer, pause_sub.max(1), x, y);
+    }
 
     if layout == ScreenLayout::Pause {
         let bottom = bottom_vp?;
@@ -493,6 +580,7 @@ impl BottomToggle {
 pub struct PreFrame {
     pub on_title: bool,
     pub on_pause: bool,
+    pub how_to_play: Option<HowToPlayMode>,
     pub in_battle: bool,
     pub res_battle: bool,
     pub bottom_shown: bool,
@@ -508,6 +596,8 @@ pub struct PostFrame {
     pub reset_interpolation: bool,
     pub on_pause: bool,
     pub pause_state: Option<u8>,
+    pub profile_state: Option<u8>,
+    pub how_to_play: Option<HowToPlayMode>,
     pub chapter_title_right: Option<f32>,
     pub chapter_palutena: bool,
     pub weapon_state: Option<u8>,
@@ -523,6 +613,10 @@ pub struct KiuUiState {
     pub title_quiet: u32,
     pub on_title: bool,
     pub file_modal: bool,
+    pub profile_sub: u8,
+    pub how_to_play: Option<HowToPlayMode>,
+    /// Remaining frames of pulsed `START` injection requested to skip the How-to-Play video.
+    pub how_to_play_skip_frames: u16,
     pub weapon_sub: u8,
     pub pause_sub: u8,
     /// Whether the user hid the composited pause bottom screen (`H` key) during the current pause.
@@ -547,6 +641,9 @@ impl KiuUiState {
             title_quiet: u32::MAX,
             on_title: false,
             file_modal: false,
+            profile_sub: 1,
+            how_to_play: None,
+            how_to_play_skip_frames: 0,
             weapon_sub: 0,
             pause_sub: 0,
             pause_hidden: false,
@@ -554,6 +651,36 @@ impl KiuUiState {
             cauldron_opacity: 0.48,
             cauldron_hold: 0,
         }
+    }
+
+    /// Requests skipping the currently playing How-to-Play tutorial movie (including
+    /// the mandatory first-time intro before Chapter 1). Returns `true` if How-to-Play
+    /// is active and the skip request was armed.
+    pub fn request_how_to_play_skip(&mut self) -> bool {
+        if self.how_to_play.is_some() {
+            self.how_to_play_skip_frames = 240;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Advances the How-to-Play skip pulse generator by one frame and returns `true`
+    /// on frames where `PadState::START` should be injected into KIU so the tutorial
+    /// skips cleanly into Chapter 1 (or back to the menu) without softlocking.
+    pub fn poll_how_to_play_skip_start(&mut self) -> bool {
+        if self.how_to_play.is_none() {
+            self.how_to_play_skip_frames = 0;
+            return false;
+        }
+        if self.how_to_play_skip_frames == 0 {
+            return false;
+        }
+        let rem = self.how_to_play_skip_frames;
+        self.how_to_play_skip_frames = rem - 1;
+        // Hold START for 6 VBlanks out of every 12 (~200ms cadence) to guarantee clean
+        // rising-edge detection across KIU's 30 Hz input poll even if pressed during fade-in.
+        (rem % 12) >= 6
     }
 
     /// Toggles visibility of the composited pause bottom screen while paused.
@@ -591,6 +718,11 @@ impl KiuUiState {
         let on_title = gpu_flags.on_title.swap(false, Ordering::Relaxed);
         let guest_pause = read_guest_pause_state(memory);
         let on_pause = guest_pause.is_some();
+        let how_to_play = read_guest_how_to_play(memory);
+        self.how_to_play = how_to_play;
+        if how_to_play.is_none() {
+            self.how_to_play_skip_frames = 0;
+        }
         let mut reset_interpolation = false;
         if let Some(sub) = guest_pause {
             if pause_sub_mode(sub) != pause_sub_mode(self.pause_sub) {
@@ -608,14 +740,15 @@ impl KiuUiState {
         let in_battle = self.out_of_play <= 90;
         let in_frontend_menu = gpu_flags.on_frontend_menu.swap(false, Ordering::Relaxed) && !in_battle;
         let on_file_pre = gpu_flags.on_file_select.load(Ordering::Relaxed) && !in_battle;
-        self.title_quiet = if on_file_pre {
+        let on_profile_pre = gpu_flags.on_profile.load(Ordering::Acquire) && !in_battle;
+        self.title_quiet = if on_file_pre || on_profile_pre {
             u32::MAX
         } else if on_title && !in_battle {
             0
         } else {
             self.title_quiet.saturating_add(1)
         };
-        let on_title_pre = self.title_quiet <= 15 && !in_battle && !on_file_pre;
+        let on_title_pre = self.title_quiet <= 15 && !in_battle && !on_file_pre && !on_profile_pre;
         let on_special_pre = (on_title_pre
             || gpu_flags.on_fuse.load(Ordering::Relaxed)
             || gpu_flags.on_cauldron.load(Ordering::Relaxed)
@@ -623,11 +756,12 @@ impl KiuUiState {
             || gpu_flags.on_mode.load(Ordering::Relaxed)
             || gpu_flags.on_solo.load(Ordering::Relaxed)
             || gpu_flags.on_weapon.load(Ordering::Relaxed)
-            || on_file_pre)
+            || on_file_pre
+            || on_profile_pre)
             && !in_battle;
 
         let res_battle = said != 0 || (self.bottom.played && !in_frontend_menu && !on_special_pre);
-        let on_tutorial_movie = in_battle && !res_battle;
+        let on_tutorial_movie = how_to_play.is_some() || (in_battle && !res_battle);
         let bottom_shown = self.bottom.update(
             toggle_bottom_pressed,
             said,
@@ -646,6 +780,7 @@ impl KiuUiState {
         PreFrame {
             on_title,
             on_pause,
+            how_to_play,
             in_battle,
             res_battle,
             bottom_shown,
@@ -671,10 +806,11 @@ impl KiuUiState {
             self.title_quiet = 0;
         }
         let on_file_post = gpu_flags.on_file_select.load(Ordering::Relaxed) && !in_battle;
-        if on_file_post {
+        let on_profile_raw = gpu_flags.on_profile.load(Ordering::Acquire) && !in_battle;
+        if on_file_post || on_profile_raw {
             self.title_quiet = u32::MAX;
         }
-        let on_title_active = self.title_quiet <= 15 && !in_battle && !on_file_post;
+        let on_title_active = self.title_quiet <= 15 && !in_battle && !on_file_post && !on_profile_raw;
         self.on_title = on_title_active;
 
         let on_fuse_post = gpu_flags.on_fuse.load(Ordering::Relaxed) && !in_battle && !on_title_active;
@@ -708,16 +844,30 @@ impl KiuUiState {
             && !on_chapter_post
             && !on_solo_post
             && !on_mode_post;
-        let on_file_post = on_file_post
+        let on_profile_post = on_profile_raw
+            && !on_title_active
             && !on_fuse_post
             && !on_cauldron_post
             && !on_chapter_post
             && !on_solo_post
             && !on_mode_post
             && !on_weapon_post;
+        let on_file_post = on_file_post
+            && !on_fuse_post
+            && !on_cauldron_post
+            && !on_chapter_post
+            && !on_solo_post
+            && !on_mode_post
+            && !on_weapon_post
+            && !on_profile_post;
 
         let guest_pause_post = read_guest_pause_state(memory);
         let on_pause_post = pre.on_pause && guest_pause_post.is_some();
+        let how_to_play_post = read_guest_how_to_play(memory);
+        self.how_to_play = how_to_play_post;
+        if how_to_play_post.is_none() {
+            self.how_to_play_skip_frames = 0;
+        }
         let bottom_blank = gpu_flags.bottom_blank.load(Ordering::Relaxed);
 
         let merged = |layout: ScreenLayout| {
@@ -742,6 +892,8 @@ impl KiuUiState {
             merged(ScreenLayout::ModeSelect)
         } else if on_weapon_post {
             merged(ScreenLayout::WeaponSelect)
+        } else if on_profile_post {
+            merged(ScreenLayout::NewFileProfile)
         } else if on_file_post {
             merged(ScreenLayout::FileSelect)
         } else if on_title_active {
@@ -766,6 +918,16 @@ impl KiuUiState {
             pause_state = Some(self.effective_pause_sub());
         } else if !on_pause_post {
             self.pause_hidden = false;
+        }
+
+        let mut profile_state = None;
+        if on_profile_post {
+            let sub = gpu_flags.profile_sub.load(Ordering::Relaxed).max(1);
+            if sub != self.profile_sub {
+                self.profile_sub = sub;
+                reset_interpolation = true;
+            }
+            profile_state = Some(sub);
         }
 
         let chapter_palutena = on_chapter_post && gpu_flags.chapter_palutena.load(Ordering::Relaxed);
@@ -836,6 +998,8 @@ impl KiuUiState {
             reset_interpolation,
             on_pause: on_pause_post,
             pause_state,
+            profile_state,
+            how_to_play: how_to_play_post,
             chapter_title_right,
             chapter_palutena,
             weapon_state,
@@ -853,6 +1017,9 @@ impl KiuUiState {
         x: f32,
         y: f32,
     ) -> Option<(u16, u16)> {
+        if self.layout == ScreenLayout::NewFileProfile {
+            return touch_on_profile(win_w, win_h, top_width, integer, self.profile_sub, x, y);
+        }
         if self.layout == ScreenLayout::FileSelect && self.file_modal {
             let (_, bottom_vp) = zakuro_gpu::layout(win_w, win_h, self.layout, top_width, integer);
             if let Some(bottom) = bottom_vp {
@@ -921,6 +1088,8 @@ mod tests {
             (ScreenLayout::Pause, 0, 2, 0.50, 0.50),
             (ScreenLayout::Pause, 0, 3, 0.50, 0.50),
             (ScreenLayout::Pause, 0, 9, 0.92, 0.95),
+            (ScreenLayout::NewFileProfile, 0, 1, 0.78, 0.30),
+            (ScreenLayout::NewFileProfile, 0, 2, 0.78, 0.45),
             (ScreenLayout::FiendsCauldron, 0, 0, 0.05, 0.90),
             (ScreenLayout::TopOnly, 0, 0, 0.50, 0.50),
         ];
@@ -1015,6 +1184,7 @@ mod tests {
             ScreenLayout::FiendsCauldron,
             ScreenLayout::WeaponSelect,
             ScreenLayout::Pause,
+            ScreenLayout::NewFileProfile,
             ScreenLayout::FuseSplitDeck,
         ] {
             assert!((effective_top_width(w4x3, menu, false) - FUSE_DECK_WIDTH).abs() < 1e-4);
@@ -1108,6 +1278,8 @@ mod tests {
             (ScreenLayout::FileSelect, 0, 0, 0.50, 0.72),
             (ScreenLayout::WeaponSelect, 1, 0, 0.25, 0.65),
             (ScreenLayout::Pause, 0, 2, 0.50, 0.50),
+            (ScreenLayout::NewFileProfile, 0, 1, 0.78, 0.30),
+            (ScreenLayout::NewFileProfile, 0, 2, 0.78, 0.45),
             (ScreenLayout::FuseSplitDeck, 0, 0, 0.75, 0.70),
         ];
         let sbs = Stereo { mode: StereoMode::SideBySide, swap: false };
@@ -1138,5 +1310,182 @@ mod tests {
                 assert_eq!(hit, expected, "Half-SBS mismatch for {layout:?} offset {eye_offset}");
             }
         }
+    }
+
+    #[test]
+    fn new_file_profile_state_detection_and_no_false_positives() {
+        let mut ui = KiuUiState::new();
+        let flags = Flags::default();
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+
+        // Normal FileSelect never false-triggers NewFileProfile
+        flags.on_file_select.store(true, Ordering::Relaxed);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::FileSelect);
+        assert_eq!(post.profile_state, None);
+
+        // Normal ModeSelect and SoloHub never false-trigger NewFileProfile
+        flags.on_file_select.store(false, Ordering::Relaxed);
+        flags.on_mode.store(true, Ordering::Relaxed);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::ModeSelect);
+        assert_eq!(post.profile_state, None);
+
+        flags.on_mode.store(false, Ordering::Relaxed);
+        flags.on_solo.store(true, Ordering::Relaxed);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::SoloHub);
+        assert_eq!(post.profile_state, None);
+
+        // Transition into NewFileProfile (sub 1 = Yes/No Confirmation)
+        flags.on_solo.store(false, Ordering::Relaxed);
+        flags.on_profile.store(true, Ordering::Release);
+        flags.profile_sub.store(1, Ordering::Relaxed);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(!pre.in_play);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::NewFileProfile);
+        assert!(post.layout_changed);
+        assert_eq!(post.profile_state, Some(1));
+
+        // Transition sub 1 -> sub 2 (Birthday Entry) updates profile_sub & resets interpolation
+        flags.profile_sub.store(2, Ordering::Relaxed);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::NewFileProfile);
+        assert_eq!(post.profile_state, Some(2));
+        assert!(post.reset_interpolation);
+        assert_eq!(ui.profile_sub, 2);
+
+        // Fallback when supports_merged_hubs is false -> LargeTop
+        let pre_fb = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post_fb = ui.post_frame(&flags, &mut mem, pre_fb, false, false);
+        assert_eq!(post_fb.layout, ScreenLayout::LargeTop);
+
+        // Battle overrides NewFileProfile cleanly (never leaks into gameplay)
+        let pre_b = ui.pre_frame(&flags, &mut mem, GAME_FLYING, false);
+        let post_b = ui.post_frame(&flags, &mut mem, pre_b, false, true);
+        assert_eq!(post_b.layout, ScreenLayout::TopOnly);
+        assert_eq!(post_b.profile_state, None);
+    }
+
+    #[test]
+    fn new_file_profile_yes_no_and_birthday_touch_maps_exact_1to1_2d_and_stereo() {
+        use zakuro_gpu::{stereo_unmap_pointer, Stereo, StereoMode};
+        let mut ui = KiuUiState::new();
+        ui.layout = ScreenLayout::NewFileProfile;
+
+        // 1. Sub 1 (Profile Yes/No): YES pill center (187, 55), NO pill center (134, 163), Back (27, 219)
+        ui.profile_sub = 1;
+        let to_720 = |wx: f32, wy: f32| (wx * 3.0, wy * 3.0);
+        let yes_wx = zakuro_gpu::raster::PROFILE_YN_CENTER_X + (187.0 - 160.0) * zakuro_gpu::raster::PROFILE_YN_SCALE;
+        let yes_wy = zakuro_gpu::raster::PROFILE_YN_CENTER_Y + (55.0 - 109.0) * zakuro_gpu::raster::PROFILE_YN_SCALE;
+        let (yx, yy) = to_720(yes_wx, yes_wy);
+        let yes_hit = ui.touch(1280, 720, FUSE_DECK_WIDTH, false, yx, yy).expect("YES hit");
+        assert!((yes_hit.0 as i32 - 187).abs() <= 1 && (yes_hit.1 as i32 - 55).abs() <= 1, "YES hit={yes_hit:?}");
+
+        let no_wx = zakuro_gpu::raster::PROFILE_YN_CENTER_X + (134.0 - 160.0) * zakuro_gpu::raster::PROFILE_YN_SCALE;
+        let no_wy = zakuro_gpu::raster::PROFILE_YN_CENTER_Y + (163.0 - 109.0) * zakuro_gpu::raster::PROFILE_YN_SCALE;
+        let (nx, ny) = to_720(no_wx, no_wy);
+        let no_hit = ui.touch(1280, 720, FUSE_DECK_WIDTH, false, nx, ny).expect("NO hit");
+        assert!((no_hit.0 as i32 - 134).abs() <= 1 && (no_hit.1 as i32 - 163).abs() <= 1, "NO hit={no_hit:?}");
+
+        // Bottom-left Back arrow maps to native (27, 219)
+        assert_eq!(ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 26.0 * 3.0, 219.0 * 3.0), Some((27, 219)));
+        // Clicking the left Profile Card produces no accidental touch
+        assert_eq!(ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 110.0 * 3.0, 100.0 * 3.0), None);
+
+        // 2. Sub 2 (Birthday Entry): Month Up (112, 65), Day Up (208, 65), Cancel (50, 224), Confirm (270, 224)
+        ui.profile_sub = 2;
+        let sbs = Stereo { mode: StereoMode::SideBySide, swap: false };
+        let hsbs = Stereo { mode: StereoMode::HalfSideBySide, swap: false };
+        for (target_x, target_y) in [(112u16, 65u16), (112, 175), (208, 65), (208, 175), (50, 224), (270, 224)] {
+            let wx = zakuro_gpu::raster::PROFILE_CARD_X
+                + (target_x as f32 / 320.0) * zakuro_gpu::raster::PROFILE_CARD_W;
+            let wy = zakuro_gpu::raster::PROFILE_CARD_Y
+                + (target_y as f32 / 240.0) * zakuro_gpu::raster::PROFILE_CARD_H;
+            let u = wx / FUSE_DECK_WIDTH;
+            let v = wy / 240.0;
+
+            let hit_720 = ui.touch(1280, 720, FUSE_DECK_WIDTH, false, u * 1280.0, v * 720.0)
+                .expect("Birthday 720p hit");
+            assert!(
+                (hit_720.0 as i32 - target_x as i32).abs() <= 1 && (hit_720.1 as i32 - target_y as i32).abs() <= 1,
+                "Birthday 720p target ({target_x},{target_y}) got {hit_720:?}"
+            );
+
+            // Full SBS 3840x1200 (both eyes)
+            for eye_offset in [0.0_f32, 1920.0] {
+                let (ew, eh, ex, ey) = stereo_unmap_pointer(3840, 1200, sbs, eye_offset + u * 1920.0, 60.0 + v * 1080.0);
+                let hit_sbs = ui.touch(ew, eh, FUSE_DECK_WIDTH, false, ex, ey).expect("Birthday SBS hit");
+                assert_eq!(hit_sbs, hit_720);
+            }
+            // Half-SBS 1920x1080 (both eyes)
+            for eye_offset in [0.0_f32, 960.0] {
+                let (ew, eh, ex, ey) = stereo_unmap_pointer(1920, 1080, hsbs, eye_offset + u * 960.0, v * 1080.0);
+                let hit_hsbs = ui.touch(ew, eh, FUSE_DECK_WIDTH, false, ex, ey).expect("Birthday Half-SBS hit");
+                assert_eq!(hit_hsbs, hit_720);
+            }
+        }
+        // Left Profile Card remains non-touchable during Birthday Entry
+        assert_eq!(ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 117.0 * 3.0, 102.0 * 3.0), None);
+    }
+
+    #[test]
+    fn how_to_play_guest_detection_and_skip_pulse_state_machine() {
+        use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
+
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        // Unmapped / uninitialized GameInfo guard -> None
+        assert_eq!(read_guest_how_to_play(&mut mem), None);
+
+        let b_guard = mem.phys.allocate(MemoryRegion::Application, 0x1000).unwrap();
+        mem.map(0x00D6_3000, b_guard.addr, 0x1000, Permission::RW, MemoryState::Private);
+        let b_stage = mem.phys.allocate(MemoryRegion::Application, 0x1000).unwrap();
+        mem.map(0x00EB_9000, b_stage.addr, 0x1000, Permission::RW, MemoryState::Private);
+
+        // Zeroed GameInfo guard -> None even if stage word is set
+        mem.write_bytes(0x00EB_9770, &0x0001_4000u32.to_le_bytes());
+        assert_eq!(read_guest_how_to_play(&mut mem), None);
+
+        // Set GameInfo init guard (0x00D6_36B8) but no HowToPlay flag -> None
+        mem.write_bytes(0x00D6_36B8, &1u32.to_le_bytes());
+        mem.write_bytes(0x00EB_9770, &0x0000_0200u32.to_le_bytes());
+        assert_eq!(read_guest_how_to_play(&mut mem), None);
+
+        // Standalone How-to-Play (0x4000)
+        mem.write_bytes(0x00EB_9770, &0x0000_4000u32.to_le_bytes());
+        assert_eq!(read_guest_how_to_play(&mut mem), Some(HowToPlayMode::Standalone));
+
+        // Mandatory first-time How-to-Play before Chapter 1 (0x14000)
+        mem.write_bytes(0x00EB_9770, &0x0001_4000u32.to_le_bytes());
+        assert_eq!(read_guest_how_to_play(&mut mem), Some(HowToPlayMode::FirstTimeIntro));
+
+        let mut ui = KiuUiState::new();
+        let flags = Flags::default();
+        // Even before big_portrait fires, FirstTimeIntro stays cleanly in TopOnly (no LargeTop flash!)
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert_eq!(pre.how_to_play, Some(HowToPlayMode::FirstTimeIntro));
+        assert!(!pre.bottom_shown);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::TopOnly);
+        assert_eq!(post.how_to_play, Some(HowToPlayMode::FirstTimeIntro));
+
+        // Requesting skip arms pulsed START injection (6 frames ON, 6 frames OFF)
+        assert!(ui.request_how_to_play_skip());
+        let pulses: Vec<bool> = (0..18).map(|_| ui.poll_how_to_play_skip_start()).collect();
+        assert!(pulses.iter().any(|&p| p), "must emit START high frames");
+        assert!(pulses.iter().any(|&p| !p), "must emit START low frames for rising-edge re-triggers");
+
+        // Exiting How-to-Play into Chapter 1 clears how_to_play and stops skip pulses immediately
+        mem.write_bytes(0x00EB_9770, &0u32.to_le_bytes());
+        let pre_ch1 = ui.pre_frame(&flags, &mut mem, GAME_FLYING, false);
+        assert_eq!(pre_ch1.how_to_play, None);
+        assert_eq!(ui.how_to_play_skip_frames, 0);
+        assert!(!ui.poll_how_to_play_skip_start());
+        assert!(!ui.request_how_to_play_skip());
     }
 }

@@ -128,6 +128,7 @@ pub struct VulkanPresenter {
     chapter_palutena: bool,
     weapon_sub: u8,
     pause_sub: u8,
+    profile_sub: u8,
     hub_pipeline_layout: vk::PipelineLayout,
     hub_pipeline: vk::Pipeline,
     sampler: vk::Sampler,
@@ -521,6 +522,7 @@ impl VulkanPresenter {
             chapter_palutena: false,
             weapon_sub: 1,
             pause_sub: 2,
+            profile_sub: 1,
             hub_pipeline_layout,
             hub_pipeline,
             sampler,
@@ -1316,6 +1318,7 @@ impl VulkanPresenter {
                     | ScreenLayout::FileSelect
                     | ScreenLayout::WeaponSelect
                     | ScreenLayout::Pause
+                    | ScreenLayout::NewFileProfile
             ) {
                 if let (Some((_, left_top_area)), Some((_, bot_area))) = (
                     crop(0, [0.0, 0.0, 1.0, 1.0]),
@@ -1327,6 +1330,7 @@ impl VulkanPresenter {
                         ScreenLayout::FileSelect => 2,
                         ScreenLayout::WeaponSelect => 3,
                         ScreenLayout::Pause => 4,
+                        ScreenLayout::NewFileProfile => 5,
                         _ => 0,
                     };
                     let (pad0, pad1): (f32, f32) = if self.arrangement == ScreenLayout::WeaponSelect {
@@ -1338,6 +1342,8 @@ impl VulkanPresenter {
                         }
                     } else if self.arrangement == ScreenLayout::Pause {
                         (self.pause_sub as f32, 0.0)
+                    } else if self.arrangement == ScreenLayout::NewFileProfile {
+                        (self.profile_sub as f32, 0.0)
                     } else {
                         (0.0, 0.0)
                     };
@@ -1568,6 +1574,7 @@ impl Presenter for VulkanPresenter {
                 | ScreenLayout::FileSelect
                 | ScreenLayout::WeaponSelect
                 | ScreenLayout::Pause
+                | ScreenLayout::NewFileProfile
         ) {
             self.write_cauldron_set(&sources);
         }
@@ -1697,6 +1704,10 @@ impl Presenter for VulkanPresenter {
 
     fn set_pause_state(&mut self, sub: u8) {
         self.pause_sub = sub;
+    }
+
+    fn set_profile_state(&mut self, sub: u8) {
+        self.profile_sub = sub;
     }
 
     fn set_safe_area(&mut self, factor: f32) {
