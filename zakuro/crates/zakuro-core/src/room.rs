@@ -4,9 +4,9 @@
 //! and passes what one sends on to the member it is for, or to all the others.
 //! what goes through is the members' own, the room never looks inside.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -193,6 +193,8 @@ pub struct Server {
     port: u16,
     stop: Arc<AtomicBool>,
     seats: Arc<Mutex<HubCore>>,
+    peer_ips: Arc<Mutex<HashMap<Mac, IpAddr>>>,
+    banned_ips: Arc<Mutex<HashSet<IpAddr>>>,
     handshaking: Arc<Mutex<Vec<(u64, TcpStream)>>>,
     #[cfg_attr(not(test), allow(dead_code))]
     active_writers: Arc<AtomicUsize>,
@@ -369,6 +371,21 @@ impl HubCore {
         self.announce(None)
     }
 
+    /// Removes `mac` from the room, sends them `FromRoom::Refused(reason)` if possible,
+    /// and announces the updated member list to everyone else. Returns `(found, failed_sinks)`.
+    pub fn kick(&mut self, mac: Mac, reason: &str) -> (bool, Vec<Arc<dyn HubSink>>) {
+        let Some(pos) = self.taken.iter().position(|(member, _)| member.mac == mac) else {
+            return (false, Vec::new());
+        };
+        let (_, sink) = self.taken.remove(pos);
+        let mut failed = Vec::new();
+        if !sink.try_send(FromRoom::Refused(reason.to_owned())) {
+            failed.push(sink);
+        }
+        failed.extend(self.announce(None));
+        (true, failed)
+    }
+
     pub fn all_sinks(&self) -> Vec<Arc<dyn HubSink>> {
         self.taken.iter().map(|(_, sink)| sink.clone()).collect()
     }
@@ -408,13 +425,17 @@ impl Server {
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let seats = Arc::new(Mutex::new(HubCore::new(name, password, most)));
+        let peer_ips: Arc<Mutex<HashMap<Mac, IpAddr>>> = Arc::new(Mutex::new(HashMap::new()));
+        let banned_ips: Arc<Mutex<HashSet<IpAddr>>> = Arc::new(Mutex::new(HashSet::new()));
         let handshakes = Arc::new(AtomicUsize::new(0));
         let handshaking: Arc<Mutex<Vec<(u64, TcpStream)>>> = Arc::new(Mutex::new(Vec::new()));
         let active_writers = Arc::new(AtomicUsize::new(0));
         let next_handshake_id = AtomicU64::new(1);
-        let (stopping, room, hs_list, writers) = (
+        let (stopping, room, ips, banned, hs_list, writers) = (
             stop.clone(),
             seats.clone(),
+            peer_ips.clone(),
+            banned_ips.clone(),
             handshaking.clone(),
             active_writers.clone(),
         );
@@ -446,10 +467,28 @@ impl Server {
                             count: handshakes.clone(),
                             handshaking: hs_list.clone(),
                         };
-                        let (stopping, room, writers) = (stopping.clone(), room.clone(), writers.clone());
+                        let (stopping, room, ips, banned, writers) = (
+                            stopping.clone(),
+                            room.clone(),
+                            ips.clone(),
+                            banned.clone(),
+                            writers.clone(),
+                        );
                         if std::thread::Builder::new()
                             .name("room member".into())
-                            .spawn(move || seat(stream, address.to_string(), &room, &stopping, guard, writers))
+                            .spawn(move || {
+                                seat(
+                                    stream,
+                                    address.ip(),
+                                    address.to_string(),
+                                    &room,
+                                    &ips,
+                                    &banned,
+                                    &stopping,
+                                    guard,
+                                    writers,
+                                )
+                            })
                             .is_err()
                         {
                             let _ = ();
@@ -468,6 +507,8 @@ impl Server {
             port,
             stop,
             seats,
+            peer_ips,
+            banned_ips,
             handshaking,
             active_writers,
             accept_thread: Some(accept_thread),
@@ -480,6 +521,38 @@ impl Server {
 
     pub fn members(&self) -> Vec<Member> {
         self.seats.lock().map(|seats| seats.members()).unwrap_or_default()
+    }
+
+    /// Kicks a member from the room, optionally banning their IP address for the
+    /// lifetime of this room (ignoring loopback so local hosts cannot self-ban).
+    pub fn kick_member(&self, mac: Mac, ban: bool) -> bool {
+        if ban {
+            if let Some(ip) = self.peer_ips.lock().ok().and_then(|ips| ips.get(&mac).copied()) {
+                if !ip.is_loopback() {
+                    if let Ok(mut banned) = self.banned_ips.lock() {
+                        banned.insert(ip);
+                    }
+                }
+            }
+        }
+        let reason = if ban {
+            "You were banned from this room."
+        } else {
+            "You were kicked from this room."
+        };
+        let (kicked, failed) = self
+            .seats
+            .lock()
+            .ok()
+            .map(|mut seats| seats.kick(mac, reason))
+            .unwrap_or((false, Vec::new()));
+        shutdown_all(failed);
+        if kicked {
+            if let Ok(mut ips) = self.peer_ips.lock() {
+                ips.remove(&mac);
+            }
+        }
+        kicked
     }
 
     #[cfg(test)]
@@ -509,10 +582,14 @@ impl Drop for Server {
 }
 
 /// a member's time in the room, from its hello to its leaving.
+#[allow(clippy::too_many_arguments)]
 fn seat(
     mut stream: TcpStream,
+    peer_ip: IpAddr,
     address: String,
     seats: &Mutex<HubCore>,
+    peer_ips: &Mutex<HashMap<Mac, IpAddr>>,
+    banned_ips: &Mutex<HashSet<IpAddr>>,
     stop: &AtomicBool,
     handshake_guard: HandshakeGuard,
     active_writers: Arc<AtomicUsize>,
@@ -525,6 +602,10 @@ fn seat(
     let deadline = Instant::now() + PATIENCE;
     let Ok(ToRoom::Hello { version, nickname, password }) = read_with_deadline(&mut stream, deadline) else { return };
     if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    if banned_ips.lock().is_ok_and(|banned| banned.contains(&peer_ip)) {
+        let _ = write(&mut stream, &FromRoom::Refused("You are banned from this room.".into()));
         return;
     }
     let _ = stream.set_read_timeout(None);
@@ -551,6 +632,9 @@ fn seat(
             }
         }
     };
+    if let Ok(mut ips) = peer_ips.lock() {
+        ips.insert(mac, peer_ip);
+    }
     shutdown_all(failed_on_join);
     drop(handshake_guard);
     // Move ONLY `writer_closed`, `writer_stream`, `outgoing`, and `writer_guard` into
@@ -570,9 +654,9 @@ fn seat(
                 match item {
                     PeerOut::Close => break,
                     PeerOut::Msg(message) => {
-                        if write(&mut writer_stream, &message).is_err() {
-                            // Abort immediately on any write failure/timeout so partial frames
-                            // can never corrupt the TCP stream.
+                        let is_refused = matches!(message, FromRoom::Refused(_));
+                        if write(&mut writer_stream, &message).is_err() || is_refused {
+                            let _ = writer_stream.flush();
                             writer_closed.store(true, Ordering::Release);
                             let _ = writer_stream.shutdown(Shutdown::Both);
                             break;
@@ -584,6 +668,9 @@ fn seat(
         .is_err()
     {
         peer.shutdown();
+        if let Ok(mut ips) = peer_ips.lock() {
+            ips.remove(&mac);
+        }
         let failed = seats
             .lock()
             .ok()
@@ -602,6 +689,9 @@ fn seat(
         shutdown_all(failed);
     }
     peer.shutdown();
+    if let Ok(mut ips) = peer_ips.lock() {
+        ips.remove(&mac);
+    }
     let failed = seats
         .lock()
         .ok()
@@ -622,6 +712,7 @@ struct Shared {
     inbox: Mutex<VecDeque<(Mac, Vec<u8>)>>,
     ping_ms: AtomicU32,
     pending_ping: Mutex<Option<(u64, Instant)>>,
+    disconnect_reason: Mutex<Option<String>>,
 }
 
 struct TcpLinkBackend {
@@ -746,6 +837,7 @@ impl Connection {
             inbox: Mutex::new(VecDeque::new()),
             ping_ms: AtomicU32::new(NO_PING),
             pending_ping: Mutex::new(None),
+            disconnect_reason: Mutex::new(None),
         });
 
         // what this side sends goes through a thread of its own, the
@@ -839,7 +931,13 @@ impl Connection {
                                 }
                             }
                         }
-                        FromRoom::Welcome { .. } | FromRoom::Refused(_) => {}
+                        FromRoom::Refused(reason) => {
+                            if let Ok(mut slot) = receiving.disconnect_reason.lock() {
+                                *slot = Some(reason);
+                            }
+                            break;
+                        }
+                        FromRoom::Welcome { .. } => {}
                     }
                 }
                 receiving.open.store(false, Ordering::Relaxed);
@@ -876,6 +974,15 @@ impl Connection {
 
     pub fn ping_ms(&self) -> Option<u32> {
         self.backend.ping_ms()
+    }
+
+    pub fn disconnect_reason(&self) -> Option<String> {
+        self.backend
+            .shared
+            .disconnect_reason
+            .lock()
+            .ok()
+            .and_then(|r| r.clone())
     }
 
     /// tells the room the game this member plays, none for none.

@@ -3,13 +3,16 @@ import {
   PROTOCOL_VERSION,
   decodeClientBatch,
   encodeServerPacket,
+  generateSalt,
   isBroadcastMac,
   macEquals,
   makeVirtualMac,
+  parseMacAddress,
   sanitizeChat,
   sanitizeGame,
   sanitizeNickname,
   sanitizePassword,
+  sha256Hex,
   verifyPassword,
 } from "./protocol.js";
 import type {
@@ -33,6 +36,7 @@ const CONTROL_RATE_WINDOW_MS = 5_000;
 const CONTROL_RATE_MAX_MSGS = 6;
 const WRONG_PASSWORD_WINDOW_MS = 60_000;
 const WRONG_PASSWORD_MAX_ATTEMPTS = 15;
+const MAX_BANNED_IPS_PER_ROOM = 64;
 
 interface AuthenticatedPeer {
   ws: WebSocket;
@@ -200,11 +204,15 @@ export class RoomDO extends DurableObject<Env> {
       }));
   }
 
-  private broadcastMembers(peers?: AuthenticatedPeer[]): void {
+  private broadcastMembers(
+    peers?: AuthenticatedPeer[],
+    hostMac?: MacAddress | null,
+  ): void {
     const activePeers = peers ?? this.getAuthenticatedPeers();
     const payload = JSON.stringify({
       t: "members",
       list: this.buildMembersList(activePeers),
+      ...(hostMac !== undefined ? { host_mac: hostMac } : {}),
     });
     for (const peer of activePeers) {
       this.safeSend(peer.ws, payload);
@@ -328,6 +336,9 @@ export class RoomDO extends DurableObject<Env> {
         created_at: now,
         active: true,
         had_player: false,
+        host_mac: null,
+        ban_salt: generateSalt(),
+        banned_ip_hashes: [],
       };
 
       const dirRes = await this.upsertDirectory(cfg, 0, now, true);
@@ -376,6 +387,12 @@ export class RoomDO extends DurableObject<Env> {
         );
       }
 
+      const rawIp = request.headers.get("CF-Connecting-IP")?.trim() ?? "";
+      const ipHash =
+        rawIp.length > 0 && cfg.ban_salt
+          ? await sha256Hex(`${cfg.ban_salt}:${rawIp}`)
+          : "";
+
       const pair = new WebSocketPair();
       const client = pair[0];
       const server = pair[1];
@@ -387,6 +404,7 @@ export class RoomDO extends DurableObject<Env> {
         nick: "",
         game: "",
         connectedAt: now,
+        ipHash,
       };
 
       this.ctx.acceptWebSocket(server);
@@ -470,6 +488,14 @@ export class RoomDO extends DurableObject<Env> {
         return;
       }
 
+      if (
+        att.ipHash &&
+        initialCfg.banned_ip_hashes?.includes(att.ipHash)
+      ) {
+        this.refuseAndClose(ws, "You are banned from this room.");
+        return;
+      }
+
       if (msg.v !== PROTOCOL_VERSION) {
         this.refuseAndClose(ws, "Unsupported room protocol version.");
         return;
@@ -517,6 +543,10 @@ export class RoomDO extends DurableObject<Env> {
       const cfg = await this.loadConfig();
       if (!cfg || !cfg.active || this.destroyed) {
         this.refuseAndClose(ws, "Room is closed.");
+        return;
+      }
+      if (att.ipHash && cfg.banned_ip_hashes?.includes(att.ipHash)) {
+        this.refuseAndClose(ws, "You are banned from this room.");
         return;
       }
       if (
@@ -574,8 +604,9 @@ export class RoomDO extends DurableObject<Env> {
         cfg.had_player = true;
         cfgChanged = true;
       }
-      if (existingPeers.length === 0) {
+      if (existingPeers.length === 0 || !cfg.host_mac) {
         cfg.host_nickname = nickname;
+        cfg.host_mac = mac;
         cfgChanged = true;
       }
       if (cfgChanged) {
@@ -586,6 +617,7 @@ export class RoomDO extends DurableObject<Env> {
         return;
       }
 
+      const isHost = cfg.host_mac !== null && cfg.host_mac !== undefined && macEquals(mac, cfg.host_mac);
       this.safeSend(
         ws,
         JSON.stringify({
@@ -595,11 +627,13 @@ export class RoomDO extends DurableObject<Env> {
           desc: cfg.description,
           region: cfg.region,
           region_label: cfg.region_label,
+          is_host: isHost,
+          host_mac: cfg.host_mac ?? null,
         }),
       );
 
       const allPeers = this.getAuthenticatedPeers();
-      this.broadcastMembers(allPeers);
+      this.broadcastMembers(allPeers, cfg.host_mac ?? null);
 
       await this.upsertDirectory(cfg, allPeers.length, now);
 
@@ -664,9 +698,99 @@ export class RoomDO extends DurableObject<Env> {
         }
         break;
       }
+      case "kick": {
+        await this.handleKick(ws, att, msg);
+        break;
+      }
       default:
         break;
     }
+  }
+
+  private async handleKick(
+    ws: WebSocket,
+    att: ClientAttachment,
+    msg: Record<string, unknown>,
+  ): Promise<void> {
+    if (!att.authenticated || att.mac === null) {
+      return;
+    }
+    if (!this.allowControlMessage(ws, Date.now())) {
+      return;
+    }
+
+    const targetMac = parseMacAddress(msg.mac);
+    if (!targetMac || macEquals(targetMac, att.mac)) {
+      return;
+    }
+
+    const cfg = await this.loadConfig();
+    if (!cfg || !cfg.active || this.destroyed) {
+      return;
+    }
+    if (!cfg.host_mac || !macEquals(att.mac, cfg.host_mac)) {
+      return;
+    }
+
+    const target = this.getAuthenticatedPeers(ws).find((peer) =>
+      macEquals(peer.att.mac, targetMac),
+    );
+    if (!target) {
+      return;
+    }
+
+    const ban = msg.ban === true;
+    const targetNick = target.att.nick;
+    if (
+      ban &&
+      target.att.ipHash &&
+      target.att.ipHash.length > 0 &&
+      target.att.ipHash !== att.ipHash
+    ) {
+      const banned = cfg.banned_ip_hashes ?? [];
+      if (
+        !banned.includes(target.att.ipHash) &&
+        banned.length < MAX_BANNED_IPS_PER_ROOM
+      ) {
+        banned.push(target.att.ipHash);
+        cfg.banned_ip_hashes = banned;
+        await this.saveConfig(cfg);
+      }
+    }
+
+    const clearedAtt: ClientAttachment = {
+      ...target.att,
+      authenticated: false,
+      mac: null,
+    };
+    try {
+      target.ws.serializeAttachment(clearedAtt);
+    } catch {
+      // Ignore if socket already closing.
+    }
+
+    this.refuseAndClose(
+      target.ws,
+      ban
+        ? "You were banned from this room."
+        : "You were kicked from this room.",
+    );
+
+    const remainingPeers = this.getAuthenticatedPeers();
+    this.broadcastMembers(remainingPeers, cfg.host_mac ?? null);
+
+    const notice = JSON.stringify({
+      t: "chat",
+      from: "Room",
+      text: ban
+        ? `${targetNick} was banned by the host.`
+        : `${targetNick} was kicked by the host.`,
+    });
+    for (const peer of remainingPeers) {
+      this.safeSend(peer.ws, notice);
+    }
+
+    await this.upsertDirectory(cfg, remainingPeers.length, Date.now());
   }
 
   private handleBinaryBatch(
@@ -709,6 +833,7 @@ export class RoomDO extends DurableObject<Env> {
 
     const att = this.getAttachment(ws);
     const wasAuthenticated = att.authenticated;
+    const prevMac = att.mac;
 
     if (wasAuthenticated) {
       att.authenticated = false;
@@ -738,12 +863,17 @@ export class RoomDO extends DurableObject<Env> {
       return;
     }
 
-    if (att.nick === cfg.host_nickname) {
+    const wasHost =
+      cfg.host_mac !== null && cfg.host_mac !== undefined
+        ? prevMac !== null && macEquals(prevMac, cfg.host_mac)
+        : att.nick === cfg.host_nickname;
+    if (wasHost) {
       const nextHost = remainingPeers
         .slice()
         .sort((a, b) => a.att.connectedAt - b.att.connectedAt)[0];
       if (nextHost) {
         cfg.host_nickname = nextHost.att.nick;
+        cfg.host_mac = nextHost.att.mac;
         await this.saveConfig(cfg);
       }
     }
@@ -752,7 +882,7 @@ export class RoomDO extends DurableObject<Env> {
       return;
     }
 
-    this.broadcastMembers(remainingPeers);
+    this.broadcastMembers(remainingPeers, cfg.host_mac ?? null);
     await this.upsertDirectory(cfg, remainingPeers.length, Date.now());
   }
 

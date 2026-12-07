@@ -616,6 +616,7 @@ fn init_app(
         stop: false,
         camera: None,
         room: None,
+        p2p_client_key: p2p::generate_client_key(),
         room_connecting: None,
         ws_public_rooms_rx: None,
         public_rooms_rx: None,
@@ -1749,7 +1750,41 @@ impl ActiveRoom {
         match self {
             Self::Direct { server, .. } => server.is_some(),
             Self::P2pHost(_) => true,
-            Self::PublicWs(_) | Self::P2pClient(_) | Self::Citra { .. } => false,
+            Self::PublicWs(conn) => conn.is_host(),
+            Self::P2pClient(_) | Self::Citra { .. } => false,
+        }
+    }
+
+    fn mac(&self) -> zakuro_core::room::Mac {
+        match self {
+            Self::Direct { conn, .. } => conn.mac(),
+            Self::P2pHost(host) => host.mac(),
+            Self::P2pClient(client) => client.mac(),
+            Self::PublicWs(conn) => conn.mac(),
+            Self::Citra { conn, .. } => conn.mac(),
+        }
+    }
+
+    fn kick_member(&self, mac: zakuro_core::room::Mac, ban: bool) -> bool {
+        match self {
+            Self::Direct { conn, server: Some(server), .. } => {
+                if mac == conn.mac() {
+                    return false;
+                }
+                server.kick_member(mac, ban)
+            }
+            Self::P2pHost(host) => host.kick_member(mac, ban),
+            Self::PublicWs(conn) => conn.kick_member(mac, ban),
+            Self::Direct { server: None, .. } | Self::P2pClient(_) | Self::Citra { .. } => false,
+        }
+    }
+
+    fn disconnect_reason(&self) -> Option<String> {
+        match self {
+            Self::Direct { conn, .. } => conn.disconnect_reason(),
+            Self::P2pClient(client) => client.disconnect_reason(),
+            Self::PublicWs(conn) => conn.disconnect_reason(),
+            Self::P2pHost(_) | Self::Citra { .. } => None,
         }
     }
 
@@ -1918,6 +1953,8 @@ struct App {
     last_hud_flying: Option<bool>,
     /// Active multiplayer room backend (Direct/LAN TCP, Iroh P2P, or Citra/Azahar ENet).
     room: Option<ActiveRoom>,
+    /// Stable per-session Iroh client identity key so room bans hold across reconnects.
+    p2p_client_key: p2p::ClientKey,
     /// Pending background room host/join worker so connecting never stalls UI/audio.
     room_connecting: Option<std::sync::mpsc::Receiver<Result<ActiveRoom, String>>>,
     /// Pending background fetch of IP-protected Cloudflare Durable Object public rooms.
@@ -6328,6 +6365,18 @@ impl App {
                 self.menus.toast = Some(("Invite code copied to clipboard.".into(), Instant::now()));
             }
             Action::LeaveRoom => self.leave_room(),
+            Action::KickRoomMember { mac, ban } => {
+                if let Some(room) = &self.room {
+                    if room.kick_member(mac, ban) {
+                        let msg = if ban {
+                            "Player banned from this room."
+                        } else {
+                            "Player kicked from this room."
+                        };
+                        self.menus.toast = Some((msg.into(), Instant::now()));
+                    }
+                }
+            }
             Action::DlpJoin(index) => self.join_download_play(index),
             Action::DlpLeave => {
                 if let Some(guest) = &mut self.dlp_guest {
@@ -6638,6 +6687,11 @@ impl App {
                 }
             }
             Action::Cheat(index, on) => {
+                if self.in_multiplayer_session() {
+                    self.menus.cheats_open = false;
+                    self.menus.toast = Some(("Cheats are disabled in multiplayer.".into(), Instant::now()));
+                    return;
+                }
                 let Some(game) = &mut self.game else { return };
                 let program_id = game.system.title.as_ref().map_or(0, |title| title.program_id());
                 let Some(cheat) = game.system.cheats.get_mut(index) else { return };
@@ -6662,6 +6716,11 @@ impl App {
                 }
             }
             Action::AddCheat(name, code) => {
+                if self.in_multiplayer_session() {
+                    self.menus.cheats_open = false;
+                    self.menus.toast = Some(("Cheats are disabled in multiplayer.".into(), Instant::now()));
+                    return;
+                }
                 let lines: Vec<String> = code.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect();
                 if lines.iter().any(|line| !zakuro_core::cheats::is_code(line)) {
                     self.menus.message = Some("Some of those lines aren't codes like 00000000 00000000, the cheat skips them.".into());
@@ -6683,6 +6742,11 @@ impl App {
                 self.save_cheats();
             }
             Action::ReloadCheats => {
+                if self.in_multiplayer_session() {
+                    self.menus.cheats_open = false;
+                    self.menus.toast = Some(("Cheats are disabled in multiplayer.".into(), Instant::now()));
+                    return;
+                }
                 if let (Some(path), Some(game)) = (self.cheats_path(), &mut self.game) {
                     let enhancements: Vec<_> = game.system.cheats.drain(..).filter(|cheat| cheat.builtin).collect();
                     game.system.cheats = zakuro_core::cheats::load(&path);
@@ -7172,8 +7236,11 @@ impl App {
         self.sync_cursor_visibility();
         // a room that went away takes the game's local wireless with it
         if self.room.as_ref().is_some_and(|room| !room.open()) {
+            let reason = self.room.as_ref().and_then(|room| room.disconnect_reason());
             self.leave_room();
-            self.menus.message = Some("The room closed, or the connection to it was lost.".into());
+            self.menus.message = Some(
+                reason.unwrap_or_else(|| "The room closed, or the connection to it was lost.".into()),
+            );
         } else if let Some(room) = &self.room {
             let game_name = self.game.as_ref().map_or("", |g| g.name.as_str());
             room.update_advertiser(game_name);
@@ -8207,9 +8274,15 @@ impl App {
         } else {
             p2p::P2pPrivacyMode::Hybrid
         };
+        let client_key = self.p2p_client_key.clone();
         self.start_room_task("Connecting over P2P...", move || {
-            let conn =
-                p2p::P2pConnection::join_with_privacy(&invite_code, &nickname, &password, privacy)?;
+            let conn = p2p::P2pConnection::join_with_privacy_and_key(
+                &invite_code,
+                &nickname,
+                &password,
+                privacy,
+                Some(client_key),
+            )?;
             Ok(ActiveRoom::P2pClient(conn))
         });
     }
@@ -8524,6 +8597,10 @@ impl App {
 
     /// saves the running game's state to the slot chosen.
     fn save_state(&mut self) {
+        if self.in_multiplayer_session() {
+            self.menus.toast = Some(("Save states are disabled in multiplayer.".into(), Instant::now()));
+            return;
+        }
         let slot = self.menus.slot;
         let Some(path) = self.state_path(slot) else { return };
         let Some(game) = &mut self.game else { return };
@@ -8648,6 +8725,7 @@ impl App {
             .filter(|_| self.menus.multiplayer_open || self.game.is_some())
             .map(|active| {
                 let members = active.members();
+                let self_mac = active.mac();
                 menus::RoomView {
                     name: active.room_name(),
                     description: active.room_description(),
@@ -8663,7 +8741,12 @@ impl App {
                         .flatten(),
                     members: members
                         .into_iter()
-                        .map(|member| (member.nickname, member.game))
+                        .map(|member| menus::RoomMemberView {
+                            is_self: member.mac == self_mac,
+                            nickname: member.nickname,
+                            game: member.game,
+                            mac: member.mac,
+                        })
                         .collect(),
                     port: active.lan_port(),
                     invite_code: active.invite_code().map(str::to_owned),
@@ -9012,6 +9095,10 @@ impl App {
             }
             match &game {
                 Some((name, fps, recompiled)) => {
+                    menus.in_multiplayer = room.is_some();
+                    if menus.in_multiplayer {
+                        menus.cheats_open = false;
+                    }
                     actions.extend(menus.game(ui, name, show_fps.then_some(*fps), *recompiled, fast, jobs, saved.as_deref()))
                 }
                 None if kiu_mode => {

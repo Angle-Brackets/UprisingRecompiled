@@ -18,6 +18,7 @@ import {
   isValidRoomId,
   macEquals,
   makeVirtualMac,
+  parseMacAddress,
   resolveRegion,
   sanitizeChat,
   sanitizeDescription,
@@ -295,5 +296,17 @@ describe("binary framing (0x01 client batch & 0x02 server packet)", () => {
     const bad = new Uint8Array(encoded.length + 1);
     bad.set(encoded);
     expect(decodeServerPacket(bad)).toBeNull();
+  });
+
+  it("parses valid 6-byte MAC arrays and rejects malformed ones", () => {
+    expect(parseMacAddress([0x02, 0x5a, 0x4b, 0, 0, 2])).toEqual([
+      0x02, 0x5a, 0x4b, 0, 0, 2,
+    ]);
+    expect(parseMacAddress([0, 0, 0, 0, 0])).toBeNull();
+    expect(parseMacAddress([0, 0, 0, 0, 0, 256])).toBeNull();
+    expect(parseMacAddress([0, 0, 0, 0, 0, -1])).toBeNull();
+    expect(parseMacAddress([0, 0, 0, 0, 0, 1.5])).toBeNull();
+    expect(parseMacAddress("02:5a:4b:00:00:02")).toBeNull();
+    expect(parseMacAddress(null)).toBeNull();
   });
 });

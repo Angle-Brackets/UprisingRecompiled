@@ -42,6 +42,9 @@ export interface RoomConfig extends RoomInitPayload {
   created_at: number;
   active: boolean;
   had_player: boolean;
+  host_mac?: MacAddress | null;
+  ban_salt?: string;
+  banned_ip_hashes?: string[];
 }
 
 export interface ClientAttachment {
@@ -50,6 +53,7 @@ export interface ClientAttachment {
   nick: string;
   game: string;
   connectedAt: number;
+  ipHash?: string;
 }
 
 export interface MemberEntry {

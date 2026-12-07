@@ -213,17 +213,21 @@ pub fn run(system: &mut System) {
     if !system.cheats.iter().any(|cheat| cheat.enabled || !cheat.overwrote.is_empty()) {
         return;
     }
+    let in_multiplayer = system.room.is_some();
     let mut ranges = CodeRanges::of(system);
     let pad = system.services.hid.previous.bits();
     for index in 0..system.cheats.len() {
         let cheat = &mut system.cheats[index];
-        if !cheat.enabled && !cheat.overwrote.is_empty() {
+        // Suppress all user cheats while connected to a multiplayer room, restoring
+        // any patched code bytes while keeping built-in game enhancements active.
+        let active = cheat.enabled && (cheat.builtin || !in_multiplayer);
+        if !active && !cheat.overwrote.is_empty() {
             let overwrote = std::mem::take(&mut cheat.overwrote);
             log::info!("enhancement {} is off, {} bytes it changed go back", cheat.name, overwrote.len());
             restore(system, &mut ranges, overwrote);
         }
         let cheat = &mut system.cheats[index];
-        if cheat.enabled {
+        if active {
             let code = std::mem::take(&mut cheat.code);
             ranges.overwrote = cheat.builtin.then(|| std::mem::take(&mut cheat.overwrote));
             execute(system, &code, pad, &mut ranges);
@@ -505,6 +509,53 @@ mod tests {
         system.memory.read_bytes(0x0800_0010, &mut memory);
         assert_eq!(memory, [1, 0x99, 3, 4, 5, 6, 7, 0x77]);
         assert!(system.cheats[0].overwrote.is_empty());
+    }
+
+    #[test]
+    fn user_cheats_are_suppressed_in_multiplayer_while_builtin_enhancements_stay_active() {
+        use std::sync::Arc;
+        use crate::memory::{MemoryRegion, MemoryState, Permission};
+        use crate::room::{Link, Mac, Member, RoomBackend};
+
+        struct DummyRoom;
+        impl RoomBackend for DummyRoom {
+            fn room_name(&self) -> String { "Test".into() }
+            fn mac(&self) -> Mac { [0x02, 0, 0, 0, 0, 1] }
+            fn open(&self) -> bool { true }
+            fn members(&self) -> Vec<Member> { Vec::new() }
+            fn member_macs(&self) -> Option<Vec<Mac>> { Some(Vec::new()) }
+            fn playing(&self, _: &str) {}
+            fn send(&self, _: Mac, _: Vec<u8>) {}
+            fn receive(&self) -> Vec<(Mac, Vec<u8>)> { Vec::new() }
+            fn clear_inbox(&self) {}
+            fn ping_ms(&self) -> Option<u32> { None }
+        }
+
+        let (mut system, _) = crate::services::tests::system_with_thread();
+        let page = system.memory.phys.allocate(MemoryRegion::Application, 0x1000).unwrap();
+        system.memory.map(0x0800_0000, page.addr, 0x1000, Permission::RW, MemoryState::Private);
+        system.memory.write_bytes(0x0800_0010, &[0x11, 0x22]);
+
+        let mut builtin = Cheat::new("60 FPS", vec!["28000010 000000AA".into()], Vec::new());
+        builtin.builtin = true;
+        builtin.enabled = true;
+        let mut user_cheat = Cheat::new("Infinite HP", vec!["28000011 000000BB".into()], Vec::new());
+        user_cheat.enabled = true;
+        system.cheats = vec![builtin, user_cheat];
+
+        // While connected to a multiplayer room, built-in enhancements still run,
+        // but user cheats are suppressed.
+        system.room = Some(Link::from_backend(Arc::new(DummyRoom)));
+        run(&mut system);
+        let mut mem = [0u8; 2];
+        system.memory.read_bytes(0x0800_0010, &mut mem);
+        assert_eq!(mem, [0xAA, 0x22], "builtin runs, user cheat is suppressed in MP");
+
+        // Leaving multiplayer allows enabled user cheats to run again.
+        system.room = None;
+        run(&mut system);
+        system.memory.read_bytes(0x0800_0010, &mut mem);
+        assert_eq!(mem, [0xAA, 0xBB], "user cheat resumes after leaving MP");
     }
 
     #[test]

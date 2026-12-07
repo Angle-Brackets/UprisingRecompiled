@@ -9,7 +9,7 @@ use crate::lan_discovery::DiscoveredLanRoom;
 use crate::library::ICON_SIZE;
 use crate::menus::{
     heavy_title, parchment_button, parchment_frame, setup_parchment_visuals, vine, Action,
-    DlpView, Menus, RoomView, INK, ORANGE, PAPER, PAPER_SHADOW, RED,
+    DlpView, Menus, RoomMemberView, RoomView, INK, ORANGE, PAPER, PAPER_SHADOW, RED,
 };
 use crate::settings::Settings;
 
@@ -525,7 +525,7 @@ fn draw_connected_room(
                         .color(INK),
                 );
                 ui.add_space(4.0);
-                for (nickname, game) in &room.members {
+                for member in &room.members {
                     ui.horizontal(|ui| {
                         let (dot_rect, _) =
                             ui.allocate_exact_size(vec2(10.0, 14.0), egui::Sense::hover());
@@ -534,10 +534,17 @@ fn draw_connected_room(
                             3.5,
                             Color32::from_rgb(56, 168, 84),
                         );
-                        ui.label(RichText::new(nickname).strong().color(INK));
-                        if !game.is_empty() {
+                        ui.label(RichText::new(&member.nickname).strong().color(INK));
+                        if member.is_self {
                             ui.label(
-                                RichText::new(format!("· {game}"))
+                                RichText::new("(You)")
+                                    .small()
+                                    .color(Color32::from_rgb(96, 86, 76)),
+                            );
+                        }
+                        if !member.game.is_empty() {
+                            ui.label(
+                                RichText::new(format!("· {}", member.game))
                                     .small()
                                     .color(Color32::from_rgb(86, 76, 68)),
                             );
@@ -547,6 +554,33 @@ fn draw_connected_room(
                                     .small()
                                     .color(Color32::from_rgb(112, 102, 92)),
                             );
+                        }
+                        if room.is_host && !member.is_self {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if parchment_button(ui, "Ban", vec2(44.0, 22.0), true)
+                                    .on_hover_text(
+                                        "Kick and block this player from rejoining this room.",
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(Action::KickRoomMember {
+                                        mac: member.mac,
+                                        ban: true,
+                                    });
+                                }
+                                ui.add_space(4.0);
+                                if parchment_button(ui, "Kick", vec2(46.0, 22.0), false)
+                                    .on_hover_text(
+                                        "Remove this player from the room (they can rejoin).",
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(Action::KickRoomMember {
+                                        mac: member.mac,
+                                        ban: false,
+                                    });
+                                }
+                            });
                         }
                     });
                 }
@@ -2054,8 +2088,18 @@ mod tests {
             description: None,
             address: None,
             members: vec![
-                ("Pit".into(), "Kid Icarus: Uprising".into()),
-                ("DarkPit".into(), "Kid Icarus: Uprising".into()),
+                RoomMemberView {
+                    nickname: "Pit".into(),
+                    game: "Kid Icarus: Uprising".into(),
+                    mac: [0x02, 0x5A, 0x4B, 0, 0, 1],
+                    is_self: true,
+                },
+                RoomMemberView {
+                    nickname: "DarkPit".into(),
+                    game: "Kid Icarus: Uprising".into(),
+                    mac: [0x02, 0x5A, 0x4B, 0, 0, 2],
+                    is_self: false,
+                },
             ],
             port: None,
             invite_code: Some("endpointaaec1234567890abcdef".into()),
@@ -2082,8 +2126,18 @@ mod tests {
             description: Some("USA + EUR cross-region friendly matches".into()),
             address: Some("198.51.100.10:24872".into()),
             members: vec![
-                ("Pit_".into(), "Kid Icarus: Uprising".into()),
-                ("DarkPit".into(), "Kid Icarus: Uprising".into()),
+                RoomMemberView {
+                    nickname: "Pit_".into(),
+                    game: "Kid Icarus: Uprising".into(),
+                    mac: [0x02, 0x5A, 0x4B, 0, 0, 1],
+                    is_self: true,
+                },
+                RoomMemberView {
+                    nickname: "DarkPit".into(),
+                    game: "Kid Icarus: Uprising".into(),
+                    mac: [0x02, 0x5A, 0x4B, 0, 0, 2],
+                    is_self: false,
+                },
             ],
             port: None,
             invite_code: None,

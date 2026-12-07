@@ -258,6 +258,26 @@ export function isBroadcastMac(mac: readonly number[] | Uint8Array): boolean {
   return macEquals(mac, BROADCAST_MAC);
 }
 
+export function parseMacAddress(raw: unknown): MacAddress | null {
+  if (!Array.isArray(raw) || raw.length !== 6) {
+    return null;
+  }
+  const out: number[] = new Array(6);
+  for (let i = 0; i < 6; i++) {
+    const byte = raw[i];
+    if (
+      typeof byte !== "number" ||
+      !Number.isInteger(byte) ||
+      byte < 0 ||
+      byte > 255
+    ) {
+      return null;
+    }
+    out[i] = byte;
+  }
+  return out as MacAddress;
+}
+
 export interface ClientBatchEntry {
   destMac: Uint8Array;
   payload: Uint8Array;

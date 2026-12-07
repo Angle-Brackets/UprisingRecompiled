@@ -1,13 +1,14 @@
 //! Serverless Iroh QUIC P2P room transport with built-in 0 ms in-process
 //! local member support and NAT-traversing invite codes.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use iroh::endpoint::{presets, PortmapperConfig};
-use iroh::{Endpoint, EndpointAddr, RelayMode, TransportAddr};
+use iroh::endpoint::{presets, IncomingAddr, PortmapperConfig};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr};
 use iroh_tickets::endpoint::EndpointTicket;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -20,6 +21,13 @@ use zakuro_core::room::{
 };
 
 pub const ROOM_ALPN: &[u8] = b"uprising-room/2";
+
+/// Stable per-session client identity key for Iroh P2P joins.
+pub type ClientKey = SecretKey;
+
+pub fn generate_client_key() -> ClientKey {
+    SecretKey::generate()
+}
 
 /// Transport privacy mode for Iroh P2P invite rooms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -283,6 +291,10 @@ pub struct P2pHost {
     endpoint: Option<Endpoint>,
     stop: Arc<AtomicBool>,
     hub: Arc<Mutex<HubCore>>,
+    peer_identities: Arc<Mutex<HashMap<Mac, (EndpointId, Option<IpAddr>)>>>,
+    banned_endpoints: Arc<Mutex<HashSet<EndpointId>>>,
+    banned_ips: Arc<Mutex<HashSet<IpAddr>>>,
+    host_local_ips: HashSet<IpAddr>,
     local: Arc<LocalHubMember>,
 }
 
@@ -376,18 +388,38 @@ impl P2pHost {
             Ok::<_, String>((endpoint, invite_code))
         })?;
 
+        let host_local_ips: HashSet<IpAddr> = endpoint
+            .addr()
+            .ip_addrs()
+            .map(|sa| sa.ip())
+            .collect();
         let stop = Arc::new(AtomicBool::new(false));
+        let peer_identities: Arc<Mutex<HashMap<Mac, (EndpointId, Option<IpAddr>)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let banned_endpoints: Arc<Mutex<HashSet<EndpointId>>> =
+            Arc::new(Mutex::new(HashSet::new()));
+        let banned_ips: Arc<Mutex<HashSet<IpAddr>>> = Arc::new(Mutex::new(HashSet::new()));
         let accept_ep = endpoint.clone();
         let accept_stop = stop.clone();
         let accept_hub = hub.clone();
+        let accept_identities = peer_identities.clone();
+        let accept_banned_eps = banned_endpoints.clone();
+        let accept_banned_ips = banned_ips.clone();
 
         runtime().spawn(async move {
             while let Some(incoming) = accept_ep.accept().await {
                 if accept_stop.load(Ordering::Acquire) {
                     break;
                 }
+                let remote_ip = match incoming.remote_addr() {
+                    IncomingAddr::Ip(addr) => Some(addr.ip()),
+                    _ => None,
+                };
                 let hub = accept_hub.clone();
                 let stop = accept_stop.clone();
+                let identities = accept_identities.clone();
+                let banned_eps = accept_banned_eps.clone();
+                let banned_ips = accept_banned_ips.clone();
                 tokio::spawn(async move {
                     let conn = match tokio::time::timeout(PATIENCE, incoming).await {
                         Ok(Ok(conn)) => conn,
@@ -400,7 +432,8 @@ impl P2pHost {
                             return;
                         }
                     };
-                    serve_iroh_peer(conn, hub, stop).await;
+                    serve_iroh_peer(conn, remote_ip, hub, identities, banned_eps, banned_ips, stop)
+                        .await;
                 });
             }
         });
@@ -415,6 +448,10 @@ impl P2pHost {
             endpoint: Some(endpoint),
             stop,
             hub,
+            peer_identities,
+            banned_endpoints,
+            banned_ips,
+            host_local_ips,
             local,
         })
     }
@@ -431,9 +468,53 @@ impl P2pHost {
         self.local.room_name()
     }
 
-    #[cfg(test)]
     pub fn mac(&self) -> Mac {
         self.local.mac()
+    }
+
+    /// Kicks a member from the room, optionally banning their Iroh endpoint ID
+    /// (and non-loopback remote IP when direct) for the lifetime of this room.
+    pub fn kick_member(&self, mac: Mac, ban: bool) -> bool {
+        if mac == self.local.mac() {
+            return false;
+        }
+        if ban {
+            if let Some((endpoint_id, remote_ip)) = self
+                .peer_identities
+                .lock()
+                .ok()
+                .and_then(|ids| ids.get(&mac).copied())
+            {
+                if let Ok(mut banned) = self.banned_endpoints.lock() {
+                    banned.insert(endpoint_id);
+                }
+                if let Some(ip) = remote_ip {
+                    if !ip.is_loopback() && !self.host_local_ips.contains(&ip) {
+                        if let Ok(mut banned) = self.banned_ips.lock() {
+                            banned.insert(ip);
+                        }
+                    }
+                }
+            }
+        }
+        let reason = if ban {
+            "You were banned from this room."
+        } else {
+            "You were kicked from this room."
+        };
+        let (kicked, failed) = self
+            .hub
+            .lock()
+            .ok()
+            .map(|mut hub| hub.kick(mac, reason))
+            .unwrap_or((false, Vec::new()));
+        shutdown_all(failed);
+        if kicked {
+            if let Ok(mut ids) = self.peer_identities.lock() {
+                ids.remove(&mac);
+            }
+        }
+        kicked
     }
 
     pub fn open(&self) -> bool {
@@ -479,9 +560,14 @@ impl Drop for P2pHost {
 
 async fn serve_iroh_peer(
     conn: iroh::endpoint::Connection,
+    remote_ip: Option<IpAddr>,
     hub: Arc<Mutex<HubCore>>,
+    peer_identities: Arc<Mutex<HashMap<Mac, (EndpointId, Option<IpAddr>)>>>,
+    banned_endpoints: Arc<Mutex<HashSet<EndpointId>>>,
+    banned_ips: Arc<Mutex<HashSet<IpAddr>>>,
     stop: Arc<AtomicBool>,
 ) {
+    let remote_id = conn.remote_id();
     let (mut send, recv) = match tokio::time::timeout(PATIENCE, conn.accept_bi()).await {
         Ok(Ok(streams)) => streams,
         Ok(Err(e)) => {
@@ -522,6 +608,23 @@ async fn serve_iroh_peer(
         return;
     }
 
+    let is_banned = banned_endpoints
+        .lock()
+        .is_ok_and(|banned| banned.contains(&remote_id))
+        || remote_ip.is_some_and(|ip| banned_ips.lock().is_ok_and(|banned| banned.contains(&ip)));
+    if is_banned {
+        log::warn!("p2p host: refused banned peer '{nickname}' ({remote_id})");
+        let _ = write_frame(
+            &mut send,
+            &FromRoom::Refused("You are banned from this room.".to_owned()),
+        )
+        .await;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_millis(400), send.stopped()).await;
+        conn.close(0u32.into(), b"banned");
+        return;
+    }
+
     let (outbox_tx, mut outbox_rx) = mpsc::channel::<FromRoom>(PEER_OUTBOX_CAPACITY_LEN);
     let peer = Arc::new(IrohPeerSink {
         outbox: outbox_tx,
@@ -550,6 +653,9 @@ async fn serve_iroh_peer(
             return;
         }
     };
+    if let Ok(mut ids) = peer_identities.lock() {
+        ids.insert(mac, (remote_id, remote_ip));
+    }
     shutdown_all(failed_on_join);
 
     let writer_peer = peer.clone();
@@ -559,6 +665,7 @@ async fn serve_iroh_peer(
             if writer_peer.closed.load(Ordering::Acquire) {
                 break;
             }
+            let mut saw_refused = matches!(msg, FromRoom::Refused(_));
             if append_frame(&mut batch, &msg).is_err() {
                 writer_peer.shutdown();
                 break;
@@ -566,9 +673,12 @@ async fn serve_iroh_peer(
             let mut frames = 1usize;
 
             // Drain any frames already queued without adding artificial latency.
-            while frames < MAX_COALESCE_FRAMES && batch.len() < MAX_COALESCE_BYTES {
+            while !saw_refused && frames < MAX_COALESCE_FRAMES && batch.len() < MAX_COALESCE_BYTES {
                 match outbox_rx.try_recv() {
                     Ok(next) => {
+                        if matches!(next, FromRoom::Refused(_)) {
+                            saw_refused = true;
+                        }
                         if append_frame(&mut batch, &next).is_err() {
                             writer_peer.shutdown();
                             return;
@@ -580,6 +690,12 @@ async fn serve_iroh_peer(
             }
 
             if flush_batch(&mut send, &mut batch).await.is_err() {
+                writer_peer.shutdown();
+                break;
+            }
+            if saw_refused {
+                let _ = send.finish();
+                let _ = tokio::time::timeout(Duration::from_millis(300), send.stopped()).await;
                 writer_peer.shutdown();
                 break;
             }
@@ -600,6 +716,9 @@ async fn serve_iroh_peer(
 
     peer.shutdown();
     writer_task.abort();
+    if let Ok(mut ids) = peer_identities.lock() {
+        ids.remove(&mac);
+    }
     let failed = hub
         .lock()
         .ok()
@@ -622,6 +741,7 @@ struct P2pShared {
     inbox: Mutex<VecDeque<(Mac, Vec<u8>)>>,
     ping_ms: AtomicU32,
     pending_ping: Mutex<Option<(u64, Instant)>>,
+    disconnect_reason: Mutex<Option<String>>,
 }
 
 struct P2pClientBackend {
@@ -717,6 +837,16 @@ impl P2pConnection {
         password: &str,
         requested_privacy: P2pPrivacyMode,
     ) -> Result<Self, String> {
+        Self::join_with_privacy_and_key(invite_code, nickname, password, requested_privacy, None)
+    }
+
+    pub fn join_with_privacy_and_key(
+        invite_code: &str,
+        nickname: &str,
+        password: &str,
+        requested_privacy: P2pPrivacyMode,
+        secret_key: Option<SecretKey>,
+    ) -> Result<Self, String> {
         let trimmed = invite_code.trim().to_owned();
         let ticket: EndpointTicket = trimmed
             .parse()
@@ -749,15 +879,25 @@ impl P2pConnection {
 
         let (endpoint, conn, mut send, recv, mac, room_name) = block_on_p2p(async move {
             let endpoint = match effective_privacy {
-                P2pPrivacyMode::Hybrid => Endpoint::builder(presets::N0)
-                    .bind()
-                    .await
-                    .map_err(|e| format!("could not start P2P endpoint: {e}"))?,
+                P2pPrivacyMode::Hybrid => {
+                    let mut builder = Endpoint::builder(presets::N0);
+                    if let Some(key) = secret_key {
+                        builder = builder.secret_key(key);
+                    }
+                    builder
+                        .bind()
+                        .await
+                        .map_err(|e| format!("could not start P2P endpoint: {e}"))?
+                }
                 P2pPrivacyMode::RelayOnly => {
-                    let ep = Endpoint::builder(presets::Minimal)
+                    let mut builder = Endpoint::builder(presets::Minimal)
                         .clear_ip_transports()
                         .portmapper_config(PortmapperConfig::Disabled)
-                        .relay_mode(RelayMode::Default)
+                        .relay_mode(RelayMode::Default);
+                    if let Some(key) = secret_key {
+                        builder = builder.secret_key(key);
+                    }
+                    let ep = builder
                         .bind()
                         .await
                         .map_err(|e| format!("could not start relay-only P2P endpoint: {e}"))?;
@@ -833,6 +973,7 @@ impl P2pConnection {
             inbox: Mutex::new(VecDeque::new()),
             ping_ms: AtomicU32::new(NO_PING),
             pending_ping: Mutex::new(None),
+            disconnect_reason: Mutex::new(None),
         });
 
         let (outbox, mut outgoing) = mpsc::channel::<ClientOut>(CLIENT_OUTBOX_CAPACITY);
@@ -933,7 +1074,13 @@ impl P2pConnection {
                             }
                         }
                     }
-                    FromRoom::Welcome { .. } | FromRoom::Refused(_) => {}
+                    FromRoom::Refused(reason) => {
+                        if let Ok(mut slot) = receiving.disconnect_reason.lock() {
+                            *slot = Some(reason);
+                        }
+                        break;
+                    }
+                    FromRoom::Welcome { .. } => {}
                 }
             }
             receiving.open.store(false, Ordering::Release);
@@ -963,7 +1110,6 @@ impl P2pConnection {
         self.backend.room_name()
     }
 
-    #[cfg(test)]
     pub fn mac(&self) -> Mac {
         self.backend.mac()
     }
@@ -978,6 +1124,15 @@ impl P2pConnection {
 
     pub fn ping_ms(&self) -> Option<u32> {
         self.backend.ping_ms()
+    }
+
+    pub fn disconnect_reason(&self) -> Option<String> {
+        self.backend
+            .shared
+            .disconnect_reason
+            .lock()
+            .ok()
+            .and_then(|r| r.clone())
     }
 
     pub fn playing(&self, game: &str) {
@@ -1284,6 +1439,98 @@ mod tests {
             err_nick.contains("nickname"),
             "expected clear duplicate-nickname reason, got: {err_nick}"
         );
+    }
+
+    #[test]
+    fn p2p_host_kick_and_ban_disconnects_and_blocks_rejoin() {
+        let host = P2pHost::start("Moderation Room", "", "Pit", 6).expect("p2p host");
+        let client_key = SecretKey::generate();
+
+        // Host cannot kick themselves.
+        assert!(!host.kick_member(host.mac(), false));
+
+        // Join as Client A and kick (not ban) -> disconnects with kicked reason, can rejoin.
+        let client_a = P2pConnection::join_with_privacy_and_key(
+            host.invite_code(),
+            "DarkPit",
+            "",
+            P2pPrivacyMode::Hybrid,
+            Some(client_key.clone()),
+        )
+        .expect("client A initial join");
+        let a_mac = client_a.mac();
+        assert!(host.kick_member(a_mac, false));
+
+        for _ in 0..100 {
+            if !client_a.open() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!client_a.open(), "kicked client must disconnect");
+        assert!(
+            client_a
+                .disconnect_reason()
+                .as_deref()
+                .is_some_and(|r| r.contains("kicked")),
+            "expected kicked disconnect reason, got: {:?}",
+            client_a.disconnect_reason()
+        );
+        drop(client_a);
+
+        // Rejoin after kick (not ban) must succeed.
+        let client_a2 = P2pConnection::join_with_privacy_and_key(
+            host.invite_code(),
+            "DarkPit",
+            "",
+            P2pPrivacyMode::Hybrid,
+            Some(client_key.clone()),
+        )
+        .expect("kicked client should be allowed to rejoin");
+
+        // Now ban Client A -> disconnects with banned reason and blocks rejoin with same key.
+        assert!(host.kick_member(client_a2.mac(), true));
+        for _ in 0..100 {
+            if !client_a2.open() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!client_a2.open(), "banned client must disconnect");
+        assert!(
+            client_a2
+                .disconnect_reason()
+                .as_deref()
+                .is_some_and(|r| r.contains("banned")),
+            "expected banned disconnect reason, got: {:?}",
+            client_a2.disconnect_reason()
+        );
+        drop(client_a2);
+
+        let err_rejoin = P2pConnection::join_with_privacy_and_key(
+            host.invite_code(),
+            "DarkPitRenamed",
+            "",
+            P2pPrivacyMode::Hybrid,
+            Some(client_key),
+        )
+        .err()
+        .expect("banned endpoint must be refused on rejoin");
+        assert!(
+            err_rejoin.contains("banned"),
+            "expected banned refusal reason, got: {err_rejoin}"
+        );
+
+        // Another client with a different endpoint key can still join.
+        let client_b = P2pConnection::join_with_privacy_and_key(
+            host.invite_code(),
+            "Palutena",
+            "",
+            P2pPrivacyMode::Hybrid,
+            Some(SecretKey::generate()),
+        )
+        .expect("unbanned peer must still be able to join");
+        assert!(client_b.open());
     }
 
     #[test]

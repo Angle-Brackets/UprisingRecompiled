@@ -37,6 +37,8 @@ pub enum Action {
     LoadState,
     /// leave the active multiplayer room or cancel a pending connection.
     LeaveRoom,
+    /// Host moderation: kick (and optionally ban for room lifetime) a member by virtual MAC.
+    KickRoomMember { mac: [u8; 6], ban: bool },
     /// Host a serverless Iroh P2P room with an invite code.
     HostP2pRoom,
     /// Join an Iroh P2P room using an invite code.
@@ -387,6 +389,8 @@ pub struct Menus {
     pub slot: u8,
     /// the multiplayer window, and the password typed in it.
     pub multiplayer_open: bool,
+    /// true while connected to any multiplayer room (disables cheats and save states).
+    pub in_multiplayer: bool,
     pub room_password: String,
     pub mp_ui: crate::kiu_multiplayer::MpUiState,
     /// the icons of the games offered for Download Play.
@@ -403,13 +407,21 @@ pub struct Menus {
     background: Background,
 }
 
+/// One connected member shown in the multiplayer room roster.
+pub struct RoomMemberView {
+    pub nickname: String,
+    pub game: String,
+    pub mac: [u8; 6],
+    pub is_self: bool,
+}
+
 /// the room the player is in, as the multiplayer window shows it.
 pub struct RoomView {
     pub name: String,
     pub description: Option<String>,
     pub address: Option<String>,
-    /// each member's nickname and the game they play.
-    pub members: Vec<(String, String)>,
+    /// each member's nickname, active game, virtual MAC, and whether it is this console.
+    pub members: Vec<RoomMemberView>,
     /// the port of the room this program holds open, when hosting TCP.
     pub port: Option<u16>,
     /// the Iroh P2P invite code when connected via P2P.
@@ -1346,19 +1358,29 @@ impl Menus {
                                     });
                                     ui.add_space(6.0);
                                     let slot_half = ((ui.available_width() - 8.0) * 0.5).floor();
+                                    let mp_disabled_tip = "Disabled while connected to a multiplayer room.";
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 0.0;
-                                        if parchment_button(ui, "Save State", Vec2::new(slot_half, 28.0), false)
-                                            .on_hover_text("F5 saves to this slot while playing.")
-                                            .clicked()
-                                        {
-                                            actions.push(Action::SaveState);
-                                        }
+                                        ui.add_enabled_ui(!self.in_multiplayer, |ui| {
+                                            if parchment_button(ui, "Save State", Vec2::new(slot_half, 28.0), false)
+                                                .on_hover_text("F5 saves to this slot while playing.")
+                                                .on_disabled_hover_text(mp_disabled_tip)
+                                                .clicked()
+                                            {
+                                                actions.push(Action::SaveState);
+                                            }
+                                        });
                                         ui.add_space(8.0);
-                                        let load_enabled = saved.is_some();
+                                        let load_enabled = saved.is_some() && !self.in_multiplayer;
+                                        let load_disabled_tip = if self.in_multiplayer {
+                                            mp_disabled_tip
+                                        } else {
+                                            "No save state in this slot yet."
+                                        };
                                         ui.add_enabled_ui(load_enabled, |ui| {
                                             if parchment_button(ui, "Load State", Vec2::new(slot_half, 28.0), false)
                                                 .on_hover_text("F8 loads this slot while playing.")
+                                                .on_disabled_hover_text(load_disabled_tip)
                                                 .clicked()
                                             {
                                                 actions.push(Action::LoadState);
@@ -1368,11 +1390,22 @@ impl Menus {
                                 });
                             ui.add_space(8.0);
 
-                            let (reset_clicked, cheats_clicked) = pair(ui, "Reset Game", "Cheats");
+                            let mut reset_clicked = false;
+                            let mut cheats_clicked = false;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                reset_clicked = parchment_button(ui, "Reset Game", Vec2::new(half, 30.0), false).clicked();
+                                ui.add_space(gap);
+                                ui.add_enabled_ui(!self.in_multiplayer, |ui| {
+                                    cheats_clicked = parchment_button(ui, "Cheats", Vec2::new(half, 30.0), false)
+                                        .on_disabled_hover_text("Disabled while connected to a multiplayer room.")
+                                        .clicked();
+                                });
+                            });
                             if reset_clicked {
                                 actions.push(Action::Reset);
                             }
-                            if cheats_clicked {
+                            if cheats_clicked && !self.in_multiplayer {
                                 self.cheats_open = true;
                             }
                             ui.add_space(6.0);
@@ -1489,12 +1522,22 @@ impl Menus {
                     ui.label(RichText::new(saved.unwrap_or("empty")).weak());
                 });
                 ui.horizontal(|ui| {
-                    if ui.add_sized([98.0, 28.0], egui::Button::new("Save state")).on_hover_text("F5 saves to this slot while playing.").clicked() {
+                    if ui
+                        .add_enabled(!self.in_multiplayer, egui::Button::new("Save state").min_size(Vec2::new(98.0, 28.0)))
+                        .on_hover_text("F5 saves to this slot while playing.")
+                        .on_disabled_hover_text("Disabled while connected to a multiplayer room.")
+                        .clicked()
+                    {
                         actions.push(Action::SaveState);
                     }
                     if ui
-                        .add_enabled(saved.is_some(), egui::Button::new("Load state").min_size(Vec2::new(98.0, 28.0)))
+                        .add_enabled(saved.is_some() && !self.in_multiplayer, egui::Button::new("Load state").min_size(Vec2::new(98.0, 28.0)))
                         .on_hover_text("F8 loads this slot while playing.")
+                        .on_disabled_hover_text(if self.in_multiplayer {
+                            "Disabled while connected to a multiplayer room."
+                        } else {
+                            "No save state in this slot yet."
+                        })
                         .clicked()
                     {
                         actions.push(Action::LoadState);
@@ -1504,7 +1547,11 @@ impl Menus {
                 if wide(ui, "Settings") {
                     self.settings_open = true;
                 }
-                if wide(ui, "Cheats") {
+                if ui
+                    .add_enabled(!self.in_multiplayer, egui::Button::new("Cheats").min_size(Vec2::new(200.0, 28.0)))
+                    .on_disabled_hover_text("Disabled while connected to a multiplayer room.")
+                    .clicked()
+                {
                     self.cheats_open = true;
                 }
                 if wide(ui, "Multiplayer") {
@@ -1539,6 +1586,10 @@ impl Menus {
     /// each is on, and their notes.
     pub fn cheats(&mut self, ctx: &egui::Context, cheats: &[(String, bool, String, bool)]) -> Vec<Action> {
         let mut actions = Vec::new();
+        if self.in_multiplayer {
+            self.cheats_open = false;
+            return actions;
+        }
         let mut open = self.cheats_open;
         egui::Window::new("Cheats").open(&mut open).default_width(380.0).show(ctx, |ui| {
             let mut checkbox = |ui: &mut egui::Ui, index: usize, name: &str, enabled: bool, notes: &str| {

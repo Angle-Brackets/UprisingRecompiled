@@ -199,6 +199,10 @@ enum ClientControl<'a> {
     Ping {
         n: u64,
     },
+    Kick {
+        mac: Mac,
+        ban: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -221,12 +225,18 @@ enum ServerControl {
         region: String,
         #[serde(default)]
         region_label: String,
+        #[serde(default)]
+        is_host: bool,
+        #[serde(default)]
+        host_mac: Option<Mac>,
     },
     Refused {
         reason: String,
     },
     Members {
         list: Vec<WireMember>,
+        #[serde(default)]
+        host_mac: Option<Mac>,
     },
     Chat {
         from: String,
@@ -400,6 +410,7 @@ enum OutMsg {
     Packet(Mac, Vec<u8>),
     Playing(String),
     Chat(String),
+    Kick { mac: Mac, ban: bool },
     Close,
 }
 
@@ -409,6 +420,7 @@ struct WsShared {
     description: String,
     region_label: String,
     mac: Mac,
+    is_host: AtomicBool,
     open: AtomicBool,
     close_notify: tokio::sync::Notify,
     members: Mutex<Option<Vec<Member>>>,
@@ -416,6 +428,7 @@ struct WsShared {
     chat_lines: Mutex<VecDeque<String>>,
     ping_ms: AtomicU32,
     pending_ping: Mutex<Option<(u64, Instant)>>,
+    disconnect_reason: Mutex<Option<String>>,
 }
 
 impl WsShared {
@@ -632,8 +645,16 @@ impl WsRoomConnection {
         let pass = password.to_owned();
         let room_id_owned = room_id.to_owned();
 
-        let (ws_stream, mac, room_name, description, region_label, initial_members, initial_chat) =
-            crate::p2p::block_on_p2p(async move {
+        let (
+            ws_stream,
+            mac,
+            room_name,
+            description,
+            region_label,
+            initial_is_host,
+            initial_members,
+            initial_chat,
+        ) = crate::p2p::block_on_p2p(async move {
                 let tcp = tokio::time::timeout(
                     CONNECT_TIMEOUT,
                     tokio::net::TcpStream::connect((host.as_str(), port)),
@@ -705,18 +726,23 @@ impl WsRoomConnection {
                                     desc,
                                     region,
                                     region_label,
+                                    is_host,
+                                    host_mac,
                                 }) => {
                                     let label = if !region_label.is_empty() {
                                         region_label
                                     } else {
                                         region
                                     };
+                                    let effective_is_host =
+                                        is_host || host_mac.is_some_and(|hm| hm == mac);
                                     return Ok((
                                         ws,
                                         mac,
                                         room,
                                         desc,
                                         label,
+                                        effective_is_host,
                                         buffered_members,
                                         buffered_chat,
                                     ));
@@ -729,7 +755,7 @@ impl WsRoomConnection {
                                     .await;
                                     return Err(format!("The room turned you away: {reason}"));
                                 }
-                                Ok(ServerControl::Members { list }) => {
+                                Ok(ServerControl::Members { list, .. }) => {
                                     buffered_members = Some(
                                         list.into_iter()
                                             .map(|m| Member {
@@ -766,6 +792,7 @@ impl WsRoomConnection {
             description,
             region_label,
             mac,
+            is_host: AtomicBool::new(initial_is_host),
             open: AtomicBool::new(true),
             close_notify: tokio::sync::Notify::new(),
             members: Mutex::new(initial_members),
@@ -773,6 +800,7 @@ impl WsRoomConnection {
             chat_lines: Mutex::new(VecDeque::new()),
             ping_ms: AtomicU32::new(NO_PING),
             pending_ping: Mutex::new(None),
+            disconnect_reason: Mutex::new(None),
         });
         shared.push_chat(format!(
             "* Connected to IP-protected room ({}).",
@@ -876,6 +904,14 @@ impl WsRoomConnection {
                             }
                         }
                     }
+                    Some(OutMsg::Kick { mac, ban }) => {
+                        if let Ok(json) = serde_json::to_string(&ClientControl::Kick { mac, ban }) {
+                            if ws_sink.send(Message::text(json)).await.is_err() {
+                                writer_shared.open.store(false, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
                     Some(OutMsg::Close) | None => {
                         let _ = tokio::time::timeout(Duration::from_secs(2), ws_sink.close()).await;
                         break;
@@ -911,7 +947,12 @@ impl WsRoomConnection {
                     Ok(msg) if msg.is_text() => {
                         let Some(text) = msg.as_text() else { continue };
                         match serde_json::from_str::<ServerControl>(text) {
-                            Ok(ServerControl::Members { list }) => {
+                            Ok(ServerControl::Members { list, host_mac }) => {
+                                if let Some(hm) = host_mac {
+                                    reader_shared
+                                        .is_host
+                                        .store(hm == reader_shared.mac, Ordering::Release);
+                                }
                                 let members: Vec<Member> = list
                                     .into_iter()
                                     .map(|m| Member {
@@ -943,6 +984,9 @@ impl WsRoomConnection {
                                 }
                             }
                             Ok(ServerControl::Refused { reason }) => {
+                                if let Ok(mut slot) = reader_shared.disconnect_reason.lock() {
+                                    *slot = Some(reason.clone());
+                                }
                                 reader_shared.push_chat(format!("* Disconnected: {reason}"));
                                 break;
                             }
@@ -998,6 +1042,30 @@ impl WsRoomConnection {
     pub fn region_label(&self) -> Option<String> {
         let r = &self.backend.shared.region_label;
         (!r.is_empty()).then(|| r.clone())
+    }
+
+    pub fn mac(&self) -> Mac {
+        self.backend.mac()
+    }
+
+    pub fn is_host(&self) -> bool {
+        self.backend.shared.is_host.load(Ordering::Acquire)
+    }
+
+    pub fn kick_member(&self, mac: Mac, ban: bool) -> bool {
+        if !self.is_host() || mac == self.backend.shared.mac {
+            return false;
+        }
+        self.backend.outbox.try_send(OutMsg::Kick { mac, ban }).is_ok()
+    }
+
+    pub fn disconnect_reason(&self) -> Option<String> {
+        self.backend
+            .shared
+            .disconnect_reason
+            .lock()
+            .ok()
+            .and_then(|r| r.clone())
     }
 
     pub fn open(&self) -> bool {
@@ -1125,6 +1193,86 @@ mod tests {
         assert_eq!(decode_server_packet(&server_frame[..8]), None);
         server_frame.push(0);
         assert_eq!(decode_server_packet(&server_frame), None);
+    }
+
+    #[test]
+    fn ws_room_kick_control_host_promotion_and_mid_session_refusal() {
+        let target_mac: Mac = [0x02, 0x5A, 0x4B, 0x00, 0x00, 0x02];
+        let self_mac: Mac = [0x02, 0x5A, 0x4B, 0x00, 0x00, 0x01];
+        let (kick_tx, kick_rx) = std::sync::mpsc::channel::<serde_json::Value>();
+
+        let addr = crate::p2p::block_on_p2p(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else { return };
+                let Ok((_, mut ws)) = ServerBuilder::new().accept(stream).await else { return };
+                let Some(Ok(_hello)) = ws.next().await else { return };
+                let welcome = serde_json::json!({
+                    "t": "welcome",
+                    "mac": self_mac,
+                    "room": "Mod Test",
+                    "desc": "",
+                    "region": "enam",
+                    "region_label": "NA-East",
+                    "is_host": true,
+                    "host_mac": self_mac,
+                });
+                let _ = ws.send(Message::text(welcome.to_string())).await;
+                while let Some(Ok(msg)) = ws.next().await {
+                    if !msg.is_text() {
+                        continue;
+                    }
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(msg.as_text().unwrap()) else {
+                        continue;
+                    };
+                    if val["t"] == "kick" {
+                        let _ = kick_tx.send(val);
+                        // Demote host via members host_mac update, then send mid-session refusal.
+                        let members = serde_json::json!({
+                            "t": "members",
+                            "list": [{ "nick": "Pit", "mac": self_mac, "game": "" }],
+                            "host_mac": target_mac,
+                        });
+                        let _ = ws.send(Message::text(members.to_string())).await;
+                        let refused = serde_json::json!({
+                            "t": "refused",
+                            "reason": "You were kicked from this room.",
+                        });
+                        let _ = ws.send(Message::text(refused.to_string())).await;
+                        let _ = ws.close().await;
+                        break;
+                    }
+                }
+            });
+            addr
+        });
+
+        let base = format!("http://{addr}");
+        let conn = WsRoomConnection::join(&base, "rm_modtest", "Pit", "").expect("join mock ws");
+        assert!(conn.is_host());
+        assert!(!conn.kick_member(self_mac, false), "host cannot kick self");
+        assert!(conn.kick_member(target_mac, true));
+
+        let received = kick_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("server must receive kick JSON frame");
+        assert_eq!(received["t"], "kick");
+        assert_eq!(received["ban"], true);
+        assert_eq!(received["mac"], serde_json::json!(target_mac));
+
+        for _ in 0..100 {
+            if !conn.open() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!conn.open());
+        assert!(!conn.is_host(), "members host_mac update must clear is_host");
+        assert_eq!(
+            conn.disconnect_reason().as_deref(),
+            Some("You were kicked from this room.")
+        );
     }
 
     #[test]
