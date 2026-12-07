@@ -2593,8 +2593,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::CloseRequested => {
-                self.flush_pending_zoom_save();
-                event_loop.exit();
+                self.begin_exit(event_loop);
             }
             // keys let go while another window has the keyboard never come
             WindowEvent::Focused(false) => {
@@ -6587,8 +6586,7 @@ impl App {
                 self.menus.rebinding_pad = None;
             }
             Action::Quit => {
-                self.flush_pending_zoom_save();
-                event_loop.exit();
+                self.begin_exit(event_loop);
             }
             Action::Settings => self.apply_settings(),
             Action::Keyboard(text, button) => {
@@ -6802,10 +6800,25 @@ impl App {
         self.touch_overlay.sync_state(visible, logical_size, game_mode, touch_layout);
     }
 
+    /// Immediately releases cursor grab, silences audio, and hides the desktop window
+    /// before leaving the winit event loop so teardown (Vulkan pipeline cache flush,
+    /// GPU/SDL3/HIDAPI cleanup) never leaves a frozen window sitting on screen.
+    fn begin_exit(&mut self, event_loop: &ActiveEventLoop) {
+        self.flush_pending_zoom_save();
+        self.set_mouse_aim(None);
+        if let Some(audio) = &self.audio {
+            audio.hold();
+        }
+        #[cfg(not(target_os = "android"))]
+        if let Some(window) = &self.window {
+            window.set_visible(false);
+        }
+        event_loop.exit();
+    }
+
     fn step(&mut self, event_loop: &ActiveEventLoop) {
         if self.stop {
-            self.flush_pending_zoom_save();
-            event_loop.exit();
+            self.begin_exit(event_loop);
             return;
         }
         if self.surface_suspended {

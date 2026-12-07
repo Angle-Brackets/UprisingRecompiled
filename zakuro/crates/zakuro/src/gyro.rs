@@ -1993,11 +1993,11 @@ pub(super) fn poll_loop(
             if let Ok(mut s) = shared.lock() {
                 s.device_name = None;
             }
-            for _ in 0..5 {
+            for _ in 0..50 {
                 if stop.load(Ordering::Relaxed) || !native_hid_paused.load(Ordering::Relaxed) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(10));
             }
             continue;
         }
@@ -2078,12 +2078,12 @@ pub(super) fn poll_loop(
                 s.device_name = None;
                 s.gamepad = None;
             }
-            // Wait up to 1.5 s before rescanning, waking quickly on shutdown.
-            for _ in 0..15 {
+            // Wait up to 1.5 s before rescanning, waking within ~10 ms on shutdown.
+            for _ in 0..150 {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(10));
             }
             continue;
         };
