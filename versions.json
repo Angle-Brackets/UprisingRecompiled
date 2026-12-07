@@ -1,10 +1,21 @@
 {
   "schema": 1,
   "latest": {
-    "release": "v0.3.8",
+    "release": "v0.3.9",
     "snapshot": "v0.1.1-rc.9"
   },
   "versions": [
+    {
+      "id": "v0.3.9",
+      "type": "release",
+      "date": "2026-12-07T05:04:54Z",
+      "commit": "87fac18",
+      "size": 23289981,
+      "sha256": "3ad77f99c853d6fd739785adcf0fcec183cd96253753f16c241463c0b4f3bc3a",
+      "nro_url": "https://github.com/Angle-Brackets/UprisingRecompiled/releases/download/v0.3.9/uprising_nx.nro",
+      "zip_url": "https://github.com/Angle-Brackets/UprisingRecompiled/releases/download/v0.3.9/UprisingNX-v0.3.9-switch.zip",
+      "notes": "Kid Icarus: Uprising Recompiled v0.3.9 \u2014 Treasure Hunt"
+    },
     {
       "id": "v0.3.8",
       "type": "release",
