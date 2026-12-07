@@ -3059,7 +3059,8 @@ impl ApplicationHandler for App {
                         }
                     }
                 }
-                if self.pointer_taken(consumed)
+                if !self.settings.menu_mouse_hover
+                    || self.pointer_taken(consumed)
                     || self.menus_blocking_game()
                     || self.touch_overlay.is_visible()
                     || self.keyboard.aiming()
@@ -7576,6 +7577,9 @@ impl App {
                     || self.touch_overlay.is_visible()
                 {
                     self.keyboard.clear_menu_wheel();
+                    self.menu_hover.clear();
+                    game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] = 0;
+                } else if !self.settings.menu_mouse_hover {
                     self.menu_hover.clear();
                     game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] = 0;
                 } else {

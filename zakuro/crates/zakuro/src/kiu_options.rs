@@ -5333,6 +5333,12 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                     "Scroll up/down during Land Battles to zoom the camera closer or farther out without holding a modifier (Air Battles still cycle powers; you can also customize Camera Zoom In / Out below).",
                     |ui| ui.checkbox(&mut settings.scroll_wheel_zoom, ""),
                 );
+                row(
+                    ui,
+                    "Menu mouse hover",
+                    "Highlight in-game menu buttons and dialogs automatically when hovering with the mouse cursor.",
+                    |ui| ui.checkbox(&mut settings.menu_mouse_hover, ""),
+                );
             }
         });
 

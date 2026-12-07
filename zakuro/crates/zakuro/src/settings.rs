@@ -2707,6 +2707,9 @@ pub struct Settings {
     /// When enabled, scrolling the mouse wheel directly zooms the Land Battle camera in/out.
     #[serde(default)]
     pub scroll_wheel_zoom: bool,
+    /// When enabled, hovering the mouse cursor over native KIU menu buttons/dialogs highlights them automatically.
+    #[serde(default)]
+    pub menu_mouse_hover: bool,
     /// On-foot camera pan mode for Mouse / Keyboard (Box Aim + Hold/Toggle or Always-On Direct Camera).
     #[serde(default, deserialize_with = "or_default")]
     pub land_camera_mode: CameraPanMode,
@@ -2899,6 +2902,7 @@ impl Default for Settings {
             land_camera_distance: 1.0,
             land_fov_offset: 0.0,
             scroll_wheel_zoom: false,
+            menu_mouse_hover: false,
             land_camera_mode: CameraPanMode::Hold,
             pause_unfocused: true,
             recapture_mouse: true,
@@ -3395,12 +3399,14 @@ mod tests {
         assert!((def.land_camera_distance - 1.0).abs() < 1e-6);
         assert!((def.land_fov_offset - 0.0).abs() < 1e-6);
         assert!(!def.scroll_wheel_zoom);
+        assert!(!def.menu_mouse_hover);
 
         // Legacy TOML without the new keys defaults cleanly.
         let legacy = Settings::from_toml_str("show_fps = true\n").unwrap();
         assert!((legacy.land_camera_distance - 1.0).abs() < 1e-6);
         assert!((legacy.land_fov_offset - 0.0).abs() < 1e-6);
         assert!(!legacy.scroll_wheel_zoom);
+        assert!(!legacy.menu_mouse_hover);
 
         // Out-of-range and NaN TOML values clamp safely.
         let bad = Settings::from_toml_str(
@@ -3421,11 +3427,13 @@ mod tests {
         custom.land_camera_distance = 1.45;
         custom.land_fov_offset = 14.0;
         custom.scroll_wheel_zoom = true;
+        custom.menu_mouse_hover = true;
         let text = toml::to_string_pretty(&custom).unwrap();
         let loaded = Settings::from_toml_str(&text).unwrap();
         assert!((loaded.land_camera_distance - 1.45).abs() < 1e-6);
         assert!((loaded.land_fov_offset - 14.0).abs() < 1e-6);
         assert!(loaded.scroll_wheel_zoom);
+        assert!(loaded.menu_mouse_hover);
     }
 
     #[test]
