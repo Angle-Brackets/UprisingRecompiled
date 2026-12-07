@@ -1679,7 +1679,7 @@ impl Gpu {
         height >= 400 && color != 0 && color <= source && source < color + width * height * 4
     }
 
-    fn stereo_active(&self) -> bool {
+    pub fn stereo_active(&self) -> bool {
         let top = self.framebuffers[0];
         !self.should_skip_right_eye()
             && top.format & 0x60 == 0x20

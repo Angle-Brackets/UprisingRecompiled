@@ -1499,12 +1499,23 @@ impl System {
         self.pacing.between
     }
 
+    /// Whether `gpu_picture` must keep Left and Right eye interpolated outputs
+    /// lockstep-synchronized. Only true when Stereo 3D is actually active on the
+    /// host (`gpu.stereo_active()`, i.e. right-eye rendering is NOT skipped).
+    /// Titles like Kid Icarus: Uprising keep 3D GSP framebuffer addresses
+    /// configured (`draws_in_3d() == true`) even in mono mode (`skip_right_eye = true`);
+    /// requiring a right-eye interpolated image when the right eye is skipped causes
+    /// mono interpolation to silently fall back to the raw 30 FPS `screen_image`.
+    fn needs_stereo_eye_sync(&self, screen: zakuro_common::Screen) -> bool {
+        screen == zakuro_common::Screen::Top && self.draws_in_3d() && self.gpu.stereo_active()
+    }
+
     fn gpu_picture(&mut self, screen: zakuro_common::Screen, right: bool) -> Option<zakuro_gpu::GpuScreen> {
         if !self.gpu.shows_directly() {
             return None;
         }
         let now = self.screen_ref(screen, right)?;
-        let stereo_top = screen == zakuro_common::Screen::Top && self.draws_in_3d();
+        let stereo_top = self.needs_stereo_eye_sync(screen);
         let other_ref = if stereo_top {
             self.screen_ref(zakuro_common::Screen::Top, !right)
         } else {
@@ -2052,6 +2063,35 @@ mod tests {
         system.set_slider_3d(0.5);
         let page = system.memory.phys.shared_page_mut();
         assert_eq!((f32::from_le_bytes(page[0x80..0x84].try_into().unwrap()), page[0x84]), (0.5, 0), "the LED not forced off");
+    }
+
+    /// Regression test: titles like Kid Icarus: Uprising keep 3D GSP framebuffer
+    /// addresses configured (`draws_in_3d() == true`) even when Stereo 3D is Off
+    /// and the host skips right-eye draws (`skip_right_eye = true`). In that mono
+    /// mode, `gpu_picture(Top)` must NOT wait for a right-eye interpolated image,
+    /// otherwise mono interpolation silently falls back to the raw 30 FPS frame.
+    #[test]
+    fn mono_mode_with_3d_framebuffers_does_not_block_interpolation_on_right_eye() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut system = System::new(Config::default());
+        let config = &mut system.gpu.framebuffers[0];
+        config.address_a_left = 0x1830_0000;
+        config.address_a_right = 0x1834_6500;
+        config.format = 0x0321; // bit 5 set, bit 6 clear -> 3D format
+
+        // Stereo 3D enabled (right eye rendered): top screen requires eye lockstep,
+        // bottom screen does not.
+        system.gpu.flags().skip_right_eye.store(false, Relaxed);
+        assert!(system.draws_in_3d());
+        assert!(system.needs_stereo_eye_sync(zakuro_common::Screen::Top));
+        assert!(!system.needs_stereo_eye_sync(zakuro_common::Screen::Bottom));
+
+        // Stereo 3D off (mono mode, right eye skipped): top screen must NOT require
+        // a right-eye interpolated image even though guest GSP still has 3D addresses.
+        system.gpu.flags().skip_right_eye.store(true, Relaxed);
+        assert!(system.draws_in_3d());
+        assert!(!system.needs_stereo_eye_sync(zakuro_common::Screen::Top));
+        assert!(!system.needs_stereo_eye_sync(zakuro_common::Screen::Bottom));
     }
 
     /// a zero sleep with nobody else ready to run is a no-op: the calling
