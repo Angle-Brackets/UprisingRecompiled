@@ -401,6 +401,8 @@ pub(crate) fn take(system: &mut System, from: Mac, message: DlpMessage) {
                 send(system, from, &DlpMessage::Refused);
                 return;
             };
+            let mut node = node;
+            node.truncate(0x28);
             let stage = if dlp.manual { Stage::NeedsAuth } else { Stage::Accepted };
             system.services.dlp.guests.push(Guest { node_id, mac: from, node, stage, sent: 0 });
             log::info!("dlp: a guest joined as node {node_id}");
@@ -409,6 +411,15 @@ pub(crate) fn take(system: &mut System, from: Mac, message: DlpMessage) {
             }
         }
         DlpMessage::Need { needs } => {
+            if !system
+                .services
+                .dlp
+                .guests
+                .iter()
+                .any(|guest| guest.mac == from && guest.stage == Stage::NeedsDistributeAck)
+            {
+                return;
+            }
             let has = needs && decrypted(system).is_some();
             let dlp = &mut system.services.dlp;
             let Some(guest) = dlp.guests.iter_mut().find(|guest| guest.mac == from && guest.stage == Stage::NeedsDistributeAck) else { return };

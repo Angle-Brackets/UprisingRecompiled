@@ -33,6 +33,11 @@ const MAX_GAME: usize = 128;
 const MAX_PASSWORD: usize = 256;
 const MAX_HANDSHAKES: usize = 32;
 const MAX_MEMBERS: usize = 64;
+const MAX_BANNED_PEERS: usize = 256;
+const MAX_INBOX_PACKETS: usize = 1024;
+const MAX_INBOX_BYTES: usize = 8 * 1024 * 1024;
+const HUB_MAX_PACKETS_PER_SEC: u32 = 500;
+const HUB_MAX_PLAYING_PER_5S: u32 = 6;
 const PEER_OUTBOX_CAPACITY: usize = 256;
 const CLIENT_OUTBOX_CAPACITY: usize = 512;
 /// how long joining waits for the room to answer.
@@ -94,6 +99,10 @@ pub trait RoomBackend: Send + Sync {
     fn receive(&self) -> Vec<(Mac, Vec<u8>)>;
     fn clear_inbox(&self);
     fn ping_ms(&self) -> Option<u32>;
+    /// `true` for networked multiplayer rooms, `false` for solo virtual `local_only()` links.
+    fn is_networked(&self) -> bool {
+        true
+    }
 }
 
 enum PeerOut {
@@ -255,6 +264,48 @@ impl Drop for HandshakeGuard {
     }
 }
 
+struct MemberRate {
+    pkt_window_start: Instant,
+    pkts_in_window: u32,
+    playing_window_start: Instant,
+    playing_in_window: u32,
+}
+
+impl MemberRate {
+    fn new(now: Instant) -> Self {
+        Self {
+            pkt_window_start: now,
+            pkts_in_window: 0,
+            playing_window_start: now,
+            playing_in_window: 0,
+        }
+    }
+
+    fn allow_packet(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.pkt_window_start) >= Duration::from_secs(1) {
+            self.pkt_window_start = now;
+            self.pkts_in_window = 0;
+        }
+        if self.pkts_in_window >= HUB_MAX_PACKETS_PER_SEC {
+            return false;
+        }
+        self.pkts_in_window += 1;
+        true
+    }
+
+    fn allow_playing(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.playing_window_start) >= Duration::from_secs(5) {
+            self.playing_window_start = now;
+            self.playing_in_window = 0;
+        }
+        if self.playing_in_window >= HUB_MAX_PLAYING_PER_5S {
+            return false;
+        }
+        self.playing_in_window += 1;
+        true
+    }
+}
+
 /// Transport-agnostic room seat table and packet router shared by Direct TCP
 /// (`Server`) and Iroh QUIC P2P (`P2pHost`).
 pub struct HubCore {
@@ -263,6 +314,8 @@ pub struct HubCore {
     most: usize,
     /// The members, and the sink each is pushed messages through.
     taken: Vec<(Member, Arc<dyn HubSink>)>,
+    /// Per-member rate-limiting state.
+    rates: HashMap<Mac, MemberRate>,
     /// The last part of the next MAC address handed out.
     next: u32,
 }
@@ -274,6 +327,7 @@ impl HubCore {
             password: truncate_utf8(password, MAX_PASSWORD),
             most: most.clamp(2, MAX_MEMBERS),
             taken: Vec::new(),
+            rates: HashMap::new(),
             next: 1,
         }
     }
@@ -336,21 +390,46 @@ impl HubCore {
     /// Routes an incoming member message and returns any sinks whose outboxes
     /// overflowed or closed so callers can shut them down after unlocking.
     pub fn handle_message(&mut self, from: Mac, message: ToRoom) -> Vec<Arc<dyn HubSink>> {
+        if !self.taken.iter().any(|(member, _)| member.mac == from) {
+            return Vec::new();
+        }
         match message {
             ToRoom::Packet { to, body } => {
                 if body.len() > MAX_PACKET_BODY {
                     log::warn!("room: dropping oversized packet ({} bytes) from {from:02X?}", body.len());
                     Vec::new()
                 } else {
+                    let now = Instant::now();
+                    let allowed = self
+                        .rates
+                        .entry(from)
+                        .or_insert_with(|| MemberRate::new(now))
+                        .allow_packet(now);
+                    if !allowed {
+                        return Vec::new();
+                    }
                     let packet = FromRoom::Packet { from, body };
                     self.broadcast(Some(from), Some(to), &packet)
                 }
             }
             ToRoom::Playing(game) => {
                 let game = truncate_utf8(&game, MAX_GAME);
-                if let Some((member, _)) = self.taken.iter_mut().find(|(member, _)| member.mac == from) {
-                    member.game = game;
+                let Some((member, _)) = self.taken.iter_mut().find(|(member, _)| member.mac == from) else {
+                    return Vec::new();
+                };
+                if member.game == game {
+                    return Vec::new();
                 }
+                let now = Instant::now();
+                if !self
+                    .rates
+                    .entry(from)
+                    .or_insert_with(|| MemberRate::new(now))
+                    .allow_playing(now)
+                {
+                    return Vec::new();
+                }
+                member.game = game;
                 self.announce(None)
             }
             ToRoom::Ping(seq) => {
@@ -368,6 +447,7 @@ impl HubCore {
 
     pub fn remove(&mut self, mac: Mac) -> Vec<Arc<dyn HubSink>> {
         self.taken.retain(|(member, _)| member.mac != mac);
+        self.rates.remove(&mac);
         self.announce(None)
     }
 
@@ -378,6 +458,7 @@ impl HubCore {
             return (false, Vec::new());
         };
         let (_, sink) = self.taken.remove(pos);
+        self.rates.remove(&mac);
         let mut failed = Vec::new();
         if !sink.try_send(FromRoom::Refused(reason.to_owned())) {
             failed.push(sink);
@@ -446,6 +527,10 @@ impl Server {
                         if stopping.load(Ordering::Relaxed) {
                             let _ = stream.shutdown(Shutdown::Both);
                             break;
+                        }
+                        if banned.lock().is_ok_and(|set| set.contains(&address.ip())) {
+                            let _ = stream.shutdown(Shutdown::Both);
+                            continue;
                         }
                         let claimed = handshakes
                             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -526,32 +611,34 @@ impl Server {
     /// Kicks a member from the room, optionally banning their IP address for the
     /// lifetime of this room (ignoring loopback so local hosts cannot self-ban).
     pub fn kick_member(&self, mac: Mac, ban: bool) -> bool {
-        if ban {
-            if let Some(ip) = self.peer_ips.lock().ok().and_then(|ips| ips.get(&mac).copied()) {
-                if !ip.is_loopback() {
-                    if let Ok(mut banned) = self.banned_ips.lock() {
-                        banned.insert(ip);
-                    }
-                }
-            }
-        }
         let reason = if ban {
             "You were banned from this room."
         } else {
             "You were kicked from this room."
         };
-        let (kicked, failed) = self
-            .seats
-            .lock()
-            .ok()
-            .map(|mut seats| seats.kick(mac, reason))
-            .unwrap_or((false, Vec::new()));
-        shutdown_all(failed);
-        if kicked {
-            if let Ok(mut ips) = self.peer_ips.lock() {
-                ips.remove(&mac);
+        // Hold `seats` across ban recording and `kick()` to eliminate join-vs-ban TOCTOU races.
+        let (kicked, failed) = match self.seats.lock() {
+            Ok(mut seats) => {
+                let (kicked, failed) = seats.kick(mac, reason);
+                if kicked {
+                    let peer_ip = self.peer_ips.lock().ok().and_then(|mut ips| ips.remove(&mac));
+                    if ban {
+                        if let Some(ip) = peer_ip {
+                            if !ip.is_loopback() {
+                                if let Ok(mut banned) = self.banned_ips.lock() {
+                                    if banned.len() < MAX_BANNED_PEERS {
+                                        banned.insert(ip);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (kicked, failed)
             }
-        }
+            Err(_) => (false, Vec::new()),
+        };
+        shutdown_all(failed);
         kicked
     }
 
@@ -622,7 +709,17 @@ fn seat(
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            room.join(version, nickname.clone(), password, sink)
+            if banned_ips.lock().is_ok_and(|banned| banned.contains(&peer_ip)) {
+                Err("You are banned from this room.".into())
+            } else {
+                let res = room.join(version, nickname.clone(), password, sink);
+                if let Ok((mac, _)) = &res {
+                    if let Ok(mut ips) = peer_ips.lock() {
+                        ips.insert(*mac, peer_ip);
+                    }
+                }
+                res
+            }
         };
         match joined {
             Ok(joined) => joined,
@@ -632,9 +729,6 @@ fn seat(
             }
         }
     };
-    if let Ok(mut ips) = peer_ips.lock() {
-        ips.insert(mac, peer_ip);
-    }
     shutdown_all(failed_on_join);
     drop(handshake_guard);
     // Move ONLY `writer_closed`, `writer_stream`, `outgoing`, and `writer_guard` into
@@ -902,16 +996,34 @@ impl Connection {
                 while let Ok(message) = read::<FromRoom>(&mut reader) {
                     match message {
                         FromRoom::Members(members) => {
+                            let bounded: Vec<Member> = members
+                                .into_iter()
+                                .take(MAX_MEMBERS)
+                                .map(|m| Member {
+                                    nickname: truncate_utf8(&m.nickname, MAX_NICKNAME),
+                                    mac: m.mac,
+                                    game: truncate_utf8(&m.game, MAX_GAME),
+                                })
+                                .collect();
                             if let Ok(mut known) = receiving.members.lock() {
-                                *known = Some(members);
+                                *known = Some(bounded);
                             }
                         }
                         FromRoom::Packet { from, body } => {
+                            if body.len() > MAX_PACKET_BODY {
+                                continue;
+                            }
                             if let Ok(mut inbox) = receiving.inbox.lock() {
-                                // a console that stopped taking them does not
-                                // pile them up for good
-                                if inbox.len() >= 4096 {
-                                    inbox.pop_front();
+                                let mut total_bytes: usize =
+                                    inbox.iter().map(|(_, b)| b.len()).sum();
+                                while inbox.len() >= MAX_INBOX_PACKETS
+                                    || total_bytes.saturating_add(body.len()) > MAX_INBOX_BYTES
+                                {
+                                    if let Some((_, dropped)) = inbox.pop_front() {
+                                        total_bytes = total_bytes.saturating_sub(dropped.len());
+                                    } else {
+                                        break;
+                                    }
                                 }
                                 inbox.push_back((from, body));
                             }
@@ -933,7 +1045,7 @@ impl Connection {
                         }
                         FromRoom::Refused(reason) => {
                             if let Ok(mut slot) = receiving.disconnect_reason.lock() {
-                                *slot = Some(reason);
+                                *slot = Some(truncate_utf8(&reason, 256));
                             }
                             break;
                         }
@@ -1093,6 +1205,11 @@ impl Link {
         self.backend.open()
     }
 
+    /// `true` when backed by an actual multiplayer room, `false` for solo `local_only()`.
+    pub fn is_networked(&self) -> bool {
+        self.backend.is_networked()
+    }
+
     /// the MAC addresses currently present in the room, once the room has
     /// reported its member list.
     pub fn member_macs(&self) -> Option<Vec<Mac>> {
@@ -1189,6 +1306,7 @@ impl Link {
             fn receive(&self) -> Vec<(Mac, Vec<u8>)> { Vec::new() }
             fn clear_inbox(&self) {}
             fn ping_ms(&self) -> Option<u32> { Some(0) }
+            fn is_networked(&self) -> bool { false }
         }
         Link::from_backend(Arc::new(LocalOnlyBackend))
     }

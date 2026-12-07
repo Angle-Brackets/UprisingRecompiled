@@ -84,10 +84,10 @@ export function resolveRegion(
 }
 
 function stripControlChars(input: string): string {
-  // Replace whitespace controls (\t, \n, \r) with space, strip other ASCII control chars.
+  // Replace whitespace controls (\t, \n, \r) with space, strip ASCII/C1 control and Unicode format/BiDi chars.
   return input
     .replace(/[\r\n\t]+/g, " ")
-    .replace(/[\u0000-\u001f\u007f]/g, "");
+    .replace(/[\p{Cc}\p{Cf}]/gu, "");
 }
 
 function sliceCodePoints(input: string, maxChars: number): string {
@@ -113,12 +113,20 @@ export function sanitizeDescription(raw: unknown): string {
   return sliceCodePoints(stripControlChars(raw).trim(), 120).trim();
 }
 
+const RESERVED_NICKNAMES = new Set(["room", "system", "server", "host"]);
+
 export function sanitizeNickname(raw: unknown): string {
   if (typeof raw !== "string") {
     return "Player";
   }
-  const cleaned = sliceCodePoints(stripControlChars(raw).trim(), 16).trim();
-  return cleaned.length > 0 ? cleaned : "Player";
+  const cleaned = sliceCodePoints(
+    stripControlChars(raw).trim().replace(/^\*+\s*/, ""),
+    16,
+  ).trim();
+  if (cleaned.length === 0 || RESERVED_NICKNAMES.has(cleaned.toLowerCase())) {
+    return "Player";
+  }
+  return cleaned;
 }
 
 export function sanitizeGame(raw: unknown): string {
@@ -218,14 +226,14 @@ export async function verifyPassword(
   return constantTimeEqual(hash, expectedHash);
 }
 
-export const ROOM_ID_REGEX = /^rm_[0-9a-f]{16}$/;
+export const ROOM_ID_REGEX = /^rm_[0-9a-f]{16,32}$/;
 
 export function isValidRoomId(id: string): boolean {
   return ROOM_ID_REGEX.test(id);
 }
 
 export function generateRoomId(): string {
-  const bytes = new Uint8Array(8);
+  const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
   return `rm_${bytesToHex(bytes)}`;
 }

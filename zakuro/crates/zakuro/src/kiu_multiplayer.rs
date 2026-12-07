@@ -498,7 +498,7 @@ fn draw_connected_room(
                 if room.address.is_some() {
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Connected via Citra / Azahar Room (ENet UDP · IP hidden)")
+                        RichText::new("Connected via Citra / Azahar Room (ENet UDP · Direct to Room Host)")
                             .small()
                             .color(Color32::from_rgb(84, 74, 66)),
                     );

@@ -139,14 +139,20 @@ impl Guest {
             DlpMessage::Taken { .. } if session.phase == Phase::Asking => session.phase = Phase::Waiting,
             DlpMessage::Refused => session.phase = Phase::Failed("the host turned this console away".into()),
             DlpMessage::Leave => session.phase = Phase::Failed("the host ended the session".into()),
-            DlpMessage::Start => {
+            DlpMessage::Start if session.phase == Phase::Waiting => {
+                session.received.clear();
                 let needs = !session.has_child;
                 session.phase = if needs { Phase::Receiving { got: 0, total: 0 } } else { Phase::Ready };
                 reply = Some(DlpMessage::Need { needs });
             }
             DlpMessage::Piece { offset, total, data } => {
-                if let Phase::Receiving { .. } = session.phase {
-                    if session.received.len() as u64 == offset && total <= 64 << 20 {
+                if let Phase::Receiving { total: expected_total, .. } = session.phase {
+                    let max_total = 64u64 << 20;
+                    let total_ok = total > 0
+                        && total <= max_total
+                        && (expected_total == 0 || expected_total == total);
+                    let next_len = (session.received.len() as u64).saturating_add(data.len() as u64);
+                    if total_ok && session.received.len() as u64 == offset && next_len <= total {
                         session.received.extend_from_slice(&data);
                         let got = session.received.len() as u64;
                         session.phase = if got >= total { Phase::Ready } else { Phase::Receiving { got, total } };

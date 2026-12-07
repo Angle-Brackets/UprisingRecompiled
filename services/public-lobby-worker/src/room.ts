@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import {
   PROTOCOL_VERSION,
+  constantTimeEqual,
   decodeClientBatch,
   encodeServerPacket,
   generateSalt,
@@ -32,11 +33,26 @@ const HEARTBEAT_AFTER_JOIN_MS = 60_000;
 const HEARTBEAT_ALARM_MS = 45_000;
 const MAX_TEXT_FRAME_CHARS = 8192;
 const MAX_PENDING_UNAUTH_SOCKETS = 16;
+const MAX_PENDING_UNAUTH_PER_IP = 2;
 const CONTROL_RATE_WINDOW_MS = 5_000;
 const CONTROL_RATE_MAX_MSGS = 6;
 const WRONG_PASSWORD_WINDOW_MS = 60_000;
-const WRONG_PASSWORD_MAX_ATTEMPTS = 15;
+const WRONG_PASSWORD_MAX_PER_IP = 5;
+const MAX_WRONG_PASSWORD_IPS = 128;
 const MAX_BANNED_IPS_PER_ROOM = 64;
+const MAX_PACKETS_PER_SEC = 300;
+const MAX_BYTES_PER_SEC = 262_144;
+const MAX_PINGS_PER_SEC = 3;
+const MAX_BAD_FRAMES_BEFORE_CLOSE = 10;
+const UNLISTED_IDLE_TIMEOUT_MS = 60 * 60_000;
+
+interface PeerTrafficCounter {
+  sec: number;
+  packets: number;
+  bytes: number;
+  pings: number;
+  badFrames: number;
+}
 
 interface AuthenticatedPeer {
   ws: WebSocket;
@@ -53,7 +69,9 @@ export class RoomDO extends DurableObject<Env> {
   private readonly handshaking = new WeakSet<WebSocket>();
   private readonly closedSockets = new WeakSet<WebSocket>();
   private readonly controlRateLimits = new WeakMap<WebSocket, number[]>();
-  private wrongPasswordWindow: number[] = [];
+  private readonly peerTraffic = new WeakMap<WebSocket, PeerTrafficCounter>();
+  private wrongPasswordByIp = new Map<string, number[]>();
+  private lastActivityAt = Date.now();
   private destroyed = false;
   private directoryQueue: Promise<unknown> = Promise.resolve();
 
@@ -122,7 +140,7 @@ export class RoomDO extends DurableObject<Env> {
     return peers;
   }
 
-  private countPendingUnauthSockets(): number {
+  private countPendingUnauthSockets(ipHash?: string): number {
     let count = 0;
     for (const ws of this.ctx.getWebSockets()) {
       if (!this.isSocketOpen(ws)) {
@@ -130,10 +148,53 @@ export class RoomDO extends DurableObject<Env> {
       }
       const att = this.getAttachment(ws);
       if (!att.authenticated) {
-        count++;
+        if (ipHash === undefined || att.ipHash === ipHash) {
+          count++;
+        }
       }
     }
     return count;
+  }
+
+  private getPeerTraffic(ws: WebSocket, now: number): PeerTrafficCounter {
+    const sec = Math.floor(now / 1000);
+    let counter = this.peerTraffic.get(ws);
+    if (!counter) {
+      counter = { sec, packets: 0, bytes: 0, pings: 0, badFrames: 0 };
+      this.peerTraffic.set(ws, counter);
+    } else if (counter.sec !== sec) {
+      counter.sec = sec;
+      counter.packets = 0;
+      counter.bytes = 0;
+      counter.pings = 0;
+    }
+    return counter;
+  }
+
+  private recordBadFrame(ws: WebSocket): void {
+    const counter = this.getPeerTraffic(ws, Date.now());
+    counter.badFrames += 1;
+    if (counter.badFrames >= MAX_BAD_FRAMES_BEFORE_CLOSE) {
+      this.refuseAndClose(ws, "Too many malformed frames.");
+    }
+  }
+
+  private checkDirectoryCapacity(): Promise<DirectoryUpsertResult> {
+    return this.enqueueDirectory(async () => {
+      if (this.destroyed) {
+        return { ok: true, status: 200 };
+      }
+      const stub = this.getDirectoryStub();
+      const res = await stub.fetch("https://directory.internal/capacity", {
+        method: "GET",
+      });
+      if (!res.ok) {
+        const errorBody = await res.text();
+        return { ok: false, status: res.status, errorBody };
+      }
+      await res.body?.cancel();
+      return { ok: true, status: res.status };
+    });
   }
 
   private getEarliestUnauthConnectedAt(excludeWs?: WebSocket): number | null {
@@ -279,7 +340,7 @@ export class RoomDO extends DurableObject<Env> {
 
   private async destroyRoom(roomId?: string, unlisted = false): Promise<void> {
     this.destroyed = true;
-    this.wrongPasswordWindow = [];
+    this.wrongPasswordByIp.clear();
 
     for (const ws of this.ctx.getWebSockets()) {
       this.closedSockets.add(ws);
@@ -341,19 +402,22 @@ export class RoomDO extends DurableObject<Env> {
         banned_ip_hashes: [],
       };
 
-      const dirRes = await this.upsertDirectory(cfg, 0, now, true);
-      if (!dirRes.ok) {
-        return new Response(
-          dirRes.errorBody ?? JSON.stringify({ error: "Directory rejected room." }),
-          {
-            status: dirRes.status,
-            headers: { "Content-Type": "application/json" },
-          },
-        );
+      if (!cfg.unlisted) {
+        const dirRes = await this.checkDirectoryCapacity();
+        if (!dirRes.ok) {
+          return new Response(
+            dirRes.errorBody ?? JSON.stringify({ error: "Directory rejected room." }),
+            {
+              status: dirRes.status,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
       }
 
       this.destroyed = false;
-      this.wrongPasswordWindow = [];
+      this.wrongPasswordByIp.clear();
+      this.lastActivityAt = now;
       await this.saveConfig(cfg);
       await this.ctx.storage.setAlarm(now + INITIAL_EMPTY_GRACE_MS);
 
@@ -372,6 +436,22 @@ export class RoomDO extends DurableObject<Env> {
         );
       }
 
+      const initialCfg = await this.loadConfig();
+      if (!initialCfg || !initialCfg.active || this.destroyed) {
+        return Response.json(
+          { error: "Room is closed or does not exist." },
+          { status: 404 },
+        );
+      }
+
+      const rawIp = request.headers.get("CF-Connecting-IP")?.trim() ?? "";
+      const ipHash =
+        rawIp.length > 0 && initialCfg.ban_salt
+          ? await sha256Hex(`${initialCfg.ban_salt}:${rawIp}`)
+          : "";
+
+      // Re-validate active state, ban list, and unauth caps synchronously after async hashing
+      // so concurrent upgrades or a concurrent destroyRoom() cannot race past limits.
       const cfg = await this.loadConfig();
       if (!cfg || !cfg.active || this.destroyed) {
         return Response.json(
@@ -379,19 +459,27 @@ export class RoomDO extends DurableObject<Env> {
           { status: 404 },
         );
       }
-
+      if (ipHash && cfg.banned_ip_hashes?.includes(ipHash)) {
+        return Response.json(
+          { error: "You are banned from this room." },
+          { status: 403 },
+        );
+      }
       if (this.countPendingUnauthSockets() >= MAX_PENDING_UNAUTH_SOCKETS) {
         return Response.json(
           { error: "Too many pending connections." },
           { status: 429 },
         );
       }
-
-      const rawIp = request.headers.get("CF-Connecting-IP")?.trim() ?? "";
-      const ipHash =
-        rawIp.length > 0 && cfg.ban_salt
-          ? await sha256Hex(`${cfg.ban_salt}:${rawIp}`)
-          : "";
+      if (
+        ipHash &&
+        this.countPendingUnauthSockets(ipHash) >= MAX_PENDING_UNAUTH_PER_IP
+      ) {
+        return Response.json(
+          { error: "Too many pending connections from your address." },
+          { status: 429 },
+        );
+      }
 
       const pair = new WebSocketPair();
       const client = pair[0];
@@ -432,6 +520,8 @@ export class RoomDO extends DurableObject<Env> {
       if (message.length > MAX_TEXT_FRAME_CHARS) {
         if (!att.authenticated) {
           this.refuseAndClose(ws, "Message too large.");
+        } else {
+          this.recordBadFrame(ws);
         }
         return;
       }
@@ -442,6 +532,8 @@ export class RoomDO extends DurableObject<Env> {
         if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
           if (!att.authenticated) {
             this.refuseAndClose(ws, "Malformed handshake message.");
+          } else {
+            this.recordBadFrame(ws);
           }
           return;
         }
@@ -449,6 +541,8 @@ export class RoomDO extends DurableObject<Env> {
       } catch {
         if (!att.authenticated) {
           this.refuseAndClose(ws, "Malformed JSON.");
+        } else {
+          this.recordBadFrame(ws);
         }
         return;
       }
@@ -464,6 +558,7 @@ export class RoomDO extends DurableObject<Env> {
 
     if (message instanceof ArrayBuffer) {
       if (!att.authenticated || att.mac === null) {
+        this.refuseAndClose(ws, "Expected hello handshake.");
         return;
       }
       this.handleBinaryBatch(ws, att.mac, new Uint8Array(message));
@@ -503,10 +598,13 @@ export class RoomDO extends DurableObject<Env> {
 
       if (initialCfg.has_password) {
         const now = Date.now();
-        this.wrongPasswordWindow = this.wrongPasswordWindow.filter(
-          (ts) => ts > now - WRONG_PASSWORD_WINDOW_MS,
+        const pwKey = att.ipHash || "local";
+        const cutoff = now - WRONG_PASSWORD_WINDOW_MS;
+        const recent = (this.wrongPasswordByIp.get(pwKey) ?? []).filter(
+          (ts) => ts > cutoff,
         );
-        if (this.wrongPasswordWindow.length >= WRONG_PASSWORD_MAX_ATTEMPTS) {
+        if (recent.length >= WRONG_PASSWORD_MAX_PER_IP) {
+          this.wrongPasswordByIp.set(pwKey, recent);
           this.refuseAndClose(
             ws,
             "Too many failed password attempts. Try again shortly.",
@@ -521,11 +619,35 @@ export class RoomDO extends DurableObject<Env> {
           initialCfg.password_hash,
         );
         if (!valid) {
-          this.wrongPasswordWindow.push(Date.now());
+          recent.push(Date.now());
+          if (
+            !this.wrongPasswordByIp.has(pwKey) &&
+            this.wrongPasswordByIp.size >= MAX_WRONG_PASSWORD_IPS
+          ) {
+            const oldestKey = this.wrongPasswordByIp.keys().next().value;
+            if (oldestKey !== undefined) {
+              this.wrongPasswordByIp.delete(oldestKey);
+            }
+          }
+          this.wrongPasswordByIp.set(pwKey, recent);
           this.refuseAndClose(ws, "Wrong room password.");
           return;
         }
-        this.wrongPasswordWindow = [];
+        this.wrongPasswordByIp.delete(pwKey);
+      }
+
+      let claimedCreatorToken = false;
+      if (
+        typeof msg.host_token === "string" &&
+        msg.host_token.length > 0 &&
+        msg.host_token.length <= 128 &&
+        initialCfg.host_token_hash
+      ) {
+        const providedHash = await sha256Hex(msg.host_token);
+        claimedCreatorToken = constantTimeEqual(
+          providedHash,
+          initialCfg.host_token_hash,
+        );
       }
 
       // Re-validate state after async password verification / storage reads.
@@ -599,12 +721,21 @@ export class RoomDO extends DurableObject<Env> {
       ws.serializeAttachment(att);
 
       const now = Date.now();
+      this.lastActivityAt = now;
       let cfgChanged = false;
       if (!cfg.had_player) {
         cfg.had_player = true;
         cfgChanged = true;
       }
-      if (existingPeers.length === 0 || !cfg.host_mac) {
+      if (claimedCreatorToken && cfg.host_token_hash) {
+        cfg.host_nickname = nickname;
+        cfg.host_mac = mac;
+        cfg.host_token_hash = "";
+        cfgChanged = true;
+      } else if (
+        (existingPeers.length === 0 || !cfg.host_mac) &&
+        !cfg.host_token_hash
+      ) {
         cfg.host_nickname = nickname;
         cfg.host_mac = mac;
         cfgChanged = true;
@@ -642,13 +773,13 @@ export class RoomDO extends DurableObject<Env> {
       }
 
       const earliestUnauth = this.getEarliestUnauthConnectedAt();
+      const baseDeadline = cfg.unlisted
+        ? now + UNLISTED_IDLE_TIMEOUT_MS
+        : now + HEARTBEAT_AFTER_JOIN_MS;
       const nextAlarm =
         earliestUnauth !== null
-          ? Math.min(
-              now + HEARTBEAT_AFTER_JOIN_MS,
-              earliestUnauth + UNAUTH_TIMEOUT_MS,
-            )
-          : now + HEARTBEAT_AFTER_JOIN_MS;
+          ? Math.min(baseDeadline, earliestUnauth + UNAUTH_TIMEOUT_MS)
+          : baseDeadline;
       await this.ctx.storage.setAlarm(nextAlarm);
     } finally {
       this.handshaking.delete(ws);
@@ -694,6 +825,11 @@ export class RoomDO extends DurableObject<Env> {
       }
       case "ping": {
         if (typeof msg.n === "number" && Number.isFinite(msg.n)) {
+          const counter = this.getPeerTraffic(ws, Date.now());
+          if (counter.pings >= MAX_PINGS_PER_SEC) {
+            return;
+          }
+          counter.pings += 1;
           this.safeSend(ws, JSON.stringify({ t: "pong", n: msg.n }));
         }
         break;
@@ -780,8 +916,7 @@ export class RoomDO extends DurableObject<Env> {
     this.broadcastMembers(remainingPeers, cfg.host_mac ?? null);
 
     const notice = JSON.stringify({
-      t: "chat",
-      from: "Room",
+      t: "system",
       text: ban
         ? `${targetNick} was banned by the host.`
         : `${targetNick} was kicked by the host.`,
@@ -800,8 +935,21 @@ export class RoomDO extends DurableObject<Env> {
   ): void {
     const entries = decodeClientBatch(frame);
     if (!entries) {
+      this.recordBadFrame(senderWs);
       return;
     }
+
+    const now = Date.now();
+    this.lastActivityAt = now;
+    const counter = this.getPeerTraffic(senderWs, now);
+    if (
+      counter.packets + entries.length > MAX_PACKETS_PER_SEC ||
+      counter.bytes + frame.byteLength > MAX_BYTES_PER_SEC
+    ) {
+      return;
+    }
+    counter.packets += entries.length;
+    counter.bytes += frame.byteLength;
 
     const otherPeers = this.getAuthenticatedPeers(senderWs);
     if (otherPeers.length === 0) {
@@ -942,6 +1090,21 @@ export class RoomDO extends DurableObject<Env> {
 
       cfg.active = false;
       await this.destroyRoom(cfg.id, cfg.unlisted === true);
+      return;
+    }
+
+    if (cfg.unlisted) {
+      if (now - this.lastActivityAt >= UNLISTED_IDLE_TIMEOUT_MS) {
+        cfg.active = false;
+        await this.destroyRoom(cfg.id, true);
+        return;
+      }
+      const nextIdle = this.lastActivityAt + UNLISTED_IDLE_TIMEOUT_MS;
+      const nextAlarm =
+        earliestRemainingUnauth !== null
+          ? Math.min(nextIdle, earliestRemainingUnauth + UNAUTH_TIMEOUT_MS)
+          : nextIdle;
+      await this.ctx.storage.setAlarm(nextAlarm);
       return;
     }
 

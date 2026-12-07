@@ -18,8 +18,13 @@ use tokio::sync::mpsc;
 use tokio_websockets::{ClientBuilder, Connector, Limits, Message};
 use zakuro_core::room::{
     truncate_utf8, Link, Mac, Member, RoomBackend, MAX_GAME_LEN, MAX_NICKNAME_LEN,
-    MAX_PACKET_BODY_LEN, PROTOCOL_VERSION,
+    MAX_PACKET_BODY_LEN, MAX_ROOM_MEMBERS, PROTOCOL_VERSION,
 };
+
+const MAX_HTTP_ROOMS_BODY: usize = 512 * 1024;
+const MAX_HTTP_CREATE_BODY: usize = 16 * 1024;
+const MAX_INBOX_PACKETS: usize = 1024;
+const MAX_INBOX_BYTES: usize = 8 * 1024 * 1024;
 
 pub const DEFAULT_PUBLIC_ROOM_URL: &str = "https://uprising-lobby.soupa.workers.dev";
 pub const CF_INVITE_PREFIX: &str = "uprising-relay:";
@@ -174,6 +179,8 @@ struct CreateRoomResponse {
     id: String,
     #[serde(default)]
     ws_path: String,
+    #[serde(default)]
+    host_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -189,6 +196,8 @@ enum ClientControl<'a> {
         v: u32,
         nick: &'a str,
         pw: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        host_token: Option<&'a str>,
     },
     Playing {
         game: &'a str,
@@ -242,19 +251,74 @@ enum ServerControl {
         from: String,
         text: String,
     },
+    System {
+        text: String,
+    },
     Pong {
         n: u64,
     },
 }
 
-/// Validates and normalizes the public lobby base URL (`http://` or `https://`, no trailing slash).
+fn is_loopback_http_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .map(|h| h.trim_start_matches('['))
+            .unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn sanitize_wire_text(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .collect();
+    truncate_utf8(cleaned.trim(), max_bytes)
+}
+
+async fn read_bounded_http_text(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err("Public room server response was too large.".to_owned());
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed to read public room server response: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("Public room server response was too large.".to_owned());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|_| "Public room server returned invalid UTF-8.".to_owned())
+}
+
+/// Validates and normalizes the public lobby base URL (`https://`, or `http://` on loopback only).
 pub fn normalize_base_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err("Public room server URL is empty.".to_owned());
     }
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err("Public room server URL must start with https:// or http://.".to_owned());
+    if !trimmed.starts_with("https://") && !is_loopback_http_url(trimmed) {
+        return Err(
+            "Public room server URL must use https:// (plain http:// is only allowed on localhost)."
+                .to_owned(),
+        );
     }
     let without_suffix = trimmed
         .strip_suffix("/v1/rooms")
@@ -376,10 +440,7 @@ pub fn fetch_public_rooms(raw_base_url: &str) -> Result<Vec<WsPublicRoom>, Strin
             .await
             .map_err(|e| format!("Could not reach public room server ({e})"))?;
         let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("Failed to read public rooms response: {e}"))?;
+        let text = read_bounded_http_text(resp, MAX_HTTP_ROOMS_BODY).await?;
         if !status.is_success() {
             let msg = serde_json::from_str::<ErrorResponse>(&text)
                 .ok()
@@ -543,10 +604,7 @@ impl WsRoomConnection {
                 .await
                 .map_err(|e| format!("Could not reach public room server ({e})"))?;
             let status = resp.status();
-            let text = resp
-                .text()
-                .await
-                .map_err(|e| format!("Failed to read create room response: {e}"))?;
+            let text = read_bounded_http_text(resp, MAX_HTTP_CREATE_BODY).await?;
             if !status.is_success() {
                 let msg = serde_json::from_str::<ErrorResponse>(&text)
                     .ok()
@@ -565,7 +623,16 @@ impl WsRoomConnection {
             created.ws_path
         };
         let invite_code = is_unlisted.then(|| format_invite_code(&created.id));
-        Self::connect_ws(&base, &created.id, &ws_path, nickname, password, is_unlisted, invite_code)
+        Self::connect_ws(
+            &base,
+            &created.id,
+            &ws_path,
+            nickname,
+            password,
+            is_unlisted,
+            invite_code,
+            created.host_token,
+        )
     }
 
     /// Creates an unlisted IP-protected private room on the worker and connects as host.
@@ -601,7 +668,7 @@ impl WsRoomConnection {
             return Err("Missing public room ID.".to_owned());
         }
         let ws_path = format!("/v1/rooms/{id}/ws");
-        Self::connect_ws(&base, id, &ws_path, nickname, password, false, None)
+        Self::connect_ws(&base, id, &ws_path, nickname, password, false, None, None)
     }
 
     /// Joins an unlisted IP-protected private room using its `uprising-relay:<room_id>` invite code.
@@ -616,9 +683,19 @@ impl WsRoomConnection {
         let base = normalize_base_url(raw_base_url)?;
         let ws_path = format!("/v1/rooms/{room_id}/ws");
         let canonical = format_invite_code(&room_id);
-        Self::connect_ws(&base, &room_id, &ws_path, nickname, password, true, Some(canonical))
+        Self::connect_ws(
+            &base,
+            &room_id,
+            &ws_path,
+            nickname,
+            password,
+            true,
+            Some(canonical),
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn connect_ws(
         base_url: &str,
         room_id: &str,
@@ -627,6 +704,7 @@ impl WsRoomConnection {
         password: &str,
         unlisted: bool,
         invite_code: Option<String>,
+        host_token: Option<String>,
     ) -> Result<Self, String> {
         let uri = build_ws_uri(base_url, ws_path)?;
         let use_tls = uri.scheme_str() == Some("wss");
@@ -684,7 +762,9 @@ impl WsRoomConnection {
                     .map_err(|_| "Timed out upgrading public room WebSocket.".to_owned())?
                     .map_err(|e| {
                         let msg = e.to_string();
-                        if msg.contains("404") {
+                        if msg.contains("403") {
+                            "You are banned from this room.".to_owned()
+                        } else if msg.contains("404") {
                             "This public room is closed or no longer exists.".to_owned()
                         } else if msg.contains("429") {
                             "Too many pending connections to this room. Try again shortly."
@@ -698,6 +778,7 @@ impl WsRoomConnection {
                     v: PROTOCOL_VERSION,
                     nick: &nick,
                     pw: &pass,
+                    host_token: host_token.as_deref(),
                 })
                 .map_err(|e| format!("Failed to encode hello: {e}"))?;
                 tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.send(Message::text(hello_json)))
@@ -707,7 +788,7 @@ impl WsRoomConnection {
 
                 let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
                 let mut buffered_members: Option<Vec<Member>> = None;
-                let mut buffered_chat: Vec<String> = Vec::new();
+                let mut buffered_chat: VecDeque<String> = VecDeque::new();
                 loop {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
@@ -730,17 +811,17 @@ impl WsRoomConnection {
                                     host_mac,
                                 }) => {
                                     let label = if !region_label.is_empty() {
-                                        region_label
+                                        sanitize_wire_text(&region_label, 32)
                                     } else {
-                                        region
+                                        sanitize_wire_text(&region, 32)
                                     };
                                     let effective_is_host =
                                         is_host || host_mac.is_some_and(|hm| hm == mac);
                                     return Ok((
                                         ws,
                                         mac,
-                                        room,
-                                        desc,
+                                        sanitize_wire_text(&room, 64),
+                                        sanitize_wire_text(&desc, 160),
                                         label,
                                         effective_is_host,
                                         buffered_members,
@@ -753,21 +834,38 @@ impl WsRoomConnection {
                                         ws.close(),
                                     )
                                     .await;
-                                    return Err(format!("The room turned you away: {reason}"));
+                                    let clean = sanitize_wire_text(&reason, 256);
+                                    return Err(format!("The room turned you away: {clean}"));
                                 }
                                 Ok(ServerControl::Members { list, .. }) => {
                                     buffered_members = Some(
                                         list.into_iter()
+                                            .take(MAX_ROOM_MEMBERS)
                                             .map(|m| Member {
-                                                nickname: m.nick,
+                                                nickname: sanitize_wire_text(
+                                                    &m.nick,
+                                                    MAX_NICKNAME_LEN,
+                                                ),
                                                 mac: m.mac,
-                                                game: m.game,
+                                                game: sanitize_wire_text(&m.game, MAX_GAME_LEN),
                                             })
                                             .collect(),
                                     );
                                 }
                                 Ok(ServerControl::Chat { from, text }) => {
-                                    buffered_chat.push(format!("{from}: {text}"));
+                                    if buffered_chat.len() >= MAX_CHAT_HISTORY {
+                                        buffered_chat.pop_front();
+                                    }
+                                    let from = sanitize_wire_text(&from, MAX_NICKNAME_LEN);
+                                    let text = sanitize_wire_text(&text, 256);
+                                    buffered_chat.push_back(format!("{from}: {text}"));
+                                }
+                                Ok(ServerControl::System { text }) => {
+                                    if buffered_chat.len() >= MAX_CHAT_HISTORY {
+                                        buffered_chat.pop_front();
+                                    }
+                                    let text = sanitize_wire_text(&text, 256);
+                                    buffered_chat.push_back(format!("* {text}"));
                                 }
                                 Ok(_) | Err(_) => continue,
                             }
@@ -937,8 +1035,16 @@ impl WsRoomConnection {
                     Ok(msg) if msg.is_binary() => {
                         if let Some((from, body)) = decode_server_packet(msg.as_payload()) {
                             if let Ok(mut inbox) = reader_shared.inbox.lock() {
-                                if inbox.len() >= 4096 {
-                                    inbox.pop_front();
+                                let mut total_bytes: usize =
+                                    inbox.iter().map(|(_, b)| b.len()).sum();
+                                while inbox.len() >= MAX_INBOX_PACKETS
+                                    || total_bytes.saturating_add(body.len()) > MAX_INBOX_BYTES
+                                {
+                                    if let Some((_, dropped)) = inbox.pop_front() {
+                                        total_bytes = total_bytes.saturating_sub(dropped.len());
+                                    } else {
+                                        break;
+                                    }
                                 }
                                 inbox.push_back((from, body));
                             }
@@ -955,10 +1061,11 @@ impl WsRoomConnection {
                                 }
                                 let members: Vec<Member> = list
                                     .into_iter()
+                                    .take(MAX_ROOM_MEMBERS)
                                     .map(|m| Member {
-                                        nickname: m.nick,
+                                        nickname: sanitize_wire_text(&m.nick, MAX_NICKNAME_LEN),
                                         mac: m.mac,
-                                        game: m.game,
+                                        game: sanitize_wire_text(&m.game, MAX_GAME_LEN),
                                     })
                                     .collect();
                                 if let Ok(mut guard) = reader_shared.members.lock() {
@@ -966,7 +1073,13 @@ impl WsRoomConnection {
                                 }
                             }
                             Ok(ServerControl::Chat { from, text }) => {
+                                let from = sanitize_wire_text(&from, MAX_NICKNAME_LEN);
+                                let text = sanitize_wire_text(&text, 256);
                                 reader_shared.push_chat(format!("{from}: {text}"));
+                            }
+                            Ok(ServerControl::System { text }) => {
+                                let text = sanitize_wire_text(&text, 256);
+                                reader_shared.push_chat(format!("* {text}"));
                             }
                             Ok(ServerControl::Pong { n }) => {
                                 if let Ok(mut pending) = reader_shared.pending_ping.lock() {
@@ -984,10 +1097,11 @@ impl WsRoomConnection {
                                 }
                             }
                             Ok(ServerControl::Refused { reason }) => {
+                                let clean = sanitize_wire_text(&reason, 256);
                                 if let Ok(mut slot) = reader_shared.disconnect_reason.lock() {
-                                    *slot = Some(reason.clone());
+                                    *slot = Some(clean.clone());
                                 }
-                                reader_shared.push_chat(format!("* Disconnected: {reason}"));
+                                reader_shared.push_chat(format!("* Disconnected: {clean}"));
                                 break;
                             }
                             Ok(ServerControl::Welcome { .. }) | Err(_) => {}
@@ -1003,10 +1117,11 @@ impl WsRoomConnection {
             let _ = reader_outbox.try_send(OutMsg::Close);
         });
 
+        let logged_id = if unlisted { "<unlisted>" } else { &shared.room_id };
         log::info!(
             "ws_room: connected to '{}' ({}, mac={:02X?})",
             shared.room_name,
-            shared.room_id,
+            logged_id,
             shared.mac
         );
 
@@ -1134,6 +1249,14 @@ mod tests {
         );
         assert!(normalize_base_url("").is_err());
         assert!(normalize_base_url("ftp://example.com").is_err());
+        assert!(
+            normalize_base_url("http://example.com").is_err(),
+            "remote plain http:// must be rejected"
+        );
+        assert_eq!(
+            normalize_base_url("http://localhost:8787/").unwrap(),
+            "http://localhost:8787"
+        );
 
         assert_eq!(
             build_ws_uri("https://uprising-lobby.soupa.workers.dev", "/v1/rooms/rm_1/ws")

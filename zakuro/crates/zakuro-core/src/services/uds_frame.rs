@@ -555,10 +555,10 @@ pub(crate) fn encode_node_map(entries: &[NodeMapEntry]) -> Vec<u8> {
 /// capping entries at [`MAX_NODES`].
 pub(crate) fn decode_node_map(bytes: &[u8]) -> Option<Vec<NodeMapEntry>> {
     let (count, header_len) = if bytes.len() >= 8 && bytes.len() % 8 == 0 {
-        let count = u64::from_le_bytes(bytes[0..8].try_into().ok()?) as usize;
+        let count = usize::try_from(u64::from_le_bytes(bytes[0..8].try_into().ok()?)).ok()?;
         (count, 8)
     } else if bytes.len() >= 4 && bytes.len() % 8 == 4 {
-        let count = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+        let count = usize::try_from(u32::from_le_bytes(bytes[0..4].try_into().ok()?)).ok()?;
         (count, 4)
     } else {
         return None;

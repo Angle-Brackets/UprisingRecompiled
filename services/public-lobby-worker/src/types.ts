@@ -36,6 +36,7 @@ export interface RoomInitPayload {
   has_password: boolean;
   host_nickname: string;
   unlisted?: boolean;
+  host_token_hash?: string;
 }
 
 export interface RoomConfig extends RoomInitPayload {

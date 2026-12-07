@@ -200,6 +200,9 @@ pub struct UdsState {
     peers: Vec<Peer>,
     /// spectators connected to a hosted network.
     spectators: Vec<Mac>,
+    /// peers that passed `Authentication` SEQ1 on the active hosted network.
+    #[serde(default)]
+    authenticated_peers: Vec<Mac>,
     /// latest MAC-to-node-id table received via `NodeMap`.
     #[serde(default)]
     node_map: Vec<(Mac, u16)>,
@@ -756,6 +759,7 @@ fn host(system: &mut System, mut network: Vec<u8>, passphrase: Vec<u8>) -> u32 {
     let me = Peer { node_id: HOST_NODE, mac, node: uds.node.clone() };
     uds.peers = vec![me];
     uds.spectators.clear();
+    uds.authenticated_peers.clear();
     uds.node_map.clear();
     uds.tx_sequence = 0;
     uds.network = network;
@@ -922,6 +926,7 @@ fn end_with_join_reply(system: &mut System, status: u32, reason: u32, join_code:
         let uds = &mut system.services.uds;
         uds.peers.clear();
         uds.spectators.clear();
+    uds.authenticated_peers.clear();
         uds.node_map.clear();
         uds.tx_sequence = 0;
         uds.network.clear();
@@ -949,6 +954,7 @@ fn end_with_join_reply(system: &mut System, status: u32, reason: u32, join_code:
 fn drop_peer(system: &mut System, mac: Mac) {
     let uds = &mut system.services.uds;
     uds.spectators.retain(|&spectator| spectator != mac);
+    uds.authenticated_peers.retain(|&peer_mac| peer_mac != mac);
     let removed_node_id = uds
         .peers
         .iter()
@@ -968,23 +974,39 @@ fn drop_peer(system: &mut System, mac: Mac) {
     signal_status(system);
 }
 
-/// Broadcasts `NodeMap` followed by `EAPoL_Logoff` to connected peers and spectators.
+/// Broadcasts `NodeMap` followed by `EAPoL_Logoff` to connected peers and spectators
+/// (or to `only_target` when unicast-refreshing an already-joined peer).
 fn tell_peers(system: &mut System, exclude: Option<Mac>, assigned_node_id: u16, client_mac: Mac) {
+    tell_peers_scoped(system, None, exclude, assigned_node_id, client_mac);
+}
+
+fn tell_peers_scoped(
+    system: &mut System,
+    only_target: Option<Mac>,
+    exclude: Option<Mac>,
+    assigned_node_id: u16,
+    client_mac: Mac,
+) {
     let uds = &system.services.uds;
     let peers = uds.peers.clone();
     let total = uds.status.total;
     let max = uds.status.max;
     let channel = uds.channel();
-    let mut targets: Vec<Mac> = peers
-        .iter()
-        .filter(|peer| peer.node_id != HOST_NODE && exclude != Some(peer.mac))
-        .map(|peer| peer.mac)
-        .collect();
-    for &mac in &uds.spectators {
-        if exclude != Some(mac) && !targets.contains(&mac) {
-            targets.push(mac);
+    let targets: Vec<Mac> = if let Some(target) = only_target {
+        vec![target]
+    } else {
+        let mut list: Vec<Mac> = peers
+            .iter()
+            .filter(|peer| peer.node_id != HOST_NODE && exclude != Some(peer.mac))
+            .map(|peer| peer.mac)
+            .collect();
+        for &mac in &uds.spectators {
+            if exclude != Some(mac) && !list.contains(&mac) {
+                list.push(mac);
+            }
         }
-    }
+        list
+    };
     if targets.is_empty() {
         return;
     }
@@ -1599,6 +1621,15 @@ fn handle_authentication(system: &mut System, from: Mac, payload: &[u8]) {
                 })
                 .unwrap_or(1);
             let network_id = uds.network_id();
+            {
+                let auth_list = &mut system.services.uds.authenticated_peers;
+                if !auth_list.contains(&from) {
+                    if auth_list.len() >= 64 {
+                        auth_list.remove(0);
+                    }
+                    auth_list.push(from);
+                }
+            }
             send_frame(
                 system,
                 from,
@@ -1735,6 +1766,14 @@ fn handle_eapol_start(system: &mut System, from: Mac, start: EapolStart) {
         return;
     }
     let channel = uds.channel();
+    if !uds.authenticated_peers.contains(&from)
+        && !uds.peers.iter().any(|peer| peer.mac == from)
+        && !uds.spectators.contains(&from)
+    {
+        log::info!("uds: {} sent EAPoL_Start without prior Authentication SEQ1", mac_text(&from));
+        send_frame(system, from, WifiPacketType::Deauthentication, channel, &[]);
+        return;
+    }
     let spectator = start.conn_type == EapolConnectionType::Spectator;
     if let Some(attrs) = network_connect_disabled(&uds.network, Some(spectator)) {
         log::info!("uds: {} refused by network attributes (0x{attrs:04X})", mac_text(&from));
@@ -1759,9 +1798,11 @@ fn handle_eapol_start(system: &mut System, from: Mac, start: EapolStart) {
     let node_le = start.node.to_le_bytes().to_vec();
     let uds = &mut system.services.uds;
     let mut changed = false;
+    let mut spectator_added = false;
     if node_id == 0 {
         if !uds.spectators.contains(&from) {
             uds.spectators.push(from);
+            spectator_added = true;
         }
     } else if !uds.peers.iter().any(|peer| peer.mac == from) {
         uds.peers.push(Peer { node_id, mac: from, node: node_le });
@@ -1774,7 +1815,12 @@ fn handle_eapol_start(system: &mut System, from: Mac, start: EapolStart) {
         changed = true;
     }
     log::info!("uds: {} joined as node {node_id}", mac_text(&from));
-    tell_peers(system, None, node_id, from);
+    if changed || spectator_added {
+        tell_peers(system, None, node_id, from);
+    } else {
+        // Already-joined peer re-sending EAPoL_Start gets a unicast refresh only (no room-wide broadcast amplification).
+        tell_peers_scoped(system, Some(from), None, node_id, from);
+    }
     if changed {
         signal_status(system);
     }

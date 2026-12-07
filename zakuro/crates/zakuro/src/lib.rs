@@ -5157,9 +5157,9 @@ impl App {
         self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some())
     }
 
-    /// whether an overlay menu/settings page or active 3DS software keyboard is currently blocking gameplay input.
+    /// whether an active or connecting multiplayer room is locking out cheats/save states/pause.
     fn in_multiplayer_session(&self) -> bool {
-        self.room.is_some()
+        self.room.is_some() || self.room_connecting.is_some()
     }
 
     fn menus_blocking_game(&self) -> bool {
@@ -8480,6 +8480,7 @@ impl App {
         F: FnOnce() -> Result<ActiveRoom, String> + Send + 'static,
     {
         self.leave_room();
+        self.menus.cheats_open = false;
         self.menus.mp_ui.connecting_label = status_label.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
         self.room_connecting = Some(rx);
@@ -9095,7 +9096,7 @@ impl App {
             }
             match &game {
                 Some((name, fps, recompiled)) => {
-                    menus.in_multiplayer = room.is_some();
+                    menus.in_multiplayer = room.is_some() || room_connecting;
                     if menus.in_multiplayer {
                         menus.cheats_open = false;
                     }

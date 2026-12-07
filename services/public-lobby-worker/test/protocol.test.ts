@@ -116,11 +116,15 @@ describe("sanitization helpers", () => {
     expect(sanitizeDescription("x".repeat(200))).toBe("x".repeat(120));
   });
 
-  it("sanitizes nickname with fallback and 16-char limit", () => {
+  it("sanitizes nickname with fallback, reserved-name block, BiDi stripping, and 16-char limit", () => {
     expect(sanitizeNickname("")).toBe("Player");
     expect(sanitizeNickname("   ")).toBe("Player");
     expect(sanitizeNickname("  Pit  ")).toBe("Pit");
     expect(sanitizeNickname("PalutenaChampion999")).toBe("PalutenaChampion");
+    expect(sanitizeNickname("Room")).toBe("Player");
+    expect(sanitizeNickname("system")).toBe("Player");
+    expect(sanitizeNickname("* Admin")).toBe("Admin");
+    expect(sanitizeNickname("P\u200Bi\u202Et")).toBe("Pit");
   });
 
   it("sanitizes game title up to 128 chars", () => {

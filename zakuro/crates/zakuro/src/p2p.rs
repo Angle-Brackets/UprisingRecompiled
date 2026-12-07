@@ -8,16 +8,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::{presets, IncomingAddr, PortmapperConfig};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use iroh_tickets::endpoint::EndpointTicket;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use zakuro_core::room::{
     decode_frame_body, encode_frame, shutdown_all, truncate_utf8, FromRoom, HubCore, HubSink, Link,
     Mac, Member, RoomBackend, ToRoom, LARGEST_FRAME, MAX_GAME_LEN, MAX_NICKNAME_LEN,
-    MAX_PACKET_BODY_LEN, PEER_OUTBOX_CAPACITY_LEN, PROTOCOL_VERSION,
+    MAX_PACKET_BODY_LEN, MAX_ROOM_MEMBERS, PEER_OUTBOX_CAPACITY_LEN, PROTOCOL_VERSION,
 };
 
 pub const ROOM_ALPN: &[u8] = b"uprising-room/2";
@@ -48,6 +48,10 @@ const NO_PING: u32 = u32::MAX;
 const CLIENT_OUTBOX_CAPACITY: usize = 512;
 const MAX_COALESCE_BYTES: usize = 8 * 1024;
 const MAX_COALESCE_FRAMES: usize = 32;
+const MAX_P2P_HANDSHAKES: usize = 32;
+const MAX_BANNED_PEERS: usize = 256;
+const MAX_INBOX_PACKETS: usize = 1024;
+const MAX_INBOX_BYTES: usize = 8 * 1024 * 1024;
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -77,10 +81,41 @@ where
     runtime().spawn(future)
 }
 
-/// Strips all direct IP socket addresses from an `EndpointAddr`, keeping only relay URLs.
+/// Returns `true` only for official Number 0 / Iroh HTTPS relay hosts so an untrusted
+/// invite ticket cannot point a `Hide IP` client at an attacker-controlled server.
+pub fn is_trusted_relay_url(url: &RelayUrl) -> bool {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if url.port().is_some_and(|p| p != 443) {
+        return false;
+    }
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    host.ends_with(".iroh.link") || host.ends_with(".n0.computer")
+}
+
+/// Derives a deterministic per-host client `SecretKey` from the session secret so
+/// room bans persist on reconnects to the same host without allowing unrelated hosts
+/// to link the same player across different rooms.
+fn derive_room_client_key(session_key: &ClientKey, target_id: EndpointId) -> ClientKey {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"uprising-p2p-room-key-v1");
+    hasher.update(session_key.to_bytes());
+    hasher.update(target_id.as_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    SecretKey::from_bytes(&digest)
+}
+
+/// Strips all direct IP socket addresses AND untrusted relay URLs from an `EndpointAddr`,
+/// keeping only allowlisted official Iroh relay URLs.
 pub fn strip_ip_addrs(addr: &EndpointAddr) -> EndpointAddr {
     let relays = addr
         .relay_urls()
+        .filter(|url| is_trusted_relay_url(url))
         .cloned()
         .map(TransportAddr::Relay);
     EndpointAddr::from_parts(addr.id, relays)
@@ -405,6 +440,7 @@ impl P2pHost {
         let accept_identities = peer_identities.clone();
         let accept_banned_eps = banned_endpoints.clone();
         let accept_banned_ips = banned_ips.clone();
+        let handshake_sem = Arc::new(Semaphore::new(MAX_P2P_HANDSHAKES));
 
         runtime().spawn(async move {
             while let Some(incoming) = accept_ep.accept().await {
@@ -414,6 +450,16 @@ impl P2pHost {
                 let remote_ip = match incoming.remote_addr() {
                     IncomingAddr::Ip(addr) => Some(addr.ip()),
                     _ => None,
+                };
+                if remote_ip
+                    .is_some_and(|ip| accept_banned_ips.lock().is_ok_and(|banned| banned.contains(&ip)))
+                {
+                    incoming.refuse();
+                    continue;
+                }
+                let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
+                    incoming.refuse();
+                    continue;
                 };
                 let hub = accept_hub.clone();
                 let stop = accept_stop.clone();
@@ -432,8 +478,17 @@ impl P2pHost {
                             return;
                         }
                     };
-                    serve_iroh_peer(conn, remote_ip, hub, identities, banned_eps, banned_ips, stop)
-                        .await;
+                    serve_iroh_peer(
+                        conn,
+                        remote_ip,
+                        hub,
+                        identities,
+                        banned_eps,
+                        banned_ips,
+                        stop,
+                        permit,
+                    )
+                    .await;
                 });
             }
         });
@@ -473,47 +528,50 @@ impl P2pHost {
     }
 
     /// Kicks a member from the room, optionally banning their Iroh endpoint ID
-    /// (and non-loopback remote IP when direct) for the lifetime of this room.
+    /// (and non-loopback/non-host remote IP when direct) for the lifetime of this room.
     pub fn kick_member(&self, mac: Mac, ban: bool) -> bool {
         if mac == self.local.mac() {
             return false;
-        }
-        if ban {
-            if let Some((endpoint_id, remote_ip)) = self
-                .peer_identities
-                .lock()
-                .ok()
-                .and_then(|ids| ids.get(&mac).copied())
-            {
-                if let Ok(mut banned) = self.banned_endpoints.lock() {
-                    banned.insert(endpoint_id);
-                }
-                if let Some(ip) = remote_ip {
-                    if !ip.is_loopback() && !self.host_local_ips.contains(&ip) {
-                        if let Ok(mut banned) = self.banned_ips.lock() {
-                            banned.insert(ip);
-                        }
-                    }
-                }
-            }
         }
         let reason = if ban {
             "You were banned from this room."
         } else {
             "You were kicked from this room."
         };
-        let (kicked, failed) = self
-            .hub
-            .lock()
-            .ok()
-            .map(|mut hub| hub.kick(mac, reason))
-            .unwrap_or((false, Vec::new()));
-        shutdown_all(failed);
-        if kicked {
-            if let Ok(mut ids) = self.peer_identities.lock() {
-                ids.remove(&mac);
+        // Hold `hub` across ban recording and `kick()` to eliminate join-vs-ban TOCTOU races.
+        let (kicked, failed) = match self.hub.lock() {
+            Ok(mut hub) => {
+                let (kicked, failed) = hub.kick(mac, reason);
+                if kicked {
+                    let identity = self
+                        .peer_identities
+                        .lock()
+                        .ok()
+                        .and_then(|mut ids| ids.remove(&mac));
+                    if ban {
+                        if let Some((endpoint_id, remote_ip)) = identity {
+                            if let Ok(mut banned) = self.banned_endpoints.lock() {
+                                if banned.len() < MAX_BANNED_PEERS {
+                                    banned.insert(endpoint_id);
+                                }
+                            }
+                            if let Some(ip) = remote_ip {
+                                if !ip.is_loopback() && !self.host_local_ips.contains(&ip) {
+                                    if let Ok(mut banned) = self.banned_ips.lock() {
+                                        if banned.len() < MAX_BANNED_PEERS {
+                                            banned.insert(ip);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (kicked, failed)
             }
-        }
+            Err(_) => (false, Vec::new()),
+        };
+        shutdown_all(failed);
         kicked
     }
 
@@ -558,6 +616,7 @@ impl Drop for P2pHost {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_iroh_peer(
     conn: iroh::endpoint::Connection,
     remote_ip: Option<IpAddr>,
@@ -566,6 +625,7 @@ async fn serve_iroh_peer(
     banned_endpoints: Arc<Mutex<HashSet<EndpointId>>>,
     banned_ips: Arc<Mutex<HashSet<IpAddr>>>,
     stop: Arc<AtomicBool>,
+    handshake_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let remote_id = conn.remote_id();
     let (mut send, recv) = match tokio::time::timeout(PATIENCE, conn.accept_bi()).await {
@@ -581,6 +641,24 @@ async fn serve_iroh_peer(
             return;
         }
     };
+
+    let early_banned = banned_endpoints
+        .lock()
+        .is_ok_and(|banned| banned.contains(&remote_id))
+        || remote_ip.is_some_and(|ip| banned_ips.lock().is_ok_and(|banned| banned.contains(&ip)));
+    if early_banned {
+        log::warn!("p2p host: refused banned peer ({remote_id})");
+        let _ = write_frame(
+            &mut send,
+            &FromRoom::Refused("You are banned from this room.".to_owned()),
+        )
+        .await;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_millis(400), send.stopped()).await;
+        conn.close(0u32.into(), b"banned");
+        return;
+    }
+
     let mut recv = BufReader::with_capacity(16 * 1024, recv);
 
     let (version, nickname, password) =
@@ -608,23 +686,6 @@ async fn serve_iroh_peer(
         return;
     }
 
-    let is_banned = banned_endpoints
-        .lock()
-        .is_ok_and(|banned| banned.contains(&remote_id))
-        || remote_ip.is_some_and(|ip| banned_ips.lock().is_ok_and(|banned| banned.contains(&ip)));
-    if is_banned {
-        log::warn!("p2p host: refused banned peer '{nickname}' ({remote_id})");
-        let _ = write_frame(
-            &mut send,
-            &FromRoom::Refused("You are banned from this room.".to_owned()),
-        )
-        .await;
-        let _ = send.finish();
-        let _ = tokio::time::timeout(Duration::from_millis(400), send.stopped()).await;
-        conn.close(0u32.into(), b"banned");
-        return;
-    }
-
     let (outbox_tx, mut outbox_rx) = mpsc::channel::<FromRoom>(PEER_OUTBOX_CAPACITY_LEN);
     let peer = Arc::new(IrohPeerSink {
         outbox: outbox_tx,
@@ -638,7 +699,21 @@ async fn serve_iroh_peer(
         if stop.load(Ordering::Acquire) {
             return;
         }
-        guard.join(version, nickname.clone(), password, sink)
+        let is_banned = banned_endpoints
+            .lock()
+            .is_ok_and(|banned| banned.contains(&remote_id))
+            || remote_ip.is_some_and(|ip| banned_ips.lock().is_ok_and(|banned| banned.contains(&ip)));
+        if is_banned {
+            Err("You are banned from this room.".to_owned())
+        } else {
+            let res = guard.join(version, nickname.clone(), password, sink);
+            if let Ok((mac, _)) = &res {
+                if let Ok(mut ids) = peer_identities.lock() {
+                    ids.insert(*mac, (remote_id, remote_ip));
+                }
+            }
+            res
+        }
     };
 
     let (mac, failed_on_join) = match joined {
@@ -653,9 +728,7 @@ async fn serve_iroh_peer(
             return;
         }
     };
-    if let Ok(mut ids) = peer_identities.lock() {
-        ids.insert(mac, (remote_id, remote_ip));
-    }
+    drop(handshake_permit);
     shutdown_all(failed_on_join);
 
     let writer_peer = peer.clone();
@@ -876,12 +949,14 @@ impl P2pConnection {
 
         let nick = truncate_utf8(nickname, MAX_NICKNAME_LEN);
         let pass = password.to_owned();
+        let room_secret_key =
+            secret_key.map(|key| derive_room_client_key(&key, target_addr.id));
 
         let (endpoint, conn, mut send, recv, mac, room_name) = block_on_p2p(async move {
             let endpoint = match effective_privacy {
                 P2pPrivacyMode::Hybrid => {
                     let mut builder = Endpoint::builder(presets::N0);
-                    if let Some(key) = secret_key {
+                    if let Some(key) = room_secret_key {
                         builder = builder.secret_key(key);
                     }
                     builder
@@ -894,7 +969,7 @@ impl P2pConnection {
                         .clear_ip_transports()
                         .portmapper_config(PortmapperConfig::Disabled)
                         .relay_mode(RelayMode::Default);
-                    if let Some(key) = secret_key {
+                    if let Some(key) = room_secret_key {
                         builder = builder.secret_key(key);
                     }
                     let ep = builder
@@ -1047,14 +1122,34 @@ impl P2pConnection {
             while let Ok(message) = read_frame::<_, FromRoom>(&mut recv).await {
                 match message {
                     FromRoom::Members(list) => {
+                        let bounded: Vec<Member> = list
+                            .into_iter()
+                            .take(MAX_ROOM_MEMBERS)
+                            .map(|m| Member {
+                                nickname: truncate_utf8(&m.nickname, MAX_NICKNAME_LEN),
+                                mac: m.mac,
+                                game: truncate_utf8(&m.game, MAX_GAME_LEN),
+                            })
+                            .collect();
                         if let Ok(mut known) = receiving.members.lock() {
-                            *known = Some(list);
+                            *known = Some(bounded);
                         }
                     }
                     FromRoom::Packet { from, body } => {
+                        if body.len() > MAX_PACKET_BODY_LEN {
+                            continue;
+                        }
                         if let Ok(mut inbox) = receiving.inbox.lock() {
-                            if inbox.len() >= 4096 {
-                                inbox.pop_front();
+                            let mut total_bytes: usize =
+                                inbox.iter().map(|(_, b)| b.len()).sum();
+                            while inbox.len() >= MAX_INBOX_PACKETS
+                                || total_bytes.saturating_add(body.len()) > MAX_INBOX_BYTES
+                            {
+                                if let Some((_, dropped)) = inbox.pop_front() {
+                                    total_bytes = total_bytes.saturating_sub(dropped.len());
+                                } else {
+                                    break;
+                                }
                             }
                             inbox.push_back((from, body));
                         }
@@ -1076,7 +1171,7 @@ impl P2pConnection {
                     }
                     FromRoom::Refused(reason) => {
                         if let Ok(mut slot) = receiving.disconnect_reason.lock() {
-                            *slot = Some(reason);
+                            *slot = Some(truncate_utf8(&reason, 256));
                         }
                         break;
                     }
@@ -1582,6 +1677,33 @@ mod tests {
         assert!(
             err.contains("no relay server"),
             "expected clear relay-only error, got: {err}"
+        );
+
+        // Attacker-controlled RelayUrl must be stripped and rejected in RelayOnly mode!
+        let evil_relay: iroh::RelayUrl = "https://attacker.example/".parse().unwrap();
+        let evil_addr = EndpointAddr::from_parts(addr.id, [TransportAddr::Relay(evil_relay)]);
+        assert!(
+            strip_ip_addrs(&evil_addr).relay_urls().next().is_none(),
+            "untrusted relay URL must be stripped"
+        );
+        let evil_ticket = EndpointTicket::new(evil_addr).to_string();
+        assert!(
+            P2pConnection::join_with_privacy(&evil_ticket, "Pit", "", P2pPrivacyMode::RelayOnly)
+                .is_err(),
+            "untrusted attacker relay URL must be rejected under Hide IP"
+        );
+
+        // Per-host client key derivation must be deterministic for the same host and unlinkable across hosts.
+        let session = generate_client_key();
+        let host_a = generate_client_key().public();
+        let host_b = generate_client_key().public();
+        assert_eq!(
+            derive_room_client_key(&session, host_a).public(),
+            derive_room_client_key(&session, host_a).public()
+        );
+        assert_ne!(
+            derive_room_client_key(&session, host_a).public(),
+            derive_room_client_key(&session, host_b).public()
         );
     }
 

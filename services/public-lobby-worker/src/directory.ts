@@ -53,7 +53,7 @@ export class DirectoryDO extends DurableObject<Env> {
 
   private getRoomCount(): number {
     const row = this.ctx.storage.sql
-      .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM rooms")
+      .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM rooms WHERE player_count > 0")
       .one();
     return Number(row.cnt ?? 0);
   }
@@ -112,6 +112,17 @@ export class DirectoryDO extends DurableObject<Env> {
       }
 
       return Response.json({ rooms });
+    }
+
+    if (request.method === "GET" && url.pathname === "/capacity") {
+      this.pruneStale(now);
+      if (this.getRoomCount() >= this.getMaxRooms()) {
+        return Response.json(
+          { error: "Public lobby room limit reached." },
+          { status: 503 },
+        );
+      }
+      return Response.json({ ok: true });
     }
 
     if (request.method === "POST" && url.pathname === "/upsert") {

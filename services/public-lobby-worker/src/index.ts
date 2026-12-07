@@ -27,6 +27,7 @@ const CORS_HEADERS: Readonly<Record<string, string>> = {
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_CREATES = 10;
+const RATE_LIMIT_MAX_WS_UPGRADES = 60;
 const RATE_LIMIT_SALT_ROTATION_MS = 10 * 60_000;
 const RATE_LIMIT_MAX_BUCKETS = 5_000;
 const MAX_CREATE_BODY_BYTES = 8_192;
@@ -34,6 +35,7 @@ const MAX_CREATE_BODY_BYTES = 8_192;
 let rateLimitSalt = "";
 let rateLimitSaltCreatedAt = 0;
 const rateLimitBuckets = new Map<string, number[]>();
+const wsUpgradeBuckets = new Map<string, number[]>();
 
 function ensureRateLimitSalt(now: number): string {
   if (
@@ -43,31 +45,34 @@ function ensureRateLimitSalt(now: number): string {
     rateLimitSalt = generateSalt();
     rateLimitSaltCreatedAt = now;
     rateLimitBuckets.clear();
+    wsUpgradeBuckets.clear();
   }
   return rateLimitSalt;
 }
 
-function pruneRateLimitBuckets(cutoff: number): void {
-  for (const [bucketKey, timestamps] of rateLimitBuckets.entries()) {
+function pruneBuckets(buckets: Map<string, number[]>, cutoff: number): void {
+  for (const [bucketKey, timestamps] of buckets.entries()) {
     const recent = timestamps.filter((ts) => ts > cutoff);
     if (recent.length === 0) {
-      rateLimitBuckets.delete(bucketKey);
+      buckets.delete(bucketKey);
     } else if (recent.length !== timestamps.length) {
-      rateLimitBuckets.set(bucketKey, recent);
+      buckets.set(bucketKey, recent);
     }
   }
-  if (rateLimitBuckets.size >= RATE_LIMIT_MAX_BUCKETS) {
-    for (const oldestKey of rateLimitBuckets.keys()) {
-      rateLimitBuckets.delete(oldestKey);
-      if (rateLimitBuckets.size < RATE_LIMIT_MAX_BUCKETS) {
+  if (buckets.size >= RATE_LIMIT_MAX_BUCKETS) {
+    for (const oldestKey of buckets.keys()) {
+      buckets.delete(oldestKey);
+      if (buckets.size < RATE_LIMIT_MAX_BUCKETS) {
         break;
       }
     }
   }
 }
 
-async function checkRoomCreateRateLimit(
+async function checkIpRateLimit(
   request: Request,
+  buckets: Map<string, number[]>,
+  maxRequests: number,
   now: number,
 ): Promise<boolean> {
   const salt = ensureRateLimitSalt(now);
@@ -75,24 +80,21 @@ async function checkRoomCreateRateLimit(
   const key = await sha256Hex(`${salt}:${rawIp}`);
 
   const cutoff = now - RATE_LIMIT_WINDOW_MS;
-  const existing = rateLimitBuckets.get(key) ?? [];
+  const existing = buckets.get(key) ?? [];
   const recent = existing.filter((ts) => ts > cutoff);
 
-  if (recent.length >= RATE_LIMIT_MAX_CREATES) {
-    rateLimitBuckets.delete(key);
-    rateLimitBuckets.set(key, recent);
+  if (recent.length >= maxRequests) {
+    buckets.delete(key);
+    buckets.set(key, recent);
     return false;
   }
 
   recent.push(now);
-  if (
-    !rateLimitBuckets.has(key) &&
-    rateLimitBuckets.size >= RATE_LIMIT_MAX_BUCKETS
-  ) {
-    pruneRateLimitBuckets(cutoff);
+  if (!buckets.has(key) && buckets.size >= RATE_LIMIT_MAX_BUCKETS) {
+    pruneBuckets(buckets, cutoff);
   }
-  rateLimitBuckets.delete(key);
-  rateLimitBuckets.set(key, recent);
+  buckets.delete(key);
+  buckets.set(key, recent);
   return true;
 }
 
@@ -205,7 +207,12 @@ export default {
     }
 
     if (request.method === "POST" && pathname === "/v1/rooms") {
-      const allowed = await checkRoomCreateRateLimit(request, Date.now());
+      const allowed = await checkIpRateLimit(
+        request,
+        rateLimitBuckets,
+        RATE_LIMIT_MAX_CREATES,
+        Date.now(),
+      );
       if (!allowed) {
         return jsonResponse(
           { error: "Too many rooms created. Please try again shortly." },
@@ -268,6 +275,8 @@ export default {
       const { region, regionLabel } = resolveRegion(body.region, cf);
       const id = generateRoomId();
       const unlisted = body.unlisted === true;
+      const hostToken = generateSalt();
+      const hostTokenHash = await sha256Hex(hostToken);
 
       const roomInit: RoomInitPayload = {
         id,
@@ -281,6 +290,7 @@ export default {
         has_password: hasPassword,
         host_nickname: hostNickname,
         unlisted,
+        host_token_hash: hostTokenHash,
       };
 
       // Only pass locationHint when the host explicitly picked a region.
@@ -309,6 +319,7 @@ export default {
           region_label: regionLabel,
           ws_path: `/v1/rooms/${id}/ws`,
           unlisted,
+          host_token: hostToken,
         },
         201,
       );
@@ -324,6 +335,20 @@ export default {
       const upgrade = request.headers.get("Upgrade");
       if (!upgrade || upgrade.toLowerCase() !== "websocket") {
         return jsonResponse({ error: "Expected WebSocket upgrade." }, 426);
+      }
+
+      const wsAllowed = await checkIpRateLimit(
+        request,
+        wsUpgradeBuckets,
+        RATE_LIMIT_MAX_WS_UPGRADES,
+        Date.now(),
+      );
+      if (!wsAllowed) {
+        return jsonResponse(
+          { error: "Too many room connection attempts. Please wait a moment." },
+          429,
+          { "Retry-After": "60" },
+        );
       }
 
       const roomStub = env.ROOM.get(env.ROOM.idFromName(roomId));
