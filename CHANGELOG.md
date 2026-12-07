@@ -7,7 +7,7 @@ All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **Uprising
 ### Added
 - **Unified Achievements System & RecompLauncher Integration (PC + Android):**
   - Added a built-in parchment **Achievements** browser in **Settings** (`Story`, `High Scores`, `Intensity`, `Feats`) with custom pastel duotone portrait badges, progress bars, smooth top-right slide-in unlock toasts (with a **Test Popup** preview button), and live chapter-completion / score / intensity unlocks — including replaying chapters on already-completed saves.
-  - Protects first-time players from late-game spoilers by keeping post–Chapter 9 story achievements hidden until you reach them (and dynamically updating Chapter 9's achievement title once the twist happens).
+  - Keeps achievements past Chapter 9 hidden until you reach them.
   - Full **RecompLauncher** (`RL_SESSION`) integration with automatic JSON progress syncing (`achievements.json`) and an **Achievement Popups** preference (`Auto`, `Always`, `Off`).
 - **Dynamic In-Game Button Prompts (PC + Android + NX):**
   - Automatically replaces 3DS button glyphs inside dialogue, tutorials, and menus with matching **PlayStation**, **Xbox**, **Nintendo**, or **Keyboard & Mouse** prompts based on your active input device (configurable under **Settings → Controls**).
@@ -29,8 +29,8 @@ All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **Uprising
   - Releases cursor grab, silences audio, and hides the desktop window immediately on Quit/Close/Alt+F4 so background Vulkan pipeline cache saving and SDL3/`libusb` teardown never leave a frozen window on screen, and tightened the gyro worker shutdown wake from `100 ms` to `10 ms`.
 
 ### Fixed
-- **Chapter 9 Hades Reveal White Screen & Chapter 18 Viridi Solo Hub Reveal (#56, PC + Android + NX):**
-  - Fixed the white-screen freeze during Chapter 9's post-credits Hades reveal and fixed Viridi's Chapter 18 Solo Hub reveal sequence.
+- **Chapter 9 Post-Credits White Screen & Chapter 18 Solo Hub Reveal (#56, PC + Android + NX):**
+  - Fixed the white-screen freeze during Chapter 9's post-credits sequence and fixed the Chapter 18 Solo Hub reveal sequence.
 - **Frame Interpolation & High-Refresh Pacing Overhaul (#60, PC + Android):**
   - Upgraded arbitrary-`t` replay interpolation to triple-buffered replay slots (`REPLAY_SLOTS = 3`), hardened cadence-slip recovery (`[3, 1]` catch-up without dropping twins), and improved pacing on 90 Hz (Steam Deck OLED), 144 Hz, and 240 Hz displays.
   - Fixed a regression where mono mode (`Stereo 3D: Off`) could wait on a skipped right-eye framebuffer and silently fall back to 30 FPS output while displaying high FPS in the HUD.
