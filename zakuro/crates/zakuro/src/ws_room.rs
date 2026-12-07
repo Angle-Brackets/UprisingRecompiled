@@ -1387,4 +1387,418 @@ mod tests {
             "unexpected closed-room error: {closed_err}"
         );
     }
+
+    #[test]
+    #[ignore = "live network ping & multi-client perf benchmark across P2P Direct, P2P Relay-Only, and Cloudflare Dedicated Room"]
+    fn mp_transport_ping_and_perf_benchmark() {
+        use crate::p2p::{P2pConnection, P2pHost, P2pPrivacyMode};
+        use zakuro_core::room::BROADCAST;
+
+        const TAG_ECHO_REQ: u8 = 0xE1;
+        const TAG_ECHO_RSP: u8 = 0xE2;
+        const TAG_LOAD_BCAST: u8 = 0xB1;
+        const LOAD_PAYLOAD_LEN: usize = 256;
+        const LOAD_TICKS: usize = 90; // 3.0 s at KIU's 30 Hz UDS tick rate
+        const TICK_INTERVAL: Duration = Duration::from_micros(33_333);
+
+        struct RttStats {
+            n: usize,
+            p50: f64,
+            p95: f64,
+            p99: f64,
+            max: f64,
+            jitter: f64,
+        }
+
+        fn summarize_rtts(samples_ms: &[f64]) -> RttStats {
+            if samples_ms.is_empty() {
+                return RttStats { n: 0, p50: 0.0, p95: 0.0, p99: 0.0, max: 0.0, jitter: 0.0 };
+            }
+            let mut sorted = samples_ms.to_vec();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let pct = |p: f64| -> f64 {
+                let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+                sorted[idx.min(sorted.len() - 1)]
+            };
+            let jitter = if samples_ms.len() >= 2 {
+                let sum: f64 = samples_ms.windows(2).map(|w| (w[1] - w[0]).abs()).sum();
+                sum / (samples_ms.len() - 1) as f64
+            } else {
+                0.0
+            };
+            RttStats {
+                n: samples_ms.len(),
+                p50: pct(0.50),
+                p95: pct(0.95),
+                p99: pct(0.99),
+                max: *sorted.last().unwrap(),
+                jitter,
+            }
+        }
+
+        fn measure_echo_series(
+            sender: &Link,
+            responder: &Link,
+            probes: usize,
+            spacing: Duration,
+        ) -> RttStats {
+            let dst = responder.mac();
+            let src = sender.mac();
+            let mut rtts = Vec::with_capacity(probes);
+            // Drain any stale packets first.
+            let _ = sender.receive();
+            let _ = responder.receive();
+
+            for seq in 0..probes as u32 {
+                let mut req = vec![0u8; 32];
+                req[0] = TAG_ECHO_REQ;
+                req[1..5].copy_from_slice(&seq.to_le_bytes());
+                let t0 = Instant::now();
+                sender.send(dst, req);
+
+                let deadline = t0 + Duration::from_secs(3);
+                let mut got_rsp = false;
+                while Instant::now() < deadline {
+                    for (from, pkt) in responder.receive() {
+                        if pkt.len() >= 5 && pkt[0] == TAG_ECHO_REQ {
+                            let mut rsp = pkt;
+                            rsp[0] = TAG_ECHO_RSP;
+                            responder.send(from, rsp);
+                        }
+                    }
+                    for (from, pkt) in sender.receive() {
+                        if from == dst
+                            && pkt.len() >= 5
+                            && pkt[0] == TAG_ECHO_RSP
+                            && u32::from_le_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]) == seq
+                        {
+                            rtts.push(t0.elapsed().as_secs_f64() * 1000.0);
+                            got_rsp = true;
+                            break;
+                        }
+                    }
+                    if got_rsp {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(250));
+                }
+                let _ = src;
+                if !spacing.is_zero() {
+                    std::thread::sleep(spacing);
+                }
+            }
+            summarize_rtts(&rtts)
+        }
+
+        fn run_loaded_benchmark(
+            mode_name: &str,
+            clients: usize,
+            setup_ms: f64,
+            links: &[Link],
+            reported_pings: &[Option<u32>],
+        ) {
+            assert_eq!(links.len(), clients);
+            let idle_hc = measure_echo_series(&links[1], &links[0], 15, Duration::from_millis(15));
+            let idle_cc = if clients >= 3 {
+                Some(measure_echo_series(&links[1], &links[2], 15, Duration::from_millis(15)))
+            } else {
+                None
+            };
+
+            // Drain before load phase.
+            for l in links {
+                let _ = l.receive();
+            }
+
+            let mut expected_bcast: usize = 0;
+            let mut received_bcast: usize = 0;
+            let mut loaded_hc_rtts: Vec<f64> = Vec::new();
+            let mut loaded_cc_rtts: Vec<f64> = Vec::new();
+            let mut pending_hc: std::collections::HashMap<u32, Instant> = std::collections::HashMap::new();
+            let mut pending_cc: std::collections::HashMap<u32, Instant> = std::collections::HashMap::new();
+
+            let load_start = Instant::now();
+            for tick in 0..LOAD_TICKS {
+                let target = load_start + TICK_INTERVAL * tick as u32;
+                // Every client broadcasts a 256-byte UDS state packet at 30 Hz.
+                for (i, link) in links.iter().enumerate() {
+                    let mut pkt = vec![0u8; LOAD_PAYLOAD_LEN];
+                    pkt[0] = TAG_LOAD_BCAST;
+                    pkt[1] = i as u8;
+                    pkt[2..6].copy_from_slice(&(tick as u32).to_le_bytes());
+                    link.send(BROADCAST, pkt);
+                    expected_bcast += clients - 1;
+                }
+
+                // Every 3rd tick (10 Hz), inject loaded echo probes: C1->Host and (if N>=3) C1->C2.
+                if tick % 3 == 0 {
+                    let seq = tick as u32;
+                    let mut req = vec![0u8; 32];
+                    req[0] = TAG_ECHO_REQ;
+                    req[1..5].copy_from_slice(&seq.to_le_bytes());
+                    pending_hc.insert(seq, Instant::now());
+                    links[1].send(links[0].mac(), req.clone());
+                    if clients >= 3 {
+                        pending_cc.insert(seq, Instant::now());
+                        links[1].send(links[2].mac(), req);
+                    }
+                }
+
+                // Poll all links tightly until next 30 Hz tick.
+                let next_tick = load_start + TICK_INTERVAL * (tick as u32 + 1);
+                while Instant::now() < next_tick {
+                    for (idx, link) in links.iter().enumerate() {
+                        for (from, pkt) in link.receive() {
+                            if pkt.is_empty() {
+                                continue;
+                            }
+                            match pkt[0] {
+                                TAG_LOAD_BCAST => {
+                                    received_bcast += 1;
+                                }
+                                TAG_ECHO_REQ if pkt.len() >= 5 => {
+                                    let mut rsp = pkt;
+                                    rsp[0] = TAG_ECHO_RSP;
+                                    link.send(from, rsp);
+                                }
+                                TAG_ECHO_RSP if idx == 1 && pkt.len() >= 5 => {
+                                    let seq = u32::from_le_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]);
+                                    if from == links[0].mac() {
+                                        if let Some(t0) = pending_hc.remove(&seq) {
+                                            loaded_hc_rtts.push(t0.elapsed().as_secs_f64() * 1000.0);
+                                        }
+                                    } else if clients >= 3 && from == links[2].mac() {
+                                        if let Some(t0) = pending_cc.remove(&seq) {
+                                            loaded_cc_rtts.push(t0.elapsed().as_secs_f64() * 1000.0);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+                let _ = target;
+            }
+
+            // Final 400 ms drain for in-flight tail packets.
+            let drain_end = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < drain_end {
+                for (idx, link) in links.iter().enumerate() {
+                    for (from, pkt) in link.receive() {
+                        if pkt.is_empty() {
+                            continue;
+                        }
+                        match pkt[0] {
+                            TAG_LOAD_BCAST => received_bcast += 1,
+                            TAG_ECHO_REQ if pkt.len() >= 5 => {
+                                let mut rsp = pkt;
+                                rsp[0] = TAG_ECHO_RSP;
+                                link.send(from, rsp);
+                            }
+                            TAG_ECHO_RSP if idx == 1 && pkt.len() >= 5 => {
+                                let seq = u32::from_le_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]);
+                                if from == links[0].mac() {
+                                    if let Some(t0) = pending_hc.remove(&seq) {
+                                        loaded_hc_rtts.push(t0.elapsed().as_secs_f64() * 1000.0);
+                                    }
+                                } else if clients >= 3 && from == links[2].mac() {
+                                    if let Some(t0) = pending_cc.remove(&seq) {
+                                        loaded_cc_rtts.push(t0.elapsed().as_secs_f64() * 1000.0);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let elapsed_s = load_start.elapsed().as_secs_f64();
+            let load_hc = summarize_rtts(&loaded_hc_rtts);
+            let load_cc = summarize_rtts(&loaded_cc_rtts);
+            let delivery_pct = if expected_bcast > 0 {
+                (received_bcast as f64 / expected_bcast as f64) * 100.0
+            } else {
+                100.0
+            };
+            let pkt_per_sec = received_bcast as f64 / elapsed_s;
+            let kib_per_sec = (received_bcast * LOAD_PAYLOAD_LEN) as f64 / 1024.0 / elapsed_s;
+
+            println!("\n=== {mode_name} | {clients}P ===");
+            println!("  Setup+Join:     {setup_ms:.1} ms | reported heartbeat pings: {reported_pings:?}");
+            println!(
+                "  Idle  C1<->H:   p50={:.2}ms  p95={:.2}ms  p99={:.2}ms  max={:.2}ms  jitter={:.2}ms (n={})",
+                idle_hc.p50, idle_hc.p95, idle_hc.p99, idle_hc.max, idle_hc.jitter, idle_hc.n
+            );
+            if let Some(cc) = idle_cc {
+                println!(
+                    "  Idle  C1<->C2:  p50={:.2}ms  p95={:.2}ms  p99={:.2}ms  max={:.2}ms  jitter={:.2}ms (n={})",
+                    cc.p50, cc.p95, cc.p99, cc.max, cc.jitter, cc.n
+                );
+            }
+            println!(
+                "  30Hz  C1<->H:   p50={:.2}ms  p95={:.2}ms  p99={:.2}ms  max={:.2}ms  jitter={:.2}ms (n={})",
+                load_hc.p50, load_hc.p95, load_hc.p99, load_hc.max, load_hc.jitter, load_hc.n
+            );
+            if clients >= 3 {
+                println!(
+                    "  30Hz  C1<->C2:  p50={:.2}ms  p95={:.2}ms  p99={:.2}ms  max={:.2}ms  jitter={:.2}ms (n={})",
+                    load_cc.p50, load_cc.p95, load_cc.p99, load_cc.max, load_cc.jitter, load_cc.n
+                );
+            }
+            println!(
+                "  30Hz  Delivery: {received_bcast}/{expected_bcast} ({delivery_pct:.2}%) | {pkt_per_sec:.1} rx pkt/s | {kib_per_sec:.1} KiB/s"
+            );
+        }
+
+        // 1. Iroh P2P Direct (Hybrid, Hide IP = OFF)
+        for clients in [2usize, 4, 6] {
+            let t0 = Instant::now();
+            let host = P2pHost::start_with_privacy(
+                "Bench Direct",
+                "",
+                "Host",
+                clients,
+                P2pPrivacyMode::Hybrid,
+            )
+            .expect("start hybrid host");
+            let code = host.invite_code().to_owned();
+            let mut conns = Vec::with_capacity(clients - 1);
+            for i in 1..clients {
+                let c = P2pConnection::join_with_privacy(
+                    &code,
+                    &format!("P{i}"),
+                    "",
+                    P2pPrivacyMode::Hybrid,
+                )
+                .expect("join hybrid peer");
+                conns.push(c);
+            }
+            // Wait for member roster propagation + first ping heartbeat.
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline && host.members().len() < clients {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let setup_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            // Allow 2.2s so built-in 2s ping heartbeat populates once too.
+            std::thread::sleep(Duration::from_millis(2200));
+            let mut links = Vec::with_capacity(clients);
+            links.push(host.link());
+            let mut pings = vec![Some(0)];
+            for c in &conns {
+                links.push(c.link());
+                pings.push(c.ping_ms());
+            }
+            run_loaded_benchmark("P2P Direct (Hide IP OFF)", clients, setup_ms, &links, &pings);
+            drop(links);
+            drop(conns);
+            drop(host);
+        }
+
+        // 2. Iroh P2P Relay-Only (Hide IP = ON)
+        for clients in [2usize, 4, 6] {
+            let t0 = Instant::now();
+            let host = P2pHost::start_with_privacy(
+                "Bench Relay",
+                "",
+                "Host",
+                clients,
+                P2pPrivacyMode::RelayOnly,
+            )
+            .expect("start relay-only host");
+            let code = host.invite_code().to_owned();
+            let mut conns = Vec::with_capacity(clients - 1);
+            for i in 1..clients {
+                let c = P2pConnection::join_with_privacy(
+                    &code,
+                    &format!("P{i}"),
+                    "",
+                    P2pPrivacyMode::RelayOnly,
+                )
+                .expect("join relay-only peer");
+                conns.push(c);
+            }
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline && host.members().len() < clients {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let setup_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            std::thread::sleep(Duration::from_millis(2200));
+            let mut links = Vec::with_capacity(clients);
+            links.push(host.link());
+            let mut pings = vec![Some(0)];
+            for c in &conns {
+                links.push(c.link());
+                pings.push(c.ping_ms());
+            }
+            run_loaded_benchmark("P2P Relay-Only (Hide IP ON)", clients, setup_ms, &links, &pings);
+            drop(links);
+            drop(conns);
+            drop(host);
+        }
+
+        // 3. Dedicated Room via Cloudflare Worker (live uprising-lobby.soupa.workers.dev)
+        for clients in [2usize, 4, 6] {
+            let t0 = Instant::now();
+            let host = WsRoomConnection::create_and_join(
+                DEFAULT_PUBLIC_ROOM_URL,
+                CreateWsRoomRequest {
+                    name: format!("Perf Bench {clients}P"),
+                    description: "Automated latency test".into(),
+                    region: "auto".into(),
+                    max_players: clients,
+                    password: "bench-only-secret".into(),
+                    host_nickname: "Host".into(),
+                },
+                "Host",
+                "bench-only-secret",
+            )
+            .expect("create CF room");
+            let room_id = host.room_id().to_owned();
+            let mut conns = Vec::with_capacity(clients - 1);
+            for i in 1..clients {
+                let c = WsRoomConnection::join(
+                    DEFAULT_PUBLIC_ROOM_URL,
+                    &room_id,
+                    &format!("P{i}"),
+                    "bench-only-secret",
+                )
+                .expect("join CF room");
+                conns.push(c);
+            }
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline && host.members().len() < clients {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let setup_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            std::thread::sleep(Duration::from_millis(2200));
+            let mut links = Vec::with_capacity(clients);
+            links.push(host.link());
+            let mut pings = vec![host.ping_ms()];
+            for c in &conns {
+                links.push(c.link());
+                pings.push(c.ping_ms());
+            }
+            run_loaded_benchmark("Cloudflare Dedicated Room", clients, setup_ms, &links, &pings);
+            drop(links);
+            drop(conns);
+            drop(host);
+
+            // Verify zero ghost room after simultaneous N-client disconnect!
+            let mut unlisted = false;
+            for _ in 0..25 {
+                std::thread::sleep(Duration::from_millis(120));
+                if let Ok(rooms) = fetch_public_rooms(DEFAULT_PUBLIC_ROOM_URL) {
+                    if rooms.iter().all(|r| r.id != room_id) {
+                        unlisted = true;
+                        break;
+                    }
+                }
+            }
+            println!("  Teardown check: room {room_id} auto-unlisted = {unlisted}");
+            assert!(unlisted, "CF room {room_id} remained listed after simultaneous {clients}P disconnect");
+        }
+    }
 }
