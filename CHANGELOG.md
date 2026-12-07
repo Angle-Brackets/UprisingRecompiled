@@ -2,6 +2,44 @@
 
 All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
 
+## [0.3.9] - 2026-12-06 — Treasure Hunt
+
+### Added
+- **Unified Achievements System & RecompLauncher Integration (PC + Android):**
+  - Added a built-in parchment **Achievements** browser in **Settings** (`Story`, `High Scores`, `Intensity`, `Feats`) with custom pastel duotone portrait badges, progress bars, smooth top-right slide-in unlock toasts (with a **Test Popup** preview button), and live chapter-completion / score / intensity unlocks — including replaying chapters on already-completed saves.
+  - Protects first-time players from late-game spoilers by keeping post–Chapter 9 story achievements hidden until you reach them (and dynamically updating Chapter 9's achievement title once the twist happens).
+  - Full **RecompLauncher** (`RL_SESSION`) integration with automatic JSON progress syncing (`achievements.json`) and an **Achievement Popups** preference (`Auto`, `Always`, `Off`).
+- **Dynamic In-Game Button Prompts (PC + Android + NX):**
+  - Automatically replaces 3DS button glyphs inside dialogue, tutorials, and menus with matching **PlayStation**, **Xbox**, **Nintendo**, or **Keyboard & Mouse** prompts based on your active input device (configurable under **Settings → Controls**).
+- **Voice Lines Volume Slider (PC + Android):**
+  - Added a dedicated **Voice Lines Volume** slider (`0%–200%`) in **Settings → Audio & Window** so you can boost or dial back dialogue independently of music and SFX.
+- **Subtitles / Dialogue Text Scale & Positioning in HUD Designer (PC + Android):**
+  - Added independent **Subtitles / Dialogue Text** scale, offset, and visibility controls inside the visual **HUD Layout Designer** (for both Ground and Air combat profiles).
+- **16:9 Single-Screen New File / Profile Setup & Skippable How-to-Play (PC + Android + NX):**
+  - Brought the **New File / Profile & Birthday Entry** flow into a clean 16:9 single-screen layout and added a skip option for the unskippable first-boot **How-to-Play** sequence.
+- **Native Menu Scroll-Wheel & Opt-In Mouse Hover (PC):**
+  - Added mouse scroll-wheel navigation across KIU's native menus (Pause, Chapter Select, Solo Hub, and dialogs) plus an opt-in **Menu mouse hover** toggle under **Settings → Keyboard & Mouse** (off by default).
+- **CLI `--rom` & `--compile-only` Flags (PC):**
+  - Added `--rom <path>` to boot directly from any ROM path in place and `--compile-only` to pre-build the AOT cache without opening a window.
+
+### Performance
+- **64 MiB Vulkan Slab Suballocator for HD Texture Packs (PC + Android):**
+  - Replaced per-texture Vulkan allocations for HD replacement packs with a 64 MiB device-local slab suballocator with live `VK_EXT_memory_budget` tracking, LRU eviction, and automatic OOM recovery — eliminating NVIDIA's 4,096-allocation wall and stuttering on large multi-gigabyte HD texture packs.
+- **Instant Perceived Exit to Desktop (PC):**
+  - Releases cursor grab, silences audio, and hides the desktop window immediately on Quit/Close/Alt+F4 so background Vulkan pipeline cache saving and SDL3/`libusb` teardown never leave a frozen window on screen, and tightened the gyro worker shutdown wake from `100 ms` to `10 ms`.
+
+### Fixed
+- **Chapter 9 Hades Reveal White Screen & Chapter 18 Viridi Solo Hub Reveal (#56, PC + Android + NX):**
+  - Fixed the white-screen freeze during Chapter 9's post-credits Hades reveal and fixed Viridi's Chapter 18 Solo Hub reveal sequence.
+- **Frame Interpolation & High-Refresh Pacing Overhaul (#60, PC + Android):**
+  - Upgraded arbitrary-`t` replay interpolation to triple-buffered replay slots (`REPLAY_SLOTS = 3`), hardened cadence-slip recovery (`[3, 1]` catch-up without dropping twins), and improved pacing on 90 Hz (Steam Deck OLED), 144 Hz, and 240 Hz displays.
+  - Fixed a regression where mono mode (`Stereo 3D: Off`) could wait on a skipped right-eye framebuffer and silently fall back to 30 FPS output while displaying high FPS in the HUD.
+- **Stereoscopic 3D Overhaul — 300% Depth, Flicker-Free Interpolation & SBS Menus (#58, #59, PC):**
+  - Expanded the **3D Depth** slider up to `300%` (with save-state slider sync), eliminated left/right eye cross-matching and flicker under 60/120/144+ FPS interpolation via eye-tagged matching and multi-submit `replay_gen` tracking, raised the replay buffer ceiling to `64 MiB`, and fixed merged menus & `egui` overlays in Side-by-Side / Half-SBS 3D.
+- **Boot-Time Truncated ROM Detection & Windows Monitor Panic Guard (PC + Android):**
+  - Added fast (`< 1 ms`) RomFS completeness validation on load so incomplete/truncated `.3ds`/`.cci`/`.cia`/`.cxi`/`.zcci` dumps show a clear actionable notice instead of black-screening mid-tutorial, while still allowing validly trimmed ROMs.
+  - Guarded Windows `winit` `MonitorHandle` queries against transient `GetMonitorInfoW` panics and filtered Cranelift IR out of the `Copy Bug Report` ring buffer.
+
 ## [0.3.8] - 2026-12-05 — No Clever Name
 
 ### Fixed

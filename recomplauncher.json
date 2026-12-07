@@ -36,7 +36,7 @@
       }
     }
   ],
-  "saves": ["{data}/user", "{data}/states"],
+  "saves": ["{data}/user", "{data}/states", "{data}/achievements.json"],
   "folders": {
     "saves": [{ "path": "{data}/user" }],
     "mods": [{ "path": "{data}/mods" }],
@@ -205,6 +205,32 @@
       "defaults": { "pad_gyro": "true" }
     },
     {
+      "id": "button_prompts",
+      "label": "In-Game Button Prompts",
+      "group": "Controls",
+      "help": "Automatically replaces 3DS button glyphs in dialogue, tutorials, and menus to match your active device.",
+      "choices": [
+        { "label": "Auto (Active Device)", "set": { "button_prompts": "\"auto\"" } },
+        { "label": "Keyboard & Mouse", "set": { "button_prompts": "\"keyboard_mouse\"" } },
+        { "label": "Xbox / Steam Deck", "set": { "button_prompts": "\"xbox\"" } },
+        { "label": "PlayStation", "set": { "button_prompts": "\"play_station\"" } },
+        { "label": "Nintendo", "set": { "button_prompts": "\"nintendo\"" } },
+        { "label": "Original 3DS", "set": { "button_prompts": "\"original3ds\"" } }
+      ],
+      "defaults": { "button_prompts": "\"auto\"" }
+    },
+    {
+      "id": "menu_mouse_hover",
+      "label": "Menu Mouse Hover",
+      "group": "Controls",
+      "help": "Move the native menu highlight cursor under the mouse pointer in Pause, Chapter Select, Solo Hub, and dialogs.",
+      "choices": [
+        { "label": "Off (Default)", "set": { "menu_mouse_hover": "false" } },
+        { "label": "On", "set": { "menu_mouse_hover": "true" } }
+      ],
+      "defaults": { "menu_mouse_hover": "false" }
+    },
+    {
       "id": "mute",
       "label": "Sound",
       "group": "Audio & Misc",
@@ -214,6 +240,33 @@
         { "label": "Off", "set": { "mute": "true" } }
       ],
       "defaults": { "mute": "false" }
+    },
+    {
+      "id": "voice_volume",
+      "label": "Voice Lines Volume",
+      "group": "Audio & Misc",
+      "help": "Independent volume multiplier for spoken character voice lines.",
+      "choices": [
+        { "label": "Muted (0%)", "set": { "voice_volume": "0.0" } },
+        { "label": "50%", "set": { "voice_volume": "0.5" } },
+        { "label": "75%", "set": { "voice_volume": "0.75" } },
+        { "label": "100% (Default)", "set": { "voice_volume": "1.0" } },
+        { "label": "150%", "set": { "voice_volume": "1.5" } },
+        { "label": "200%", "set": { "voice_volume": "2.0" } }
+      ],
+      "defaults": { "voice_volume": "1.0" }
+    },
+    {
+      "id": "achievement_popups",
+      "label": "Achievement Popups",
+      "group": "Audio & Misc",
+      "help": "Auto shows built-in parchment popups standalone and defers to RecompLauncher when launched from it.",
+      "choices": [
+        { "label": "Auto (Default)", "set": { "achievement_popups": "\"auto\"" } },
+        { "label": "Always Show In-App", "set": { "achievement_popups": "\"always\"" } },
+        { "label": "Off", "set": { "achievement_popups": "\"off\"" } }
+      ],
+      "defaults": { "achievement_popups": "\"auto\"" }
     },
     {
       "id": "show_fps",

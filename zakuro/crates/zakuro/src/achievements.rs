@@ -1249,6 +1249,9 @@ mod tests {
         assert_eq!(total_points(), 1300);
 
         let exported = export_recomp_launcher_json();
+        if let Ok(path) = std::env::var("ZAKURO_EXPORT_RECOMP_ACH_JSON") {
+            std::fs::write(&path, &exported).expect("write exported RecompLauncher JSON");
+        }
         let json: serde_json::Value = serde_json::from_str(&exported).expect("valid JSON");
         assert_eq!(json["format"], 1);
         assert_eq!(json["game"], "uprisingrecompiled");
