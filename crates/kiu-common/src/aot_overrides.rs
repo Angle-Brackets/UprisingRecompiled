@@ -73,6 +73,7 @@ const LAND_DIST_MAX_UNITS: f32 = 120.0;
 static TARGET_ASPECT_BITS: AtomicU32 = AtomicU32::new(CONSOLE_ASPECT.to_bits());
 static EXPAND_LAND_PITCH: AtomicBool = AtomicBool::new(true);
 static REPOSITION_DASH_LOCK_ON_ONLY: AtomicBool = AtomicBool::new(false);
+static MULTIPLAYER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAND_CAMERA_DISTANCE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static LAND_FOV_OFFSET_DEG_BITS: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
 static RETICLE_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
@@ -162,6 +163,18 @@ pub fn set_reposition_dash_lock_on_only(enabled: bool) {
 #[inline]
 pub fn reposition_dash_lock_on_only() -> bool {
     REPOSITION_DASH_LOCK_ON_ONLY.load(Ordering::Relaxed)
+}
+
+/// Toggles multiplayer fair-play mode for KIU AOT overrides (disables Z-Target auto lock-on
+/// while connected to or joining a networked multiplayer room).
+pub fn set_multiplayer_active(active: bool) {
+    MULTIPLAYER_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+/// Whether networked multiplayer fair-play mode is active (Z-Targeting disabled).
+#[inline]
+pub fn multiplayer_active() -> bool {
+    MULTIPLAYER_ACTIVE.load(Ordering::Relaxed)
 }
 
 /// Sets the live target 3D camera aspect ratio for KIU top-screen cameras
@@ -1501,15 +1514,19 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
             let (sp, cp) = aim_pitch.sin_cos();
             let (aim_fx, aim_fy, aim_fz) = (sy * cp, -sp, cy * cp);
 
-            let mut holding = mark == MOUSE_LOOK_HOLD;
+            let ztarget_allowed = !multiplayer_active();
+            let mut holding = ztarget_allowed && mark == MOUSE_LOOK_HOLD;
             let pos_ok = px.is_finite() && py.is_finite() && pz.is_finite();
+            if !ztarget_allowed && zstate(&mut ec.plugin_state).locked_entity != 0 {
+                *zstate(&mut ec.plugin_state) = ZTargetState::default();
+            }
             if zstate(&mut ec.plugin_state).switch_cd > 0 {
                 zstate(&mut ec.plugin_state).switch_cd -= 1;
             }
 
-            if mark == MOUSE_LOOK_CENTER {
-                // Dedicated behind-Pit recenter (`L3`): always snap cleanly behind Pit,
-                // never hijacked by any nearby enemy.
+            if mark == MOUSE_LOOK_CENTER || (mark == MOUSE_LOOK_RECENTER && !ztarget_allowed) {
+                // Dedicated behind-Pit recenter (`L3`, or `R` while Z-Targeting is disabled in
+                // multiplayer): always snap cleanly behind Pit, never locking onto any target.
                 mem_write32(&mut ec.ctx, MAILBOX, MOUSE_LOOK);
                 holding = false;
                 let z = zstate(&mut ec.plugin_state);
@@ -1561,7 +1578,8 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
 
             // While holding R/L3 locked onto an enemy, flicking the right stick left or
             // right switches lock to the next visible enemy in that direction.
-            if holding
+            if ztarget_allowed
+                && holding
                 && zstate(&mut ec.plugin_state).locked_entity != 0
                 && zstate(&mut ec.plugin_state).switch_cd == 0
                 && pos_ok
@@ -1597,7 +1615,7 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
 
             // While R/L3 is held without a locked target, keep scanning the forward cone
             // so approaching or turning toward an enemy locks on automatically.
-            if holding && zstate(&mut ec.plugin_state).locked_entity == 0 && pos_ok {
+            if ztarget_allowed && holding && zstate(&mut ec.plugin_state).locked_entity == 0 && pos_ok {
                 let (found, part) = find_best_target(
                     &mut ec.ctx,
                     &R::ADDRS,
@@ -2330,7 +2348,8 @@ def_override!(fn override_004ecc78<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                 };
                 let lock_on_only = reposition_dash_lock_on_only();
                 let z = zstate(&mut ec.plugin_state);
-                let z_locked = z.locked_entity != 0
+                let z_locked = !multiplayer_active()
+                    && z.locked_entity != 0
                     && (mark == MOUSE_LOOK_HOLD || mark == MOUSE_LOOK_RECENTER || z.active != 0);
                 if should_force_reticle_active_flag_for_lock_on(
                     mask,

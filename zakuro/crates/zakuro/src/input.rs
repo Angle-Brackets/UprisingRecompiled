@@ -347,6 +347,29 @@ pub fn aim_mark_priority(mark: u32) -> u8 {
     }
 }
 
+/// Downgrades Z-Target lock-on marks (`MLKR` / `MLKH`) while in networked multiplayer so
+/// pressing `R` performs a pure behind-Pit camera recenter (`MLKC`) with no auto lock-on.
+pub fn strip_ztarget_for_multiplayer(contrib: Option<AimContribution>) -> Option<AimContribution> {
+    contrib.map(|mut c| {
+        match c.mark {
+            MOUSE_LOOK_RECENTER => c.mark = MOUSE_LOOK_CENTER,
+            MOUSE_LOOK_HOLD => c.mark = MOUSE_LOOK,
+            _ => {}
+        }
+        c
+    })
+}
+
+/// Clears any pending Z-Target mailbox mark (`MLKR` / `MLKH`) already sitting in the guest
+/// mailbox when multiplayer fair-play mode is active.
+pub fn clear_stale_ztarget_mailbox(mailbox: &mut [u32]) {
+    if let Some(mark) = mailbox.first_mut() {
+        if *mark == MOUSE_LOOK_RECENTER || *mark == MOUSE_LOOK_HOLD {
+            *mark = MOUSE_LOOK;
+        }
+    }
+}
+
 /// Combines simultaneous mouse/keyboard and gamepad aim contributions on the same frame:
 /// sums their `(dx, dy)` deltas and selects the highest-priority mark.
 pub fn merge_aim_contributions(
@@ -2095,6 +2118,52 @@ mod tests {
         let air = kb.take_aim_contribution(false, CameraPanMode::AlwaysOn).unwrap();
         assert_eq!(air.mark, MOUSE_AIM);
         assert_eq!((air.cam_dx, air.cam_dy), (0.0, 0.0));
+    }
+
+    #[test]
+    fn strip_ztarget_for_multiplayer_downgrades_lock_on_marks_only() {
+        let recenter = strip_ztarget_for_multiplayer(Some(AimContribution {
+            mark: MOUSE_LOOK_RECENTER,
+            dx: 2.0,
+            dy: -1.0,
+            cam_dx: 0.0,
+            cam_dy: 0.0,
+        }))
+        .unwrap();
+        assert_eq!(recenter.mark, MOUSE_LOOK_CENTER);
+        assert_eq!((recenter.dx, recenter.dy), (2.0, -1.0));
+
+        let hold = strip_ztarget_for_multiplayer(Some(AimContribution {
+            mark: MOUSE_LOOK_HOLD,
+            dx: 1.0,
+            dy: 3.0,
+            cam_dx: 0.0,
+            cam_dy: 0.0,
+        }))
+        .unwrap();
+        assert_eq!(hold.mark, MOUSE_LOOK);
+
+        for unchanged in [MOUSE_LOOK, MOUSE_LOOK_CENTER, MOUSE_RETICLE_CENTER, MOUSE_AIM] {
+            let out = strip_ztarget_for_multiplayer(Some(AimContribution {
+                mark: unchanged,
+                dx: 0.0,
+                dy: 0.0,
+                cam_dx: 0.0,
+                cam_dy: 0.0,
+            }))
+            .unwrap();
+            assert_eq!(out.mark, unchanged);
+        }
+
+        let mut mailbox = [MOUSE_LOOK_RECENTER, 0, 0];
+        clear_stale_ztarget_mailbox(&mut mailbox);
+        assert_eq!(mailbox[0], MOUSE_LOOK);
+        mailbox[0] = MOUSE_LOOK_HOLD;
+        clear_stale_ztarget_mailbox(&mut mailbox);
+        assert_eq!(mailbox[0], MOUSE_LOOK);
+        mailbox[0] = MOUSE_LOOK_CENTER;
+        clear_stale_ztarget_mailbox(&mut mailbox);
+        assert_eq!(mailbox[0], MOUSE_LOOK_CENTER);
     }
 
     #[test]

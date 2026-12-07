@@ -7866,10 +7866,16 @@ impl App {
                 input.buttons.remove(PadState::ZL | PadState::ZR);
                 input.buttons.insert(PadState::L);
             }
-            let merged_aim = input::merge_aim_contributions(
+            let in_mp = self.room.is_some() || self.room_connecting.is_some();
+            kiu_common::set_multiplayer_active(in_mp);
+            let mut merged_aim = input::merge_aim_contributions(
                 input::merge_aim_contributions(kb_contrib, pad_contrib),
                 touch_out.aim,
             );
+            if in_mp {
+                merged_aim = input::strip_ztarget_for_multiplayer(merged_aim);
+                input::clear_stale_ztarget_mailbox(&mut game.system.memory.host_mailbox);
+            }
             input::write_aim_mailbox(
                 &mut game.system.memory.host_mailbox,
                 &mut self.aim_untaken,
@@ -8481,6 +8487,7 @@ impl App {
     {
         self.leave_room();
         self.menus.cheats_open = false;
+        kiu_common::set_multiplayer_active(true);
         self.menus.mp_ui.connecting_label = status_label.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
         self.room_connecting = Some(rx);
@@ -8492,6 +8499,7 @@ impl App {
             .is_err()
         {
             self.room_connecting = None;
+            kiu_common::set_multiplayer_active(false);
             self.menus.message = Some("Could not start connecting to the room.".into());
         }
     }
@@ -8504,6 +8512,7 @@ impl App {
                 self.room_connecting = None;
                 let nonce = room.lan_nonce();
                 self.room = Some(room);
+                kiu_common::set_multiplayer_active(true);
                 if let Some(browser) = &self.lan_browser {
                     browser.update_local_nonce(nonce);
                 }
@@ -8512,11 +8521,13 @@ impl App {
             Ok(Err(error)) => {
                 log::warn!("multiplayer: connection failed: {error}");
                 self.room_connecting = None;
+                kiu_common::set_multiplayer_active(false);
                 self.menus.message = Some(format!("Multiplayer connection failed: {error}"));
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.room_connecting = None;
+                kiu_common::set_multiplayer_active(false);
                 self.menus.message = Some("Could not join the room, connection ended unexpectedly.".into());
             }
         }
@@ -8531,6 +8542,7 @@ impl App {
         self.room_connecting = None;
         self.dlp_guest = None;
         self.room = None;
+        kiu_common::set_multiplayer_active(false);
         if let Some(browser) = &self.lan_browser {
             browser.update_local_nonce(None);
         }
