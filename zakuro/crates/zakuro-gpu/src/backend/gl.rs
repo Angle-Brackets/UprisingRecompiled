@@ -207,6 +207,8 @@ pub struct GlPresenter {
     chapter_palutena: bool,
     weapon_sub: u8,
     pause_sub: u8,
+    together_sub: u8,
+    together_flags: u8,
 }
 
 impl GlPresenter {
@@ -301,6 +303,8 @@ impl GlPresenter {
             chapter_palutena: false,
             weapon_sub: 1,
             pause_sub: 2,
+            together_sub: 0,
+            together_flags: 0,
         })
     }
 
@@ -531,6 +535,7 @@ impl Presenter for GlPresenter {
                 | ScreenLayout::FileSelect
                 | ScreenLayout::WeaponSelect
                 | ScreenLayout::Pause
+                | ScreenLayout::Together
         ) {
             if both_ready {
                 if let (Some(stage_vp), _) = layout(safe_w, safe_h, self.arrangement, self.top_width, self.integer) {
@@ -539,6 +544,7 @@ impl Presenter for GlPresenter {
                         ScreenLayout::FileSelect => 2,
                         ScreenLayout::WeaponSelect => 3,
                         ScreenLayout::Pause => 4,
+                        ScreenLayout::Together => 5,
                         _ => 0,
                     };
                     let (pad0, pad1): (f32, f32) = if self.arrangement == ScreenLayout::WeaponSelect {
@@ -550,6 +556,8 @@ impl Presenter for GlPresenter {
                         }
                     } else if self.arrangement == ScreenLayout::Pause {
                         (self.pause_sub as f32, 0.0)
+                    } else if self.arrangement == ScreenLayout::Together {
+                        (self.together_sub as f32, self.together_flags as f32)
                     } else {
                         (0.0, 0.0)
                     };
@@ -627,6 +635,11 @@ impl Presenter for GlPresenter {
 
     fn set_pause_state(&mut self, sub: u8) {
         self.pause_sub = sub;
+    }
+
+    fn set_together_state(&mut self, sub: u8, flags: u8) {
+        self.together_sub = sub;
+        self.together_flags = flags;
     }
 
     fn set_safe_area(&mut self, factor: f32) {
@@ -1163,6 +1176,7 @@ mod tests {
                 ScreenLayout::FileSelect,
                 ScreenLayout::WeaponSelect,
                 ScreenLayout::Pause,
+                ScreenLayout::Together,
             ] {
                 presenter.set_layout(layout_mode);
                 presenter.set_cauldron_state(210.0, 0.85, 1 | (0x201010 << 8));
@@ -1194,6 +1208,15 @@ mod tests {
                 presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
                 assert_eq!(gl.get_error(), glow::NO_ERROR);
             }
+            presenter.set_layout(ScreenLayout::Together);
+            for sub in 0..=10 {
+                presenter.set_together_state(sub, 0);
+                presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
+            presenter.set_together_state(10, 1);
+            presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
             presenter.set_layout(ScreenLayout::FiendsCauldron);
             presenter.set_cauldron_state(160.0, 0.48, 0);
             presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
@@ -1270,6 +1293,73 @@ mod tests {
                 &overlay,
             ).unwrap();
             assert_eq!(gl.get_error(), glow::NO_ERROR);
+
+            // Optional real-frame Together shader visual QA dump when `KIU_TOGETHER_QA_DIR` is set.
+            if let Ok(qa_dir) = std::env::var("KIU_TOGETHER_QA_DIR") {
+                let out_dir = std::path::Path::new("/tmp/kiu-together-live");
+                let _ = std::fs::create_dir_all(out_dir);
+                presenter.set_safe_area(1.0);
+                presenter.set_layout(ScreenLayout::Together);
+                presenter.set_scaling(ScreenFilter::Smooth, false);
+                let cases: &[(&str, u8, u8, &str)] = &[
+                    ("02_nearby_menu", 0, 0, "00_root.png"),
+                    ("01c_together_root_stats", 0, 0, "00b_stats.png"),
+                    ("10a_connlist_populated", 1, 0, "01_connlist.png"),
+                    ("10b_joiner_lobby", 1, 0, "01b_modal_join.png"),
+                    ("03b_create_step2", 2, 0, "02_mode_lvd.png"),
+                    ("07f_ffa_lobby", 2, 0, "02b_modal_players.png"),
+                    ("06b_host_lobby_1960", 3, 0, "03_lobby.png"),
+                    ("01f2_gear_set_menu", 4, 0, "04_gear_sets.png"),
+                    ("08a_players_screen", 5, 0, "05_players.png"),
+                    ("08b_rules_stage_art", 6, 0, "06_rules.png"),
+                    ("09a_move_out_2020", 7, 0, "07_practice.png"),
+                    ("12_postmatch_7050", 8, 0, "08_podium.png"),
+                    ("12_postmatch_7650", 9, 0, "09_bonus.png"),
+                    ("09f_match_hud_3050", 10, 0, "10_match_hud.png"),
+                ];
+                let load_rgba = |path: String| -> Option<(u32, u32, Vec<u8>)> {
+                    let file = std::fs::File::open(path).ok()?;
+                    let mut dec = png::Decoder::new(std::io::BufReader::new(file));
+                    dec.set_transformations(png::Transformations::ALPHA | png::Transformations::EXPAND);
+                    let mut reader = dec.read_info().ok()?;
+                    let mut buf = vec![0u8; reader.output_buffer_size()?];
+                    let info = reader.next_frame(&mut buf).ok()?;
+                    buf.truncate(info.buffer_size());
+                    let rgba = match info.color_type {
+                        png::ColorType::Rgba => buf,
+                        png::ColorType::Rgb => buf.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
+                        _ => return None,
+                    };
+                    Some((info.width, info.height, rgba))
+                };
+                for &(stem, sub, flags, out_name) in cases {
+                    let Some((tw, th, tpx)) = load_rgba(format!("{qa_dir}/{stem}_top.png")) else { continue };
+                    let Some((bw, bh, bpx)) = load_rgba(format!("{qa_dir}/{stem}_bot.png")) else { continue };
+                    presenter.set_together_state(sub, flags);
+                    presenter.present(
+                        ScreenImage { width: tw, height: th, pixels: &tpx, gpu: None },
+                        ScreenImage { width: bw, height: bh, pixels: &bpx, gpu: None },
+                        ScreenImage { ..empty },
+                        &overlay,
+                    ).unwrap();
+                    assert_eq!(gl.get_error(), glow::NO_ERROR);
+                    let mut out_px = vec![0u8; (win.0 * win.1 * 4) as usize];
+                    gl.read_pixels(0, 0, win.0 as i32, win.1 as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut out_px)));
+                    // Flip vertically from GL bottom-left origin to top-left PNG rows
+                    let stride = (win.0 * 4) as usize;
+                    let mut flipped = vec![0u8; out_px.len()];
+                    for y in 0..win.1 as usize {
+                        let src_y = win.1 as usize - 1 - y;
+                        flipped[y * stride..(y + 1) * stride].copy_from_slice(&out_px[src_y * stride..(src_y + 1) * stride]);
+                    }
+                    let f = std::fs::File::create(out_dir.join(out_name)).unwrap();
+                    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), win.0, win.1);
+                    enc.set_color(png::ColorType::Rgba);
+                    enc.set_depth(png::BitDepth::Eight);
+                    let mut writer = enc.write_header().unwrap();
+                    writer.write_image_data(&flipped).unwrap();
+                }
+            }
 
             drop(presenter);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);

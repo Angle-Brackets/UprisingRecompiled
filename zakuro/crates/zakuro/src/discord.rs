@@ -168,9 +168,10 @@ pub fn build_kiu_activity(
             ScreenLayout::FiendsCauldron => "Betting at Fiend's Cauldron",
             ScreenLayout::WeaponSelect => "Equipping Weapons & Powers",
             ScreenLayout::FuseSplitDeck => "Fusing Weapons",
+            ScreenLayout::Together => "Together — Multiplayer",
             _ => "In the Menus",
         };
-        let state = if in_room {
+        let state = if in_room || layout == ScreenLayout::Together {
             "Together — Online Room"
         } else if matches!(layout, ScreenLayout::FileSelect | ScreenLayout::ModeSelect) {
             "In the Menus"

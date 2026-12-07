@@ -2653,7 +2653,7 @@ impl ApplicationHandler for App {
                 let in_top_only_battle = self.game.as_ref().is_some_and(|g| {
                     g.is_kiu
                         && !g.kiu.on_title
-                        && g.kiu.layout == zakuro_gpu::ScreenLayout::TopOnly
+                        && g.kiu.is_active_play_layout()
                         && (g.out_of_play <= IN_PLAY_QUIET || g.kiu.out_of_play <= 90)
                 });
                 // In KIU battle, clicking the mouse/trackpad seamlessly engages mouse aim
@@ -4312,7 +4312,12 @@ impl App {
                     if let Some(game) = &mut self.game {
                         if game.is_kiu && game.kiu.toggle_pause_bottom() {
                             if let Some(backend) = &mut self.backend {
-                                backend.set_pause_state(game.kiu.effective_pause_sub());
+                                if game.kiu.layout == zakuro_gpu::ScreenLayout::Together {
+                                    let (sub, flags) = game.kiu.effective_together_state();
+                                    backend.set_together_state(sub, flags);
+                                } else {
+                                    backend.set_pause_state(game.kiu.effective_pause_sub());
+                                }
                             }
                             return;
                         }
@@ -4626,7 +4631,7 @@ impl App {
             || !self.game.as_ref().is_some_and(|g| g.is_kiu)
             || (self.layout == Screens::Auto
                 && self.game.as_ref().is_some_and(|g| {
-                    g.is_kiu && g.kiu.layout != zakuro_gpu::ScreenLayout::TopOnly
+                    g.is_kiu && !g.kiu.is_active_play_layout()
                 }))
         {
             return;
@@ -7169,6 +7174,9 @@ impl App {
                     if let Some((cx, opacity, hud_flags)) = post.cauldron_state {
                         backend.set_cauldron_state(cx, opacity, hud_flags);
                     }
+                    if let Some((sub, flags)) = post.together_state {
+                        backend.set_together_state(sub, flags);
+                    }
                     if post.layout_changed {
                         log::info!("kiu: layout -> {:?} at frame {}", post.layout, game.frame);
                         backend.set_layout(post.layout);
@@ -7184,10 +7192,14 @@ impl App {
                     && pre.res_battle
                     && game.kiu.out_of_play <= 8
                     && !post.on_pause
-                    && matches!(
+                    && (matches!(
                         post.layout,
                         zakuro_gpu::ScreenLayout::TopOnly | zakuro_gpu::ScreenLayout::LargeTop
-                    );
+                    ) || (post.layout == zakuro_gpu::ScreenLayout::Together
+                        && matches!(
+                            game.kiu.together_sub,
+                            kiu_common::TOGETHER_SUB_PRACTICE | kiu_common::TOGETHER_SUB_MATCH_HUD
+                        )));
                 if game.system.gpu.interpolates() != effective_smooth {
                     game.system.set_interpolation(effective_smooth);
                 }

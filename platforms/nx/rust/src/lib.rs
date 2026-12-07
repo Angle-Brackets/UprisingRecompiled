@@ -474,6 +474,7 @@ pub struct Unx {
     weapon_sub: u8,
     /// last seen KIU in-battle PauseMenu state (`1..=7`, `3` = Quit modal)
     pause_sub: u8,
+    together_sub: u8,
     /// battle resolution steps dropped by smooth_guard during the current
     /// battle so smooth mode stays on (0 or 1, cleared when the scene changes)
     battle_scale_drop: u32,
@@ -1278,6 +1279,7 @@ pub unsafe extern "C" fn unx_create(nwindow: *mut c_void, rom: *const c_char, da
         title_boosted: true,
         weapon_sub: 1,
         pause_sub: 2,
+        together_sub: 0,
         battle_scale_drop: 0,
         host_last: 0,
         smooth: Smooth {
@@ -1329,7 +1331,10 @@ fn shown(system: &mut System, screen: Screen) -> (zakuro_core::Screen, Option<za
     (system.read_screen_scaled(screen), None)
 }
 
-use kiu_common::{pause_sub_mode, read_guest_pause_state};
+use kiu_common::{
+    pause_sub_mode, read_guest_pause_state, read_guest_together_state, touch_on_bottom_together,
+    TOGETHER_SUB_MATCH_HUD, TOGETHER_SUB_PODIUM, TOGETHER_SUB_PRACTICE, TOGETHER_SUB_ROOT,
+};
 
 /// where a touch on the 1280x720 screen lands on the 3DS bottom screen's 320x240,
 /// if it does. Delegates to `kiu_common::touch_on_bottom` shared with the PC port.
@@ -1567,7 +1572,21 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
             c_stick_x: input.c_stick_x,
             c_stick_y: input.c_stick_y,
             touch: game_touch
-                .then(|| touch_on_bottom(unx.layout, unx.weapon_sub, unx.pause_sub, input.touch_x, input.touch_y))
+                .then(|| {
+                    if unx.layout == ScreenLayout::Together {
+                        touch_on_bottom_together(
+                            1280,
+                            720,
+                            zakuro_gpu::backend::FUSE_DECK_WIDTH,
+                            false,
+                            unx.together_sub,
+                            input.touch_x as f32,
+                            input.touch_y as f32,
+                        )
+                    } else {
+                        touch_on_bottom(unx.layout, unx.weapon_sub, unx.pause_sub, input.touch_x, input.touch_y)
+                    }
+                })
                 .flatten(),
             tilt: [0.0, 0.0],
         };
@@ -1906,6 +1925,7 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
     // already been transferred to `bot_image` before showing the floating Pause card
     // (avoiding a 1-frame stale battle-HUD flash on open while closing immediately).
     let on_pause_post = on_pause && guest_pause_post.is_some();
+    let guest_together_post = read_guest_together_state(&mut unx.system.memory);
     let bottom_blank = unx.system.gpu.flags().bottom_blank.load(std::sync::atomic::Ordering::Relaxed);
     let desired_layout = if on_pause_post {
         if unx.bottom.fuse_override {
@@ -1955,6 +1975,12 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
         } else {
             ScreenLayout::FileSelect
         }
+    } else if guest_together_post.is_some() && !on_title_active {
+        if unx.bottom.fuse_override {
+            ScreenLayout::LargeTop
+        } else {
+            ScreenLayout::Together
+        }
     } else if on_title_active {
         if unx.bottom.fuse_override {
             ScreenLayout::LargeTop
@@ -1966,6 +1992,20 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
     } else {
         ScreenLayout::LargeTop
     };
+    if desired_layout == ScreenLayout::Together {
+        let sub = guest_together_post.unwrap_or(TOGETHER_SUB_ROOT);
+        if sub != unx.together_sub {
+            unx.together_sub = sub;
+            unx.system.reset_interpolation();
+        }
+        unx.presenter.set_together_state(sub, 0);
+        let hud = matches!(sub, TOGETHER_SUB_PRACTICE | TOGETHER_SUB_PODIUM | TOGETHER_SUB_MATCH_HUD);
+        unx.system.gpu.flags().on_together_hud.store(hud, std::sync::atomic::Ordering::Relaxed);
+        unx.system.gpu.flags().on_together_menu.store(true, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        unx.system.gpu.flags().on_together_hud.store(false, std::sync::atomic::Ordering::Relaxed);
+        unx.system.gpu.flags().on_together_menu.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(sub) = guest_pause_post.filter(|_| on_pause_post) {
         if pause_sub_mode(sub) != pause_sub_mode(unx.pause_sub) {
             unx.system.reset_interpolation();

@@ -258,6 +258,15 @@ impl Backend {
         }
     }
 
+    pub fn set_together_state(&mut self, sub: u8, flags: u8) {
+        match self {
+            #[cfg(not(target_os = "android"))]
+            Backend::OpenGl { presenter, .. } => presenter.set_together_state(sub, flags),
+            Backend::Vulkan(presenter) => presenter.set_together_state(sub, flags),
+            Backend::None => {}
+        }
+    }
+
     pub fn present(
         &mut self,
         top: ScreenImage<'_>,

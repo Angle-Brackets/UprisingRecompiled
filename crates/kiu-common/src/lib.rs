@@ -70,6 +70,7 @@ pub fn effective_top_width(preferred_top_width: f32, layout: ScreenLayout, on_ti
                 | ScreenLayout::FileSelect
                 | ScreenLayout::WeaponSelect
                 | ScreenLayout::Pause
+                | ScreenLayout::Together
         );
     if is_scripted_menu {
         if clamped < TOP_WIDTH - 1.0 && layout != ScreenLayout::TopOnly {
@@ -165,6 +166,133 @@ pub fn read_guest_pause_state(memory: &mut Memory) -> Option<u8> {
 /// Presenter pause sub-state value indicating the user hid the composited pause
 /// bottom screen (`H` key on PC) to inspect the unobstructed 16:9 top screen.
 pub const PAUSE_SUB_HIDDEN: u8 = 10;
+
+/// Sub-states for `ScreenLayout::Together` (`present_hub.frag` `layout_kind == 5`).
+pub const TOGETHER_SUB_ROOT: u8 = 0;
+pub const TOGETHER_SUB_CONN_LIST: u8 = 1;
+pub const TOGETHER_SUB_MODE_SELECT: u8 = 2;
+pub const TOGETHER_SUB_LOBBY: u8 = 3;
+pub const TOGETHER_SUB_GEAR_SETS: u8 = 4;
+pub const TOGETHER_SUB_PLAYERS: u8 = 5;
+pub const TOGETHER_SUB_RULES: u8 = 6;
+pub const TOGETHER_SUB_PRACTICE: u8 = 7;
+pub const TOGETHER_SUB_PODIUM: u8 = 8;
+pub const TOGETHER_SUB_BONUS: u8 = 9;
+pub const TOGETHER_SUB_MATCH_HUD: u8 = 10;
+
+/// Reads KIU's active Together / Multiplayer menu, Practice Range, Live Match HUD,
+/// or Post-Match Results state from guest RAM.
+///
+/// Validates KIU's active menu archive tag (`"_m/dl"` at `0x00E6_CEB7`) together
+/// with its numeric menu ID (`0x00E6_CECC`), multiplayer UDS session pointer
+/// (`0x00DB_7B40`), and `InfoManager` battle/results flags (`0x00EE_30A8`,
+/// `0x00EE_3158`, `0x00EE_3288`).
+pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
+    // Validate KIU's `"NNN_m/dl"` active menu archive tag before trusting `0x00E6_CECC`.
+    let tag_lo = memory.peek32(0x00E6_CEB4);
+    let tag_hi = memory.peek32(0x00E6_CEB8);
+    if (tag_lo >> 24) != (b'_' as u32) || tag_hi != u32::from_le_bytes(*b"m/dl") {
+        return None;
+    }
+    let menu_id = memory.peek32(0x00E6_CECC);
+    match menu_id {
+        27 => Some(TOGETHER_SUB_ROOT),
+        28 => Some(TOGETHER_SUB_CONN_LIST),
+        31 => Some(TOGETHER_SUB_RULES),
+        32 => Some(TOGETHER_SUB_MODE_SELECT),
+        33 => Some(TOGETHER_SUB_PLAYERS),
+        34 => Some(TOGETHER_SUB_BONUS),
+        43 => {
+            let mp_engine = memory.peek32(0x00EE_30A8);
+            if mp_engine == 0x101 {
+                let info_flags = memory.peek32(0x00EE_3158);
+                let match_active = memory.peek32(0x00EE_3288);
+                if (info_flags & 0x0002_0000) != 0 {
+                    Some(TOGETHER_SUB_PODIUM)
+                } else if match_active != 0 {
+                    Some(TOGETHER_SUB_MATCH_HUD)
+                } else {
+                    Some(TOGETHER_SUB_PRACTICE)
+                }
+            } else if memory.peek32(0x00DB_7B40) != 0 {
+                Some(TOGETHER_SUB_LOBBY)
+            } else {
+                Some(TOGETHER_SUB_GEAR_SETS)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Maps a pointer/touch position `(x, y)` in host window pixels `(win_w x win_h)`
+/// onto KIU's 3DS bottom screen (`320 x 240`) for `ScreenLayout::Together`,
+/// inverting `present_hub.frag` (`layout_kind == 5`) for each sub-state `0..=10`.
+#[allow(clippy::too_many_arguments)]
+pub fn touch_on_bottom_together(
+    win_w: u32,
+    win_h: u32,
+    top_width: f32,
+    integer: bool,
+    sub: u8,
+    x: f32,
+    y: f32,
+) -> Option<(u16, u16)> {
+    let (_, bottom_vp) = zakuro_gpu::layout(win_w, win_h, ScreenLayout::Together, top_width, integer);
+    let bottom = bottom_vp?;
+    let u = (x - bottom.x) / bottom.width;
+    let v = (y - bottom.y) / bottom.height;
+    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+        return None;
+    }
+    let wx = u * 426.66666;
+    let wy = v * 240.0;
+    let map_rect = |dst: [f32; 4], src: [f32; 4]| -> Option<(u16, u16)> {
+        if wx >= dst[0] && wx <= dst[2] && wy >= dst[1] && wy <= dst[3] {
+            let lx = ((wx - dst[0]) / (dst[2] - dst[0])).clamp(0.0, 1.0);
+            let ly = ((wy - dst[1]) / (dst[3] - dst[1])).clamp(0.0, 1.0);
+            let bx = (src[0] + lx * (src[2] - src[0])).clamp(0.0, 319.0) as u16;
+            let by = (src[1] + ly * (src[3] - src[1])).clamp(0.0, 239.0) as u16;
+            Some((bx, by))
+        } else {
+            None
+        }
+    };
+    match sub {
+        TOGETHER_SUB_ROOT => map_rect([301.0, 0.0, 426.66666, 21.0], [146.0, 0.0, 320.0, 29.0])
+            .or_else(|| map_rect([219.0, 45.0, 406.0, 97.0], [3.0, 29.0, 305.0, 113.0]))
+            .or_else(|| map_rect([235.0, 105.0, 406.0, 147.0], [37.0, 113.0, 312.0, 180.0]))
+            .or_else(|| map_rect([304.0, 155.0, 396.0, 192.0], [178.0, 183.0, 318.0, 239.0]))
+            .or_else(|| map_rect([7.0, 174.0, 42.0, 203.0], [0.0, 195.0, 55.0, 240.0])),
+        TOGETHER_SUB_CONN_LIST => map_rect([208.0, 46.0, 418.0, 174.0], [0.0, 0.0, 320.0, 195.0])
+            .or_else(|| map_rect([7.0, 186.0, 42.0, 212.0], [0.0, 198.0, 55.0, 240.0]))
+            .or_else(|| map_rect([395.0, 178.0, 417.0, 204.0], [280.0, 198.0, 320.0, 240.0])),
+        TOGETHER_SUB_MODE_SELECT => map_rect([62.0, 141.0, 222.0, 207.0], [3.0, 0.0, 317.0, 130.0])
+            .or_else(|| map_rect([242.0, 145.0, 402.0, 205.0], [3.0, 130.0, 317.0, 235.0]))
+            .or_else(|| map_rect([7.0, 174.0, 42.0, 203.0], [0.0, 195.0, 55.0, 240.0])),
+        TOGETHER_SUB_LOBBY => map_rect([221.0, 4.3, 422.0, 23.0], [0.0, 0.0, 320.0, 29.0])
+            .or_else(|| map_rect([8.0, 160.0, 200.0, 220.0], [0.0, 69.0, 320.0, 169.0]))
+            .or_else(|| map_rect([208.0, 167.0, 259.0, 215.0], [11.0, 168.0, 87.0, 239.0]))
+            .or_else(|| map_rect([266.0, 169.0, 419.0, 214.0], [102.0, 177.0, 318.0, 237.0])),
+        TOGETHER_SUB_GEAR_SETS => map_rect([259.0, 40.0, 417.0, 172.0], [40.0, 3.0, 317.0, 233.0])
+            .or_else(|| map_rect([9.0, 183.0, 45.0, 210.0], [2.0, 196.0, 59.0, 239.0])),
+        TOGETHER_SUB_PLAYERS => map_rect([208.0, 46.0, 419.0, 179.0], [0.0, 4.0, 320.0, 205.0])
+            .or_else(|| map_rect([345.0, 184.0, 419.0, 206.0], [218.0, 209.0, 320.0, 240.0]))
+            .or_else(|| map_rect([7.0, 160.0, 39.0, 183.0], [0.0, 207.0, 48.0, 240.0])),
+        TOGETHER_SUB_RULES => map_rect([211.0, 21.0, 418.0, 151.0], [13.0, 0.0, 307.0, 185.0])
+            .or_else(|| map_rect([299.0, 164.0, 418.0, 195.0], [143.0, 193.0, 319.0, 239.0]))
+            .or_else(|| map_rect([7.0, 175.0, 42.0, 202.0], [0.0, 200.0, 52.0, 240.0])),
+        TOGETHER_SUB_PRACTICE => map_rect([300.0, 3.3, 420.0, 22.0], [37.0, 0.0, 222.0, 29.0])
+            .or_else(|| map_rect([135.0, 196.0, 208.0, 238.0], [38.0, 178.0, 141.0, 239.0])),
+        TOGETHER_SUB_MATCH_HUD => map_rect([350.0, 203.0, 420.0, 235.0], [45.0, 198.0, 137.0, 240.0]),
+        _ => map_rect([85.33333, 24.0, 341.33333, 216.0], [0.0, 0.0, 320.0, 240.0]),
+    }
+    .or_else(|| {
+        // Fallback into centered 256x192 modal box when clicking centered Yes/No/OK dialogs.
+        (sub <= TOGETHER_SUB_RULES)
+            .then(|| map_rect([85.33333, 24.0, 341.33333, 216.0], [0.0, 0.0, 320.0, 240.0]))
+            .flatten()
+    })
+}
 
 /// Collapses raw guest pause sub-state IDs into the presenter's distinct card modes.
 pub fn pause_sub_mode(sub: u8) -> u8 {
@@ -512,6 +640,7 @@ pub struct PostFrame {
     pub chapter_palutena: bool,
     pub weapon_state: Option<u8>,
     pub cauldron_state: Option<(f32, f32, u32)>,
+    pub together_state: Option<(u8, u8)>,
 }
 
 /// Full KIU 16:9 merged-screen UI state machine shared between Switch and PC.
@@ -527,6 +656,10 @@ pub struct KiuUiState {
     pub pause_sub: u8,
     /// Whether the user hid the composited pause bottom screen (`H` key) during the current pause.
     pub pause_hidden: bool,
+    /// Active Together / Multiplayer screen sub-state (`0..=10`).
+    pub together_sub: u8,
+    /// Whether the user hid compact team HP strips during Live Multiplayer Combat (`Tab`/`H`).
+    pub together_hide_teams: bool,
     pub cauldron_cursor_x: f32,
     pub cauldron_opacity: f32,
     pub cauldron_hold: u8,
@@ -550,16 +683,22 @@ impl KiuUiState {
             weapon_sub: 0,
             pause_sub: 0,
             pause_hidden: false,
+            together_sub: 0,
+            together_hide_teams: false,
             cauldron_cursor_x: 0.0,
             cauldron_opacity: 0.48,
             cauldron_hold: 0,
         }
     }
 
-    /// Toggles visibility of the composited pause bottom screen while paused.
+    /// Toggles visibility of the composited pause bottom screen while paused,
+    /// or toggles compact team HP strips during Live Multiplayer Combat.
     pub fn toggle_pause_bottom(&mut self) -> bool {
         if self.layout == ScreenLayout::Pause {
             self.pause_hidden = !self.pause_hidden;
+            true
+        } else if self.layout == ScreenLayout::Together && self.together_sub == TOGETHER_SUB_MATCH_HUD {
+            self.together_hide_teams = !self.together_hide_teams;
             true
         } else {
             false
@@ -573,6 +712,24 @@ impl KiuUiState {
         } else {
             self.pause_sub
         }
+    }
+
+    /// Whether the active layout represents live 3D gameplay (Solo `TopOnly`,
+    /// or Together Practice Range / Live Multiplayer Combat HUD).
+    pub fn is_active_play_layout(&self) -> bool {
+        self.layout == ScreenLayout::TopOnly
+            || (self.layout == ScreenLayout::Together
+                && matches!(self.together_sub, TOGETHER_SUB_PRACTICE | TOGETHER_SUB_MATCH_HUD))
+    }
+
+    /// Presenter `(sub, flags)` tuple for `ScreenLayout::Together`.
+    pub fn effective_together_state(&self) -> (u8, u8) {
+        let flags = if self.together_sub == TOGETHER_SUB_MATCH_HUD && self.together_hide_teams {
+            1
+        } else {
+            0
+        };
+        (self.together_sub, flags)
     }
 
     /// Resets battle-quiet tracking after loading a savestate.
@@ -591,6 +748,13 @@ impl KiuUiState {
         let on_title = gpu_flags.on_title.swap(false, Ordering::Relaxed);
         let guest_pause = read_guest_pause_state(memory);
         let on_pause = guest_pause.is_some();
+        let guest_together = read_guest_together_state(memory);
+        let on_together_play = matches!(guest_together, Some(TOGETHER_SUB_PRACTICE | TOGETHER_SUB_MATCH_HUD));
+        let on_together_hud = matches!(
+            guest_together,
+            Some(TOGETHER_SUB_PRACTICE | TOGETHER_SUB_PODIUM | TOGETHER_SUB_MATCH_HUD)
+        ) && !on_pause;
+        let on_together_menu_pre = guest_together.is_some() && !on_together_play && !on_pause;
         let mut reset_interpolation = false;
         if let Some(sub) = guest_pause {
             if pause_sub_mode(sub) != pause_sub_mode(self.pause_sub) {
@@ -600,7 +764,7 @@ impl KiuUiState {
         }
 
         let big_portrait = gpu_flags.big_portrait.swap(false, Ordering::Relaxed);
-        self.out_of_play = if said != 0 || big_portrait {
+        self.out_of_play = if said != 0 || big_portrait || on_together_play {
             0
         } else {
             self.out_of_play.saturating_add(1)
@@ -623,25 +787,28 @@ impl KiuUiState {
             || gpu_flags.on_mode.load(Ordering::Relaxed)
             || gpu_flags.on_solo.load(Ordering::Relaxed)
             || gpu_flags.on_weapon.load(Ordering::Relaxed)
+            || on_together_menu_pre
             || on_file_pre)
             && !in_battle;
 
-        let res_battle = said != 0 || (self.bottom.played && !in_frontend_menu && !on_special_pre);
+        let res_battle = said != 0 || on_together_play || (self.bottom.played && !in_frontend_menu && !on_special_pre);
         let on_tutorial_movie = in_battle && !res_battle;
         let bottom_shown = self.bottom.update(
             toggle_bottom_pressed,
             said,
-            on_special_pre,
+            on_special_pre || on_together_hud,
             on_pause,
             on_tutorial_movie,
-            in_frontend_menu,
+            in_frontend_menu || on_together_menu_pre,
         );
         gpu_flags.menu_override.store(self.bottom.menu_override, Ordering::Relaxed);
-        let in_play = !bottom_shown && !on_special_pre && !on_pause;
+        let in_play = (!bottom_shown || on_together_play) && !on_special_pre && !on_pause && guest_together != Some(TOGETHER_SUB_PODIUM);
         gpu_flags.in_play.store(in_play, Ordering::Relaxed);
         gpu_flags.in_battle.store(in_battle, Ordering::Relaxed);
         gpu_flags.active_battle.store(res_battle, Ordering::Relaxed);
         gpu_flags.on_pause.store(on_pause, Ordering::Relaxed);
+        gpu_flags.on_together_hud.store(on_together_hud, Ordering::Relaxed);
+        gpu_flags.on_together_menu.store(guest_together.is_some() && !on_pause, Ordering::Relaxed);
 
         PreFrame {
             on_title,
@@ -718,6 +885,7 @@ impl KiuUiState {
 
         let guest_pause_post = read_guest_pause_state(memory);
         let on_pause_post = pre.on_pause && guest_pause_post.is_some();
+        let guest_together_post = read_guest_together_state(memory);
         let bottom_blank = gpu_flags.bottom_blank.load(Ordering::Relaxed);
 
         let merged = |layout: ScreenLayout| {
@@ -744,6 +912,8 @@ impl KiuUiState {
             merged(ScreenLayout::WeaponSelect)
         } else if on_file_post {
             merged(ScreenLayout::FileSelect)
+        } else if guest_together_post.is_some() && !on_title_active {
+            merged(ScreenLayout::Together)
         } else if on_title_active {
             if self.bottom.menu_override {
                 ScreenLayout::LargeTop
@@ -814,6 +984,22 @@ impl KiuUiState {
             None
         };
 
+        let together_state = if desired_layout == ScreenLayout::Together {
+            let sub = guest_together_post.unwrap_or(TOGETHER_SUB_ROOT);
+            if sub != self.together_sub {
+                self.together_sub = sub;
+                reset_interpolation = true;
+            }
+            let flags = if sub == TOGETHER_SUB_MATCH_HUD && self.together_hide_teams {
+                1
+            } else {
+                0
+            };
+            Some((sub, flags))
+        } else {
+            None
+        };
+
         let layout_changed = desired_layout != self.layout;
         if layout_changed {
             self.layout = desired_layout;
@@ -833,6 +1019,7 @@ impl KiuUiState {
             chapter_palutena,
             weapon_state,
             cauldron_state,
+            together_state,
         }
     }
 
@@ -846,6 +1033,9 @@ impl KiuUiState {
         x: f32,
         y: f32,
     ) -> Option<(u16, u16)> {
+        if self.layout == ScreenLayout::Together {
+            return touch_on_bottom_together(win_w, win_h, top_width, integer, self.together_sub, x, y);
+        }
         if self.layout == ScreenLayout::FileSelect && self.file_modal {
             let (_, bottom_vp) = zakuro_gpu::layout(win_w, win_h, self.layout, top_width, integer);
             if let Some(bottom) = bottom_vp {
@@ -1056,5 +1246,113 @@ mod tests {
         assert!(ui.toggle_pause_bottom());
         assert_eq!(ui.effective_pause_sub(), 2);
         assert!(ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 640.0, 360.0).is_some());
+    }
+
+    #[test]
+    fn together_state_detection_priority_and_touch_scaling() {
+        use zakuro_core::memory::{MemoryState, Permission};
+        let mut ui = KiuUiState::new();
+        let flags = Flags::default();
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        mem.map(0x00D6_0000, 0x2000_0000, 0x0020_0000, Permission::RW, MemoryState::Private);
+
+        let write_u32 = |m: &mut Memory, addr: u32, v: u32| {
+            m.write_bytes(addr, &v.to_le_bytes());
+        };
+        let set_menu = |m: &mut Memory, tag: &[u8; 8], id: u32| {
+            m.write_bytes(0x00E6_CEB4, tag);
+            write_u32(m, 0x00E6_CECC, id);
+        };
+
+        // Without valid `_m/dl` tag, Together stays inactive.
+        assert_eq!(read_guest_together_state(&mut mem), None);
+
+        // Together Root (270_m/dl, id 27)
+        set_menu(&mut mem, b"270_m/dl", 27);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_ROOT));
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(!pre.in_play);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::Together);
+        assert_eq!(post.together_state, Some((TOGETHER_SUB_ROOT, 0)));
+
+        // Connection List (280_m/dl, id 28)
+        set_menu(&mut mem, b"280_m/dl", 28);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_CONN_LIST));
+
+        // Mode Select (320_m/dl, id 32), Players (330_m/dl, id 33), Rules (310_m/dl, id 31), Bonus (340_m/dl, id 34)
+        set_menu(&mut mem, b"320_m/dl", 32);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_MODE_SELECT));
+        set_menu(&mut mem, b"330_m/dl", 33);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_PLAYERS));
+        set_menu(&mut mem, b"310_m/dl", 31);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_RULES));
+        set_menu(&mut mem, b"340_m/dl", 34);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_BONUS));
+
+        // 430_m/dl disambiguation: Gear Sets vs Host Lobby vs Practice vs Live Match vs Podium
+        set_menu(&mut mem, b"430_m/dl", 43);
+        write_u32(&mut mem, 0x00DB_7B40, 0);
+        write_u32(&mut mem, 0x00EE_30A8, 0);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_GEAR_SETS));
+
+        // WeaponSelect overrides Together Gear Sets when user enters Weapons/Powers
+        flags.on_weapon.store(true, Ordering::Relaxed);
+        let pre_w = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post_w = ui.post_frame(&flags, &mut mem, pre_w, false, true);
+        assert_eq!(post_w.layout, ScreenLayout::WeaponSelect);
+        flags.on_weapon.store(false, Ordering::Relaxed);
+
+        // Active UDS room -> Host/Joiner Lobby
+        write_u32(&mut mem, 0x00DB_7B40, 0x141D_BA74);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_LOBBY));
+
+        // Practice Range -> active 3D gameplay (`in_play == true`)
+        write_u32(&mut mem, 0x00EE_30A8, 0x101);
+        write_u32(&mut mem, 0x00EE_3158, 0x1);
+        write_u32(&mut mem, 0x00EE_3288, 0);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_PRACTICE));
+        let pre_p = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(pre_p.in_play);
+        let post_p = ui.post_frame(&flags, &mut mem, pre_p, false, true);
+        assert_eq!(post_p.layout, ScreenLayout::Together);
+        assert_eq!(post_p.together_state, Some((TOGETHER_SUB_PRACTICE, 0)));
+        assert!(ui.is_active_play_layout());
+
+        // Live Multiplayer Match HUD + H-key team strip toggle
+        write_u32(&mut mem, 0x00EE_3288, 0x11);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_MATCH_HUD));
+        let pre_m = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post_m = ui.post_frame(&flags, &mut mem, pre_m, false, true);
+        assert_eq!(post_m.together_state, Some((TOGETHER_SUB_MATCH_HUD, 0)));
+        assert!(ui.toggle_pause_bottom());
+        assert_eq!(ui.effective_together_state(), (TOGETHER_SUB_MATCH_HUD, 1));
+
+        // Victory Podium (InfoManager+0xC0 bit 17)
+        write_u32(&mut mem, 0x00EE_3158, 0x0002_0001);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_PODIUM));
+
+        // Touch scale invariance across 720p, 1080p, 1440p for key Together sub-states
+        let cases = [
+            (TOGETHER_SUB_ROOT, 310.0 / 426.66666, 70.0 / 240.0),         // FAR AWAY
+            (TOGETHER_SUB_CONN_LIST, 310.0 / 426.66666, 95.0 / 240.0),    // Room row
+            (TOGETHER_SUB_MODE_SELECT, 140.0 / 426.66666, 175.0 / 240.0), // Light vs Dark
+            (TOGETHER_SUB_LOBBY, 340.0 / 426.66666, 190.0 / 240.0),       // MOVE OUT!
+            (TOGETHER_SUB_GEAR_SETS, 340.0 / 426.66666, 110.0 / 240.0),   // Gear set card
+            (TOGETHER_SUB_PLAYERS, 380.0 / 426.66666, 195.0 / 240.0),     // Team switch
+            (TOGETHER_SUB_RULES, 360.0 / 426.66666, 180.0 / 240.0),       // OK!
+            (TOGETHER_SUB_PRACTICE, 360.0 / 426.66666, 12.0 / 240.0),     // PLAYERS/OPTIONS tab
+        ];
+        for (sub, u, v) in cases {
+            let p720 = touch_on_bottom_together(1280, 720, FUSE_DECK_WIDTH, false, sub, u * 1280.0, v * 720.0);
+            let p1080 = touch_on_bottom_together(1920, 1080, FUSE_DECK_WIDTH, false, sub, u * 1920.0, v * 1080.0);
+            let p1440 = touch_on_bottom_together(2560, 1440, FUSE_DECK_WIDTH, false, sub, u * 2560.0, v * 1440.0);
+            assert!(p720.is_some(), "expected hit for Together sub {sub}");
+            let (x7, y7) = p720.unwrap();
+            let (x10, y10) = p1080.unwrap();
+            let (x14, y14) = p1440.unwrap();
+            assert!((x7 as i32 - x10 as i32).abs() <= 1 && (y7 as i32 - y10 as i32).abs() <= 1);
+            assert!((x7 as i32 - x14 as i32).abs() <= 1 && (y7 as i32 - y14 as i32).abs() <= 1);
+        }
     }
 }

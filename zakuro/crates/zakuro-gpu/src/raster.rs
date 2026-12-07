@@ -1795,6 +1795,11 @@ pub(crate) struct Portraits {
     pub(crate) active_battle: bool,
     /// whether KIU's in-battle Pause menu is currently open (`InfoManager+0xC0` bit 16).
     pub(crate) pause_active: bool,
+    /// whether KIU's Together Practice Range / Live Match / Victory Podium HUD is active
+    /// (keeps bottom-screen 2D HUD rendered for `present_hub.frag` and skips Solo HUD mirroring).
+    pub(crate) together_hud_active: bool,
+    /// whether KIU's Together / Multiplayer single-screen menu is active.
+    pub(crate) together_menu_active: bool,
     /// whether the bottom screen drew a large dialogue portrait since the
     /// frontend last asked, see note_big_portrait: a conversation in a
     /// battle, before the player has control, that the game's overrides say
@@ -7739,6 +7744,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.chapter_active)
         && !resources.portraits.in_battle)
         || resources.portraits.pause_active
+        || resources.portraits.together_hud_active
     {
         resources.portraits.sides = Default::default();
         resources.portraits.hud.clear();
@@ -9962,6 +9968,8 @@ pub fn draw<M: GpuMemory>(
         && !resources.portraits.solo_active
         && !resources.portraits.file_active
         && !resources.portraits.weapon_active
+        && !resources.portraits.together_hud_active
+        && !resources.portraits.together_menu_active
         && skip_bottom_in_play(
             registers,
             resources.portraits.in_battle || resources.portraits.active_battle,
@@ -10272,6 +10280,8 @@ pub fn draw_immediate<M: GpuMemory>(
         && !resources.portraits.solo_active
         && !resources.portraits.file_active
         && !resources.portraits.weapon_active
+        && !resources.portraits.together_hud_active
+        && !resources.portraits.together_menu_active
         && skip_bottom_in_play(
             registers,
             resources.portraits.in_battle || resources.portraits.active_battle,

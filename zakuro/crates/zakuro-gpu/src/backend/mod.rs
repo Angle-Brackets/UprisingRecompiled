@@ -202,6 +202,9 @@ pub enum ScreenLayout {
     /// screen keeping `|| PAUSED` (upper-left) and Options help text (bottom strip) visible,
     /// with the interactive 320x240 bottom pause menu framed cleanly at 1:1 pixel aspect.
     Pause,
+    /// Kid Icarus: Uprising's Together / Multiplayer menus, Practice Range, live match HUD,
+    /// and Post-Match Victory Podium / Mystery Bonus merged onto a single 16:9 screen.
+    Together,
 }
 
 /// how the screens' pixels are drawn when scaled to the window.
@@ -250,7 +253,8 @@ impl ScreenLayout {
             | ScreenLayout::SoloHub
             | ScreenLayout::FileSelect
             | ScreenLayout::WeaponSelect
-            | ScreenLayout::Pause => (FUSE_DECK_WIDTH, 240.0),
+            | ScreenLayout::Pause
+            | ScreenLayout::Together => (FUSE_DECK_WIDTH, 240.0),
         }
     }
 }
@@ -336,6 +340,7 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
             | ScreenLayout::FileSelect
             | ScreenLayout::WeaponSelect
             | ScreenLayout::Pause
+            | ScreenLayout::Together
     ) {
         let stage = Viewport {
             x: offset_x,
@@ -403,7 +408,8 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
         | ScreenLayout::SoloHub
         | ScreenLayout::FileSelect
         | ScreenLayout::WeaponSelect
-        | ScreenLayout::Pause => unreachable!(),
+        | ScreenLayout::Pause
+        | ScreenLayout::Together => unreachable!(),
     };
     (top, bottom)
 }
@@ -731,6 +737,8 @@ pub trait Presenter {
     /// live sub-state for `ScreenLayout::Pause` (`PauseMenu + 0x04`: `1..=2, 4` Main Pause,
     /// `3` Quit Confirmation modal, `5..=7` Options / Controls / Sound).
     fn set_pause_state(&mut self, _sub: u8) {}
+    /// live sub-state (`0..=10`) and flags for `ScreenLayout::Together`.
+    fn set_together_state(&mut self, _sub: u8, _flags: u8) {}
 
     /// fraction (`0.80..=1.0`) of the window/swapchain used for the active
     /// display area, centering it inside black overscan borders on TVs.
