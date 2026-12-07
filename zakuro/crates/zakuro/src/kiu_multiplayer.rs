@@ -678,8 +678,18 @@ fn draw_disconnected_tabs(
             if idx > 0 {
                 ui.add_space(gap);
             }
-            let selected = menus.mp_ui.tab == *tab;
-            if parchment_button(ui, tab.label(), vec2(tab_w, 28.0), selected).clicked() {
+            let disabled = *tab == MpTab::PretendoOnline;
+            let selected = !disabled && menus.mp_ui.tab == *tab;
+            let resp = ui
+                .add_enabled_ui(!disabled, |ui| {
+                    parchment_button(ui, tab.label(), vec2(tab_w, 28.0), selected)
+                })
+                .inner;
+            if disabled {
+                resp.on_disabled_hover_text(
+                    "Pretendo Online (Together → Far Away) is disabled for now. Use Public Rooms, Invite / Friends, or LAN instead.",
+                );
+            } else if resp.clicked() {
                 menus.mp_ui.tab = *tab;
             }
         }
@@ -1619,17 +1629,10 @@ fn draw_pretendo_tab(ui: &mut egui::Ui, menus: &mut Menus, settings: &mut Settin
         ui.horizontal(|ui| {
             draw_pill(
                 ui,
-                "Phase 3A + 3B Ready",
-                Color32::from_rgb(232, 245, 232),
-                Color32::from_rgb(24, 110, 48),
-                Color32::from_rgb(88, 168, 108),
-            );
-            draw_pill(
-                ui,
-                "frd:u in 3C",
-                Color32::from_rgb(252, 244, 224),
-                Color32::from_rgb(166, 98, 12),
-                ORANGE,
+                "Disabled for Now",
+                Color32::from_rgb(232, 226, 216),
+                Color32::from_rgb(108, 98, 88),
+                Color32::from_rgb(176, 166, 152),
             );
         });
         ui.add_space(6.0);
@@ -1637,54 +1640,37 @@ fn draw_pretendo_tab(ui: &mut egui::Ui, menus: &mut Menus, settings: &mut Settin
             RichText::new("Pretendo Network Online")
                 .strong()
                 .size(15.0)
-                .color(INK),
+                .color(Color32::from_rgb(112, 102, 92)),
         );
         ui.add_space(4.0);
         ui.label(
             RichText::new(
-                "ac:u Wi-Fi state and soc:U host BSD sockets are active. Full frd:u NASC / Friends NEX login, 3DS identity import, and Friend Code Manager arrive next in Phase 3C/3D.",
+                "Pretendo Online (Together → Far Away) requires real 3DS hardware keys and is disabled for now. Use Public Rooms, Invite / Friends, or LAN for zero-setup online multiplayer.",
             )
-            .color(Color32::from_rgb(76, 68, 62)),
+            .color(Color32::from_rgb(104, 96, 88)),
         );
         ui.add_space(10.0);
-        ui.label(RichText::new("Online Mode").small().strong().color(INK));
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let modes = [
-                (zakuro_core::OnlineMode::Offline, "Offline"),
-                (zakuro_core::OnlineMode::Pretendo, "Pretendo"),
-                (zakuro_core::OnlineMode::Custom, "Custom Server"),
-            ];
-            let gap = 8.0;
-            let btn_w = ((ui.available_width() - gap * 2.0) / 3.0).max(96.0);
-            ui.spacing_mut().item_spacing.x = 0.0;
-            for (idx, (mode, label)) in modes.iter().enumerate() {
-                if idx > 0 {
-                    ui.add_space(gap);
+        ui.add_enabled_ui(false, |ui| {
+            ui.label(RichText::new("Online Mode").small().strong().color(INK));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let modes = [
+                    (zakuro_core::OnlineMode::Offline, "Offline"),
+                    (zakuro_core::OnlineMode::Pretendo, "Pretendo"),
+                    (zakuro_core::OnlineMode::Custom, "Custom Server"),
+                ];
+                let gap = 8.0;
+                let btn_w = ((ui.available_width() - gap * 2.0) / 3.0).max(96.0);
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (idx, (mode, label)) in modes.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(gap);
+                    }
+                    let selected = settings.online_mode == *mode;
+                    let _ = parchment_button(ui, label, vec2(btn_w, 28.0), selected);
                 }
-                let selected = settings.online_mode == *mode;
-                if parchment_button(ui, label, vec2(btn_w, 28.0), selected).clicked() {
-                    settings.online_mode = *mode;
-                }
-            }
+            });
         });
-        ui.add_space(6.0);
-        let status_note = match settings.online_mode {
-            zakuro_core::OnlineMode::Offline => {
-                "Together → Far Away reports offline until Pretendo or Custom Server is selected."
-            }
-            zakuro_core::OnlineMode::Pretendo => {
-                "ac:u reports online for Pretendo Network; frd:u login arrives next in Phase 3C."
-            }
-            zakuro_core::OnlineMode::Custom => {
-                "ac:u reports online for a custom server endpoint (configurable in Phase 3D)."
-            }
-        };
-        ui.label(
-            RichText::new(status_note)
-                .small()
-                .color(Color32::from_rgb(92, 82, 74)),
-        );
         ui.add_space(10.0);
         if parchment_button(ui, "Go to Invite / Friends", vec2(176.0, 28.0), false).clicked() {
             menus.mp_ui.tab = MpTab::InviteFriends;
