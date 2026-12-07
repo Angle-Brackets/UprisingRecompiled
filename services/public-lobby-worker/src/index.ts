@@ -3,6 +3,7 @@ import {
   generateRoomId,
   generateSalt,
   hashPassword,
+  isRegionCode,
   isValidRoomId,
   resolveRegion,
   sanitizeDescription,
@@ -261,6 +262,9 @@ export default {
       }
 
       const cf = (request as Request & { cf?: CfGeoHint }).cf;
+      const explicitRegion =
+        typeof body.region === "string" &&
+        isRegionCode(body.region.trim().toLowerCase());
       const { region, regionLabel } = resolveRegion(body.region, cf);
       const id = generateRoomId();
       const unlisted = body.unlisted === true;
@@ -279,9 +283,13 @@ export default {
         unlisted,
       };
 
-      const roomStub = env.ROOM.get(env.ROOM.idFromName(id), {
-        locationHint: region,
-      });
+      // Only pass locationHint when the host explicitly picked a region.
+      // For "auto" (and unlisted private rooms), omitting locationHint lets
+      // Cloudflare spawn the Durable Object at/closest to the host's exact
+      // edge PoP instead of scattering across a coarse continental hint.
+      const roomStub = explicitRegion
+        ? env.ROOM.get(env.ROOM.idFromName(id), { locationHint: region })
+        : env.ROOM.get(env.ROOM.idFromName(id));
       const initRes = await roomStub.fetch("https://room.internal/init", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
