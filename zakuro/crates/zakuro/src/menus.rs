@@ -175,6 +175,9 @@ pub enum Action {
     OpenExternalUrl(String),
     /// Jump straight to Settings -> Mods with the GameBanana catalog opened.
     OpenModsCatalog,
+    /// Preview the top-right parchment achievement unlock popup from Settings -> Achievements.
+    #[cfg(not(target_os = "horizon"))]
+    TestAchievementPopup,
 }
 
 /// Live UI state for Settings -> Mods (managed mod library, importer worker, and GameBanana browser).
@@ -339,6 +342,12 @@ pub struct Menus {
     pub mods: ModsUiState,
     /// live state and worker for the toggleable Japanese Voice Pack (Undub) extractor.
     pub voice_pack: crate::voice_pack::VoicePackUiState,
+    /// live state for the built-in Achievements modal, local store, and top-right toast queue.
+    #[cfg(not(target_os = "horizon"))]
+    pub achievements: crate::achievements::AchievementsUiState,
+    /// whether the dedicated KIU parchment Achievements modal is open.
+    #[cfg(not(target_os = "horizon"))]
+    pub achievements_open: bool,
     /// the menu over a running game.
     pub menu_open: bool,
     /// the cheats window, and the cheat being written in it.
@@ -1201,6 +1210,10 @@ impl Menus {
         }
 
         if self.kiu_mode {
+            #[cfg(not(target_os = "horizon"))]
+            if self.achievements_open {
+                return actions;
+            }
             let eased = self.step_settings_anim(&ctx);
             let pause_vis = (1.0 - eased * 2.0).clamp(0.0, 1.0);
             if pause_vis <= 0.01 {
@@ -1364,28 +1377,31 @@ impl Menus {
                             }
                             ui.add_space(6.0);
 
+                            #[cfg(not(target_os = "horizon"))]
+                            {
+                                let (ach_clicked, cam_clicked) = pair(ui, "Achievements", "Camera Image");
+                                if ach_clicked {
+                                    self.achievements_open = true;
+                                }
+                                if cam_clicked {
+                                    actions.push(Action::ChooseCameraPicture);
+                                }
+                                ui.add_space(6.0);
+                            }
+
                             let mut mp_clicked = false;
-                            let mut cam_clicked = false;
+                            let mut rom_clicked = false;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
                                 mp_clicked = parchment_button(ui, "Multiplayer", Vec2::new(half, 30.0), false).clicked();
                                 ui.add_space(gap);
-                                cam_clicked = parchment_button(ui, "Camera Image", Vec2::new(half, 30.0), false).clicked();
+                                rom_clicked = parchment_button(ui, "Change ROM...", Vec2::new(half, 30.0), false).clicked();
                             });
                             if mp_clicked {
                                 self.multiplayer_open = true;
                             }
-                            if cam_clicked {
-                                actions.push(Action::ChooseCameraPicture);
-                            }
-                            ui.add_space(6.0);
-
-                            let (rom_clicked, cache_clicked) = pair(ui, "Change ROM...", "Rebuild Cache");
                             if rom_clicked {
                                 actions.push(Action::ChangeRom);
-                            }
-                            if cache_clicked {
-                                actions.push(Action::RebuildAotCache);
                             }
 
                             ui.add_space(10.0);
@@ -1708,8 +1724,8 @@ impl Menus {
                 .response
                 .on_hover_text("The top screen in 3D, for games that draw it: red and cyan for glasses of those colors, side by side for 3D TVs and headsets, alternate rows for passive 3D monitors. Off, games draw flat, as with the console's 3D slider down.");
                 let stereo = settings.stereo != Stereo3d::Off;
-                ui.add_enabled(stereo, egui::Slider::new(&mut settings.depth_3d, 0..=100).text("Depth").suffix("%"))
-                    .on_hover_text("The console's 3D slider, how deep games draw the 3D.");
+                ui.add_enabled(stereo, egui::Slider::new(&mut settings.depth_3d, 0..=300).text("Depth").suffix("%"))
+                    .on_hover_text("The console's 3D slider, how deep games draw the 3D (100% is the original 3DS maximum; values above 100% boost stereo separation further).");
                 ui.add_enabled(stereo, egui::Checkbox::new(&mut settings.swap_eyes, "Swap eyes"))
                     .on_hover_text("Each eye gets the other's picture, for viewing cross-eyed, glasses worn the other way round, or a monitor whose rows start with the other eye.");
                 ui.label(
@@ -1930,7 +1946,7 @@ impl Menus {
         action
     }
 
-    fn draw_toast(&mut self, ctx: &egui::Context) {
+    pub(crate) fn draw_toast(&mut self, ctx: &egui::Context) {
         let Some((text, since)) = self.toast.clone() else {
             return;
         };

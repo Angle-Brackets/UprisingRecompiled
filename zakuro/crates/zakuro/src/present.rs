@@ -267,6 +267,15 @@ impl Backend {
         }
     }
 
+    pub fn set_profile_state(&mut self, sub: u8) {
+        match self {
+            #[cfg(not(target_os = "android"))]
+            Backend::OpenGl { presenter, .. } => presenter.set_profile_state(sub),
+            Backend::Vulkan(presenter) => presenter.set_profile_state(sub),
+            Backend::None => {}
+        }
+    }
+
     pub fn present(
         &mut self,
         top: ScreenImage<'_>,

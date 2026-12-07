@@ -58,6 +58,22 @@ impl RomNotice {
         }
     }
 
+    pub fn truncated_rom(name: &str, actual_bytes: u64, required_bytes: u64, dir_hint: &str) -> Self {
+        let actual_mib = actual_bytes as f64 / (1024.0 * 1024.0);
+        let required_mib = required_bytes as f64 / (1024.0 * 1024.0);
+        Self {
+            heading: "Incomplete / Truncated ROM".to_owned(),
+            paragraphs: vec![
+                format!(
+                    "Found '{name}', but the file is incomplete ({actual_mib:.1} MiB readable; the game's RomFS requires at least {required_mib:.1} MiB)."
+                ),
+                String::new(),
+                "An incomplete or over-trimmed ROM dump will hang or black-screen when loading tutorials, voices, or chapters. Please re-dump or re-copy the full decrypted ROM and select it again:".to_owned(),
+                dir_hint.to_owned(),
+            ],
+        }
+    }
+
     pub fn unreadable(name: &str, err: &str) -> Self {
         Self {
             heading: "Could Not Open ROM".to_owned(),
@@ -87,9 +103,10 @@ pub fn validate_kiu_rom(path: &Path, dir_hint: &str) -> Result<Title, RomNotice>
         .and_then(|n| n.to_str())
         .unwrap_or("rom")
         .to_owned();
-    match Title::load(path) {
-        Ok(title) if is_kiu_program_id(title.program_id()) => Ok(title),
+    let title = match Title::load(path) {
+        Ok(title) if is_kiu_program_id(title.program_id()) => title,
         Ok(mut title) => {
+            let mut matched = false;
             if let Ok(code_bytes) = title.code() {
                 let text_hash =
                     zakuro_aot::discover::Image::text_hash(&title.exheader, &code_bytes);
@@ -98,16 +115,23 @@ pub fn validate_kiu_rom(path: &Path, dir_hint: &str) -> Result<Title, RomNotice>
                     if let Some(code) = canonical_kiu_product_code(canon_id) {
                         title.ncch.product_code = code.to_owned();
                     }
-                    return Ok(title);
+                    matched = true;
                 }
             }
-            Err(RomNotice::wrong_title(&name, title.program_id(), dir_hint))
+            if !matched {
+                return Err(RomNotice::wrong_title(&name, title.program_id(), dir_hint));
+            }
+            title
         }
         Err(FsError::Encrypted(_) | FsError::EncryptedCia) => {
-            Err(RomNotice::encrypted_rom(&name, dir_hint))
+            return Err(RomNotice::encrypted_rom(&name, dir_hint));
         }
-        Err(err) => Err(RomNotice::unreadable(&name, &err.to_string())),
+        Err(err) => return Err(RomNotice::unreadable(&name, &err.to_string())),
+    };
+    if let Err((actual, required)) = title.validate_romfs_integrity() {
+        return Err(RomNotice::truncated_rom(&name, actual, required, dir_hint));
     }
+    Ok(title)
 }
 
 /// Backwards-compatible alias for [`validate_kiu_rom`].
@@ -125,5 +149,18 @@ mod tests {
         assert!(wrong.paragraphs[0].contains("Japanese release"));
         assert!(wrong.paragraphs[2].contains("0004000000030100"));
         assert!(wrong.paragraphs[2].contains("0004000000030200"));
+    }
+
+    #[test]
+    fn truncated_rom_notice_reports_actual_and_required_mib() {
+        let notice = RomNotice::truncated_rom(
+            "kid_icarus.3ds",
+            1024 * 1024 * 1024,
+            1600 * 1024 * 1024,
+            "/roms",
+        );
+        assert_eq!(notice.heading, "Incomplete / Truncated ROM");
+        assert!(notice.paragraphs[0].contains("1024.0 MiB"));
+        assert!(notice.paragraphs[0].contains("1600.0 MiB"));
     }
 }

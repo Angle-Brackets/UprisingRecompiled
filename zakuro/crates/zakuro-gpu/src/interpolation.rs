@@ -295,6 +295,9 @@ pub(crate) struct Interpolation {
     /// uniforms in between given back, for the next ones rather than
     /// allocating.
     spare: Option<Box<Uniforms>>,
+    /// cached reachable-program fingerprints keyed by `(raw_fingerprint, entry_point)`
+    /// so stale shader RAM past a short shader's `end` never alters a draw's key.
+    reachable_fp: FastMap<(u64, u32), u64>,
     /// the uniforms each program places its vertices with, by its
     /// fingerprint, its entry point, its active boolean uniform flags, the
     /// outputs that place them and those of the textures' coordinates, see
@@ -306,6 +309,9 @@ pub(crate) struct Interpolation {
     moved: u32,
     jumped: u32,
     jumping: u32,
+    /// active stereo eye pass (`0` = left / mono, `1` = right), included in `key()`
+    /// so Left Eye and Right Eye draws never cross-match in Stereo 3D.
+    eye: u8,
 }
 
 /// how the draws of a frame went, see Interpolation::frame_done. of those
@@ -331,17 +337,45 @@ impl Matches {
 }
 
 impl Interpolation {
+    /// sets the active stereo eye pass (`0` = left / mono, `1` = right) mixed
+    /// into draw keys so Stereo 3D left and right eye draws never cross-match.
+    pub(crate) fn set_eye(&mut self, eye: u8) {
+        self.eye = eye;
+    }
+
     /// the uniforms halfway between the draw's and those of the frame
     /// before's draw that matches it, for drawing it again in between, none
     /// when they are the same or it has no match or it jumped, or nothing
     /// is drawn in between. the draw's own are kept for the next frame's to
     /// match. a draw through a geometry shader is left as it is. give the
     /// uniforms back once drawn with.
-    pub(crate) fn draw(&mut self, registers: &[u32], vertex: &ShaderUnit, geometry: Option<&ShaderUnit>, between: bool) -> Option<Box<Uniforms>> {
-        let delta = self.draw_delta(registers, vertex, geometry, between)?;
+    pub(crate) fn draw(
+        &mut self,
+        registers: &[u32],
+        vertex: &ShaderUnit,
+        geometry: Option<&ShaderUnit>,
+        indexed: bool,
+        between: bool,
+    ) -> Option<Box<Uniforms>> {
+        let delta = self.draw_delta(registers, vertex, geometry, indexed, between)?;
         let mut out = self.spare.take().unwrap_or_else(|| Box::new([[0.0; 4]; FLOAT_UNIFORMS]));
         delta.evaluate(&vertex.float_uniforms, &mut out, 0.5);
         Some(out)
+    }
+
+    fn cached_reachable_fp(&mut self, unit: &ShaderUnit) -> u64 {
+        const MAX_CACHE: usize = 1024;
+        let raw = unit.fingerprint();
+        let cache_key = (raw, unit.entry_point);
+        if let Some(&fp) = self.reachable_fp.get(&cache_key) {
+            return fp;
+        }
+        if self.reachable_fp.len() >= MAX_CACHE {
+            self.reachable_fp.clear();
+        }
+        let fp = unit.reachable_fingerprint();
+        self.reachable_fp.insert(cache_key, fp);
+        fp
     }
 
     /// matches a draw against the previous frame and returns a sparse linear
@@ -352,10 +386,13 @@ impl Interpolation {
         registers: &[u32],
         vertex: &ShaderUnit,
         geometry: Option<&ShaderUnit>,
+        indexed: bool,
         between: bool,
     ) -> Option<UniformDelta> {
         self.draws += 1;
-        let key = key(registers, vertex, geometry);
+        let v_fp = self.cached_reachable_fp(vertex);
+        let g_fp = geometry.map(|g| self.cached_reachable_fp(g));
+        let key = key(registers, v_fp, vertex.entry_point, g_fp, geometry.map(|g| g.entry_point), indexed, self.eye);
         let now_drawn = self.now.entry(key).or_default();
         now_drawn.uniforms.push(*vertex.float_uniforms);
         now_drawn.moves.push([[0.0; 4]; FLOAT_UNIFORMS]);
@@ -369,10 +406,18 @@ impl Interpolation {
             return None;
         }
         let (outputs, coordinates) = crate::raster::placing_outputs(registers);
-        let (direct_placing, indexed_placing, shared_mask) = *self
-            .placing
-            .entry((vertex.fingerprint(), vertex.entry_point, vertex.bool_uniforms, outputs, coordinates))
-            .or_insert_with(|| vertex.uniforms_feeding(outputs, coordinates));
+        let placing_key = (v_fp, vertex.entry_point, vertex.bool_uniforms, outputs, coordinates);
+        let (direct_placing, indexed_placing, shared_mask) = match self.placing.get(&placing_key) {
+            Some(&masks) => masks,
+            None => {
+                if self.placing.len() >= 1024 {
+                    self.placing.clear();
+                }
+                let masks = vertex.uniforms_feeding(outputs, coordinates);
+                self.placing.insert(placing_key, masks);
+                masks
+            }
+        };
         let mask = direct_placing | indexed_placing | shared_mask;
         let indexed_bank = indexed_placing | shared_mask;
         let drawn = self.before.get_mut(&key)?;
@@ -522,15 +567,18 @@ impl Interpolation {
                                 && (r_b[1][1] - 1.0).abs() < 1e-3
                                 && (r_b[2][2] - 1.0).abs() < 1e-3;
                             let base_limit = if is_identity_rot { 160.0 } else { 25.0 };
+                            let prev_was_jump = restless == RESTLESS;
                             let comp_ok = t_accel <= base_limit
                                 || t_accel <= JUMP_PART * t_mag
                                 || t_accel <= 0.5 * prev_speed
                                 || t_accel <= 1.2 * rot_lever
-                                || norm3(now_phys) <= base_limit;
+                                || norm3(now_phys) <= base_limit
+                                || (prev_was_jump && norm3(now_phys) <= JUMP_PART * t_mag);
                             let raw_ok = raw_accel <= base_limit
                                 || raw_accel <= JUMP_PART * t_mag
                                 || raw_accel <= 0.5 * prev_raw_speed
-                                || norm3(raw_now) <= base_limit;
+                                || norm3(raw_now) <= base_limit
+                                || (prev_was_jump && norm3(raw_now) <= JUMP_PART * t_mag);
                             if !comp_ok && !raw_ok {
                                 matrix_valid = false;
                             }
@@ -675,41 +723,78 @@ impl Interpolation {
         });
         self.now = older;
         (self.draws, self.matched, self.moved, self.jumped, self.jumping) = (0, 0, 0, 0, 0);
+        self.eye = 0;
         matches
     }
 }
 
 /// what a draw draws, the same from frame to frame for a model drawn the
-/// same way, its programs, the layout of its vertex arrays and the buffers
-/// it draws into and its first texture. not where the arrays are: Kid
-/// Icarus: Uprising streams its vertices through a ring, so a model's
-/// arrays are somewhere else every frame, and keyed by address more than
-/// half its draws had no match and nothing was drawn in between.
-fn key(registers: &[u32], vertex: &ShaderUnit, geometry: Option<&ShaderUnit>) -> u64 {
+/// same way, its reachable programs, the active layout of its vertex arrays
+/// and the buffers it draws into and its first texture. not where the arrays
+/// are (including `REG_VERTEX_OFFSET`, which is ignored for indexed draws and
+/// used as a ring-buffer cursor for streamed non-indexed draws): Kid Icarus:
+/// Uprising streams its vertices through a ring, so a model's arrays are
+/// somewhere else every frame, and keyed by address or stale vertex offset
+/// more than half its draws had no match and nothing was drawn in between.
+fn key(
+    registers: &[u32],
+    vertex_fp: u64,
+    vertex_entry: u32,
+    geometry_fp: Option<u64>,
+    geometry_entry: Option<u32>,
+    indexed: bool,
+    eye: u8,
+) -> u64 {
     let mix = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517C_C1B7_2722_0A95);
     // from an odd start, so that words of zero still count
-    let mut hash = mix(mix(0x9E37_79B9_7F4A_7C15, vertex.fingerprint()), vertex.entry_point as u64);
-    if let Some(geometry) = geometry {
-        hash = mix(mix(mix(hash, 1), geometry.fingerprint()), geometry.entry_point as u64);
+    let mut hash = mix(mix(0x9E37_79B9_7F4A_7C15, vertex_fp), vertex_entry as u64);
+    if let (Some(g_fp), Some(g_entry)) = (geometry_fp, geometry_entry) {
+        hash = mix(mix(mix(hash, 1), g_fp), g_entry as u64);
     }
-    // the formats and each loader's attributes and stride, not the base,
-    // the loaders' offsets or the index array's offset
-    let loaders = (0..REG_ATTRIBUTE_LOADER_COUNT).flat_map(|i| {
-        let config = REG_ATTRIBUTE_LOADER + i * REG_ATTRIBUTE_LOADER_STRIDE + 1;
-        [config, config + 1]
-    });
-    let arrays = [REG_ATTRIBUTE_FORMAT_LOW, REG_ATTRIBUTE_FORMAT_HIGH].into_iter().chain(loaders);
-    for register in arrays {
-        hash = mix(hash, registers[register] as u64);
+    // Hash only the active attribute formats and active loaders (component_count > 0
+    // feeding at least one attribute < num_attrs) so stale unused loader slots
+    // left over from prior skinned/3D draws never break matching for 2D/HUD or
+    // simpler meshes.
+    let num_attrs = (((registers[REG_VS_NUM_INPUT_ATTRIBUTES] & 0xF) + 1) as usize).min(12);
+    let fmt_mask = if num_attrs >= 12 { (1u64 << 48) - 1 } else { (1u64 << (num_attrs * 4)) - 1 };
+    let attr_formats = (registers[REG_ATTRIBUTE_FORMAT_LOW] as u64
+        | (((registers[REG_ATTRIBUTE_FORMAT_HIGH] & 0xFFFF) as u64) << 32))
+        & fmt_mask;
+    let fixed_mask = ((registers[REG_ATTRIBUTE_FORMAT_HIGH] >> 16) & 0xFFF) & ((1u32 << num_attrs) - 1);
+    hash = mix(hash, num_attrs as u64);
+    hash = mix(hash, attr_formats);
+    hash = mix(hash, fixed_mask as u64);
+    for i in 0..REG_ATTRIBUTE_LOADER_COUNT {
+        let base = REG_ATTRIBUTE_LOADER + i * REG_ATTRIBUTE_LOADER_STRIDE;
+        let word1 = registers[base + 1];
+        let word2 = registers[base + 2];
+        let comp_count = ((word2 >> 28) & 0xF).min(12);
+        if comp_count == 0 {
+            continue;
+        }
+        let comps = word1 as u64 | (((word2 & 0xFFFF) as u64) << 32);
+        let feeds_active = (0..comp_count).any(|slot| ((comps >> (slot * 4)) & 0xF) < num_attrs as u64);
+        if !feeds_active {
+            continue;
+        }
+        let comp_mask = if comp_count >= 12 { (1u64 << 48) - 1 } else { (1u64 << (comp_count * 4)) - 1 };
+        let stride = (word2 >> 16) & 0xFF;
+        hash = mix(hash, ((i as u64) << 16) | ((comp_count as u64) << 8) | stride as u64);
+        hash = mix(hash, comps & comp_mask);
     }
-    hash = mix(hash, (registers[REG_INDEX_ARRAY] >> 31) as u64);
+    hash = mix(hash, indexed as u64);
+    if indexed {
+        hash = mix(hash, (registers[REG_INDEX_ARRAY] >> 31) as u64);
+    }
     // Key by framebuffer dimensions & formats rather than raw VRAM addresses so
     // double-buffered 3D color/depth render targets (e.g. KIU's 0x18000000 / 0x18080000
     // swap) keep matching cleanly from frame to frame while distinct offscreen passes
     // (shadow maps, bloom, bottom screen) stay separate.
+    // `REG_VERTEX_OFFSET` is intentionally omitted: PICA200 ignores it for indexed
+    // draws (leaving stale offsets from prior non-indexed particle/ribbon draws),
+    // and non-indexed ring-buffered draws advance it frame-to-frame.
     let others = [
         REG_VERTEX_COUNT,
-        REG_VERTEX_OFFSET,
         REG_PRIMITIVE_CONFIG,
         REG_GEOSTAGE_CONFIG,
         REG_FRAMEBUFFER_DIMENSIONS,
@@ -720,6 +805,7 @@ fn key(registers: &[u32], vertex: &ShaderUnit, geometry: Option<&ShaderUnit>) ->
     for register in others {
         hash = mix(hash, registers[register] as u64);
     }
+    hash = mix(hash, eye as u64);
     hash
 }
 
@@ -752,40 +838,40 @@ mod tests {
         at[REG_ATTRIBUTE_BASE] = 0x1000;
         at[REG_ATTRIBUTE_LOADER] = 0x20;
         at[REG_INDEX_ARRAY] = 0x8000_0100;
-        assert!(interpolation.draw(&at, &unit(0.0), None, true).is_none());
+        assert!(interpolation.draw(&at, &unit(0.0), None, true, true).is_none());
         interpolation.frame_done();
 
         let mut moved = at.clone();
         moved[REG_ATTRIBUTE_BASE] = 0x2000;
         moved[REG_ATTRIBUTE_LOADER] = 0x40;
         moved[REG_INDEX_ARRAY] = 0x8000_0200;
-        let between = interpolation.draw(&moved, &unit(0.5), None, true).expect("the same model");
+        let between = interpolation.draw(&moved, &unit(0.5), None, true, true).expect("the same model");
         interpolation.give_back(between);
         let mut other = moved.clone();
         other[REG_ATTRIBUTE_FORMAT_LOW] = 1;
-        assert!(interpolation.draw(&other, &unit(0.5), None, true).is_none(), "another layout");
+        assert!(interpolation.draw(&other, &unit(0.5), None, true, true).is_none(), "another layout");
         assert_eq!(interpolation.frame_done(), Matches { draws: 2, matched: 1, moved: 1, jumped: 0, jumping: 0 });
     }
 
     #[test]
     fn draws_match_the_frame_before_in_order() {
         let mut interpolation = Interpolation::default();
-        assert!(interpolation.draw(&registers(3), &unit(0.0), None, true).is_none(), "nothing before");
-        assert!(interpolation.draw(&registers(3), &unit(4.0), None, true).is_none());
-        assert!(interpolation.draw(&registers(6), &unit(1.0), None, true).is_none());
+        assert!(interpolation.draw(&registers(3), &unit(0.0), None, true, true).is_none(), "nothing before");
+        assert!(interpolation.draw(&registers(3), &unit(4.0), None, true, true).is_none());
+        assert!(interpolation.draw(&registers(6), &unit(1.0), None, true, true).is_none());
         let first = interpolation.frame_done();
         assert_eq!(first, Matches { draws: 3, matched: 0, moved: 0, jumped: 0, jumping: 0 });
         assert!(!first.smooth());
 
-        let between = interpolation.draw(&registers(3), &unit(0.5), None, true).expect("moved");
+        let between = interpolation.draw(&registers(3), &unit(0.5), None, true, true).expect("moved");
         assert_eq!(between[0], [1.0, 0.0, 0.0, 0.25]);
         assert_eq!(between[1], [0.0, 1.0, 0.0, 2.0]);
         interpolation.give_back(between);
-        let between = interpolation.draw(&registers(3), &unit(4.2), None, true).expect("the second matches the second");
+        let between = interpolation.draw(&registers(3), &unit(4.2), None, true, true).expect("the second matches the second");
         assert!((between[0][3] - 4.1).abs() < 1e-6);
         interpolation.give_back(between);
-        assert!(interpolation.draw(&registers(6), &unit(1.0), None, true).is_none(), "stayed");
-        assert!(interpolation.draw(&registers(9), &unit(1.0), None, true).is_none(), "new");
+        assert!(interpolation.draw(&registers(6), &unit(1.0), None, true, true).is_none(), "stayed");
+        assert!(interpolation.draw(&registers(9), &unit(1.0), None, true, true).is_none(), "new");
         let second = interpolation.frame_done();
         assert_eq!(second, Matches { draws: 4, matched: 3, moved: 2, jumped: 0, jumping: 0 });
         assert!(second.smooth());
@@ -817,17 +903,17 @@ mod tests {
         };
         let mut interpolation = Interpolation::default();
         for (x, shared) in [(0.0, 0.3), (0.1, 5.0)] {
-            if let Some(between) = interpolation.draw(&registers, &at(x, shared), None, true) {
+            if let Some(between) = interpolation.draw(&registers, &at(x, shared), None, true, true) {
                 interpolation.give_back(between);
             }
             interpolation.frame_done();
         }
-        let between = interpolation.draw(&registers, &at(0.2, -5.0), None, true).expect("its place moved");
+        let between = interpolation.draw(&registers, &at(0.2, -5.0), None, true, true).expect("its place moved");
         assert!((between[0][3] - 0.15).abs() < 1e-6);
         assert_eq!(between[20][0], -5.0, "the shared one as the frame has it");
         interpolation.give_back(between);
         assert_eq!(interpolation.frame_done().jumped, 0);
-        assert!(interpolation.draw(&registers, &at(0.2, 6.0), None, true).is_none(), "only the shared one changed, and jumped");
+        assert!(interpolation.draw(&registers, &at(0.2, 6.0), None, true, true).is_none(), "only the shared one changed, and jumped");
     }
 
     /// a model going on as it went moves in between however fast, through
@@ -837,7 +923,7 @@ mod tests {
         let mut interpolation = Interpolation::default();
         let mut moved = Vec::new();
         for x in [-16.3, -5.7, 5.1, 16.2, 27.5] {
-            let between = interpolation.draw(&registers(3), &unit(x), None, true);
+            let between = interpolation.draw(&registers(3), &unit(x), None, true, true);
             moved.push(between.is_some());
             if let Some(between) = between {
                 interpolation.give_back(between);
@@ -855,8 +941,8 @@ mod tests {
     fn draws_that_keep_jumping_count_apart() {
         let mut interpolation = Interpolation::default();
         let mut frame = |batch: f32, model: f32| {
-            let batch = interpolation.draw(&registers(3), &unit(batch), None, true);
-            let model = interpolation.draw(&registers(4), &unit(model), None, true);
+            let batch = interpolation.draw(&registers(3), &unit(batch), None, true, true);
+            let model = interpolation.draw(&registers(4), &unit(model), None, true, true);
             for between in [batch, model].into_iter().flatten() {
                 interpolation.give_back(between);
             }
@@ -873,7 +959,7 @@ mod tests {
         let jumps: Vec<(u32, u32)> = [0.0, 0.0, 5.0, 5.0, 10.0, 10.0, 15.0]
             .into_iter()
             .map(|x| {
-                if let Some(between) = interpolation.draw(&registers(3), &unit(x), None, true) {
+                if let Some(between) = interpolation.draw(&registers(3), &unit(x), None, true, true) {
                     interpolation.give_back(between);
                 }
                 let matches = interpolation.frame_done();
@@ -888,13 +974,13 @@ mod tests {
     #[test]
     fn draws_drawn_the_other_way_round_match_the_nearest() {
         let mut interpolation = Interpolation::default();
-        interpolation.draw(&registers(3), &unit(-3.7), None, true);
-        interpolation.draw(&registers(3), &unit(3.7), None, true);
+        interpolation.draw(&registers(3), &unit(-3.7), None, true, true);
+        interpolation.draw(&registers(3), &unit(3.7), None, true, true);
         interpolation.frame_done();
-        let right = interpolation.draw(&registers(3), &unit(3.8), None, true).expect("the right eye");
+        let right = interpolation.draw(&registers(3), &unit(3.8), None, true, true).expect("the right eye");
         assert!((right[0][3] - 3.75).abs() < 1e-6);
         interpolation.give_back(right);
-        let left = interpolation.draw(&registers(3), &unit(-3.6), None, true).expect("the left eye");
+        let left = interpolation.draw(&registers(3), &unit(-3.6), None, true, true).expect("the left eye");
         assert!((left[0][3] + 3.65).abs() < 1e-6);
         interpolation.give_back(left);
         assert_eq!(interpolation.frame_done(), Matches { draws: 2, matched: 2, moved: 2, jumped: 0, jumping: 0 });
@@ -906,16 +992,16 @@ mod tests {
     #[test]
     fn jumps_are_not_drawn_in_between() {
         let mut interpolation = Interpolation::default();
-        interpolation.draw(&registers(3), &unit(100.0), None, true);
-        interpolation.draw(&registers(4), &unit(0.0), None, true);
+        interpolation.draw(&registers(3), &unit(100.0), None, true, true);
+        interpolation.draw(&registers(4), &unit(0.0), None, true, true);
         interpolation.frame_done();
-        let between = interpolation.draw(&registers(3), &unit(120.0), None, true).expect("a fifth of its distance");
+        let between = interpolation.draw(&registers(3), &unit(120.0), None, true, true).expect("a fifth of its distance");
         interpolation.give_back(between);
-        assert!(interpolation.draw(&registers(4), &unit(1.0), None, true).is_none(), "a flag flipped");
+        assert!(interpolation.draw(&registers(4), &unit(1.0), None, true, true).is_none(), "a flag flipped");
         let matches = interpolation.frame_done();
         assert_eq!(matches, Matches { draws: 2, matched: 2, moved: 1, jumped: 1, jumping: 0 });
         assert!(!matches.smooth());
-        interpolation.draw(&registers(3), &unit(200.0), None, true);
+        interpolation.draw(&registers(3), &unit(200.0), None, true, true);
         assert_eq!(interpolation.frame_done().jumped, 1, "five sixths of its distance");
     }
 
@@ -925,10 +1011,10 @@ mod tests {
     fn geometry_shaders_are_drawn_as_they_are() {
         let mut interpolation = Interpolation::default();
         let geometry = unit(0.0);
-        interpolation.draw(&registers(3), &unit(0.0), Some(&geometry), true);
+        interpolation.draw(&registers(3), &unit(0.0), Some(&geometry), true, true);
         interpolation.frame_done();
-        assert!(interpolation.draw(&registers(3), &unit(0.2), None, true).is_none(), "no geometry stage");
-        assert!(interpolation.draw(&registers(3), &unit(0.2), Some(&geometry), true).is_none());
+        assert!(interpolation.draw(&registers(3), &unit(0.2), None, true, true).is_none(), "no geometry stage");
+        assert!(interpolation.draw(&registers(3), &unit(0.2), Some(&geometry), true, true).is_none());
         assert_eq!(interpolation.frame_done(), Matches { draws: 2, matched: 1, moved: 0, jumped: 0, jumping: 0 });
     }
 
@@ -956,16 +1042,16 @@ mod tests {
             unit
         };
         let mut interpolation = Interpolation::default();
-        interpolation.draw(&registers, &at(0.0, 0.25), None, true);
+        interpolation.draw(&registers, &at(0.0, 0.25), None, true, true);
         interpolation.frame_done();
-        let between = interpolation.draw(&registers, &at(0.4, 0.5), None, true).expect("moved");
+        let between = interpolation.draw(&registers, &at(0.4, 0.5), None, true, true).expect("moved");
         assert_eq!(between[0], [1.0, 0.0, 0.0, 0.2]);
         assert_eq!(between[1], [0.5, 0.0, 0.0, 0.0], "the next sprite, not half of each");
         interpolation.give_back(between);
         interpolation.frame_done();
-        assert!(interpolation.draw(&registers, &at(0.4, 0.75), None, true).is_none(), "only the sprite changed");
+        assert!(interpolation.draw(&registers, &at(0.4, 0.75), None, true, true).is_none(), "only the sprite changed");
         interpolation.frame_done();
-        assert!(interpolation.draw(&registers, &at(0.6, 9.0), None, true).is_some(), "the sprite's jump does not count");
+        assert!(interpolation.draw(&registers, &at(0.6, 9.0), None, true, true).is_some(), "the sprite's jump does not count");
     }
 
     /// uniforms the coordinates may read through an address register too,
@@ -990,23 +1076,23 @@ mod tests {
             unit
         };
         let mut interpolation = Interpolation::default();
-        interpolation.draw(&registers, &at(0.25), None, true);
+        interpolation.draw(&registers, &at(0.25), None, true, true);
         interpolation.frame_done();
-        assert!(interpolation.draw(&registers, &at(0.5), None, true).is_none(), "a step between round values");
+        assert!(interpolation.draw(&registers, &at(0.5), None, true, true).is_none(), "a step between round values");
         interpolation.frame_done();
-        interpolation.draw(&registers, &at(0.3), None, true);
+        interpolation.draw(&registers, &at(0.3), None, true, true);
         interpolation.frame_done();
-        let between = interpolation.draw(&registers, &at(0.4), None, true).expect("a move");
+        let between = interpolation.draw(&registers, &at(0.4), None, true, true).expect("a move");
         assert!((between[20][3] - 0.35).abs() < 1e-6);
     }
 
     #[test]
     fn draw_delta_evaluates_smoothly_at_arbitrary_t() {
         let mut interpolation = Interpolation::default();
-        assert!(interpolation.draw_delta(&registers(3), &unit(1.0), None, true).is_none());
+        assert!(interpolation.draw_delta(&registers(3), &unit(1.0), None, true, true).is_none());
         interpolation.frame_done();
         let now_unit = unit(1.4);
-        let delta = interpolation.draw_delta(&registers(3), &now_unit, None, true).expect("moved");
+        let delta = interpolation.draw_delta(&registers(3), &now_unit, None, true, true).expect("moved");
 
         let mut words: Vec<u32> = now_unit.float_uniforms.as_flattened().iter().map(|v| v.to_bits()).collect();
         for (t, expected) in [(0.0f32, 1.0), (0.25, 1.1), (0.5, 1.2), (0.75, 1.3), (1.0, 1.4)] {
@@ -1032,21 +1118,21 @@ mod tests {
         };
 
         // Frame 1: stationary at 0 deg.
-        interpolation.draw(&registers(3), &rot_unit(0.0), None, true);
+        interpolation.draw(&registers(3), &rot_unit(0.0), None, true, true);
         interpolation.frame_done();
 
         // Frame 2: sudden 45-degree mouse flick (sin(45) ~= 0.707 > old 0.5, < 0.85).
-        let flick = interpolation.draw(&registers(3), &rot_unit(45.0), None, true).expect("45 deg flick must interpolate");
+        let flick = interpolation.draw(&registers(3), &rot_unit(45.0), None, true, true).expect("45 deg flick must interpolate");
         interpolation.give_back(flick);
         assert!(interpolation.frame_done().smooth());
 
         // Frame 3: mouse flick stops abruptly (0 deg delta after 45 deg delta).
-        assert!(interpolation.draw(&registers(3), &rot_unit(45.0), None, true).is_none());
+        assert!(interpolation.draw(&registers(3), &rot_unit(45.0), None, true, true).is_none());
         let stopped = interpolation.frame_done();
         assert_eq!(stopped.jumped, 0, "stopping after a 45 deg flick must not count as a jump");
 
         // Frame 4: sudden 120-degree camera cut must still jump and suppress interpolation.
-        assert!(interpolation.draw(&registers(3), &rot_unit(165.0), None, true).is_none());
+        assert!(interpolation.draw(&registers(3), &rot_unit(165.0), None, true, true).is_none());
         assert_eq!(interpolation.frame_done().jumped, 1, "120 deg camera cut must jump");
     }
 
@@ -1069,13 +1155,13 @@ mod tests {
         };
 
         let regs = registers(3);
-        interpolation.draw(&regs, &view_unit(0.0, [2000.0, 20.0, 1500.0]), None, true);
+        interpolation.draw(&regs, &view_unit(0.0, [2000.0, 20.0, 1500.0]), None, true, true);
         interpolation.frame_done();
 
         // Small 3-degree turn swings Tx/Tz by >100 world units, yet world position only stepped 4 units:
         // must interpolate smoothly with zero false jumps!
         let turned = interpolation
-            .draw(&regs, &view_unit(3.0, [2004.0, 20.0, 1500.0]), None, true)
+            .draw(&regs, &view_unit(3.0, [2004.0, 20.0, 1500.0]), None, true, true)
             .expect("3 deg turn far from origin must interpolate");
         interpolation.give_back(turned);
         assert!(interpolation.frame_done().smooth());
@@ -1083,14 +1169,14 @@ mod tests {
         // Reversing turn direction (-3 deg -> +2 deg) swings Tx/Tz by >150 units in the opposite sign:
         // must STILL stay smooth!
         let reversed = interpolation
-            .draw(&regs, &view_unit(-2.0, [2006.0, 20.0, 1502.0]), None, true)
+            .draw(&regs, &view_unit(-2.0, [2006.0, 20.0, 1502.0]), None, true, true)
             .expect("reversing turn far from origin must interpolate");
         interpolation.give_back(reversed);
         assert!(interpolation.frame_done().smooth());
 
         // Real camera cut (teleport 1500 units away with same orientation) must still jump.
         assert!(
-            interpolation.draw(&regs, &view_unit(-2.0, [500.0, 20.0, 200.0]), None, true).is_none(),
+            interpolation.draw(&regs, &view_unit(-2.0, [500.0, 20.0, 200.0]), None, true, true).is_none(),
             "real world-space camera teleport must jump"
         );
         assert_eq!(interpolation.frame_done().jumped, 1);
@@ -1111,9 +1197,9 @@ mod tests {
             u.float_uniforms[2] = [-8.5 * s, 0.0, 8.5 * c, 150.0];
             u
         };
-        interp.draw(&regs, &bone(0.0, 290.0), None, true);
+        interp.draw(&regs, &bone(0.0, 290.0), None, true, true);
         interp.frame_done();
-        let between = interp.draw(&regs, &bone(15.0, 296.0), None, true).expect("scaled bone 15 deg turn must interpolate");
+        let between = interp.draw(&regs, &bone(15.0, 296.0), None, true, true).expect("scaled bone 15 deg turn must interpolate");
         interp.give_back(between);
         assert!(interp.frame_done().smooth());
 
@@ -1128,9 +1214,9 @@ mod tests {
             u.float_uniforms[2] = [-0.004 * s, 0.0, 0.004 * c, 240.0];
             u
         };
-        interp.draw(&regs, &sky(0.0, -2100.0), None, true);
+        interp.draw(&regs, &sky(0.0, -2100.0), None, true, true);
         interp.frame_done();
-        let between = interp.draw(&regs, &sky(4.0, -2094.0), None, true).expect("tiny-scale skybox must interpolate");
+        let between = interp.draw(&regs, &sky(4.0, -2094.0), None, true, true).expect("tiny-scale skybox must interpolate");
         interp.give_back(between);
         assert!(interp.frame_done().smooth());
 
@@ -1143,12 +1229,12 @@ mod tests {
             u.float_uniforms[2] = [0.0, 0.0, 1.0, 0.0];
             u
         };
-        interp.draw(&regs, &hud(0.0, 0.0), None, true);
+        interp.draw(&regs, &hud(0.0, 0.0), None, true, true);
         interp.frame_done();
-        let b1 = interp.draw(&regs, &hud(60.0, -20.0), None, true).expect("60px cursor flick must interpolate");
+        let b1 = interp.draw(&regs, &hud(60.0, -20.0), None, true, true).expect("60px cursor flick must interpolate");
         interp.give_back(b1);
         assert!(interp.frame_done().smooth());
-        let b2 = interp.draw(&regs, &hud(-30.0, 10.0), None, true).expect("cursor reversal must interpolate");
+        let b2 = interp.draw(&regs, &hud(-30.0, 10.0), None, true, true).expect("cursor reversal must interpolate");
         interp.give_back(b2);
         assert!(interp.frame_done().smooth());
     }
@@ -1166,10 +1252,10 @@ mod tests {
         buf_b[REG_COLOR_BUFFER_ADDRESS] = 0x301_0000;
         buf_b[REG_DEPTH_BUFFER_ADDRESS] = 0x307_0000;
 
-        interpolation.draw(&buf_a, &unit(1.0), None, true);
+        interpolation.draw(&buf_a, &unit(1.0), None, true, true);
         interpolation.frame_done();
         let between = interpolation
-            .draw(&buf_b, &unit(1.4), None, true)
+            .draw(&buf_b, &unit(1.4), None, true, true)
             .expect("double-buffered render target swap must keep matching");
         interpolation.give_back(between);
         assert!(interpolation.frame_done().smooth());
@@ -1218,11 +1304,11 @@ mod tests {
         write_bone(&mut frame_now, 41, 180.0, [1.0, 1.0, 1.0], [-160.0, -120.0, -480.0]);
 
         let mut interpolation = Interpolation::default();
-        assert!(interpolation.draw(&regs, &frame_before, None, true).is_none());
+        assert!(interpolation.draw(&regs, &frame_before, None, true, true).is_none());
         interpolation.frame_done();
 
         let between = interpolation
-            .draw(&regs, &frame_now, None, true)
+            .draw(&regs, &frame_now, None, true, true)
             .expect("active shared bone matrices must interpolate cleanly");
         // Every row of both active bones (32..34 and 35..37) must be halfway between before and now —
         // zero rows frozen at `now` (which previously sheared Pit's torso and split the reticle).
@@ -1271,11 +1357,11 @@ mod tests {
         let mut interpolation = Interpolation::default();
         let before = make_unit(45.0, [0.0, 0.2, 76.0]);
         let now = make_unit(60.0, [0.0, 0.18, 76.0]);
-        interpolation.draw(&regs, &before, None, true);
+        interpolation.draw(&regs, &before, None, true, true);
         interpolation.frame_done();
 
         let between = interpolation
-            .draw(&regs, &now, None, true)
+            .draw(&regs, &now, None, true, true)
             .expect("45->60 deg non-uniform column-orthogonal matrix at u=29..31 must not false-jump");
         for row in 29..32 {
             for col in 0..4 {
@@ -1333,15 +1419,15 @@ mod tests {
         let f2 = make_frame(28.0, 25.0);
 
         let mut interpolation = Interpolation::default();
-        assert!(interpolation.draw(&regs, &f0, None, true).is_none());
+        assert!(interpolation.draw(&regs, &f0, None, true, true).is_none());
         interpolation.frame_done();
-        if let Some(b1) = interpolation.draw(&regs, &f1, None, true) {
+        if let Some(b1) = interpolation.draw(&regs, &f1, None, true, true) {
             interpolation.give_back(b1);
         }
         interpolation.frame_done();
 
         let between = interpolation
-            .draw(&regs, &f2, None, true)
+            .draw(&regs, &f2, None, true, true)
             .expect("camera shake reversal + flapping wing must interpolate smoothly");
         for row in 32..38 {
             for col in 0..4 {
@@ -1399,10 +1485,10 @@ mod tests {
         write_mat(&mut now, 32, 175.0, 1.0, [15.0, 0.0, -100.0]);
 
         let mut interp = Interpolation::default();
-        interp.draw(&regs, &before, None, true);
+        interp.draw(&regs, &before, None, true, true);
         interp.frame_done();
         assert!(
-            interp.draw(&regs, &now, None, true).is_none(),
+            interp.draw(&regs, &now, None, true, true).is_none(),
             "extreme jump of an active limb bone must reject the whole draw rather than stretching Pit"
         );
         assert_eq!(interp.frame_done().jumped, 1);
@@ -1421,10 +1507,10 @@ mod tests {
         write_mat(&mut now_b, 35, 180.0, 15.0, [-600.0, -120.0, -600.0]);
 
         let mut interp_b = Interpolation::default();
-        interp_b.draw(&regs, &before_b, None, true);
+        interp_b.draw(&regs, &before_b, None, true, true);
         interp_b.frame_done();
         let between = interp_b
-            .draw(&regs, &now_b, None, true)
+            .draw(&regs, &now_b, None, true, true)
             .expect("leftover distant bone slot must skip without breaking active character");
         assert!((between[32][3] - 6.0).abs() < 1e-4);
         assert_eq!(between[35], now_b.float_uniforms[35]);
@@ -1462,10 +1548,10 @@ mod tests {
             u
         };
         let mut interp = Interpolation::default();
-        interp.draw(&regs, &make_static(1.0, -50.0), None, true);
+        interp.draw(&regs, &make_static(1.0, -50.0), None, true, true);
         interp.frame_done();
         let between = interp
-            .draw(&regs, &make_static(1.4, 99.0), None, true)
+            .draw(&regs, &make_static(1.4, 99.0), None, true, true)
             .expect("static mesh with b0=0 must ignore stale c[32]");
         assert!((between[0][3] - 1.2).abs() < 1e-5);
         assert_eq!(between[32][0], 99.0, "untouched leftover c[32] remains at `now`");
@@ -1480,10 +1566,10 @@ mod tests {
             u
         };
         let mut interp_s = Interpolation::default();
-        interp_s.draw(&regs, &make_skinned(1.0), None, true);
+        interp_s.draw(&regs, &make_skinned(1.0), None, true, true);
         interp_s.frame_done();
         let between_s = interp_s
-            .draw(&regs, &make_skinned(1.4), None, true)
+            .draw(&regs, &make_skinned(1.4), None, true, true)
             .expect("skinned mesh with b0=1 must interpolate c[32]");
         assert!((between_s[32][3] - 1.2).abs() < 1e-5);
         interp_s.give_back(between_s);
@@ -1529,10 +1615,10 @@ mod tests {
         write_mat(&mut now, 32, 110.0, 1.0, [12.0, 0.0, -44.0]);
 
         let mut interp = Interpolation::default();
-        interp.draw(&regs, &before, None, true);
+        interp.draw(&regs, &before, None, true, true);
         interp.frame_done();
         let between = interp
-            .draw(&regs, &now, None, true)
+            .draw(&regs, &now, None, true, true)
             .expect("110-deg proper limb rotation under valid direct view matrix must stay smooth");
         for row in [0usize, 1, 2, 32, 33, 34] {
             for col in 0..4 {
@@ -1598,16 +1684,284 @@ mod tests {
         now.float_uniforms[50] = [0.0, 0.0, 0.0, 50.0];
 
         let mut interp = Interpolation::default();
-        interp.draw(&regs, &before, None, true);
+        interp.draw(&regs, &before, None, true, true);
         interp.frame_done();
         let between = interp
-            .draw(&regs, &now, None, true)
+            .draw(&regs, &now, None, true, true)
             .expect("leftover/stale indexed slots must skip cleanly without rejecting active draw");
         assert!((between[29][3] - 501.0).abs() < 1e-4, "Bone 0 should interpolate");
         for stale in [32usize, 33, 34, 35, 36, 37, 38, 39, 40, 50] {
             assert_eq!(between[stale], now.float_uniforms[stale], "stale uniform {stale} stays at now");
         }
         interp.give_back(between);
+        assert!(interp.frame_done().smooth());
+    }
+
+    /// Stale `REG_VERTEX_OFFSET` changes left behind by prior non-indexed particle/ribbon
+    /// draws must not invalidate indexed 3D mesh keys, and stale `REG_INDEX_ARRAY` format
+    /// bits must not invalidate non-indexed draws.
+    #[test]
+    fn stale_vertex_offset_across_indexed_draws_still_matches() {
+        let mut interp = Interpolation::default();
+        let mut regs = registers(528);
+        regs[REG_VERTEX_OFFSET] = 0;
+        regs[REG_INDEX_ARRAY] = 0x8000_0000;
+        assert!(interp.draw(&regs, &unit(0.0), None, true, true).is_none());
+        interp.frame_done();
+
+        // Simulate a non-indexed particle draw leaving REG_VERTEX_OFFSET = 7 before
+        // the next frame's indexed 3D meshes.
+        regs[REG_VERTEX_OFFSET] = 7;
+        let between = interp
+            .draw(&regs, &unit(0.4), None, true, true)
+            .expect("indexed draw must match despite stale REG_VERTEX_OFFSET");
+        assert!((between[0][3] - 0.2).abs() < 1e-6);
+        interp.give_back(between);
+        assert!(interp.frame_done().smooth());
+
+        // Non-indexed draws must also ignore stale REG_INDEX_ARRAY format bits and
+        // ring-buffered REG_VERTEX_OFFSET advances.
+        let mut non_idx = registers(6);
+        non_idx[REG_VERTEX_OFFSET] = 2;
+        non_idx[REG_INDEX_ARRAY] = 0x0000_0000;
+        interp.draw(&non_idx, &unit(1.0), None, false, true);
+        interp.frame_done();
+
+        non_idx[REG_VERTEX_OFFSET] = 14;
+        non_idx[REG_INDEX_ARRAY] = 0x8000_0000;
+        let between = interp
+            .draw(&non_idx, &unit(1.4), None, false, true)
+            .expect("non-indexed draw must match despite stale REG_INDEX_ARRAY and ring offset");
+        assert!((between[0][3] - 1.2).abs() < 1e-6);
+        interp.give_back(between);
+        assert!(interp.frame_done().smooth());
+    }
+
+    /// Stale unused attribute loaders (`component_count == 0` or referencing only
+    /// inactive attributes >= `num_attrs`) left over from prior skinned 3D draws
+    /// must not break matching, while real changes to an active loader still separate keys.
+    #[test]
+    fn stale_unused_attribute_loaders_do_not_break_matching() {
+        let mut interp = Interpolation::default();
+        let mut regs = registers(6);
+        // 2 active attributes (0 and 1), loader 0 active with 2 components, stride 16.
+        regs[REG_VS_NUM_INPUT_ATTRIBUTES] = 1; // 2 attributes (0, 1)
+        regs[REG_ATTRIBUTE_FORMAT_LOW] = 0x0000_00FF;
+        regs[REG_ATTRIBUTE_FORMAT_HIGH] = 1 << 28;
+        let l0 = REG_ATTRIBUTE_LOADER;
+        regs[l0 + 1] = 0x0000_0010; // attrs 0, 1
+        regs[l0 + 2] = (2 << 28) | (16 << 16);
+
+        interp.draw(&regs, &unit(0.0), None, true, true);
+        interp.frame_done();
+
+        // Dirty disabled loaders 4 & 5 (`component_count == 0`), an inactive loader 3
+        // pointing only at attribute 5 (>= num_attrs), and stale high format nibbles.
+        let mut dirty = regs.clone();
+        dirty[REG_ATTRIBUTE_LOADER + 4 * REG_ATTRIBUTE_LOADER_STRIDE + 1] = 4;
+        dirty[REG_ATTRIBUTE_LOADER + 5 * REG_ATTRIBUTE_LOADER_STRIDE + 1] = 5;
+        dirty[REG_ATTRIBUTE_LOADER + 3 * REG_ATTRIBUTE_LOADER_STRIDE + 1] = 5;
+        dirty[REG_ATTRIBUTE_LOADER + 3 * REG_ATTRIBUTE_LOADER_STRIDE + 2] = (1 << 28) | (8 << 16);
+        dirty[REG_ATTRIBUTE_FORMAT_LOW] |= 0xABCD_0000; // attrs 4..7 unused
+
+        let between = interp
+            .draw(&dirty, &unit(0.4), None, true, true)
+            .expect("stale unused loaders and inactive attribute formats must not break matching");
+        assert!((between[0][3] - 0.2).abs() < 1e-6);
+        interp.give_back(between);
+
+        // Changing the active loader's stride MUST still produce a distinct key.
+        let mut active_changed = regs.clone();
+        active_changed[l0 + 2] = (2 << 28) | (24 << 16);
+        assert!(
+            interp.draw(&active_changed, &unit(0.4), None, true, true).is_none(),
+            "changing an active loader stride must separate keys"
+        );
+        let m = interp.frame_done();
+        assert_eq!((m.draws, m.matched, m.moved), (2, 1, 1));
+    }
+
+    /// Stale instructions and operand descriptors left in shader RAM past a short
+    /// shader's `end` must not alter its interpolation key, while changing a
+    /// reachable instruction or operand descriptor must separate keys.
+    #[test]
+    fn stale_shader_ram_past_end_does_not_break_reachable_fingerprint() {
+        let make_short_shader = |x: f32, stale_insn: u32, stale_desc: u32, reach_desc: u32| {
+            let mut s = ShaderUnit::new();
+            // pc=0: DP4 o0, c0, v0 (uses descriptor 0); pc=1: END
+            s.program[0] = (0x02 << 26) | (0x20 << 12);
+            s.program[1] = 0x22 << 26;
+            // Unreachable leftover code from an earlier longer 3D shader at pc=40..42
+            s.program[40] = stale_insn;
+            s.program[41] = stale_insn ^ 0x1234_5678;
+            s.descriptors[0] = reach_desc;
+            s.descriptors[15] = stale_desc;
+            s.prepare();
+            s.float_uniforms[0] = [1.0, 0.0, 0.0, x];
+            s
+        };
+        let reach_desc_a = 0xF | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
+        let reach_desc_b = 0x7 | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
+        let regs = registers(6);
+
+        let mut interp = Interpolation::default();
+        let f0 = make_short_shader(0.0, 0x0000_0000, 0x0000_0000, reach_desc_a);
+        interp.draw(&regs, &f0, None, true, true);
+        interp.frame_done();
+
+        // Same reachable program, completely different leftover code & unused descriptor past END.
+        let f1 = make_short_shader(0.4, 0xDEAD_BEEF, 0xCAFE_BABE, reach_desc_a);
+        assert_ne!(f0.fingerprint(), f1.fingerprint(), "raw fingerprints differ due to stale RAM");
+        let between = interp
+            .draw(&regs, &f1, None, true, true)
+            .expect("stale shader RAM past END must not break matching");
+        assert!((between[0][3] - 0.2).abs() < 1e-6);
+        interp.give_back(between);
+
+        // Changing a reachable operand descriptor MUST change the key.
+        let f_diff = make_short_shader(0.4, 0xDEAD_BEEF, 0xCAFE_BABE, reach_desc_b);
+        assert!(
+            interp.draw(&regs, &f_diff, None, true, true).is_none(),
+            "modifying a reachable descriptor must separate keys"
+        );
+        let m = interp.frame_done();
+        assert_eq!((m.draws, m.matched, m.moved), (2, 1, 1));
+    }
+
+    /// Real camera cuts across the scene must still fail `smooth()`, while a single
+    /// object that teleports (e.g. recycled projectile pool slot) is rejected on the
+    /// teleport frame and immediately resumes smooth interpolation on the very next
+    /// continuous frame without being poisoned by the teleport's stale delta.
+    #[test]
+    fn camera_cut_rejected_and_post_teleport_recovers_immediately() {
+        let mut program = ShaderUnit::new();
+        program.program[0] = (0x02 << 26) | (0x20 << 12);
+        program.program[1] = (0x02 << 26) | (0x21 << 12);
+        program.program[2] = (0x02 << 26) | (0x22 << 12);
+        program.program[3] = 0x22 << 26;
+        program.descriptors[0] = 0xF | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
+        program.prepare();
+
+        let mat_unit = |yaw_deg: f32, t: [f32; 3]| {
+            let mut u = program.clone();
+            let (c, s) = (yaw_deg.to_radians().cos(), yaw_deg.to_radians().sin());
+            u.float_uniforms[0] = [c, 0.0, s, t[0]];
+            u.float_uniforms[1] = [0.0, 1.0, 0.0, t[1]];
+            u.float_uniforms[2] = [-s, 0.0, c, t[2]];
+            u
+        };
+
+        // 1. Real camera cut across 4 world meshes must fail smooth().
+        let mut interp = Interpolation::default();
+        for v in [10u32, 20, 30, 40] {
+            interp.draw(&registers(v), &mat_unit(0.0, [0.0, 0.0, -100.0]), None, true, true);
+        }
+        interp.frame_done();
+        for v in [10u32, 20, 30, 40] {
+            assert!(
+                interp
+                    .draw(&registers(v), &mat_unit(180.0, [5000.0, 2000.0, -9000.0]), None, true, true)
+                    .is_none(),
+                "camera cut draw must jump"
+            );
+        }
+        let cut = interp.frame_done();
+        assert_eq!(cut.jumped, 4);
+        assert!(!cut.smooth(), "real camera cut must return smooth() == false");
+
+        // 2. Single recycled projectile teleporting 133,500 units is rejected on the
+        //    teleport frames, then immediately interpolates on the next smooth step.
+        let mut interp = Interpolation::default();
+        let proj_regs = registers(27);
+        let world_regs = registers(528);
+        let positions: &[[f32; 3]] = &[
+            [-39871.0, 19906.0, -40608.0],
+            [75908.0, 43805.0, -100823.0], // teleport out (133k units) -> reject
+            [-39441.0, 20203.0, -35969.0], // teleport back (133k units) -> reject
+            [-39085.0, 20318.0, -33555.0], // smooth flight (2.4k / 57k = 4.2%) -> interpolate!
+        ];
+        let mut proj_interp = Vec::new();
+        for (i, &pos) in positions.iter().enumerate() {
+            let p = interp.draw(&proj_regs, &mat_unit(0.0, pos), None, true, true);
+            proj_interp.push(p.is_some());
+            if let Some(b) = p {
+                interp.give_back(b);
+            }
+            if let Some(w) = interp.draw(&world_regs, &mat_unit(i as f32, [0.0, 0.0, -100.0 - i as f32]), None, true, true) {
+                interp.give_back(w);
+            }
+            interp.frame_done();
+        }
+        assert_eq!(
+            proj_interp,
+            vec![false, false, false, true],
+            "teleport frames must be rejected while first smooth frame recovers immediately"
+        );
+    }
+
+    /// In Stereo 3D, Left Eye (`eye = 0`) and Right Eye (`eye = 1`) draws with
+    /// identical shader, attributes, texture, and a small horizontal stereo shift
+    /// must NEVER cross-match each other even when camera motion crosses the
+    /// previous frame's other-eye position (which would otherwise cause violent
+    /// stereo-jump flicker and `Matches::smooth()` 30<->60/120 Hz oscillation).
+    #[test]
+    fn stereo_eye_tag_prevents_left_right_cross_matching() {
+        let mut interp = Interpolation::default();
+        let regs = registers(36);
+        let stereo_shift = 0.30_f32;
+        let motion_step = 0.28_f32; // nearly equal to stereo_shift -> without eye tag, Left(t+1) is closer to Right(t) than Left(t)!
+
+        // Frame 0: Left Eye at x = 0.0, Right Eye at x = +0.30.
+        // Also simulate an extra culled mesh that only appears in Left Eye on frame 0
+        // and disappears on frame 1 so `place` indices shift!
+        interp.set_eye(0);
+        assert!(interp.draw(&regs, &unit(0.0), None, true, true).is_none());
+        assert!(interp.draw(&regs, &unit(5.0), None, true, true).is_none());
+        interp.set_eye(1);
+        assert!(interp.draw(&regs, &unit(stereo_shift), None, true, true).is_none());
+        interp.frame_done();
+
+        // Frame 1: Camera pans by +0.28 -> Left Eye is at +0.28 (distance 0.02 from Frame 0 Right Eye,
+        // distance 0.28 from Frame 0 Left Eye!), Right Eye is at +0.58.
+        // Left Eye MUST match Frame 0 Left Eye (0.0 -> 0.28, midpoint 0.14), NOT Frame 0 Right Eye (0.30)!
+        // Right Eye MUST match Frame 0 Right Eye (0.30 -> 0.58, midpoint 0.44)!
+        interp.set_eye(0);
+        let left_mid = interp.draw(&regs, &unit(motion_step), None, true, true).expect("left eye matches left eye");
+        assert!(
+            (left_mid[0][3] - 0.14).abs() < 1e-5,
+            "left eye cross-matched right eye! got {}, expected 0.14",
+            left_mid[0][3]
+        );
+        interp.give_back(left_mid);
+
+        interp.set_eye(1);
+        let right_mid = interp
+            .draw(&regs, &unit(stereo_shift + motion_step), None, true, true)
+            .expect("right eye matches right eye");
+        assert!(
+            (right_mid[0][3] - 0.44).abs() < 1e-5,
+            "right eye cross-matched left eye! got {}, expected 0.44",
+            right_mid[0][3]
+        );
+        interp.give_back(right_mid);
+
+        let m = interp.frame_done();
+        assert!(m.smooth(), "stereo frame must be smooth: {m:?}");
+        assert_eq!(m, Matches { draws: 2, matched: 2, moved: 2, jumped: 0, jumping: 0 });
+
+        // Double-buffering color target addresses must keep matching the exact same eye across frames.
+        let mut regs_b = regs.clone();
+        regs_b[REG_COLOR_BUFFER_ADDRESS] = 0x1808_0000 >> 3;
+        interp.set_eye(0);
+        let left_mid2 = interp.draw(&regs_b, &unit(motion_step * 2.0), None, true, true).expect("left matches across double-buffer");
+        assert!((left_mid2[0][3] - (motion_step * 1.5)).abs() < 1e-5);
+        interp.give_back(left_mid2);
+        interp.set_eye(1);
+        let right_mid2 = interp
+            .draw(&regs_b, &unit(stereo_shift + motion_step * 2.0), None, true, true)
+            .expect("right matches across double-buffer");
+        assert!((right_mid2[0][3] - (stereo_shift + motion_step * 1.5)).abs() < 1e-5);
+        interp.give_back(right_mid2);
         assert!(interp.frame_done().smooth());
     }
 }

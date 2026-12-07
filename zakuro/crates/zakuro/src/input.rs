@@ -231,6 +231,8 @@ pub struct Keyboard {
     /// active strictly when battle aiming is off (`!self.aiming()`).
     menu_buttons: PadState,
     wheel: Option<(PadState, u8)>,
+    /// Queued, gap-separated scroll-wheel stepping for KIU native menus.
+    menu_wheel: MenuWheelNav,
     /// rising-edge / hold trackers for KIU camera recenter & Z-target (`R`, `Middle Click`, `Y`).
     recenter_held: bool,
     recenter_pending: bool,
@@ -459,6 +461,203 @@ fn eased(dx: f32, dy: f32) -> (f32, f32) {
 /// game takes it once per tick, every second frame for Kid Icarus Uprising.
 const STALE_FRAMES: u8 = 4;
 
+/// Frames a single menu scroll-wheel pulse is held (one full 30 Hz KIU tick).
+const MENU_WHEEL_HOLD_FRAMES: u8 = 2;
+/// Release-gap frames between consecutive menu scroll-wheel steps so KIU sees
+/// discrete rising edges without hold auto-repeat double-skipping.
+const MENU_WHEEL_GAP_FRAMES: u8 = 2;
+/// Maximum queued menu scroll steps to prevent runaway lag from free-spin wheels.
+const MENU_WHEEL_MAX_QUEUED: u8 = 6;
+/// Trackpad / high-res `PixelDelta` pixels corresponding to one discrete menu step.
+pub const MENU_WHEEL_PIXELS_PER_STEP: f32 = 32.0;
+
+/// Queued, gap-separated scroll-wheel navigator for KIU's native menus.
+///
+/// Accumulates fractional line or pixel scroll deltas and emits crisp 2-frame
+/// press / 2-frame release D-pad pulses so rapid wheel ticks never drop edges
+/// or trigger KIU's hold auto-repeat double-skip.
+#[derive(Debug, Clone, Default)]
+pub struct MenuWheelNav {
+    accum: f32,
+    queued: u8,
+    dir: PadState,
+    phase_frames: u8,
+    holding: bool,
+}
+
+impl MenuWheelNav {
+    /// Pushes a scroll delta normalized to notch units (`1.0` = one discrete click up,
+    /// `-1.0` = one discrete click down) and maps positive/negative directions to
+    /// `dir_up` / `dir_down`.
+    pub fn push(&mut self, dir_up: PadState, dir_down: PadState, line_delta: f32) -> bool {
+        if !line_delta.is_finite() || line_delta == 0.0 {
+            return false;
+        }
+        // Instant reversal: drop leftover fractional accumulation or queued steps
+        // from the opposite direction.
+        if (self.accum > 0.0 && line_delta < 0.0) || (self.accum < 0.0 && line_delta > 0.0) {
+            self.accum = 0.0;
+        }
+        self.accum += line_delta;
+        let steps = self.accum.abs().floor().min(MENU_WHEEL_MAX_QUEUED as f32) as u8;
+        if steps == 0 {
+            return false;
+        }
+        let target_dir = if self.accum > 0.0 { dir_up } else { dir_down };
+        self.accum -= (steps as f32) * self.accum.signum();
+
+        if !self.holding && self.phase_frames == 0 {
+            self.dir = target_dir;
+            self.holding = true;
+            self.phase_frames = MENU_WHEEL_HOLD_FRAMES;
+            self.queued = (steps - 1).min(MENU_WHEEL_MAX_QUEUED);
+        } else if self.dir == target_dir {
+            self.queued = self.queued.saturating_add(steps).min(MENU_WHEEL_MAX_QUEUED);
+        } else {
+            // Reversed mid-pulse: force a clean release gap before stepping opposite.
+            self.dir = target_dir;
+            self.holding = false;
+            self.phase_frames = MENU_WHEEL_GAP_FRAMES;
+            self.queued = steps.min(MENU_WHEEL_MAX_QUEUED);
+        }
+        true
+    }
+
+    /// Returns the currently pulsed menu navigation D-pad button, if any.
+    #[inline]
+    pub fn active_button(&self) -> PadState {
+        if self.holding && self.phase_frames > 0 {
+            self.dir
+        } else {
+            PadState::default()
+        }
+    }
+
+    /// Advances the hold/gap cadence by one emulated 60 Hz frame.
+    pub fn frame_done(&mut self) {
+        if self.holding {
+            if self.phase_frames > 1 {
+                self.phase_frames -= 1;
+            } else {
+                self.holding = false;
+                self.phase_frames = MENU_WHEEL_GAP_FRAMES;
+            }
+        } else if self.phase_frames > 0 {
+            if self.phase_frames > 1 {
+                self.phase_frames -= 1;
+            } else if self.queued > 0 {
+                self.queued -= 1;
+                self.holding = true;
+                self.phase_frames = MENU_WHEEL_HOLD_FRAMES;
+            } else {
+                self.phase_frames = 0;
+            }
+        } else if self.queued > 0 {
+            self.queued -= 1;
+            self.holding = true;
+            self.phase_frames = MENU_WHEEL_HOLD_FRAMES;
+        }
+    }
+
+    /// Clears all pending menu wheel pulses and fractional accumulation.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Maps a KIU screen layout to the scroll-wheel `(wheel_up, wheel_down)` D-pad axes.
+///
+/// Horizontal ribbons (`ChapterSelect`, `FileSelect`) scroll Left/Right, while
+/// vertical lists (`WeaponSelect`, `FuseSplitDeck`, `Pause`, `FiendsCauldron`,
+/// `SoloHub`, `ModeSelect`, `LargeTop` Options/Records/Offering/Gallery) scroll Up/Down.
+#[inline]
+pub const fn menu_wheel_axes(layout: zakuro_gpu::ScreenLayout) -> (PadState, PadState) {
+    match layout {
+        zakuro_gpu::ScreenLayout::ChapterSelect | zakuro_gpu::ScreenLayout::FileSelect => {
+            (PadState::LEFT, PadState::RIGHT)
+        }
+        _ => (PadState::UP, PadState::DOWN),
+    }
+}
+
+/// Returns `true` when scroll-wheel events should step KIU's native menus rather
+/// than hijacking battle gameplay (`scroll_wheel_zoom` / power cycling) or overlays.
+#[inline]
+pub const fn can_menu_wheel_navigate(
+    is_kiu: bool,
+    menus_blocking_game: bool,
+    touch_overlay_visible: bool,
+    keyboard_aiming: bool,
+    in_kiu_battle: bool,
+) -> bool {
+    is_kiu && !menus_blocking_game && !touch_overlay_visible && !keyboard_aiming && !in_kiu_battle
+}
+
+/// Tracks PC mouse pointer hover state for KIU's native menus.
+///
+/// Increments its 6-bit sequence counter strictly on real pointer movement so a
+/// stationary mouse cursor NEVER fights keyboard, gamepad, or scroll-wheel menu
+/// navigation. Moving onto empty space or outside the bottom screen clears active
+/// hover cleanly.
+#[derive(Debug, Clone, Default)]
+pub struct MenuHoverTracker {
+    last_pos: Option<(u16, u16)>,
+    seq: u8,
+    suppressed_by_nav: bool,
+}
+
+impl MenuHoverTracker {
+    /// Updates hover state from a real pointer motion event mapped into 3DS
+    /// bottom-screen coordinates (`None` when outside the bottom screen).
+    pub fn on_pointer_move(&mut self, mapped_pos: Option<(u16, u16)>) {
+        match mapped_pos {
+            Some(pos) => {
+                if self.suppressed_by_nav || self.last_pos != Some(pos) {
+                    self.suppressed_by_nav = false;
+                    self.last_pos = Some(pos);
+                    self.seq = if self.seq >= 63 { 1 } else { self.seq + 1 };
+                }
+            }
+            None => {
+                self.suppressed_by_nav = false;
+                self.last_pos = None;
+            }
+        }
+    }
+
+    /// Suppresses hover until the user physically moves the mouse again (called
+    /// when keyboard, gamepad, or scroll-wheel menu navigation is used).
+    pub fn on_non_mouse_nav(&mut self) {
+        self.suppressed_by_nav = true;
+        self.last_pos = None;
+    }
+
+    /// Clears hover completely (e.g. cursor left window, battle started, overlay opened).
+    pub fn clear(&mut self) {
+        self.last_pos = None;
+        self.suppressed_by_nav = false;
+    }
+
+    /// Packs the current hover state into `host_mailbox[MAILBOX_MENU_HOVER_WORD]`.
+    #[inline]
+    pub fn mailbox_word(&self, eligible: bool, clicking: bool, frontend_safe: bool) -> u32 {
+        if !eligible || self.suppressed_by_nav {
+            return 0;
+        }
+        let Some((x, y)) = self.last_pos else {
+            return 0;
+        };
+        kiu_common::pack_menu_hover(kiu_common::MenuHoverMailbox {
+            x,
+            y,
+            active: true,
+            clicking,
+            frontend_safe,
+            seq: self.seq,
+        })
+    }
+}
+
 /// frames the stylus holds still, then stays up, going back.
 const HOLD_FRAMES: u8 = 2;
 const LIFT_FRAMES: u8 = 2;
@@ -544,6 +743,7 @@ impl Keyboard {
         self.mouse_buttons = PadState::default();
         self.menu_buttons = PadState::default();
         self.wheel = None;
+        self.menu_wheel.clear();
         self.recenter_held = false;
         self.recenter_pending = false;
         self.center_held = false;
@@ -569,6 +769,9 @@ impl Keyboard {
         self.fire = false;
         self.held = false;
         self.look = (0.0, 0.0);
+        if mode.is_some() {
+            self.menu_wheel.clear();
+        }
         if mode.is_none() {
             self.recenter_held = false;
             self.recenter_pending = false;
@@ -823,11 +1026,19 @@ impl Keyboard {
         }
     }
 
-    /// Pulses a menu navigation button from a scroll wheel notch while not aiming.
-    pub fn menu_wheel(&mut self, button: PadState) {
+    /// Queues gap-separated menu navigation steps from a scroll-wheel delta
+    /// (in notch units: `1.0` = one click up, `-1.0` = one click down) while not aiming.
+    pub fn menu_wheel_delta(&mut self, dir_up: PadState, dir_down: PadState, line_delta: f32) -> bool {
         if !self.aiming() {
-            self.wheel = Some((button, WHEEL_FRAMES));
+            self.menu_wheel.push(dir_up, dir_down, line_delta)
+        } else {
+            false
         }
+    }
+
+    /// Clears any queued menu scroll-wheel steps (e.g. when entering battle or overlays).
+    pub fn clear_menu_wheel(&mut self) {
+        self.menu_wheel.clear();
     }
 
     /// Holds or releases a keyboard/mouse menu navigation button (active only when not aiming).
@@ -864,6 +1075,7 @@ impl Keyboard {
             None => None,
         };
         self.wheel = self.wheel.and_then(|(button, frames)| (frames > 1).then_some((button, frames - 1)));
+        self.menu_wheel.frame_done();
         self.wheel_sprint = self.wheel_sprint.saturating_sub(1);
         for rem in self.wheel_circle.iter_mut().chain(self.wheel_c_stick.iter_mut()) {
             *rem = rem.saturating_sub(1);
@@ -1201,7 +1413,7 @@ impl Keyboard {
         let c_right = self.c_stick[3] || self.wheel_c_stick[3] > 0;
         let mut buttons = self.buttons | self.mouse_buttons;
         if !self.aiming() {
-            buttons |= self.menu_buttons;
+            buttons |= self.menu_buttons | self.menu_wheel.active_button();
         }
         if let Some((button, _)) = self.wheel {
             buttons.insert(button);
@@ -1806,9 +2018,9 @@ mod tests {
         assert!(!kb.state().buttons.contains(PadState::B));
         assert!(!kb.state().buttons.contains(PadState::UP));
 
-        // Wheel scroll in menus pulses the requested navigation button for WHEEL_FRAMES ticks.
-        kb.menu_wheel(PadState::DOWN);
-        for _ in 0..WHEEL_FRAMES {
+        // Wheel scroll in menus pulses the requested navigation button for MENU_WHEEL_HOLD_FRAMES ticks.
+        assert!(kb.menu_wheel_delta(PadState::UP, PadState::DOWN, -1.0));
+        for _ in 0..MENU_WHEEL_HOLD_FRAMES {
             assert!(kb.state().buttons.contains(PadState::DOWN));
             kb.frame_done();
         }
@@ -2058,5 +2270,162 @@ mod tests {
         kb.key(PhysicalKey::Code(KeyCode::KeyG), false);
         assert!(!kb.state().buttons.contains(PadState::B));
         kb.mouse_bind(MouseBind::Back, false);
+    }
+
+    #[test]
+    fn menu_hover_tracker_stationary_mouse_never_fights_keyboard_or_gamepad_nav() {
+        let mut tracker = MenuHoverTracker::default();
+        assert_eq!(tracker.mailbox_word(true, false, true), 0);
+
+        // Moving onto a menu button activates hover with seq = 1.
+        tracker.on_pointer_move(Some((160, 130)));
+        let w1 = kiu_common::unpack_menu_hover(tracker.mailbox_word(true, false, true));
+        assert!(w1.active);
+        assert!(!w1.clicking);
+        assert!(w1.frontend_safe);
+        assert_eq!((w1.x, w1.y, w1.seq), (160, 130, 1));
+
+        // Re-reporting the exact same coordinate (stationary mouse) does NOT advance seq.
+        tracker.on_pointer_move(Some((160, 130)));
+        let w_same = kiu_common::unpack_menu_hover(tracker.mailbox_word(true, false, true));
+        assert_eq!(w_same.seq, 1);
+
+        // Keyboard / gamepad / scroll-wheel nav suppresses stationary hover immediately.
+        tracker.on_non_mouse_nav();
+        assert_eq!(tracker.mailbox_word(true, false, true), 0);
+
+        // Moving the mouse again (even on the exact same button pixel!) re-enables with a fresh seq.
+        tracker.on_pointer_move(Some((160, 130)));
+        let w2 = kiu_common::unpack_menu_hover(tracker.mailbox_word(true, false, true));
+        assert!(w2.active);
+        assert_eq!(w2.seq, 2);
+
+        // Clicking flags MENU_HOVER_FLAG_CLICKING so guest hover never interferes with click confirm.
+        let w_click = kiu_common::unpack_menu_hover(tracker.mailbox_word(true, true, true));
+        assert!(w_click.active && w_click.clicking);
+
+        // Moving off the bottom screen (empty space) clears active hover cleanly.
+        tracker.on_pointer_move(None);
+        assert_eq!(tracker.mailbox_word(true, false, true), 0);
+
+        // Ineligible contexts (battle, overlay, hidden pause) always emit 0.
+        tracker.on_pointer_move(Some((120, 60)));
+        assert_eq!(tracker.mailbox_word(false, false, true), 0);
+    }
+
+    #[test]
+    fn menu_wheel_nav_steps_cleanly_without_double_skip_or_dropped_ticks() {
+        let mut kb = Keyboard::new(Keys::default());
+
+        // Single notch down: 2 frames ON (one full 30 Hz KIU tick), then cleanly OFF.
+        assert!(kb.menu_wheel_delta(PadState::LEFT, PadState::RIGHT, -1.0));
+        assert!(kb.state().buttons.contains(PadState::RIGHT));
+        kb.frame_done();
+        assert!(kb.state().buttons.contains(PadState::RIGHT));
+        kb.frame_done();
+        assert!(!kb.state().buttons.contains(PadState::RIGHT));
+
+        // 3 rapid notches in one burst: emit 3 discrete pulses separated by release gaps (never merged!).
+        let mut nav = MenuWheelNav::default();
+        assert!(nav.push(PadState::UP, PadState::DOWN, -1.0));
+        assert!(nav.push(PadState::UP, PadState::DOWN, -1.0));
+        assert!(nav.push(PadState::UP, PadState::DOWN, -1.0));
+        let mut rising_edges = 0u32;
+        let mut prev_down = false;
+        for _ in 0..20 {
+            let down = nav.active_button().contains(PadState::DOWN);
+            if down && !prev_down {
+                rising_edges += 1;
+            }
+            prev_down = down;
+            nav.frame_done();
+        }
+        assert_eq!(rising_edges, 3, "3 rapid wheel ticks must produce 3 discrete rising edges");
+
+        // Fractional trackpad pixel deltas accumulate until a full step is reached.
+        let mut px_nav = MenuWheelNav::default();
+        assert!(!px_nav.push(PadState::UP, PadState::DOWN, 12.0 / MENU_WHEEL_PIXELS_PER_STEP));
+        assert!(!px_nav.push(PadState::UP, PadState::DOWN, 12.0 / MENU_WHEEL_PIXELS_PER_STEP));
+        assert!(px_nav.push(PadState::UP, PadState::DOWN, 12.0 / MENU_WHEEL_PIXELS_PER_STEP));
+        assert_eq!(px_nav.active_button(), PadState::UP);
+
+        // Instant direction reversal cancels opposite queued steps cleanly.
+        assert!(px_nav.push(PadState::UP, PadState::DOWN, -1.0));
+        assert!(px_nav.active_button().is_empty(), "reversal inserts release gap first");
+        for _ in 0..MENU_WHEEL_GAP_FRAMES {
+            px_nav.frame_done();
+        }
+        assert_eq!(px_nav.active_button(), PadState::DOWN);
+
+        // Entering battle aim immediately clears queued menu wheel navigation.
+        for _ in 0..MENU_WHEEL_GAP_FRAMES {
+            kb.frame_done();
+        }
+        kb.menu_wheel_delta(PadState::UP, PadState::DOWN, -2.0);
+        assert!(kb.state().buttons.contains(PadState::DOWN));
+        kb.set_aim(Some(AimMode::Land));
+        assert!(!kb.state().buttons.contains(PadState::DOWN));
+        assert!(!kb.menu_wheel_delta(PadState::UP, PadState::DOWN, -1.0));
+    }
+
+    #[test]
+    fn menu_wheel_gate_and_axes_protect_battle_and_scroll_wheel_zoom() {
+        // Menus (not in battle, not aiming, no overlays): allowed.
+        assert!(can_menu_wheel_navigate(true, false, false, false, false));
+        // Land/Air Battle (even on gamepad when keyboard_aiming == false!): MUST NOT hijack zoom/battle!
+        assert!(!can_menu_wheel_navigate(true, false, false, false, true));
+        // Active mouse aim: MUST NOT hijack power cycling / zoom!
+        assert!(!can_menu_wheel_navigate(true, false, false, true, false));
+        // Touch overlay visible or Zakuro menu open: MUST NOT bleed into KIU!
+        assert!(!can_menu_wheel_navigate(true, false, true, false, false));
+        assert!(!can_menu_wheel_navigate(true, true, false, false, false));
+        // Non-KIU title: disabled.
+        assert!(!can_menu_wheel_navigate(false, false, false, false, false));
+
+        // Horizontal ribbons map to LEFT/RIGHT; vertical lists & Pause map to UP/DOWN.
+        assert_eq!(menu_wheel_axes(zakuro_gpu::ScreenLayout::ChapterSelect), (PadState::LEFT, PadState::RIGHT));
+        assert_eq!(menu_wheel_axes(zakuro_gpu::ScreenLayout::FileSelect), (PadState::LEFT, PadState::RIGHT));
+        assert_eq!(menu_wheel_axes(zakuro_gpu::ScreenLayout::WeaponSelect), (PadState::UP, PadState::DOWN));
+        assert_eq!(menu_wheel_axes(zakuro_gpu::ScreenLayout::Pause), (PadState::UP, PadState::DOWN));
+        assert_eq!(menu_wheel_axes(zakuro_gpu::ScreenLayout::FiendsCauldron), (PadState::UP, PadState::DOWN));
+        assert_eq!(menu_wheel_axes(zakuro_gpu::ScreenLayout::LargeTop), (PadState::UP, PadState::DOWN));
+    }
+
+    #[test]
+    fn menu_hover_respects_2d_sbs_and_half_sbs_pointer_unmapping() {
+        use zakuro_gpu::{stereo_unmap_pointer, ScreenLayout, Stereo, StereoMode};
+        let top_w = zakuro_gpu::backend::TOP_WIDTH;
+        let layout = ScreenLayout::ChapterSelect;
+        let u = 0.55_f32;
+        let v = 0.72_f32;
+
+        // 2D 1920x1080 reference
+        let base_pt = kiu_common::touch_on_bottom(1920, 1080, top_w, false, layout, 0, 0, u * 1920.0, v * 1080.0)
+            .expect("2D hit");
+        let mut t_2d = MenuHoverTracker::default();
+        t_2d.on_pointer_move(Some(base_pt));
+        let m_2d = kiu_common::unpack_menu_hover(t_2d.mailbox_word(true, false, true));
+
+        // Full SBS 3840x1080 (both left and right eyes)
+        let sbs = Stereo { mode: StereoMode::SideBySide, swap: false };
+        for eye_x in [0.0_f32, 1920.0] {
+            let (ew, eh, ex, ey) = stereo_unmap_pointer(3840, 1080, sbs, eye_x + u * 1920.0, v * 1080.0);
+            let pt = kiu_common::touch_on_bottom(ew, eh, top_w, false, layout, 0, 0, ex, ey).expect("SBS hit");
+            let mut t = MenuHoverTracker::default();
+            t.on_pointer_move(Some(pt));
+            let m = kiu_common::unpack_menu_hover(t.mailbox_word(true, false, true));
+            assert_eq!((m.x, m.y), (m_2d.x, m_2d.y), "SBS hover must match 2D exactly");
+        }
+
+        // Half-SBS 1920x1080 (both left and right eyes)
+        let hsbs = Stereo { mode: StereoMode::HalfSideBySide, swap: false };
+        for eye_x in [0.0_f32, 960.0] {
+            let (ew, eh, ex, ey) = stereo_unmap_pointer(1920, 1080, hsbs, eye_x + u * 960.0, v * 1080.0);
+            let pt = kiu_common::touch_on_bottom(ew, eh, top_w, false, layout, 0, 0, ex, ey).expect("Half-SBS hit");
+            let mut t = MenuHoverTracker::default();
+            t.on_pointer_move(Some(pt));
+            let m = kiu_common::unpack_menu_hover(t.mailbox_word(true, false, true));
+            assert_eq!((m.x, m.y), (m_2d.x, m_2d.y), "Half-SBS hover must match 2D exactly");
+        }
     }
 }

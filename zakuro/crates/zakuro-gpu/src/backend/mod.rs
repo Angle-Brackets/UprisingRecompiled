@@ -205,6 +205,12 @@ pub enum ScreenLayout {
     /// Kid Icarus: Uprising's Together / Multiplayer menus, Practice Range, live match HUD,
     /// and Post-Match Victory Podium / Mystery Bonus merged onto a single 16:9 screen.
     Together,
+    /// Kid Icarus: Uprising's New File onboarding screens (Profile Card + Yes/No
+    /// Confirmation, Notice dialogs, Name/Mii entry, and Birthday Entry picker)
+    /// merged onto a single 16:9 screen: full-bleed rainbow lined parchment with
+    /// the Profile Card on the left and interactive Yes/No pills or framed 4:3
+    /// Birthday Entry / Notice card on the right.
+    NewFileProfile,
 }
 
 /// how the screens' pixels are drawn when scaled to the window.
@@ -254,7 +260,8 @@ impl ScreenLayout {
             | ScreenLayout::FileSelect
             | ScreenLayout::WeaponSelect
             | ScreenLayout::Pause
-            | ScreenLayout::Together => (FUSE_DECK_WIDTH, 240.0),
+            | ScreenLayout::Together
+            | ScreenLayout::NewFileProfile => (FUSE_DECK_WIDTH, 240.0),
         }
     }
 }
@@ -341,6 +348,7 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
             | ScreenLayout::WeaponSelect
             | ScreenLayout::Pause
             | ScreenLayout::Together
+            | ScreenLayout::NewFileProfile
     ) {
         let stage = Viewport {
             x: offset_x,
@@ -409,7 +417,8 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
         | ScreenLayout::FileSelect
         | ScreenLayout::WeaponSelect
         | ScreenLayout::Pause
-        | ScreenLayout::Together => unreachable!(),
+        | ScreenLayout::Together
+        | ScreenLayout::NewFileProfile => unreachable!(),
     };
     (top, bottom)
 }
@@ -678,6 +687,116 @@ pub fn fuse_backdrops(window_width: u32, window_height: u32, integer: bool) -> V
     rects
 }
 
+/// Returns the stage viewport(s) for KIU's 16:9 merged menu layouts under the
+/// active stereo mode, paired with whether that pass should sample the right-eye
+/// top texture (`true`) or the left-eye top texture (`false`).
+///
+/// In `SideBySide` and `HalfSideBySide`, emits both left and right eye halves so
+/// 2D and 3D merged menus render cleanly on 3D TVs and Full SBS AR glasses
+/// (e.g. 3840x1200) instead of drawing once across the center seam.
+pub fn stereo_stage_viewports(
+    window_width: u32,
+    window_height: u32,
+    arrangement: ScreenLayout,
+    top_width: f32,
+    integer: bool,
+    stereo: Stereo,
+    right: bool,
+) -> Vec<(Viewport, bool)> {
+    match stereo.mode {
+        StereoMode::Off | StereoMode::Anaglyph | StereoMode::Interlaced => {
+            layout(window_width, window_height, arrangement, top_width, integer)
+                .0
+                .map(|vp| (vp, false))
+                .into_iter()
+                .collect()
+        }
+        StereoMode::SideBySide => {
+            let half = window_width / 2;
+            let Some(vp) = layout(half, window_height, arrangement, top_width, integer).0 else {
+                return Vec::new();
+            };
+            vec![
+                (vp, right && stereo.swap),
+                (Viewport { x: vp.x + half as f32, ..vp }, right && !stereo.swap),
+            ]
+        }
+        StereoMode::HalfSideBySide => {
+            let Some(vp) = layout(window_width, window_height, arrangement, top_width, integer).0 else {
+                return Vec::new();
+            };
+            let half_f = window_width as f32 / 2.0;
+            vec![
+                (Viewport { x: vp.x / 2.0, width: vp.width / 2.0, ..vp }, right && stereo.swap),
+                (Viewport { x: vp.x / 2.0 + half_f, width: vp.width / 2.0, ..vp }, right && !stereo.swap),
+            ]
+        }
+    }
+}
+
+/// Returns `FuseSplitDeck` backdrop rects duplicated across both eye halves in
+/// `SideBySide` and `HalfSideBySide` (matching `place_slices`).
+pub fn stereo_fuse_backdrops(
+    window_width: u32,
+    window_height: u32,
+    integer: bool,
+    stereo: Stereo,
+) -> Vec<(Viewport, [f32; 4])> {
+    match stereo.mode {
+        StereoMode::Off | StereoMode::Anaglyph | StereoMode::Interlaced => {
+            fuse_backdrops(window_width, window_height, integer)
+        }
+        StereoMode::SideBySide => {
+            let half = window_width / 2;
+            let left = fuse_backdrops(half, window_height, integer);
+            let right = left
+                .iter()
+                .map(|&(vp, color)| (Viewport { x: vp.x + half as f32, ..vp }, color));
+            left.clone().into_iter().chain(right).collect()
+        }
+        StereoMode::HalfSideBySide => {
+            let half_f = window_width as f32 / 2.0;
+            let full = fuse_backdrops(window_width, window_height, integer);
+            let left = full
+                .iter()
+                .map(|&(vp, color)| (Viewport { x: vp.x / 2.0, width: vp.width / 2.0, ..vp }, color));
+            let right = full
+                .iter()
+                .map(|&(vp, color)| (Viewport { x: vp.x / 2.0 + half_f, width: vp.width / 2.0, ..vp }, color));
+            left.chain(right).collect()
+        }
+    }
+}
+
+/// Maps a host window pointer position `(x, y)` inside `(window_width, window_height)`
+/// back into the single-eye coordinate space used by `layout()` and `touch_on_bottom()`.
+/// Clicking in either the left or right eye half in `SideBySide` or `HalfSideBySide`
+/// maps accurately to the corresponding single-eye pixel coordinate.
+pub fn stereo_unmap_pointer(
+    window_width: u32,
+    window_height: u32,
+    stereo: Stereo,
+    x: f32,
+    y: f32,
+) -> (u32, u32, f32, f32) {
+    match stereo.mode {
+        StereoMode::Off | StereoMode::Anaglyph | StereoMode::Interlaced => {
+            (window_width, window_height, x, y)
+        }
+        StereoMode::SideBySide => {
+            let half = (window_width / 2).max(1);
+            let half_f = half as f32;
+            let local_x = if x >= half_f { x - half_f } else { x };
+            (half, window_height, local_x, y)
+        }
+        StereoMode::HalfSideBySide => {
+            let half_f = window_width as f32 / 2.0;
+            let local_x = if x >= half_f { (x - half_f) * 2.0 } else { x * 2.0 };
+            (window_width, window_height, local_x, y)
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PresentError {
     #[error("{0}")]
@@ -739,6 +858,10 @@ pub trait Presenter {
     fn set_pause_state(&mut self, _sub: u8) {}
     /// live sub-state (`0..=10`) and flags for `ScreenLayout::Together`.
     fn set_together_state(&mut self, _sub: u8, _flags: u8) {}
+
+    /// live sub-state for `ScreenLayout::NewFileProfile` (`1` = Profile Yes/No / Name / Mii
+    /// chroma-keyed pills, `2` = Birthday Entry framed card, `3` = Notice dialog framed card).
+    fn set_profile_state(&mut self, _sub: u8) {}
 
     /// fraction (`0.80..=1.0`) of the window/swapchain used for the active
     /// display area, centering it inside black overscan borders on TVs.
@@ -931,5 +1054,76 @@ mod tests {
             let (_, bottom_touch) = layout(w, h, ScreenLayout::FuseSplitDeck, TOP_WIDTH, false);
             assert_eq!(bottom_touch.unwrap(), slices[3].viewport);
         }
+    }
+
+    #[test]
+    fn stereo_stage_viewports_duplicates_all_7_merged_menus_in_sbs_and_half_sbs() {
+        let merged = [
+            ScreenLayout::FiendsCauldron,
+            ScreenLayout::ChapterSelect,
+            ScreenLayout::ModeSelect,
+            ScreenLayout::SoloHub,
+            ScreenLayout::FileSelect,
+            ScreenLayout::WeaponSelect,
+            ScreenLayout::Pause,
+            ScreenLayout::NewFileProfile,
+        ];
+        for arrangement in merged {
+            // Off / Anaglyph / Interlaced: single centered viewport, left eye only
+            for mode in [StereoMode::Off, StereoMode::Anaglyph, StereoMode::Interlaced] {
+                let passes = stereo_stage_viewports(1920, 1080, arrangement, FUSE_DECK_WIDTH, false, Stereo { mode, swap: false }, true);
+                assert_eq!(passes.len(), 1, "{arrangement:?} {mode:?}");
+                assert!(!passes[0].1);
+            }
+
+            // Full SBS 3840x1200 (2x 1920x1200 AR glasses): each eye gets 1920x1080 centered vertically (y=60)
+            let sbs = Stereo { mode: StereoMode::SideBySide, swap: false };
+            let passes = stereo_stage_viewports(3840, 1200, arrangement, FUSE_DECK_WIDTH, false, sbs, true);
+            assert_eq!(passes.len(), 2, "{arrangement:?} SBS");
+            let (l_vp, l_right) = passes[0];
+            let (r_vp, r_right) = passes[1];
+            assert!(!l_right && r_right, "{arrangement:?} SBS right eye flag");
+            assert!((l_vp.x - 0.0).abs() < 1e-3 && (l_vp.width - 1920.0).abs() < 1e-2);
+            assert!((l_vp.y - 60.0).abs() < 1e-2 && (l_vp.height - 1080.0).abs() < 1e-2);
+            assert!((r_vp.x - 1920.0).abs() < 1e-3 && (r_vp.width - 1920.0).abs() < 1e-2);
+            assert!((r_vp.y - 60.0).abs() < 1e-2 && (r_vp.height - 1080.0).abs() < 1e-2);
+
+            // SBS with swap=true flips which eye uses right texture
+            let sbs_swap = Stereo { mode: StereoMode::SideBySide, swap: true };
+            let swapped = stereo_stage_viewports(3840, 1200, arrangement, FUSE_DECK_WIDTH, false, sbs_swap, true);
+            assert!(swapped[0].1 && !swapped[1].1);
+
+            // SBS with right=false (2D mono menu) duplicates left eye cleanly into both halves
+            let mono = stereo_stage_viewports(3840, 1200, arrangement, FUSE_DECK_WIDTH, false, sbs, false);
+            assert_eq!(mono.len(), 2);
+            assert!(!mono[0].1 && !mono[1].1);
+
+            // Half-SBS 1920x1080: each eye squeezed to 960x1080 at x=0 and x=960
+            let hsbs = Stereo { mode: StereoMode::HalfSideBySide, swap: false };
+            let hpasses = stereo_stage_viewports(1920, 1080, arrangement, FUSE_DECK_WIDTH, false, hsbs, true);
+            assert_eq!(hpasses.len(), 2, "{arrangement:?} Half-SBS");
+            assert!(!hpasses[0].1 && hpasses[1].1);
+            assert!((hpasses[0].0.x - 0.0).abs() < 1e-3 && (hpasses[0].0.width - 960.0).abs() < 1e-2);
+            assert!((hpasses[0].0.y - 0.0).abs() < 1e-3 && (hpasses[0].0.height - 1080.0).abs() < 1e-2);
+            assert!((hpasses[1].0.x - 960.0).abs() < 1e-3 && (hpasses[1].0.width - 960.0).abs() < 1e-2);
+        }
+    }
+
+    #[test]
+    fn stereo_unmap_pointer_maps_both_halves_identically() {
+        let sbs = Stereo { mode: StereoMode::SideBySide, swap: false };
+        let left = stereo_unmap_pointer(3840, 1200, sbs, 960.0, 600.0);
+        let right = stereo_unmap_pointer(3840, 1200, sbs, 1920.0 + 960.0, 600.0);
+        assert_eq!(left, (1920, 1200, 960.0, 600.0));
+        assert_eq!(right, (1920, 1200, 960.0, 600.0));
+
+        let hsbs = Stereo { mode: StereoMode::HalfSideBySide, swap: false };
+        let h_left = stereo_unmap_pointer(1920, 1080, hsbs, 480.0, 540.0);
+        let h_right = stereo_unmap_pointer(1920, 1080, hsbs, 960.0 + 480.0, 540.0);
+        assert_eq!(h_left, (1920, 1080, 960.0, 540.0));
+        assert_eq!(h_right, (1920, 1080, 960.0, 540.0));
+
+        let off = Stereo::default();
+        assert_eq!(stereo_unmap_pointer(1920, 1080, off, 480.0, 540.0), (1920, 1080, 480.0, 540.0));
     }
 }

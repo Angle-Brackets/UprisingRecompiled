@@ -225,6 +225,34 @@ impl RomFs {
         }
         (dirs, files)
     }
+
+    /// highest byte offset (`file_data_offset + data_size`) referenced by any
+    /// file in this RomFS, in absolute backing-image coordinates. Used to
+    /// detect truncated/incomplete ROM dumps without rejecting validly trimmed
+    /// cartridges (whose trailing `0xFF` padding lies past this offset).
+    pub fn max_file_end(&self) -> u64 {
+        let mut max_end = self.base.saturating_add(self.header.file_data_offset as u64);
+        let mut stack = vec![0u32];
+        let mut visited_dirs = 0usize;
+        let max_dirs = (self.dir_meta.len() / 24).max(1);
+        while let Some(off) = stack.pop() {
+            if visited_dirs >= max_dirs {
+                break;
+            }
+            visited_dirs += 1;
+            let Ok(dir) = self.dir_at(off) else { continue };
+            for (_, file) in self.files(&dir) {
+                if file.data_size > 0 {
+                    let end = self.file_data_offset(&file).saturating_add(file.data_size);
+                    if end > max_end {
+                        max_end = end;
+                    }
+                }
+            }
+            stack.extend(self.subdirs(&dir).into_iter().map(|(o, _)| o));
+        }
+        max_end
+    }
 }
 
 fn utf16_name(raw: &[u8]) -> String {

@@ -372,7 +372,7 @@ pub fn platform_asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some("uprising-recompiled-linux-x64.tar.gz"),
         ("linux", "aarch64") => Some("uprising-recompiled-linux-arm64.tar.gz"),
-        ("windows", "x86_64") => Some("uprising-recompiled-windows-x64.exe"),
+        ("windows", "x86_64") => Some("uprising-recompiled-windows-x64.zip"),
         ("macos", "aarch64") => Some("uprising-recompiled-macos-arm64.dmg"),
         ("android", "aarch64") => Some("uprising-recompiled-android-arm64-v8a.apk"),
         ("android", "x86_64") => Some("uprising-recompiled-android-x86_64.apk"),
@@ -585,13 +585,17 @@ fn select_update_from_releases(
             continue;
         }
         let Some(asset) = rel.assets.iter().find(|a| a.name == asset_name).or_else(|| {
-            (asset_name == "uprising-recompiled-windows-x64.exe")
-                .then(|| {
-                    rel.assets
-                        .iter()
-                        .find(|a| a.name == "uprising-recompiled-windows-x64.zip")
-                })
-                .flatten()
+            match asset_name {
+                "uprising-recompiled-windows-x64.exe" => rel
+                    .assets
+                    .iter()
+                    .find(|a| a.name == "uprising-recompiled-windows-x64.zip"),
+                "uprising-recompiled-windows-x64.zip" => rel
+                    .assets
+                    .iter()
+                    .find(|a| a.name == "uprising-recompiled-windows-x64.exe"),
+                _ => None,
+            }
         }) else {
             continue;
         };

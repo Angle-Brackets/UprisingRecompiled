@@ -151,19 +151,29 @@ pub fn active_mod_dirs(data_dir: &Path, program_id: u64) -> Vec<PathBuf> {
 }
 
 /// Active texture pack directories in priority order (index 0 = highest
-/// priority), followed by legacy loose `mods/<id>/textures` if present.
+/// priority), followed by legacy loose `mods/<id>/textures` (and any sibling
+/// Dolphin-style `dynamic_input_textures/` folders) if present.
 pub fn active_texture_dirs(data_dir: &Path, program_id: u64) -> Vec<PathBuf> {
     let manifest = load_manifest(data_dir, program_id);
-    let mut dirs: Vec<PathBuf> = manifest
-        .mods
-        .into_iter()
-        .filter(|entry| entry.enabled)
-        .map(|entry| entry_dir(data_dir, program_id, &entry.id).join("textures"))
-        .filter(|path| path.is_dir())
-        .collect();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for entry in manifest.mods.into_iter().filter(|entry| entry.enabled) {
+        let base = entry_dir(data_dir, program_id, &entry.id);
+        let tex = base.join("textures");
+        if tex.is_dir() {
+            dirs.push(tex);
+        }
+        let dyn_in = base.join("dynamic_input_textures");
+        if dyn_in.is_dir() {
+            dirs.push(dyn_in);
+        }
+    }
     let loose = textures(data_dir, program_id);
     if loose.is_dir() {
         dirs.push(loose);
+    }
+    let loose_dyn = dir(data_dir, program_id).join("dynamic_input_textures");
+    if loose_dyn.is_dir() {
+        dirs.push(loose_dyn);
     }
     dirs
 }

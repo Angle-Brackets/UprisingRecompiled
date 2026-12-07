@@ -7,11 +7,11 @@
     {
       "id": "game",
       "role": "game",
-      "label": "Your decrypted USA 1.0 Kid Icarus: Uprising ROM (.3ds, .cci, or .cia — Title ID 0004000000030100).",
+      "label": "Your decrypted USA (0004000000030100) or European (0004000000030200) Kid Icarus: Uprising ROM (.3ds, .cci, .zcci, .cia, or .cxi).",
       "formats": [
         {
           "type": "file",
-          "extensions": ["3ds", "cci", "cia", "cxi"]
+          "extensions": ["3ds", "cci", "zcci", "cia", "cxi"]
         }
       ]
     }
@@ -19,9 +19,10 @@
   "start": {
     "program": [
       "uprising-recompiled.exe",
-      "uprising-recompiled-windows-x64.exe",
       "uprising-recompiled",
-      "Kid Icarus Uprising Recompiled.app/Contents/MacOS/uprising-recompiled"
+      "Kid Icarus Uprising Recompiled.app",
+      "Kid Icarus Uprising Recompiled.app/Contents/MacOS/uprising-recompiled",
+      "uprising-recompiled-windows-x64.exe"
     ],
     "args": ["{input:game}"]
   },
@@ -29,10 +30,13 @@
     {
       "id": "main",
       "format": "toml",
-      "file": [{ "path": "{data}/settings.toml" }]
+      "file": [{ "path": "{data}/settings.toml" }],
+      "ensure": {
+        "widescreen_default_migrated": "true"
+      }
     }
   ],
-  "saves": ["{data}/user", "{data}/states"],
+  "saves": ["{data}/user", "{data}/states", "{data}/achievements.json"],
   "folders": {
     "saves": [{ "path": "{data}/user" }],
     "mods": [{ "path": "{data}/mods" }],
@@ -52,7 +56,9 @@
         { "label": "16:9 Widescreen", "set": { "top_shape": "\"wide16x9\"" } },
         { "label": "16:10 (Steam Deck / Widescreen)", "set": { "top_shape": "\"wide16x10\"" } },
         { "label": "21:9 Ultrawide", "set": { "top_shape": "\"wide21x9\"" } },
-        { "label": "5:3 (Original 3DS)", "set": { "top_shape": "\"console\"" } }
+        { "label": "Match Display (Fill Screen)", "set": { "top_shape": "\"match_display\"" } },
+        { "label": "5:3 (Original 3DS)", "set": { "top_shape": "\"console\"" } },
+        { "label": "4:3 (CRT / Classic)", "set": { "top_shape": "\"classic4x3\"" } }
       ],
       "defaults": { "top_shape": "\"wide16x9\"" }
     },
@@ -62,13 +68,13 @@
       "group": "Graphics",
       "help": "Scales battle HUD elements cleanly in widescreen (16:9 / 16:10 / 21:9).",
       "choices": [
-        { "label": "75%", "set": { "hud_scale": "0.75" } },
-        { "label": "85%", "set": { "hud_scale": "0.85" } },
-        { "label": "100% (Default)", "set": { "hud_scale": "1.0" } },
-        { "label": "115%", "set": { "hud_scale": "1.15" } },
-        { "label": "125%", "set": { "hud_scale": "1.25" } }
+        { "label": "75%", "set": { "hud/hud_scale": "0.75", "hud_scale": "0.75" } },
+        { "label": "85%", "set": { "hud/hud_scale": "0.85", "hud_scale": "0.85" } },
+        { "label": "100% (Default)", "set": { "hud/hud_scale": "1.0", "hud_scale": "1.0" } },
+        { "label": "115%", "set": { "hud/hud_scale": "1.15", "hud_scale": "1.15" } },
+        { "label": "125%", "set": { "hud/hud_scale": "1.25", "hud_scale": "1.25" } }
       ],
-      "defaults": { "hud_scale": "1.0" }
+      "defaults": { "hud/hud_scale": "1.0", "hud_scale": "1.0" }
     },
     {
       "id": "reticle_scale",
@@ -170,8 +176,8 @@
       "help": "On-foot dash trigger for Keyboard & Mouse: double-tap WASD, hold Shift, or toggle Shift.",
       "choices": [
         { "label": "Classic (Double-Tap)", "set": { "sprint_mode": "\"classic\"" } },
-        { "label": "Hold Button", "set": { "sprint_mode": "\"hold\"" } },
-        { "label": "Toggle Button", "set": { "sprint_mode": "\"toggle\"" } }
+        { "label": "Hold Button", "set": { "sprint_mode": "\"hold_button\"" } },
+        { "label": "Toggle Button", "set": { "sprint_mode": "\"toggle_button\"" } }
       ],
       "defaults": { "sprint_mode": "\"classic\"" }
     },
@@ -182,8 +188,8 @@
       "help": "On-foot dash trigger for controllers: stick flick, hold button, or toggle button.",
       "choices": [
         { "label": "Classic (Stick Flick)", "set": { "pad_sprint_mode": "\"classic\"" } },
-        { "label": "Hold Button", "set": { "pad_sprint_mode": "\"hold\"" } },
-        { "label": "Toggle Button", "set": { "pad_sprint_mode": "\"toggle\"" } }
+        { "label": "Hold Button", "set": { "pad_sprint_mode": "\"hold_button\"" } },
+        { "label": "Toggle Button", "set": { "pad_sprint_mode": "\"toggle_button\"" } }
       ],
       "defaults": { "pad_sprint_mode": "\"classic\"" }
     },
@@ -199,6 +205,32 @@
       "defaults": { "pad_gyro": "true" }
     },
     {
+      "id": "button_prompts",
+      "label": "In-Game Button Prompts",
+      "group": "Controls",
+      "help": "Automatically replaces 3DS button glyphs in dialogue, tutorials, and menus to match your active device.",
+      "choices": [
+        { "label": "Auto (Active Device)", "set": { "button_prompts": "\"auto\"" } },
+        { "label": "Keyboard & Mouse", "set": { "button_prompts": "\"keyboard_mouse\"" } },
+        { "label": "Xbox / Steam Deck", "set": { "button_prompts": "\"xbox\"" } },
+        { "label": "PlayStation", "set": { "button_prompts": "\"play_station\"" } },
+        { "label": "Nintendo", "set": { "button_prompts": "\"nintendo\"" } },
+        { "label": "Original 3DS", "set": { "button_prompts": "\"original3ds\"" } }
+      ],
+      "defaults": { "button_prompts": "\"auto\"" }
+    },
+    {
+      "id": "menu_mouse_hover",
+      "label": "Menu Mouse Hover",
+      "group": "Controls",
+      "help": "Move the native menu highlight cursor under the mouse pointer in Pause, Chapter Select, Solo Hub, and dialogs.",
+      "choices": [
+        { "label": "Off (Default)", "set": { "menu_mouse_hover": "false" } },
+        { "label": "On", "set": { "menu_mouse_hover": "true" } }
+      ],
+      "defaults": { "menu_mouse_hover": "false" }
+    },
+    {
       "id": "mute",
       "label": "Sound",
       "group": "Audio & Misc",
@@ -208,6 +240,33 @@
         { "label": "Off", "set": { "mute": "true" } }
       ],
       "defaults": { "mute": "false" }
+    },
+    {
+      "id": "voice_volume",
+      "label": "Voice Lines Volume",
+      "group": "Audio & Misc",
+      "help": "Independent volume multiplier for spoken character voice lines.",
+      "choices": [
+        { "label": "Muted (0%)", "set": { "voice_volume": "0.0" } },
+        { "label": "50%", "set": { "voice_volume": "0.5" } },
+        { "label": "75%", "set": { "voice_volume": "0.75" } },
+        { "label": "100% (Default)", "set": { "voice_volume": "1.0" } },
+        { "label": "150%", "set": { "voice_volume": "1.5" } },
+        { "label": "200%", "set": { "voice_volume": "2.0" } }
+      ],
+      "defaults": { "voice_volume": "1.0" }
+    },
+    {
+      "id": "achievement_popups",
+      "label": "Achievement Popups",
+      "group": "Audio & Misc",
+      "help": "Auto shows built-in parchment popups standalone and defers to RecompLauncher when launched from it.",
+      "choices": [
+        { "label": "Auto (Default)", "set": { "achievement_popups": "\"auto\"" } },
+        { "label": "Always Show In-App", "set": { "achievement_popups": "\"always\"" } },
+        { "label": "Off", "set": { "achievement_popups": "\"off\"" } }
+      ],
+      "defaults": { "achievement_popups": "\"auto\"" }
     },
     {
       "id": "show_fps",
@@ -267,6 +326,10 @@
     { "id": "mods", "label": "Mods & Texture Packs", "help": "Your installed RomFS mods and HD texture packs.", "open": "mods" },
     { "id": "logs", "label": "Logs", "help": "Log files (zakuro.log) for troubleshooting.", "open": "logs" }
   ],
+  "exit_codes": {
+    "1": "Could not load the ROM or initialize graphics. Open the Logs folder and check zakuro.log.",
+    "2": "Invalid launch arguments were passed to uprising-recompiled."
+  },
   "system": {
     "windows": {
       "version": "10",

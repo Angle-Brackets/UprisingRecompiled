@@ -10,6 +10,24 @@ use std::sync::{Mutex, OnceLock};
 pub const PORTRAIT_SCALE_MIN: f32 = 0.50;
 pub const PORTRAIT_SCALE_MAX: f32 = 1.40;
 
+/// Clamp bounds for [`HudConfig::subtitle_scale`].
+pub const SUBTITLE_SCALE_MIN: f32 = 0.50;
+pub const SUBTITLE_SCALE_MAX: f32 = 1.75;
+
+/// Clamp bounds for [`HudConfig::subtitle_offset`] in `400x240` top-screen coordinates
+/// (`[dx, dy]`, where `+dx` shifts right and `+dy` shifts down from bottom-center).
+pub const SUBTITLE_OFFSET_X_MIN: f32 = -150.0;
+pub const SUBTITLE_OFFSET_X_MAX: f32 = 150.0;
+pub const SUBTITLE_OFFSET_Y_MIN: f32 = -195.0;
+pub const SUBTITLE_OFFSET_Y_MAX: f32 = 20.0;
+pub const DEFAULT_SUBTITLE_OFFSET: [f32; 2] = [0.0, 0.0];
+
+/// Canonical `5:3` width/height and bottom-edge baseline for KIU's 2-line bottom-center
+/// battle dialogue subtitle strip in `400x240` top-screen coordinates.
+pub const SUBTITLE_PREVIEW_BASE_W: f32 = 196.0;
+pub const SUBTITLE_PREVIEW_BASE_H: f32 = 36.0;
+pub const SUBTITLE_PREVIEW_BASE_BOTTOM: f32 = 226.0;
+
 /// Clamp bounds for per-element battle HUD scales (`health_scale`, `score_scale`,
 /// `counters_scale`, `powers_scale`, `buffs_scale`, `item_card_scale`).
 pub const ELEMENT_SCALE_MIN: f32 = 0.50;
@@ -291,6 +309,45 @@ pub fn screen_x_to_custom_x(screen_x: f32, w_5x3: f32, scale_x: f32) -> f32 {
     }
 }
 
+/// Shared widescreen-aware 2-line battle dialogue subtitle strip placement solver for
+/// `400x240` top-screen coordinates, preserving 1:1 glyph aspect ratio and clamping
+/// cleanly inside `[8..392] x [4..236]`.
+///
+/// Returns `(effective_scale, [x, y, w, h])` in `400x240` top-screen space.
+pub fn resolve_subtitle_rect(
+    subtitle_scale: f32,
+    subtitle_offset: [f32; 2],
+    scale_x: f32,
+) -> (f32, [f32; 4]) {
+    let scale = clamp_finite(subtitle_scale, SUBTITLE_SCALE_MIN, SUBTITLE_SCALE_MAX, 1.0);
+    let scale_x = clamp_finite(scale_x, 0.4, 1.30, 1.0);
+    let offset = clamp_subtitle_offset(subtitle_offset);
+
+    let desired_w = SUBTITLE_PREVIEW_BASE_W * scale * scale_x;
+    const MAX_W: f32 = 384.0;
+    let fit = if desired_w > MAX_W { MAX_W / desired_w } else { 1.0 };
+    let eff_scale = scale * fit;
+    let w = SUBTITLE_PREVIEW_BASE_W * eff_scale * scale_x;
+    let h = SUBTITLE_PREVIEW_BASE_H * eff_scale;
+
+    let min_cx = (8.0 + w * 0.5).min(200.0);
+    let max_cx = (392.0 - w * 0.5).max(200.0);
+    let cx = (200.0 + offset[0]).clamp(min_cx, max_cx);
+
+    let min_bottom = (4.0 + h).min(236.0);
+    let bottom = (SUBTITLE_PREVIEW_BASE_BOTTOM + offset[1]).clamp(min_bottom, 236.0);
+
+    (eff_scale, [cx - w * 0.5, bottom - h, w, h])
+}
+
+/// Converts a dragged top-left subtitle box position `[x, y]` and size `[w, h]`
+/// (in `400x240` top-screen coordinates) into a clamped `[dx, dy]` [`HudConfig::subtitle_offset`].
+pub fn screen_pos_to_subtitle_offset(screen_pos: [f32; 2], size: [f32; 2]) -> [f32; 2] {
+    let dx = (screen_pos[0] + size[0] * 0.5) - 200.0;
+    let dy = (screen_pos[1] + size[1]) - SUBTITLE_PREVIEW_BASE_BOTTOM;
+    clamp_subtitle_offset([dx, dy])
+}
+
 /// Where the selected land-battle power's name is displayed on the top screen.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -335,6 +392,7 @@ impl HudAnchor {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HudConfig {
     pub show_portraits: bool,
+    pub show_subtitles: bool,
     pub show_counters: bool,
     pub show_powers: bool,
     pub show_buffs: bool,
@@ -344,15 +402,17 @@ pub struct HudConfig {
     pub show_score: bool,
     pub air_mode: bool,
     pub power_label: PowerLabelMode,
-    pub portrait_scale: f32, // clamped 0.50..=1.40, default 1.0
-    pub hud_scale: f32,      // clamped 0.60..=1.40, default 1.0
-    pub hud_opacity: f32,    // clamped 0.30..=1.00, default 1.0
-    pub health_scale: f32,    // clamped 0.50..=1.60, default 1.0
-    pub score_scale: f32,     // clamped 0.50..=1.60, default 1.0
-    pub counters_scale: f32,  // clamped 0.50..=1.60, default 1.0
-    pub powers_scale: f32,    // clamped 0.50..=1.60, default 1.0
-    pub buffs_scale: f32,     // clamped 0.50..=1.60, default 1.0
-    pub item_card_scale: f32, // clamped 0.50..=1.60, default 1.0
+    pub portrait_scale: f32,       // clamped 0.50..=1.40, default 1.0
+    pub subtitle_scale: f32,       // clamped 0.50..=1.75, default 1.0
+    pub subtitle_offset: [f32; 2], // clamped [-150..150, -195..20], default [0.0, 0.0]
+    pub hud_scale: f32,            // clamped 0.60..=1.40, default 1.0
+    pub hud_opacity: f32,          // clamped 0.30..=1.00, default 1.0
+    pub health_scale: f32,         // clamped 0.50..=1.60, default 1.0
+    pub score_scale: f32,          // clamped 0.50..=1.60, default 1.0
+    pub counters_scale: f32,       // clamped 0.50..=1.60, default 1.0
+    pub powers_scale: f32,         // clamped 0.50..=1.60, default 1.0
+    pub buffs_scale: f32,          // clamped 0.50..=1.60, default 1.0
+    pub item_card_scale: f32,      // clamped 0.50..=1.60, default 1.0
     pub counters_anchor: HudAnchor,
     pub powers_anchor: HudAnchor,
     pub buffs_anchor: HudAnchor,
@@ -367,6 +427,7 @@ impl Default for HudConfig {
     fn default() -> Self {
         Self {
             show_portraits: true,
+            show_subtitles: true,
             show_counters: true,
             show_powers: true,
             show_buffs: true,
@@ -377,6 +438,8 @@ impl Default for HudConfig {
             air_mode: false,
             power_label: PowerLabelMode::Bottom,
             portrait_scale: 1.0,
+            subtitle_scale: 1.0,
+            subtitle_offset: DEFAULT_SUBTITLE_OFFSET,
             hud_scale: 1.0,
             hud_opacity: 1.0,
             health_scale: 1.0,
@@ -406,10 +469,16 @@ impl Default for HudConfig {
 //   bits 16..19: buffs_anchor     (3 bits)
 //   bits 20..23: item_card_anchor (3 bits)
 //   bit  24:     air_mode         (1 = Air Battle Special Orbs, 0 = Ground Battle Powers)
-const DEFAULT_HUD_FLAGS: u32 = 0b0111_1111;
+//   bit  25:     show_subtitles   (1 = show battle/dialogue subtitles, 0 = hide)
+const DEFAULT_HUD_FLAGS: u32 = 0b0111_1111 | (1 << 25);
 
 static HUD_FLAGS: AtomicU32 = AtomicU32::new(DEFAULT_HUD_FLAGS);
 static HUD_PORTRAIT_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static HUD_SUBTITLE_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static HUD_SUBTITLE_OFFSET: [AtomicU32; 2] = [
+    AtomicU32::new(DEFAULT_SUBTITLE_OFFSET[0].to_bits()),
+    AtomicU32::new(DEFAULT_SUBTITLE_OFFSET[1].to_bits()),
+];
 static HUD_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static HUD_OPACITY: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static HUD_HEALTH_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
@@ -460,6 +529,29 @@ fn clamp_pos(pos: [f32; 2], fallback: [f32; 2]) -> [f32; 2] {
         clamp_finite(pos[0], HUD_POS_X_MIN, HUD_POS_X_MAX, fallback[0]),
         clamp_finite(pos[1], HUD_POS_Y_MIN, HUD_POS_Y_MAX, fallback[1]),
     ]
+}
+
+#[inline]
+pub fn clamp_subtitle_offset(offset: [f32; 2]) -> [f32; 2] {
+    [
+        clamp_finite(offset[0], SUBTITLE_OFFSET_X_MIN, SUBTITLE_OFFSET_X_MAX, DEFAULT_SUBTITLE_OFFSET[0]),
+        clamp_finite(offset[1], SUBTITLE_OFFSET_Y_MIN, SUBTITLE_OFFSET_Y_MAX, DEFAULT_SUBTITLE_OFFSET[1]),
+    ]
+}
+
+#[inline]
+fn store_subtitle_offset(dst: &[AtomicU32; 2], offset: [f32; 2]) {
+    let clamped = clamp_subtitle_offset(offset);
+    dst[0].store(clamped[0].to_bits(), Ordering::Relaxed);
+    dst[1].store(clamped[1].to_bits(), Ordering::Relaxed);
+}
+
+#[inline]
+fn load_subtitle_offset(src: &[AtomicU32; 2]) -> [f32; 2] {
+    clamp_subtitle_offset([
+        f32::from_bits(src[0].load(Ordering::Relaxed)),
+        f32::from_bits(src[1].load(Ordering::Relaxed)),
+    ])
 }
 
 #[inline]
@@ -521,8 +613,10 @@ pub fn set_hud_config(cfg: HudConfig) {
         | (((cfg.powers_anchor as u32) & 0x7) << 12)
         | (((cfg.buffs_anchor as u32) & 0x7) << 16)
         | (((cfg.item_card_anchor as u32) & 0x7) << 20)
-        | ((cfg.air_mode as u32) << 24);
+        | ((cfg.air_mode as u32) << 24)
+        | ((cfg.show_subtitles as u32) << 25);
     let portrait_scale = clamp_finite(cfg.portrait_scale, PORTRAIT_SCALE_MIN, PORTRAIT_SCALE_MAX, 1.0);
+    let subtitle_scale = clamp_finite(cfg.subtitle_scale, SUBTITLE_SCALE_MIN, SUBTITLE_SCALE_MAX, 1.0);
     let hud_scale = clamp_finite(cfg.hud_scale, HUD_SCALE_MIN, HUD_SCALE_MAX, 1.0);
     let hud_opacity = clamp_finite(cfg.hud_opacity, HUD_OPACITY_MIN, HUD_OPACITY_MAX, 1.0);
     let health_scale = clamp_finite(cfg.health_scale, ELEMENT_SCALE_MIN, ELEMENT_SCALE_MAX, 1.0);
@@ -532,6 +626,8 @@ pub fn set_hud_config(cfg: HudConfig) {
     let buffs_scale = clamp_finite(cfg.buffs_scale, ELEMENT_SCALE_MIN, ELEMENT_SCALE_MAX, 1.0);
     let item_card_scale = clamp_finite(cfg.item_card_scale, ELEMENT_SCALE_MIN, ELEMENT_SCALE_MAX, 1.0);
     HUD_PORTRAIT_SCALE.store(portrait_scale.to_bits(), Ordering::Relaxed);
+    HUD_SUBTITLE_SCALE.store(subtitle_scale.to_bits(), Ordering::Relaxed);
+    store_subtitle_offset(&HUD_SUBTITLE_OFFSET, cfg.subtitle_offset);
     HUD_SCALE.store(hud_scale.to_bits(), Ordering::Relaxed);
     HUD_OPACITY.store(hud_opacity.to_bits(), Ordering::Relaxed);
     HUD_HEALTH_SCALE.store(health_scale.to_bits(), Ordering::Relaxed);
@@ -557,6 +653,12 @@ pub fn hud_config() -> HudConfig {
         PORTRAIT_SCALE_MAX,
         1.0,
     );
+    let subtitle_scale = clamp_finite(
+        f32::from_bits(HUD_SUBTITLE_SCALE.load(Ordering::Relaxed)),
+        SUBTITLE_SCALE_MIN,
+        SUBTITLE_SCALE_MAX,
+        1.0,
+    );
     let hud_scale = clamp_finite(
         f32::from_bits(HUD_SCALE.load(Ordering::Relaxed)),
         HUD_SCALE_MIN,
@@ -579,6 +681,7 @@ pub fn hud_config() -> HudConfig {
     };
     HudConfig {
         show_portraits: (flags & (1 << 0)) != 0,
+        show_subtitles: (flags & (1 << 25)) != 0,
         show_counters: (flags & (1 << 1)) != 0,
         show_powers: (flags & (1 << 2)) != 0,
         show_buffs: (flags & (1 << 3)) != 0,
@@ -589,6 +692,8 @@ pub fn hud_config() -> HudConfig {
         air_mode: (flags & (1 << 24)) != 0,
         power_label: power_label_mode(),
         portrait_scale,
+        subtitle_scale,
+        subtitle_offset: load_subtitle_offset(&HUD_SUBTITLE_OFFSET),
         hud_scale,
         hud_opacity,
         health_scale: load_elem_scale(&HUD_HEALTH_SCALE),
@@ -829,9 +934,10 @@ mod tests {
         assert_eq!(HudAnchor::from_u8(5), HudAnchor::Custom);
         assert_eq!(HudAnchor::Custom as u8, 5);
 
-        // Full custom config roundtrip (including HudAnchor::Custom, custom coordinates, and per-element scales)
+        // Full custom config roundtrip (including HudAnchor::Custom, custom coordinates, subtitles, and per-element scales)
         let custom = HudConfig {
             show_portraits: false,
+            show_subtitles: false,
             show_counters: false,
             show_powers: true,
             show_buffs: false,
@@ -842,6 +948,8 @@ mod tests {
             air_mode: true,
             power_label: PowerLabelMode::AboveBar,
             portrait_scale: 1.25,
+            subtitle_scale: 1.45,
+            subtitle_offset: [-24.5, -36.0],
             hud_scale: 0.85,
             hud_opacity: 0.65,
             health_scale: 1.35,
@@ -866,6 +974,8 @@ mod tests {
         // Out-of-bounds low clamping
         set_hud_config(HudConfig {
             portrait_scale: 0.05,
+            subtitle_scale: 0.05,
+            subtitle_offset: [-999.0, -999.0],
             hud_scale: -2.0,
             hud_opacity: 0.0,
             health_scale: 0.01,
@@ -880,6 +990,8 @@ mod tests {
         });
         let clamped_low = hud_config();
         assert_eq!(clamped_low.portrait_scale, PORTRAIT_SCALE_MIN);
+        assert_eq!(clamped_low.subtitle_scale, SUBTITLE_SCALE_MIN);
+        assert_eq!(clamped_low.subtitle_offset, [SUBTITLE_OFFSET_X_MIN, SUBTITLE_OFFSET_Y_MIN]);
         assert_eq!(clamped_low.hud_scale, HUD_SCALE_MIN);
         assert_eq!(clamped_low.hud_opacity, HUD_OPACITY_MIN);
         assert_eq!(clamped_low.health_scale, ELEMENT_SCALE_MIN);
@@ -894,6 +1006,8 @@ mod tests {
         // Out-of-bounds high clamping
         set_hud_config(HudConfig {
             portrait_scale: 5.0,
+            subtitle_scale: 9.0,
+            subtitle_offset: [999.0, 999.0],
             hud_scale: 99.0,
             hud_opacity: 2.5,
             health_scale: 3.0,
@@ -908,6 +1022,8 @@ mod tests {
         });
         let clamped_high = hud_config();
         assert_eq!(clamped_high.portrait_scale, PORTRAIT_SCALE_MAX);
+        assert_eq!(clamped_high.subtitle_scale, SUBTITLE_SCALE_MAX);
+        assert_eq!(clamped_high.subtitle_offset, [SUBTITLE_OFFSET_X_MAX, SUBTITLE_OFFSET_Y_MAX]);
         assert_eq!(clamped_high.hud_scale, HUD_SCALE_MAX);
         assert_eq!(clamped_high.hud_opacity, HUD_OPACITY_MAX);
         assert_eq!(clamped_high.health_scale, ELEMENT_SCALE_MAX);
@@ -922,6 +1038,8 @@ mod tests {
         // Non-finite values fall back to defaults
         set_hud_config(HudConfig {
             portrait_scale: f32::NAN,
+            subtitle_scale: f32::INFINITY,
+            subtitle_offset: [f32::NAN, f32::NEG_INFINITY],
             hud_scale: f32::INFINITY,
             hud_opacity: f32::NEG_INFINITY,
             health_scale: f32::NAN,
@@ -938,6 +1056,8 @@ mod tests {
         });
         let finite = hud_config();
         assert_eq!(finite.portrait_scale, 1.0);
+        assert_eq!(finite.subtitle_scale, 1.0);
+        assert_eq!(finite.subtitle_offset, DEFAULT_SUBTITLE_OFFSET);
         assert_eq!(finite.hud_scale, 1.0);
         assert_eq!(finite.hud_opacity, 1.0);
         assert_eq!(finite.health_scale, 1.0);
@@ -1069,5 +1189,26 @@ mod tests {
         assert_eq!((captures[0].width, captures[0].height), (400, 240));
         assert_eq!(captures[0].rgba.len(), 400 * 240 * 4);
         assert_eq!(&captures[0].rgba[0..4], &[64, 128, 220, 255]);
+    }
+
+    #[test]
+    fn resolve_subtitle_rect_scales_and_roundtrips_offset() {
+        let sx = 15.0 / 16.0;
+        let (eff1, r1) = resolve_subtitle_rect(1.0, [0.0, 0.0], sx);
+        assert!((eff1 - 1.0).abs() < 1e-6);
+        assert!((r1[0] + r1[2] * 0.5 - 200.0).abs() < 1e-4, "centered horizontally");
+        assert!((r1[1] + r1[3] - SUBTITLE_PREVIEW_BASE_BOTTOM).abs() < 1e-4, "bottom anchored");
+
+        let (eff15, r15) = resolve_subtitle_rect(1.5, [0.0, 0.0], sx);
+        assert!((eff15 - 1.5).abs() < 1e-6);
+        assert!((r15[2] / r1[2] - 1.5).abs() < 1e-4, "width scales by 1.5x");
+        assert!((r15[3] / r1[3] - 1.5).abs() < 1e-4, "height scales by 1.5x (1:1 aspect)");
+        assert!((r15[1] + r15[3] - SUBTITLE_PREVIEW_BASE_BOTTOM).abs() < 1e-4, "bottom stays anchored");
+
+        let offset = [28.0, -42.0];
+        let (_, r_off) = resolve_subtitle_rect(1.25, offset, sx);
+        let recovered = screen_pos_to_subtitle_offset([r_off[0], r_off[1]], [r_off[2], r_off[3]]);
+        assert!((recovered[0] - offset[0]).abs() < 1e-3);
+        assert!((recovered[1] - offset[1]).abs() < 1e-3);
     }
 }

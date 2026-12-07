@@ -10,9 +10,11 @@ use crate::menus::{
     CONTROLS_HINT_ENABLED, INK, ORANGE, PAPER, PAPER_LINE, PAPER_SHADOW, RED,
 };
 use crate::settings::{
-    AndroidOrientation, ButtonLabels, CameraPanMode, CameraSource, Filter, FpsLimit, HudCombatMode, HudCorner,
-    HudPowerLabel, HudPreset, HudSettings, InputAtom, KeyBind, Keys, Language, MouseBind, PadButtons, Renderer, Screens,
-    SecondaryDisplayMode, Settings, SprintMode, Stereo3d, TopShape, TouchOverlayMode, VoiceLanguage, WindowMode,
+    AchievementPopupMode, AndroidOrientation, ButtonLabels, ButtonPromptStyle, CameraPanMode,
+    CameraSource, Filter,
+    FpsLimit, HudCombatMode, HudCorner, HudPowerLabel, HudPreset, HudSettings, InputAtom, KeyBind,
+    Keys, Language, MouseBind, PadButtons, Renderer, Screens, SecondaryDisplayMode, Settings,
+    SprintMode, Stereo3d, TopShape, TouchOverlayMode, VoiceLanguage, WindowMode,
 };
 
 /// Embedded repository `CHANGELOG.md` rendered by the in-app parchment Changelog viewer.
@@ -704,6 +706,7 @@ impl ResolvedHudTextures {
 struct HudProfileView {
     preset: HudPreset,
     show_portraits: bool,
+    show_subtitles: bool,
     show_counters: bool,
     show_powers: bool,
     show_buffs: bool,
@@ -713,6 +716,8 @@ struct HudProfileView {
     show_score: bool,
     power_label: HudPowerLabel,
     portrait_scale: f32,
+    subtitle_scale: f32,
+    subtitle_offset: [f32; 2],
     hud_scale: f32,
     hud_opacity: f32,
     health_scale: f32,
@@ -726,6 +731,7 @@ impl HudProfileView {
             HudCombatMode::Ground => Self {
                 preset: hud.preset,
                 show_portraits: hud.show_portraits,
+                show_subtitles: hud.show_subtitles,
                 show_counters: hud.show_counters,
                 show_powers: hud.show_powers,
                 show_buffs: hud.show_buffs,
@@ -735,6 +741,8 @@ impl HudProfileView {
                 show_score: hud.show_score,
                 power_label: hud.power_label,
                 portrait_scale: hud.portrait_scale,
+                subtitle_scale: hud.subtitle_scale,
+                subtitle_offset: hud.subtitle_offset,
                 hud_scale: hud.hud_scale,
                 hud_opacity: hud.hud_opacity,
                 health_scale: hud.health_scale,
@@ -744,6 +752,7 @@ impl HudProfileView {
             HudCombatMode::Air => Self {
                 preset: hud.air.preset,
                 show_portraits: hud.air.show_portraits,
+                show_subtitles: hud.air.show_subtitles,
                 show_counters: hud.air.show_counters,
                 show_powers: hud.air.show_powers,
                 show_buffs: false,
@@ -753,6 +762,8 @@ impl HudProfileView {
                 show_score: hud.air.show_score,
                 power_label: HudPowerLabel::Off,
                 portrait_scale: hud.air.portrait_scale,
+                subtitle_scale: hud.air.subtitle_scale,
+                subtitle_offset: hud.air.subtitle_offset,
                 hud_scale: hud.air.hud_scale,
                 hud_opacity: hud.air.hud_opacity,
                 health_scale: hud.air.health_scale,
@@ -782,6 +793,8 @@ fn clamp_island_pos(pos: [f32; 2], size: [f32; 2], min_y: f32) -> [f32; 2] {
 struct HudPreviewLayout {
     portrait_left: [f32; 4],
     portrait_right: [f32; 4],
+    subtitles: [f32; 4],
+    subtitles_eff_scale: f32,
     health: [f32; 4],
     score: [f32; 4],
     counters: [f32; 4],
@@ -839,6 +852,8 @@ impl HudPreviewLayout {
             zakuro_gpu::hud::resolve_island_for_config(zakuro_gpu::hud::HudIslandKind::ItemCard, &gpu_cfg, sx);
         let (_, powers) =
             zakuro_gpu::hud::resolve_island_for_config(zakuro_gpu::hud::HudIslandKind::Powers, &gpu_cfg, sx);
+        let (subtitles_eff_scale, subtitles) =
+            zakuro_gpu::hud::resolve_subtitle_rect(p.subtitle_scale, p.subtitle_offset, sx);
 
         let powers_above_bar = mode == HudCombatMode::Ground && p.power_label == HudPowerLabel::AboveBar;
         let (powers_tray_y, powers_tray_w, powers_tray_h, powers_bubble_h) = if powers_above_bar {
@@ -855,6 +870,8 @@ impl HudPreviewLayout {
         Self {
             portrait_left,
             portrait_right,
+            subtitles,
+            subtitles_eff_scale,
             health,
             score,
             counters,
@@ -1181,9 +1198,19 @@ fn paint_hud_scene(
             if layout.powers_above_bar {
                 draw_preview_power_bubble(painter, c, x, y, w, layout.powers_bubble_h, op);
             } else if p.power_label == HudPowerLabel::Bottom {
-                draw_preview_power_bottom_label(painter, c, op, powers_eff_scale);
+                let lift_y = if p.show_subtitles && layout.subtitles[1] > 140.0 {
+                    (layout.subtitles[1] - 11.0).clamp(40.0, 214.0)
+                } else {
+                    222.0
+                };
+                draw_preview_power_bottom_label(painter, c, op, powers_eff_scale, lift_y);
             }
         }
+    }
+
+    // 9. Dialogue Subtitles (centered between portraits, drawn over portraits with dark drop shadow).
+    if p.show_subtitles {
+        draw_preview_subtitles(painter, c, layout.subtitles, layout.subtitles_eff_scale);
     }
 }
 
@@ -1337,9 +1364,10 @@ fn draw_hud_preview(
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let summary = format!(
-                        "{}  ·  Master {:.0}%  ·  Opacity {:.0}%",
+                        "{}  ·  Master {:.0}%  ·  Text {:.0}%  ·  Opacity {:.0}%",
                         p.preset.name(),
                         p.hud_scale * 100.0,
+                        p.subtitle_scale * 100.0,
                         p.hud_opacity * 100.0,
                     );
                     ui.label(RichText::new(summary).small().color(MUTED_INK));
@@ -1462,10 +1490,11 @@ enum EditorWidget {
     Health,
     Score,
     Portraits,
+    Subtitles,
 }
 
 impl EditorWidget {
-    const ALL: [EditorWidget; 7] = [
+    const ALL: [EditorWidget; 8] = [
         EditorWidget::Counters,
         EditorWidget::Powers,
         EditorWidget::Buffs,
@@ -1473,19 +1502,21 @@ impl EditorWidget {
         EditorWidget::Health,
         EditorWidget::Score,
         EditorWidget::Portraits,
+        EditorWidget::Subtitles,
     ];
 
-    const AIR_ALL: [EditorWidget; 6] = [
+    const AIR_ALL: [EditorWidget; 7] = [
         EditorWidget::Counters,
         EditorWidget::Powers,
         EditorWidget::ItemCard,
         EditorWidget::Health,
         EditorWidget::Score,
         EditorWidget::Portraits,
+        EditorWidget::Subtitles,
     ];
 
     /// Display order for the visibility toggle pills strip beneath the preview canvas.
-    const TOGGLE_ORDER: [EditorWidget; 7] = [
+    const TOGGLE_ORDER: [EditorWidget; 8] = [
         EditorWidget::Health,
         EditorWidget::Score,
         EditorWidget::Counters,
@@ -1493,15 +1524,17 @@ impl EditorWidget {
         EditorWidget::Buffs,
         EditorWidget::ItemCard,
         EditorWidget::Portraits,
+        EditorWidget::Subtitles,
     ];
 
-    const AIR_TOGGLE_ORDER: [EditorWidget; 6] = [
+    const AIR_TOGGLE_ORDER: [EditorWidget; 7] = [
         EditorWidget::Health,
         EditorWidget::Score,
         EditorWidget::Counters,
         EditorWidget::Powers,
         EditorWidget::ItemCard,
         EditorWidget::Portraits,
+        EditorWidget::Subtitles,
     ];
 
     fn for_mode(mode: HudCombatMode) -> &'static [EditorWidget] {
@@ -1527,6 +1560,7 @@ impl EditorWidget {
             EditorWidget::Health => "hud_ed_health",
             EditorWidget::Score => "hud_ed_score",
             EditorWidget::Portraits => "hud_ed_portraits",
+            EditorWidget::Subtitles => "hud_ed_subtitles",
         }
     }
 
@@ -1540,19 +1574,25 @@ impl EditorWidget {
             (EditorWidget::Health, _) => "Health",
             (EditorWidget::Score, _) => "Score",
             (EditorWidget::Portraits, _) => "Portraits",
+            (EditorWidget::Subtitles, _) => "Subtitles",
         }
     }
 
     fn is_movable(self) -> bool {
         matches!(
             self,
-            EditorWidget::Counters | EditorWidget::Powers | EditorWidget::Buffs | EditorWidget::ItemCard
+            EditorWidget::Counters
+                | EditorWidget::Powers
+                | EditorWidget::Buffs
+                | EditorWidget::ItemCard
+                | EditorWidget::Subtitles
         )
     }
 
     fn scale_range(self) -> std::ops::RangeInclusive<f32> {
         match self {
             EditorWidget::Portraits => HudSettings::PORTRAIT_SCALE_MIN..=HudSettings::PORTRAIT_SCALE_MAX,
+            EditorWidget::Subtitles => HudSettings::SUBTITLE_SCALE_MIN..=HudSettings::SUBTITLE_SCALE_MAX,
             _ => HudSettings::ELEMENT_SCALE_MIN..=HudSettings::ELEMENT_SCALE_MAX,
         }
     }
@@ -1567,6 +1607,7 @@ impl EditorWidget {
                 EditorWidget::Buffs => hud.buffs_scale,
                 EditorWidget::ItemCard => hud.item_card_scale,
                 EditorWidget::Portraits => hud.portrait_scale,
+                EditorWidget::Subtitles => hud.subtitle_scale,
             },
             HudCombatMode::Air => match self {
                 EditorWidget::Health => hud.air.health_scale,
@@ -1575,6 +1616,7 @@ impl EditorWidget {
                 EditorWidget::Powers => hud.air.powers_scale,
                 EditorWidget::ItemCard => hud.air.item_card_scale,
                 EditorWidget::Portraits => hud.air.portrait_scale,
+                EditorWidget::Subtitles => hud.air.subtitle_scale,
                 EditorWidget::Buffs => 1.0,
             },
         }
@@ -1590,6 +1632,7 @@ impl EditorWidget {
                 EditorWidget::Buffs => &mut hud.buffs_scale,
                 EditorWidget::ItemCard => &mut hud.item_card_scale,
                 EditorWidget::Portraits => &mut hud.portrait_scale,
+                EditorWidget::Subtitles => &mut hud.subtitle_scale,
             },
             HudCombatMode::Air => match self {
                 EditorWidget::Health => &mut hud.air.health_scale,
@@ -1598,6 +1641,7 @@ impl EditorWidget {
                 EditorWidget::Powers => &mut hud.air.powers_scale,
                 EditorWidget::ItemCard => &mut hud.air.item_card_scale,
                 EditorWidget::Portraits => &mut hud.air.portrait_scale,
+                EditorWidget::Subtitles => &mut hud.air.subtitle_scale,
                 EditorWidget::Buffs => &mut hud.buffs_scale,
             },
         }
@@ -1623,6 +1667,7 @@ impl EditorWidget {
                 EditorWidget::Health => hud.show_health,
                 EditorWidget::Score => hud.show_score,
                 EditorWidget::Portraits => hud.show_portraits,
+                EditorWidget::Subtitles => hud.show_subtitles,
             },
             HudCombatMode::Air => match self {
                 EditorWidget::Counters => hud.air.show_counters,
@@ -1631,6 +1676,7 @@ impl EditorWidget {
                 EditorWidget::Health => hud.air.show_health,
                 EditorWidget::Score => hud.air.show_score,
                 EditorWidget::Portraits => hud.air.show_portraits,
+                EditorWidget::Subtitles => hud.air.show_subtitles,
                 EditorWidget::Buffs => false,
             },
         }
@@ -1646,6 +1692,7 @@ impl EditorWidget {
                 EditorWidget::Health => &mut hud.show_health,
                 EditorWidget::Score => &mut hud.show_score,
                 EditorWidget::Portraits => &mut hud.show_portraits,
+                EditorWidget::Subtitles => &mut hud.show_subtitles,
             },
             HudCombatMode::Air => match self {
                 EditorWidget::Counters => &mut hud.air.show_counters,
@@ -1654,6 +1701,7 @@ impl EditorWidget {
                 EditorWidget::Health => &mut hud.air.show_health,
                 EditorWidget::Score => &mut hud.air.show_score,
                 EditorWidget::Portraits => &mut hud.air.show_portraits,
+                EditorWidget::Subtitles => &mut hud.air.show_subtitles,
                 EditorWidget::Buffs => &mut hud.show_buffs,
             },
         }
@@ -1673,6 +1721,7 @@ impl EditorWidget {
             EditorWidget::Health => layout.health,
             EditorWidget::Score => layout.score,
             EditorWidget::Portraits => layout.portrait_left,
+            EditorWidget::Subtitles => layout.subtitles,
         }
     }
 
@@ -1713,9 +1762,17 @@ impl EditorWidget {
         hud: &mut HudSettings,
         mode: HudCombatMode,
         screen_pos: [f32; 2],
-        screen_w: f32,
+        screen_size: [f32; 2],
     ) {
-        let w_5x3 = (screen_w / PREVIEW_SCALE_X).max(0.0);
+        if self == EditorWidget::Subtitles {
+            let offset = zakuro_gpu::hud::screen_pos_to_subtitle_offset(screen_pos, screen_size);
+            match mode {
+                HudCombatMode::Ground => hud.subtitle_offset = offset,
+                HudCombatMode::Air => hud.air.subtitle_offset = offset,
+            }
+            return;
+        }
+        let w_5x3 = (screen_size[0] / PREVIEW_SCALE_X).max(0.0);
         let canon_x = zakuro_gpu::hud::screen_x_to_custom_x(screen_pos[0], w_5x3, PREVIEW_SCALE_X);
         self.set_custom_pos_in(hud, mode, [canon_x, screen_pos[1]]);
     }
@@ -1739,7 +1796,10 @@ impl EditorWidget {
                     hud.item_card_anchor = HudCorner::Custom;
                     hud.item_card_pos = pos;
                 }
-                EditorWidget::Health | EditorWidget::Score | EditorWidget::Portraits => {}
+                EditorWidget::Health
+                | EditorWidget::Score
+                | EditorWidget::Portraits
+                | EditorWidget::Subtitles => {}
             },
             HudCombatMode::Air => match self {
                 EditorWidget::Counters => {
@@ -1757,7 +1817,8 @@ impl EditorWidget {
                 EditorWidget::Buffs
                 | EditorWidget::Health
                 | EditorWidget::Score
-                | EditorWidget::Portraits => {}
+                | EditorWidget::Portraits
+                | EditorWidget::Subtitles => {}
             },
         }
     }
@@ -1788,6 +1849,9 @@ impl EditorWidget {
                         HudSettings::DEFAULT_ITEM_CARD_POS
                     };
                 }
+                EditorWidget::Subtitles => {
+                    hud.subtitle_offset = zakuro_gpu::hud::DEFAULT_SUBTITLE_OFFSET;
+                }
                 EditorWidget::Health | EditorWidget::Score | EditorWidget::Portraits => {}
             },
             HudCombatMode::Air => match self {
@@ -1807,6 +1871,9 @@ impl EditorWidget {
                         HudSettings::DEFAULT_ITEM_CARD_POS
                     };
                 }
+                EditorWidget::Subtitles => {
+                    hud.air.subtitle_offset = zakuro_gpu::hud::DEFAULT_SUBTITLE_OFFSET;
+                }
                 EditorWidget::Buffs
                 | EditorWidget::Health
                 | EditorWidget::Score
@@ -1823,10 +1890,19 @@ impl EditorWidget {
                 anchor.name().to_owned()
             }
         };
+        let fmt_sub_offset = |off: [f32; 2]| {
+            if off[0].abs() < 0.5 && off[1].abs() < 0.5 {
+                "Bottom-Center".to_owned()
+            } else {
+                format!("Offset ({:+.0}, {:+.0})", off[0], off[1])
+            }
+        };
         match (self, mode) {
             (EditorWidget::Health, _) => "Pinned Top-Left".to_owned(),
             (EditorWidget::Score, _) => "Pinned Top-Right".to_owned(),
             (EditorWidget::Portraits, _) => "Pinned Bottom".to_owned(),
+            (EditorWidget::Subtitles, HudCombatMode::Ground) => fmt_sub_offset(hud.subtitle_offset),
+            (EditorWidget::Subtitles, HudCombatMode::Air) => fmt_sub_offset(hud.air.subtitle_offset),
             (EditorWidget::Counters, HudCombatMode::Ground) => fmt_anchor(hud.counters_anchor, hud.counters_pos),
             (EditorWidget::Powers, HudCombatMode::Ground) => fmt_anchor(hud.powers_anchor, hud.powers_pos),
             (EditorWidget::Buffs, HudCombatMode::Ground) => fmt_anchor(hud.buffs_anchor, hud.buffs_pos),
@@ -1930,6 +2006,22 @@ fn compute_corner_resize(
     let range = widget.scale_range();
     let s0 = start_scale.clamp(*range.start(), *range.end());
     let [x0, y0, w0, h0] = start_rect;
+    if widget == EditorWidget::Subtitles {
+        // Scale dialogue subtitles symmetrically around their bottom-center anchor so
+        // dragging any corner handle resizes text cleanly in place without drifting off-center.
+        let (ax, ay) = (x0 + w0 * 0.5, y0 + h0);
+        let [cx0, cy0] = corner.point_400(start_rect);
+        let vx0 = cx0 - ax;
+        let vy0 = cy0 - ay;
+        let v0_sq = vx0 * vx0 + vy0 * vy0;
+        let ratio = if v0_sq > 1.0 {
+            ((pointer_400[0] - ax) * vx0 + (pointer_400[1] - ay) * vy0) / v0_sq
+        } else {
+            1.0
+        };
+        let new_scale = (s0 * ratio).clamp(*range.start(), *range.end());
+        return (new_scale, None);
+    }
     let anchor_corner = match widget {
         EditorWidget::Health => ResizeCorner::NW,
         EditorWidget::Score => ResizeCorner::NE,
@@ -1940,9 +2032,11 @@ fn compute_corner_resize(
                 ResizeCorner::SW
             }
         }
-        EditorWidget::Counters | EditorWidget::Powers | EditorWidget::Buffs | EditorWidget::ItemCard => {
-            corner.opposite()
-        }
+        EditorWidget::Counters
+        | EditorWidget::Powers
+        | EditorWidget::Buffs
+        | EditorWidget::ItemCard
+        | EditorWidget::Subtitles => corner.opposite(),
     };
 
     let [ax, ay] = anchor_corner.point_400(start_rect);
@@ -2230,9 +2324,9 @@ fn hud_element_toggle_pill(
             );
         }
 
-        let font = FontId::proportional(12.0);
+        let font = FontId::proportional(if size.x < 92.0 { 11.2 } else { 12.0 });
         let galley = painter.layout_no_wrap(label.to_owned(), font, text_color);
-        let text_x = sep_x + 7.0;
+        let text_x = sep_x + if size.x < 92.0 { 5.0 } else { 7.0 };
         let text_clip = Rect::from_min_max(pos2(sep_x + 2.0, btn_rect.min.y), pos2(btn_rect.max.x - 4.0, btn_rect.max.y));
         painter.with_clip_rect(text_clip).galley(
             pos2(text_x, btn_rect.center().y - galley.size().y * 0.5),
@@ -2447,7 +2541,7 @@ fn draw_expanded_hud_editor(
         if (nudge_x != 0.0 || nudge_y != 0.0) && sel.is_movable() {
             let [cx, cy, cw, ch] = sel.rect_400(&key_layout);
             let next = clamp_island_pos([cx + nudge_x, cy + nudge_y], [cw, ch], 0.0);
-            sel.set_custom_screen_pos_in(hud, *mode, next, cw);
+            sel.set_custom_screen_pos_in(hud, *mode, next, [cw, ch]);
             manual_change = true;
         }
     }
@@ -2673,7 +2767,8 @@ fn draw_expanded_hud_editor(
                                                 if let Some(pos) = new_pos {
                                                     let factor = new_scale / state.resize_start_scale.max(1e-4);
                                                     let new_w = state.resize_start_rect[2] * factor;
-                                                    sel.set_custom_screen_pos_in(hud, cur_mode, pos, new_w);
+                                                    let new_h = state.resize_start_rect[3] * factor;
+                                                    sel.set_custom_screen_pos_in(hud, cur_mode, pos, [new_w, new_h]);
                                                 }
                                             }
                                             *manual_change = true;
@@ -2698,8 +2793,8 @@ fn draw_expanded_hud_editor(
                     // 3b. Process widget body hit-testing & drag-and-drop (skipped while resizing a corner).
                     let mut active_guide_x: Option<f32> = None;
                     let mut active_guide_y: Option<f32> = None;
-                    let mut hovered_flags = [false; 7];
-                    let mut dragged_flags = [false; 7];
+                    let mut hovered_flags = [false; EditorWidget::ALL.len()];
+                    let mut dragged_flags = [false; EditorWidget::ALL.len()];
 
                     for (idx, widget) in active_list.iter().copied().enumerate() {
                         let [wx, wy, ww, wh] = widget.rect_400(&hit_layout);
@@ -2764,7 +2859,7 @@ fn draw_expanded_hud_editor(
                                 );
                                 active_guide_x = gx;
                                 active_guide_y = gy;
-                                widget.set_custom_screen_pos_in(hud, cur_mode, snapped, ww);
+                                widget.set_custom_screen_pos_in(hud, cur_mode, snapped, [ww, wh]);
                                 *manual_change = true;
                             }
                             if resp.drag_stopped() && state.drag_widget == Some(widget) {
@@ -3146,6 +3241,11 @@ fn draw_expanded_hud_editor(
                                     let sel_label = sel.label_for(cur_mode);
                                     let sel_pos = sel.position_readout_in(hud, cur_mode);
                                     let sel_range = sel.scale_range();
+                                    let sel_slider_label = if sel == EditorWidget::Subtitles {
+                                        "Text scale"
+                                    } else {
+                                        "Size"
+                                    };
                                     let sel_hint = format!(
                                         "Individual size for {} ({:.0}%–{:.0}%).",
                                         sel_label,
@@ -3171,13 +3271,52 @@ fn draw_expanded_hud_editor(
                                             });
                                             if hud_slider_control(
                                                 ui,
-                                                "Size",
+                                                sel_slider_label,
                                                 sel.scale_mut_in(hud, cur_mode),
                                                 sel_range.clone(),
                                                 &sel_hint,
                                                 box_w,
                                             ) {
                                                 manual_change = true;
+                                            }
+                                            if sel == EditorWidget::Subtitles {
+                                                let off = match cur_mode {
+                                                    HudCombatMode::Ground => &mut hud.subtitle_offset,
+                                                    HudCombatMode::Air => &mut hud.air.subtitle_offset,
+                                                };
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    ui.label(RichText::new("Offset X").small().color(INK));
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut off[0])
+                                                                .speed(1.0)
+                                                                .range(
+                                                                    HudSettings::SUBTITLE_OFFSET_X_MIN
+                                                                        ..=HudSettings::SUBTITLE_OFFSET_X_MAX,
+                                                                )
+                                                                .max_decimals(0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        manual_change = true;
+                                                    }
+                                                    ui.label(RichText::new("Y").small().color(INK));
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut off[1])
+                                                                .speed(1.0)
+                                                                .range(
+                                                                    HudSettings::SUBTITLE_OFFSET_Y_MIN
+                                                                        ..=HudSettings::SUBTITLE_OFFSET_Y_MAX,
+                                                                )
+                                                                .max_decimals(0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        manual_change = true;
+                                                    }
+                                                });
                                             }
                                             if parchment_button(ui, "Reset Element", vec2(box_w, 24.0), false)
                                                 .on_hover_text("Reset this element's size to 100% and position to Default.")
@@ -3319,9 +3458,9 @@ fn draw_expanded_hud_editor(
                             plate_inline(ui, "ELEMENTS");
                             ui.add_space(2.0);
                             let count = toggle_list.len() as f32;
-                            let remaining = (ui.available_width() - (count - 1.0) * 6.0).max(280.0);
-                            let pill_w = (remaining / count).clamp(72.0, 132.0);
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let remaining = (ui.available_width() - (count - 1.0) * 5.0).max(280.0);
+                            let pill_w = (remaining / count).clamp(66.0, 132.0);
+                            ui.spacing_mut().item_spacing.x = 5.0;
                             for &widget in toggle_list {
                                 render_element_pill(
                                     ui,
@@ -3359,6 +3498,11 @@ fn draw_expanded_hud_editor(
                     let sel_label = sel.label_for(cur_mode);
                     let sel_pos = sel.position_readout_in(hud, cur_mode);
                     let sel_range = sel.scale_range();
+                    let sel_slider_label = if sel == EditorWidget::Subtitles {
+                        "Text scale"
+                    } else {
+                        "Size"
+                    };
                     let sel_hint = format!(
                         "Individual size for {} ({:.0}%–{:.0}%). You can also drag any corner handle on the canvas or press + / -.",
                         sel_label,
@@ -3379,10 +3523,11 @@ fn draw_expanded_hud_editor(
                                     if ui.checkbox(sel.visible_mut_in(hud, cur_mode), "Show").changed() {
                                         manual_change = true;
                                     }
-                                    let slider_col_w = (ui.available_width() - 235.0).clamp(168.0, 290.0);
+                                    let right_reserve = if sel == EditorWidget::Subtitles { 280.0 } else { 235.0 };
+                                    let slider_col_w = (ui.available_width() - right_reserve).clamp(168.0, 290.0);
                                     if hud_slider_control(
                                         ui,
-                                        "Size",
+                                        sel_slider_label,
                                         sel.scale_mut_in(hud, cur_mode),
                                         sel_range.clone(),
                                         &sel_hint,
@@ -3390,7 +3535,47 @@ fn draw_expanded_hud_editor(
                                     ) {
                                         manual_change = true;
                                     }
-                                    ui.label(RichText::new(&sel_pos).small().color(MUTED_INK));
+                                    if sel == EditorWidget::Subtitles {
+                                        let off = match cur_mode {
+                                            HudCombatMode::Ground => &mut hud.subtitle_offset,
+                                            HudCombatMode::Air => &mut hud.air.subtitle_offset,
+                                        };
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.label(RichText::new("X").small().color(MUTED_INK));
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut off[0])
+                                                    .speed(1.0)
+                                                    .range(
+                                                        HudSettings::SUBTITLE_OFFSET_X_MIN
+                                                            ..=HudSettings::SUBTITLE_OFFSET_X_MAX,
+                                                    )
+                                                    .max_decimals(0),
+                                            )
+                                            .on_hover_text("Horizontal subtitle offset in top-screen pixels (0 = centered).")
+                                            .changed()
+                                        {
+                                            manual_change = true;
+                                        }
+                                        ui.label(RichText::new("Y").small().color(MUTED_INK));
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut off[1])
+                                                    .speed(1.0)
+                                                    .range(
+                                                        HudSettings::SUBTITLE_OFFSET_Y_MIN
+                                                            ..=HudSettings::SUBTITLE_OFFSET_Y_MAX,
+                                                    )
+                                                    .max_decimals(0),
+                                            )
+                                            .on_hover_text("Vertical subtitle offset in top-screen pixels (negative lifts up).")
+                                            .changed()
+                                        {
+                                            manual_change = true;
+                                        }
+                                    } else {
+                                        ui.label(RichText::new(&sel_pos).small().color(MUTED_INK));
+                                    }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if parchment_button(ui, "Reset Element", vec2(104.0, 24.0), false)
                                             .on_hover_text(
@@ -3412,7 +3597,7 @@ fn draw_expanded_hud_editor(
                                     }
                                     if hud_slider_control(
                                         ui,
-                                        "Size",
+                                        sel_slider_label,
                                         sel.scale_mut_in(hud, cur_mode),
                                         sel_range.clone(),
                                         &sel_hint,
@@ -3420,7 +3605,44 @@ fn draw_expanded_hud_editor(
                                     ) {
                                         manual_change = true;
                                     }
-                                    ui.label(RichText::new(&sel_pos).small().color(MUTED_INK));
+                                    if sel == EditorWidget::Subtitles {
+                                        let off = match cur_mode {
+                                            HudCombatMode::Ground => &mut hud.subtitle_offset,
+                                            HudCombatMode::Air => &mut hud.air.subtitle_offset,
+                                        };
+                                        ui.label(RichText::new("X").small().color(MUTED_INK));
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut off[0])
+                                                    .speed(1.0)
+                                                    .range(
+                                                        HudSettings::SUBTITLE_OFFSET_X_MIN
+                                                            ..=HudSettings::SUBTITLE_OFFSET_X_MAX,
+                                                    )
+                                                    .max_decimals(0),
+                                            )
+                                            .changed()
+                                        {
+                                            manual_change = true;
+                                        }
+                                        ui.label(RichText::new("Y").small().color(MUTED_INK));
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut off[1])
+                                                    .speed(1.0)
+                                                    .range(
+                                                        HudSettings::SUBTITLE_OFFSET_Y_MIN
+                                                            ..=HudSettings::SUBTITLE_OFFSET_Y_MAX,
+                                                    )
+                                                    .max_decimals(0),
+                                            )
+                                            .changed()
+                                        {
+                                            manual_change = true;
+                                        }
+                                    } else {
+                                        ui.label(RichText::new(&sel_pos).small().color(MUTED_INK));
+                                    }
                                     if parchment_button(ui, "Reset Element", vec2(104.0, 24.0), false).clicked() {
                                         sel.reset_element_in(hud, cur_mode);
                                         manual_change = true;
@@ -3893,14 +4115,46 @@ fn draw_preview_air_orbs(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, 
     }
 }
 
-fn draw_preview_power_bottom_label(painter: &egui::Painter, c: &HudPreviewCanvas, op: f32, eff_scale: f32) {
+fn draw_preview_power_bottom_label(painter: &egui::Painter, c: &HudPreviewCanvas, op: f32, eff_scale: f32, y_400: f32) {
     let font = FontId::proportional(c.u((9.6 * eff_scale).clamp(5.5, 18.0)).max(6.5));
-    let pos = c.pt(200.0, 222.0);
+    let pos = c.pt(200.0, y_400);
     // Crisp dark shadow + white label (matching `draw_power_label_outline` in raster.rs).
     for &(dx, dy) in &[(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (0.0, 1.4)] {
         painter.text(pos + vec2(dx, dy), Align2::CENTER_CENTER, "Auto Reticle", font.clone(), rgba_mul(12, 16, 24, 215, op));
     }
     painter.text(pos, Align2::CENTER_CENTER, "Auto Reticle", font, rgba_mul(255, 255, 255, 248, op));
+}
+
+fn draw_preview_subtitles(painter: &egui::Painter, c: &HudPreviewCanvas, rect_400: [f32; 4], eff_scale: f32) {
+    let [x, y, w, h] = rect_400;
+    let cx = x + w * 0.5;
+    let line1_y = y + h * 0.28;
+    let line2_y = y + h * 0.74;
+    let font_px = c.u((11.4 * eff_scale).clamp(5.5, 24.0)).max(6.0);
+    let font = FontId::proportional(font_px);
+    let shadow_d = c.u((1.15 * eff_scale).clamp(0.6, 2.4)).max(0.8);
+    let outline_d = (shadow_d * 0.65).max(0.6);
+    let shadow_col = Color32::from_rgba_unmultiplied(8, 10, 16, 220);
+    let outline_col = Color32::from_rgba_unmultiplied(12, 16, 24, 155);
+    let text_col = Color32::WHITE;
+
+    for (line, ly) in [
+        ("Ready to take to the skies, Pit?", line1_y),
+        ("Always ready, Lady Palutena!", line2_y),
+    ] {
+        let pos = c.pt(cx, ly);
+        // Subtle 4-way halo + proportional drop shadow matching KIU's `draw_subtitle_shadow_scaled`.
+        for &(ox, oy) in &[
+            (-outline_d, 0.0),
+            (outline_d, 0.0),
+            (0.0, -outline_d),
+            (0.0, outline_d),
+        ] {
+            painter.text(pos + vec2(ox, oy), Align2::CENTER_CENTER, line, font.clone(), outline_col);
+        }
+        painter.text(pos + vec2(shadow_d, shadow_d), Align2::CENTER_CENTER, line, font.clone(), shadow_col);
+        painter.text(pos, Align2::CENTER_CENTER, line, font.clone(), text_col);
+    }
 }
 
 fn draw_preview_buffs(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, y: f32, w: f32, h: f32, op: f32) {
@@ -4064,7 +4318,17 @@ fn tab_hud(
         .min_col_width(120.0)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            let (show_health, health_scale, show_score, score_scale, show_portraits, portrait_scale) = match mode {
+            let (
+                show_health,
+                health_scale,
+                show_score,
+                score_scale,
+                show_portraits,
+                portrait_scale,
+                show_subtitles,
+                subtitle_scale,
+                subtitle_offset,
+            ) = match mode {
                 HudCombatMode::Ground => (
                     &mut settings.hud.show_health,
                     &mut settings.hud.health_scale,
@@ -4072,6 +4336,9 @@ fn tab_hud(
                     &mut settings.hud.score_scale,
                     &mut settings.hud.show_portraits,
                     &mut settings.hud.portrait_scale,
+                    &mut settings.hud.show_subtitles,
+                    &mut settings.hud.subtitle_scale,
+                    settings.hud.subtitle_offset,
                 ),
                 HudCombatMode::Air => (
                     &mut settings.hud.air.show_health,
@@ -4080,9 +4347,17 @@ fn tab_hud(
                     &mut settings.hud.air.score_scale,
                     &mut settings.hud.air.show_portraits,
                     &mut settings.hud.air.portrait_scale,
+                    &mut settings.hud.air.show_subtitles,
+                    &mut settings.hud.air.subtitle_scale,
+                    settings.hud.air.subtitle_offset,
                 ),
             };
-            let fixed_rows: [(&str, &str, &str, &mut bool, &mut f32, std::ops::RangeInclusive<f32>); 3] = [
+            let subtitle_pos_note = if subtitle_offset[0].abs() < 0.5 && subtitle_offset[1].abs() < 0.5 {
+                "Bottom-Center".to_owned()
+            } else {
+                format!("Offset ({:+.0}, {:+.0})", subtitle_offset[0], subtitle_offset[1])
+            };
+            let fixed_rows: [(&str, &str, &str, &mut bool, &mut f32, std::ops::RangeInclusive<f32>); 4] = [
                 (
                     "Health bar",
                     "Show Pit's winged health bar in the top-left corner.",
@@ -4106,6 +4381,14 @@ fn tab_hud(
                     show_portraits,
                     portrait_scale,
                     HudSettings::PORTRAIT_SCALE_MIN..=HudSettings::PORTRAIT_SCALE_MAX,
+                ),
+                (
+                    "Dialogue subtitles",
+                    "Show and scale battle dialogue subtitle text (50%–175%). Drag freely in the HUD Layout Designer.",
+                    &subtitle_pos_note,
+                    show_subtitles,
+                    subtitle_scale,
+                    HudSettings::SUBTITLE_SCALE_MIN..=HudSettings::SUBTITLE_SCALE_MAX,
                 ),
             ];
             for (label, hint, pos_note, flag, scale, range) in fixed_rows {
@@ -4290,6 +4573,22 @@ fn tab_hud(
                     .response
                 },
             );
+            row(
+                ui,
+                "Button prompts",
+                "Dynamically replace in-game 3DS button icons (shared font & dynamic_input_textures packs) with Keyboard & Mouse, Xbox, PlayStation, or Nintendo glyphs live with zero restart.",
+                |ui| {
+                    egui::ComboBox::from_id_salt(("kiu_hud_button_prompts", mode as u8))
+                        .width(cw)
+                        .selected_text(settings.button_prompts.name())
+                        .show_ui(ui, |ui| {
+                            for style in ButtonPromptStyle::ALL {
+                                ui.selectable_value(&mut settings.button_prompts, style, style.name());
+                            }
+                        })
+                        .response
+                },
+            );
             let (master_scale, hud_opacity) = match mode {
                 HudCombatMode::Ground => (&mut settings.hud.hud_scale, &mut settings.hud.hud_opacity),
                 HudCombatMode::Air => (&mut settings.hud.air.hud_scale, &mut settings.hud.air.hud_opacity),
@@ -4435,6 +4734,17 @@ fn tab_audio_window(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, act
                         .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
                 )
             });
+            row(
+                ui,
+                "Voice lines volume",
+                "Scales spoken character dialogue volume (0% mutes voices; up to 200% boosts them above music and SFX).",
+                |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut settings.voice_volume, 0.0..=2.0)
+                            .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
+                    )
+                },
+            );
             row(ui, "Mute", "Silence all game audio.", |ui| ui.checkbox(&mut settings.mute, ""));
 
             let has_pack = menus.voice_pack.installed.is_some();
@@ -5023,6 +5333,12 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                     "Scroll up/down during Land Battles to zoom the camera closer or farther out without holding a modifier (Air Battles still cycle powers; you can also customize Camera Zoom In / Out below).",
                     |ui| ui.checkbox(&mut settings.scroll_wheel_zoom, ""),
                 );
+                row(
+                    ui,
+                    "Menu mouse hover",
+                    "Highlight in-game menu buttons and dialogs automatically when hovering with the mouse cursor.",
+                    |ui| ui.checkbox(&mut settings.menu_mouse_hover, ""),
+                );
             }
         });
 
@@ -5367,6 +5683,22 @@ fn tab_controller(
                     })
                     .response
             });
+            row(
+                ui,
+                "Button prompts",
+                "Dynamically replace in-game 3DS shared-font button icons to match your active Keyboard & Mouse or Controller bindings live.",
+                |ui| {
+                    egui::ComboBox::from_id_salt("kiu_pad_button_prompts")
+                        .width(cw)
+                        .selected_text(settings.button_prompts.name())
+                        .show_ui(ui, |ui| {
+                            for style in ButtonPromptStyle::ALL {
+                                ui.selectable_value(&mut settings.button_prompts, style, style.name());
+                            }
+                        })
+                        .response
+                },
+            );
         });
 
     ui.add_space(12.0);
@@ -6148,6 +6480,18 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                     })
                     .response
                 });
+                row(
+                    ui,
+                    "Native AOT cache",
+                    "Clear and recompile the cached native AOT binary on next launch.",
+                    |ui| {
+                        let resp = parchment_button(ui, "Rebuild AOT Cache", vec2(158.0, 28.0), false);
+                        if resp.clicked() {
+                            actions.push(Action::RebuildAotCache);
+                        }
+                        resp
+                    },
+                );
             } else {
                 row(ui, "Games folder", "Folder scanned for titles.", |ui| {
                     ui.horizontal(|ui| {
@@ -7245,6 +7589,1269 @@ impl Menus {
             self.changelog_open = false;
         }
     }
+
+    /// Renders the dedicated KIU parchment Achievements modal opened from the Escape pause menu.
+    #[cfg(not(target_os = "horizon"))]
+    pub fn achievements_modal(
+        &mut self,
+        ctx: &egui::Context,
+        settings: &mut Settings,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if !self.achievements_open {
+            return actions;
+        }
+        let before = settings.clone();
+        let screen = ctx.content_rect();
+        let outer_pad = 32.0_f32;
+        let width = (screen.width() - outer_pad).clamp(320.0, 756.0);
+        let max_height = (screen.height() - outer_pad).clamp(240.0, 610.0);
+        let mut close_requested = false;
+
+        egui::Window::new("Achievements")
+            .id(egui::Id::new("kiu achievements"))
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .frame(parchment_frame(MARGIN, 1.0))
+            .min_width(width)
+            .max_width(width)
+            .max_height(max_height)
+            .show(ctx, |ui| {
+                paper(ui.visuals_mut());
+                ui.set_width(width - 2.0 * f32::from(MARGIN));
+
+                let (title, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                heavy_title(ui.painter(), "ACHIEVEMENTS", title.center().x, title.min.y, 1.0);
+                ui.add_space(8.0);
+
+                let scroll_max_h = (max_height - 178.0).max(120.0);
+                let scroll_min_h = scroll_max_h.min(360.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("kiu_achievements_scroll")
+                    .min_scrolled_height(scroll_min_h)
+                    .max_height(scroll_max_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let content_w = (ui.available_width() - 8.0).max(240.0);
+                        ui.set_width(content_w);
+                        tab_achievements(ui, self, settings, &mut actions);
+                        ui.add_space(6.0);
+                    });
+
+                ui.add_space(10.0);
+                let (rule_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        pos2(rule_rect.min.x + 8.0, rule_rect.center().y),
+                        pos2(rule_rect.max.x - 8.0, rule_rect.center().y),
+                    ],
+                    Stroke::new(1.0, PAPER_SHADOW),
+                );
+                ui.add_space(10.0);
+
+                let back_w = 148.0_f32;
+                let back_lead = ((ui.available_width() - back_w) * 0.5).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(back_lead);
+                    if parchment_button(ui, "← Back", vec2(back_w, 32.0), false).clicked() {
+                        close_requested = true;
+                    }
+                });
+                ui.add_space(10.0);
+
+                footer(ui, "Esc goes back.", 1.0);
+
+                // Decorative black vines in the parchment's top corners.
+                let edge = ui.min_rect().expand(f32::from(MARGIN));
+                let painter = ui.painter().with_clip_rect(ctx.content_rect());
+                vine(&painter, edge.min + vec2(7.0, 7.0), vec2(1.0, 0.0), vec2(0.0, 1.0), 36.0);
+                vine(&painter, pos2(edge.max.x - 7.0, edge.min.y + 7.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), 36.0);
+            });
+
+        if close_requested {
+            self.achievements_open = false;
+        }
+        if *settings != before {
+            actions.push(Action::Settings);
+        }
+        actions
+    }
+
+    /// Renders the non-interactive top-right KIU parchment slide-out achievement toast
+    /// whenever an achievement popup is animating. Never steals mouse capture or clicks.
+    #[cfg(not(target_os = "horizon"))]
+    pub fn achievement_toast(&mut self, ctx: &egui::Context) {
+        let frame = self.achievements.toasts.tick();
+        if self.achievements.toasts.is_active() {
+            ctx.request_repaint();
+        }
+        if let Some(active) = frame {
+            if active.slide > 0.001 && active.alpha > 0.005 {
+                paint_achievement_toast(ctx, active, Some(&mut self.achievements.icons));
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "horizon"))]
+mod ach_palette {
+    use egui::Color32;
+
+    /// Bright ivory card surface matching `parchment_button`'s crisp paper look.
+    pub const IVORY_CARD: Color32 = Color32::from_rgb(252, 248, 240);
+    /// Warm ivory parchment medallion backing (`#F6EFE2`), matching the rasterized silhouette badges.
+    pub const SIL_PAPER: Color32 = Color32::from_rgb(0xF6, 0xEF, 0xE2);
+    /// Locked neutral warm parchment backing (`#EFE8DB`).
+    pub const SIL_LOCKED_BG: Color32 = Color32::from_rgb(0xEF, 0xE8, 0xDB);
+    /// Locked soft muted parchment-gray silhouette (`#BEB5A7`).
+    pub const SIL_LOCKED_FG: Color32 = Color32::from_rgb(0xBE, 0xB5, 0xA7);
+    pub const RANKED_GREEN: Color32 = Color32::from_rgb(42, 134, 68);
+    pub const CASUAL_SLATE: Color32 = Color32::from_rgb(122, 114, 106);
+}
+
+/// Renders an achievement's circular badge medallion: prefers the runtime-extracted
+/// Pastel Duotone Wash character portrait from `{data}/cache/ach_icons/v3/` when present,
+/// falling back seamlessly to [`paint_achievement_icon`].
+#[cfg(not(target_os = "horizon"))]
+fn paint_achievement_badge(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    def: &crate::achievements::AchievementDef,
+    unlocked: bool,
+    ranked: bool,
+    alpha: f32,
+    icons: Option<&mut crate::achievements::AchievementIconCache>,
+) {
+    let a = alpha.clamp(0.0, 1.0);
+    if let (Some(badge), Some(cache)) = (def.portrait, icons) {
+        if let Some(tex_id) = cache.texture_for(ctx, badge, unlocked) {
+            let rect = Rect::from_center_size(center, vec2(radius * 2.0, radius * 2.0));
+            let tint = if !unlocked {
+                Color32::WHITE.gamma_multiply(a)
+            } else if !ranked {
+                // Soft muted wash for Casual unlocks while keeping the pastel silhouette graceful.
+                Color32::from_rgb(228, 224, 218).gamma_multiply(a)
+            } else {
+                Color32::WHITE.gamma_multiply(a)
+            };
+            painter.image(
+                tex_id,
+                rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                tint,
+            );
+            let rim = if !unlocked {
+                Stroke::new(1.1, PAPER_SHADOW.gamma_multiply(a))
+            } else if ranked {
+                Stroke::new(1.35, Color32::from_rgba_unmultiplied(26, 20, 18, (150.0 * a) as u8))
+            } else {
+                Stroke::new(1.25, ach_palette::CASUAL_SLATE.gamma_multiply(a * 0.85))
+            };
+            painter.circle_stroke(center, radius, rim);
+            return;
+        }
+    }
+
+    paint_achievement_icon(painter, center, radius, def.icon, unlocked, ranked, a);
+}
+
+/// Paints one of the 13 non-character / fallback Kid Icarus: Uprising emblems in the exact same
+/// airy **flat pastel-tinted silhouette + soft radial aura** style on warm ivory parchment
+/// (`#F6EFE2`, zero heavy outlines) as the runtime-extracted character silhouette badges.
+#[cfg(not(target_os = "horizon"))]
+fn paint_achievement_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    icon: crate::achievements::AchievementIcon,
+    unlocked: bool,
+    ranked: bool,
+    alpha: f32,
+) {
+    use crate::achievements::AchievementIcon;
+    use ach_palette::*;
+
+    let a = alpha.clamp(0.0, 1.0);
+
+    // Cohesive signature pastel silhouette + soft radial aura per emblem category.
+    let (sil_base, aura_base) = match icon {
+        AchievementIcon::Wings => (Color32::from_rgb(0x82, 0xBC, 0xC7), Color32::from_rgb(0xD8, 0xEE, 0xF2)),
+        AchievementIcon::Medusa => (Color32::from_rgb(0x94, 0x7A, 0xA6), Color32::from_rgb(0xEA, 0xE0, 0xF0)),
+        AchievementIcon::Hades => (Color32::from_rgb(0xAE, 0x6B, 0x7A), Color32::from_rgb(0xF2, 0xDF, 0xE3)),
+        AchievementIcon::Lightning => (Color32::from_rgb(0xC7, 0xA2, 0x62), Color32::from_rgb(0xF5, 0xEC, 0xD8)),
+        AchievementIcon::ChaosRing => (Color32::from_rgb(0x98, 0x7C, 0xA6), Color32::from_rgb(0xEC, 0xE2, 0xF1)),
+        AchievementIcon::Alien => (Color32::from_rgb(0xC6, 0x86, 0x6B), Color32::from_rgb(0xF5, 0xE4, 0xDC)),
+        AchievementIcon::Cauldron => (Color32::from_rgb(0xA6, 0x70, 0x88), Color32::from_rgb(0xF1, 0xE2, 0xEA)),
+        AchievementIcon::Crown => (Color32::from_rgb(0xBE, 0x9E, 0x60), Color32::from_rgb(0xF4, 0xEC, 0xDB)),
+        AchievementIcon::Chest => (Color32::from_rgb(0xC2, 0x9A, 0x62), Color32::from_rgb(0xF5, 0xEB, 0xDA)),
+        AchievementIcon::Zodiac => (Color32::from_rgb(0x76, 0x9E, 0xBC), Color32::from_rgb(0xDE, 0xEA, 0xF3)),
+        AchievementIcon::Sword => (Color32::from_rgb(0x74, 0x9E, 0xA2), Color32::from_rgb(0xDF, 0xEC, 0xEE)),
+        AchievementIcon::Idol => (Color32::from_rgb(0x7E, 0xB0, 0x9C), Color32::from_rgb(0xDE, 0xF0, 0xE7)),
+        AchievementIcon::Heart => (Color32::from_rgb(0xC4, 0x78, 0x82), Color32::from_rgb(0xF5, 0xE2, 0xE5)),
+    };
+
+    let disc_fill = if unlocked { SIL_PAPER } else { SIL_LOCKED_BG }.gamma_multiply(a);
+    painter.circle_filled(center, radius, disc_fill);
+
+    // Subtle multi-stop radial pastel aura wash behind the silhouette.
+    let aura_col = if unlocked {
+        if ranked {
+            aura_base
+        } else {
+            Color32::from_rgb(0xEC, 0xE6, 0xDC)
+        }
+    } else {
+        Color32::from_rgb(0xF6, 0xF1, 0xE7)
+    };
+    let aura_center = pos2(center.x, center.y + radius * 0.05);
+    for &(scale, weight) in &[(0.92f32, 0.24f32), (0.72, 0.34), (0.50, 0.36)] {
+        painter.circle_filled(
+            aura_center,
+            radius * scale,
+            Color32::from_rgba_unmultiplied(
+                aura_col.r(),
+                aura_col.g(),
+                aura_col.b(),
+                (weight * 255.0 * a) as u8,
+            ),
+        );
+    }
+
+    // Pure flat pastel silhouette fill (slightly softened for Casual, muted parchment-gray for Locked).
+    let sil = if !unlocked {
+        SIL_LOCKED_FG.gamma_multiply(a)
+    } else if !ranked {
+        Color32::from_rgb(
+            ((u16::from(sil_base.r()) * 2 + 178) / 3) as u8,
+            ((u16::from(sil_base.g()) * 2 + 172) / 3) as u8,
+            ((u16::from(sil_base.b()) * 2 + 164) / 3) as u8,
+        )
+        .gamma_multiply(a)
+    } else {
+        sil_base.gamma_multiply(a)
+    };
+    // Subtle lighter pastel accent (for delicate negative-space cutouts that read cleanly at 40px).
+    let cutout = if unlocked {
+        Color32::from_rgb(
+            ((u16::from(aura_col.r()) + u16::from(SIL_PAPER.r())) / 2) as u8,
+            ((u16::from(aura_col.g()) + u16::from(SIL_PAPER.g())) / 2) as u8,
+            ((u16::from(aura_col.b()) + u16::from(SIL_PAPER.b())) / 2) as u8,
+        )
+        .gamma_multiply(a)
+    } else {
+        SIL_LOCKED_BG.gamma_multiply(a)
+    };
+
+    let r = radius * 0.62;
+
+    match icon {
+        AchievementIcon::Wings => {
+            // Sweeping flat angel wing pair silhouette
+            let left_wing = vec![
+                pos2(center.x - r * 0.10, center.y + r * 0.14),
+                pos2(center.x - r * 0.98, center.y - r * 0.46),
+                pos2(center.x - r * 0.84, center.y + r * 0.14),
+                pos2(center.x - r * 0.54, center.y + r * 0.48),
+                pos2(center.x - r * 0.10, center.y + r * 0.36),
+            ];
+            let right_wing = vec![
+                pos2(center.x + r * 0.10, center.y + r * 0.14),
+                pos2(center.x + r * 0.98, center.y - r * 0.46),
+                pos2(center.x + r * 0.84, center.y + r * 0.14),
+                pos2(center.x + r * 0.54, center.y + r * 0.48),
+                pos2(center.x + r * 0.10, center.y + r * 0.36),
+            ];
+            painter.add(Shape::convex_polygon(left_wing, sil, Stroke::NONE));
+            painter.add(Shape::convex_polygon(right_wing, sil, Stroke::NONE));
+            painter.circle_filled(pos2(center.x, center.y + r * 0.16), r * 0.22, sil);
+        }
+        AchievementIcon::Medusa => {
+            // Flat Gorgon crown + almond eye silhouette with clean negative-space slit
+            let crown_l = vec![
+                pos2(center.x - r * 0.66, center.y - r * 0.22),
+                pos2(center.x - r * 0.54, center.y - r * 0.86),
+                pos2(center.x - r * 0.10, center.y - r * 0.22),
+            ];
+            let crown_m = vec![
+                pos2(center.x - r * 0.28, center.y - r * 0.22),
+                pos2(center.x, center.y - r * 0.96),
+                pos2(center.x + r * 0.28, center.y - r * 0.22),
+            ];
+            let crown_r = vec![
+                pos2(center.x + r * 0.10, center.y - r * 0.22),
+                pos2(center.x + r * 0.54, center.y - r * 0.86),
+                pos2(center.x + r * 0.66, center.y - r * 0.22),
+            ];
+            painter.add(Shape::convex_polygon(crown_l, sil, Stroke::NONE));
+            painter.add(Shape::convex_polygon(crown_m, sil, Stroke::NONE));
+            painter.add(Shape::convex_polygon(crown_r, sil, Stroke::NONE));
+            let eye = vec![
+                pos2(center.x - r * 0.86, center.y + r * 0.24),
+                pos2(center.x - r * 0.36, center.y - r * 0.16),
+                pos2(center.x + r * 0.36, center.y - r * 0.16),
+                pos2(center.x + r * 0.86, center.y + r * 0.24),
+                pos2(center.x + r * 0.36, center.y + r * 0.64),
+                pos2(center.x - r * 0.36, center.y + r * 0.64),
+            ];
+            painter.add(Shape::convex_polygon(eye, sil, Stroke::NONE));
+            let slit = vec![
+                pos2(center.x, center.y - r * 0.04),
+                pos2(center.x + r * 0.13, center.y + r * 0.24),
+                pos2(center.x, center.y + r * 0.52),
+                pos2(center.x - r * 0.13, center.y + r * 0.24),
+            ];
+            painter.add(Shape::convex_polygon(slit, cutout, Stroke::NONE));
+        }
+        AchievementIcon::Hades => {
+            // Flat underworld horns framing a rising flame silhouette
+            let horn_l = vec![
+                pos2(center.x - r * 0.30, center.y + r * 0.34),
+                pos2(center.x - r * 0.92, center.y - r * 0.08),
+                pos2(center.x - r * 0.66, center.y - r * 0.86),
+                pos2(center.x - r * 0.50, center.y - r * 0.18),
+                pos2(center.x - r * 0.18, center.y + r * 0.10),
+            ];
+            let horn_r = vec![
+                pos2(center.x + r * 0.30, center.y + r * 0.34),
+                pos2(center.x + r * 0.92, center.y - r * 0.08),
+                pos2(center.x + r * 0.66, center.y - r * 0.86),
+                pos2(center.x + r * 0.50, center.y - r * 0.18),
+                pos2(center.x + r * 0.18, center.y + r * 0.10),
+            ];
+            painter.add(Shape::convex_polygon(horn_l, sil, Stroke::NONE));
+            painter.add(Shape::convex_polygon(horn_r, sil, Stroke::NONE));
+            let flame = vec![
+                pos2(center.x, center.y - r * 0.92),
+                pos2(center.x + r * 0.52, center.y + r * 0.12),
+                pos2(center.x + r * 0.30, center.y + r * 0.78),
+                pos2(center.x - r * 0.30, center.y + r * 0.78),
+                pos2(center.x - r * 0.52, center.y + r * 0.12),
+            ];
+            painter.add(Shape::convex_polygon(flame, sil, Stroke::NONE));
+        }
+        AchievementIcon::Lightning => {
+            // Pure flat thunderbolt silhouette
+            let bolt_top = vec![
+                pos2(center.x + r * 0.22, center.y - r * 0.94),
+                pos2(center.x - r * 0.54, center.y + r * 0.10),
+                pos2(center.x + r * 0.10, center.y + r * 0.10),
+                pos2(center.x + r * 0.44, center.y - r * 0.34),
+            ];
+            let bolt_bot = vec![
+                pos2(center.x - r * 0.06, center.y - r * 0.08),
+                pos2(center.x + r * 0.56, center.y - r * 0.08),
+                pos2(center.x - r * 0.24, center.y + r * 0.96),
+                pos2(center.x - r * 0.06, center.y + r * 0.16),
+            ];
+            painter.add(Shape::convex_polygon(bolt_top, sil, Stroke::NONE));
+            painter.add(Shape::convex_polygon(bolt_bot, sil, Stroke::NONE));
+        }
+        AchievementIcon::ChaosRing => {
+            // Flat Ring of Chaos silhouette crowned with a faceted diamond
+            let ring_c = pos2(center.x, center.y + r * 0.18);
+            painter.circle_stroke(ring_c, r * 0.60, Stroke::new(r * 0.26, sil));
+            let gem = vec![
+                pos2(center.x, center.y - r * 0.94),
+                pos2(center.x + r * 0.34, center.y - r * 0.54),
+                pos2(center.x, center.y - r * 0.22),
+                pos2(center.x - r * 0.34, center.y - r * 0.54),
+            ];
+            painter.add(Shape::convex_polygon(gem, sil, Stroke::NONE));
+        }
+        AchievementIcon::Alien => {
+            // Flat Aurum hex crystal silhouette with clean negative-space core
+            let hex = vec![
+                pos2(center.x, center.y - r * 0.92),
+                pos2(center.x + r * 0.80, center.y - r * 0.34),
+                pos2(center.x + r * 0.80, center.y + r * 0.34),
+                pos2(center.x, center.y + r * 0.92),
+                pos2(center.x - r * 0.80, center.y + r * 0.34),
+                pos2(center.x - r * 0.80, center.y - r * 0.34),
+            ];
+            painter.add(Shape::convex_polygon(hex, sil, Stroke::NONE));
+            let inner = vec![
+                pos2(center.x, center.y - r * 0.44),
+                pos2(center.x + r * 0.40, center.y),
+                pos2(center.x, center.y + r * 0.44),
+                pos2(center.x - r * 0.40, center.y),
+            ];
+            painter.add(Shape::convex_polygon(inner, cutout, Stroke::NONE));
+            painter.circle_filled(center, r * 0.18, sil);
+        }
+        AchievementIcon::Cauldron => {
+            // Flat Fiend's Cauldron silhouette (flames + pot + rim with clean separation gap)
+            let flame = vec![
+                pos2(center.x - r * 0.50, center.y - r * 0.14),
+                pos2(center.x - r * 0.36, center.y - r * 0.68),
+                pos2(center.x, center.y - r * 0.96),
+                pos2(center.x + r * 0.36, center.y - r * 0.68),
+                pos2(center.x + r * 0.50, center.y - r * 0.14),
+            ];
+            painter.add(Shape::convex_polygon(flame, sil, Stroke::NONE));
+            let inner_cut = vec![
+                pos2(center.x - r * 0.18, center.y - r * 0.14),
+                pos2(center.x, center.y - r * 0.52),
+                pos2(center.x + r * 0.18, center.y - r * 0.14),
+            ];
+            painter.add(Shape::convex_polygon(inner_cut, cutout, Stroke::NONE));
+            let pot_c = pos2(center.x, center.y + r * 0.34);
+            painter.circle_filled(pot_c, r * 0.56, sil);
+            let rim = Rect::from_center_size(pos2(center.x, center.y - r * 0.04), vec2(r * 1.46, r * 0.22));
+            painter.rect_filled(rim, CornerRadius::same(3), sil);
+        }
+        AchievementIcon::Crown => {
+            // Pure flat 3-peak Skyworld crown silhouette
+            let base = Rect::from_min_max(
+                pos2(center.x - r * 0.76, center.y + r * 0.24),
+                pos2(center.x + r * 0.76, center.y + r * 0.66),
+            );
+            let peak_l = vec![
+                pos2(center.x - r * 0.76, center.y + r * 0.30),
+                pos2(center.x - r * 0.86, center.y - r * 0.52),
+                pos2(center.x - r * 0.18, center.y + r * 0.30),
+            ];
+            let peak_r = vec![
+                pos2(center.x + r * 0.18, center.y + r * 0.30),
+                pos2(center.x + r * 0.86, center.y - r * 0.52),
+                pos2(center.x + r * 0.76, center.y + r * 0.30),
+            ];
+            let peak_m = vec![
+                pos2(center.x - r * 0.46, center.y + r * 0.32),
+                pos2(center.x, center.y - r * 0.82),
+                pos2(center.x + r * 0.46, center.y + r * 0.32),
+            ];
+            painter.add(Shape::convex_polygon(peak_l, sil, Stroke::NONE));
+            painter.add(Shape::convex_polygon(peak_r, sil, Stroke::NONE));
+            painter.add(Shape::convex_polygon(peak_m, sil, Stroke::NONE));
+            painter.rect_filled(base, CornerRadius::same(3), sil);
+            painter.circle_filled(pos2(center.x, center.y + r * 0.45), r * 0.11, cutout);
+        }
+        AchievementIcon::Chest => {
+            // Flat Treasure Hunt chest silhouette with clean negative-space lid seam & clasp
+            let box_rect = Rect::from_min_max(
+                pos2(center.x - r * 0.78, center.y - r * 0.02),
+                pos2(center.x + r * 0.78, center.y + r * 0.68),
+            );
+            let lid_rect = Rect::from_min_max(
+                pos2(center.x - r * 0.84, center.y - r * 0.64),
+                pos2(center.x + r * 0.84, center.y - r * 0.12),
+            );
+            painter.rect_filled(box_rect, CornerRadius::same(3), sil);
+            painter.rect_filled(lid_rect, CornerRadius { nw: 7, ne: 7, sw: 1, se: 1 }, sil);
+            let clasp_bg = Rect::from_center_size(pos2(center.x, center.y - r * 0.06), vec2(r * 0.40, r * 0.44));
+            painter.rect_filled(clasp_bg, CornerRadius::same(3), cutout);
+            let clasp_in = Rect::from_center_size(pos2(center.x, center.y - r * 0.06), vec2(r * 0.22, r * 0.26));
+            painter.rect_filled(clasp_in, CornerRadius::same(2), sil);
+        }
+        AchievementIcon::Zodiac => {
+            // Flat celestial compass star silhouette
+            let diag = r * 0.56;
+            painter.line_segment(
+                [pos2(center.x - diag, center.y - diag), pos2(center.x + diag, center.y + diag)],
+                Stroke::new(2.0, sil),
+            );
+            painter.line_segment(
+                [pos2(center.x - diag, center.y + diag), pos2(center.x + diag, center.y - diag)],
+                Stroke::new(2.0, sil),
+            );
+            let star_v = vec![
+                pos2(center.x, center.y - r * 0.96),
+                pos2(center.x + r * 0.26, center.y),
+                pos2(center.x, center.y + r * 0.96),
+                pos2(center.x - r * 0.26, center.y),
+            ];
+            let star_h = vec![
+                pos2(center.x - r * 0.96, center.y),
+                pos2(center.x, center.y - r * 0.26),
+                pos2(center.x + r * 0.96, center.y),
+                pos2(center.x, center.y + r * 0.26),
+            ];
+            painter.add(Shape::convex_polygon(star_v, sil, Stroke::NONE));
+            painter.add(Shape::convex_polygon(star_h, sil, Stroke::NONE));
+            painter.circle_filled(center, r * 0.16, cutout);
+        }
+        AchievementIcon::Sword => {
+            // Pure flat diagonal blade + crossguard + pommel silhouette
+            let blade = vec![
+                pos2(center.x + r * 0.88, center.y - r * 0.88),
+                pos2(center.x + r * 0.56, center.y - r * 0.18),
+                pos2(center.x - r * 0.14, center.y + r * 0.44),
+                pos2(center.x - r * 0.44, center.y + r * 0.14),
+                pos2(center.x + r * 0.18, center.y - r * 0.56),
+            ];
+            painter.add(Shape::convex_polygon(blade, sil, Stroke::NONE));
+            painter.line_segment(
+                [pos2(center.x - r * 0.64, center.y - r * 0.04), pos2(center.x + r * 0.04, center.y + r * 0.64)],
+                Stroke::new(3.4, sil),
+            );
+            painter.line_segment(
+                [pos2(center.x - r * 0.34, center.y + r * 0.34), pos2(center.x - r * 0.72, center.y + r * 0.72)],
+                Stroke::new(3.0, sil),
+            );
+            painter.circle_filled(pos2(center.x - r * 0.74, center.y + r * 0.74), r * 0.18, sil);
+        }
+        AchievementIcon::Idol => {
+            // Pure flat Skyworld pedestal + figurine bust silhouette
+            let ped = Rect::from_min_max(
+                pos2(center.x - r * 0.72, center.y + r * 0.46),
+                pos2(center.x + r * 0.72, center.y + r * 0.80),
+            );
+            let torso = vec![
+                pos2(center.x - r * 0.48, center.y + r * 0.38),
+                pos2(center.x - r * 0.34, center.y - r * 0.10),
+                pos2(center.x + r * 0.34, center.y - r * 0.10),
+                pos2(center.x + r * 0.48, center.y + r * 0.38),
+            ];
+            painter.add(Shape::convex_polygon(torso, sil, Stroke::NONE));
+            painter.circle_filled(pos2(center.x, center.y - r * 0.44), r * 0.32, sil);
+            painter.rect_filled(ped, CornerRadius::same(2), sil);
+        }
+        AchievementIcon::Heart => {
+            // Pure flat Kid Icarus Heart silhouette
+            let top_l = pos2(center.x - r * 0.38, center.y - r * 0.24);
+            let top_r = pos2(center.x + r * 0.38, center.y - r * 0.24);
+            painter.circle_filled(top_l, r * 0.44, sil);
+            painter.circle_filled(top_r, r * 0.44, sil);
+            let tri = vec![
+                pos2(center.x - r * 0.80, center.y - r * 0.08),
+                pos2(center.x + r * 0.80, center.y - r * 0.08),
+                pos2(center.x, center.y + r * 0.86),
+            ];
+            painter.add(Shape::convex_polygon(tri, sil, Stroke::NONE));
+        }
+    }
+
+    let rim = if !unlocked {
+        Stroke::new(1.1, PAPER_SHADOW.gamma_multiply(a))
+    } else if ranked {
+        Stroke::new(1.35, Color32::from_rgba_unmultiplied(26, 20, 18, (150.0 * a) as u8))
+    } else {
+        Stroke::new(1.25, CASUAL_SLATE.gamma_multiply(a * 0.85))
+    };
+    painter.circle_stroke(center, radius, rim);
+}
+
+/// Paints the top-right KIU parchment slide-out toast using our exact Settings visual language
+/// (`PAPER` + `INK` border + `RED`/`ORANGE` accents + `vine()` corner flourish).
+#[cfg(not(target_os = "horizon"))]
+pub fn paint_achievement_toast(
+    ctx: &egui::Context,
+    frame: crate::achievements::ActiveToastFrame,
+    mut icons: Option<&mut crate::achievements::AchievementIconCache>,
+) {
+    use ach_palette::*;
+
+    let screen = ctx.content_rect();
+    let a = frame.alpha.clamp(0.0, 1.0);
+    let toast_w = (screen.width() - 28.0).clamp(248.0, 368.0);
+    let toast_h = 86.0_f32;
+    let margin_top = 16.0_f32;
+    let margin_right = 16.0_f32;
+    // Slide cleanly all the way past the right viewport edge (including drop shadow)
+    // using a direct foreground layer painter so egui's Area clamping never pins it.
+    let slide_offset = (toast_w + margin_right + 14.0) * (1.0 - frame.slide.clamp(0.0, 1.0));
+    let origin = pos2(
+        screen.max.x - toast_w - margin_right + slide_offset,
+        screen.min.y + margin_top,
+    );
+    let rect = Rect::from_min_size(origin, vec2(toast_w, toast_h));
+    if rect.min.x >= screen.max.x + 8.0 {
+        return;
+    }
+
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("kiu_achievement_toast"),
+        ))
+        .with_clip_rect(screen);
+    let round = CornerRadius::same(8);
+    let ranked = frame.entry.ranked;
+
+    // Crisp offset drop shadow matching `parchment_frame`
+    painter.rect_filled(
+        rect.translate(vec2(3.0, 4.0)),
+        round,
+        Color32::from_rgba_unmultiplied(0, 0, 0, (110.0 * a) as u8),
+    );
+
+    // Bright ivory PAPER body
+    painter.rect_filled(rect, round, PAPER.gamma_multiply(a));
+
+    // Left KIU crimson ribbon bar (muted slate for Casual)
+    let accent = if ranked { RED } else { CASUAL_SLATE }.gamma_multiply(a);
+    let stripe = Rect::from_min_max(rect.min, pos2(rect.min.x + 7.0, rect.max.y));
+    painter.rect_filled(
+        stripe,
+        CornerRadius { nw: 8, ne: 0, sw: 8, se: 0 },
+        accent,
+    );
+    painter.line_segment(
+        [pos2(rect.min.x + 7.0, rect.min.y + 1.0), pos2(rect.min.x + 7.0, rect.max.y - 1.0)],
+        Stroke::new(1.2, INK.gamma_multiply(a)),
+    );
+
+    // Crisp 2px INK outer border
+    painter.rect_stroke(rect, round, Stroke::new(2.0, INK.gamma_multiply(a)), StrokeKind::Inside);
+
+    // KIU black ink corner scroll flourish (`vine`) in the top-right corner
+    let vine_clip = rect.shrink(2.0).intersect(screen);
+    if vine_clip.is_positive() {
+        let vine_painter = painter.with_clip_rect(vine_clip);
+        vine(
+            &vine_painter,
+            pos2(rect.max.x - 6.0, rect.min.y + 6.0),
+            vec2(-1.0, 0.0),
+            vec2(0.0, 1.0),
+            24.0,
+        );
+    }
+
+    // Left character portrait stamp (or fallback storybook emblem) + INK-bordered points pill
+    let med_center = pos2(rect.min.x + 44.0, rect.min.y + 34.0);
+    paint_achievement_badge(
+        ctx,
+        &painter,
+        med_center,
+        22.0,
+        frame.entry.def,
+        true,
+        ranked,
+        a,
+        icons.as_deref_mut(),
+    );
+
+    let pts_text = format!("+{} PTS", frame.entry.def.points);
+    let pts_galley = painter.layout_no_wrap(
+        pts_text,
+        FontId::proportional(10.5),
+        Color32::WHITE.gamma_multiply(a),
+    );
+    let pill_w = (pts_galley.size().x + 12.0).max(48.0);
+    let pill_h = 16.5_f32;
+    let pill_rect = Rect::from_center_size(
+        pos2(med_center.x, rect.max.y - 16.5),
+        vec2(pill_w, pill_h),
+    );
+    painter.rect_filled(pill_rect, CornerRadius::same(8), accent);
+    painter.rect_stroke(
+        pill_rect,
+        CornerRadius::same(8),
+        Stroke::new(1.2, INK.gamma_multiply(a)),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        pill_rect.center() - pts_galley.size() * 0.5,
+        pts_galley,
+        Color32::WHITE.gamma_multiply(a),
+    );
+
+    // Right text stack
+    let text_x = rect.min.x + 80.0;
+    let text_max_w = (rect.max.x - text_x - 22.0).max(120.0);
+
+    let eyebrow = if ranked {
+        "ACHIEVEMENT UNLOCKED"
+    } else {
+        "ACHIEVEMENT UNLOCKED  ·  CASUAL"
+    };
+    painter.text(
+        pos2(text_x, rect.min.y + 13.0),
+        Align2::LEFT_TOP,
+        eyebrow,
+        FontId::proportional(10.0),
+        if ranked { RED } else { MUTED_INK }.gamma_multiply(a),
+    );
+
+    let title_galley = painter.layout(
+        frame.entry.def.title.to_owned(),
+        FontId::proportional(15.5),
+        INK.gamma_multiply(a),
+        text_max_w,
+    );
+    painter.galley(
+        pos2(text_x, rect.min.y + 27.0),
+        title_galley,
+        INK.gamma_multiply(a),
+    );
+
+    let desc_galley = painter.layout(
+        frame.entry.def.description.to_owned(),
+        FontId::proportional(11.5),
+        MUTED_INK.gamma_multiply(a),
+        text_max_w,
+    );
+    let desc_clip = Rect::from_min_max(
+        pos2(text_x, rect.min.y + 47.0),
+        pos2(rect.max.x - 14.0, rect.max.y - 8.0),
+    )
+    .intersect(screen);
+    if desc_clip.is_positive() {
+        painter.with_clip_rect(desc_clip).galley(
+            pos2(text_x, rect.min.y + 48.5),
+            desc_galley,
+            MUTED_INK.gamma_multiply(a),
+        );
+    }
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn format_casual_reason(reason: &str) -> &'static str {
+    match reason {
+        "cheats" => "Cheats",
+        "save_state" => "Save State",
+        _ => "Casual",
+    }
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn paint_kiu_progress_bar(
+    ui: &mut Ui,
+    fraction: f32,
+    height: f32,
+    fill_color: Color32,
+) {
+    let w = ui.available_width().max(80.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
+    let painter = ui.painter();
+    let round = CornerRadius::same((height * 0.5).round() as u8);
+    painter.rect_filled(rect, round, PAPER_LINE);
+    let frac = fraction.clamp(0.0, 1.0);
+    if frac > 0.001 {
+        let fill_w = (rect.width() * frac).max(height.min(rect.width()));
+        let fill_rect = Rect::from_min_size(rect.min, vec2(fill_w, rect.height()));
+        painter.rect_filled(fill_rect, round, fill_color);
+        let gloss = Rect::from_min_size(
+            pos2(fill_rect.min.x + 2.0, fill_rect.min.y + 1.5),
+            vec2((fill_rect.width() - 4.0).max(0.0), (rect.height() * 0.35).max(1.5)),
+        );
+        painter.rect_filled(
+            gloss,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 85),
+        );
+    }
+    painter.rect_stroke(rect, round, Stroke::new(1.2, INK), StrokeKind::Inside);
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn tab_achievements(
+    ui: &mut Ui,
+    menus: &mut Menus,
+    settings: &mut Settings,
+    actions: &mut Vec<Action>,
+) {
+    use crate::achievements::{
+        format_commas, format_unix_date, AchievementFilter, CATALOG,
+    };
+    use ach_palette::*;
+
+    let revealed = menus.achievements.store.post_ch9_revealed();
+    let unlocked_cnt = menus.achievements.store.unlocked_count();
+    let total_cnt = menus.achievements.store.visible_total_count();
+    let unlocked_pts = menus.achievements.store.unlocked_points();
+    let max_pts = menus.achievements.store.visible_total_points();
+    let pct = if total_cnt > 0 {
+        unlocked_cnt as f32 / total_cnt as f32
+    } else {
+        0.0
+    };
+    let session_casual = menus.achievements.store.session_casual().map(str::to_owned);
+    let rl_connected = menus.achievements.rl_connected;
+
+    // 1. Summary Header Card (crisp bright ivory + INK border matching KIU Settings)
+    egui::Frame::new()
+        .fill(IVORY_CARD)
+        .stroke(Stroke::new(1.5, INK))
+        .corner_radius(7)
+        .inner_margin(Margin::symmetric(14, 11))
+        .shadow(egui::Shadow {
+            offset: [0, 2],
+            blur: 0,
+            spread: 0,
+            color: PAPER_SHADOW,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().max(220.0));
+
+            // Top row: Unlock count + ORANGE/INK points pill + Ranked/Casual session badge
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                ui.label(
+                    RichText::new(format!("{unlocked_cnt} / {total_cnt} Unlocked"))
+                        .size(15.5)
+                        .strong()
+                        .color(INK),
+                );
+
+                // Points pill (KIU ORANGE fill + INK border + INK text)
+                egui::Frame::new()
+                    .fill(ORANGE)
+                    .stroke(Stroke::new(1.2, INK))
+                    .corner_radius(10)
+                    .inner_margin(Margin::symmetric(9, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {} PTS",
+                                format_commas(u64::from(unlocked_pts)),
+                                format_commas(u64::from(max_pts)),
+                            ))
+                            .size(11.5)
+                            .strong()
+                            .color(INK),
+                        );
+                    });
+
+                // Session Ranked / Casual badge
+                let (badge_fill, badge_text, badge_tip) = match session_casual.as_deref() {
+                    None => (
+                        RANKED_GREEN,
+                        "★ RANKED SESSION".to_owned(),
+                        "Clean session — achievements unlock as Ranked and high scores submit to Ranked leaderboards.",
+                    ),
+                    Some(reason) => (
+                        CASUAL_SLATE,
+                        format!("CASUAL · {}", format_casual_reason(reason)),
+                        "Achievements still unlock and save locally as Casual. Relaunch cleanly without cheats or save-state loads for a fresh Ranked session.",
+                    ),
+                };
+                egui::Frame::new()
+                    .fill(badge_fill)
+                    .stroke(Stroke::new(1.2, INK))
+                    .corner_radius(10)
+                    .inner_margin(Margin::symmetric(9, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(badge_text)
+                                .size(11.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .on_hover_text(badge_tip);
+                    });
+
+                if rl_connected {
+                    egui::Frame::new()
+                        .fill(PAPER)
+                        .stroke(Stroke::new(1.1, INK))
+                        .corner_radius(10)
+                        .inner_margin(Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("RecompLauncher Linked")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(INK),
+                            );
+                        });
+                }
+            });
+
+            ui.add_space(7.0);
+            paint_kiu_progress_bar(ui, pct, 11.0, RED);
+            ui.add_space(9.0);
+
+            // Bottom row: Popups segmented control + Test Popup button
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                ui.label(
+                    RichText::new("Popups:")
+                        .size(12.5)
+                        .strong()
+                        .color(INK),
+                )
+                .on_hover_text(
+                    "Auto shows in-app parchment popups standalone and defers to RecompLauncher's overlay when launched through RecompLauncher.",
+                );
+
+                for mode in AchievementPopupMode::ALL {
+                    let active = settings.achievement_popups == mode;
+                    let tip = match mode {
+                        AchievementPopupMode::Auto => {
+                            "Show in-app parchment popups standalone; suppress automatically when RecompLauncher is connected."
+                        }
+                        AchievementPopupMode::Always => "Always show the in-app parchment popup.",
+                        AchievementPopupMode::Off => {
+                            "Disable in-app popups (achievements still unlock and save silently)."
+                        }
+                    };
+                    if parchment_button(ui, mode.name(), vec2(64.0, 26.0), active)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        settings.achievement_popups = mode;
+                    }
+                }
+
+                ui.add_space(8.0);
+                if parchment_button(ui, "Test Popup", vec2(96.0, 26.0), false)
+                    .on_hover_text("Preview the top-right KIU parchment achievement slide-out toast.")
+                    .clicked()
+                {
+                    actions.push(Action::TestAchievementPopup);
+                }
+            });
+        });
+
+    ui.add_space(10.0);
+
+    // 2. Category Filter Pills
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+        for filter in AchievementFilter::ALL {
+            let active = menus.achievements.filter == filter;
+            let pill_w = match filter {
+                AchievementFilter::All => 74.0,
+                AchievementFilter::Story => 82.0,
+                AchievementFilter::Intensity9 => 72.0,
+                AchievementFilter::TreasureHunt => 132.0,
+                AchievementFilter::Collection => 104.0,
+                AchievementFilter::HighScores => 118.0,
+            };
+            if parchment_button(ui, filter.label_for(revealed), vec2(pill_w, 26.0), active).clicked() {
+                menus.achievements.filter = filter;
+            }
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // 3. Content View: High Scores Table OR Achievement Cards
+    if menus.achievements.filter == AchievementFilter::HighScores {
+        tab_achievements_high_scores(ui, menus, revealed);
+        return;
+    }
+
+    let filter = menus.achievements.filter;
+    for def in CATALOG
+        .iter()
+        .filter(|d| (revealed || !d.is_post_ch9_spoiler()) && filter.matches(d))
+    {
+        let record = menus.achievements.store.unlocked_record(def.id);
+        let unlocked = record.is_some();
+        let ranked = record.is_none_or(|r| r.ranked);
+
+        let (card_fill, card_stroke, card_shadow) = if unlocked {
+            (
+                IVORY_CARD,
+                Stroke::new(1.5, INK),
+                egui::Shadow {
+                    offset: [0, 2],
+                    blur: 0,
+                    spread: 0,
+                    color: PAPER_SHADOW,
+                },
+            )
+        } else {
+            (PAPER_LINE, Stroke::new(1.1, PAPER_SHADOW), egui::Shadow::NONE)
+        };
+
+        egui::Frame::new()
+            .fill(card_fill)
+            .stroke(card_stroke)
+            .corner_radius(6)
+            .inner_margin(Margin::symmetric(11, 8))
+            .shadow(card_shadow)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().max(220.0));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+
+                    // Left character portrait stamp (or fallback storybook emblem) + points pill
+                    let (med_rect, _) = ui.allocate_exact_size(vec2(56.0, 58.0), Sense::hover());
+                    let center = pos2(med_rect.center().x, med_rect.min.y + 21.0);
+                    paint_achievement_badge(
+                        ui.ctx(),
+                        ui.painter(),
+                        center,
+                        20.0,
+                        def,
+                        unlocked,
+                        ranked,
+                        1.0,
+                        Some(&mut menus.achievements.icons),
+                    );
+                    let (pts_bg, pts_fg, pts_border) = if !unlocked {
+                        (PAPER_SHADOW, INK, PAPER_SHADOW)
+                    } else if ranked {
+                        (RED, Color32::WHITE, INK)
+                    } else {
+                        (CASUAL_SLATE, Color32::WHITE, INK)
+                    };
+                    let pts_rect = Rect::from_center_size(
+                        pos2(med_rect.center().x, med_rect.max.y - 7.5),
+                        vec2(52.0, 15.5),
+                    );
+                    ui.painter().rect_filled(pts_rect, CornerRadius::same(7), pts_bg);
+                    ui.painter().rect_stroke(
+                        pts_rect,
+                        CornerRadius::same(7),
+                        Stroke::new(1.0, pts_border),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        pts_rect.center(),
+                        Align2::CENTER_CENTER,
+                        format!("{} PTS", def.points),
+                        FontId::proportional(9.5),
+                        pts_fg,
+                    );
+
+                    // Right details column
+                    ui.vertical(|ui| {
+                        ui.set_width((ui.available_width() - 4.0).max(140.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+                            ui.label(
+                                RichText::new(def.display_title(revealed))
+                                    .size(13.5)
+                                    .strong()
+                                    .color(if unlocked { INK } else { MUTED_INK }),
+                            );
+                            if def.is_win {
+                                egui::Frame::new()
+                                    .fill(RED)
+                                    .stroke(Stroke::new(1.0, INK))
+                                    .corner_radius(6)
+                                    .inner_margin(Margin::symmetric(5, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("WIN")
+                                                .size(9.5)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        );
+                                    });
+                            }
+                            if let Some(rec) = record {
+                                let (tag_bg, tag_fg, tag_label) = if rec.ranked {
+                                    (ORANGE, INK, "RANKED")
+                                } else {
+                                    (CASUAL_SLATE, Color32::WHITE, "CASUAL")
+                                };
+                                egui::Frame::new()
+                                    .fill(tag_bg)
+                                    .stroke(Stroke::new(1.0, INK))
+                                    .corner_radius(6)
+                                    .inner_margin(Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(tag_label)
+                                                .size(9.5)
+                                                .strong()
+                                                .color(tag_fg),
+                                        );
+                                    });
+                                ui.label(
+                                    RichText::new(format_unix_date(rec.unlocked_at_unix))
+                                        .size(10.5)
+                                        .color(MUTED_INK),
+                                );
+                            }
+                        });
+
+                        ui.label(
+                            RichText::new(def.description)
+                                .size(12.0)
+                                .color(MUTED_INK),
+                        );
+
+                        if !unlocked {
+                            if let Some((cur, target, unit)) =
+                                menus.achievements.store.progress_for(def)
+                            {
+                                ui.add_space(4.0);
+                                let frac = if target > 0 {
+                                    (cur.min(target) as f32) / (target as f32)
+                                } else {
+                                    0.0
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width((ui.available_width() - 128.0).max(80.0));
+                                        ui.add_space(3.0);
+                                        paint_kiu_progress_bar(ui, frac, 7.5, ORANGE);
+                                    });
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} / {} {unit}",
+                                            format_commas(cur.min(target)),
+                                            format_commas(target)
+                                        ))
+                                        .size(10.5)
+                                        .strong()
+                                        .color(MUTED_INK),
+                                    );
+                                });
+                            }
+                        }
+                    });
+                });
+            });
+        ui.add_space(5.0);
+    }
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn tab_achievements_high_scores(ui: &mut Ui, menus: &Menus, post_ch9_revealed: bool) {
+    use crate::achievements::format_commas;
+    use crate::discord::KIU_CHAPTER_TITLES;
+    use ach_palette::*;
+
+    let progress = menus.achievements.store.progress();
+
+    egui::Frame::new()
+        .fill(IVORY_CARD)
+        .stroke(Stroke::new(1.5, INK))
+        .corner_radius(7)
+        .inner_margin(Margin::symmetric(10, 8))
+        .shadow(egui::Shadow {
+            offset: [0, 2],
+            blur: 0,
+            spread: 0,
+            color: PAPER_SHADOW,
+        })
+        .show(ui, |ui| {
+            let total_w = ui.available_width().max(260.0);
+            ui.set_width(total_w);
+            let col_ch_end = 42.0_f32;
+            let col_inten_w = 110.0_f32;
+            let col_score_w = 116.0_f32;
+            let col_score_x = total_w - col_inten_w - col_score_w;
+            let col_inten_x = total_w - col_inten_w;
+
+            // Header bar
+            let (hdr_rect, _) = ui.allocate_exact_size(vec2(total_w, 26.0), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(hdr_rect, CornerRadius::same(4), PAPER_LINE);
+            painter.rect_stroke(
+                hdr_rect,
+                CornerRadius::same(4),
+                Stroke::new(1.2, INK),
+                StrokeKind::Inside,
+            );
+            let hdr_font = FontId::proportional(11.0);
+            painter.text(
+                pos2(hdr_rect.min.x + col_ch_end * 0.5, hdr_rect.center().y),
+                Align2::CENTER_CENTER,
+                "CH",
+                hdr_font.clone(),
+                INK,
+            );
+            painter.text(
+                pos2(hdr_rect.min.x + col_ch_end + 8.0, hdr_rect.center().y),
+                Align2::LEFT_CENTER,
+                "CHAPTER",
+                hdr_font.clone(),
+                INK,
+            );
+            painter.text(
+                pos2(hdr_rect.min.x + col_score_x + col_score_w - 10.0, hdr_rect.center().y),
+                Align2::RIGHT_CENTER,
+                "PERSONAL BEST",
+                hdr_font.clone(),
+                INK,
+            );
+            painter.text(
+                pos2(hdr_rect.min.x + col_inten_x + col_inten_w * 0.5, hdr_rect.center().y),
+                Align2::CENTER_CENTER,
+                "MAX INTENSITY",
+                hdr_font,
+                INK,
+            );
+
+            ui.add_space(4.0);
+
+            let visible_chapters = if post_ch9_revealed {
+                KIU_CHAPTER_TITLES.len()
+            } else {
+                9
+            };
+            for (idx, title) in KIU_CHAPTER_TITLES.iter().take(visible_chapters).enumerate() {
+                let score = progress.chapter_scores[idx];
+                let inten = progress.chapter_intensities[idx];
+                let (row_rect, _) = ui.allocate_exact_size(vec2(total_w, 26.0), Sense::hover());
+                let painter = ui.painter();
+                let row_bg = if idx % 2 == 0 { IVORY_CARD } else { PAPER };
+                painter.rect_filled(row_rect, CornerRadius::same(3), row_bg);
+
+                let cy = row_rect.center().y;
+                // Chapter number
+                painter.text(
+                    pos2(row_rect.min.x + col_ch_end * 0.5, cy),
+                    Align2::CENTER_CENTER,
+                    format!("{:02}", idx + 1),
+                    FontId::proportional(12.0),
+                    RED,
+                );
+                // Chapter title (left-aligned, clipped safely before score column)
+                let title_clip = Rect::from_min_max(
+                    pos2(row_rect.min.x + col_ch_end + 8.0, row_rect.min.y),
+                    pos2(row_rect.min.x + col_score_x - 8.0, row_rect.max.y),
+                );
+                painter.with_clip_rect(title_clip.intersect(painter.clip_rect())).text(
+                    pos2(row_rect.min.x + col_ch_end + 8.0, cy),
+                    Align2::LEFT_CENTER,
+                    *title,
+                    FontId::proportional(12.5),
+                    INK,
+                );
+                // Personal best score (right-aligned)
+                let score_str = if score > 0 {
+                    format_commas(score as u64)
+                } else {
+                    "—".to_owned()
+                };
+                painter.text(
+                    pos2(row_rect.min.x + col_score_x + col_score_w - 10.0, cy),
+                    Align2::RIGHT_CENTER,
+                    score_str,
+                    FontId::proportional(12.5),
+                    if score > 0 { INK } else { MUTED_INK },
+                );
+                // Max cleared intensity (centered badge/value)
+                let inten_cx = row_rect.min.x + col_inten_x + col_inten_w * 0.5;
+                if inten.is_finite() && inten >= 8.99 {
+                    let pill = Rect::from_center_size(pos2(inten_cx, cy), vec2(56.0, 18.0));
+                    painter.rect_filled(pill, CornerRadius::same(9), RED);
+                    painter.rect_stroke(
+                        pill,
+                        CornerRadius::same(9),
+                        Stroke::new(1.2, INK),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        pill.center(),
+                        Align2::CENTER_CENTER,
+                        "★ 9.0",
+                        FontId::proportional(11.0),
+                        Color32::WHITE,
+                    );
+                } else if inten.is_finite() && inten > 0.0 {
+                    painter.text(
+                        pos2(inten_cx, cy),
+                        Align2::CENTER_CENTER,
+                        format!("{inten:.1}"),
+                        FontId::proportional(12.5),
+                        INK,
+                    );
+                } else {
+                    painter.text(
+                        pos2(inten_cx, cy),
+                        Align2::CENTER_CENTER,
+                        "—",
+                        FontId::proportional(12.5),
+                        MUTED_INK,
+                    );
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -8465,5 +10072,560 @@ mod tests {
         render_tab(SettingsTab::Mods, &out_dir.join("qa_tab_06_mods.png"));
         render_tab(SettingsTab::System, &out_dir.join("qa_tab_07_system.png"));
         render_tab(SettingsTab::Community, &out_dir.join("qa_tab_08_community.png"));
+    }
+
+    #[cfg(not(target_os = "horizon"))]
+    #[test]
+    fn achievements_modal_renders_cleanly_within_viewport() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        let mut menus = Menus::default();
+        let mut settings = Settings::default();
+        menus.kiu_mode = true;
+        menus.achievements_open = true;
+        menus.achievements.store.seed_for_ui_preview();
+        for _ in 0..2 {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = menus.achievements_modal(ui.ctx(), &mut settings);
+                },
+            )
+            .drop_without_applying_deltas();
+        }
+        let rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("kiu achievements")))
+            .expect("achievements modal should render");
+        assert!(screen.contains_rect(rect), "achievements modal {rect:?} overflowed {screen:?}");
+    }
+
+    #[cfg(not(target_os = "horizon"))]
+    #[test]
+    #[ignore = "renders Achievements tab, High Scores sub-view, and top-right parchment toast PNGs for visual QA"]
+    fn render_achievements_ui_and_toast_qa() {
+        use std::collections::HashMap;
+        use crate::achievements::{by_event, AchievementFilter, ActiveToastFrame, ToastEntry};
+
+        const W: u32 = 1280;
+        const H: u32 = 720;
+
+        let out_dir = std::path::PathBuf::from(
+            std::env::var("KIU_QA_OUT_DIR").expect("set KIU_QA_OUT_DIR"),
+        );
+        std::fs::create_dir_all(&out_dir).expect("create KIU_QA_OUT_DIR");
+
+        let rasterize_egui = |bg: [u8; 4], save_to: &std::path::Path, mut draw_fn: Box<dyn FnMut(&egui::Context)>| {
+            let ctx = egui::Context::default();
+            for candidate in [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ] {
+                if let Ok(bytes) = std::fs::read(candidate) {
+                    let mut fonts = egui::FontDefinitions::default();
+                    fonts
+                        .font_data
+                        .insert("sys_fallback".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                        fonts.families.entry(family).or_default().push("sys_fallback".to_owned());
+                    }
+                    ctx.set_fonts(fonts);
+                    break;
+                }
+            }
+            let mut textures: HashMap<egui::TextureId, (u32, u32, Vec<[u8; 4]>)> = HashMap::new();
+            let mut final_primitives = Vec::new();
+            for frame in 0..5 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W as f32, H as f32))),
+                        time: Some(frame as f64 * 0.15),
+                        ..Default::default()
+                    },
+                    |ui| draw_fn(ui.ctx()),
+                );
+                for (id, deltas) in std::mem::take(&mut out.textures_delta.set) {
+                    for delta in deltas {
+                        let egui::ImageData::Color(img) = delta.image;
+                        let (tw, th) = (img.width() as u32, img.height() as u32);
+                        if let Some([ox, oy]) = delta.pos {
+                            if let Some((ew, _eh, pix)) = textures.get_mut(&id) {
+                                for y in 0..th {
+                                    for x in 0..tw {
+                                        let dst = ((oy as u32 + y) * *ew + (ox as u32 + x)) as usize;
+                                        if dst < pix.len() {
+                                            pix[dst] = img.pixels[(y * tw + x) as usize].to_array();
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let pix = img.pixels.iter().map(|c| c.to_array()).collect();
+                            textures.insert(id, (tw, th, pix));
+                        }
+                    }
+                }
+                let _ = std::mem::take(&mut out.textures_delta.free);
+                if frame == 4 {
+                    final_primitives = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+                }
+            }
+
+            let mut fb = vec![bg; (W * H) as usize];
+            let sample_tex = |id: egui::TextureId, u: f32, v: f32| -> [f32; 4] {
+                let Some((tw, th, pix)) = textures.get(&id) else {
+                    return [1.0, 1.0, 1.0, 1.0];
+                };
+                let fx = (u.clamp(0.0, 1.0) * (*tw as f32) - 0.5).clamp(0.0, (*tw - 1) as f32);
+                let fy = (v.clamp(0.0, 1.0) * (*th as f32) - 0.5).clamp(0.0, (*th - 1) as f32);
+                let x0 = fx.floor() as u32;
+                let y0 = fy.floor() as u32;
+                let x1 = (x0 + 1).min(*tw - 1);
+                let y1 = (y0 + 1).min(*th - 1);
+                let tx = fx - x0 as f32;
+                let ty = fy - y0 as f32;
+                let p00 = pix[(y0 * *tw + x0) as usize];
+                let p10 = pix[(y0 * *tw + x1) as usize];
+                let p01 = pix[(y1 * *tw + x0) as usize];
+                let p11 = pix[(y1 * *tw + x1) as usize];
+                let mut out = [0.0f32; 4];
+                for c in 0..4 {
+                    let top = p00[c] as f32 * (1.0 - tx) + p10[c] as f32 * tx;
+                    let bot = p01[c] as f32 * (1.0 - tx) + p11[c] as f32 * tx;
+                    out[c] = (top * (1.0 - ty) + bot * ty) / 255.0;
+                }
+                out
+            };
+
+            for clipped in final_primitives {
+                let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive else {
+                    continue;
+                };
+                let cx0 = (clipped.clip_rect.min.x.floor() as i32).clamp(0, W as i32);
+                let cy0 = (clipped.clip_rect.min.y.floor() as i32).clamp(0, H as i32);
+                let cx1 = (clipped.clip_rect.max.x.ceil() as i32).clamp(0, W as i32);
+                let cy1 = (clipped.clip_rect.max.y.ceil() as i32).clamp(0, H as i32);
+                for tri in mesh.indices.chunks_exact(3) {
+                    let v0 = mesh.vertices[tri[0] as usize];
+                    let v1 = mesh.vertices[tri[1] as usize];
+                    let v2 = mesh.vertices[tri[2] as usize];
+                    let bx0 = (v0.pos.x.min(v1.pos.x).min(v2.pos.x).floor() as i32).max(cx0);
+                    let bx1 = (v0.pos.x.max(v1.pos.x).max(v2.pos.x).ceil() as i32).min(cx1 - 1);
+                    let by0 = (v0.pos.y.min(v1.pos.y).min(v2.pos.y).floor() as i32).max(cy0);
+                    let by1 = (v0.pos.y.max(v1.pos.y).max(v2.pos.y).ceil() as i32).min(cy1 - 1);
+                    if bx0 > bx1 || by0 > by1 {
+                        continue;
+                    }
+                    let area = (v1.pos.x - v0.pos.x) * (v2.pos.y - v0.pos.y)
+                        - (v2.pos.x - v0.pos.x) * (v1.pos.y - v0.pos.y);
+                    if area.abs() < 1e-5 {
+                        continue;
+                    }
+                    let inv_area = 1.0 / area;
+                    let c0 = v0.color.to_array();
+                    let c1 = v1.color.to_array();
+                    let c2 = v2.color.to_array();
+                    for py in by0..=by1 {
+                        let y = py as f32 + 0.5;
+                        for px in bx0..=bx1 {
+                            let x = px as f32 + 0.5;
+                            let w0 = ((v1.pos.x - x) * (v2.pos.y - y) - (v2.pos.x - x) * (v1.pos.y - y)) * inv_area;
+                            let w1 = ((v2.pos.x - x) * (v0.pos.y - y) - (v0.pos.x - x) * (v2.pos.y - y)) * inv_area;
+                            let w2 = 1.0 - w0 - w1;
+                            if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                                continue;
+                            }
+                            let u = w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x;
+                            let v = w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y;
+                            let tex = sample_tex(mesh.texture_id, u, v);
+                            let mut sr = [0.0f32; 4];
+                            for i in 0..4 {
+                                let vc = (w0 * c0[i] as f32 + w1 * c1[i] as f32 + w2 * c2[i] as f32) / 255.0;
+                                sr[i] = vc * tex[i];
+                            }
+                            let dst = &mut fb[(py as u32 * W + px as u32) as usize];
+                            let inv_a = (1.0 - sr[3]).clamp(0.0, 1.0);
+                            dst[0] = ((sr[0] + (dst[0] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[1] = ((sr[1] + (dst[1] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[2] = ((sr[2] + (dst[2] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[3] = 255;
+                        }
+                    }
+                }
+            }
+            let raw: Vec<u8> = fb.into_iter().flat_map(|p| p).collect();
+            image::RgbaImage::from_raw(W, H, raw)
+                .expect("valid buffer")
+                .save(save_to)
+                .expect("saved QA PNG");
+        };
+
+        // 1. Escape Pause menu showing Achievements | Camera Image and Multiplayer | Change ROM...
+        {
+            let mut menus = Menus::default();
+            menus.kiu_mode = true;
+            menus.menu_open = true;
+            rasterize_egui(
+                [22, 26, 36, 255],
+                &out_dir.join("pause_menu.png"),
+                Box::new(move |ctx| {
+                    egui::Area::new(egui::Id::new("qa_pause_host")).show(ctx, |ui| {
+                        let _ = menus.game(
+                            ui,
+                            "Kid Icarus: Uprising",
+                            Some(60.0),
+                            true,
+                            false,
+                            &[],
+                            Some("2m ago"),
+                        );
+                    });
+                }),
+            );
+        }
+
+        // Optional portrait stamp cache directory (extracted from user's local KIU ROM for QA)
+        let stamp_cache_dir = std::env::var("KIU_STAMP_CACHE_DIR")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir());
+
+        // 2. Dedicated KIU parchment ACHIEVEMENTS modal (Story view showcasing character portrait stamps)
+        {
+            let mut settings = Settings::default();
+            let mut menus = Menus::default();
+            menus.kiu_mode = true;
+            menus.achievements_open = true;
+            menus.achievements.store.seed_for_ui_preview();
+            menus.achievements.icons.set_cache_dir(stamp_cache_dir.clone());
+            menus.achievements.filter = AchievementFilter::Story;
+            rasterize_egui(
+                [22, 26, 36, 255],
+                &out_dir.join("achievements_story.png"),
+                Box::new(move |ctx| {
+                    let _ = menus.achievements_modal(ctx, &mut settings);
+                }),
+            );
+        }
+
+        // 3. Dedicated KIU parchment ACHIEVEMENTS modal (Treasure Hunt / harmonized vector icons)
+        {
+            let mut settings = Settings::default();
+            let mut menus = Menus::default();
+            menus.kiu_mode = true;
+            menus.achievements_open = true;
+            menus.achievements.store.seed_for_ui_preview();
+            menus.achievements.icons.set_cache_dir(stamp_cache_dir.clone());
+            menus.achievements.filter = AchievementFilter::TreasureHunt;
+            rasterize_egui(
+                [22, 26, 36, 255],
+                &out_dir.join("achievements_tab.png"),
+                Box::new(move |ctx| {
+                    let _ = menus.achievements_modal(ctx, &mut settings);
+                }),
+            );
+        }
+
+        // 4. Dedicated KIU parchment ACHIEVEMENTS modal (High Scores sub-view)
+        {
+            let mut settings = Settings::default();
+            let mut menus = Menus::default();
+            menus.kiu_mode = true;
+            menus.achievements_open = true;
+            menus.achievements.store.seed_for_ui_preview();
+            menus.achievements.icons.set_cache_dir(stamp_cache_dir.clone());
+            menus.achievements.filter = AchievementFilter::HighScores;
+            rasterize_egui(
+                [22, 26, 36, 255],
+                &out_dir.join("achievements_high_scores.png"),
+                Box::new(move |ctx| {
+                    let _ = menus.achievements_modal(ctx, &mut settings);
+                }),
+            );
+        }
+
+        // 5. Top-right KIU parchment slide-out toast over gameplay viewport (with Medusa portrait stamp!)
+        {
+            let def = by_event("ch09_clear").unwrap();
+            let frame = ActiveToastFrame {
+                entry: ToastEntry { def, ranked: true },
+                slide: 1.0,
+                alpha: 1.0,
+            };
+            let mut icon_cache = crate::achievements::AchievementIconCache::default();
+            icon_cache.set_cache_dir(stamp_cache_dir);
+            rasterize_egui(
+                [36, 62, 102, 255],
+                &out_dir.join("achievement_toast.png"),
+                Box::new(move |ctx| {
+                    paint_achievement_toast(ctx, frame, Some(&mut icon_cache));
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn hud_designer_subtitles_scale_offset_and_reset() {
+        let mut hud = HudSettings::default();
+        let empty_tex = ResolvedHudTextures {
+            is_rom_extracted: false,
+            backdrop: None,
+            health: None,
+            score: None,
+            counters: None,
+            powers: None,
+            air_orbs: None,
+            buffs: None,
+            item_card: None,
+            portrait_left: None,
+            portrait_right: None,
+        };
+
+        for mode in [HudCombatMode::Ground, HudCombatMode::Air] {
+            assert!(EditorWidget::for_mode(mode).contains(&EditorWidget::Subtitles));
+            assert!(EditorWidget::toggle_order(mode).contains(&EditorWidget::Subtitles));
+            assert!(EditorWidget::Subtitles.is_movable());
+            assert!(EditorWidget::Subtitles.is_visible_in(&hud, mode));
+            assert!((EditorWidget::Subtitles.scale_in(&hud, mode) - 1.0).abs() < 1e-6);
+
+            let base_layout = HudPreviewLayout::compute(&hud, mode, &empty_tex);
+            EditorWidget::Subtitles.set_scale_in(&mut hud, mode, 1.35);
+            let scaled_layout = HudPreviewLayout::compute(&hud, mode, &empty_tex);
+            assert!(
+                (scaled_layout.subtitles[2] / base_layout.subtitles[2] - 1.35).abs() < 1e-3,
+                "subtitle preview width must scale live by 1.35x"
+            );
+            assert!(
+                (scaled_layout.subtitles[3] / base_layout.subtitles[3] - 1.35).abs() < 1e-3,
+                "subtitle preview height must scale live by 1.35x"
+            );
+
+            // Corner resize keeps Subtitles centered (no position shift) and updates scale cleanly.
+            let [rx, ry, rw, rh] = scaled_layout.subtitles;
+            let (new_scale, new_pos) = compute_corner_resize(
+                EditorWidget::Subtitles,
+                ResizeCorner::NE,
+                false,
+                scaled_layout.subtitles,
+                1.35,
+                [rx + rw + 16.0, ry - 8.0],
+            );
+            assert!(new_scale > 1.35 && new_scale <= HudSettings::SUBTITLE_SCALE_MAX);
+            assert!(new_pos.is_none());
+
+            // Dragging updates subtitle_offset and round-trips through HudPreviewLayout.
+            EditorWidget::Subtitles.set_custom_screen_pos_in(
+                &mut hud,
+                mode,
+                [rx + 18.0, ry - 24.0],
+                [rw, rh],
+            );
+            let moved_layout = HudPreviewLayout::compute(&hud, mode, &empty_tex);
+            assert!((moved_layout.subtitles[0] - (rx + 18.0)).abs() < 0.5);
+            assert!((moved_layout.subtitles[1] - (ry - 24.0)).abs() < 0.5);
+
+            // Reset Element restores 100% scale and Bottom-Center (0, 0) offset.
+            EditorWidget::Subtitles.reset_element_in(&mut hud, mode);
+            assert!((EditorWidget::Subtitles.scale_in(&hud, mode) - 1.0).abs() < 1e-6);
+            assert_eq!(EditorWidget::Subtitles.position_readout_in(&hud, mode), "Bottom-Center");
+        }
+    }
+
+    #[test]
+    #[ignore = "renders HUD Designer with Subtitles selected at 135% scale for visual QA"]
+    fn render_hud_designer_text_scale_qa() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        const W: u32 = 1280;
+        const H: u32 = 720;
+
+        let out_path = PathBuf::from(
+            std::env::var("KIU_TEXT_SCALE_OUT").expect("set KIU_TEXT_SCALE_OUT to output PNG path"),
+        );
+        let cache_dir = std::env::var("KIU_TEXT_SCALE_CACHE_DIR").ok().map(PathBuf::from);
+        let mut hud_preview = match cache_dir.as_deref() {
+            Some(dir) if dir.is_dir() => HudPreviewCache::load_from_cache_dir(dir),
+            _ => HudPreviewCache::default(),
+        };
+
+        let ctx = egui::Context::default();
+        for candidate in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ] {
+            if let Ok(bytes) = std::fs::read(candidate) {
+                let mut fonts = egui::FontDefinitions::default();
+                fonts
+                    .font_data
+                    .insert("sys_fallback".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                    fonts.families.entry(family).or_default().push("sys_fallback".to_owned());
+                }
+                ctx.set_fonts(fonts);
+                break;
+            }
+        }
+
+        // Pre-select Subtitles at 135% scale so the QA screenshot showcases the bounding box,
+        // live scaled 2-line KIU dialogue text, and the Subtitles Text scale inspector!
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("kiu_hud_editor_state"),
+                HudEditorState {
+                    selected: Some(EditorWidget::Subtitles),
+                    ..HudEditorState::default()
+                },
+            );
+        });
+
+        let mut settings = Settings::default();
+        settings.hud.subtitle_scale = 1.35;
+        settings.hud.preset = settings.hud.detect_preset();
+
+        let mut menus = Menus::default();
+        menus.kiu_mode = true;
+        menus.settings_open = true;
+        menus.settings_anim = 1.0;
+        menus.settings_tab = SettingsTab::Hud;
+        menus.hud_editor_open = true;
+        menus.hud_combat_mode = HudCombatMode::Ground;
+
+        let mut textures: HashMap<egui::TextureId, (u32, u32, Vec<[u8; 4]>)> = HashMap::new();
+        let mut final_primitives = Vec::new();
+        for frame in 0..6 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W as f32, H as f32))),
+                    time: Some(frame as f64 * 0.15),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = menus.options(ui.ctx(), &mut settings, None, &mut hud_preview);
+                },
+            );
+            for (id, deltas) in std::mem::take(&mut out.textures_delta.set) {
+                for delta in deltas {
+                    let egui::ImageData::Color(img) = delta.image;
+                    let (tw, th) = (img.width() as u32, img.height() as u32);
+                    if let Some([ox, oy]) = delta.pos {
+                        if let Some((ew, _eh, pix)) = textures.get_mut(&id) {
+                            for y in 0..th {
+                                for x in 0..tw {
+                                    let dst = ((oy as u32 + y) * *ew + (ox as u32 + x)) as usize;
+                                    if dst < pix.len() {
+                                        pix[dst] = img.pixels[(y * tw + x) as usize].to_array();
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let pix = img.pixels.iter().map(|c| c.to_array()).collect();
+                        textures.insert(id, (tw, th, pix));
+                    }
+                }
+            }
+            let _ = std::mem::take(&mut out.textures_delta.free);
+            if frame == 5 {
+                final_primitives = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+            }
+        }
+
+        let mut fb = vec![[18u8, 18, 22, 255]; (W * H) as usize];
+        let sample_tex = |id: egui::TextureId, u: f32, v: f32| -> [f32; 4] {
+            let Some((tw, th, pix)) = textures.get(&id) else {
+                return [1.0, 1.0, 1.0, 1.0];
+            };
+            let fx = (u.clamp(0.0, 1.0) * (*tw as f32) - 0.5).clamp(0.0, (*tw - 1) as f32);
+            let fy = (v.clamp(0.0, 1.0) * (*th as f32) - 0.5).clamp(0.0, (*th - 1) as f32);
+            let x0 = fx.floor() as u32;
+            let y0 = fy.floor() as u32;
+            let x1 = (x0 + 1).min(*tw - 1);
+            let y1 = (y0 + 1).min(*th - 1);
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let p00 = pix[(y0 * *tw + x0) as usize];
+            let p10 = pix[(y0 * *tw + x1) as usize];
+            let p01 = pix[(y1 * *tw + x0) as usize];
+            let p11 = pix[(y1 * *tw + x1) as usize];
+            let mut out = [0.0f32; 4];
+            for c in 0..4 {
+                let top = p00[c] as f32 * (1.0 - tx) + p10[c] as f32 * tx;
+                let bot = p01[c] as f32 * (1.0 - tx) + p11[c] as f32 * tx;
+                out[c] = (top * (1.0 - ty) + bot * ty) / 255.0;
+            }
+            out
+        };
+
+        for clipped in final_primitives {
+            let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive else {
+                continue;
+            };
+            let cx0 = (clipped.clip_rect.min.x.floor() as i32).clamp(0, W as i32);
+            let cy0 = (clipped.clip_rect.min.y.floor() as i32).clamp(0, H as i32);
+            let cx1 = (clipped.clip_rect.max.x.ceil() as i32).clamp(0, W as i32);
+            let cy1 = (clipped.clip_rect.max.y.ceil() as i32).clamp(0, H as i32);
+            for tri in mesh.indices.chunks_exact(3) {
+                let v0 = mesh.vertices[tri[0] as usize];
+                let v1 = mesh.vertices[tri[1] as usize];
+                let v2 = mesh.vertices[tri[2] as usize];
+                let min_x = v0.pos.x.min(v1.pos.x).min(v2.pos.x).floor() as i32;
+                let max_x = v0.pos.x.max(v1.pos.x).max(v2.pos.x).ceil() as i32;
+                let min_y = v0.pos.y.min(v1.pos.y).min(v2.pos.y).floor() as i32;
+                let max_y = v0.pos.y.max(v1.pos.y).max(v2.pos.y).ceil() as i32;
+                let bx0 = min_x.max(cx0);
+                let bx1 = max_x.min(cx1 - 1);
+                let by0 = min_y.max(cy0);
+                let by1 = max_y.min(cy1 - 1);
+                if bx0 > bx1 || by0 > by1 {
+                    continue;
+                }
+                let area = (v1.pos.x - v0.pos.x) * (v2.pos.y - v0.pos.y)
+                    - (v2.pos.x - v0.pos.x) * (v1.pos.y - v0.pos.y);
+                if area.abs() < 1e-5 {
+                    continue;
+                }
+                let inv_area = 1.0 / area;
+                let c0 = v0.color.to_array();
+                let c1 = v1.color.to_array();
+                let c2 = v2.color.to_array();
+                for py in by0..=by1 {
+                    let y = py as f32 + 0.5;
+                    for px in bx0..=bx1 {
+                        let x = px as f32 + 0.5;
+                        let w0 = ((v1.pos.x - x) * (v2.pos.y - y) - (v2.pos.x - x) * (v1.pos.y - y)) * inv_area;
+                        let w1 = ((v2.pos.x - x) * (v0.pos.y - y) - (v0.pos.x - x) * (v2.pos.y - y)) * inv_area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                            continue;
+                        }
+                        let u = w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x;
+                        let v = w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y;
+                        let tex = sample_tex(mesh.texture_id, u, v);
+                        let mut sr = [0.0f32; 4];
+                        for i in 0..4 {
+                            let vc = (w0 * c0[i] as f32 + w1 * c1[i] as f32 + w2 * c2[i] as f32) / 255.0;
+                            sr[i] = vc * tex[i];
+                        }
+                        let dst = &mut fb[(py as u32 * W + px as u32) as usize];
+                        let inv_a = (1.0 - sr[3]).clamp(0.0, 1.0);
+                        dst[0] = ((sr[0] + (dst[0] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        dst[1] = ((sr[1] + (dst[1] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        dst[2] = ((sr[2] + (dst[2] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        dst[3] = 255;
+                    }
+                }
+            }
+        }
+
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let raw: Vec<u8> = fb.into_iter().flat_map(|p| p).collect();
+        let img = image::RgbaImage::from_raw(W, H, raw).expect("valid 1280x720 buffer");
+        img.save(&out_path).expect("saved QA HUD Designer PNG");
     }
 }

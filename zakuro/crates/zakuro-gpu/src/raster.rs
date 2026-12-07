@@ -11,6 +11,8 @@ use crate::lighting::{Lighting, Tables};
 
 #[cfg(feature = "vulkan")]
 pub(crate) mod hardware;
+#[cfg(any(feature = "vulkan", test))]
+pub(crate) mod slab;
 use crate::texture::TextureFormat;
 use crate::shader::{self, ShaderUnit, Vec4};
 use crate::{format::ColorFormat, GpuMemory};
@@ -1523,6 +1525,7 @@ struct MirroredEyeSnapshot {
     hud: Vec<PortraitDraw>,
     power_label: Vec<PortraitDraw>,
     dialogue: Vec<PortraitDraw>,
+    dialogue_shadow_scale: f32,
 }
 
 impl MirroredEyeSnapshot {
@@ -1574,6 +1577,9 @@ pub(crate) struct Portraits {
     /// Play), and the last of it, as with the battle display.
     dialogue: Vec<PortraitDraw>,
     last_dialogue: Vec<PortraitDraw>,
+    /// effective subtitle scale of the queued mirrored dialogue draws so
+    /// `draw_subtitle_shadow_scaled` matches the scaled glyphs on both eyes.
+    dialogue_shadow_scale: f32,
     /// flushes since the top screen last drew subtitles of its own.
     top_subtitle_quiet: u32,
     /// flushes in a row the bottom screen drew the dialogue box's text, which
@@ -1721,6 +1727,17 @@ pub(crate) struct Portraits {
     solo_missed: u8,
     /// whether the game is currently rendering the Solo Hub UI.
     pub(crate) solo_active: bool,
+    /// whether Solo Hub's `MenSgHomeBt0007` dialogue reveal (`128x128 Etc1` pedestal-cut
+    /// portraits in `031.zrc` Viridi / `030.zrc` Palutena) was seen on the bottom screen since flush.
+    solo_talk_seen: bool,
+    /// consecutive top-screen transfers without Solo Hub dialogue portraits while `solo_talk_active` is set.
+    solo_talk_missed: u8,
+    /// whether Solo Hub's `MenSgHomeBt0007` dialogue reveal is currently active.
+    pub(crate) solo_talk_active: bool,
+    /// mirrored `MenSgHomeBt0007` 128x128 character portraits collected this bottom pass for `flush_portraits`.
+    solo_talk: Vec<PortraitDraw>,
+    /// last flushed `MenSgHomeBt0007` portraits retained across top-only refresh frames.
+    last_solo_talk: Vec<PortraitDraw>,
     /// state machine step (`0..=4`) matching File Select's top-screen draw sequence.
     file_top_step: u8,
     /// whether File Select's top-screen lined paper & speech bubble were seen since last flush.
@@ -1737,6 +1754,20 @@ pub(crate) struct Portraits {
     pub(crate) file_modal_seen: bool,
     /// whether File Select is currently presenting a sub-prompt modal on the bottom screen.
     pub(crate) file_modal_active: bool,
+    /// whether New File Profile / Birthday Entry's top-screen `512x256 Etc1` draw was seen this frame.
+    profile_top_seen: bool,
+    /// consecutive top-screen transfers without New File Profile draws.
+    profile_missed: u8,
+    /// whether the game is currently rendering KIU's New File Profile / Birthday Entry UI.
+    pub(crate) profile_active: bool,
+    /// whether New File Profile's bottom `#00FFFF` chroma canvas has been painted this frame.
+    pub(crate) profile_bot_painted: bool,
+    /// bottom-screen sub-mode observed in the current pass (`0` = none/blank, `1` = Yes/No,
+    /// `2` = Birthday Entry `256x256 Rgb565`, `3` = Notice dialog).
+    pub(crate) profile_sub_seen: u8,
+    /// latched presenter sub-mode for `ScreenLayout::NewFileProfile` (`1` = Yes/No / blank,
+    /// `2` = Birthday Entry framed card, `3` = Notice dialog framed card).
+    pub(crate) profile_sub: u8,
     /// state machine step (`0..=2`) matching Weapon Select / Category Select's top pass.
     weapon_step: u8,
     /// state machine step (`0..=3`) matching Gear Hub's top pass
@@ -2190,6 +2221,157 @@ fn centered_subtitle(vertices: &[Vertex], lines: &[TextLine]) -> Option<Vec<Vert
         }
     }
     Some(out)
+}
+
+/// Scales and offsets top-screen battle subtitle vertices around their horizontal center
+/// and bottom-strip anchor, preserving 1:1 glyph aspect ratio across widescreen aspect
+/// ratios and keeping multi-line vertical spacing proportional to `subtitle_scale`.
+///
+/// When `subtitle_scale == 1.0` and `subtitle_offset == [0.0, 0.0]`, executes the exact
+/// bit-identical widescreen-compensation fast path and returns `1.0`.
+/// Returns the effective vertical scale factor (after any gentle uniform fit-to-screen
+/// clamp) so `draw_subtitle_shadow_scaled` can scale the drop shadow proportionally.
+fn transform_subtitle_vertices(
+    vertices: &mut [Vertex],
+    lines: &[TextLine],
+    scale_x: f32,
+    subtitle_scale: f32,
+    subtitle_offset: [f32; 2],
+    centered_ok: bool,
+) -> f32 {
+    let s = if subtitle_scale.is_finite() {
+        subtitle_scale.clamp(crate::hud::SUBTITLE_SCALE_MIN, crate::hud::SUBTITLE_SCALE_MAX)
+    } else {
+        1.0
+    };
+    let [off_x, off_y] = crate::hud::clamp_subtitle_offset(subtitle_offset);
+    if (s - 1.0).abs() <= 1e-4 && off_x.abs() <= 1e-4 && off_y.abs() <= 1e-4 {
+        if (scale_x - 1.0).abs() > 1e-4 {
+            let max_abs_y = vertices
+                .iter()
+                .filter(|v| v.clip[3].abs() > 1e-6)
+                .map(|v| (v.clip[1] / v.clip[3]).abs())
+                .fold(0.0f32, f32::max);
+            // On narrow 4:3 CRTs (`scale_x = 1.25`), fit extra-wide subtitle
+            // lines cleanly inside ±0.96 so outer letters never clip off-screen.
+            let sub_sx = if scale_x > 1.0 && max_abs_y > 1e-4 {
+                scale_x.min(0.96 / max_abs_y)
+            } else {
+                scale_x
+            };
+            for v in vertices.iter_mut() {
+                v.clip[1] *= sub_sx;
+            }
+        }
+        return 1.0;
+    }
+
+    let (mut min_bx, mut max_bx) = (f32::MAX, f32::MIN);
+    let (mut min_ndc_y, mut max_ndc_y) = (f32::MAX, f32::MIN);
+    let (mut min_v, mut max_v) = (f32::MAX, f32::MIN);
+    for v in vertices.iter() {
+        let w = v.clip[3];
+        if !w.is_finite() || w.abs() < 1e-6 {
+            continue;
+        }
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+        let ndc_y = v.clip[1] / w;
+        min_bx = min_bx.min(bx);
+        max_bx = max_bx.max(bx);
+        min_ndc_y = min_ndc_y.min(ndc_y);
+        max_ndc_y = max_ndc_y.max(ndc_y);
+        min_v = min_v.min(v.texcoords[0][1]);
+        max_v = max_v.max(v.texcoords[0][1]);
+    }
+    if !(min_bx < max_bx && min_ndc_y <= max_ndc_y) {
+        return 1.0;
+    }
+
+    let anchor_bx = min_bx;
+    let anchor_ndc_y = if centered_ok { 0.0 } else { (min_ndc_y + max_ndc_y) * 0.5 };
+
+    // Measure actual visible glyph half-width from `lines` (when centered) so transparent
+    // padding on KIU's 512x128 scratch quad never triggers premature downscaling.
+    let mut visible_half_ndc_y = 0.0f32;
+    if centered_ok && !lines.is_empty() && vertices.len() >= 6 {
+        let slice0 = &vertices[..6];
+        let (mut u0, mut u1) = (f32::MAX, f32::MIN);
+        let (mut sy0, mut sy1) = (f32::MAX, f32::MIN);
+        for v in slice0 {
+            let w = v.clip[3];
+            if w.is_finite() && w.abs() > 1e-6 {
+                u0 = u0.min(v.texcoords[0][0]);
+                u1 = u1.max(v.texcoords[0][0]);
+                let ndc_y = v.clip[1] / w;
+                sy0 = sy0.min(ndc_y);
+                sy1 = sy1.max(ndc_y);
+            }
+        }
+        let du = u1 - u0;
+        let d_ndc_y = sy1 - sy0;
+        if du > 1e-5 && d_ndc_y > 1e-5 {
+            let ndc_per_u = d_ndc_y / du;
+            for line in lines {
+                let mid_v = (line.bottom + line.top) * 0.5 / 128.0;
+                if mid_v > min_v - 1e-4 && mid_v < max_v + 1e-4 {
+                    let half_u = ((line.right - line.left) * 0.5 / 512.0).max(0.0);
+                    visible_half_ndc_y = visible_half_ndc_y.max(half_u * ndc_per_u);
+                }
+            }
+        }
+    }
+    if visible_half_ndc_y <= 1e-4 {
+        visible_half_ndc_y = (max_ndc_y - anchor_ndc_y).abs().max((min_ndc_y - anchor_ndc_y).abs());
+    }
+
+    const MAX_HALF_NDC_Y: f32 = 0.96;
+    const MAX_HEIGHT_BX: f32 = 228.0;
+    let desired_sx = s * scale_x;
+    let fit_x = if visible_half_ndc_y > 1e-4 && visible_half_ndc_y * desired_sx > MAX_HALF_NDC_Y {
+        MAX_HALF_NDC_Y / (visible_half_ndc_y * desired_sx)
+    } else {
+        1.0
+    };
+    let orig_h = (max_bx - min_bx).max(1.0);
+    let fit_y = if orig_h * s > MAX_HEIGHT_BX {
+        MAX_HEIGHT_BX / (orig_h * s)
+    } else {
+        1.0
+    };
+    let fit = fit_x.min(fit_y).min(1.0);
+    let eff_scale = s * fit;
+    let eff_scale_h = eff_scale * scale_x;
+
+    // Apply offset [off_x, off_y] in 400x240 top-screen space (+x right = -ndc_y, +y down = -bx),
+    // gently clamped so visible text stays within [4..236] vertically and [-0.96..+0.96] horizontally.
+    let scaled_h = (max_bx - min_bx) * eff_scale;
+    let min_delta_bx = 4.0 - anchor_bx;
+    let max_delta_bx = (236.0 - (anchor_bx + scaled_h)).max(min_delta_bx);
+    let delta_bx = (-off_y).clamp(min_delta_bx, max_delta_bx);
+
+    let scaled_half_ndc_y = visible_half_ndc_y * eff_scale_h;
+    let lo_ndc_y = (-MAX_HALF_NDC_Y + scaled_half_ndc_y) - anchor_ndc_y;
+    let hi_ndc_y = (MAX_HALF_NDC_Y - scaled_half_ndc_y) - anchor_ndc_y;
+    let delta_ndc_y = if lo_ndc_y <= hi_ndc_y {
+        (-off_x / 200.0).clamp(lo_ndc_y, hi_ndc_y)
+    } else {
+        (lo_ndc_y + hi_ndc_y) * 0.5
+    };
+
+    for v in vertices.iter_mut() {
+        let w = v.clip[3];
+        if !w.is_finite() || w.abs() < 1e-6 {
+            continue;
+        }
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+        let ndc_y = v.clip[1] / w;
+        let new_bx = anchor_bx + (bx - anchor_bx) * eff_scale + delta_bx;
+        let new_ndc_y = anchor_ndc_y + (ndc_y - anchor_ndc_y) * eff_scale_h + delta_ndc_y;
+        v.clip[0] = (new_bx / 120.0 - 1.0) * w;
+        v.clip[1] = new_ndc_y * w;
+    }
+
+    eff_scale
 }
 
 /// a corner of the top screen and the portraits fading in and out there.
@@ -3490,11 +3672,95 @@ fn adjust_solo_top(
     }
 
     // 4. `256x256 A4` text batches:
-    //    - Hearts-pouch digits (`x >= 245, y in 155..=206.5`, covering up to 7-digit counts)
-    //      follow the pouch to top-left!
-    //    - Bottom-center description blurbs (`y >= 207`) scale neatly at 1:1 aspect in the
-    //      center gap (`x_center = 200, y_center = 225.5`) between `Idol Toss` and `Gear`.
+    //    - During Solo Hub's `MenSgHomeBt0007` dialogue reveal (`031.zrc` Viridi / `030.zrc` Palutena),
+    //      keep all dialogue lines aligned together at 1:1 unstretched aspect cleanly between the
+    //      mirrored left/right speaker portraits (never splitting line 2 at `y >= 207` or
+    //      relocating `x >= 245` tails to the top-left Hearts pouch).
+    //    - In normal Solo Hub:
+    //      - Hearts-pouch digits (`x >= 245, y in 155..=206.5`, covering up to 7-digit counts)
+    //        follow the pouch to top-left!
+    //      - Bottom-center description blurbs (`y >= 207`) scale neatly at 1:1 aspect in the
+    //        center gap (`x_center = 200, y_center = 225.5`) between `Idol Toss` and `Gear`.
     if dims == (256 << 16 | 256) && fmt == TextureFormat::A4 {
+        if portraits.solo_talk_active {
+            let cfg = hud_config();
+            let talk_sx = crate::widescreen_scale_x();
+            const TALK_SRC_X: f32 = 58.0;
+            const TALK_DST_X: f32 = 92.0;
+            if !cfg.show_subtitles {
+                let mut kept = Vec::with_capacity(shaded.len());
+                for tri in shaded.chunks_exact(3) {
+                    let pts = [to_top_xy(&tri[0]), to_top_xy(&tri[1]), to_top_xy(&tri[2])];
+                    if !pts.iter().all(|&[x, y]| x < 420.0 && y >= 180.0) {
+                        kept.extend_from_slice(tri);
+                    }
+                }
+                return (!kept.is_empty()).then_some(kept);
+            }
+            let sub_scale = cfg
+                .subtitle_scale
+                .clamp(crate::hud::SUBTITLE_SCALE_MIN, crate::hud::SUBTITLE_SCALE_MAX);
+            let [off_x, off_y] = crate::hud::clamp_subtitle_offset(cfg.subtitle_offset);
+            let is_identity = (sub_scale - 1.0).abs() <= 1e-4 && off_x.abs() <= 1e-4 && off_y.abs() <= 1e-4;
+            if is_identity {
+                for tri in shaded.chunks_exact_mut(3) {
+                    let pts = [to_top_xy(&tri[0]), to_top_xy(&tri[1]), to_top_xy(&tri[2])];
+                    if pts.iter().all(|&[x, y]| x < 420.0 && y >= 180.0) {
+                        for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                            set_top_xy(v, TALK_DST_X + (sx - TALK_SRC_X) * talk_sx, sy);
+                        }
+                    }
+                }
+                return Some(shaded);
+            }
+            // Compute unified bounding box of all Solo Hub dialogue triangles at 1.0x so
+            // Viridi/Palutena multiline alignment and 1:1 glyph aspect stay intact at any scale.
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+            for tri in shaded.chunks_exact(3) {
+                let pts = [to_top_xy(&tri[0]), to_top_xy(&tri[1]), to_top_xy(&tri[2])];
+                if pts.iter().all(|&[x, y]| x < 420.0 && y >= 180.0) {
+                    for [sx, sy] in pts {
+                        let bx = TALK_DST_X + (sx - TALK_SRC_X) * talk_sx;
+                        min_x = min_x.min(bx);
+                        max_x = max_x.max(bx);
+                        min_y = min_y.min(sy);
+                        max_y = max_y.max(sy);
+                    }
+                }
+            }
+            if min_x < max_x && min_y < max_y {
+                let base_w = (max_x - min_x).max(1.0);
+                let base_h = (max_y - min_y).max(1.0);
+                let fit_x = if base_w * sub_scale > 384.0 { 384.0 / (base_w * sub_scale) } else { 1.0 };
+                let fit_y = if base_h * sub_scale > 228.0 { 228.0 / (base_h * sub_scale) } else { 1.0 };
+                let eff_scale = sub_scale * fit_x.min(fit_y).min(1.0);
+                let scaled_w = base_w * eff_scale;
+                let scaled_h = base_h * eff_scale;
+                let anchor_x = TALK_DST_X;
+                let anchor_y = max_y;
+                let scaled_min_x = anchor_x + (min_x - anchor_x) * eff_scale;
+                let scaled_max_x = scaled_min_x + scaled_w;
+                let min_dx = 8.0 - scaled_min_x;
+                let max_dx = (392.0 - scaled_max_x).max(min_dx);
+                let clamped_dx = off_x.clamp(min_dx, max_dx);
+                let scaled_min_y = anchor_y - scaled_h;
+                let min_dy = 4.0 - scaled_min_y;
+                let max_dy = (236.0 - anchor_y).max(min_dy);
+                let clamped_dy = off_y.clamp(min_dy, max_dy);
+                for tri in shaded.chunks_exact_mut(3) {
+                    let pts = [to_top_xy(&tri[0]), to_top_xy(&tri[1]), to_top_xy(&tri[2])];
+                    if pts.iter().all(|&[x, y]| x < 420.0 && y >= 180.0) {
+                        for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                            let base_x = TALK_DST_X + (sx - TALK_SRC_X) * talk_sx;
+                            let nx = anchor_x + (base_x - anchor_x) * eff_scale + clamped_dx;
+                            let ny = anchor_y + (sy - anchor_y) * eff_scale + clamped_dy;
+                            set_top_xy(v, nx, ny);
+                        }
+                    }
+                }
+            }
+            return Some(shaded);
+        }
         const BLURB_SY: f32 = 0.80;
         const BLURB_SX: f32 = BLURB_SY * (400.0 / 426.66666);
         for tri in shaded.chunks_exact_mut(3) {
@@ -3521,6 +3787,83 @@ fn adjust_solo_top(
     }
 
     Some(shaded)
+}
+
+/// Solo Hub `MenSgHomeBt0007` dialogue portrait (`031.zrc` Viridi / `030.zrc` Palutena):
+/// `128x128 Etc1` using KIU's two-stage pedestal-cut combiner on TEV stages 0 & 1
+/// (`0x0C2 == 0x0002_0001 && 0x0CA == 0x0009_0001`).
+fn is_solo_talk_portrait(registers: &[u32]) -> bool {
+    let base = TEXTURE_UNIT_BASES[0];
+    registers[REG_TEXTURE_CONFIG] & 1 != 0
+        && registers[base + 1] == (128 << 16 | 128)
+        && TextureFormat::from_raw(registers[base + 13]) == TextureFormat::Etc1
+        && (registers[REG_COLOR_OPERATION] & 0x100 != 0 || registers[REG_ALPHA_TEST] & 1 != 0)
+        && registers[0x0C2] == 0x0002_0001
+        && registers[0x0CA] == 0x0009_0001
+}
+
+/// Mirrors a `MenSgHomeBt0007` 128x128 bottom-screen speaker portrait onto the top
+/// screen's bottom-left or bottom-right corner at 1:1 pixel aspect with true alpha
+/// blending (bypassing `#FF00FF` chroma-keying and `SOLO_PERIMETER_SLOTS` bucketing).
+fn mirror_solo_talk_portrait(
+    registers: &[u32],
+    resources: &mut Resources,
+    shaded: &[Vertex],
+    left: f32,
+    right: f32,
+) {
+    let Some(top) = resources.portraits.top else { return };
+    if !shaded.iter().any(|v| v.color[3] > 0.004) {
+        return;
+    }
+    const SCALE: f32 = 0.72;
+    let scale_h = SCALE * crate::widescreen_scale_x();
+    let right_side = (left + right) * 0.5 >= 160.0;
+
+    let to_bot_xy = |v: &Vertex| -> [f32; 2] {
+        let w = v.clip[3];
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+        let by = (v.clip[1] / w * 0.5 + 0.5) * 320.0;
+        [320.0 - by, 240.0 - bx]
+    };
+    let mut moved = Vec::with_capacity(shaded.len());
+    for &v in shaded {
+        let mut mv = v;
+        let [sx, sy] = to_bot_xy(&mv);
+        let tx = if right_side {
+            400.0 + (sx - 320.0) * scale_h
+        } else {
+            sx * scale_h
+        };
+        let ty = 240.0 + (sy - 240.0) * SCALE;
+        let w = mv.clip[3];
+        mv.clip[0] = ((240.0 - ty) / 120.0 - 1.0) * w;
+        mv.clip[1] = ((400.0 - tx) / 200.0 - 1.0) * w;
+        moved.push(mv);
+    }
+
+    let [address, format, dimensions] = top;
+    let mut top_registers = registers.to_vec();
+    top_registers[REG_COLOR_BUFFER_ADDRESS] = address;
+    top_registers[REG_COLOR_BUFFER_FORMAT] = format;
+    top_registers[REG_FRAMEBUFFER_DIMENSIONS] = dimensions;
+    top_registers[REG_VIEWPORT_WIDTH] = float24(120.0);
+    top_registers[REG_VIEWPORT_HEIGHT] = float24(200.0);
+    top_registers[REG_VIEWPORT_XY] = 0;
+    top_registers[REG_DEPTH_COLOR_MASK] &= !(1 | 1 << 12);
+    top_registers[REG_DEPTH_STENCIL_WRITE] = 0;
+    top_registers[REG_DEPTH_BUFFER_FORMAT] &= !3;
+    top_registers[TEXTURE_UNIT_BASES[0] + 2] |= 0x6;
+    // Rewrite Stage 1 alpha to `TEX0.A * PRIMARY.A` so `load_texture` runs
+    // `clean_portrait_texels`, removing the dark ETC1 pedestal border while
+    // preserving KIU's native fade-in/out and speaker dimming.
+    top_registers[0x0C8] = (top_registers[0x0C8] & 0xFFFF) | 0x0F03_0000;
+    top_registers[0x0CA] = (top_registers[0x0CA] & 0xFFFF) | 0x0001_0000;
+
+    resources.portraits.solo_talk.push(PortraitDraw {
+        registers: top_registers,
+        vertices: moved,
+    });
 }
 
 fn draw_solo_bot<M: GpuMemory>(
@@ -3575,6 +3918,7 @@ fn draw_solo_bot<M: GpuMemory>(
         && upper <= 2.0
         && lower >= 238.0
     {
+        resources.portraits.solo_talk.clear();
         let mut chroma_regs = registers.to_vec();
         chroma_regs[REG_TEXTURE_CONFIG] &= !0x7;
         for (stage, &stage_base) in TEV_STAGES.iter().enumerate() {
@@ -3588,6 +3932,46 @@ fn draw_solo_bot<M: GpuMemory>(
         let res = rasterize(&chroma_regs, memory, resources, Vertices::Shaded(&shaded));
         resources.portraits.adding = false;
         return res;
+    }
+
+    // 1b. Solo Hub `MenSgHomeBt0007` dialogue reveal (`031.zrc` Viridi / `030.zrc` Palutena):
+    //     - Mirror the `128x128 Etc1` pedestal-cut portraits (`MTOB lm04..lm07`) directly onto
+    //       the top screen with clean alpha blending so `#FF00FF` chroma-keying never washes them
+    //       out or keys out Viridi's purple accents, and `SOLO_PERIMETER_SLOTS` never splits or
+    //       misaligns them.
+    //     - Suppress the oversized translucent dimmer backdrop (`MTOB lambert158`, `[-70.9..390.9,
+    //       -30.6..270.6]`) so it never darkens `#FF00FF` into `#7F007F` (which caused
+    //       `present_hub.frag`'s `ref_bg` normalization to blow colors out to opaque near-white).
+    //     - Suppress the additive center crest glow (`MTOB Nm0012`, `128x128 L4`, `blend=0x16160000`)
+    //       so it never lands on top of the subtitles via `Move Out!` slot bucketing.
+    if is_solo_talk_portrait(registers) {
+        resources.portraits.solo_talk_seen = true;
+        resources.portraits.solo_talk_active = true;
+        resources.portraits.solo_talk_missed = 0;
+        mirror_solo_talk_portrait(registers, resources, &shaded, left, right);
+        return Some(0);
+    }
+    if !textured
+        && shaded.len() == 6
+        && left <= -20.0
+        && right >= 340.0
+        && upper <= -15.0
+        && lower >= 255.0
+        && registers[REG_BLEND_FUNC] == 0x7676_0000
+    {
+        resources.portraits.solo_talk_seen = true;
+        resources.portraits.solo_talk_active = true;
+        resources.portraits.solo_talk_missed = 0;
+        return Some(0);
+    }
+    if resources.portraits.solo_talk_active
+        && textured
+        && dims == (128 << 16 | 128)
+        && fmt == TextureFormat::L4
+        && shaded.len() == 6
+        && registers[REG_BLEND_FUNC] == 0x1616_0000
+    {
+        return Some(0);
     }
 
     // 2. Classify any full-screen fade quad (`> 300 x 220`) and pass it through unmodified
@@ -3787,6 +4171,26 @@ fn draw_file_bot<M: GpuMemory>(
     let dims = registers[base + 1];
     let fmt = TextureFormat::from_raw(registers[base + 13]);
 
+    // Seamless Frame-0 handoff when transitioning from FileSelect into New File Profile /
+    // Birthday Entry (whose bottom pass draws before its top pass): `512x256 Etc1`,
+    // `128x128 La4`, and `256x256 Rgb565` never occur on FileSelect's bottom screen.
+    if textured
+        && ((dims == (512 << 16 | 256) && fmt == TextureFormat::Etc1)
+            || (dims == (128 << 16 | 128) && fmt == TextureFormat::La4)
+            || (dims == (256 << 16 | 256) && fmt == TextureFormat::Rgb565))
+    {
+        resources.portraits.file_active = false;
+        resources.portraits.file_modal_active = false;
+        resources.portraits.file_missed = 0;
+        resources.portraits.profile_active = true;
+        resources.portraits.profile_missed = 0;
+        if resources.portraits.profile_sub == 0 {
+            resources.portraits.profile_sub = 1;
+        }
+        resources.portraits.profile_bot_painted = resources.portraits.file_bot_painted;
+        return draw_profile_bot(registers, memory, resources, shaded);
+    }
+
     // 1. Omit KIU's bottom-screen pastel background draws (`v=2280` starburst + `128x256 L4`
     //    vignette) now that the `#00FFFF` chroma canvas sits cleanly underneath the 3D Tomes!
     if (!textured && shaded.len() > 1000)
@@ -3923,6 +4327,359 @@ fn draw_file_bot<M: GpuMemory>(
         let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
         resources.portraits.adding = false;
         res
+}
+
+/// 1:1 unstretched scale factor for New File Profile's `YES / NO` pills in `426.67x240` space.
+pub const PROFILE_YN_SCALE: f32 = 0.56;
+/// Destination center `(x, y)` in `426.67x240` space for the `YES / NO` pill pair
+/// (mapping native bottom-screen center `(160.0, 109.0)`).
+pub const PROFILE_YN_CENTER_X: f32 = 330.0;
+pub const PROFILE_YN_CENTER_Y: f32 = 104.0;
+
+/// Right-hand framed card geometry (in `426.67x240` space) for Birthday Entry (`sub == 2`)
+/// and Notice dialogs (`sub == 3`): exact 4:3 (`180x135`) matching native `320x240` at 1:1 aspect.
+pub const PROFILE_CARD_X: f32 = 238.0;
+pub const PROFILE_CARD_Y: f32 = 37.0;
+pub const PROFILE_CARD_W: f32 = 180.0;
+pub const PROFILE_CARD_H: f32 = 135.0;
+
+fn needs_profile_top_adjust(registers: &[u32], vertex_count: usize) -> bool {
+    if registers[REG_TEXTURE_CONFIG] & 1 == 0 {
+        return vertex_count == 6 || vertex_count == 63;
+    }
+    let base = TEXTURE_UNIT_BASES[0];
+    let dims = registers[base + 1];
+    let fmt = TextureFormat::from_raw(registers[base + 13]);
+    (dims == (64 << 16 | 8) && fmt == TextureFormat::Rgb565)
+        || (dims == (512 << 16 | 256) && fmt == TextureFormat::Etc1)
+        || (dims == (128 << 16 | 128) && fmt == TextureFormat::Rgba8)
+        || (dims == (16 << 16 | 32) && fmt == TextureFormat::La4)
+        || (dims == (32 << 16 | 32) && fmt == TextureFormat::L4)
+        || (dims == (256 << 16 | 256) && fmt == TextureFormat::A4)
+        || (dims == (256 << 16 | 128) && fmt == TextureFormat::La4)
+}
+
+fn adjust_profile_top(
+    registers: &[u32],
+    mut shaded: Vec<Vertex>,
+    portraits: &mut Portraits,
+) -> Option<Vec<Vertex>> {
+    if shaded.iter().any(|v| !v.clip[3].is_finite() || v.clip[3] <= 1e-4) {
+        return Some(shaded);
+    }
+    let textured = registers[REG_TEXTURE_CONFIG] & 1 != 0;
+    let base = TEXTURE_UNIT_BASES[0];
+    let dims = registers[base + 1];
+    let fmt = TextureFormat::from_raw(registers[base + 13]);
+
+    let to_top_xy = |v: &Vertex| -> [f32; 2] {
+        let w = v.clip[3];
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+        let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
+        [400.0 - by, 240.0 - bx]
+    };
+    let set_top_xy = |v: &mut Vertex, nx: f32, ny: f32| {
+        let w = v.clip[3];
+        v.clip[0] = ((240.0 - ny) / 120.0 - 1.0) * w;
+        v.clip[1] = ((400.0 - nx) / 200.0 - 1.0) * w;
+    };
+
+    const ASPECT_X: f32 = 400.0 / 426.66666;
+    const CARD_SY: f32 = 0.62;
+    const CARD_SX: f32 = CARD_SY * ASPECT_X;
+    const CARD_SRC_CX: f32 = 195.3;
+    const CARD_SRC_CY: f32 = 99.0;
+    const CARD_DST_CX: f32 = 117.0 * ASPECT_X;
+    const CARD_DST_CY: f32 = 102.0;
+
+    let map_card = |v: &mut Vertex| {
+        let [sx, sy] = to_top_xy(v);
+        set_top_xy(
+            v,
+            CARD_DST_CX + (sx - CARD_SRC_CX) * CARD_SX,
+            CARD_DST_CY + (sy - CARD_SRC_CY) * CARD_SY,
+        );
+    };
+
+    let (mut left, mut upper, mut right, mut lower) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for v in &shaded {
+        let [sx, sy] = to_top_xy(v);
+        left = left.min(sx);
+        upper = upper.min(sy);
+        right = right.max(sx);
+        lower = lower.max(sy);
+    }
+
+    // 1. Untextured draws: keep full-screen notice dimmers, drop offscreen highlight bars,
+    //    and transform onscreen highlight bars + red numeral crest rings with the Profile Card.
+    if !textured {
+        if shaded.len() == 6 && (right - left) >= 380.0 && (lower - upper) >= 220.0 {
+            return Some(shaded);
+        }
+        if upper > 350.0 || lower < -50.0 {
+            return None;
+        }
+        for v in &mut shaded {
+            map_card(v);
+        }
+        return Some(shaded);
+    }
+
+    // 2. `256x128 La4`: per-quad filter dropping the 3DS top-right battery icon while
+    //    preserving and transforming the yellow `[!]` warning badge beside Birthday.
+    if dims == (256 << 16 | 128) && fmt == TextureFormat::La4 && shaded.len() % 6 == 0 {
+        let mut kept = Vec::with_capacity(shaded.len());
+        for quad in shaded.chunks_exact(6) {
+            let (mut ql, mut qu, mut qr, mut qb) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for v in quad {
+                let [sx, sy] = to_top_xy(v);
+                ql = ql.min(sx);
+                qu = qu.min(sy);
+                qr = qr.max(sx);
+                qb = qb.max(sy);
+            }
+            if ql >= 378.0 && qr <= 402.0 && qu >= -2.0 && qb <= 16.0 {
+                portraits.frontend_menu_seen = true;
+                continue;
+            }
+            for &v in quad {
+                let mut nv = v;
+                map_card(&mut nv);
+                kept.push(nv);
+            }
+        }
+        return (!kept.is_empty()).then_some(kept);
+    }
+
+    // 3. `256x256 A4`: KIU batches both Profile Card labels (`Name:`, `Birthday:`) and the
+    //    bottom wave prompt (`Make changes?`, `Enter your birthday.`) in the same draw call.
+    //    Split per 6-vertex glyph quad so bottom prompts stay centered along the wave!
+    if dims == (256 << 16 | 256) && fmt == TextureFormat::A4 && shaded.len() % 6 == 0 {
+        for quad in shaded.chunks_exact_mut(6) {
+            let mut sum_y = 0.0f32;
+            for v in quad.iter() {
+                sum_y += to_top_xy(v)[1];
+            }
+            let cy = sum_y / 6.0;
+            if cy >= 195.0 {
+                for v in quad.iter_mut() {
+                    let [sx, sy] = to_top_xy(v);
+                    set_top_xy(v, 200.0 + (sx - 200.0) * ASPECT_X, sy);
+                }
+            } else {
+                for v in quad.iter_mut() {
+                    map_card(v);
+                }
+            }
+        }
+        return Some(shaded);
+    }
+
+    // 4. `64x8 Rgb565`: keep full-screen diagonal pastel rainbow washes (`v <= 300`),
+    //    and transform the `v > 300` spiral behind the Profile Cloud.
+    if dims == (64 << 16 | 8) && fmt == TextureFormat::Rgb565 && shaded.len() <= 300 {
+        return Some(shaded);
+    }
+
+    // 5. `512x256 Etc1` ink art:
+    //    - Omit the right-edge cropped silhouette (`left > 350.0 && upper < 100.0`) so the
+    //      right half stays clean for YES/NO and Birthday Entry.
+    //    - Tuck the undulating bottom wave & lower leaves slightly lower (`+14 px`) so they
+    //      frame the bottom prompt cleanly below both halves.
+    //    - Keep the top-left corner vine (`upper < -40.0`) as-is.
+    //    - Transform the black Profile Cloud (`[16..374, 11..187]`) onto the left half.
+    if dims == (512 << 16 | 256) && fmt == TextureFormat::Etc1 {
+        if left > 350.0 && upper < 100.0 {
+            return None;
+        }
+        if (shaded.len() >= 48 && (right - left) > 500.0) || upper > 140.0 || upper < -40.0 {
+            return Some(shaded);
+        }
+    }
+
+    for v in &mut shaded {
+        map_card(v);
+    }
+    Some(shaded)
+}
+
+fn paint_profile_bot_cover<M: GpuMemory>(
+    registers: &[u32],
+    memory: &mut M,
+    resources: &mut Resources,
+    color: [f32; 4],
+) {
+    let mut clear_buf = copy_regs(registers);
+    let clear_regs = &mut clear_buf[..registers.len()];
+    clear_regs[REG_PRIMITIVE_CONFIG] &= !0x300;
+    clear_regs[REG_FACE_CULLING] = 0;
+    clear_regs[0x0065] = 0;
+    clear_regs[REG_TEXTURE_CONFIG] &= !0x7;
+    clear_regs[REG_ALPHA_TEST] = 0;
+    clear_regs[REG_STENCIL_TEST] = 0;
+    clear_regs[REG_COLOR_OPERATION] = 0x00E4_0100;
+    clear_regs[REG_BLEND_FUNC] = 0x0101_0000;
+    clear_regs[REG_COLOR_BUFFER_WRITE] = 0xF;
+    clear_regs[REG_DEPTH_COLOR_MASK] = 0xF << 8;
+    for (stage, &stage_base) in TEV_STAGES.iter().enumerate() {
+        let vals = match stage {
+            0 => [0x000E_000E, 0, 0, 0xFFFF_FF00, 0],
+            _ => [0x000F_000F, 0, 0, 0, 0],
+        };
+        clear_regs[stage_base..stage_base + 5].copy_from_slice(&vals);
+    }
+    let cover: [Vertex; 3] = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]].map(|[x, y]| Vertex {
+        clip: [x, y, 0.0, 1.0],
+        color,
+        quaternion: [0.0, 0.0, 0.0, 1.0],
+        ..Default::default()
+    });
+    resources.portraits.adding = true;
+    let _ = rasterize(clear_regs, memory, resources, Vertices::Shaded(&cover));
+    resources.portraits.adding = false;
+}
+
+fn draw_profile_bot<M: GpuMemory>(
+    registers: &[u32],
+    memory: &mut M,
+    resources: &mut Resources,
+    mut shaded: Vec<Vertex>,
+) -> Option<u32> {
+    let textured = registers[REG_TEXTURE_CONFIG] & 1 != 0;
+    let base = TEXTURE_UNIT_BASES[0];
+    let dims = registers[base + 1];
+    let fmt = TextureFormat::from_raw(registers[base + 13]);
+
+    let to_bot_xy = |v: &Vertex| -> [f32; 2] {
+        let w = v.clip[3];
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+        let by = (v.clip[1] / w * 0.5 + 0.5) * 320.0;
+        [320.0 - by, 240.0 - bx]
+    };
+    let set_wide_xy = |v: &mut Vertex, wx: f32, wy: f32| {
+        let nx = wx * 0.75;
+        let w = v.clip[3];
+        v.clip[0] = ((240.0 - wy) / 120.0 - 1.0) * w;
+        v.clip[1] = ((320.0 - nx) / 160.0 - 1.0) * w;
+    };
+
+    let valid_w = shaded.iter().all(|v| v.clip[3].is_finite() && v.clip[3] > 1e-4);
+    let (mut left, mut upper, mut right, mut lower) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    if valid_w {
+        for v in &shaded {
+            let [sx, sy] = to_bot_xy(v);
+            left = left.min(sx);
+            upper = upper.min(sy);
+            right = right.max(sx);
+            lower = lower.max(sy);
+        }
+    }
+
+    // Detect framed-card sub-modes on the fly:
+    // - `sub == 2`: Birthday Entry (`256x256 Rgb565` full-screen picker)
+    // - `sub == 3`: Notice / Info modal (`0.05..0.90` dimmer or `256x128 La4` cream dialog box)
+    let is_birthday_draw = textured && dims == (256 << 16 | 256) && fmt == TextureFormat::Rgb565;
+    let is_notice_dimmer = !textured
+        && valid_w
+        && shaded.len() == 6
+        && (right - left) >= 300.0
+        && (lower - upper) >= 220.0
+        && shaded[0].color[3] > 0.05
+        && shaded[0].color[3] < 0.90;
+    let is_notice_box = textured
+        && valid_w
+        && dims == (256 << 16 | 128)
+        && fmt == TextureFormat::La4
+        && (right - left) >= 240.0
+        && (lower - upper) >= 160.0;
+
+    if is_birthday_draw {
+        resources.portraits.profile_sub_seen = 2;
+        resources.portraits.profile_sub = 2;
+    } else if is_notice_dimmer || is_notice_box {
+        if resources.portraits.profile_sub_seen != 2 {
+            resources.portraits.profile_sub_seen = 3;
+            resources.portraits.profile_sub = 3;
+            if resources.portraits.profile_bot_painted && is_notice_dimmer {
+                // On Frame 0 of Notice modal (after `#00FFFF` was already painted for YES/NO),
+                // replace cyan with a soft pastel base before rasterizing the dimmer + cream box.
+                paint_profile_bot_cover(registers, memory, resources, [0.92, 0.94, 0.97, 1.0]);
+                resources.portraits.profile_bot_painted = false;
+            }
+        }
+    }
+
+    // Framed-card modes (`2` = Birthday Entry, `3` = Notice dialog) render native uncropped
+    // `320x240` directly; `present_hub.frag` composites them at exact 4:3 (`180x135`) on the right!
+    if resources.portraits.profile_sub >= 2 || resources.portraits.profile_sub_seen >= 2 {
+        resources.portraits.adding = true;
+        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    // Sub-mode 1 (`YES / NO` pills + `Back`, plus blank pastel screens during Name / Mii entry):
+    if !resources.portraits.profile_bot_painted {
+        resources.portraits.profile_bot_painted = true;
+        paint_profile_bot_cover(registers, memory, resources, [0.0, 1.0, 1.0, 1.0]);
+    }
+
+    // 1. Omit pastel starburst (`v > 1000`) & vignette (`128x256 L4`) so the unified 16:9
+    //    parchment shows seamlessly behind `YES / NO` and blank Name/Mii screens stay clean.
+    if (!textured && shaded.len() > 1000)
+        || (textured && dims == (128 << 16 | 256) && fmt == TextureFormat::L4)
+    {
+        return Some(0);
+    }
+    if !valid_w {
+        resources.portraits.adding = true;
+        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    // 2. Pass full-screen black/white fade quads through unmodified so transitions normalize cleanly.
+    if !textured && shaded.len() == 6 && (right - left) >= 300.0 && (lower - upper) >= 220.0 {
+        resources.portraits.adding = true;
+        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    // 3. Omit offscreen draws and the bottom-screen right-edge filigree vine (`128x128 La4` at `x >= 250`).
+    if upper > 350.0 || right < -50.0 {
+        return Some(0);
+    }
+    if textured && dims == (128 << 16 | 128) && fmt == TextureFormat::La4 && left >= 250.0 {
+        return Some(0);
+    }
+
+    // 4. Canonical bottom-left `Back` arrow button (`64x32 La4`, `[3.2, 197.9 .. 50.7, 239.5]`).
+    if textured && dims == (64 << 16 | 32) && fmt == TextureFormat::La4 {
+        for v in &mut shaded {
+            let [sx, sy] = to_bot_xy(v);
+            set_wide_xy(v, 26.0 + (sx - 27.0) * 0.85, 219.5 + (sy - 218.7) * 0.85);
+        }
+        resources.portraits.adding = true;
+        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    // 5. `YES` and `NO` rounded pill buttons (and their highlight glow / labels) on the right half!
+    resources.portraits.profile_sub_seen = 1;
+    for v in &mut shaded {
+        let [sx, sy] = to_bot_xy(v);
+        set_wide_xy(
+            v,
+            PROFILE_YN_CENTER_X + (sx - 160.0) * PROFILE_YN_SCALE,
+            PROFILE_YN_CENTER_Y + (sy - 109.0) * PROFILE_YN_SCALE,
+        );
+    }
+    resources.portraits.adding = true;
+    let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+    resources.portraits.adding = false;
+    res
 }
 
 fn needs_weapon_top_adjust(registers: &[u32], sub: u8, vertex_count: usize) -> bool {
@@ -4838,6 +5595,12 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
         portraits.file_modal_seen = false;
         portraits.file_modal_active = false;
         portraits.file_missed = 0;
+        portraits.profile_top_seen = false;
+        portraits.profile_active = false;
+        portraits.profile_bot_painted = false;
+        portraits.profile_sub_seen = 0;
+        portraits.profile_sub = 0;
+        portraits.profile_missed = 0;
         portraits.weapon_step = 0;
         portraits.gear_step = 0;
         portraits.last_top_color_addr = 0;
@@ -4897,6 +5660,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
             portraits.mode_top_latched = false;
             portraits.file_active = false;
             portraits.file_modal_active = false;
+            portraits.profile_active = false;
+            portraits.profile_sub = 0;
+            portraits.profile_missed = 0;
             portraits.weapon_active = false;
             portraits.weapon_sub = 0;
             portraits.weapon_modal_top = false;
@@ -4938,7 +5704,43 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.file_top_seen = true;
                 portraits.file_active = true;
                 portraits.file_missed = 0;
+                portraits.profile_active = false;
+                portraits.profile_sub = 0;
+                portraits.profile_missed = 0;
                 portraits.reset_title();
+                portraits.cauldron_active = false;
+                portraits.cauldron_hud_active = false;
+                portraits.chapter_active = false;
+                portraits.chapter_palutena = false;
+                portraits.mode_active = false;
+                portraits.mode_top_latched = false;
+                portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
+                portraits.weapon_active = false;
+                portraits.weapon_modal_top = false;
+                portraits.power_set_overlay = false;
+                portraits.power_set_two_cols = false;
+                portraits.power_bot_latched = false;
+                portraits.frontend_menu_seen = true;
+            } else if portraits.file_top_step == 3
+                && dims == (512 << 16 | 256)
+                && fmt == TextureFormat::Etc1
+            {
+                portraits.file_top_step = 5;
+                portraits.profile_top_seen = true;
+                portraits.profile_active = true;
+                portraits.profile_missed = 0;
+                if portraits.profile_sub == 0 {
+                    portraits.profile_sub = 1;
+                }
+                portraits.reset_title();
+                portraits.file_active = false;
+                portraits.file_modal_active = false;
+                portraits.file_missed = 0;
                 portraits.cauldron_active = false;
                 portraits.cauldron_hud_active = false;
                 portraits.chapter_active = false;
@@ -4994,6 +5796,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.solo_top_missed = 0;
                 portraits.solo_missed = 0;
                 portraits.file_active = false;
+                portraits.profile_active = false;
+                portraits.profile_sub = 0;
+                portraits.profile_missed = 0;
                 portraits.weapon_active = false;
                 portraits.weapon_modal_top = false;
                 portraits.power_set_overlay = false;
@@ -5044,6 +5849,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.mode_active = false;
                 portraits.mode_top_latched = false;
                 portraits.file_active = false;
+                portraits.profile_active = false;
+                portraits.profile_sub = 0;
+                portraits.profile_missed = 0;
             } else {
                 portraits.chapter_step = 0;
                 portraits.chapter_crest_count = 0;
@@ -5095,6 +5903,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                     portraits.solo_top_missed = 0;
                     portraits.solo_missed = 0;
                     portraits.file_active = false;
+                    portraits.profile_active = false;
+                    portraits.profile_sub = 0;
+                    portraits.profile_missed = 0;
                     portraits.weapon_active = false;
                     portraits.weapon_modal_top = false;
                 }
@@ -5180,6 +5991,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.solo_top_missed = 0;
                 portraits.solo_missed = 0;
                 portraits.file_active = false;
+                portraits.profile_active = false;
+                portraits.profile_sub = 0;
+                portraits.profile_missed = 0;
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
                 portraits.frontend_menu_seen = true;
@@ -5206,6 +6020,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.solo_top_missed = 0;
                 portraits.solo_missed = 0;
                 portraits.file_active = false;
+                portraits.profile_active = false;
+                portraits.profile_sub = 0;
+                portraits.profile_missed = 0;
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
                 portraits.frontend_menu_seen = true;
@@ -5245,6 +6062,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.solo_top_missed = 0;
                 portraits.solo_missed = 0;
                 portraits.file_active = false;
+                portraits.profile_active = false;
+                portraits.profile_sub = 0;
+                portraits.profile_missed = 0;
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
                 portraits.frontend_menu_seen = true;
@@ -5283,6 +6103,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                     portraits.solo_top_missed = 0;
                     portraits.solo_missed = 0;
                     portraits.file_active = false;
+                    portraits.profile_active = false;
+                    portraits.profile_sub = 0;
+                    portraits.profile_missed = 0;
                     portraits.frontend_menu_seen = true;
                 }
             } else {
@@ -5315,6 +6138,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
             portraits.solo_top_missed = 0;
             portraits.solo_missed = 0;
             portraits.file_active = false;
+            portraits.profile_active = false;
+            portraits.profile_sub = 0;
+            portraits.profile_missed = 0;
             portraits.top = Some([
                 registers[REG_COLOR_BUFFER_ADDRESS],
                 registers[REG_COLOR_BUFFER_FORMAT],
@@ -5395,6 +6221,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
             && !portraits.cauldron_top_seen
             && !portraits.chapter_top_seen
             && !portraits.file_top_seen
+            && !portraits.profile_top_seen
             && portraits.weapon_sub_seen == 0
             && !portraits.mode_top_seen
             && !portraits.mode_bot_seen
@@ -5417,6 +6244,9 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
             portraits.mode_top_latched = false;
             portraits.file_active = false;
             portraits.file_modal_active = false;
+            portraits.profile_active = false;
+            portraits.profile_sub = 0;
+            portraits.profile_missed = 0;
             portraits.weapon_active = false;
             portraits.weapon_sub = 0;
             portraits.weapon_modal_top = false;
@@ -5426,6 +6256,14 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
             if !portraits.solo_active {
                 portraits.solo_pending_active = true;
             }
+        }
+        if !portraits.in_battle
+            && (portraits.solo_active || portraits.solo_pending_active)
+            && is_solo_talk_portrait(registers)
+        {
+            portraits.solo_talk_seen = true;
+            portraits.solo_talk_active = true;
+            portraits.solo_talk_missed = 0;
         }
         if !portraits.in_battle && !portraits.mode_active {
             if dims == (64 << 16 | 64) && fmt == TextureFormat::Etc1 {
@@ -5473,10 +6311,16 @@ fn is_subtitle(registers: &[u32]) -> bool {
         && TextureFormat::from_raw(registers[base + 13]) == TextureFormat::Rgba8
 }
 
-/// draws the subtitles' text again first, black and partly see-through, a
-/// pixel down and right of it, a shadow that keeps it readable over bright
-/// scenes and the portraits.
-fn draw_subtitle_shadow<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Resources, vertices: Vertices) {
+/// draws the subtitle drop shadow with a shift proportional to `shadow_scale`,
+/// keeping the dark shadow pixel-locked behind white text at every scale (`0.50x..1.75x`).
+/// At `shadow_scale == 1.0`, executes the exact bit-identical `REG_VIEWPORT_XY` shift.
+fn draw_subtitle_shadow_scaled<M: GpuMemory>(
+    registers: &[u32],
+    memory: &mut M,
+    resources: &mut Resources,
+    vertices: Vertices,
+    shadow_scale: f32,
+) {
     /// how dark the shadow is, out of 255.
     const SHADOW_ALPHA: u32 = 0xC0;
     let mut shadow_buf = copy_regs(registers);
@@ -5489,6 +6333,28 @@ fn draw_subtitle_shadow<M: GpuMemory>(registers: &[u32], memory: &mut M, resourc
             _ => (0xF | 0xF << 16, 0),
         };
         shadow[base..base + 5].copy_from_slice(&[source, 0, combiner, SHADOW_ALPHA << 24, 0]);
+    }
+    let scale = if shadow_scale.is_finite() {
+        shadow_scale.clamp(crate::hud::SUBTITLE_SCALE_MIN, crate::hud::SUBTITLE_SCALE_MAX)
+    } else {
+        1.0
+    };
+    if (scale - 1.0).abs() > 1e-4 {
+        if let Vertices::Shaded(verts) = vertices {
+            let scale_x = crate::widescreen_scale_x();
+            let shifted: Vec<Vertex> = verts
+                .iter()
+                .copied()
+                .map(|mut v| {
+                    let w = v.clip[3];
+                    v.clip[0] -= (scale / 120.0) * w;
+                    v.clip[1] += (scale * scale_x / 200.0) * w;
+                    v
+                })
+                .collect();
+            rasterize(shadow, memory, resources, Vertices::Shaded(&shifted));
+            return;
+        }
     }
     // the top screen's buffer runs across its rows from the screen's
     // bottom, so a row lower is x - 1 and a column right y + 1
@@ -7217,6 +8083,10 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
 /// bottom edge, where subtitles go. for flush_portraits to draw.
 fn mirror_dialogue(registers: &[u32], resources: &mut Resources, vertices: Vertices, tutorial: bool) {
     let Some(top) = resources.portraits.top else { return };
+    let cfg = resources.hud_cfg();
+    if !cfg.show_subtitles && !tutorial {
+        return;
+    }
     let Some(vertices) = shaded_in_order(registers, vertices) else { return };
     let Some((low, high)) = bottom_box(&vertices) else { return };
     // buffer terms: x up from the screen's bottom edge, y along it leftward
@@ -7229,7 +8099,7 @@ fn mirror_dialogue(registers: &[u32], resources: &mut Resources, vertices: Verti
     //   `y_buf = 200.0` cleanly between the full-width left and right portraits.
     const ABOVE_BOTTOM: f32 = 8.0;
     let scale_x = crate::widescreen_scale_x();
-    let (scale, target_center, min_y, max_y) = if tutorial {
+    let (base_scale, target_center, min_y, max_y) = if tutorial {
         (
             0.50f32,
             400.0 - 123.0 * scale_x,
@@ -7239,16 +8109,65 @@ fn mirror_dialogue(registers: &[u32], resources: &mut Resources, vertices: Verti
     } else {
         (0.72f32, 200.0f32, 86.0 * scale_x, 400.0 - 86.0 * scale_x)
     };
-    let scale_h = scale * scale_x;
+    let sub_scale = cfg
+        .subtitle_scale
+        .clamp(crate::hud::SUBTITLE_SCALE_MIN, crate::hud::SUBTITLE_SCALE_MAX);
+    let [off_x, off_y] = if tutorial {
+        [0.0, 0.0]
+    } else {
+        crate::hud::clamp_subtitle_offset(cfg.subtitle_offset)
+    };
+    let is_identity = (sub_scale - 1.0).abs() <= 1e-4 && off_x.abs() <= 1e-4 && off_y.abs() <= 1e-4;
+    let src_w = (high[1] - low[1]).max(1.0);
+    let src_h = (high[0] - low[0]).max(1.0);
+    let (scale, scale_h, base_bx, center_y_buf, shadow_scale) = if is_identity {
+        let scale = base_scale;
+        let scale_h = scale * scale_x;
+        let half_w = (high[1] - low[1]) * 0.5 * scale_h;
+        let center_y_buf =
+            target_center.clamp((min_y + half_w).min(target_center), (max_y - half_w).max(target_center));
+        (scale, scale_h, ABOVE_BOTTOM, center_y_buf, 1.0f32)
+    } else {
+        let desired_scale = base_scale * sub_scale;
+        let desired_scale_h = desired_scale * scale_x;
+        let max_allowed_w = if tutorial { 220.0 * scale_x } else { 384.0 };
+        let fit_w = if src_w * desired_scale_h > max_allowed_w {
+            max_allowed_w / (src_w * desired_scale_h)
+        } else {
+            1.0
+        };
+        let fit_h = if src_h * desired_scale > 228.0 {
+            228.0 / (src_h * desired_scale)
+        } else {
+            1.0
+        };
+        let fit = fit_w.min(fit_h).min(1.0);
+        let eff_sub_scale = sub_scale * fit;
+        let scale = base_scale * eff_sub_scale;
+        let scale_h = scale * scale_x;
+        let h_scaled = src_h * scale;
+        let base_bx = (ABOVE_BOTTOM - off_y).clamp(4.0, (236.0 - h_scaled).max(4.0));
+        let half_w = src_w * 0.5 * scale_h;
+        let desired_center = target_center - off_x;
+        let (lo_c, hi_c) = if tutorial {
+            ((min_y + half_w).min(target_center), (max_y - half_w).max(target_center))
+        } else {
+            ((8.0 + half_w).min(200.0), (392.0 - half_w).max(200.0))
+        };
+        let center_y_buf = if lo_c <= hi_c {
+            desired_center.clamp(lo_c, hi_c)
+        } else {
+            (lo_c + hi_c) * 0.5
+        };
+        (scale, scale_h, base_bx, center_y_buf, eff_sub_scale)
+    };
     let mid_y = (low[1] + high[1]) * 0.5;
-    let half_w = (high[1] - low[1]) * 0.5 * scale_h;
-    let center_y_buf = target_center.clamp((min_y + half_w).min(target_center), (max_y - half_w).max(target_center));
     let mut vertices = vertices;
     for vertex in &mut vertices {
         let w = vertex.clip[3];
         let below = [(vertex.clip[0] / w * 0.5 + 0.5) * 240.0, (vertex.clip[1] / w * 0.5 + 0.5) * 320.0];
         let above = [
-            ABOVE_BOTTOM + (below[0] - low[0]) * scale,
+            base_bx + (below[0] - low[0]) * scale,
             center_y_buf + (below[1] - mid_y) * scale_h,
         ];
         vertex.clip[0] = (above[0] / 120.0 - 1.0) * w;
@@ -7257,6 +8176,7 @@ fn mirror_dialogue(registers: &[u32], resources: &mut Resources, vertices: Verti
     let mut registers = onto_top(registers, top, 1.0, 0.0, 0.0);
     registers[REG_VIEWPORT_HEIGHT] = float24(200.0);
     registers[TEXTURE_UNIT_BASES[0] + 2] |= 0x6;
+    resources.portraits.dialogue_shadow_scale = shadow_scale;
     resources.portraits.dialogue.push(PortraitDraw { registers, vertices });
 }
 
@@ -7486,6 +8406,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     let solo_top = std::mem::take(&mut resources.portraits.solo_top_seen);
     let solo_bot = std::mem::take(&mut resources.portraits.solo_bot_seen);
     let file_top = std::mem::take(&mut resources.portraits.file_top_seen);
+    let profile_top = std::mem::take(&mut resources.portraits.profile_top_seen);
     let weapon_sub_seen = std::mem::take(&mut resources.portraits.weapon_sub_seen);
     if mode_top {
         resources.portraits.mode_top_latched = true;
@@ -7500,6 +8421,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.solo_pending_active
         || (solo_top && resources.portraits.solo_active)
         || file_top
+        || profile_top
     {
         resources.portraits.mode_active = false;
         resources.portraits.mode_top_latched = false;
@@ -7581,6 +8503,26 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         }
     }
 
+    let solo_talk_seen = std::mem::take(&mut resources.portraits.solo_talk_seen);
+    if !resources.portraits.solo_active || resources.portraits.menu_override {
+        resources.portraits.solo_talk_active = false;
+        resources.portraits.solo_talk_missed = 0;
+        resources.portraits.solo_talk.clear();
+        resources.portraits.last_solo_talk.clear();
+    } else if solo_talk_seen {
+        resources.portraits.solo_talk_active = true;
+        resources.portraits.solo_talk_missed = 0;
+    } else if resources.portraits.solo_talk_active {
+        resources.portraits.solo_talk_missed =
+            resources.portraits.solo_talk_missed.saturating_add(1);
+        if resources.portraits.solo_talk_missed > 2 {
+            resources.portraits.solo_talk_active = false;
+            resources.portraits.solo_talk_missed = 0;
+            resources.portraits.solo_talk.clear();
+            resources.portraits.last_solo_talk.clear();
+        }
+    }
+
     if resources.portraits.in_battle
         || resources.portraits.fuse_active
         || resources.portraits.cauldron_active
@@ -7589,6 +8531,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.mode_active
         || resources.portraits.solo_active
         || resources.portraits.solo_pending_active
+        || profile_top
     {
         resources.portraits.file_active = false;
         resources.portraits.file_modal_active = false;
@@ -7607,6 +8550,33 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     resources.portraits.file_bot_home_seen = false;
     resources.portraits.file_modal_seen = false;
 
+    if resources.portraits.in_battle
+        || resources.portraits.fuse_active
+        || resources.portraits.cauldron_active
+        || resources.portraits.chapter_active
+        || resources.portraits.title_sky_active
+        || resources.portraits.mode_active
+        || resources.portraits.solo_active
+        || resources.portraits.solo_pending_active
+        || resources.portraits.file_active
+    {
+        resources.portraits.profile_active = false;
+        resources.portraits.profile_sub = 0;
+        resources.portraits.profile_missed = 0;
+    } else if profile_top {
+        resources.portraits.profile_active = true;
+        resources.portraits.profile_missed = 0;
+        let seen = resources.portraits.profile_sub_seen;
+        resources.portraits.profile_sub = if seen >= 2 { seen } else { 1 };
+    } else if resources.portraits.profile_active {
+        resources.portraits.profile_missed = resources.portraits.profile_missed.saturating_add(1);
+        if resources.portraits.profile_missed > 2 {
+            resources.portraits.profile_active = false;
+            resources.portraits.profile_sub = 0;
+        }
+    }
+    resources.portraits.profile_sub_seen = 0;
+
     resources.portraits.power_bot_etc1 = false;
     if resources.portraits.in_battle
         || resources.portraits.fuse_active
@@ -7617,6 +8587,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.solo_active
         || resources.portraits.solo_pending_active
         || resources.portraits.file_active
+        || resources.portraits.profile_active
     {
         resources.portraits.weapon_active = false;
         resources.portraits.weapon_sub = 0;
@@ -7764,6 +8735,25 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     }
     let mut sides = std::mem::take(&mut resources.portraits.sides);
     let mut drew = false;
+    let solo_talk = if !resources.portraits.solo_active
+        || !resources.portraits.solo_talk_active
+        || resources.portraits.menu_override
+    {
+        resources.portraits.solo_talk.clear();
+        resources.portraits.last_solo_talk.clear();
+        Vec::new()
+    } else if bottom_seen || !resources.portraits.solo_talk.is_empty() {
+        let taken = std::mem::take(&mut resources.portraits.solo_talk);
+        resources.portraits.last_solo_talk = taken.clone();
+        taken
+    } else {
+        resources.portraits.last_solo_talk.clone()
+    };
+    for draw in &solo_talk {
+        draw_faded(memory, resources, draw, 1.0);
+        eye_snapshot.portraits.push((draw.clone(), 1.0));
+        drew = true;
+    }
     for side in &mut sides {
         let incoming = std::mem::take(&mut side.incoming);
         if bottom_seen || !incoming.is_empty() {
@@ -7870,8 +8860,31 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     } else {
         resources.portraits.tutorial_dialogue_hold = resources.portraits.tutorial_dialogue_hold.saturating_sub(1);
     }
-    let dialogue = if resources.portraits.dialogue_held >= DIALOGUE_HOLD { dialogue } else { Vec::new() };
-    let lift_power_label = subtitle_up || !dialogue.is_empty();
+    let dialogue_allowed = hud_cfg.show_subtitles || resources.portraits.tutorial_dialogue_hold > 0;
+    let dialogue = if dialogue_allowed && resources.portraits.dialogue_held >= DIALOGUE_HOLD {
+        dialogue
+    } else {
+        Vec::new()
+    };
+    let dialogue_shadow_scale = if resources.portraits.dialogue_shadow_scale > 0.0 {
+        resources.portraits.dialogue_shadow_scale
+    } else {
+        1.0
+    };
+    let lift_power_label = hud_cfg.show_subtitles && (subtitle_up || !dialogue.is_empty());
+    let power_label_lift = if lift_power_label {
+        let sub_s = hud_cfg
+            .subtitle_scale
+            .clamp(crate::hud::SUBTITLE_SCALE_MIN, crate::hud::SUBTITLE_SCALE_MAX);
+        let extra = if (sub_s - 1.0).abs() <= 1e-4 && hud_cfg.subtitle_offset[1].abs() <= 1e-4 {
+            0.0
+        } else {
+            ((sub_s - 1.0).max(0.0) * 41.0 - hud_cfg.subtitle_offset[1]).clamp(0.0, 64.0)
+        };
+        44.0 + extra
+    } else {
+        0.0
+    };
     if hud_cfg.show_powers && hud_cfg.power_label == PowerLabelMode::Bottom {
         for mut draw in power_label {
             if let Some([address, format, dimensions]) = top_target {
@@ -7881,7 +8894,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
             }
             if lift_power_label {
                 for vertex in &mut draw.vertices {
-                    vertex.clip[0] += (44.0 / 120.0) * vertex.clip[3];
+                    vertex.clip[0] += (power_label_lift / 120.0) * vertex.clip[3];
                 }
             }
             draw_power_label_outline(&draw.registers, memory, resources, &draw.vertices);
@@ -7890,13 +8903,20 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
             drew = true;
         }
     }
+    eye_snapshot.dialogue_shadow_scale = dialogue_shadow_scale;
     for mut draw in dialogue {
         if let Some([address, format, dimensions]) = top_target {
             draw.registers[REG_COLOR_BUFFER_ADDRESS] = address;
             draw.registers[REG_COLOR_BUFFER_FORMAT] = format;
             draw.registers[REG_FRAMEBUFFER_DIMENSIONS] = dimensions;
         }
-        draw_subtitle_shadow(&draw.registers, memory, resources, Vertices::Shaded(&draw.vertices));
+        draw_subtitle_shadow_scaled(
+            &draw.registers,
+            memory,
+            resources,
+            Vertices::Shaded(&draw.vertices),
+            dialogue_shadow_scale,
+        );
         rasterize(&draw.registers, memory, resources, Vertices::Shaded(&draw.vertices));
         eye_snapshot.dialogue.push(draw);
         drew = true;
@@ -7984,13 +9004,24 @@ pub(crate) fn replay_portraits_to_eye<M: GpuMemory>(
         rasterize(&regs_buf[..len], memory, resources, Vertices::Shaded(&draw.vertices));
         drew = true;
     }
+    let dialogue_shadow_scale = if snap.dialogue_shadow_scale > 0.0 {
+        snap.dialogue_shadow_scale
+    } else {
+        1.0
+    };
     for draw in &snap.dialogue {
         let len = draw.registers.len().min(regs_buf.len());
         regs_buf[..len].copy_from_slice(&draw.registers[..len]);
         regs_buf[REG_COLOR_BUFFER_ADDRESS] = address;
         regs_buf[REG_COLOR_BUFFER_FORMAT] = format;
         regs_buf[REG_FRAMEBUFFER_DIMENSIONS] = dimensions;
-        draw_subtitle_shadow(&regs_buf[..len], memory, resources, Vertices::Shaded(&draw.vertices));
+        draw_subtitle_shadow_scaled(
+            &regs_buf[..len],
+            memory,
+            resources,
+            Vertices::Shaded(&draw.vertices),
+            dialogue_shadow_scale,
+        );
         rasterize(&regs_buf[..len], memory, resources, Vertices::Shaded(&draw.vertices));
         drew = true;
     }
@@ -8273,6 +9304,9 @@ pub struct TextureCache {
     /// the texture pack whose pictures replace textures, and where a
     /// texture is laid out to hash it as Citra did.
     pack: Option<Arc<crate::pack::Pack>>,
+    /// last seen dynamic input generation on `pack`, so binding/device swaps
+    /// invalidate cached dynamic replacement lookups on the next command list.
+    pack_generation: u64,
     rows: Vec<u8>,
 }
 
@@ -8298,9 +9332,26 @@ const CACHED_TEXELS: usize = 64 * 1024 * 1024;
 impl TextureCache {
     /// replaces textures with the pack's pictures from now on, or with none.
     pub fn set_pack(&mut self, pack: Option<Arc<crate::pack::Pack>>) {
+        self.pack_generation = pack.as_ref().map_or(0, |p| p.dynamic_generation());
         self.pack = pack;
         self.entries.clear();
         self.texels = 0;
+    }
+
+    /// Updates the loaded pack's Dolphin-style `dynamic_input_textures/` state.
+    /// Returns `true` when the active state changed and cached dynamic textures were cleared.
+    pub fn set_dynamic_input_state(&mut self, state: crate::pack::DynamicInputState) -> bool {
+        let Some(pack) = self.pack.as_ref() else {
+            return false;
+        };
+        if pack.set_dynamic_input_state(state) {
+            self.pack_generation = pack.dynamic_generation();
+            self.entries.clear();
+            self.texels = 0;
+            true
+        } else {
+            false
+        }
     }
 
     /// lets go of every texture, memory having been put back as a saved
@@ -8315,6 +9366,14 @@ impl TextureCache {
         self.list += 1;
         self.write_epoch = 0;
         self.written.clear();
+        if let Some(pack) = self.pack.as_ref() {
+            let gen = pack.dynamic_generation();
+            if gen != self.pack_generation {
+                self.pack_generation = gen;
+                self.entries.clear();
+                self.texels = 0;
+            }
+        }
     }
 
     /// a draw writes to size bytes at addr.
@@ -8942,7 +10001,10 @@ fn bind_texture<M: GpuMemory>(
 
     let addr = memory.translate(address);
     log::trace!("texture unit {unit}: 0x{address:08X} -> 0x{addr:08X}, {width}x{height} {format:?}");
-    let portrait = unit == 0 && format == TextureFormat::Etc1 && registers[0x0CA] == 0x0002_0001 && registers[0x0D0] >> 16 == 0x0F03;
+    let portrait = unit == 0
+        && format == TextureFormat::Etc1
+        && ((registers[0x0CA] == 0x0002_0001 && registers[0x0D0] >> 16 == 0x0F03)
+            || (registers[0x0C2] == 0x0002_0001 && registers[0x0C8] >> 16 == 0x0F03));
     let title_sprite = unit == 0
         && format == TextureFormat::Rgba8
         && registers[0x0F8] == 0x00EF_000F
@@ -9967,6 +11029,7 @@ pub fn draw<M: GpuMemory>(
         && !resources.portraits.mode_active
         && !resources.portraits.solo_active
         && !resources.portraits.file_active
+        && !resources.portraits.profile_active
         && !resources.portraits.weapon_active
         && !resources.portraits.together_hud_active
         && !resources.portraits.together_menu_active
@@ -10279,6 +11342,7 @@ pub fn draw_immediate<M: GpuMemory>(
         && !resources.portraits.mode_active
         && !resources.portraits.solo_active
         && !resources.portraits.file_active
+        && !resources.portraits.profile_active
         && !resources.portraits.weapon_active
         && !resources.portraits.together_hud_active
         && !resources.portraits.together_menu_active
@@ -10545,6 +11609,24 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     return Some(0);
                 }
             }
+            if resources.portraits.profile_active
+                && !resources.portraits.menu_override
+                && needs_profile_top_adjust(registers, vertices.len())
+            {
+                #[cfg(feature = "vulkan")]
+                if matches!(vertices, Vertices::Raw { .. }) {
+                    return None;
+                }
+                if let Some(shaded) = shaded_in_order(registers, vertices) {
+                    if let Some(adjusted) = adjust_profile_top(registers, shaded, &mut resources.portraits) {
+                        resources.portraits.adding = true;
+                        let res = rasterize(registers, memory, resources, Vertices::Shaded(&adjusted));
+                        resources.portraits.adding = false;
+                        return res;
+                    }
+                    return Some(0);
+                }
+            }
             if resources.portraits.weapon_active
                 && !resources.portraits.menu_override
                 && needs_weapon_top_adjust(registers, resources.portraits.weapon_sub, vertices.len())
@@ -10622,37 +11704,44 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     if resources.portraits.is_top_buffer(cur_target[0]) {
                         ensure_portraits_on_eye(memory, resources, cur_target);
                     }
+                    let hud_cfg = resources.hud_cfg();
+                    if !hud_cfg.show_subtitles {
+                        resources.portraits.adding = false;
+                        return Some(0);
+                    }
                     let tex_addr = loc_register(registers, TEXTURE_UNIT_BASES[0] + 4);
                     let buf_lines = resources.portraits.text_lines_for(tex_addr);
                     let scale_x = crate::widescreen_scale_x();
+                    let sub_scale = hud_cfg
+                        .subtitle_scale
+                        .clamp(crate::hud::SUBTITLE_SCALE_MIN, crate::hud::SUBTITLE_SCALE_MAX);
+                    let sub_offset = crate::hud::clamp_subtitle_offset(hud_cfg.subtitle_offset);
+                    let sub_custom = (sub_scale - 1.0).abs() > 1e-4
+                        || sub_offset[0].abs() > 1e-4
+                        || sub_offset[1].abs() > 1e-4;
                     let mut centered = shaded.as_deref().and_then(|v| centered_subtitle(v, &buf_lines));
-                    if (scale_x - 1.0).abs() > 1e-4 {
+                    let centered_ok = centered.is_some();
+                    let mut shadow_scale = 1.0f32;
+                    if (scale_x - 1.0).abs() > 1e-4 || sub_custom {
                         if centered.is_none() {
                             centered = shaded;
                         }
                         if let Some(ref mut verts) = centered {
-                            let max_abs_y = verts
-                                .iter()
-                                .filter(|v| v.clip[3].abs() > 1e-6)
-                                .map(|v| (v.clip[1] / v.clip[3]).abs())
-                                .fold(0.0f32, f32::max);
-                            // On narrow 4:3 CRTs (`scale_x = 1.25`), fit extra-wide subtitle
-                            // lines cleanly inside ±0.96 so outer letters never clip off-screen.
-                            let sub_sx = if scale_x > 1.0 && max_abs_y > 1e-4 {
-                                scale_x.min(0.96 / max_abs_y)
-                            } else {
-                                scale_x
-                            };
-                            for v in verts.iter_mut() {
-                                v.clip[1] *= sub_sx;
-                            }
+                            shadow_scale = transform_subtitle_vertices(
+                                verts,
+                                &buf_lines,
+                                scale_x,
+                                sub_scale,
+                                sub_offset,
+                                centered_ok,
+                            );
                         }
                     }
                     let draw_vertices = match &centered {
                         Some(v) => Vertices::Shaded(v),
                         None => vertices,
                     };
-                    draw_subtitle_shadow(registers, memory, resources, draw_vertices);
+                    draw_subtitle_shadow_scaled(registers, memory, resources, draw_vertices, shadow_scale);
                     rasterize(registers, memory, resources, draw_vertices);
                     resources.portraits.adding = false;
                     return Some(0);
@@ -10810,6 +11899,19 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     return draw_file_bot(registers, memory, resources, shaded);
                 }
             }
+            if resources.portraits.profile_active
+                && !resources.portraits.menu_override
+                && read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0
+                && read_float24(registers, REG_VIEWPORT_HEIGHT) == 160.0
+            {
+                #[cfg(feature = "vulkan")]
+                if matches!(vertices, Vertices::Raw { .. }) {
+                    return None;
+                }
+                if let Some(shaded) = shaded_in_order(registers, vertices) {
+                    return draw_profile_bot(registers, memory, resources, shaded);
+                }
+            }
             if resources.portraits.weapon_active
                 && !resources.portraits.menu_override
                 && read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0
@@ -10835,6 +11937,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                 || resources.portraits.mode_active
                 || resources.portraits.solo_active
                 || resources.portraits.file_active
+                || resources.portraits.profile_active
                 || resources.portraits.weapon_active;
             #[cfg(feature = "vulkan")]
             if ((resources.portraits.in_play
@@ -14878,6 +15981,21 @@ pub(crate) mod tests {
         for pair in rendered.windows(2) {
             assert_ne!(pair[0], pair[1], "adjacent timestamps must produce distinct interpolated frames");
         }
+
+        // Commit 4 more consecutive frames to exercise full triple-buffered replay-slot
+        // wraparound (slots 0 -> 1 -> 2 -> 0 -> 1) including `twin_init[slot_idx]`.
+        for cycle in 0..4 {
+            rasterize_shaded(&registers, &mut memory, &mut resources, &cover(0.0, BLUE));
+            resources.set_replay_delta(Some(crate::interpolation::UniformDelta {
+                entries: vec![(0, [-1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0])],
+            }));
+            let verts = Vertices::Unshaded { vertex_shader: &u, geometry_shader: &u, inputs: &inputs, order: Some(&order) };
+            assert!(rasterize(&registers, &mut memory, &mut resources, verts).is_some());
+            let hardware = resources.hardware.as_mut().unwrap();
+            assert!(hardware.display_transfer(&mut memory, &transfer).unwrap());
+            assert!(hardware.commit_replay_frame(), "replay frame cycle {cycle} should commit");
+            assert!(hardware.replay_between(0.5).unwrap(), "replay_between(0.5) failed on cycle {cycle}");
+        }
     }
 
     #[cfg(feature = "vulkan")]
@@ -17501,5 +18619,401 @@ pub(crate) mod tests {
             left_rev, right_rev,
             "Right-first Stereo 3D ordering must composite identical mirrored HUD to Left eye"
         );
+    }
+
+    #[test]
+    fn solo_hub_talk_portrait_detection_and_mirroring() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        crate::set_top_aspect(16.0 / 9.0);
+
+        let base = TEXTURE_UNIT_BASES[0];
+        let mut portrait_regs = target_registers();
+        sized(&mut portrait_regs, 240, 320);
+        portrait_regs[REG_TEXTURE_CONFIG] = 1;
+        portrait_regs[base + 1] = 128 << 16 | 128;
+        portrait_regs[base + 13] = 12; // TextureFormat::Etc1
+        portrait_regs[REG_COLOR_OPERATION] = 0x00E4_0100;
+        portrait_regs[REG_BLEND_FUNC] = 0x7676_0000;
+        portrait_regs[0x0C0] = 0x0133_0EE3;
+        portrait_regs[0x0C1] = 0x0006_6001;
+        portrait_regs[0x0C2] = 0x0002_0001;
+        portrait_regs[0x0C8] = 0x00FF_0EEF;
+        portrait_regs[0x0C9] = 0x0000_0001;
+        portrait_regs[0x0CA] = 0x0009_0001;
+        assert!(is_solo_talk_portrait(&portrait_regs));
+
+        // Battle 256x256 Etc1 portraits and normal Solo Hub textures must not match.
+        let mut battle_regs = portrait_regs.clone();
+        battle_regs[base + 1] = 256 << 16 | 256;
+        battle_regs[0x0C2] = 0;
+        battle_regs[0x0CA] = 0x0002_0001;
+        assert!(!is_solo_talk_portrait(&battle_regs));
+
+        let mut floor_regs = portrait_regs.clone();
+        floor_regs[base + 1] = 256 << 16 | 256;
+        floor_regs[0x0C2] = 0;
+        floor_regs[0x0CA] = 0;
+        assert!(!is_solo_talk_portrait(&floor_regs));
+
+        let make_bot_quad = |x0: f32, y0: f32, x1: f32, y1: f32, color: [f32; 4]| -> Vec<Vertex> {
+            let v = |sx: f32, sy: f32| -> Vertex {
+                let bx = 240.0 - sy;
+                let by = 320.0 - sx;
+                Vertex {
+                    clip: [bx / 120.0 - 1.0, by / 160.0 - 1.0, -0.5, 1.0],
+                    color,
+                    texcoords: [[0.0; 2]; 3],
+                    quaternion: [0.0, 0.0, 0.0, 1.0],
+                    view: [0.0; 3],
+                    ..Default::default()
+                }
+            };
+            vec![v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y0), v(x1, y1), v(x0, y1)]
+        };
+
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+        let top_desc = [0x0010_0000 >> 3, 0, 240u32 | ((400u32 - 1) << 12)];
+        resources.portraits.solo_active = true;
+        resources.portraits.top = Some(top_desc);
+
+        // Oversized lambert158 dimmer backdrop is suppressed and activates solo_talk_active.
+        let mut backdrop_regs = target_registers();
+        sized(&mut backdrop_regs, 240, 320);
+        backdrop_regs[REG_TEXTURE_CONFIG] = 0;
+        backdrop_regs[REG_COLOR_OPERATION] = 0x00E4_0100;
+        backdrop_regs[REG_BLEND_FUNC] = 0x7676_0000;
+        let backdrop_quad = make_bot_quad(-70.9, -30.6, 390.9, 270.6, [0.17, 0.0, 0.0, 0.6]);
+        assert_eq!(draw_solo_bot(&backdrop_regs, &mut memory, &mut resources, backdrop_quad), Some(0));
+        assert!(resources.portraits.solo_talk_active && resources.portraits.solo_talk_seen);
+
+        // Additive 128x128 L4 center crest glow (`MTOB Nm0012`) is suppressed during solo talk.
+        let mut crest_regs = target_registers();
+        sized(&mut crest_regs, 240, 320);
+        crest_regs[REG_TEXTURE_CONFIG] = 1;
+        crest_regs[base + 1] = 128 << 16 | 128;
+        crest_regs[base + 13] = 10; // TextureFormat::L4
+        crest_regs[REG_COLOR_OPERATION] = 0x00E4_0100;
+        crest_regs[REG_BLEND_FUNC] = 0x1616_0000;
+        let crest_quad = make_bot_quad(121.6, 68.7, 198.4, 145.4, [0.54, 0.67, 0.72, 0.6]);
+        assert_eq!(draw_solo_bot(&crest_regs, &mut memory, &mut resources, crest_quad), Some(0));
+
+        // Left (Viridi) and Right (Pit) visible portraits mirror onto top corners; hidden alpha=0 skips.
+        let hidden_quad = make_bot_quad(-0.8, 113.0, 127.8, 241.6, [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(draw_solo_bot(&portrait_regs, &mut memory, &mut resources, hidden_quad), Some(0));
+        assert!(resources.portraits.solo_talk.is_empty());
+
+        let left_quad = make_bot_quad(-0.8, 113.0, 127.8, 241.6, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(draw_solo_bot(&portrait_regs, &mut memory, &mut resources, left_quad), Some(0));
+        let right_quad = make_bot_quad(192.2, 113.0, 320.8, 241.6, [0.8, 0.8, 0.8, 1.0]);
+        assert_eq!(draw_solo_bot(&portrait_regs, &mut memory, &mut resources, right_quad), Some(0));
+        assert_eq!(resources.portraits.solo_talk.len(), 2);
+
+        let to_top_x = |v: &Vertex| 400.0 - (v.clip[1] / v.clip[3] * 0.5 + 0.5) * 400.0;
+        let to_top_y = |v: &Vertex| 240.0 - (v.clip[0] / v.clip[3] * 0.5 + 0.5) * 240.0;
+
+        let viridi = &resources.portraits.solo_talk[0];
+        assert_eq!(viridi.registers[0x0C8] >> 16, 0x0F03);
+        assert_eq!(viridi.registers[0x0CA] >> 16, 0x0001);
+        let v_min_x = viridi.vertices.iter().map(to_top_x).fold(f32::INFINITY, f32::min);
+        let v_max_x = viridi.vertices.iter().map(to_top_x).fold(f32::NEG_INFINITY, f32::max);
+        let v_max_y = viridi.vertices.iter().map(to_top_y).fold(f32::NEG_INFINITY, f32::max);
+        assert!(v_min_x < 5.0 && v_max_x < 92.0, "left portrait must sit in bottom-left corner: {v_min_x}..{v_max_x}");
+        assert!((v_max_y - 241.15).abs() < 1.0, "left portrait must anchor flush to bottom edge: {v_max_y}");
+
+        let pit = &resources.portraits.solo_talk[1];
+        let p_min_x = pit.vertices.iter().map(to_top_x).fold(f32::INFINITY, f32::min);
+        let p_max_x = pit.vertices.iter().map(to_top_x).fold(f32::NEG_INFINITY, f32::max);
+        assert!(p_min_x > 308.0 && p_max_x > 395.0, "right portrait must sit in bottom-right corner: {p_min_x}..{p_max_x}");
+    }
+
+    #[test]
+    fn solo_hub_talk_preserves_multiline_subtitles_and_resets_cleanly() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        crate::set_top_aspect(16.0 / 9.0);
+
+        let base = TEXTURE_UNIT_BASES[0];
+        let mut text_regs = target_registers();
+        text_regs[REG_TEXTURE_CONFIG] = 1;
+        text_regs[base + 1] = 256 << 16 | 256;
+        text_regs[base + 13] = 11; // TextureFormat::A4
+
+        let make_top_tri = |x0: f32, y0: f32, x1: f32, y1: f32| -> [Vertex; 3] {
+            let v = |sx: f32, sy: f32| Vertex {
+                clip: [(240.0 - sy) / 120.0 - 1.0, (400.0 - sx) / 200.0 - 1.0, -0.5, 1.0],
+                color: [1.0; 4],
+                texcoords: [[0.0; 2]; 3],
+                quaternion: [0.0, 0.0, 0.0, 1.0],
+                view: [0.0; 3],
+                ..Default::default()
+            };
+            [v(x0, y0), v(x1, y0), v(x1, y1)]
+        };
+        let to_top_xy = |v: &Vertex| -> [f32; 2] {
+            [
+                400.0 - (v.clip[1] / v.clip[3] * 0.5 + 0.5) * 400.0,
+                240.0 - (v.clip[0] / v.clip[3] * 0.5 + 0.5) * 240.0,
+            ]
+        };
+
+        // Line 1 starts at x=58, y=192; line 1 tail sits at x=260 (>=245); line 2 starts at x=58, y=212 (>=207).
+        let mut verts = Vec::new();
+        verts.extend_from_slice(&make_top_tri(58.0, 192.0, 70.0, 204.0));
+        verts.extend_from_slice(&make_top_tri(260.0, 192.0, 272.0, 204.0));
+        verts.extend_from_slice(&make_top_tri(58.0, 212.0, 70.0, 224.0));
+
+        let mut portraits = Portraits::default();
+        portraits.solo_active = true;
+        portraits.solo_talk_active = true;
+        let adjusted = adjust_solo_top(&text_regs, verts.clone(), &mut portraits).unwrap();
+        let line1_head = to_top_xy(&adjusted[0]);
+        let line1_tail = to_top_xy(&adjusted[3]);
+        let line2_head = to_top_xy(&adjusted[6]);
+        assert!(
+            (line1_head[0] - line2_head[0]).abs() < 0.01 && line1_head[0] >= 91.5,
+            "line 1 and line 2 must stay left-aligned clear of Viridi: {line1_head:?} vs {line2_head:?}"
+        );
+        assert!(
+            (line1_tail[1] - 192.0).abs() < 0.01 && line1_tail[0] > 270.0 && line1_tail[0] < 310.0,
+            "line 1 tail (x>=245) must stay on subtitle baseline, not jump to Hearts pouch: {line1_tail:?}"
+        );
+        assert!(
+            (line2_head[1] - 212.0).abs() < 0.01,
+            "line 2 (y>=207) must keep its vertical spacing instead of collapsing into blurb slot: {line2_head:?}"
+        );
+
+        // Once solo_talk_active clears after 3 quiet flushes, normal Solo Hub relocates Hearts digits and blurbs.
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+        let top_desc = [0x0010_0000 >> 3, 0, 240u32 | ((400u32 - 1) << 12)];
+        resources.portraits.solo_active = true;
+        resources.portraits.solo_top_seen = true;
+        resources.portraits.solo_bot_seen = true;
+        resources.portraits.solo_talk_active = true;
+        resources.portraits.top = Some(top_desc);
+        for _ in 0..3 {
+            resources.portraits.solo_top_seen = true;
+            resources.portraits.solo_bot_seen = true;
+            flush_portraits(&mut memory, &mut resources);
+        }
+        assert!(!resources.portraits.solo_talk_active, "solo_talk_active must clear after 3 quiet flushes");
+        let normal = adjust_solo_top(&text_regs, verts, &mut resources.portraits).unwrap();
+        let pouch_digit = to_top_xy(&normal[3]);
+        assert!(
+            pouch_digit[0] < 100.0 && pouch_digit[1] < 100.0,
+            "normal Solo Hub must still relocate Hearts-pouch digits to top-left: {pouch_digit:?}"
+        );
+    }
+
+    #[test]
+    fn subtitle_transform_identity_and_scaling_preserves_aspect_and_line_spacing() {
+        let size = (240.0, 400.0);
+        let corner = |x: f32, y: f32, u: f32, v: f32| at(x, y, size, [u, v]);
+        let (a, b, c, d) = (
+            corner(56.0, 361.0, 0.008, 0.445),
+            corner(56.0, 97.6, 0.522, 0.445),
+            corner(15.1, 361.0, 0.008, 0.126),
+            corner(15.1, 97.6, 0.522, 0.126),
+        );
+        let quad = [a, b, c, b, d, c];
+        let lines = [
+            TextLine { bottom: 35.0, top: 50.0, left: 17.0, right: 215.0 },
+            TextLine { bottom: 19.0, top: 34.0, left: 17.0, right: 183.0 },
+        ];
+        let base_centered = centered_subtitle(&quad, &lines).expect("centered 2-line subtitle");
+        assert_eq!(base_centered.len(), 12);
+
+        let slice_bx_bounds = |slice: &[Vertex]| -> (f32, f32) {
+            let mut lo = f32::MAX;
+            let mut hi = f32::MIN;
+            for v in slice {
+                let bx = (v.clip[0] / v.clip[3] * 0.5 + 0.5) * 240.0;
+                lo = lo.min(bx);
+                hi = hi.max(bx);
+            }
+            (lo, hi)
+        };
+        let slice_line_mid_and_w = |slice: &[Vertex], line: TextLine| -> (f32, f32) {
+            let low_u = slice.iter().find(|v| (v.texcoords[0][0] - 0.008).abs() < 1e-4).unwrap();
+            let high_u = slice.iter().find(|v| (v.texcoords[0][0] - 0.522).abs() < 1e-4).unwrap();
+            let y_lo = low_u.clip[1] / low_u.clip[3];
+            let y_hi = high_u.clip[1] / high_u.clip[3];
+            let du = 0.522 - 0.008;
+            let t_l = (line.left / 512.0 - 0.008) / du;
+            let t_r = (line.right / 512.0 - 0.008) / du;
+            let y_l = y_lo + (y_hi - y_lo) * t_l;
+            let y_r = y_lo + (y_hi - y_lo) * t_r;
+            ((y_l + y_r) * 0.5, (y_r - y_l).abs())
+        };
+
+        // 1. Exact bit-identical identity at scale=1.0, offset=(0, 0), scale_x=1.0
+        let mut ident = base_centered.clone();
+        let eff_id = transform_subtitle_vertices(&mut ident, &lines, 1.0, 1.0, [0.0, 0.0], true);
+        assert_eq!(eff_id, 1.0);
+        for (orig, after) in base_centered.iter().zip(ident.iter()) {
+            assert_eq!(orig.clip, after.clip, "1.0x identity must be bit-identical");
+        }
+
+        let (base_lo0, base_hi0) = slice_bx_bounds(&base_centered[0..6]);
+        let (base_lo1, base_hi1) = slice_bx_bounds(&base_centered[6..12]);
+        let (_, base_w0) = slice_line_mid_and_w(&base_centered[0..6], lines[1]);
+        let (_, base_w1) = slice_line_mid_and_w(&base_centered[6..12], lines[0]);
+
+        // 2. Scaling at 0.75x and 1.5x (at 16:9 scale_x = 0.9375):
+        //    verifies 1:1 glyph aspect ratio, proportional multi-line spacing,
+        //    zero overlap, bottom anchoring, and exact centered X alignment.
+        let sx = 15.0 / 16.0;
+        for &target_scale in &[0.75f32, 1.50f32] {
+            let mut scaled = base_centered.clone();
+            let eff = transform_subtitle_vertices(&mut scaled, &lines, sx, target_scale, [0.0, 0.0], true);
+            assert!((eff - target_scale).abs() < 1e-4, "expected eff={target_scale}, got {eff}");
+
+            let (lo0, hi0) = slice_bx_bounds(&scaled[0..6]);
+            let (lo1, hi1) = slice_bx_bounds(&scaled[6..12]);
+            assert!((lo0 - base_lo0).abs() < 1e-3, "bottom anchor stays locked at {base_lo0}, got {lo0}");
+            assert!((hi0 - lo1).abs() < 1e-3, "adjacent lines stay seamless with zero overlap: {hi0} vs {lo1}");
+            assert!(
+                ((hi0 - lo0) / (base_hi0 - base_lo0) - target_scale).abs() < 1e-3,
+                "line 0 height scales proportionally by {target_scale}"
+            );
+            assert!(
+                ((hi1 - lo1) / (base_hi1 - base_lo1) - target_scale).abs() < 1e-3,
+                "line 1 height scales proportionally by {target_scale}"
+            );
+
+            let (mid0, w0) = slice_line_mid_and_w(&scaled[0..6], lines[1]);
+            let (mid1, w1) = slice_line_mid_and_w(&scaled[6..12], lines[0]);
+            assert!(mid0.abs() < 1e-4 && mid1.abs() < 1e-4, "both lines stay centered at ndc_y=0");
+            assert!(
+                (w0 / base_w0 - target_scale * sx).abs() < 1e-3,
+                "line 0 horizontal width scales by scale*scale_x (1:1 glyph aspect)"
+            );
+            assert!(
+                (w1 / base_w1 - target_scale * sx).abs() < 1e-3,
+                "line 1 horizontal width scales by scale*scale_x (1:1 glyph aspect)"
+            );
+        }
+
+        // 3. Offset shifts cleanly upward (-dy) and rightward (+dx), clamped inside screen bounds.
+        let mut shifted = base_centered.clone();
+        transform_subtitle_vertices(&mut shifted, &lines, sx, 1.25, [20.0, -30.0], true);
+        let (slo0, _) = slice_bx_bounds(&shifted[0..6]);
+        let (smid0, _) = slice_line_mid_and_w(&shifted[0..6], lines[1]);
+        assert!((slo0 - (base_lo0 + 30.0)).abs() < 1e-2, "negative screen Y offset raises bx by +30");
+        assert!((smid0 - (-20.0 / 200.0)).abs() < 1e-3, "positive screen X offset shifts ndc_y by -20/200");
+    }
+
+    #[test]
+    fn mirror_dialogue_respects_visibility_scale_and_offset() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        let prev_aspect = crate::top_aspect();
+        crate::set_top_aspect(16.0 / 9.0);
+
+        let mut registers = target_registers();
+        sized(&mut registers, 240, 320);
+        let tex_base = TEXTURE_UNIT_BASES[0];
+        registers[REG_TEXTURE_CONFIG] = 1;
+        registers[tex_base + 1] = (512 << 16) | 128;
+        registers[tex_base + 13] = 0; // Rgba8
+        let quad = rect(30.0, 40.0, 74.0, 280.0, (240.0, 320.0));
+
+        // Hidden subtitles drops active-battle bottom dialogue mirroring.
+        set_hud_config(HudConfig { show_subtitles: false, ..HudConfig::default() });
+        let mut res = Resources::default();
+        res.portraits.top = Some([0x1F08_0000 >> 3, 0, 256 | (511 << 12)]);
+        mirror_dialogue(&registers, &mut res, Vertices::Shaded(&quad), false);
+        assert!(res.portraits.dialogue.is_empty(), "hidden subtitles must suppress battle dialogue");
+
+        // Compare 1.0x vs 1.5x scale + offset: 1:1 aspect ratio and proportional shadow scale.
+        let measure = |cfg: HudConfig| -> (f32, f32, f32, f32, f32) {
+            set_hud_config(cfg);
+            let mut r = Resources::default();
+            r.portraits.top = Some([0x1F08_0000 >> 3, 0, 256 | (511 << 12)]);
+            mirror_dialogue(&registers, &mut r, Vertices::Shaded(&quad), false);
+            assert_eq!(r.portraits.dialogue.len(), 1);
+            let verts = &r.portraits.dialogue[0].vertices;
+            let (mut lo_bx, mut hi_bx) = (f32::MAX, f32::MIN);
+            let (mut lo_by, mut hi_by) = (f32::MAX, f32::MIN);
+            for v in verts {
+                let bx = (v.clip[0] / v.clip[3] * 0.5 + 0.5) * 240.0;
+                let by = (v.clip[1] / v.clip[3] * 0.5 + 0.5) * 400.0;
+                lo_bx = lo_bx.min(bx);
+                hi_bx = hi_bx.max(bx);
+                lo_by = lo_by.min(by);
+                hi_by = hi_by.max(by);
+            }
+            (lo_bx, hi_bx - lo_bx, (lo_by + hi_by) * 0.5, hi_by - lo_by, r.portraits.dialogue_shadow_scale)
+        };
+
+        let (lo1, h1, cy1, w1, sh1) = measure(HudConfig::default());
+        let (lo15, h15, cy15, w15, sh15) = measure(HudConfig {
+            subtitle_scale: 1.5,
+            subtitle_offset: [16.0, -24.0],
+            ..HudConfig::default()
+        });
+        assert!((sh1 - 1.0).abs() < 1e-4);
+        assert!((sh15 - 1.5).abs() < 1e-4, "dialogue shadow scale matches eff subtitle scale");
+        assert!((h15 / h1 - 1.5).abs() < 1e-3, "height scales by 1.5x");
+        assert!((w15 / w1 - 1.5).abs() < 1e-3, "width scales by 1.5x (1:1 aspect ratio)");
+        assert!((lo15 - (lo1 + 24.0)).abs() < 1e-2, "vertical offset lifts mirrored dialogue");
+        assert!((cy15 - (cy1 - 16.0)).abs() < 1e-2, "horizontal offset shifts mirrored dialogue");
+
+        crate::set_top_aspect(prev_aspect);
+    }
+
+    #[test]
+    fn solo_talk_dialogue_scales_multiline_cleanly() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        let mut text_regs = target_registers();
+        let base = TEXTURE_UNIT_BASES[0];
+        text_regs[REG_TEXTURE_CONFIG] = 1;
+        text_regs[base + 1] = (256 << 16) | 256;
+        text_regs[base + 13] = 11; // A4
+
+        let make_top_tri = |x0: f32, y0: f32, x1: f32, y1: f32| -> [Vertex; 3] {
+            let v = |x: f32, y: f32| Vertex {
+                clip: [(240.0 - y) / 120.0 - 1.0, (400.0 - x) / 200.0 - 1.0, 0.0, 1.0],
+                color: [1.0; 4],
+                texcoords: [[0.0, 0.0]; 3],
+                texcoord0_w: 1.0,
+                view: [0.0; 3],
+                quaternion: [0.0; 4],
+            };
+            [v(x0, y0), v(x1, y0), v(x0, y1)]
+        };
+        let to_top_xy = |v: &Vertex| -> [f32; 2] {
+            [
+                400.0 - (v.clip[1] / v.clip[3] * 0.5 + 0.5) * 400.0,
+                240.0 - (v.clip[0] / v.clip[3] * 0.5 + 0.5) * 240.0,
+            ]
+        };
+
+        let mut verts = Vec::new();
+        verts.extend_from_slice(&make_top_tri(58.0, 192.0, 158.0, 204.0));
+        verts.extend_from_slice(&make_top_tri(58.0, 212.0, 138.0, 224.0));
+
+        let mut portraits = Portraits::default();
+        portraits.solo_active = true;
+        portraits.solo_talk_active = true;
+
+        set_hud_config(HudConfig::default());
+        let base_out = adjust_solo_top(&text_regs, verts.clone(), &mut portraits).unwrap();
+        let b_l1_a = to_top_xy(&base_out[0]);
+        let b_l1_b = to_top_xy(&base_out[1]);
+        let b_l2_a = to_top_xy(&base_out[3]);
+        let base_w = b_l1_b[0] - b_l1_a[0];
+        let base_gap = b_l2_a[1] - b_l1_a[1];
+
+        set_hud_config(HudConfig { subtitle_scale: 1.4, subtitle_offset: [0.0, -12.0], ..HudConfig::default() });
+        let scaled_out = adjust_solo_top(&text_regs, verts.clone(), &mut portraits).unwrap();
+        let s_l1_a = to_top_xy(&scaled_out[0]);
+        let s_l1_b = to_top_xy(&scaled_out[1]);
+        let s_l2_a = to_top_xy(&scaled_out[3]);
+        assert!((s_l1_a[0] - s_l2_a[0]).abs() < 0.02, "multiline left alignment preserved");
+        assert!(((s_l1_b[0] - s_l1_a[0]) / base_w - 1.4).abs() < 1e-2, "width scales 1.4x");
+        assert!(((s_l2_a[1] - s_l1_a[1]) / base_gap - 1.4).abs() < 1e-2, "line spacing scales 1.4x");
+
+        set_hud_config(HudConfig { show_subtitles: false, ..HudConfig::default() });
+        assert!(adjust_solo_top(&text_regs, verts, &mut portraits).is_none(), "hiding subtitles hides solo talk");
     }
 }

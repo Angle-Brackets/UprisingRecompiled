@@ -123,10 +123,47 @@ impl FileBacking {
     }
 }
 
+/// Host save-slot file activity observed by `fs:USER` (used by RecompLauncher
+/// Achievements on Desktop + Android; completely compiled out on Switch).
+#[cfg(not(target_os = "horizon"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveFsEvent {
+    ReadSlot(PathBuf),
+    CommittedSlot(PathBuf),
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn is_kiu_save_slot(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("01.SAV")
+                || name.eq_ignore_ascii_case("02.SAV")
+                || name.eq_ignore_ascii_case("03.SAV")
+        })
+}
+
 #[derive(Debug, Clone)]
 pub struct OpenFile {
     pub path: String,
     pub backing: FileBacking,
+    #[cfg(not(target_os = "horizon"))]
+    pub read_reported: bool,
+    #[cfg(not(target_os = "horizon"))]
+    pub dirty: bool,
+}
+
+impl OpenFile {
+    fn new(path: String, backing: FileBacking) -> Self {
+        Self {
+            path,
+            backing,
+            #[cfg(not(target_os = "horizon"))]
+            read_reported: false,
+            #[cfg(not(target_os = "horizon"))]
+            dirty: false,
+        }
+    }
 }
 
 /// an open file as a saved state keeps it, the ROM image it reads by its
@@ -176,7 +213,7 @@ impl SavedFile {
                 FileBacking::Layered(layers.get(layered as usize)?.clone(), images.get(image as usize)?.clone())
             }
         };
-        Some(OpenFile { path: self.path, backing })
+        Some(OpenFile::new(self.path, backing))
     }
 }
 
@@ -222,6 +259,10 @@ pub struct FsState {
     /// to detect chapter/stage loads for rich presence with zero runtime overhead).
     #[serde(skip)]
     pub romfs_read_offsets: Vec<u64>,
+    /// Save-slot read & commit events drained by the host for RecompLauncher Achievements.
+    #[cfg(not(target_os = "horizon"))]
+    #[serde(skip)]
+    pub save_fs_events: Vec<SaveFsEvent>,
 }
 
 impl Default for FsState {
@@ -238,6 +279,8 @@ impl Default for FsState {
             priority: 0,
             read_buf: Vec::new(),
             romfs_read_offsets: Vec::new(),
+            #[cfg(not(target_os = "horizon"))]
+            save_fs_events: Vec::new(),
         }
     }
 }
@@ -246,6 +289,12 @@ impl FsState {
     /// Drains RomFS-relative byte offsets read since the last frame.
     pub fn take_romfs_read_offsets(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.romfs_read_offsets)
+    }
+
+    /// Drains save-slot read & commit events observed since the last frame.
+    #[cfg(not(target_os = "horizon"))]
+    pub fn take_save_fs_events(&mut self) -> Vec<SaveFsEvent> {
+        std::mem::take(&mut self.save_fs_events)
     }
     fn add_archive(&mut self, archive: OpenArchive) -> u64 {
         self.next_archive += 1;
@@ -530,7 +579,18 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             // renames only ever happen within one archive.
             let result = archive_of(system, source_archive).and_then(|host| {
                 if command == 0x0805 {
-                    host.rename_file(&source, &dest)
+                    host.rename_file(&source, &dest)?;
+                    #[cfg(not(target_os = "horizon"))]
+                    if let Ok(dest_path) = host.resolve(&dest) {
+                        if is_kiu_save_slot(&dest_path) {
+                            system
+                                .services
+                                .fs
+                                .save_fs_events
+                                .push(SaveFsEvent::CommittedSlot(dest_path));
+                        }
+                    }
+                    Ok(())
                 } else {
                     host.rename_directory(&source, &dest)
                 }
@@ -635,6 +695,27 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
         //   <input>, <output>). The one action titles use commits save
         //   data, which host files do on every write anyway.
         0x080D => {
+            #[cfg(not(target_os = "horizon"))]
+            {
+                let mut committed = Vec::new();
+                for file in system.services.fs.files.values_mut() {
+                    if file.dirty {
+                        if let FileBacking::Host(path) = &file.backing {
+                            if is_kiu_save_slot(path) {
+                                file.dirty = false;
+                                committed.push(path.clone());
+                            }
+                        }
+                    }
+                }
+                for path in committed {
+                    system
+                        .services
+                        .fs
+                        .save_fs_events
+                        .push(SaveFsEvent::CommittedSlot(path));
+                }
+            }
             let descriptors: Vec<u32> = (6..10).map(|i| buffer.get(&mut system.memory, i)).collect();
             buffer.set(&mut system.memory, 0, Header::new(command, 1, 4).0);
             buffer.set(&mut system.memory, 1, 0);
@@ -834,10 +915,10 @@ fn open_host_file(
     let result = host.open_file(&path, flags & OPEN_CREATE != 0);
     log::debug!("fs: open '{path}' (flags {flags:#X}) -> {:?}", result.as_ref().map(|_| ()));
     let host_path = result?;
-    Ok(system.services.fs.add_file(OpenFile {
+    Ok(system.services.fs.add_file(OpenFile::new(
         path,
-        backing: FileBacking::Host(host_path),
-    }))
+        FileBacking::Host(host_path),
+    )))
 }
 
 fn reply_with_file(
@@ -883,6 +964,20 @@ fn file_command(
             log::trace!("fs: file {file_id} read offset 0x{offset:X} size 0x{size:X}");
 
             let read = read_file(system, file_id, offset, size, dest);
+            #[cfg(not(target_os = "horizon"))]
+            if read > 0 {
+                if let Some(file) = system.services.fs.files.get_mut(&file_id) {
+                    if !file.read_reported {
+                        if let FileBacking::Host(path) = &file.backing {
+                            if is_kiu_save_slot(path) {
+                                file.read_reported = true;
+                                let path = path.clone();
+                                system.services.fs.save_fs_events.push(SaveFsEvent::ReadSlot(path));
+                            }
+                        }
+                    }
+                }
+            }
             buffer.set(&mut system.memory, 0, Header::new(command, 2, 2).0);
             buffer.set(&mut system.memory, 1, 0);
             buffer.set(&mut system.memory, 2, read);
@@ -917,6 +1012,12 @@ fn file_command(
                 // generated system archives have nowhere to put writes.
                 _ => 0,
             };
+            #[cfg(not(target_os = "horizon"))]
+            if written > 0 {
+                if let Some(file) = system.services.fs.files.get_mut(&file_id) {
+                    file.dirty = true;
+                }
+            }
 
             buffer.set(&mut system.memory, 0, Header::new(command, 2, 2).0);
             buffer.set(&mut system.memory, 1, 0);
@@ -952,7 +1053,23 @@ fn file_command(
         }
         // close
         0x0808 => {
-            system.services.fs.files.remove(&file_id);
+            let removed = system.services.fs.files.remove(&file_id);
+            #[cfg(not(target_os = "horizon"))]
+            if let Some(file) = removed {
+                if file.dirty {
+                    if let FileBacking::Host(path) = file.backing {
+                        if is_kiu_save_slot(&path) {
+                            system
+                                .services
+                                .fs
+                                .save_fs_events
+                                .push(SaveFsEvent::CommittedSlot(path));
+                        }
+                    }
+                }
+            }
+            #[cfg(target_os = "horizon")]
+            let _ = removed;
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
@@ -1149,10 +1266,10 @@ fn open_system_archive(system: &mut System, path: NcchArchivePath) -> Option<u32
 
     let data = system_archive_data(path, system.config.data_dir.as_deref());
     log::debug!("fs: opened the system's {name} ({} bytes)", data.len());
-    Some(system.services.fs.add_file(OpenFile {
-        path: format!("nand:/{name}"),
-        backing: FileBacking::Memory(data.into()),
-    }))
+    Some(system.services.fs.add_file(OpenFile::new(
+        format!("nand:/{name}"),
+        FileBacking::Memory(data.into()),
+    )))
 }
 
 /// stand-in contents for a shared data archive.
@@ -1178,14 +1295,14 @@ fn open_ncch_kind(system: &mut System, kind: u32) -> Option<u32> {
                 None => (romfs_backing(title)?, "romfs:/"),
             };
             log::debug!("fs: opened {path}, {} MiB", backing.size() / (1024 * 1024));
-            Some(system.services.fs.add_file(OpenFile { path: path.into(), backing }))
+            Some(system.services.fs.add_file(OpenFile::new(path.into(), backing)))
         }
         SELF_NCCH_CODE | SELF_NCCH_EXEFS => {
             let data: std::sync::Arc<[u8]> = title.exefs_file(".code")?.into();
-            Some(system.services.fs.add_file(OpenFile {
-                path: "exefs:/.code".into(),
-                backing: FileBacking::Memory(data),
-            }))
+            Some(system.services.fs.add_file(OpenFile::new(
+                "exefs:/.code".into(),
+                FileBacking::Memory(data),
+            )))
         }
         other => {
             log::warn!("fs: SelfNCCH path type {other} is not implemented");
@@ -1230,10 +1347,10 @@ fn open_sd_title(system: &mut System, title_id: u64, content_index: u16, kind: u
     };
     let image = dlc.image();
     log::debug!("fs: opened DLC {title_id:016X} content {content_index}, {} KiB", size / 1024);
-    Some(system.services.fs.add_file(OpenFile {
-        path: format!("dlc:/{content_index}"),
-        backing: FileBacking::RomImage { image, offset, size },
-    }))
+    Some(system.services.fs.add_file(OpenFile::new(
+        format!("dlc:/{content_index}"),
+        FileBacking::RomImage { image, offset, size },
+    )))
 }
 
 /// how long a read of length bytes takes on the console, in nanoseconds.
@@ -1293,9 +1410,16 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
             }
             let count = (size as u64).min(total - offset) as usize;
             let mut data = take_buf(system, count);
-            if image.read_at(base + offset, &mut data) != count {
+            let got = image.read_at(base + offset, &mut data);
+            if got != count {
                 put_buf(system, data);
-                log::warn!("fs: read past the end of the ROM image");
+                log::warn!(
+                    "fs: read past the end of the ROM image (offset=0x{:X}, want={} bytes, got={} bytes, rom_len={} bytes)",
+                    base + offset,
+                    count,
+                    got,
+                    image.len()
+                );
                 return 0;
             }
             system.write_from_service(dest, &data);
@@ -1355,3 +1479,109 @@ fn decode_path(system: &mut System, path_type: u32, path_size: u32, path_ptr: u3
 /// kept so the descriptor helper stays in scope for the mapped-buffer replies
 /// above, which build their descriptors by hand.
 pub const _MAPPED_BUFFER_RW: u32 = Descriptor::static_buffer(0, 0);
+
+#[cfg(all(test, not(target_os = "horizon")))]
+mod save_event_tests {
+    use super::*;
+    use crate::services::tests::system_with_thread;
+
+    fn temp_save_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zakuro_fs_save_events_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn send_read(system: &mut System, buffer: &CommandBuffer, file_id: u32, offset: u64, size: u32, dest: u32) {
+        buffer.set(&mut system.memory, 0, Header::new(0x0802, 3, 2).0);
+        buffer.set(&mut system.memory, 1, offset as u32);
+        buffer.set(&mut system.memory, 2, (offset >> 32) as u32);
+        buffer.set(&mut system.memory, 3, size);
+        buffer.set(&mut system.memory, 4, (size << 4) | 0xC);
+        buffer.set(&mut system.memory, 5, dest);
+        assert!(file_command(system, buffer, Header::new(0x0802, 3, 2), file_id));
+    }
+
+    fn send_write(system: &mut System, buffer: &CommandBuffer, file_id: u32, offset: u64, size: u32, src: u32) {
+        buffer.set(&mut system.memory, 0, Header::new(0x0803, 4, 2).0);
+        buffer.set(&mut system.memory, 1, offset as u32);
+        buffer.set(&mut system.memory, 2, (offset >> 32) as u32);
+        buffer.set(&mut system.memory, 3, size);
+        buffer.set(&mut system.memory, 4, 0);
+        buffer.set(&mut system.memory, 5, (size << 4) | 0xA);
+        buffer.set(&mut system.memory, 6, src);
+        assert!(file_command(system, buffer, Header::new(0x0803, 4, 2), file_id));
+    }
+
+    fn send_close(system: &mut System, buffer: &CommandBuffer, file_id: u32) {
+        buffer.set(&mut system.memory, 0, Header::new(0x0808, 0, 0).0);
+        assert!(file_command(system, buffer, Header::new(0x0808, 0, 0), file_id));
+    }
+
+    fn send_commit_save_data(system: &mut System, buffer: &CommandBuffer) {
+        buffer.set(&mut system.memory, 0, Header::new(0x080D, 5, 4).0);
+        assert!(user_command(system, buffer, Header::new(0x080D, 5, 4)));
+    }
+
+    #[test]
+    fn kiu_save_slot_read_dedups_and_write_close_commits() {
+        let dir = temp_save_dir("read_write_close");
+        let slot1 = dir.join("01.SAV");
+        let header00 = dir.join("00.SAV");
+        std::fs::write(&slot1, vec![0xABu8; 64]).unwrap();
+        std::fs::write(&header00, vec![0xCDu8; 32]).unwrap();
+
+        let (mut system, buffer) = system_with_thread();
+        let scratch = buffer.address() + 0x100;
+
+        // Multi-chunk read of 01.SAV emits ReadSlot exactly once per open handle.
+        let id = system.services.fs.add_file(OpenFile::new("/01.SAV".into(), FileBacking::Host(slot1.clone())));
+        send_read(&mut system, &buffer, id, 0, 16, scratch);
+        send_read(&mut system, &buffer, id, 16, 16, scratch);
+        send_close(&mut system, &buffer, id);
+        assert_eq!(system.services.fs.take_save_fs_events(), vec![SaveFsEvent::ReadSlot(slot1.clone())]);
+
+        // Writing 01.SAV in two chunks then closing emits CommittedSlot once.
+        system.memory.write_bytes(scratch, &[0x55u8; 16]);
+        let id2 = system.services.fs.add_file(OpenFile::new("/01.SAV".into(), FileBacking::Host(slot1.clone())));
+        send_write(&mut system, &buffer, id2, 0, 8, scratch);
+        send_write(&mut system, &buffer, id2, 8, 8, scratch);
+        assert!(system.services.fs.take_save_fs_events().is_empty());
+        send_close(&mut system, &buffer, id2);
+        assert_eq!(system.services.fs.take_save_fs_events(), vec![SaveFsEvent::CommittedSlot(slot1.clone())]);
+
+        // Non-slot save file (00.SAV) emits nothing.
+        let id0 = system.services.fs.add_file(OpenFile::new("/00.SAV".into(), FileBacking::Host(header00)));
+        send_read(&mut system, &buffer, id0, 0, 16, scratch);
+        send_write(&mut system, &buffer, id0, 0, 8, scratch);
+        send_close(&mut system, &buffer, id0);
+        assert!(system.services.fs.take_save_fs_events().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_save_data_emits_for_open_dirty_slot_without_duplicate_on_close() {
+        let dir = temp_save_dir("commit_before_close");
+        let slot3 = dir.join("03.sav");
+        std::fs::write(&slot3, vec![0u8; 32]).unwrap();
+
+        let (mut system, buffer) = system_with_thread();
+        let scratch = buffer.address() + 0x100;
+        system.memory.write_bytes(scratch, &[0x77u8; 16]);
+
+        let id = system.services.fs.add_file(OpenFile::new("/03.sav".into(), FileBacking::Host(slot3.clone())));
+        send_write(&mut system, &buffer, id, 0, 16, scratch);
+        send_commit_save_data(&mut system, &buffer);
+        assert_eq!(system.services.fs.take_save_fs_events(), vec![SaveFsEvent::CommittedSlot(slot3)]);
+
+        // Closing after commit does not emit a duplicate CommittedSlot.
+        send_close(&mut system, &buffer, id);
+        assert!(system.services.fs.take_save_fs_events().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

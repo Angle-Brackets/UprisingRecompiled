@@ -162,6 +162,7 @@ pub fn build_kiu_activity(
     } else {
         let details = match layout {
             ScreenLayout::FileSelect => "Selecting Save File",
+            ScreenLayout::NewFileProfile => "Creating Profile",
             ScreenLayout::ModeSelect => "Main Menu",
             ScreenLayout::SoloHub => "Solo Mode",
             ScreenLayout::ChapterSelect => "Choosing a Chapter",
@@ -173,7 +174,10 @@ pub fn build_kiu_activity(
         };
         let state = if in_room || layout == ScreenLayout::Together {
             "Together — Online Room"
-        } else if matches!(layout, ScreenLayout::FileSelect | ScreenLayout::ModeSelect) {
+        } else if matches!(
+            layout,
+            ScreenLayout::FileSelect | ScreenLayout::NewFileProfile | ScreenLayout::ModeSelect
+        ) {
             "In the Menus"
         } else {
             "Solo Mode"

@@ -8,7 +8,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::format::morton_interleave;
 use crate::texture::TextureFormat;
@@ -30,11 +31,61 @@ pub enum Hashing {
 /// collide in the GPU texture cache with the bottom screen's original draw.
 const PORTRAIT_HASH_SALT: u64 = 0x504F_5254_5241_4954;
 
+/// Active input device & binding tokens used to composite Dolphin-style
+/// `dynamic_input_textures/*.json` replacement textures on demand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicInputState {
+    /// Active prompt device family: `"3ds"`, `"keyboard"`, `"xbox"`, `"playstation"`, or `"nintendo"`.
+    pub device: String,
+    /// Mapping from canonical 3DS control names (`"A"`, `"B"`, `"X"`, `"Y"`, `"L"`, `"R"`,
+    /// `"ZL"`, `"ZR"`, `"Start"`, `"Select"`, `"DPad"`, `"DPadUp"`, `"DPadDown"`,
+    /// `"DPadLeft"`, `"DPadRight"`, `"CirclePad"`) to the active bound host token
+    /// (e.g. `"LMB"`, `"RMB"`, `"Space"`, `"Enter"`, `"E"`, `"Cross"`, `"Circle"`, `"LB"`, `"L1"`).
+    pub bindings: HashMap<String, String>,
+}
+
+impl Default for DynamicInputState {
+    fn default() -> Self {
+        Self {
+            device: "3ds".to_owned(),
+            bindings: HashMap::new(),
+        }
+    }
+}
+
+/// Rectangular target region inside a dynamic output texture (`[x0, y0, x1, y1]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DynamicRect {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    preserve_aspect_ratio: bool,
+}
+
+/// One composited target texture defined by a Dolphin-style `dynamic_input_textures/*.json` manifest.
+#[derive(Debug, Clone)]
+struct DynamicTextureSpec {
+    base_hash: u64,
+    base_image: Option<PathBuf>,
+    flipped: bool,
+    fallback_size: (u32, u32),
+    /// `(canonical_3ds_control, target_rects)`
+    controls: Vec<(String, Vec<DynamicRect>)>,
+    /// `device_key_lowercase -> (token_lowercase -> icon_png_path)`
+    icons: HashMap<String, HashMap<String, PathBuf>>,
+    default_icon: Option<PathBuf>,
+}
+
 /// a texture pack, its pictures by the hash of the texture each replaces.
 pub struct Pack {
     hashing: Hashing,
     materials: HashMap<u64, Arc<Material>>,
     portrait_materials: Mutex<HashMap<u64, Arc<Material>>>,
+    dynamic_specs: HashMap<u64, Arc<DynamicTextureSpec>>,
+    dynamic_state: Arc<RwLock<DynamicInputState>>,
+    dynamic_generation: AtomicU64,
+    dynamic_materials: Mutex<HashMap<(u64, u64), Arc<Material>>>,
 }
 
 /// Where a replacement [`Material`]'s pixels come from: either a PNG on disk
@@ -90,10 +141,12 @@ impl Pack {
     }
 
     /// multiple texture packs stacked in priority order (`dirs[0]` has highest
-    /// priority). Each directory reads its own `pack.json`, and higher-priority
-    /// packs win on hash collisions. Returns `None` when no pictures are found.
+    /// priority). Each directory reads its own `pack.json` and any Dolphin-style
+    /// `dynamic_input_textures/*.json` manifests, and higher-priority packs win on
+    /// hash collisions. Returns `None` when no pictures are found.
     pub fn open_many(dirs: &[PathBuf]) -> Option<Pack> {
         let mut materials: HashMap<u64, Arc<Material>> = HashMap::new();
+        let mut dynamic_specs: HashMap<u64, Arc<DynamicTextureSpec>> = HashMap::new();
         let mut hashing: Option<Hashing> = None;
         let mut packs_loaded = 0usize;
         let mut duplicates = 0usize;
@@ -102,6 +155,10 @@ impl Pack {
             if !dir.is_dir() {
                 continue;
             }
+            let is_dynamic_only_dir = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("dynamic_input_textures"));
             let mut files = Vec::new();
             let mut scanned = HashSet::from_iter(dir.canonicalize().ok());
             scan(dir, 0, &mut scanned, &mut files);
@@ -121,7 +178,19 @@ impl Pack {
             };
             let mut other_formats = 0usize;
             let mut added_from_dir = 0usize;
+            let mut dynamic_jsons: Vec<PathBuf> = Vec::new();
             for path in files {
+                let in_dynamic_dir = is_dynamic_only_dir || is_inside_dynamic_input_dir(&path, dir);
+                if in_dynamic_dir {
+                    if path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                    {
+                        dynamic_jsons.push(path);
+                    }
+                    continue;
+                }
                 let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
                 let Some(hashes) = config.hashes(name, &mut other_formats) else { continue };
                 for hash in hashes {
@@ -144,6 +213,14 @@ impl Pack {
                     }
                 }
             }
+            for json_path in dynamic_jsons {
+                for spec in load_dynamic_input_manifest(&json_path, !config.upright) {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = dynamic_specs.entry(spec.base_hash) {
+                        entry.insert(Arc::new(spec));
+                        added_from_dir += 1;
+                    }
+                }
+            }
             if other_formats > 0 {
                 log::warn!("{other_formats} pictures of the texture pack in {} are DDS or KTX, which Zakuro does not read, only PNG", dir.display());
             }
@@ -153,7 +230,7 @@ impl Pack {
             }
         }
 
-        if materials.is_empty() {
+        if materials.is_empty() && dynamic_specs.is_empty() {
             return None;
         }
         let hashing = hashing.unwrap_or(Hashing::Rows);
@@ -162,17 +239,58 @@ impl Pack {
             Hashing::Rows => "as Citra uploaded them",
         };
         log::info!(
-            "texture packs: {packs_loaded} pack{}, {} pictures, textures hashed {hashing_desc}{}",
+            "texture packs: {packs_loaded} pack{}, {} pictures{}, textures hashed {hashing_desc}{}",
             if packs_loaded == 1 { "" } else { "s" },
             materials.len(),
+            if dynamic_specs.is_empty() {
+                String::new()
+            } else {
+                format!(" + {} dynamic input texture(s)", dynamic_specs.len())
+            },
             if duplicates > 0 { format!(", {duplicates} files left out for another of the same hash") } else { String::new() }
         );
-        Some(Pack { hashing, materials, portrait_materials: Mutex::new(HashMap::new()) })
+        Some(Pack {
+            hashing,
+            materials,
+            portrait_materials: Mutex::new(HashMap::new()),
+            dynamic_specs,
+            dynamic_state: Arc::new(RwLock::new(DynamicInputState::default())),
+            dynamic_generation: AtomicU64::new(1),
+            dynamic_materials: Mutex::new(HashMap::new()),
+        })
     }
 
-    /// Number of replacement pictures indexed in this texture pack.
+    /// Number of replacement pictures indexed in this texture pack (including dynamic input targets).
     pub fn picture_count(&self) -> usize {
-        self.materials.len()
+        self.materials.len() + self.dynamic_specs.len()
+    }
+
+    /// Whether this pack contains any Dolphin-style `dynamic_input_textures/*.json` entries.
+    pub fn has_dynamic_textures(&self) -> bool {
+        !self.dynamic_specs.is_empty()
+    }
+
+    /// Monotonic generation counter bumped whenever dynamic input prompt bindings change.
+    pub fn dynamic_generation(&self) -> u64 {
+        self.dynamic_generation.load(Ordering::Acquire)
+    }
+
+    /// Updates the active input device & control bindings for `dynamic_input_textures/`.
+    /// Returns `true` if the state changed and dynamic textures should refresh.
+    pub fn set_dynamic_input_state(&self, state: DynamicInputState) -> bool {
+        if self.dynamic_specs.is_empty() {
+            return false;
+        }
+        {
+            let mut guard = self.dynamic_state.write().unwrap_or_else(|p| p.into_inner());
+            if *guard == state {
+                return false;
+            }
+            *guard = state;
+        }
+        self.dynamic_materials.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.dynamic_generation.fetch_add(1, Ordering::AcqRel);
+        true
     }
 
     /// the picture replacing a texture of these bytes, format and size,
@@ -185,7 +303,36 @@ impl Pack {
             Hashing::Bytes => Hashing::Rows,
             Hashing::Rows => Hashing::Bytes,
         };
-        [self.hashing, other].into_iter().find_map(|hashing| self.materials.get(&hash(hashing, data, format, width, height, rows)?).cloned())
+        for hashing in [self.hashing, other] {
+            let Some(h) = hash(hashing, data, format, width, height, rows) else { continue };
+            if let Some(spec) = self.dynamic_specs.get(&h) {
+                return Some(self.material_for_dynamic(spec));
+            }
+            if let Some(mat) = self.materials.get(&h) {
+                return Some(mat.clone());
+            }
+        }
+        None
+    }
+
+    fn material_for_dynamic(&self, spec: &Arc<DynamicTextureSpec>) -> Arc<Material> {
+        let gen = self.dynamic_generation.load(Ordering::Acquire);
+        let mut cache = self.dynamic_materials.lock().unwrap_or_else(|p| p.into_inner());
+        cache
+            .entry((spec.base_hash, gen))
+            .or_insert_with(|| {
+                let spec_cloned = Arc::clone(spec);
+                let state_snapshot = self.dynamic_state.read().unwrap_or_else(|p| p.into_inner()).clone();
+                let mixed_hash = spec.base_hash ^ gen.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                Arc::new(Material {
+                    hash: mixed_hash,
+                    source: MaterialSource::Generated(Arc::new(move || {
+                        composite_dynamic_texture(&spec_cloned, &state_snapshot)
+                    })),
+                    state: Mutex::new(State::OnDisk),
+                })
+            })
+            .clone()
     }
 
     /// Like [`Pack::find`], but returns a top-screen portrait variant that
@@ -291,6 +438,22 @@ impl Material {
     /// the GPU can't take the picture, the texture stays as it is.
     pub fn refuse(&self) {
         *self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = State::Broken;
+    }
+
+    /// Creates a pre-decoded in-memory [`Material`] for tests (with an
+    /// automatic regenerating fallback if `release()` is called after upload
+    /// and the texture is later re-requested following eviction).
+    #[cfg(all(test, feature = "vulkan"))]
+    pub(crate) fn from_picture_for_test(hash: u64, picture: Arc<Picture>) -> Arc<Self> {
+        let fallback = picture.clone();
+        Arc::new(Material {
+            hash,
+            source: MaterialSource::Generated(Arc::new(move || {
+                let top_bytes = (fallback.width as usize) * (fallback.height as usize) * 4;
+                Ok((fallback.width, fallback.height, fallback.texels[..top_bytes].to_vec()))
+            })),
+            state: Mutex::new(State::Read(picture)),
+        })
     }
 }
 
@@ -706,6 +869,7 @@ fn build_picture(width: u32, height: u32, mut texels: Vec<u8>, kept: u32) -> Pic
 }
 
 static BUILTIN_REPLACEMENTS: OnceLock<Mutex<HashMap<u64, Arc<Material>>>> = OnceLock::new();
+static DYNAMIC_BUILTIN_SLOTS: OnceLock<Mutex<HashMap<u32, u64>>> = OnceLock::new();
 
 /// Registers a lazy in-memory HD replacement texture keyed by its `Hashing::Bytes` hash
 /// (used for 4× native-vector shared-font sheets). User texture packs still take priority.
@@ -722,6 +886,400 @@ pub fn register_builtin(
             state: Mutex::new(State::OnDisk),
         })
     });
+}
+
+/// Registers (or replaces) a dynamic built-in HD replacement for `slot_key` (e.g. a
+/// shared-font sheet index containing live-swapped button prompts), evicting any
+/// previous dynamic hash for that slot so repeated device/binding switches never leak.
+pub fn register_builtin_dynamic(
+    slot_key: u32,
+    hash: u64,
+    generator: Arc<dyn Fn() -> Result<(u32, u32, Vec<u8>), String> + Send + Sync>,
+) {
+    let slots = DYNAMIC_BUILTIN_SLOTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let map = BUILTIN_REPLACEMENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let prev = {
+        let mut s = slots.lock().unwrap_or_else(|p| p.into_inner());
+        s.insert(slot_key, hash)
+    };
+    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(old_hash) = prev {
+        if old_hash != hash {
+            guard.remove(&old_hash);
+        }
+    }
+    guard.insert(
+        hash,
+        Arc::new(Material {
+            hash,
+            source: MaterialSource::Generated(generator),
+            state: Mutex::new(State::OnDisk),
+        }),
+    );
+}
+
+fn is_inside_dynamic_input_dir(path: &Path, root: &Path) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("dynamic_input_textures"))
+    })
+}
+
+/// Normalizes a Dolphin / Zakuro control name (e.g. `"Button A"`, `"Pad/A"`, `"d_up"`,
+/// `"D-Pad Up"`, `"Circle Pad"`) into a canonical 3DS control token.
+fn canonical_control_name(raw: &str) -> String {
+    let leaf = raw.rsplit(['/', '\\', ':']).next().unwrap_or(raw).trim();
+    let lower: String = leaf
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match lower.as_str() {
+        "a" | "buttona" => "a".to_owned(),
+        "b" | "buttonb" => "b".to_owned(),
+        "x" | "buttonx" => "x".to_owned(),
+        "y" | "buttony" => "y".to_owned(),
+        "l" | "buttonl" | "shoulderl" => "l".to_owned(),
+        "r" | "buttonr" | "shoulderr" => "r".to_owned(),
+        "zl" | "buttonzl" => "zl".to_owned(),
+        "zr" | "buttonzr" => "zr".to_owned(),
+        "start" | "plus" => "start".to_owned(),
+        "select" | "minus" => "select".to_owned(),
+        "dpad" | "dpadall" | "cross" => "dpad".to_owned(),
+        "dpadup" | "dup" | "up" => "dpadup".to_owned(),
+        "dpaddown" | "ddown" | "down" => "dpaddown".to_owned(),
+        "dpadleft" | "dleft" | "left" => "dpadleft".to_owned(),
+        "dpadright" | "dright" | "right" => "dpadright".to_owned(),
+        "circlepad" | "cpad" | "stick" | "leftstick" | "lstick" => "circlepad".to_owned(),
+        _ => lower,
+    }
+}
+
+fn canonical_token(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+fn parse_rect(val: &serde_json::Value) -> Option<DynamicRect> {
+    if let Some(arr) = val.as_array() {
+        if arr.len() >= 4 {
+            let x0 = arr[0].as_u64()? as u32;
+            let y0 = arr[1].as_u64()? as u32;
+            let x1 = arr[2].as_u64()? as u32;
+            let y1 = arr[3].as_u64()? as u32;
+            if x1 > x0 && y1 > y0 {
+                return Some(DynamicRect { x0, y0, x1, y1, preserve_aspect_ratio: true });
+            }
+        }
+        return None;
+    }
+    if let Some(obj) = val.as_object() {
+        let coords = obj.get("coords").or_else(|| obj.get("rect")).and_then(|v| v.as_array())?;
+        if coords.len() >= 4 {
+            let x0 = coords[0].as_u64()? as u32;
+            let y0 = coords[1].as_u64()? as u32;
+            let x1 = coords[2].as_u64()? as u32;
+            let y1 = coords[3].as_u64()? as u32;
+            let preserve = obj
+                .get("preserve_aspect_ratio")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if x1 > x0 && y1 > y0 {
+                return Some(DynamicRect { x0, y0, x1, y1, preserve_aspect_ratio: preserve });
+            }
+        }
+    }
+    None
+}
+
+fn parse_rects(val: &serde_json::Value) -> Vec<DynamicRect> {
+    if let Some(single) = parse_rect(val) {
+        return vec![single];
+    }
+    if let Some(arr) = val.as_array() {
+        return arr.iter().filter_map(parse_rect).collect();
+    }
+    Vec::new()
+}
+
+/// Loads a Dolphin-style `dynamic_input_textures/*.json` manifest.
+fn load_dynamic_input_manifest(json_path: &Path, flipped: bool) -> Vec<DynamicTextureSpec> {
+    let base_dir = json_path.parent().unwrap_or_else(|| Path::new("."));
+    let Ok(text) = std::fs::read_to_string(json_path) else {
+        return Vec::new();
+    };
+    let json: serde_json::Value = match serde_json::from_str(&without_comments(text.trim_start_matches('\u{feff}'))) {
+        Ok(v) => v,
+        Err(error) => {
+            log::warn!("dynamic_input_textures: could not parse {}: {error}", json_path.display());
+            return Vec::new();
+        }
+    };
+
+    // Parse icon lookup tables from `"generated_textures"` / `"host_controls"` / `"icons"`.
+    let mut icons: HashMap<String, HashMap<String, PathBuf>> = HashMap::new();
+    for section_name in ["generated_textures", "host_controls", "icons"] {
+        if let Some(obj) = json.get(section_name).and_then(|v| v.as_object()) {
+            for (device_key, val) in obj {
+                let dev = canonical_token(device_key);
+                if let Some(map) = val.as_object() {
+                    let entry = icons.entry(dev).or_default();
+                    for (token, path_val) in map {
+                        if let Some(rel) = path_val.as_str() {
+                            entry.insert(canonical_token(token), base_dir.join(rel));
+                        }
+                    }
+                } else if let Some(rel) = val.as_str() {
+                    // Flat `"host_controls": { "LMB": "icons/lmb.png", ... }` goes under `"default"`.
+                    icons
+                        .entry("default".to_owned())
+                        .or_default()
+                        .insert(dev, base_dir.join(rel));
+                }
+            }
+        }
+    }
+
+    let default_icon = json
+        .get("default_host_controls")
+        .and_then(|v| v.as_object())
+        .and_then(|m| m.get("default").or_else(|| m.values().next()))
+        .and_then(|v| v.as_str())
+        .map(|rel| base_dir.join(rel));
+
+    let Some(outputs) = json.get("output_textures").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+
+    let mut specs = Vec::new();
+    for (target_name, def) in outputs {
+        let hash = name_hash(target_name.split('.').next().unwrap_or(target_name))
+            .or_else(|| leading_hex(target_name.trim()));
+        let Some(base_hash) = hash else {
+            log::warn!("dynamic_input_textures: target '{target_name}' in {} is not a texture hash", json_path.display());
+            continue;
+        };
+        let Some(obj) = def.as_object() else { continue };
+        let base_image = obj
+            .get("image")
+            .and_then(|v| v.as_str())
+            .map(|rel| base_dir.join(rel));
+        let fallback_w = obj.get("width").and_then(|v| v.as_u64()).unwrap_or(256) as u32;
+        let fallback_h = obj.get("height").and_then(|v| v.as_u64()).unwrap_or(256) as u32;
+        let mut controls: Vec<(String, Vec<DynamicRect>)> = Vec::new();
+        for ctrl_section in ["controls", "emulated_controls"] {
+            if let Some(cmap) = obj.get(ctrl_section).and_then(|v| v.as_object()) {
+                for (ctrl_name, rect_val) in cmap {
+                    let rects = parse_rects(rect_val);
+                    if !rects.is_empty() {
+                        controls.push((canonical_control_name(ctrl_name), rects));
+                    }
+                }
+            }
+        }
+        if controls.is_empty() {
+            continue;
+        }
+        specs.push(DynamicTextureSpec {
+            base_hash,
+            base_image,
+            flipped,
+            fallback_size: (fallback_w.clamp(1, MAX_SIZE), fallback_h.clamp(1, MAX_SIZE)),
+            controls,
+            icons: icons.clone(),
+            default_icon: default_icon.clone(),
+        });
+    }
+    specs
+}
+
+fn read_png_rgba(path: &Path, flipped: bool) -> Result<(u32, u32, Vec<u8>), String> {
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut decoder = png::Decoder::new_with_limits(std::io::BufReader::new(file), png::Limits { bytes: 1 << 30 });
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(|error| error.to_string())?;
+    let (width, height) = (reader.info().width, reader.info().height);
+    if width == 0 || height == 0 || width > MAX_SIZE || height > MAX_SIZE {
+        return Err(format!("it is {width}x{height}"));
+    }
+    let size = reader.output_buffer_size().ok_or("it is too big")?;
+    let mut buffer = vec![0; size];
+    let info = reader.next_frame(&mut buffer).map_err(|error| error.to_string())?;
+    let channels = match info.color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Indexed => return Err("its palette was not expanded".to_owned()),
+    };
+    let (w, h) = (width as usize, height as usize);
+    let texels = if channels == 4 && !flipped && info.line_size == w * 4 {
+        buffer.truncate(w * h * 4);
+        buffer
+    } else {
+        let mut texels = Vec::with_capacity(w * h * 4);
+        for row in 0..h {
+            let source = if flipped { h - 1 - row } else { row };
+            let line = &buffer[source * info.line_size..][..w * channels];
+            match channels {
+                4 => texels.extend_from_slice(line),
+                3 => line.as_chunks::<3>().0.iter().for_each(|&[r, g, b]| texels.extend_from_slice(&[r, g, b, 255])),
+                2 => line.as_chunks::<2>().0.iter().for_each(|&[i, a]| texels.extend_from_slice(&[i, i, i, a])),
+                _ => line.iter().for_each(|&p| texels.extend_from_slice(&[p, p, p, 255])),
+            }
+        }
+        texels
+    };
+    Ok((width, height, texels))
+}
+
+fn resolve_dynamic_icon<'a>(
+    spec: &'a DynamicTextureSpec,
+    state: &DynamicInputState,
+    control: &str,
+) -> Option<&'a PathBuf> {
+    let device = canonical_token(&state.device);
+    let bound_token = state
+        .bindings
+        .iter()
+        .find(|(k, _)| canonical_control_name(k) == control)
+        .map(|(_, v)| canonical_token(v));
+
+    if let Some(dev_map) = spec.icons.get(&device) {
+        if let Some(tok) = bound_token.as_deref() {
+            if let Some(p) = dev_map.get(tok) {
+                return Some(p);
+            }
+        }
+        if let Some(p) = dev_map.get(control) {
+            return Some(p);
+        }
+    }
+    if let Some(def_map) = spec.icons.get("default") {
+        if let Some(tok) = bound_token.as_deref() {
+            if let Some(p) = def_map.get(tok) {
+                return Some(p);
+            }
+        }
+        if let Some(p) = def_map.get(control) {
+            return Some(p);
+        }
+    }
+    spec.default_icon.as_ref()
+}
+
+fn composite_dynamic_texture(
+    spec: &DynamicTextureSpec,
+    state: &DynamicInputState,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let (w, h, mut canvas) = if let Some(base_path) = spec.base_image.as_ref() {
+        read_png_rgba(base_path, spec.flipped)?
+    } else {
+        let (fw, fh) = spec.fallback_size;
+        (fw, fh, vec![0u8; (fw as usize) * (fh as usize) * 4])
+    };
+
+    for (control, rects) in &spec.controls {
+        let Some(icon_path) = resolve_dynamic_icon(spec, state, control) else {
+            continue;
+        };
+        let Ok((iw, ih, icon_rgba)) = read_png_rgba(icon_path, false) else {
+            log::warn!("dynamic_input_textures: could not read icon {}", icon_path.display());
+            continue;
+        };
+        for &rect in rects {
+            let rx0 = rect.x0.min(w);
+            let ry0 = rect.y0.min(h);
+            let rx1 = rect.x1.min(w);
+            let ry1 = rect.y1.min(h);
+            let rw = rx1.saturating_sub(rx0);
+            let rh = ry1.saturating_sub(ry0);
+            if rw == 0 || rh == 0 {
+                continue;
+            }
+            let (dst_x0, dst_y0, dst_w, dst_h) = if rect.preserve_aspect_ratio {
+                let scale = (rw as f32 / iw as f32).min(rh as f32 / ih as f32);
+                let fit_w = ((iw as f32 * scale).round() as u32).clamp(1, rw);
+                let fit_h = ((ih as f32 * scale).round() as u32).clamp(1, rh);
+                (rx0 + (rw - fit_w) / 2, ry0 + (rh - fit_h) / 2, fit_w, fit_h)
+            } else {
+                (rx0, ry0, rw, rh)
+            };
+            blit_scaled_rgba(&mut canvas, w, h, &icon_rgba, iw, ih, dst_x0, dst_y0, dst_w, dst_h);
+        }
+    }
+    Ok((w, h, canvas))
+}
+
+fn blit_scaled_rgba(
+    dst: &mut [u8],
+    dst_stride_w: u32,
+    dst_stride_h: u32,
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dx0: u32,
+    dy0: u32,
+    dw: u32,
+    dh: u32,
+) {
+    let sample_src = |sx: u32, sy: u32| -> [f32; 4] {
+        let idx = (sy.min(src_h - 1) * src_w + sx.min(src_w - 1)) as usize * 4;
+        [
+            src[idx] as f32,
+            src[idx + 1] as f32,
+            src[idx + 2] as f32,
+            src[idx + 3] as f32,
+        ]
+    };
+
+    for oy in 0..dh {
+        let py = dy0 + oy;
+        if py >= dst_stride_h {
+            continue;
+        }
+        let fy = ((oy as f32 + 0.5) * src_h as f32 / dh as f32 - 0.5).clamp(0.0, (src_h - 1) as f32);
+        let y0 = fy.floor() as u32;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let ty = fy - y0 as f32;
+
+        for ox in 0..dw {
+            let px = dx0 + ox;
+            if px >= dst_stride_w {
+                continue;
+            }
+            let fx = ((ox as f32 + 0.5) * src_w as f32 / dw as f32 - 0.5).clamp(0.0, (src_w - 1) as f32);
+            let x0 = fx.floor() as u32;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let tx = fx - x0 as f32;
+
+            let c00 = sample_src(x0, y0);
+            let c10 = sample_src(x1, y0);
+            let c01 = sample_src(x0, y1);
+            let c11 = sample_src(x1, y1);
+            let mut s = [0.0f32; 4];
+            for ch in 0..4 {
+                let top = c00[ch] + (c10[ch] - c00[ch]) * tx;
+                let bot = c01[ch] + (c11[ch] - c01[ch]) * tx;
+                s[ch] = top + (bot - top) * ty;
+            }
+            let sa = (s[3] / 255.0).clamp(0.0, 1.0);
+            if sa <= 0.0 {
+                continue;
+            }
+            let d_idx = (py * dst_stride_w + px) as usize * 4;
+            let da = dst[d_idx + 3] as f32 / 255.0;
+            let out_a = sa + da * (1.0 - sa);
+            if out_a > 1e-6 {
+                for ch in 0..3 {
+                    let premul = s[ch] * sa + dst[d_idx + ch] as f32 * da * (1.0 - sa);
+                    dst[d_idx + ch] = (premul / out_a).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            dst[d_idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
 }
 
 /// Looks up a built-in HD replacement (currently 256×256 `A4` shared-font sheets).
@@ -1051,6 +1609,10 @@ mod tests {
                     hashing,
                     materials: HashMap::from([(named, material(named))]),
                     portrait_materials: Mutex::new(HashMap::new()),
+                    dynamic_specs: HashMap::new(),
+                    dynamic_state: Arc::new(RwLock::new(DynamicInputState::default())),
+                    dynamic_generation: AtomicU64::new(1),
+                    dynamic_materials: Mutex::new(HashMap::new()),
                 };
                 assert_eq!(pack.find(&data, format, 8, 8, &mut rows).map(|found| found.hash), Some(named));
             }
@@ -1171,6 +1733,10 @@ mod tests {
                 }),
             )]),
             portrait_materials: Mutex::new(HashMap::new()),
+            dynamic_specs: HashMap::new(),
+            dynamic_state: Arc::new(RwLock::new(DynamicInputState::default())),
+            dynamic_generation: AtomicU64::new(1),
+            dynamic_materials: Mutex::new(HashMap::new()),
         };
         let regular = pack.find(&data, TextureFormat::Etc1, 8, 8, &mut rows).unwrap();
         let portrait = pack.find_portrait(&data, TextureFormat::Etc1, 8, 8, &mut rows).unwrap();
@@ -1232,5 +1798,128 @@ mod tests {
         assert!(Pack::open_many(&[]).is_none());
         assert!(Pack::open_many(&[missing]).is_none());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn dynamic_input_textures_composite_and_hot_swap_by_device() {
+        let base = std::env::temp_dir().join(format!("zakuro-dyn-input-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dyn_dir = base.join("dynamic_input_textures");
+        let icons_kbm = dyn_dir.join("icons/kbm");
+        let icons_ps = dyn_dir.join("icons/ps");
+        std::fs::create_dir_all(&icons_kbm).unwrap();
+        std::fs::create_dir_all(&icons_ps).unwrap();
+
+        // Synthesize a guest 8x8 RGBA8 texture and compute its Hashing::Bytes hash.
+        let guest_bytes: Vec<u8> = (0..(8 * 8 * 4)).map(|i| (i * 13 % 251) as u8).collect();
+        let mut rows = Vec::new();
+        let target_hash = hash(Hashing::Bytes, &guest_bytes, TextureFormat::Rgba8, 8, 8, &mut rows).unwrap();
+
+        // Base 16x16 dark gray replacement PNG + distinct colored icons for KB+M vs PlayStation.
+        let base_rgba = vec![40u8, 40, 40, 255].repeat(16 * 16);
+        write_png(&dyn_dir.join("hud_base.png"), 16, 16, &base_rgba);
+        let lmb_rgba = vec![255u8, 40, 40, 255].repeat(4 * 4); // Red for KB+M LMB
+        write_png(&icons_kbm.join("lmb.png"), 4, 4, &lmb_rgba);
+        let ps_l1_rgba = vec![40u8, 120, 255, 255].repeat(4 * 4); // Blue for PlayStation L1
+        write_png(&icons_ps.join("l1.png"), 4, 4, &ps_l1_rgba);
+
+        let manifest = format!(
+            r#"{{
+  "output_textures": {{
+    "tex1_8x8_{target_hash:016X}_0.png": {{
+      "image": "hud_base.png",
+      "controls": {{
+        "L": {{ "coords": [2, 2, 10, 10], "preserve_aspect_ratio": true }}
+      }}
+    }}
+  }},
+  "generated_textures": {{
+    "keyboard": {{
+      "LMB": "icons/kbm/lmb.png"
+    }},
+    "playstation": {{
+      "L1": "icons/ps/l1.png"
+    }}
+  }}
+}}"#
+        );
+        std::fs::write(dyn_dir.join("hud_prompts.json"), manifest).unwrap();
+        std::fs::write(
+            base.join("pack.json"),
+            r#"{"options": {"use_new_hash": true, "flip_png_files": true}}"#,
+        )
+        .unwrap();
+
+        let pack = Pack::open(&base).expect("pack with dynamic_input_textures should open");
+        assert!(pack.has_dynamic_textures());
+        assert_eq!(pack.picture_count(), 1);
+        let gen0 = pack.dynamic_generation();
+
+        // Switch to Keyboard & Mouse (L -> LMB -> Red icon at (4, 4)).
+        let mut kbm_bindings = HashMap::new();
+        kbm_bindings.insert("L".to_owned(), "LMB".to_owned());
+        assert!(pack.set_dynamic_input_state(DynamicInputState {
+            device: "keyboard".to_owned(),
+            bindings: kbm_bindings,
+        }));
+        let gen1 = pack.dynamic_generation();
+        assert!(gen1 > gen0);
+
+        let mat_kbm = pack
+            .find(&guest_bytes, TextureFormat::Rgba8, 8, 8, &mut rows)
+            .expect("dynamic material found for KB+M");
+        let pic_kbm = wait_picture(&mat_kbm);
+        assert_eq!((pic_kbm.width, pic_kbm.height), (16, 16));
+        let px_inside = &pic_kbm.texels[(5 * 16 + 5) * 4..][..4];
+        let px_outside = &pic_kbm.texels[0..4];
+        assert_eq!(px_inside, &[255, 40, 40, 255], "KB+M LMB icon should composite red inside rect");
+        assert_eq!(px_outside, &[40, 40, 40, 255], "base canvas outside rect untouched");
+
+        // Hot-swap to PlayStation (L -> L1 -> Blue icon at (4, 4)).
+        let mut ps_bindings = HashMap::new();
+        ps_bindings.insert("L".to_owned(), "L1".to_owned());
+        assert!(pack.set_dynamic_input_state(DynamicInputState {
+            device: "playstation".to_owned(),
+            bindings: ps_bindings,
+        }));
+        let gen2 = pack.dynamic_generation();
+        assert!(gen2 > gen1);
+
+        let mat_ps = pack
+            .find(&guest_bytes, TextureFormat::Rgba8, 8, 8, &mut rows)
+            .expect("dynamic material found for PlayStation");
+        assert_ne!(mat_kbm.hash(), mat_ps.hash(), "hot-swap must yield a new Material hash for GPU cache");
+        let pic_ps = wait_picture(&mat_ps);
+        let px_inside_ps = &pic_ps.texels[(5 * 16 + 5) * 4..][..4];
+        assert_eq!(px_inside_ps, &[40, 120, 255, 255], "PlayStation L1 icon should composite blue inside rect");
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn wait_picture(mat: &Arc<Material>) -> Arc<Picture> {
+        for _ in 0..200 {
+            if let Some(pic) = mat.picture(4096) {
+                return pic;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("material did not finish loading");
+    }
+
+    #[test]
+    fn register_builtin_dynamic_replaces_previous_slot_hash() {
+        let sheet_a = vec![0x11u8; 256 * 256 / 2];
+        let sheet_b = vec![0x22u8; 256 * 256 / 2];
+        let mut rows = Vec::new();
+        let hash_a = hash(Hashing::Bytes, &sheet_a, TextureFormat::A4, 256, 256, &mut rows).unwrap();
+        let hash_b = hash(Hashing::Bytes, &sheet_b, TextureFormat::A4, 256, 256, &mut rows).unwrap();
+        let slot = 0xDEAD_BEEF;
+
+        register_builtin_dynamic(slot, hash_a, Arc::new(|| Ok((4, 4, vec![0; 4 * 4 * 4]))));
+        assert!(find_builtin_for_test(&sheet_a, TextureFormat::A4, 256, 256, &mut rows).is_some());
+
+        register_builtin_dynamic(slot, hash_b, Arc::new(|| Ok((4, 4, vec![0; 4 * 4 * 4]))));
+        assert!(find_builtin_for_test(&sheet_a, TextureFormat::A4, 256, 256, &mut rows).is_none());
+        assert!(find_builtin_for_test(&sheet_b, TextureFormat::A4, 256, 256, &mut rows).is_some());
     }
 }

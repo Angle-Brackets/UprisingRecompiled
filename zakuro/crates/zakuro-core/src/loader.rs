@@ -285,6 +285,7 @@ pub fn load_preloaded(
             }
         } else if let Some(pack) = zakuro_gpu::pack::Pack::open_many(&dirs) {
             let count = pack.picture_count();
+            pack.set_dynamic_input_state(system.dynamic_input_state.clone());
             if system.gpu.set_texture_pack(Some(std::sync::Arc::new(pack))) {
                 system.active_texture_pack_count = count;
             }

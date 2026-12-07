@@ -8,7 +8,7 @@ use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use super::vulkan_overlay::OverlayPainter;
-use super::{fuse_backdrops, place_slices, GpuScreen, Overlay, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport};
+use super::{place_slices, stereo_fuse_backdrops, stereo_stage_viewports, GpuScreen, Overlay, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport};
 use crate::raster::hardware::{can_render, render_device};
 use crate::SharedDevice;
 
@@ -120,6 +120,7 @@ pub struct VulkanPresenter {
     cauldron_pipeline_layout: vk::PipelineLayout,
     cauldron_pipeline: vk::Pipeline,
     cauldron_sets: Vec<vk::DescriptorSet>,
+    cauldron_right_sets: Vec<vk::DescriptorSet>,
     cauldron_state: (f32, f32, u32),
     chapter_pipeline_layout: vk::PipelineLayout,
     chapter_pipeline: vk::Pipeline,
@@ -129,6 +130,7 @@ pub struct VulkanPresenter {
     pause_sub: u8,
     together_sub: u8,
     together_flags: u8,
+    profile_sub: u8,
     hub_pipeline_layout: vk::PipelineLayout,
     hub_pipeline: vk::Pipeline,
     sampler: vk::Sampler,
@@ -329,17 +331,17 @@ impl VulkanPresenter {
             // goes and gives its set back, so there is room for both, then
             // the sets for the renderer's images and the 3D sets, which hold
             // two pictures each, plus Fiend's Cauldron's 2-image + 1-sampler sets
-            let sets = 6 + 5 * FRAMES_IN_FLIGHT as u32;
+            let sets = 6 + 6 * FRAMES_IN_FLIGHT as u32;
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .descriptor_count(6 + 5 * FRAMES_IN_FLIGHT as u32),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count(2 * FRAMES_IN_FLIGHT as u32),
+                    .descriptor_count(4 * FRAMES_IN_FLIGHT as u32),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLER)
-                    .descriptor_count(FRAMES_IN_FLIGHT as u32),
+                    .descriptor_count(2 * FRAMES_IN_FLIGHT as u32),
             ];
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -381,6 +383,15 @@ impl VulkanPresenter {
             )
         }
         .map_err(vk_fail("allocating cauldron descriptor sets"))?;
+        let cauldron_right_sets = unsafe {
+            let layouts = [cauldron_layout; FRAMES_IN_FLIGHT];
+            device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(descriptor_pool)
+                    .set_layouts(&layouts),
+            )
+        }
+        .map_err(vk_fail("allocating cauldron right-eye descriptor sets"))?;
 
         let command_pool = unsafe {
             device.create_command_pool(
@@ -505,6 +516,7 @@ impl VulkanPresenter {
             cauldron_pipeline_layout,
             cauldron_pipeline,
             cauldron_sets,
+            cauldron_right_sets,
             cauldron_state: (237.4, 0.48, 1),
             chapter_pipeline_layout,
             chapter_pipeline,
@@ -514,6 +526,7 @@ impl VulkanPresenter {
             pause_sub: 2,
             together_sub: 0,
             together_flags: 0,
+            profile_sub: 1,
             hub_pipeline_layout,
             hub_pipeline,
             sampler,
@@ -974,8 +987,9 @@ impl VulkanPresenter {
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
     }
 
-    /// points the frame's Fiend's Cauldron set at `top` (`0`), `bottom` (`1`),
-    /// and `self.sampler` (`2`).
+    /// points the frame's merged-menu set(s) at `top` (`0`), `bottom` (`1`),
+    /// and `self.sampler` (`2`), plus the right-eye set at `right` (`2`),
+    /// `bottom` (`1`), and `self.sampler` (`2`) when Stereo 3D right eye is present.
     fn write_cauldron_set(&self, sources: &[Source; 3]) -> bool {
         let view = |index: usize| match sources[index] {
             Source::Gpu(gpu) => Some((gpu.view, vk::ImageLayout::GENERAL)),
@@ -983,28 +997,33 @@ impl VulkanPresenter {
             Source::Nothing => None,
         };
         let (Some(top), Some(bot)) = (view(0), view(1)) else { return false };
-        let top_info = [vk::DescriptorImageInfo::default().image_view(top.0).image_layout(top.1)];
-        let bot_info = [vk::DescriptorImageInfo::default().image_view(bot.0).image_layout(bot.1)];
-        let samp_info = [vk::DescriptorImageInfo::default().sampler(self.sampler)];
-        let set = self.cauldron_sets[self.frame];
-        let writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .image_info(&top_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .image_info(&bot_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(2)
-                .descriptor_type(vk::DescriptorType::SAMPLER)
-                .image_info(&samp_info),
-        ];
-        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        let write_pair = |set: vk::DescriptorSet, top_v: (vk::ImageView, vk::ImageLayout)| {
+            let top_info = [vk::DescriptorImageInfo::default().image_view(top_v.0).image_layout(top_v.1)];
+            let bot_info = [vk::DescriptorImageInfo::default().image_view(bot.0).image_layout(bot.1)];
+            let samp_info = [vk::DescriptorImageInfo::default().sampler(self.sampler)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&top_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&bot_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&samp_info),
+            ];
+            unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        };
+        write_pair(self.cauldron_sets[self.frame], top);
+        if let Some(right_v) = view(2) {
+            write_pair(self.cauldron_right_sets[self.frame], right_v);
+        }
         true
     }
 
@@ -1139,7 +1158,7 @@ impl VulkanPresenter {
                         ((c + 0.055) / 1.055).powf(2.4)
                     }
                 };
-                for (vp, [r, g, b, a]) in fuse_backdrops(safe_w, safe_h, self.integer) {
+                for (vp, [r, g, b, a]) in stereo_fuse_backdrops(safe_w, safe_h, self.integer, self.stereo) {
                     let vp = shift(vp);
                     let x0 = vp.x.max(0.0) as u32;
                     let y0 = vp.y.max(0.0) as u32;
@@ -1199,74 +1218,102 @@ impl VulkanPresenter {
                 }
             };
             if self.arrangement == ScreenLayout::FiendsCauldron {
-                if let (Some((_, top_area)), Some((_, bot_area)), (Some(stage_vp), _)) = (
+                if let (Some((_, left_top_area)), Some((_, bot_area))) = (
                     crop(0, [0.0, 0.0, 1.0, 1.0]),
                     crop(1, [0.0, 0.0, 1.0, 1.0]),
-                    super::layout(safe_w, safe_h, ScreenLayout::FiendsCauldron, self.top_width, self.integer),
                 ) {
+                    let right_top_area = crop(2, [0.0, 0.0, 1.0, 1.0]).map(|(_, a)| a);
                     let (cursor_x, opacity, hud_flags) = self.cauldron_state;
-                    let mut constants = [0u8; CAULDRON_CONSTANTS as usize];
-                    let mut off = 0usize;
-                    for &c in top_area.iter().chain(bot_area.iter()) {
-                        constants[off..off + 4].copy_from_slice(&c.to_le_bytes());
-                        off += 4;
-                    }
-                    constants[off..off + 4].copy_from_slice(&cursor_x.to_le_bytes());
-                    constants[off + 4..off + 8].copy_from_slice(&opacity.to_le_bytes());
-                    constants[off + 8..off + 12].copy_from_slice(&hud_flags.to_le_bytes());
-                    constants[off + 12..off + 16].copy_from_slice(&self.filter.mode().to_le_bytes());
-                    set_viewport(device, command_buffer, shift(stage_vp), self.extent);
                     device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, self.cauldron_pipeline);
-                    device.cmd_bind_descriptor_sets(
-                        command_buffer,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.cauldron_pipeline_layout,
-                        0,
-                        &[self.cauldron_sets[self.frame]],
-                        &[],
-                    );
-                    device.cmd_push_constants(
-                        command_buffer,
-                        self.cauldron_pipeline_layout,
-                        vk::ShaderStageFlags::FRAGMENT,
-                        0,
-                        &constants,
-                    );
-                    device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                    for (stage_vp, use_right) in stereo_stage_viewports(
+                        safe_w,
+                        safe_h,
+                        ScreenLayout::FiendsCauldron,
+                        self.top_width,
+                        self.integer,
+                        self.stereo,
+                        right,
+                    ) {
+                        let (top_area, set) = match (use_right, right_top_area) {
+                            (true, Some(area)) => (area, self.cauldron_right_sets[self.frame]),
+                            _ => (left_top_area, self.cauldron_sets[self.frame]),
+                        };
+                        let mut constants = [0u8; CAULDRON_CONSTANTS as usize];
+                        let mut off = 0usize;
+                        for &c in top_area.iter().chain(bot_area.iter()) {
+                            constants[off..off + 4].copy_from_slice(&c.to_le_bytes());
+                            off += 4;
+                        }
+                        constants[off..off + 4].copy_from_slice(&cursor_x.to_le_bytes());
+                        constants[off + 4..off + 8].copy_from_slice(&opacity.to_le_bytes());
+                        constants[off + 8..off + 12].copy_from_slice(&hud_flags.to_le_bytes());
+                        constants[off + 12..off + 16].copy_from_slice(&self.filter.mode().to_le_bytes());
+                        set_viewport(device, command_buffer, shift(stage_vp), self.extent);
+                        device.cmd_bind_descriptor_sets(
+                            command_buffer,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.cauldron_pipeline_layout,
+                            0,
+                            &[set],
+                            &[],
+                        );
+                        device.cmd_push_constants(
+                            command_buffer,
+                            self.cauldron_pipeline_layout,
+                            vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            &constants,
+                        );
+                        device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                    }
                 }
             } else if self.arrangement == ScreenLayout::ChapterSelect {
-                if let (Some((_, top_area)), Some((_, bot_area)), (Some(stage_vp), _)) = (
+                if let (Some((_, left_top_area)), Some((_, bot_area))) = (
                     crop(0, [0.0, 0.0, 1.0, 1.0]),
                     crop(1, [0.0, 0.0, 1.0, 1.0]),
-                    super::layout(safe_w, safe_h, ScreenLayout::ChapterSelect, self.top_width, self.integer),
                 ) {
-                    let mut constants = [0u8; CHAPTER_CONSTANTS as usize];
-                    let mut off = 0usize;
-                    for &c in top_area.iter().chain(bot_area.iter()) {
-                        constants[off..off + 4].copy_from_slice(&c.to_le_bytes());
-                        off += 4;
-                    }
-                    constants[off..off + 4].copy_from_slice(&self.chapter_title_right.to_le_bytes());
-                    constants[off + 8..off + 12].copy_from_slice(&i32::from(self.chapter_palutena).to_le_bytes());
-                    constants[off + 12..off + 16].copy_from_slice(&self.filter.mode().to_le_bytes());
-                    set_viewport(device, command_buffer, shift(stage_vp), self.extent);
+                    let right_top_area = crop(2, [0.0, 0.0, 1.0, 1.0]).map(|(_, a)| a);
                     device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, self.chapter_pipeline);
-                    device.cmd_bind_descriptor_sets(
-                        command_buffer,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.chapter_pipeline_layout,
-                        0,
-                        &[self.cauldron_sets[self.frame]],
-                        &[],
-                    );
-                    device.cmd_push_constants(
-                        command_buffer,
-                        self.chapter_pipeline_layout,
-                        vk::ShaderStageFlags::FRAGMENT,
-                        0,
-                        &constants,
-                    );
-                    device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                    for (stage_vp, use_right) in stereo_stage_viewports(
+                        safe_w,
+                        safe_h,
+                        ScreenLayout::ChapterSelect,
+                        self.top_width,
+                        self.integer,
+                        self.stereo,
+                        right,
+                    ) {
+                        let (top_area, set) = match (use_right, right_top_area) {
+                            (true, Some(area)) => (area, self.cauldron_right_sets[self.frame]),
+                            _ => (left_top_area, self.cauldron_sets[self.frame]),
+                        };
+                        let mut constants = [0u8; CHAPTER_CONSTANTS as usize];
+                        let mut off = 0usize;
+                        for &c in top_area.iter().chain(bot_area.iter()) {
+                            constants[off..off + 4].copy_from_slice(&c.to_le_bytes());
+                            off += 4;
+                        }
+                        constants[off..off + 4].copy_from_slice(&self.chapter_title_right.to_le_bytes());
+                        constants[off + 8..off + 12].copy_from_slice(&i32::from(self.chapter_palutena).to_le_bytes());
+                        constants[off + 12..off + 16].copy_from_slice(&self.filter.mode().to_le_bytes());
+                        set_viewport(device, command_buffer, shift(stage_vp), self.extent);
+                        device.cmd_bind_descriptor_sets(
+                            command_buffer,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.chapter_pipeline_layout,
+                            0,
+                            &[set],
+                            &[],
+                        );
+                        device.cmd_push_constants(
+                            command_buffer,
+                            self.chapter_pipeline_layout,
+                            vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            &constants,
+                        );
+                        device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                    }
                 }
             } else if matches!(
                 self.arrangement,
@@ -1276,18 +1323,20 @@ impl VulkanPresenter {
                     | ScreenLayout::WeaponSelect
                     | ScreenLayout::Pause
                     | ScreenLayout::Together
+                    | ScreenLayout::NewFileProfile
             ) {
-                if let (Some((_, top_area)), Some((_, bot_area)), (Some(stage_vp), _)) = (
+                if let (Some((_, left_top_area)), Some((_, bot_area))) = (
                     crop(0, [0.0, 0.0, 1.0, 1.0]),
                     crop(1, [0.0, 0.0, 1.0, 1.0]),
-                    super::layout(safe_w, safe_h, self.arrangement, self.top_width, self.integer),
                 ) {
+                    let right_top_area = crop(2, [0.0, 0.0, 1.0, 1.0]).map(|(_, a)| a);
                     let kind: i32 = match self.arrangement {
                         ScreenLayout::SoloHub => 1,
                         ScreenLayout::FileSelect => 2,
                         ScreenLayout::WeaponSelect => 3,
                         ScreenLayout::Pause => 4,
-                        ScreenLayout::Together => 5,
+                        ScreenLayout::NewFileProfile => 5,
+                        ScreenLayout::Together => 6,
                         _ => 0,
                     };
                     let (pad0, pad1): (f32, f32) = if self.arrangement == ScreenLayout::WeaponSelect {
@@ -1299,39 +1348,55 @@ impl VulkanPresenter {
                         }
                     } else if self.arrangement == ScreenLayout::Pause {
                         (self.pause_sub as f32, 0.0)
+                    } else if self.arrangement == ScreenLayout::NewFileProfile {
+                        (self.profile_sub as f32, 0.0)
                     } else if self.arrangement == ScreenLayout::Together {
                         (self.together_sub as f32, self.together_flags as f32)
                     } else {
                         (0.0, 0.0)
                     };
-                    let mut constants = [0u8; HUB_CONSTANTS as usize];
-                    let mut off = 0usize;
-                    for &c in top_area.iter().chain(bot_area.iter()) {
-                        constants[off..off + 4].copy_from_slice(&c.to_le_bytes());
-                        off += 4;
-                    }
-                    constants[off..off + 4].copy_from_slice(&pad0.to_le_bytes());
-                    constants[off + 4..off + 8].copy_from_slice(&pad1.to_le_bytes());
-                    constants[off + 8..off + 12].copy_from_slice(&kind.to_le_bytes());
-                    constants[off + 12..off + 16].copy_from_slice(&self.filter.mode().to_le_bytes());
-                    set_viewport(device, command_buffer, shift(stage_vp), self.extent);
                     device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, self.hub_pipeline);
-                    device.cmd_bind_descriptor_sets(
-                        command_buffer,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.hub_pipeline_layout,
-                        0,
-                        &[self.cauldron_sets[self.frame]],
-                        &[],
-                    );
-                    device.cmd_push_constants(
-                        command_buffer,
-                        self.hub_pipeline_layout,
-                        vk::ShaderStageFlags::FRAGMENT,
-                        0,
-                        &constants,
-                    );
-                    device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                    for (stage_vp, use_right) in stereo_stage_viewports(
+                        safe_w,
+                        safe_h,
+                        self.arrangement,
+                        self.top_width,
+                        self.integer,
+                        self.stereo,
+                        right,
+                    ) {
+                        let (top_area, set) = match (use_right, right_top_area) {
+                            (true, Some(area)) => (area, self.cauldron_right_sets[self.frame]),
+                            _ => (left_top_area, self.cauldron_sets[self.frame]),
+                        };
+                        let mut constants = [0u8; HUB_CONSTANTS as usize];
+                        let mut off = 0usize;
+                        for &c in top_area.iter().chain(bot_area.iter()) {
+                            constants[off..off + 4].copy_from_slice(&c.to_le_bytes());
+                            off += 4;
+                        }
+                        constants[off..off + 4].copy_from_slice(&pad0.to_le_bytes());
+                        constants[off + 4..off + 8].copy_from_slice(&pad1.to_le_bytes());
+                        constants[off + 8..off + 12].copy_from_slice(&kind.to_le_bytes());
+                        constants[off + 12..off + 16].copy_from_slice(&self.filter.mode().to_le_bytes());
+                        set_viewport(device, command_buffer, shift(stage_vp), self.extent);
+                        device.cmd_bind_descriptor_sets(
+                            command_buffer,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.hub_pipeline_layout,
+                            0,
+                            &[set],
+                            &[],
+                        );
+                        device.cmd_push_constants(
+                            command_buffer,
+                            self.hub_pipeline_layout,
+                            vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            &constants,
+                        );
+                        device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                    }
                 }
             } else {
                 let places = place_slices(safe_w, safe_h, self.arrangement, self.top_width, self.integer, self.stereo, right);
@@ -1518,6 +1583,7 @@ impl Presenter for VulkanPresenter {
                 | ScreenLayout::WeaponSelect
                 | ScreenLayout::Pause
                 | ScreenLayout::Together
+                | ScreenLayout::NewFileProfile
         ) {
             self.write_cauldron_set(&sources);
         }
@@ -1652,6 +1718,10 @@ impl Presenter for VulkanPresenter {
     fn set_together_state(&mut self, sub: u8, flags: u8) {
         self.together_sub = sub;
         self.together_flags = flags;
+    }
+
+    fn set_profile_state(&mut self, sub: u8) {
+        self.profile_sub = sub;
     }
 
     fn set_safe_area(&mut self, factor: f32) {

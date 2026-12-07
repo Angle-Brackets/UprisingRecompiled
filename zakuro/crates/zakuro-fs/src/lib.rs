@@ -688,6 +688,35 @@ impl Title {
         self.image.data().get(start..start.checked_add(len)?)
     }
 
+    /// Verifies in O(metadata) (< 1 ms) that the backing ROM image actually
+    /// holds all RomFS file data referenced by its metadata table, plus a
+    /// 16-byte tail probe to catch truncated compressed (`.zcci` / Z3DS)
+    /// streams whose header still claims the full uncompressed size.
+    ///
+    /// Validly trimmed `.3ds`/`.cci` cartridges pass because proper trimmers
+    /// only strip trailing `0xFF` padding past the highest RomFS file end.
+    /// Returns `Err((actual_readable_bytes, required_bytes))` when truncated.
+    pub fn validate_romfs_integrity(&self) -> Result<(), (u64, u64)> {
+        let Some(romfs) = &self.romfs else {
+            return Ok(());
+        };
+        let required = romfs.max_file_end();
+        let actual = self.image.len() as u64;
+        if actual < required {
+            return Err((actual, required));
+        }
+        if required > 0 {
+            let probe_len = required.min(16) as usize;
+            let probe_off = required - probe_len as u64;
+            let mut probe = [0u8; 16];
+            let got = self.image.read_at(probe_off, &mut probe[..probe_len]);
+            if got != probe_len {
+                return Err((probe_off + got as u64, required));
+            }
+        }
+        Ok(())
+    }
+
     pub fn program_id(&self) -> u64 {
         self.ncch.program_id
     }
@@ -751,5 +780,34 @@ mod addon_tests {
             assert_eq!(&window[at..at + file.data_size as usize], data);
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn validate_romfs_integrity_passes_complete_and_trimmed_and_rejects_truncated() {
+        let payload = vec![0x5Au8; 64 * 1024];
+        let full = ncch(GAME, Some(&[1; 8]), &[("movie/S01.moflex", &payload)]);
+        let full_path = write("romfs_integrity", "full.cxi", &full);
+        let title = Title::load(&full_path).unwrap();
+        assert!(title.validate_romfs_integrity().is_ok());
+        let max_end = title.romfs.as_ref().unwrap().max_file_end() as usize;
+        assert!(max_end <= full.len());
+
+        // Validly trimmed right at max_file_end (stripping trailing padding only) must still pass.
+        let trimmed_path = write("romfs_integrity", "trimmed.cxi", &full[..max_end]);
+        let trimmed_title = Title::load(&trimmed_path).unwrap();
+        assert!(trimmed_title.validate_romfs_integrity().is_ok());
+
+        // Truncating 16 KiB before max_file_end must be detected immediately.
+        let trunc_len = max_end - 16 * 1024;
+        let trunc_path = write("romfs_integrity", "trunc.cxi", &full[..trunc_len]);
+        let trunc_title = Title::load(&trunc_path).unwrap();
+        assert_eq!(
+            trunc_title.validate_romfs_integrity(),
+            Err((trunc_len as u64, max_end as u64))
+        );
+
+        std::fs::remove_file(full_path).unwrap();
+        std::fs::remove_file(trimmed_path).unwrap();
+        std::fs::remove_file(trunc_path).unwrap();
     }
 }

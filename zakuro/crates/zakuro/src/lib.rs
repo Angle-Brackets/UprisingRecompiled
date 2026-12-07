@@ -2,6 +2,8 @@
 //! a menu over it, and the loop that drives the emulated console one frame
 //! at a time.
 
+#[cfg(not(target_os = "horizon"))]
+mod achievements;
 pub mod android_bridge;
 mod audio;
 mod camera;
@@ -25,7 +27,10 @@ pub mod mod_manager;
 mod p2p;
 mod ws_room;
 mod pad_nav;
+mod prompts;
 mod present;
+#[cfg(not(target_os = "horizon"))]
+mod recomp_ach;
 mod recompile;
 mod report;
 mod saves;
@@ -82,6 +87,20 @@ pub fn run_kiu() {
 /// or 16:10 laptops), within `[1.54, 1.64]`.
 fn prefer_wide16x10(width: u32, height: u32) -> bool {
     height > 0 && (1.54..=1.64).contains(&(f64::from(width) / f64::from(height)))
+}
+
+/// Guards `winit::monitor::MonitorHandle::size()` against `winit` Windows panics when
+/// `GetMonitorInfoW` transiently fails (e.g. Wine, RDP, or monitor wake/hotplug).
+fn safe_monitor_size(m: &winit::monitor::MonitorHandle) -> Option<winit::dpi::PhysicalSize<u32>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.size())).ok()
+}
+
+/// Guards `winit::monitor::MonitorHandle::refresh_rate_millihertz()` against transient
+/// Windows monitor-info panics.
+fn safe_monitor_refresh_mhz(m: &winit::monitor::MonitorHandle) -> Option<u32> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.refresh_rate_millihertz()))
+        .ok()
+        .flatten()
 }
 
 /// runs Kid Icarus: Uprising Recompiled with an embedded window icon (PNG/JPG/ICO bytes).
@@ -320,6 +339,16 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
     let _macos_perf = MacOsPerfGuard::acquire();
     let mut app = init_app(linked, kiu_mode, window_icon, options);
 
+    if app.options.compile_only {
+        if app.kiu_mode {
+            app.compile_kiu_cli_only();
+        } else {
+            eprintln!("zakuro: --compile-only is only supported in Kid Icarus: Uprising Recompiled");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if let Some(frames) = app.options.headless {
         if app.kiu_mode && !app.options.test_pattern {
             app.start_kiu_headless();
@@ -389,17 +418,31 @@ fn init_app(
             settings.android_custom_driver_name.clone(),
         );
     }
+    let preconfigured_keys = settings::existing_top_level_keys();
     let fresh_kiu_defaults = (linked.is_some() || kiu_mode) && (!settings::exists() || !settings.kiu_defaults_applied);
     // A dedicated port (Kid Icarus: Uprising Recompiled) boots into the flagship
     // 16:9 single-screen Auto merged layout at 1280x720; exact GPU/display quality
     // defaults are selected once the presentation backend probes the active GPU.
+    // Preserve any keys already written by RecompLauncher or the user before first launch.
     if fresh_kiu_defaults {
-        settings.layout = Screens::Auto;
-        settings.resolution = 3;
-        settings.anisotropy = 8;
-        settings.scale = 3;
-        settings.frame_interpolation = false;
-        settings.show_controls = false;
+        if !preconfigured_keys.contains("layout") {
+            settings.layout = Screens::Auto;
+        }
+        if !preconfigured_keys.contains("resolution") {
+            settings.resolution = 3;
+        }
+        if !preconfigured_keys.contains("anisotropy") {
+            settings.anisotropy = 8;
+        }
+        if !preconfigured_keys.contains("scale") {
+            settings.scale = 3;
+        }
+        if !preconfigured_keys.contains("frame_interpolation") {
+            settings.frame_interpolation = false;
+        }
+        if !preconfigured_keys.contains("show_controls") {
+            settings.show_controls = false;
+        }
     }
     // the code and the game into memory before play reaches them
     let warm_rom = options.rom.clone().or_else(|| {
@@ -445,7 +488,9 @@ fn init_app(
     if !defer_first_run_writes {
         if let Some(dir) = &data_dir {
             report::to_file(dir);
-            bring_saves(dir);
+            if !updater::is_managed_by_recomplauncher() {
+                bring_saves(dir);
+            }
             log_file_opened = true;
         }
     }
@@ -497,6 +542,10 @@ fn init_app(
         hud_preview: hud_preview::HudPreviewCache::load_from_data_dir(data_dir.as_deref()),
         hud_preview_extract_rx: None,
         hud_preview_extracted_rom: None,
+        #[cfg(not(target_os = "horizon"))]
+        ach_portrait_extract_rx: None,
+        #[cfg(not(target_os = "horizon"))]
+        ach_portrait_extracted_rom: None,
         data_dir,
         game: None,
         menus: {
@@ -537,7 +586,10 @@ fn init_app(
         cursor_inside: false,
         cursor_visible: true,
         gamepad_hid_cursor: false,
+        last_prompt_gamepad: false,
+        last_applied_prompts: None,
         has_cursor: false,
+        menu_hover: input::MenuHoverTracker::default(),
         last_relative_motion: None,
         absolute_pointer_aim: false,
         manual_aim_off: false,
@@ -546,6 +598,8 @@ fn init_app(
         last_emulated: None,
         next_frame: Instant::now(),
         next_present: Instant::now(),
+        last_coupled_present: None,
+        monitor_refresh_mhz: None,
         skipped: 0,
         shown: 0,
         shown_fps: 0.0,
@@ -586,6 +640,14 @@ fn init_app(
         zoom_save_deadline: None,
     };
     app.sync_hud_config();
+    #[cfg(not(target_os = "horizon"))]
+    if let Some(dir) = app.data_dir.as_deref() {
+        app.menus.achievements.store = achievements::AchievementStore::load(dir.join("achievements.json"));
+        app.menus
+            .achievements
+            .icons
+            .set_cache_dir(Some(hud_rom_assets::ach_icons_cache_dir(dir)));
+    }
     if app.storage.mode == storage::StorageMode::Portable {
         app.start_leftover_standard_scan();
     }
@@ -823,10 +885,20 @@ struct Running {
     toggle_bottom_pressed: bool,
     /// when the game started, in seconds since 1970, for Discord.
     started: u64,
+    /// RecompLauncher Achievements (`RL_SESSION`) IPC client (inert when unset).
+    #[cfg(not(target_os = "horizon"))]
+    recomp_ach: recomp_ach::Client,
+    /// KIU save-slot baseline tracker for live achievement/leaderboard events.
+    #[cfg(not(target_os = "horizon"))]
+    kiu_save_tracker: recomp_ach::KiuSaveTracker,
+    /// Guest address of KIU's `SoundEngine*` singleton (resolved via `.text` scan at boot).
+    kiu_sound_engine_ptr: Option<u32>,
+    /// True once host Voice Lines volume scaling has modified `nw::snd::SoundPlayer::mVolume`.
+    kiu_voice_vol_active: bool,
 }
 
 impl Running {
-    fn new(system: System, path: PathBuf, name: String) -> Running {
+    fn new(mut system: System, path: PathBuf, name: String) -> Running {
         let is_kiu = system
             .title
             .as_ref()
@@ -840,6 +912,18 @@ impl Running {
         } else {
             discord::RomChapterIndex::default()
         };
+        let kiu_sound_engine_ptr = if is_kiu {
+            let text = system.title.as_ref().map(|t| (t.exheader.text.address, t.exheader.text.size));
+            text.and_then(|(addr, size)| find_kiu_sound_engine_ptr(&mut system.memory, addr, size))
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "horizon"))]
+        let mut recomp_ach = recomp_ach::Client::from_env();
+        #[cfg(not(target_os = "horizon"))]
+        if system.cheats.iter().any(|cheat| cheat.enabled && !cheat.builtin) {
+            recomp_ach.casual("cheats");
+        }
         Running {
             system,
             path,
@@ -860,6 +944,12 @@ impl Running {
             detected_stage: None,
             toggle_bottom_pressed: false,
             started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs()),
+            #[cfg(not(target_os = "horizon"))]
+            recomp_ach,
+            #[cfg(not(target_os = "horizon"))]
+            kiu_save_tracker: recomp_ach::KiuSaveTracker::new(),
+            kiu_sound_engine_ptr,
+            kiu_voice_vol_active: false,
         }
     }
 
@@ -871,6 +961,140 @@ impl Running {
             self.frames = 0;
             self.counting_since = Instant::now();
         }
+    }
+}
+
+/// Scans KIU's loaded `.text` segment once to locate the guest pointer holding the
+/// `SoundEngine*` singleton (e.g. `0x00D638BC` on USA, region-independent across USA/EUR/JPN).
+fn find_kiu_sound_engine_ptr(
+    memory: &mut zakuro_core::memory::Memory,
+    text_addr: u32,
+    text_size: u32,
+) -> Option<u32> {
+    const SIG: [u8; 32] = [
+        0xC8, 0x1A, 0xB4, 0xEE,
+        0x60, 0x9A, 0xB0, 0xEE,
+        0x10, 0xFA, 0xF1, 0xEE,
+        0x03, 0x00, 0x00, 0x3A,
+        0x10, 0x0A, 0x11, 0xEE,
+        0xFE, 0x05, 0x50, 0xE3,
+        0x61, 0x8A, 0xB0, 0xCE,
+        0x41, 0x8A, 0xB0, 0xDE,
+    ];
+    let size = usize::try_from(text_size).ok()?;
+    if size < SIG.len() + 12 || size > 32 * 1024 * 1024 {
+        return None;
+    }
+    let mut code = vec![0u8; size];
+    memory.read_bytes(text_addr, &mut code);
+    let mut off = 0usize;
+    while off + SIG.len() + 4 <= code.len() {
+        if code[off..off + SIG.len()] == SIG {
+            let ldr_off = off + SIG.len();
+            let ldr = u32::from_le_bytes(code[ldr_off..ldr_off + 4].try_into().ok()?);
+            if (ldr & 0xFFFF_F000) == 0xE59F_4000 {
+                let imm = (ldr & 0x0FFF) as usize;
+                let lit_off = ldr_off + 8 + imm;
+                if lit_off + 4 <= code.len() {
+                    let ptr_addr = u32::from_le_bytes(code[lit_off..lit_off + 4].try_into().ok()?);
+                    if (0x0010_0000..0x4000_0000).contains(&ptr_addr) && (ptr_addr & 3) == 0 {
+                        log::info!("kiu: resolved SoundEngine singleton pointer at 0x{ptr_addr:08X}");
+                        return Some(ptr_addr);
+                    }
+                }
+            }
+        }
+        off += 4;
+    }
+    None
+}
+
+#[inline]
+fn mem_read_u32(memory: &mut zakuro_core::memory::Memory, addr: u32) -> u32 {
+    let mut buf = [0u8; 4];
+    memory.read_bytes(addr, &mut buf);
+    u32::from_le_bytes(buf)
+}
+
+#[inline]
+fn mem_read_u8(memory: &mut zakuro_core::memory::Memory, addr: u32) -> u8 {
+    let mut buf = [0u8; 1];
+    memory.read_bytes(addr, &mut buf);
+    buf[0]
+}
+
+#[inline]
+fn mem_write_u32(memory: &mut zakuro_core::memory::Memory, addr: u32, val: u32) {
+    memory.write_bytes(addr, &val.to_le_bytes());
+}
+
+/// Scales KIU's live `nw::snd::SoundPlayer` Voice category (`cat == 1`) volume by
+/// `voice_volume` (`0.0..=2.0`) relative to KIU's own unmodified Voice category setting
+/// (`[engine + 524]`). Works mid-sentence without modifying `01.SAV`, preserving KIU's
+/// in-game Sound Options slider and Dialogue On/Off toggle.
+fn sync_kiu_voice_volume(
+    memory: &mut zakuro_core::memory::Memory,
+    sound_engine_ptr: u32,
+    voice_volume: f32,
+    active: &mut bool,
+) {
+    let scale = voice_volume.clamp(0.0, 2.0);
+    let is_default = (scale - 1.0).abs() < 1e-4;
+    if is_default && !*active {
+        return;
+    }
+
+    let engine = mem_read_u32(memory, sound_engine_ptr);
+    if !(0x0010_0000..0x4000_0000).contains(&engine) || (engine & 3) != 0 {
+        return;
+    }
+    if mem_read_u8(memory, engine.wrapping_add(232)) == 0 {
+        return;
+    }
+
+    let kiu_voice = f32::from_bits(mem_read_u32(memory, engine.wrapping_add(524)));
+    if !kiu_voice.is_finite() || !(0.0..=2.0).contains(&kiu_voice) {
+        return;
+    }
+    let desired_bits = (kiu_voice * scale).clamp(0.0, 2.0).to_bits();
+
+    let sentinel = mem_read_u32(memory, engine.wrapping_add(532));
+    let mut node = mem_read_u32(memory, engine.wrapping_add(536));
+    let mut touched_any = false;
+    for _ in 0..64 {
+        if !(0x0010_0000..0x4000_0000).contains(&node) || (node & 3) != 0 {
+            break;
+        }
+        let entry = mem_read_u32(memory, node);
+        if entry == 0 || entry == sentinel || (entry & 3) != 0 || !(0x0010_0000..0x4000_0000).contains(&entry) {
+            break;
+        }
+        if mem_read_u8(memory, entry.wrapping_add(22)) as i8 == 1 {
+            let count = mem_read_u32(memory, entry.wrapping_add(624)).min(64);
+            let players = mem_read_u32(memory, entry.wrapping_add(628));
+            if (0x0010_0000..0x4000_0000).contains(&players) && (players & 3) == 0 {
+                for i in 0..count {
+                    let vol_addr = players.wrapping_add(i * 72 + 44);
+                    if mem_read_u32(memory, vol_addr) != desired_bits {
+                        mem_write_u32(memory, vol_addr, desired_bits);
+                    }
+                    touched_any = true;
+                }
+            }
+        }
+        let next = mem_read_u32(memory, node.wrapping_add(4));
+        if next == 0 || next == node {
+            break;
+        }
+        node = next;
+    }
+
+    if is_default {
+        if touched_any {
+            *active = false;
+        }
+    } else if touched_any {
+        *active = true;
     }
 }
 
@@ -1622,7 +1846,13 @@ struct App {
     cursor_visible: bool,
     /// whether recent gamepad input hid the cursor outside battle (cleared on mouse movement/clicks).
     gamepad_hid_cursor: bool,
+    /// whether the last active input device was a gamepad (vs keyboard & mouse) for Auto dynamic button prompts.
+    last_prompt_gamepad: bool,
+    /// last dynamic prompt glyph set applied to the running game's `SharedFont`.
+    last_applied_prompts: Option<zakuro_core::services::shared_font::PromptGlyphSet>,
     has_cursor: bool,
+    /// Mouse hover state tracker for KIU's native menus (Pause, Dialogs, Frontend).
+    menu_hover: input::MenuHoverTracker,
     /// Last timestamp a raw relative `DeviceEvent::MouseMotion` arrived; used to distinguish
     /// regular mice from absolute pointing devices (Wii Remote IR / DolphinBar, `xwiimote`,
     /// Steam Input Mouse Region, lightguns, tablets) that only emit `WindowEvent::CursorMoved`.
@@ -1643,6 +1873,11 @@ struct App {
     next_frame: Instant,
     /// when the next presented frame is due when `fps_limit` differs from 60 FPS.
     next_present: Instant,
+    /// timestamp of the most recent `coupled_60` present, used to keep `real`
+    /// spaced apart from a slightly-late `between` frame in sleep-before-present mode.
+    last_coupled_present: Option<Instant>,
+    /// cached current monitor refresh rate in millihertz (updated on window creation/move/resize).
+    monitor_refresh_mhz: Option<u32>,
     /// frames in a row not shown while catching up.
     skipped: u32,
     /// frames shown since the title was last updated.
@@ -1751,6 +1986,10 @@ struct App {
     hud_preview: hud_preview::HudPreviewCache,
     hud_preview_extract_rx: Option<std::sync::mpsc::Receiver<PathBuf>>,
     hud_preview_extracted_rom: Option<PathBuf>,
+    #[cfg(not(target_os = "horizon"))]
+    ach_portrait_extract_rx: Option<std::sync::mpsc::Receiver<PathBuf>>,
+    #[cfg(not(target_os = "horizon"))]
+    ach_portrait_extracted_rom: Option<PathBuf>,
     /// Debounce deadline for saving `land_camera_distance` after scroll-wheel zoom adjustments.
     zoom_save_deadline: Option<Instant>,
 }
@@ -2039,13 +2278,59 @@ fn coupled_60_behind(now: Instant, next_frame: Instant, interpolating: bool, sho
 /// (`T_even ~ 5-14 ms` vs `T_odd ~ 0.5 ms`), causing `present(real)` to land
 /// `< 16.67 ms` after `present(between)` and overwrite the interpolated `t = 0.5`
 /// frame in `MAILBOX` for seconds at a time on 60 Hz displays (and adding judder
-/// on higher-refresh displays). Sleeping until `next_frame` before presenting
-/// absorbs `T_even` inside the frame budget so consecutive presents fire at a flat
-/// `FRAME_TIME` cadence. Blocking `FIFO` presenters (`waits == true`) keep
-/// presenting immediately so they queue ahead of hardware VBlank.
+/// Only skip sleeping before present when a blocking `FIFO` presenter (`waits == true`)
+/// is running on a ~60 Hz display (`<= 61_000 mHz`). On higher-refresh FIFO displays
+/// (90/120/144/165/240 Hz), unknown refresh rates (e.g. Wayland without monitor
+/// metadata), or non-blocking `MAILBOX`/`IMMEDIATE` presenters (`!waits`), sleep until
+/// the scheduled frame tick before presenting so `between` and `real` stay evenly
+/// spaced at ~16.67 ms instead of exhibiting 1:3 judder or overwriting `between`.
 #[inline]
-fn coupled_60_sleep_before_present(waits: bool) -> bool {
-    !waits
+fn coupled_60_sleep_before_present(waits: bool, refresh_millihertz: Option<u32>) -> bool {
+    !waits || !refresh_millihertz.is_some_and(|mhz| mhz <= 61_000)
+}
+
+/// Computes the sleep target before presenting in `coupled_60` sleep-before-present
+/// mode. In non-blocking `MAILBOX`/`IMMEDIATE` mode (`!waits`), guards against a
+/// slightly-late even-VBlank `emulate()` (`T_even > FRAME_TIME`) causing the
+/// subsequent fast odd-VBlank `real` frame to fire `< 14 ms` after `between` and
+/// crush it inside the same 60 Hz scanout window. Blocking `FIFO` (`waits == true`)
+/// queues frames strictly in order and never overwrites `between`, so it returns
+/// `next_frame` directly without stretching cadence.
+#[inline]
+fn coupled_60_present_target(
+    next_frame: Instant,
+    last_present: Option<Instant>,
+    playing: bool,
+    waits: bool,
+) -> Instant {
+    const MIN_COUPLED_GAP: Duration = Duration::from_millis(14);
+    if playing && !waits {
+        if let Some(prev) = last_present {
+            return next_frame.max(prev + MIN_COUPLED_GAP);
+        }
+    }
+    next_frame
+}
+
+/// Advances a periodic presentation deadline (`next_present`) strictly past `now`
+/// in whole multiples of `iv` while enforcing at least `iv / 2` start-to-start
+/// spacing (`start + iv / 2`), so it is never left in the past (preventing
+/// double-present bursts) and a delayed present cannot create a `< iv / 2`
+/// sawtooth without penalizing fast steady-state high-Hz presents (e.g. 240 Hz).
+#[inline]
+fn advance_present_deadline(prev: Instant, start: Instant, now: Instant, iv: Duration) -> Instant {
+    let min_next = (start + iv / 2).max(now);
+    let next = prev + iv;
+    if next >= min_next && next > now {
+        return next;
+    }
+    let iv_ns = iv.as_nanos().max(1);
+    let behind_ns = now.saturating_duration_since(prev).as_nanos();
+    let steps = (behind_ns / iv_ns) + 1;
+    let delta_ns = steps.saturating_mul(iv_ns).min(u64::MAX as u128) as u64;
+    let advanced = prev + Duration::from_nanos(delta_ns);
+    let target = advanced.max(min_next);
+    if target > now { target } else { now + iv }
 }
 
 /// Evaluates whether `coupled_60` should skip presenting this frame and updates
@@ -2358,11 +2643,19 @@ impl ApplicationHandler for App {
                 );
                 if self.fresh_kiu_defaults {
                     self.fresh_kiu_defaults = false;
+                    let preconfigured = settings::existing_top_level_keys();
+                    let saved_resolution = self.settings.resolution;
+                    let saved_anisotropy = self.settings.anisotropy;
+                    let saved_scale = self.settings.scale;
+                    let saved_interp = self.settings.frame_interpolation;
+                    let saved_top_shape = self.settings.top_shape;
                     let monitor = window.current_monitor().or_else(|| window.primary_monitor());
-                    let monitor_height = monitor.as_ref().map(|m| m.size().height);
+                    let monitor_size = monitor.as_ref().and_then(safe_monitor_size);
+                    let monitor_height = monitor_size.map(|s| s.height);
                     let monitor_logical_height = monitor
                         .as_ref()
-                        .map(|m| (m.size().height as f64 / m.scale_factor().max(1.0)).round() as u32);
+                        .zip(monitor_size)
+                        .map(|(m, s)| (s.height as f64 / m.scale_factor().max(1.0)).round() as u32);
                     apply_hardware_kiu_defaults(
                         &mut self.settings,
                         &profile,
@@ -2371,16 +2664,27 @@ impl ApplicationHandler for App {
                     );
                     if cfg!(target_os = "android") {
                         self.settings.top_shape = crate::settings::TopShape::MatchDisplay;
-                    } else if self.settings.top_shape == crate::settings::TopShape::Wide16x9
-                        && monitor
-                            .as_ref()
-                            .is_some_and(|m| prefer_wide16x10(m.size().width, m.size().height))
+                    } else if !preconfigured.contains("top_shape")
+                        && self.settings.top_shape == crate::settings::TopShape::Wide16x9
+                        && monitor_size
+                            .is_some_and(|s| prefer_wide16x10(s.width, s.height))
                     {
                         self.settings.top_shape = crate::settings::TopShape::Wide16x10;
                     }
-                    if std::env::var("RECOMPLAUNCHER_MODE").ok().as_deref() == Some("bigpicture") {
-                        self.settings.window_mode = WindowMode::Borderless;
-                        self.settings.fullscreen = true;
+                    if preconfigured.contains("resolution") {
+                        self.settings.resolution = saved_resolution;
+                    }
+                    if preconfigured.contains("anisotropy") {
+                        self.settings.anisotropy = saved_anisotropy;
+                    }
+                    if preconfigured.contains("scale") {
+                        self.settings.scale = saved_scale;
+                    }
+                    if preconfigured.contains("frame_interpolation") {
+                        self.settings.frame_interpolation = saved_interp;
+                    }
+                    if preconfigured.contains("top_shape") {
+                        self.settings.top_shape = saved_top_shape;
                     }
                     self.settings.kiu_defaults_applied = true;
                     if !self.defer_first_run_writes {
@@ -2421,7 +2725,10 @@ impl ApplicationHandler for App {
                 backend.set_scaling(self.settings.filter.screens(), self.settings.integer_scale);
                 backend.set_stereo(self.settings.stereo());
                 backend.set_vsync(self.settings.vsync);
-                self.gui = Some(Gui::new(&window));
+                let mut gui = Gui::new(&window);
+                gui.set_stereo(self.settings.stereo());
+                self.gui = Some(gui);
+                self.monitor_refresh_mhz = window.current_monitor().and_then(|m| safe_monitor_refresh_mhz(&m));
                 self.window = Some(window);
                 self.backend = Some(backend);
                 // Initialize SDL3 controller backend before starting the legacy HID/DSU reader
@@ -2436,11 +2743,18 @@ impl ApplicationHandler for App {
                     port: self.settings.dsu_port,
                     prefer: self.settings.dsu_prefer,
                 });
-                if self.settings.window_mode != WindowMode::Windowed {
+                let launch_window_mode = if std::env::var("RECOMPLAUNCHER_MODE").ok().as_deref()
+                    == Some("bigpicture")
+                {
+                    WindowMode::Borderless
+                } else {
+                    self.settings.window_mode
+                };
+                if launch_window_mode != WindowMode::Windowed {
                     // Window launched straight into fullscreen/borderless without a prior
                     // windowed configure; force a proper size when later returning to Windowed.
                     self.resize_after_full_screen = true;
-                    self.apply_window_mode(self.settings.window_mode);
+                    self.apply_window_mode(launch_window_mode);
                 }
                 // the game the command line names starts on the device the
                 // presenter may lend the renderer, once there is one
@@ -2512,8 +2826,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::CloseRequested => {
-                self.flush_pending_zoom_save();
-                event_loop.exit();
+                self.begin_exit(event_loop);
             }
             // keys let go while another window has the keyboard never come
             WindowEvent::Focused(false) => {
@@ -2548,7 +2861,15 @@ impl ApplicationHandler for App {
                 }
                 self.sync_cursor_visibility();
             }
+            WindowEvent::Moved(_) => {
+                if let Some(window) = &self.window {
+                    self.monitor_refresh_mhz = window.current_monitor().and_then(|m| safe_monitor_refresh_mhz(&m));
+                }
+            }
             WindowEvent::Resized(size) => {
+                if let Some(window) = &self.window {
+                    self.monitor_refresh_mhz = window.current_monitor().and_then(|m| safe_monitor_refresh_mhz(&m));
+                }
                 if cfg!(target_os = "android") {
                     if size.width > 0 && size.height > 0 {
                         if let Some(backend) = &mut self.backend {
@@ -2648,6 +2969,9 @@ impl ApplicationHandler for App {
                 let is_kiu = self.game.as_ref().is_some_and(|game| game.is_kiu);
                 if state == ElementState::Pressed {
                     self.gamepad_hid_cursor = false;
+                    if !consumed {
+                        self.last_prompt_gamepad = false;
+                    }
                     self.sync_cursor_visibility();
                 }
                 let in_top_only_battle = self.game.as_ref().is_some_and(|g| {
@@ -2810,9 +3134,12 @@ impl ApplicationHandler for App {
             // triggers explicit Keys / camera zoom bindings when matched, otherwise cycles powers
             // (D-Left / D-Right) while aiming or zooms when `scroll_wheel_zoom` is enabled on land.
             WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(position) => position.y as f32,
+                let (dy, line_delta) = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => (y, y),
+                    MouseScrollDelta::PixelDelta(position) => {
+                        let px = position.y as f32;
+                        (px, px / input::MENU_WHEEL_PIXELS_PER_STEP)
+                    }
                 };
                 if dy == 0.0 {
                     return;
@@ -2829,11 +3156,14 @@ impl ApplicationHandler for App {
                 }
                 let to_game = self.game.is_some()
                     && !self.menus_blocking_game()
+                    && !self.touch_overlay.is_visible()
                     && (self.keyboard.aiming() || !self.pointer_taken(consumed));
                 if !to_game {
                     return;
                 }
                 let in_kiu_land_battle = self.in_kiu_land_battle();
+                let in_kiu_battle = self.in_kiu_battle();
+                let is_kiu = self.game.as_ref().is_some_and(|g| g.is_kiu);
                 self.keyboard.set_zoom_context(in_kiu_land_battle);
                 let held_keys = self.keyboard.held_keys();
                 let held_mouse = self.keyboard.held_mouse();
@@ -2883,22 +3213,38 @@ impl ApplicationHandler for App {
                     self.keyboard.mouse_wheel_bind(mb);
                 } else if in_kiu_land_battle && self.settings.scroll_wheel_zoom {
                     self.apply_land_camera_zoom_step(dy);
-                } else if self.keyboard.aiming() || !self.game.as_ref().is_some_and(|g| g.is_kiu) {
+                } else if self.keyboard.aiming() || !is_kiu {
                     self.keyboard.wheel(if dy > 0.0 { PadState::LEFT } else { PadState::RIGHT });
-                } else {
-                    let dir = match self.game.as_ref().map(|g| g.kiu.layout) {
-                        Some(
-                            zakuro_gpu::ScreenLayout::ChapterSelect
-                            | zakuro_gpu::ScreenLayout::FiendsCauldron
-                            | zakuro_gpu::ScreenLayout::FileSelect,
-                        ) => {
-                            if dy > 0.0 { PadState::LEFT } else { PadState::RIGHT }
+                } else if input::can_menu_wheel_navigate(
+                    is_kiu,
+                    self.menus_blocking_game(),
+                    self.touch_overlay.is_visible(),
+                    self.keyboard.aiming(),
+                    in_kiu_battle,
+                ) {
+                    // Respect Stereo 3D SBS / Half-SBS pointer mapping so scrolling works
+                    // identically across 2D, SBS, and Half-SBS viewports.
+                    let in_viewport = self.window.as_ref().is_none_or(|w| {
+                        let size = w.inner_size();
+                        let (win_w, win_h, cx, cy) = zakuro_gpu::stereo_unmap_pointer(
+                            size.width,
+                            size.height,
+                            self.settings.stereo(),
+                            self.cursor.0,
+                            self.cursor.1,
+                        );
+                        cx >= 0.0 && cy >= 0.0 && cx <= win_w as f32 && cy <= win_h as f32
+                    });
+                    if in_viewport {
+                        let layout = self
+                            .game
+                            .as_ref()
+                            .map_or(zakuro_gpu::ScreenLayout::LargeTop, |g| g.kiu.layout);
+                        let (dir_up, dir_down) = input::menu_wheel_axes(layout);
+                        if self.keyboard.menu_wheel_delta(dir_up, dir_down, line_delta) {
+                            self.menu_hover.on_non_mouse_nav();
                         }
-                        _ => {
-                            if dy > 0.0 { PadState::UP } else { PadState::DOWN }
-                        }
-                    };
-                    self.keyboard.menu_wheel(dir);
+                    }
                 }
             }
             WindowEvent::CursorEntered { .. } => {
@@ -2906,6 +3252,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_inside = false;
+                self.menu_hover.clear();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let prev = self.cursor;
@@ -2944,6 +3291,17 @@ impl ApplicationHandler for App {
                             self.keyboard.aim_by(x, y);
                         }
                     }
+                }
+                if !self.settings.menu_mouse_hover
+                    || self.pointer_taken(consumed)
+                    || self.menus_blocking_game()
+                    || self.touch_overlay.is_visible()
+                    || self.keyboard.aiming()
+                {
+                    self.menu_hover.clear();
+                } else if moved && self.game.as_ref().is_some_and(|g| g.is_kiu) {
+                    let mapped = self.map_cursor_to_bottom_touch();
+                    self.menu_hover.on_pointer_move(mapped);
                 }
                 self.touch();
                 self.tilt();
@@ -2985,6 +3343,9 @@ impl ApplicationHandler for App {
             if delta.0 != 0.0 || delta.1 != 0.0 {
                 self.last_relative_motion = Some(Instant::now());
                 self.gamepad_hid_cursor = false;
+                if delta.0.hypot(delta.1) > 8.0 && !self.overlay_open() {
+                    self.last_prompt_gamepad = false;
+                }
                 if self.absolute_pointer_aim {
                     self.absolute_pointer_aim = false;
                     // Upgrade back to locked cursor grab once a standard relative mouse moves.
@@ -3092,6 +3453,52 @@ impl App {
         }
     }
 
+    fn compile_kiu_cli_only(&mut self) {
+        self.ensure_data_dir_initialized();
+        let imported = self.data_dir.as_deref().and_then(find_imported_kiu_rom);
+        let Some(rom_path) = self
+            .options
+            .rom
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| self.settings.rom_path.as_ref().filter(|p| p.is_file()).cloned())
+            .or(imported)
+        else {
+            eprintln!("{KIU_WINDOW_TITLE}: --compile-only requires a ROM path (pass --rom <path>)");
+            std::process::exit(1);
+        };
+        let jp_voices = self.settings.voice_language == VoiceLanguage::Japanese;
+        let (title, code_bytes, _modded, text_hash) =
+            match prepare_kiu_rom(&rom_path, self.data_dir.as_deref(), jp_voices) {
+                Ok(prepared) => prepared,
+                Err(notice) => {
+                    eprintln!("{KIU_WINDOW_TITLE}: {}", notice.heading);
+                    for line in notice.paragraphs {
+                        if !line.is_empty() {
+                            eprintln!("  {line}");
+                        }
+                    }
+                    std::process::exit(1);
+                }
+            };
+        let program_id = title.program_id();
+        let cache_path = kiu_cache_path(self.data_dir.as_deref(), program_id, text_hash);
+        if load_kiu_aot_cache(&cache_path, program_id, text_hash).is_some() {
+            println!("{KIU_WINDOW_TITLE}: AOT cache already up to date ({})", cache_path.display());
+            return;
+        }
+        println!(
+            "{KIU_WINDOW_TITLE}: compiling AOT cache for {} -> {}",
+            rom_path.display(),
+            cache_path.display()
+        );
+        if let Err(err) = compile_and_cache_kiu_aot(&title, &code_bytes, text_hash, &cache_path, None) {
+            eprintln!("{KIU_WINDOW_TITLE}: AOT compilation failed: {err}");
+            std::process::exit(1);
+        }
+        println!("{KIU_WINDOW_TITLE}: AOT cache ready ({})", cache_path.display());
+    }
+
     fn start_kiu_headless(&mut self) {
         let Some(rom_path) = self
             .options
@@ -3188,10 +3595,10 @@ impl App {
         self.ensure_data_dir_initialized();
         let interpret = self.options.interpreter || !self.settings.recompiled;
         let use_aot = !interpret && self.options.recompiled.is_none();
-        let under_recomplauncher = updater::is_managed_by_recomplauncher();
-        let import_dir = if under_recomplauncher && self.options.rom.is_some() {
-            // RecompLauncher passes the player's ROM via `{input:game}` on every launch;
-            // read it in place instead of duplicating 1.6 GB into `{data}/game/`.
+        let import_dir = if self.options.rom.is_some() {
+            // CLI-provided ROMs (via `--rom <path>`, positional `<path>`, or RecompLauncher's
+            // `{input:game}`) load in place instead of duplicating 1.6 GB into `{data}/game/`,
+            // while still running the full AOT recompilation & caching pipeline.
             None
         } else {
             self.data_dir
@@ -3837,6 +4244,12 @@ impl App {
 
     fn stop_active_game(&mut self) {
         self.game = None;
+        self.menu_hover.clear();
+        kiu_common::aot_overrides::reset_menu_hover_override_state();
+        #[cfg(not(target_os = "horizon"))]
+        {
+            self.menus.achievements.rl_connected = false;
+        }
         zakuro_gpu::set_dual_screen_active(false);
         if let Some(window) = &self.window {
             window.set_window_icon(None);
@@ -3849,6 +4262,10 @@ impl App {
         }
         self.menus.menu_open = false;
         self.menus.options_open = false;
+        #[cfg(not(target_os = "horizon"))]
+        {
+            self.menus.achievements_open = false;
+        }
         self.set_mouse_aim(None);
         self.keyboard.release();
     }
@@ -4019,6 +4436,8 @@ impl App {
         }
         if game.is_kiu {
             self.ensure_hud_preview_assets_for_rom(path);
+            #[cfg(not(target_os = "horizon"))]
+            self.ensure_achievement_portraits_for_rom(path);
         }
         if game.is_kiu && game.system.gpu.interpolates() {
             // Keep frame interpolation off in KIU menus; emulate() enables it automatically
@@ -4051,12 +4470,22 @@ impl App {
                 game.name
             ));
         }
+        #[cfg(not(target_os = "horizon"))]
+        {
+            self.menus.achievements.store.reset_session_casual();
+            if game.system.cheats.iter().any(|cheat| cheat.enabled && !cheat.builtin) {
+                self.menus.achievements.store.mark_session_casual("cheats");
+            }
+            self.menus.achievements.rl_connected = game.recomp_ach.is_active();
+        }
         self.game = Some(game);
+        self.last_applied_prompts = None;
         self.menus.mods.worker.romfs_restart_needed = false;
         self.menus.voice_pack.restart_needed = false;
         self.refresh_mods_ui();
         self.sync_gpu_flags();
         self.sync_hud_config();
+        self.sync_button_prompts();
         let screens = self.screens();
         if let Some(backend) = &mut self.backend {
             backend.set_layout(screens);
@@ -4133,9 +4562,20 @@ impl App {
             g.is_kiu
                 && !g.kiu.on_title
                 && !self.paused
+                && g.kiu.layout != zakuro_gpu::ScreenLayout::Pause
                 && (g.game_mode == kiu_common::GAME_ON_FOOT
                     || g.game_mode == kiu_common::GAME_VEHICLE)
                 && g.out_of_play <= IN_PLAY_QUIET
+        })
+    }
+
+    fn in_kiu_battle(&self) -> bool {
+        self.game.as_ref().is_some_and(|g| {
+            g.is_kiu
+                && !g.kiu.on_title
+                && !self.paused
+                && g.kiu.layout != zakuro_gpu::ScreenLayout::Pause
+                && (g.game_mode != 0 || g.out_of_play <= IN_PLAY_QUIET)
         })
     }
 
@@ -4153,6 +4593,9 @@ impl App {
     fn key(&mut self, event: KeyEvent, consumed: bool) {
         let pressed = event.state == ElementState::Pressed;
         let PhysicalKey::Code(code) = event.physical_key else { return };
+        if pressed && !consumed && self.menus.rebinding_pad.is_none() && self.menus.rebinding.is_none() {
+            self.last_prompt_gamepad = false;
+        }
         // Escape cancels controller rebinding; Backspace/Delete unbinds the slot.
         if pressed && self.menus.rebinding_pad.is_some() {
             if code == KeyCode::Escape {
@@ -4274,6 +4717,12 @@ impl App {
                     self.menus.changelog_open = false;
                     return;
                 }
+                // Escape inside the Achievements modal returns to the Escape pause menu.
+                #[cfg(not(target_os = "horizon"))]
+                KeyCode::Escape if self.menus.achievements_open => {
+                    self.menus.achievements_open = false;
+                    return;
+                }
                 // Escape inside the expanded interactive HUD editor returns to the HUD settings tab.
                 KeyCode::Escape if self.menus.hud_editor_open => {
                     self.menus.hud_editor_open = false;
@@ -4287,6 +4736,29 @@ impl App {
                     self.menus.rebinding = None;
                     self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
+                    return;
+                }
+                KeyCode::Escape
+                    if !self.menus.menu_open
+                        && !keyboard_open
+                        && self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.how_to_play.is_some()) =>
+                {
+                    if let Some(game) = &mut self.game {
+                        game.kiu.request_how_to_play_skip();
+                    }
+                    return;
+                }
+                KeyCode::Space | KeyCode::Enter | KeyCode::NumpadEnter
+                    if !self.menus.menu_open
+                        && !self.menus.settings_open
+                        && !self.menus.options_open
+                        && !keyboard_open
+                        && !consumed
+                        && self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.how_to_play.is_some()) =>
+                {
+                    if let Some(game) = &mut self.game {
+                        game.kiu.request_how_to_play_skip();
+                    }
                     return;
                 }
                 KeyCode::Escape if self.game.is_some() && !keyboard_open => {
@@ -4438,9 +4910,14 @@ impl App {
         } else {
             (false, false, false, false)
         };
-        if !pressed.is_empty() || up || down || left || right {
+        let (ls_x, ls_y) = self.gamepads.left_stick(self.settings.pad_deadzone);
+        let (rs_x, rs_y) = self.gamepads.right_stick(self.settings.pad_deadzone);
+        let stick_active = ls_x.abs() > 0.25 || ls_y.abs() > 0.25 || rs_x.abs() > 0.25 || rs_y.abs() > 0.25;
+        if !pressed.is_empty() || up || down || left || right || stick_active {
             self.gamepad_hid_cursor = true;
+            self.last_prompt_gamepad = true;
         }
+        self.sync_button_prompts();
         let mut nav_input = pad_nav::PadNavInput {
             up,
             down,
@@ -4487,7 +4964,17 @@ impl App {
             subwindow_open: self.menus.changelog_open
                 || self.menus.hud_editor_open
                 || self.menus.cheats_open
-                || self.menus.multiplayer_open,
+                || self.menus.multiplayer_open
+                || {
+                    #[cfg(not(target_os = "horizon"))]
+                    {
+                        self.menus.achievements_open
+                    }
+                    #[cfg(target_os = "horizon")]
+                    {
+                        false
+                    }
+                },
             popup_open: self.gui.as_ref().is_some_and(Gui::any_popup_open),
             rebinding_pad: false,
             rebinding_key: self.menus.rebinding.is_some(),
@@ -4501,6 +4988,10 @@ impl App {
                     self.menus.menu_open = true;
                     self.menus.options_open = false;
                     self.menus.hud_editor_open = false;
+                    #[cfg(not(target_os = "horizon"))]
+                    {
+                        self.menus.achievements_open = false;
+                    }
                     if self.kiu_mode {
                         self.menus.settings_open = false;
                     }
@@ -4515,6 +5006,10 @@ impl App {
                     self.menus.changelog_open = false;
                     self.menus.cheats_open = false;
                     self.menus.multiplayer_open = false;
+                    #[cfg(not(target_os = "horizon"))]
+                    {
+                        self.menus.achievements_open = false;
+                    }
                     self.menus.rebinding = None;
                     self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
@@ -4538,8 +5033,18 @@ impl App {
                     } else if self.menus.hud_editor_open {
                         self.menus.hud_editor_open = false;
                     } else {
-                        self.menus.cheats_open = false;
-                        self.menus.multiplayer_open = false;
+                        #[cfg(not(target_os = "horizon"))]
+                        if self.menus.achievements_open {
+                            self.menus.achievements_open = false;
+                        } else {
+                            self.menus.cheats_open = false;
+                            self.menus.multiplayer_open = false;
+                        }
+                        #[cfg(target_os = "horizon")]
+                        {
+                            self.menus.cheats_open = false;
+                            self.menus.multiplayer_open = false;
+                        }
                     }
                 }
                 pad_nav::PadNavCommand::CancelKeyRebind => {
@@ -4597,6 +5102,16 @@ impl App {
             || self.menus.changelog_open
             || self.menus.cheats_open
             || self.menus.multiplayer_open
+            || {
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    self.menus.achievements_open
+                }
+                #[cfg(target_os = "horizon")]
+                {
+                    false
+                }
+            }
     }
 
     fn keyboard_open(&self) -> bool {
@@ -4616,6 +5131,16 @@ impl App {
             || self.menus.changelog_open
             || self.menus.cheats_open
             || self.menus.multiplayer_open
+            || {
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    self.menus.achievements_open
+                }
+                #[cfg(target_os = "horizon")]
+                {
+                    false
+                }
+            }
             || self.keyboard_open()
     }
 
@@ -4773,39 +5298,49 @@ impl App {
         }
     }
 
-    /// touches the bottom screen while the button is down over it.
-    fn touch(&mut self) {
-        let Some(window) = &self.window else { return };
+    /// Maps the current window cursor coordinate into 3DS bottom-screen touch pixels
+    /// (`0..=319`, `0..=239`), respecting Stereo 3D SBS / Half-SBS pointer unmapping,
+    /// merged 16:9 KIU layouts, aspect ratios, and integer scaling.
+    fn map_cursor_to_bottom_touch(&self) -> Option<(u16, u16)> {
+        let window = self.window.as_ref()?;
         let size = window.inner_size();
         let eff_w = self.effective_top_width();
+        let (win_w, win_h, cursor_x, cursor_y) = zakuro_gpu::stereo_unmap_pointer(
+            size.width,
+            size.height,
+            self.settings.stereo(),
+            self.cursor.0,
+            self.cursor.1,
+        );
         if let Some(game) = &self.game {
             if game.is_kiu && self.layout == Screens::Auto {
-                let hit = self.mouse_down.then(|| {
-                    game.kiu.touch(
-                        size.width,
-                        size.height,
-                        eff_w,
-                        self.settings.integer_scale,
-                        self.cursor.0,
-                        self.cursor.1,
-                    )
-                }).flatten();
-                self.keyboard.touch(hit);
-                return;
+                return game.kiu.touch(
+                    win_w,
+                    win_h,
+                    eff_w,
+                    self.settings.integer_scale,
+                    cursor_x,
+                    cursor_y,
+                );
             }
         }
-        let (_, bottom) = layout(size.width, size.height, self.screens(), eff_w, self.settings.integer_scale);
-        // with the top screen alone there is nothing to touch
-        let Some(bottom) = bottom else {
-            self.keyboard.touch(None);
-            return;
-        };
-        let x = self.cursor.0 - bottom.x;
-        let y = self.cursor.1 - bottom.y;
+        let (_, bottom) = layout(win_w, win_h, self.screens(), eff_w, self.settings.integer_scale);
+        let bottom = bottom?;
+        let x = cursor_x - bottom.x;
+        let y = cursor_y - bottom.y;
         let inside = x >= 0.0 && y >= 0.0 && x < bottom.width && y < bottom.height;
-        self.keyboard.touch((self.mouse_down && inside).then(|| {
-            ((x / bottom.width * 320.0) as u16, (y / bottom.height * 240.0) as u16)
-        }));
+        inside.then(|| {
+            (
+                ((x / bottom.width) * 320.0).clamp(0.0, 319.0) as u16,
+                ((y / bottom.height) * 240.0).clamp(0.0, 239.0) as u16,
+            )
+        })
+    }
+
+    /// touches the bottom screen while the button is down over it.
+    fn touch(&mut self) {
+        let hit = self.mouse_down.then(|| self.map_cursor_to_bottom_touch()).flatten();
+        self.keyboard.touch(hit);
     }
 
     /// tilts the console while the right button is held, toward where the
@@ -4831,7 +5366,7 @@ impl App {
     #[cfg(not(any(target_os = "macos", target_os = "android")))]
     fn best_exclusive_mode(window: &Window) -> Option<winit::monitor::VideoModeHandle> {
         let monitor = window.current_monitor().or_else(|| window.primary_monitor())?;
-        let mon_size = monitor.size();
+        let mon_size = safe_monitor_size(&monitor)?;
         monitor.video_modes().max_by_key(|m| {
             let s = m.size();
             let native = u8::from(s == mon_size);
@@ -4848,12 +5383,14 @@ impl App {
         let mut w = desired.width.max(400.0);
         let mut h = desired.height.max(240.0);
         if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
-            let mon = monitor.size().to_logical::<f64>(monitor.scale_factor().max(1.0));
-            let max_w = (mon.width * 0.90).max(400.0);
-            let max_h = (mon.height * 0.88).max(240.0);
-            let shrink = (max_w / w).min(max_h / h).min(1.0);
-            w = (w * shrink).round().max(400.0);
-            h = (h * shrink).round().max(240.0);
+            if let Some(phys) = safe_monitor_size(&monitor) {
+                let mon = phys.to_logical::<f64>(monitor.scale_factor().max(1.0));
+                let max_w = (mon.width * 0.90).max(400.0);
+                let max_h = (mon.height * 0.88).max(240.0);
+                let shrink = (max_w / w).min(max_h / h).min(1.0);
+                w = (w * shrink).round().max(400.0);
+                h = (h * shrink).round().max(240.0);
+            }
         }
         winit::dpi::LogicalSize::new(w, h).into()
     }
@@ -5101,13 +5638,57 @@ impl App {
         }
     }
 
+    /// Ensures the deterministic Pastel Duotone Wash achievement badges are
+    /// extracted from the user's loaded ROM into `<data_dir>/cache/ach_icons/v3/`
+    /// on a lightweight background thread so startup never hitches.
+    #[cfg(not(target_os = "horizon"))]
+    fn ensure_achievement_portraits_for_rom(&mut self, rom_path: &Path) {
+        let Some(data_dir) = self.data_dir.as_deref() else {
+            return;
+        };
+        let cache_dir = hud_rom_assets::ach_icons_cache_dir(data_dir);
+        if hud_rom_assets::is_ach_portrait_cache_populated(&cache_dir) {
+            self.menus.achievements.icons.set_cache_dir(Some(cache_dir));
+            self.ach_portrait_extracted_rom = Some(rom_path.to_path_buf());
+            return;
+        }
+        if self.ach_portrait_extract_rx.is_some()
+            || self.ach_portrait_extracted_rom.as_deref() == Some(rom_path)
+        {
+            return;
+        }
+        self.ach_portrait_extracted_rom = Some(rom_path.to_path_buf());
+        let rom = rom_path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ach_portrait_extract_rx = Some(rx);
+        let spawn = std::thread::Builder::new()
+            .name("kiu-ach-stamps".into())
+            .spawn(move || {
+                match hud_rom_assets::ensure_achievement_portrait_stamps(&rom, &cache_dir) {
+                    Ok(count) if count > 0 => {
+                        let _ = tx.send(cache_dir);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        log::warn!("hud_rom_assets: achievement portrait extraction skipped ({err})");
+                    }
+                }
+            });
+        if let Err(err) = spawn {
+            log::warn!("hud_rom_assets: failed to spawn achievement stamp thread: {err}");
+            self.ach_portrait_extract_rx = None;
+        }
+    }
+
     /// saves the settings and puts to use what can change right away.
     fn ensure_data_dir_initialized(&mut self) {
         self.defer_first_run_writes = false;
         if !self.log_file_opened {
             if let Some(dir) = &self.data_dir {
                 report::to_file(dir);
-                bring_saves(dir);
+                if !updater::is_managed_by_recomplauncher() {
+                    bring_saves(dir);
+                }
                 self.log_file_opened = true;
             }
         }
@@ -5129,6 +5710,15 @@ impl App {
         self.library = Library::new(self.data_dir.clone());
         self.menus.storage.sync_from_paths(&self.storage);
         self.refresh_mods_ui();
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(new_dir) = self.data_dir.as_deref() {
+            self.menus.achievements.store.reload_from_data_dir(new_dir);
+            self.menus
+                .achievements
+                .icons
+                .set_cache_dir(Some(hud_rom_assets::ach_icons_cache_dir(new_dir)));
+            self.ach_portrait_extracted_rom = None;
+        }
 
         if let Some(new_dir) = &self.data_dir {
             if open_log {
@@ -5323,6 +5913,14 @@ impl App {
         let interp = self.settings.frame_interpolation && self.settings.fps_limit != FpsLimit::Fps30;
         let want_replay = interp && self.settings.fps_limit.is_high_fps();
         if let Some(game) = &mut self.game {
+            if let Some(ptr) = game.kiu_sound_engine_ptr {
+                sync_kiu_voice_volume(
+                    &mut game.system.memory,
+                    ptr,
+                    self.settings.voice_volume,
+                    &mut game.kiu_voice_vol_active,
+                );
+            }
             if !cli_res_pinned && game.system.gpu.scale() != wanted_res {
                 let actual = game.system.set_resolution(wanted_res);
                 log::info!("internal resolution -> {actual}x");
@@ -5386,6 +5984,30 @@ impl App {
         kiu_common::set_land_fov_offset(self.settings.land_fov_offset);
         self.apply_volume();
         self.apply_layout();
+        self.sync_button_prompts();
+    }
+
+    /// Synchronizes live dynamic button prompts (3DS `SharedFont` PUA glyphs +
+    /// Dolphin-style `dynamic_input_textures/`) with the active input device and
+    /// live bindings. Zero steady-state cost when unchanged.
+    fn sync_button_prompts(&mut self) {
+        let Some(game) = &mut self.game else {
+            return;
+        };
+        let detected = self.gamepads.snapshot().detected_style;
+        let device = prompts::resolve_prompt_device(
+            self.settings.button_prompts,
+            self.last_prompt_gamepad,
+            self.settings.pad_labels,
+            detected,
+        );
+        let glyph_set = prompts::build_prompt_glyph_set(device, &self.settings.keys, &self.settings.pad);
+        if self.last_applied_prompts.as_ref() == Some(&glyph_set) {
+            return;
+        }
+        let dyn_state = prompts::build_dynamic_input_state(device, &self.settings.keys, &self.settings.pad);
+        game.system.set_button_prompts(glyph_set.clone(), dyn_state);
+        self.last_applied_prompts = Some(glyph_set);
     }
 
     /// Saves pending scroll-wheel camera zoom adjustments once debouncing settles or on exit.
@@ -5455,12 +6077,17 @@ impl App {
     }
 
     /// Preferred top-screen logical width (at 240p height), resolving `MatchDisplay`
-    /// against the active window's physical aspect ratio.
+    /// against the active eye viewport's physical aspect ratio.
     fn preferred_top_width(&self) -> f32 {
         match &self.window {
             Some(window) => {
                 let s = window.inner_size();
-                self.settings.top_shape.width_for_viewport(s.width, s.height)
+                let eye_w = if self.settings.stereo == settings::Stereo3d::SideBySide {
+                    (s.width / 2).max(1)
+                } else {
+                    s.width
+                };
+                self.settings.top_shape.width_for_viewport(eye_w, s.height)
             }
             None => self.settings.top_shape.width(),
         }
@@ -5510,6 +6137,9 @@ impl App {
             if let Some(screens) = cur_screens {
                 backend.set_layout(screens);
             }
+        }
+        if let Some(gui) = &mut self.gui {
+            gui.set_stereo(self.settings.stereo());
         }
         if self.active_window_mode != self.settings.window_mode {
             self.apply_window_mode(self.settings.window_mode);
@@ -5716,6 +6346,10 @@ impl App {
             }
             Action::Resume => {
                 self.menus.menu_open = false;
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    self.menus.achievements_open = false;
+                }
                 self.keyboard.release();
             }
             Action::Reset => {
@@ -5994,13 +6628,21 @@ impl App {
                     self.menus.mods.worker.start_catalog_fetch();
                 }
             }
+            #[cfg(not(target_os = "horizon"))]
+            Action::TestAchievementPopup => {
+                if let Some(def) = achievements::by_event("ch01_clear") {
+                    let ranked = self.menus.achievements.store.session_casual().is_none();
+                    self.menus.achievements.toasts.enqueue_preview(def, ranked);
+                }
+            }
             Action::Cheat(index, on) => {
                 let Some(game) = &mut self.game else { return };
                 let program_id = game.system.title.as_ref().map_or(0, |title| title.program_id());
                 let Some(cheat) = game.system.cheats.get_mut(index) else { return };
                 cheat.enabled = on;
-                log::info!("{} {} {}", if cheat.builtin { "enhancement" } else { "cheat" }, cheat.name, if on { "on" } else { "off" });
-                if cheat.builtin {
+                let is_builtin = cheat.builtin;
+                log::info!("{} {} {}", if is_builtin { "enhancement" } else { "cheat" }, cheat.name, if on { "on" } else { "off" });
+                if is_builtin {
                     // an enhancement stays on for the game in the settings
                     let names = self.settings.enhancements.entry(format!("{program_id:016X}")).or_default();
                     names.retain(|name| *name != cheat.name);
@@ -6009,6 +6651,11 @@ impl App {
                     }
                     self.settings.save();
                 } else {
+                    #[cfg(not(target_os = "horizon"))]
+                    if on {
+                        game.recomp_ach.casual("cheats");
+                        self.menus.achievements.store.mark_session_casual("cheats");
+                    }
                     self.save_cheats();
                 }
             }
@@ -6025,6 +6672,11 @@ impl App {
                     let mut cheat = zakuro_core::cheats::Cheat::new(&name, lines, Vec::new());
                     cheat.enabled = true;
                     game.system.cheats.push(cheat);
+                    #[cfg(not(target_os = "horizon"))]
+                    {
+                        game.recomp_ach.casual("cheats");
+                        self.menus.achievements.store.mark_session_casual("cheats");
+                    }
                 }
                 self.save_cheats();
             }
@@ -6033,6 +6685,11 @@ impl App {
                     let enhancements: Vec<_> = game.system.cheats.drain(..).filter(|cheat| cheat.builtin).collect();
                     game.system.cheats = zakuro_core::cheats::load(&path);
                     game.system.cheats.extend(enhancements);
+                    #[cfg(not(target_os = "horizon"))]
+                    if game.system.cheats.iter().any(|cheat| cheat.enabled && !cheat.builtin) {
+                        game.recomp_ach.casual("cheats");
+                        self.menus.achievements.store.mark_session_casual("cheats");
+                    }
                 }
             }
             Action::CheatsFolder => {
@@ -6208,8 +6865,7 @@ impl App {
                 self.menus.rebinding_pad = None;
             }
             Action::Quit => {
-                self.flush_pending_zoom_save();
-                event_loop.exit();
+                self.begin_exit(event_loop);
             }
             Action::Settings => self.apply_settings(),
             Action::Keyboard(text, button) => {
@@ -6423,10 +7079,25 @@ impl App {
         self.touch_overlay.sync_state(visible, logical_size, game_mode, touch_layout);
     }
 
+    /// Immediately releases cursor grab, silences audio, and hides the desktop window
+    /// before leaving the winit event loop so teardown (Vulkan pipeline cache flush,
+    /// GPU/SDL3/HIDAPI cleanup) never leaves a frozen window sitting on screen.
+    fn begin_exit(&mut self, event_loop: &ActiveEventLoop) {
+        self.flush_pending_zoom_save();
+        self.set_mouse_aim(None);
+        if let Some(audio) = &self.audio {
+            audio.hold();
+        }
+        #[cfg(not(target_os = "android"))]
+        if let Some(window) = &self.window {
+            window.set_visible(false);
+        }
+        event_loop.exit();
+    }
+
     fn step(&mut self, event_loop: &ActiveEventLoop) {
         if self.stop {
-            self.flush_pending_zoom_save();
-            event_loop.exit();
+            self.begin_exit(event_loop);
             return;
         }
         if self.surface_suspended {
@@ -6468,6 +7139,20 @@ impl App {
                 self.menus.options_open = false;
             } else if self.menus.settings_open {
                 self.menus.settings_open = false;
+            } else if {
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    self.menus.achievements_open
+                }
+                #[cfg(target_os = "horizon")]
+                {
+                    false
+                }
+            } {
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    self.menus.achievements_open = false;
+                }
             } else if self.menus.cheats_open {
                 self.menus.cheats_open = false;
             } else if self.menus.multiplayer_open {
@@ -6518,6 +7203,35 @@ impl App {
                 }
             });
             self.presence.show(activity);
+        }
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(game) = &mut self.game {
+            if game.is_kiu && game.recomp_ach.is_active() {
+                let activity = discord::build_kiu_activity(
+                    game.kiu.on_title,
+                    game.kiu.layout,
+                    game.out_of_play <= IN_PLAY_QUIET,
+                    self.paused || self.menus.menu_open || self.menus.settings_open || self.menus.options_open,
+                    game.game_mode,
+                    game.detected_stage,
+                    self.room.is_some(),
+                    game.started,
+                );
+                let text = recomp_ach::format_kiu_presence(&activity);
+                game.recomp_ach.presence(&text);
+            }
+        }
+
+        // In scripted replay mode, optionally auto-answer the 3DS software keyboard when ZAKURO_KEYBOARD is set.
+        if let Some(game) = &mut self.game {
+            if game.replay.is_some() {
+                if let Some(req) = game.system.keyboard_request() {
+                    if let Ok(typed) = std::env::var("ZAKURO_KEYBOARD") {
+                        let confirm = req.buttons.len().saturating_sub(1);
+                        game.system.answer_keyboard(&typed, confirm);
+                    }
+                }
+            }
         }
 
         // a game waiting on its keyboard waits for the user, not running
@@ -6581,6 +7295,7 @@ impl App {
             } else {
                 // a pause is no hitch, the next frame's spacing starts afresh
                 self.last_emulated = None;
+                self.last_coupled_present = None;
                 if let Some(audio) = &self.audio {
                     // the sound stops with the game, which is not falling behind
                     audio.hold();
@@ -6617,13 +7332,18 @@ impl App {
             if unshown {
                 self.skipped += 1;
             } else {
-                if coupled_60 && coupled_60_sleep_before_present(waits) {
-                    sleep_until_precise(self.next_frame, playing);
+                let sleep_before = coupled_60 && coupled_60_sleep_before_present(waits, self.monitor_refresh_mhz);
+                if sleep_before {
+                    let target = coupled_60_present_target(self.next_frame, self.last_coupled_present, playing, waits);
+                    sleep_until_precise(target, playing);
                     coupled_60_slept = true;
                 }
                 self.skipped = 0;
                 let start = Instant::now();
-                self.present(event_loop, false);
+                let _ = self.present(event_loop, false);
+                if coupled_60 {
+                    self.last_coupled_present = Some(start);
+                }
                 // the next one a frame later, or right away after falling
                 // behind, at the console's rate on average
                 self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
@@ -6635,6 +7355,8 @@ impl App {
             // (30, 90, 120, 144, 165, 240 FPS, or Uncapped).
             let interval = present_interval_for(fps_limit, playing);
             let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
+            let mut presented = false;
+            let mut skipped_redundant_present = false;
             // If a capped high-FPS present is already due right when an emulation
             // tick also becomes due, present first so a heavy even-VBlank `emulate()`
             // cannot delay this present into the next present tick and overwrite it in MAILBOX.
@@ -6647,12 +7369,14 @@ impl App {
                     } else {
                         self.skipped = 0;
                         let start = Instant::now();
-                        self.present(event_loop, true);
-                        if let Some(iv) = interval {
-                            self.next_present = (self.next_present + iv).max(Instant::now() - iv);
+                        if self.present(event_loop, true) {
+                            presented = true;
+                            if let Some(iv) = interval {
+                                self.next_present = advance_present_deadline(self.next_present, start, Instant::now(), iv);
+                            }
+                            self.spent.showing.add(start.elapsed());
+                            self.shown += 1;
                         }
-                        self.spent.showing.add(start.elapsed());
-                        self.shown += 1;
                     }
                 }
             }
@@ -6667,25 +7391,20 @@ impl App {
                     if let Some(game) = &self.game {
                         let epoch = game.system.replay_epoch();
                         if epoch != self.replay_epoch {
-                            // Phase-lock `replay_start` to the scheduled 30 Hz frame tick so
-                            // `t` glides continuously across epoch boundaries instead of
-                            // lagging by `emulate()`'s duration and jumping every 33 ms.
-                            let prev_span = scheduled.saturating_duration_since(self.replay_start);
-                            let keep_phase = self.replay_epoch > 0
-                                && prev_span >= FRAME_TIME
-                                && prev_span <= FRAME_TIME * 3;
+                            // Anchor `replay_start` to when the newly committed 30 Hz
+                            // replay tape actually becomes available (`after`), so `t`
+                            // begins cleanly near `0.0` and glides through `0.0 -> 1.0`
+                            // over the next 33.4 ms instead of skipping `[0.0, ~0.35)`
+                            // due to `emulate()` duration.
                             self.replay_epoch = epoch;
-                            self.replay_start = if keep_phase {
-                                scheduled
-                            } else {
-                                scheduled.min(after)
-                            };
+                            self.replay_start = after;
                             self.last_replay_rendered = None;
                         }
                     }
                 }
             } else {
                 self.last_emulated = None;
+                self.last_coupled_present = None;
                 self.next_frame = Instant::now();
                 self.last_replay_rendered = None;
                 if let Some(audio) = &self.audio {
@@ -6696,19 +7415,26 @@ impl App {
             let now = Instant::now();
             let present_due = interval.is_none_or(|_| now >= self.next_present);
             let behind = playing && now > self.next_frame + FRAME_TIME / 2;
-            if present_due {
+            if !presented && present_due {
                 if skips_showing(playing, behind, waits, self.skipped) {
                     self.skipped += 1;
                 } else {
                     self.skipped = 0;
                     let start = Instant::now();
-                    self.present(event_loop, playing && fps_limit.is_high_fps());
-                    if let Some(iv) = interval {
-                        self.next_present = (self.next_present + iv).max(Instant::now() - iv);
+                    if self.present(event_loop, playing && fps_limit.is_high_fps()) {
+                        if let Some(iv) = interval {
+                            self.next_present = advance_present_deadline(self.next_present, start, Instant::now(), iv);
+                        }
+                        self.spent.showing.add(start.elapsed());
+                        self.shown += 1;
+                    } else {
+                        skipped_redundant_present = true;
                     }
-                    self.spent.showing.add(start.elapsed());
-                    self.shown += 1;
                 }
+            }
+            if skipped_redundant_present && playing {
+                let wake = self.next_frame.min(Instant::now() + Duration::from_micros(500));
+                sleep_until_precise(wake, true);
             }
         }
 
@@ -6786,6 +7512,13 @@ impl App {
                     }
                     Some(pre)
                 } else {
+                    if game.is_kiu {
+                        let htp = kiu_common::read_guest_how_to_play(&mut game.system.memory);
+                        game.kiu.how_to_play = htp;
+                        if htp.is_none() {
+                            game.kiu.how_to_play_skip_frames = 0;
+                        }
+                    }
                     None
                 };
                 (said, game.is_kiu, kiu_pre)
@@ -6866,12 +7599,68 @@ impl App {
                     || matches!(
                         game.kiu.layout,
                         zakuro_gpu::ScreenLayout::FileSelect
+                            | zakuro_gpu::ScreenLayout::NewFileProfile
                             | zakuro_gpu::ScreenLayout::ModeSelect
                             | zakuro_gpu::ScreenLayout::SoloHub
                             | zakuro_gpu::ScreenLayout::ChapterSelect
                     )
                 {
                     game.detected_stage = None;
+                }
+            }
+            if let Some(ptr) = game.kiu_sound_engine_ptr {
+                sync_kiu_voice_volume(
+                    &mut game.system.memory,
+                    ptr,
+                    self.settings.voice_volume,
+                    &mut game.kiu_voice_vol_active,
+                );
+            }
+            #[cfg(not(target_os = "horizon"))]
+            if game.is_kiu {
+                let save_events = game.system.services.fs.take_save_fs_events();
+                let rl_connected = game.recomp_ach.is_active();
+                self.menus.achievements.rl_connected = rl_connected;
+                for event in save_events {
+                    if let Some(update) =
+                        game.kiu_save_tracker
+                            .handle_event(event, game.frame, &game.recomp_ach)
+                    {
+                        self.menus
+                            .achievements
+                            .store
+                            .update_progress_from_snapshot(&update.snapshot);
+                        for ev in update.unlocked_events {
+                            if let Some((def, ranked)) =
+                                self.menus.achievements.store.record_live_event(&ev)
+                            {
+                                self.menus.achievements.toasts.enqueue(
+                                    def,
+                                    ranked,
+                                    self.settings.achievement_popups,
+                                    rl_connected,
+                                );
+                            }
+                            if ev.ends_with("_intensity_9")
+                                && self.menus.achievements.store.all_25_intensity_9_unlocked()
+                            {
+                                if let Some((def, ranked)) = self
+                                    .menus
+                                    .achievements
+                                    .store
+                                    .record_live_event("all_chapters_9_0")
+                                {
+                                    game.recomp_ach.event("all_chapters_9_0", game.frame);
+                                    self.menus.achievements.toasts.enqueue(
+                                        def,
+                                        ranked,
+                                        self.settings.achievement_popups,
+                                        rl_connected,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if kiu_pre.is_none() {
@@ -7072,6 +7861,48 @@ impl App {
             {
                 input.touch = android_bridge::secondary_touch();
             }
+            if game.is_kiu && !menu_blocks_pad && game.kiu.how_to_play.is_some() {
+                if input.buttons.intersects(PadState::START | PadState::B) {
+                    game.kiu.request_how_to_play_skip();
+                }
+                if game.kiu.poll_how_to_play_skip_start() {
+                    input.buttons.insert(PadState::START);
+                }
+            }
+            if is_kiu {
+                if in_kiu_battle
+                    || self.keyboard.aiming()
+                    || menu_blocks_pad
+                    || self.touch_overlay.is_visible()
+                {
+                    self.keyboard.clear_menu_wheel();
+                    self.menu_hover.clear();
+                    game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] = 0;
+                } else if !self.settings.menu_mouse_hover {
+                    self.menu_hover.clear();
+                    game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] = 0;
+                } else {
+                    // Keyboard / gamepad directional nav suppresses stationary mouse hover
+                    // until the user physically moves the pointer again.
+                    if input
+                        .buttons
+                        .intersects(PadState::UP | PadState::DOWN | PadState::LEFT | PadState::RIGHT)
+                        || input.circle_x.abs() > 0.35
+                        || input.circle_y.abs() > 0.35
+                    {
+                        self.menu_hover.on_non_mouse_nav();
+                    }
+                    let eligible = self.cursor_inside
+                        && self.focused
+                        && !self.paused
+                        && !game.kiu.pause_hidden;
+                    let frontend_safe =
+                        kiu_common::menu_hover_frontend_safe(game.kiu.layout, game.kiu.on_title);
+                    let clicking = self.mouse_down || input.touch.is_some();
+                    game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] =
+                        self.menu_hover.mailbox_word(eligible, clicking, frontend_safe);
+                }
+            }
             self.keyboard.frame_done();
             game.system.set_input(input);
             let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
@@ -7163,6 +7994,9 @@ impl App {
                     backend.set_top_width(eff_width);
                     if let Some(sub) = post.pause_state {
                         backend.set_pause_state(sub);
+                    }
+                    if let Some(sub) = post.profile_state {
+                        backend.set_profile_state(sub);
                     }
                     if let Some(title_r) = post.chapter_title_right {
                         backend.set_chapter_state(title_r);
@@ -7708,6 +8542,11 @@ impl App {
         match loaded {
             Ok(()) => {
                 log::info!("loaded the state from {}", path.display());
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    game.recomp_ach.casual("save_state");
+                    self.menus.achievements.store.mark_session_casual("save_state");
+                }
                 game.kiu.on_state_loaded();
                 game.game_mode = 0;
                 self.keyboard.clear_game();
@@ -7752,6 +8591,7 @@ impl App {
         let screens = self.screens();
         let was_overlay_open = self.overlay_open();
         let keyboard_open = self.keyboard_open();
+        let has_secondary = self.active_secondary_screen().is_some();
         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
         let ime_texts = android_bridge::take_text_input();
         let ime_keys = android_bridge::take_special_keys();
@@ -7820,7 +8660,12 @@ impl App {
         let eff_top_width = kiu_common::effective_top_width(
             {
                 let s = window.inner_size();
-                self.settings.top_shape.width_for_viewport(s.width, s.height)
+                let eye_w = if self.settings.stereo == settings::Stereo3d::SideBySide {
+                    (s.width / 2).max(1)
+                } else {
+                    s.width
+                };
+                self.settings.top_shape.width_for_viewport(eye_w, s.height)
             },
             screens,
             self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.on_title),
@@ -7856,6 +8701,16 @@ impl App {
             && !self.menus.changelog_open
             && !self.menus.cheats_open
             && !self.menus.multiplayer_open
+            && !{
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    self.menus.achievements_open
+                }
+                #[cfg(target_os = "horizon")]
+                {
+                    false
+                }
+            }
             && keyboard.is_none();
         let show_pause_hide_hint = self.game.as_ref().is_some_and(|g| {
             g.is_kiu
@@ -7866,6 +8721,17 @@ impl App {
             && !self.menus.settings_open
             && !self.menus.options_open
             && !self.settings.keys.binds(KeyCode::KeyH);
+        let show_how_to_play_skip_hint = !has_secondary
+            && self.game.as_ref().is_some_and(|g| {
+                g.is_kiu
+                    && g.kiu.how_to_play.is_some()
+                    && g.kiu.layout == zakuro_gpu::ScreenLayout::TopOnly
+            })
+            && !self.menus.menu_open
+            && !self.menus.settings_open
+            && !self.menus.options_open
+            && keyboard.is_none();
+        let mut how_to_play_skip_clicked = false;
         let was_settings_view = self.menus.settings_open || self.menus.options_open;
         if !was_settings_view {
             self.menus.hud_combat_mode = if self.game.as_ref().is_some_and(|g| g.flying) {
@@ -7892,6 +8758,20 @@ impl App {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.hud_preview_extract_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(rx) = &self.ach_portrait_extract_rx {
+            match rx.try_recv() {
+                Ok(dir) => {
+                    self.menus.achievements.icons.set_cache_dir(Some(dir));
+                    self.menus.achievements.icons.invalidate();
+                    self.ach_portrait_extract_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ach_portrait_extract_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -8072,6 +8952,32 @@ impl App {
                             });
                     });
             }
+            if show_how_to_play_skip_hint {
+                egui::Area::new(egui::Id::new("how_to_play_skip_hint"))
+                    .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -12.0))
+                    .show(ui.ctx(), |ui| {
+                        let resp = egui::Frame::NONE
+                            .fill(egui::Color32::from_rgba_unmultiplied(20, 15, 12, 196))
+                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(228, 198, 114, 185)))
+                            .corner_radius(5)
+                            .inner_margin(egui::Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new("Skip · Start / Space / Esc")
+                                        .small()
+                                        .color(egui::Color32::from_rgb(245, 238, 224)),
+                                );
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            how_to_play_skip_clicked = true;
+                        }
+                    });
+            }
             if !free.is_empty() && !menus.menu_open {
                 let points = ui.ctx().pixels_per_point();
                 let rects: Vec<_> = free
@@ -8129,6 +9035,8 @@ impl App {
                     }
                 }
             }
+            #[cfg(not(target_os = "horizon"))]
+            actions.extend(menus.achievements_modal(ui.ctx(), settings));
             menus.changelog_modal(ui.ctx());
             if menus.multiplayer_open {
                 actions.extend(menus.multiplayer(
@@ -8147,8 +9055,15 @@ impl App {
             }
             actions.extend(menus.compiler_offer(ui.ctx()));
             menus.message(ui.ctx());
+            #[cfg(not(target_os = "horizon"))]
+            menus.achievement_toast(ui.ctx());
         });
         self.library.changed = false;
+        if how_to_play_skip_clicked {
+            if let Some(game) = &mut self.game {
+                game.kiu.request_how_to_play_skip();
+            }
+        }
         if open_android_menu {
             self.menus.menu_open = true;
             self.keyboard.release();
@@ -8183,27 +9098,41 @@ impl App {
         overlay
     }
 
-    fn present(&mut self, event_loop: &ActiveEventLoop, high_fps_replay: bool) {
-        self.sync_cursor_visibility();
-        let overlay = self.interface(event_loop);
-        let blank = |screen: Screen| ((std::sync::Arc::new(Vec::new()), screen.width(), screen.height()), None);
-        // the right eye's picture only while the 3D shows
-        let stereo = self.settings.stereo != settings::Stereo3d::Off;
+    fn present(&mut self, event_loop: &ActiveEventLoop, high_fps_replay: bool) -> bool {
         let replay_start = self.replay_start;
         let replay_epoch = self.replay_epoch;
         let mut last_replay_rendered = self.last_replay_rendered;
         let uncapped_nonblocking = self.settings.fps_limit == FpsLimit::Uncapped
             && !self.backend.as_ref().is_some_and(Backend::waits_for_display);
+        // In Uncapped + MAILBOX/IMMEDIATE mode, skip redundant `backend.present()`
+        // calls while the replay fraction `t` has not advanced by at least `min_step`
+        // (0.03 ~= 1.0 ms = ~1000 Hz ceiling, smooth on 240/360/480 Hz displays while
+        // preventing 2500-3500 Hz queue spin and `queue_lock` starvation).
+        let min_step = if uncapped_nonblocking { 0.03 } else { 0.002 };
+        if uncapped_nonblocking && high_fps_replay && !self.menus.menu_open && !self.paused {
+            if let Some(game) = &self.game {
+                if game.system.replay_ready() {
+                    let span = (FRAME_TIME * 2).as_secs_f32();
+                    let t = (Instant::now().saturating_duration_since(replay_start).as_secs_f32() / span).clamp(0.0, 1.0);
+                    if last_replay_rendered
+                        .is_some_and(|(ep, prev_t)| ep == replay_epoch && (t - prev_t).abs() < min_step)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        self.sync_cursor_visibility();
+        let overlay = self.interface(event_loop);
+        let blank = |screen: Screen| ((std::sync::Arc::new(Vec::new()), screen.width(), screen.height()), None);
+        // the right eye's picture only while the 3D shows
+        let stereo = self.settings.stereo != settings::Stereo3d::Off;
         let active_sec = self.active_secondary_screen();
         let (top, bottom, right) = match &mut self.game {
             Some(game) => {
                 if high_fps_replay && game.system.replay_ready() {
                     let span = (FRAME_TIME * 2).as_secs_f32();
                     let t = (Instant::now().saturating_duration_since(replay_start).as_secs_f32() / span).clamp(0.0, 1.0);
-                    // In Uncapped + MAILBOX mode the present loop can spin past 1000 Hz;
-                    // cap replay re-evaluation to ~500 Hz (dt >= 2 ms, well above 360 Hz
-                    // displays) so redundant 6x replay passes cannot flood the GPU queue.
-                    let min_step = if uncapped_nonblocking { 0.06 } else { 0.002 };
                     let reuse = last_replay_rendered
                         .is_some_and(|(ep, prev_t)| ep == replay_epoch && (t - prev_t).abs() < min_step);
                     if !reuse {
@@ -8243,7 +9172,7 @@ impl App {
         };
         self.last_replay_rendered = last_replay_rendered;
         let right = right.unwrap_or_else(|| blank(Screen::Top));
-        let Some(backend) = &mut self.backend else { return };
+        let Some(backend) = &mut self.backend else { return true };
         let (((top, top_width, top_height), top_gpu), ((bottom, bottom_width, bottom_height), bottom_gpu)) = (top, bottom);
         let ((right, right_width, right_height), right_gpu) = right;
         let result = backend.present(
@@ -8259,6 +9188,7 @@ impl App {
                 event_loop.exit();
             }
         }
+        true
     }
 }
 
@@ -8928,8 +9858,13 @@ mod tests {
 
     #[test]
     fn coupled_60_mailbox_pacing_eliminates_60hz_display_overwrites_on_asymmetric_pairs() {
-        assert!(coupled_60_sleep_before_present(false), "MAILBOX/IMMEDIATE must sleep before present");
-        assert!(!coupled_60_sleep_before_present(true), "FIFO must present before sleep");
+        assert!(coupled_60_sleep_before_present(false, Some(60_000)), "MAILBOX/IMMEDIATE must sleep before present");
+        assert!(coupled_60_sleep_before_present(false, Some(120_000)), "MAILBOX/IMMEDIATE on 120 Hz must sleep before present");
+        assert!(!coupled_60_sleep_before_present(true, Some(60_000)), "60 Hz FIFO presents before sleep");
+        assert!(coupled_60_sleep_before_present(true, Some(90_000)), "90 Hz FIFO (e.g. Steam Deck OLED) must sleep before present");
+        assert!(coupled_60_sleep_before_present(true, Some(120_000)), "120 Hz FIFO (e.g. ProMotion / Wayland / Android) must sleep before present");
+        assert!(coupled_60_sleep_before_present(true, Some(144_000)), "144 Hz FIFO must sleep before present");
+        assert!(coupled_60_sleep_before_present(true, None), "unknown refresh FIFO must sleep before present to avoid 1:3 judder");
 
         // Model 20 seconds (1200 frames = 600 even/odd interpolated KIU pairs) with
         // realistic asymmetric work (7.0 ms even 3D+twin VBlank, 0.5 ms odd VBlank,
@@ -9102,5 +10037,140 @@ mod tests {
         // Software keyboard or no running game still halts stepping.
         assert!(!should_step_emulation(false, false, false, false, false, false, true));
         assert!(!should_step_emulation(true, false, false, false, false, true, true));
+    }
+
+    #[test]
+    fn advance_present_deadline_never_leaves_deadline_in_the_past() {
+        let base = Instant::now();
+        let iv = Duration::from_nanos(1_000_000_000 / 120); // 8.333 ms
+        // Normal on-time present: advances by exactly one interval.
+        let next = advance_present_deadline(base, base, base + Duration::from_millis(1), iv);
+        assert_eq!(next, base + iv);
+        assert!(next > base + Duration::from_millis(1));
+
+        // Present delayed by 22 ms (e.g., slow even VBlank): must advance strictly past `now`
+        // and keep >= `iv / 2` start-to-start spacing so the next tick never double-fires.
+        let late_start = base + Duration::from_millis(21);
+        let late_now = base + Duration::from_millis(22);
+        let next_late = advance_present_deadline(base, late_start, late_now, iv);
+        assert!(next_late > late_now, "deadline must be strictly past now");
+        assert!(next_late >= late_start + iv / 2, "deadline must keep >= half-interval start-to-start spacing");
+        assert!(next_late <= late_now + iv, "deadline must stay phase-locked within one interval");
+
+        // Present delayed by 5 ms into an 8.33 ms interval (leaving only 3.33 ms to `base + iv`):
+        // must push forward to >= `start + iv / 2` instead of triggering a 3.3 ms burst.
+        let mid_start = base + Duration::from_millis(5);
+        let mid_now = base + Duration::from_millis(6);
+        let next_mid = advance_present_deadline(base, mid_start, mid_now, iv);
+        assert!(next_mid >= mid_start + iv / 2, "delayed present must not cause a < iv/2 sawtooth");
+
+        // 240 Hz (4.167 ms) with present taking P = 2.5 ms: start-to-start spacing keeps
+        // exact phase lock at `prev + iv` (240.0 FPS) instead of drifting to 218 FPS.
+        let iv_240 = Duration::from_nanos(1_000_000_000 / 240);
+        let p_240 = Duration::from_micros(2500);
+        let next_240 = advance_present_deadline(base, base, base + p_240, iv_240);
+        assert_eq!(next_240, base + iv_240, "240 Hz present taking 2.5 ms must stay phase-locked at prev + iv");
+    }
+
+    #[test]
+    fn coupled_60_present_target_prevents_late_between_from_being_crushed_by_real() {
+        let start = Instant::now();
+        // In non-blocking MAILBOX (`waits == false`), an even VBlank (`between`) starting
+        // late at +21 ms while next odd VBlank (`real`) is scheduled at +33.4 ms (12.4 ms
+        // later) must wait to at least +35 ms (14 ms gap).
+        let between_at = start + Duration::from_millis(21);
+        let next_frame = start + FRAME_TIME * 2;
+        let target = coupled_60_present_target(next_frame, Some(between_at), true, false);
+        assert!(
+            target.duration_since(between_at) >= Duration::from_millis(14),
+            "MAILBOX real present must keep >= 14 ms spacing after a late between present"
+        );
+        // When `next_frame` is already >= 14 ms after pre-present `start` (even if `present()`
+        // itself took P = 4 ms in MAILBOX), schedule stays locked to exact FRAME_TIME with zero drift.
+        let mail_start = start + FRAME_TIME;
+        let _mail_end = mail_start + Duration::from_millis(4);
+        let on_time_target = coupled_60_present_target(next_frame, Some(mail_start), true, false);
+        assert_eq!(on_time_target, next_frame, "MAILBOX with P=4ms and pre-present start must stay locked to FRAME_TIME");
+
+        // In blocking FIFO (`waits == true`, e.g. 90 Hz Steam Deck OLED with P = 11 ms),
+        // FIFO queues frames in order and never overwrites `between`, so `last_present`
+        // must be ignored and `next_frame` returned directly (no 45 FPS lock).
+        let fifo_last = next_frame - Duration::from_millis(5); // simulated P = 11 ms overshoot
+        let fifo_target = coupled_60_present_target(next_frame, Some(fifo_last), true, true);
+        assert_eq!(fifo_target, next_frame, "FIFO (waits=true) must ignore last_present and return next_frame directly");
+    }
+
+    #[test]
+    fn kiu_voice_volume_sync_scales_only_voice_category_and_restores_cleanly() {
+        let mut mem = zakuro_core::memory::Memory::new(false, 0x0400_0000);
+        mem.map(
+            0x0010_0000,
+            0x2000_0000,
+            0x4000,
+            zakuro_core::memory::Permission::RW,
+            zakuro_core::memory::MemoryState::Private,
+        );
+
+        let sig_addr: u32 = 0x0010_0100;
+        let sig_words: [u32; 8] = [
+            0xEEB4_1AC8, 0xEEB0_9A60, 0xEEF1_FA10, 0x3A00_0003,
+            0xEE11_0A10, 0xE350_05FE, 0xCEB0_8A61, 0xDEB0_8A41,
+        ];
+        for (i, w) in sig_words.iter().enumerate() {
+            mem_write_u32(&mut mem, sig_addr + (i as u32) * 4, *w);
+        }
+        let ldr_addr = sig_addr + 32;
+        mem_write_u32(&mut mem, ldr_addr, 0xE59F_4010);
+        let ptr_addr: u32 = 0x0010_1000;
+        mem_write_u32(&mut mem, ldr_addr + 8 + 0x10, ptr_addr);
+
+        assert_eq!(find_kiu_sound_engine_ptr(&mut mem, 0x0010_0000, 0x1000), Some(ptr_addr));
+
+        let engine: u32 = 0x0010_1200;
+        let sentinel: u32 = 0x0010_1F00;
+        let node_bgm: u32 = 0x0010_1800;
+        let node_voice: u32 = 0x0010_1810;
+        let entry_bgm: u32 = 0x0010_2000;
+        let entry_voice: u32 = 0x0010_2400;
+        let players_bgm: u32 = 0x0010_3000;
+        let players_voice: u32 = 0x0010_3400;
+
+        mem_write_u32(&mut mem, ptr_addr, engine);
+        mem.write_bytes(engine + 232, &[1u8]);
+        mem_write_u32(&mut mem, engine + 524, 0.8f32.to_bits());
+        mem_write_u32(&mut mem, engine + 532, sentinel);
+        mem_write_u32(&mut mem, engine + 536, node_bgm);
+
+        mem_write_u32(&mut mem, node_bgm, entry_bgm);
+        mem_write_u32(&mut mem, node_bgm + 4, node_voice);
+        mem_write_u32(&mut mem, node_voice, entry_voice);
+        mem_write_u32(&mut mem, node_voice + 4, 0);
+
+        mem.write_bytes(entry_bgm + 22, &[0u8]);
+        mem_write_u32(&mut mem, entry_bgm + 624, 1);
+        mem_write_u32(&mut mem, entry_bgm + 628, players_bgm);
+        mem_write_u32(&mut mem, players_bgm + 44, 0.8f32.to_bits());
+
+        mem.write_bytes(entry_voice + 22, &[1u8]);
+        mem_write_u32(&mut mem, entry_voice + 624, 2);
+        mem_write_u32(&mut mem, entry_voice + 628, players_voice);
+        mem_write_u32(&mut mem, players_voice + 44, 0.8f32.to_bits());
+        mem_write_u32(&mut mem, players_voice + 72 + 44, 0.8f32.to_bits());
+
+        let mut active = false;
+        sync_kiu_voice_volume(&mut mem, ptr_addr, 1.5, &mut active);
+        assert!(active);
+        assert!((f32::from_bits(mem_read_u32(&mut mem, players_voice + 44)) - 1.2).abs() < 1e-5);
+        assert!((f32::from_bits(mem_read_u32(&mut mem, players_voice + 72 + 44)) - 1.2).abs() < 1e-5);
+        assert!((f32::from_bits(mem_read_u32(&mut mem, players_bgm + 44)) - 0.8).abs() < 1e-5);
+        assert!((f32::from_bits(mem_read_u32(&mut mem, engine + 524)) - 0.8).abs() < 1e-5);
+
+        sync_kiu_voice_volume(&mut mem, ptr_addr, 0.0, &mut active);
+        assert_eq!(f32::from_bits(mem_read_u32(&mut mem, players_voice + 44)), 0.0);
+        assert!((f32::from_bits(mem_read_u32(&mut mem, players_bgm + 44)) - 0.8).abs() < 1e-5);
+
+        sync_kiu_voice_volume(&mut mem, ptr_addr, 1.0, &mut active);
+        assert!(!active);
+        assert!((f32::from_bits(mem_read_u32(&mut mem, players_voice + 44)) - 0.8).abs() < 1e-5);
     }
 }

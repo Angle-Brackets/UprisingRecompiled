@@ -206,7 +206,7 @@ jobs:
             artifact: uprising-recompiled-linux-x64.tar.gz
           - target_name: windows-x64
             os: windows-latest
-            artifact: uprising-recompiled-windows-x64.exe
+            artifact: uprising-recompiled-windows-x64.zip
           - target_name: macos-arm64
             os: macos-15
             artifact: uprising-recompiled-macos-arm64.dmg
@@ -397,14 +397,13 @@ jobs:
           }
           Write-Host "Verified SDL3 static libusb config ($($sdlCfg[0].FullName)):"
           $sdlCfg | Select-String -Pattern 'LIBUSB' | ForEach-Object { Write-Host $_.Line }
-          Copy-Item target/release/uprising-recompiled.exe uprising-recompiled-windows-x64.exe
           New-Item -ItemType Directory -Force win-pack | Out-Null
           Copy-Item target/release/uprising-recompiled.exe win-pack/uprising-recompiled.exe
           Copy-Item recomplauncher.json win-pack/recomplauncher.json
           Compress-Archive -Path win-pack/* -DestinationPath uprising-recompiled-windows-x64.zip -Force
-          Get-Item uprising-recompiled-windows-x64.exe, uprising-recompiled-windows-x64.zip | Format-List Name, Length
+          Get-Item uprising-recompiled-windows-x64.zip | Format-List Name, Length
 
-      - name: Build signed macOS arm64 app bundle and DMG
+      - name: Build signed macOS arm64 app bundle, DMG, and RecompLauncher zip
         if: matrix.target_name == 'macos-arm64'
         timeout-minutes: 25
         env:
@@ -418,7 +417,8 @@ jobs:
         run: |
           ./scripts/pc/build-macos.sh --arch arm64
           cp -f build/pc/uprising-recompiled-macos-arm64.dmg uprising-recompiled-macos-arm64.dmg
-          ls -lh uprising-recompiled-macos-arm64.dmg
+          cp -f build/pc/uprising-recompiled-macos-arm64.zip uprising-recompiled-macos-arm64.zip
+          ls -lh uprising-recompiled-macos-arm64.dmg uprising-recompiled-macos-arm64.zip
 
       - name: Clean up temporary Apple signing keychain
         if: ${{ always() && matrix.target_name == 'macos-arm64' && env.HAS_APPLE_CERT == 'true' }}
@@ -432,12 +432,12 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
 
-      - name: Upload Windows zip artifact (RecompLauncher)
-        if: matrix.target_name == 'windows-x64'
+      - name: Upload macOS zip artifact (RecompLauncher)
+        if: matrix.target_name == 'macos-arm64'
         uses: actions/upload-artifact@v4
         with:
-          name: uprising-recompiled-windows-x64.zip
-          path: uprising-recompiled-windows-x64.zip
+          name: uprising-recompiled-macos-arm64.zip
+          path: uprising-recompiled-macos-arm64.zip
 
       - name: Attach artifact to GitHub Release (if present)
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release' || inputs.publish_snapshot || inputs.release_tag != ''
@@ -449,8 +449,8 @@ jobs:
         run: |
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" "$ARTIFACT" --clobber
-            if [[ -f "uprising-recompiled-windows-x64.zip" ]]; then
-              gh release upload "$TAG_NAME" "uprising-recompiled-windows-x64.zip" --clobber
+            if [[ -f "uprising-recompiled-macos-arm64.zip" ]]; then
+              gh release upload "$TAG_NAME" "uprising-recompiled-macos-arm64.zip" --clobber
             fi
           else
             echo "No GitHub Release object yet for $TAG_NAME; artifact uploaded to workflow run."
@@ -496,15 +496,53 @@ jobs:
             echo "- **Tag:** \`${TAG}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  notify-discord:
-    name: Post Rich Release Embed to Discord
+  publish-release:
+    name: Publish Draft Release After Desktop Builds
     needs: [desktop-build]
     if: >-
-      github.event_name == 'release' &&
-      !github.event.release.prerelease &&
-      github.event.release.tag_name != 'snapshots' &&
-      github.event.release.tag_name != 'beta-builds' &&
-      github.event.release.tag_name != 'android-beta'
+      (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '') &&
+      github.ref_name != 'snapshots' &&
+      github.ref_name != 'beta-builds' &&
+      github.ref_name != 'android-beta'
+    outputs:
+      published: ${{ steps.pub.outputs.published }}
+      tag: ${{ steps.pub.outputs.tag }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish draft GitHub Release once all desktop archives are attached
+        id: pub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+        run: |
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG_NAME" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease >/tmp/rel.json 2>/dev/null; then
+            IS_DRAFT="$(python3 -c 'import json; print(str(json.load(open("/tmp/rel.json")).get("isDraft", False)).lower())')"
+            IS_PRE="$(python3 -c 'import json; print(str(json.load(open("/tmp/rel.json")).get("isPrerelease", False)).lower())')"
+            if [[ "$IS_DRAFT" == "true" ]]; then
+              gh release edit "$TAG_NAME" -R "$GITHUB_REPOSITORY" --draft=false
+              echo "Published draft release ${TAG_NAME} with all desktop archives attached."
+              if [[ "$IS_PRE" != "true" ]]; then
+                echo "published=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+          fi
+          echo "published=false" >> "$GITHUB_OUTPUT"
+
+  notify-discord:
+    name: Post Rich Release Embed to Discord
+    needs: [desktop-build, publish-release]
+    if: >-
+      always() &&
+      needs.desktop-build.result == 'success' &&
+      (needs.publish-release.outputs.published == 'true' ||
+       (github.event_name == 'release' &&
+        !github.event.release.draft &&
+        !github.event.release.prerelease &&
+        github.event.release.tag_name != 'snapshots' &&
+        github.event.release.tag_name != 'beta-builds' &&
+        github.event.release.tag_name != 'android-beta'))
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -514,7 +552,7 @@ jobs:
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.event.release.tag_name }}
+          TAG_NAME: ${{ needs.publish-release.outputs.tag || github.event.release.tag_name }}
         run: |
           set -euo pipefail
           if [[ -z "${DISCORD_WEBHOOK_URL:-}" ]]; then

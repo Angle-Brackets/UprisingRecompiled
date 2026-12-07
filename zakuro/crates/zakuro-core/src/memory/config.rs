@@ -113,8 +113,11 @@ pub fn update_datetime(page: &mut [u8], boot_clock: u64, tick: u64) {
 /// updates the 3D slider position, which games poll every frame. the byte
 /// after it is set when the 3D LED is forced off, GSPGPU:SetLedForceOff,
 /// which games take as the 3D being off, so it stays clear.
+/// Values up to 3.0 (300%) are permitted so users on 3D displays/headsets
+/// can boost stereoscopic separation beyond the original 3DS maximum (1.0).
 pub fn set_slider_3d(page: &mut [u8], value: f32) {
-    page[0x80..0x84].copy_from_slice(&value.clamp(0.0, 1.0).to_le_bytes());
+    let clamped = if value.is_finite() { value.clamp(0.0, 3.0) } else { 0.0 };
+    page[0x80..0x84].copy_from_slice(&clamped.to_le_bytes());
     page[0x84] = 0;
 }
 
@@ -168,5 +171,36 @@ mod tests {
         let offset = chrono::Local::now().offset().local_minus_utc() as i64 * 1000;
         let clock = host_clock() as i64 - EPOCH_OFFSET_SECONDS as i64 * 1000;
         assert!((clock - utc - offset).abs() < 1000);
+    }
+
+    #[test]
+    fn set_slider_3d_allows_up_to_300_percent_and_clamps_extremes() {
+        let mut page = vec![0u8; SHARED_PAGE_SIZE as usize];
+        let read_slider = |page: &[u8]| f32::from_le_bytes(page[0x80..0x84].try_into().unwrap());
+
+        set_slider_3d(&mut page, 0.0);
+        assert_eq!(read_slider(&page), 0.0);
+        assert_eq!(page[0x84], 0);
+
+        set_slider_3d(&mut page, 1.0);
+        assert_eq!(read_slider(&page), 1.0);
+
+        set_slider_3d(&mut page, 2.25);
+        assert_eq!(read_slider(&page), 2.25);
+
+        set_slider_3d(&mut page, 3.0);
+        assert_eq!(read_slider(&page), 3.0);
+
+        set_slider_3d(&mut page, 4.5);
+        assert_eq!(read_slider(&page), 3.0);
+
+        set_slider_3d(&mut page, -0.5);
+        assert_eq!(read_slider(&page), 0.0);
+
+        set_slider_3d(&mut page, f32::NAN);
+        assert_eq!(read_slider(&page), 0.0);
+
+        set_slider_3d(&mut page, f32::INFINITY);
+        assert_eq!(read_slider(&page), 0.0);
     }
 }

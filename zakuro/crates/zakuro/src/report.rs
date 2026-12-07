@@ -67,6 +67,8 @@ impl log::Log for Logger {
         let elapsed = self.started.elapsed().as_secs_f64();
         let line = format!("[{elapsed:9.3} {:<5} {}] {}", record.level(), record.target(), record.args());
         let gpu = record.target().starts_with("zakuro_gpu::backend").then(|| device(&record.args().to_string())).flatten();
+        let is_cranelift_ir = record.target().starts_with("cranelift_jit")
+            || record.target().starts_with("cranelift_codegen");
         let mut sink = SINK.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(file) = &mut sink.file {
             let _ = writeln!(file, "{line}");
@@ -74,7 +76,9 @@ impl log::Log for Logger {
         if gpu.is_some() {
             sink.gpu = gpu;
         }
-        sink.keep(line);
+        if !is_cranelift_ir {
+            sink.keep(line);
+        }
     }
 
     fn flush(&self) {
@@ -88,7 +92,7 @@ impl log::Log for Logger {
 /// logs what RUST_LOG asks for, info and up without it, and puts a panic in
 /// the file as well, the terminal shows it as it always has.
 pub fn init() {
-    let default_filter = "info,iroh=warn,iroh_relay=warn,noq=warn,noq_proto=warn,netwatch=warn,portmapper=warn,tracing::span=warn";
+    let default_filter = "info,cranelift_jit=warn,cranelift_codegen=warn,iroh=warn,iroh_relay=warn,noq=warn,noq_proto=warn,netwatch=warn,portmapper=warn,tracing::span=warn";
     let terminal = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_filter)).build();
     let level = terminal.filter();
     #[cfg(target_os = "android")]
@@ -190,6 +194,11 @@ pub fn diagnostic_summary(game: Option<(&str, &System)>, compat_summary: Option<
     if let Some(compat) = compat_summary {
         out.push_str(&format!("Vulkan: {compat}\n"));
     }
+    out.push_str(&format!(
+        "Uprising Recompiled version: v{} ({})\n",
+        crate::updater::current_version(),
+        kiu_common::VERSION_TAGLINE
+    ));
     out.push_str(&format!("Zakuro version: v{}\n", env!("CARGO_PKG_VERSION")));
     out.push_str("\n```\n");
     for line in &recent[recent.len().saturating_sub(REPORT_LINES)..] {
@@ -218,6 +227,8 @@ pub fn text(name: &str, system: &System) -> String {
     field("OS", &os());
     field("CPU", &cpu());
     field("GPU", &gpu);
+    let app_ver = format!("v{} ({})", crate::updater::current_version(), kiu_common::VERSION_TAGLINE);
+    field("Uprising Recompiled version", &app_ver);
     field("Zakuro version", concat!("v", env!("CARGO_PKG_VERSION")));
     field("Recompiled", if system.recompiled.is_some() { "yes" } else { "no" });
     field("Status", "");

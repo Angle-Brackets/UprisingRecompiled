@@ -19,6 +19,43 @@ pub enum Renderer {
     OpenGl,
 }
 
+/// Controls when the built-in top-right KIU parchment achievement toast appears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AchievementPopupMode {
+    /// Show in-app parchment popups standalone; suppress automatically when RecompLauncher (`RL_SESSION`) is connected.
+    #[default]
+    Auto,
+    /// Always show in-app parchment popups (even alongside RecompLauncher).
+    Always,
+    /// Never show in-app parchment popups (achievements still unlock and save silently).
+    Off,
+}
+
+impl AchievementPopupMode {
+    pub const ALL: [AchievementPopupMode; 3] = [
+        AchievementPopupMode::Auto,
+        AchievementPopupMode::Always,
+        AchievementPopupMode::Off,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AchievementPopupMode::Auto => "Auto",
+            AchievementPopupMode::Always => "Always",
+            AchievementPopupMode::Off => "Off",
+        }
+    }
+
+    pub fn should_show_toast(self, rl_connected: bool) -> bool {
+        match self {
+            AchievementPopupMode::Auto => !rl_connected,
+            AchievementPopupMode::Always => true,
+            AchievementPopupMode::Off => false,
+        }
+    }
+}
+
 /// Voice acting language used when a Japanese Voice Pack (Undub) has been imported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1533,6 +1570,49 @@ impl ButtonLabels {
     }
 }
 
+/// In-game button prompt icon style drawn via dynamic 3DS shared-font glyphs
+/// (and any Dolphin-style `dynamic_input_textures/` mod pack).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ButtonPromptStyle {
+    /// Automatically switch between Keyboard & Mouse and the active controller
+    /// (Xbox / PlayStation / Nintendo) based on the last used input device.
+    #[default]
+    Auto,
+    /// Always show Keyboard & Mouse keycaps & mouse icons matching live bindings.
+    KeyboardMouse,
+    /// Always show Xbox / Steam Deck button prompts matching live bindings.
+    Xbox,
+    /// Always show PlayStation DualSense / DualShock prompts matching live bindings.
+    PlayStation,
+    /// Always show Nintendo Switch / Joy-Con prompts matching live bindings.
+    Nintendo,
+    /// Keep original Nintendo 3DS system font button icons untouched.
+    Original3ds,
+}
+
+impl ButtonPromptStyle {
+    pub const ALL: [ButtonPromptStyle; 6] = [
+        ButtonPromptStyle::Auto,
+        ButtonPromptStyle::KeyboardMouse,
+        ButtonPromptStyle::Xbox,
+        ButtonPromptStyle::PlayStation,
+        ButtonPromptStyle::Nintendo,
+        ButtonPromptStyle::Original3ds,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ButtonPromptStyle::Auto => "Auto (last active input)",
+            ButtonPromptStyle::KeyboardMouse => "Keyboard & Mouse",
+            ButtonPromptStyle::Xbox => "Xbox / Steam Deck",
+            ButtonPromptStyle::PlayStation => "PlayStation",
+            ButtonPromptStyle::Nintendo => "Nintendo",
+            ButtonPromptStyle::Original3ds => "Original 3DS",
+        }
+    }
+}
+
 /// the controller buttons the console's buttons are on, the face buttons
 /// where the 3DS has them rather than by their letters. the circle pad is
 /// the left stick and the C-stick the right one. `Button::Unknown` means unbound.
@@ -1836,6 +1916,8 @@ pub struct AirHudSettings {
     #[serde(deserialize_with = "or_default")]
     pub preset: HudPreset,
     pub show_portraits: bool,
+    #[serde(default = "default_true")]
+    pub show_subtitles: bool,
     pub show_counters: bool,
     pub show_powers: bool,
     pub show_item_cards: bool,
@@ -1843,6 +1925,10 @@ pub struct AirHudSettings {
     pub show_health: bool,
     pub show_score: bool,
     pub portrait_scale: f32,
+    #[serde(default = "default_one")]
+    pub subtitle_scale: f32,
+    #[serde(default)]
+    pub subtitle_offset: [f32; 2],
     pub hud_scale: f32,
     pub hud_opacity: f32,
     #[serde(default = "default_one")]
@@ -1874,6 +1960,7 @@ impl Default for AirHudSettings {
         Self {
             preset: HudPreset::Full,
             show_portraits: true,
+            show_subtitles: true,
             show_counters: true,
             show_powers: true,
             show_item_cards: true,
@@ -1881,6 +1968,8 @@ impl Default for AirHudSettings {
             show_health: true,
             show_score: true,
             portrait_scale: 1.0,
+            subtitle_scale: 1.0,
+            subtitle_offset: zakuro_gpu::hud::DEFAULT_SUBTITLE_OFFSET,
             hud_scale: 1.0,
             hud_opacity: 1.0,
             health_scale: 1.0,
@@ -1908,6 +1997,7 @@ impl AirHudSettings {
                 *self = Self {
                     preset: HudPreset::Clean,
                     show_portraits: true,
+                    show_subtitles: true,
                     show_counters: false,
                     show_powers: true,
                     show_item_cards: false,
@@ -1924,6 +2014,7 @@ impl AirHudSettings {
                 *self = Self {
                     preset: HudPreset::Minimal,
                     show_portraits: false,
+                    show_subtitles: true,
                     show_counters: false,
                     show_powers: true,
                     show_item_cards: false,
@@ -1940,6 +2031,7 @@ impl AirHudSettings {
                 *self = Self {
                     preset: HudPreset::Off,
                     show_portraits: false,
+                    show_subtitles: false,
                     show_counters: false,
                     show_powers: false,
                     show_item_cards: false,
@@ -1966,13 +2058,18 @@ impl AirHudSettings {
         let default_anchors = self.counters_anchor == HudCorner::Default
             && self.powers_anchor == HudCorner::Default
             && self.item_card_anchor == HudCorner::Default;
+        let default_subtitles = approx(self.subtitle_scale, 1.0)
+            && approx(self.subtitle_offset[0], 0.0)
+            && approx(self.subtitle_offset[1], 0.0);
         let default_elem_scales = approx(self.health_scale, 1.0)
             && approx(self.score_scale, 1.0)
             && approx(self.counters_scale, 1.0)
             && approx(self.powers_scale, 1.0)
-            && approx(self.item_card_scale, 1.0);
+            && approx(self.item_card_scale, 1.0)
+            && default_subtitles;
 
         if !self.show_portraits
+            && !self.show_subtitles
             && !self.show_counters
             && !self.show_powers
             && !self.show_item_cards
@@ -1983,6 +2080,7 @@ impl AirHudSettings {
         }
 
         if self.show_portraits
+            && self.show_subtitles
             && self.show_counters
             && self.show_powers
             && self.show_item_cards
@@ -1999,6 +2097,7 @@ impl AirHudSettings {
         }
 
         if self.show_portraits
+            && self.show_subtitles
             && !self.show_counters
             && self.show_powers
             && !self.show_item_cards
@@ -2015,6 +2114,7 @@ impl AirHudSettings {
         }
 
         if !self.show_portraits
+            && self.show_subtitles
             && !self.show_counters
             && self.show_powers
             && !self.show_item_cards
@@ -2043,6 +2143,8 @@ pub struct HudSettings {
     #[serde(deserialize_with = "or_default")]
     pub preset: HudPreset,
     pub show_portraits: bool,
+    #[serde(default = "default_true")]
+    pub show_subtitles: bool,
     pub show_counters: bool,
     pub show_powers: bool,
     pub show_buffs: bool,
@@ -2054,6 +2156,10 @@ pub struct HudSettings {
     #[serde(deserialize_with = "or_default")]
     pub power_label: HudPowerLabel,
     pub portrait_scale: f32,
+    #[serde(default = "default_one")]
+    pub subtitle_scale: f32,
+    #[serde(default)]
+    pub subtitle_offset: [f32; 2],
     pub hud_scale: f32,
     pub hud_opacity: f32,
     #[serde(default = "default_one")]
@@ -2095,6 +2201,7 @@ impl Default for HudSettings {
         HudSettings {
             preset: HudPreset::Full,
             show_portraits: true,
+            show_subtitles: true,
             show_counters: true,
             show_powers: true,
             show_buffs: true,
@@ -2104,6 +2211,8 @@ impl Default for HudSettings {
             show_score: true,
             power_label: HudPowerLabel::Bottom,
             portrait_scale: 1.0,
+            subtitle_scale: 1.0,
+            subtitle_offset: zakuro_gpu::hud::DEFAULT_SUBTITLE_OFFSET,
             hud_scale: 1.0,
             hud_opacity: 1.0,
             health_scale: 1.0,
@@ -2128,6 +2237,12 @@ impl Default for HudSettings {
 impl HudSettings {
     pub const PORTRAIT_SCALE_MIN: f32 = zakuro_gpu::hud::PORTRAIT_SCALE_MIN;
     pub const PORTRAIT_SCALE_MAX: f32 = zakuro_gpu::hud::PORTRAIT_SCALE_MAX;
+    pub const SUBTITLE_SCALE_MIN: f32 = zakuro_gpu::hud::SUBTITLE_SCALE_MIN;
+    pub const SUBTITLE_SCALE_MAX: f32 = zakuro_gpu::hud::SUBTITLE_SCALE_MAX;
+    pub const SUBTITLE_OFFSET_X_MIN: f32 = zakuro_gpu::hud::SUBTITLE_OFFSET_X_MIN;
+    pub const SUBTITLE_OFFSET_X_MAX: f32 = zakuro_gpu::hud::SUBTITLE_OFFSET_X_MAX;
+    pub const SUBTITLE_OFFSET_Y_MIN: f32 = zakuro_gpu::hud::SUBTITLE_OFFSET_Y_MIN;
+    pub const SUBTITLE_OFFSET_Y_MAX: f32 = zakuro_gpu::hud::SUBTITLE_OFFSET_Y_MAX;
     pub const ELEMENT_SCALE_MIN: f32 = zakuro_gpu::hud::ELEMENT_SCALE_MIN;
     pub const ELEMENT_SCALE_MAX: f32 = zakuro_gpu::hud::ELEMENT_SCALE_MAX;
     pub const HUD_SCALE_MIN: f32 = zakuro_gpu::hud::HUD_SCALE_MIN;
@@ -2147,6 +2262,7 @@ impl HudSettings {
         match mode {
             HudCombatMode::Ground => zakuro_gpu::HudConfig {
                 show_portraits: self.show_portraits,
+                show_subtitles: self.show_subtitles,
                 show_counters: self.show_counters,
                 show_powers: self.show_powers,
                 show_buffs: self.show_buffs,
@@ -2157,6 +2273,8 @@ impl HudSettings {
                 air_mode: false,
                 power_label: self.power_label.gpu_mode(),
                 portrait_scale: self.portrait_scale,
+                subtitle_scale: self.subtitle_scale,
+                subtitle_offset: self.subtitle_offset,
                 hud_scale: self.hud_scale,
                 hud_opacity: self.hud_opacity,
                 health_scale: self.health_scale,
@@ -2176,6 +2294,7 @@ impl HudSettings {
             },
             HudCombatMode::Air => zakuro_gpu::HudConfig {
                 show_portraits: self.air.show_portraits,
+                show_subtitles: self.air.show_subtitles,
                 show_counters: self.air.show_counters,
                 show_powers: self.air.show_powers,
                 show_buffs: false,
@@ -2186,6 +2305,8 @@ impl HudSettings {
                 air_mode: true,
                 power_label: zakuro_gpu::PowerLabelMode::Off,
                 portrait_scale: self.air.portrait_scale,
+                subtitle_scale: self.air.subtitle_scale,
+                subtitle_offset: self.air.subtitle_offset,
                 hud_scale: self.air.hud_scale,
                 hud_opacity: self.air.hud_opacity,
                 health_scale: self.air.health_scale,
@@ -2215,6 +2336,7 @@ impl HudSettings {
         match (from, to) {
             (HudCombatMode::Ground, HudCombatMode::Air) => {
                 self.air.show_portraits = self.show_portraits;
+                self.air.show_subtitles = self.show_subtitles;
                 self.air.show_counters = self.show_counters;
                 self.air.show_powers = self.show_powers;
                 self.air.show_item_cards = self.show_item_cards;
@@ -2222,6 +2344,8 @@ impl HudSettings {
                 self.air.show_health = self.show_health;
                 self.air.show_score = self.show_score;
                 self.air.portrait_scale = self.portrait_scale;
+                self.air.subtitle_scale = self.subtitle_scale;
+                self.air.subtitle_offset = self.subtitle_offset;
                 self.air.hud_scale = self.hud_scale;
                 self.air.hud_opacity = self.hud_opacity;
                 self.air.health_scale = self.health_scale;
@@ -2239,6 +2363,7 @@ impl HudSettings {
             }
             (HudCombatMode::Air, HudCombatMode::Ground) => {
                 self.show_portraits = self.air.show_portraits;
+                self.show_subtitles = self.air.show_subtitles;
                 self.show_counters = self.air.show_counters;
                 self.show_powers = self.air.show_powers;
                 self.show_item_cards = self.air.show_item_cards;
@@ -2246,6 +2371,8 @@ impl HudSettings {
                 self.show_health = self.air.show_health;
                 self.show_score = self.air.show_score;
                 self.portrait_scale = self.air.portrait_scale;
+                self.subtitle_scale = self.air.subtitle_scale;
+                self.subtitle_offset = self.air.subtitle_offset;
                 self.hud_scale = self.air.hud_scale;
                 self.hud_opacity = self.air.hud_opacity;
                 self.health_scale = self.air.health_scale;
@@ -2312,6 +2439,7 @@ impl HudSettings {
                 *self = HudSettings {
                     preset: HudPreset::Clean,
                     show_portraits: true,
+                    show_subtitles: true,
                     show_counters: false,
                     show_powers: true,
                     show_buffs: false,
@@ -2330,6 +2458,7 @@ impl HudSettings {
                 *self = HudSettings {
                     preset: HudPreset::Minimal,
                     show_portraits: false,
+                    show_subtitles: true,
                     show_counters: false,
                     show_powers: true,
                     show_buffs: false,
@@ -2348,6 +2477,7 @@ impl HudSettings {
                 *self = HudSettings {
                     preset: HudPreset::Off,
                     show_portraits: false,
+                    show_subtitles: false,
                     show_counters: false,
                     show_powers: false,
                     show_buffs: false,
@@ -2381,14 +2511,19 @@ impl HudSettings {
             && self.powers_anchor == HudCorner::Default
             && self.buffs_anchor == HudCorner::Default
             && self.item_card_anchor == HudCorner::Default;
+        let default_subtitles = approx(self.subtitle_scale, 1.0)
+            && approx(self.subtitle_offset[0], 0.0)
+            && approx(self.subtitle_offset[1], 0.0);
         let default_elem_scales = approx(self.health_scale, 1.0)
             && approx(self.score_scale, 1.0)
             && approx(self.counters_scale, 1.0)
             && approx(self.powers_scale, 1.0)
             && approx(self.buffs_scale, 1.0)
-            && approx(self.item_card_scale, 1.0);
+            && approx(self.item_card_scale, 1.0)
+            && default_subtitles;
 
         if !self.show_portraits
+            && !self.show_subtitles
             && !self.show_counters
             && !self.show_powers
             && !self.show_buffs
@@ -2401,6 +2536,7 @@ impl HudSettings {
         }
 
         if self.show_portraits
+            && self.show_subtitles
             && self.show_counters
             && self.show_powers
             && self.show_buffs
@@ -2419,6 +2555,7 @@ impl HudSettings {
         }
 
         if self.show_portraits
+            && self.show_subtitles
             && !self.show_counters
             && self.show_powers
             && !self.show_buffs
@@ -2437,6 +2574,7 @@ impl HudSettings {
         }
 
         if !self.show_portraits
+            && self.show_subtitles
             && !self.show_counters
             && self.show_powers
             && !self.show_buffs
@@ -2528,6 +2666,9 @@ pub struct Settings {
     pub swap_eyes: bool,
     /// 0 to 1.
     pub volume: f32,
+    /// Spoken character voice lines volume multiplier (0.0 = muted, 1.0 = default, up to 2.0 = 200%).
+    #[serde(default = "default_voice_volume")]
+    pub voice_volume: f32,
     pub mute: bool,
     /// Spoken voice language (requires an imported Japanese Voice Pack for `Japanese`).
     #[serde(default, deserialize_with = "or_default")]
@@ -2566,6 +2707,9 @@ pub struct Settings {
     /// When enabled, scrolling the mouse wheel directly zooms the Land Battle camera in/out.
     #[serde(default)]
     pub scroll_wheel_zoom: bool,
+    /// When enabled, hovering the mouse cursor over native KIU menu buttons/dialogs highlights them automatically.
+    #[serde(default)]
+    pub menu_mouse_hover: bool,
     /// On-foot camera pan mode for Mouse / Keyboard (Box Aim + Hold/Toggle or Always-On Direct Camera).
     #[serde(default, deserialize_with = "or_default")]
     pub land_camera_mode: CameraPanMode,
@@ -2575,6 +2719,9 @@ pub struct Settings {
     pub recapture_mouse: bool,
     /// show what the game is doing on the player's Discord profile.
     pub discord_presence: bool,
+    /// Controls when in-app top-right parchment achievement popups appear.
+    #[serde(default, deserialize_with = "or_default")]
+    pub achievement_popups: AchievementPopupMode,
     /// a picture behind the library.
     pub background: Option<PathBuf>,
     /// how much of it shows, 0 to 1.
@@ -2606,6 +2753,9 @@ pub struct Settings {
     /// Glyph / label style for controller button names.
     #[serde(deserialize_with = "or_default")]
     pub pad_labels: ButtonLabels,
+    /// In-game dynamic button prompt icon style (shared font & dynamic_input_textures).
+    #[serde(default, deserialize_with = "or_default")]
+    pub button_prompts: ButtonPromptStyle,
     /// Gamepad right-stick aim speed multipliers (air and land).
     pub pad_air_speed: f32,
     pub pad_land_speed: f32,
@@ -2753,6 +2903,7 @@ impl Default for Settings {
             depth_3d: 50,
             swap_eyes: false,
             volume: 1.0,
+            voice_volume: 1.0,
             mute: false,
             voice_language: VoiceLanguage::English,
             show_fps: false,
@@ -2769,10 +2920,12 @@ impl Default for Settings {
             land_camera_distance: 1.0,
             land_fov_offset: 0.0,
             scroll_wheel_zoom: false,
+            menu_mouse_hover: false,
             land_camera_mode: CameraPanMode::Hold,
             pause_unfocused: true,
             recapture_mouse: true,
             discord_presence: false,
+            achievement_popups: AchievementPopupMode::Auto,
             background: None,
             background_opacity: 0.35,
             keys: Keys::default(),
@@ -2784,6 +2937,7 @@ impl Default for Settings {
             pad_stick_camera_mode: CameraPanMode::Hold,
             pad_gyro_camera_mode: CameraPanMode::Hold,
             pad_labels: ButtonLabels::Auto,
+            button_prompts: ButtonPromptStyle::Auto,
             pad_air_speed: 1.0,
             pad_land_speed: 1.0,
             pad_deadzone: 0.10,
@@ -2866,6 +3020,10 @@ fn default_dsu_port() -> u16 {
     26760
 }
 
+fn default_voice_volume() -> f32 {
+    1.0
+}
+
 fn default_true() -> bool {
     true
 }
@@ -2894,12 +3052,13 @@ impl Settings {
     pub const TOUCH_OPACITY_MAX: f32 = 1.00;
 
     /// where the console's 3D slider is, down while the 3D is off, so games
-    /// do not draw a picture nobody sees.
+    /// do not draw a picture nobody sees. Values above 100% (up to 300%) boost
+    /// stereoscopic separation beyond the original 3DS maximum.
     pub fn slider_3d(&self) -> f32 {
         if self.stereo == Stereo3d::Off {
             0.0
         } else {
-            self.depth_3d.min(100) as f32 / 100.0
+            self.depth_3d.min(300) as f32 / 100.0
         }
     }
 
@@ -2987,6 +3146,26 @@ impl Settings {
         } else {
             0.0
         };
+        settings.hud.subtitle_scale = if settings.hud.subtitle_scale.is_finite() {
+            settings
+                .hud
+                .subtitle_scale
+                .clamp(HudSettings::SUBTITLE_SCALE_MIN, HudSettings::SUBTITLE_SCALE_MAX)
+        } else {
+            1.0
+        };
+        settings.hud.subtitle_offset = zakuro_gpu::hud::clamp_subtitle_offset(settings.hud.subtitle_offset);
+        settings.hud.air.subtitle_scale = if settings.hud.air.subtitle_scale.is_finite() {
+            settings
+                .hud
+                .air
+                .subtitle_scale
+                .clamp(HudSettings::SUBTITLE_SCALE_MIN, HudSettings::SUBTITLE_SCALE_MAX)
+        } else {
+            1.0
+        };
+        settings.hud.air.subtitle_offset =
+            zakuro_gpu::hud::clamp_subtitle_offset(settings.hud.air.subtitle_offset);
         Ok(settings)
     }
 
@@ -3057,6 +3236,21 @@ pub fn active_path() -> Option<PathBuf> {
 /// whether a saved settings file already exists on disk.
 pub fn exists() -> bool {
     active_path().is_some_and(|path| path.exists())
+}
+
+/// Top-level keys already present in the saved `settings.toml` (if any), so first-launch
+/// hardware defaults never clobber settings pre-configured by RecompLauncher or the user.
+pub fn existing_top_level_keys() -> std::collections::HashSet<String> {
+    let Some(path) = active_path() else {
+        return std::collections::HashSet::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return std::collections::HashSet::new();
+    };
+    toml::from_str::<toml::Value>(&text)
+        .ok()
+        .and_then(|v| v.as_table().map(|t| t.keys().cloned().collect()))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -3237,12 +3431,14 @@ mod tests {
         assert!((def.land_camera_distance - 1.0).abs() < 1e-6);
         assert!((def.land_fov_offset - 0.0).abs() < 1e-6);
         assert!(!def.scroll_wheel_zoom);
+        assert!(!def.menu_mouse_hover);
 
         // Legacy TOML without the new keys defaults cleanly.
         let legacy = Settings::from_toml_str("show_fps = true\n").unwrap();
         assert!((legacy.land_camera_distance - 1.0).abs() < 1e-6);
         assert!((legacy.land_fov_offset - 0.0).abs() < 1e-6);
         assert!(!legacy.scroll_wheel_zoom);
+        assert!(!legacy.menu_mouse_hover);
 
         // Out-of-range and NaN TOML values clamp safely.
         let bad = Settings::from_toml_str(
@@ -3263,11 +3459,13 @@ mod tests {
         custom.land_camera_distance = 1.45;
         custom.land_fov_offset = 14.0;
         custom.scroll_wheel_zoom = true;
+        custom.menu_mouse_hover = true;
         let text = toml::to_string_pretty(&custom).unwrap();
         let loaded = Settings::from_toml_str(&text).unwrap();
         assert!((loaded.land_camera_distance - 1.45).abs() < 1e-6);
         assert!((loaded.land_fov_offset - 14.0).abs() < 1e-6);
         assert!(loaded.scroll_wheel_zoom);
+        assert!(loaded.menu_mouse_hover);
     }
 
     #[test]
@@ -3826,5 +4024,132 @@ touch_fire_while_aiming = true
             ModifiersState::empty(),
             false,
         ));
+    }
+
+    #[test]
+    fn achievement_popups_setting_is_backward_compatible() {
+        // Legacy settings.toml without `achievement_popups` defaults cleanly to Auto.
+        let legacy: Settings = toml::from_str("discord_presence = true\n").unwrap();
+        assert_eq!(legacy.achievement_popups, AchievementPopupMode::Auto);
+
+        // Unknown value falls back cleanly to Auto via `or_default`.
+        let unknown: Settings = toml::from_str("achievement_popups = \"future_mode\"\n").unwrap();
+        assert_eq!(unknown.achievement_popups, AchievementPopupMode::Auto);
+
+        // Explicit modes round-trip.
+        for mode in AchievementPopupMode::ALL {
+            let mut s = Settings::default();
+            s.achievement_popups = mode;
+            let raw = toml::to_string(&s).unwrap();
+            let parsed: Settings = toml::from_str(&raw).unwrap();
+            assert_eq!(parsed.achievement_popups, mode);
+        }
+    }
+
+    #[test]
+    fn slider_3d_supports_up_to_300_percent() {
+        let mut s = Settings::default();
+        s.stereo = Stereo3d::Off;
+        s.depth_3d = 200;
+        assert_eq!(s.slider_3d(), 0.0, "slider_3d must be 0 when stereo is Off");
+
+        s.stereo = Stereo3d::SideBySide;
+        s.depth_3d = 100;
+        assert!((s.slider_3d() - 1.0).abs() < 1e-6);
+        s.depth_3d = 200;
+        assert!((s.slider_3d() - 2.0).abs() < 1e-6);
+        s.depth_3d = 300;
+        assert!((s.slider_3d() - 3.0).abs() < 1e-6);
+        s.depth_3d = 450;
+        assert!((s.slider_3d() - 3.0).abs() < 1e-6, "slider_3d clamps at 300%");
+    }
+
+    #[test]
+    fn hud_subtitle_scale_serde_compat_clamping_presets_and_gpu_config() {
+        // 1. Legacy settings.toml missing subtitle fields loads cleanly with 100% scale, visible, (0, 0) offset.
+        let legacy_toml = r#"
+[hud]
+show_portraits = true
+portrait_scale = 1.10
+hud_scale = 0.95
+
+[hud.air]
+show_portraits = false
+hud_scale = 0.85
+"#;
+        let legacy = Settings::from_toml_str(legacy_toml).expect("legacy hud parses cleanly");
+        assert!(legacy.hud.show_subtitles);
+        assert!((legacy.hud.subtitle_scale - 1.0).abs() < 1e-6);
+        assert_eq!(legacy.hud.subtitle_offset, [0.0, 0.0]);
+        assert!(legacy.hud.air.show_subtitles);
+        assert!((legacy.hud.air.subtitle_scale - 1.0).abs() < 1e-6);
+        assert_eq!(legacy.hud.air.subtitle_offset, [0.0, 0.0]);
+
+        // 2. Out-of-range hand-edited values clamp cleanly on load.
+        let clamped_toml = r#"
+[hud]
+subtitle_scale = 5.0
+subtitle_offset = [999.0, -999.0]
+
+[hud.air]
+subtitle_scale = 0.1
+subtitle_offset = [-500.0, 400.0]
+"#;
+        let clamped = Settings::from_toml_str(clamped_toml).expect("clamped hud parses");
+        assert_eq!(clamped.hud.subtitle_scale, HudSettings::SUBTITLE_SCALE_MAX);
+        assert_eq!(
+            clamped.hud.subtitle_offset,
+            [HudSettings::SUBTITLE_OFFSET_X_MAX, HudSettings::SUBTITLE_OFFSET_Y_MIN]
+        );
+        assert_eq!(clamped.hud.air.subtitle_scale, HudSettings::SUBTITLE_SCALE_MIN);
+        assert_eq!(
+            clamped.hud.air.subtitle_offset,
+            [HudSettings::SUBTITLE_OFFSET_X_MIN, HudSettings::SUBTITLE_OFFSET_Y_MAX]
+        );
+
+        // 3. Preset detection, copy_profile, and to_gpu_config propagate subtitle settings.
+        let mut hud = HudSettings::default();
+        assert_eq!(hud.detect_preset(), HudPreset::Full);
+        hud.subtitle_scale = 1.35;
+        assert_eq!(hud.detect_preset(), HudPreset::Custom);
+        hud.subtitle_offset = [14.0, -28.0];
+        let gpu_g = hud.to_gpu_config(HudCombatMode::Ground);
+        assert!(gpu_g.show_subtitles);
+        assert!((gpu_g.subtitle_scale - 1.35).abs() < 1e-6);
+        assert_eq!(gpu_g.subtitle_offset, [14.0, -28.0]);
+
+        hud.copy_profile(HudCombatMode::Ground, HudCombatMode::Air);
+        let gpu_a = hud.to_gpu_config(HudCombatMode::Air);
+        assert!((gpu_a.subtitle_scale - 1.35).abs() < 1e-6);
+        assert_eq!(gpu_a.subtitle_offset, [14.0, -28.0]);
+
+        hud.apply_preset(HudPreset::Off);
+        assert!(!hud.show_subtitles);
+        assert_eq!(hud.detect_preset(), HudPreset::Off);
+        hud.apply_preset(HudPreset::Full);
+        assert!(hud.show_subtitles);
+        assert!((hud.subtitle_scale - 1.0).abs() < 1e-6);
+        assert_eq!(hud.subtitle_offset, [0.0, 0.0]);
+        assert_eq!(hud.detect_preset(), HudPreset::Full);
+    }
+
+    #[test]
+    fn button_prompts_setting_is_backward_compatible() {
+        // Legacy settings.toml without `button_prompts` defaults cleanly to Auto.
+        let legacy: Settings = toml::from_str("discord_presence = true\n").unwrap();
+        assert_eq!(legacy.button_prompts, ButtonPromptStyle::Auto);
+
+        // Unknown future enum variant falls back cleanly to Auto via `or_default`.
+        let unknown: Settings = toml::from_str("button_prompts = \"future_controller\"\n").unwrap();
+        assert_eq!(unknown.button_prompts, ButtonPromptStyle::Auto);
+
+        // All 6 prompt styles round-trip cleanly.
+        for style in ButtonPromptStyle::ALL {
+            let mut s = Settings::default();
+            s.button_prompts = style;
+            let raw = toml::to_string(&s).unwrap();
+            let parsed: Settings = toml::from_str(&raw).unwrap();
+            assert_eq!(parsed.button_prompts, style);
+        }
     }
 }

@@ -58,7 +58,7 @@ pub mod texture;
 use format::ColorFormat;
 pub use interpolation::Matches;
 use registers::*;
-pub use backend::{layout, place, GpuProfile, GpuScreen, GpuTier, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport, VulkanCompatInfo};
+pub use backend::{layout, place, stereo_fuse_backdrops, stereo_stage_viewports, stereo_unmap_pointer, GpuProfile, GpuScreen, GpuTier, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport, VulkanCompatInfo};
 pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
 pub use hud::{
     capture_top_screen_preview, hud_config, hud_preview_capture_mask, power_label_mode,
@@ -272,6 +272,8 @@ pub struct Flags {
     pub on_solo: std::sync::atomic::AtomicBool,
     pub on_file_select: std::sync::atomic::AtomicBool,
     pub on_file_modal: std::sync::atomic::AtomicBool,
+    pub on_profile: std::sync::atomic::AtomicBool,
+    pub profile_sub: std::sync::atomic::AtomicU8,
     pub on_weapon: std::sync::atomic::AtomicBool,
     pub weapon_sub: std::sync::atomic::AtomicU8,
     pub on_pause: std::sync::atomic::AtomicBool,
@@ -342,6 +344,15 @@ pub struct Gpu {
     active_texture_pack_count: usize,
     /// frame interpolation's record of the draws, none while it is off.
     interpolation: Option<interpolation::Interpolation>,
+    /// active stereo eye pass (`0` = left / mono, `1` = right) for frame
+    /// interpolation matching, plus render-target physical addresses last
+    /// transferred to the top screen's left and right LCD framebuffers.
+    interp_eye: u8,
+    interp_left_sources: [Option<u32>; 2],
+    interp_right_sources: [Option<u32>; 2],
+    interp_left_transferred: bool,
+    interp_right_transferred: bool,
+    interp_first_top_color: Option<u32>,
 }
 
 /// number of external register words we track (0x1EF00000..0x1EF04000).
@@ -389,6 +400,12 @@ impl Gpu {
             resources: raster::Resources::default(),
             active_texture_pack_count: 0,
             interpolation: None,
+            interp_eye: 0,
+            interp_left_sources: [None; 2],
+            interp_right_sources: [None; 2],
+            interp_left_transferred: false,
+            interp_right_transferred: false,
+            interp_first_top_color: None,
         }
     }
 
@@ -573,12 +590,30 @@ impl Gpu {
         // screen before it goes out, unless they went under its subtitles
         let out_size = (output_dimensions & 0xFFFF, output_dimensions >> 16);
         let linear_screen_out = (flags & (1 << 1)) == 0 && (flags & (1 << 5)) == 0;
-        let left_eye = [self.framebuffers[0].address_a_left, self.framebuffers[0].address_b_left].contains(&output_paddr);
+        let left_eye = output_paddr != 0
+            && [self.framebuffers[0].address_a_left, self.framebuffers[0].address_b_left].contains(&output_paddr);
         let right_eye = output_paddr != 0
             && [self.framebuffers[0].address_a_right, self.framebuffers[0].address_b_right].contains(&output_paddr);
-        let stereo_active = !self.should_skip_right_eye()
-            && self.framebuffers[0].address_a_right != 0
-            && self.framebuffers[0].address_a_right != self.framebuffers[0].address_a_left;
+        let stereo_active = self.stereo_active();
+        if left_eye {
+            let slot = usize::from(output_paddr == self.framebuffers[0].address_b_left && output_paddr != self.framebuffers[0].address_a_left);
+            self.interp_left_sources[slot] = Some(input_paddr);
+            if self.interp_left_transferred {
+                self.interp_right_transferred = false;
+                self.interp_first_top_color = None;
+            }
+            self.interp_left_transferred = true;
+            self.interp_eye = u8::from(stereo_active && !self.interp_right_transferred);
+        } else if right_eye {
+            let slot = usize::from(output_paddr == self.framebuffers[0].address_b_right && output_paddr != self.framebuffers[0].address_a_right);
+            self.interp_right_sources[slot] = Some(input_paddr);
+            if self.interp_right_transferred {
+                self.interp_left_transferred = false;
+                self.interp_first_top_color = None;
+            }
+            self.interp_right_transferred = true;
+            self.interp_eye = 0;
+        }
         let top = left_eye || (!right_eye && linear_screen_out && out_size == (240, 400));
         if raster::portraits_on() && top {
             if self.resources.portraits.left_eye_transferred {
@@ -617,6 +652,7 @@ impl Gpu {
             self.resources.portraits.file_bot_painted = false;
             self.resources.portraits.file_bot_home_seen = false;
             self.resources.portraits.file_modal_seen = false;
+            self.resources.portraits.profile_bot_painted = false;
             self.resources.portraits.weapon_bot_painted = false;
         }
         if (self.resources.portraits.in_play || raster::is_capturing_title(&self.resources.portraits))
@@ -626,6 +662,7 @@ impl Gpu {
             && !self.resources.portraits.mode_active
             && !self.resources.portraits.solo_active
             && !self.resources.portraits.file_active
+            && !self.resources.portraits.profile_active
             && !self.resources.portraits.weapon_active
             && !self.resources.portraits.pause_active
             && bottom
@@ -952,6 +989,12 @@ impl Gpu {
         self.active_texture_pack_count
     }
 
+    /// Updates active input device & control bindings for any loaded Dolphin-style
+    /// `dynamic_input_textures/` mod pack. Returns `true` if dynamic textures refreshed.
+    pub fn set_dynamic_input_state(&mut self, state: pack::DynamicInputState) -> bool {
+        self.resources.textures.set_dynamic_input_state(state)
+    }
+
     /// whether the screens the host's GPU draws are shown straight from it,
     /// by a presenter sharing its device, see screen_image.
     pub fn shows_directly(&self) -> bool {
@@ -986,7 +1029,13 @@ impl Gpu {
         if !on {
             self.set_twins(false);
             self.set_interpolation_replay(false);
+            self.interp_left_sources = [None; 2];
+            self.interp_right_sources = [None; 2];
         }
+        self.interp_eye = 0;
+        self.interp_left_transferred = false;
+        self.interp_right_transferred = false;
+        self.interp_first_top_color = None;
         self.interpolation = on.then(Default::default);
         on
     }
@@ -995,6 +1044,12 @@ impl Gpu {
     /// layout cut so two different screens/menus are never blended in between.
     pub fn reset_interpolation(&mut self) {
         self.set_twins(false);
+        self.interp_eye = 0;
+        self.interp_left_sources = [None; 2];
+        self.interp_right_sources = [None; 2];
+        self.interp_left_transferred = false;
+        self.interp_right_transferred = false;
+        self.interp_first_top_color = None;
         if self.interpolation.is_some() {
             self.interpolation = Some(Default::default());
         }
@@ -1074,6 +1129,12 @@ impl Gpu {
             .on_file_modal
             .store(self.resources.portraits.file_modal_active, std::sync::atomic::Ordering::Relaxed);
         self.flags
+            .profile_sub
+            .store(self.resources.portraits.profile_sub, std::sync::atomic::Ordering::Relaxed);
+        self.flags
+            .on_profile
+            .store(self.resources.portraits.profile_active, std::sync::atomic::Ordering::Release);
+        self.flags
             .on_weapon
             .store(self.resources.portraits.weapon_active, std::sync::atomic::Ordering::Relaxed);
         self.flags
@@ -1130,6 +1191,10 @@ impl Gpu {
     /// the title's frame is done, its draws are the ones the next frame's
     /// match, and how they matched the frame before's.
     pub fn frame_done(&mut self) -> Option<Matches> {
+        self.interp_eye = 0;
+        self.interp_left_transferred = false;
+        self.interp_right_transferred = false;
+        self.interp_first_top_color = None;
         self.interpolation.as_mut().map(interpolation::Interpolation::frame_done)
     }
 
@@ -1618,6 +1683,71 @@ impl Gpu {
         height >= 400 && color != 0 && color <= source && source < color + width * height * 4
     }
 
+    pub fn stereo_active(&self) -> bool {
+        let top = self.framebuffers[0];
+        !self.should_skip_right_eye()
+            && top.format & 0x60 == 0x20
+            && ((top.address_a_right != 0 && top.address_a_right != top.address_a_left)
+                || (top.address_b_right != 0 && top.address_b_right != top.address_b_left))
+    }
+
+    /// Determines the stereo eye pass (`0` = left / mono, `1` = right) for the
+    /// current draw call so Left Eye and Right Eye draws never cross-match in
+    /// frame interpolation across either shared or distinct/double-buffered
+    /// stereo render targets, while keeping Bottom Screen draws tagged `0`.
+    fn current_interp_eye(&mut self) -> u8 {
+        if !self.stereo_active() {
+            self.interp_eye = 0;
+            return 0;
+        }
+        let color = self.internal[REG_COLOR_BUFFER_ADDRESS] << 3;
+        let dimensions = self.internal[REG_FRAMEBUFFER_DIMENSIONS];
+        let (width, height) = (dimensions & 0x7FF, ((dimensions >> 12) & 0x3FF) + 1);
+        // Bottom screen (`240x320`) is always mono and must never flip `interp_eye`.
+        if width == 240 && height == 320 {
+            return 0;
+        }
+        if height >= 400 && color != 0 {
+            let span = width.saturating_mul(height).saturating_mul(4);
+            let matches_any = |sources: [Option<u32>; 2]| {
+                sources
+                    .into_iter()
+                    .flatten()
+                    .any(|src| color <= src && src < color.saturating_add(span))
+            };
+            let in_left = matches_any(self.interp_left_sources);
+            let in_right = matches_any(self.interp_right_sources);
+            let has_known_right = self.interp_right_sources.iter().any(Option::is_some);
+            let eye = if in_right && !in_left {
+                1
+            } else if in_left && !in_right {
+                if !has_known_right && self.interp_left_transferred && !self.interp_right_transferred {
+                    1
+                } else {
+                    0
+                }
+            } else if self.interp_left_transferred && !self.interp_right_transferred {
+                1
+            } else if self.interp_right_transferred && !self.interp_left_transferred {
+                0
+            } else if !in_left && !in_right {
+                match self.interp_first_top_color {
+                    None => {
+                        self.interp_first_top_color = Some(color);
+                        0
+                    }
+                    Some(first) if first == color => 0,
+                    Some(_) => 1,
+                }
+            } else {
+                0
+            };
+            self.interp_eye = eye;
+            return eye;
+        }
+        self.interp_eye
+    }
+
     fn draw<M: GpuMemory>(&mut self, memory: &mut M, renderer: &mut dyn Renderer, indexed: bool) {
         self.draw_calls += 1;
         if self.skip_frame {
@@ -1635,9 +1765,13 @@ impl Gpu {
         // frame interpolation draws it again in between, where it moved
         let geometry = self.internal[REG_GEOSTAGE_CONFIG] & 0x3 == 2;
         let twins = self.resources.twins();
+        let eye = if self.interpolation.is_some() { self.current_interp_eye() } else { 0 };
         if self.resources.replay_mode() {
             let delta = match self.interpolation.as_mut() {
-                Some(interpolation) => interpolation.draw_delta(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), twins),
+                Some(interpolation) => {
+                    interpolation.set_eye(eye);
+                    interpolation.draw_delta(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), indexed, twins)
+                }
                 None => None,
             };
             self.resources.set_replay_delta(delta);
@@ -1682,7 +1816,10 @@ impl Gpu {
             return;
         }
         let between = match self.interpolation.as_mut() {
-            Some(interpolation) => interpolation.draw(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), twins),
+            Some(interpolation) => {
+                interpolation.set_eye(eye);
+                interpolation.draw(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), indexed, twins)
+            }
             None => None,
         };
         self.resources.set_pass(if between.is_some() { raster::Pass::Twinned } else { raster::Pass::Real });
@@ -3122,6 +3259,62 @@ mod tests {
         gpu.display_transfer(&mut memory, 0x1808_0000, gpu.framebuffers[0].address_b_right, 0, top_dims, 0);
         assert!(gpu.resources.portraits.solo_active);
         assert_eq!(gpu.resources.portraits.solo_top_missed, 0);
+    }
+
+    #[test]
+    fn stereo_interp_eye_tracks_shared_and_distinct_targets_and_ignores_bottom() {
+        let mut memory = FlatMemory(vec![0; 0x100]);
+        let mut gpu = Gpu::new();
+        gpu.framebuffers[0].address_a_left = 0x1F00_0000;
+        gpu.framebuffers[0].address_b_left = 0x1F04_6500;
+        gpu.framebuffers[0].address_a_right = 0x1F08_CA00;
+        gpu.framebuffers[0].address_b_right = 0x1F0D_2F00;
+        gpu.framebuffers[0].format = 0x20;
+        let top_dims = 240 | ((400 - 1) << 12);
+        let bot_dims = 240 | ((320 - 1) << 12);
+        let xfer_top_dims = 240 | (400 << 16);
+        let xfer_bot_dims = 240 | (320 << 16);
+
+        // Case 1: Distinct Left/Right VRAM color buffers (0x1800_0000 vs 0x1808_0000) drawn before transfers.
+        gpu.internal[REG_FRAMEBUFFER_DIMENSIONS] = top_dims;
+        gpu.internal[REG_COLOR_BUFFER_ADDRESS] = 0x1800_0000 >> 3;
+        assert_eq!(gpu.current_interp_eye(), 0);
+        gpu.internal[REG_COLOR_BUFFER_ADDRESS] = 0x1808_0000 >> 3;
+        assert_eq!(gpu.current_interp_eye(), 1);
+        // Bottom screen (240x320) stays eye = 0 and never clobbers eye tracking.
+        gpu.internal[REG_FRAMEBUFFER_DIMENSIONS] = bot_dims;
+        gpu.internal[REG_COLOR_BUFFER_ADDRESS] = 0x1810_0000 >> 3;
+        assert_eq!(gpu.current_interp_eye(), 0);
+        gpu.display_transfer(&mut memory, 0x1800_0000, gpu.framebuffers[0].address_a_left, 0, xfer_top_dims, 0);
+        gpu.display_transfer(&mut memory, 0x1808_0000, gpu.framebuffers[0].address_a_right, 0, xfer_top_dims, 0);
+        gpu.display_transfer(&mut memory, 0x1810_0000, 0x1F20_0000, 0, xfer_bot_dims, 0);
+        let _ = gpu.frame_done();
+
+        // Next frame: learned sources immediately distinguish Left vs Right even before any transfer!
+        gpu.internal[REG_FRAMEBUFFER_DIMENSIONS] = top_dims;
+        gpu.internal[REG_COLOR_BUFFER_ADDRESS] = 0x1808_0000 >> 3;
+        assert_eq!(gpu.current_interp_eye(), 1);
+        gpu.internal[REG_COLOR_BUFFER_ADDRESS] = 0x1800_0000 >> 3;
+        assert_eq!(gpu.current_interp_eye(), 0);
+
+        // Case 2: Shared VRAM color buffer (0x1800_0000 for both eyes, separated by left transfer).
+        gpu.reset_interpolation();
+        gpu.internal[REG_FRAMEBUFFER_DIMENSIONS] = top_dims;
+        gpu.internal[REG_COLOR_BUFFER_ADDRESS] = 0x1800_0000 >> 3;
+        assert_eq!(gpu.current_interp_eye(), 0);
+        gpu.display_transfer(&mut memory, 0x1800_0000, gpu.framebuffers[0].address_a_left, 0, xfer_top_dims, 0);
+        // Right eye draws into the same 0x1800_0000 buffer -> eye = 1!
+        assert_eq!(gpu.current_interp_eye(), 1);
+        // Bottom screen in between still gets eye = 0!
+        gpu.internal[REG_FRAMEBUFFER_DIMENSIONS] = bot_dims;
+        assert_eq!(gpu.current_interp_eye(), 0);
+        // Back to top buffer -> still eye = 1 until right eye transfers!
+        gpu.internal[REG_FRAMEBUFFER_DIMENSIONS] = top_dims;
+        assert_eq!(gpu.current_interp_eye(), 1);
+        gpu.display_transfer(&mut memory, 0x1800_0000, gpu.framebuffers[0].address_a_right, 0, xfer_top_dims, 0);
+        assert_eq!(gpu.current_interp_eye(), 0);
+        let _ = gpu.frame_done();
+        assert_eq!(gpu.current_interp_eye(), 0);
     }
 }
 

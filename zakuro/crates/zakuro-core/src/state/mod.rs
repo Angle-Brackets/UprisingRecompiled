@@ -233,6 +233,15 @@ impl System {
             }
         }
         self.gpu.load_state(&saved.gpu)?;
+        // Preserve the user's current 3D slider setting across savestate loads
+        // (since `shared_page` lives inside `axi_wram` restored from the state).
+        crate::memory::config::set_slider_3d(self.memory.phys.shared_page_mut(), self.config.slider_3d);
+        // Re-apply active dynamic button prompts to the restored SharedFont pages
+        // (resetting the backup so we capture whatever font the savestate carried).
+        self.prompt_backup = None;
+        if self.active_prompts != crate::services::shared_font::PromptGlyphSet::original_3ds() {
+            self.apply_active_prompts_to_shared_font();
+        }
         // whichever thread should run now is picked again
         self.kernel.reschedule_pending = true;
         let console = saved.console;

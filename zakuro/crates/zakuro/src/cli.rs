@@ -34,17 +34,24 @@ pub struct Options {
     pub mute: bool,
     /// write the game's icon to this .ico file and quit.
     pub save_icon: Option<String>,
+    /// recompile / build the AOT cache for the ROM and exit without opening a window.
+    pub compile_only: bool,
 }
 
 const USAGE: &str = "\
 zakuro - a high-level-emulation Nintendo 3DS emulator
 
-usage: zakuro [rom.3ds|.cxi] [options]
+usage: zakuro [rom.3ds|.cci|.cia|.cxi] [options]
+       zakuro --rom <path> [options]
 
 Without a game it opens the library, the games in a folder you pick. The
 options below override the settings for this run.
 
 options:
+  --rom <path>                     ROM file to load (.3ds, .cci, .zcci, .cia, .cxi);
+                                   loads in place and runs AOT recompilation if needed
+  --compile-only                   run the AOT recompilation/cache phase for the ROM
+                                   and exit without opening a window
   --renderer <vulkan|gl|software>  presentation backend (default: vulkan,
                                    or gl where Vulkan does not start)
   --rasterizer <hardware|software> where the 3D is drawn (default: hardware,
@@ -80,6 +87,13 @@ the working directory or where saves live, for titles that render text with it.
 ";
 
 pub fn parse() -> Result<Options, String> {
+    parse_from(std::env::args().skip(1))
+}
+
+fn parse_from<I>(iter: I) -> Result<Options, String>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut rom = None;
     let mut options = Options {
         rom: None,
@@ -97,15 +111,31 @@ pub fn parse() -> Result<Options, String> {
         interpreter: false,
         mute: false,
         save_icon: None,
+        compile_only: false,
     };
 
-    let mut args = std::env::args().skip(1);
+    let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
+        if let Some(value) = arg.strip_prefix("--rom=") {
+            if value.is_empty() {
+                return Err("--rom needs a path".to_owned());
+            }
+            rom = Some(value.to_owned());
+            continue;
+        }
         match arg.as_str() {
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
             }
+            "--rom" => {
+                let value = args.next().ok_or("--rom needs a path")?;
+                if value.is_empty() {
+                    return Err("--rom needs a path".to_owned());
+                }
+                rom = Some(value);
+            }
+            "--compile-only" => options.compile_only = true,
             "--renderer" => {
                 let value = args.next().ok_or("--renderer needs a value")?;
                 options.renderer = Some(
@@ -165,4 +195,31 @@ pub fn parse() -> Result<Options, String> {
         return Err("--headless needs a game".to_owned());
     }
     Ok(options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_slice(args: &[&str]) -> Result<Options, String> {
+        parse_from(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn parses_rom_flag_equals_and_positional() {
+        let a = parse_slice(&["--rom", "/games/kiu.cci"]).unwrap();
+        assert_eq!(a.rom.as_deref(), Some("/games/kiu.cci"));
+        assert!(!a.compile_only);
+
+        let b = parse_slice(&["--rom=/games/kiu.3ds", "--compile-only"]).unwrap();
+        assert_eq!(b.rom.as_deref(), Some("/games/kiu.3ds"));
+        assert!(b.compile_only);
+
+        let c = parse_slice(&["/games/kiu.cia", "--mute"]).unwrap();
+        assert_eq!(c.rom.as_deref(), Some("/games/kiu.cia"));
+        assert!(c.mute);
+
+        assert!(parse_slice(&["--rom"]).is_err());
+        assert!(parse_slice(&["--rom="]).is_err());
+    }
 }

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use glow::HasContext;
 
-use super::{fuse_backdrops, layout, place_slices, Overlay, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport};
+use super::{place_slices, stereo_fuse_backdrops, stereo_stage_viewports, Overlay, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport};
 
 /// Converts a Vulkan GLSL 450 single-screen menu fragment shader into GLSL 330 core
 /// without duplicating shader logic.
@@ -209,6 +209,7 @@ pub struct GlPresenter {
     pause_sub: u8,
     together_sub: u8,
     together_flags: u8,
+    profile_sub: u8,
 }
 
 impl GlPresenter {
@@ -305,6 +306,7 @@ impl GlPresenter {
             pause_sub: 2,
             together_sub: 0,
             together_flags: 0,
+            profile_sub: 1,
         })
     }
 
@@ -413,9 +415,11 @@ impl GlPresenter {
         &self,
         program: glow::Program,
         stage_vp: Viewport,
+        top_index: usize,
         set_extra: impl FnOnce(&glow::Context, glow::Program),
     ) {
-        let (tw, th) = (self.sizes[0].0 as f32, self.sizes[0].1 as f32);
+        let top_idx = if top_index == 2 && self.sizes[2].0 > 0 && self.sizes[2].1 > 0 { 2 } else { 0 };
+        let (tw, th) = (self.sizes[top_idx].0 as f32, self.sizes[top_idx].1 as f32);
         let (bw, bh) = (self.sizes[1].0 as f32, self.sizes[1].1 as f32);
         let top_bounds = [0.5 / tw, 0.5 / th, 1.0 - 0.5 / tw, 1.0 - 0.5 / th];
         let bot_bounds = [0.5 / bw, 0.5 / bh, 1.0 - 0.5 / bw, 1.0 - 0.5 / bh];
@@ -434,7 +438,7 @@ impl GlPresenter {
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[1]));
             gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[0]));
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[top_idx]));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
     }
@@ -479,7 +483,7 @@ impl Presenter for GlPresenter {
         };
         if self.arrangement == ScreenLayout::FuseSplitDeck {
             unsafe { gl.enable(glow::SCISSOR_TEST) };
-            for (vp, [r, g, b, a]) in fuse_backdrops(safe_w, safe_h, self.integer) {
+            for (vp, [r, g, b, a]) in stereo_fuse_backdrops(safe_w, safe_h, self.integer, self.stereo) {
                 let vp = shift(vp);
                 let x0 = vp.x.max(0.0) as i32;
                 let y0 = vp.y.max(0.0) as i32;
@@ -507,25 +511,51 @@ impl Presenter for GlPresenter {
 
         if self.arrangement == ScreenLayout::FiendsCauldron {
             if both_ready {
-                if let (Some(stage_vp), _) = layout(safe_w, safe_h, ScreenLayout::FiendsCauldron, self.top_width, self.integer) {
-                    let (cursor_x, opacity, hud_flags) = self.cauldron_state;
-                    self.draw_merged(self.cauldron_program, shift(stage_vp), |gl, program| unsafe {
-                        set_uniform_f32(gl, program, "crop.cursor_x", cursor_x);
-                        set_uniform_f32(gl, program, "crop.cursor_opacity", opacity);
-                        set_uniform_i32(gl, program, "crop.hud_visible", hud_flags as i32);
-                    });
+                let (cursor_x, opacity, hud_flags) = self.cauldron_state;
+                for (stage_vp, use_right) in stereo_stage_viewports(
+                    safe_w,
+                    safe_h,
+                    ScreenLayout::FiendsCauldron,
+                    self.top_width,
+                    self.integer,
+                    self.stereo,
+                    has_right,
+                ) {
+                    self.draw_merged(
+                        self.cauldron_program,
+                        shift(stage_vp),
+                        if use_right { 2 } else { 0 },
+                        |gl, program| unsafe {
+                            set_uniform_f32(gl, program, "crop.cursor_x", cursor_x);
+                            set_uniform_f32(gl, program, "crop.cursor_opacity", opacity);
+                            set_uniform_i32(gl, program, "crop.hud_visible", hud_flags as i32);
+                        },
+                    );
                 }
             }
         } else if self.arrangement == ScreenLayout::ChapterSelect {
             if both_ready {
-                if let (Some(stage_vp), _) = layout(safe_w, safe_h, ScreenLayout::ChapterSelect, self.top_width, self.integer) {
-                    let title_right = self.chapter_title_right;
-                    let palutena = i32::from(self.chapter_palutena);
-                    self.draw_merged(self.chapter_program, shift(stage_vp), |gl, program| unsafe {
-                        set_uniform_f32(gl, program, "crop.title_right", title_right);
-                        set_uniform_f32(gl, program, "crop.pad0", 0.0);
-                        set_uniform_i32(gl, program, "crop.pad1", palutena);
-                    });
+                let title_right = self.chapter_title_right;
+                let palutena = i32::from(self.chapter_palutena);
+                for (stage_vp, use_right) in stereo_stage_viewports(
+                    safe_w,
+                    safe_h,
+                    ScreenLayout::ChapterSelect,
+                    self.top_width,
+                    self.integer,
+                    self.stereo,
+                    has_right,
+                ) {
+                    self.draw_merged(
+                        self.chapter_program,
+                        shift(stage_vp),
+                        if use_right { 2 } else { 0 },
+                        |gl, program| unsafe {
+                            set_uniform_f32(gl, program, "crop.title_right", title_right);
+                            set_uniform_f32(gl, program, "crop.pad0", 0.0);
+                            set_uniform_i32(gl, program, "crop.pad1", palutena);
+                        },
+                    );
                 }
             }
         } else if matches!(
@@ -536,36 +566,53 @@ impl Presenter for GlPresenter {
                 | ScreenLayout::WeaponSelect
                 | ScreenLayout::Pause
                 | ScreenLayout::Together
+                | ScreenLayout::NewFileProfile
         ) {
             if both_ready {
-                if let (Some(stage_vp), _) = layout(safe_w, safe_h, self.arrangement, self.top_width, self.integer) {
-                    let kind: i32 = match self.arrangement {
-                        ScreenLayout::SoloHub => 1,
-                        ScreenLayout::FileSelect => 2,
-                        ScreenLayout::WeaponSelect => 3,
-                        ScreenLayout::Pause => 4,
-                        ScreenLayout::Together => 5,
-                        _ => 0,
-                    };
-                    let (pad0, pad1): (f32, f32) = if self.arrangement == ScreenLayout::WeaponSelect {
-                        match self.weapon_sub {
-                            2 => (0.0, 0.78),
-                            3 => (4.0, 0.78),
-                            4 => (4.0, -0.80),
-                            _ => (4.0, 0.77),
-                        }
-                    } else if self.arrangement == ScreenLayout::Pause {
-                        (self.pause_sub as f32, 0.0)
-                    } else if self.arrangement == ScreenLayout::Together {
-                        (self.together_sub as f32, self.together_flags as f32)
-                    } else {
-                        (0.0, 0.0)
-                    };
-                    self.draw_merged(self.hub_program, shift(stage_vp), |gl, program| unsafe {
-                        set_uniform_f32(gl, program, "crop.pad0", pad0);
-                        set_uniform_f32(gl, program, "crop.pad1", pad1);
-                        set_uniform_i32(gl, program, "crop.layout_kind", kind);
-                    });
+                let kind: i32 = match self.arrangement {
+                    ScreenLayout::SoloHub => 1,
+                    ScreenLayout::FileSelect => 2,
+                    ScreenLayout::WeaponSelect => 3,
+                    ScreenLayout::Pause => 4,
+                    ScreenLayout::NewFileProfile => 5,
+                    ScreenLayout::Together => 6,
+                    _ => 0,
+                };
+                let (pad0, pad1): (f32, f32) = if self.arrangement == ScreenLayout::WeaponSelect {
+                    match self.weapon_sub {
+                        2 => (0.0, 0.78),
+                        3 => (4.0, 0.78),
+                        4 => (4.0, -0.80),
+                        _ => (4.0, 0.77),
+                    }
+                } else if self.arrangement == ScreenLayout::Pause {
+                    (self.pause_sub as f32, 0.0)
+                } else if self.arrangement == ScreenLayout::NewFileProfile {
+                    (self.profile_sub as f32, 0.0)
+                } else if self.arrangement == ScreenLayout::Together {
+                    (self.together_sub as f32, self.together_flags as f32)
+                } else {
+                    (0.0, 0.0)
+                };
+                for (stage_vp, use_right) in stereo_stage_viewports(
+                    safe_w,
+                    safe_h,
+                    self.arrangement,
+                    self.top_width,
+                    self.integer,
+                    self.stereo,
+                    has_right,
+                ) {
+                    self.draw_merged(
+                        self.hub_program,
+                        shift(stage_vp),
+                        if use_right { 2 } else { 0 },
+                        |gl, program| unsafe {
+                            set_uniform_f32(gl, program, "crop.pad0", pad0);
+                            set_uniform_f32(gl, program, "crop.pad1", pad1);
+                            set_uniform_i32(gl, program, "crop.layout_kind", kind);
+                        },
+                    );
                 }
             }
         } else {
@@ -640,6 +687,10 @@ impl Presenter for GlPresenter {
     fn set_together_state(&mut self, sub: u8, flags: u8) {
         self.together_sub = sub;
         self.together_flags = flags;
+    }
+
+    fn set_profile_state(&mut self, sub: u8) {
+        self.profile_sub = sub;
     }
 
     fn set_safe_area(&mut self, factor: f32) {
@@ -1177,12 +1228,14 @@ mod tests {
                 ScreenLayout::WeaponSelect,
                 ScreenLayout::Pause,
                 ScreenLayout::Together,
+                ScreenLayout::NewFileProfile,
             ] {
                 presenter.set_layout(layout_mode);
                 presenter.set_cauldron_state(210.0, 0.85, 1 | (0x201010 << 8));
                 presenter.set_chapter_state(290.0);
                 presenter.set_weapon_state(3);
                 presenter.set_pause_state(3);
+                presenter.set_profile_state(2);
                 for filter in [ScreenFilter::Smooth, ScreenFilter::Pixels, ScreenFilter::Sharp] {
                     presenter.set_scaling(filter, false);
                     presenter.present(
@@ -1217,6 +1270,12 @@ mod tests {
             presenter.set_together_state(10, 1);
             presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
             assert_eq!(gl.get_error(), glow::NO_ERROR);
+            presenter.set_layout(ScreenLayout::NewFileProfile);
+            for sub in [1, 2, 3] {
+                presenter.set_profile_state(sub);
+                presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
             presenter.set_layout(ScreenLayout::FiendsCauldron);
             presenter.set_cauldron_state(160.0, 0.48, 0);
             presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();

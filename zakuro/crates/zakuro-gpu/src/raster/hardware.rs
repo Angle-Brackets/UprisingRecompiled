@@ -22,6 +22,7 @@ use std::thread;
 
 use ash::vk;
 
+use super::slab::{SlabAllocation, SlabPool, SLAB_SIZE};
 use super::{BoundTexture, DepthMap, DrawnTexture, Pass, Screen, Wrap, TEXTURE_UNIT_BASES};
 use crate::blend::LogicOp;
 use crate::fog;
@@ -149,9 +150,11 @@ pub(super) struct Draw<'a> {
     pub(super) fog_table: &'a fog::Table,
 }
 
-/// size of each double-buffered device-local replay staging buffer used for
-/// arbitrary-t (> 60 FPS) frame interpolation.
-const REPLAY_BUFFER_SIZE: u64 = 32 << 20;
+/// size of each triple-buffered device-local replay staging buffer used for
+/// arbitrary-t (> 60 FPS) frame interpolation (64 MiB per slot to accommodate
+/// 2x Stereo 3D draw volume without overflowing).
+const REPLAY_BUFFER_SIZE: u64 = 64 << 20;
+const REPLAY_SLOTS: usize = 3;
 
 /// where something is staged in the ring, and its bytes.
 type Staged = (u64, u64);
@@ -163,6 +166,10 @@ enum ReplayOp {
     InitTwin {
         surface: usize,
         cleared_to: Option<vk::ClearValue>,
+        /// index into `Surface::twin_init[slot_idx]` when restoring from a snapshot
+        /// (`cleared_to.is_none()`), supporting multiple untwin/retwin passes per frame
+        /// (e.g. Left & Right eyes reusing the same render target in Stereo 3D).
+        init_index: Option<usize>,
     },
     /// clear rows of a twinned surface.
     ClearRows {
@@ -201,7 +208,7 @@ enum ReplayOp {
     },
 }
 
-/// double-buffered frame tape holding one 30 Hz frame's twin operations and
+/// triple-buffered frame tape holding one 30 Hz frame's twin operations and
 /// GPU-copied staging data for arbitrary-t replay.
 #[derive(Default)]
 struct ReplaySlot {
@@ -212,6 +219,8 @@ struct ReplaySlot {
     ops: Vec<ReplayOp>,
     twinned: Vec<bool>,
     gen: Vec<u64>,
+    /// number of `Surface::twin_init[slot_idx]` snapshots claimed per surface in this recording.
+    twin_init_used: Vec<usize>,
     copied_gen: HashMap<(DrawnTexture, u32), (usize, u64)>,
     last_batch: Option<u64>,
     has_upright: bool,
@@ -219,6 +228,17 @@ struct ReplaySlot {
 }
 
 impl ReplaySlot {
+    fn twin_init_count(&self, idx: usize) -> usize {
+        self.twin_init_used.get(idx).copied().unwrap_or(0)
+    }
+
+    fn record_twin_init(&mut self, idx: usize, next_count: usize) {
+        if idx >= self.twin_init_used.len() {
+            self.twin_init_used.resize(idx + 1, 0);
+        }
+        self.twin_init_used[idx] = next_count;
+    }
+
     fn is_twinned(&self, idx: usize) -> bool {
         self.twinned.get(idx).copied().unwrap_or(false)
     }
@@ -255,6 +275,7 @@ impl ReplaySlot {
         self.ops.clear();
         self.twinned.clear();
         self.gen.clear();
+        self.twin_init_used.clear();
         self.copied_gen.clear();
         self.has_upright = false;
         self.overflowed = false;
@@ -576,9 +597,10 @@ struct Surface {
     cleared_to: Option<(u64, vk::ClearValue)>,
     /// the twin turned upright, as upright has the image.
     twin_upright: Option<Upright>,
-    /// initial surface snapshot per replay slot when a twinned surface was not
-    /// freshly cleared before its first draw in arbitrary-t replay mode.
-    twin_init: [Option<Image>; 2],
+    /// initial surface snapshots per replay slot when a twinned surface was not
+    /// freshly cleared before its first draw in arbitrary-t replay mode (multiple
+    /// snapshots per slot allow Stereo 3D eyes reusing one render target).
+    twin_init: [Vec<Image>; REPLAY_SLOTS],
     /// `Hardware::checked_epoch` at which `overdrawn` last invalidated
     /// overlapping surfaces over `overdrawn_rows` (excluding `overdrawn_pair`).
     overdrawn_epoch: u64,
@@ -1067,6 +1089,8 @@ fn pixel_offset(tiled: bool, x: u32, y: u32, width: u32, bpp: u32) -> usize {
 struct Upright {
     image: Image,
     batch: u64,
+    /// monotonic `Hardware::replay_gen` when produced by `replay_between_ops` (0 otherwise).
+    replay_gen: u64,
     /// nothing changed the surface since.
     current: bool,
 }
@@ -1412,9 +1436,19 @@ struct Texture {
     used: u64,
 }
 
+/// An HD replacement `vk::Image` suballocated from [`Hardware::replaced_slabs`]
+/// (or backed by a dedicated allocation when a single image exceeds `SLAB_SIZE`).
+/// Kept distinct from [`Image`] so slab-backed images can never be passed to
+/// `destroy_image()` (which unconditionally calls `vkFreeMemory`).
+struct ReplacedImage {
+    image: vk::Image,
+    view: vk::ImageView,
+    alloc: SlabAllocation<vk::DeviceMemory>,
+}
+
 /// a texture pack's picture, drawn with for every texture it replaces.
 struct Replaced {
-    image: Image,
+    image: ReplacedImage,
     bytes: u64,
     used: u64,
     width: u32,
@@ -1436,16 +1470,21 @@ impl Replaced {
 /// how long a batch spends uploading texture pack pictures, and how many
 /// bytes of them it uploads, past the first picture, so that a scene's
 /// pictures coming in at once are spread over a few frames rather than hold
-/// one up. each costs most of a millisecond however small.
-const REPLACING_TIME: std::time::Duration = std::time::Duration::from_millis(2);
+/// one up.
+const REPLACING_TIME: std::time::Duration = std::time::Duration::from_millis(4);
 const REPLACING_BYTES: u64 = 64 << 20;
 
-/// pictures up to this size are staged in the ring rather than a buffer
-/// of their own, which takes a while to make.
-const RING_PICTURE: u64 = 4 << 20;
+/// pictures up to this size are staged in the ring rather than a separate
+/// staging buffer (well within `RING_FLUSH = 32 MiB`, covering 1024x1024 and
+/// 2048x1024 RGBA8 mip chains with zero per-texture staging allocation).
+const RING_PICTURE: u64 = 16 << 20;
 
-/// batches a picture goes unused before it goes to make room for others,
-/// when they take most of the room they may, otherwise they stay.
+/// Maximum number of reusable host-visible staging buffers kept for >`RING_PICTURE`
+/// HD texture uploads; extra concurrent uploads fall back to one-shot staging.
+const MAX_REUSABLE_PICTURE_STAGING: usize = 2;
+
+/// batches a picture goes unused before background housekeeping trims it when
+/// cache usage exceeds 7/8 of the effective budget.
 const REPLACED_IDLE: u64 = 60;
 
 /// batches a picture read for a texture no longer drawn waits to be
@@ -1453,8 +1492,12 @@ const REPLACED_IDLE: u64 = 60;
 const WAITING_IDLE: u64 = 120;
 
 /// batches pictures wait to be read and uploaded after the GPU had no
-/// memory for one.
+/// memory for one and nothing off-screen could be evicted.
 const REPLACING_PAUSE: u64 = 60;
+
+/// batches between gradual OOM budget cap recovery steps when no further OOMs occur.
+const OOM_RECOVER_INTERVAL: u64 = 120;
+const OOM_RECOVER_STEP: u64 = 128 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PipelineKey {
@@ -2724,16 +2767,50 @@ pub struct Hardware {
     copies: QuickMap<(DrawnTexture, u32), Copied>,
     /// texture pack pictures, by the hash of the textures they replace.
     replaced: HashMap<u64, Replaced>,
-    /// the bytes those take, and how many they may, half the GPU's memory.
+    /// reverse lookup from `vk::ImageView` to replacement hash so `replay_between_ops`
+    /// can refresh `replaced.used` in O(1) when replaying a cached frame tape.
+    replaced_by_view: QuickMap<vk::ImageView, u64>,
+    /// Device-local 64 MiB slab suballocator dedicated exclusively to HD
+    /// replacement `vk::Image` allocations (eliminating NVIDIA's 4,096
+    /// per-allocation cap and avoiding `bufferImageGranularity` hazards).
+    replaced_slabs: SlabPool<vk::DeviceMemory>,
+    /// Evicted HD replacement images waiting for the batch that last used them
+    /// to finish executing on the GPU before destroying image/view and returning
+    /// their slab allocation.
+    retired_replaced: Vec<(u64, ReplacedImage)>,
+    /// Live HD replacement bytes currently accounted in `self.replaced`.
     replaced_bytes: u64,
+    /// Static upper-bound VRAM budget for HD replacements (computed from device
+    /// local heap size & GPU class, or overridden in tests).
     replaced_budget: u64,
-    /// how many of them may stay, each being memory of its own, of which
-    /// some drivers give out 4096 in all.
-    replaced_most: usize,
+    /// Largest `DEVICE_LOCAL` heap size in bytes (used for OOM budget floor).
+    local_vram: u64,
+    /// Index of the largest `DEVICE_LOCAL` memory heap (for `VK_EXT_memory_budget`).
+    device_local_heap: Option<usize>,
+    /// Whether the physical device exposes `VK_EXT_memory_budget`.
+    has_memory_budget: bool,
+    /// Most recently queried dynamic VRAM budget from `VK_EXT_memory_budget`
+    /// (clamped to `replaced_budget`), refreshed periodically and before eviction.
+    dynamic_replaced_budget: u64,
+    /// Temporary lower budget ceiling applied after a GPU OOM error; relaxes
+    /// gradually once batches succeed without further OOMs.
+    replaced_oom_cap: Option<u64>,
+    /// Batch at which the last OOM (or last OOM cap recovery step) occurred.
+    replaced_last_oom_batch: u64,
+    /// Hard upper bound on total `VkDeviceMemory` allocations (slabs + oversized
+    /// dedicated images) owned by `replaced_slabs` — replaces the old artificial
+    /// per-texture `replaced_most` count cap.
+    replaced_max_allocs: usize,
     /// how long the batch being recorded spent uploading them, and how many
     /// bytes it uploaded.
     replacing: (std::time::Duration, u64),
-    /// the buffers they were uploaded from, by batch, freed once it is done.
+    /// Reusable host-visible staging buffers for >`RING_PICTURE` HD texture
+    /// uploads: `(last_used_batch, buffer)`. Reused once `last_used_batch`
+    /// completes; freed when idle for `REPLACED_IDLE` batches, on OOM, or on
+    /// `clear_replaced`.
+    picture_staging: Vec<(u64, Buffer)>,
+    /// One-shot staging buffers (depth uploads or overflow >`RING_PICTURE`
+    /// uploads), by batch, freed once it is done.
     staged: Vec<(u64, Buffer)>,
     /// pictures asked for and not uploaded yet, by hash, with the batch
     /// they were last asked for in.
@@ -2766,7 +2843,7 @@ pub struct Hardware {
     /// the batch the draw a draw in between follows staged its vertices
     /// and its indices in, and where, which the one in between reads too.
     twinned_inputs: Option<(u64, Staged, Staged)>,
-    /// arbitrary-t (> 60 FPS) replay interpolation mode: records a double-buffered
+    /// arbitrary-t (> 60 FPS) replay interpolation mode: records a triple-buffered
     /// twin tape during emulation and replays it on demand at any `t` on present.
     replay_mode: bool,
     /// pending sparse uniform delta for the current draw in `replay_mode`.
@@ -2774,11 +2851,16 @@ pub struct Hardware {
     /// `(slot_idx, op_idx, flip)` of a just-recorded moving `Geometry::Placed` draw
     /// awaiting its `t = 0.0` vertex capture.
     replay_placed_pending: Option<(usize, usize, u8)>,
-    /// double-buffered frame tapes (one being built, one frozen for replay).
-    replay_slots: [ReplaySlot; 2],
+    /// triple-buffered frame tapes (one active for replay, one building, one retiring)
+    /// so `commit_replay_frame()` never stalls waiting on a just-replayed slot.
+    replay_slots: [ReplaySlot; REPLAY_SLOTS],
     replay_build: usize,
     replay_active: Option<usize>,
     replay_batch: Option<u64>,
+    /// monotonic counter incremented at the start of each `replay_between_ops`
+    /// so mid-replay `RING_FLUSH` submits never invalidate an earlier stereo eye's
+    /// `twin_upright` image.
+    replay_gen: u64,
     replaying: bool,
     batch: u64,
     name: String,
@@ -2996,6 +3078,43 @@ impl Hardware {
             let compiler = Compiler::start(device.clone(), pipeline_cache, kept_pipelines.clone(), layout, fragments, dynamic, depth_format, libraries.clone());
             let blend_state = dynamic.blend.then(|| ash::ext::extended_dynamic_state3::Device::new(&instance, &device));
             let logic_op_state = dynamic.logic_op.then(|| ash::ext::extended_dynamic_state2::Device::new(&instance, &device));
+            let available_exts = instance.enumerate_device_extension_properties(physical).unwrap_or_default();
+            let has_memory_budget = has_extension(&available_exts, ash::ext::memory_budget::NAME);
+            let heaps = &memory_types.memory_heaps[..memory_types.memory_heap_count as usize];
+            let device_local_heap = heaps
+                .iter()
+                .enumerate()
+                .filter(|(_, heap)| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                .max_by_key(|(_, heap)| heap.size)
+                .map(|(idx, _)| idx);
+            let local_vram = device_local_heap.map_or(1 << 30, |idx| heaps[idx].size);
+            let replaced_budget = {
+                #[cfg(target_os = "android")]
+                {
+                    (local_vram / 4).min(768 << 20)
+                }
+                #[cfg(not(target_os = "android"))]
+                match properties.device_type {
+                    vk::PhysicalDeviceType::INTEGRATED_GPU => (local_vram / 2).min(3 << 30),
+                    _ => (local_vram * 3 / 4).min(6 << 30),
+                }
+            };
+            let dynamic_replaced_budget = query_vram_budget(
+                &instance,
+                physical,
+                has_memory_budget,
+                device_local_heap,
+                0,
+                replaced_budget,
+            );
+            log::info!(
+                "HD texture slab streaming: local_vram={} MiB, budget={} MiB (VK_EXT_memory_budget={has_memory_budget}, effective={} MiB, slab={} MiB)",
+                local_vram >> 20,
+                replaced_budget >> 20,
+                dynamic_replaced_budget >> 20,
+                SLAB_SIZE >> 20,
+            );
+            let replaced_max_allocs = ((properties.limits.max_memory_allocation_count / 2).min(2048) as usize).max(16);
             let mut hardware = Hardware {
                 ring: unmade(),
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
@@ -3072,25 +3191,20 @@ impl Hardware {
                 textures: QuickMap::default(),
                 copies: QuickMap::default(),
                 replaced: HashMap::new(),
+                replaced_by_view: QuickMap::default(),
+                replaced_slabs: SlabPool::new(SLAB_SIZE),
+                retired_replaced: Vec::new(),
                 replaced_bytes: 0,
-                // half the GPU's own memory, up to 4 GiB, and a quarter, up
-                // to 2, of an integrated one's, which is the computer's
-                replaced_budget: {
-                    let heaps = &memory_types.memory_heaps[..memory_types.memory_heap_count as usize];
-                    let local = heaps.iter().filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|heap| heap.size);
-                    let local = local.max().unwrap_or(1 << 30);
-                    #[cfg(target_os = "android")]
-                    {
-                        (local / 4).min(768 * 1024 * 1024)
-                    }
-                    #[cfg(not(target_os = "android"))]
-                    match properties.device_type {
-                        vk::PhysicalDeviceType::INTEGRATED_GPU => (local / 4).min(2 << 30),
-                        _ => (local / 2).min(4 << 30),
-                    }
-                },
-                replaced_most: (properties.limits.max_memory_allocation_count / 2).min(4096) as usize,
+                replaced_budget,
+                local_vram,
+                device_local_heap,
+                has_memory_budget,
+                dynamic_replaced_budget,
+                replaced_oom_cap: None,
+                replaced_last_oom_batch: 0,
+                replaced_max_allocs,
                 replacing: (std::time::Duration::ZERO, 0),
+                picture_staging: Vec::new(),
                 staged: Vec::new(),
                 waiting: HashMap::new(),
                 replacing_from: 0,
@@ -3107,10 +3221,11 @@ impl Hardware {
                 replay_mode: false,
                 pending_delta: None,
                 replay_placed_pending: None,
-                replay_slots: [ReplaySlot::default(), ReplaySlot::default()],
+                replay_slots: std::array::from_fn(|_| ReplaySlot::default()),
                 replay_build: 0,
                 replay_active: None,
                 replay_batch: None,
+                replay_gen: 0,
                 replaying: false,
                 batch: 0,
                 name,
@@ -3414,27 +3529,139 @@ impl Hardware {
         }
     }
 
-    /// memory with at least flags, and the flags it really has.
-    fn allocate(
+    /// finds the first memory type index satisfying `requirements` and `flags`.
+    fn find_memory_type(
         &self,
         requirements: vk::MemoryRequirements,
         flags: vk::MemoryPropertyFlags,
-    ) -> Result<(vk::DeviceMemory, vk::MemoryPropertyFlags), String> {
+    ) -> Result<(u32, vk::MemoryPropertyFlags), String> {
         let types = &self.memory_types.memory_types[..self.memory_types.memory_type_count as usize];
         let index = types
             .iter()
             .enumerate()
             .position(|(i, t)| requirements.memory_type_bits & (1 << i) != 0 && t.property_flags.contains(flags))
             .ok_or("no memory type fits")?;
+        Ok((index as u32, types[index].property_flags))
+    }
+
+    /// memory with at least flags, and the flags it really has.
+    fn allocate(
+        &self,
+        requirements: vk::MemoryRequirements,
+        flags: vk::MemoryPropertyFlags,
+    ) -> Result<(vk::DeviceMemory, vk::MemoryPropertyFlags), String> {
+        let (index, props) = self.find_memory_type(requirements, flags)?;
         // SAFETY: an allocation of a type the device reported
         let memory = unsafe {
             self.device.allocate_memory(
-                &vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(index as u32),
+                &vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(index),
                 None,
             )
         }
         .map_err(vk_error("allocate memory"))?;
-        Ok((memory, types[index].property_flags))
+        Ok((memory, props))
+    }
+
+    /// Creates an optimal-tiling HD replacement `vk::Image` + `vk::ImageView`
+    /// suballocated from [`Self::replaced_slabs`] (dedicated fallback if a
+    /// single image exceeds `SLAB_SIZE`). Does NOT record any layout transition
+    /// command yet so callers can cleanly destroy it on staging errors without
+    /// leaving dangling handles in the active command buffer.
+    fn create_replaced_image(&mut self, width: u32, height: u32, levels: u32) -> Result<ReplacedImage, String> {
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        // SAFETY: plain object creation on our device with validated parameters.
+        unsafe {
+            let image = self
+                .device
+                .create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(COLOR_FORMAT)
+                        .extent(vk::Extent3D { width, height, depth: 1 })
+                        .mip_levels(levels)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(usage)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                        .initial_layout(vk::ImageLayout::UNDEFINED),
+                    None,
+                )
+                .map_err(vk_error("create an image"))?;
+            let requirements = self.device.get_image_memory_requirements(image);
+            let (mem_type, _) = match self.find_memory_type(requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                Ok(found) => found,
+                Err(error) => {
+                    self.device.destroy_image(image, None);
+                    return Err(error);
+                }
+            };
+            let device = &self.device;
+            let alloc = match self.replaced_slabs.alloc(mem_type, requirements.size, requirements.alignment, |ty, size| {
+                device
+                    .allocate_memory(
+                        &vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty),
+                        None,
+                    )
+                    .map_err(vk_error("allocate slab memory"))
+            }) {
+                Ok(alloc) => alloc,
+                Err(error) => {
+                    self.device.destroy_image(image, None);
+                    return Err(error);
+                }
+            };
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(levels)
+                .layer_count(1);
+            let view = self
+                .device
+                .bind_image_memory(image, alloc.memory, alloc.offset)
+                .map_err(vk_error("bind image memory"))
+                .and_then(|()| {
+                    self.device
+                        .create_image_view(
+                            &vk::ImageViewCreateInfo::default()
+                                .image(image)
+                                .view_type(vk::ImageViewType::TYPE_2D)
+                                .format(COLOR_FORMAT)
+                                .subresource_range(range),
+                            None,
+                        )
+                        .map_err(vk_error("create an image view"))
+                });
+            let view = match view {
+                Ok(view) => view,
+                Err(error) => {
+                    self.device.destroy_image(image, None);
+                    let device = &self.device;
+                    self.replaced_slabs.free(alloc, |memory| device.free_memory(memory, None));
+                    return Err(error);
+                }
+            };
+            Ok(ReplacedImage { image, view, alloc })
+        }
+    }
+
+    /// Destroys a slab-backed (or oversized dedicated) HD replacement image and
+    /// returns its allocation to [`Self::replaced_slabs`], automatically freeing
+    /// completely empty slabs back to Vulkan.
+    fn destroy_replaced_image(&mut self, image: ReplacedImage) {
+        // SAFETY: only called once all GPU work referencing `image` has completed.
+        unsafe {
+            if image.view != vk::ImageView::null() {
+                self.device.destroy_image_view(image.view, None);
+            }
+            self.device.destroy_image(image.image, None);
+        }
+        let device = &self.device;
+        self.replaced_slabs.free(image.alloc, |memory| {
+            // SAFETY: `SlabPool::free` only invokes this when a dedicated allocation
+            // or a completely empty slab (0 live allocations) is released, and every
+            // image in it already finished executing on the GPU before reaching here.
+            unsafe { device.free_memory(memory, None) };
+        });
     }
 
     /// an image in device memory, put in the general layout by the batch
@@ -4228,7 +4455,7 @@ impl Hardware {
                     twin_generation: 0,
                     cleared_to: None,
                     twin_upright: None,
-                    twin_init: [None, None],
+                    twin_init: [const { Vec::new() }; REPLAY_SLOTS],
                     overdrawn_epoch: 0,
                     overdrawn_rows: None,
                     overdrawn_pair: None,
@@ -4385,7 +4612,10 @@ impl Hardware {
             self.pending_delta = None;
             self.replay_active = None;
             self.replay_batch = None;
-            self.replay_slots[self.replay_build].reset_recording();
+            self.replay_placed_pending = None;
+            for slot in &mut self.replay_slots {
+                slot.reset_recording();
+            }
             for surface in &mut self.surfaces {
                 surface.untwin();
             }
@@ -4727,15 +4957,20 @@ impl Hardware {
 
     /// the image of a texture pack's picture for a texture of size, and
     /// the smallest of its sizes to draw with, uploaded once it has been
-    /// read, none until then, or while the pictures take most of the room
-    /// they may, the texture drawing as it is meanwhile.
+    /// read, none until then, the texture drawing as it is meanwhile.
+    ///
+    /// Never deadlocks behind a count cap or a 7/8 `crowded()` gate: if the
+    /// live cache would exceed the effective VRAM budget, oldest off-screen
+    /// textures (`used < self.batch` and not pinned in replay tapes) are
+    /// evicted on demand first, with GPU-safe deferred destruction for any
+    /// texture still referenced by an in-flight batch.
     fn replacement(&mut self, material: &Arc<Material>, size: (u32, u32)) -> Option<(vk::ImageView, u32)> {
         let (hash, batch) = (material.hash(), self.batch);
         if let Some(replaced) = self.replaced.get_mut(&hash) {
             replaced.used = batch;
             return Some((replaced.image.view, replaced.smallest(size)));
         }
-        if self.crowded() || batch < self.replacing_from {
+        if batch < self.replacing_from {
             return None;
         }
         // read meanwhile, uploaded in a batch with room for it
@@ -4752,9 +4987,35 @@ impl Hardware {
             return None;
         }
         let (spent, uploaded) = self.replacing;
-        if spent >= REPLACING_TIME || uploaded >= REPLACING_BYTES || self.replaced_bytes + bytes > self.replaced_budget {
+        if spent >= REPLACING_TIME || uploaded >= REPLACING_BYTES {
             return None;
         }
+
+        // Check effective VRAM budget and evict oldest off-screen textures on
+        // demand before ever refusing a needed on-screen texture.
+        let mut effective_budget = self.effective_replaced_budget();
+        if self.replaced_bytes + bytes > effective_budget
+            || self.replaced_slabs.vk_allocation_count() >= self.replaced_max_allocs
+        {
+            let _ = self.retire_finished();
+            self.drain_retired_replaced();
+            effective_budget = self.refresh_replaced_budget();
+            if self.replaced_bytes + bytes > effective_budget {
+                let target = effective_budget.saturating_sub(bytes);
+                self.evict_replaced_to_budget(target);
+            }
+            if self.replaced_bytes + bytes > effective_budget {
+                // Every remaining cached texture is live in the current batch
+                // (or pinned in an active replay tape) and cannot be evicted yet.
+                return None;
+            }
+            if self.replaced_slabs.vk_allocation_count() >= self.replaced_max_allocs
+                && bytes > SLAB_SIZE
+            {
+                return None;
+            }
+        }
+
         let start = std::time::Instant::now();
         let image = self.upload_picture(&picture);
         self.replacing = (spent + start.elapsed(), uploaded + bytes);
@@ -4763,50 +5024,144 @@ impl Hardware {
                 // the GPU's copy is the one kept, read again should it go
                 material.release();
                 self.waiting.remove(&hash);
-                self.replaced_bytes += bytes;
-                let replaced = Replaced { image, bytes, used: batch, width, height, levels: picture.levels.len() as u32 };
-                let found = (replaced.image.view, replaced.smallest(size));
+                let accounted_bytes = image.alloc.size.max(bytes);
+                self.replaced_bytes += accounted_bytes;
+                let view = image.view;
+                let replaced = Replaced {
+                    image,
+                    bytes: accounted_bytes,
+                    used: batch,
+                    width,
+                    height,
+                    levels: picture.levels.len() as u32,
+                };
+                let found = (view, replaced.smallest(size));
+                self.replaced_by_view.insert(view, hash);
                 self.replaced.insert(hash, replaced);
                 Some(found)
             }
             Err(error) => {
-                // memory may well come free, the picture waits until then
-                log::warn!("a texture pack picture can't go on the GPU yet, {error}");
-                self.replacing_from = batch + REPLACING_PAUSE;
+                // Recover proactively from GPU OOM / WDDM VRAM pressure instead
+                // of looping on failure with a full cache.
+                log::warn!("a texture pack picture ({width}x{height}) can't go on the GPU yet, {error}");
+                self.recover_from_picture_oom(bytes);
                 None
             }
         }
     }
 
-    /// uploads a picture and its smaller sizes, through the ring when there
-    /// is room, otherwise through a buffer of its own, as one can be bigger
-    /// than the ring.
-    fn upload_picture(&mut self, picture: &crate::pack::Picture) -> Result<Image, String> {
+    /// Acquires a reusable (or overflow one-shot) host-visible staging buffer
+    /// for a >`RING_PICTURE` HD texture upload and copies `texels` into it.
+    fn acquire_picture_staging(&mut self, size: u64, texels: &[u8]) -> Result<Result<usize, Buffer>, String> {
+        let has_ready = self.picture_staging.iter().any(|&(last, _)| self.batch_completed(last));
+        if !has_ready && !self.in_flight.is_empty() {
+            let _ = self.retire_finished();
+        }
+        // Prefer the smallest completed reusable buffer that already fits `size`.
+        if let Some(idx) = self
+            .picture_staging
+            .iter()
+            .enumerate()
+            .filter(|(_, &(last, ref buf))| self.batch_completed(last) && buf.size >= size)
+            .min_by_key(|(_, (_, buf))| buf.size)
+            .map(|(idx, _)| idx)
+        {
+            let mapped = self.picture_staging[idx].1.mapped;
+            // SAFETY: buffer is host-visible, mapped for at least `size` bytes,
+            // and `batch_completed(last)` guarantees the GPU is done reading it.
+            unsafe { std::ptr::copy_nonoverlapping(texels.as_ptr(), mapped, texels.len()) };
+            return Ok(Ok(idx));
+        }
+        // Otherwise grow an idle reusable buffer (freeing the smaller one first
+        // to keep peak host-visible memory low).
+        if let Some(idx) = self
+            .picture_staging
+            .iter()
+            .position(|&(last, _)| self.batch_completed(last))
+        {
+            let (_, old) = self.picture_staging.swap_remove(idx);
+            self.destroy_buffer(&old);
+            let alloc_size = size.div_ceil(4 << 20) * (4 << 20);
+            let buf = self.buffer(alloc_size, vk::BufferUsageFlags::TRANSFER_SRC, false)?;
+            // SAFETY: newly allocated buffer mapped for `alloc_size >= texels.len()`.
+            unsafe { std::ptr::copy_nonoverlapping(texels.as_ptr(), buf.mapped, texels.len()) };
+            let new_idx = self.picture_staging.len();
+            self.picture_staging.push((self.batch, buf));
+            return Ok(Ok(new_idx));
+        }
+        // Allocate a fresh reusable buffer up to the small cap; beyond that,
+        // fall back to a one-shot buffer freed as soon as this batch completes.
+        if self.picture_staging.len() < MAX_REUSABLE_PICTURE_STAGING {
+            let alloc_size = size.div_ceil(4 << 20) * (4 << 20);
+            let buf = self.buffer(alloc_size, vk::BufferUsageFlags::TRANSFER_SRC, false)?;
+            // SAFETY: newly allocated buffer mapped for `alloc_size >= texels.len()`.
+            unsafe { std::ptr::copy_nonoverlapping(texels.as_ptr(), buf.mapped, texels.len()) };
+            let new_idx = self.picture_staging.len();
+            self.picture_staging.push((self.batch, buf));
+            return Ok(Ok(new_idx));
+        }
+        let one_shot = self.buffer(size, vk::BufferUsageFlags::TRANSFER_SRC, false)?;
+        // SAFETY: newly allocated buffer mapped for `size == texels.len()`.
+        unsafe { std::ptr::copy_nonoverlapping(texels.as_ptr(), one_shot.mapped, texels.len()) };
+        Ok(Err(one_shot))
+    }
+
+    /// uploads a picture and its smaller sizes into a slab-backed (or oversized
+    /// dedicated) device-local image, staging through the ring when there is
+    /// room and reusing a growable staging buffer for larger pictures.
+    fn upload_picture(&mut self, picture: &crate::pack::Picture) -> Result<ReplacedImage, String> {
         let (width, height) = (picture.width, picture.height);
+        self.begin()?;
         self.mark(Work::Upload, false);
         self.end_rendering();
         let size = picture.texels.len() as u64;
-        let (source, start, staging) = if size <= RING_PICTURE && self.used + size <= RING_FLUSH {
-            let offset = self.stage(size, 16)?;
-            self.ring(offset, size).copy_from_slice(&picture.texels);
-            (self.ring.buffer, offset, None)
-        } else {
-            let staging = self.buffer(size, vk::BufferUsageFlags::TRANSFER_SRC, false)?;
-            // SAFETY: the buffer is mapped for its whole size, the picture's
-            unsafe { std::ptr::copy_nonoverlapping(picture.texels.as_ptr(), staging.mapped, picture.texels.len()) };
-            (staging.buffer, 0, Some(staging))
-        };
-        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
         let levels = picture.levels.len() as u32;
-        let image = match self.image_levels(width, height, levels, COLOR_FORMAT, usage, vk::ImageAspectFlags::COLOR) {
-            Ok(image) => image,
-            Err(error) => {
-                if let Some(staging) = staging {
-                    self.destroy_buffer(&staging);
+        let image = self.create_replaced_image(width, height, levels)?;
+
+        enum StagingSource {
+            Ring(u64),
+            Reusable(usize),
+            OneShot(Buffer),
+        }
+        let staging = if size <= RING_PICTURE && self.used.next_multiple_of(16) + size <= RING_FLUSH {
+            match self.stage(size, 16) {
+                Ok(offset) => {
+                    self.ring(offset, size).copy_from_slice(&picture.texels);
+                    StagingSource::Ring(offset)
                 }
-                return Err(error);
+                Err(error) => {
+                    self.destroy_replaced_image(image);
+                    return Err(error);
+                }
+            }
+        } else {
+            match self.acquire_picture_staging(size, &picture.texels) {
+                Ok(Ok(idx)) => StagingSource::Reusable(idx),
+                Ok(Err(buf)) => StagingSource::OneShot(buf),
+                Err(error) => {
+                    self.destroy_replaced_image(image);
+                    return Err(error);
+                }
             }
         };
+
+        let (source, start) = match &staging {
+            StagingSource::Ring(offset) => (self.ring.buffer, *offset),
+            StagingSource::Reusable(idx) => (self.picture_staging[*idx].1.buffer, 0),
+            StagingSource::OneShot(buf) => (buf.buffer, 0),
+        };
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(levels)
+            .layer_count(1);
+        let barrier = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::NONE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .image(image.image)
+            .subresource_range(range)];
         let regions: Vec<vk::BufferImageCopy> = picture
             .levels
             .iter()
@@ -4815,19 +5170,31 @@ impl Hardware {
                 vk::BufferImageCopy::default()
                     .buffer_offset(start + level.offset as u64)
                     .image_subresource(
-                        vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(index as u32).layer_count(1),
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(index as u32)
+                            .layer_count(1),
                     )
                     .image_extent(vk::Extent3D { width: level.width, height: level.height, depth: 1 })
             })
             .collect();
-        // SAFETY: recording, the regions lie inside the buffer and the image
+        // SAFETY: recording, outside rendering; the barrier transitions `image`
+        // into GENERAL before copying, and all regions lie within buffer/image.
         unsafe {
+            self.cmd_pipeline_barrier2(&vk::DependencyInfo::default().image_memory_barriers(&barrier));
             self.unfenced = true;
-            self.device.cmd_copy_buffer_to_image(self.commands, source, image.image, vk::ImageLayout::GENERAL, &regions)
-        };
+            self.device
+                .cmd_copy_buffer_to_image(self.commands, source, image.image, vk::ImageLayout::GENERAL, &regions);
+        }
         self.uploads = true;
-        if let Some(staging) = staging {
-            self.staged.push((self.batch, staging));
+        match staging {
+            StagingSource::Ring(_) => {}
+            StagingSource::Reusable(idx) => {
+                self.picture_staging[idx].0 = self.batch;
+            }
+            StagingSource::OneShot(buf) => {
+                self.staged.push((self.batch, buf));
+            }
         }
         Ok(image)
     }
@@ -6947,14 +7314,25 @@ impl Hardware {
         let constants = constants_for(s_scale);
         let unscaled_constants = constants_for(1);
         // and in between, from the input's twin into the output's, which
-        // holds what the output did before
+        // holds what the output did before. For top-screen linear outputs
+        // (`!output_tiled && output_height >= 400 && direct`), always keep
+        // `twin_upright` synchronized even if one Stereo 3D eye had zero
+        // moving draws so both eyes present at the same timestamp.
+        let top_screen_out = !t.output_tiled && t.output_height >= 400 && self.direct;
+        let source_replay_twinned = self.replay_slots[self.replay_build].is_twinned(source);
+        let target_replay_twinned = self.replay_slots[self.replay_build].is_twinned(target);
         let replay_twinned = self.replay_mode
             && self.twins
             && !self.replay_slots[self.replay_build].overflowed
-            && (self.replay_slots[self.replay_build].is_twinned(source)
-                || self.replay_slots[self.replay_build].is_twinned(target));
+            && (source_replay_twinned || target_replay_twinned || top_screen_out);
         let replay_twinned = replay_twinned
-            && match self.replay_ensure_twin(target) {
+            && match (|| -> Result<(), String> {
+                if !source_replay_twinned {
+                    self.replay_ensure_twin(source)?;
+                }
+                self.replay_ensure_twin(target)?;
+                Ok(())
+            })() {
                 Ok(()) => true,
                 Err(error) => {
                     log::error!("the GPU could not prepare replay transfer target, {error}");
@@ -6962,7 +7340,9 @@ impl Hardware {
                     false
                 }
             };
-        let twinned = !self.replay_mode && self.twins && (self.surfaces[source].twinned || self.surfaces[target].twinned);
+        let twinned = !self.replay_mode
+            && self.twins
+            && (self.surfaces[source].twinned || self.surfaces[target].twinned || top_screen_out);
         let twinned = twinned
             && match self.make_twin(target) {
                 Ok(()) => true,
@@ -7670,7 +8050,7 @@ impl Hardware {
             let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
             self.end_rendering();
             let image = self.image(width, height, COLOR_FORMAT, usage, vk::ImageAspectFlags::COLOR)?;
-            let upright = Some(Upright { image, batch: 0, current: false });
+            let upright = Some(Upright { image, batch: 0, replay_gen: 0, current: false });
             match twin {
                 true => self.surfaces[index].twin_upright = upright,
                 false => self.surfaces[index].upright = upright,
@@ -7680,6 +8060,7 @@ impl Hardware {
         self.end_rendering();
         self.barrier();
         let batch = self.batch;
+        let replay_gen = if twin && self.replaying { self.replay_gen } else { 0 };
         let from = self.surface_view(index, twin);
         let surface = &mut self.surfaces[index];
         let upright = match twin {
@@ -7688,6 +8069,7 @@ impl Hardware {
         };
         let Some(upright) = upright else { unreachable!("made above") };
         upright.batch = batch;
+        upright.replay_gen = replay_gen;
         upright.current = true;
         let source = [vk::DescriptorImageInfo::default().image_view(from).image_layout(vk::ImageLayout::GENERAL)];
         let target = [vk::DescriptorImageInfo::default().image_view(upright.image.view).image_layout(vk::ImageLayout::GENERAL)];
@@ -7731,7 +8113,12 @@ impl Hardware {
             true => self.surfaces[index]
                 .twin_upright
                 .as_ref()
-                .filter(|upright| upright.batch == screen.batch || self.replay_batch == Some(upright.batch)),
+                .filter(|upright| {
+                    upright.batch == screen.batch
+                        || (self.replay_batch.is_some()
+                            && ((self.replay_gen != 0 && upright.replay_gen == self.replay_gen)
+                                || self.replay_batch == Some(upright.batch)))
+                }),
             false => self.surfaces[index].upright.as_ref(),
         };
         let image = upright.ok_or("nothing upright")?.image.image;
@@ -7859,18 +8246,19 @@ impl Hardware {
             .cleared_to
             .filter(|&(generation, _)| twin_clear && generation == self.surfaces[index].generation)
             .map(|(_, value)| value);
-        if cleared_to.is_none() {
+        let init_index = if cleared_to.is_none() {
             self.begin()?;
             self.end_rendering();
-            if self.surfaces[index].twin_init[slot_idx].is_none() {
+            let init_idx = self.replay_slots[slot_idx].twin_init_count(index);
+            if init_idx >= self.surfaces[index].twin_init[slot_idx].len() {
                 let (format, usage, aspect) = surface_image(kind, self.depth_format);
                 let init_img = self.image(width, height, format, usage, aspect)?;
-                self.surfaces[index].twin_init[slot_idx] = Some(init_img);
+                self.surfaces[index].twin_init[slot_idx].push(init_img);
             }
             self.mark(Work::Twin, false);
             self.barrier();
             let s = &self.surfaces[index];
-            let Some(init_img) = &s.twin_init[slot_idx] else { unreachable!("made above") };
+            let init_img = &s.twin_init[slot_idx][init_idx];
             let aspect = match kind {
                 Kind::Color(_) => vk::ImageAspectFlags::COLOR,
                 Kind::Depth(_) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
@@ -7914,9 +8302,13 @@ impl Hardware {
                 }
             }
             self.uploads = true;
-        }
+            self.replay_slots[slot_idx].record_twin_init(index, init_idx + 1);
+            Some(init_idx)
+        } else {
+            None
+        };
         let slot = &mut self.replay_slots[slot_idx];
-        slot.ops.push(ReplayOp::InitTwin { surface: index, cleared_to });
+        slot.ops.push(ReplayOp::InitTwin { surface: index, cleared_to, init_index });
         slot.mark_twinned(index);
         Ok(())
     }
@@ -8057,7 +8449,7 @@ impl Hardware {
             return false;
         }
         self.replay_active = Some(build);
-        self.replay_build = build ^ 1;
+        self.replay_build = (build + 1) % self.replay_slots.len();
         let next = self.replay_build;
         if let Some(batch) = self.replay_slots[next].last_batch {
             let _ = self.wait_for(batch);
@@ -8066,12 +8458,14 @@ impl Hardware {
         true
     }
 
-    /// clears the active and building replay tapes (e.g. across a camera cut or menu).
+    /// clears all replay tapes (e.g. across a camera cut or menu).
     pub(crate) fn discard_replay_frame(&mut self) {
         self.replay_active = None;
         self.replay_batch = None;
         self.replay_placed_pending = None;
-        self.replay_slots[self.replay_build].reset_recording();
+        for slot in &mut self.replay_slots {
+            slot.reset_recording();
+        }
     }
 
     /// replays the active 30 Hz frame's twin tape at interpolation fraction `t`
@@ -8107,6 +8501,22 @@ impl Hardware {
         let Some(slot_buf) = self.replay_slots[slot_idx].buffer.as_ref().map(|b| b.buffer) else {
             return Ok(false);
         };
+        self.replay_gen = self.replay_gen.wrapping_add(1).max(1);
+        // Pre-touch all HD replacement textures referenced by this replay tape
+        // with the current batch before any mid-replay `submit()` can run.
+        if !self.replaced_by_view.is_empty() {
+            for op in ops {
+                if let ReplayOp::Draw { recorded, .. } = op {
+                    for view in recorded.views {
+                        if let Some(&hash) = self.replaced_by_view.get(&view) {
+                            if let Some(replaced) = self.replaced.get_mut(&hash) {
+                                replaced.used = self.batch;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for surface in &mut self.surfaces {
             surface.twinned = false;
         }
@@ -8123,7 +8533,7 @@ impl Hardware {
 
         for op in ops {
             match op {
-                ReplayOp::InitTwin { surface, cleared_to } => {
+                ReplayOp::InitTwin { surface, cleared_to, init_index } => {
                     close_pass(self, &mut into);
                     let index = *surface;
                     let (width, height, kind) = {
@@ -8156,7 +8566,7 @@ impl Hardware {
                                 self.device.cmd_clear_depth_stencil_image(self.commands, twin, vk::ImageLayout::GENERAL, &value.depth_stencil, &range);
                             }
                             (None, _) => {
-                                if let Some(init_img) = self.surfaces[index].twin_init[slot_idx].as_ref() {
+                                if let Some(init_img) = init_index.and_then(|i| self.surfaces[index].twin_init[slot_idx].get(i)) {
                                     self.device.cmd_copy_image(
                                         self.commands,
                                         init_img.image,
@@ -8255,6 +8665,15 @@ impl Hardware {
                         close_pass(self, &mut into);
                         self.submit()?;
                         self.begin()?;
+                    }
+                    if !self.replaced_by_view.is_empty() {
+                        for view in recorded.views {
+                            if let Some(&hash) = self.replaced_by_view.get(&view) {
+                                if let Some(replaced) = self.replaced.get_mut(&hash) {
+                                    replaced.used = self.batch;
+                                }
+                            }
+                        }
                     }
                     let buffers = (recorded.color, recorded.depth);
                     if into != Some(buffers) {
@@ -8364,12 +8783,17 @@ impl Hardware {
         let Some(replay_batch) = self.replay_batch else {
             return Ok(None);
         };
+        let replay_gen = self.replay_gen;
         let (row_pixels, rows) = screen.size;
         let found = self.surfaces.iter().position(|s| {
             s.addr == screen.addr && s.width == row_pixels && s.height == rows && s.kind == Kind::Color(screen.format) && !s.tiled
         });
         let Some(index) = found else { return Ok(None) };
-        let Some(upright) = self.surfaces[index].twin_upright.as_ref().filter(|u| u.batch == replay_batch) else {
+        let Some(upright) = self.surfaces[index]
+            .twin_upright
+            .as_ref()
+            .filter(|u| (replay_gen != 0 && u.replay_gen == replay_gen) || u.batch == replay_batch)
+        else {
             return Ok(None);
         };
         let view = upright.image.view;
@@ -8388,6 +8812,7 @@ impl Hardware {
     #[cfg(test)]
     pub(crate) fn replay_pixels(&mut self, screen: ScreenRef) -> Result<(Vec<u8>, u32), String> {
         let replay_batch = self.replay_batch.ok_or("no replay frame rendered")?;
+        let replay_gen = self.replay_gen;
         let (row_pixels, rows) = screen.size;
         let index = self
             .surfaces
@@ -8397,7 +8822,7 @@ impl Hardware {
         let upright = self.surfaces[index]
             .twin_upright
             .as_ref()
-            .filter(|u| u.batch == replay_batch)
+            .filter(|u| (replay_gen != 0 && u.replay_gen == replay_gen) || u.batch == replay_batch)
             .ok_or("replay screen has no upright image for replay batch")?;
         let image = upright.image.image;
         let s_scale = self.surfaces[index].twin_scale;
@@ -8719,17 +9144,63 @@ impl Hardware {
         self.batch += 1;
 
         // textures nobody drew with for a while go, long after the GPU
-        // last used them
+        // last used them. Never evict while replaying or while any active/building
+        // replay tape still holds a `vk::ImageView`/`vk::Image` handle to them.
         let batch = self.batch;
-        if batch % 64 == 0 {
-            let stale: Vec<usize> = self.textures.iter().filter(|(_, t)| batch - t.used > 600).map(|(&k, _)| k).collect();
+        if batch % 64 == 0 && !self.replaying {
+            let mut pinned_views = Vec::new();
+            let mut pinned_images = Vec::new();
+            let mut pinned_copy_keys = Vec::new();
+            for slot in &self.replay_slots {
+                for op in &slot.ops {
+                    match op {
+                        ReplayOp::Draw { recorded, .. } => {
+                            for view in recorded.views {
+                                if view != vk::ImageView::null() {
+                                    pinned_views.push(view);
+                                }
+                            }
+                        }
+                        ReplayOp::CopyTexture { copy_key, memory_image, .. } => {
+                            pinned_copy_keys.push(*copy_key);
+                            if let Some(img) = *memory_image {
+                                pinned_images.push(img);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            pinned_views.sort_unstable();
+            pinned_views.dedup();
+            pinned_images.sort_unstable();
+            pinned_images.dedup();
+            let stale: Vec<usize> = self
+                .textures
+                .iter()
+                .filter(|(_, t)| {
+                    batch - t.used > 600
+                        && pinned_views.binary_search(&t.image.view).is_err()
+                        && pinned_images.binary_search(&t.image.image).is_err()
+                })
+                .map(|(&k, _)| k)
+                .collect();
             for key in stale {
                 if let Some(texture) = self.textures.remove(&key) {
                     self.destroy_image(&texture.image);
                 }
             }
             for twin in [false, true] {
-                let stale: Vec<(DrawnTexture, u32)> = self.copies(twin).iter().filter(|(_, c)| batch - c.used > 600).map(|(&k, _)| k).collect();
+                let stale: Vec<(DrawnTexture, u32)> = self
+                    .copies(twin)
+                    .iter()
+                    .filter(|(k, c)| {
+                        batch - c.used > 600
+                            && pinned_views.binary_search(&c.image.view).is_err()
+                            && !pinned_copy_keys.contains(k)
+                    })
+                    .map(|(&k, _)| k)
+                    .collect();
                 for key in stale {
                     if let Some(copy) = self.copies(twin).remove(&key) {
                         self.destroy_image(&copy.image);
@@ -8738,8 +9209,200 @@ impl Hardware {
             }
         }
         self.replacing = (std::time::Duration::ZERO, 0);
-        self.let_go_of_pictures();
+        if !self.replaying {
+            self.let_go_of_pictures();
+        }
         Ok(())
+    }
+
+    /// Returns `true` when every GPU command buffer from `batch` is guaranteed
+    /// to have finished executing (strictly before the oldest in-flight batch,
+    /// or all prior batches when nothing is in flight). Never returns `true`
+    /// for the currently recording batch (`batch >= self.batch`).
+    fn batch_completed(&self, batch: u64) -> bool {
+        if batch >= self.batch {
+            return false;
+        }
+        match self.in_flight.front().and_then(|frame| frame.pending) {
+            Some(oldest_in_flight) => batch < oldest_in_flight,
+            None => true,
+        }
+    }
+
+    /// Collects all `vk::ImageView` handles currently referenced by deferred
+    /// twin draws or cached replay frame tapes so eviction never destroys a
+    /// view that a future replay will bind.
+    fn pinned_replaced_views(&self) -> HashSet<vk::ImageView> {
+        let mut pinned = HashSet::new();
+        for draw in &self.twin_draws {
+            for view in draw.views {
+                if self.replaced_by_view.contains_key(&view) {
+                    pinned.insert(view);
+                }
+            }
+        }
+        for slot in &self.replay_slots {
+            for op in &slot.ops {
+                if let ReplayOp::Draw { recorded, .. } = op {
+                    for view in recorded.views {
+                        if self.replaced_by_view.contains_key(&view) {
+                            pinned.insert(view);
+                        }
+                    }
+                }
+            }
+        }
+        pinned
+    }
+
+    /// Retires an evicted `Replaced` entry safely: destroys the image/view and
+    /// returns its slab range immediately if `replaced.used` has already
+    /// completed on the GPU, otherwise queues it in `self.retired_replaced`
+    /// until that batch finishes.
+    fn retire_replaced(&mut self, replaced: Replaced) {
+        self.replaced_by_view.remove(&replaced.image.view);
+        self.replaced_bytes = self.replaced_bytes.saturating_sub(replaced.bytes);
+        if self.batch_completed(replaced.used) {
+            self.destroy_replaced_image(replaced.image);
+        } else {
+            self.retired_replaced.push((replaced.used, replaced.image));
+        }
+    }
+
+    /// Destroys all deferred retired HD replacement images whose last-used GPU
+    /// batch has completed, returning their slab ranges and freeing empty slabs.
+    fn drain_retired_replaced(&mut self) {
+        if self.retired_replaced.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::new();
+        let mut ready = Vec::new();
+        for (last_used, image) in std::mem::take(&mut self.retired_replaced) {
+            if self.batch_completed(last_used) {
+                ready.push(image);
+            } else {
+                remaining.push((last_used, image));
+            }
+        }
+        self.retired_replaced = remaining;
+        for image in ready {
+            self.destroy_replaced_image(image);
+        }
+    }
+
+    /// Returns the active effective VRAM budget for HD replacements, combining
+    /// the static cap, live `VK_EXT_memory_budget` headroom, and any temporary
+    /// OOM trim cap.
+    fn effective_replaced_budget(&self) -> u64 {
+        let mut budget = self.dynamic_replaced_budget.min(self.replaced_budget);
+        if let Some(cap) = self.replaced_oom_cap {
+            budget = budget.min(cap);
+        }
+        budget
+    }
+
+    /// Re-queries `VK_EXT_memory_budget` (when supported) and returns the
+    /// updated effective HD replacement VRAM budget.
+    fn refresh_replaced_budget(&mut self) -> u64 {
+        self.dynamic_replaced_budget = query_vram_budget(
+            &self._shared.instance,
+            self._shared.physical,
+            self.has_memory_budget,
+            self.device_local_heap,
+            self.replaced_slabs.backed_bytes(),
+            self.replaced_budget,
+        );
+        self.effective_replaced_budget()
+    }
+
+    /// Evicts oldest off-screen `Replaced` textures (`used < self.batch` and
+    /// not pinned by twin/replay draws) until `self.replaced_bytes <= target`
+    /// or no evictable textures remain. Returns the number of bytes evicted.
+    fn evict_replaced_to_budget(&mut self, target: u64) -> u64 {
+        if self.replaced_bytes <= target {
+            return 0;
+        }
+        let batch = self.batch;
+        let pinned = self.pinned_replaced_views();
+        let mut candidates: Vec<(u64, u64)> = self
+            .replaced
+            .iter()
+            .filter(|(_, replaced)| replaced.used < batch && !pinned.contains(&replaced.image.view))
+            .map(|(&hash, replaced)| (replaced.used, hash))
+            .collect();
+        candidates.sort_unstable();
+        let mut evicted = 0u64;
+        for (_, hash) in candidates {
+            if self.replaced_bytes <= target {
+                break;
+            }
+            if let Some(replaced) = self.replaced.remove(&hash) {
+                evicted += replaced.bytes;
+                self.retire_replaced(replaced);
+            }
+        }
+        evicted
+    }
+
+    /// Recovers from a GPU OOM (`upload_picture` error) by immediately evicting
+    /// oldest off-screen textures (at least 25% of `replaced_bytes` or `bytes * 2`),
+    /// flushing in-flight deferred retirements so empty slabs are returned to
+    /// Vulkan right away, dropping idle large staging buffers, and temporarily
+    /// trimming the effective budget ceiling down toward live usage.
+    fn recover_from_picture_oom(&mut self, failed_bytes: u64) {
+        let _ = self.retire_finished();
+        self.drain_retired_replaced();
+
+        let evict_goal = (self.replaced_bytes / 4).max(failed_bytes.saturating_mul(2));
+        let target = self.replaced_bytes.saturating_sub(evict_goal);
+        let evicted = self.evict_replaced_to_budget(target);
+
+        // If evicted images are still waiting on an earlier in-flight batch,
+        // wait for in-flight batches so their slab memory is actually returned
+        // to Vulkan immediately (note: does not disturb the recording batch).
+        if !self.retired_replaced.is_empty() && !self.in_flight.is_empty() {
+            let _ = self.wait();
+            self.drain_retired_replaced();
+        }
+
+        // Release any completed reusable large staging buffers.
+        let mut still_busy = Vec::new();
+        for (last_used, buf) in std::mem::take(&mut self.picture_staging) {
+            if self.batch_completed(last_used) {
+                self.destroy_buffer(&buf);
+            } else {
+                still_busy.push((last_used, buf));
+            }
+        }
+        self.picture_staging = still_busy;
+
+        // Trim budget toward current live usage with a safe floor.
+        let floor = (512 << 20)
+            .min(self.local_vram / 4)
+            .min(self.replaced_budget)
+            .max(failed_bytes.min(self.replaced_budget));
+        let trimmed = self.replaced_bytes.max(floor).min(self.replaced_budget);
+        self.replaced_oom_cap = Some(match self.replaced_oom_cap {
+            Some(prev) => prev.min(trimmed),
+            None => trimmed,
+        });
+        self.replaced_last_oom_batch = self.batch;
+        self.refresh_replaced_budget();
+
+        // Resume quickly when eviction freed real VRAM; back off longer only if
+        // nothing off-screen could be evicted.
+        self.replacing_from = if evicted > 0 {
+            self.batch + 2
+        } else {
+            self.batch + REPLACING_PAUSE
+        };
+        log::info!(
+            "HD texture OOM recovery: evicted {} MiB, live={} MiB, slabs={}, effective_budget={} MiB",
+            evicted >> 20,
+            self.replaced_bytes >> 20,
+            self.replaced_slabs.vk_allocation_count(),
+            self.effective_replaced_budget() >> 20,
+        );
     }
 
     /// Drops all uploaded replacement texture pack images and pending pack
@@ -8750,7 +9413,12 @@ impl Hardware {
             material.release();
         }
         self.replacing_from = 0;
-        if self.replaced.is_empty() {
+        self.replaced_oom_cap = None;
+        if self.replaced.is_empty()
+            && self.retired_replaced.is_empty()
+            && self.picture_staging.is_empty()
+            && self.replaced_slabs.vk_allocation_count() == 0
+        {
             self.replaced_bytes = 0;
             return;
         }
@@ -8774,21 +9442,29 @@ impl Hardware {
             slot.last_batch = None;
         }
         for (_, replaced) in std::mem::take(&mut self.replaced) {
-            self.destroy_image(&replaced.image);
+            self.destroy_replaced_image(replaced.image);
         }
+        for (_, image) in std::mem::take(&mut self.retired_replaced) {
+            self.destroy_replaced_image(image);
+        }
+        for (_, buf) in std::mem::take(&mut self.picture_staging) {
+            self.destroy_buffer(&buf);
+        }
+        self.replaced_by_view.clear();
+        let device = &self.device;
+        self.replaced_slabs.destroy_all(|memory| {
+            // SAFETY: device is idle and all replacement images were destroyed above.
+            unsafe { device.free_memory(memory, None) };
+        });
         self.replaced_bytes = 0;
-    }
-
-    /// whether the pictures take most of the room they may, in bytes or in
-    /// how many there are.
-    fn crowded(&self) -> bool {
-        self.replaced_bytes > self.replaced_budget / 8 * 7 || self.replaced.len() > self.replaced_most / 8 * 7
+        self.refresh_replaced_budget();
     }
 
     /// pictures read for textures no longer drawn go rather than wait in
-    /// memory to be uploaded. uploaded ones stay, unless they take most of
-    /// the room they may, when those unused for a second or so go, the
-    /// longest unused first, none a batch in flight may still read.
+    /// memory to be uploaded. completed deferred retirements and idle staging
+    /// buffers are reclaimed every batch; when live cache usage exceeds 7/8 of
+    /// the effective VRAM budget, textures unused for `REPLACED_IDLE` batches
+    /// are proactively trimmed down to 3/4.
     fn let_go_of_pictures(&mut self) {
         let batch = self.batch;
         self.waiting.retain(|_, (material, asked)| {
@@ -8798,23 +9474,65 @@ impl Hardware {
             }
             wanted
         });
-        if !self.crowded() {
+        self.drain_retired_replaced();
+
+        // Free reusable large staging buffers once idle for REPLACED_IDLE batches.
+        if !self.picture_staging.is_empty() {
+            let mut kept = Vec::with_capacity(self.picture_staging.len());
+            for (last_used, buf) in std::mem::take(&mut self.picture_staging) {
+                if self.batch_completed(last_used) && batch.saturating_sub(last_used) > REPLACED_IDLE {
+                    self.destroy_buffer(&buf);
+                } else {
+                    kept.push((last_used, buf));
+                }
+            }
+            self.picture_staging = kept;
+        }
+
+        // Gradually relax a temporary OOM budget cap once streaming has been healthy.
+        if let Some(cap) = self.replaced_oom_cap {
+            if batch.saturating_sub(self.replaced_last_oom_batch) >= OOM_RECOVER_INTERVAL {
+                let raised = cap.saturating_add(OOM_RECOVER_STEP);
+                self.replaced_oom_cap = (raised < self.replaced_budget).then_some(raised);
+                self.replaced_last_oom_batch = batch;
+            }
+        }
+
+        // Never evict cached HD textures during `replay_between()` — `replay_between`
+        // temporarily `mem::take`s `replay_slots[slot_idx].ops` across mid-replay
+        // `submit()` calls, so evicting here could destroy a view the rest of the
+        // replay tape is about to bind.
+        if self.replaying {
             return;
         }
+        // Periodically refresh VK_EXT_memory_budget so external OS VRAM pressure
+        // (e.g. Chrome/Discord/OBS) is reflected proactively.
+        let effective_budget = if batch % 8 == 0 {
+            self.refresh_replaced_budget()
+        } else {
+            self.effective_replaced_budget()
+        };
+
+        if self.replaced_bytes <= effective_budget / 8 * 7 {
+            return;
+        }
+        let pinned = self.pinned_replaced_views();
         let mut idle: Vec<(u64, u64)> = self
             .replaced
             .iter()
-            .filter(|(_, replaced)| batch - replaced.used > REPLACED_IDLE)
+            .filter(|(_, replaced)| {
+                batch.saturating_sub(replaced.used) > REPLACED_IDLE && !pinned.contains(&replaced.image.view)
+            })
             .map(|(&hash, replaced)| (replaced.used, hash))
             .collect();
         idle.sort_unstable();
+        let target = effective_budget / 4 * 3;
         for (_, hash) in idle {
-            if self.replaced_bytes <= self.replaced_budget / 4 * 3 && self.replaced.len() <= self.replaced_most / 4 * 3 {
+            if self.replaced_bytes <= target {
                 break;
             }
             if let Some(replaced) = self.replaced.remove(&hash) {
-                self.destroy_image(&replaced.image);
-                self.replaced_bytes -= replaced.bytes;
+                self.retire_replaced(replaced);
             }
         }
     }
@@ -8929,7 +9647,8 @@ impl Hardware {
         self.push.return_spare(&self.device, &mut frame.descriptor_pools)?;
         self.add_times(frame.commands)?;
         self.free.push(frame);
-        // the buffers pictures were uploaded from in it
+        // the buffers pictures were uploaded from in it, and any evicted HD
+        // replacement images waiting for this batch to complete.
         if let Some(batch) = batch {
             let (done, waiting) = std::mem::take(&mut self.staged).into_iter().partition(|&(staged, _)| staged <= batch);
             self.staged = waiting;
@@ -8937,6 +9656,7 @@ impl Hardware {
                 self.destroy_buffer(&buffer);
             }
         }
+        self.drain_retired_replaced();
         // pictures for screens are read out before a later batch can draw
         // over them
         for index in 0..self.surfaces.len() {
@@ -9289,8 +10009,19 @@ impl Drop for Hardware {
             for copy in self.copies.values().chain(self.twin_copies.values()) {
                 self.destroy_image(&copy.image);
             }
-            for replaced in self.replaced.values() {
-                self.destroy_image(&replaced.image);
+            for (_, replaced) in std::mem::take(&mut self.replaced) {
+                self.destroy_replaced_image(replaced.image);
+            }
+            for (_, image) in std::mem::take(&mut self.retired_replaced) {
+                self.destroy_replaced_image(image);
+            }
+            self.replaced_by_view.clear();
+            let device = &self.device;
+            self.replaced_slabs.destroy_all(|memory| {
+                device.free_memory(memory, None);
+            });
+            for (_, buffer) in std::mem::take(&mut self.picture_staging) {
+                self.destroy_buffer(&buffer);
             }
             for (_, buffer) in &self.staged {
                 self.destroy_buffer(buffer);
@@ -9534,6 +10265,42 @@ pub(crate) fn can_render(instance: &ash::Instance, device: vk::PhysicalDevice, f
     families.get(family as usize).is_some_and(|f| f.queue_flags.contains(both)) && renders_on(instance, device)
 }
 
+/// Queries `VK_EXT_memory_budget` (when supported by the physical device) to
+/// estimate available device-local VRAM for HD texture replacements alongside
+/// other OS applications, falling back cleanly to `static_budget`.
+fn query_vram_budget(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    has_memory_budget: bool,
+    device_local_heap: Option<usize>,
+    replaced_backed_bytes: u64,
+    static_budget: u64,
+) -> u64 {
+    if !has_memory_budget {
+        return static_budget;
+    }
+    let Some(heap_idx) = device_local_heap else {
+        return static_budget;
+    };
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    // SAFETY: `physical` belongs to `instance`, `VK_EXT_memory_budget` support
+    // was verified via `enumerate_device_extension_properties`, and `budget`
+    // outlives the call.
+    unsafe { instance.get_physical_device_memory_properties2(physical, &mut props2) };
+    let heap_budget = budget.heap_budget[heap_idx];
+    let heap_usage = budget.heap_usage[heap_idx];
+    if heap_budget == 0 {
+        return static_budget;
+    }
+    let non_replaced_usage = heap_usage.saturating_sub(replaced_backed_bytes);
+    let reserve = (heap_budget / 10).clamp(64 << 20, 256 << 20);
+    let available = heap_budget
+        .saturating_sub(non_replaced_usage)
+        .saturating_sub(reserve);
+    available.min(static_budget)
+}
+
 /// a device the renderer draws with, on a GPU can_render or pick chose,
 /// with the extensions given besides its own. it owns the instance from then
 /// on, destroying it when it goes, which stays the caller's when it fails.
@@ -9585,6 +10352,9 @@ pub(crate) fn render_device(
         && has_extension(&available, ash::ext::depth_range_unrestricted::NAME);
     if unrestricted_depth {
         extensions.push(ash::ext::depth_range_unrestricted::NAME.as_ptr());
+    }
+    if has_extension(&available, ash::ext::memory_budget::NAME) {
+        extensions.push(ash::ext::memory_budget::NAME.as_ptr());
     }
     log::info!("depth ranges past 0..1 in the viewport: {unrestricted_depth}");
     let logic_ops = supported.logic_op == vk::TRUE;
@@ -9955,7 +10725,7 @@ mod tests {
                 twin_generation: 0,
                 cleared_to: None,
                 twin_upright: None,
-                twin_init: [None, None],
+                twin_init: [const { Vec::new() }; REPLAY_SLOTS],
                 overdrawn_epoch: 0,
                 overdrawn_rows: None,
                 overdrawn_pair: None,
@@ -10160,6 +10930,567 @@ mod tests {
         assert!(read_keys(std::path::Path::new("/nonexistent/0004000000030200.bin"), false).is_empty());
         // Non-KIU title should not receive KIU baked keys.
         assert!(read_keys(std::path::Path::new("/nonexistent/0004000000053F00.bin"), true).is_empty());
+    }
+
+    /// Serializes live Vulkan HD streaming tests so concurrent `vkCreateDevice`
+    /// / `vkDestroyDevice` calls in the same test binary don't hit driver-level
+    /// multi-instance lock contention.
+    static HD_VK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Helper: builds a synthetic single-level RGBA8 `pack::Picture` of `width x height`.
+    fn synthetic_picture(width: u32, height: u32, fill: u8) -> Arc<crate::pack::Picture> {
+        let len = (width as usize) * (height as usize) * 4;
+        Arc::new(crate::pack::Picture {
+            width,
+            height,
+            texels: vec![fill; len],
+            levels: vec![crate::pack::Level { offset: 0, width, height }],
+        })
+    }
+
+    /// Uploading 2,600+ distinct HD replacement textures succeeds on Vulkan
+    /// while using only a tiny handful of 64 MiB `VkDeviceMemory` slabs
+    /// (completely eliminating NVIDIA's old 1,792/4,096 per-texture allocation cap).
+    /// Also verifies `clear_replaced()` cleanly frees every slab back to Vulkan.
+    #[test]
+    fn hd_slab_allocator_handles_2600_textures_in_a_handful_of_slabs() {
+        let _guard = HD_VK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut hw) = Hardware::new() else { return };
+        // Share one 128x128 (64 KiB) Picture payload across 2,600 distinct hashes
+        // so host RAM stays tiny while Vulkan allocates 2,600 distinct device-local images.
+        let pic = synthetic_picture(128, 128, 0xAB);
+        let count = 2600usize;
+        for i in 0..count {
+            let mat = Material::from_picture_for_test(0x1000_0000 + i as u64, pic.clone());
+            // Reset per-batch pacing timer/counter when a batch fills up and submit,
+            // mirroring real multi-frame streaming.
+            if hw.replacing.0 >= REPLACING_TIME
+                || hw.replacing.1 >= REPLACING_BYTES
+                || hw.used > RING_FLUSH
+            {
+                hw.submit().expect("submit batch during 2600-texture stream");
+            }
+            let uploaded = hw.replacement(&mat, (64, 64));
+            assert!(
+                uploaded.is_some(),
+                "HD texture #{i} failed to upload (live={}, slabs={}, bytes={})",
+                hw.replaced.len(),
+                hw.replaced_slabs.vk_allocation_count(),
+                hw.replaced_bytes
+            );
+        }
+        hw.submit().expect("final submit");
+        hw.wait().expect("final wait");
+
+        assert_eq!(hw.replaced.len(), count, "all 2,600 HD textures must stay simultaneously resident");
+        let allocs = hw.replaced_slabs.vk_allocation_count();
+        assert!(
+            allocs > 0 && allocs <= 16,
+            "expected a handful of 64 MiB slabs for 2,600 x 64 KiB textures, got {allocs} VkDeviceMemory allocations"
+        );
+        assert_eq!(
+            hw.replaced_slabs.allocated_bytes(),
+            hw.replaced_bytes,
+            "slab allocated bytes must match tracked replaced_bytes"
+        );
+
+        // Hot-reload / pack unload must reclaim every single slab back to Vulkan.
+        hw.clear_replaced();
+        assert!(hw.replaced.is_empty());
+        assert!(hw.retired_replaced.is_empty());
+        assert_eq!(hw.replaced_bytes, 0);
+        assert_eq!(hw.replaced_slabs.vk_allocation_count(), 0);
+        assert_eq!(hw.replaced_slabs.backed_bytes(), 0);
+    }
+
+    /// Under a tight 32 MiB simulated VRAM budget, streaming 50 x 1 MiB textures
+    /// across batches MUST always load every batch's on-screen textures by
+    /// evicting older off-screen textures on demand (with deferred destruction
+    /// for in-flight batches), keeping slabs coalesced and tightly bounded.
+    #[test]
+    fn hd_evict_on_demand_under_tight_32mib_budget_never_stalls_and_coalesces_slabs() {
+        let _guard = HD_VK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut hw) = Hardware::new() else { return };
+        let budget = 32 << 20;
+        hw.replaced_budget = budget;
+        hw.dynamic_replaced_budget = budget;
+
+        // 512x512 RGBA8 = 1 MiB per texture. Stream 50 textures across 10 batches
+        // (5 on-screen textures per batch) — well above the 32 MiB budget.
+        let pic = synthetic_picture(512, 512, 0x7F);
+        let batches = 10usize;
+        let per_batch = 5usize;
+        for b in 0..batches {
+            let mut batch_hashes = Vec::with_capacity(per_batch);
+            for j in 0..per_batch {
+                let id = b * per_batch + j;
+                let hash = 0x2000_0000 + id as u64;
+                batch_hashes.push(hash);
+                let mat = Material::from_picture_for_test(hash, pic.clone());
+                // Ensure per-batch pacing doesn't mask eviction behavior in this test.
+                hw.replacing = (std::time::Duration::ZERO, 0);
+                let res = hw.replacement(&mat, (256, 256));
+                assert!(
+                    res.is_some(),
+                    "batch {b} texture #{id} must load by evicting older off-screen textures (live={}, bytes={} MiB)",
+                    hw.replaced.len(),
+                    hw.replaced_bytes >> 20
+                );
+            }
+            // All textures used in the current batch must remain resident (never evicted mid-batch).
+            for &hash in &batch_hashes {
+                assert!(
+                    hw.replaced.contains_key(&hash),
+                    "current batch {b} texture {hash:#x} was evicted prematurely"
+                );
+            }
+            assert!(
+                hw.replaced_bytes <= budget + (1 << 20),
+                "live replaced_bytes ({}) must stay bounded near 32 MiB budget",
+                hw.replaced_bytes
+            );
+            hw.submit().expect("submit eviction test batch");
+        }
+        hw.wait().expect("wait for all eviction test batches");
+        hw.drain_retired_replaced();
+
+        assert!(
+            hw.retired_replaced.is_empty(),
+            "all deferred retired images must be destroyed after GPU wait"
+        );
+        assert!(
+            hw.replaced.len() < batches * per_batch,
+            "older off-screen textures must have been evicted under 32 MiB budget"
+        );
+        assert!(
+            hw.replaced_slabs.slab_count() <= 2,
+            "slabs must coalesce and stay tightly bounded (got {} slabs)",
+            hw.replaced_slabs.slab_count()
+        );
+        assert_eq!(
+            hw.replaced_slabs.allocated_bytes(),
+            hw.replaced_bytes,
+            "zero leaked slab allocations after eviction churn"
+        );
+
+        // Also verify OOM recovery proactively evicts off-screen textures and trims budget.
+        let before_bytes = hw.replaced_bytes;
+        hw.recover_from_picture_oom(4 << 20);
+        assert!(
+            hw.replaced_bytes < before_bytes,
+            "OOM recovery must evict cached off-screen textures (before={before_bytes}, after={})",
+            hw.replaced_bytes
+        );
+        assert!(hw.retired_replaced.is_empty(), "OOM recovery must flush deferred retirements");
+        assert!(hw.replaced_oom_cap.is_some(), "OOM recovery must install a temporary budget cap");
+
+        hw.clear_replaced();
+        assert_eq!(hw.replaced_slabs.vk_allocation_count(), 0);
+        assert_eq!(hw.replaced_slabs.backed_bytes(), 0);
+    }
+
+    /// Large (> RING_PICTURE) textures reuse a single growable staging buffer
+    /// across completed batches and release it automatically once idle.
+    #[test]
+    fn hd_large_texture_reuses_staging_buffer_and_frees_when_idle() {
+        let _guard = HD_VK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut hw) = Hardware::new() else { return };
+        // 2048x2048 RGBA8 = 16 MiB + 1 mip? Use 2048x2560 = 20 MiB (> RING_PICTURE = 16 MiB).
+        let pic = synthetic_picture(2048, 2560, 0x33);
+        assert!(pic.texels.len() as u64 > RING_PICTURE);
+
+        let mat1 = Material::from_picture_for_test(0x3000_0001, pic.clone());
+        assert!(hw.replacement(&mat1, (512, 512)).is_some());
+        assert_eq!(hw.picture_staging.len(), 1);
+        let first_buf = hw.picture_staging[0].1.buffer;
+        hw.submit().expect("submit large upload 1");
+        hw.wait().expect("wait large upload 1");
+
+        // Second >16 MiB upload after batch 1 finished must reuse the exact same VkBuffer!
+        let mat2 = Material::from_picture_for_test(0x3000_0002, pic);
+        assert!(hw.replacement(&mat2, (512, 512)).is_some());
+        assert_eq!(hw.picture_staging.len(), 1);
+        assert_eq!(hw.picture_staging[0].1.buffer, first_buf, "must reuse completed large staging buffer");
+        hw.submit().expect("submit large upload 2");
+        hw.wait().expect("wait large upload 2");
+
+        // Advance past REPLACED_IDLE batches and run housekeeping -> staging buffer must be freed.
+        hw.batch += REPLACED_IDLE + 2;
+        hw.let_go_of_pictures();
+        assert!(hw.picture_staging.is_empty(), "idle large staging buffer must be freed");
+
+        hw.clear_replaced();
+        assert_eq!(hw.replaced_slabs.vk_allocation_count(), 0);
+    }
+
+    /// An HD replacement `vk::ImageView` referenced by `replay_slots` (active or
+    /// building frame tape) MUST NEVER be evicted or destroyed during budget
+    /// eviction, OOM recovery, or mid-replay `submit()` -> `let_go_of_pictures()`
+    /// (even when `replay_between()` has temporarily `mem::take`n `slot.ops`).
+    #[test]
+    fn hd_replay_active_pins_replaced_views_against_eviction_and_mid_replay_submit() {
+        let _guard = HD_VK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut hw) = Hardware::new() else { return };
+        let pic = synthetic_picture(512, 512, 0x55);
+        let pinned_hash = 0x4000_0001u64;
+        let unpinned_hash = 0x4000_0002u64;
+
+        let mat_pinned = Material::from_picture_for_test(pinned_hash, pic.clone());
+        let mat_unpinned = Material::from_picture_for_test(unpinned_hash, pic);
+        let (pinned_view, _) = hw.replacement(&mat_pinned, (256, 256)).expect("upload pinned");
+        let _ = hw.replacement(&mat_unpinned, (256, 256)).expect("upload unpinned");
+        hw.submit().expect("submit batch");
+        hw.wait().expect("wait batch");
+
+        // Record a ReplayOp::Draw referencing `pinned_view` in `replay_slots[0]`.
+        let recorded = Recorded {
+            color: 0,
+            depth: None,
+            pipeline: vk::Pipeline::null(),
+            viewport: vk::Viewport::default(),
+            scissor: vk::Rect2D::default(),
+            cull: vk::CullModeFlags::NONE,
+            depth_test: false,
+            depth_compare: vk::CompareOp::ALWAYS,
+            depth_write: false,
+            stencil_test: false,
+            stencil: (0, 0),
+            writable: true,
+            blend_constants: [0.0; 4],
+            blend: None,
+            color_mask: 0xF,
+            logic_op: None,
+            views: [pinned_view, hw.blank.view, hw.blank.view],
+            samplers: [hw.default_sampler; 3],
+            uniforms: 0,
+            tables: 0,
+            shaded: None,
+            translated_vertex: false,
+            placed: (0, 0),
+            count: 3,
+        };
+        hw.replay_slots[0].ops.push(ReplayOp::Draw {
+            recorded,
+            delta: None,
+            base_shading: Vec::new(),
+            placed_lerp: None,
+        });
+        hw.replay_active = Some(0);
+
+        // Simulate rapid high-FPS replay advancing `batch` well past `REPLACED_IDLE`.
+        hw.batch += REPLACED_IDLE + 50;
+        hw.replaced_budget = 512 << 10; // tighter than a single 1 MiB texture
+        hw.dynamic_replaced_budget = 512 << 10;
+
+        // 1. On-demand eviction must evict `unpinned_hash` but keep `pinned_hash`.
+        hw.evict_replaced_to_budget(0);
+        assert!(hw.replaced.contains_key(&pinned_hash), "replay-pinned view must never be evicted");
+        assert!(!hw.replaced.contains_key(&unpinned_hash), "unpinned view should be evicted");
+
+        // 2. OOM recovery must still protect `pinned_hash`.
+        hw.recover_from_picture_oom(4 << 20);
+        assert!(hw.replaced.contains_key(&pinned_hash), "OOM recovery must not evict replay-pinned view");
+
+        // 3. Mid-replay `let_go_of_pictures()` while `replay_slots[0].ops` is temporarily
+        //    taken out (as in `replay_between()`) must NOT evict `pinned_hash`!
+        let taken_ops = std::mem::take(&mut hw.replay_slots[0].ops);
+        hw.replaying = true;
+        hw.let_go_of_pictures();
+        hw.replaying = false;
+        hw.replay_slots[0].ops = taken_ops;
+        assert!(
+            hw.replaced.contains_key(&pinned_hash),
+            "mid-replay submit/let_go_of_pictures must not evict images when slot.ops is taken"
+        );
+
+        // 4. Once replay releases the slot, eviction cleanly frees `pinned_hash` and its slab.
+        hw.replay_active = None;
+        hw.replay_slots[0].reset_recording();
+        hw.evict_replaced_to_budget(0);
+        assert!(!hw.replaced.contains_key(&pinned_hash), "unpinned view must evict cleanly");
+        assert_eq!(hw.replaced_slabs.vk_allocation_count(), 0, "empty slab must be reclaimed");
+    }
+
+    /// Multi-submit replay (`RING_FLUSH` firing between Left Eye and Right Eye
+    /// `DisplayTransfer`s) increments `self.batch` mid-replay. Both Left and Right
+    /// `twin_upright` images are stamped with the same `replay_gen`, so `replay_image()`
+    /// and `replay_pixels()` must succeed for BOTH eyes!
+    #[test]
+    fn stereo_replay_multi_submit_preserves_left_eye_via_replay_gen() {
+        let Ok(device) = own_device() else { return };
+        let mut hw = Hardware::with_device(Arc::new(device), true, None).expect("hardware");
+        hw.set_replay_mode(true);
+        hw.set_twins(true);
+
+        const W: u32 = 16;
+        const H: u32 = 16;
+        const SRC_L: u32 = 0x0010_0000;
+        const SRC_R: u32 = 0x0011_0000;
+        const OUT_L: u32 = 0x0020_0000;
+        const OUT_R: u32 = 0x0021_0000;
+        let red_pixel = [220u8, 30, 40, 255];
+        let green_pixel = [30u8, 210, 50, 255];
+
+        struct Mem(Vec<u8>);
+        impl GpuMemory for Mem {
+            fn read(&mut self, addr: u32, out: &mut [u8]) {
+                let start = addr as usize;
+                for (i, b) in out.iter_mut().enumerate() {
+                    *b = self.0.get(start + i).copied().unwrap_or(0);
+                }
+            }
+            fn write(&mut self, addr: u32, data: &[u8]) {
+                let start = addr as usize;
+                if start + data.len() <= self.0.len() {
+                    self.0[start..start + data.len()].copy_from_slice(data);
+                }
+            }
+        }
+        let mut mem = Mem(vec![0u8; 0x0030_0000]);
+        let fill_tiled = |mem: &mut Mem, base: u32, rgba: [u8; 4]| {
+            let mut enc = [0u8; 4];
+            ColorFormat::Rgba8.encode(rgba, &mut enc);
+            for i in 0..(W * H) as usize {
+                let at = base as usize + i * 4;
+                mem.0[at..at + 4].copy_from_slice(&enc);
+            }
+        };
+        fill_tiled(&mut mem, SRC_L, red_pixel);
+        fill_tiled(&mut mem, SRC_R, green_pixel);
+
+        hw.begin().expect("begin");
+        let src_l = hw.surface(&mut mem, SRC_L, (W, H), Kind::Color(ColorFormat::Rgba8), true).expect("src_l");
+        let src_r = hw.surface(&mut mem, SRC_R, (W, H), Kind::Color(ColorFormat::Rgba8), true).expect("src_r");
+        // Snapshot both sources into replay slot 0 (`cleared_to == None`) and stage a dummy ring copy so `buffer.is_some()`.
+        hw.replay_ensure_twin(src_l).expect("twin src_l");
+        hw.replay_ensure_twin(src_r).expect("twin src_r");
+        let _ = hw.stage(64, 16).expect("stage");
+        hw.replay_slots[hw.replay_build].batch_dirty = true;
+
+        let mk_xfer = |input: u32, output: u32| Transfer {
+            input,
+            output,
+            input_width: W,
+            output_width: W,
+            output_height: H,
+            copy: (W, H),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: false,
+            input_format: ColorFormat::Rgba8,
+            output_format: ColorFormat::Rgba8,
+        };
+        assert!(hw.display_transfer(&mut mem, &mk_xfer(SRC_L, OUT_L)).expect("xfer L"));
+        assert!(hw.display_transfer(&mut mem, &mk_xfer(SRC_R, OUT_R)).expect("xfer R"));
+
+        let screen_l = hw.screen(OUT_L, (W, H), W, ColorFormat::Rgba8, &[]).expect("screen_l");
+        let screen_r = hw.screen(OUT_R, (W, H), W, ColorFormat::Rgba8, &[]).expect("screen_r");
+        assert!(hw.commit_replay_frame(), "commit stereo replay");
+
+        // Force a mid-replay batch boundary between Left Eye's DisplayTransfer and Right Eye's
+        // by verifying `replay_between_ops` with a mid-stream `submit()` (simulated via `used > RING_FLUSH`
+        // before a second draw or explicit submit).
+        let slot_idx = hw.replay_active.expect("active slot");
+        let ops = std::mem::take(&mut hw.replay_slots[slot_idx].ops);
+        assert!(ops.iter().filter(|op| matches!(op, ReplayOp::DisplayTransfer { .. })).count() == 2);
+        // Split ops right after Left Eye's DisplayTransfer and manually bump `self.batch` via `submit()`
+        // inside the same `replay_gen` window to verify multi-submit `replay_gen` acceptance.
+        hw.replaying = true;
+        hw.replay_gen = hw.replay_gen.wrapping_add(1).max(1);
+        let first_xfer = ops.iter().position(|op| matches!(op, ReplayOp::DisplayTransfer { .. })).unwrap();
+        let saved_gen = hw.replay_gen;
+        // Run Left Eye ops in batch B, submit (incrementing batch to B+1), then run Right Eye ops in B+1!
+        hw.replay_gen = saved_gen - 1; // `replay_between_ops` increments once -> saved_gen
+        assert!(hw.replay_between_ops(slot_idx, &ops[..=first_xfer], 0.5).expect("left ops"));
+        let left_batch = hw.replay_batch.unwrap();
+        hw.replay_gen = saved_gen - 1; // keep same `replay_gen` across the mid-replay submit!
+        assert!(hw.replay_between_ops(slot_idx, &ops[first_xfer + 1..], 0.5).expect("right ops"));
+        let right_batch = hw.replay_batch.unwrap();
+        hw.replaying = false;
+        hw.replay_slots[slot_idx].ops = ops;
+
+        assert!(right_batch > left_batch, "mid-replay submit must advance batch ({left_batch} -> {right_batch})");
+        assert!(
+            hw.replay_image(screen_l).expect("replay_image L").is_some(),
+            "Left Eye replay_image must remain valid after mid-replay batch submit"
+        );
+        assert!(
+            hw.replay_image(screen_r).expect("replay_image R").is_some(),
+            "Right Eye replay_image must be valid"
+        );
+        let (px_l, _) = hw.replay_pixels(screen_l).expect("replay_pixels L");
+        let (px_r, _) = hw.replay_pixels(screen_r).expect("replay_pixels R");
+        assert_eq!(&px_l[0..4], &red_pixel, "Left Eye pixels must match red");
+        assert_eq!(&px_r[0..4], &green_pixel, "Right Eye pixels must match green");
+    }
+
+    /// When Left and Right eyes reuse the SAME render target with `cleared_to == None`
+    /// (with an untwin between eyes), `Surface::twin_init[slot_idx]` must keep distinct
+    /// snapshots (`init_index = 0` and `init_index = 1`) so Right Eye never overwrites
+    /// Left Eye's snapshot.
+    #[test]
+    fn stereo_replay_multiple_twin_init_snapshots_per_slot_do_not_overwrite() {
+        let Ok(device) = own_device() else { return };
+        let mut hw = Hardware::with_device(Arc::new(device), true, None).expect("hardware");
+        hw.set_replay_mode(true);
+        hw.set_twins(true);
+
+        const W: u32 = 16;
+        const H: u32 = 16;
+        const SHARED: u32 = 0x0010_0000;
+        const OUT_L: u32 = 0x0020_0000;
+        const OUT_R: u32 = 0x0021_0000;
+        let left_color = [240u8, 40, 20, 255];
+        let right_color = [20u8, 80, 245, 255];
+
+        struct Mem(Vec<u8>);
+        impl GpuMemory for Mem {
+            fn read(&mut self, addr: u32, out: &mut [u8]) {
+                let start = addr as usize;
+                for (i, b) in out.iter_mut().enumerate() {
+                    *b = self.0.get(start + i).copied().unwrap_or(0);
+                }
+            }
+            fn write(&mut self, addr: u32, data: &[u8]) {
+                let start = addr as usize;
+                if start + data.len() <= self.0.len() {
+                    self.0[start..start + data.len()].copy_from_slice(data);
+                }
+            }
+        }
+        let mut mem = Mem(vec![0u8; 0x0030_0000]);
+        let write_solid = |mem: &mut Mem, base: u32, rgba: [u8; 4]| {
+            let mut enc = [0u8; 4];
+            ColorFormat::Rgba8.encode(rgba, &mut enc);
+            for i in 0..(W * H) as usize {
+                let at = base as usize + i * 4;
+                mem.0[at..at + 4].copy_from_slice(&enc);
+            }
+        };
+
+        // Pass 1 (Left Eye): upload left_color into SHARED (cleared_to == None), snapshot 0, transfer to OUT_L.
+        write_solid(&mut mem, SHARED, left_color);
+        hw.begin().expect("begin");
+        let shared = hw.surface(&mut mem, SHARED, (W, H), Kind::Color(ColorFormat::Rgba8), true).expect("shared");
+        assert!(hw.surfaces[shared].cleared_to.is_none());
+        hw.replay_ensure_twin(shared).expect("snapshot 0");
+        let _ = hw.stage(64, 16).expect("stage");
+        hw.replay_slots[hw.replay_build].batch_dirty = true;
+        let xfer_l = Transfer {
+            input: SHARED,
+            output: OUT_L,
+            input_width: W,
+            output_width: W,
+            output_height: H,
+            copy: (W, H),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: false,
+            input_format: ColorFormat::Rgba8,
+            output_format: ColorFormat::Rgba8,
+        };
+        assert!(hw.display_transfer(&mut mem, &xfer_l).expect("xfer L"));
+
+        // Untwin SHARED and change its pixels via memory upload (`cleared_to == None`) for Right Eye!
+        hw.replay_untwin(shared);
+        hw.surfaces[shared].checked = false;
+        hw.surfaces[shared].cleared_to = None;
+        write_solid(&mut mem, SHARED, right_color);
+        hw.begin().expect("begin right eye");
+        let shared2 = hw.surface(&mut mem, SHARED, (W, H), Kind::Color(ColorFormat::Rgba8), true).expect("shared reload");
+        assert_eq!(shared, shared2);
+        assert!(hw.surfaces[shared].cleared_to.is_none());
+        hw.replay_ensure_twin(shared).expect("snapshot 1");
+        assert_eq!(
+            hw.surfaces[shared].twin_init[hw.replay_build].len(),
+            2,
+            "second untwin/retwin in same slot must allocate a second twin_init snapshot"
+        );
+        let xfer_r = Transfer { output: OUT_R, ..xfer_l };
+        assert!(hw.display_transfer(&mut mem, &xfer_r).expect("xfer R"));
+
+        let screen_l = hw.screen(OUT_L, (W, H), W, ColorFormat::Rgba8, &[]).expect("screen_l");
+        let screen_r = hw.screen(OUT_R, (W, H), W, ColorFormat::Rgba8, &[]).expect("screen_r");
+        assert!(hw.commit_replay_frame(), "commit");
+        assert!(hw.replay_between(0.5).expect("replay"));
+        let (px_l, _) = hw.replay_pixels(screen_l).expect("px_l");
+        let (px_r, _) = hw.replay_pixels(screen_r).expect("px_r");
+        assert_eq!(&px_l[0..4], &left_color, "Left Eye snapshot 0 must NOT be overwritten by Right Eye");
+        assert_eq!(&px_r[0..4], &right_color, "Right Eye snapshot 1 must hold right_color");
+    }
+
+    /// Top-screen linear transfers (`240x400`) must still produce `twin_upright`
+    /// even when the source surface was not twinned (e.g. a static/HUD-only eye pass
+    /// in Stereo 3D) so both eyes stay synchronized in `twin_upright`.
+    #[test]
+    fn stereo_top_screen_transfer_syncs_static_eye_twin_upright() {
+        let Ok(device) = own_device() else { return };
+        let mut hw = Hardware::with_device(Arc::new(device), true, None).expect("hardware");
+        hw.set_replay_mode(true);
+        hw.set_twins(true);
+
+        const W: u32 = 240;
+        const H: u32 = 400;
+        const SRC_STATIC: u32 = 0x0010_0000;
+        const OUT_RIGHT: u32 = 0x0020_0000;
+        let cyan = [20u8, 220, 230, 255];
+
+        struct Mem(Vec<u8>);
+        impl GpuMemory for Mem {
+            fn read(&mut self, addr: u32, out: &mut [u8]) {
+                let start = addr as usize;
+                for (i, b) in out.iter_mut().enumerate() {
+                    *b = self.0.get(start + i).copied().unwrap_or(0);
+                }
+            }
+            fn write(&mut self, addr: u32, data: &[u8]) {
+                let start = addr as usize;
+                if start + data.len() <= self.0.len() {
+                    self.0[start..start + data.len()].copy_from_slice(data);
+                }
+            }
+        }
+        let mut mem = Mem(vec![0u8; 0x0030_0000]);
+        let mut enc = [0u8; 4];
+        ColorFormat::Rgba8.encode(cyan, &mut enc);
+        for i in 0..(W * H) as usize {
+            let at = SRC_STATIC as usize + i * 4;
+            mem.0[at..at + 4].copy_from_slice(&enc);
+        }
+
+        hw.begin().expect("begin");
+        let src = hw.surface(&mut mem, SRC_STATIC, (W, H), Kind::Color(ColorFormat::Rgba8), true).expect("src");
+        // Notice: `src` is NOT twinned (simulating zero moving draws on this eye)!
+        assert!(!hw.replay_slots[hw.replay_build].is_twinned(src));
+        let _ = hw.stage(64, 16).expect("stage");
+        hw.replay_slots[hw.replay_build].batch_dirty = true;
+
+        let xfer = Transfer {
+            input: SRC_STATIC,
+            output: OUT_RIGHT,
+            input_width: W,
+            output_width: W,
+            output_height: H,
+            copy: (W, H),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: false,
+            input_format: ColorFormat::Rgba8,
+            output_format: ColorFormat::Rgba8,
+        };
+        assert!(hw.display_transfer(&mut mem, &xfer).expect("static top-screen transfer"));
+        let screen = hw.screen(OUT_RIGHT, (W, H), W, ColorFormat::Rgba8, &[]).expect("screen");
+        assert!(hw.commit_replay_frame(), "commit");
+        assert!(hw.replay_between(0.5).expect("replay"));
+        assert!(
+            hw.replay_image(screen).expect("replay_image").is_some(),
+            "static top-screen eye must still expose twin_upright during replay"
+        );
+        let (px, _) = hw.replay_pixels(screen).expect("replay_pixels");
+        assert_eq!(&px[0..4], &cyan);
     }
 }
 
