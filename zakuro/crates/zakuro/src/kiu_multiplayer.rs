@@ -729,7 +729,7 @@ fn draw_invite_friends_tab(
         ui.horizontal(|ui| {
             ui.checkbox(&mut settings.p2p_hide_ip, "");
             ui.label(
-                RichText::new("Hide IP (Relay-Only) for Host & Join")
+                RichText::new("Hide IP (Private Cloud Relay) for Host & Join")
                     .strong()
                     .small()
                     .color(INK),
@@ -746,9 +746,9 @@ fn draw_invite_friends_tab(
         });
         ui.label(
             RichText::new(if settings.p2p_hide_ip {
-                "Routes traffic solely through encrypted Iroh relays so neither side sees the other's IP."
+                "Hosts unlisted private rooms on our encrypted Cloudflare edge relay so nobody ever sees each other's IP (full 6P speed)."
             } else {
-                "Direct hole-punched P2P enabled for lowest ping (trusted friends only)."
+                "Direct hole-punched Iroh P2P enabled for lowest ping (trusted friends only)."
             })
             .size(11.0)
             .color(Color32::from_rgb(96, 86, 78)),
@@ -760,9 +760,11 @@ fn draw_invite_friends_tab(
     section_card(ui, |ui| {
         ui.label(RichText::new("Host Private Room").strong().size(14.0).color(INK));
         ui.label(
-            RichText::new(
-                "Zero port-forwarding peer-to-peer room using encrypted Iroh QUIC.",
-            )
+            RichText::new(if settings.p2p_hide_ip {
+                "Unlisted invite-code room routed through our IP-protected Cloudflare edge relay."
+            } else {
+                "Zero port-forwarding peer-to-peer room using encrypted Iroh QUIC."
+            })
             .small()
             .color(Color32::from_rgb(88, 78, 70)),
         );

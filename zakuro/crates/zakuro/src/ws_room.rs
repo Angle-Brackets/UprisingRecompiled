@@ -22,6 +22,28 @@ use zakuro_core::room::{
 };
 
 pub const DEFAULT_PUBLIC_ROOM_URL: &str = "https://uprising-lobby.soupa.workers.dev";
+pub const CF_INVITE_PREFIX: &str = "uprising-relay:";
+
+/// Formats an unlisted Cloudflare room ID into a shareable invite code.
+pub fn format_invite_code(room_id: &str) -> String {
+    format!("{CF_INVITE_PREFIX}{}", room_id.trim())
+}
+
+/// Parses an unlisted Cloudflare invite code (`uprising-relay:<room_id>`) into its room ID.
+pub fn parse_invite_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix(CF_INVITE_PREFIX)?.trim();
+    if rest.len() < 4 || rest.len() > 64 {
+        return None;
+    }
+    if !rest
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(rest.to_owned())
+}
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -137,6 +159,8 @@ pub struct CreateWsRoomRequest {
     pub max_players: usize,
     pub password: String,
     pub host_nickname: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlisted: bool,
 }
 
 #[derive(Deserialize)]
@@ -477,16 +501,19 @@ impl RoomBackend for WsRoomBackend {
 /// Active connection to an IP-protected Cloudflare Durable Object WebSocket room.
 pub struct WsRoomConnection {
     backend: Arc<WsRoomBackend>,
+    unlisted: bool,
+    invite_code: Option<String>,
 }
 
 impl WsRoomConnection {
-    /// Creates a new public room on the worker and immediately connects as the first member.
+    /// Creates a new public (or unlisted private) room on the worker and immediately connects.
     pub fn create_and_join(
         raw_base_url: &str,
         req: CreateWsRoomRequest,
         nickname: &str,
         password: &str,
     ) -> Result<Self, String> {
+        let is_unlisted = req.unlisted;
         let base = normalize_base_url(raw_base_url)?;
         let create_url = format!("{base}/v1/rooms");
         let client = shared_http_client()?.clone();
@@ -524,7 +551,28 @@ impl WsRoomConnection {
         } else {
             created.ws_path
         };
-        Self::connect_ws(&base, &created.id, &ws_path, nickname, password)
+        let invite_code = is_unlisted.then(|| format_invite_code(&created.id));
+        Self::connect_ws(&base, &created.id, &ws_path, nickname, password, is_unlisted, invite_code)
+    }
+
+    /// Creates an unlisted IP-protected private room on the worker and connects as host.
+    pub fn create_and_join_unlisted(
+        raw_base_url: &str,
+        name: &str,
+        nickname: &str,
+        password: &str,
+        max_players: usize,
+    ) -> Result<Self, String> {
+        let req = CreateWsRoomRequest {
+            name: name.to_owned(),
+            description: String::new(),
+            region: RoomRegion::Auto.code().to_owned(),
+            max_players: max_players.clamp(2, 6),
+            password: password.to_owned(),
+            host_nickname: nickname.to_owned(),
+            unlisted: true,
+        };
+        Self::create_and_join(raw_base_url, req, nickname, password)
     }
 
     /// Joins an existing public room on the worker by its room ID.
@@ -540,7 +588,22 @@ impl WsRoomConnection {
             return Err("Missing public room ID.".to_owned());
         }
         let ws_path = format!("/v1/rooms/{id}/ws");
-        Self::connect_ws(&base, id, &ws_path, nickname, password)
+        Self::connect_ws(&base, id, &ws_path, nickname, password, false, None)
+    }
+
+    /// Joins an unlisted IP-protected private room using its `uprising-relay:<room_id>` invite code.
+    pub fn join_invite(
+        raw_base_url: &str,
+        invite_code: &str,
+        nickname: &str,
+        password: &str,
+    ) -> Result<Self, String> {
+        let room_id = parse_invite_code(invite_code)
+            .ok_or_else(|| "Invalid private relay invite code.".to_owned())?;
+        let base = normalize_base_url(raw_base_url)?;
+        let ws_path = format!("/v1/rooms/{room_id}/ws");
+        let canonical = format_invite_code(&room_id);
+        Self::connect_ws(&base, &room_id, &ws_path, nickname, password, true, Some(canonical))
     }
 
     fn connect_ws(
@@ -549,6 +612,8 @@ impl WsRoomConnection {
         ws_path: &str,
         nickname: &str,
         password: &str,
+        unlisted: bool,
+        invite_code: Option<String>,
     ) -> Result<Self, String> {
         let uri = build_ws_uri(base_url, ws_path)?;
         let use_tls = uri.scheme_str() == Some("wss");
@@ -903,7 +968,17 @@ impl WsRoomConnection {
 
         Ok(Self {
             backend: Arc::new(WsRoomBackend { outbox, shared }),
+            unlisted,
+            invite_code,
         })
+    }
+
+    pub fn is_unlisted(&self) -> bool {
+        self.unlisted
+    }
+
+    pub fn invite_code(&self) -> Option<&str> {
+        self.invite_code.as_deref()
     }
 
     #[cfg(test)]
@@ -1004,6 +1079,21 @@ mod tests {
                 .to_string(),
             "ws://127.0.0.1:8787/v1/rooms/rm_1/ws"
         );
+    }
+
+    #[test]
+    fn unlisted_invite_code_roundtrips_and_rejects_invalid() {
+        let code = format_invite_code("rm_abc123def456");
+        assert_eq!(code, "uprising-relay:rm_abc123def456");
+        assert_eq!(parse_invite_code(&code).as_deref(), Some("rm_abc123def456"));
+        assert_eq!(
+            parse_invite_code("  uprising-relay:rm_abc123def456 \n").as_deref(),
+            Some("rm_abc123def456")
+        );
+        assert!(parse_invite_code("endpointaaec123456").is_none());
+        assert!(parse_invite_code("uprising-relay:rm_1/../../evil").is_none());
+        assert!(parse_invite_code("uprising-relay:ab").is_none());
+        assert!(parse_invite_code("").is_none());
     }
 
     #[test]
@@ -1164,6 +1254,7 @@ mod tests {
                 max_players: 6,
                 password: "e2e-password".into(),
                 host_nickname: "Pit".into(),
+                unlisted: false,
             },
             "Pit",
             "e2e-password",
@@ -1697,27 +1788,43 @@ mod tests {
             drop(host);
         }
 
-        // 2. Iroh P2P Relay-Only (Hide IP = ON)
+        // 2. Unlisted Cloudflare Private Invite Room (Hide IP ON)
+        let cf_url = std::env::var("UPRISING_BENCH_LOBBY_URL")
+            .unwrap_or_else(|_| DEFAULT_PUBLIC_ROOM_URL.to_owned());
         for clients in [2usize, 4, 6] {
             let t0 = Instant::now();
-            let host = P2pHost::start_with_privacy(
-                "Bench Relay",
-                "",
+            let host = WsRoomConnection::create_and_join_unlisted(
+                &cf_url,
+                &format!("Private Relay {clients}P"),
                 "Host",
+                "bench-private-secret",
                 clients,
-                P2pPrivacyMode::RelayOnly,
             )
-            .expect("start relay-only host");
-            let code = host.invite_code().to_owned();
+            .expect("create unlisted CF room");
+            let invite_code = host
+                .invite_code()
+                .expect("unlisted room must expose invite code")
+                .to_owned();
+            let room_id = host.room_id().to_owned();
+            assert!(host.is_unlisted());
+
+            // Verify unlisted room NEVER appears in public directory listing.
+            if let Ok(public_rooms) = fetch_public_rooms(&cf_url) {
+                assert!(
+                    public_rooms.iter().all(|r| r.id != room_id),
+                    "unlisted private room {room_id} leaked into GET /v1/rooms!"
+                );
+            }
+
             let mut conns = Vec::with_capacity(clients - 1);
             for i in 1..clients {
-                let c = P2pConnection::join_with_privacy(
-                    &code,
+                let c = WsRoomConnection::join_invite(
+                    &cf_url,
+                    &invite_code,
                     &format!("P{i}"),
-                    "",
-                    P2pPrivacyMode::RelayOnly,
+                    "bench-private-secret",
                 )
-                .expect("join relay-only peer");
+                .expect("join unlisted CF invite room");
                 conns.push(c);
             }
             let deadline = Instant::now() + Duration::from_secs(6);
@@ -1728,22 +1835,28 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2200));
             let mut links = Vec::with_capacity(clients);
             links.push(host.link());
-            let mut pings = vec![Some(0)];
+            let mut pings = vec![host.ping_ms()];
             for c in &conns {
                 links.push(c.link());
                 pings.push(c.ping_ms());
             }
-            run_loaded_benchmark("P2P Relay-Only (Hide IP ON)", clients, setup_ms, &links, &pings);
+            run_loaded_benchmark(
+                "Private Cloud Relay (Hide IP ON, Unlisted)",
+                clients,
+                setup_ms,
+                &links,
+                &pings,
+            );
             drop(links);
             drop(conns);
             drop(host);
         }
 
-        // 3. Dedicated Room via Cloudflare Worker (live uprising-lobby.soupa.workers.dev)
+        // 3. Dedicated Public Room via Cloudflare Worker
         for clients in [2usize, 4, 6] {
             let t0 = Instant::now();
             let host = WsRoomConnection::create_and_join(
-                DEFAULT_PUBLIC_ROOM_URL,
+                &cf_url,
                 CreateWsRoomRequest {
                     name: format!("Perf Bench {clients}P"),
                     description: "Automated latency test".into(),
@@ -1751,6 +1864,7 @@ mod tests {
                     max_players: clients,
                     password: "bench-only-secret".into(),
                     host_nickname: "Host".into(),
+                    unlisted: false,
                 },
                 "Host",
                 "bench-only-secret",
@@ -1760,7 +1874,7 @@ mod tests {
             let mut conns = Vec::with_capacity(clients - 1);
             for i in 1..clients {
                 let c = WsRoomConnection::join(
-                    DEFAULT_PUBLIC_ROOM_URL,
+                    &cf_url,
                     &room_id,
                     &format!("P{i}"),
                     "bench-only-secret",
@@ -1781,7 +1895,7 @@ mod tests {
                 links.push(c.link());
                 pings.push(c.ping_ms());
             }
-            run_loaded_benchmark("Cloudflare Dedicated Room", clients, setup_ms, &links, &pings);
+            run_loaded_benchmark("Cloudflare Dedicated Public Room", clients, setup_ms, &links, &pings);
             drop(links);
             drop(conns);
             drop(host);
@@ -1790,7 +1904,7 @@ mod tests {
             let mut unlisted = false;
             for _ in 0..25 {
                 std::thread::sleep(Duration::from_millis(120));
-                if let Ok(rooms) = fetch_public_rooms(DEFAULT_PUBLIC_ROOM_URL) {
+                if let Ok(rooms) = fetch_public_rooms(&cf_url) {
                     if rooms.iter().all(|r| r.id != room_id) {
                         unlisted = true;
                         break;

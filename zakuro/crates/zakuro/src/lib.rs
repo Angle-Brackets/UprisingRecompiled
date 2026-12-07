@@ -1724,9 +1724,10 @@ impl ActiveRoom {
 
     fn invite_code(&self) -> Option<&str> {
         match self {
-            Self::Direct { .. } | Self::PublicWs(_) | Self::Citra { .. } => None,
+            Self::Direct { .. } | Self::Citra { .. } => None,
             Self::P2pHost(host) => Some(host.invite_code()),
             Self::P2pClient(client) => Some(client.invite_code()),
+            Self::PublicWs(conn) => conn.invite_code(),
         }
     }
 
@@ -1759,6 +1760,7 @@ impl ActiveRoom {
             Self::P2pHost(host) if host.is_relay_only() => "P2P Relay",
             Self::P2pClient(client) if client.is_relay_only() => "P2P Relay",
             Self::P2pHost(_) | Self::P2pClient(_) => "P2P Invite",
+            Self::PublicWs(conn) if conn.is_unlisted() => "Private Relay",
             Self::PublicWs(_) => "Public Cloud",
             Self::Citra { .. } => "Azahar / Citra",
         }
@@ -8147,7 +8149,9 @@ impl App {
         });
     }
 
-    /// Hosts an encrypted serverless Iroh P2P room with a shareable invite code.
+    /// Hosts a private invite-code room:
+    /// - `p2p_hide_ip == true`: Unlisted IP-protected Cloudflare Durable Object room (full 6P speed, zero IP exposure).
+    /// - `p2p_hide_ip == false`: Direct hole-punched Iroh QUIC P2P room (lowest ping for trusted friends).
     fn host_p2p_room(&mut self) {
         let name = match self.settings.room_name.trim() {
             "" => format!("{}'s room", self.nickname()),
@@ -8155,23 +8159,29 @@ impl App {
         };
         let nickname = self.nickname();
         let password = self.menus.room_password.clone();
-        let privacy = if self.settings.p2p_hide_ip {
-            p2p::P2pPrivacyMode::RelayOnly
-        } else {
-            p2p::P2pPrivacyMode::Hybrid
-        };
-        let label = if privacy == p2p::P2pPrivacyMode::RelayOnly {
-            "Starting IP-hidden P2P room..."
-        } else {
-            "Starting P2P room & invite code..."
-        };
-        self.start_room_task(label, move || {
-            let host = p2p::P2pHost::start_with_privacy(&name, &password, &nickname, 16, privacy)?;
+        if self.settings.p2p_hide_ip {
+            let base_url = self.settings.public_room_server_url.clone();
+            self.start_room_task("Creating IP-hidden private room...", move || {
+                let conn = ws_room::WsRoomConnection::create_and_join_unlisted(
+                    &base_url, &name, &nickname, &password, 6,
+                )?;
+                Ok(ActiveRoom::PublicWs(conn))
+            });
+            return;
+        }
+        self.start_room_task("Starting P2P room & invite code...", move || {
+            let host = p2p::P2pHost::start_with_privacy(
+                &name,
+                &password,
+                &nickname,
+                16,
+                p2p::P2pPrivacyMode::Hybrid,
+            )?;
             Ok(ActiveRoom::P2pHost(host))
         });
     }
 
-    /// Joins an Iroh P2P room using an invite code.
+    /// Joins a private invite-code room (auto-detects unlisted Cloudflare relay codes vs. Iroh P2P tickets).
     fn join_p2p_room(&mut self, invite_code: &str, password: &str) {
         let invite_code = invite_code.trim().to_owned();
         if invite_code.is_empty() {
@@ -8179,6 +8189,19 @@ impl App {
         }
         let nickname = self.nickname();
         let password = password.to_owned();
+        if ws_room::parse_invite_code(&invite_code).is_some() {
+            let base_url = self.settings.public_room_server_url.clone();
+            self.start_room_task("Joining IP-hidden private room...", move || {
+                let conn = ws_room::WsRoomConnection::join_invite(
+                    &base_url,
+                    &invite_code,
+                    &nickname,
+                    &password,
+                )?;
+                Ok(ActiveRoom::PublicWs(conn))
+            });
+            return;
+        }
         let privacy = if self.settings.p2p_hide_ip {
             p2p::P2pPrivacyMode::RelayOnly
         } else {
@@ -8213,6 +8236,7 @@ impl App {
             max_players: max_players.clamp(2, 6),
             password: password.to_owned(),
             host_nickname: nickname.clone(),
+            unlisted: false,
         };
         let pass = password.to_owned();
         self.start_room_task("Creating IP-protected public room...", move || {

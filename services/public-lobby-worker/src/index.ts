@@ -263,6 +263,7 @@ export default {
       const cf = (request as Request & { cf?: CfGeoHint }).cf;
       const { region, regionLabel } = resolveRegion(body.region, cf);
       const id = generateRoomId();
+      const unlisted = body.unlisted === true;
 
       const roomInit: RoomInitPayload = {
         id,
@@ -275,6 +276,7 @@ export default {
         password_hash: passwordHash,
         has_password: hasPassword,
         host_nickname: hostNickname,
+        unlisted,
       };
 
       const roomStub = env.ROOM.get(env.ROOM.idFromName(id), {
@@ -298,6 +300,7 @@ export default {
           region,
           region_label: regionLabel,
           ws_path: `/v1/rooms/${id}/ws`,
+          unlisted,
         },
         201,
       );

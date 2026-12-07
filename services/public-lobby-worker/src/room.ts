@@ -217,6 +217,9 @@ export class RoomDO extends DurableObject<Env> {
     now: number,
     readErrorBody = false,
   ): Promise<DirectoryUpsertResult> {
+    if (cfg.unlisted) {
+      return Promise.resolve({ ok: true, status: 200 });
+    }
     return this.enqueueDirectory(async () => {
       if (this.destroyed) {
         return { ok: true, status: 200 };
@@ -266,7 +269,7 @@ export class RoomDO extends DurableObject<Env> {
     });
   }
 
-  private async destroyRoom(roomId?: string): Promise<void> {
+  private async destroyRoom(roomId?: string, unlisted = false): Promise<void> {
     this.destroyed = true;
     this.wrongPasswordWindow = [];
 
@@ -288,7 +291,7 @@ export class RoomDO extends DurableObject<Env> {
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
 
-    if (roomId) {
+    if (roomId && !unlisted) {
       await this.removeFromDirectory(roomId);
     }
   }
@@ -731,7 +734,7 @@ export class RoomDO extends DurableObject<Env> {
     const remainingPeers = this.getAuthenticatedPeers(ws);
     if (remainingPeers.length === 0) {
       cfg.active = false;
-      await this.destroyRoom(cfg.id);
+      await this.destroyRoom(cfg.id, cfg.unlisted === true);
       return;
     }
 
@@ -773,7 +776,7 @@ export class RoomDO extends DurableObject<Env> {
     const now = Date.now();
     const cfg = await this.loadConfig();
     if (!cfg || !cfg.active) {
-      await this.destroyRoom(cfg?.id);
+      await this.destroyRoom(cfg?.id, cfg?.unlisted === true);
       return;
     }
 
@@ -808,7 +811,7 @@ export class RoomDO extends DurableObject<Env> {
       }
 
       cfg.active = false;
-      await this.destroyRoom(cfg.id);
+      await this.destroyRoom(cfg.id, cfg.unlisted === true);
       return;
     }
 
