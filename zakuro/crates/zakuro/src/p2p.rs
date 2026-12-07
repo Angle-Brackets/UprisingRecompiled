@@ -11,7 +11,7 @@ use iroh::{Endpoint, EndpointAddr, RelayMode, TransportAddr};
 use iroh_tickets::endpoint::EndpointTicket;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use zakuro_core::room::{
     decode_frame_body, encode_frame, shutdown_all, truncate_utf8, FromRoom, HubCore, HubSink, Link,
@@ -38,12 +38,14 @@ const ONLINE_TIMEOUT: Duration = Duration::from_secs(4);
 const PING_INTERVAL: Duration = Duration::from_secs(2);
 const NO_PING: u32 = u32::MAX;
 const CLIENT_OUTBOX_CAPACITY: usize = 512;
+const MAX_COALESCE_BYTES: usize = 8 * 1024;
+const MAX_COALESCE_FRAMES: usize = 32;
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .thread_name("zakuro-p2p")
             .build()
@@ -76,6 +78,12 @@ pub fn strip_ip_addrs(addr: &EndpointAddr) -> EndpointAddr {
     EndpointAddr::from_parts(addr.id, relays)
 }
 
+fn append_frame<T: Serialize>(buf: &mut Vec<u8>, message: &T) -> std::io::Result<()> {
+    let framed = encode_frame(message)?;
+    buf.extend_from_slice(&framed);
+    Ok(())
+}
+
 async fn write_frame<T: Serialize>(
     send: &mut iroh::endpoint::SendStream,
     message: &T,
@@ -87,8 +95,22 @@ async fn write_frame<T: Serialize>(
     send.flush().await.map_err(std::io::Error::other)
 }
 
-async fn read_frame<T: DeserializeOwned>(
-    recv: &mut iroh::endpoint::RecvStream,
+async fn flush_batch(
+    send: &mut iroh::endpoint::SendStream,
+    batch: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    send.write_all(batch)
+        .await
+        .map_err(std::io::Error::other)?;
+    batch.clear();
+    send.flush().await.map_err(std::io::Error::other)
+}
+
+async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(
+    recv: &mut R,
 ) -> std::io::Result<T> {
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf)
@@ -460,7 +482,7 @@ async fn serve_iroh_peer(
     hub: Arc<Mutex<HubCore>>,
     stop: Arc<AtomicBool>,
 ) {
-    let (mut send, mut recv) = match tokio::time::timeout(PATIENCE, conn.accept_bi()).await {
+    let (mut send, recv) = match tokio::time::timeout(PATIENCE, conn.accept_bi()).await {
         Ok(Ok(streams)) => streams,
         Ok(Err(e)) => {
             log::warn!("p2p host: accept_bi failed: {e}");
@@ -473,9 +495,10 @@ async fn serve_iroh_peer(
             return;
         }
     };
+    let mut recv = BufReader::with_capacity(16 * 1024, recv);
 
     let (version, nickname, password) =
-        match tokio::time::timeout(PATIENCE, read_frame::<ToRoom>(&mut recv)).await {
+        match tokio::time::timeout(PATIENCE, read_frame::<_, ToRoom>(&mut recv)).await {
             Ok(Ok(ToRoom::Hello { version, nickname, password })) => (version, nickname, password),
             Ok(Ok(_)) => {
                 log::warn!("p2p host: peer sent non-Hello first frame");
@@ -531,11 +554,32 @@ async fn serve_iroh_peer(
 
     let writer_peer = peer.clone();
     let writer_task = tokio::spawn(async move {
+        let mut batch = Vec::with_capacity(MAX_COALESCE_BYTES);
         while let Some(msg) = outbox_rx.recv().await {
             if writer_peer.closed.load(Ordering::Acquire) {
                 break;
             }
-            if write_frame(&mut send, &msg).await.is_err() {
+            if append_frame(&mut batch, &msg).is_err() {
+                writer_peer.shutdown();
+                break;
+            }
+            let mut frames = 1usize;
+
+            // Drain any frames already queued without adding artificial latency.
+            while frames < MAX_COALESCE_FRAMES && batch.len() < MAX_COALESCE_BYTES {
+                match outbox_rx.try_recv() {
+                    Ok(next) => {
+                        if append_frame(&mut batch, &next).is_err() {
+                            writer_peer.shutdown();
+                            return;
+                        }
+                        frames += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            if flush_batch(&mut send, &mut batch).await.is_err() {
                 writer_peer.shutdown();
                 break;
             }
@@ -544,7 +588,7 @@ async fn serve_iroh_peer(
 
     log::info!("p2p: {nickname} joined the room");
     while !stop.load(Ordering::Acquire) {
-        let Ok(message) = read_frame::<ToRoom>(&mut recv).await else {
+        let Ok(message) = read_frame::<_, ToRoom>(&mut recv).await else {
             break;
         };
         let failed = {
@@ -703,7 +747,7 @@ impl P2pConnection {
         let nick = truncate_utf8(nickname, MAX_NICKNAME_LEN);
         let pass = password.to_owned();
 
-        let (endpoint, conn, mut send, mut recv, mac, room_name) = block_on_p2p(async move {
+        let (endpoint, conn, mut send, recv, mac, room_name) = block_on_p2p(async move {
             let endpoint = match effective_privacy {
                 P2pPrivacyMode::Hybrid => Endpoint::builder(presets::N0)
                     .bind()
@@ -754,7 +798,7 @@ impl P2pConnection {
                     .map_err(|_| "timed out sending greeting".to_owned())?
                     .map_err(|e| format!("could not greet the room: {e}"))?;
 
-                let reply = tokio::time::timeout(PATIENCE, read_frame::<FromRoom>(&mut recv))
+                let reply = tokio::time::timeout(PATIENCE, read_frame::<_, FromRoom>(&mut recv))
                     .await
                     .map_err(|_| "the room did not answer in time".to_owned())?
                     .map_err(|e| format!("the room did not answer: {e}"))?;
@@ -797,14 +841,41 @@ impl P2pConnection {
         runtime().spawn(async move {
             let mut ping_seq = 1u64;
             let mut ping_tick = tokio::time::interval(PING_INTERVAL);
+            let mut batch = Vec::with_capacity(MAX_COALESCE_BYTES);
             loop {
                 tokio::select! {
                     biased;
                     maybe_out = outgoing.recv() => {
                         match maybe_out {
                             Some(ClientOut::Message(msg)) => {
-                                if write_frame(&mut send, &msg).await.is_err() {
+                                if append_frame(&mut batch, &msg).is_err() {
                                     sending.open.store(false, Ordering::Release);
+                                    break;
+                                }
+                                let mut frames = 1usize;
+                                let mut closed = false;
+                                while frames < MAX_COALESCE_FRAMES && batch.len() < MAX_COALESCE_BYTES {
+                                    match outgoing.try_recv() {
+                                        Ok(ClientOut::Message(next)) => {
+                                            if append_frame(&mut batch, &next).is_err() {
+                                                sending.open.store(false, Ordering::Release);
+                                                closed = true;
+                                                break;
+                                            }
+                                            frames += 1;
+                                        }
+                                        Ok(ClientOut::Close) => {
+                                            closed = true;
+                                            break;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                if flush_batch(&mut send, &mut batch).await.is_err() {
+                                    sending.open.store(false, Ordering::Release);
+                                    break;
+                                }
+                                if closed {
                                     break;
                                 }
                             }
@@ -830,8 +901,9 @@ impl P2pConnection {
 
         let receiving = shared.clone();
         let recv_outbox = outbox.clone();
+        let mut recv = BufReader::with_capacity(16 * 1024, recv);
         runtime().spawn(async move {
-            while let Ok(message) = read_frame::<FromRoom>(&mut recv).await {
+            while let Ok(message) = read_frame::<_, FromRoom>(&mut recv).await {
                 match message {
                     FromRoom::Members(list) => {
                         if let Ok(mut known) = receiving.members.lock() {
