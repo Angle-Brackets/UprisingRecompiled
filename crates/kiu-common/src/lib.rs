@@ -276,6 +276,46 @@ pub const TOGETHER_SUB_BONUS: u8 = 9;
 pub const TOGETHER_SUB_MATCH_HUD: u8 = 10;
 pub const TOGETHER_SUB_STANDINGS: u8 = 11;
 
+/// Global `.bss` pointer to KIU's `OnlineManager` singleton (identical across USA & EUR).
+pub const KIU_ONLINE_MGR_GLOBAL: u32 = 0x00D6_35C0;
+/// `OnlineManager::initialized` (`u8`, `1` while Together Mode is active, `0` on shutdown).
+const KIU_ONLINE_MGR_INIT_OFFSET: u32 = 0xB0;
+/// `OnlineManager::local_player_name` (`[u16; 11]`, up to 10 UTF-16LE chars + `0x0000`).
+const KIU_ONLINE_MGR_NAME_OFFSET: u32 = 0xCC;
+/// Maximum number of UTF-16 code units in a KIU multiplayer display name.
+pub const KIU_MP_NAME_MAX_CHARS: usize = 10;
+
+/// Encodes a multiplayer nickname into KIU's 22-byte UTF-16LE name buffer
+/// (up to 10 UTF-16 code units followed by a `0x0000` null terminator, zero-padded).
+///
+/// Returns `None` when `nickname` is empty/whitespace so the caller falls back
+/// to the save file's original profile name.
+pub fn encode_mp_name_utf16le(nickname: &str) -> Option<[u8; 22]> {
+    let trimmed = nickname.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = [0u8; 22];
+    let mut units = 0usize;
+    let mut buf = [0u16; 2];
+    for ch in trimmed.chars() {
+        let encoded = ch.encode_utf16(&mut buf);
+        if units + encoded.len() > KIU_MP_NAME_MAX_CHARS {
+            break;
+        }
+        for u in encoded.iter().copied() {
+            let [lo, hi] = u.to_le_bytes();
+            out[units * 2] = lo;
+            out[units * 2 + 1] = hi;
+            units += 1;
+        }
+    }
+    if units == 0 {
+        return None;
+    }
+    Some(out)
+}
+
 /// Reads KIU's active Together / Multiplayer menu, Practice Range, Live Match HUD,
 /// or Post-Match Results state from guest RAM.
 ///
@@ -987,6 +1027,10 @@ pub struct KiuUiState {
     pub cauldron_cursor_x: f32,
     pub cauldron_opacity: f32,
     pub cauldron_hold: u8,
+    /// Snapshot of the save file's UTF-16LE profile name loaded into `OnlineManager+0xCC`
+    /// when Together Mode initialized, so clearing the Multiplayer nickname restores it
+    /// without touching `00.SAV` on disk.
+    mp_orig_save_name: Option<[u8; 22]>,
 }
 
 impl Default for KiuUiState {
@@ -1020,6 +1064,7 @@ impl KiuUiState {
             cauldron_cursor_x: 0.0,
             cauldron_opacity: 0.48,
             cauldron_hold: 0,
+            mp_orig_save_name: None,
         }
     }
 
@@ -1106,6 +1151,48 @@ impl KiuUiState {
         self.together_modal = false;
         self.together_dialog_active = false;
         self.together_drawer = false;
+        self.mp_orig_save_name = None;
+    }
+
+    /// Syncs the user's Multiplayer nickname into KIU's `OnlineManager` profile
+    /// buffer (`[0x00D6_35C0] + 0xCC`, 22 bytes UTF-16LE) while Together Mode is
+    /// initialized, so lobbies, matches, overhead nameplates, and standings display
+    /// and broadcast the Multiplayer nickname without altering the save file (`00.SAV`).
+    ///
+    /// If `nickname` is blank, restores the original save-file profile name that
+    /// `OnlineManager::InitLocalProfile` loaded when entering Together Mode.
+    pub fn sync_multiplayer_nickname(&mut self, memory: &mut Memory, nickname: &str) {
+        let online_mgr = memory.peek32(KIU_ONLINE_MGR_GLOBAL);
+        if !(0x00D0_0000..0x2000_0000).contains(&online_mgr) || (online_mgr & 3) != 0 {
+            self.mp_orig_save_name = None;
+            return;
+        }
+        if (memory.peek32(online_mgr + KIU_ONLINE_MGR_INIT_OFFSET) & 0xFF) == 0 {
+            self.mp_orig_save_name = None;
+            return;
+        }
+        let name_addr = online_mgr + KIU_ONLINE_MGR_NAME_OFFSET;
+        let mut raw = [0u8; 24];
+        for i in 0..6u32 {
+            let word = memory.peek32(name_addr + i * 4).to_le_bytes();
+            raw[(i as usize) * 4..(i as usize) * 4 + 4].copy_from_slice(&word);
+        }
+        let mut current = [0u8; 22];
+        current.copy_from_slice(&raw[..22]);
+
+        if self.mp_orig_save_name.is_none() {
+            if current[0] == 0 && current[1] == 0 {
+                // Wait until `OnlineManager::InitLocalProfile` finishes populating the buffer.
+                return;
+            }
+            self.mp_orig_save_name = Some(current);
+        }
+
+        let desired = encode_mp_name_utf16le(nickname)
+            .unwrap_or_else(|| self.mp_orig_save_name.unwrap_or(current));
+        if current != desired && memory.is_writable(name_addr, desired.len() as u32) {
+            memory.write_bytes(name_addr, &desired);
+        }
     }
 
     /// Updates pre-frame GPU flags, pause detection, and battle/menu state.
@@ -2504,5 +2591,57 @@ mod tests {
         write_u32(&mut mem, 0x00EE_3288, 0x10);
         let pre_m = ui.pre_frame(&flags, &mut mem, 0, false);
         assert!(!pre_m.needs_together_gpu_sync(ScreenLayout::Together, TOGETHER_SUB_MATCH_HUD, &mut mem));
+    }
+
+    #[test]
+    fn multiplayer_nickname_syncs_and_restores_save_name() {
+        use zakuro_core::memory::{MemoryState, Permission};
+        let mut ui = KiuUiState::new();
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        mem.map(0x00D6_0000, 0x2000_0000, 0x0010_0000, Permission::RW, MemoryState::Private);
+
+        let online_mgr = 0x00E1_76F0u32;
+        let init_addr = online_mgr + KIU_ONLINE_MGR_INIT_OFFSET;
+        let name_addr = online_mgr + KIU_ONLINE_MGR_NAME_OFFSET;
+
+        let read_name = |m: &mut Memory| -> [u8; 22] {
+            let mut out = [0u8; 22];
+            m.read_bytes(name_addr, &mut out);
+            out
+        };
+
+        // OnlineManager pointer registered, but Together Mode not yet initialized (`init == 0`).
+        mem.write_bytes(KIU_ONLINE_MGR_GLOBAL, &online_mgr.to_le_bytes());
+        let orig_player = encode_mp_name_utf16le("Player1").unwrap();
+        mem.write_bytes(name_addr, &orig_player);
+        ui.sync_multiplayer_nickname(&mut mem, "DarkPit");
+        assert_eq!(read_name(&mut mem), orig_player, "must not overwrite before Together init");
+
+        // Entering Together Mode sets `init = 1` and populates the save-file name.
+        mem.write_bytes(init_addr, &1u32.to_le_bytes());
+        ui.sync_multiplayer_nickname(&mut mem, "DarkPit");
+        assert_eq!(read_name(&mut mem), encode_mp_name_utf16le("DarkPit").unwrap());
+
+        // Names longer than 10 chars clamp cleanly to 10 UTF-16LE code units + NUL at +20..+22.
+        ui.sync_multiplayer_nickname(&mut mem, "Palutena12345");
+        let clamped = read_name(&mut mem);
+        assert_eq!(clamped, encode_mp_name_utf16le("Palutena12").unwrap());
+        assert_eq!(&clamped[20..22], &[0, 0]);
+
+        // Clearing the nickname restores the snapshotted save-file name.
+        ui.sync_multiplayer_nickname(&mut mem, "   ");
+        assert_eq!(read_name(&mut mem), orig_player);
+
+        // Leaving Together Mode (`init == 0`) resets the snapshot so a different save slot
+        // loaded later captures its own save name cleanly.
+        mem.write_bytes(init_addr, &0u32.to_le_bytes());
+        ui.sync_multiplayer_nickname(&mut mem, "DarkPit");
+        let orig_pit = encode_mp_name_utf16le("Pit").unwrap();
+        mem.write_bytes(name_addr, &orig_pit);
+        mem.write_bytes(init_addr, &1u32.to_le_bytes());
+        ui.sync_multiplayer_nickname(&mut mem, "Viridi");
+        assert_eq!(read_name(&mut mem), encode_mp_name_utf16le("Viridi").unwrap());
+        ui.sync_multiplayer_nickname(&mut mem, "");
+        assert_eq!(read_name(&mut mem), orig_pit);
     }
 }

@@ -8053,6 +8053,25 @@ impl App {
                     self.practice_touch_pulse = None;
                 }
             }
+            let trimmed_nick = self.settings.nickname.trim();
+            let live_username = if trimmed_nick.is_empty() {
+                "Player"
+            } else {
+                trimmed_nick
+            };
+            if !game
+                .system
+                .config
+                .username
+                .chars()
+                .eq(live_username.chars().take(10))
+            {
+                game.system.config.username = live_username.chars().take(10).collect();
+            }
+            if is_kiu {
+                game.kiu
+                    .sync_multiplayer_nickname(&mut game.system.memory, &self.settings.nickname);
+            }
             game.system.set_input(input);
             let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
             let before = interpreted(&game.system);
@@ -8060,6 +8079,10 @@ impl App {
             zakuro_gpu::stats::set_timing_enabled(self.settings.show_fps);
             let started = Instant::now();
             let outcome = game.system.run_frame();
+            if is_kiu {
+                game.kiu
+                    .sync_multiplayer_nickname(&mut game.system.memory, &self.settings.nickname);
+            }
             // a frame far over its 16.7 ms is a hitch the player feels; the log
             // around it says what the game was doing
             let took = started.elapsed();

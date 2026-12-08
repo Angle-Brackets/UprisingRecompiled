@@ -220,15 +220,19 @@ pub fn draw_multiplayer_modal(
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Nickname").strong().color(INK));
                         ui.add_space(4.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut settings.nickname)
-                                .char_limit(10)
-                                .desired_width(126.0)
-                                .hint_text("Player"),
-                        )
-                        .on_hover_text(
-                            "Visible to other players and inside games (applied on next launch).",
-                        );
+                        let nick_resp = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut settings.nickname)
+                                    .char_limit(10)
+                                    .desired_width(126.0)
+                                    .hint_text("Player"),
+                            )
+                            .on_hover_text(
+                                "Saved automatically and shown as your name in Together multiplayer.",
+                            );
+                        if nick_resp.changed() {
+                            settings.save();
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 RichText::new("802.11 UDS · v2")

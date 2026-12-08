@@ -6801,7 +6801,7 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
             row(
                 ui,
                 "Player nickname",
-                "Console & default Mii nickname (up to 10 characters). Applies on next launch or Reset.",
+                "Console & Together multiplayer nickname (up to 10 characters). Applied live in Together mode.",
                 |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut settings.nickname)
