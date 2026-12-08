@@ -3362,14 +3362,17 @@ unsafe fn mii_mgr_has_real_resource(ctx: &mut Context, mii_mgr: u32) -> bool {
 // Returns `0` when no real dumped `CFL_Res.dat` is loaded so KIU skips rendering
 // corrupted Mii FBOs and falls back to its built-in icons (e.g. `MenOnLocalBt_Dynamic0001`
 // little-person silhouette in Together Connection List and the default icon in Friends).
+// Always runs `call_original` (a 10-instruction read-only leaf) before overriding `r0 = 0`
+// so AOT return state (`r[15] = lr`, `thumb`, `budget`, `exit`) is updated properly even
+// when re-entered directly through `LoadedAot::enter()`.
 def_override!(fn override_002dc310<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let mii_mgr = (*aot_ctx).ctx.r[0];
-        if !mii_mgr_has_real_resource(&mut (*aot_ctx).ctx, mii_mgr) {
+        let suppress = !mii_mgr_has_real_resource(&mut (*aot_ctx).ctx, mii_mgr);
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_mii_can_enqueue);
+        if completed && suppress {
             (*aot_ctx).ctx.r[0] = 0;
-            return;
         }
-        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_mii_can_enqueue);
     }
 });
 
@@ -3382,18 +3385,33 @@ def_override!(fn override_002d8be4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
         let rt = (*aot_ctx).ctx.r[0];
         let w = (*aot_ctx).ctx.r[2];
         let h = (*aot_ctx).ctx.r[3];
+        let sp = (*aot_ctx).ctx.r[13];
+        let ext_buf = if valid_guest_ptr(sp) {
+            mem_read32(&mut (*aot_ctx).ctx, sp)
+        } else {
+            1
+        };
         let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_mii_rt_alloc);
         if !completed {
             return;
         }
         let ec = &mut *aot_ctx;
-        if ec.ctx.r[0] != 0 && valid_guest_ptr(rt) && w > 0 && w <= 256 && h > 0 && h <= 256 {
+        if ext_buf == 0
+            && ec.ctx.r[0] != 0
+            && valid_guest_ptr(rt)
+            && w > 0
+            && w <= 256
+            && h > 0
+            && h <= 256
+        {
             let raw = mem_read32(&mut ec.ctx, rt.wrapping_add(0x08));
-            let aligned = raw.wrapping_add(127) & !127;
-            if valid_guest_ptr(aligned) {
-                let words = w.saturating_mul(h);
-                for i in 0..words {
-                    mem_write32(&mut ec.ctx, aligned.wrapping_add(i * 4), 0);
+            if valid_guest_ptr(raw) {
+                let aligned = raw.wrapping_add(127) & !127;
+                if valid_guest_ptr(aligned) {
+                    let words = w.saturating_mul(h);
+                    for i in 0..words {
+                        mem_write32(&mut ec.ctx, aligned.wrapping_add(i * 4), 0);
+                    }
                 }
             }
         }
