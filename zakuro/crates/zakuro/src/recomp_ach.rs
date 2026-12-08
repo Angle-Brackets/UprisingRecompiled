@@ -276,10 +276,7 @@ impl Transport {
 
         #[cfg(windows)]
         {
-            let pipe = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(session)?;
+            let pipe = connect_windows_pipe(session)?;
             Ok(Transport::Pipe(pipe))
         }
 
@@ -356,6 +353,55 @@ fn spawn_reader_thread<R: io::Read + Send + 'static>(reader: R) {
                 }
             }
         });
+}
+
+#[cfg(windows)]
+fn connect_windows_pipe(session: &str) -> io::Result<std::fs::File> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_PIPE_BUSY: i32 = 231;
+
+    unsafe extern "system" {
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+    }
+
+    let wide_name: Vec<u16> = std::ffi::OsStr::new(session)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(2);
+
+    loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(session)
+        {
+            Ok(pipe) => return Ok(pipe),
+            Err(err) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(err);
+                }
+                match err.raw_os_error() {
+                    Some(ERROR_PIPE_BUSY) => {
+                        let wait_ms = remaining.as_millis().min(250) as u32;
+                        let ok = unsafe { WaitNamedPipeW(wide_name.as_ptr(), wait_ms.max(1)) };
+                        if ok == 0 {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    Some(ERROR_FILE_NOT_FOUND) => {
+                        // RecompLauncher briefly recreates the named pipe server instance
+                        // between disconnect and reconnect (e.g. after Save Import).
+                        std::thread::sleep(Duration::from_millis(25).min(remaining));
+                    }
+                    _ => return Err(err),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -512,13 +558,6 @@ impl KiuSaveSnapshot {
             .count()
     }
 
-    fn chapters_cleared_count(&self) -> usize {
-        self.chapter_intensities
-            .iter()
-            .filter(|&&v| v.is_finite() && v > 0.0)
-            .count()
-    }
-
     fn chapters_9_0_count(&self) -> usize {
         self.chapter_intensities
             .iter()
@@ -663,12 +702,7 @@ impl KiuSaveTracker {
             }
         }
 
-        // 2. All-chapter milestones
-        if old.chapters_cleared_count() < CHAPTER_COUNT
-            && new.chapters_cleared_count() == CHAPTER_COUNT
-        {
-            emit_event("all_chapters_clear".to_owned());
-        }
+        // 2. All-chapter 9.0 milestone
         if old.chapters_9_0_count() < CHAPTER_COUNT && new.chapters_9_0_count() == CHAPTER_COUNT {
             emit_event("all_chapters_9_0".to_owned());
         }
@@ -694,7 +728,7 @@ impl KiuSaveTracker {
         }
 
         // 5. Idol collection milestones
-        for milestone in [50usize, 100, 200, 300, 350] {
+        for milestone in [50usize, 100, 200, 300] {
             if old.idols_owned < milestone && new.idols_owned >= milestone {
                 emit_event(format!("idols_{milestone}"));
             }
@@ -1141,7 +1175,6 @@ mod tests {
             vec![
                 serde_json::json!({"t":"save_loaded","frame":10}),
                 serde_json::json!({"t":"event","name":"ch01_clear","frame":20}),
-                serde_json::json!({"t":"event","name":"all_chapters_clear","frame":20}),
                 serde_json::json!({"t":"event","name":"idols_50","frame":20}),
                 serde_json::json!({"t":"event","name":"hearts_100k","frame":20}),
                 serde_json::json!({"t":"event","name":"palutena_offering_100k","frame":20}),
