@@ -1841,6 +1841,8 @@ pub(crate) struct Portraits {
     pub(crate) together_modal_seen: bool,
     /// whether Lobby or Gear Sets `WEAPONS`/`POWERS` drawer is open on Together's bottom screen this frame.
     pub(crate) together_drawer_open: bool,
+    /// whether Mystery Bonus (`sub == 9`) drew on-screen `TAKE` / `CONVERT TO HEARTS` buttons this frame.
+    pub(crate) together_bonus_choice_seen: bool,
     /// whether the bottom screen drew a large dialogue portrait since the
     /// frontend last asked, see note_big_portrait: a conversation in a
     /// battle, before the player has control, that the game's overrides say
@@ -5518,9 +5520,10 @@ fn draw_weapon_bot<M: GpuMemory>(
 ///   - `3`: Host / Joiner Match Lobby (both closed carousel & open `WEAPONS`/`POWERS` drawer)
 ///   - `4`: Standalone Together -> Gear Sets
 ///   - `6`: Lobby Rules & Stage Select
+///   - `11`: Post-Match Final Standings + `EXIT` / `BATTLE AGAIN`
 #[inline]
 fn is_native_together_sub(sub: u8) -> bool {
-    matches!(sub, 0 | 2 | 3 | 4 | 6)
+    matches!(sub, 0 | 2 | 3 | 4 | 6 | 11)
 }
 
 #[inline]
@@ -6173,6 +6176,81 @@ fn adjust_together_top(
             Some((shaded, false))
         }
 
+        // -------------------------------------------------------------------------
+        // sub 11: Post-Match Final Standings + EXIT / BATTLE AGAIN
+        // -------------------------------------------------------------------------
+        11 => {
+            // Keep full-screen cream/gold vertical gradient BG (`16x256 Etc1`), ornate gold
+            // side scroll borders (`32x128 L4`), and bottom black footer hint bar (`upper >= 205`).
+            if (textured && dims == (16 << 16 | 256) && fmt == TextureFormat::Etc1)
+                || (textured && dims == (32 << 16 | 128) && fmt == TextureFormat::L4)
+                || (!textured && upper >= 205.0)
+                || (textured && dims == (16 << 16 | 16) && fmt == TextureFormat::Etc1 && upper >= 205.0)
+            {
+                return Some((shaded, false));
+            }
+            // Omit off-screen parked draws (e.g. Mystery Bonus banner, starburst, reward pill).
+            if left > 410.0 || right < -10.0 || upper > 245.0 || lower < -15.0 {
+                return None;
+            }
+            // `256x256 A4` text: per-triangle split across top summary bar (`cy < 47`),
+            // Weapon Stat Speech-Card (`47 <= cy < 208`), and bottom footer hint (`cy >= 208`).
+            if textured && dims == (256 << 16 | 256) && fmt == TextureFormat::A4 {
+                let mut out = Vec::with_capacity(shaded.len());
+                for (a, b, c) in assemble(topology, shaded.len()) {
+                    let mut tri = [shaded[a], shaded[b], shaded[c]];
+                    let pts = [to_top_xy(&tri[0]), to_top_xy(&tri[1]), to_top_xy(&tri[2])];
+                    let cx = (pts[0][0] + pts[1][0] + pts[2][0]) / 3.0;
+                    let cy = (pts[0][1] + pts[1][1] + pts[2][1]) / 3.0;
+                    if cx > 410.0 || cx < -10.0 || cy > 245.0 || cy < -15.0 {
+                        continue;
+                    }
+                    if cy < 47.0 {
+                        for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                            set_top_wide(v, 213.33333 + (sx - 200.0) * 0.733, sy * 0.733);
+                        }
+                    } else if cy >= 208.0 {
+                        for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                            set_top_xy(v, 200.0 + (sx - 200.0) * WIDE_TO_TOP_X, sy);
+                        }
+                    } else {
+                        for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                            set_top_wide(v, 115.0 + (sx - 200.0) * 0.53, 118.0 + (sy - 128.0) * 0.53);
+                        }
+                    }
+                    out.extend_from_slice(&tri);
+                }
+                return if out.is_empty() { None } else { Some((out, true)) };
+            }
+            // Top summary bar (`LIGHT TEAM / DARK TEAM | Name | Points | KO | Deaths`, `upper < 44 && lower <= 56`):
+            // Full-width grey bar compresses cleanly to `wy = 0..33` across 16:9; foreground badges
+            // (including the `LIGHT TEAM / DARK TEAM` wing overhanging to y≈50), pills, and KO/Death
+            // icons stay exact 1:1 (`0.733x`) centered inside the bar!
+            if upper < 44.0 && lower <= 56.0 {
+                let is_full_bar = (right - left) >= 350.0;
+                for v in &mut shaded {
+                    let [sx, sy] = to_top_xy(v);
+                    if is_full_bar {
+                        set_top_xy(v, sx, sy * 0.733);
+                    } else {
+                        set_top_wide(v, 213.33333 + (sx - 200.0) * 0.733, sy * 0.733);
+                    }
+                }
+                return Some((shaded, false));
+            }
+            // Selected player's Weapon Stat Speech-Card + its drop-shadow speech bubble
+            // (`upper >= 44`, shadow pointer extends to `y ≈ 215`): exact 1:1 (`0.53x`)
+            // placed cleanly in the LEFT column (`wx ≈ 13..217, wy ≈ 75..161`).
+            if upper >= 44.0 {
+                for v in &mut shaded {
+                    let [sx, sy] = to_top_xy(v);
+                    set_top_wide(v, 115.0 + (sx - 200.0) * 0.53, 118.0 + (sy - 128.0) * 0.53);
+                }
+                return Some((shaded, false));
+            }
+            Some((shaded, false))
+        }
+
         _ => Some((shaded, false)),
     }
 }
@@ -6252,6 +6330,16 @@ fn draw_together_bot<M: GpuMemory>(
             paint_together_bot_blue(registers, memory, resources);
             return Some(0);
         }
+        // On Final Standings (`sub == 11`), KIU draws an opaque full-screen cream backdrop quad
+        // (`alpha >= 0.95, max_rgb >= 0.08`) — drop it while preserving dark/black screen fades!
+        if sub == 11 {
+            let max_rgb = shaded.iter().fold(0.0f32, |m, v| {
+                m.max(v.color[0]).max(v.color[1]).max(v.color[2])
+            });
+            if max_rgb >= 0.08 {
+                return Some(0);
+            }
+        }
         resources.portraits.adding = true;
         let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
         resources.portraits.adding = false;
@@ -6273,7 +6361,15 @@ fn draw_together_bot<M: GpuMemory>(
             && dims == (128 << 16 | 64)
             && fmt == TextureFormat::Rgba4
             && (right - left) >= 240.0;
-        if is_cream_dialog || is_mode_count_modal {
+        let is_standings_modal = sub == 11
+            && textured
+            && dims == (128 << 16 | 64)
+            && fmt == TextureFormat::Etc1A4
+            && (right - left) >= 180.0
+            && (lower - upper) >= 80.0
+            && upper > -20.0
+            && lower < 260.0;
+        if is_cream_dialog || is_mode_count_modal || is_standings_modal {
             resources.portraits.together_modal_seen = true;
             paint_together_bot_blue(registers, memory, resources);
         }
@@ -6623,6 +6719,63 @@ fn draw_together_bot<M: GpuMemory>(
             rasterize_tris(&tris, memory, resources)
         }
 
+        // -------------------------------------------------------------------------
+        // sub 11: Post-Match Final Standings + EXIT / BATTLE AGAIN
+        // -------------------------------------------------------------------------
+        11 => {
+            // Omit cream diamond checkerboard (`32x32 L4`, large quads), ornate outer side borders
+            // (`32x128 L4`), and untextured full-screen cream backdrop quads (preserving dark fades).
+            if textured && dims == (32 << 16 | 128) && fmt == TextureFormat::L4 {
+                return Some(0);
+            }
+            if textured
+                && dims == (32 << 16 | 32)
+                && fmt == TextureFormat::L4
+                && ((right - left) >= 160.0 || (lower - upper) >= 120.0)
+            {
+                return Some(0);
+            }
+            if !textured && (right - left) >= 280.0 && (lower - upper) >= 200.0 {
+                let max_rgb = shaded.iter().fold(0.0f32, |m, v| {
+                    m.max(v.color[0]).max(v.color[1]).max(v.color[2])
+                });
+                if max_rgb >= 0.08 {
+                    return Some(0);
+                }
+            }
+            // Omit parked off-screen draws (e.g. TAKE / CONVERT TO HEARTS / Mystery Bonus widgets).
+            if left >= 325.0 || right <= -5.0 || upper >= 245.0 || lower <= -5.0 {
+                return Some(0);
+            }
+            // Per-triangle transform so mixed batches (e.g. `256x256 A4` or shared UI sprites)
+            // cleanly split between:
+            //   - Standings rows (`cy < 198.5`, `bx=8..312, by=2..196`) -> Right Column Top
+            //     `[224.0..412.5, 40.0..160.3]` at exact 1:1 (`scale = 0.62`)
+            //   - `EXIT` & `BATTLE AGAIN` + selection glow (`cy >= 198.5`, `by=200..239`) ->
+            //     Right Column Bottom `[227..409, 171..190]` at exact 1:1 (`scale = 0.64`)
+            let mut tris = Vec::with_capacity(shaded.len());
+            for (a, b, c) in assemble(topology, shaded.len()) {
+                let mut tri = [shaded[a], shaded[b], shaded[c]];
+                let pts = [to_bot_xy(&tri[0]), to_bot_xy(&tri[1]), to_bot_xy(&tri[2])];
+                let cx = (pts[0][0] + pts[1][0] + pts[2][0]) / 3.0;
+                let cy = (pts[0][1] + pts[1][1] + pts[2][1]) / 3.0;
+                if cx >= 325.0 || cx <= -5.0 || cy >= 245.0 || cy <= -5.0 {
+                    continue;
+                }
+                if cy < 198.5 {
+                    for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                        set_wide_xy(v, 224.0 + (sx - 8.0) * 0.62, 40.0 + (sy - 2.0) * 0.62);
+                    }
+                } else {
+                    for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                        set_wide_xy(v, 318.25 + (sx - 160.0) * 0.64, 171.0 + (sy - 205.0) * 0.64);
+                    }
+                }
+                tris.extend_from_slice(&tri);
+            }
+            rasterize_tris(&tris, memory, resources)
+        }
+
         _ => {
             resources.portraits.adding = true;
             let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
@@ -6749,6 +6902,248 @@ fn draw_together_match_hud_bot<M: GpuMemory>(
             resources.portraits.adding = false;
             return res;
         }
+    }
+
+    resources.portraits.adding = true;
+    let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+    resources.portraits.adding = false;
+    res
+}
+
+/// Native PICA `#0000FF` chroma-key bottom-screen cleaner for `sub == 8` (Post-Match Victory
+/// Podium + Hearts Earned). Keeps ONLY the Hearts Acquired pill, down arrow, and Current Hearts
+/// pill (`bx = 18..300, by = 54..178`) at exact 1:1 3DS coordinates on top of pure `#0000FF`,
+/// omitting the full-screen taupe backdrop, `256x256 L4` filigree watermark, outer side borders,
+/// and top score strip (`by <= 54`) so the 3D celebration stays completely unobstructed.
+fn draw_together_podium_bot<M: GpuMemory>(
+    registers: &[u32],
+    memory: &mut M,
+    resources: &mut Resources,
+    shaded: Vec<Vertex>,
+) -> Option<u32> {
+    if !resources.portraits.together_bot_painted {
+        resources.portraits.together_bot_painted = true;
+        paint_together_bot_blue(registers, memory, resources);
+    }
+
+    if shaded.iter().any(|v| !v.clip[3].is_finite() || v.clip[3] <= 1e-4) {
+        resources.portraits.adding = true;
+        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    let textured = (registers[REG_TEXTURE_CONFIG] & 1) != 0;
+    let base = TEXTURE_UNIT_BASES[0];
+    let dims = registers[base + 1];
+    let fmt = TextureFormat::from_raw(registers[base + 13]);
+    let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 3;
+
+    // 1. Omit taupe filigree watermark (`256x256 L4`).
+    if textured && dims == (256 << 16 | 256) && fmt == TextureFormat::L4 {
+        return Some(0);
+    }
+
+    let to_bot_xy = |v: &Vertex| -> [f32; 2] {
+        let w = v.clip[3];
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+        let by = (v.clip[1] / w * 0.5 + 0.5) * 320.0;
+        [320.0 - by, 240.0 - bx]
+    };
+
+    // 2. Per-triangle filter:
+    //    - Preserve dark/black full-screen fade quads (`!textured && max_rgb < 0.08`) so transitions
+    //      fade out cleanly via `ref_blue`.
+    //    - Drop full-screen taupe backdrop quads, outer side border filigree (`256x256 La4` along
+    //      left/right edges `tl <= 20 || tr >= 300`), top score strip (`td <= 54`), and anything
+    //      below the Current Hearts pill (`tu >= 178`).
+    let mut kept = Vec::with_capacity(shaded.len());
+    let mut dropped = false;
+    for (a, b, c) in assemble(topology, shaded.len()) {
+        let tri = [shaded[a], shaded[b], shaded[c]];
+        let pts = [to_bot_xy(&tri[0]), to_bot_xy(&tri[1]), to_bot_xy(&tri[2])];
+        let tl = pts[0][0].min(pts[1][0]).min(pts[2][0]);
+        let tr = pts[0][0].max(pts[1][0]).max(pts[2][0]);
+        let tu = pts[0][1].min(pts[1][1]).min(pts[2][1]);
+        let td = pts[0][1].max(pts[1][1]).max(pts[2][1]);
+        if !textured {
+            let max_rgb = tri.iter().fold(0.0f32, |m, v| {
+                m.max(v.color[0]).max(v.color[1]).max(v.color[2])
+            });
+            let is_dark_fade = (tr - tl) >= 280.0 && (td - tu) >= 200.0 && max_rgb < 0.08;
+            if is_dark_fade {
+                kept.extend_from_slice(&tri);
+                continue;
+            }
+            let is_fullscreen_taupe = (tr - tl) >= 200.0;
+            if is_fullscreen_taupe || td <= 54.0 || tu >= 178.0 {
+                dropped = true;
+            } else {
+                kept.extend_from_slice(&tri);
+            }
+        } else {
+            let is_side_filigree = dims == (256 << 16 | 256)
+                && fmt == TextureFormat::La4
+                && (tl <= 20.0 || tr >= 300.0);
+            if is_side_filigree || td <= 54.0 || tu >= 178.0 {
+                dropped = true;
+            } else {
+                kept.extend_from_slice(&tri);
+            }
+        }
+    }
+    if dropped {
+        if kept.is_empty() {
+            return Some(0);
+        }
+        let mut regs_buf = copy_regs(registers);
+        let regs = &mut regs_buf[..registers.len()];
+        regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
+        resources.portraits.adding = true;
+        let res = rasterize(regs, memory, resources, Vertices::Shaded(&kept));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    resources.portraits.adding = true;
+    let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+    resources.portraits.adding = false;
+    res
+}
+
+/// Native PICA `#0000FF` chroma-key bottom-screen cleaner for `sub == 9` (Post-Match Mystery
+/// Bonus). Omits the cream diamond checkerboard, outer side borders, full-screen cream backdrop,
+/// and 6-player reward list; keeps ONLY the yellow weapon/power/idol description banner
+/// (`by < 105`) AND, when a weapon reward presents a choice, the `TAKE` / `CONVERT TO HEARTS`
+/// buttons + heart-value bubble (`by >= 150, bx = 10..310`) on top of pure `#0000FF`.
+fn draw_together_bonus_bot<M: GpuMemory>(
+    registers: &[u32],
+    memory: &mut M,
+    resources: &mut Resources,
+    shaded: Vec<Vertex>,
+) -> Option<u32> {
+    if !resources.portraits.together_bot_painted {
+        resources.portraits.together_bot_painted = true;
+        resources.portraits.together_bonus_choice_seen = false;
+        paint_together_bot_blue(registers, memory, resources);
+    }
+
+    if shaded.iter().any(|v| !v.clip[3].is_finite() || v.clip[3] <= 1e-4) {
+        resources.portraits.adding = true;
+        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    let textured = (registers[REG_TEXTURE_CONFIG] & 1) != 0;
+    let base = TEXTURE_UNIT_BASES[0];
+    let dims = registers[base + 1];
+    let fmt = TextureFormat::from_raw(registers[base + 13]);
+    let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 3;
+
+    let to_bot_xy = |v: &Vertex| -> [f32; 2] {
+        let w = v.clip[3];
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+        let by = (v.clip[1] / w * 0.5 + 0.5) * 320.0;
+        [320.0 - by, 240.0 - bx]
+    };
+
+    let (mut left, mut upper, mut right, mut lower) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for v in &shaded {
+        let [sx, sy] = to_bot_xy(v);
+        left = left.min(sx);
+        upper = upper.min(sy);
+        right = right.max(sx);
+        lower = lower.max(sy);
+    }
+
+    // 1. Preserve dark/black full-screen fade quads; drop full-screen cream backdrop quads.
+    if !textured && (right - left) >= 280.0 && (lower - upper) >= 200.0 {
+        let max_rgb = shaded.iter().fold(0.0f32, |m, v| {
+            m.max(v.color[0]).max(v.color[1]).max(v.color[2])
+        });
+        if max_rgb < 0.08 {
+            resources.portraits.adding = true;
+            let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+            resources.portraits.adding = false;
+            return res;
+        }
+        return Some(0);
+    }
+
+    // 2. Omit cream diamond checkerboard (`32x32 L4`, large quads) and outer side scroll borders (`32x128 L4`).
+    if textured && dims == (32 << 16 | 128) && fmt == TextureFormat::L4 {
+        return Some(0);
+    }
+    if textured
+        && dims == (32 << 16 | 32)
+        && fmt == TextureFormat::L4
+        && ((right - left) >= 160.0 || (lower - upper) >= 120.0)
+    {
+        return Some(0);
+    }
+    // Omit off-screen parked draws.
+    if left >= 325.0 || right <= -5.0 || upper >= 245.0 || lower <= -5.0 {
+        return Some(0);
+    }
+
+    // 3. Detect on-screen `TAKE` / `CONVERT TO HEARTS` weapon choice buttons (`128x32 Etc1A4`,
+    //    inset from screen edges at `by >= 160` — unlike the 6-player list bars which touch x=0/320).
+    let is_choice_btn = textured
+        && dims == (128 << 16 | 32)
+        && fmt == TextureFormat::Etc1A4
+        && upper >= 160.0
+        && lower <= 242.0
+        && left >= 10.0
+        && right <= 310.0
+        && (right - left) >= 80.0;
+    if is_choice_btn {
+        resources.portraits.together_bonus_choice_seen = true;
+        resources.portraits.adding = true;
+        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    // 4. Per-triangle filter:
+    //    - Always keep the yellow weapon/power/idol description banner & text (`cy < 105.0`).
+    //    - In the lower half (`cy >= 105.0`), drop the 6-player reward list completely; keep ONLY
+    //      weapon-choice button glow / heart-value bubble / heart-value text (`cy >= 150.0` and
+    //      inset `tl >= 10.0 && tr <= 310.0`) when `TAKE` / `CONVERT TO HEARTS` are active!
+    let choice_active = resources.portraits.together_bonus_choice_seen;
+    let is_heart_bubble = textured
+        && ((dims == (64 << 16 | 32) && fmt == TextureFormat::Etc1A4)
+            || (dims == (64 << 16 | 64) && fmt == TextureFormat::Etc1A4))
+        && upper >= 145.0
+        && left >= 150.0
+        && right <= 308.0;
+    let mut kept = Vec::with_capacity(shaded.len());
+    let mut dropped = false;
+    for (a, b, c) in assemble(topology, shaded.len()) {
+        let tri = [shaded[a], shaded[b], shaded[c]];
+        let pts = [to_bot_xy(&tri[0]), to_bot_xy(&tri[1]), to_bot_xy(&tri[2])];
+        let tl = pts[0][0].min(pts[1][0]).min(pts[2][0]);
+        let tr = pts[0][0].max(pts[1][0]).max(pts[2][0]);
+        let cy = (pts[0][1] + pts[1][1] + pts[2][1]) / 3.0;
+        let keep_banner = cy >= 10.0 && cy < 105.0;
+        let keep_choice = choice_active && cy >= 150.0 && tl >= 10.0 && tr <= 310.0;
+        if keep_banner || keep_choice || (choice_active && is_heart_bubble) {
+            kept.extend_from_slice(&tri);
+        } else {
+            dropped = true;
+        }
+    }
+    if dropped {
+        if kept.is_empty() {
+            return Some(0);
+        }
+        let mut regs_buf = copy_regs(registers);
+        let regs = &mut regs_buf[..registers.len()];
+        regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
+        resources.portraits.adding = true;
+        let res = rasterize(regs, memory, resources, Vertices::Shaded(&kept));
+        resources.portraits.adding = false;
+        return res;
     }
 
     resources.portraits.adding = true;
@@ -13239,6 +13634,38 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                 }
                 if let Some(shaded) = shaded_in_order(registers, vertices) {
                     return draw_together_bot(registers, memory, resources, shaded);
+                }
+            }
+            if resources.portraits.together_hud_active
+                && resources.portraits.together_sub == 8
+                && !resources.portraits.menu_override
+                && read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0
+                && read_float24(registers, REG_VIEWPORT_HEIGHT) == 160.0
+            {
+                #[cfg(feature = "vulkan")]
+                if matches!(vertices, Vertices::Raw { .. }) {
+                    return None;
+                }
+                if let Some(shaded) = shaded_in_order(registers, vertices) {
+                    return draw_together_podium_bot(registers, memory, resources, shaded);
+                }
+            }
+            if resources.portraits.together_menu_active
+                && !resources.portraits.weapon_active
+                && !resources.portraits.fuse_active
+                && !resources.portraits.mode_active
+                && !resources.portraits.solo_active
+                && resources.portraits.together_sub == 9
+                && !resources.portraits.menu_override
+                && read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0
+                && read_float24(registers, REG_VIEWPORT_HEIGHT) == 160.0
+            {
+                #[cfg(feature = "vulkan")]
+                if matches!(vertices, Vertices::Raw { .. }) {
+                    return None;
+                }
+                if let Some(shaded) = shaded_in_order(registers, vertices) {
+                    return draw_together_bonus_bot(registers, memory, resources, shaded);
                 }
             }
             if resources.portraits.together_hud_active

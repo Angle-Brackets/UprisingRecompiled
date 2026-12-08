@@ -607,11 +607,12 @@ void main() {
             colour = vec4(clamp(sample_top(uv, duv), 0.0, 1.0), 1.0);
             return;
         }
-        if (sub == 0 || sub == 2 || sub == 3 || sub == 4 || sub == 6) {
+        if (sub == 0 || sub == 2 || sub == 3 || sub == 4 || sub == 6 || sub == 11) {
             // Native PICA 16:9 Together screens (`0` Root, `2` Mode Select, `3` Match Lobby,
-            // `4` Gear Sets, `6` Lobby Rules): top screen keeps native lined parchment,
-            // flourishes, and 1:1 repositioned widgets; bottom screen is cleared to pure
-            // `#0000FF` with all controls and centered modals placed at exact 1:1 coordinates.
+            // `4` Gear Sets, `6` Lobby Rules, `11` Final Standings + EXIT / BATTLE AGAIN):
+            // top screen keeps native lined parchment / gold borders, flourishes, and 1:1
+            // repositioned widgets; bottom screen is cleared to pure `#0000FF` with all
+            // controls and centered modals placed at exact 1:1 coordinates.
             vec3 col = sample_top(uv, duv);
             vec3 ref_bg = sample_bot_fast(vec2(4.0 / W, 4.0 / H));
             float ref_blue = ref_bg.b - max(ref_bg.r, ref_bg.g);
@@ -637,9 +638,9 @@ void main() {
                 vec3 b_col = sample_bot(uv, duv);
                 vec3 c_norm = clamp((b_col - ref_bg) / ref_blue + vec3(0.0, 0.0, 1.0), 0.0, 1.0);
                 // Protect deep-blue weapon icons strictly inside the opaque card faces,
-                // AUTOEQUIP disk, open drawer interior, and cyan RULES tab center — inset
-                // from every rounded outer edge so every floating card gets exact subpixel
-                // anti-aliasing over parchment with zero blue fringe and zero black backing.
+                // AUTOEQUIP disk, open drawer interior, cyan RULES tab center, and Final
+                // Standings rows — inset from every rounded outer edge so every floating
+                // card gets exact subpixel anti-aliasing with zero blue fringe.
                 bool in_opaque_well =
                     (!native_modal && sub == 3 && !together_drawer && (
                         (p.x >= 295.5 && p.x <= 349.4 && p.y >= 3.4 && p.y <= 16.0) ||
@@ -662,6 +663,9 @@ void main() {
                         (p.x >= 188.4 && p.x <= 238.2 && p.y >= 120.9 && p.y <= 212.1) ||
                         (p.x >= 154.6 && p.x <= 272.1 && p.y >= 147.2 && p.y <= 177.3) ||
                         (p.x >= 134.4 && p.x <= 292.3 && p.y >= 153.8 && p.y <= 170.7)
+                    )) ||
+                    (!native_modal && sub == 11 && (
+                        p.x >= 225.5 && p.x <= 411.0 && p.y >= 41.0 && p.y <= 159.5
                     ));
                 float pure_blue = c_norm.b - max(c_norm.r, c_norm.g);
                 float bg_amt = in_opaque_well
@@ -726,16 +730,48 @@ void main() {
                 comp_keyed(col, p, dp, vec2(135.0, 196.0), vec2(205.0, 238.0), vec2(38.0, 178.0), vec2(135.0, 239.0), true, 3);
             }
         } else if (sub == 8) {
-            // 8. Post-Match Victory Podium:
+            // 8. Post-Match Victory Podium (Hearts Earned ONLY, chroma-keyed from `#0000FF`):
+            //    Leaves the 3D victory podium & winner banner 100% unobstructed, floating ONLY
+            //    the Acquired -> Arrow -> Current Hearts pills cleanly in the upper-right!
             col = sample_top(uv, duv);
-            comp_card(
-                col, p, dp,
-                vec2(239.0, 65.0), vec2(417.0, 165.0),
-                vec2(0.0, 3.0), vec2(320.0, 180.0),
-                true, 6.5, vec4(1.0, 0.84, 0.43, 0.95), 1.4, 0.62
+            vec3 ref_bg = sample_bot_fast(vec2(160.0 / 320.0, 20.0 / 240.0));
+            float ref_blue = ref_bg.b - max(ref_bg.r, ref_bg.g);
+            const vec2 probes[2] = vec2[2](
+                vec2(160.0 / 320.0, 210.0 / 240.0),
+                vec2(8.0 / 320.0, 120.0 / 240.0)
             );
+            for (int i = 0; i < 2; i++) {
+                vec3 cand = sample_bot_fast(probes[i]);
+                float b = cand.b - max(cand.r, cand.g);
+                if (b > ref_blue) {
+                    ref_bg = cand;
+                    ref_blue = b;
+                }
+            }
+            if (ref_blue > 0.05) {
+                float vis = clamp(ref_blue, 0.0, 1.0);
+                vec2 h_lo = vec2(266.0, 14.0);
+                vec2 h_hi = vec2(418.0, 77.6);
+                if (p.x >= h_lo.x && p.x <= h_hi.x && p.y >= h_lo.y && p.y <= h_hi.y) {
+                    vec2 src_lo = vec2(18.0, 58.0);
+                    vec2 src_hi = vec2(300.0, 176.0);
+                    vec2 h_px = mix(src_lo, src_hi, (p - h_lo) / (h_hi - h_lo));
+                    vec2 h_uv = h_px / vec2(320.0, 240.0);
+                    vec2 h_duv = dp * ((src_hi - src_lo) / (h_hi - h_lo)) / vec2(320.0, 240.0);
+                    vec3 bc = sample_bot(h_uv, h_duv);
+                    vec3 cn = clamp((bc - ref_bg) / ref_blue + vec3(0.0, 0.0, 1.0), 0.0, 1.0);
+                    float raw_b = clamp(cn.b - max(cn.r, cn.g), 0.0, 1.0);
+                    // 0.08 floor keeps the slate-blue down arrow and pale ice-blue Current
+                    // hearts pill (`raw_b ≈ 0.03`) 100% opaque while anti-aliasing edges cleanly.
+                    float bg_amt = raw_b < 0.08 ? 0.0 : (raw_b - 0.08) / 0.92;
+                    float fg_a = (1.0 - bg_amt) * vis;
+                    vec3 premul_fg = clamp(cn - bg_amt * vec3(0.0, 0.0, 1.0), 0.0, 1.0) * vis;
+                    col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
+                }
+            }
         } else if (sub == 9) {
-            // 9. Post-Match Mystery Bonus:
+            // 9. Post-Match Mystery Bonus (Weapon/Power/Idol description ONLY + optional
+            //    TAKE / CONVERT TO HEARTS weapon-choice buttons, chroma-keyed from `#0000FF`):
             if (p.x < 18.0) {
                 col = sample_top(vec2(p.x / 400.0, uv.y), dp / vec2(400.0, 240.0));
             } else if (p.x > W - 18.0) {
@@ -745,18 +781,57 @@ void main() {
                 float tx = mix(17.0, 383.0, (p.x - 18.0) / (W - 36.0));
                 col = sample_top(vec2(tx / 400.0, uv.y), dp / vec2(W, 240.0));
             }
-            comp_card(
-                col, p, dp,
-                vec2(259.0, 52.0), vec2(405.0, 81.0),
-                vec2(5.0, 21.0), vec2(317.0, 83.0),
-                true, 5.0, vec4(0.73, 0.43, 0.0, 1.0), 1.1, 0.50
+            vec3 ref_bg = sample_bot_fast(vec2(160.0 / 320.0, 108.0 / 240.0));
+            float ref_blue = ref_bg.b - max(ref_bg.r, ref_bg.g);
+            const vec2 probes[2] = vec2[2](
+                vec2(160.0 / 320.0, 8.0 / 240.0),
+                vec2(8.0 / 320.0, 120.0 / 240.0)
             );
-            comp_card(
-                col, p, dp,
-                vec2(272.0, 91.0), vec2(392.0, 147.0),
-                vec2(4.0, 122.0), vec2(187.0, 208.0),
-                true, 5.0, vec4(1.0, 0.88, 0.57, 0.90), 1.1, 0.50
-            );
+            for (int i = 0; i < 2; i++) {
+                vec3 cand = sample_bot_fast(probes[i]);
+                float b = cand.b - max(cand.r, cand.g);
+                if (b > ref_blue) {
+                    ref_bg = cand;
+                    ref_blue = b;
+                }
+            }
+            if (ref_blue > 0.05) {
+                float vis = clamp(ref_blue, 0.0, 1.0);
+                // Upper-right yellow description banner (exact 1:1, uncropped, clear of
+                // `MYSTERY BONUS`, player name, center 3D reward icon, and right gold border).
+                vec2 d_lo = vec2(252.0, 40.0);
+                vec2 d_hi = vec2(410.0, 69.6);
+                if (p.x >= d_lo.x && p.x <= d_hi.x && p.y >= d_lo.y && p.y <= d_hi.y) {
+                    vec2 src_lo = vec2(0.0, 21.0);
+                    vec2 src_hi = vec2(320.0, 81.0);
+                    vec2 d_px = mix(src_lo, src_hi, (p - d_lo) / (d_hi - d_lo));
+                    vec2 d_uv = d_px / vec2(320.0, 240.0);
+                    vec2 d_duv = dp * ((src_hi - src_lo) / (d_hi - d_lo)) / vec2(320.0, 240.0);
+                    vec3 bc = sample_bot(d_uv, d_duv);
+                    vec3 cn = clamp((bc - ref_bg) / ref_blue + vec3(0.0, 0.0, 1.0), 0.0, 1.0);
+                    float bg_amt = clamp(cn.b - max(cn.r, cn.g), 0.0, 1.0);
+                    float fg_a = (1.0 - bg_amt) * vis;
+                    vec3 premul_fg = clamp(cn - bg_amt * vec3(0.0, 0.0, 1.0), 0.0, 1.0) * vis;
+                    col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
+                }
+                // Lower-right optional weapon-choice buttons (`TAKE` / `CONVERT TO HEARTS`):
+                // pure `#0000FF` (transparent) on Power/Idol rewards, crisp 1:1 on Weapon rewards!
+                vec2 c_lo = vec2(230.0, 134.0);
+                vec2 c_hi = vec2(412.0, 182.5);
+                if (p.x >= c_lo.x && p.x <= c_hi.x && p.y >= c_lo.y && p.y <= c_hi.y) {
+                    vec2 src_lo = vec2(10.0, 160.0);
+                    vec2 src_hi = vec2(310.0, 240.0);
+                    vec2 c_px = mix(src_lo, src_hi, (p - c_lo) / (c_hi - c_lo));
+                    vec2 c_uv = c_px / vec2(320.0, 240.0);
+                    vec2 c_duv = dp * ((src_hi - src_lo) / (c_hi - c_lo)) / vec2(320.0, 240.0);
+                    vec3 bc = sample_bot(c_uv, c_duv);
+                    vec3 cn = clamp((bc - ref_bg) / ref_blue + vec3(0.0, 0.0, 1.0), 0.0, 1.0);
+                    float bg_amt = clamp(cn.b - max(cn.r, cn.g), 0.0, 1.0);
+                    float fg_a = (1.0 - bg_amt) * vis;
+                    vec3 premul_fg = clamp(cn - bg_amt * vec3(0.0, 0.0, 1.0), 0.0, 1.0) * vis;
+                    col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
+                }
+            }
         } else {
             // 10. Live Multiplayer Combat HUD:
             col = sample_top(uv, duv);

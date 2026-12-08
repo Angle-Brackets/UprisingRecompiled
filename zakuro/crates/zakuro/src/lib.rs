@@ -9157,10 +9157,14 @@ impl App {
                         10.0
                     };
                     let (badge_anchor, badge_x, badge_y) = match together_badge_sub {
-                        // Together menu screens (`0..=6`): place neatly in the empty right
-                        // margin of KIU's black bottom footer bar so it never collides with
-                        // `Show/Hide Stats`, `LIGHT/DARK`, `RULES`, or `OK!`.
-                        Some(sub) if sub <= kiu_common::TOGETHER_SUB_RULES => (
+                        // Together menu screens (`0..=6`) & Final Standings (`11`): place neatly
+                        // in the empty right margin of KIU's black bottom footer bar so it never
+                        // collides with `Show/Hide Stats`, `LIGHT/DARK`, `RULES`, `OK!`, or
+                        // Final Standings rows.
+                        Some(sub)
+                            if sub <= kiu_common::TOGETHER_SUB_RULES
+                                || sub == kiu_common::TOGETHER_SUB_STANDINGS =>
+                        (
                             kiu_multiplayer::RoomBadgeAnchor::BottomRight,
                             10.0,
                             3.0,

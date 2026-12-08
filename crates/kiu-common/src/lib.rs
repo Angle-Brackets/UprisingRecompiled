@@ -274,14 +274,16 @@ pub const TOGETHER_SUB_PRACTICE: u8 = 7;
 pub const TOGETHER_SUB_PODIUM: u8 = 8;
 pub const TOGETHER_SUB_BONUS: u8 = 9;
 pub const TOGETHER_SUB_MATCH_HUD: u8 = 10;
+pub const TOGETHER_SUB_STANDINGS: u8 = 11;
 
 /// Reads KIU's active Together / Multiplayer menu, Practice Range, Live Match HUD,
 /// or Post-Match Results state from guest RAM.
 ///
 /// Validates KIU's active menu archive tag (`"_m/dl"` at `0x00E6_CEB7`) together
 /// with its numeric menu ID (`0x00E6_CECC`), multiplayer UDS session pointer
-/// (`0x00DB_7B40`), and `InfoManager` battle/results flags (`0x00EE_30A8`,
-/// `0x00EE_3158`, `0x00EE_3288`).
+/// (`0x00DB_7B40`), `MenuOnlineRsltte` state (`0x00E6_F98C` / `0x00EE_3028`),
+/// and `InfoManager` battle/results flags (`0x00EE_30A8`, `0x00EE_3158`,
+/// `0x00EE_3170`, `0x00EE_31D8`, `0x00EE_3288`).
 pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
     // Validate KIU's `"NNN_m/dl"` active menu archive tag before trusting `0x00E6_CECC`.
     let tag_lo = memory.peek32(0x00E6_CEB4);
@@ -289,6 +291,7 @@ pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
     if (tag_lo >> 24) != (b'_' as u32) || tag_hi != u32::from_le_bytes(*b"m/dl") {
         return None;
     }
+    let is_fcram = |p: u32| (0x0800_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
     let menu_id = memory.peek32(0x00E6_CECC);
     match menu_id {
         27 => Some(TOGETHER_SUB_ROOT),
@@ -296,14 +299,46 @@ pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
         31 => Some(TOGETHER_SUB_RULES),
         32 => Some(TOGETHER_SUB_MODE_SELECT),
         33 => Some(TOGETHER_SUB_PLAYERS),
-        34 => Some(TOGETHER_SUB_BONUS),
+        34 => {
+            // Disambiguate Phase C (Mystery Bonus, sub 9) vs Phase D (Final Standings +
+            // EXIT / BATTLE AGAIN, sub 11) inside `MenuOnlineRsltte` (`340_m/dl`).
+            let scene = memory.peek32(0x00E6_F98C);
+            if is_fcram(scene) {
+                let menu = memory.peek32(scene + 0x0C);
+                if is_fcram(menu) && (memory.peek32(menu + 0x72C) & 0xFF) == 34 {
+                    let rslt_state = memory.peek32(menu + 0x760);
+                    return if rslt_state < 22 {
+                        Some(TOGETHER_SUB_BONUS)
+                    } else {
+                        Some(TOGETHER_SUB_STANDINGS)
+                    };
+                }
+            }
+            if memory.peek32(0x00EE_3028) == 0xFFFF_FFFF {
+                Some(TOGETHER_SUB_STANDINGS)
+            } else {
+                Some(TOGETHER_SUB_BONUS)
+            }
+        }
         43 => {
             let mp_engine = memory.peek32(0x00EE_30A8);
             if mp_engine == 0x101 {
                 let info_flags = memory.peek32(0x00EE_3158);
                 let match_active = memory.peek32(0x00EE_3288);
                 if (info_flags & 0x0002_0000) != 0 {
-                    Some(TOGETHER_SUB_PODIUM)
+                    // Stay in live Match HUD during Phase A (`"GAME!"` / `"TIME UP"`), and only
+                    // switch to Phase B (Victory Podium + Hearts, sub 8) once the podium/hearts
+                    // UI object (`0x00EE_3170` bit 0) or `info_battle+0x31B8` bit 16 is active.
+                    let p_obj = memory.peek32(0x00EE_3170);
+                    let p_obj_ready = is_fcram(p_obj) && (memory.peek32(p_obj) & 1) != 0;
+                    let info_battle = memory.peek32(0x00EE_31D8);
+                    let battle_podium_ready = is_fcram(info_battle)
+                        && (memory.peek32(info_battle + 0x31B8) & 0x0001_0000) != 0;
+                    if p_obj_ready || battle_podium_ready {
+                        Some(TOGETHER_SUB_PODIUM)
+                    } else {
+                        Some(TOGETHER_SUB_MATCH_HUD)
+                    }
                 } else if match_active != 0 {
                     Some(TOGETHER_SUB_MATCH_HUD)
                 } else {
@@ -321,7 +356,7 @@ pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
 
 /// Maps a pointer/touch position `(x, y)` in host window pixels `(win_w x win_h)`
 /// onto KIU's 3DS bottom screen (`320 x 240`) for `ScreenLayout::Together`,
-/// inverting `present_hub.frag` (`layout_kind == 5`) for each sub-state `0..=10`.
+/// inverting `present_hub.frag` (`layout_kind == 6`) for each sub-state `0..=11`.
 #[allow(clippy::too_many_arguments)]
 pub fn touch_on_bottom_together(
     win_w: u32,
@@ -363,10 +398,10 @@ pub fn touch_on_bottom_together(
             None
         }
     };
-    if modal && sub <= TOGETHER_SUB_RULES {
-        // When a centered Yes/No/OK modal dialog is active ("Join room?", "Close room?", etc.),
-        // map exclusively onto the centered 256x192 modal card so hidden underlying cards
-        // (e.g. Connection List on the right) cannot hijack clicks on YES/OK buttons.
+    if modal && (sub <= TOGETHER_SUB_RULES || sub == TOGETHER_SUB_STANDINGS) {
+        // When a centered Yes/No/OK modal dialog is active ("Join room?", "Close room?",
+        // "Exit?", "Battle again?", etc.), map exclusively onto the centered 256x192 modal
+        // card so hidden underlying cards cannot hijack clicks on YES/OK buttons.
         return map_rect([85.33333, 24.0, 341.33333, 216.0], [0.0, 0.0, 320.0, 240.0]);
     }
     match sub {
@@ -397,12 +432,16 @@ pub fn touch_on_bottom_together(
             .or_else(|| map_affine([6.0, 172.0, 46.0, 207.0], [8.0, 174.0], [3.2, 197.9], 0.75)),
         TOGETHER_SUB_PRACTICE => map_rect([300.0, 3.3, 420.0, 22.0], [37.0, 0.0, 222.0, 29.0])
             .or_else(|| map_rect([135.0, 196.0, 208.0, 238.0], [38.0, 178.0, 141.0, 239.0])),
+        TOGETHER_SUB_PODIUM => None,
+        TOGETHER_SUB_BONUS => map_rect([230.0, 134.0, 412.0, 182.5], [10.0, 160.0, 310.0, 240.0]),
         TOGETHER_SUB_MATCH_HUD => map_rect([350.0, 203.0, 420.0, 235.0], [45.0, 198.0, 137.0, 240.0]),
+        TOGETHER_SUB_STANDINGS => map_affine([222.0, 39.0, 414.0, 162.0], [224.0, 40.0], [8.0, 2.0], 0.62)
+            .or_else(|| map_affine([222.0, 167.0, 414.0, 196.0], [318.25, 171.0], [160.0, 205.0], 0.64)),
         _ => map_rect([85.33333, 24.0, 341.33333, 216.0], [0.0, 0.0, 320.0, 240.0]),
     }
     .or_else(|| {
         // Fallback into centered 256x192 modal box when clicking centered Yes/No/OK dialogs.
-        (sub <= TOGETHER_SUB_RULES)
+        (sub <= TOGETHER_SUB_RULES || sub == TOGETHER_SUB_STANDINGS)
             .then(|| map_rect([85.33333, 24.0, 341.33333, 216.0], [0.0, 0.0, 320.0, 240.0]))
             .flatten()
     })
@@ -1289,7 +1328,8 @@ impl KiuUiState {
                 reset_interpolation = true;
             }
             let gpu_modal = gpu_flags.on_together_modal_gpu.load(Ordering::Relaxed);
-            self.together_modal = sub <= TOGETHER_SUB_RULES && (dialog_active || gpu_modal);
+            self.together_modal =
+                (sub <= TOGETHER_SUB_RULES || sub == TOGETHER_SUB_STANDINGS) && (dialog_active || gpu_modal);
             self.together_drawer = matches!(sub, TOGETHER_SUB_LOBBY | TOGETHER_SUB_GEAR_SETS)
                 && !self.together_modal
                 && gpu_flags.on_together_drawer_gpu.load(Ordering::Relaxed);
@@ -1609,17 +1649,36 @@ mod tests {
         set_menu(&mut mem, b"280_m/dl", 28);
         assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_CONN_LIST));
 
-        // Mode Select (320_m/dl, id 32), Players (330_m/dl, id 33), Rules (310_m/dl, id 31), Bonus (340_m/dl, id 34)
+        // Mode Select (320_m/dl, id 32), Players (330_m/dl, id 33), Rules (310_m/dl, id 31)
         set_menu(&mut mem, b"320_m/dl", 32);
         assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_MODE_SELECT));
         set_menu(&mut mem, b"330_m/dl", 33);
         assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_PLAYERS));
         set_menu(&mut mem, b"310_m/dl", 31);
         assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_RULES));
-        set_menu(&mut mem, b"340_m/dl", 34);
-        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_BONUS));
 
-        // 430_m/dl disambiguation: Gear Sets vs Host Lobby vs Practice vs Live Match vs Podium
+        // 340_m/dl (id 34) disambiguation: Phase C Mystery Bonus (sub 9) vs Phase D Final Standings (sub 11)
+        set_menu(&mut mem, b"340_m/dl", 34);
+        write_u32(&mut mem, 0x00EE_3028, 0x0000_0001);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_BONUS));
+        write_u32(&mut mem, 0x00EE_3028, 0xFFFF_FFFF);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_STANDINGS));
+
+        // Map FCRAM scratch page to test MenuOnlineRsltte::state (`rslt_state < 22` vs `>= 22`)
+        // AND Phase A (`GAME!` / `TIME UP`) vs Phase B (Victory Podium) pointer checks!
+        mem.map(0x0810_0000, 0x2020_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        let scene_ptr = 0x0810_0000u32;
+        let menu_ptr = 0x0810_1000u32;
+        write_u32(&mut mem, 0x00E6_F98C, scene_ptr);
+        write_u32(&mut mem, scene_ptr + 0x0C, menu_ptr);
+        write_u32(&mut mem, menu_ptr + 0x72C, 34);
+        write_u32(&mut mem, menu_ptr + 0x760, 14); // rslt_state < 22 -> Bonus even when 0x00EE_3028 == 0xFFFF_FFFF
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_BONUS));
+        write_u32(&mut mem, menu_ptr + 0x760, 22); // rslt_state >= 22 -> Final Standings
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_STANDINGS));
+        write_u32(&mut mem, 0x00E6_F98C, 0);
+
+        // 430_m/dl disambiguation: Gear Sets vs Host Lobby vs Practice vs Live Match vs Phase A vs Phase B Podium
         set_menu(&mut mem, b"430_m/dl", 43);
         write_u32(&mut mem, 0x00DB_7B40, 0);
         write_u32(&mut mem, 0x00EE_30A8, 0);
@@ -1657,8 +1716,22 @@ mod tests {
         assert!(ui.toggle_pause_bottom());
         assert_eq!(ui.effective_together_state(), (TOGETHER_SUB_MATCH_HUD, 1));
 
-        // Victory Podium (InfoManager+0xC0 bit 17)
+        // Phase A ("GAME!" / "TIME UP"): InfoManager+0xC0 bit 17 is set, but neither podium object
+        // (`0x00EE_3170` bit 0) nor `info_battle+0x31B8` bit 16 is active -> stay in MATCH_HUD!
+        let p_obj = 0x0810_2000u32;
+        let info_battle = 0x0810_4000u32;
         write_u32(&mut mem, 0x00EE_3158, 0x0002_0001);
+        write_u32(&mut mem, 0x00EE_3170, p_obj);
+        write_u32(&mut mem, p_obj, 0);
+        write_u32(&mut mem, 0x00EE_31D8, info_battle);
+        write_u32(&mut mem, info_battle + 0x31B8, 0);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_MATCH_HUD));
+
+        // Phase B (Victory Podium + Hearts): either `p_obj` bit 0 OR `info_battle+0x31B8` bit 16 -> PODIUM
+        write_u32(&mut mem, p_obj, 1);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_PODIUM));
+        write_u32(&mut mem, p_obj, 0);
+        write_u32(&mut mem, info_battle + 0x31B8, 0x0001_0000);
         assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_PODIUM));
 
         // Touch scale invariance across 720p, 1080p, 1440p for key Together sub-states
@@ -1671,6 +1744,10 @@ mod tests {
             (TOGETHER_SUB_PLAYERS, 380.0 / 426.66666, 195.0 / 240.0),     // Team switch
             (TOGETHER_SUB_RULES, 360.0 / 426.66666, 180.0 / 240.0),       // OK!
             (TOGETHER_SUB_PRACTICE, 360.0 / 426.66666, 12.0 / 240.0),     // PLAYERS/OPTIONS tab
+            (TOGETHER_SUB_BONUS, 280.0 / 426.66666, 165.0 / 240.0),       // TAKE / CONVERT choice
+            (TOGETHER_SUB_STANDINGS, 318.0 / 426.66666, 100.0 / 240.0),   // Standings row
+            (TOGETHER_SUB_STANDINGS, 268.0 / 426.66666, 181.0 / 240.0),   // EXIT button
+            (TOGETHER_SUB_STANDINGS, 368.0 / 426.66666, 181.0 / 240.0),   // BATTLE AGAIN button
         ];
         for (sub, u, v) in cases {
             let p720 = touch_on_bottom_together(1280, 720, FUSE_DECK_WIDTH, false, sub, false, false, u * 1280.0, v * 720.0);
@@ -1793,6 +1870,52 @@ mod tests {
         assert!((non_modal_hit.0 as i32 - 79).abs() <= 2);
         assert!((modal_hit.0 as i32 - 218).abs() <= 2);
         assert!((modal_hit.1 as i32 - 163).abs() <= 2);
+
+        // Exact 1:1 Phase D Final Standings (`sub == 11`) touch mapping:
+        // - Row 1 center `(160, 18)` -> `(224 + 152*0.62, 40 + 16*0.62)` = `(318.24, 49.92)`
+        // - Row 6 center `(160, 180)` -> `(318.24, 150.36)`
+        // - EXIT center `(81, 220)` -> `(318.25 + (81 - 160)*0.64, 171 + (220 - 205)*0.64)` = `(267.69, 180.6)`
+        // - BATTLE AGAIN center `(238, 220)` -> `(368.17, 180.6)`
+        for (wx, wy, exp_x, exp_y) in [
+            (224.0 + (160.0 - 8.0) * 0.62, 40.0 + (18.0 - 2.0) * 0.62, 160_i32, 18_i32),
+            (224.0 + (160.0 - 8.0) * 0.62, 40.0 + (180.0 - 2.0) * 0.62, 160, 180),
+            (318.25 + (81.0 - 160.0) * 0.64, 171.0 + (220.0 - 205.0) * 0.64, 81, 220),
+            (318.25 + (238.0 - 160.0) * 0.64, 171.0 + (220.0 - 205.0) * 0.64, 238, 220),
+        ] {
+            let hit = touch_on_bottom_together(
+                1280,
+                720,
+                FUSE_DECK_WIDTH,
+                false,
+                TOGETHER_SUB_STANDINGS,
+                false,
+                false,
+                wx * 3.0,
+                wy * 3.0,
+            )
+            .expect("standings touch hit");
+            assert!(
+                (hit.0 as i32 - exp_x).abs() <= 1 && (hit.1 as i32 - exp_y).abs() <= 1,
+                "standings touch ({wx},{wy}) expected ({exp_x},{exp_y}), got {hit:?}"
+            );
+        }
+
+        // Modal confirmation dialog over Final Standings (`Exit?` / `Battle again?`) locks touch
+        // strictly to the centered 256x192 modal card.
+        let standings_modal_hit = touch_on_bottom_together(
+            1280,
+            720,
+            FUSE_DECK_WIDTH,
+            false,
+            TOGETHER_SUB_STANDINGS,
+            true,
+            false,
+            260.0 * 3.0,
+            155.0 * 3.0,
+        )
+        .expect("standings modal hit");
+        assert!((standings_modal_hit.0 as i32 - 218).abs() <= 2);
+        assert!((standings_modal_hit.1 as i32 - 163).abs() <= 2);
     }
 
     #[test]

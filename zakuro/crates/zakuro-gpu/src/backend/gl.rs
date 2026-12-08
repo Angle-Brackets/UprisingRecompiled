@@ -1262,7 +1262,7 @@ mod tests {
                 assert_eq!(gl.get_error(), glow::NO_ERROR);
             }
             presenter.set_layout(ScreenLayout::Together);
-            for sub in 0..=10 {
+            for sub in 0..=11 {
                 presenter.set_together_state(sub, 0);
                 presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
                 assert_eq!(gl.get_error(), glow::NO_ERROR);
@@ -1378,6 +1378,11 @@ mod tests {
                     ("12_postmatch_7050", 8, 0, "08_podium.png"),
                     ("12_postmatch_7650", 9, 0, "09_bonus.png"),
                     ("09f_match_hud_3050", 10, 0, "10_match_hud.png"),
+                    ("phase_a_timeup", 10, 0, "phase_a_timeup.png"),
+                    ("phase_b_podium", 8, 0, "phase_b_podium.png"),
+                    ("phase_c_bonus", 9, 0, "phase_c_bonus.png"),
+                    ("phase_d_results", 11, 0, "phase_d_results.png"),
+                    ("phase_d_exit", 11, 0, "phase_d_exit.png"),
                 ];
                 let load_rgba = |path: String| -> Option<(u32, u32, Vec<u8>)> {
                     let file = std::fs::File::open(path).ok()?;
