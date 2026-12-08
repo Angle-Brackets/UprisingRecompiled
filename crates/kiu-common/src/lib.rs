@@ -443,7 +443,8 @@ pub fn touch_on_bottom_together(
             .or_else(|| map_affine([6.0, 172.0, 46.0, 207.0], [8.0, 174.0], [3.2, 197.9], 0.75)),
         TOGETHER_SUB_LOBBY if drawer => map_affine([6.0, 176.0, 46.0, 212.0], [8.0, 178.0], [3.2, 197.9], 0.75)
             .or_else(|| map_affine([60.0, 115.0, 366.66666, 216.0], [213.33333, 116.2], [160.0, 2.4], 0.43)),
-        TOGETHER_SUB_LOBBY => map_affine([200.0, 0.0, 426.66666, 27.0], [201.0, 2.0], [0.0, 0.0], 0.70)
+        TOGETHER_SUB_LOBBY => map_affine([200.0, 0.0, 426.66666, 25.0], [201.0, 2.0], [0.0, 0.0], 0.70)
+            .or_else(|| map_affine([200.0, 25.0, 340.0, 49.0], [201.0, 26.0], [0.0, 34.0], 0.70))
             .or_else(|| map_affine([60.0, 118.0, 366.66666, 171.0], [213.33333, 144.5], [160.0, 120.5], 0.52))
             .or_else(|| map_affine([120.0, 172.0, 164.0, 215.0], [122.0, 173.5], [3.2, 165.1], 0.54))
             .or_else(|| map_affine([170.0, 173.0, 307.0, 214.0], [172.0, 175.0], [98.1, 176.0], 0.60)),
@@ -457,8 +458,8 @@ pub fn touch_on_bottom_together(
         TOGETHER_SUB_RULES => map_affine([201.0, 12.0, 422.0, 153.0], [203.0, 14.0], [13.0, 0.0], 0.74)
             .or_else(|| map_affine([292.0, 160.0, 418.0, 202.0], [294.0, 162.0], [140.0, 185.0], 0.68))
             .or_else(|| map_affine([6.0, 172.0, 46.0, 207.0], [8.0, 174.0], [3.2, 197.9], 0.75)),
-        TOGETHER_SUB_PRACTICE => map_rect([300.0, 3.3, 420.0, 22.0], [37.0, 0.0, 222.0, 29.0])
-            .or_else(|| map_rect([135.0, 196.0, 208.0, 238.0], [38.0, 178.0, 141.0, 239.0])),
+        TOGETHER_SUB_PRACTICE => map_rect([298.0, 3.3, 421.0, 22.0], [33.0, 0.0, 222.0, 29.0])
+            .or_else(|| map_rect([142.0, 206.0, 242.0, 238.5], [0.0, 196.0, 136.0, 240.0])),
         TOGETHER_SUB_PODIUM => None,
         TOGETHER_SUB_BONUS => map_rect([230.0, 134.0, 412.0, 182.5], [10.0, 160.0, 310.0, 240.0]),
         TOGETHER_SUB_MATCH_HUD => map_rect([350.0, 203.0, 420.0, 235.0], [45.0, 198.0, 137.0, 240.0]),
@@ -1909,11 +1910,14 @@ mod tests {
         // - AUTOEQUIP center `(40, 202)` -> `(141.9, 193.4)`
         // - MOVE OUT! center `(208, 207)` -> `(237.9, 193.6)`
         // - RULES tab `(174, 12)` -> `(322.8, 10.4)`
+        // - FFA Handicap `<` / `>` arrows `(63, 51)` / `(179, 51)` -> `(245.1, 37.9)` / `(326.3, 37.9)`
         for (wx, wy, exp_x, exp_y) in [
             (213.33333_f32, 144.5_f32, 160_i32, 121_i32),
             (122.0 + (40.0 - 3.2) * 0.54, 173.5 + (202.0 - 165.1) * 0.54, 40, 202),
             (172.0 + (208.0 - 98.1) * 0.60, 175.0 + (207.0 - 176.0) * 0.60, 208, 207),
             (201.0 + 174.0 * 0.70, 2.0 + 12.0 * 0.70, 174, 12),
+            (201.0 + 63.0 * 0.70, 26.0 + (51.0 - 34.0) * 0.70, 63, 51),
+            (201.0 + 179.0 * 0.70, 26.0 + (51.0 - 34.0) * 0.70, 179, 51),
         ] {
             let hit = touch_on_bottom_together(
                 1280,
@@ -1929,6 +1933,34 @@ mod tests {
             .unwrap();
             assert!((hit.0 as i32 - exp_x).abs() <= 1 && (hit.1 as i32 - exp_y).abs() <= 1);
         }
+
+        // Practice Range (`sub == 7`): unclipped PLAYERS/OPTIONS tabs + full 3-slot Power Bar (Slot 0 at bx < 38)
+        let prac_players = touch_on_bottom_together(
+            1280,
+            720,
+            FUSE_DECK_WIDTH,
+            false,
+            TOGETHER_SUB_PRACTICE,
+            false,
+            false,
+            325.0 * 3.0,
+            12.0 * 3.0,
+        )
+        .unwrap();
+        assert!((35..=127).contains(&prac_players.0) && prac_players.1 <= 29);
+        let prac_slot0 = touch_on_bottom_together(
+            1280,
+            720,
+            FUSE_DECK_WIDTH,
+            false,
+            TOGETHER_SUB_PRACTICE,
+            false,
+            false,
+            156.0 * 3.0,
+            222.0 * 3.0,
+        )
+        .unwrap();
+        assert!(prac_slot0.0 < 38 && prac_slot0.1 >= 198);
 
         // Exact 1:1 Lobby open-drawer touch mapping (`WEAPONS` button center `(160, 155)`)
         let drawer_wx = 213.33333_f32;

@@ -4841,6 +4841,22 @@ impl App {
                         }
                     }
                 }
+                KeyCode::Backspace
+                    if !self.menus.menu_open
+                        && !self.menus.settings_open
+                        && !self.menus.options_open
+                        && !self.menus.multiplayer_open
+                        && !keyboard_open
+                        && !consumed
+                        && !self.settings.keys.binds(KeyCode::Backspace)
+                        && !combo_matched
+                        && !self.gui.as_ref().is_some_and(Gui::wants_keyboard) =>
+                {
+                    if self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.in_together_practice) {
+                        self.trigger_practice_tab(82, 14);
+                        return;
+                    }
+                }
                 KeyCode::F9 if !keyboard_open => {
                     self.settings.layout = self.settings.layout.next();
                     self.settings.save();
@@ -6310,6 +6326,23 @@ impl App {
         }
     }
 
+    fn trigger_practice_tab(&mut self, bx: u16, by: u16) {
+        let in_kiu_pause = self.game.as_ref().is_some_and(|g| {
+            g.is_kiu && g.kiu.layout == zakuro_gpu::ScreenLayout::Pause
+        });
+        self.menus.menu_open = false;
+        self.menus.settings_open = false;
+        self.menus.options_open = false;
+        self.keyboard.release();
+        self.set_mouse_aim(None);
+        // If KIU's own Pause (`P` / `START`) screen is open over Practice Range,
+        // pulse START for 2 frames and wait for Practice Range (`sub 7`) to resume
+        // before tapping the bottom-screen PLAYERS/OPTIONS tab. Hold for 3 frames
+        // so KIU's 5-tick release-window timer (`0x9e42d0`) always fires on release.
+        let unpause_delay = if in_kiu_pause { 30 } else { 0 };
+        self.practice_touch_pulse = Some((bx, by, unpause_delay, 3));
+    }
+
     fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
         match action {
             Action::Play(path) => {
@@ -6416,19 +6449,7 @@ impl App {
                 } else {
                     (176, 14)
                 };
-                let in_kiu_pause = self.game.as_ref().is_some_and(|g| {
-                    g.is_kiu && g.kiu.layout == zakuro_gpu::ScreenLayout::Pause
-                });
-                self.menus.menu_open = false;
-                self.menus.settings_open = false;
-                self.menus.options_open = false;
-                self.keyboard.release();
-                self.set_mouse_aim(None);
-                // If KIU's own Pause (`P` / `START`) screen is open over Practice Range,
-                // pulse START for 2 frames and wait for Practice Range (`sub 7`) to resume
-                // before tapping the bottom-screen PLAYERS/OPTIONS tab.
-                let unpause_delay = if in_kiu_pause { 30 } else { 0 };
-                self.practice_touch_pulse = Some((bx, by, unpause_delay, 6));
+                self.trigger_practice_tab(bx, by);
             }
             Action::Reset => {
                 if let Some(path) = self.game.as_ref().map(|game| game.path.clone()) {
@@ -8017,11 +8038,11 @@ impl App {
                 if *unpause_delay > 0 {
                     if *unpause_delay >= 29 {
                         input.buttons.insert(PadState::START);
-                    } else if *unpause_delay > 2
+                    } else if *unpause_delay > 6
                         && game.kiu.layout == zakuro_gpu::ScreenLayout::Together
                         && game.kiu.together_sub == kiu_common::TOGETHER_SUB_PRACTICE
                     {
-                        *unpause_delay = 2;
+                        *unpause_delay = 6;
                     }
                     *unpause_delay -= 1;
                     input.touch = None;
@@ -8964,18 +8985,31 @@ impl App {
             .game
             .as_ref()
             .is_some_and(|g| g.is_kiu && g.kiu.in_together_practice);
-        let show_practice_pause_bar = in_together_practice
-            && self
-                .game
-                .as_ref()
-                .is_some_and(|g| g.kiu.layout == zakuro_gpu::ScreenLayout::Pause)
-            && !self.menus.menu_open
+        let practice_ui_clear = !self.menus.menu_open
             && !self.menus.settings_open
             && !self.menus.options_open
             && !self.menus.multiplayer_open
             && !self.menus.cheats_open
             && !self.menus.hud_editor_open
             && keyboard.is_none();
+        let show_practice_pause_bar = in_together_practice
+            && practice_ui_clear
+            && self
+                .game
+                .as_ref()
+                .is_some_and(|g| g.kiu.layout == zakuro_gpu::ScreenLayout::Pause);
+        let show_practice_kit_hint = in_together_practice
+            && practice_ui_clear
+            && !cfg!(target_os = "android")
+            && self.game.as_ref().is_some_and(|g| {
+                g.kiu.layout == zakuro_gpu::ScreenLayout::Together
+                    && g.kiu.together_sub == kiu_common::TOGETHER_SUB_PRACTICE
+            });
+        let practice_kit_hint_text = if self.settings.keys.binds(KeyCode::Backspace) {
+            "Esc · Return to Kit Select"
+        } else {
+            "Backspace · Return to Kit Select"
+        };
         let together_badge_sub = self.game.as_ref().and_then(|g| {
             (g.is_kiu && g.kiu.layout == zakuro_gpu::ScreenLayout::Together).then_some(g.kiu.together_sub)
         });
@@ -9160,30 +9194,37 @@ impl App {
                     .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, top_offset))
                     .show(ui.ctx(), |ui| {
                         menus::parchment_frame(6, 0.96).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if menus::parchment_button(
-                                    ui,
-                                    "Players",
-                                    egui::vec2(84.0, 26.0),
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    actions.push(menus::Action::TogetherPracticePlayers);
-                                }
-                                if menus::parchment_button(
-                                    ui,
-                                    "Options",
-                                    egui::vec2(84.0, 26.0),
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    actions.push(menus::Action::TogetherPracticeOptions);
-                                }
-                            });
+                            if menus::parchment_button(
+                                ui,
+                                "Return to Kit Select",
+                                egui::vec2(156.0, 26.0),
+                                false,
+                            )
+                            .clicked()
+                            {
+                                actions.push(menus::Action::TogetherPracticePlayers);
+                            }
                         });
+                    });
+            }
+            if show_practice_kit_hint {
+                let hint_y = (ui.ctx().content_rect().height() * 0.118).max(32.0) + 4.0;
+                egui::Area::new(egui::Id::new("kiu_practice_kit_hint"))
+                    .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, hint_y))
+                    .interactable(false)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgba_unmultiplied(20, 15, 12, 178))
+                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(228, 198, 114, 165)))
+                            .corner_radius(5)
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(practice_kit_hint_text)
+                                        .small()
+                                        .color(egui::Color32::from_rgb(243, 235, 221)),
+                                );
+                            });
                     });
             }
             if show_how_to_play_skip_hint {

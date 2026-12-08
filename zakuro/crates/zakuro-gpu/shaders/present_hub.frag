@@ -718,16 +718,21 @@ void main() {
             // 7. Practice Range (Waiting Room):
             if (p.y < 25.3) {
                 col = vec3(0.03, 0.04, 0.06);
-                comp_card(col, p, dp, vec2(3.0, 4.0), vec2(20.0, 21.0), vec2(0.0, 0.0), vec2(17.0, 17.0), false, 0.0, vec4(0.0), 0.0, 0.0);
-                comp_card(col, p, dp, vec2(21.0, 0.7), vec2(208.0, 24.7), vec2(36.0, 0.0), vec2(363.0, 43.0), false, 0.0, vec4(0.0), 0.0, 0.0);
-                comp_card(col, p, dp, vec2(300.0, 3.3), vec2(420.0, 22.0), vec2(37.0, 0.0), vec2(222.0, 29.0), true, 4.5, vec4(1.0, 1.0, 1.0, 0.72), 0.8, 0.0);
+                comp_card(col, p, dp, vec2(8.0, 0.7), vec2(186.0, 24.7), vec2(36.0, 0.0), vec2(342.0, 43.0), false, 0.0, vec4(0.0), 0.0, 0.0);
+                comp_card(col, p, dp, vec2(298.0, 3.3), vec2(421.0, 22.0), vec2(33.0, 0.0), vec2(222.0, 29.0), true, 4.5, vec4(1.0, 1.0, 1.0, 0.72), 0.8, 0.0);
             } else {
                 vec2 suv = vec2(p.x / W, mix(43.0 / 240.0, 1.0, (p.y - 25.3) / (240.0 - 25.3)));
                 col = sample_top(suv, dp / vec2(W, 240.0));
-                comp_glass_box(col, p, dp, vec2(329.0, 31.0), vec2(419.0, 56.0), 4.5, vec4(0.07, 0.09, 0.13, 0.70), vec4(0.63, 0.82, 1.0, 0.68), 0.8);
-                comp_card(col, p, dp, vec2(331.5, 36.5), vec2(341.5, 49.5), vec2(8.0, 35.0), vec2(38.0, 73.0), true, 1.5, vec4(0.0), 0.0, 0.0);
-                comp_keyed(col, p, dp, vec2(343.0, 34.0), vec2(406.0, 52.5), vec2(96.0, 77.0), vec2(237.0, 118.0), true, 5);
-                comp_keyed(col, p, dp, vec2(135.0, 196.0), vec2(205.0, 238.0), vec2(38.0, 178.0), vec2(135.0, 239.0), true, 3);
+                comp_glass_box(col, p, dp, vec2(314.0, 31.0), vec2(421.0, 57.5), 4.5, vec4(0.07, 0.09, 0.13, 0.70), vec4(0.63, 0.82, 1.0, 0.68), 0.8);
+                // Left ready slots (Light Team 0..2 or FFA 0..2), spinner + WAITING..., right ready slots (Dark Team 0..2),
+                // plus keyed FFA rows 3..5 below left slots when present.
+                comp_keyed(col, p, dp, vec2(317.0, 36.5), vec2(328.0, 51.5), vec2(7.0, 33.0), vec2(36.0, 72.0), true, 5);
+                comp_keyed(col, p, dp, vec2(330.0, 34.0), vec2(405.0, 54.0), vec2(96.0, 74.0), vec2(237.0, 118.0), true, 5);
+                comp_keyed(col, p, dp, vec2(407.0, 36.5), vec2(418.0, 51.5), vec2(284.0, 33.0), vec2(313.0, 72.0), true, 5);
+                comp_keyed(col, p, dp, vec2(317.0, 58.5), vec2(328.0, 73.5), vec2(7.0, 72.0), vec2(36.0, 111.0), true, 5);
+                // Full 3-slot Power Bar (`[0..136, 196..240]`, preserving Slot 0 on the left) centered cleanly
+                // between the Practice Range damage counter and distance gauge.
+                comp_keyed(col, p, dp, vec2(142.0, 206.0), vec2(242.0, 238.5), vec2(0.0, 196.0), vec2(136.0, 240.0), true, 3);
             }
         } else if (sub == 8) {
             // 8. Post-Match Victory Podium (Hearts Earned ONLY, chroma-keyed from `#0000FF`):

@@ -6624,11 +6624,24 @@ fn draw_together_bot<M: GpuMemory>(
             }
 
             // Closed Lobby bottom controls (Stacked Vertical Controller-Natural Layout):
-            // Row 0: Top tabs (`↑ / PLAYERS / RULES / LIGHT|DARK`) -> top-right header (`[201..425, 2..23]`).
-            if upper < 44.0 && lower <= 56.0 {
+            // Row 0: Top tabs (`↑ / PLAYERS / RULES / LIGHT|DARK`, `y=[0..30]`) -> top-right header (`[201..425, 2..23]`).
+            if upper < 32.0 && lower <= 42.0 {
                 for v in &mut shaded {
                     let [sx, sy] = to_bot_xy(v);
                     set_wide_xy(v, 201.0 + sx * 0.70, 2.0 + sy * 0.70);
+                }
+                resources.portraits.adding = true;
+                let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+                resources.portraits.adding = false;
+                return res;
+            }
+            // FFA Custom Handicap bar (`10%..100%` + `<` / `>` arrows, `x=[0..194], y=[34..65]`):
+            // place cleanly beneath the top-right tabs (`[201..337, 26..48]`) so it never tears
+            // between Row 0 tabs and the Row 1 Set Carousel.
+            if upper >= 30.0 && lower <= 70.0 && right <= 215.0 {
+                for v in &mut shaded {
+                    let [sx, sy] = to_bot_xy(v);
+                    set_wide_xy(v, 201.0 + sx * 0.70, 26.0 + (sy - 34.0) * 0.70);
                 }
                 resources.portraits.adding = true;
                 let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));

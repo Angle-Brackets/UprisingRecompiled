@@ -1311,7 +1311,7 @@ impl Menus {
 
                             if self.in_together_practice {
                                 let (players_clicked, options_clicked) =
-                                    pair(ui, "Lobby Players", "Lobby Options");
+                                    pair(ui, "Return to Kit Select", "Practice Options");
                                 if players_clicked {
                                     actions.push(Action::TogetherPracticePlayers);
                                 }
