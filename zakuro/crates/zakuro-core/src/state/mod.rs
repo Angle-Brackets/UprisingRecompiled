@@ -200,6 +200,14 @@ impl System {
         // wake the state's threads for jobs they never queued
         self.gpu.wait_idle();
         let _ = self.gpu.take_done();
+        {
+            use std::sync::atomic::Ordering::{Relaxed, Release};
+            let flags = self.gpu.flags();
+            flags.on_together_modal_gpu.store(false, Relaxed);
+            flags.on_together_drawer_gpu.store(false, Relaxed);
+            flags.together_rendered_active.store(false, Relaxed);
+            flags.together_rendered_valid.store(false, Release);
+        }
         // Leave any active wireless session BEFORE overwriting memory/kernel/services
         // so live peers receive `Wireless::Leave`.
         crate::services::uds::disconnect_room(self);

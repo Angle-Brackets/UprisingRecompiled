@@ -7576,12 +7576,19 @@ impl App {
                     let toggle = std::mem::take(&mut game.toggle_bottom_pressed);
                     let flags = game.system.gpu.flags();
                     let pre = game.kiu.pre_frame(&flags, &mut game.system.memory, said, toggle);
+                    game.system.set_together_state(
+                        pre.together_menu,
+                        pre.together_hud,
+                        pre.together_sub,
+                        pre.together_dialog,
+                    );
                     if pre.reset_interpolation {
                         game.system.reset_interpolation();
                     }
                     Some(pre)
                 } else {
                     if game.is_kiu {
+                        game.system.set_together_state(false, false, 0, false);
                         let htp = kiu_common::read_guest_how_to_play(&mut game.system.memory);
                         game.kiu.how_to_play = htp;
                         if htp.is_none() {
@@ -8045,6 +8052,15 @@ impl App {
                             self.cursor.1,
                         )
                     });
+                if pre.needs_together_gpu_sync(
+                    game.kiu.layout,
+                    game.kiu.together_sub,
+                    &mut game.system.memory,
+                ) {
+                    // Drain Frame N's GPU queue before `post_frame()` so `present_hub.frag`
+                    // receives the exact `(layout, sub, modal, drawer)` rasterized into Frame N.
+                    game.system.gpu.wait_idle();
+                }
                 let flags = game.system.gpu.flags();
                 let post = game.kiu.post_frame(
                     &flags,

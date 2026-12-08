@@ -1178,6 +1178,12 @@ impl System {
         self.queue_gx(Gx::Register { offset, value }, None);
     }
 
+    /// Queues KIU Together menu/HUD state in-band on the GPU command stream so
+    /// threaded GPU execution always applies each frame's exact snapshot.
+    pub fn set_together_state(&mut self, menu_active: bool, hud_active: bool, sub: u8, dialog_active: bool) {
+        self.queue_gx(Gx::SetTogetherState { menu_active, hud_active, sub, dialog_active }, None);
+    }
+
     pub fn set_framebuffer(
         &mut self,
         screen: u32,

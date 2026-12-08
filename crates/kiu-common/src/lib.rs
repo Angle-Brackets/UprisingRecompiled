@@ -279,41 +279,91 @@ pub const TOGETHER_SUB_STANDINGS: u8 = 11;
 /// Reads KIU's active Together / Multiplayer menu, Practice Range, Live Match HUD,
 /// or Post-Match Results state from guest RAM.
 ///
-/// Validates KIU's active menu archive tag (`"_m/dl"` at `0x00E6_CEB7`) together
-/// with its numeric menu ID (`0x00E6_CECC`), multiplayer UDS session pointer
-/// (`0x00DB_7B40`), `MenuOnlineRsltte` state (`0x00E6_F98C` / `0x00EE_3028`),
-/// and `InfoManager` battle/results flags (`0x00EE_30A8`, `0x00EE_3158`,
-/// `0x00EE_3170`, `0x00EE_31D8`, `0x00EE_3288`).
+/// Prefers KIU's live `MenuManager` (`[[0x00E6_F98C] + 0x0C] + 0x72C`) when valid so
+/// background archive preloading (`0x00E6_CECC`, which changes ~14 frames early during
+/// fade-out) never desyncs or flashes `LargeTop`, while checking `InfoManager`
+/// (`0x00EE_30A8 == 0x101`, `0x00EE_3158`, `0x00EE_3170`, `0x00EE_31D8`, `0x00EE_3288`)
+/// for live 3D multiplayer gameplay/podium, `MenuOnlineRsltte::state` (`+0x760` /
+/// `0x00EE_3028`) for Mystery Bonus vs Final Standings, and falling back to
+/// `0x00E6_CEB4` / `0x00E6_CECC` for synthetic unit tests.
 pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
-    // Validate KIU's `"NNN_m/dl"` active menu archive tag before trusting `0x00E6_CECC`.
+    let valid_heap = |p: u32| (0x0800_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let scene_ptr = memory.peek32(0x00E6_F98C);
+    let scene_valid = valid_heap(scene_ptr);
     let tag_lo = memory.peek32(0x00E6_CEB4);
     let tag_hi = memory.peek32(0x00E6_CEB8);
-    if (tag_lo >> 24) != (b'_' as u32) || tag_hi != u32::from_le_bytes(*b"m/dl") {
+    let has_menu_tag = (tag_lo >> 24) == (b'_' as u32) && tag_hi == u32::from_le_bytes(*b"m/dl");
+
+    let mp_engine = memory.peek32(0x00EE_30A8);
+    if mp_engine == 0x101 && (scene_valid || has_menu_tag) {
+        let info_flags = memory.peek32(0x00EE_3158);
+        let match_active = memory.peek32(0x00EE_3288);
+        return if (info_flags & 0x0002_0000) != 0 {
+            // Stay in live Match HUD during Phase A (`"GAME!"` / `"TIME UP"`), and only
+            // switch to Phase B (Victory Podium + Hearts, sub 8) once the podium/hearts
+            // UI object (`0x00EE_3170` bit 0) or `info_battle+0x31B8` bit 16 is active.
+            let p_obj = memory.peek32(0x00EE_3170);
+            let p_obj_ready = valid_heap(p_obj) && (memory.peek32(p_obj) & 1) != 0;
+            let info_battle = memory.peek32(0x00EE_31D8);
+            let battle_podium_ready = valid_heap(info_battle)
+                && (memory.peek32(info_battle + 0x31B8) & 0x0001_0000) != 0;
+            if p_obj_ready || battle_podium_ready {
+                Some(TOGETHER_SUB_PODIUM)
+            } else {
+                Some(TOGETHER_SUB_MATCH_HUD)
+            }
+        } else if match_active != 0 {
+            Some(TOGETHER_SUB_MATCH_HUD)
+        } else {
+            Some(TOGETHER_SUB_PRACTICE)
+        };
+    }
+
+    if scene_valid {
+        let menu_ptr = memory.peek32(scene_ptr + 0x0C);
+        if valid_heap(menu_ptr) {
+            let active_id = (memory.peek32(menu_ptr + 0x72C) & 0xFF) as u8;
+            return match active_id {
+                15 => Some(TOGETHER_SUB_ROOT),
+                55 => Some(TOGETHER_SUB_CONN_LIST),
+                27 | 28 => Some(TOGETHER_SUB_MODE_SELECT),
+                31 => Some(TOGETHER_SUB_RULES),
+                32 => {
+                    if memory.peek32(0x00DB_7B40) != 0 {
+                        Some(TOGETHER_SUB_LOBBY)
+                    } else {
+                        Some(TOGETHER_SUB_GEAR_SETS)
+                    }
+                }
+                33 => Some(TOGETHER_SUB_PLAYERS),
+                34 => {
+                    // Disambiguate Phase C (Mystery Bonus, sub 9) vs Phase D (Final Standings +
+                    // EXIT / BATTLE AGAIN, sub 11) inside `MenuOnlineRsltte` (`340_m/dl`).
+                    let rslt_state = memory.peek32(menu_ptr + 0x760);
+                    if rslt_state < 22 {
+                        Some(TOGETHER_SUB_BONUS)
+                    } else {
+                        Some(TOGETHER_SUB_STANDINGS)
+                    }
+                }
+                _ => None,
+            };
+        }
         return None;
     }
-    let is_fcram = |p: u32| (0x0800_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+
+    // Backwards-compatible fallback when only `0x00E6_CEB4` / `0x00E6_CECC` are populated.
+    if !has_menu_tag {
+        return None;
+    }
     let menu_id = memory.peek32(0x00E6_CECC);
     match menu_id {
-        27 => Some(TOGETHER_SUB_ROOT),
-        28 => Some(TOGETHER_SUB_CONN_LIST),
+        15 | 27 => Some(TOGETHER_SUB_ROOT),
+        28 | 55 => Some(TOGETHER_SUB_CONN_LIST),
         31 => Some(TOGETHER_SUB_RULES),
         32 => Some(TOGETHER_SUB_MODE_SELECT),
         33 => Some(TOGETHER_SUB_PLAYERS),
         34 => {
-            // Disambiguate Phase C (Mystery Bonus, sub 9) vs Phase D (Final Standings +
-            // EXIT / BATTLE AGAIN, sub 11) inside `MenuOnlineRsltte` (`340_m/dl`).
-            let scene = memory.peek32(0x00E6_F98C);
-            if is_fcram(scene) {
-                let menu = memory.peek32(scene + 0x0C);
-                if is_fcram(menu) && (memory.peek32(menu + 0x72C) & 0xFF) == 34 {
-                    let rslt_state = memory.peek32(menu + 0x760);
-                    return if rslt_state < 22 {
-                        Some(TOGETHER_SUB_BONUS)
-                    } else {
-                        Some(TOGETHER_SUB_STANDINGS)
-                    };
-                }
-            }
             if memory.peek32(0x00EE_3028) == 0xFFFF_FFFF {
                 Some(TOGETHER_SUB_STANDINGS)
             } else {
@@ -321,30 +371,7 @@ pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
             }
         }
         43 => {
-            let mp_engine = memory.peek32(0x00EE_30A8);
-            if mp_engine == 0x101 {
-                let info_flags = memory.peek32(0x00EE_3158);
-                let match_active = memory.peek32(0x00EE_3288);
-                if (info_flags & 0x0002_0000) != 0 {
-                    // Stay in live Match HUD during Phase A (`"GAME!"` / `"TIME UP"`), and only
-                    // switch to Phase B (Victory Podium + Hearts, sub 8) once the podium/hearts
-                    // UI object (`0x00EE_3170` bit 0) or `info_battle+0x31B8` bit 16 is active.
-                    let p_obj = memory.peek32(0x00EE_3170);
-                    let p_obj_ready = is_fcram(p_obj) && (memory.peek32(p_obj) & 1) != 0;
-                    let info_battle = memory.peek32(0x00EE_31D8);
-                    let battle_podium_ready = is_fcram(info_battle)
-                        && (memory.peek32(info_battle + 0x31B8) & 0x0001_0000) != 0;
-                    if p_obj_ready || battle_podium_ready {
-                        Some(TOGETHER_SUB_PODIUM)
-                    } else {
-                        Some(TOGETHER_SUB_MATCH_HUD)
-                    }
-                } else if match_active != 0 {
-                    Some(TOGETHER_SUB_MATCH_HUD)
-                } else {
-                    Some(TOGETHER_SUB_PRACTICE)
-                }
-            } else if memory.peek32(0x00DB_7B40) != 0 {
+            if memory.peek32(0x00DB_7B40) != 0 {
                 Some(TOGETHER_SUB_LOBBY)
             } else {
                 Some(TOGETHER_SUB_GEAR_SETS)
@@ -866,6 +893,43 @@ pub struct PreFrame {
     pub bottom_shown: bool,
     pub in_play: bool,
     pub reset_interpolation: bool,
+    /// In-band Together state snapshot for `System::set_together_state(...)` before `run_frame()`.
+    pub together_menu: bool,
+    pub together_hud: bool,
+    pub together_sub: u8,
+    pub together_dialog: bool,
+}
+
+impl PreFrame {
+    /// Whether the caller should drain `gpu_thread` (`gpu.wait_idle()`) before `post_frame()`
+    /// so Frame N's exact rasterized Together state (`sub`, `modal`, `drawer`, competing hubs)
+    /// is visible before configuring `present_hub.frag`. Returns `false` during steady-state
+    /// 3D multiplayer gameplay (`Practice` / `Match HUD`) to preserve full async pipelining.
+    pub fn needs_together_gpu_sync(
+        &self,
+        prev_layout: ScreenLayout,
+        prev_sub: u8,
+        memory: &mut Memory,
+    ) -> bool {
+        let steady_play_sub = |s: u8| matches!(s, TOGETHER_SUB_PRACTICE | TOGETHER_SUB_MATCH_HUD);
+        let post_together = read_guest_together_state(memory);
+        let pre_active = self.together_menu || self.together_hud;
+        let post_active = post_together.is_some();
+        let was_together = prev_layout == ScreenLayout::Together;
+        if !pre_active && !post_active && !was_together {
+            return false;
+        }
+        if was_together
+            && pre_active
+            && post_active
+            && steady_play_sub(prev_sub)
+            && steady_play_sub(self.together_sub)
+            && post_together == Some(self.together_sub)
+        {
+            return false;
+        }
+        true
+    }
 }
 
 /// Presenter and layout updates emitted after `run_frame()`.
@@ -906,8 +970,14 @@ pub struct KiuUiState {
     pub together_sub: u8,
     /// True while a native KIU Yes/No/OK dialog modal is open over a Together menu screen.
     pub together_modal: bool,
-    /// True while Lobby's Set `WEAPONS`/`POWERS` drawer is open (`sub == 3`).
+    /// True while KIU's live `Dialog::UpdateInput` was active on the previous frame (passed
+    /// in-band to `draw_together_bot` so transition fade quads are never mistaken for dimmers).
+    pub together_dialog_active: bool,
+    /// True while Lobby's Set `WEAPONS`/`POWERS` drawer is open (`sub == 3 | 4`).
     pub together_drawer: bool,
+    /// Short black-screen transition holdover frames preventing `LargeTop` flash while leaving
+    /// `ScreenLayout::Together` into `ModeSelect` / `WeaponSelect` / `Mystery Bonus`.
+    pub together_hold: u8,
     /// Whether the user hid compact team HP strips during Live Multiplayer Combat (`Tab`/`H`).
     pub together_hide_teams: bool,
     pub cauldron_cursor_x: f32,
@@ -938,7 +1008,9 @@ impl KiuUiState {
             pause_hidden: false,
             together_sub: 0,
             together_modal: false,
+            together_dialog_active: false,
             together_drawer: false,
+            together_hold: 0,
             together_hide_teams: false,
             cauldron_cursor_x: 0.0,
             cauldron_opacity: 0.48,
@@ -1025,6 +1097,10 @@ impl KiuUiState {
     /// Resets battle-quiet tracking after loading a savestate.
     pub fn on_state_loaded(&mut self) {
         self.out_of_play = u32::MAX;
+        self.together_hold = 0;
+        self.together_modal = false;
+        self.together_dialog_active = false;
+        self.together_drawer = false;
     }
 
     /// Updates pre-frame GPU flags, pause detection, and battle/menu state.
@@ -1105,18 +1181,16 @@ impl KiuUiState {
         gpu_flags.active_battle.store(res_battle, Ordering::Relaxed);
         gpu_flags.on_pause.store(on_pause, Ordering::Relaxed);
         gpu_flags.on_together_hud.store(on_together_hud, Ordering::Relaxed);
-        let other_merged_menu = gpu_flags.on_weapon.load(Ordering::Relaxed)
-            || gpu_flags.on_fuse.load(Ordering::Relaxed)
-            || gpu_flags.on_mode.load(Ordering::Relaxed)
-            || gpu_flags.on_solo.load(Ordering::Relaxed);
-        gpu_flags.on_together_menu.store(
-            guest_together.is_some() && !on_pause && !other_merged_menu,
-            Ordering::Relaxed,
-        );
+        let together_menu = guest_together.is_some() && !on_pause;
+        let together_sub = guest_together.unwrap_or(self.together_sub);
+        let together_dialog = self.together_dialog_active;
+        // Fallback atomics for non-inband callers (ignored by `Gpu::take_flags` once
+        // `System::set_together_state` drives Together state in-band via `Gx::SetTogetherState`).
+        gpu_flags.on_together_menu.store(together_menu, Ordering::Relaxed);
         if let Some(sub) = guest_together {
             gpu_flags.together_sub.store(sub, Ordering::Relaxed);
         }
-        gpu_flags.together_modal.store(self.together_modal, Ordering::Relaxed);
+        gpu_flags.together_modal.store(together_dialog, Ordering::Relaxed);
 
         PreFrame {
             on_title,
@@ -1127,6 +1201,10 @@ impl KiuUiState {
             bottom_shown,
             in_play,
             reset_interpolation,
+            together_menu,
+            together_hud: on_together_hud,
+            together_sub,
+            together_dialog,
         }
     }
 
@@ -1212,12 +1290,41 @@ impl KiuUiState {
         }
         let bottom_blank = gpu_flags.bottom_blank.load(Ordering::Relaxed);
 
+        let gpu_rendered_valid = gpu_flags.together_rendered_valid.load(Ordering::Acquire);
+        let gpu_rendered_active =
+            gpu_rendered_valid && gpu_flags.together_rendered_active.load(Ordering::Relaxed);
+        let gpu_rendered_sub = gpu_flags.together_rendered_sub.load(Ordering::Relaxed);
+
         let merged = |layout: ScreenLayout| {
             if self.bottom.menu_override || !supports_merged_hubs {
                 ScreenLayout::LargeTop
             } else {
                 layout
             }
+        };
+
+        let other_merged_post = on_pause_post
+            || on_fuse_post
+            || on_cauldron_post
+            || on_chapter_post
+            || on_solo_post
+            || on_mode_post
+            || on_weapon_post
+            || on_profile_post
+            || on_file_post;
+        let together_live =
+            (guest_together_post.is_some() || gpu_rendered_active) && !on_title_active && !other_merged_post;
+        let together_holding = if together_live {
+            self.together_hold = 24;
+            false
+        } else if other_merged_post || on_title_active || in_battle || self.bottom.menu_override {
+            self.together_hold = 0;
+            false
+        } else if self.together_hold > 0 {
+            self.together_hold -= 1;
+            true
+        } else {
+            false
         };
 
         let desired_layout = if on_pause_post {
@@ -1238,7 +1345,7 @@ impl KiuUiState {
             merged(ScreenLayout::NewFileProfile)
         } else if on_file_post {
             merged(ScreenLayout::FileSelect)
-        } else if guest_together_post.is_some() && !on_title_active {
+        } else if together_live || together_holding {
             merged(ScreenLayout::Together)
         } else if on_title_active {
             if self.bottom.menu_override {
@@ -1321,26 +1428,56 @@ impl KiuUiState {
         };
 
         let dialog_active = aot_overrides::tick_dialog_active();
+        self.together_dialog_active = dialog_active;
+        // Note: NEVER overwrite `gpu_flags.on_together_menu` / `together_sub` / `together_modal`
+        // here — Together state is delivered in-band via `Gx::SetTogetherState` before each frame
+        // so `gpu_thread` never races with `post_frame()`.
         let together_state = if desired_layout == ScreenLayout::Together {
-            let sub = guest_together_post.unwrap_or(TOGETHER_SUB_ROOT);
-            if sub != self.together_sub {
-                self.together_sub = sub;
-                reset_interpolation = true;
+            if together_holding && !gpu_rendered_active {
+                // Pure-black transition holdover frame: present through native passthrough
+                // (`sub 0`, flags `0`) so non-native subs (`1 | 5`) never paint borders over black.
+                self.together_modal = false;
+                self.together_drawer = false;
+                Some((TOGETHER_SUB_ROOT, 0))
+            } else {
+                let sub = if gpu_rendered_active {
+                    gpu_rendered_sub
+                } else {
+                    guest_together_post.unwrap_or(self.together_sub)
+                };
+                if sub != self.together_sub {
+                    self.together_sub = sub;
+                    reset_interpolation = true;
+                }
+                let is_native_sub = matches!(
+                    sub,
+                    TOGETHER_SUB_ROOT
+                        | TOGETHER_SUB_MODE_SELECT
+                        | TOGETHER_SUB_LOBBY
+                        | TOGETHER_SUB_GEAR_SETS
+                        | TOGETHER_SUB_RULES
+                        | TOGETHER_SUB_STANDINGS
+                );
+                let supports_modal = sub <= TOGETHER_SUB_RULES || sub == TOGETHER_SUB_STANDINGS;
+                let gpu_modal = gpu_flags.on_together_modal_gpu.load(Ordering::Relaxed);
+                self.together_modal = if !gpu_rendered_valid {
+                    supports_modal && (dialog_active || gpu_modal)
+                } else if !gpu_rendered_active {
+                    false
+                } else if is_native_sub {
+                    gpu_modal
+                } else {
+                    supports_modal && (dialog_active || gpu_modal)
+                };
+                self.together_drawer = matches!(sub, TOGETHER_SUB_LOBBY | TOGETHER_SUB_GEAR_SETS)
+                    && !self.together_modal
+                    && (!gpu_rendered_valid || gpu_rendered_active)
+                    && gpu_flags.on_together_drawer_gpu.load(Ordering::Relaxed);
+                Some(self.effective_together_state())
             }
-            let gpu_modal = gpu_flags.on_together_modal_gpu.load(Ordering::Relaxed);
-            self.together_modal =
-                (sub <= TOGETHER_SUB_RULES || sub == TOGETHER_SUB_STANDINGS) && (dialog_active || gpu_modal);
-            self.together_drawer = matches!(sub, TOGETHER_SUB_LOBBY | TOGETHER_SUB_GEAR_SETS)
-                && !self.together_modal
-                && gpu_flags.on_together_drawer_gpu.load(Ordering::Relaxed);
-            gpu_flags.together_sub.store(sub, Ordering::Relaxed);
-            gpu_flags.together_modal.store(self.together_modal, Ordering::Relaxed);
-            Some(self.effective_together_state())
         } else {
             self.together_modal = false;
             self.together_drawer = false;
-            gpu_flags.together_modal.store(false, Ordering::Relaxed);
-            gpu_flags.on_together_menu.store(false, Ordering::Relaxed);
             None
         };
 
@@ -2241,5 +2378,93 @@ mod tests {
                 "{layout:?} should allow safe frontend hover"
             );
         }
+    }
+
+    #[test]
+    fn together_menu_manager_live_detection_holdover_and_inband_sync() {
+        use zakuro_core::memory::{MemoryState, Permission};
+        let mut ui = KiuUiState::new();
+        let flags = Flags::default();
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        mem.map(0x00D6_0000, 0x2000_0000, 0x0020_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x1400_0000, 0x2020_0000, 0x0010_0000, Permission::RW, MemoryState::Private);
+
+        let write_u32 = |m: &mut Memory, addr: u32, v: u32| {
+            m.write_bytes(addr, &v.to_le_bytes());
+        };
+        let scene_ptr = 0x1400_1000u32;
+        let menu_ptr = 0x1400_2000u32;
+        write_u32(&mut mem, 0x00E6_F98C, scene_ptr);
+        write_u32(&mut mem, scene_ptr + 0x0C, menu_ptr);
+
+        // Background archive preloader (`0x00E6_CECC = 4` ModeSelect) changes ~14 frames early
+        // while `MenuManager+0x72C` is STILL `15` (Together Root) during fade-out!
+        mem.write_bytes(0x00E6_CEB4, b"040_m/dl");
+        write_u32(&mut mem, 0x00E6_CECC, 4);
+        write_u32(&mut mem, menu_ptr + 0x72C, 15);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_ROOT));
+
+        // Connection List (`55`), Mode Select (`28`), Lobby (`32` + UDS), Gear Sets (`32`), Rules (`31`), Players (`33`), Bonus (`34`):
+        write_u32(&mut mem, menu_ptr + 0x72C, 55);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_CONN_LIST));
+        write_u32(&mut mem, menu_ptr + 0x72C, 28);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_MODE_SELECT));
+        write_u32(&mut mem, menu_ptr + 0x72C, 31);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_RULES));
+        write_u32(&mut mem, menu_ptr + 0x72C, 33);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_PLAYERS));
+        write_u32(&mut mem, menu_ptr + 0x72C, 34);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_BONUS));
+        write_u32(&mut mem, menu_ptr + 0x72C, 32);
+        write_u32(&mut mem, 0x00DB_7B40, 0);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_GEAR_SETS));
+        write_u32(&mut mem, 0x00DB_7B40, 0x1430_5C64);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_LOBBY));
+
+        // Non-Together menus (`4` ModeSelect, `43` WeaponList, `18` Powers) return `None` immediately!
+        for non_together in [4u32, 18, 43] {
+            write_u32(&mut mem, menu_ptr + 0x72C, non_together);
+            assert_eq!(read_guest_together_state(&mut mem), None);
+        }
+
+        // Frame N rasterized with `sub = 0` (`together_rendered_sub = 0`) while guest RAM switches
+        // to `sub = 1` mid-frame -> `post_frame()` MUST present `sub = 0` (matching Frame N's pixels)!
+        write_u32(&mut mem, menu_ptr + 0x72C, 15);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(pre.together_menu && pre.together_sub == TOGETHER_SUB_ROOT);
+        assert!(pre.needs_together_gpu_sync(ui.layout, ui.together_sub, &mut mem));
+        flags.together_rendered_sub.store(TOGETHER_SUB_ROOT, Ordering::Relaxed);
+        flags.together_rendered_active.store(true, Ordering::Relaxed);
+        flags.together_rendered_valid.store(true, Ordering::Release);
+        write_u32(&mut mem, menu_ptr + 0x72C, 55); // mid-frame switch to ConnList!
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::Together);
+        assert_eq!(post.together_state, Some((TOGETHER_SUB_ROOT, 0)));
+
+        // Leaving Together into ModeSelect black loading frames (`MenuManager = 4`, `on_mode = false`):
+        // MUST hold `ScreenLayout::Together` with safe native passthrough `(TOGETHER_SUB_ROOT, 0)`
+        // instead of flashing `ScreenLayout::LargeTop`, and MUST NOT clobber `gpu_flags.on_together_menu`!
+        write_u32(&mut mem, menu_ptr + 0x72C, 4);
+        flags.together_rendered_active.store(false, Ordering::Relaxed);
+        let pre_load = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post_load = ui.post_frame(&flags, &mut mem, pre_load, false, true);
+        assert_eq!(post_load.layout, ScreenLayout::Together);
+        assert_eq!(post_load.together_state, Some((TOGETHER_SUB_ROOT, 0)));
+
+        // The instant `on_mode` latches on Frame 0 of ModeSelect, switch immediately!
+        flags.on_mode.store(true, Ordering::Relaxed);
+        let pre_mode = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post_mode = ui.post_frame(&flags, &mut mem, pre_mode, false, true);
+        assert_eq!(post_mode.layout, ScreenLayout::ModeSelect);
+        assert_eq!(ui.together_hold, 0);
+
+        // Steady-state 3D Match HUD does NOT stall `gpu_thread` (`needs_together_gpu_sync == false`).
+        flags.on_mode.store(false, Ordering::Relaxed);
+        write_u32(&mut mem, scene_ptr + 0x0C, 0);
+        write_u32(&mut mem, 0x00EE_30A8, 0x101);
+        write_u32(&mut mem, 0x00EE_3158, 1);
+        write_u32(&mut mem, 0x00EE_3288, 0x10);
+        let pre_m = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(!pre_m.needs_together_gpu_sync(ScreenLayout::Together, TOGETHER_SUB_MATCH_HUD, &mut mem));
     }
 }

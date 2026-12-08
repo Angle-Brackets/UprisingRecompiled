@@ -1780,8 +1780,8 @@ pub(crate) struct Portraits {
     power_step: u8,
     /// whether Power Configurator's `64x64 Etc1` board tiles were seen on the bottom screen.
     power_bot_etc1: bool,
-    /// whether Power Configurator's bottom workbench (or Gear Hub entry) is armed, excluding Vault's Power Portrait.
-    power_bot_latched: bool,
+    /// whether Power Configurator's bottom workbench (or Gear Hub / Together Gear entry) is armed, excluding Vault's Power Portrait.
+    pub(crate) power_bot_latched: bool,
     /// whether `~Power Set X~` summary overlay (`256x32 Etc1A4`) is active on the current top pass.
     power_set_overlay: bool,
     /// horizontal slide offset (`0` at rest) of `~Power Set X~` pills during slide-in/out.
@@ -1829,6 +1829,12 @@ pub(crate) struct Portraits {
     /// whether KIU's Together Practice Range / Live Match / Victory Podium HUD is active
     /// (keeps bottom-screen 2D HUD rendered for `present_hub.frag` and skips Solo HUD mirroring).
     pub(crate) together_hud_active: bool,
+    /// whether Together state is driven in-band via `Gx::SetTogetherState` (preventing
+    /// `take_flags()` from overwriting the in-flight frame with next frame's atomics).
+    pub(crate) together_inband: bool,
+    /// whether Together processing is suppressed for the remainder of this frame because
+    /// a competing merged hub (`WeaponSelect`, `ModeSelect`, `SoloHub`, etc.) confirmed.
+    pub(crate) together_suppressed: bool,
     /// whether KIU's Together / Multiplayer single-screen menu is active.
     pub(crate) together_menu_active: bool,
     /// active Together sub-screen (`0..=10`).
@@ -5527,6 +5533,11 @@ fn is_native_together_sub(sub: u8) -> bool {
 }
 
 #[inline]
+fn together_menu_live(p: &Portraits) -> bool {
+    p.together_menu_active && !p.together_suppressed
+}
+
+#[inline]
 fn lerp_vertex(a: &Vertex, b: &Vertex, t: f32) -> Vertex {
     let u = 1.0 - t;
     let mut texcoords = [[0.0f32; 2]; 3];
@@ -5797,6 +5808,27 @@ fn adjust_together_top(
         }
     }
 
+    // 1. Always preserve full-screen untextured fade-in / fade-out quads across every
+    //    Together sub-screen so transitions fade smoothly edge-to-edge instead of shrinking.
+    if !textured && (right - left) >= 390.0 && (lower - upper) >= 230.0 {
+        return Some((shaded, false));
+    }
+
+    // 2. Never distort Draw 0 of a competing merged hub (`WeaponSelect` `512x256 Etc1`,
+    //    `ModeSelect` `256x32 Etc1`, or `Power Configurator` full-screen `256x256 Etc1`
+    //    from Gear Sets / Lobby) before Draw 1 confirms the hub switch in `note_title_draw`.
+    if textured
+        && ((dims == (512 << 16 | 256) && fmt == TextureFormat::Etc1)
+            || (dims == (256 << 16 | 32) && fmt == TextureFormat::Etc1)
+            || (matches!(sub, 3 | 4)
+                && dims == (256 << 16 | 256)
+                && fmt == TextureFormat::Etc1
+                && (right - left) >= 380.0
+                && (lower - upper) >= 220.0))
+    {
+        return Some((shaded, false));
+    }
+
     match sub {
         // -------------------------------------------------------------------------
         // sub 0: Together Root (+ Battle Stats overlay)
@@ -5864,11 +5896,12 @@ fn adjust_together_top(
             }
             // Top-row multiplayer weapon rank icons (`16x32 Etc1A4` & `32x32 Etc1A4`):
             // compact & shift left beside `Show/Hide Stats` (`wx = 186..288, wy = 2..24`).
+            // Only cull truly off-screen parked draws so slight entry/exit slides stay smooth.
             if textured
                 && ((dims == (16 << 16 | 32) || dims == (32 << 16 | 32))
                     && fmt == TextureFormat::Etc1A4)
             {
-                if upper > 40.0 {
+                if upper > 120.0 || lower < -40.0 {
                     return None;
                 }
                 for v in &mut shaded {
@@ -5974,7 +6007,9 @@ fn adjust_together_top(
             if textured && dims == (8 << 16 | 256) && fmt == TextureFormat::Rgb565 {
                 return Some((shaded, false));
             }
-            if textured && dims == (32 << 16 | 16) && fmt == TextureFormat::L4 && upper >= 210.0 {
+            if (textured && dims == (32 << 16 | 16) && fmt == TextureFormat::L4 && upper >= 210.0)
+                || (!textured && upper >= 210.0)
+            {
                 return Some((shaded, false));
             }
             // Compress the black top header bar (`32x16 L4`, `upper < 0 && lower < 60`) to `y <= 27.0`.
@@ -6040,18 +6075,15 @@ fn adjust_together_top(
                 }
                 return if out.is_empty() { None } else { Some((out, true)) };
             }
-            // Weapon Stat Card + Power Bar (all remaining draws in `y = 20..218`):
-            // unified 1:1 rigid transform centered in Upper Center (`[115..312, 29..115]`).
-            if upper >= 18.0 && lower <= 218.0 {
-                for v in &mut shaded {
-                    let [sx, sy] = to_top_xy(v);
-                    set_top_wide(
-                        v,
-                        213.33333 + (sx - 200.0) * 0.50,
-                        29.0 + (sy - 44.0) * 0.50,
-                    );
-                }
-                return Some((shaded, false));
+            // Weapon Stat Card + Power Bar (all remaining draws after parchment/header/footer/pills/timer):
+            // unified 1:1 rigid transform centered in Upper Center (`[115..312, 29..115]`) across all slides.
+            for v in &mut shaded {
+                let [sx, sy] = to_top_xy(v);
+                set_top_wide(
+                    v,
+                    213.33333 + (sx - 200.0) * 0.50,
+                    29.0 + (sy - 44.0) * 0.50,
+                );
             }
             Some((shaded, false))
         }
@@ -6066,7 +6098,9 @@ fn adjust_together_top(
             if textured && dims == (8 << 16 | 256) && fmt == TextureFormat::Rgb565 {
                 return Some((shaded, false));
             }
-            if textured && dims == (32 << 16 | 16) && fmt == TextureFormat::L4 && upper >= 210.0 {
+            if (textured && dims == (32 << 16 | 16) && fmt == TextureFormat::L4 && upper >= 210.0)
+                || (!textured && upper >= 210.0)
+            {
                 return Some((shaded, false));
             }
             // Omit off-screen parked Lobby top header pills/bar (`left > 420`).
@@ -6102,17 +6136,15 @@ fn adjust_together_top(
                 }
                 return if out.is_empty() { None } else { Some((out, true)) };
             }
-            // Weapon Stat Card + Power Bar: unified 1:1 rigid group centered at top `[103.2..323.5, 5..105.8]`.
-            if upper >= 18.0 && lower <= 212.0 {
-                for v in &mut shaded {
-                    let [sx, sy] = to_top_xy(v);
-                    set_top_wide(
-                        v,
-                        213.33333 + (sx - 200.0) * 0.56,
-                        5.0 + (sy - 24.3) * 0.56,
-                    );
-                }
-                return Some((shaded, false));
+            // Weapon Stat Card + Power Bar: unified 1:1 rigid group centered at top `[103.2..323.5, 5..105.8]`
+            // unconditionally across all entry/exit slides.
+            for v in &mut shaded {
+                let [sx, sy] = to_top_xy(v);
+                set_top_wide(
+                    v,
+                    213.33333 + (sx - 200.0) * 0.56,
+                    5.0 + (sy - 24.3) * 0.56,
+                );
             }
             Some((shaded, false))
         }
@@ -6165,13 +6197,10 @@ fn adjust_together_top(
             }
             // Stage / Time Limit / Items (chests extending past y=208!) / CPU Difficulty /
             // Handicap / Team Life Gauge preview illustrations: unified 1:1 rigid scale (`0.54`)
-            // centered cleanly in the left half `[12..200, 102..172]`.
-            if upper >= 60.0 {
-                for v in &mut shaded {
-                    let [sx, sy] = to_top_xy(v);
-                    set_top_wide(v, 106.0 + (sx - 200.0) * 0.54, 138.0 + (sy - 146.0) * 0.54);
-                }
-                return Some((shaded, false));
+            // centered cleanly in the left half `[12..200, 102..172]` unconditionally across slides.
+            for v in &mut shaded {
+                let [sx, sy] = to_top_xy(v);
+                set_top_wide(v, 106.0 + (sx - 200.0) * 0.54, 138.0 + (sy - 146.0) * 0.54);
             }
             Some((shaded, false))
         }
@@ -6319,13 +6348,21 @@ fn draw_together_bot<M: GpuMemory>(
     }
 
     // 1. Universal KIU full-screen fade & modal dimmer handling:
-    //    - Opaque black fade (`alpha >= 0.95`) passes through unmodified so `ref_blue` fades cleanly.
-    //    - Semi-transparent modal dimmer (`0.05 < alpha < 0.95`) switches this frame into modal mode,
-    //      clears underlying buttons back to `#0000FF` (so `present_hub.frag` dims the top screen
-    //      cleanly underneath), and maps every subsequent modal draw 1:1 into `[85.33..341.33, 24..216]`.
-    if !textured && shaded.len() == 6 && (right - left) >= 300.0 && (lower - upper) >= 220.0 {
+    //    - NEVER treat a full-screen fade-in / fade-out quad as a modal dimmer unless
+    //      KIU's live `Dialog::UpdateInput` (`portraits.together_modal`) is active AND we
+    //      have not already entered modal mode on this frame! Otherwise full-screen transition
+    //      fades rasterize straight onto the bottom buffer so `ref_blue` fades smoothly in
+    //      lockstep with the top screen (ZERO bottom-screen wipe & ZERO phantom modal dim!).
+    //    - If a real modal box (`is_cream_dialog || is_mode_count_modal`) appears afterward
+    //      on the same frame without `together_modal` pre-armed, step 2 below still switches
+    //      into centered modal mode and wipes the dimmer + underlying buttons cleanly.
+    if !textured && shaded.len() <= 6 && (right - left) >= 300.0 && (lower - upper) >= 220.0 {
         let alpha = shaded[0].color[3];
-        if alpha > 0.05 && alpha < 0.95 {
+        if !resources.portraits.together_modal_seen
+            && resources.portraits.together_modal
+            && alpha > 0.05
+            && alpha < 0.95
+        {
             resources.portraits.together_modal_seen = true;
             paint_together_bot_blue(registers, memory, resources);
             return Some(0);
@@ -6463,7 +6500,41 @@ fn draw_together_bot<M: GpuMemory>(
                     let [sx, sy] = to_bot_xy(v);
                     set_wide_xy(v, 8.0 + (sx - 3.2) * 0.75, 174.0 + (sy - 197.9) * 0.75);
                 }
-            } else if upper < 120.0 {
+                resources.portraits.adding = true;
+                let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+                resources.portraits.adding = false;
+                return res;
+            }
+            // Split batched multi-quad draws (`256x256 A4` labels or `128x32 Etc1A4`
+            // `ANYONE` / `FRIENDS ONLY` sub-buttons) per-triangle by vertical centroid
+            // when a batch spans both mode rows; otherwise classify whole emblems by
+            // vertical center `cy = 0.5 * (upper + lower)` around `121.0` (57px margin
+            // from both `Light vs. Dark` at `cy ≈ 64` and `Free-for-All` at `cy ≈ 178`).
+            let spans_split = upper < 115.0 && lower > 127.0
+                && textured
+                && ((dims == (256 << 16 | 256) && fmt == TextureFormat::A4)
+                    || (dims == (128 << 16 | 32) && fmt == TextureFormat::Etc1A4));
+            if spans_split {
+                let mut tris = Vec::with_capacity(shaded.len());
+                for (a, b, c) in assemble(topology, shaded.len()) {
+                    let mut tri = [shaded[a], shaded[b], shaded[c]];
+                    let pts = [to_bot_xy(&tri[0]), to_bot_xy(&tri[1]), to_bot_xy(&tri[2])];
+                    let tri_cy = (pts[0][1] + pts[1][1] + pts[2][1]) / 3.0;
+                    if tri_cy < 121.0 {
+                        for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                            set_wide_xy(v, 148.0 + (sx - 161.0) * 0.47, 175.0 + (sy - 64.0) * 0.47);
+                        }
+                    } else {
+                        for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                            set_wide_xy(v, 278.0 + (sx - 161.0) * 0.47, 176.0 + (sy - 178.0) * 0.47);
+                        }
+                    }
+                    tris.extend_from_slice(&tri);
+                }
+                return rasterize_tris(&tris, memory, resources);
+            }
+            let cy = 0.5 * (upper + lower);
+            if cy < 121.0 {
                 // `Light vs. Dark` emblem -> bottom-left-center `[102..194, 144..206]`.
                 for v in &mut shaded {
                     let [sx, sy] = to_bot_xy(v);
@@ -6494,7 +6565,7 @@ fn draw_together_bot<M: GpuMemory>(
                 return Some(0);
             }
             // Detect open `WEAPONS`/`POWERS` drawer on the very first button draw (`MOVE OUT!`),
-            // which KIU slides off-screen (`left > 325`) whenever the set drawer is open.
+            // which KIU slides right off-screen (`left > 325`) whenever the set drawer is open.
             if textured
                 && dims == (256 << 16 | 128)
                 && fmt == TextureFormat::Etc1A4
@@ -6509,20 +6580,22 @@ fn draw_together_bot<M: GpuMemory>(
             if left > 450.0 || right < -150.0 || lower < -20.0 {
                 return Some(0);
             }
-            if resources.portraits.together_drawer_open {
-                // Open `WEAPONS` / `POWERS` drawer inside Lobby:
-                // `Back` at bottom-left `[8..44, 178..210]`, drawer + carousel centered cleanly
-                // below the Power Bar (`wy = 116.2..215.4`, `0.43x`) with ZERO black track behind it.
-                if textured && dims == (64 << 16 | 32) && fmt == TextureFormat::La4 {
-                    for v in &mut shaded {
-                        let [sx, sy] = to_bot_xy(v);
-                        set_wide_xy(v, 8.0 + (sx - 3.2) * 0.75, 178.0 + (sy - 197.9) * 0.75);
-                    }
-                    resources.portraits.adding = true;
-                    let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
-                    resources.portraits.adding = false;
-                    return res;
+            // Always handle `Back` arrow (`64x32 La4`) explicitly BEFORE closed-Lobby `AUTOEQUIP`
+            // so closing the drawer never misclassifies `Back` into `AUTOEQUIP`!
+            if textured && dims == (64 << 16 | 32) && fmt == TextureFormat::La4 {
+                if right <= 0.0 || upper >= 240.0 {
+                    return Some(0);
                 }
+                for v in &mut shaded {
+                    let [sx, sy] = to_bot_xy(v);
+                    set_wide_xy(v, 8.0 + (sx - 3.2) * 0.75, 178.0 + (sy - 197.9) * 0.75);
+                }
+                resources.portraits.adding = true;
+                let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+                resources.portraits.adding = false;
+                return res;
+            }
+            if resources.portraits.together_drawer_open {
                 // Omit Lobby controls that KIU slides just past the 3DS viewport edges when the
                 // drawer opens: top tabs (`lower <= 0`), slid-left `AUTOEQUIP` (`right <= 0`),
                 // and slid-right `MOVE OUT!` (`left >= 320`, both `v=54` frame and `v=6` label).
@@ -6551,7 +6624,7 @@ fn draw_together_bot<M: GpuMemory>(
 
             // Closed Lobby bottom controls (Stacked Vertical Controller-Natural Layout):
             // Row 0: Top tabs (`↑ / PLAYERS / RULES / LIGHT|DARK`) -> top-right header (`[201..425, 2..23]`).
-            if upper < 36.0 && lower < 40.0 {
+            if upper < 44.0 && lower <= 56.0 {
                 for v in &mut shaded {
                     let [sx, sy] = to_bot_xy(v);
                     set_wide_xy(v, 201.0 + sx * 0.70, 2.0 + sy * 0.70);
@@ -6561,8 +6634,8 @@ fn draw_together_bot<M: GpuMemory>(
                 resources.portraits.adding = false;
                 return res;
             }
-            // Row 2 Left: `AUTOEQUIP` (`left < 88 && upper >= 162`) -> bottom left-of-center (`[122..161.8, 173.5..213.3]`).
-            if left < 88.0 && upper >= 162.0 {
+            // Row 2 Left: `AUTOEQUIP` (`left < 88 && upper >= 160`) -> bottom left-of-center (`[122..161.8, 173.5..213.3]`).
+            if left < 88.0 && upper >= 160.0 {
                 for v in &mut shaded {
                     let [sx, sy] = to_bot_xy(v);
                     set_wide_xy(v, 122.0 + (sx - 3.2) * 0.54, 173.5 + (sy - 165.1) * 0.54);
@@ -6572,8 +6645,8 @@ fn draw_together_bot<M: GpuMemory>(
                 resources.portraits.adding = false;
                 return res;
             }
-            // Row 2 Right: `MOVE OUT! (START)` (`left >= 88 && upper >= 170`) -> bottom right-of-center (`[172..304.7, 175..211.9]`).
-            if left >= 88.0 && upper >= 170.0 {
+            // Row 2 Right: `MOVE OUT! (START)` (`left >= 88 && upper >= 165`) -> bottom right-of-center (`[172..304.7, 175..211.9]`).
+            if left >= 88.0 && upper >= 165.0 {
                 for v in &mut shaded {
                     let [sx, sy] = to_bot_xy(v);
                     set_wide_xy(v, 172.0 + (sx - 98.1) * 0.60, 175.0 + (sy - 176.0) * 0.60);
@@ -6583,26 +6656,23 @@ fn draw_together_bot<M: GpuMemory>(
                 resources.portraits.adding = false;
                 return res;
             }
-            // Row 1: Set Carousel (`upper >= 66 && lower <= 174`): centered directly below Power Bar
-            // and directly above AUTOEQUIP + MOVE OUT! (`[120.1..306.5, 118.8..170.2]`, NO black background!).
-            if upper >= 66.0 && lower <= 174.0 {
-                let mut tris = Vec::with_capacity(shaded.len());
-                for (a, b, c) in assemble(topology, shaded.len()) {
-                    let mut tri = [shaded[a], shaded[b], shaded[c]];
-                    for v in &mut tri {
-                        let [sx, sy] = to_bot_xy(v);
-                        set_wide_xy(
-                            v,
-                            213.33333 + (sx - 160.0) * 0.52,
-                            144.5 + (sy - 120.5) * 0.52,
-                        );
-                    }
-                    tris.extend_from_slice(&tri);
+            // Row 1: Set Carousel (and mid-slide drawer transition draws): never drop unmatched
+            // carousel/drawer widgets mid-slide — map cleanly into centered Row 1 (`[60..366.67]`).
+            let mut tris = Vec::with_capacity(shaded.len());
+            for (a, b, c) in assemble(topology, shaded.len()) {
+                let mut tri = [shaded[a], shaded[b], shaded[c]];
+                for v in &mut tri {
+                    let [sx, sy] = to_bot_xy(v);
+                    set_wide_xy(
+                        v,
+                        213.33333 + (sx - 160.0) * 0.52,
+                        144.5 + (sy - 120.5) * 0.52,
+                    );
                 }
-                let clipped = clip_triangles_wide_x(&tris, 60.0, 366.66666);
-                return rasterize_tris(&clipped, memory, resources);
+                tris.extend_from_slice(&tri);
             }
-            Some(0)
+            let clipped = clip_triangles_wide_x(&tris, 60.0, 366.66666);
+            rasterize_tris(&clipped, memory, resources)
         }
 
         // -------------------------------------------------------------------------
@@ -6689,8 +6759,11 @@ fn draw_together_bot<M: GpuMemory>(
                 resources.portraits.adding = false;
                 return res;
             }
-            // `OK!` button (`upper >= 184 && left >= 135`): bottom-right `[294..415, 162..200]`.
-            if upper >= 184.0 && left >= 135.0 {
+            // `OK!` button vs Rules table: classify standalone `OK!` by vertical center `cy >= 180`
+            // (smooth across slides), and split mixed `256x256 A4` text batches per-triangle so
+            // `"OK!"` glyphs and rules-table glyphs always stay locked to their respective widgets!
+            let cy = 0.5 * (upper + lower);
+            if cy >= 180.0 && left >= 120.0 && !(upper < 175.0 && textured && dims == (256 << 16 | 256) && fmt == TextureFormat::A4) {
                 for v in &mut shaded {
                     let [sx, sy] = to_bot_xy(v);
                     set_wide_xy(v, 294.0 + (sx - 140.0) * 0.68, 162.0 + (sy - 185.0) * 0.68);
@@ -6702,17 +6775,25 @@ fn draw_together_bot<M: GpuMemory>(
             }
             // Rules table (7 rows + slider + arrows + text): per-triangle filter drops parked
             // off-screen glyphs (`cx > 450`, e.g. mixed `256x256 A4` batches!) and scales 1:1
-            // into right half `[203..420, 14..152]`.
+            // into right half `[203..420, 14..152]`, while routing batched `OK!` glyphs (`tri_cy >= 180 && tri_cx >= 125`)
+            // cleanly onto the `OK!` button.
             let mut tris = Vec::with_capacity(shaded.len());
             for (a, b, c) in assemble(topology, shaded.len()) {
                 let mut tri = [shaded[a], shaded[b], shaded[c]];
                 let pts = [to_bot_xy(&tri[0]), to_bot_xy(&tri[1]), to_bot_xy(&tri[2])];
-                let cx = (pts[0][0] + pts[1][0] + pts[2][0]) / 3.0;
-                if cx > 450.0 || cx < -50.0 {
+                let tri_cx = (pts[0][0] + pts[1][0] + pts[2][0]) / 3.0;
+                let tri_cy = (pts[0][1] + pts[1][1] + pts[2][1]) / 3.0;
+                if tri_cx > 450.0 || tri_cx < -50.0 {
                     continue;
                 }
-                for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
-                    set_wide_xy(v, 203.0 + (sx - 13.0) * 0.74, 14.0 + sy * 0.74);
+                if tri_cy >= 180.0 && tri_cx >= 125.0 {
+                    for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                        set_wide_xy(v, 294.0 + (sx - 140.0) * 0.68, 162.0 + (sy - 185.0) * 0.68);
+                    }
+                } else {
+                    for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                        set_wide_xy(v, 203.0 + (sx - 13.0) * 0.74, 14.0 + sy * 0.74);
+                    }
                 }
                 tris.extend_from_slice(&tri);
             }
@@ -7319,11 +7400,57 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
             portraits.weapon_modal_top = false;
             portraits.power_set_overlay = false;
             portraits.power_set_two_cols = false;
+            portraits.together_suppressed = true;
             portraits.frontend_menu_seen = true;
         }
 
         portraits.title_bottom_drawing = false;
         portraits.title_bottom_counted = false;
+        if portraits.together_menu_active && registers[REG_TEXTURE_CONFIG] & 1 != 0 {
+            let base = TEXTURE_UNIT_BASES[0];
+            let dims = registers[base + 1];
+            let fmt = TextureFormat::from_raw(registers[base + 13]);
+            // Together top parchment (`8x256 Etc1A4` on Root/Conn/Mode/Players/Rules,
+            // `8x256 Rgb565` on Lobby/Gear Sets) is unique to Together — immediately clear
+            // stale competing-hub hysteresis on Draw 0 so Frame 0 of entering Together from
+            // `ModeSelect` or returning from `WeaponSelect`/`POWERS` never collides!
+            if (dims == (8 << 16 | 256) && fmt == TextureFormat::Etc1A4)
+                || (dims == (8 << 16 | 256) && fmt == TextureFormat::Rgb565)
+            {
+                portraits.together_suppressed = false;
+                portraits.mode_active = false;
+                portraits.mode_top_latched = false;
+                portraits.mode_rejected = false;
+                portraits.mode_missed = 0;
+                portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
+                portraits.chapter_active = false;
+                portraits.chapter_palutena = false;
+                portraits.chapter_missed = 0;
+                portraits.weapon_active = false;
+                portraits.weapon_sub = 0;
+                portraits.weapon_missed = 0;
+                portraits.weapon_modal_top = false;
+                portraits.power_set_overlay = false;
+                portraits.power_set_two_cols = false;
+                portraits.cauldron_active = false;
+                portraits.cauldron_hud_active = false;
+                portraits.cauldron_missed = 0;
+                portraits.fuse_active = false;
+                portraits.fuse_reveal = false;
+                portraits.fuse_missed = 0;
+                portraits.file_active = false;
+                portraits.file_modal_active = false;
+                portraits.file_missed = 0;
+                portraits.profile_active = false;
+                portraits.profile_sub = 0;
+                portraits.profile_missed = 0;
+            }
+        }
         if !portraits.fuse_active && registers[REG_TEXTURE_CONFIG] & 1 != 0 {
             let base = TEXTURE_UNIT_BASES[0];
             let dims = registers[base + 1];
@@ -7376,6 +7503,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
                 portraits.power_bot_latched = false;
+                portraits.together_suppressed = true;
                 portraits.frontend_menu_seen = true;
             } else if portraits.file_top_step == 3
                 && dims == (512 << 16 | 256)
@@ -7409,6 +7537,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
                 portraits.power_bot_latched = false;
+                portraits.together_suppressed = true;
                 portraits.frontend_menu_seen = true;
             } else {
                 portraits.file_top_step = 0;
@@ -7454,6 +7583,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.weapon_modal_top = false;
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
+                portraits.together_suppressed = true;
             } else {
                 portraits.cauldron_mural_step = 0;
             }
@@ -7503,6 +7633,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.profile_active = false;
                 portraits.profile_sub = 0;
                 portraits.profile_missed = 0;
+                portraits.together_suppressed = true;
             } else {
                 portraits.chapter_step = 0;
                 portraits.chapter_crest_count = 0;
@@ -7559,6 +7690,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                     portraits.profile_missed = 0;
                     portraits.weapon_active = false;
                     portraits.weapon_modal_top = false;
+                    portraits.together_suppressed = true;
                 }
                 portraits.frontend_menu_seen = true;
             } else {
@@ -7647,6 +7779,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.profile_missed = 0;
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
+                portraits.together_suppressed = true;
                 portraits.frontend_menu_seen = true;
             } else if portraits.weapon_step == 1
                 && dims == (128 << 16 | 128)
@@ -7676,6 +7809,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.profile_missed = 0;
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
+                portraits.together_suppressed = true;
                 portraits.frontend_menu_seen = true;
             } else {
                 portraits.weapon_step = 0;
@@ -7718,12 +7852,14 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.profile_missed = 0;
                 portraits.power_set_overlay = false;
                 portraits.power_set_two_cols = false;
+                portraits.together_suppressed = true;
                 portraits.frontend_menu_seen = true;
             } else {
                 portraits.gear_step = 0;
             }
 
-            // Power Configurator (`256x256 Etc1` -> `128x64 L4`, armed via Gear Hub or bottom `6x6` + Set Tabs):
+            // Power Configurator (`256x256 Etc1` -> `128x64 L4`, armed via Gear Hub,
+            // direct entry from Together Lobby / Gear Sets `sub 3 | 4`, or bottom `6x6` + Set Tabs):
             if dims == (256 << 16 | 256) && fmt == TextureFormat::Etc1 {
                 portraits.power_step = 1;
             } else if portraits.power_step == 1
@@ -7731,7 +7867,11 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 && fmt == TextureFormat::L4
             {
                 portraits.power_step = 2;
-                if portraits.power_bot_latched {
+                let from_together_gear = portraits.together_menu_active
+                    && !portraits.together_suppressed
+                    && matches!(portraits.together_sub, 3 | 4);
+                if portraits.power_bot_latched || from_together_gear {
+                    portraits.power_bot_latched = true;
                     if portraits.weapon_sub != 4 {
                         portraits.power_set_overlay = false;
                         portraits.power_set_two_cols = false;
@@ -7757,6 +7897,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                     portraits.profile_active = false;
                     portraits.profile_sub = 0;
                     portraits.profile_missed = 0;
+                    portraits.together_suppressed = true;
                     portraits.frontend_menu_seen = true;
                 }
             } else {
@@ -7860,6 +8001,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
             portraits.solo_missed = 0;
             portraits.power_bot_etc1 = false;
             portraits.power_bot_latched = false;
+            portraits.together_suppressed = true;
         }
         // Solo Hub bottom confirmation (`MenSgHomeBt0000` 6-vertex `256x256 Etc1` floor quad in
         // both Palutena `030.zrc` and Viridi `031.zrc`), gated strictly against current-frame
@@ -12693,7 +12835,7 @@ pub fn draw<M: GpuMemory>(
         && !resources.portraits.profile_active
         && !resources.portraits.weapon_active
         && !resources.portraits.together_hud_active
-        && !resources.portraits.together_menu_active
+        && !together_menu_live(&resources.portraits)
         && skip_bottom_in_play(
             registers,
             resources.portraits.in_battle || resources.portraits.active_battle,
@@ -13006,7 +13148,7 @@ pub fn draw_immediate<M: GpuMemory>(
         && !resources.portraits.profile_active
         && !resources.portraits.weapon_active
         && !resources.portraits.together_hud_active
-        && !resources.portraits.together_menu_active
+        && !together_menu_live(&resources.portraits)
         && skip_bottom_in_play(
             registers,
             resources.portraits.in_battle || resources.portraits.active_battle,
@@ -13300,7 +13442,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     return draw_weapon_top(registers, memory, resources, shaded);
                 }
             }
-            if resources.portraits.together_menu_active
+            if together_menu_live(&resources.portraits)
                 && !resources.portraits.weapon_active
                 && !resources.portraits.fuse_active
                 && !resources.portraits.mode_active
@@ -13340,7 +13482,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                 if let Some(shaded) = shaded_in_order(registers, vertices.clone()) {
                     let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 3;
                     let strip_wifi = resources.portraits.together_hud_active
-                        || resources.portraits.together_menu_active;
+                        || together_menu_live(&resources.portraits);
                     let (filter, saw_battery) =
                         filter_top_battery_triangles(&shaded, topology, strip_wifi);
                     if saw_battery && !resources.portraits.in_battle {
@@ -13618,7 +13760,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     return draw_weapon_bot(registers, memory, resources, shaded);
                 }
             }
-            if resources.portraits.together_menu_active
+            if together_menu_live(&resources.portraits)
                 && !resources.portraits.weapon_active
                 && !resources.portraits.fuse_active
                 && !resources.portraits.mode_active
@@ -13696,7 +13838,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                 || resources.portraits.file_active
                 || resources.portraits.profile_active
                 || resources.portraits.weapon_active
-                || resources.portraits.together_menu_active;
+                || together_menu_live(&resources.portraits);
             #[cfg(feature = "vulkan")]
             if ((resources.portraits.in_play
                 && !special_menu
@@ -20773,5 +20915,135 @@ pub(crate) mod tests {
 
         set_hud_config(HudConfig { show_subtitles: false, ..HudConfig::default() });
         assert!(adjust_solo_top(&text_regs, verts, &mut portraits).is_none(), "hiding subtitles hides solo talk");
+    }
+
+    #[test]
+    fn together_top_preserves_fullscreen_fade_and_smooth_slides_across_all_native_subs() {
+        let mut untex_regs = target_registers();
+        untex_regs[REG_TEXTURE_CONFIG] = 0;
+
+        let to_top_xy = |v: &Vertex| -> [f32; 2] {
+            [
+                400.0 - (v.clip[1] / v.clip[3] * 0.5 + 0.5) * 400.0,
+                240.0 - (v.clip[0] / v.clip[3] * 0.5 + 0.5) * 240.0,
+            ]
+        };
+
+        // Full-screen black fade quad (`[0..400, 0..240]`) MUST pass through unmodified on
+        // EVERY native Together sub (`0, 2, 3, 4, 6`) instead of shrinking into a 0.62x/0.50x box!
+        for sub in [0u8, 2, 3, 4, 6] {
+            let mut portraits = Portraits::default();
+            portraits.together_menu_active = true;
+            portraits.together_sub = sub;
+            let fade = top_quad_vertices(0.0, 0.0, 400.0, 240.0);
+            let (out, unpacked) = adjust_together_top(&untex_regs, fade, &mut portraits)
+                .expect("full-screen fade quad must not be culled");
+            assert!(!unpacked);
+            let (mut l, mut u, mut r, mut d) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for v in &out {
+                let [x, y] = to_top_xy(v);
+                l = l.min(x);
+                u = u.min(y);
+                r = r.max(x);
+                d = d.max(y);
+            }
+            assert!(
+                (l - 0.0).abs() < 0.05 && (r - 400.0).abs() < 0.05 && (u - 0.0).abs() < 0.05 && (d - 240.0).abs() < 0.05,
+                "sub {sub}: full-screen fade quad shrunk to [{l}..{r}, {u}..{d}]"
+            );
+        }
+
+        // Weapon Stat Card on `sub 3` & `sub 4` must stay smoothly scaled even when sliding
+        // past `upper < 18.0` or `lower > 218.0` (no snap back to 1.0x!).
+        let card_regs = top_tex_regs(128, 128, TextureFormat::Etc1A4);
+        for (sub, scale) in [(3u8, 0.50_f32), (4u8, 0.56_f32)] {
+            let mut portraits = Portraits::default();
+            portraits.together_menu_active = true;
+            portraits.together_sub = sub;
+            let sliding_card = top_quad_vertices(100.0, 10.0, 300.0, 224.0);
+            let (out, _) = adjust_together_top(&card_regs, sliding_card, &mut portraits).unwrap();
+            let (mut u, mut d) = (f32::MAX, f32::MIN);
+            for v in &out {
+                let [_, y] = to_top_xy(v);
+                u = u.min(y);
+                d = d.max(y);
+            }
+            let expected_h = (224.0 - 10.0) * scale;
+            assert!(
+                ((d - u) - expected_h).abs() < 0.5,
+                "sub {sub}: sliding card snapped height to {} (expected {expected_h})",
+                d - u
+            );
+        }
+    }
+
+    #[test]
+    fn together_bot_fade_quad_never_triggers_modal_wipe_unless_dialog_active() {
+        let mut memory = ConsoleMemory::default();
+        let mut res = Resources::default();
+        res.portraits.together_menu_active = true;
+        res.portraits.together_sub = 0;
+
+        let mut regs = target_registers();
+        regs[REG_VIEWPORT_WIDTH] = float24(120.0);
+        regs[REG_VIEWPORT_HEIGHT] = float24(160.0);
+        regs[REG_TEXTURE_CONFIG] = 0;
+
+        let make_bot_quad = |alpha: f32| -> Vec<Vertex> {
+            let v = |sx: f32, sy: f32| Vertex {
+                clip: [(240.0 - sy) / 120.0 - 1.0, (320.0 - sx) / 160.0 - 1.0, 0.0, 1.0],
+                color: [0.0, 0.0, 0.0, alpha],
+                quaternion: [0.0, 0.0, 0.0, 1.0],
+                ..Default::default()
+            };
+            vec![
+                v(0.0, 0.0), v(320.0, 0.0), v(320.0, 240.0),
+                v(0.0, 0.0), v(320.0, 240.0), v(0.0, 240.0),
+            ]
+        };
+
+        // Transition fade-out quad (`alpha = 0.5`, `together_modal == false`): MUST NOT set `together_modal_seen`!
+        res.portraits.together_modal = false;
+        let _ = draw_together_bot(&regs, &mut memory, &mut res, make_bot_quad(0.5));
+        assert!(
+            !res.portraits.together_modal_seen,
+            "full-screen transition fade quad must never trigger modal mode or wipe bottom buttons"
+        );
+
+        // Real modal dimmer (`alpha = 0.5`, `together_modal == true`): MUST enter modal mode!
+        res.portraits.together_bot_painted = false;
+        res.portraits.together_modal = true;
+        let _ = draw_together_bot(&regs, &mut memory, &mut res, make_bot_quad(0.5));
+        assert!(
+            res.portraits.together_modal_seen,
+            "modal dimmer with active Dialog::UpdateInput must trigger centered modal mode"
+        );
+    }
+
+    #[test]
+    fn together_cross_hub_clears_hysteresis_on_draw_zero_and_arms_power_configurator() {
+        // 1. Returning from WeaponSelect / ModeSelect into Together clears competing hubs on Draw 0.
+        let mut p = Portraits::default();
+        p.together_menu_active = true;
+        p.together_sub = 4;
+        p.weapon_active = true;
+        p.weapon_sub = 1;
+        p.mode_active = true;
+        note_title_draw(&top_tex_regs(8, 256, TextureFormat::Rgb565), &mut p, 6);
+        assert!(!p.weapon_active && !p.mode_active && !p.together_suppressed);
+
+        // 2. Entering WeaponList from Together immediately suppresses Together on Frame 0.
+        note_title_draw(&top_tex_regs(512, 256, TextureFormat::Etc1), &mut p, 6);
+        note_title_draw(&top_tex_regs(256, 128, TextureFormat::La4), &mut p, 6);
+        assert!(p.weapon_active && p.weapon_sub == 1 && p.together_suppressed);
+
+        // 3. Entering Power Configurator directly from Together Gear Sets (`sub 4`) latches on Frame 0
+        //    without ever visiting Solo Gear Hub!
+        let mut p2 = Portraits::default();
+        p2.together_menu_active = true;
+        p2.together_sub = 4;
+        note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut p2, 6);
+        note_title_draw(&top_tex_regs(128, 64, TextureFormat::L4), &mut p2, 6);
+        assert!(p2.weapon_active && p2.weapon_sub == 4 && p2.power_bot_latched && p2.together_suppressed);
     }
 }

@@ -1820,6 +1820,20 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
         }
     }
 
+    let guest_together_pre = read_guest_together_state(&mut unx.system.memory);
+    let together_hud_pre = matches!(
+        guest_together_pre,
+        Some(TOGETHER_SUB_PRACTICE | TOGETHER_SUB_PODIUM | TOGETHER_SUB_MATCH_HUD)
+    ) && !on_pause;
+    let together_menu_pre = guest_together_pre.is_some() && !on_pause;
+    let together_sub_pre = guest_together_pre.unwrap_or(unx.together_sub);
+    unx.system.set_together_state(
+        together_menu_pre,
+        together_hud_pre,
+        together_sub_pre,
+        unx.together_modal,
+    );
+
     let started = Instant::now();
     FRAME_PHASE.store(PHASE_EMULATING, std::sync::atomic::Ordering::Release);
     let outcome = unx.system.run_frame();
@@ -1874,6 +1888,20 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
                 let _ = std::fs::write(format!("sdmc:/switch/uprisingnx/{name}.ppm"), out);
             }
         }
+    }
+
+    let guest_together_post = read_guest_together_state(&mut unx.system.memory);
+    let steady_together_play = unx.layout == ScreenLayout::Together
+        && matches!(unx.together_sub, TOGETHER_SUB_PRACTICE | TOGETHER_SUB_MATCH_HUD)
+        && guest_together_pre == Some(unx.together_sub)
+        && guest_together_post == Some(unx.together_sub);
+    if !steady_together_play
+        && (together_menu_pre
+            || together_hud_pre
+            || unx.layout == ScreenLayout::Together
+            || guest_together_post.is_some())
+    {
+        unx.system.gpu.wait_idle();
     }
 
     if unx.system.gpu.flags().on_title.load(std::sync::atomic::Ordering::Relaxed) && !in_battle {
@@ -1931,7 +1959,6 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
     // already been transferred to `bot_image` before showing the floating Pause card
     // (avoiding a 1-frame stale battle-HUD flash on open while closing immediately).
     let on_pause_post = on_pause && guest_pause_post.is_some();
-    let guest_together_post = read_guest_together_state(&mut unx.system.memory);
     let bottom_blank = unx.system.gpu.flags().bottom_blank.load(std::sync::atomic::Ordering::Relaxed);
     let desired_layout = if on_pause_post {
         if unx.bottom.fuse_override {
@@ -2000,32 +2027,48 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
     };
     let dialog_active = kiu_common::aot_overrides::tick_dialog_active();
     if desired_layout == ScreenLayout::Together {
-        let sub = guest_together_post.unwrap_or(TOGETHER_SUB_ROOT);
+        let gpu_flags = unx.system.gpu.flags();
+        let gpu_valid = gpu_flags.together_rendered_valid.load(std::sync::atomic::Ordering::Acquire);
+        let gpu_active = gpu_valid && gpu_flags.together_rendered_active.load(std::sync::atomic::Ordering::Relaxed);
+        let sub = if gpu_active {
+            gpu_flags.together_rendered_sub.load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            guest_together_post.unwrap_or(TOGETHER_SUB_ROOT)
+        };
         if sub != unx.together_sub {
             unx.together_sub = sub;
             unx.system.reset_interpolation();
         }
-        let gpu_modal = unx.system.gpu.flags().on_together_modal_gpu.load(std::sync::atomic::Ordering::Relaxed);
-        unx.together_modal = sub <= kiu_common::TOGETHER_SUB_RULES && (dialog_active || gpu_modal);
-        unx.together_drawer = sub == kiu_common::TOGETHER_SUB_LOBBY
+        let is_native_sub = matches!(
+            sub,
+            TOGETHER_SUB_ROOT
+                | kiu_common::TOGETHER_SUB_MODE_SELECT
+                | kiu_common::TOGETHER_SUB_LOBBY
+                | kiu_common::TOGETHER_SUB_GEAR_SETS
+                | kiu_common::TOGETHER_SUB_RULES
+        );
+        let gpu_modal = gpu_flags.on_together_modal_gpu.load(std::sync::atomic::Ordering::Relaxed);
+        unx.together_modal = if !gpu_valid {
+            sub <= kiu_common::TOGETHER_SUB_RULES && (dialog_active || gpu_modal)
+        } else if !gpu_active {
+            false
+        } else if is_native_sub {
+            gpu_modal
+        } else {
+            sub <= kiu_common::TOGETHER_SUB_RULES && (dialog_active || gpu_modal)
+        };
+        unx.together_drawer = matches!(sub, kiu_common::TOGETHER_SUB_LOBBY | kiu_common::TOGETHER_SUB_GEAR_SETS)
             && !unx.together_modal
-            && unx.system.gpu.flags().on_together_drawer_gpu.load(std::sync::atomic::Ordering::Relaxed);
+            && (!gpu_valid || gpu_active)
+            && gpu_flags.on_together_drawer_gpu.load(std::sync::atomic::Ordering::Relaxed);
         let mut flags = if unx.together_modal { 2 } else { 0 };
         if unx.together_drawer {
             flags |= 4;
         }
         unx.presenter.set_together_state(sub, flags);
-        let hud = matches!(sub, TOGETHER_SUB_PRACTICE | TOGETHER_SUB_PODIUM | TOGETHER_SUB_MATCH_HUD);
-        unx.system.gpu.flags().on_together_hud.store(hud, std::sync::atomic::Ordering::Relaxed);
-        unx.system.gpu.flags().on_together_menu.store(true, std::sync::atomic::Ordering::Relaxed);
-        unx.system.gpu.flags().together_sub.store(sub, std::sync::atomic::Ordering::Relaxed);
-        unx.system.gpu.flags().together_modal.store(unx.together_modal, std::sync::atomic::Ordering::Relaxed);
     } else {
         unx.together_modal = false;
         unx.together_drawer = false;
-        unx.system.gpu.flags().on_together_hud.store(false, std::sync::atomic::Ordering::Relaxed);
-        unx.system.gpu.flags().on_together_menu.store(false, std::sync::atomic::Ordering::Relaxed);
-        unx.system.gpu.flags().together_modal.store(false, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some(sub) = guest_pause_post.filter(|_| on_pause_post) {
         if pause_sub_mode(sub) != pause_sub_mode(unx.pause_sub) {

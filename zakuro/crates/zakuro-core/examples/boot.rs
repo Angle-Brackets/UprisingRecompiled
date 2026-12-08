@@ -88,10 +88,7 @@ fn main() {
         system.enable_profiler();
     }
     if let Ok(sub) = std::env::var("ZAKURO_TOGETHER_SUB").and_then(|v| v.parse::<u8>().map_err(|_| std::env::VarError::NotPresent)) {
-        use std::sync::atomic::Ordering::Relaxed;
-        system.gpu.flags().on_together_menu.store(true, Relaxed);
-        system.gpu.flags().together_sub.store(sub, Relaxed);
-        system.gpu.flags().on_together_hud.store(matches!(sub, 7 | 8 | 10), Relaxed);
+        system.set_together_state(true, matches!(sub, 7 | 8 | 10), sub, false);
     }
 
     // ZAKURO_ENHANCE="60 FPS" turns on the game's enhancements of those
