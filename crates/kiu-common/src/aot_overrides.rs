@@ -74,6 +74,7 @@ static TARGET_ASPECT_BITS: AtomicU32 = AtomicU32::new(CONSOLE_ASPECT.to_bits());
 static EXPAND_LAND_PITCH: AtomicBool = AtomicBool::new(true);
 static REPOSITION_DASH_LOCK_ON_ONLY: AtomicBool = AtomicBool::new(false);
 static MULTIPLAYER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DIALOG_ACTIVE_TICKS: AtomicU32 = AtomicU32::new(0);
 static LAND_CAMERA_DISTANCE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static LAND_FOV_OFFSET_DEG_BITS: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
 static RETICLE_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
@@ -175,6 +176,26 @@ pub fn set_multiplayer_active(active: bool) {
 #[inline]
 pub fn multiplayer_active() -> bool {
     MULTIPLAYER_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Decrements the guest dialog-active hysteresis counter once per frame and returns
+/// `true` while KIU's native `Dialog::UpdateInput` (`0x0072_26C4`) is actively running.
+pub fn tick_dialog_active() -> bool {
+    let mut cur = DIALOG_ACTIVE_TICKS.load(Ordering::Relaxed);
+    loop {
+        if cur == 0 {
+            return false;
+        }
+        match DIALOG_ACTIVE_TICKS.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
 }
 
 /// Sets the live target 3D camera aspect ratio for KIU top-screen cameras
@@ -2868,6 +2889,14 @@ def_override!(fn override_0060dc7c<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
 def_override!(fn override_007226c4<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let dialog = (*aot_ctx).ctx.r[0];
+        if valid_guest_ptr(dialog) {
+            let flags = mem_read32(&mut (*aot_ctx).ctx, dialog.wrapping_add(0x270));
+            if (flags & DIALOG_FLAG_INTERACTIVE) != 0 {
+                // Keep dialog-modal state latched across 30 Hz -> 60 Hz frame cadence so
+                // Together's 16:9 presenter and touch mapper stay locked on the centered modal.
+                DIALOG_ACTIVE_TICKS.store(4, Ordering::Relaxed);
+            }
+        }
         let prev_sel = if valid_guest_ptr(dialog) {
             mem_read32(&mut (*aot_ctx).ctx, dialog.wrapping_add(0x294)) as i32
         } else {

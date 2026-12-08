@@ -329,6 +329,7 @@ pub fn touch_on_bottom_together(
     top_width: f32,
     integer: bool,
     sub: u8,
+    modal: bool,
     x: f32,
     y: f32,
 ) -> Option<(u16, u16)> {
@@ -352,6 +353,12 @@ pub fn touch_on_bottom_together(
             None
         }
     };
+    if modal && sub <= TOGETHER_SUB_RULES {
+        // When a centered Yes/No/OK modal dialog is active ("Join room?", "Close room?", etc.),
+        // map exclusively onto the centered 256x192 modal card so hidden underlying cards
+        // (e.g. Connection List on the right) cannot hijack clicks on YES/OK buttons.
+        return map_rect([85.33333, 24.0, 341.33333, 216.0], [0.0, 0.0, 320.0, 240.0]);
+    }
     match sub {
         TOGETHER_SUB_ROOT => map_rect([301.0, 0.0, 426.66666, 21.0], [146.0, 0.0, 320.0, 29.0])
             .or_else(|| map_rect([219.0, 45.0, 406.0, 97.0], [3.0, 29.0, 305.0, 113.0]))
@@ -846,6 +853,8 @@ pub struct KiuUiState {
     pub pause_hidden: bool,
     /// Active Together / Multiplayer screen sub-state (`0..=10`).
     pub together_sub: u8,
+    /// True while a native KIU Yes/No/OK dialog modal is open over a Together menu screen.
+    pub together_modal: bool,
     /// Whether the user hid compact team HP strips during Live Multiplayer Combat (`Tab`/`H`).
     pub together_hide_teams: bool,
     pub cauldron_cursor_x: f32,
@@ -875,6 +884,7 @@ impl KiuUiState {
             pause_sub: 0,
             pause_hidden: false,
             together_sub: 0,
+            together_modal: false,
             together_hide_teams: false,
             cauldron_cursor_x: 0.0,
             cauldron_opacity: 0.48,
@@ -945,11 +955,13 @@ impl KiuUiState {
 
     /// Presenter `(sub, flags)` tuple for `ScreenLayout::Together`.
     pub fn effective_together_state(&self) -> (u8, u8) {
-        let flags = if self.together_sub == TOGETHER_SUB_MATCH_HUD && self.together_hide_teams {
-            1
-        } else {
-            0
-        };
+        let mut flags = 0u8;
+        if self.together_sub == TOGETHER_SUB_MATCH_HUD && self.together_hide_teams {
+            flags |= 1;
+        }
+        if self.together_modal {
+            flags |= 2;
+        }
         (self.together_sub, flags)
     }
 
@@ -1240,19 +1252,17 @@ impl KiuUiState {
             None
         };
 
+        let dialog_active = aot_overrides::tick_dialog_active();
         let together_state = if desired_layout == ScreenLayout::Together {
             let sub = guest_together_post.unwrap_or(TOGETHER_SUB_ROOT);
             if sub != self.together_sub {
                 self.together_sub = sub;
                 reset_interpolation = true;
             }
-            let flags = if sub == TOGETHER_SUB_MATCH_HUD && self.together_hide_teams {
-                1
-            } else {
-                0
-            };
-            Some((sub, flags))
+            self.together_modal = sub <= TOGETHER_SUB_RULES && dialog_active;
+            Some(self.effective_together_state())
         } else {
+            self.together_modal = false;
             None
         };
 
@@ -1299,7 +1309,16 @@ impl KiuUiState {
         y: f32,
     ) -> Option<(u16, u16)> {
         if self.layout == ScreenLayout::Together {
-            return touch_on_bottom_together(win_w, win_h, top_width, integer, self.together_sub, x, y);
+            return touch_on_bottom_together(
+                win_w,
+                win_h,
+                top_width,
+                integer,
+                self.together_sub,
+                self.together_modal,
+                x,
+                y,
+            );
         }
         if self.layout == ScreenLayout::NewFileProfile {
             return touch_on_profile(win_w, win_h, top_width, integer, self.profile_sub, x, y);
@@ -1615,9 +1634,9 @@ mod tests {
             (TOGETHER_SUB_PRACTICE, 360.0 / 426.66666, 12.0 / 240.0),     // PLAYERS/OPTIONS tab
         ];
         for (sub, u, v) in cases {
-            let p720 = touch_on_bottom_together(1280, 720, FUSE_DECK_WIDTH, false, sub, u * 1280.0, v * 720.0);
-            let p1080 = touch_on_bottom_together(1920, 1080, FUSE_DECK_WIDTH, false, sub, u * 1920.0, v * 1080.0);
-            let p1440 = touch_on_bottom_together(2560, 1440, FUSE_DECK_WIDTH, false, sub, u * 2560.0, v * 1440.0);
+            let p720 = touch_on_bottom_together(1280, 720, FUSE_DECK_WIDTH, false, sub, false, u * 1280.0, v * 720.0);
+            let p1080 = touch_on_bottom_together(1920, 1080, FUSE_DECK_WIDTH, false, sub, false, u * 1920.0, v * 1080.0);
+            let p1440 = touch_on_bottom_together(2560, 1440, FUSE_DECK_WIDTH, false, sub, false, u * 2560.0, v * 1440.0);
             assert!(p720.is_some(), "expected hit for Together sub {sub}");
             let (x7, y7) = p720.unwrap();
             let (x10, y10) = p1080.unwrap();
@@ -1625,6 +1644,41 @@ mod tests {
             assert!((x7 as i32 - x10 as i32).abs() <= 1 && (y7 as i32 - y10 as i32).abs() <= 1);
             assert!((x7 as i32 - x14 as i32).abs() <= 1 && (y7 as i32 - y14 as i32).abs() <= 1);
         }
+
+        // Centered Join-Room / Yes-No modal clicks on the right half must map onto the
+        // centered 256x192 modal box rather than being hijacked by the hidden Connection List
+        // card `[208..418, 46..174]` behind it.
+        let wx = 260.0_f32;
+        let wy = 155.0_f32;
+        let u = wx / 426.66666;
+        let v = wy / 240.0;
+        let non_modal_hit = touch_on_bottom_together(
+            1280,
+            720,
+            FUSE_DECK_WIDTH,
+            false,
+            TOGETHER_SUB_CONN_LIST,
+            false,
+            u * 1280.0,
+            v * 720.0,
+        )
+        .unwrap();
+        let modal_hit = touch_on_bottom_together(
+            1280,
+            720,
+            FUSE_DECK_WIDTH,
+            false,
+            TOGETHER_SUB_CONN_LIST,
+            true,
+            u * 1280.0,
+            v * 720.0,
+        )
+        .unwrap();
+        // Centered modal `[85.33333..341.33333, 24..216]` maps `(260, 155)` to `(~218, ~163)`.
+        // Hidden Connection List `[208..418, 46..174]` would map it to `(~79, ~166)` (wrong!).
+        assert!((non_modal_hit.0 as i32 - 79).abs() <= 2);
+        assert!((modal_hit.0 as i32 - 218).abs() <= 2);
+        assert!((modal_hit.1 as i32 - 163).abs() <= 2);
     }
 
     #[test]

@@ -597,13 +597,16 @@ void main() {
 
     if (crop.layout_kind == 6) {
         // Together / Multiplayer Unified 16:9 Presenter (`pad0` = sub 0..=10, `pad1` = flags):
+        //   flags bit 0 (`1`): hide team strips in Live Match HUD (`sub == 10`)
+        //   flags bit 1 (`2`): guest `Dialog::UpdateInput` modal active (`sub <= 6`)
         int sub = int(crop.pad0 + 0.5);
+        int tflags = int(crop.pad1 + 0.5);
         bool bot_black = together_bot_is_black();
         if (bot_black) {
             colour = vec4(clamp(sample_top(uv, duv), 0.0, 1.0), 1.0);
             return;
         }
-        bool modal = (sub <= 6) && together_bot_is_modal();
+        bool modal = (sub <= 6) && (((tflags & 2) != 0) || together_bot_is_modal());
         vec3 col = vec3(0.0);
 
         if (sub == 0) {
@@ -808,7 +811,7 @@ void main() {
         } else {
             // 10. Live Multiplayer Combat HUD:
             col = sample_top(uv, duv);
-            bool hide_teams = (crop.pad1 >= 0.5);
+            bool hide_teams = (tflags & 1) != 0;
             comp_glass_box(col, p, dp, vec2(164.0, 4.0), vec2(263.0, 33.0), 5.0, vec4(0.05, 0.06, 0.09, 0.72), vec4(1.0, 1.0, 1.0, 0.65), 0.8);
             comp_keyed(col, p, dp, vec2(176.5, 6.0), vec2(250.0, 19.3), vec2(107.0, 5.0), vec2(217.0, 25.0), true, 6);
             comp_card(col, p, dp, vec2(194.5, 19.3), vec2(232.0, 31.3), vec2(135.0, 25.0), vec2(187.0, 43.0), true, 3.0, vec4(0.0), 0.0, 0.0);

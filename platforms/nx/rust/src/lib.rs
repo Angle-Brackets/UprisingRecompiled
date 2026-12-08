@@ -475,6 +475,7 @@ pub struct Unx {
     /// last seen KIU in-battle PauseMenu state (`1..=7`, `3` = Quit modal)
     pause_sub: u8,
     together_sub: u8,
+    together_modal: bool,
     /// battle resolution steps dropped by smooth_guard during the current
     /// battle so smooth mode stays on (0 or 1, cleared when the scene changes)
     battle_scale_drop: u32,
@@ -1280,6 +1281,7 @@ pub unsafe extern "C" fn unx_create(nwindow: *mut c_void, rom: *const c_char, da
         weapon_sub: 1,
         pause_sub: 2,
         together_sub: 0,
+        together_modal: false,
         battle_scale_drop: 0,
         host_last: 0,
         smooth: Smooth {
@@ -1580,6 +1582,7 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
                             zakuro_gpu::backend::FUSE_DECK_WIDTH,
                             false,
                             unx.together_sub,
+                            unx.together_modal,
                             input.touch_x as f32,
                             input.touch_y as f32,
                         )
@@ -1992,17 +1995,21 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
     } else {
         ScreenLayout::LargeTop
     };
+    let dialog_active = kiu_common::aot_overrides::tick_dialog_active();
     if desired_layout == ScreenLayout::Together {
         let sub = guest_together_post.unwrap_or(TOGETHER_SUB_ROOT);
         if sub != unx.together_sub {
             unx.together_sub = sub;
             unx.system.reset_interpolation();
         }
-        unx.presenter.set_together_state(sub, 0);
+        unx.together_modal = sub <= kiu_common::TOGETHER_SUB_RULES && dialog_active;
+        let flags = if unx.together_modal { 2 } else { 0 };
+        unx.presenter.set_together_state(sub, flags);
         let hud = matches!(sub, TOGETHER_SUB_PRACTICE | TOGETHER_SUB_PODIUM | TOGETHER_SUB_MATCH_HUD);
         unx.system.gpu.flags().on_together_hud.store(hud, std::sync::atomic::Ordering::Relaxed);
         unx.system.gpu.flags().on_together_menu.store(true, std::sync::atomic::Ordering::Relaxed);
     } else {
+        unx.together_modal = false;
         unx.system.gpu.flags().on_together_hud.store(false, std::sync::atomic::Ordering::Relaxed);
         unx.system.gpu.flags().on_together_menu.store(false, std::sync::atomic::Ordering::Relaxed);
     }
