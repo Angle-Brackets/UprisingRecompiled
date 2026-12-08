@@ -330,6 +330,7 @@ pub fn touch_on_bottom_together(
     integer: bool,
     sub: u8,
     modal: bool,
+    drawer: bool,
     x: f32,
     y: f32,
 ) -> Option<(u16, u16)> {
@@ -353,6 +354,15 @@ pub fn touch_on_bottom_together(
             None
         }
     };
+    let map_affine = |dst: [f32; 4], dst_origin: [f32; 2], src_origin: [f32; 2], scale: f32| -> Option<(u16, u16)> {
+        if wx >= dst[0] && wx <= dst[2] && wy >= dst[1] && wy <= dst[3] {
+            let bx = (src_origin[0] + (wx - dst_origin[0]) / scale).round().clamp(0.0, 319.0) as u16;
+            let by = (src_origin[1] + (wy - dst_origin[1]) / scale).round().clamp(0.0, 239.0) as u16;
+            Some((bx, by))
+        } else {
+            None
+        }
+    };
     if modal && sub <= TOGETHER_SUB_RULES {
         // When a centered Yes/No/OK modal dialog is active ("Join room?", "Close room?", etc.),
         // map exclusively onto the centered 256x192 modal card so hidden underlying cards
@@ -360,29 +370,29 @@ pub fn touch_on_bottom_together(
         return map_rect([85.33333, 24.0, 341.33333, 216.0], [0.0, 0.0, 320.0, 240.0]);
     }
     match sub {
-        TOGETHER_SUB_ROOT => map_rect([301.0, 0.0, 426.66666, 21.0], [146.0, 0.0, 320.0, 29.0])
-            .or_else(|| map_rect([219.0, 45.0, 406.0, 97.0], [3.0, 29.0, 305.0, 113.0]))
-            .or_else(|| map_rect([235.0, 105.0, 406.0, 147.0], [37.0, 113.0, 312.0, 180.0]))
-            .or_else(|| map_rect([304.0, 155.0, 396.0, 192.0], [178.0, 183.0, 318.0, 239.0]))
-            .or_else(|| map_rect([7.0, 174.0, 42.0, 203.0], [0.0, 195.0, 55.0, 240.0])),
+        TOGETHER_SUB_ROOT => map_affine([295.0, 0.0, 426.66666, 25.0], [296.0, 2.0], [146.0, 0.0], 0.72)
+            .or_else(|| map_affine([214.0, 38.0, 420.0, 184.0], [216.0, 40.0], [3.4, 18.1], 0.64))
+            .or_else(|| map_affine([6.0, 172.0, 46.0, 207.0], [8.0, 174.0], [3.2, 197.9], 0.75)),
         TOGETHER_SUB_CONN_LIST => map_rect([208.0, 46.0, 418.0, 174.0], [0.0, 0.0, 320.0, 195.0])
             .or_else(|| map_rect([7.0, 186.0, 42.0, 212.0], [0.0, 198.0, 55.0, 240.0]))
             .or_else(|| map_rect([395.0, 178.0, 417.0, 204.0], [280.0, 198.0, 320.0, 240.0])),
-        TOGETHER_SUB_MODE_SELECT => map_rect([62.0, 141.0, 222.0, 207.0], [3.0, 0.0, 317.0, 130.0])
-            .or_else(|| map_rect([242.0, 145.0, 402.0, 205.0], [3.0, 130.0, 317.0, 235.0]))
-            .or_else(|| map_rect([7.0, 174.0, 42.0, 203.0], [0.0, 195.0, 55.0, 240.0])),
-        TOGETHER_SUB_LOBBY => map_rect([221.0, 4.3, 422.0, 23.0], [0.0, 0.0, 320.0, 29.0])
-            .or_else(|| map_rect([8.0, 160.0, 200.0, 220.0], [0.0, 69.0, 320.0, 169.0]))
-            .or_else(|| map_rect([208.0, 167.0, 259.0, 215.0], [11.0, 168.0, 87.0, 239.0]))
-            .or_else(|| map_rect([266.0, 169.0, 419.0, 214.0], [102.0, 177.0, 318.0, 237.0])),
-        TOGETHER_SUB_GEAR_SETS => map_rect([259.0, 40.0, 417.0, 172.0], [40.0, 3.0, 317.0, 233.0])
-            .or_else(|| map_rect([9.0, 183.0, 45.0, 210.0], [2.0, 196.0, 59.0, 239.0])),
+        TOGETHER_SUB_MODE_SELECT => map_affine([70.0, 142.0, 218.0, 207.0], [148.0, 175.0], [161.0, 64.0], 0.47)
+            .or_else(|| map_affine([222.0, 146.0, 354.0, 206.0], [278.0, 176.0], [161.0, 178.0], 0.47))
+            .or_else(|| map_affine([6.0, 172.0, 46.0, 207.0], [8.0, 174.0], [3.2, 197.9], 0.75)),
+        TOGETHER_SUB_LOBBY if drawer => map_affine([6.0, 176.0, 46.0, 212.0], [8.0, 178.0], [3.2, 197.9], 0.75)
+            .or_else(|| map_affine([93.33333, 34.0, 333.33333, 210.0], [213.33333, 34.0], [160.0, 2.0], 0.75)),
+        TOGETHER_SUB_LOBBY => map_affine([200.0, 0.0, 426.66666, 28.0], [201.0, 2.5], [0.0, 0.0], 0.70)
+            .or_else(|| map_affine([16.0, 156.0, 196.0, 214.0], [16.0, 156.5], [0.0, 70.0], 0.56))
+            .or_else(|| map_affine([210.0, 158.0, 267.0, 214.0], [212.0, 159.0], [3.0, 165.0], 0.72))
+            .or_else(|| map_affine([272.0, 163.0, 422.0, 209.0], [274.0, 165.0], [98.0, 175.0], 0.66)),
+        TOGETHER_SUB_GEAR_SETS => map_affine([246.0, 24.0, 420.0, 192.0], [333.0, 24.0], [160.0, 2.0], 0.70)
+            .or_else(|| map_affine([6.0, 176.0, 46.0, 212.0], [8.0, 178.0], [3.2, 197.9], 0.75)),
         TOGETHER_SUB_PLAYERS => map_rect([208.0, 46.0, 419.0, 179.0], [0.0, 4.0, 320.0, 205.0])
             .or_else(|| map_rect([345.0, 184.0, 419.0, 206.0], [218.0, 209.0, 320.0, 240.0]))
             .or_else(|| map_rect([7.0, 160.0, 39.0, 183.0], [0.0, 207.0, 48.0, 240.0])),
-        TOGETHER_SUB_RULES => map_rect([211.0, 21.0, 418.0, 151.0], [13.0, 0.0, 307.0, 185.0])
-            .or_else(|| map_rect([299.0, 164.0, 418.0, 195.0], [143.0, 193.0, 319.0, 239.0]))
-            .or_else(|| map_rect([7.0, 175.0, 42.0, 202.0], [0.0, 200.0, 52.0, 240.0])),
+        TOGETHER_SUB_RULES => map_affine([201.0, 12.0, 422.0, 153.0], [203.0, 14.0], [13.0, 0.0], 0.74)
+            .or_else(|| map_affine([292.0, 160.0, 418.0, 202.0], [294.0, 162.0], [140.0, 185.0], 0.68))
+            .or_else(|| map_affine([6.0, 172.0, 46.0, 207.0], [8.0, 174.0], [3.2, 197.9], 0.75)),
         TOGETHER_SUB_PRACTICE => map_rect([300.0, 3.3, 420.0, 22.0], [37.0, 0.0, 222.0, 29.0])
             .or_else(|| map_rect([135.0, 196.0, 208.0, 238.0], [38.0, 178.0, 141.0, 239.0])),
         TOGETHER_SUB_MATCH_HUD => map_rect([350.0, 203.0, 420.0, 235.0], [45.0, 198.0, 137.0, 240.0]),
@@ -855,6 +865,8 @@ pub struct KiuUiState {
     pub together_sub: u8,
     /// True while a native KIU Yes/No/OK dialog modal is open over a Together menu screen.
     pub together_modal: bool,
+    /// True while Lobby's Set `WEAPONS`/`POWERS` drawer is open (`sub == 3`).
+    pub together_drawer: bool,
     /// Whether the user hid compact team HP strips during Live Multiplayer Combat (`Tab`/`H`).
     pub together_hide_teams: bool,
     pub cauldron_cursor_x: f32,
@@ -885,6 +897,7 @@ impl KiuUiState {
             pause_hidden: false,
             together_sub: 0,
             together_modal: false,
+            together_drawer: false,
             together_hide_teams: false,
             cauldron_cursor_x: 0.0,
             cauldron_opacity: 0.48,
@@ -961,6 +974,9 @@ impl KiuUiState {
         }
         if self.together_modal {
             flags |= 2;
+        }
+        if self.together_drawer {
+            flags |= 4;
         }
         (self.together_sub, flags)
     }
@@ -1049,6 +1065,10 @@ impl KiuUiState {
         gpu_flags.on_pause.store(on_pause, Ordering::Relaxed);
         gpu_flags.on_together_hud.store(on_together_hud, Ordering::Relaxed);
         gpu_flags.on_together_menu.store(guest_together.is_some() && !on_pause, Ordering::Relaxed);
+        if let Some(sub) = guest_together {
+            gpu_flags.together_sub.store(sub, Ordering::Relaxed);
+        }
+        gpu_flags.together_modal.store(self.together_modal, Ordering::Relaxed);
 
         PreFrame {
             on_title,
@@ -1259,10 +1279,18 @@ impl KiuUiState {
                 self.together_sub = sub;
                 reset_interpolation = true;
             }
-            self.together_modal = sub <= TOGETHER_SUB_RULES && dialog_active;
+            let gpu_modal = gpu_flags.on_together_modal_gpu.load(Ordering::Relaxed);
+            self.together_modal = sub <= TOGETHER_SUB_RULES && (dialog_active || gpu_modal);
+            self.together_drawer = sub == TOGETHER_SUB_LOBBY
+                && !self.together_modal
+                && gpu_flags.on_together_drawer_gpu.load(Ordering::Relaxed);
+            gpu_flags.together_sub.store(sub, Ordering::Relaxed);
+            gpu_flags.together_modal.store(self.together_modal, Ordering::Relaxed);
             Some(self.effective_together_state())
         } else {
             self.together_modal = false;
+            self.together_drawer = false;
+            gpu_flags.together_modal.store(false, Ordering::Relaxed);
             None
         };
 
@@ -1316,6 +1344,7 @@ impl KiuUiState {
                 integer,
                 self.together_sub,
                 self.together_modal,
+                self.together_drawer,
                 x,
                 y,
             );
@@ -1634,9 +1663,9 @@ mod tests {
             (TOGETHER_SUB_PRACTICE, 360.0 / 426.66666, 12.0 / 240.0),     // PLAYERS/OPTIONS tab
         ];
         for (sub, u, v) in cases {
-            let p720 = touch_on_bottom_together(1280, 720, FUSE_DECK_WIDTH, false, sub, false, u * 1280.0, v * 720.0);
-            let p1080 = touch_on_bottom_together(1920, 1080, FUSE_DECK_WIDTH, false, sub, false, u * 1920.0, v * 1080.0);
-            let p1440 = touch_on_bottom_together(2560, 1440, FUSE_DECK_WIDTH, false, sub, false, u * 2560.0, v * 1440.0);
+            let p720 = touch_on_bottom_together(1280, 720, FUSE_DECK_WIDTH, false, sub, false, false, u * 1280.0, v * 720.0);
+            let p1080 = touch_on_bottom_together(1920, 1080, FUSE_DECK_WIDTH, false, sub, false, false, u * 1920.0, v * 1080.0);
+            let p1440 = touch_on_bottom_together(2560, 1440, FUSE_DECK_WIDTH, false, sub, false, false, u * 2560.0, v * 1440.0);
             assert!(p720.is_some(), "expected hit for Together sub {sub}");
             let (x7, y7) = p720.unwrap();
             let (x10, y10) = p1080.unwrap();
@@ -1644,6 +1673,23 @@ mod tests {
             assert!((x7 as i32 - x10 as i32).abs() <= 1 && (y7 as i32 - y10 as i32).abs() <= 1);
             assert!((x7 as i32 - x14 as i32).abs() <= 1 && (y7 as i32 - y14 as i32).abs() <= 1);
         }
+
+        // Exact 1:1 Lobby open-drawer touch mapping (`WEAPONS` button center `(160, 155)`)
+        let drawer_wx = 213.33333_f32;
+        let drawer_wy = 34.0 + (155.0 - 2.0) * 0.75;
+        let drawer_hit = touch_on_bottom_together(
+            1280,
+            720,
+            FUSE_DECK_WIDTH,
+            false,
+            TOGETHER_SUB_LOBBY,
+            false,
+            true,
+            drawer_wx * 3.0,
+            drawer_wy * 3.0,
+        )
+        .unwrap();
+        assert!((drawer_hit.0 as i32 - 160).abs() <= 1 && (drawer_hit.1 as i32 - 155).abs() <= 1);
 
         // Centered Join-Room / Yes-No modal clicks on the right half must map onto the
         // centered 256x192 modal box rather than being hijacked by the hidden Connection List
@@ -1659,6 +1705,7 @@ mod tests {
             false,
             TOGETHER_SUB_CONN_LIST,
             false,
+            false,
             u * 1280.0,
             v * 720.0,
         )
@@ -1670,6 +1717,7 @@ mod tests {
             false,
             TOGETHER_SUB_CONN_LIST,
             true,
+            false,
             u * 1280.0,
             v * 720.0,
         )

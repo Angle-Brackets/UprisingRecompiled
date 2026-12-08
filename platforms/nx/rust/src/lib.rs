@@ -476,6 +476,7 @@ pub struct Unx {
     pause_sub: u8,
     together_sub: u8,
     together_modal: bool,
+    together_drawer: bool,
     /// battle resolution steps dropped by smooth_guard during the current
     /// battle so smooth mode stays on (0 or 1, cleared when the scene changes)
     battle_scale_drop: u32,
@@ -1282,6 +1283,7 @@ pub unsafe extern "C" fn unx_create(nwindow: *mut c_void, rom: *const c_char, da
         pause_sub: 2,
         together_sub: 0,
         together_modal: false,
+        together_drawer: false,
         battle_scale_drop: 0,
         host_last: 0,
         smooth: Smooth {
@@ -1583,6 +1585,7 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
                             false,
                             unx.together_sub,
                             unx.together_modal,
+                            unx.together_drawer,
                             input.touch_x as f32,
                             input.touch_y as f32,
                         )
@@ -2002,16 +2005,27 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
             unx.together_sub = sub;
             unx.system.reset_interpolation();
         }
-        unx.together_modal = sub <= kiu_common::TOGETHER_SUB_RULES && dialog_active;
-        let flags = if unx.together_modal { 2 } else { 0 };
+        let gpu_modal = unx.system.gpu.flags().on_together_modal_gpu.load(std::sync::atomic::Ordering::Relaxed);
+        unx.together_modal = sub <= kiu_common::TOGETHER_SUB_RULES && (dialog_active || gpu_modal);
+        unx.together_drawer = sub == kiu_common::TOGETHER_SUB_LOBBY
+            && !unx.together_modal
+            && unx.system.gpu.flags().on_together_drawer_gpu.load(std::sync::atomic::Ordering::Relaxed);
+        let mut flags = if unx.together_modal { 2 } else { 0 };
+        if unx.together_drawer {
+            flags |= 4;
+        }
         unx.presenter.set_together_state(sub, flags);
         let hud = matches!(sub, TOGETHER_SUB_PRACTICE | TOGETHER_SUB_PODIUM | TOGETHER_SUB_MATCH_HUD);
         unx.system.gpu.flags().on_together_hud.store(hud, std::sync::atomic::Ordering::Relaxed);
         unx.system.gpu.flags().on_together_menu.store(true, std::sync::atomic::Ordering::Relaxed);
+        unx.system.gpu.flags().together_sub.store(sub, std::sync::atomic::Ordering::Relaxed);
+        unx.system.gpu.flags().together_modal.store(unx.together_modal, std::sync::atomic::Ordering::Relaxed);
     } else {
         unx.together_modal = false;
+        unx.together_drawer = false;
         unx.system.gpu.flags().on_together_hud.store(false, std::sync::atomic::Ordering::Relaxed);
         unx.system.gpu.flags().on_together_menu.store(false, std::sync::atomic::Ordering::Relaxed);
+        unx.system.gpu.flags().together_modal.store(false, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some(sub) = guest_pause_post.filter(|_| on_pause_post) {
         if pause_sub_mode(sub) != pause_sub_mode(unx.pause_sub) {

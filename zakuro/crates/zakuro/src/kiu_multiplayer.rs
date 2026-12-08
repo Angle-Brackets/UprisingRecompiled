@@ -9,8 +9,10 @@ use crate::lan_discovery::DiscoveredLanRoom;
 use crate::library::ICON_SIZE;
 use crate::menus::{
     heavy_title, parchment_button, parchment_frame, setup_parchment_visuals, vine, Action,
-    DlpView, Menus, RoomMemberView, RoomView, INK, ORANGE, PAPER, PAPER_SHADOW, RED,
+    DlpView, Menus, RoomView, INK, ORANGE, PAPER, PAPER_SHADOW, RED,
 };
+#[cfg(test)]
+use crate::menus::RoomMemberView;
 use crate::settings::Settings;
 
 /// Tabs on the Multiplayer parchment dialog.
@@ -1714,18 +1716,32 @@ fn draw_pretendo_tab(ui: &mut egui::Ui, menus: &mut Menus, settings: &mut Settin
     });
 }
 
-/// Draws the subtle top-right gameplay badge when connected to a room.
+/// Screen anchor for the connected-room status badge so it never overlaps KIU UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomBadgeAnchor {
+    TopRight,
+    TopCenter,
+    BottomRight,
+}
+
+/// Draws the subtle gameplay/menu badge when connected to a room.
 /// Returns `true` when clicked to open the Multiplayer modal.
 pub fn draw_room_badge(
     ctx: &egui::Context,
     room: &RoomView,
+    anchor: RoomBadgeAnchor,
     right_offset: f32,
-    top_offset: f32,
+    vert_offset: f32,
 ) -> bool {
     let mut clicked = false;
+    let (align, offset) = match anchor {
+        RoomBadgeAnchor::TopRight => (Align2::RIGHT_TOP, vec2(-right_offset, vert_offset)),
+        RoomBadgeAnchor::TopCenter => (Align2::CENTER_TOP, vec2(right_offset, vert_offset)),
+        RoomBadgeAnchor::BottomRight => (Align2::RIGHT_BOTTOM, vec2(-right_offset, -vert_offset)),
+    };
     egui::Area::new(egui::Id::new("room_status_badge"))
         .order(egui::Order::Foreground)
-        .anchor(Align2::RIGHT_TOP, vec2(-right_offset, top_offset))
+        .anchor(align, offset)
         .show(ctx, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             let frame = egui::Frame::new()
@@ -2172,7 +2188,7 @@ mod tests {
 
         // Verify corner badge renders cleanly in top-right without panicking.
         let _ = render_scene(&out_dir.join("qa_mp_corner_badge.png"), |ctx| {
-            let _ = draw_room_badge(ctx, &room, 10.0, 10.0);
+            let _ = draw_room_badge(ctx, &room, RoomBadgeAnchor::TopRight, 10.0, 10.0);
         });
 
         // Verify short viewport (800x360) stays completely inside viewport.

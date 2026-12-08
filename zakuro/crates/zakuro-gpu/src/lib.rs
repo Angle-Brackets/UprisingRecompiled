@@ -279,6 +279,10 @@ pub struct Flags {
     pub on_pause: std::sync::atomic::AtomicBool,
     pub on_together_hud: std::sync::atomic::AtomicBool,
     pub on_together_menu: std::sync::atomic::AtomicBool,
+    pub together_sub: std::sync::atomic::AtomicU8,
+    pub together_modal: std::sync::atomic::AtomicBool,
+    pub on_together_modal_gpu: std::sync::atomic::AtomicBool,
+    pub on_together_drawer_gpu: std::sync::atomic::AtomicBool,
     pub on_frontend_menu: std::sync::atomic::AtomicBool,
     pub chapter_title_right: std::sync::atomic::AtomicU32,
     pub cauldron_hud: std::sync::atomic::AtomicBool,
@@ -649,11 +653,22 @@ impl Gpu {
         let bottom = [self.framebuffers[1].address_a_left, self.framebuffers[1].address_b_left].contains(&output_paddr)
             || (linear_screen_out && out_size == (240, 320));
         if bottom {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.flags
+                .on_together_modal_gpu
+                .store(self.resources.portraits.together_modal_seen, Relaxed);
+            self.flags
+                .on_together_drawer_gpu
+                .store(self.resources.portraits.together_drawer_open, Relaxed);
             self.resources.portraits.file_bot_painted = false;
             self.resources.portraits.file_bot_home_seen = false;
             self.resources.portraits.file_modal_seen = false;
             self.resources.portraits.profile_bot_painted = false;
             self.resources.portraits.weapon_bot_painted = false;
+            self.resources.portraits.together_bot_painted = false;
+            self.resources.portraits.together_modal_seen = false;
+            self.resources.portraits.together_drawer_open = false;
+            self.resources.portraits.together_carousel_bg_painted = false;
         }
         if (self.resources.portraits.in_play || raster::is_capturing_title(&self.resources.portraits))
             && !self.resources.portraits.fuse_active
@@ -665,6 +680,8 @@ impl Gpu {
             && !self.resources.portraits.profile_active
             && !self.resources.portraits.weapon_active
             && !self.resources.portraits.pause_active
+            && !self.resources.portraits.together_menu_active
+            && !self.resources.portraits.together_hud_active
             && bottom
         {
             return;
@@ -1077,6 +1094,8 @@ impl Gpu {
         self.resources.portraits.pause_active = self.flags.on_pause.load(Relaxed);
         self.resources.portraits.together_hud_active = self.flags.on_together_hud.load(Relaxed);
         self.resources.portraits.together_menu_active = self.flags.on_together_menu.load(Relaxed);
+        self.resources.portraits.together_sub = self.flags.together_sub.load(Relaxed);
+        self.resources.portraits.together_modal = self.flags.together_modal.load(Relaxed);
         self.resources.portraits.menu_override = self.flags.menu_override.load(Relaxed);
         self.resources.self_chunks = self.flags.self_chunks.load(Relaxed);
         self.resources.refresh_hud_cfg();

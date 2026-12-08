@@ -598,7 +598,8 @@ void main() {
     if (crop.layout_kind == 6) {
         // Together / Multiplayer Unified 16:9 Presenter (`pad0` = sub 0..=10, `pad1` = flags):
         //   flags bit 0 (`1`): hide team strips in Live Match HUD (`sub == 10`)
-        //   flags bit 1 (`2`): guest `Dialog::UpdateInput` modal active (`sub <= 6`)
+        //   flags bit 1 (`2`): guest `Dialog::UpdateInput` or GPU modal dimmer active (`sub <= 6`)
+        //   flags bit 2 (`4`): Lobby Set `WEAPONS`/`POWERS` drawer open (`sub == 3`)
         int sub = int(crop.pad0 + 0.5);
         int tflags = int(crop.pad1 + 0.5);
         bool bot_black = together_bot_is_black();
@@ -606,39 +607,66 @@ void main() {
             colour = vec4(clamp(sample_top(uv, duv), 0.0, 1.0), 1.0);
             return;
         }
+        if (sub == 0 || sub == 2 || sub == 3 || sub == 4 || sub == 6) {
+            // Native PICA 16:9 Together screens (`0` Root, `2` Mode Select, `3` Match Lobby,
+            // `4` Gear Sets, `6` Lobby Rules): top screen keeps native lined parchment,
+            // flourishes, and 1:1 repositioned widgets; bottom screen is cleared to pure
+            // `#0000FF` with all controls and centered modals placed at exact 1:1 coordinates.
+            vec3 col = sample_top(uv, duv);
+            vec3 ref_bg = sample_bot_fast(vec2(4.0 / W, 4.0 / H));
+            float ref_blue = ref_bg.b - max(ref_bg.r, ref_bg.g);
+            const vec2 probes[3] = vec2[3](
+                vec2(422.0 / W, 236.0 / H),
+                vec2(4.0 / W, 236.0 / H),
+                vec2(422.0 / W, 4.0 / H)
+            );
+            for (int i = 0; i < 3; i++) {
+                vec3 cand = sample_bot_fast(probes[i]);
+                float b = cand.b - max(cand.r, cand.g);
+                if (b > ref_blue) {
+                    ref_bg = cand;
+                    ref_blue = b;
+                }
+            }
+            bool native_modal = (tflags & 2) != 0;
+            bool lobby_drawer = (sub == 3) && ((tflags & 4) != 0);
+            if (native_modal) {
+                col *= 0.48;
+            }
+            if (ref_blue > 0.05) {
+                vec3 b_col = sample_bot(uv, duv);
+                vec3 c_norm = clamp((b_col - ref_bg) / ref_blue + vec3(0.0, 0.0, 1.0), 0.0, 1.0);
+                // Protect deep-blue weapon icons strictly inside the opaque carousel interior
+                // and cyan RULES tab center so every rounded outer border gets exact subpixel
+                // anti-aliasing with zero blue fringe.
+                bool in_opaque_well =
+                    (!native_modal && sub == 3 && !lobby_drawer && (
+                        (p.x >= 20.0 && p.x <= 191.0 && p.y >= 161.0 && p.y <= 209.0) ||
+                        (length(p - vec2(238.5, 184.0)) < 16.0) ||
+                        (p.x >= 289.0 && p.x <= 343.0 && p.y >= 6.0 && p.y <= 19.0)
+                    )) ||
+                    (!native_modal && lobby_drawer && p.x >= 98.0 && p.x <= 329.0 && p.y >= 40.0 && p.y <= 200.0) ||
+                    (!native_modal && sub == 4 && (
+                        (p.x >= 250.0 && p.x <= 416.0 && p.y >= 75.0 && p.y <= 138.0) ||
+                        (p.x >= 296.0 && p.x <= 370.0 && p.y >= 44.0 && p.y <= 182.0)
+                    ));
+                float pure_blue = c_norm.b - max(c_norm.r, c_norm.g);
+                float bg_amt = in_opaque_well
+                    ? smoothstep(0.88, 0.96, pure_blue)
+                    : clamp(pure_blue, 0.0, 1.0);
+                float fg_a = (1.0 - bg_amt) * clamp(ref_blue, 0.0, 1.0);
+                vec3 premul_fg = clamp(c_norm - bg_amt * vec3(0.0, 0.0, 1.0), 0.0, 1.0) * clamp(ref_blue, 0.0, 1.0);
+                col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
+            } else if (native_modal) {
+                comp_centered_modal(col, p, dp, W, H);
+            }
+            colour = vec4(clamp(col, 0.0, 1.0), 1.0);
+            return;
+        }
         bool modal = (sub <= 6) && (((tflags & 2) != 0) || together_bot_is_modal());
         vec3 col = vec3(0.0);
 
-        if (sub == 0) {
-            // 0. Together Root (Option A — Split Stage + Auto Battle Stats):
-            vec3 bs_probe = sample_top_fast(vec2(200.0 / 400.0, 30.0 / 240.0));
-            bool show_stats = (bs_probe.r < 0.88 && bs_probe.b < 0.68);
-            col = together_parchment_bg(p, dp, W, !show_stats);
-            if (show_stats) {
-                comp_card(
-                    col, p, dp,
-                    vec2(13.0, 49.0), vec2(218.0, 162.0),
-                    vec2(5.0, 21.0), vec2(395.0, 199.0),
-                    false, 8.0, vec4(0.18, 0.10, 0.04, 1.0), 1.4, 0.42
-                );
-            } else {
-                comp_keyed(col, p, dp, vec2(19.0, 12.0), vec2(183.0, 106.0), vec2(18.0, 17.0), vec2(182.0, 111.0), false, 1);
-                comp_keyed(col, p, dp, vec2(48.0, 75.0), vec2(206.0, 197.0), vec2(137.0, 48.0), vec2(340.0, 205.0), false, 4);
-                comp_keyed(col, p, dp, vec2(158.0, 4.0), vec2(290.0, 29.0), vec2(225.0, 1.0), vec2(357.0, 26.0), false, 1);
-            }
-            comp_card(
-                col, p, dp,
-                vec2(301.0, 0.0), vec2(W, 21.0),
-                vec2(146.0, 0.0), vec2(320.0, 29.0),
-                true, 5.0, vec4(0.05, 0.05, 0.05, 1.0), 0.6, 0.25
-            );
-            if (!modal) {
-                comp_keyed(col, p, dp, vec2(219.0, 45.0), vec2(406.0, 97.0), vec2(3.0, 29.0), vec2(305.0, 113.0), true, 0);
-                comp_keyed(col, p, dp, vec2(235.0, 105.0), vec2(406.0, 147.0), vec2(37.0, 113.0), vec2(312.0, 180.0), true, 0);
-                comp_keyed(col, p, dp, vec2(304.0, 155.0), vec2(396.0, 192.0), vec2(178.0, 183.0), vec2(318.0, 239.0), true, 0);
-                comp_keyed(col, p, dp, vec2(7.0, 174.0), vec2(42.0, 203.0), vec2(0.0, 195.0), vec2(55.0, 240.0), true, 0);
-            }
-        } else if (sub == 1) {
+        if (sub == 1) {
             // 1. Nearby Connection List (Option A — Asymmetric Sanctuary Theater):
             col = together_sanctuary_bg(p, dp, W);
             if (!modal) {
@@ -650,77 +678,6 @@ void main() {
                 );
                 comp_keyed(col, p, dp, vec2(7.0, 186.0), vec2(42.0, 212.0), vec2(0.0, 198.0), vec2(55.0, 240.0), true, 0);
                 comp_keyed(col, p, dp, vec2(395.0, 178.0), vec2(417.0, 204.0), vec2(280.0, 198.0), vec2(320.0, 240.0), true, 0);
-            }
-        } else if (sub == 2) {
-            // 2. Nearby Mode Select (Option B — Full-Width Widescreen Key-Art Hero):
-            col = together_parchment_bg(p, dp, W, false);
-            comp_keyed(col, p, dp, vec2(17.0, 1.0), vec2(183.0, 49.0), vec2(17.0, 6.0), vec2(183.0, 54.0), false, 1);
-            comp_card(
-                col, p, dp,
-                vec2(21.0, 46.0), vec2(406.0, 138.0),
-                vec2(10.0, 54.0), vec2(380.0, 196.0),
-                false, 5.0, vec4(0.14, 0.07, 0.04, 1.0), 1.4, 0.45
-            );
-            if (!modal) {
-                comp_keyed(col, p, dp, vec2(62.0, 141.0), vec2(222.0, 207.0), vec2(3.0, 0.0), vec2(317.0, 130.0), true, 0);
-                // Exclude bottom-left Back arrow from the right Free-for-All emblem slot
-                if (!(p.x >= 242.0 && p.x <= 272.0 && p.y >= 179.0 && p.y <= 205.0)) {
-                    comp_keyed(col, p, dp, vec2(242.0, 145.0), vec2(402.0, 205.0), vec2(3.0, 130.0), vec2(317.0, 235.0), true, 0);
-                }
-                comp_keyed(col, p, dp, vec2(7.0, 174.0), vec2(42.0, 203.0), vec2(0.0, 195.0), vec2(55.0, 240.0), true, 0);
-            }
-        } else if (sub == 3) {
-            // 3. Host / Joiner Match Lobby (Option A — Unified Console Dashboard):
-            col = together_lobby_bg(p);
-            if (p.y < 27.3) {
-                col = vec3(0.03, 0.03, 0.05);
-                comp_card(col, p, dp, vec2(3.0, 5.0), vec2(20.0, 22.0), vec2(0.0, 0.0), vec2(17.0, 17.0), false, 0.0, vec4(0.0), 0.0, 0.0);
-                comp_card(col, p, dp, vec2(22.0, 0.7), vec2(214.0, 26.7), vec2(36.0, 0.0), vec2(363.0, 45.0), false, 0.0, vec4(0.0), 0.0, 0.0);
-                if (!modal) {
-                    comp_card(col, p, dp, vec2(221.0, 4.3), vec2(422.0, 23.0), vec2(0.0, 0.0), vec2(320.0, 29.0), true, 2.0, vec4(0.0), 0.0, 0.0);
-                }
-            } else if (p.y >= 222.7) {
-                col = vec3(0.0);
-                if (p.x >= 97.0 && p.x <= 330.0) {
-                    vec2 suv = vec2(mix(67.0 / 400.0, 333.0 / 400.0, (p.x - 97.0) / 233.0), mix(218.0 / 240.0, 237.0 / 240.0, (p.y - 222.7) / 17.3));
-                    col = sample_top(suv, dp / vec2(400.0, 240.0));
-                }
-            } else {
-                comp_card(col, p, dp, vec2(8.0, 35.0), vec2(59.0, 53.0), vec2(1.0, 189.0), vec2(61.0, 210.0), false, 4.5, vec4(0.70, 0.68, 0.65, 0.9), 0.8, 0.30);
-                comp_card(col, p, dp, vec2(67.0, 32.0), vec2(360.0, 130.0), vec2(4.0, 46.0), vec2(395.0, 177.0), false, 5.5, vec4(0.43, 0.39, 0.36, 0.9), 0.9, 0.34);
-                comp_card(col, p, dp, vec2(100.0, 133.0), vec2(327.0, 156.0), vec2(82.0, 180.0), vec2(388.0, 212.0), false, 4.0, vec4(0.43, 0.39, 0.36, 0.85), 0.8, 0.30);
-                if (!modal) {
-                    comp_card(col, p, dp, vec2(8.0, 160.0), vec2(200.0, 220.0), vec2(0.0, 69.0), vec2(320.0, 169.0), true, 5.5, vec4(0.16, 0.11, 0.09, 1.0), 1.2, 0.42);
-                    vec2 ae_min = vec2(208.0, 167.0);
-                    vec2 ae_max = vec2(259.0, 215.0);
-                    if (p.x >= ae_min.x && p.x <= ae_max.x && p.y >= ae_min.y && p.y <= ae_max.y) {
-                        vec2 local = (p - ae_min) / (ae_max - ae_min);
-                        float d_circ = length((local - vec2(0.5, 0.48)) * vec2(1.0, 1.04));
-                        bool in_label = (local.y >= 0.70 && local.y <= 0.96);
-                        if (d_circ <= 0.48 || in_label) {
-                            vec2 buv = mix(vec2(11.0 / 320.0, 168.0 / 240.0), vec2(87.0 / 320.0, 239.0 / 240.0), local);
-                            col = sample_bot(buv, dp / (ae_max - ae_min) * vec2(76.0 / 320.0, 71.0 / 240.0));
-                        }
-                    }
-                    comp_keyed(col, p, dp, vec2(266.0, 169.0), vec2(419.0, 214.0), vec2(102.0, 177.0), vec2(318.0, 237.0), true, 2);
-                }
-            }
-        } else if (sub == 4) {
-            // 4. Standalone Together -> Gear Sets:
-            col = together_lobby_bg(p);
-            if (p.y >= 218.0) {
-                col = vec3(0.0);
-                if (p.x >= 80.0 && p.x <= 346.66666) {
-                    vec2 suv = vec2((66.66666 + (p.x - 80.0)) / 400.0, mix(217.0 / 240.0, 237.0 / 240.0, (p.y - 218.0) / 22.0));
-                    col = sample_top(suv, dp / vec2(400.0, 240.0));
-                }
-            } else {
-                comp_card(col, p, dp, vec2(12.0, 40.0), vec2(252.0, 123.0), vec2(3.0, 24.0), vec2(395.0, 160.0), false, 6.0, vec4(0.43, 0.39, 0.36, 0.9), 0.9, 0.36);
-                comp_card(col, p, dp, vec2(32.0, 131.0), vec2(232.0, 153.0), vec2(47.0, 165.0), vec2(352.0, 198.0), false, 4.0, vec4(0.43, 0.39, 0.36, 0.85), 0.8, 0.32);
-                if (!modal) {
-                    comp_card(col, p, dp, vec2(259.0, 40.0), vec2(417.0, 172.0), vec2(40.0, 3.0), vec2(317.0, 233.0), true, 6.0, vec4(0.16, 0.11, 0.09, 0.92), 1.2, 0.44);
-                    comp_card(col, p, dp, vec2(9.0, 183.0), vec2(45.0, 210.0), vec2(2.0, 196.0), vec2(59.0, 239.0), true, 6.0, vec4(1.0, 1.0, 1.0, 0.75), 0.8, 0.35);
-                }
             }
         } else if (sub == 5) {
             // 5. Lobby PLAYERS Roster:
@@ -739,27 +696,6 @@ void main() {
                     true, 5.0, vec4(1.0, 1.0, 1.0, 0.85), 0.9, 0.45
                 );
                 comp_keyed(col, p, dp, vec2(7.0, 160.0), vec2(39.0, 183.0), vec2(0.0, 207.0), vec2(48.0, 240.0), true, 7);
-            }
-        } else if (sub == 6) {
-            // 6. Lobby RULES & Stage Select:
-            col = together_parchment_bg(p, dp, W, false);
-            comp_keyed(col, p, dp, vec2(17.0, 5.0), vec2(183.0, 91.0), vec2(17.0, 7.0), vec2(183.0, 93.0), false, 1);
-            comp_card(
-                col, p, dp,
-                vec2(12.0, 102.0), vec2(205.0, 157.0),
-                vec2(48.0, 97.0), vec2(363.0, 186.0),
-                false, 6.0, vec4(0.37, 0.24, 0.13, 0.78), 1.0, 0.42
-            );
-            comp_card(col, p, dp, vec2(48.0, 180.0), vec2(94.0, 196.0), vec2(0.0, 186.0), vec2(62.0, 207.0), false, 4.0, vec4(0.55, 0.47, 0.37, 0.88), 0.8, 0.32);
-            if (!modal) {
-                comp_card(
-                    col, p, dp,
-                    vec2(211.0, 21.0), vec2(418.0, 151.0),
-                    vec2(13.0, 0.0), vec2(307.0, 185.0),
-                    true, 6.0, vec4(0.24, 0.14, 0.07, 0.95), 1.2, 0.46
-                );
-                comp_keyed(col, p, dp, vec2(299.0, 164.0), vec2(418.0, 195.0), vec2(143.0, 193.0), vec2(319.0, 239.0), true, 0);
-                comp_keyed(col, p, dp, vec2(7.0, 175.0), vec2(42.0, 202.0), vec2(0.0, 200.0), vec2(52.0, 240.0), true, 0);
             }
         } else if (sub == 7) {
             // 7. Practice Range (Waiting Room):

@@ -8898,6 +8898,9 @@ impl App {
         }
         let preview_cache_dir = self.data_dir.as_deref().map(hud_preview::cache_dir);
         let draw_game_mode = self.game.as_ref().map_or(0, |g| g.game_mode);
+        let together_badge_sub = self.game.as_ref().and_then(|g| {
+            (g.is_kiu && g.kiu.layout == zakuro_gpu::ScreenLayout::Together).then_some(g.kiu.together_sub)
+        });
         let bottom_peeking = self
             .game
             .as_ref()
@@ -9153,8 +9156,37 @@ impl App {
                     } else {
                         10.0
                     };
-                    if kiu_multiplayer::draw_room_badge(ui.ctx(), room_view, badge_right, badge_top)
-                    {
+                    let (badge_anchor, badge_x, badge_y) = match together_badge_sub {
+                        // Together menu screens (`0..=6`): place neatly in the empty right
+                        // margin of KIU's black bottom footer bar so it never collides with
+                        // `Show/Hide Stats`, `LIGHT/DARK`, `RULES`, or `OK!`.
+                        Some(sub) if sub <= kiu_common::TOGETHER_SUB_RULES => (
+                            kiu_multiplayer::RoomBadgeAnchor::BottomRight,
+                            10.0,
+                            3.0,
+                        ),
+                        // Practice Range (`7`): place in the empty black header gap between
+                        // the rule pills and `PLAYERS / OPTIONS`.
+                        Some(kiu_common::TOGETHER_SUB_PRACTICE) => (
+                            kiu_multiplayer::RoomBadgeAnchor::TopCenter,
+                            40.0,
+                            4.0,
+                        ),
+                        // Match HUD (`10`), Victory Podium (`8`), Mystery Bonus (`9`), & Solo:
+                        // top-right corner is clear of HUD chrome.
+                        _ => (
+                            kiu_multiplayer::RoomBadgeAnchor::TopRight,
+                            badge_right,
+                            badge_top,
+                        ),
+                    };
+                    if kiu_multiplayer::draw_room_badge(
+                        ui.ctx(),
+                        room_view,
+                        badge_anchor,
+                        badge_x,
+                        badge_y,
+                    ) {
                         open_multiplayer_badge = true;
                     }
                 }
