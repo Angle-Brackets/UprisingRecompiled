@@ -380,11 +380,11 @@ pub fn touch_on_bottom_together(
             .or_else(|| map_affine([222.0, 146.0, 354.0, 206.0], [278.0, 176.0], [161.0, 178.0], 0.47))
             .or_else(|| map_affine([6.0, 172.0, 46.0, 207.0], [8.0, 174.0], [3.2, 197.9], 0.75)),
         TOGETHER_SUB_LOBBY if drawer => map_affine([6.0, 176.0, 46.0, 212.0], [8.0, 178.0], [3.2, 197.9], 0.75)
-            .or_else(|| map_affine([93.33333, 34.0, 333.33333, 210.0], [213.33333, 34.0], [160.0, 2.0], 0.75)),
+            .or_else(|| map_affine([236.0, 34.0, 418.0, 200.0], [327.0, 34.0], [160.0, 2.0], 0.70)),
         TOGETHER_SUB_LOBBY => map_affine([200.0, 0.0, 426.66666, 28.0], [201.0, 2.5], [0.0, 0.0], 0.70)
-            .or_else(|| map_affine([16.0, 156.0, 196.0, 214.0], [16.0, 156.5], [0.0, 70.0], 0.56))
-            .or_else(|| map_affine([210.0, 158.0, 267.0, 214.0], [212.0, 159.0], [3.0, 165.0], 0.72))
-            .or_else(|| map_affine([272.0, 163.0, 422.0, 209.0], [274.0, 165.0], [98.0, 175.0], 0.66)),
+            .or_else(|| map_affine([234.0, 57.0, 420.0, 118.0], [234.0, 58.0], [0.0, 70.0], 0.58))
+            .or_else(|| map_affine([234.0, 134.0, 291.0, 191.0], [236.0, 136.0], [3.0, 165.0], 0.72))
+            .or_else(|| map_affine([292.0, 142.0, 424.0, 184.0], [294.0, 144.0], [98.0, 175.0], 0.58)),
         TOGETHER_SUB_GEAR_SETS => map_affine([246.0, 24.0, 420.0, 192.0], [333.0, 24.0], [160.0, 2.0], 0.70)
             .or_else(|| map_affine([6.0, 176.0, 46.0, 212.0], [8.0, 178.0], [3.2, 197.9], 0.75)),
         TOGETHER_SUB_PLAYERS => map_rect([208.0, 46.0, 419.0, 179.0], [0.0, 4.0, 320.0, 205.0])
@@ -1064,7 +1064,14 @@ impl KiuUiState {
         gpu_flags.active_battle.store(res_battle, Ordering::Relaxed);
         gpu_flags.on_pause.store(on_pause, Ordering::Relaxed);
         gpu_flags.on_together_hud.store(on_together_hud, Ordering::Relaxed);
-        gpu_flags.on_together_menu.store(guest_together.is_some() && !on_pause, Ordering::Relaxed);
+        let other_merged_menu = gpu_flags.on_weapon.load(Ordering::Relaxed)
+            || gpu_flags.on_fuse.load(Ordering::Relaxed)
+            || gpu_flags.on_mode.load(Ordering::Relaxed)
+            || gpu_flags.on_solo.load(Ordering::Relaxed);
+        gpu_flags.on_together_menu.store(
+            guest_together.is_some() && !on_pause && !other_merged_menu,
+            Ordering::Relaxed,
+        );
         if let Some(sub) = guest_together {
             gpu_flags.together_sub.store(sub, Ordering::Relaxed);
         }
@@ -1291,6 +1298,7 @@ impl KiuUiState {
             self.together_modal = false;
             self.together_drawer = false;
             gpu_flags.together_modal.store(false, Ordering::Relaxed);
+            gpu_flags.on_together_menu.store(false, Ordering::Relaxed);
             None
         };
 
@@ -1656,7 +1664,7 @@ mod tests {
             (TOGETHER_SUB_ROOT, 310.0 / 426.66666, 70.0 / 240.0),         // FAR AWAY
             (TOGETHER_SUB_CONN_LIST, 310.0 / 426.66666, 95.0 / 240.0),    // Room row
             (TOGETHER_SUB_MODE_SELECT, 140.0 / 426.66666, 175.0 / 240.0), // Light vs Dark
-            (TOGETHER_SUB_LOBBY, 340.0 / 426.66666, 190.0 / 240.0),       // MOVE OUT!
+            (TOGETHER_SUB_LOBBY, 355.0 / 426.66666, 162.0 / 240.0),       // MOVE OUT!
             (TOGETHER_SUB_GEAR_SETS, 340.0 / 426.66666, 110.0 / 240.0),   // Gear set card
             (TOGETHER_SUB_PLAYERS, 380.0 / 426.66666, 195.0 / 240.0),     // Team switch
             (TOGETHER_SUB_RULES, 360.0 / 426.66666, 180.0 / 240.0),       // OK!
@@ -1675,8 +1683,8 @@ mod tests {
         }
 
         // Exact 1:1 Lobby open-drawer touch mapping (`WEAPONS` button center `(160, 155)`)
-        let drawer_wx = 213.33333_f32;
-        let drawer_wy = 34.0 + (155.0 - 2.0) * 0.75;
+        let drawer_wx = 327.0_f32;
+        let drawer_wy = 34.0 + (155.0 - 2.0) * 0.70;
         let drawer_hit = touch_on_bottom_together(
             1280,
             720,
