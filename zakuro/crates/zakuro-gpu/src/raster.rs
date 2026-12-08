@@ -6231,6 +6231,7 @@ fn adjust_together_top(
                     let pts = [to_top_xy(&tri[0]), to_top_xy(&tri[1]), to_top_xy(&tri[2])];
                     let cx = (pts[0][0] + pts[1][0] + pts[2][0]) / 3.0;
                     let cy = (pts[0][1] + pts[1][1] + pts[2][1]) / 3.0;
+                    let tu = pts[0][1].min(pts[1][1]).min(pts[2][1]);
                     if cx > 410.0 || cx < -10.0 || cy > 245.0 || cy < -15.0 {
                         continue;
                     }
@@ -6238,7 +6239,7 @@ fn adjust_together_top(
                         for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
                             set_top_wide(v, 213.33333 + (sx - 200.0) * 0.733, sy * 0.733);
                         }
-                    } else if cy >= 208.0 {
+                    } else if tu >= 214.0 && cy >= 218.0 {
                         for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
                             set_top_xy(v, 200.0 + (sx - 200.0) * WIDE_TO_TOP_X, sy);
                         }
@@ -8790,7 +8791,7 @@ fn transform_top_battle_hud_triangles(
     show_score: bool,
     scale_x: f32,
 ) -> TopHudFilter {
-    transform_top_battle_hud_triangles_with_cfg(shaded, topology, show_health, show_score, scale_x, hud_config())
+    transform_top_battle_hud_triangles_with_cfg(shaded, topology, show_health, show_score, scale_x, hud_config(), false)
 }
 
 fn transform_top_battle_hud_triangles_with_cfg(
@@ -8800,6 +8801,7 @@ fn transform_top_battle_hud_triangles_with_cfg(
     show_score: bool,
     scale_x: f32,
     hud_cfg: HudConfig,
+    skip_top_bar: bool,
 ) -> TopHudFilter {
     let scale_x = if scale_x.is_finite() { scale_x.clamp(0.4, 1.15) } else { 1.0 };
     let hud_s = crate::hud_scale();
@@ -8873,7 +8875,7 @@ fn transform_top_battle_hud_triangles_with_cfg(
             z_max = z_max.max(z);
         }
         let flat_z = (z_max - z_min) <= TOP_HUD_MAX_DZ;
-        if !flat_z {
+        if !flat_z || (skip_top_bar && td <= 45.0) {
             items.push((tri, TriRole::Untouched));
             continue;
         }
@@ -13622,6 +13624,8 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                             );
                         }
                         if !hud_cfg.show_health || !hud_cfg.show_score || need_top_transform {
+                            let skip_top_bar = resources.portraits.together_hud_active
+                                && resources.portraits.together_sub == 7;
                             match transform_top_battle_hud_triangles_with_cfg(
                                 &shaded,
                                 topology,
@@ -13629,6 +13633,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                                 hud_cfg.show_score,
                                 scale_x,
                                 hud_cfg,
+                                skip_top_bar,
                             ) {
                                 TopHudFilter::KeepAll => {}
                                 TopHudFilter::CullAll => return Some(0),

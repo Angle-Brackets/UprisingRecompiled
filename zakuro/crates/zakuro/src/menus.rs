@@ -180,6 +180,10 @@ pub enum Action {
     /// Preview the top-right parchment achievement unlock popup from Settings -> Achievements.
     #[cfg(not(target_os = "horizon"))]
     TestAchievementPopup,
+    /// Open KIU's Together Practice Range `PLAYERS` tab from the Pause menu.
+    TogetherPracticePlayers,
+    /// Open KIU's Together Practice Range `OPTIONS` tab from the Pause menu.
+    TogetherPracticeOptions,
 }
 
 /// Live UI state for Settings -> Mods (managed mod library, importer worker, and GameBanana browser).
@@ -391,6 +395,8 @@ pub struct Menus {
     pub multiplayer_open: bool,
     /// true while connected to any multiplayer room (disables cheats and save states).
     pub in_multiplayer: bool,
+    /// true while in KIU's Together Practice Range waiting room (exposes Players & Options in Pause).
+    pub in_together_practice: bool,
     pub room_password: String,
     pub mp_ui: crate::kiu_multiplayer::MpUiState,
     /// the icons of the games offered for Download Play.
@@ -1302,6 +1308,18 @@ impl Menus {
                                 });
                                 res
                             };
+
+                            if self.in_together_practice {
+                                let (players_clicked, options_clicked) =
+                                    pair(ui, "Lobby Players", "Lobby Options");
+                                if players_clicked {
+                                    actions.push(Action::TogetherPracticePlayers);
+                                }
+                                if options_clicked {
+                                    actions.push(Action::TogetherPracticeOptions);
+                                }
+                                ui.add_space(8.0);
+                            }
 
                             let has_update = self.has_pending_update();
                             let mut settings_clicked = false;

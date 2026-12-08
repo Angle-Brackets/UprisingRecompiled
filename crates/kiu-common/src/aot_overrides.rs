@@ -241,6 +241,9 @@ struct KiuAddresses {
     fn_menu_touch_update: u32,
     fn_submit_fighter_marker: u32,
     fn_push_fighter_marker: u32,
+    fn_mii_can_enqueue: u32,
+    fn_mii_rt_alloc: u32,
+    fn_players_update_slot: u32,
     fn_menu_raycast: u32,
     fn_menu_dispatch_down: u32,
     enemy_list_guard: u32,
@@ -254,7 +257,7 @@ struct KiuAddresses {
 }
 
 impl KiuAddresses {
-    const fn override_addrs(self) -> [u32; 18] {
+    const fn override_addrs(self) -> [u32; 21] {
         [
             self.fn_on_foot_mode,
             self.fn_flying_mode,
@@ -274,6 +277,9 @@ impl KiuAddresses {
             self.fn_menu_touch_update,
             self.fn_submit_fighter_marker,
             self.fn_push_fighter_marker,
+            self.fn_mii_can_enqueue,
+            self.fn_mii_rt_alloc,
+            self.fn_players_update_slot,
         ]
     }
 }
@@ -297,6 +303,9 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     fn_menu_touch_update: 0x00A3_95E0,
     fn_submit_fighter_marker: 0x007C_D5E0,
     fn_push_fighter_marker: 0x006F_0C94,
+    fn_mii_can_enqueue: 0x002D_C310,
+    fn_mii_rt_alloc: 0x002D_8BE4,
+    fn_players_update_slot: 0x0031_7558,
     fn_menu_raycast: 0x00A3_8324,
     fn_menu_dispatch_down: 0x00A3_8728,
     enemy_list_guard: 0x00D6_3710,
@@ -328,6 +337,9 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     fn_menu_touch_update: 0x00A3_9864,
     fn_submit_fighter_marker: 0x007C_D778,
     fn_push_fighter_marker: 0x006F_0DE0,
+    fn_mii_can_enqueue: 0x002D_C3A8,
+    fn_mii_rt_alloc: 0x002D_8C7C,
+    fn_players_update_slot: 0x0031_75F0,
     fn_menu_raycast: 0x00A3_85A8,
     fn_menu_dispatch_down: 0x00A3_89AC,
     enemy_list_guard: 0x00D6_3710,
@@ -354,8 +366,8 @@ impl KiuRegion for Eur {
     const ADDRS: KiuAddresses = EUR_ADDRS;
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 18] = USA_ADDRS.override_addrs();
-pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 18] = EUR_ADDRS.override_addrs();
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 21] = USA_ADDRS.override_addrs();
+pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 21] = EUR_ADDRS.override_addrs();
 
 pub fn default_plugin_state() -> PluginState {
     let mut state = PluginState::default();
@@ -372,7 +384,7 @@ pub fn aot_compile_options(program_id: u64) -> CompileOptions {
     }
 }
 
-const USA_OVERRIDES: [(u32, OverrideFn); 18] = [
+const USA_OVERRIDES: [(u32, OverrideFn); 21] = [
     (USA_ADDRS.fn_on_foot_mode, override_006ea040::<Usa>),
     (USA_ADDRS.fn_flying_mode, override_00a3edcc::<Usa>),
     (USA_ADDRS.fn_air_reticle_keep, override_006d269c::<Usa>),
@@ -391,9 +403,12 @@ const USA_OVERRIDES: [(u32, OverrideFn); 18] = [
     (USA_ADDRS.fn_menu_touch_update, override_00a395e0::<Usa>),
     (USA_ADDRS.fn_submit_fighter_marker, override_007cd5e0::<Usa>),
     (USA_ADDRS.fn_push_fighter_marker, override_006f0c94::<Usa>),
+    (USA_ADDRS.fn_mii_can_enqueue, override_002dc310::<Usa>),
+    (USA_ADDRS.fn_mii_rt_alloc, override_002d8be4::<Usa>),
+    (USA_ADDRS.fn_players_update_slot, override_00317558::<Usa>),
 ];
 
-const EUR_OVERRIDES: [(u32, OverrideFn); 18] = [
+const EUR_OVERRIDES: [(u32, OverrideFn); 21] = [
     (EUR_ADDRS.fn_on_foot_mode, override_006ea040::<Eur>),
     (EUR_ADDRS.fn_flying_mode, override_00a3edcc::<Eur>),
     (EUR_ADDRS.fn_air_reticle_keep, override_006d269c::<Eur>),
@@ -412,6 +427,9 @@ const EUR_OVERRIDES: [(u32, OverrideFn); 18] = [
     (EUR_ADDRS.fn_menu_touch_update, override_00a395e0::<Eur>),
     (EUR_ADDRS.fn_submit_fighter_marker, override_007cd5e0::<Eur>),
     (EUR_ADDRS.fn_push_fighter_marker, override_006f0c94::<Eur>),
+    (EUR_ADDRS.fn_mii_can_enqueue, override_002dc310::<Eur>),
+    (EUR_ADDRS.fn_mii_rt_alloc, override_002d8be4::<Eur>),
+    (EUR_ADDRS.fn_players_update_slot, override_00317558::<Eur>),
 ];
 
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
@@ -3324,6 +3342,121 @@ def_override!(fn override_006f0c94<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
     }
 });
 
+const MII_MGR_GLOBAL: u32 = 0x00D6_3658;
+const NET_MGR_GLOBAL: u32 = 0x00D6_36B4;
+const NET_MGR_PLAYERS_OFFSET: u32 = 0x2AC90;
+const NET_MGR_PLAYER_STRIDE: u32 = 0xD0;
+
+/// Returns `true` when `mii_mgr` (`[MiiMgr + 0xF8]`) holds a real dumped `CFL_Res.dat`
+/// (non-zero section offsets at `+0x04`) rather than Zakuro's all-zero placeholder.
+#[inline]
+unsafe fn mii_mgr_has_real_resource(ctx: &mut Context, mii_mgr: u32) -> bool {
+    if !valid_guest_ptr(mii_mgr) {
+        return false;
+    }
+    let res_buf = mem_read32(ctx, mii_mgr.wrapping_add(0xF8));
+    valid_guest_ptr(res_buf) && mem_read32(ctx, res_buf.wrapping_add(4)) != 0
+}
+
+// `MiiMgr::CanEnqueue` (`0x002DC310` USA / `0x002DC3A8` EUR):
+// Returns `0` when no real dumped `CFL_Res.dat` is loaded so KIU skips rendering
+// corrupted Mii FBOs and falls back to its built-in icons (e.g. `MenOnLocalBt_Dynamic0001`
+// little-person silhouette in Together Connection List and the default icon in Friends).
+def_override!(fn override_002dc310<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let mii_mgr = (*aot_ctx).ctx.r[0];
+        if !mii_mgr_has_real_resource(&mut (*aot_ctx).ctx, mii_mgr) {
+            (*aot_ctx).ctx.r[0] = 0;
+            return;
+        }
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_mii_can_enqueue);
+    }
+});
+
+// `MiiRT_alloc` (`0x002D8BE4` USA / `0x002D8C7C` EUR):
+// Zero-fills freshly allocated Morton-tiled RGBA8 Mii render target buffers (`w * h * 4`
+// bytes at `align128([rt + 0x08])`) so Save Select / Profile / StreetPass never display
+// uninitialized FCRAM garbage when `CFL_Res.dat` is absent.
+def_override!(fn override_002d8be4<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let rt = (*aot_ctx).ctx.r[0];
+        let w = (*aot_ctx).ctx.r[2];
+        let h = (*aot_ctx).ctx.r[3];
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_mii_rt_alloc);
+        if !completed {
+            return;
+        }
+        let ec = &mut *aot_ctx;
+        if ec.ctx.r[0] != 0 && valid_guest_ptr(rt) && w > 0 && w <= 256 && h > 0 && h <= 256 {
+            let raw = mem_read32(&mut ec.ctx, rt.wrapping_add(0x08));
+            let aligned = raw.wrapping_add(127) & !127;
+            if valid_guest_ptr(aligned) {
+                let words = w.saturating_mul(h);
+                for i in 0..words {
+                    mem_write32(&mut ec.ctx, aligned.wrapping_add(i * 4), 0);
+                }
+            }
+        }
+    }
+});
+
+// `Players::UpdateSlot` (`0x00317558` USA / `0x003175F0` EUR):
+// In Together's Players list (`sub 5`), when no real `CFL_Res.dat` is present,
+// temporarily presents active human slots (`(flags & 5) == 1`) with the CPU icon
+// bit (`0x04`) set across the native call so KIU binds its crisp Light Angel /
+// Dark Angel / FFA Pit silhouette (`MenOnSeleq02Bt_Dynamic1001/1002/1011..`)
+// while preserving the host flag, player name, orange highlight, and weapon.
+def_override!(fn override_00317558<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let this_ptr = (*aot_ctx).ctx.r[0];
+        let slot_idx = (*aot_ctx).ctx.r[1];
+        let player_idx = (*aot_ctx).ctx.r[2];
+        let is_empty = (*aot_ctx).ctx.r[3];
+
+        let mut patched_player: Option<(u32, u8, Option<u8>)> = None;
+        if is_empty == 0 && player_idx < 16 && valid_guest_ptr(this_ptr) {
+            let mii_mgr = mem_read32(&mut (*aot_ctx).ctx, MII_MGR_GLOBAL);
+            if !mii_mgr_has_real_resource(&mut (*aot_ctx).ctx, mii_mgr) {
+                let net_mgr = mem_read32(&mut (*aot_ctx).ctx, NET_MGR_GLOBAL);
+                if valid_guest_ptr(net_mgr) {
+                    let player = net_mgr
+                        .wrapping_add(NET_MGR_PLAYERS_OFFSET)
+                        .wrapping_add(player_idx.wrapping_mul(NET_MGR_PLAYER_STRIDE));
+                    if valid_guest_ptr(player) {
+                        let flags = mem_read8(&mut (*aot_ctx).ctx, player.wrapping_add(0x24));
+                        if (flags & 0x05) == 0x01 {
+                            let ffa_mode = mem_read32(&mut (*aot_ctx).ctx, this_ptr.wrapping_add(0x1EC)) == 1;
+                            let mut saved_color = None;
+                            if ffa_mode {
+                                let cur_color = mem_read8(&mut (*aot_ctx).ctx, player.wrapping_add(0x25));
+                                if cur_color > 11 {
+                                    saved_color = Some(cur_color);
+                                    mem_write8(
+                                        &mut (*aot_ctx).ctx,
+                                        player.wrapping_add(0x25),
+                                        (slot_idx as u8) % 10,
+                                    );
+                                }
+                            }
+                            mem_write8(&mut (*aot_ctx).ctx, player.wrapping_add(0x24), flags | 0x04);
+                            patched_player = Some((player, flags, saved_color));
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_players_update_slot);
+
+        if let Some((player, orig_flags, saved_color)) = patched_player {
+            mem_write8(&mut (*aot_ctx).ctx, player.wrapping_add(0x24), orig_flags);
+            if let Some(orig_color) = saved_color {
+                mem_write8(&mut (*aot_ctx).ctx, player.wrapping_add(0x25), orig_color);
+            }
+        }
+    }
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3919,8 +4052,8 @@ mod tests {
 
     #[test]
     fn menu_hover_override_addrs_match_usa_and_eur() {
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 18);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 18);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 21);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 21);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[13], 0x0060_DC7C);
         assert_eq!(KIU_EUR_OVERRIDE_ADDRS[13], 0x0060_DDC8);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[14], 0x0072_26C4);
@@ -3931,6 +4064,12 @@ mod tests {
         assert_eq!(KIU_EUR_OVERRIDE_ADDRS[16], 0x007C_D778);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[17], 0x006F_0C94);
         assert_eq!(KIU_EUR_OVERRIDE_ADDRS[17], 0x006F_0DE0);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[18], 0x002D_C310);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[18], 0x002D_C3A8);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[19], 0x002D_8BE4);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[19], 0x002D_8C7C);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[20], 0x0031_7558);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[20], 0x0031_75F0);
         assert_eq!(USA_ADDRS.fn_menu_raycast + 0x284, EUR_ADDRS.fn_menu_raycast);
         assert_eq!(USA_ADDRS.fn_menu_dispatch_down + 0x284, EUR_ADDRS.fn_menu_dispatch_down);
         assert_eq!(USA_ADDRS.menu_body_name_key, EUR_ADDRS.menu_body_name_key);

@@ -590,6 +590,7 @@ fn init_app(
         last_applied_prompts: None,
         has_cursor: false,
         menu_hover: input::MenuHoverTracker::default(),
+        practice_touch_pulse: None,
         last_relative_motion: None,
         absolute_pointer_aim: false,
         manual_aim_off: false,
@@ -1890,6 +1891,9 @@ struct App {
     has_cursor: bool,
     /// Mouse hover state tracker for KIU's native menus (Pause, Dialogs, Frontend).
     menu_hover: input::MenuHoverTracker,
+    /// Queued touch pulse `(bx, by, unpause_delay, hold_frames)` triggered by Practice Range
+    /// Pause-menu `Lobby Players` / `Lobby Options` buttons.
+    practice_touch_pulse: Option<(u16, u16, u8, u8)>,
     /// Last timestamp a raw relative `DeviceEvent::MouseMotion` arrived; used to distinguish
     /// regular mice from absolute pointing devices (Wii Remote IR / DolphinBar, `xwiimote`,
     /// Steam Input Mouse Region, lightguns, tablets) that only emit `WindowEvent::CursorMoved`.
@@ -6403,6 +6407,26 @@ impl App {
                 }
                 self.keyboard.release();
             }
+            Action::TogetherPracticePlayers | Action::TogetherPracticeOptions => {
+                let (bx, by) = if matches!(action, Action::TogetherPracticePlayers) {
+                    (82, 14)
+                } else {
+                    (176, 14)
+                };
+                let in_kiu_pause = self.game.as_ref().is_some_and(|g| {
+                    g.is_kiu && g.kiu.layout == zakuro_gpu::ScreenLayout::Pause
+                });
+                self.menus.menu_open = false;
+                self.menus.settings_open = false;
+                self.menus.options_open = false;
+                self.keyboard.release();
+                self.set_mouse_aim(None);
+                // If KIU's own Pause (`P` / `START`) screen is open over Practice Range,
+                // pulse START for 2 frames and wait for Practice Range (`sub 7`) to resume
+                // before tapping the bottom-screen PLAYERS/OPTIONS tab.
+                let unpause_delay = if in_kiu_pause { 30 } else { 0 };
+                self.practice_touch_pulse = Some((bx, by, unpause_delay, 6));
+            }
             Action::Reset => {
                 if let Some(path) = self.game.as_ref().map(|game| game.path.clone()) {
                     self.menus.mods.worker.romfs_restart_needed = false;
@@ -7986,6 +8010,25 @@ impl App {
                 }
             }
             self.keyboard.frame_done();
+            if let Some((bx, by, ref mut unpause_delay, ref mut hold_frames)) = self.practice_touch_pulse {
+                if *unpause_delay > 0 {
+                    if *unpause_delay >= 29 {
+                        input.buttons.insert(PadState::START);
+                    } else if *unpause_delay > 2
+                        && game.kiu.layout == zakuro_gpu::ScreenLayout::Together
+                        && game.kiu.together_sub == kiu_common::TOGETHER_SUB_PRACTICE
+                    {
+                        *unpause_delay = 2;
+                    }
+                    *unpause_delay -= 1;
+                    input.touch = None;
+                } else if *hold_frames > 0 {
+                    input.touch = Some((bx, by));
+                    *hold_frames -= 1;
+                } else {
+                    self.practice_touch_pulse = None;
+                }
+            }
             game.system.set_input(input);
             let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
             let before = interpreted(&game.system);
@@ -8914,6 +8957,22 @@ impl App {
         }
         let preview_cache_dir = self.data_dir.as_deref().map(hud_preview::cache_dir);
         let draw_game_mode = self.game.as_ref().map_or(0, |g| g.game_mode);
+        let in_together_practice = self
+            .game
+            .as_ref()
+            .is_some_and(|g| g.is_kiu && g.kiu.in_together_practice);
+        let show_practice_pause_bar = in_together_practice
+            && self
+                .game
+                .as_ref()
+                .is_some_and(|g| g.kiu.layout == zakuro_gpu::ScreenLayout::Pause)
+            && !self.menus.menu_open
+            && !self.menus.settings_open
+            && !self.menus.options_open
+            && !self.menus.multiplayer_open
+            && !self.menus.cheats_open
+            && !self.menus.hud_editor_open
+            && keyboard.is_none();
         let together_badge_sub = self.game.as_ref().and_then(|g| {
             (g.is_kiu && g.kiu.layout == zakuro_gpu::ScreenLayout::Together).then_some(g.kiu.together_sub)
         });
@@ -9091,6 +9150,39 @@ impl App {
                             });
                     });
             }
+            if show_practice_pause_bar {
+                let top_offset = if room.is_some() { 42.0 } else { 12.0 };
+                egui::Area::new(egui::Id::new("kiu_practice_pause_bar"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, top_offset))
+                    .show(ui.ctx(), |ui| {
+                        menus::parchment_frame(6, 0.96).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if menus::parchment_button(
+                                    ui,
+                                    "Players",
+                                    egui::vec2(84.0, 26.0),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(menus::Action::TogetherPracticePlayers);
+                                }
+                                if menus::parchment_button(
+                                    ui,
+                                    "Options",
+                                    egui::vec2(84.0, 26.0),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(menus::Action::TogetherPracticeOptions);
+                                }
+                            });
+                        });
+                    });
+            }
             if show_how_to_play_skip_hint {
                 egui::Area::new(egui::Id::new("how_to_play_skip_hint"))
                     .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -12.0))
@@ -9128,6 +9220,7 @@ impl App {
             match &game {
                 Some((name, fps, recompiled)) => {
                     menus.in_multiplayer = room.is_some() || room_connecting;
+                    menus.in_together_practice = in_together_practice;
                     if menus.in_multiplayer {
                         menus.cheats_open = false;
                     }

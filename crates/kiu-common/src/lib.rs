@@ -968,6 +968,9 @@ pub struct KiuUiState {
     pub pause_hidden: bool,
     /// Active Together / Multiplayer screen sub-state (`0..=10`).
     pub together_sub: u8,
+    /// True while KIU's live guest state is the Together Practice Range waiting room (`sub 7`),
+    /// including while KIU's in-game Pause (`START` / `P`) overlay is open over Practice Range.
+    pub in_together_practice: bool,
     /// True while a native KIU Yes/No/OK dialog modal is open over a Together menu screen.
     pub together_modal: bool,
     /// True while KIU's live `Dialog::UpdateInput` was active on the previous frame (passed
@@ -1007,6 +1010,7 @@ impl KiuUiState {
             pause_sub: 0,
             pause_hidden: false,
             together_sub: 0,
+            in_together_practice: false,
             together_modal: false,
             together_dialog_active: false,
             together_drawer: false,
@@ -1326,6 +1330,8 @@ impl KiuUiState {
         } else {
             false
         };
+
+        self.in_together_practice = guest_together_post == Some(TOGETHER_SUB_PRACTICE);
 
         let desired_layout = if on_pause_post {
             merged(ScreenLayout::Pause)
