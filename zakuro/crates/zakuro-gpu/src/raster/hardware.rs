@@ -10344,6 +10344,19 @@ pub(crate) fn render_device(
     }
     extensions.extend_from_slice(extra);
     crate::device::enable_portability_subset(instance, physical, &mut extensions);
+    let wants_swapchain = extra.iter().any(|&ptr| {
+        // SAFETY: `extra` contains valid static C string pointers from the caller.
+        let name = unsafe { std::ffi::CStr::from_ptr(ptr) };
+        name == ash::khr::swapchain::NAME
+    });
+    let fifo_latest_ready_ext = if wants_swapchain {
+        crate::device::query_fifo_latest_ready_extension(instance, physical)
+    } else {
+        None
+    };
+    if let Some(ext) = fifo_latest_ready_ext {
+        extensions.push(ext.as_ptr());
+    }
     // a viewport depth range past 0..1, for the depth maps that need one:
     // without it those draws work their depth out in the fragment shader,
     // which turns the early depth test off for them. ZAKURO_DEPTH_IN_SHADER=1
@@ -10425,6 +10438,10 @@ pub(crate) fn render_device(
     let mut khr_sync2 = vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
     let mut ext_eds = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default().extended_dynamic_state(true);
     let mut ext_cache_ctrl = vk::PhysicalDevicePipelineCreationCacheControlFeatures::default().pipeline_creation_cache_control(true);
+    let mut fifo_latest_ready_feat = crate::device::PhysicalDevicePresentModeFifoLatestReadyFeatures {
+        present_mode_fifo_latest_ready: vk::TRUE,
+        ..Default::default()
+    };
 
     let mut info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queues)
@@ -10449,6 +10466,9 @@ pub(crate) fn render_device(
     }
     if dynamic.libraries {
         info = info.push_next(&mut library_state);
+    }
+    if fifo_latest_ready_ext.is_some() {
+        info = info.push_next(&mut fifo_latest_ready_feat);
     }
     // SAFETY: the caller checked the device has all of this
     let device = unsafe { instance.create_device(physical, &info, None) }.map_err(vk_error("create a device"))?;
@@ -10487,6 +10507,7 @@ pub(crate) fn render_device(
         use_ext_extended_dynamic_state: use_compat_khr,
         cache_control,
         use_push_descriptor,
+        fifo_latest_ready: fifo_latest_ready_ext.is_some(),
     })
 }
 

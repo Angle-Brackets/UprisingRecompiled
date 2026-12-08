@@ -398,7 +398,7 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                     .response
             });
             let interpolates = gpu && settings.renderer == Renderer::Vulkan && settings.fps_limit != FpsLimit::Fps30;
-            row(ui, "Frame interpolation", "Interpolates 3D motion between Kid Icarus's 30 fps frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). Requires GPU + Vulkan.", |ui| {
+            row(ui, "Frame interpolation", "Interpolates 3D motion between Kid Icarus's 30 fps frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). Adds ~1 game frame (~33 ms) of input latency — disable for snappiest raw aiming at 30 fps. Requires GPU + Vulkan.", |ui| {
                 ui.add_enabled(interpolates, egui::Checkbox::new(&mut settings.frame_interpolation, ""))
             });
             row(ui, "VSync", "Syncs frames to display refresh. Disable for lowest mouse-aim latency or uncapped FPS above your monitor's refresh rate.", |ui| {

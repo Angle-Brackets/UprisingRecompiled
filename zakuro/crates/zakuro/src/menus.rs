@@ -1762,7 +1762,7 @@ impl Menus {
                     .on_hover_text("Draw a game's texture pack, made for Citra or Azahar, put in the textures folder of the game's mods folder.");
                 let interpolates = settings.hardware_rasterizer && settings.renderer == Renderer::Vulkan && settings.fps_limit != FpsLimit::Fps30;
                 ui.add_enabled(interpolates, egui::Checkbox::new(&mut settings.frame_interpolation, "Frame interpolation"))
-                    .on_hover_text("Interpolates 3D motion between 30 fps frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). Requires GPU + Vulkan.");
+                    .on_hover_text("Interpolates 3D motion between 30 fps frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). Adds ~1 game frame (~33 ms) of input latency — disable for snappiest raw aiming at 30 fps. Requires GPU + Vulkan.");
                 ui.add(egui::Slider::new(&mut settings.scale, 1..=9).text("Window scale"));
                 egui::ComboBox::from_label("Screens").selected_text(settings.layout.name()).show_ui(ui, |ui| {
                     for layout in Screens::ALL {

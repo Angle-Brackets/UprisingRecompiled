@@ -144,6 +144,8 @@ pub struct VulkanPresenter {
     /// whether a present waits for the display, as FIFO does.
     waits: bool,
     vsync: bool,
+    /// whether `VK_KHR/EXT_present_mode_fifo_latest_ready` is enabled on this device.
+    fifo_latest_ready: bool,
 
     command_pool: vk::CommandPool,
     command_buffers: Vec<vk::CommandBuffer>,
@@ -260,8 +262,8 @@ impl VulkanPresenter {
         // not destroyed on the way out of a failure below, which leaves what
         // was made from it, as everything else here does
         let shared = ManuallyDrop::new(shared);
-        let device = match shared.as_deref() {
-            Some(shared) => shared.device.clone(),
+        let (device, fifo_latest_ready) = match shared.as_deref() {
+            Some(shared) => (shared.device.clone(), shared.fifo_latest_ready),
             None => {
                 let priorities = [1.0f32];
                 let queue_info = [vk::DeviceQueueCreateInfo::default()
@@ -269,11 +271,23 @@ impl VulkanPresenter {
                     .queue_priorities(&priorities)];
                 let mut device_extensions = swapchain_extension.to_vec();
                 crate::device::enable_portability_subset(&instance, physical_device, &mut device_extensions);
-                let device_info = vk::DeviceCreateInfo::default()
+                let flr_ext = crate::device::query_fifo_latest_ready_extension(&instance, physical_device);
+                if let Some(ext) = flr_ext {
+                    device_extensions.push(ext.as_ptr());
+                }
+                let mut flr_feat = crate::device::PhysicalDevicePresentModeFifoLatestReadyFeatures {
+                    present_mode_fifo_latest_ready: vk::TRUE,
+                    ..Default::default()
+                };
+                let mut device_info = vk::DeviceCreateInfo::default()
                     .queue_create_infos(&queue_info)
                     .enabled_extension_names(&device_extensions);
-                unsafe { instance.create_device(physical_device, &device_info, None) }
-                    .map_err(vk_fail("creating the device"))?
+                if flr_ext.is_some() {
+                    device_info = device_info.push_next(&mut flr_feat);
+                }
+                let dev = unsafe { instance.create_device(physical_device, &device_info, None) }
+                    .map_err(vk_fail("creating the device"))?;
+                (dev, flr_ext.is_some())
             }
         };
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
@@ -535,6 +549,7 @@ impl VulkanPresenter {
             compat,
             waits: true,
             vsync: true,
+            fifo_latest_ready,
             command_pool,
             command_buffers,
             image_available,
@@ -599,19 +614,16 @@ impl VulkanPresenter {
                 .get_physical_device_surface_present_modes(self.physical_device, self.surface)
         }
         .map_err(vk_fail("querying present modes"))?;
-        // mailbox where there is one, the frontend keeps the frames to the
-        // console's rate itself, and a present that waits for the display,
-        // as FIFO does on Mesa under Wayland, holds the next frame back with
-        // it. FIFO is always there otherwise. ZAKURO_PRESENT_MODE=fifo,
-        // mailbox or immediate picks one
-        let wanted = match std::env::var("ZAKURO_PRESENT_MODE").as_deref() {
-            Ok("fifo") => vec![vk::PresentModeKHR::FIFO],
-            Ok("immediate") => vec![vk::PresentModeKHR::IMMEDIATE],
-            Ok("mailbox") => vec![vk::PresentModeKHR::MAILBOX],
-            _ if self.vsync => vec![vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO],
-            _ => vec![vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO],
-        };
-        let present_mode = wanted.into_iter().find(|mode| present_modes.contains(mode)).unwrap_or(vk::PresentModeKHR::FIFO);
+        // Prefer MAILBOX where available, then FIFO_LATEST_READY (AMD Windows / Wayland
+        // low-latency tear-free VSync) before falling back to queued FIFO.
+        // ZAKURO_PRESENT_MODE=fifo, mailbox, fifo_latest_ready, or immediate overrides.
+        let override_mode = std::env::var("ZAKURO_PRESENT_MODE").ok();
+        let present_mode = select_present_mode(
+            &present_modes,
+            self.vsync,
+            self.fifo_latest_ready,
+            override_mode.as_deref(),
+        );
         self.waits = present_mode == vk::PresentModeKHR::FIFO;
         if self.swapchain == vk::SwapchainKHR::null() {
             let name = |mode: vk::PresentModeKHR| match mode {
@@ -619,6 +631,9 @@ impl VulkanPresenter {
                 vk::PresentModeKHR::MAILBOX => "mailbox".to_owned(),
                 vk::PresentModeKHR::IMMEDIATE => "immediate".to_owned(),
                 vk::PresentModeKHR::FIFO_RELAXED => "fifo relaxed".to_owned(),
+                m if m == crate::device::PRESENT_MODE_FIFO_LATEST_READY => {
+                    "fifo latest ready".to_owned()
+                }
                 other => format!("mode {}", other.as_raw()),
             };
             let all: Vec<String> = present_modes.iter().copied().map(name).collect();
@@ -2554,8 +2569,84 @@ impl FrameCapture {
     }
 }
 
+/// Selects the Vulkan swapchain present mode from the surface's advertised modes.
+///
+/// With VSync enabled, prefers `MAILBOX`, then `FIFO_LATEST_READY` (when the device
+/// enabled `VK_KHR/EXT_present_mode_fifo_latest_ready` — eliminates 1–2 frames of
+/// queued `FIFO` latency on AMD Windows and Wayland without tearing), then `FIFO`.
+fn select_present_mode(
+    available: &[vk::PresentModeKHR],
+    vsync: bool,
+    fifo_latest_ready_enabled: bool,
+    override_mode: Option<&str>,
+) -> vk::PresentModeKHR {
+    let flr = crate::device::PRESENT_MODE_FIFO_LATEST_READY;
+    let mut wanted = Vec::with_capacity(4);
+    match override_mode {
+        Some("fifo") => wanted.push(vk::PresentModeKHR::FIFO),
+        Some("immediate") => wanted.push(vk::PresentModeKHR::IMMEDIATE),
+        Some("mailbox") => wanted.push(vk::PresentModeKHR::MAILBOX),
+        Some("fifo_latest_ready") => {
+            if fifo_latest_ready_enabled {
+                wanted.push(flr);
+            }
+            wanted.push(vk::PresentModeKHR::FIFO);
+        }
+        _ if vsync => {
+            wanted.push(vk::PresentModeKHR::MAILBOX);
+            if fifo_latest_ready_enabled {
+                wanted.push(flr);
+            }
+            wanted.push(vk::PresentModeKHR::FIFO);
+        }
+        _ => {
+            wanted.push(vk::PresentModeKHR::IMMEDIATE);
+            wanted.push(vk::PresentModeKHR::MAILBOX);
+            if fifo_latest_ready_enabled {
+                wanted.push(flr);
+            }
+            wanted.push(vk::PresentModeKHR::FIFO);
+        }
+    }
+    wanted
+        .into_iter()
+        .find(|mode| available.contains(mode))
+        .unwrap_or(vk::PresentModeKHR::FIFO)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn select_present_mode_prefers_fifo_latest_ready_when_mailbox_absent() {
+        use ash::vk;
+        use super::select_present_mode;
+
+        let flr = crate::device::PRESENT_MODE_FIFO_LATEST_READY;
+        // AMD Windows typical modes: immediate, fifo, fifo_latest_ready, fifo_relaxed (no mailbox).
+        let amd_win = [
+            vk::PresentModeKHR::IMMEDIATE,
+            vk::PresentModeKHR::FIFO,
+            flr,
+            vk::PresentModeKHR::FIFO_RELAXED,
+        ];
+        assert_eq!(select_present_mode(&amd_win, true, true, None).as_raw(), flr.as_raw());
+        assert_eq!(select_present_mode(&amd_win, true, false, None).as_raw(), vk::PresentModeKHR::FIFO.as_raw());
+        assert_eq!(select_present_mode(&amd_win, false, true, None).as_raw(), vk::PresentModeKHR::IMMEDIATE.as_raw());
+
+        // NVIDIA / Linux with MAILBOX + FIFO_LATEST_READY still prefers MAILBOX with VSync on.
+        let nv = [vk::PresentModeKHR::MAILBOX, flr, vk::PresentModeKHR::FIFO];
+        assert_eq!(select_present_mode(&nv, true, true, None).as_raw(), vk::PresentModeKHR::MAILBOX.as_raw());
+        assert_eq!(select_present_mode(&nv, true, true, Some("fifo_latest_ready")).as_raw(), flr.as_raw());
+        assert_eq!(select_present_mode(&nv, true, false, Some("fifo_latest_ready")).as_raw(), vk::PresentModeKHR::FIFO.as_raw());
+        assert_eq!(select_present_mode(&nv, true, true, Some("fifo")).as_raw(), vk::PresentModeKHR::FIFO.as_raw());
+
+        // Legacy surface with only FIFO falls back cleanly.
+        assert_eq!(
+            select_present_mode(&[vk::PresentModeKHR::FIFO], true, true, None).as_raw(),
+            vk::PresentModeKHR::FIFO.as_raw()
+        );
+    }
+
     #[test]
     fn cauldron_shader_compiles_to_valid_spirv() {
         use naga::back::spv;

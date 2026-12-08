@@ -2124,7 +2124,10 @@ fn apply_hardware_kiu_defaults(
     }
     match profile.tier {
         zakuro_gpu::GpuTier::Discrete if profile.device_local_mb >= 8192 => {
-            settings.resolution = display_scale.clamp(4, 9);
+            // Cap first-launch auto-resolution at 6x (1440p) even on 4K displays so
+            // high-VRAM GPUs stay well within headroom out of the box; players can still
+            // raise the internal resolution slider up to 9x/16x in Settings -> Graphics.
+            settings.resolution = display_scale.clamp(4, 6);
             settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(16));
             settings.frame_interpolation = true;
         }
@@ -9802,7 +9805,7 @@ mod tests {
         use zakuro_gpu::{GpuProfile, GpuTier, VulkanCompatInfo};
         let compat = VulkanCompatInfo::default();
 
-        // High-VRAM discrete GPU on 4K monitor -> 9x (2160p), 16x AF, 60fps interp, 6x window.
+        // High-VRAM discrete GPU on 4K monitor -> capped at 6x (1440p) auto-default, 16x AF, 60fps interp, 6x window.
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
@@ -9810,7 +9813,7 @@ mod tests {
             Some(2160),
             Some(2160),
         );
-        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (9, 6, 16, true));
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (6, 6, 16, true));
 
         // High-VRAM discrete GPU on 1440p monitor -> 6x (1440p), 4x window, 16x AF, 60fps interp.
         let mut s = Settings::default();
