@@ -706,12 +706,32 @@ void main() {
                     vec2(0.0, 4.0), vec2(320.0, 205.0),
                     true, 6.0, vec4(0.65, 0.84, 1.0, 0.92), 1.2, 0.56
                 );
-                comp_card(
-                    col, p, dp,
-                    vec2(345.0, 184.0), vec2(419.0, 206.0),
-                    vec2(218.0, 209.0), vec2(320.0, 240.0),
-                    true, 5.0, vec4(1.0, 1.0, 1.0, 0.85), 0.9, 0.45
+                // Bottom-right control strip (`y=209..240`): LvsD draws `LIGHT/DARK` (`x=218..320`),
+                // FFA with Custom Handicap draws the wider `HANDICAP` bar (`x=124..320`), and standard
+                // FFA leaves this strip bare parchment (omit card cleanly when empty).
+                vec3 ref_p = sample_bot_fast(vec2(72.0 / 320.0, 224.0 / 240.0));
+                bool has_handicap =
+                    length(sample_bot_fast(vec2(150.0 / 320.0, 224.0 / 240.0)) - ref_p) > 0.12
+                    || length(sample_bot_fast(vec2(190.0 / 320.0, 224.0 / 240.0)) - ref_p) > 0.12;
+                bool has_team = !has_handicap && (
+                    length(sample_bot_fast(vec2(236.0 / 320.0, 224.0 / 240.0)) - ref_p) > 0.12
+                    || length(sample_bot_fast(vec2(269.0 / 320.0, 224.0 / 240.0)) - ref_p) > 0.12
                 );
+                if (has_handicap) {
+                    comp_card(
+                        col, p, dp,
+                        vec2(276.8, 184.0), vec2(419.0, 206.0),
+                        vec2(124.0, 209.0), vec2(320.0, 240.0),
+                        true, 5.0, vec4(1.0, 1.0, 1.0, 0.85), 0.9, 0.45
+                    );
+                } else if (has_team) {
+                    comp_card(
+                        col, p, dp,
+                        vec2(345.0, 184.0), vec2(419.0, 206.0),
+                        vec2(218.0, 209.0), vec2(320.0, 240.0),
+                        true, 5.0, vec4(1.0, 1.0, 1.0, 0.85), 0.9, 0.45
+                    );
+                }
                 comp_keyed(col, p, dp, vec2(7.0, 160.0), vec2(39.0, 183.0), vec2(0.0, 207.0), vec2(48.0, 240.0), true, 7);
             }
         } else if (sub == 7) {
