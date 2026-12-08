@@ -599,7 +599,7 @@ void main() {
         // Together / Multiplayer Unified 16:9 Presenter (`pad0` = sub 0..=10, `pad1` = flags):
         //   flags bit 0 (`1`): hide team strips in Live Match HUD (`sub == 10`)
         //   flags bit 1 (`2`): guest `Dialog::UpdateInput` or GPU modal dimmer active (`sub <= 6`)
-        //   flags bit 2 (`4`): Lobby Set `WEAPONS`/`POWERS` drawer open (`sub == 3`)
+        //   flags bit 2 (`4`): Lobby or Gear Sets `WEAPONS`/`POWERS` drawer open (`sub ∈ {3, 4}`)
         int sub = int(crop.pad0 + 0.5);
         int tflags = int(crop.pad1 + 0.5);
         bool bot_black = together_bot_is_black();
@@ -629,29 +629,39 @@ void main() {
                 }
             }
             bool native_modal = (tflags & 2) != 0;
-            bool lobby_drawer = (sub == 3) && ((tflags & 4) != 0);
+            bool together_drawer = (sub == 3 || sub == 4) && ((tflags & 4) != 0);
             if (native_modal) {
                 col *= 0.48;
             }
             if (ref_blue > 0.05) {
                 vec3 b_col = sample_bot(uv, duv);
                 vec3 c_norm = clamp((b_col - ref_bg) / ref_blue + vec3(0.0, 0.0, 1.0), 0.0, 1.0);
-                // Protect deep-blue weapon icons strictly inside the opaque carousel interior
-                // and cyan RULES tab center so every rounded outer border gets exact subpixel
-                // anti-aliasing with zero blue fringe.
+                // Protect deep-blue weapon icons strictly inside the opaque card faces,
+                // AUTOEQUIP disk, open drawer interior, and cyan RULES tab center — inset
+                // from every rounded outer edge so every floating card gets exact subpixel
+                // anti-aliasing over parchment with zero blue fringe and zero black backing.
                 bool in_opaque_well =
-                    (!native_modal && sub == 3 && !lobby_drawer && (
-                        (p.x >= 237.0 && p.x <= 416.0 && p.y >= 61.0 && p.y <= 113.0) ||
-                        (length(p - vec2(262.5, 161.0)) < 16.0) ||
-                        (p.x >= 289.0 && p.x <= 343.0 && p.y >= 6.0 && p.y <= 19.0)
+                    (!native_modal && sub == 3 && !together_drawer && (
+                        (p.x >= 295.5 && p.x <= 349.4 && p.y >= 3.4 && p.y <= 16.0) ||
+                        (length(p - vec2(141.9, 193.4)) < 13.5) ||
+                        (p.x >= 188.9 && p.x <= 237.8 && p.y >= 125.0 && p.y <= 163.5) ||
+                        (p.x >= 148.3 && p.x <= 278.3 && p.y >= 127.6 && p.y <= 160.9) ||
+                        (p.x >= 126.0 && p.x <= 300.7 && p.y >= 134.9 && p.y <= 153.6)
                     )) ||
-                    (!native_modal && lobby_drawer && (
-                        (p.x >= 239.0 && p.x <= 415.0 && p.y >= 84.0 && p.y <= 149.0) ||
-                        (p.x >= 290.0 && p.x <= 364.0 && p.y >= 54.0 && p.y <= 192.0)
+                    (!native_modal && sub == 3 && together_drawer && (
+                        (p.x >= 190.5 && p.x <= 236.1 && p.y >= 128.9 && p.y <= 212.3) ||
+                        (p.x >= 159.6 && p.x <= 267.1 && p.y >= 153.0 && p.y <= 180.5) ||
+                        (p.x >= 141.1 && p.x <= 285.6 && p.y >= 159.0 && p.y <= 174.5)
                     )) ||
-                    (!native_modal && sub == 4 && (
-                        (p.x >= 250.0 && p.x <= 416.0 && p.y >= 75.0 && p.y <= 138.0) ||
-                        (p.x >= 296.0 && p.x <= 370.0 && p.y >= 44.0 && p.y <= 182.0)
+                    (!native_modal && sub == 4 && !together_drawer && (
+                        (p.x >= 175.7 && p.x <= 250.9 && p.y >= 131.0 && p.y <= 190.2) ||
+                        (p.x >= 113.3 && p.x <= 313.3 && p.y >= 135.0 && p.y <= 186.2) ||
+                        (p.x >= 78.9 && p.x <= 347.7 && p.y >= 146.2 && p.y <= 175.0)
+                    )) ||
+                    (!native_modal && sub == 4 && together_drawer && (
+                        (p.x >= 188.4 && p.x <= 238.2 && p.y >= 120.9 && p.y <= 212.1) ||
+                        (p.x >= 154.6 && p.x <= 272.1 && p.y >= 147.2 && p.y <= 177.3) ||
+                        (p.x >= 134.4 && p.x <= 292.3 && p.y >= 153.8 && p.y <= 170.7)
                     ));
                 float pure_blue = c_norm.b - max(c_norm.r, c_norm.g);
                 float bg_amt = in_opaque_well

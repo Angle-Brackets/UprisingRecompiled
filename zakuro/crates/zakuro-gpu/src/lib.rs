@@ -668,7 +668,6 @@ impl Gpu {
             self.resources.portraits.together_bot_painted = false;
             self.resources.portraits.together_modal_seen = false;
             self.resources.portraits.together_drawer_open = false;
-            self.resources.portraits.together_carousel_bg_painted = false;
         }
         if (self.resources.portraits.in_play || raster::is_capturing_title(&self.resources.portraits))
             && !self.resources.portraits.fuse_active

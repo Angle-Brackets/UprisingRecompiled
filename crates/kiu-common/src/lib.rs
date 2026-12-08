@@ -380,12 +380,14 @@ pub fn touch_on_bottom_together(
             .or_else(|| map_affine([222.0, 146.0, 354.0, 206.0], [278.0, 176.0], [161.0, 178.0], 0.47))
             .or_else(|| map_affine([6.0, 172.0, 46.0, 207.0], [8.0, 174.0], [3.2, 197.9], 0.75)),
         TOGETHER_SUB_LOBBY if drawer => map_affine([6.0, 176.0, 46.0, 212.0], [8.0, 178.0], [3.2, 197.9], 0.75)
-            .or_else(|| map_affine([236.0, 34.0, 418.0, 200.0], [327.0, 34.0], [160.0, 2.0], 0.70)),
-        TOGETHER_SUB_LOBBY => map_affine([200.0, 0.0, 426.66666, 28.0], [201.0, 2.5], [0.0, 0.0], 0.70)
-            .or_else(|| map_affine([234.0, 57.0, 420.0, 118.0], [234.0, 58.0], [0.0, 70.0], 0.58))
-            .or_else(|| map_affine([234.0, 134.0, 291.0, 191.0], [236.0, 136.0], [3.0, 165.0], 0.72))
-            .or_else(|| map_affine([292.0, 142.0, 424.0, 184.0], [294.0, 144.0], [98.0, 175.0], 0.58)),
-        TOGETHER_SUB_GEAR_SETS => map_affine([246.0, 24.0, 420.0, 192.0], [333.0, 24.0], [160.0, 2.0], 0.70)
+            .or_else(|| map_affine([60.0, 115.0, 366.66666, 216.0], [213.33333, 116.2], [160.0, 2.4], 0.43)),
+        TOGETHER_SUB_LOBBY => map_affine([200.0, 0.0, 426.66666, 27.0], [201.0, 2.0], [0.0, 0.0], 0.70)
+            .or_else(|| map_affine([60.0, 118.0, 366.66666, 171.0], [213.33333, 144.5], [160.0, 120.5], 0.52))
+            .or_else(|| map_affine([120.0, 172.0, 164.0, 215.0], [122.0, 173.5], [3.2, 165.1], 0.54))
+            .or_else(|| map_affine([170.0, 173.0, 307.0, 214.0], [172.0, 175.0], [98.1, 176.0], 0.60)),
+        TOGETHER_SUB_GEAR_SETS if drawer => map_affine([6.0, 176.0, 46.0, 212.0], [8.0, 178.0], [3.2, 197.9], 0.75)
+            .or_else(|| map_affine([58.0, 106.0, 368.66666, 216.0], [213.33333, 107.0], [160.0, 2.4], 0.47)),
+        TOGETHER_SUB_GEAR_SETS => map_affine([58.0, 120.0, 368.66666, 202.0], [213.33333, 161.0], [160.0, 120.5], 0.80)
             .or_else(|| map_affine([6.0, 176.0, 46.0, 212.0], [8.0, 178.0], [3.2, 197.9], 0.75)),
         TOGETHER_SUB_PLAYERS => map_rect([208.0, 46.0, 419.0, 179.0], [0.0, 4.0, 320.0, 205.0])
             .or_else(|| map_rect([345.0, 184.0, 419.0, 206.0], [218.0, 209.0, 320.0, 240.0]))
@@ -1288,7 +1290,7 @@ impl KiuUiState {
             }
             let gpu_modal = gpu_flags.on_together_modal_gpu.load(Ordering::Relaxed);
             self.together_modal = sub <= TOGETHER_SUB_RULES && (dialog_active || gpu_modal);
-            self.together_drawer = sub == TOGETHER_SUB_LOBBY
+            self.together_drawer = matches!(sub, TOGETHER_SUB_LOBBY | TOGETHER_SUB_GEAR_SETS)
                 && !self.together_modal
                 && gpu_flags.on_together_drawer_gpu.load(Ordering::Relaxed);
             gpu_flags.together_sub.store(sub, Ordering::Relaxed);
@@ -1664,8 +1666,8 @@ mod tests {
             (TOGETHER_SUB_ROOT, 310.0 / 426.66666, 70.0 / 240.0),         // FAR AWAY
             (TOGETHER_SUB_CONN_LIST, 310.0 / 426.66666, 95.0 / 240.0),    // Room row
             (TOGETHER_SUB_MODE_SELECT, 140.0 / 426.66666, 175.0 / 240.0), // Light vs Dark
-            (TOGETHER_SUB_LOBBY, 355.0 / 426.66666, 162.0 / 240.0),       // MOVE OUT!
-            (TOGETHER_SUB_GEAR_SETS, 340.0 / 426.66666, 110.0 / 240.0),   // Gear set card
+            (TOGETHER_SUB_LOBBY, 238.0 / 426.66666, 193.0 / 240.0),       // MOVE OUT!
+            (TOGETHER_SUB_GEAR_SETS, 213.3 / 426.66666, 161.0 / 240.0),   // Gear set card
             (TOGETHER_SUB_PLAYERS, 380.0 / 426.66666, 195.0 / 240.0),     // Team switch
             (TOGETHER_SUB_RULES, 360.0 / 426.66666, 180.0 / 240.0),       // OK!
             (TOGETHER_SUB_PRACTICE, 360.0 / 426.66666, 12.0 / 240.0),     // PLAYERS/OPTIONS tab
@@ -1682,9 +1684,35 @@ mod tests {
             assert!((x7 as i32 - x14 as i32).abs() <= 1 && (y7 as i32 - y14 as i32).abs() <= 1);
         }
 
+        // Exact 1:1 stacked Lobby closed-scroller touch mapping:
+        // - Center Set card `(160, 120.5)` -> `(213.33333, 144.5)`
+        // - AUTOEQUIP center `(40, 202)` -> `(141.9, 193.4)`
+        // - MOVE OUT! center `(208, 207)` -> `(237.9, 193.6)`
+        // - RULES tab `(174, 12)` -> `(322.8, 10.4)`
+        for (wx, wy, exp_x, exp_y) in [
+            (213.33333_f32, 144.5_f32, 160_i32, 121_i32),
+            (122.0 + (40.0 - 3.2) * 0.54, 173.5 + (202.0 - 165.1) * 0.54, 40, 202),
+            (172.0 + (208.0 - 98.1) * 0.60, 175.0 + (207.0 - 176.0) * 0.60, 208, 207),
+            (201.0 + 174.0 * 0.70, 2.0 + 12.0 * 0.70, 174, 12),
+        ] {
+            let hit = touch_on_bottom_together(
+                1280,
+                720,
+                FUSE_DECK_WIDTH,
+                false,
+                TOGETHER_SUB_LOBBY,
+                false,
+                false,
+                wx * 3.0,
+                wy * 3.0,
+            )
+            .unwrap();
+            assert!((hit.0 as i32 - exp_x).abs() <= 1 && (hit.1 as i32 - exp_y).abs() <= 1);
+        }
+
         // Exact 1:1 Lobby open-drawer touch mapping (`WEAPONS` button center `(160, 155)`)
-        let drawer_wx = 327.0_f32;
-        let drawer_wy = 34.0 + (155.0 - 2.0) * 0.70;
+        let drawer_wx = 213.33333_f32;
+        let drawer_wy = 116.2 + (155.0 - 2.4) * 0.43;
         let drawer_hit = touch_on_bottom_together(
             1280,
             720,
@@ -1698,6 +1726,36 @@ mod tests {
         )
         .unwrap();
         assert!((drawer_hit.0 as i32 - 160).abs() <= 1 && (drawer_hit.1 as i32 - 155).abs() <= 1);
+
+        // Exact 1:1 Gear Sets (`sub == 4`) closed-scroller & open-drawer touch mapping
+        let gear_closed_hit = touch_on_bottom_together(
+            1280,
+            720,
+            FUSE_DECK_WIDTH,
+            false,
+            TOGETHER_SUB_GEAR_SETS,
+            false,
+            false,
+            213.33333 * 3.0,
+            161.0 * 3.0,
+        )
+        .unwrap();
+        assert!((gear_closed_hit.0 as i32 - 160).abs() <= 1 && (gear_closed_hit.1 as i32 - 121).abs() <= 1);
+
+        let gear_open_wy = 107.0 + (194.0 - 2.4) * 0.47; // `POWERS` button center `(160, 194)`
+        let gear_open_hit = touch_on_bottom_together(
+            1280,
+            720,
+            FUSE_DECK_WIDTH,
+            false,
+            TOGETHER_SUB_GEAR_SETS,
+            false,
+            true,
+            213.33333 * 3.0,
+            gear_open_wy * 3.0,
+        )
+        .unwrap();
+        assert!((gear_open_hit.0 as i32 - 160).abs() <= 1 && (gear_open_hit.1 as i32 - 194).abs() <= 1);
 
         // Centered Join-Room / Yes-No modal clicks on the right half must map onto the
         // centered 256x192 modal box rather than being hijacked by the hidden Connection List
