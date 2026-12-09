@@ -676,6 +676,7 @@ impl Gpu {
                 .together_rendered_active
                 .store(together_active_now, Relaxed);
             self.flags.together_rendered_valid.store(true, Release);
+            self.resources.portraits.together_top_parchment_seen = false;
         }
         let bottom = [self.framebuffers[1].address_a_left, self.framebuffers[1].address_b_left].contains(&output_paddr)
             || (linear_screen_out && out_size == (240, 320));
@@ -702,6 +703,7 @@ impl Gpu {
             self.resources.portraits.together_bot_painted = false;
             self.resources.portraits.together_modal_seen = false;
             self.resources.portraits.together_drawer_open = false;
+            self.resources.portraits.item_card_box = None;
         }
         if (self.resources.portraits.in_play || raster::is_capturing_title(&self.resources.portraits))
             && !self.resources.portraits.fuse_active

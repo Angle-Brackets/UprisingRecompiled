@@ -1492,27 +1492,8 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                 vfp_set_s(&mut ec.ctx, 0, s0 + free_dx * YAW_PER_PIXEL);
                 vfp_set_s(&mut ec.ctx, 1, s1 + free_dy * PITCH_PER_PIXEL);
             }
-        } else if mark == MOUSE_LOOK_FREE {
-            // Direct free camera pan/tilt (yaw + pitch) without centering,
-            // swinging behind Pit, Z-targeting, or firing.
-            *zstate(&mut ec.plugin_state) = ZTargetState::default();
-            let mut across = f32::from_bits(mem_read32(&mut ec.ctx, MAILBOX + 4));
-            let mut down = f32::from_bits(mem_read32(&mut ec.ctx, MAILBOX + 8));
-            mem_write32(&mut ec.ctx, MAILBOX + 4, 0);
-            mem_write32(&mut ec.ctx, MAILBOX + 8, 0);
-            if !across.is_finite() {
-                across = 0.0;
-            }
-            if !down.is_finite() {
-                down = 0.0;
-            }
-            across += free_dx;
-            down += free_dy;
-            let s0 = vfp_s(&ec.ctx, 0);
-            let s1 = vfp_s(&ec.ctx, 1);
-            vfp_set_s(&mut ec.ctx, 0, s0 + across * YAW_PER_PIXEL);
-            vfp_set_s(&mut ec.ctx, 1, s1 + down * PITCH_PER_PIXEL);
         } else if mark == MOUSE_LOOK
+            || mark == MOUSE_LOOK_FREE
             || mark == MOUSE_LOOK_RECENTER
             || mark == MOUSE_LOOK_HOLD
             || mark == MOUSE_LOOK_CENTER
@@ -3236,13 +3217,18 @@ fn rewrite_fighter_marker_entries(entries: &mut [[u32; MARKER_ENTRY_WORDS]], kin
 // (`mode == 2`). Local player is already excluded by `FighterMarkerLoop`
 // (`0x00A2C2F0`) and double-checked here against `read_pit_fighter_entity`.
 //
-// Gated strictly on multiplayer battle engine (`[0x00EE_30A8] == 0x101`) so
-// Solo chapters (e.g. Magnus / Dark Pit) are never altered.
+// Gated strictly on `OnlineManager::initialized` (`[0x00D6_35C0] + 0xB0 != 0`)
+// AND active battle engine (`[0x00EE_30A8] == 0x101`) so Solo chapters (e.g.
+// Magnus / Dark Pit) and Solo Practice Range are never altered.
 def_override!(fn override_007cd5e0<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let ec = &mut *aot_ctx;
-        // Only modify overhead markers during Multiplayer battles / Practice Range.
-        if mem_read32(&mut ec.ctx, 0x00EE_30A8) != 0x101 {
+        // Only modify overhead markers during Together Mode battles / Practice Range.
+        let online_mgr = mem_read32(&mut ec.ctx, crate::KIU_ONLINE_MGR_GLOBAL);
+        let online_active = (0x00D0_0000..0x2000_0000).contains(&online_mgr)
+            && (online_mgr & 3) == 0
+            && mem_read8(&mut ec.ctx, online_mgr + crate::KIU_ONLINE_MGR_INIT_OFFSET) != 0;
+        if !online_active || mem_read32(&mut ec.ctx, 0x00EE_30A8) != 0x101 {
             let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_submit_fighter_marker);
             return;
         }

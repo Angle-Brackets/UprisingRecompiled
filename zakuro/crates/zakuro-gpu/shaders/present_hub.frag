@@ -738,8 +738,10 @@ void main() {
             // 7. Practice Range (Waiting Room):
             if (p.y < 25.3) {
                 col = vec3(0.03, 0.04, 0.06);
-                comp_card(col, p, dp, vec2(8.0, 0.7), vec2(186.0, 24.7), vec2(36.0, 0.0), vec2(342.0, 43.0), false, 0.0, vec4(0.0), 0.0, 0.0);
-                comp_card(col, p, dp, vec2(298.0, 3.3), vec2(421.0, 22.0), vec2(33.0, 0.0), vec2(222.0, 29.0), true, 4.5, vec4(1.0, 1.0, 1.0, 0.72), 0.8, 0.0);
+                comp_card(col, p, dp, vec2(8.0, 0.7), vec2(201.0, 24.7), vec2(36.0, 0.0), vec2(368.0, 43.0), false, 0.0, vec4(0.0), 0.0, 0.0);
+                // Show ONLY the `PLAYERS` tab (`[33..127, 0..29]`), omitting KIU's raw 3DS `OPTIONS` tab
+                // and leaving the top-right corner unobstructed for the Multiplayer status badge.
+                comp_card(col, p, dp, vec2(298.0, 3.3), vec2(359.0, 22.0), vec2(33.0, 0.0), vec2(127.0, 29.0), true, 4.5, vec4(1.0, 1.0, 1.0, 0.72), 0.8, 0.0);
             } else {
                 vec2 suv = vec2(p.x / W, mix(43.0 / 240.0, 1.0, (p.y - 25.3) / (240.0 - 25.3)));
                 col = sample_top(suv, dp / vec2(W, 240.0));
@@ -860,9 +862,30 @@ void main() {
         } else {
             // 10. Live Multiplayer Combat HUD:
             col = sample_top(uv, duv);
-            bool hide_teams = (tflags & 1) != 0;
-            vec3 ref_bg = sample_bot_fast(vec2(160.0 / 320.0, 120.0 / 240.0));
+            // Smoothly slide left & right team strips off the screen edges (`pad1` animates 0 -> 1).
+            float team_slide = clamp(crop.pad1, 0.0, 1.0);
+            float team_ease = team_slide * team_slide * (3.0 - 2.0 * team_slide);
+            float team_off = team_ease * 74.0;
+            // Probe 6 empty margins/corners + center so item pickup toasts or active power
+            // banners covering `(160, 120)` NEVER drop `ref_blue` and turn HUD backgrounds blue,
+            // while full-screen black fades still dim all 6 probes uniformly to 0.
+            vec3 ref_bg = sample_bot_fast(vec2(4.0 / 320.0, 4.0 / 240.0));
             float ref_blue = clamp(ref_bg.b - max(ref_bg.r, ref_bg.g), 0.0, 1.0);
+            const vec2 hud_probes[5] = vec2[5](
+                vec2(316.0 / 320.0, 4.0 / 240.0),
+                vec2(160.0 / 320.0, 48.0 / 240.0),
+                vec2(160.0 / 320.0, 236.0 / 240.0),
+                vec2(316.0 / 320.0, 236.0 / 240.0),
+                vec2(160.0 / 320.0, 120.0 / 240.0)
+            );
+            for (int i = 0; i < 5; i++) {
+                vec3 cand = sample_bot_fast(hud_probes[i]);
+                float b = clamp(cand.b - max(cand.r, cand.g), 0.0, 1.0);
+                if (b > ref_blue) {
+                    ref_bg = cand;
+                    ref_blue = b;
+                }
+            }
             float ref_luma = max(ref_bg.r, max(ref_bg.g, ref_bg.b));
             float hud_vis = ref_blue > 0.05
                 ? clamp(ref_blue, 0.0, 1.0)
@@ -902,7 +925,8 @@ void main() {
                         vec3 premul_fg = clamp(cn - bg_amt * vec3(0.0, 0.0, 1.0), 0.0, 1.0) * hud_vis;
                         col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
                     }
-                    if (!hide_teams) {
+                    float team_vis = hud_vis * (1.0 - smoothstep(0.65, 1.0, team_ease));
+                    if (team_vis > 0.01) {
                         // Analytical `#0000FF` chroma-key player cards:
                         // - Opaque weapon-icon column (`bx < 24.5` left / `bx > 295.5` right) uses tight
                         //   chroma key so bright blue weapons (Beam Claws, etc.) stay 100% vibrant.
@@ -910,58 +934,58 @@ void main() {
                         //   0.08 purple-bar floor so KIU's 80%-alpha card plates stay neutral frosted
                         //   white (ZERO blue tint), Dark Team purple HP bars (`b-r ≈ 0.03`) stay 100%
                         //   solid, player names have ZERO shading halos, and empty FFA slots vanish!
-                        vec2 l_lo = vec2(6.5, 44.5);
-                        vec2 l_hi = vec2(69.5, 108.5);
+                        vec2 l_lo = vec2(6.5 - team_off, 44.5);
+                        vec2 l_hi = vec2(68.0 - team_off, 108.5);
                         if (p.x >= l_lo.x && p.x <= l_hi.x && p.y >= l_lo.y && p.y <= l_hi.y) {
-                            vec2 c_px = mix(vec2(0.0, 52.0), vec2(103.0, 157.0), (p - l_lo) / (l_hi - l_lo));
+                            vec2 c_px = mix(vec2(0.0, 52.0), vec2(100.5, 157.0), (p - l_lo) / (l_hi - l_lo));
                             vec2 c_uv = c_px / vec2(320.0, 240.0);
-                            vec2 c_duv = dp * ((vec2(103.0, 157.0) - vec2(0.0, 52.0)) / (l_hi - l_lo)) / vec2(320.0, 240.0);
+                            vec2 c_duv = dp * ((vec2(100.5, 157.0) - vec2(0.0, 52.0)) / (l_hi - l_lo)) / vec2(320.0, 240.0);
                             vec3 bc = sample_bot(c_uv, c_duv);
                             vec3 cn = clamp((bc - ref_bg) / ref_blue + vec3(0.0, 0.0, 1.0), 0.0, 1.0);
                             float raw_b = clamp(cn.b - max(cn.r, cn.g), 0.0, 1.0);
                             if (c_px.x < 24.5) {
                                 float bg_amt = smoothstep(0.68, 0.90, raw_b);
-                                float fg_a = (1.0 - bg_amt) * hud_vis;
+                                float fg_a = (1.0 - bg_amt) * team_vis;
                                 vec3 fg_col = clamp((cn - bg_amt * vec3(0.0, 0.0, 1.0)) / max(1.0 - bg_amt, 0.001), 0.0, 1.0);
                                 col = mix(col, fg_col, fg_a);
                             } else {
                                 float bg_amt = raw_b < 0.08 ? 0.0 : raw_b;
-                                float fg_a = (1.0 - bg_amt) * hud_vis;
-                                vec3 premul_fg = clamp(cn - bg_amt * vec3(0.0, 0.0, 1.0), 0.0, 1.0) * hud_vis;
+                                float fg_a = (1.0 - bg_amt) * team_vis;
+                                vec3 premul_fg = clamp(cn - bg_amt * vec3(0.0, 0.0, 1.0), 0.0, 1.0) * team_vis;
                                 col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
                             }
                         }
-                        vec2 r_lo = vec2(357.0, 44.5);
-                        vec2 r_hi = vec2(420.0, 108.5);
+                        vec2 r_lo = vec2(358.5 + team_off, 44.5);
+                        vec2 r_hi = vec2(420.0 + team_off, 108.5);
                         if (p.x >= r_lo.x && p.x <= r_hi.x && p.y >= r_lo.y && p.y <= r_hi.y) {
-                            vec2 c_px = mix(vec2(217.0, 52.0), vec2(320.0, 157.0), (p - r_lo) / (r_hi - r_lo));
+                            vec2 c_px = mix(vec2(219.5, 52.0), vec2(320.0, 157.0), (p - r_lo) / (r_hi - r_lo));
                             vec2 c_uv = c_px / vec2(320.0, 240.0);
-                            vec2 c_duv = dp * ((vec2(320.0, 157.0) - vec2(217.0, 52.0)) / (r_hi - r_lo)) / vec2(320.0, 240.0);
+                            vec2 c_duv = dp * ((vec2(320.0, 157.0) - vec2(219.5, 52.0)) / (r_hi - r_lo)) / vec2(320.0, 240.0);
                             vec3 bc = sample_bot(c_uv, c_duv);
                             vec3 cn = clamp((bc - ref_bg) / ref_blue + vec3(0.0, 0.0, 1.0), 0.0, 1.0);
                             float raw_b = clamp(cn.b - max(cn.r, cn.g), 0.0, 1.0);
                             if (c_px.x > 295.5) {
                                 float bg_amt = smoothstep(0.68, 0.90, raw_b);
-                                float fg_a = (1.0 - bg_amt) * hud_vis;
+                                float fg_a = (1.0 - bg_amt) * team_vis;
                                 vec3 fg_col = clamp((cn - bg_amt * vec3(0.0, 0.0, 1.0)) / max(1.0 - bg_amt, 0.001), 0.0, 1.0);
                                 col = mix(col, fg_col, fg_a);
                             } else {
                                 float bg_amt = raw_b < 0.08 ? 0.0 : raw_b;
-                                float fg_a = (1.0 - bg_amt) * hud_vis;
-                                vec3 premul_fg = clamp(cn - bg_amt * vec3(0.0, 0.0, 1.0), 0.0, 1.0) * hud_vis;
+                                float fg_a = (1.0 - bg_amt) * team_vis;
+                                vec3 premul_fg = clamp(cn - bg_amt * vec3(0.0, 0.0, 1.0), 0.0, 1.0) * team_vis;
                                 col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
                             }
                         }
                     }
-                    // Bottom-right Powers Tray (`[45..137, 198..240]`): analytical `#0000FF` key on the
+                    // Bottom-right Powers Tray (`[43.5..137, 198..240]`): analytical `#0000FF` key on the
                     // semi-transparent tray plate + tight key inside opaque power icons so blue power
                     // icons never key out and the rounded white tray has zero blue tint!
-                    vec2 pw_lo = vec2(350.0, 203.0);
+                    vec2 pw_lo = vec2(348.8, 203.0);
                     vec2 pw_hi = vec2(420.0, 235.0);
                     if (p.x >= pw_lo.x && p.x <= pw_hi.x && p.y >= pw_lo.y && p.y <= pw_hi.y) {
-                        vec2 pw_px = mix(vec2(45.0, 198.0), vec2(137.0, 240.0), (p - pw_lo) / (pw_hi - pw_lo));
+                        vec2 pw_px = mix(vec2(43.5, 198.0), vec2(137.0, 240.0), (p - pw_lo) / (pw_hi - pw_lo));
                         vec2 pw_uv = pw_px / vec2(320.0, 240.0);
-                        vec2 pw_duv = dp * ((vec2(137.0, 240.0) - vec2(45.0, 198.0)) / (pw_hi - pw_lo)) / vec2(320.0, 240.0);
+                        vec2 pw_duv = dp * ((vec2(137.0, 240.0) - vec2(43.5, 198.0)) / (pw_hi - pw_lo)) / vec2(320.0, 240.0);
                         vec3 bc = sample_bot(pw_uv, pw_duv);
                         vec3 cn = clamp((bc - ref_bg) / ref_blue + vec3(0.0, 0.0, 1.0), 0.0, 1.0);
                         float raw_b = clamp(cn.b - max(cn.r, cn.g), 0.0, 1.0);
@@ -978,14 +1002,33 @@ void main() {
                             col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
                         }
                     }
+                    // Condensed picked-up item icon (`[176..252, 160..236]` relocated by
+                    // `draw_together_match_hud_bot`), docked right above the Powers Tray.
+                    // Empty `#0000FF` stays 100% invisible; opaque icons use tight chroma-key so
+                    // blue items never key out.
+                    vec2 it_lo = vec2(382.0, 162.0);
+                    vec2 it_hi = vec2(418.0, 198.0);
+                    if (p.x >= it_lo.x && p.x <= it_hi.x && p.y >= it_lo.y && p.y <= it_hi.y) {
+                        vec2 it_px = mix(vec2(176.0, 160.0), vec2(252.0, 236.0), (p - it_lo) / (it_hi - it_lo));
+                        vec2 it_uv = it_px / vec2(320.0, 240.0);
+                        vec2 it_duv = dp * ((vec2(252.0, 236.0) - vec2(176.0, 160.0)) / (it_hi - it_lo)) / vec2(320.0, 240.0);
+                        vec3 bc = sample_bot(it_uv, it_duv);
+                        vec3 cn = clamp((bc - ref_bg) / ref_blue + vec3(0.0, 0.0, 1.0), 0.0, 1.0);
+                        float raw_b = clamp(cn.b - max(cn.r, cn.g), 0.0, 1.0);
+                        float bg_amt = smoothstep(0.68, 0.90, raw_b);
+                        float fg_a = (1.0 - bg_amt) * hud_vis;
+                        vec3 fg_col = clamp((cn - bg_amt * vec3(0.0, 0.0, 1.0)) / max(1.0 - bg_amt, 0.001), 0.0, 1.0);
+                        col = mix(col, fg_col, fg_a);
+                    }
                 } else {
                     comp_keyed(col, p, dp, vec2(176.5, 6.0), vec2(250.0, 19.3), vec2(107.0, 5.0), vec2(217.0, 25.0), true, 6);
                     comp_card(col, p, dp, vec2(194.5, 19.3), vec2(232.0, 31.3), vec2(135.0, 25.0), vec2(187.0, 43.0), true, 3.0, vec4(0.0), 0.0, 0.0);
-                    if (!hide_teams) {
-                        comp_glass_box(col, p, dp, vec2(5.0, 44.0), vec2(73.0, 108.0), 4.5, vec4(0.04, 0.05, 0.07, 0.48 * hud_vis), vec4(1.0, 1.0, 1.0, 0.38 * hud_vis), 0.5);
-                        comp_keyed(col, p, dp, vec2(7.5, 46.5), vec2(70.5, 106.0), vec2(0.0, 60.0), vec2(103.0, 157.0), true, 3);
-                        comp_glass_box(col, p, dp, vec2(353.0, 44.0), vec2(421.0, 108.0), 4.5, vec4(0.04, 0.05, 0.07, 0.48 * hud_vis), vec4(0.78, 0.67, 1.0, 0.38 * hud_vis), 0.5);
-                        comp_keyed(col, p, dp, vec2(355.5, 46.5), vec2(418.5, 106.0), vec2(217.0, 60.0), vec2(320.0, 157.0), true, 3);
+                    float team_vis = hud_vis * (1.0 - smoothstep(0.65, 1.0, team_ease));
+                    if (team_vis > 0.01) {
+                        comp_glass_box(col, p, dp, vec2(5.0 - team_off, 44.0), vec2(73.0 - team_off, 108.0), 4.5, vec4(0.04, 0.05, 0.07, 0.48 * team_vis), vec4(1.0, 1.0, 1.0, 0.38 * team_vis), 0.5);
+                        comp_keyed(col, p, dp, vec2(7.5 - team_off, 46.5), vec2(70.5 - team_off, 106.0), vec2(0.0, 60.0), vec2(100.5, 157.0), true, 3);
+                        comp_glass_box(col, p, dp, vec2(353.0 + team_off, 44.0), vec2(421.0 + team_off, 108.0), 4.5, vec4(0.04, 0.05, 0.07, 0.48 * team_vis), vec4(0.78, 0.67, 1.0, 0.38 * team_vis), 0.5);
+                        comp_keyed(col, p, dp, vec2(355.5 + team_off, 46.5), vec2(418.5 + team_off, 106.0), vec2(219.5, 60.0), vec2(320.0, 157.0), true, 3);
                     }
                     comp_card(
                         col, p, dp,

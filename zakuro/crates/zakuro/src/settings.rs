@@ -1204,6 +1204,8 @@ pub struct Keys {
     pub camera_zoom_in: KeyBind,
     /// Step the Land Battle camera farther from Pit (default Ctrl + Scroll Down).
     pub camera_zoom_out: KeyBind,
+    /// Smoothly slide Together live-match team healthbar strips off/on screen (default Tab).
+    pub toggle_team_bars: KeyBind,
 }
 
 impl Default for Keys {
@@ -1246,13 +1248,14 @@ impl Default for Keys {
                 InputAtom::Mod(ModifierKey::Ctrl),
                 InputAtom::Mouse(MouseBind::WheelDown),
             ]),
+            toggle_team_bars: KeyBind::Key(KeyCode::Tab),
         }
     }
 }
 
 impl Keys {
-    /// All 28 configured bindings (indices match [`Self::all_mut`]).
-    pub fn all(&self) -> [KeyBind; 28] {
+    /// All 29 configured bindings (indices match [`Self::all_mut`]).
+    pub fn all(&self) -> [KeyBind; 29] {
         [
             self.a,
             self.b,
@@ -1282,7 +1285,18 @@ impl Keys {
             self.center_camera,
             self.camera_zoom_in,
             self.camera_zoom_out,
+            self.toggle_team_bars,
         ]
+    }
+
+    /// Iterates configured bindings that are active in the current context (skips Land Battle
+    /// camera zoom slots `26..=27` when `include_zoom` is `false`).
+    pub fn active_slots(&self, include_zoom: bool) -> impl Iterator<Item = KeyBind> {
+        self.all()
+            .into_iter()
+            .enumerate()
+            .filter(move |&(i, _)| include_zoom || (i != 26 && i != 27))
+            .map(|(_, b)| b)
     }
 
     /// whether any non-camera console action (buttons, sticks, sprint, toggle bottom) is bound to `bind`.
@@ -1303,6 +1317,16 @@ impl Keys {
         self.all().contains(&target)
     }
 
+    /// whether any non-Together gameplay or camera binding (excluding `toggle_team_bars`, which only
+    /// acts inside live Together matches) uses `bind`. Keeps Solo `Tab` fast-forward working by default.
+    pub fn binds_outside_together_match(&self, bind: impl Into<KeyBind>) -> bool {
+        let target = bind.into();
+        if target == KeyBind::Unbound {
+            return false;
+        }
+        self.all()[..28].contains(&target)
+    }
+
     /// Whether `bind` is strictly shadowed by a longer, currently satisfied non-wheel binding.
     pub fn is_shadowed_held(
         &self,
@@ -1315,9 +1339,7 @@ impl Keys {
         if bind == KeyBind::Unbound {
             return false;
         }
-        let slots = self.all();
-        let limit = if include_zoom { slots.len() } else { 26 };
-        slots[..limit].iter().any(|&other| {
+        self.active_slots(include_zoom).any(|other| {
             other.len() > bind.len()
                 && other.covers(bind)
                 && other.is_satisfied_held(held_keys, held_mouse, modifiers)
@@ -1360,9 +1382,7 @@ impl Keys {
         modifiers: ModifiersState,
         include_zoom: bool,
     ) -> bool {
-        let slots = self.all();
-        let limit = if include_zoom { slots.len() } else { 26 };
-        slots[..limit].iter().any(|&b| {
+        self.active_slots(include_zoom).any(|b| {
             b.contains_atom(trigger) && b.is_satisfied_held(held_keys, held_mouse, modifiers)
         })
     }
@@ -1376,9 +1396,7 @@ impl Keys {
         modifiers: ModifiersState,
         include_zoom: bool,
     ) -> bool {
-        let slots = self.all();
-        let limit = if include_zoom { slots.len() } else { 26 };
-        slots[..limit].iter().any(|&b| {
+        self.active_slots(include_zoom).any(|b| {
             b.is_combo()
                 && b.contains_atom(trigger)
                 && b.is_satisfied_held(held_keys, held_mouse, modifiers)
@@ -1398,9 +1416,7 @@ impl Keys {
         if !bind.is_satisfied_wheel(wheel, held_keys, held_mouse, modifiers) {
             return false;
         }
-        let slots = self.all();
-        let limit = if include_zoom { slots.len() } else { 26 };
-        !slots[..limit].iter().any(|&other| {
+        !self.active_slots(include_zoom).any(|other| {
             other.len() > bind.len()
                 && other.covers(bind)
                 && other.is_satisfied_wheel(wheel, held_keys, held_mouse, modifiers)
@@ -1416,15 +1432,12 @@ impl Keys {
         modifiers: ModifiersState,
         include_zoom: bool,
     ) -> bool {
-        let slots = self.all();
-        let limit = if include_zoom { slots.len() } else { 26 };
-        slots[..limit]
-            .iter()
-            .any(|&b| b.is_satisfied_wheel(wheel, held_keys, held_mouse, modifiers))
+        self.active_slots(include_zoom)
+            .any(|b| b.is_satisfied_wheel(wheel, held_keys, held_mouse, modifiers))
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyBind); 28] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyBind); 29] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -1454,12 +1467,13 @@ impl Keys {
             ("Center camera", &mut self.center_camera),
             ("Camera zoom in", &mut self.camera_zoom_in),
             ("Camera zoom out", &mut self.camera_zoom_out),
+            ("Toggle match team bars", &mut self.toggle_team_bars),
         ]
     }
 
     /// Whether keyboard/mouse binding `index` (matching [`Self::all_mut`]) is optional and can be cleared to `Unbound`.
     pub const fn is_optional(index: usize) -> bool {
-        matches!(index, 16 | 17 | 23 | 24 | 25 | 26 | 27)
+        matches!(index, 16 | 17 | 23 | 24 | 25 | 26 | 27 | 28)
     }
 
     /// Rebinds action `index` (matching [`Self::all_mut`]) to `bind`.
@@ -1495,8 +1509,9 @@ impl Keys {
     ];
 
     /// Action-first Kid Icarus menu & screen keyboard bindings `(index_in_all_mut, label)`.
-    pub const KIU_MENU_ACTIONS: [(usize, &'static str); 6] = [
+    pub const KIU_MENU_ACTIONS: [(usize, &'static str); 7] = [
         (22, "Toggle Bottom Screen"),
+        (28, "Toggle Match Team Bars"),
         (0, "Confirm / Special (A)"),
         (1, "Cancel / Dismount (B)"),
         (2, "Menu / Dodge (X)"),
@@ -1637,6 +1652,8 @@ pub struct PadButtons {
     pub sprint: Button,
     /// Optional button held on foot to pan/tilt the camera freely without centering or moving the reticle (default Unbound).
     pub free_camera: Button,
+    /// Optional button to smoothly slide Together live-match team healthbar strips off/on screen (default D-Pad Up).
+    pub toggle_team_bars: Button,
 }
 
 impl Default for PadButtons {
@@ -1658,6 +1675,7 @@ impl Default for PadButtons {
             zr: Button::RightTrigger2,
             sprint: Button::LeftThumb,
             free_camera: Button::Unknown,
+            toggle_team_bars: Button::DPadUp,
         }
     }
 }
@@ -1682,7 +1700,7 @@ impl PadButtons {
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 16] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 17] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -1700,17 +1718,19 @@ impl PadButtons {
             ("ZR", &mut self.zr),
             ("Sprint / Dodge", &mut self.sprint),
             ("Free camera pan", &mut self.free_camera),
+            ("Toggle match team bars", &mut self.toggle_team_bars),
         ]
     }
 
     /// Action-first Kid Icarus labels with `(index_in_all_mut, label, optional)` for the parchment UI.
-    pub const KIU_ACTIONS: [(usize, &'static str, bool); 16] = [
+    pub const KIU_ACTIONS: [(usize, &'static str, bool); 17] = [
         (14, "Sprint / Dodge", true),
         (4, "Fire / Attack (L)", false),
         (12, "Fire / Attack Alt (ZL)", true),
         (13, "Fire / Attack Alt (ZR)", true),
         (5, "Z-Target / Recenter (R)", false),
         (15, "Free Camera Pan", true),
+        (16, "Toggle Match Team Bars", true),
         (0, "Confirm / Special (A)", false),
         (1, "Cancel / Dismount (B)", false),
         (2, "Menu / Dodge (X)", false),
@@ -2680,6 +2700,10 @@ pub struct Settings {
     /// mouse's, flying and on foot.
     pub air_aim_speed: f32,
     pub land_aim_speed: f32,
+    /// Apply gentle low-speed easing (mouse acceleration) to mouse aim deltas.
+    /// Off by default for 1:1 raw linear mouse aim in both Air and Land battles.
+    #[serde(default)]
+    pub mouse_acceleration: bool,
     /// Legacy combined mouse invert flags (migrated into Air/Land fields on load).
     #[serde(default, skip_serializing)]
     pub invert_aim_x: bool,
@@ -2710,8 +2734,9 @@ pub struct Settings {
     /// When enabled, hovering the mouse cursor over native KIU menu buttons/dialogs highlights them automatically.
     #[serde(default)]
     pub menu_mouse_hover: bool,
-    /// On-foot camera pan mode for Mouse / Keyboard (Box Aim + Hold/Toggle or Always-On Direct Camera).
-    #[serde(default, deserialize_with = "or_default")]
+    /// On-foot camera pan mode for Mouse / Keyboard (Always-On Direct Camera by default,
+    /// or Box Aim + Hold/Toggle Free Camera Pan).
+    #[serde(default = "default_land_camera_mode", deserialize_with = "or_default_land_camera_mode")]
     pub land_camera_mode: CameraPanMode,
     /// the game stops while another window has the focus.
     pub pause_unfocused: bool,
@@ -2910,6 +2935,7 @@ impl Default for Settings {
             show_controls: false,
             air_aim_speed: 0.3,
             land_aim_speed: 0.3,
+            mouse_acceleration: false,
             invert_aim_x: false,
             invert_aim_y: false,
             invert_air_aim_x: false,
@@ -2921,7 +2947,7 @@ impl Default for Settings {
             land_fov_offset: 0.0,
             scroll_wheel_zoom: false,
             menu_mouse_hover: false,
-            land_camera_mode: CameraPanMode::Hold,
+            land_camera_mode: default_land_camera_mode(),
             pause_unfocused: true,
             recapture_mouse: true,
             discord_presence: false,
@@ -2997,6 +3023,17 @@ fn default_unit_scale() -> f32 {
 
 fn default_touch_opacity() -> f32 {
     0.75
+}
+
+fn default_land_camera_mode() -> CameraPanMode {
+    CameraPanMode::AlwaysOn
+}
+
+fn or_default_land_camera_mode<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<CameraPanMode, D::Error> {
+    let value = toml::Value::deserialize(deserializer)?;
+    Ok(CameraPanMode::deserialize(value).unwrap_or_else(|_| default_land_camera_mode()))
 }
 
 fn default_sprint_mode() -> SprintMode {
@@ -3673,17 +3710,22 @@ toggle_bottom = "F2"
     #[test]
     fn camera_pan_modes_default_and_roundtrip_independently() {
         let legacy = Settings::from_toml_str("show_fps = true\n").unwrap();
-        assert_eq!(legacy.land_camera_mode, CameraPanMode::Hold);
+        assert_eq!(legacy.land_camera_mode, CameraPanMode::AlwaysOn);
+        assert!(!legacy.mouse_acceleration);
         assert_eq!(legacy.pad_stick_camera_mode, CameraPanMode::Hold);
         assert_eq!(legacy.pad_gyro_camera_mode, CameraPanMode::Hold);
 
         let mut s = Settings::default();
+        assert_eq!(s.land_camera_mode, CameraPanMode::AlwaysOn);
+        assert!(!s.mouse_acceleration);
         s.land_camera_mode = CameraPanMode::Toggle;
+        s.mouse_acceleration = true;
         s.pad_stick_camera_mode = CameraPanMode::AlwaysOn;
         s.pad_gyro_camera_mode = CameraPanMode::Hold;
         let saved = toml::to_string_pretty(&s).unwrap();
         let loaded = Settings::from_toml_str(&saved).unwrap();
         assert_eq!(loaded.land_camera_mode, CameraPanMode::Toggle);
+        assert!(loaded.mouse_acceleration);
         assert_eq!(loaded.pad_stick_camera_mode, CameraPanMode::AlwaysOn);
         assert_eq!(loaded.pad_gyro_camera_mode, CameraPanMode::Hold);
     }

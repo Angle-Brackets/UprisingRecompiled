@@ -871,6 +871,45 @@ pub trait Presenter {
     fn set_vsync(&mut self, _vsync: bool) {}
 }
 
+/// Smoothly animates Together Live Match (`sub == 10`) left/right team card strips
+/// off-screen (`0.0` = visible, `1.0` = slid off-screen) at native display refresh rate.
+///
+/// For all other Together sub-screens (`sub != 10`), passes `flags as f32` through
+/// unmodified and resets the animation clock. On the first frame entering `sub == 10`
+/// (`last_tick.is_none()`), snaps directly to `target` so single-frame tests and match
+/// entries never glitch, then glides over ~200 ms on subsequent toggles.
+pub(crate) fn step_together_teams_slide(
+    slide: &mut f32,
+    last_tick: &mut Option<std::time::Instant>,
+    sub: u8,
+    flags: u8,
+) -> f32 {
+    let target = if (flags & 1) != 0 { 1.0_f32 } else { 0.0_f32 };
+    if sub != 10 {
+        *slide = target;
+        *last_tick = None;
+        return flags as f32;
+    }
+    let now = std::time::Instant::now();
+    match *last_tick {
+        None => {
+            *slide = target;
+            *last_tick = Some(now);
+        }
+        Some(prev) => {
+            let dt = now.saturating_duration_since(prev).as_secs_f32().clamp(0.0, 0.1);
+            *last_tick = Some(now);
+            let step = dt / 0.20;
+            if *slide < target {
+                *slide = (*slide + step).min(target);
+            } else if *slide > target {
+                *slide = (*slide - step).max(target);
+            }
+        }
+    }
+    *slide
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1125,5 +1164,39 @@ mod tests {
 
         let off = Stereo::default();
         assert_eq!(stereo_unmap_pointer(1920, 1080, off, 480.0, 540.0), (1920, 1080, 480.0, 540.0));
+    }
+
+    #[test]
+    fn step_together_teams_slide_snaps_then_glides_smoothly() {
+        let mut slide = 0.0_f32;
+        let mut last_tick = None;
+
+        // Non-match sub-states pass integer flags through unmodified and clear the animation clock.
+        assert_eq!(step_together_teams_slide(&mut slide, &mut last_tick, 3, 6), 6.0);
+        assert!(last_tick.is_none());
+
+        // First frame entering Live Match HUD (`sub == 10`) snaps directly to target (e.g. visible 0.0).
+        assert_eq!(step_together_teams_slide(&mut slide, &mut last_tick, 10, 0), 0.0);
+        assert!(last_tick.is_some());
+
+        // Simulate 100 ms elapsed after toggling hide (`flags == 1`) -> halfway across the 200 ms slide.
+        last_tick = Some(std::time::Instant::now() - std::time::Duration::from_millis(100));
+        let mid = step_together_teams_slide(&mut slide, &mut last_tick, 10, 1);
+        assert!(mid > 0.40 && mid < 0.60, "expected midpoint slide ~0.5, got {mid}");
+
+        // Another 100 ms completes the slide to 1.0.
+        last_tick = Some(std::time::Instant::now() - std::time::Duration::from_millis(100));
+        let done = step_together_teams_slide(&mut slide, &mut last_tick, 10, 1);
+        assert!((done - 1.0).abs() < 1e-3, "expected completed slide 1.0, got {done}");
+
+        // Toggling back (`flags == 0`) glides smoothly back toward 0.0.
+        last_tick = Some(std::time::Instant::now() - std::time::Duration::from_millis(100));
+        let back_mid = step_together_teams_slide(&mut slide, &mut last_tick, 10, 0);
+        assert!(back_mid > 0.40 && back_mid < 0.60, "expected return midpoint ~0.5, got {back_mid}");
+
+        // Fresh single-frame call with `last_tick = None` and `flags = 1` snaps immediately to 1.0.
+        let mut snap_slide = 0.0_f32;
+        let mut snap_tick = None;
+        assert_eq!(step_together_teams_slide(&mut snap_slide, &mut snap_tick, 10, 1), 1.0);
     }
 }

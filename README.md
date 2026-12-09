@@ -19,6 +19,7 @@
 No emulator setup, no external C compiler, and no copyrighted game files shipped—just drop in your own legally dumped, decrypted **USA** or **European** ROM on first launch and it compiles to native machine code in seconds.
 
 - **Widescreen & Ultra HD:** Native **16:9 Widescreen** & **21:9 Ultrawide**, **Land Battle FOV & camera zoom-out**, native **3D reticle scaling**, single-screen menus/HUD, **4× vector HD fonts**, and up to **16× resolution (6400×3840)** with **16× AF**
+- **Online & Local Multiplayer (Together Mode):** Play **Light vs. Dark** and **Free-for-All** with up to **6 players** across Windows, macOS, Linux / Steam Deck, and Android (**USA ↔ EUR cross-region**, zero port forwarding) via **IP-protected Public Rooms**, **Invite Codes**, **LAN**, or legacy **Citra / Azahar** servers — complete with a rebuilt 16:9 Together UI & HUD
 - **High-FPS Playback:** Smooth GPU frame interpolation up to **240+ FPS / Uncapped** with authentic 1× game physics and audio
 - **Modern Controls:** Native **mouse & keyboard**, twin-stick + hardware **HID & DSU gyro** (**DualSense, DS4, Switch Pro, Joy-Con L/R, Wii Remote + Nunchuk, Steam Deck**), **Z-targeting**, optional **Manual Air Battle Barrel Roll**, multi-button mapping, and independent KB+M/controller sprint modes
 - **Japanese Voice Pack (Undub) Support:** Import a decrypted **Undub ROM**, retail **Japanese KIU ROM**, or **LayerFS voice pack** in **Settings → Audio & Window** and switch freely between **English** and **Japanese (Undub)** voices without duplicating a 1.6 GB ROM
@@ -151,6 +152,65 @@ sdmc:/switch/uprisingnx/
 
 ---
 
+## Online & Local Multiplayer (Together Mode)
+
+Play **Light vs. Dark (3v3)** and **Free-for-All** with up to **6 players** online or on the same Wi-Fi — **no router setup or port forwarding required**.
+
+- **Cross-Platform & Cross-Region:** Players on **Windows, macOS, Linux / Steam Deck, and Android** can all play together seamlessly, even if some players have a **USA** ROM and others have a **European** ROM.
+- **Privacy First:** Public Rooms and optional private Invite rooms are **IP Protected** (routed through encrypted cloud relays so nobody ever sees your IP address), and invite codes stay hidden by default for streamers.
+- **Platform Note:** Online multiplayer is currently supported on **Windows, macOS, Linux / Steam Deck, and Android**. Nintendo Switch is offline/local-only for now, and **Pretendo Online** (for playing with real 3DS consoles) is planned for a future update.
+
+### How to Play Together in 2 Quick Steps
+
+> **Why "Nearby"?** The Multiplayer menu links everyone in your room together as if your consoles were sitting next to each other on the couch — so inside the game itself, you always pick **Together → Nearby** *(not "Far Away")*.
+
+1. **Join or Host a Room:** Press **`Esc`** on keyboard (or **`Select` / `Minus`** on controller) and click **Multiplayer**. Set your **Nickname** at the top (it saves automatically and shows up as your in-game name in Together matches!), join or create a room, then click **Back to Game**.
+2. **Start a Match in Together → Nearby:** From the game's main menu, open **Together → Nearby**. One player creates a match (**Create Group**), and everyone else in the room picks **Join Group** to hop straight into the lobby!
+
+### Choosing How to Connect
+
+| Public Rooms *(Browse & Join or Create)* | Invite / Friends *(Private Rooms & IP Privacy)* |
+| :---: | :---: |
+| ![Multiplayer Public Rooms](docs/screenshots/mp_public_rooms.png) | ![Multiplayer Invite and Friends](docs/screenshots/mp_invite_friends.png) |
+
+| Connected Room Lobby *(Invite Code, Live Ping & Host Controls)* | Local Network *(Automatic LAN Discovery)* |
+| :---: | :---: |
+| ![Connected Multiplayer Room](docs/screenshots/mp_connected_lobby.png) | ![Local Network LAN Multiplayer](docs/screenshots/mp_lan.png) |
+
+- **Public Rooms *(Best for jumping into a match with anyone)*:**
+  - Click **Browse & Join** to see active lobbies, or **Create Public Room** to host your own with selectable **Region** (`Auto`, `NA-West`, `NA-East`, `South America`, `EU-West`, `EU-East`, `Middle East`, `Africa`, `Asia-NE`, `Asia-SE`, `Oceania`), **Max Players** (`2–6`), and an optional password.
+  - A **green unlocked padlock** means anyone can join right away; a **red locked padlock** means a password is required (clicking **Join** opens a quick inline password prompt).
+  - Every Uprising Public Room is **IP Protected** by default.
+- **Invite / Friends *(Best for private sessions with friends)*:**
+  - Switch to **Host a Room** to generate a private **Invite Code**, click **Copy Invite**, and send it to your friends. They switch to **Join a Room**, paste the code, and click **Join Room**.
+  - **Hide IP (Private Cloud Relay):** Leave this checked if you want full IP privacy (great for streams or Discord groups). Uncheck it when playing with trusted friends for a direct peer-to-peer connection and the lowest possible ping.
+- **LAN *(Same Wi-Fi / House Party)*:**
+  - Click **Host on LAN** and everyone on your local Wi-Fi or Ethernet sees your room automatically under **Nearby LAN Rooms** — no internet connection required.
+
+### Together Mode in 16:9
+
+![3v3 Light vs. Dark Match on Rail Temple in 16:9](docs/screenshots/together_match_rail_temple.jpg)
+
+| Close-Quarters Combat & Overhead Markers | Single-Screen Pre-Match Lobby & Kit Select |
+| :---: | :---: |
+| ![Together Mode 3v3 Combat](docs/screenshots/together_match_combat.jpg) | ![Together Mode Lobby and Kit Select](docs/screenshots/together_lobby_kit.jpg) |
+
+- **Live Corner Status Badge:** While playing in a room, a compact pill in the top-right corner shows player count, host status, live ping, and whether your link is `Direct` or `Relayed` (for example, `Room · 4P · 38 ms · Direct`).
+- **Host Lobby Tools:** Hosts can view every player's live ping, **Kick** or **Ban** disruptive players, and click **End & Close Room** when finished — or **Back to Game** to keep the room open while playing.
+- **Rebuilt 16:9 Together Mode UI & HUD:** Every Together screen — Mode Select, Gear Select, Waiting Room / Practice Range (with a **Players & Teams** shortcut in Pause), Live Matches, and Post-Match Podium / Mystery Bonus / Standings — runs cleanly on a single 16:9 screen, complete with overhead player HP & weapon markers, your selected Power name above the team bar, and a compact picked-up item slot.
+- **Hideable Side Team Bars:** Press **`Tab`** on keyboard or **`D-Pad Up`** on controller during a match (rebindable in Settings) to smoothly slide the left/right team healthbars off-screen and back on whenever you want a cleaner view.
+- **Built-In Fair Play:** Cheats, Save States, and Z-Target auto lock-on are automatically disabled while you're in a multiplayer room so matches stay fair, and opening the Pause or Settings menu keeps the game running in the background so you never freeze or drop out of a match.
+
+<details>
+<summary>Playing with Citra / Azahar Emulator Users & Custom Servers (Advanced)</summary>
+
+- **Citra / Azahar Cross-Play *(Experimental)*:** Open **Multiplayer → Public Rooms** and expand **Legacy Citra / Azahar Servers (UDP ENet)** at the bottom to join an existing Citra or Azahar room by server list or `ip:port` (default port `24872`), then meet up in **Together → Nearby**. *(Note: Uprising Recompiled can join Citra/Azahar rooms, but hosting a Citra/Azahar room must be done from Citra/Azahar or a `citra-room` server; Citra/Azahar connections go directly to the room host's IP without our cloud relay.)*
+- **Custom Public Room Server:** If you run your own Uprising lobby relay server, click **Custom Server...** inside the **Public Rooms** tab to point the browser at it. Most players never need to touch this.
+
+</details>
+
+---
+
 ## Cool Features
 
 ### Native 16:9 Widescreen, 21:9 Ultrawide, 4× HD Vector Text & Up to 16× Ultra HD
@@ -220,6 +280,7 @@ On Nintendo Switch, Handheld and Docked settings are stored separately and switc
 | **Center Reticle** | `T` | `Y` / `△` / `X` |
 | **Activate Power** | `F` | D-Pad Down |
 | **Cycle Powers** | `Q` `E` / `Mouse Wheel` | D-Pad Left / Right |
+| **Toggle Match Team Bars** | `Tab` *(Together matches, rebindable)* | D-Pad Up *(Together matches, rebindable)* |
 | **Toggle Bottom Screen** | `F2` *(rebindable)* | `R3 (Click)` |
 | **Skip Cutscenes / 3DS Start** | `P` | `Start` / `Options` / `+` |
 | **App Pause & Settings** | `Esc` | `View` / `Create` / `Minus` (`-`) or `Home` *(full pad nav)* |
@@ -271,8 +332,10 @@ On Nintendo Switch, Handheld and Docked settings are stored separately and switc
   Yes. It supports full mouse & keyboard aiming (with multi-key combo bindings), twin-stick gamepads, and native SDL3/HID/DSU gyro for **DualSense, DualShock 4, Switch Pro, Joy-Con (L+R), Nintendo Switch 2 USB controllers, Wii Remote + Nunchuk, and Steam Deck**.
 - **Can I import my 3DS / Citra / Azahar saves and install mods?**
   Yes. Import or export decrypted `00.SAV` / `01.SAV` files directly in **Settings → System** (saves with custom 3DS control presets work automatically without breaking fire or power bindings), and install HD texture packs, RomFS mods, or voice packs via the built-in **GameBanana Mod Manager**.
+- **Does it have Online Multiplayer?**
+  Yes! **Together Mode** (**Light vs. Dark** and **Free-for-All**, up to 6 players) works online and over LAN across **Windows, macOS, Linux / Steam Deck, and Android** — including **USA ↔ EUR** cross-region play — with IP-protected Public Rooms, private Invite Codes, automatic LAN discovery, and experimental joining of legacy Citra / Azahar rooms. See [Online & Local Multiplayer (Together Mode)](#online--local-multiplayer-together-mode) above for the 2-step guide.
 - **What are the current limitations?**
-  Online multiplayer and StreetPass are not implemented yet (single-player / offline only), and seeing a new visual effect for the very first time may briefly hitch once while its shader compiles and caches to disk.
+  Online multiplayer is not yet available on Nintendo Switch (offline/local only for now), **Pretendo Online** (for playing with real 3DS consoles) and **StreetPass** are not implemented yet, and seeing a new visual effect for the very first time may briefly hitch once while its shader compiles and caches to disk.
 
 ---
 
@@ -325,6 +388,55 @@ flowchart LR
 | `zakuro/crates/zakuro-core/` | 3DS kernel, HLE services, memory bus, and RomFS/mod loader |
 | `zakuro/crates/zakuro-gpu/` | PICA200 → Vulkan 1.3 renderer, Cranelift vertex shader JIT, and `TwinTape` arbitrary-`t` frame interpolation |
 | `zakuro/crates/zakuro-fs/` | `.cia` / `.3ds` / `.cci` / `.cxi` ROM parser and encryption validator |
+
+</details>
+
+<details>
+<summary>Unified Multiplayer & Networking Architecture</summary>
+
+All online and local multiplayer modes share a single **3DS 802.11 local wireless (`nwm::UDS`)** pipeline bridged to a pluggable **`RoomBackend` / `Link`** layer. The game never knows whether packets travel over Cloudflare WebSockets, Iroh QUIC P2P, local LAN TCP, or legacy Citra/Azahar ENet — every transport delivers the same virtual-MAC `802.11` UDS envelopes.
+
+```mermaid
+flowchart LR
+    classDef game fill:#b45309,stroke:#f59e0b,stroke-width:2px,color:#ffffff
+    classDef core fill:#1d4ed8,stroke:#60a5fa,stroke-width:2px,color:#ffffff
+    classDef transport fill:#6d28d9,stroke:#a78bfa,stroke-width:2px,color:#ffffff
+    classDef remote fill:#0f766e,stroke:#2dd4bf,stroke-width:2px,color:#ffffff
+    classDef ui fill:#334155,stroke:#94a3b8,stroke-width:2px,color:#ffffff
+
+    KIU["KIU Together Mode\n(Nearby: 3v3 LvD / FFA)"]:::game --> UDS["nwm::UDS HLE\n(uds.rs + uds_frame.rs)\n802.11 Beacons · EAPoL · NodeMap\nUSA <-> EUR comm_id Bridge"]:::core
+
+    UDS <-->|"Virtual MAC +\n[type, ch, body]"| Link["Pluggable Room Link\n(room.rs: RoomBackend)\nFair-Play Guard · Live Ping"]:::core
+
+    UI["Multiplayer Overlay\n(kiu_multiplayer.rs)\nRoom Browser · Invites\nKick/Ban · Status Pill"]:::ui <--> Link
+
+    Link <--> WS["Public Rooms\n(ws_room.rs)\nBatched Binary WSS"]:::transport
+    Link <--> P2P["Invite / Friends\n(p2p.rs)\nIroh QUIC Datagrams + Streams"]:::transport
+    Link <--> LAN["LAN Room\n(room.rs + lan_discovery.rs)\nTCP :24873 + UDP Beacons"]:::transport
+    Link <--> Citra["Legacy Citra / Azahar\n(citra_room.rs + lobby_directory.rs)\nUDP ENet v4 :24872 (Join)"]:::transport
+
+    WS <--> CF["Cloudflare Workers + DO\n(services/public-lobby-worker)\nDirectoryDO + Hibernating RoomDO\nIP-Protected Relay"]:::remote
+    P2P <-->|"Direct Hole-Punch\nor Hide-IP Relay"| IrohPeers["Other Uprising Clients\n(Win · macOS · Linux · Android)"]:::remote
+    LAN <--> LanPeers["Same-Wi-Fi Clients\n(Auto LAN Discovery)"]:::remote
+    Citra <--> EmuPeers["Citra / Azahar Rooms\n(Direct IP ENet Host)"]:::remote
+```
+
+- **Authentic 802.11 UDS Framing & Cross-Region Play (`uds.rs` & `uds_frame.rs`):** Implements standard 3DS `nwm::UDS` management/data frames (beacons, auth/assoc, EAPoL Start/Logoff, `NodeMap`, and `802.2` LLC/SNAP `0x876D`/`0x888E` matching Azahar's `nwm_uds`), while transparently bridging **USA (`0x00030110`) ↔ EUR (`0x00030210`)** `wlan_comm_id` values so regions discover and join each other seamlessly.
+- **IP-Protected Public Rooms (`ws_room.rs` & `services/public-lobby-worker/`):** Runs on **Cloudflare Workers + Durable Objects** (`DirectoryDO` global lobby index + per-room `RoomDO` with **WebSocket Hibernation**, password salting/hashing, per-IP rate limiting, and batched binary UDS frames). Neither hosts nor players ever see each other's IP address.
+- **Zero-Port-Forwarding P2P (`p2p.rs`):** Uses encrypted **Iroh QUIC** — gameplay frames ride over **unreliable QUIC datagrams** (eliminating head-of-line blocking) while join/control/member events use reliable streams. Supports **Direct Hole-Punched P2P** for lowest ping or **Hide IP (`RelayOnly`)** through private cloud relays, with live `Direct` vs. `Relayed` path reporting.
+- **LAN & Legacy Emulator Interop (`room.rs`, `lan_discovery.rs`, `citra_room.rs`):** Local Wi-Fi rooms run direct TCP (`:24873`) with zero-config UDP broadcast discovery; legacy Citra/Azahar joining speaks UDP ENet (`network_version = 4`) using the exact same `uds_frame` packets.
+- **Fair Play & Session Isolation:** Connecting to any room automatically disables Cheats, Save States, and Z-Target auto lock-on, keeps the emulation running while the Pause/Settings overlay is open so players never time out, and overrides the save-file name with your saved Multiplayer nickname.
+
+| Path | Role |
+| --- | --- |
+| `zakuro/crates/zakuro-core/src/services/uds.rs` & `uds_frame.rs` | `nwm::UDS` HLE service, 802.11/EAPoL framing, and USA ↔ EUR `wlan_comm_id` bridging |
+| `zakuro/crates/zakuro-core/src/room.rs` | Pluggable `RoomBackend` / `Link` abstraction, virtual MAC router, and LAN TCP room host/client |
+| `zakuro/crates/zakuro/src/p2p.rs` | Iroh QUIC P2P host/client, QUIC datagram gameplay path, hole-punching, and Hide-IP relay mode |
+| `zakuro/crates/zakuro/src/ws_room.rs` | Batched binary WebSocket room client & Public Rooms API client |
+| `zakuro/crates/zakuro/src/lan_discovery.rs` | Automatic UDP LAN room advertiser & browser |
+| `zakuro/crates/zakuro/src/citra_room.rs` & `lobby_directory.rs` | Experimental UDP ENet v4 Citra/Azahar room client & legacy directory fetcher |
+| `zakuro/crates/zakuro/src/kiu_multiplayer.rs` | Parchment Multiplayer overlay UI, host kick/ban controls, and live corner ping/path badge |
+| `services/public-lobby-worker/` | Cloudflare Worker + Durable Objects (`DirectoryDO`, `RoomDO`) IP-protected public lobby & relay |
 
 </details>
 

@@ -70,17 +70,29 @@ pub enum RoomRegion {
     Auto,
     NaWest,
     NaEast,
-    Eu,
-    Apac,
+    SouthAmerica,
+    EuWest,
+    EuEast,
+    MiddleEast,
+    Africa,
+    AsiaNe,
+    AsiaSe,
+    Oceania,
 }
 
 impl RoomRegion {
-    pub const ALL: [RoomRegion; 5] = [
+    pub const ALL: [RoomRegion; 11] = [
         RoomRegion::Auto,
         RoomRegion::NaWest,
         RoomRegion::NaEast,
-        RoomRegion::Eu,
-        RoomRegion::Apac,
+        RoomRegion::SouthAmerica,
+        RoomRegion::EuWest,
+        RoomRegion::EuEast,
+        RoomRegion::MiddleEast,
+        RoomRegion::Africa,
+        RoomRegion::AsiaNe,
+        RoomRegion::AsiaSe,
+        RoomRegion::Oceania,
     ];
 
     pub fn code(self) -> &'static str {
@@ -88,8 +100,14 @@ impl RoomRegion {
             RoomRegion::Auto => "auto",
             RoomRegion::NaWest => "wnam",
             RoomRegion::NaEast => "enam",
-            RoomRegion::Eu => "weur",
-            RoomRegion::Apac => "apac",
+            RoomRegion::SouthAmerica => "sam",
+            RoomRegion::EuWest => "weur",
+            RoomRegion::EuEast => "eeur",
+            RoomRegion::MiddleEast => "me",
+            RoomRegion::Africa => "afr",
+            RoomRegion::AsiaNe => "apac-ne",
+            RoomRegion::AsiaSe => "apac-se",
+            RoomRegion::Oceania => "oc",
         }
     }
 
@@ -98,8 +116,14 @@ impl RoomRegion {
             RoomRegion::Auto => "Auto (Nearest)",
             RoomRegion::NaWest => "NA-West",
             RoomRegion::NaEast => "NA-East",
-            RoomRegion::Eu => "EU",
-            RoomRegion::Apac => "APAC",
+            RoomRegion::SouthAmerica => "South America",
+            RoomRegion::EuWest => "EU-West",
+            RoomRegion::EuEast => "EU-East",
+            RoomRegion::MiddleEast => "Middle East",
+            RoomRegion::Africa => "Africa",
+            RoomRegion::AsiaNe => "Asia-NE (JP/KR)",
+            RoomRegion::AsiaSe => "Asia-SE",
+            RoomRegion::Oceania => "Oceania",
         }
     }
 }

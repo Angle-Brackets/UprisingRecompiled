@@ -714,9 +714,26 @@ impl Unx {
             && self.layout == ScreenLayout::TopOnly
     }
 
-    /// puts the settings for this mode in place: resolution (unless fixed)
-    /// and smooth mode (unless env.txt decides it)
+    fn effective_top_width(&self) -> f32 {
+        kiu_common::effective_top_width(
+            self.settings.preferred_top_width(),
+            self.layout,
+            self.on_title,
+        )
+    }
+
+    fn sync_aspect(&mut self) {
+        let eff_width = self.effective_top_width();
+        let eff_aspect = eff_width / 240.0;
+        zakuro_gpu::set_top_aspect(eff_aspect);
+        kiu_common::set_target_aspect(eff_aspect);
+        self.presenter.set_top_width(eff_width);
+    }
+
+    /// puts the settings for this mode in place: resolution (unless fixed),
+    /// aspect ratio, and smooth mode (unless env.txt decides it)
     fn apply_settings(&mut self) {
+        self.sync_aspect();
         if self.fixed_resolution.is_none() {
             let target = self.auto_scale();
             self.set_scale(target);
@@ -1126,7 +1143,16 @@ pub unsafe extern "C" fn unx_create(nwindow: *mut c_void, rom: *const c_char, da
         window.1,
         resolution,
     );
-    // start in fullscreen (top screen only) by default
+    // start in fullscreen (top screen only) by default, expanding to 16:9 widescreen unless 5:3 was chosen
+    let init_top_width = kiu_common::effective_top_width(
+        settings.preferred_top_width(),
+        ScreenLayout::TopOnly,
+        false,
+    );
+    let init_aspect = init_top_width / 240.0;
+    zakuro_gpu::set_top_aspect(init_aspect);
+    kiu_common::set_target_aspect(init_aspect);
+    presenter.set_top_width(init_top_width);
     presenter.set_layout(ScreenLayout::TopOnly);
     presenter.set_scaling(ScreenFilter::Smooth, false);
 
@@ -1342,11 +1368,18 @@ use kiu_common::{
 
 /// where a touch on the 1280x720 screen lands on the 3DS bottom screen's 320x240,
 /// if it does. Delegates to `kiu_common::touch_on_bottom` shared with the PC port.
-fn touch_on_bottom(layout: ScreenLayout, weapon_sub: u8, pause_sub: u8, x: u16, y: u16) -> Option<(u16, u16)> {
+fn touch_on_bottom(
+    top_width: f32,
+    layout: ScreenLayout,
+    weapon_sub: u8,
+    pause_sub: u8,
+    x: u16,
+    y: u16,
+) -> Option<(u16, u16)> {
     kiu_common::touch_on_bottom(
         1280,
         720,
-        zakuro_gpu::backend::TOP_WIDTH,
+        top_width,
         false,
         layout,
         weapon_sub,
@@ -1577,11 +1610,12 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
             c_stick_y: input.c_stick_y,
             touch: game_touch
                 .then(|| {
+                    let top_width = unx.effective_top_width();
                     if unx.layout == ScreenLayout::Together {
                         touch_on_bottom_together(
                             1280,
                             720,
-                            zakuro_gpu::backend::FUSE_DECK_WIDTH,
+                            top_width,
                             false,
                             unx.together_sub,
                             unx.together_modal,
@@ -1590,7 +1624,14 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
                             input.touch_y as f32,
                         )
                     } else {
-                        touch_on_bottom(unx.layout, unx.weapon_sub, unx.pause_sub, input.touch_x, input.touch_y)
+                        touch_on_bottom(
+                            top_width,
+                            unx.layout,
+                            unx.weapon_sub,
+                            unx.pause_sub,
+                            input.touch_x,
+                            input.touch_y,
+                        )
                     }
                 })
                 .flatten(),
@@ -2027,11 +2068,17 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
     };
     let dialog_active = kiu_common::aot_overrides::tick_dialog_active();
     if desired_layout == ScreenLayout::Together {
-        let gpu_flags = unx.system.gpu.flags();
-        let gpu_valid = gpu_flags.together_rendered_valid.load(std::sync::atomic::Ordering::Acquire);
-        let gpu_active = gpu_valid && gpu_flags.together_rendered_active.load(std::sync::atomic::Ordering::Relaxed);
+        let (gpu_valid, gpu_active, gpu_sub, gpu_modal, gpu_drawer) = {
+            let gpu_flags = unx.system.gpu.flags();
+            let valid = gpu_flags.together_rendered_valid.load(std::sync::atomic::Ordering::Acquire);
+            let active = valid && gpu_flags.together_rendered_active.load(std::sync::atomic::Ordering::Relaxed);
+            let sub = gpu_flags.together_rendered_sub.load(std::sync::atomic::Ordering::Relaxed);
+            let modal = gpu_flags.on_together_modal_gpu.load(std::sync::atomic::Ordering::Relaxed);
+            let drawer = gpu_flags.on_together_drawer_gpu.load(std::sync::atomic::Ordering::Relaxed);
+            (valid, active, sub, modal, drawer)
+        };
         let sub = if gpu_active {
-            gpu_flags.together_rendered_sub.load(std::sync::atomic::Ordering::Relaxed)
+            gpu_sub
         } else {
             guest_together_post.unwrap_or(TOGETHER_SUB_ROOT)
         };
@@ -2047,7 +2094,6 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
                 | kiu_common::TOGETHER_SUB_GEAR_SETS
                 | kiu_common::TOGETHER_SUB_RULES
         );
-        let gpu_modal = gpu_flags.on_together_modal_gpu.load(std::sync::atomic::Ordering::Relaxed);
         unx.together_modal = if !gpu_valid {
             sub <= kiu_common::TOGETHER_SUB_RULES && (dialog_active || gpu_modal)
         } else if !gpu_active {
@@ -2060,7 +2106,7 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
         unx.together_drawer = matches!(sub, kiu_common::TOGETHER_SUB_LOBBY | kiu_common::TOGETHER_SUB_GEAR_SETS)
             && !unx.together_modal
             && (!gpu_valid || gpu_active)
-            && gpu_flags.on_together_drawer_gpu.load(std::sync::atomic::Ordering::Relaxed);
+            && gpu_drawer;
         let mut flags = if unx.together_modal { 2 } else { 0 };
         if unx.together_drawer {
             flags |= 4;
@@ -2138,6 +2184,7 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
             unx.set_smooth(false);
         }
     }
+    unx.sync_aspect();
 
     let overlay = unx.menu_overlay();
     FRAME_PHASE.store(PHASE_PRESENTING, std::sync::atomic::Ordering::Release);

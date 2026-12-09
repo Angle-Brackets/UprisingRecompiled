@@ -180,10 +180,8 @@ pub enum Action {
     /// Preview the top-right parchment achievement unlock popup from Settings -> Achievements.
     #[cfg(not(target_os = "horizon"))]
     TestAchievementPopup,
-    /// Open KIU's Together Practice Range `PLAYERS` tab from the Pause menu.
+    /// Open KIU's Together Waiting Room `PLAYERS` roster & team screen from the Pause menu.
     TogetherPracticePlayers,
-    /// Open KIU's Together Practice Range `OPTIONS` tab from the Pause menu.
-    TogetherPracticeOptions,
 }
 
 /// Live UI state for Settings -> Mods (managed mod library, importer worker, and GameBanana browser).
@@ -419,6 +417,9 @@ pub struct RoomMemberView {
     pub game: String,
     pub mac: [u8; 6],
     pub is_self: bool,
+    /// Optional P2P transport path diagnostic (e.g. `"Direct · 44 ms"` or `"Relayed (US-East) · 121 ms"`).
+    pub path_label: Option<String>,
+    pub path_is_direct: bool,
 }
 
 /// the room the player is in, as the multiplayer window shows it.
@@ -438,10 +439,17 @@ pub struct RoomView {
     pub transport: &'static str,
     /// whether both host and clients have their IP addresses hidden on this transport.
     pub ip_protected: bool,
+    /// read-only P2P path label for clients (e.g. `"Direct"`, `"Relayed (US-East)"`).
+    pub path_label: Option<String>,
+    /// compact P2P path tag for the in-game corner badge (`"Direct"` or `"Relayed"`).
+    pub path_badge: Option<&'static str>,
+    pub path_is_direct: bool,
     /// optional region label (e.g. `"NA-East"`, `"EU"`, `"APAC"`) for cloud-hosted public rooms.
     pub region: Option<String>,
     /// whether this console is hosting the active room.
     pub is_host: bool,
+    /// whether the active room is password-protected.
+    pub has_password: bool,
     /// recent chat & status messages when connected to a Citra/Azahar room.
     pub chat_lines: Vec<String>,
     /// whether text chat input is supported by the active room transport.
@@ -557,18 +565,28 @@ pub(crate) fn setup_parchment_visuals(visuals: &mut egui::Visuals) {
     visuals.selection.bg_fill = RED;
     visuals.selection.stroke = egui::Stroke::new(1.0, Color32::WHITE);
     let widgets = &mut visuals.widgets;
-    for (widget, edge) in [
-        (&mut widgets.inactive, INK),
-        (&mut widgets.hovered, RED),
-        (&mut widgets.active, RED),
-        (&mut widgets.open, RED),
-    ] {
-        widget.bg_fill = Color32::WHITE;
-        widget.weak_bg_fill = Color32::WHITE;
-        widget.bg_stroke = egui::Stroke::new(1.2, edge);
-        widget.fg_stroke = egui::Stroke::new(1.5, INK);
-    }
-    widgets.hovered.weak_bg_fill = PAPER_LINE;
+    widgets.inactive.bg_fill = Color32::WHITE;
+    widgets.inactive.weak_bg_fill = Color32::from_rgb(252, 248, 240);
+    widgets.inactive.bg_stroke = egui::Stroke::new(1.2, INK);
+    widgets.inactive.fg_stroke = egui::Stroke::new(1.5, INK);
+
+    let hover_fill = Color32::from_rgb(248, 232, 190);
+    widgets.hovered.bg_fill = hover_fill;
+    widgets.hovered.weak_bg_fill = hover_fill;
+    widgets.hovered.bg_stroke = egui::Stroke::new(1.6, RED);
+    widgets.hovered.fg_stroke = egui::Stroke::new(1.6, INK);
+
+    let active_fill = Color32::from_rgb(252, 224, 146);
+    widgets.active.bg_fill = active_fill;
+    widgets.active.weak_bg_fill = active_fill;
+    widgets.active.bg_stroke = egui::Stroke::new(1.8, RED);
+    widgets.active.fg_stroke = egui::Stroke::new(1.8, INK);
+
+    let open_fill = Color32::from_rgb(250, 234, 192);
+    widgets.open.bg_fill = open_fill;
+    widgets.open.weak_bg_fill = open_fill;
+    widgets.open.bg_stroke = egui::Stroke::new(1.6, RED);
+    widgets.open.fg_stroke = egui::Stroke::new(1.6, INK);
 }
 
 pub(crate) fn smootherstep(t: f32) -> f32 {
@@ -596,6 +614,7 @@ pub(crate) fn parchment_button(ui: &mut egui::Ui, label: &str, size: Vec2, prima
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let hovered = enabled && response.hovered();
+        let focused = enabled && response.has_focus();
         let active = enabled && response.is_pointer_button_down_on();
         let round = egui::CornerRadius::same(6);
         let painter = ui.painter();
@@ -620,12 +639,16 @@ pub(crate) fn parchment_button(ui: &mut egui::Ui, label: &str, size: Vec2, prima
         } else if primary {
             let fill = if active {
                 Color32::from_rgb(184, 24, 28)
+            } else if focused {
+                Color32::from_rgb(242, 62, 54)
             } else if hovered {
                 Color32::from_rgb(236, 46, 48)
             } else {
                 RED
             };
-            let stroke = if hovered || active {
+            let stroke = if focused {
+                egui::Stroke::new(2.0, Color32::from_rgb(247, 201, 72))
+            } else if hovered || active {
                 egui::Stroke::new(2.0, ORANGE)
             } else {
                 egui::Stroke::new(1.5, INK)
@@ -633,14 +656,18 @@ pub(crate) fn parchment_button(ui: &mut egui::Ui, label: &str, size: Vec2, prima
             (fill, stroke, Color32::WHITE)
         } else {
             let fill = if active {
-                PAPER_SHADOW
+                Color32::from_rgb(236, 200, 120)
+            } else if focused {
+                Color32::from_rgb(252, 224, 146)
             } else if hovered {
-                PAPER_LINE
+                Color32::from_rgb(248, 232, 190)
             } else {
                 Color32::from_rgb(252, 248, 240)
             };
-            let stroke = if hovered || active {
-                egui::Stroke::new(1.6, RED)
+            let stroke = if focused {
+                egui::Stroke::new(2.0, RED)
+            } else if hovered || active {
+                egui::Stroke::new(1.8, RED)
             } else {
                 egui::Stroke::new(1.4, INK)
             };
@@ -663,6 +690,7 @@ pub(crate) fn parchment_button(ui: &mut egui::Ui, label: &str, size: Vec2, prima
         }
     }
     if enabled {
+        crate::pad_nav::record_settings_row(ui.ctx(), response.id);
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
         response
@@ -1212,9 +1240,11 @@ impl Menus {
         recompiled: bool,
         fast: bool,
         jobs: &[Job],
-        saved: Option<&str>,
+        slot_saved: &[Option<String>; 9],
     ) -> Vec<Action> {
         let mut actions = Vec::new();
+        self.slot = self.slot.clamp(1, 9);
+        let saved = slot_saved[(self.slot - 1) as usize].as_deref();
         let ctx = ui.ctx().clone();
         self.draw_toast(&ctx);
         if fast {
@@ -1283,7 +1313,7 @@ impl Menus {
                     // auto-shrinks to content with zero scrollbar; on short phones it
                     // scrolls cleanly instead of clipping off the top/bottom.
                     let body_max_h = (max_height - 144.0).max(110.0);
-                    egui::ScrollArea::vertical()
+                    let pause_scroll = egui::ScrollArea::vertical()
                         .id_salt("kiu_pause_scroll")
                         .max_height(body_max_h)
                         .auto_shrink([false, true])
@@ -1310,13 +1340,16 @@ impl Menus {
                             };
 
                             if self.in_together_practice {
-                                let (players_clicked, options_clicked) =
-                                    pair(ui, "Return to Kit Select", "Practice Options");
-                                if players_clicked {
+                                if parchment_button(
+                                    ui,
+                                    "Players & Teams",
+                                    Vec2::new(content_w, 30.0),
+                                    false,
+                                )
+                                .on_hover_text("Opens the Together Players / Team Roster screen.")
+                                .clicked()
+                                {
                                     actions.push(Action::TogetherPracticePlayers);
-                                }
-                                if options_clicked {
-                                    actions.push(Action::TogetherPracticeOptions);
                                 }
                                 ui.add_space(8.0);
                             }
@@ -1358,7 +1391,7 @@ impl Menus {
                             }
                             ui.add_space(8.0);
 
-                            // Compact parchment Save / Load State bar with slot selector.
+                            // Compact parchment Save / Load State bar with 9-slot dropdown selector.
                             egui::Frame::new()
                                 .fill(PAPER_LINE)
                                 .stroke(egui::Stroke::new(1.0, PAPER_SHADOW))
@@ -1366,14 +1399,20 @@ impl Menus {
                                 .inner_margin(egui::Margin::symmetric(10, 7))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.add(egui::DragValue::new(&mut self.slot).range(1..=9).prefix("Slot "));
-                                        ui.label(
-                                            RichText::new(saved.unwrap_or("Empty slot"))
-                                                .small()
-                                                .color(Color32::from_rgb(84, 74, 66)),
-                                        );
-                                    });
+                                    let slot_label = |slot: u8| -> String {
+                                        match slot_saved[(slot - 1) as usize].as_deref() {
+                                            Some(when) => format!("Slot {slot}  ·  {when}"),
+                                            None => format!("Slot {slot}  ·  Empty"),
+                                        }
+                                    };
+                                    egui::ComboBox::from_id_salt("kiu_save_state_slot")
+                                        .width(ui.available_width())
+                                        .selected_text(slot_label(self.slot))
+                                        .show_ui(ui, |ui| {
+                                            for slot in 1..=9u8 {
+                                                ui.selectable_value(&mut self.slot, slot, slot_label(slot));
+                                            }
+                                        });
                                     ui.add_space(6.0);
                                     let slot_half = ((ui.available_width() - 8.0) * 0.5).floor();
                                     let mp_disabled_tip = "Disabled while connected to a multiplayer room.";
@@ -1474,6 +1513,13 @@ impl Menus {
                                 actions.push(Action::Quit);
                             }
                         });
+                    crate::pad_nav::record_active_scroll(
+                        ui.ctx(),
+                        ui.layer_id(),
+                        pause_scroll.id,
+                        pause_scroll.inner_rect,
+                        pause_scroll.content_size,
+                    );
                     ui.add_space(10.0);
 
                     // Dark ink footer strip matching the unified Settings page.
@@ -1535,10 +1581,20 @@ impl Menus {
                     actions.push(Action::Fullscreen);
                 }
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut self.slot).range(1..=9).prefix("Slot "));
-                    ui.label(RichText::new(saved.unwrap_or("empty")).weak());
-                });
+                let slot_label = |slot: u8| -> String {
+                    match slot_saved[(slot - 1) as usize].as_deref() {
+                        Some(when) => format!("Slot {slot} · {when}"),
+                        None => format!("Slot {slot} · Empty"),
+                    }
+                };
+                egui::ComboBox::from_id_salt("generic_save_state_slot")
+                    .width(200.0)
+                    .selected_text(slot_label(self.slot))
+                    .show_ui(ui, |ui| {
+                        for slot in 1..=9u8 {
+                            ui.selectable_value(&mut self.slot, slot, slot_label(slot));
+                        }
+                    });
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(!self.in_multiplayer, egui::Button::new("Save state").min_size(Vec2::new(98.0, 28.0)))
@@ -2241,26 +2297,85 @@ impl Menus {
 
     pub fn message(&mut self, ctx: &egui::Context) {
         let Some(text) = self.message.clone() else { return };
-        egui::Window::new("Zakuro")
-            .order(egui::Order::Tooltip)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label(text.as_str());
-                ui.horizontal(|ui| {
-                    if let Some((_, report)) = self.report.as_ref().filter(|(about, _)| *about == text) {
-                        if ui.button("Copy info for a report").clicked() {
-                            ui.ctx().copy_text(report.clone());
-                            let _ = crate::android_bridge::copy_to_clipboard(report);
+        let dismiss_key = ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter));
+        let mut dismiss = dismiss_key;
+        if self.kiu_mode {
+            let screen = ctx.content_rect();
+            let width = (screen.width() - 48.0).clamp(280.0, 440.0);
+            let win_resp = egui::Window::new("Notice")
+                .id(egui::Id::new("kiu message"))
+                .title_bar(false)
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .frame(parchment_frame(18, 1.0))
+                .min_width(width)
+                .max_width(width)
+                .show(ctx, |ui| {
+                    setup_parchment_visuals(ui.visuals_mut());
+                    let inner_w = width - 36.0;
+                    ui.set_width(inner_w);
+                    let (title_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 34.0), egui::Sense::hover());
+                    heavy_title(ui.painter(), "NOTICE", title_rect.center().x, title_rect.min.y, 0.85);
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(RichText::new(text.as_str()).color(INK)).wrap());
+                    ui.add_space(12.0);
+                    let report = self.report.as_ref().filter(|(about, _)| *about == text).map(|(_, r)| r.clone());
+                    ui.horizontal(|ui| {
+                        let ok_w = 112.0;
+                        let report_w = if report.is_some() { 172.0 } else { 0.0 };
+                        let gap = if report.is_some() { 10.0 } else { 0.0 };
+                        let lead = ((inner_w - ok_w - report_w - gap) * 0.5).max(0.0);
+                        ui.add_space(lead);
+                        if let Some(report) = report {
+                            if parchment_button(ui, "Copy info for report", Vec2::new(report_w, 30.0), false).clicked() {
+                                ui.ctx().copy_text(report.clone());
+                                let _ = crate::android_bridge::copy_to_clipboard(&report);
+                            }
+                            ui.add_space(gap);
                         }
-                    }
-                    if ui.button("OK").clicked() {
-                        self.message = None;
-                        self.report = None;
-                    }
+                        if parchment_button(ui, "OK", Vec2::new(ok_w, 30.0), true).clicked() {
+                            dismiss = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("Press A / B / Esc to dismiss")
+                                .small()
+                                .color(Color32::from_rgb(96, 86, 76)),
+                        );
+                    });
                 });
-            });
+            if let Some(resp) = win_resp {
+                ctx.move_to_top(resp.response.layer_id);
+            }
+        } else {
+            egui::Window::new("Zakuro")
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(text.as_str());
+                    ui.horizontal(|ui| {
+                        if let Some((_, report)) = self.report.as_ref().filter(|(about, _)| *about == text) {
+                            if ui.button("Copy info for a report").clicked() {
+                                ui.ctx().copy_text(report.clone());
+                                let _ = crate::android_bridge::copy_to_clipboard(report);
+                            }
+                        }
+                        if ui.button("OK").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+        }
+        if dismiss {
+            self.message = None;
+            self.report = None;
+        }
     }
 }
 
@@ -2332,6 +2447,7 @@ fn controls_sections(k: &Keys) -> Vec<(&'static str, Vec<ControlRow>)> {
             row(vec![text("1"), text("2"), text("3")], "Off, air, land"),
             row(vec![text("Mouse")], "Aim in air, turn camera on land"),
             row(vec![n(k.toggle_bottom)], "Toggle classic bottom screen"),
+            row(vec![n(k.toggle_team_bars)], "Toggle match team bars"),
             row(vec![text("H")], "Hide/show bottom screen on pause"),
         ]),
         ("MENUS", vec![
@@ -2846,7 +2962,8 @@ mod tests {
                 &KiuSetupStage::NeedsRom { notice: Some(&notice), hovered_file: false },
             );
             assert!(setup_actions.is_empty());
-            let game_actions = menus.game(ui, "Kid Icarus: Uprising", Some(60.0), true, false, &[], None);
+            let empty_slots: [Option<String>; 9] = std::array::from_fn(|_| None);
+            let game_actions = menus.game(ui, "Kid Icarus: Uprising", Some(60.0), true, false, &[], &empty_slots);
             assert!(game_actions.is_empty());
         })
         .drop_without_applying_deltas();

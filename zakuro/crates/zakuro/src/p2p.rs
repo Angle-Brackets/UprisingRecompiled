@@ -40,6 +40,89 @@ pub enum P2pPrivacyMode {
     RelayOnly,
 }
 
+/// Active transport path reported by Iroh for a P2P connection (read-only diagnostic).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum P2pPathKind {
+    Direct,
+    Relayed { region: Option<String> },
+}
+
+/// Snapshot of a P2P connection's active path and QUIC RTT estimate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct P2pPathInfo {
+    pub kind: P2pPathKind,
+    pub rtt_ms: Option<u32>,
+}
+
+impl P2pPathInfo {
+    pub fn is_direct(&self) -> bool {
+        matches!(self.kind, P2pPathKind::Direct)
+    }
+
+    pub fn short_label(&self) -> String {
+        match &self.kind {
+            P2pPathKind::Direct => "Direct".to_owned(),
+            P2pPathKind::Relayed { region: Some(region) } => format!("Relayed ({region})"),
+            P2pPathKind::Relayed { region: None } => "Relayed".to_owned(),
+        }
+    }
+
+    pub fn badge_tag(&self) -> &'static str {
+        if self.is_direct() { "Direct" } else { "Relayed" }
+    }
+
+    pub fn member_label(&self) -> String {
+        match self.rtt_ms {
+            Some(ms) => format!("{} · {ms} ms", self.short_label()),
+            None => self.short_label(),
+        }
+    }
+}
+
+fn relay_region_label(url: &RelayUrl) -> Option<String> {
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let prefix = host.split('.').next()?;
+    if prefix.starts_with("use") {
+        Some("US-East".to_owned())
+    } else if prefix.starts_with("usw") {
+        Some("US-West".to_owned())
+    } else if prefix.starts_with("eu") {
+        Some("EU".to_owned())
+    } else if prefix.starts_with("ap") {
+        Some("APAC".to_owned())
+    } else if !prefix.is_empty() && prefix.chars().any(|c| c.is_ascii_alphabetic()) {
+        Some(prefix.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Reads the currently selected Iroh QUIC transmission path (`Direct` UDP vs `Relayed`)
+/// without altering transport state or exposing peer IP addresses.
+pub(crate) fn summarize_connection_path(conn: &iroh::endpoint::Connection) -> Option<P2pPathInfo> {
+    let paths = conn.paths();
+    let active = paths
+        .iter()
+        .find(|p| p.is_selected())
+        .or_else(|| paths.iter().find(|p| p.is_ip()))
+        .or_else(|| paths.iter().next())?;
+    let kind = match active.remote_addr() {
+        TransportAddr::Ip(_) => P2pPathKind::Direct,
+        TransportAddr::Relay(url) => P2pPathKind::Relayed {
+            region: relay_region_label(url),
+        },
+        _ => {
+            if active.is_ip() {
+                P2pPathKind::Direct
+            } else {
+                P2pPathKind::Relayed { region: None }
+            }
+        }
+    };
+    let rtt_ms = Some(active.rtt().as_millis().min((NO_PING - 1) as u128) as u32);
+    Some(P2pPathInfo { kind, rtt_ms })
+}
+
 const PATIENCE: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -327,6 +410,7 @@ pub struct P2pHost {
     stop: Arc<AtomicBool>,
     hub: Arc<Mutex<HubCore>>,
     peer_identities: Arc<Mutex<HashMap<Mac, (EndpointId, Option<IpAddr>)>>>,
+    peer_conns: Arc<Mutex<HashMap<Mac, iroh::endpoint::Connection>>>,
     banned_endpoints: Arc<Mutex<HashSet<EndpointId>>>,
     banned_ips: Arc<Mutex<HashSet<IpAddr>>>,
     host_local_ips: HashSet<IpAddr>,
@@ -431,6 +515,8 @@ impl P2pHost {
         let stop = Arc::new(AtomicBool::new(false));
         let peer_identities: Arc<Mutex<HashMap<Mac, (EndpointId, Option<IpAddr>)>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let peer_conns: Arc<Mutex<HashMap<Mac, iroh::endpoint::Connection>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let banned_endpoints: Arc<Mutex<HashSet<EndpointId>>> =
             Arc::new(Mutex::new(HashSet::new()));
         let banned_ips: Arc<Mutex<HashSet<IpAddr>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -438,6 +524,7 @@ impl P2pHost {
         let accept_stop = stop.clone();
         let accept_hub = hub.clone();
         let accept_identities = peer_identities.clone();
+        let accept_conns = peer_conns.clone();
         let accept_banned_eps = banned_endpoints.clone();
         let accept_banned_ips = banned_ips.clone();
         let handshake_sem = Arc::new(Semaphore::new(MAX_P2P_HANDSHAKES));
@@ -464,6 +551,7 @@ impl P2pHost {
                 let hub = accept_hub.clone();
                 let stop = accept_stop.clone();
                 let identities = accept_identities.clone();
+                let conns = accept_conns.clone();
                 let banned_eps = accept_banned_eps.clone();
                 let banned_ips = accept_banned_ips.clone();
                 tokio::spawn(async move {
@@ -483,6 +571,7 @@ impl P2pHost {
                         remote_ip,
                         hub,
                         identities,
+                        conns,
                         banned_eps,
                         banned_ips,
                         stop,
@@ -504,11 +593,33 @@ impl P2pHost {
             stop,
             hub,
             peer_identities,
+            peer_conns,
             banned_endpoints,
             banned_ips,
             host_local_ips,
             local,
         })
+    }
+
+    pub fn peer_path_info(&self, mac: Mac) -> Option<P2pPathInfo> {
+        let conn = self.peer_conns.lock().ok()?.get(&mac)?.clone();
+        summarize_connection_path(&conn)
+    }
+
+    /// Returns the highest active QUIC RTT (in ms) across currently connected P2P peers,
+    /// or `None` when no remote peers have joined yet.
+    pub fn max_peer_rtt_ms(&self) -> Option<u32> {
+        let conns: Vec<iroh::endpoint::Connection> = self
+            .peer_conns
+            .lock()
+            .ok()?
+            .values()
+            .cloned()
+            .collect();
+        conns
+            .iter()
+            .filter_map(|conn| summarize_connection_path(conn).and_then(|info| info.rtt_ms))
+            .max()
     }
 
     pub fn is_relay_only(&self) -> bool {
@@ -543,6 +654,9 @@ impl P2pHost {
             Ok(mut hub) => {
                 let (kicked, failed) = hub.kick(mac, reason);
                 if kicked {
+                    if let Ok(mut conns) = self.peer_conns.lock() {
+                        conns.remove(&mac);
+                    }
                     let identity = self
                         .peer_identities
                         .lock()
@@ -622,6 +736,7 @@ async fn serve_iroh_peer(
     remote_ip: Option<IpAddr>,
     hub: Arc<Mutex<HubCore>>,
     peer_identities: Arc<Mutex<HashMap<Mac, (EndpointId, Option<IpAddr>)>>>,
+    peer_conns: Arc<Mutex<HashMap<Mac, iroh::endpoint::Connection>>>,
     banned_endpoints: Arc<Mutex<HashSet<EndpointId>>>,
     banned_ips: Arc<Mutex<HashSet<IpAddr>>>,
     stop: Arc<AtomicBool>,
@@ -711,6 +826,9 @@ async fn serve_iroh_peer(
                 if let Ok(mut ids) = peer_identities.lock() {
                     ids.insert(*mac, (remote_id, remote_ip));
                 }
+                if let Ok(mut conns) = peer_conns.lock() {
+                    conns.insert(*mac, conn.clone());
+                }
             }
             res
         }
@@ -775,11 +893,31 @@ async fn serve_iroh_peer(
         }
     });
 
-    log::info!("p2p: {nickname} joined the room");
+    let mut last_path_kind = summarize_connection_path(&conn).map(|info| {
+        log::info!(
+            "p2p: {nickname} joined the room via {}",
+            info.member_label()
+        );
+        info.kind
+    });
+    if last_path_kind.is_none() {
+        log::info!("p2p: {nickname} joined the room");
+    }
     while !stop.load(Ordering::Acquire) {
         let Ok(message) = read_frame::<_, ToRoom>(&mut recv).await else {
             break;
         };
+        if matches!(message, ToRoom::Ping(_)) {
+            if let Some(info) = summarize_connection_path(&conn) {
+                if last_path_kind.as_ref() != Some(&info.kind) {
+                    log::info!(
+                        "p2p host: '{nickname}' path switched -> {}",
+                        info.member_label()
+                    );
+                    last_path_kind = Some(info.kind);
+                }
+            }
+        }
         let failed = {
             let Ok(mut guard) = hub.lock() else { break };
             guard.handle_message(mac, message)
@@ -789,6 +927,9 @@ async fn serve_iroh_peer(
 
     peer.shutdown();
     writer_task.abort();
+    if let Ok(mut conns) = peer_conns.lock() {
+        conns.remove(&mac);
+    }
     if let Ok(mut ids) = peer_identities.lock() {
         ids.remove(&mac);
     }
@@ -1054,10 +1195,19 @@ impl P2pConnection {
         let (outbox, mut outgoing) = mpsc::channel::<ClientOut>(CLIENT_OUTBOX_CAPACITY);
         let sending = shared.clone();
         let send_conn = conn.clone();
+        let initial_path_kind = summarize_connection_path(&conn).map(|info| {
+            log::info!(
+                "p2p client: connected to '{}' via {}",
+                shared.room,
+                info.member_label()
+            );
+            info.kind
+        });
         runtime().spawn(async move {
             let mut ping_seq = 1u64;
             let mut ping_tick = tokio::time::interval(PING_INTERVAL);
             let mut batch = Vec::with_capacity(MAX_COALESCE_BYTES);
+            let mut last_path_kind = initial_path_kind;
             loop {
                 tokio::select! {
                     biased;
@@ -1099,6 +1249,15 @@ impl P2pConnection {
                         }
                     }
                     _ = ping_tick.tick() => {
+                        if let Some(info) = summarize_connection_path(&send_conn) {
+                            if last_path_kind.as_ref() != Some(&info.kind) {
+                                log::info!(
+                                    "p2p client: active path switched -> {}",
+                                    info.member_label()
+                                );
+                                last_path_kind = Some(info.kind);
+                            }
+                        }
                         let seq = ping_seq;
                         ping_seq += 1;
                         if let Ok(mut pending) = sending.pending_ping.lock() {
@@ -1219,6 +1378,10 @@ impl P2pConnection {
 
     pub fn ping_ms(&self) -> Option<u32> {
         self.backend.ping_ms()
+    }
+
+    pub fn path_info(&self) -> Option<P2pPathInfo> {
+        summarize_connection_path(&self.conn)
     }
 
     pub fn disconnect_reason(&self) -> Option<String> {
@@ -1705,6 +1868,38 @@ mod tests {
             derive_room_client_key(&session, host_a).public(),
             derive_room_client_key(&session, host_b).public()
         );
+    }
+
+    #[test]
+    fn p2p_path_info_formats_direct_and_relay_regions() {
+        let direct = P2pPathInfo {
+            kind: P2pPathKind::Direct,
+            rtt_ms: Some(42),
+        };
+        assert!(direct.is_direct());
+        assert_eq!(direct.short_label(), "Direct");
+        assert_eq!(direct.badge_tag(), "Direct");
+        assert_eq!(direct.member_label(), "Direct · 42 ms");
+
+        let use1: RelayUrl = "https://use1-1.relay.n0.iroh.link./".parse().unwrap();
+        let usw1: RelayUrl = "https://usw1-1.relay.n0.iroh.link./".parse().unwrap();
+        let euc1: RelayUrl = "https://euc1-1.relay.n0.iroh.link./".parse().unwrap();
+        let aps1: RelayUrl = "https://aps1-1.relay.n0.iroh.link./".parse().unwrap();
+        assert_eq!(relay_region_label(&use1).as_deref(), Some("US-East"));
+        assert_eq!(relay_region_label(&usw1).as_deref(), Some("US-West"));
+        assert_eq!(relay_region_label(&euc1).as_deref(), Some("EU"));
+        assert_eq!(relay_region_label(&aps1).as_deref(), Some("APAC"));
+
+        let relayed = P2pPathInfo {
+            kind: P2pPathKind::Relayed {
+                region: relay_region_label(&use1),
+            },
+            rtt_ms: Some(121),
+        };
+        assert!(!relayed.is_direct());
+        assert_eq!(relayed.short_label(), "Relayed (US-East)");
+        assert_eq!(relayed.badge_tag(), "Relayed");
+        assert_eq!(relayed.member_label(), "Relayed (US-East) · 121 ms");
     }
 
     #[test]

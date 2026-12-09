@@ -18,17 +18,37 @@ export const BROADCAST_MAC: readonly [
   number,
 ] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
 
-export type RegionCode = "wnam" | "enam" | "weur" | "apac";
+export type RegionCode =
+  | "wnam"
+  | "enam"
+  | "sam"
+  | "weur"
+  | "eeur"
+  | "me"
+  | "afr"
+  | "apac"
+  | "apac-ne"
+  | "apac-se"
+  | "oc";
 
 export const REGION_LABELS: Readonly<Record<RegionCode, string>> = {
   wnam: "NA-West",
   enam: "NA-East",
-  weur: "EU",
+  sam: "South America",
+  weur: "EU-West",
+  eeur: "EU-East",
+  me: "Middle East",
+  afr: "Africa",
   apac: "APAC",
+  "apac-ne": "Asia-NE",
+  "apac-se": "Asia-SE",
+  oc: "Oceania",
 };
 
 export interface CfGeoHint {
   continent?: string;
+  country?: string;
+  latitude?: string | number;
   longitude?: string | number;
 }
 
@@ -41,9 +61,59 @@ export function isRegionCode(value: string): value is RegionCode {
   return (
     value === "wnam" ||
     value === "enam" ||
+    value === "sam" ||
     value === "weur" ||
-    value === "apac"
+    value === "eeur" ||
+    value === "me" ||
+    value === "afr" ||
+    value === "apac" ||
+    value === "apac-ne" ||
+    value === "apac-se" ||
+    value === "oc"
   );
+}
+
+const MIDDLE_EAST_COUNTRIES = new Set([
+  "AE",
+  "BH",
+  "CY",
+  "IL",
+  "IQ",
+  "IR",
+  "JO",
+  "KW",
+  "LB",
+  "OM",
+  "PS",
+  "QA",
+  "SA",
+  "SY",
+  "TR",
+  "YE",
+]);
+
+const NE_ASIA_COUNTRIES = new Set(["JP", "KR", "KP", "TW", "HK", "MO", "MN"]);
+
+const SE_ASIA_COUNTRIES = new Set([
+  "BN",
+  "ID",
+  "KH",
+  "LA",
+  "MM",
+  "MY",
+  "PH",
+  "SG",
+  "TH",
+  "TL",
+  "VN",
+]);
+
+function parseCoord(raw: string | number | undefined): number | undefined {
+  if (raw === undefined || raw === null || raw === "") {
+    return undefined;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : undefined;
 }
 
 export function resolveRegion(
@@ -62,19 +132,38 @@ export function resolveRegion(
 
   const continent =
     typeof cf?.continent === "string" ? cf.continent.trim().toUpperCase() : "";
+  const country =
+    typeof cf?.country === "string" ? cf.country.trim().toUpperCase() : "";
+  const lat = parseCoord(cf?.latitude);
+  const lon = parseCoord(cf?.longitude);
 
   let region: RegionCode = "enam";
-  if (continent === "EU" || continent === "AF") {
-    region = "weur";
-  } else if (continent === "AS" || continent === "OC") {
-    region = "apac";
-  } else if (continent === "NA" || continent === "SA") {
-    const rawLon = cf?.longitude;
-    const lon =
-      rawLon !== undefined && rawLon !== null && rawLon !== ""
-        ? Number(rawLon)
-        : -75;
-    region = Number.isFinite(lon) && lon < -100 ? "wnam" : "enam";
+  if (continent === "SA") {
+    region = "sam";
+  } else if (continent === "AF") {
+    region = "afr";
+  } else if (continent === "OC") {
+    region = "oc";
+  } else if (continent === "EU") {
+    region = lon !== undefined && lon >= 18 ? "eeur" : "weur";
+  } else if (continent === "AS") {
+    if (MIDDLE_EAST_COUNTRIES.has(country) || (lon !== undefined && lon < 62)) {
+      region = "me";
+    } else if (
+      NE_ASIA_COUNTRIES.has(country) ||
+      (lon !== undefined && lat !== undefined && lon >= 115 && lat >= 22)
+    ) {
+      region = "apac-ne";
+    } else if (
+      SE_ASIA_COUNTRIES.has(country) ||
+      (lon !== undefined && lat !== undefined && lon >= 92 && lat < 22)
+    ) {
+      region = "apac-se";
+    } else {
+      region = "apac";
+    }
+  } else if (continent === "NA") {
+    region = lon !== undefined && lon < -100 ? "wnam" : "enam";
   }
 
   return {

@@ -1571,7 +1571,7 @@ pub(crate) struct Portraits {
     power_bubble_x: Option<[f32; 2]>,
     /// bottom-screen bounds (`[left, upper, right, lower]`, y-down) of the
     /// active item/weapon/power pickup toast card backing drawn on this frame.
-    item_card_box: Option<[f32; 4]>,
+    pub(crate) item_card_box: Option<[f32; 4]>,
     /// the dialogue box's text the bottom screen drew this frame, for the
     /// top screen when the title draws no subtitles there itself (How to
     /// Play), and the last of it, as with the battle display.
@@ -1843,6 +1843,9 @@ pub(crate) struct Portraits {
     pub(crate) together_modal: bool,
     /// whether the analytical chroma-key clear has been painted onto Together's bottom buffer this frame.
     pub(crate) together_bot_painted: bool,
+    /// whether Together's native menu parchment backdrop was drawn on the top screen this frame
+    /// (false during black loading screens with swirl + tip strip so loading tips are never shrunk or split).
+    pub(crate) together_top_parchment_seen: bool,
     /// whether a modal dimmer/dialog was seen on Together's bottom screen this frame.
     pub(crate) together_modal_seen: bool,
     /// whether Lobby or Gear Sets `WEAPONS`/`POWERS` drawer is open on Together's bottom screen this frame.
@@ -6005,6 +6008,10 @@ fn adjust_together_top(
         3 => {
             // Keep full-screen parchment (`8x256 Rgb565`) and bottom black hint bar (`32x16 L4`, `upper >= 210`).
             if textured && dims == (8 << 16 | 256) && fmt == TextureFormat::Rgb565 {
+                portraits.together_top_parchment_seen = true;
+                return Some((shaded, false));
+            }
+            if !portraits.together_top_parchment_seen {
                 return Some((shaded, false));
             }
             if (textured && dims == (32 << 16 | 16) && fmt == TextureFormat::L4 && upper >= 210.0)
@@ -6096,6 +6103,10 @@ fn adjust_together_top(
         4 => {
             // Keep full-screen parchment (`8x256 Rgb565`) and bottom black hint bar (`32x16 L4`, `upper >= 210`).
             if textured && dims == (8 << 16 | 256) && fmt == TextureFormat::Rgb565 {
+                portraits.together_top_parchment_seen = true;
+                return Some((shaded, false));
+            }
+            if !portraits.together_top_parchment_seen {
                 return Some((shaded, false));
             }
             if (textured && dims == (32 << 16 | 16) && fmt == TextureFormat::L4 && upper >= 210.0)
@@ -6154,8 +6165,14 @@ fn adjust_together_top(
         // -------------------------------------------------------------------------
         6 => {
             // Keep full-screen parchment, globe watermark, outer flourishes, and black footer bar.
-            if (textured && dims == (8 << 16 | 256) && fmt == TextureFormat::Etc1A4)
-                || (textured && dims == (128 << 16 | 256) && fmt == TextureFormat::Etc1A4)
+            if textured && dims == (8 << 16 | 256) && fmt == TextureFormat::Etc1A4 {
+                portraits.together_top_parchment_seen = true;
+                return Some((shaded, false));
+            }
+            if !portraits.together_top_parchment_seen {
+                return Some((shaded, false));
+            }
+            if (textured && dims == (128 << 16 | 256) && fmt == TextureFormat::Etc1A4)
                 || (textured && dims == (128 << 16 | 256) && fmt == TextureFormat::L4)
                 || (!textured && upper >= 200.0)
             {
@@ -6211,8 +6228,14 @@ fn adjust_together_top(
         11 => {
             // Keep full-screen cream/gold vertical gradient BG (`16x256 Etc1`), ornate gold
             // side scroll borders (`32x128 L4`), and bottom black footer hint bar (`upper >= 205`).
-            if (textured && dims == (16 << 16 | 256) && fmt == TextureFormat::Etc1)
-                || (textured && dims == (32 << 16 | 128) && fmt == TextureFormat::L4)
+            if textured && dims == (16 << 16 | 256) && fmt == TextureFormat::Etc1 {
+                portraits.together_top_parchment_seen = true;
+                return Some((shaded, false));
+            }
+            if !portraits.together_top_parchment_seen {
+                return Some((shaded, false));
+            }
+            if (textured && dims == (32 << 16 | 128) && fmt == TextureFormat::L4)
                 || (!textured && upper >= 205.0)
                 || (textured && dims == (16 << 16 | 16) && fmt == TextureFormat::Etc1 && upper >= 205.0)
             {
@@ -6890,10 +6913,12 @@ fn draw_together_match_hud_bot<M: GpuMemory>(
     registers: &[u32],
     memory: &mut M,
     resources: &mut Resources,
-    shaded: Vec<Vertex>,
+    mut shaded: Vec<Vertex>,
 ) -> Option<u32> {
     if !resources.portraits.together_bot_painted {
         resources.portraits.together_bot_painted = true;
+        resources.portraits.item_card_box = None;
+        resources.portraits.power_bubble_x = None;
         paint_together_bot_blue(registers, memory, resources);
     }
 
@@ -6921,6 +6946,130 @@ fn draw_together_match_hud_bot<M: GpuMemory>(
         let by = (v.clip[1] / w * 0.5 + 0.5) * 320.0;
         [320.0 - by, 240.0 - bx]
     };
+
+    // 1b. Selected power name speech bubble & text (mirrors onto bottom-center of top screen
+    //     directly above the Light vs. Dark team healthbar, matching singleplayer `PowerLabelMode::Bottom`):
+    //     Must run before item-card / untextured filters so the speech bubble and its text are
+    //     cleanly stripped from the `#0000FF` bottom buffer (preventing overlap with the relocated
+    //     item icon slot `[176..252, 160..236]`) while keeping the Powers tray `[0..137, 198..240]` intact.
+    if !shaded.is_empty() {
+        let (mut left, mut upper, mut right, mut lower) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for v in &shaded {
+            let [x, y] = to_bot_xy(v);
+            left = left.min(x);
+            upper = upper.min(y);
+            right = right.max(x);
+            lower = lower.max(y);
+        }
+        const SLACK: f32 = 2.0;
+        if textured && is_subtitle(registers) && is_power_label_text(&resources.portraits, &shaded) {
+            mirror_power_label(registers, resources, &shaded);
+            return Some(0);
+        }
+        let in_powers_bubble_region = !is_subtitle(registers)
+            && left >= -SLACK
+            && upper >= 145.0
+            && right <= 225.0 + SLACK
+            && lower <= 240.0 + SLACK
+            && shaded.len() >= 24
+            && shaded
+                .first()
+                .is_some_and(|v| v.color[0] > 0.85 && v.color[1] > 0.85 && v.color[2] > 0.85);
+        if in_powers_bubble_region {
+            let mut tris: Vec<Vertex> = assemble(topology, shaded.len())
+                .flat_map(|(a, b, c)| [shaded[a], shaded[b], shaded[c]])
+                .collect();
+            tris = split_triangles(&tris, |v| (42.0 / 120.0 - 1.0) * v.clip[3] - v.clip[0]);
+            let (mut b_low, mut b_high) = (f32::MAX, f32::MIN);
+            let mut tray_only = Vec::with_capacity(tris.len());
+            for tri in tris.chunks_exact(3) {
+                let bxs = [tri[0], tri[1], tri[2]]
+                    .map(|v| (v.clip[0] / v.clip[3] * 0.5 + 0.5) * 240.0);
+                let mean_bx = (bxs[0] + bxs[1] + bxs[2]) / 3.0;
+                if mean_bx > 42.05 {
+                    b_low = b_low.min(bxs[0].min(bxs[1]).min(bxs[2]));
+                    b_high = b_high.max(bxs[0].max(bxs[1]).max(bxs[2]));
+                } else {
+                    tray_only.extend_from_slice(tri);
+                }
+            }
+            if b_low < b_high {
+                resources.portraits.power_bubble_x = Some([b_low, b_high]);
+                if tray_only.is_empty() {
+                    return Some(0);
+                }
+                let mut regs_buf = copy_regs(registers);
+                let regs = &mut regs_buf[..registers.len()];
+                regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
+                resources.portraits.adding = true;
+                let res = rasterize(regs, memory, resources, Vertices::Shaded(&tray_only));
+                resources.portraits.adding = false;
+                return res;
+            }
+        }
+
+        // 1c. Condensed picked-up item / power toast handling:
+        //     KIU's item pickup toast (`[23..301, 118..191]`) overlaps Player #3 on the Light/Dark
+        //     team cards (`by=52..157`) and the center of the bottom screen. Drop its 9-slice `La4`
+        //     backing and right-side text, and relocate ONLY the picked-up icon on the left side of
+        //     the card 1:1 into a dedicated `#0000FF` staging slot `[176..252, 160..236]` (clear of
+        //     team cards, Powers tray, and all 6 chroma-key probes) for `present_hub.frag` `sub == 10`.
+        if textured {
+            let in_item_card_region = left >= 16.0 - SLACK
+                && upper >= 80.0 - SLACK
+                && right <= 308.0 + SLACK
+                && lower <= 208.0 + SLACK;
+            let is_item_card_backing = in_item_card_region
+                && fmt == TextureFormat::La4
+                && !is_subtitle(registers)
+                && shaded.len() >= 36
+                && left <= 65.0
+                && right >= 225.0
+                && (lower - upper) >= 40.0
+                && (lower - upper) <= 95.0
+                && assemble(topology, shaded.len()).any(|(a, b, c)| {
+                    let pa = to_bot_xy(&shaded[a]);
+                    let pb = to_bot_xy(&shaded[b]);
+                    let pc = to_bot_xy(&shaded[c]);
+                    let tl = pa[0].min(pb[0]).min(pc[0]);
+                    let tr = pa[0].max(pb[0]).max(pc[0]);
+                    tl < 140.0 && tr > 180.0
+                });
+            if is_item_card_backing {
+                resources.portraits.item_card_box = Some([left, upper, right, lower]);
+                return Some(0);
+            }
+            if let Some([cl, cu, cr, cb]) = resources.portraits.item_card_box {
+                let inside_card = left >= cl - SLACK
+                    && upper >= cu - SLACK
+                    && right <= cr + SLACK
+                    && lower <= cb + SLACK;
+                if inside_card {
+                    let is_pickup_icon = !is_subtitle(registers)
+                        && (right - left) < 150.0
+                        && left < cl + 96.0
+                        && right <= cl + 115.0;
+                    if is_pickup_icon {
+                        let dx = 176.0 - (cl + 5.0);
+                        let dy = 160.0 - (cu - 1.0);
+                        for v in &mut shaded {
+                            let [sx, sy] = to_bot_xy(v);
+                            let nx = sx + dx;
+                            let ny = sy + dy;
+                            let w = v.clip[3];
+                            v.clip[0] = ((240.0 - ny) / 120.0 - 1.0) * w;
+                            v.clip[1] = ((320.0 - nx) / 160.0 - 1.0) * w;
+                        }
+                        resources.portraits.adding = true;
+                        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+                        resources.portraits.adding = false;
+                        return res;
+                    }
+                    return Some(0);
+                }
+            }
+        }
+    }
 
     // 2. Per-triangle filter for untextured batches: drop ONLY full-screen taupe backdrop quads
     //    (preserving dark/black fade quads!) and the Timer's horizontal grey-white gradient strip,
@@ -9575,7 +9724,12 @@ fn is_power_label_text(portraits: &Portraits, vertices: &[Vertex]) -> bool {
 /// at full readable scale in white shadowed text (`PowerLabelMode::Bottom`).
 fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[Vertex]) {
     let cfg = resources.hud_cfg();
-    if !cfg.show_powers || cfg.power_label != PowerLabelMode::Bottom {
+    let allow_label = if resources.portraits.together_hud_active {
+        cfg.power_label != PowerLabelMode::Off
+    } else {
+        cfg.power_label == PowerLabelMode::Bottom
+    };
+    if !cfg.show_powers || !allow_label {
         return;
     }
     let Some(top) = resources.portraits.top else { return };
@@ -10527,13 +10681,64 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
             }
         }
     }
+    if resources.portraits.together_hud_active && !resources.portraits.pause_active {
+        resources.portraits.sides = Default::default();
+        resources.portraits.hud.clear();
+        resources.portraits.last_hud.clear();
+        resources.portraits.item_card_box = None;
+        resources.portraits.dialogue.clear();
+        resources.portraits.last_dialogue.clear();
+        resources.portraits.tutorial_dialogue_hold = 0;
+        for draws in &mut resources.portraits.preview_captures {
+            draws.clear();
+        }
+        let mut drew_power_label = false;
+        let hud_cfg = resources.hud_cfg();
+        if resources.portraits.together_sub == 10
+            && !resources.portraits.menu_override
+            && hud_cfg.show_powers
+            && hud_cfg.power_label != PowerLabelMode::Off
+        {
+            let power_label = if bottom_seen || !resources.portraits.power_label.is_empty() {
+                let taken = std::mem::take(&mut resources.portraits.power_label);
+                resources.portraits.last_power_label = taken.clone();
+                taken
+            } else {
+                resources.portraits.last_power_label.clone()
+            };
+            // Lift directly above the Light vs. Dark team healthbar & angel names at bottom center.
+            const TOGETHER_POWER_LABEL_LIFT: f32 = 34.0;
+            let top_target = resources.portraits.top;
+            resources.portraits.adding = true;
+            for mut draw in power_label {
+                if let Some([address, format, dimensions]) = top_target {
+                    draw.registers[REG_COLOR_BUFFER_ADDRESS] = address;
+                    draw.registers[REG_COLOR_BUFFER_FORMAT] = format;
+                    draw.registers[REG_FRAMEBUFFER_DIMENSIONS] = dimensions;
+                }
+                for vertex in &mut draw.vertices {
+                    vertex.clip[0] += (TOGETHER_POWER_LABEL_LIFT / 120.0) * vertex.clip[3];
+                }
+                draw_power_label_outline(&draw.registers, memory, resources, &draw.vertices);
+                rasterize(&draw.registers, memory, resources, Vertices::Shaded(&draw.vertices));
+                eye_snapshot.power_label.push(draw);
+                drew_power_label = true;
+            }
+            resources.portraits.adding = false;
+        } else {
+            resources.portraits.power_label.clear();
+            resources.portraits.last_power_label.clear();
+            resources.portraits.power_bubble_x = None;
+        }
+        resources.portraits.last_eye_snapshot = eye_snapshot;
+        return drew_title || drew_power_label;
+    }
     if ((resources.portraits.in_play
         || resources.portraits.fuse_active
         || resources.portraits.cauldron_active
         || resources.portraits.chapter_active)
         && !resources.portraits.in_battle)
         || resources.portraits.pause_active
-        || resources.portraits.together_hud_active
     {
         resources.portraits.sides = Default::default();
         resources.portraits.hud.clear();
@@ -13530,6 +13735,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
             if resources.portraits.in_play
                 && resources.portraits.in_battle
                 && !resources.portraits.pause_active
+                && !resources.portraits.together_hud_active
                 && is_subtitle(registers)
             {
                 // the CPU decodes its arrays, so we can verify it is KIU's bottom-strip
@@ -13856,7 +14062,8 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                 || resources.portraits.file_active
                 || resources.portraits.profile_active
                 || resources.portraits.weapon_active
-                || together_menu_live(&resources.portraits);
+                || together_menu_live(&resources.portraits)
+                || resources.portraits.together_hud_active;
             #[cfg(feature = "vulkan")]
             if ((resources.portraits.in_play
                 && !special_menu
@@ -18560,6 +18767,7 @@ pub(crate) mod tests {
             TextureFormat::Rgba4 => 4,
             TextureFormat::La4 => 9,
             TextureFormat::L4 => 10,
+            TextureFormat::A4 => 11,
             TextureFormat::Etc1 => 12,
             TextureFormat::Etc1A4 => 13,
             _ => unreachable!("unused test format {fmt:?}"),
@@ -20093,6 +20301,113 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn together_match_hud_bot_condenses_item_card_into_staging_slot() {
+        let base = TEXTURE_UNIT_BASES[0];
+        const FMT_LA4: u32 = 9;
+        const FMT_RGBA8: u32 = 0;
+
+        let make_regs = |fmt_raw: u32, w: u32, h: u32| {
+            let mut regs = target_registers();
+            sized(&mut regs, 240, 320);
+            regs[REG_TEXTURE_CONFIG] = 1;
+            regs[base + 1] = (w << 16) | h;
+            regs[base + 13] = fmt_raw;
+            regs[0x0F8] = 0x000F_000F;
+            regs[0x0FA] = 0;
+            regs
+        };
+        let bottom_rect = |left: f32, upper: f32, right: f32, lower: f32| {
+            rect(240.0 - lower, 320.0 - right, 240.0 - upper, 320.0 - left, (240.0, 320.0))
+        };
+
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+
+        // 1. Batched Light + Dark team cards (36+ La4 verts with NO center-spanning triangles)
+        //    must NOT trigger `item_card_box`.
+        let team_regs = make_regs(FMT_LA4, 256, 256);
+        let mut team_verts = Vec::with_capacity(36);
+        for _ in 0..3 {
+            team_verts.extend_from_slice(&bottom_rect(20.0, 90.0, 102.0, 156.0));
+            team_verts.extend_from_slice(&bottom_rect(218.0, 90.0, 300.0, 156.0));
+        }
+        let _ = draw_together_match_hud_bot(&team_regs, &mut memory, &mut resources, team_verts);
+        assert!(
+            resources.portraits.item_card_box.is_none(),
+            "Light+Dark team cards must not falsely trigger item_card_box"
+        );
+
+        // 2. 9-slice La4 item pickup card backing (`[23..301, 118..191]`) sets `item_card_box`
+        //    and is dropped (0 pixels drawn).
+        let backing_regs = make_regs(FMT_LA4, 256, 256);
+        let mut backing_verts = Vec::with_capacity(54);
+        for _ in 0..9 {
+            backing_verts.extend_from_slice(&bottom_rect(23.0, 118.0, 301.0, 191.0));
+        }
+        let backing_drawn =
+            draw_together_match_hud_bot(&backing_regs, &mut memory, &mut resources, backing_verts);
+        assert_eq!(backing_drawn, Some(0), "item card backing must be dropped");
+        assert!(resources.portraits.item_card_box.is_some());
+
+        // 3. Picked-up icon on left side of card (`[36..100, 121..185]`) is relocated 1:1 into
+        //    the dedicated `[176..252, 160..236]` staging slot and drawn there (not at `36..100`).
+        let icon_regs = make_regs(FMT_RGBA8, 64, 64);
+        let icon_verts = bottom_rect(36.0, 121.0, 100.0, 185.0);
+        let icon_drawn =
+            draw_together_match_hud_bot(&icon_regs, &mut memory, &mut resources, icon_verts);
+        assert!(icon_drawn.unwrap_or(0) > 0, "picked-up item icon must be rasterized into staging slot");
+
+        // 4. Right-side item text/value inside `item_card_box` must be dropped.
+        let text_regs = make_regs(FMT_RGBA8, 512, 128);
+        let text_verts = bottom_rect(133.0, 122.0, 284.0, 167.0);
+        let text_drawn =
+            draw_together_match_hud_bot(&text_regs, &mut memory, &mut resources, text_verts);
+        assert_eq!(text_drawn, Some(0), "item card text must be dropped");
+
+        // 5. Powers tray + white speech bubble (`[0..180, 160..238]`) records `power_bubble_x`
+        //    and strips the speech bubble while keeping the Powers tray (`y >= 198`) intact.
+        resources.portraits.top = Some([0x1F08_0000 >> 3, 0, 256 | (511 << 12)]);
+        resources.portraits.together_hud_active = true;
+        resources.portraits.together_sub = 10;
+        let bubble_regs = make_regs(FMT_LA4, 256, 256);
+        let mut bubble_verts = Vec::with_capacity(36);
+        for _ in 0..3 {
+            bubble_verts.extend_from_slice(&bottom_rect(0.0, 198.0, 136.0, 238.0));
+            bubble_verts.extend_from_slice(&bottom_rect(8.0, 160.0, 180.0, 184.0));
+        }
+        for v in &mut bubble_verts {
+            v.color = [1.0, 1.0, 1.0, 1.0];
+        }
+        let bubble_drawn =
+            draw_together_match_hud_bot(&bubble_regs, &mut memory, &mut resources, bubble_verts);
+        assert!(bubble_drawn.unwrap_or(0) > 0, "Powers tray must remain drawn when speech bubble is stripped");
+        assert!(resources.portraits.power_bubble_x.is_some(), "power speech bubble must be recorded");
+
+        // 6. Selected power name text inside the speech bubble mirrors onto the top screen,
+        //    drops from the bottom screen, and flushes lifted above the Light vs. Dark bar.
+        let label_regs = make_regs(FMT_RGBA8, 512, 128);
+        let label_verts = bottom_rect(14.0, 164.0, 148.0, 182.0);
+        let label_drawn =
+            draw_together_match_hud_bot(&label_regs, &mut memory, &mut resources, label_verts);
+        assert_eq!(label_drawn, Some(0), "power name text must not rasterize onto bottom buffer");
+        assert_eq!(resources.portraits.power_label.len(), 1, "power name must mirror to top screen");
+
+        resources.portraits.bottom_seen = true;
+        assert!(flush_portraits(&mut memory, &mut resources), "flush_portraits must draw power name in Together match");
+        let flushed = &resources.portraits.last_eye_snapshot.power_label;
+        assert_eq!(flushed.len(), 1);
+        let min_above_x = flushed[0]
+            .vertices
+            .iter()
+            .map(|v| (v.clip[0] / v.clip[3] * 0.5 + 0.5) * 240.0)
+            .fold(f32::MAX, f32::min);
+        assert!(
+            min_above_x >= 40.0,
+            "Together match power name must be lifted above the Light vs. Dark bar (got bottom y={min_above_x})"
+        );
+    }
+
+    #[test]
     fn widescreen_hud_scaling_anchors_health_score_islands_and_reticle() {
         let top_rect = |left: f32, upper: f32, right: f32, lower: f32, z0: f32, z1: f32, w: f32| -> Vec<Vertex> {
             let v = |sx: f32, sy: f32, z: f32| {
@@ -20971,13 +21286,16 @@ pub(crate) mod tests {
             );
         }
 
-        // Weapon Stat Card on `sub 3` & `sub 4` must stay smoothly scaled even when sliding
-        // past `upper < 18.0` or `lower > 218.0` (no snap back to 1.0x!).
+        // Weapon Stat Card on `sub 3` & `sub 4` must stay smoothly scaled once parchment is drawn,
+        // even when sliding past `upper < 18.0` or `lower > 218.0` (no snap back to 1.0x!).
+        let parchment_regs = top_tex_regs(8, 256, TextureFormat::Rgb565);
         let card_regs = top_tex_regs(128, 128, TextureFormat::Etc1A4);
         for (sub, scale) in [(3u8, 0.50_f32), (4u8, 0.56_f32)] {
             let mut portraits = Portraits::default();
             portraits.together_menu_active = true;
             portraits.together_sub = sub;
+            let _ = adjust_together_top(&parchment_regs, top_quad_vertices(0.0, 0.0, 400.0, 240.0), &mut portraits);
+            assert!(portraits.together_top_parchment_seen);
             let sliding_card = top_quad_vertices(100.0, 10.0, 300.0, 224.0);
             let (out, _) = adjust_together_top(&card_regs, sliding_card, &mut portraits).unwrap();
             let (mut u, mut d) = (f32::MAX, f32::MIN);
@@ -20993,6 +21311,27 @@ pub(crate) mod tests {
                 d - u
             );
         }
+
+        // Black loading screen after leaving Lobby (`sub 3`, no parchment drawn): loading tip
+        // `256x256 A4` text straddling `y = 216` must pass through 100% unmodified & unsplit!
+        let tip_regs = top_tex_regs(256, 256, TextureFormat::A4);
+        let mut loading_portraits = Portraits::default();
+        loading_portraits.together_menu_active = true;
+        loading_portraits.together_sub = 3;
+        let tip_quad = top_quad_vertices(60.0, 212.0, 340.0, 226.0);
+        let (tip_out, tip_unpacked) =
+            adjust_together_top(&tip_regs, tip_quad, &mut loading_portraits).unwrap();
+        assert!(!tip_unpacked, "loading screen tip text must not be split across cy=216");
+        let (mut tu, mut td) = (f32::MAX, f32::MIN);
+        for v in &tip_out {
+            let [_, y] = to_top_xy(v);
+            tu = tu.min(y);
+            td = td.max(y);
+        }
+        assert!(
+            (tu - 212.0).abs() < 0.05 && (td - 226.0).abs() < 0.05,
+            "loading screen tip text shifted/shrunk to y={tu}..{td}"
+        );
     }
 
     #[test]

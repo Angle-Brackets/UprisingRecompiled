@@ -279,11 +279,35 @@ pub const TOGETHER_SUB_STANDINGS: u8 = 11;
 /// Global `.bss` pointer to KIU's `OnlineManager` singleton (identical across USA & EUR).
 pub const KIU_ONLINE_MGR_GLOBAL: u32 = 0x00D6_35C0;
 /// `OnlineManager::initialized` (`u8`, `1` while Together Mode is active, `0` on shutdown).
-const KIU_ONLINE_MGR_INIT_OFFSET: u32 = 0xB0;
-/// `OnlineManager::local_player_name` (`[u16; 11]`, up to 10 UTF-16LE chars + `0x0000`).
-const KIU_ONLINE_MGR_NAME_OFFSET: u32 = 0xCC;
+pub(crate) const KIU_ONLINE_MGR_INIT_OFFSET: u32 = 0xB0;
+/// Global `.bss` pointer to KIU's `GameInfo` / `GameStageMgr` singleton (`0x00EB_7858`, identical across USA & EUR).
+pub const KIU_GAME_STAGE_MGR_GLOBAL: u32 = 0x00D6_36B4;
+/// `GameStageMgr::stage_flags` (`u32`, cleared to `0` on every stage exit).
+const KIU_GAME_STAGE_FLAGS_OFFSET: u32 = 0x3F20;
+/// Bit 1: `TryStage` (Solo Practice Range / Weapon Try Out).
+const KIU_STAGE_FLAG_TRY_PRACTICE: u32 = 1 << 1;
+/// Bit 2: `MatchingStage` (Together Practice Range Waiting Room).
+const KIU_STAGE_FLAG_MATCHING_WAIT: u32 = 1 << 2;
+/// `OnlineManager::profile` (`OnlineProfile*` heap pointer, allocated at `0x64a250` and cleared at `0x64a640`).
+const KIU_ONLINE_MGR_PROFILE_OFFSET: u32 = 0x168;
+/// `OnlineProfile::local_player_name` (`[u16; 11]`, up to 10 UTF-16LE chars + `0x0000` at `+0xE0`).
+const KIU_ONLINE_PROFILE_NAME_OFFSET: u32 = 0xCC;
 /// Maximum number of UTF-16 code units in a KIU multiplayer display name.
 pub const KIU_MP_NAME_MAX_CHARS: usize = 10;
+
+/// Returns `true` strictly while KIU's `OnlineManager` singleton (`[0x00D6_35C0]`)
+/// is initialized (`+0xB0 != 0`) — i.e., active inside Together Mode (`Nearby` or
+/// `Far Away`, including Practice Range, Live Matches, Podium, and Post-Match).
+///
+/// Always `false` in Solo chapters, Solo Practice Range, and Boss Battles,
+/// preventing `InfoManager` (`0x00EE_30A8 == 0x101`) from misclassifying Solo
+/// 3D gameplay as Together Mode.
+pub fn is_online_manager_active(memory: &mut Memory) -> bool {
+    let online_mgr = memory.peek32(KIU_ONLINE_MGR_GLOBAL);
+    (0x00D0_0000..0x2000_0000).contains(&online_mgr)
+        && (online_mgr & 3) == 0
+        && (memory.peek32(online_mgr + KIU_ONLINE_MGR_INIT_OFFSET) & 0xFF) != 0
+}
 
 /// Encodes a multiplayer nickname into KIU's 22-byte UTF-16LE name buffer
 /// (up to 10 UTF-16 code units followed by a `0x0000` null terminator, zero-padded).
@@ -335,8 +359,35 @@ pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
     let has_menu_tag = (tag_lo >> 24) == (b'_' as u32) && tag_hi == u32::from_le_bytes(*b"m/dl");
 
     let mp_engine = memory.peek32(0x00EE_30A8);
-    if mp_engine == 0x101 && (scene_valid || has_menu_tag) {
+    if mp_engine == 0x101 && is_online_manager_active(memory) && (scene_valid || has_menu_tag) {
         let info_flags = memory.peek32(0x00EE_3158);
+        let stage_mgr = memory.peek32(KIU_GAME_STAGE_MGR_GLOBAL);
+        if (0x00D0_0000..0x2000_0000).contains(&stage_mgr) && (stage_mgr & 3) == 0 {
+            let stage_flags = memory.peek32(stage_mgr + KIU_GAME_STAGE_FLAGS_OFFSET);
+            if (stage_flags & KIU_STAGE_FLAG_MATCHING_WAIT) != 0 {
+                // Together Practice Range Waiting Room (`MatchingStage::OnEnter` sets bit 2).
+                // Must win even when >1 player is in the room (`0x00EE_3288 != 0`).
+                return Some(TOGETHER_SUB_PRACTICE);
+            }
+            if (stage_flags & KIU_STAGE_FLAG_TRY_PRACTICE) != 0 {
+                return None;
+            }
+            return if (info_flags & 0x0002_0000) != 0 {
+                let p_obj = memory.peek32(0x00EE_3170);
+                let p_obj_ready = valid_heap(p_obj) && (memory.peek32(p_obj) & 1) != 0;
+                let info_battle = memory.peek32(0x00EE_31D8);
+                let battle_podium_ready = valid_heap(info_battle)
+                    && (memory.peek32(info_battle + 0x31B8) & 0x0001_0000) != 0;
+                if p_obj_ready || battle_podium_ready {
+                    Some(TOGETHER_SUB_PODIUM)
+                } else {
+                    Some(TOGETHER_SUB_MATCH_HUD)
+                }
+            } else {
+                Some(TOGETHER_SUB_MATCH_HUD)
+            };
+        }
+
         let match_active = memory.peek32(0x00EE_3288);
         return if (info_flags & 0x0002_0000) != 0 {
             // Stay in live Match HUD during Phase A (`"GAME!"` / `"TIME UP"`), and only
@@ -498,11 +549,11 @@ pub fn touch_on_bottom_together(
         TOGETHER_SUB_RULES => map_affine([201.0, 12.0, 422.0, 153.0], [203.0, 14.0], [13.0, 0.0], 0.74)
             .or_else(|| map_affine([292.0, 160.0, 418.0, 202.0], [294.0, 162.0], [140.0, 185.0], 0.68))
             .or_else(|| map_affine([6.0, 172.0, 46.0, 207.0], [8.0, 174.0], [3.2, 197.9], 0.75)),
-        TOGETHER_SUB_PRACTICE => map_rect([298.0, 3.3, 421.0, 22.0], [33.0, 0.0, 222.0, 29.0])
+        TOGETHER_SUB_PRACTICE => map_rect([298.0, 3.3, 359.0, 22.0], [33.0, 0.0, 127.0, 29.0])
             .or_else(|| map_rect([142.0, 206.0, 242.0, 238.5], [0.0, 196.0, 136.0, 240.0])),
         TOGETHER_SUB_PODIUM => None,
         TOGETHER_SUB_BONUS => map_rect([230.0, 134.0, 412.0, 182.5], [10.0, 160.0, 310.0, 240.0]),
-        TOGETHER_SUB_MATCH_HUD => map_rect([350.0, 203.0, 420.0, 235.0], [45.0, 198.0, 137.0, 240.0]),
+        TOGETHER_SUB_MATCH_HUD => map_rect([348.8, 203.0, 420.0, 235.0], [43.5, 198.0, 137.0, 240.0]),
         TOGETHER_SUB_STANDINGS => map_affine([222.0, 39.0, 414.0, 162.0], [224.0, 40.0], [8.0, 2.0], 0.62)
             .or_else(|| map_affine([222.0, 167.0, 414.0, 196.0], [318.25, 171.0], [160.0, 205.0], 0.64)),
         _ => map_rect([85.33333, 24.0, 341.33333, 216.0], [0.0, 0.0, 320.0, 240.0]),
@@ -535,17 +586,33 @@ pub enum HowToPlayMode {
 }
 
 /// Reads whether Kid Icarus: Uprising is currently running its How-to-Play tutorial
-/// stage (`HowToPlayStage` or `HowToPlayStageToStage`) from static `GameInfo` RAM.
+/// stage (`HowToPlayStage` or `HowToPlayStageToStage`) from live `GameInfo` RAM.
 ///
-/// Addresses (`0x00D6_36B8` init guard and `0x00EB_9770 = GameInfo + 0x1F18`) live
-/// in the shared static BSS table identical across USA & Europe releases:
-/// - bit 14 (`0x0000_4000`): How-to-Play stage active
-/// - bit 16 (`0x0001_0000`): transitions straight into Chapter 1 on completion/skip
+/// Reads the **live** active stage flags at `GameInfo + 0x3F20` (`[[0x00D6_36B4] + 0x3F20]`,
+/// fallback `0x00EB_B778` when `0x00D6_36B4` is unpopulated) rather than the stale last-stage
+/// copy at `GameInfo + 0x1F18` (`0x00EB_9770`). `HowToPlayStage::OnEnter` (`0x74d208`) sets
+/// bit 14 (`0x4000`) and `HowToPlayStageToStage::OnEnter` (`0x81df38`) sets `0x14000` on
+/// `+0x3F20`, and `Stage::OnExit` (`0xa3af18` / `0xa3b2e4`) zeroes `+0x3F20` back to `0`
+/// immediately on exit — whereas `+0x1F18` stays stuck at `0x4000` after returning from the
+/// Together Mode initial tutorial (or standalone How-to-Play), which previously caused `Escape`
+/// in Together menus to arm the 240-frame `START` skip-pulse generator and auto-confirm every
+/// submenu straight into a match.
+///
+/// Also returns `None` unconditionally while any Together Mode screen is active.
 pub fn read_guest_how_to_play(memory: &mut Memory) -> Option<HowToPlayMode> {
     if (memory.peek32(0x00D6_36B8) & 1) == 0 {
         return None;
     }
-    let flags = memory.peek32(0x00EB_9770);
+    if read_guest_together_state(memory).is_some() {
+        return None;
+    }
+    let stage_mgr = memory.peek32(KIU_GAME_STAGE_MGR_GLOBAL);
+    let flags_addr = if (0x00D0_0000..0x2000_0000).contains(&stage_mgr) && (stage_mgr & 3) == 0 {
+        stage_mgr + KIU_GAME_STAGE_FLAGS_OFFSET
+    } else {
+        0x00EB_B778
+    };
+    let flags = memory.peek32(flags_addr);
     if (flags & 0x0000_4000) == 0 {
         return None;
     }
@@ -1154,13 +1221,17 @@ impl KiuUiState {
         self.mp_orig_save_name = None;
     }
 
-    /// Syncs the user's Multiplayer nickname into KIU's `OnlineManager` profile
-    /// buffer (`[0x00D6_35C0] + 0xCC`, 22 bytes UTF-16LE) while Together Mode is
-    /// initialized, so lobbies, matches, overhead nameplates, and standings display
-    /// and broadcast the Multiplayer nickname without altering the save file (`00.SAV`).
+    /// Syncs the user's Multiplayer nickname into KIU's `OnlineProfile` name
+    /// buffer (`[[0x00D6_35C0] + 0x168] + 0xCC`, 22 bytes UTF-16LE) while Together
+    /// Mode is initialized, so lobbies, matches, overhead nameplates, and standings
+    /// display and broadcast the Multiplayer nickname without altering the save file (`00.SAV`).
+    ///
+    /// Note: `[online_mgr + 0xCC]` is KIU's embedded `GocoManager` object (not the
+    /// player name!); the name lives inside the heap-allocated `OnlineProfile*` at
+    /// `[online_mgr + 0x168]`.
     ///
     /// If `nickname` is blank, restores the original save-file profile name that
-    /// `OnlineManager::InitLocalProfile` loaded when entering Together Mode.
+    /// `OnlineProfile::InitLocalProfile` loaded when entering Together Mode.
     pub fn sync_multiplayer_nickname(&mut self, memory: &mut Memory, nickname: &str) {
         let online_mgr = memory.peek32(KIU_ONLINE_MGR_GLOBAL);
         if !(0x00D0_0000..0x2000_0000).contains(&online_mgr) || (online_mgr & 3) != 0 {
@@ -1171,7 +1242,12 @@ impl KiuUiState {
             self.mp_orig_save_name = None;
             return;
         }
-        let name_addr = online_mgr + KIU_ONLINE_MGR_NAME_OFFSET;
+        let online_profile = memory.peek32(online_mgr + KIU_ONLINE_MGR_PROFILE_OFFSET);
+        if !(0x0800_0000..0x2000_0000).contains(&online_profile) || (online_profile & 3) != 0 {
+            self.mp_orig_save_name = None;
+            return;
+        }
+        let name_addr = online_profile + KIU_ONLINE_PROFILE_NAME_OFFSET;
         let mut raw = [0u8; 24];
         for i in 0..6u32 {
             let word = memory.peek32(name_addr + i * 4).to_le_bytes();
@@ -1181,8 +1257,9 @@ impl KiuUiState {
         current.copy_from_slice(&raw[..22]);
 
         if self.mp_orig_save_name.is_none() {
-            if current[0] == 0 && current[1] == 0 {
-                // Wait until `OnlineManager::InitLocalProfile` finishes populating the buffer.
+            // Wait until `OnlineProfile::InitLocalProfile` (`0x64584c`) populates a
+            // non-empty NUL-terminated UTF-16LE name (`+0xCC != 0` and `+0xE0 == 0`).
+            if (current[0] == 0 && current[1] == 0) || current[20] != 0 || current[21] != 0 {
                 return;
             }
             self.mp_orig_save_name = Some(current);
@@ -1926,7 +2003,25 @@ mod tests {
         write_u32(&mut mem, 0x00DB_7B40, 0x141D_BA74);
         assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_LOBBY));
 
-        // Practice Range -> active 3D gameplay (`in_play == true`)
+        // Solo 3D gameplay (Solo Chapter 1 Air/Land Battle & Solo Practice Range) also has
+        // `0x00EE_30A8 == 0x101`, but `OnlineManager::initialized` (`[0x00D6_35C0]+0xB0`) is 0!
+        // `read_guest_together_state` MUST return `None` so Solo gameplay never gets Together
+        // Practice HUD crops or `#0000FF` chroma-key bottom-screen painting!
+        let online_mgr = 0x00E1_76F0u32;
+        write_u32(&mut mem, KIU_ONLINE_MGR_GLOBAL, online_mgr);
+        write_u32(&mut mem, online_mgr + KIU_ONLINE_MGR_INIT_OFFSET, 0);
+        write_u32(&mut mem, 0x00E6_F98C, scene_ptr);
+        write_u32(&mut mem, scene_ptr + 0x0C, 0);
+        write_u32(&mut mem, 0x00EE_30A8, 0x101);
+        write_u32(&mut mem, 0x00EE_3158, 0x1);
+        write_u32(&mut mem, 0x00EE_3288, 0);
+        assert_eq!(read_guest_together_state(&mut mem), None, "Solo Practice Range must not trigger Together");
+        write_u32(&mut mem, 0x00EE_3288, 0x11);
+        assert_eq!(read_guest_together_state(&mut mem), None, "Solo Chapter battle must not trigger Together");
+        write_u32(&mut mem, 0x00E6_F98C, 0);
+
+        // Together Practice Range (`OnlineManager::initialized == 1`) -> active 3D gameplay (`in_play == true`)
+        write_u32(&mut mem, online_mgr + KIU_ONLINE_MGR_INIT_OFFSET, 1);
         write_u32(&mut mem, 0x00EE_30A8, 0x101);
         write_u32(&mut mem, 0x00EE_3158, 0x1);
         write_u32(&mut mem, 0x00EE_3288, 0);
@@ -1937,6 +2032,26 @@ mod tests {
         assert_eq!(post_p.layout, ScreenLayout::Together);
         assert_eq!(post_p.together_state, Some((TOGETHER_SUB_PRACTICE, 0)));
         assert!(ui.is_active_play_layout());
+
+        // Multi-player Together Practice Range Waiting Room: `0x00EE_3288` is non-zero as soon
+        // as another human player is present, so `GameStageMgr::stage_flags` bit 2 (`MatchingStage`)
+        // MUST keep us in `TOGETHER_SUB_PRACTICE` (sub 7) instead of flashing `TOGETHER_SUB_MATCH_HUD`!
+        let stage_mgr = 0x00EB_7858u32;
+        write_u32(&mut mem, KIU_GAME_STAGE_MGR_GLOBAL, stage_mgr);
+        write_u32(&mut mem, stage_mgr + KIU_GAME_STAGE_FLAGS_OFFSET, KIU_STAGE_FLAG_MATCHING_WAIT);
+        write_u32(&mut mem, 0x00EE_3288, 0x11);
+        assert_eq!(
+            read_guest_together_state(&mut mem),
+            Some(TOGETHER_SUB_PRACTICE),
+            "multi-player Waiting Room must stay in TOGETHER_SUB_PRACTICE even when 0x00EE_3288 != 0"
+        );
+        // Solo TryStage (`bit 1`) must return `None` even if `OnlineManager` was not torn down yet.
+        write_u32(&mut mem, stage_mgr + KIU_GAME_STAGE_FLAGS_OFFSET, KIU_STAGE_FLAG_TRY_PRACTICE);
+        assert_eq!(read_guest_together_state(&mut mem), None);
+        // Live Match (`stage_flags == 0` or `0x08`) -> `TOGETHER_SUB_MATCH_HUD`
+        write_u32(&mut mem, stage_mgr + KIU_GAME_STAGE_FLAGS_OFFSET, 0x08);
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_MATCH_HUD));
+        write_u32(&mut mem, stage_mgr + KIU_GAME_STAGE_FLAGS_OFFSET, 0);
 
         // Live Multiplayer Match HUD + H-key team strip toggle
         write_u32(&mut mem, 0x00EE_3288, 0x11);
@@ -1974,7 +2089,7 @@ mod tests {
             (TOGETHER_SUB_GEAR_SETS, 213.3 / 426.66666, 161.0 / 240.0),   // Gear set card
             (TOGETHER_SUB_PLAYERS, 380.0 / 426.66666, 195.0 / 240.0),     // Team switch
             (TOGETHER_SUB_RULES, 360.0 / 426.66666, 180.0 / 240.0),       // OK!
-            (TOGETHER_SUB_PRACTICE, 360.0 / 426.66666, 12.0 / 240.0),     // PLAYERS/OPTIONS tab
+            (TOGETHER_SUB_PRACTICE, 328.0 / 426.66666, 12.0 / 240.0),     // PLAYERS tab
             (TOGETHER_SUB_BONUS, 280.0 / 426.66666, 165.0 / 240.0),       // TAKE / CONVERT choice
             (TOGETHER_SUB_STANDINGS, 318.0 / 426.66666, 100.0 / 240.0),   // Standings row
             (TOGETHER_SUB_STANDINGS, 268.0 / 426.66666, 181.0 / 240.0),   // EXIT button
@@ -2389,24 +2504,39 @@ mod tests {
 
         let b_guard = mem.phys.allocate(MemoryRegion::Application, 0x1000).unwrap();
         mem.map(0x00D6_3000, b_guard.addr, 0x1000, Permission::RW, MemoryState::Private);
-        let b_stage = mem.phys.allocate(MemoryRegion::Application, 0x1000).unwrap();
-        mem.map(0x00EB_9000, b_stage.addr, 0x1000, Permission::RW, MemoryState::Private);
+        let b_stale = mem.phys.allocate(MemoryRegion::Application, 0x1000).unwrap();
+        mem.map(0x00EB_9000, b_stale.addr, 0x1000, Permission::RW, MemoryState::Private);
+        let b_live = mem.phys.allocate(MemoryRegion::Application, 0x1000).unwrap();
+        mem.map(0x00EB_B000, b_live.addr, 0x1000, Permission::RW, MemoryState::Private);
 
-        // Zeroed GameInfo guard -> None even if stage word is set
-        mem.write_bytes(0x00EB_9770, &0x0001_4000u32.to_le_bytes());
+        let stage_mgr = 0x00EB_7858u32;
+        let live_flags_addr = stage_mgr + KIU_GAME_STAGE_FLAGS_OFFSET; // 0x00EB_B778
+        mem.write_bytes(KIU_GAME_STAGE_MGR_GLOBAL, &stage_mgr.to_le_bytes());
+
+        // Zeroed GameInfo guard -> None even if live stage word is set
+        mem.write_bytes(live_flags_addr, &0x0001_4000u32.to_le_bytes());
         assert_eq!(read_guest_how_to_play(&mut mem), None);
 
-        // Set GameInfo init guard (0x00D6_36B8) but no HowToPlay flag -> None
+        // Set GameInfo init guard (0x00D6_36B8) but no HowToPlay flag on live +0x3F20 -> None,
+        // EVEN when stale `0x00EB_9770` (+0x1F18) still has `0x4000` left over from watching
+        // the Together Mode initial tutorial or standalone How-to-Play!
         mem.write_bytes(0x00D6_36B8, &1u32.to_le_bytes());
-        mem.write_bytes(0x00EB_9770, &0x0000_0200u32.to_le_bytes());
+        mem.write_bytes(0x00EB_9770, &0x0000_4000u32.to_le_bytes());
+        mem.write_bytes(live_flags_addr, &0x0000_0000u32.to_le_bytes());
+        assert_eq!(
+            read_guest_how_to_play(&mut mem),
+            None,
+            "stale 0x00EB_9770 (+0x1F18) must NEVER trigger How-to-Play once live +0x3F20 is 0"
+        );
+        mem.write_bytes(live_flags_addr, &0x0000_0200u32.to_le_bytes());
         assert_eq!(read_guest_how_to_play(&mut mem), None);
 
-        // Standalone How-to-Play (0x4000)
-        mem.write_bytes(0x00EB_9770, &0x0000_4000u32.to_le_bytes());
+        // Standalone How-to-Play (0x4000 on live +0x3F20)
+        mem.write_bytes(live_flags_addr, &0x0000_4000u32.to_le_bytes());
         assert_eq!(read_guest_how_to_play(&mut mem), Some(HowToPlayMode::Standalone));
 
-        // Mandatory first-time How-to-Play before Chapter 1 (0x14000)
-        mem.write_bytes(0x00EB_9770, &0x0001_4000u32.to_le_bytes());
+        // Mandatory first-time How-to-Play before Chapter 1 (0x14000 on live +0x3F20)
+        mem.write_bytes(live_flags_addr, &0x0001_4000u32.to_le_bytes());
         assert_eq!(read_guest_how_to_play(&mut mem), Some(HowToPlayMode::FirstTimeIntro));
 
         let mut ui = KiuUiState::new();
@@ -2425,8 +2555,10 @@ mod tests {
         assert!(pulses.iter().any(|&p| p), "must emit START high frames");
         assert!(pulses.iter().any(|&p| !p), "must emit START low frames for rising-edge re-triggers");
 
-        // Exiting How-to-Play into Chapter 1 clears how_to_play and stops skip pulses immediately
-        mem.write_bytes(0x00EB_9770, &0u32.to_le_bytes());
+        // Exiting How-to-Play zeroes live +0x3F20 (even if stale 0x00EB_9770 stays 0x14000) ->
+        // clears how_to_play and stops skip pulses immediately!
+        mem.write_bytes(0x00EB_9770, &0x0001_4000u32.to_le_bytes());
+        mem.write_bytes(live_flags_addr, &0u32.to_le_bytes());
         let pre_ch1 = ui.pre_frame(&flags, &mut mem, GAME_FLYING, false);
         assert_eq!(pre_ch1.how_to_play, None);
         assert_eq!(ui.how_to_play_skip_frames, 0);
@@ -2585,12 +2717,34 @@ mod tests {
 
         // Steady-state 3D Match HUD does NOT stall `gpu_thread` (`needs_together_gpu_sync == false`).
         flags.on_mode.store(false, Ordering::Relaxed);
+        let online_mgr = 0x00E1_76F0u32;
+        write_u32(&mut mem, KIU_ONLINE_MGR_GLOBAL, online_mgr);
+        write_u32(&mut mem, online_mgr + KIU_ONLINE_MGR_INIT_OFFSET, 1);
         write_u32(&mut mem, scene_ptr + 0x0C, 0);
         write_u32(&mut mem, 0x00EE_30A8, 0x101);
         write_u32(&mut mem, 0x00EE_3158, 1);
         write_u32(&mut mem, 0x00EE_3288, 0x10);
         let pre_m = ui.pre_frame(&flags, &mut mem, 0, false);
         assert!(!pre_m.needs_together_gpu_sync(ScreenLayout::Together, TOGETHER_SUB_MATCH_HUD, &mut mem));
+        let post_m = ui.post_frame(&flags, &mut mem, pre_m, false, true);
+        assert_eq!(post_m.layout, ScreenLayout::Together);
+        assert_eq!(post_m.together_state, Some((TOGETHER_SUB_MATCH_HUD, 0)));
+
+        // Dedicated team-bar toggle (`Tab` / `D-Pad Up` / `H`) flips `together_hide_teams`
+        // without triggering Solo `LargeTop` bottom-screen fallback.
+        assert!(ui.toggle_pause_bottom());
+        assert!(ui.together_hide_teams);
+        assert_eq!(ui.effective_together_state(), (TOGETHER_SUB_MATCH_HUD, 1));
+        assert!(ui.toggle_pause_bottom());
+        assert!(!ui.together_hide_teams);
+        assert_eq!(ui.effective_together_state(), (TOGETHER_SUB_MATCH_HUD, 0));
+
+        // Meanwhile `F2` / `R3` (`toggle_bottom_pressed = true`) keeps working everywhere as
+        // the classic dual-screen (`LargeTop`) escape hatch.
+        let pre_classic = ui.pre_frame(&flags, &mut mem, 0, true);
+        assert!(ui.bottom.menu_override);
+        let post_classic = ui.post_frame(&flags, &mut mem, pre_classic, false, true);
+        assert_eq!(post_classic.layout, ScreenLayout::LargeTop);
     }
 
     #[test]
@@ -2599,49 +2753,67 @@ mod tests {
         let mut ui = KiuUiState::new();
         let mut mem = Memory::new(false, 64 * 1024 * 1024);
         mem.map(0x00D6_0000, 0x2000_0000, 0x0010_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x1400_0000, 0x2010_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
 
         let online_mgr = 0x00E1_76F0u32;
         let init_addr = online_mgr + KIU_ONLINE_MGR_INIT_OFFSET;
-        let name_addr = online_mgr + KIU_ONLINE_MGR_NAME_OFFSET;
+        let goco_addr = online_mgr + 0xCC; // Embedded GocoManager — MUST NEVER be overwritten!
+        let profile_slot = online_mgr + KIU_ONLINE_MGR_PROFILE_OFFSET;
+        let online_profile = 0x1400_1000u32;
+        let name_addr = online_profile + KIU_ONLINE_PROFILE_NAME_OFFSET;
 
-        let read_name = |m: &mut Memory| -> [u8; 22] {
+        let read_22 = |m: &mut Memory, addr: u32| -> [u8; 22] {
             let mut out = [0u8; 22];
-            m.read_bytes(name_addr, &mut out);
+            m.read_bytes(addr, &mut out);
             out
         };
 
+        // Sentinel GocoManager vtable/allocator bytes at `online_mgr + 0xCC`.
+        let goco_sentinel: [u8; 22] = [
+            0xE0, 0x15, 0xD2, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x20, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00,
+            0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        ];
+        mem.write_bytes(goco_addr, &goco_sentinel);
+
         // OnlineManager pointer registered, but Together Mode not yet initialized (`init == 0`).
         mem.write_bytes(KIU_ONLINE_MGR_GLOBAL, &online_mgr.to_le_bytes());
+        mem.write_bytes(profile_slot, &online_profile.to_le_bytes());
         let orig_player = encode_mp_name_utf16le("Player1").unwrap();
         mem.write_bytes(name_addr, &orig_player);
-        ui.sync_multiplayer_nickname(&mut mem, "DarkPit");
-        assert_eq!(read_name(&mut mem), orig_player, "must not overwrite before Together init");
+        ui.sync_multiplayer_nickname(&mut mem, "FoxBox");
+        assert_eq!(read_22(&mut mem, name_addr), orig_player, "must not overwrite before Together init");
+        assert_eq!(read_22(&mut mem, goco_addr), goco_sentinel, "GocoManager must never be touched");
 
-        // Entering Together Mode sets `init = 1` and populates the save-file name.
+        // Entering Together Mode sets `init = 1` and allocates `OnlineProfile*` at `+0x168`.
         mem.write_bytes(init_addr, &1u32.to_le_bytes());
-        ui.sync_multiplayer_nickname(&mut mem, "DarkPit");
-        assert_eq!(read_name(&mut mem), encode_mp_name_utf16le("DarkPit").unwrap());
+        ui.sync_multiplayer_nickname(&mut mem, "FoxBox");
+        assert_eq!(read_22(&mut mem, name_addr), encode_mp_name_utf16le("FoxBox").unwrap());
+        assert_eq!(read_22(&mut mem, goco_addr), goco_sentinel, "GocoManager must remain intact");
 
         // Names longer than 10 chars clamp cleanly to 10 UTF-16LE code units + NUL at +20..+22.
         ui.sync_multiplayer_nickname(&mut mem, "Palutena12345");
-        let clamped = read_name(&mut mem);
+        let clamped = read_22(&mut mem, name_addr);
         assert_eq!(clamped, encode_mp_name_utf16le("Palutena12").unwrap());
         assert_eq!(&clamped[20..22], &[0, 0]);
 
         // Clearing the nickname restores the snapshotted save-file name.
         ui.sync_multiplayer_nickname(&mut mem, "   ");
-        assert_eq!(read_name(&mut mem), orig_player);
+        assert_eq!(read_22(&mut mem, name_addr), orig_player);
 
-        // Leaving Together Mode (`init == 0`) resets the snapshot so a different save slot
-        // loaded later captures its own save name cleanly.
+        // Leaving Together Mode (`init == 0` / `profile == 0`) resets the snapshot so a different
+        // save slot loaded later captures its own save name cleanly.
         mem.write_bytes(init_addr, &0u32.to_le_bytes());
+        mem.write_bytes(profile_slot, &0u32.to_le_bytes());
         ui.sync_multiplayer_nickname(&mut mem, "DarkPit");
         let orig_pit = encode_mp_name_utf16le("Pit").unwrap();
         mem.write_bytes(name_addr, &orig_pit);
+        mem.write_bytes(profile_slot, &online_profile.to_le_bytes());
         mem.write_bytes(init_addr, &1u32.to_le_bytes());
         ui.sync_multiplayer_nickname(&mut mem, "Viridi");
-        assert_eq!(read_name(&mut mem), encode_mp_name_utf16le("Viridi").unwrap());
+        assert_eq!(read_22(&mut mem, name_addr), encode_mp_name_utf16le("Viridi").unwrap());
         ui.sync_multiplayer_nickname(&mut mem, "");
-        assert_eq!(read_name(&mut mem), orig_pit);
+        assert_eq!(read_22(&mut mem, name_addr), orig_pit);
+        assert_eq!(read_22(&mut mem, goco_addr), goco_sentinel);
     }
 }

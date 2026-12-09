@@ -244,6 +244,9 @@ pub struct Keyboard {
     free_camera_held: bool,
     /// Latched state for `CameraPanMode::Toggle` on foot.
     free_camera_toggled: bool,
+    /// Last `CameraPanMode` seen while on foot so switching from Box Aim into Direct Camera
+    /// mid-battle emits a one-shot reticle recenter (`MLRC`).
+    last_land_camera_mode: Option<CameraPanMode>,
     /// Physical keyboard keys currently held while gameplay input is active.
     held_keys: Vec<KeyCode>,
     /// Physical mouse buttons currently held while gameplay input is active.
@@ -775,6 +778,7 @@ impl Keyboard {
         self.reticle_center_pending = false;
         self.free_camera_held = false;
         self.free_camera_toggled = false;
+        self.last_land_camera_mode = None;
         self.held_keys.clear();
         self.held_mouse.clear();
         self.modifiers = ModifiersState::empty();
@@ -804,8 +808,10 @@ impl Keyboard {
             self.reticle_center_pending = false;
             self.free_camera_held = false;
             self.free_camera_toggled = false;
+            self.last_land_camera_mode = None;
         } else if mode != Some(AimMode::Land) {
             self.free_camera_toggled = false;
+            self.last_land_camera_mode = None;
         }
     }
 
@@ -858,9 +864,20 @@ impl Keyboard {
         &mut self,
         suppress_sprint_overlap: bool,
         camera_mode: CameraPanMode,
+        mouse_acceleration: bool,
     ) -> Option<AimContribution> {
         if camera_mode != CameraPanMode::Toggle {
             self.free_camera_toggled = false;
+        }
+        if self.aim_mode() == Some(AimMode::Land) {
+            if camera_mode == CameraPanMode::AlwaysOn
+                && self.last_land_camera_mode.is_some_and(|prev| prev != CameraPanMode::AlwaysOn)
+            {
+                self.reticle_center_pending = true;
+            }
+            self.last_land_camera_mode = Some(camera_mode);
+        } else {
+            self.last_land_camera_mode = None;
         }
         let mut active_buttons =
             self.buttons | self.mouse_buttons | self.wheel.map_or(PadState::default(), |(b, _)| b);
@@ -921,7 +938,7 @@ impl Keyboard {
             }
         };
         let (dx, dy) = self.take_look();
-        let (dx, dy) = eased(dx, dy);
+        let (dx, dy) = if mouse_acceleration { eased(dx, dy) } else { (dx, dy) };
         if free_active {
             Some(AimContribution { mark, dx: 0.0, dy: 0.0, cam_dx: dx, cam_dy: dy })
         } else {
@@ -935,7 +952,7 @@ impl Keyboard {
     /// otherwise zeros. the game's mode word is left alone.
     #[cfg(test)]
     pub fn feed_mailbox(&mut self, mailbox: &mut [u32]) {
-        let contrib = self.take_aim_contribution(false, CameraPanMode::Hold);
+        let contrib = self.take_aim_contribution(false, CameraPanMode::Hold, false);
         write_aim_mailbox(mailbox, &mut self.untaken, contrib);
     }
 
@@ -1152,11 +1169,9 @@ impl Keyboard {
     }
 
     fn recompute_held_actions(&mut self, trigger: Option<InputAtom>) {
-        let slots = self.keys.all();
-        let limit = if self.zoom_context_active { slots.len() } else { 26 };
         // Any multi-key combo (`len >= 2`) that is currently active consumes its non-modifier
         // atoms (and its trigger atom) so releasing the modifier first cannot misfire a single-key bind.
-        for &slot in &slots[..limit] {
+        for slot in self.keys.active_slots(self.zoom_context_active) {
             if !slot.is_combo()
                 || !self.keys.is_active_held(
                     slot,
@@ -1658,13 +1673,19 @@ mod tests {
         keyboard.game_mode(GAME_FLYING);
         keyboard.set_aim(Some(AimMode::Air));
         keyboard.aim_by(1.0, 0.0);
-        let mut mailbox = [0u32; 4];
-        keyboard.feed_mailbox(&mut mailbox);
-        assert_eq!(f32::from_bits(mailbox[1]), eased(1.0, 0.0).0, "flying feeds eased movement");
+        let raw_air = keyboard.take_aim_contribution(false, CameraPanMode::AlwaysOn, false).unwrap();
+        assert_eq!(raw_air.dx, 1.0, "default raw mouse aim keeps 1:1 linear flying movement");
+        keyboard.aim_by(1.0, 0.0);
+        let eased_air = keyboard.take_aim_contribution(false, CameraPanMode::AlwaysOn, true).unwrap();
+        assert_eq!(eased_air.dx, eased(1.0, 0.0).0, "opt-in mouse acceleration eases flying movement");
+
         keyboard.set_aim(Some(AimMode::Land));
         keyboard.aim_by(1.0, 0.0);
-        keyboard.feed_mailbox(&mut mailbox);
-        assert_eq!(f32::from_bits(mailbox[1]), eased(1.0, 0.0).0, "on foot the camera eases the same way");
+        let raw_land = keyboard.take_aim_contribution(false, CameraPanMode::AlwaysOn, false).unwrap();
+        assert_eq!(raw_land.cam_dx, 1.0, "default raw mouse aim keeps 1:1 linear land camera movement");
+        keyboard.aim_by(1.0, 0.0);
+        let eased_land = keyboard.take_aim_contribution(false, CameraPanMode::AlwaysOn, true).unwrap();
+        assert_eq!(eased_land.cam_dx, eased(1.0, 0.0).0, "opt-in mouse acceleration eases land camera movement");
     }
 
     #[test]
@@ -1913,7 +1934,7 @@ mod tests {
         // center_camera (MLKC) must NOT also trigger.
         assert!(kb.mouse_bind(MouseBind::Middle, true));
         assert!(kb.state().buttons.contains(PadState::UP));
-        let contrib = kb.take_aim_contribution(false, CameraPanMode::Hold).unwrap();
+        let contrib = kb.take_aim_contribution(false, CameraPanMode::Hold, false).unwrap();
         assert_eq!(contrib.mark, MOUSE_LOOK, "bound Middle Click must not trigger default MLKC");
         assert!(kb.mouse_bind(MouseBind::Middle, false));
 
@@ -1921,10 +1942,10 @@ mod tests {
         assert!(kb.mouse_bind(MouseBind::Right, true));
         assert!(kb.state().buttons.contains(PadState::R));
         assert!(!kb.state().buttons.contains(PadState::UP));
-        let contrib = kb.take_aim_contribution(false, CameraPanMode::Hold).unwrap();
+        let contrib = kb.take_aim_contribution(false, CameraPanMode::Hold, false).unwrap();
         assert_eq!(contrib.mark, MOUSE_LOOK_RECENTER);
         assert!(kb.mouse_bind(MouseBind::Right, false));
-        let _ = kb.take_aim_contribution(false, CameraPanMode::Hold);
+        let _ = kb.take_aim_contribution(false, CameraPanMode::Hold, false);
 
         // Dedicated Sprint bound to same key as R must NOT fire MLKR when suppress_sprint_overlap is true.
         let mut keys_sprint_r = Keys::default();
@@ -1932,7 +1953,7 @@ mod tests {
         keys_sprint_r.r = KeyBind::Key(KeyCode::KeyR);
         kb.set_keys(keys_sprint_r);
         kb.key(PhysicalKey::Code(KeyCode::KeyR), true);
-        let suppressed_contrib = kb.take_aim_contribution(true, CameraPanMode::Hold).unwrap();
+        let suppressed_contrib = kb.take_aim_contribution(true, CameraPanMode::Hold, false).unwrap();
         assert_eq!(suppressed_contrib.mark, MOUSE_LOOK, "dedicated sprint overlapping R must not recenter");
         kb.key(PhysicalKey::Code(KeyCode::KeyR), false);
         kb.set_keys(keys);
@@ -2060,19 +2081,19 @@ mod tests {
         assert!(kb.mouse_bind(MouseBind::Right, true));
         assert!(!kb.state().buttons.intersects(PadState::L | PadState::R | PadState::UP));
         kb.aim_by(8.0, -4.0);
-        let held = kb.take_aim_contribution(false, CameraPanMode::Hold).unwrap();
+        let held = kb.take_aim_contribution(false, CameraPanMode::Hold, false).unwrap();
         assert_eq!(held.mark, MOUSE_LOOK_FREE);
         assert_eq!((held.dx, held.dy), (0.0, 0.0));
-        assert!(held.cam_dx > 0.0 && held.cam_dy < 0.0);
+        assert_eq!((held.cam_dx, held.cam_dy), (8.0, -4.0));
 
         // Releasing returns cleanly to normal MOUSE_LOOK.
         assert!(kb.mouse_bind(MouseBind::Right, false));
-        let released = kb.take_aim_contribution(false, CameraPanMode::Hold).unwrap();
+        let released = kb.take_aim_contribution(false, CameraPanMode::Hold, false).unwrap();
         assert_eq!(released.mark, MOUSE_LOOK);
 
         // Default Middle Click drives Center Camera (`MLKC`).
         assert!(kb.mouse_bind(MouseBind::Middle, true));
-        let centered = kb.take_aim_contribution(false, CameraPanMode::Hold).unwrap();
+        let centered = kb.take_aim_contribution(false, CameraPanMode::Hold, false).unwrap();
         assert_eq!(centered.mark, MOUSE_LOOK_CENTER);
         assert!(kb.mouse_bind(MouseBind::Middle, false));
 
@@ -2085,37 +2106,44 @@ mod tests {
         kb.set_aim(Some(AimMode::Land));
         assert!(!kb.mouse_bind(MouseBind::Right, true));
         kb.key(PhysicalKey::Code(KeyCode::AltLeft), true);
-        assert_eq!(kb.take_aim_contribution(false, CameraPanMode::Hold).unwrap().mark, MOUSE_LOOK_FREE);
+        assert_eq!(kb.take_aim_contribution(false, CameraPanMode::Hold, false).unwrap().mark, MOUSE_LOOK_FREE);
         kb.key(PhysicalKey::Code(KeyCode::AltLeft), false);
         kb.key(PhysicalKey::Code(KeyCode::KeyV), true);
-        assert_eq!(kb.take_aim_contribution(false, CameraPanMode::Hold).unwrap().mark, MOUSE_LOOK_CENTER);
+        assert_eq!(kb.take_aim_contribution(false, CameraPanMode::Hold, false).unwrap().mark, MOUSE_LOOK_CENTER);
         kb.key(PhysicalKey::Code(KeyCode::KeyV), false);
 
         // Toggle mode: tapping Right Click (via custom Alt) toggles MLKF on/off cleanly, and
         // leaving Land / entering Air resets the toggle.
         kb.key(PhysicalKey::Code(KeyCode::AltLeft), true);
-        assert_eq!(kb.take_aim_contribution(false, CameraPanMode::Toggle).unwrap().mark, MOUSE_LOOK_FREE);
+        assert_eq!(kb.take_aim_contribution(false, CameraPanMode::Toggle, false).unwrap().mark, MOUSE_LOOK_FREE);
         kb.key(PhysicalKey::Code(KeyCode::AltLeft), false);
         kb.aim_by(6.0, 3.0);
-        let latched = kb.take_aim_contribution(false, CameraPanMode::Toggle).unwrap();
+        let latched = kb.take_aim_contribution(false, CameraPanMode::Toggle, false).unwrap();
         assert_eq!(latched.mark, MOUSE_LOOK_FREE);
-        assert!(latched.cam_dx > 0.0 && latched.cam_dy > 0.0);
+        assert_eq!((latched.cam_dx, latched.cam_dy), (6.0, 3.0));
         kb.key(PhysicalKey::Code(KeyCode::AltLeft), true);
         kb.key(PhysicalKey::Code(KeyCode::AltLeft), false);
-        assert_eq!(kb.take_aim_contribution(false, CameraPanMode::Toggle).unwrap().mark, MOUSE_LOOK);
+        assert_eq!(kb.take_aim_contribution(false, CameraPanMode::Toggle, false).unwrap().mark, MOUSE_LOOK);
 
-        // AlwaysOn mode: emits MLKF and routes mouse deltas straight to camera without holding.
+        // Switching mid-battle from Toggle/Hold into AlwaysOn emits a one-shot reticle center
+        // while routing mouse deltas directly to the camera, then steady-state MLKF thereafter.
         kb.aim_by(-5.0, 4.0);
-        let always = kb.take_aim_contribution(false, CameraPanMode::AlwaysOn).unwrap();
+        let switch_to_always = kb.take_aim_contribution(false, CameraPanMode::AlwaysOn, false).unwrap();
+        assert_eq!(switch_to_always.mark, MOUSE_RETICLE_CENTER);
+        assert_eq!((switch_to_always.dx, switch_to_always.dy), (0.0, 0.0));
+        assert_eq!((switch_to_always.cam_dx, switch_to_always.cam_dy), (-5.0, 4.0));
+
+        kb.aim_by(-3.0, 2.0);
+        let always = kb.take_aim_contribution(false, CameraPanMode::AlwaysOn, false).unwrap();
         assert_eq!(always.mark, MOUSE_LOOK_FREE);
         assert_eq!((always.dx, always.dy), (0.0, 0.0));
-        assert!(always.cam_dx < 0.0 && always.cam_dy > 0.0);
+        assert_eq!((always.cam_dx, always.cam_dy), (-3.0, 2.0));
 
         // In Air Battle, Free Camera Pan modes leave normal MOUSE_AIM untouched (no recenter/fire).
         kb.game_mode(GAME_FLYING);
         kb.set_aim(Some(AimMode::Air));
         kb.key(PhysicalKey::Code(KeyCode::AltLeft), true);
-        let air = kb.take_aim_contribution(false, CameraPanMode::AlwaysOn).unwrap();
+        let air = kb.take_aim_contribution(false, CameraPanMode::AlwaysOn, false).unwrap();
         assert_eq!(air.mark, MOUSE_AIM);
         assert_eq!((air.cam_dx, air.cam_dy), (0.0, 0.0));
     }

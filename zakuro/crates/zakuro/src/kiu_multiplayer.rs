@@ -33,6 +33,21 @@ impl MpTab {
         MpTab::PretendoOnline,
     ];
 
+    pub const ENABLED: [MpTab; 3] = [
+        MpTab::InviteFriends,
+        MpTab::Lan,
+        MpTab::PublicRooms,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            MpTab::InviteFriends => 0,
+            MpTab::Lan => 1,
+            MpTab::PublicRooms => 2,
+            MpTab::PretendoOnline => 3,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             MpTab::InviteFriends => "Invite / Friends",
@@ -46,11 +61,36 @@ impl MpTab {
 const LVD_BG_PNG: &[u8] = include_bytes!("../assets/light_vs_dark_bg.png");
 const LVD_BG_ASPECT: f32 = 520.0 / 1136.0;
 
+/// Pending password prompt when joining a locked Public, LAN, or Citra/Azahar room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingLockedJoin {
+    WsPublic { room_id: String, room_name: String },
+    Lan { address: String, room_name: String },
+    Citra { address: String, room_name: String },
+}
+
+impl PendingLockedJoin {
+    fn room_name(&self) -> &str {
+        match self {
+            Self::WsPublic { room_name, .. }
+            | Self::Lan { room_name, .. }
+            | Self::Citra { room_name, .. } => room_name,
+        }
+    }
+}
+
 /// Ephemeral UI state for the Multiplayer modal.
 pub struct MpUiState {
     pub tab: MpTab,
+    pub tab_anim: f32,
+    pub tab_dir: f32,
+    tab_anim_time: Option<f64>,
+    pub invite_host_mode: bool,
     pub invite_input: String,
     pub join_password: String,
+    pub pending_locked_join: Option<PendingLockedJoin>,
+    pub locked_join_password: String,
+    pub locked_join_focus_requested: bool,
     pub reveal_invite_code: bool,
     pub direct_drawer_open: bool,
     pub legacy_citra_open: bool,
@@ -60,7 +100,6 @@ pub struct MpUiState {
     pub ws_region: crate::ws_room::RoomRegion,
     pub ws_max_players: usize,
     pub ws_host_password: String,
-    pub ws_join_password: String,
     pub ws_rooms: Vec<crate::ws_room::WsPublicRoom>,
     pub ws_rooms_loading: bool,
     pub ws_rooms_error: Option<String>,
@@ -79,8 +118,15 @@ impl Default for MpUiState {
     fn default() -> Self {
         Self {
             tab: MpTab::default(),
+            tab_anim: 1.0,
+            tab_dir: 1.0,
+            tab_anim_time: None,
+            invite_host_mode: false,
             invite_input: String::new(),
             join_password: String::new(),
+            pending_locked_join: None,
+            locked_join_password: String::new(),
+            locked_join_focus_requested: false,
             reveal_invite_code: false,
             direct_drawer_open: false,
             legacy_citra_open: false,
@@ -90,7 +136,6 @@ impl Default for MpUiState {
             ws_region: crate::ws_room::RoomRegion::Auto,
             ws_max_players: 6,
             ws_host_password: String::new(),
-            ws_join_password: String::new(),
             ws_rooms: Vec::new(),
             ws_rooms_loading: false,
             ws_rooms_error: None,
@@ -104,6 +149,59 @@ impl Default for MpUiState {
             chat_input: String::new(),
             lvd_bg_tex: None,
         }
+    }
+}
+
+impl MpUiState {
+    /// Switches to `tab` with a subtle directional slide-and-fade transition.
+    pub fn select_tab(&mut self, tab: MpTab) {
+        if self.tab != tab {
+            self.tab_dir = if tab.index() >= self.tab.index() { 1.0 } else { -1.0 };
+            self.tab = tab;
+            self.tab_anim = 0.0;
+        }
+        self.pending_locked_join = None;
+        self.locked_join_password.clear();
+    }
+
+    /// Cycles between enabled Multiplayer tabs (`dir > 0.0` next, `dir < 0.0` previous).
+    pub fn cycle_tab(&mut self, dir: f32) {
+        let enabled = MpTab::ENABLED;
+        let cur = enabled.iter().position(|&t| t == self.tab).unwrap_or(0);
+        let next = if dir >= 0.0 {
+            enabled[(cur + 1) % enabled.len()]
+        } else {
+            enabled[(cur + enabled.len() - 1) % enabled.len()]
+        };
+        self.tab_dir = if dir >= 0.0 { 1.0 } else { -1.0 };
+        self.tab = next;
+        self.tab_anim = 0.0;
+        self.pending_locked_join = None;
+        self.locked_join_password.clear();
+    }
+
+    /// Advances the tab transition animation once per frame and returns eased progress `0.0..=1.0`.
+    fn step_tab_anim(&mut self, ctx: &egui::Context) -> f32 {
+        const TAB_SECS: f32 = 0.18;
+        let now = ctx.input(|i| i.time);
+        match self.tab_anim_time {
+            None => {
+                self.tab_anim_time = Some(now);
+            }
+            Some(prev) => {
+                let dt = (now - prev).clamp(0.0, 0.05) as f32;
+                if dt > 0.0 {
+                    self.tab_anim_time = Some(now);
+                    if self.tab_anim < 1.0 {
+                        self.tab_anim = (self.tab_anim + dt / TAB_SECS).min(1.0);
+                    }
+                }
+            }
+        }
+        if self.tab_anim < 1.0 {
+            ctx.request_repaint();
+        }
+        crate::menus::smootherstep(self.tab_anim)
     }
 }
 
@@ -140,6 +238,22 @@ fn section_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
+/// Renders a vertically centered single-line `TextEdit` so both typed text and hint text
+/// sit cleanly in the middle of the input box (never floating near the top border).
+fn singleline_input<'a>(
+    ui: &mut egui::Ui,
+    text: &'a mut String,
+    width: f32,
+    height: f32,
+    configure: impl FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
+) -> egui::Response {
+    let edit = egui::TextEdit::singleline(text)
+        .desired_width(width)
+        .min_size(vec2(width, height))
+        .vertical_align(egui::Align::Center);
+    ui.add(configure(edit))
+}
+
 fn draw_pill(ui: &mut egui::Ui, text: &str, fill: Color32, text_color: Color32, border: Color32) {
     egui::Frame::new()
         .fill(fill)
@@ -149,6 +263,140 @@ fn draw_pill(ui: &mut egui::Ui, text: &str, fill: Color32, text_color: Color32, 
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(11.0).strong().color(text_color));
         });
+}
+
+/// Draws a crisp vector padlock icon (`locked = true`: closed crimson padlock;
+/// `locked = false`: open green padlock) with a descriptive hover tooltip.
+fn draw_lock_icon(ui: &mut egui::Ui, locked: bool) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+    let p = ui.painter();
+    let c = rect.center();
+    if locked {
+        let color = Color32::from_rgb(176, 46, 32);
+        let shackle_r = 3.2;
+        let shackle_cy = c.y - 2.3;
+        let mut pts = Vec::with_capacity(11);
+        pts.push(egui::pos2(c.x - shackle_r, c.y + 0.3));
+        for i in 0..=8 {
+            let angle = std::f32::consts::PI * (1.0 - (i as f32) / 8.0);
+            pts.push(egui::pos2(
+                c.x + shackle_r * angle.cos(),
+                shackle_cy - shackle_r * angle.sin(),
+            ));
+        }
+        pts.push(egui::pos2(c.x + shackle_r, c.y + 0.3));
+        p.add(egui::Shape::line(pts, Stroke::new(1.6, color)));
+        let body = egui::Rect::from_center_size(egui::pos2(c.x, c.y + 3.0), vec2(10.0, 7.2));
+        p.rect_filled(body, CornerRadius::same(2), color);
+        p.circle_filled(body.center(), 1.25, PAPER);
+    } else {
+        let color = Color32::from_rgb(44, 134, 68);
+        let shackle_r = 3.2;
+        let shackle_cx = c.x + 1.2;
+        let shackle_cy = c.y - 2.8;
+        let mut pts = Vec::with_capacity(10);
+        pts.push(egui::pos2(shackle_cx - shackle_r, c.y + 0.3));
+        for i in 0..=8 {
+            let angle = std::f32::consts::PI * (1.0 - (i as f32) / 8.0);
+            pts.push(egui::pos2(
+                shackle_cx + shackle_r * angle.cos(),
+                shackle_cy - shackle_r * angle.sin(),
+            ));
+        }
+        p.add(egui::Shape::line(pts, Stroke::new(1.5, color)));
+        let body = egui::Rect::from_center_size(egui::pos2(c.x - 0.8, c.y + 3.0), vec2(10.0, 7.2));
+        p.rect_filled(body, CornerRadius::same(2), color);
+        p.circle_filled(body.center(), 1.25, PAPER);
+    }
+    resp.on_hover_text(if locked {
+        "Password protected"
+    } else {
+        "Open room (no password)"
+    });
+}
+
+/// Renders an inline password prompt banner when joining a locked room.
+fn draw_locked_join_prompt(
+    ui: &mut egui::Ui,
+    menus: &mut Menus,
+    actions: &mut Vec<Action>,
+) {
+    let Some(pending) = menus.mp_ui.pending_locked_join.clone() else {
+        return;
+    };
+    egui::Frame::new()
+        .fill(Color32::from_rgb(252, 240, 232))
+        .stroke(Stroke::new(1.2, Color32::from_rgb(200, 96, 78)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                draw_lock_icon(ui, true);
+                ui.label(
+                    RichText::new(format!(
+                        "Enter password for \"{}\"",
+                        truncate_preview(pending.room_name(), 34)
+                    ))
+                    .strong()
+                    .color(INK),
+                );
+            });
+            ui.add_space(6.0);
+            let mut submit = false;
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                let join_w = 72.0;
+                let cancel_w = 68.0;
+                let field_w = (ui.available_width() - join_w - cancel_w - 12.0).max(110.0);
+                let resp = singleline_input(
+                    ui,
+                    &mut menus.mp_ui.locked_join_password,
+                    field_w,
+                    24.0,
+                    |e| e.password(true).hint_text("Room password"),
+                );
+                if menus.mp_ui.locked_join_focus_requested {
+                    resp.request_focus();
+                    menus.mp_ui.locked_join_focus_requested = false;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+                if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+                ui.add_space(4.0);
+                if parchment_button(ui, "Join", vec2(join_w, 24.0), true).clicked() {
+                    submit = true;
+                }
+                ui.add_space(4.0);
+                if parchment_button(ui, "Cancel", vec2(cancel_w, 24.0), false).clicked() {
+                    cancel = true;
+                }
+            });
+            if submit {
+                let password = menus.mp_ui.locked_join_password.clone();
+                menus.mp_ui.pending_locked_join = None;
+                menus.mp_ui.locked_join_password.clear();
+                match pending {
+                    PendingLockedJoin::WsPublic { room_id, .. } => {
+                        actions.push(Action::JoinWsPublicRoom { room_id, password });
+                    }
+                    PendingLockedJoin::Lan { address, .. } => {
+                        menus.room_password = password;
+                        actions.push(Action::JoinDirectRoom(address));
+                    }
+                    PendingLockedJoin::Citra { address, .. } => {
+                        actions.push(Action::JoinCitraRoom { address, password });
+                    }
+                }
+            } else if cancel {
+                menus.mp_ui.pending_locked_join = None;
+                menus.mp_ui.locked_join_password.clear();
+            }
+        });
+    ui.add_space(8.0);
 }
 
 /// Draws the centered KIU parchment Multiplayer modal.
@@ -165,8 +413,10 @@ pub fn draw_multiplayer_modal(
     let screen = ctx.content_rect();
 
     // Dark scrim capturing background pointer events while the modal is open.
-    egui::Area::new(egui::Id::new("kiu_multiplayer_scrim"))
-        .order(egui::Order::Foreground)
+    // Kept in `Order::Middle` (and ordered below the modal) so `Order::Foreground`
+    // popups like ComboBox dropdowns always render strictly above the modal!
+    let scrim_resp = egui::Area::new(egui::Id::new("kiu_multiplayer_scrim"))
+        .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
@@ -180,7 +430,7 @@ pub fn draw_multiplayer_modal(
     let scroll_max_h = (screen.height() - 185.0).clamp(140.0, 420.0);
 
     let modal_resp = egui::Area::new(egui::Id::new("kiu_multiplayer_modal"))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             ui.scope(|ui| {
@@ -203,12 +453,18 @@ pub fn draw_multiplayer_modal(
                         1.0,
                     );
                     let close_btn_rect = egui::Rect::from_min_size(
-                        egui::pos2(title_rect.max.x - 86.0, title_rect.min.y + 3.0),
-                        vec2(62.0, 26.0),
+                        egui::pos2(title_rect.max.x - 54.0, title_rect.min.y + 3.0),
+                        vec2(30.0, 26.0),
                     );
                     let mut close_ui =
                         ui.new_child(egui::UiBuilder::new().max_rect(close_btn_rect));
-                    if parchment_button(&mut close_ui, "Close", vec2(62.0, 26.0), false)
+                    let dismiss_tip = if room.is_some() {
+                        "Close this menu (keeps your room connection active)"
+                    } else {
+                        "Close Multiplayer menu"
+                    };
+                    if parchment_button(&mut close_ui, "×", vec2(30.0, 26.0), false)
+                        .on_hover_text(dismiss_tip)
                         .clicked()
                     {
                         menus.multiplayer_open = false;
@@ -220,14 +476,14 @@ pub fn draw_multiplayer_modal(
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Nickname").strong().color(INK));
                         ui.add_space(4.0);
-                        let nick_resp = ui
-                            .add(
-                                egui::TextEdit::singleline(&mut settings.nickname)
-                                    .char_limit(10)
-                                    .desired_width(126.0)
-                                    .hint_text("Player"),
-                            )
-                            .on_hover_text(
+                        let nick_resp = singleline_input(
+                            ui,
+                            &mut settings.nickname,
+                            126.0,
+                            24.0,
+                            |e| e.char_limit(10).hint_text("Player"),
+                        )
+                        .on_hover_text(
                                 "Saved automatically and shown as your name in Together multiplayer.",
                             );
                         if nick_resp.changed() {
@@ -347,8 +603,10 @@ pub fn draw_multiplayer_modal(
                 });
             });
         });
-    // Always keep the Multiplayer panel strictly above its dark scrim in `Order::Foreground`
-    // so clicking the scrim or refocusing the window never paints the scrim over the modal.
+    // Keep scrim -> modal strictly ordered at the top of `Order::Middle` so the modal
+    // always sits above the scrim and Escape/Options menus, while `Order::Foreground`
+    // popups (Region / Max Players ComboBox dropdowns) remain cleanly above the modal!
+    ctx.move_to_top(scrim_resp.response.layer_id);
     ctx.move_to_top(modal_resp.response.layer_id);
 
     if *settings != before {
@@ -402,13 +660,14 @@ fn draw_connected_room(
         ui.ctx().request_repaint_after(Duration::from_millis(200));
     }
 
-    egui::ScrollArea::vertical()
+    let scroll_out = egui::ScrollArea::vertical()
         .id_salt("mp_connected_scroll")
         .max_height(scroll_max_h)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             section_card(ui, |ui| {
                 ui.horizontal(|ui| {
+                    draw_lock_icon(ui, room.has_password);
                     ui.label(RichText::new(&room.name).strong().size(15.5).color(INK));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let ping_text = match (room.is_host, room.ping_ms) {
@@ -424,6 +683,22 @@ fn draw_connected_room(
                             Color32::from_rgb(24, 110, 48),
                             Color32::from_rgb(88, 168, 108),
                         );
+                        if let Some(path_label) = &room.path_label {
+                            let (bg, fg, border) = if room.path_is_direct {
+                                (
+                                    Color32::from_rgb(232, 245, 232),
+                                    Color32::from_rgb(24, 110, 48),
+                                    Color32::from_rgb(88, 168, 108),
+                                )
+                            } else {
+                                (
+                                    Color32::from_rgb(252, 240, 220),
+                                    Color32::from_rgb(154, 78, 14),
+                                    Color32::from_rgb(218, 146, 72),
+                                )
+                            };
+                            draw_pill(ui, path_label, bg, fg, border);
+                        }
                         draw_pill(
                             ui,
                             room.transport,
@@ -466,13 +741,11 @@ fn draw_connected_room(
                         let toggle_w = 56.0;
                         let field_w = (ui.available_width() - copy_w - toggle_w - 12.0).max(100.0);
                         let mut preview = code.clone();
-                        ui.add_sized(
-                            vec2(field_w, 26.0),
-                            egui::TextEdit::singleline(&mut preview)
-                                .font(egui::TextStyle::Monospace)
+                        singleline_input(ui, &mut preview, field_w, 26.0, |e| {
+                            e.font(egui::TextStyle::Monospace)
                                 .password(!menus.mp_ui.reveal_invite_code)
-                                .interactive(true),
-                        );
+                                .interactive(true)
+                        });
                         ui.add_space(4.0);
                         let toggle_label = if menus.mp_ui.reveal_invite_code { "Hide" } else { "Show" };
                         if parchment_button(ui, toggle_label, vec2(toggle_w, 28.0), false).clicked() {
@@ -561,6 +834,22 @@ fn draw_connected_room(
                                     .color(Color32::from_rgb(112, 102, 92)),
                             );
                         }
+                        if let Some(path_label) = &member.path_label {
+                            let (bg, fg, border) = if member.path_is_direct {
+                                (
+                                    Color32::from_rgb(232, 245, 232),
+                                    Color32::from_rgb(24, 110, 48),
+                                    Color32::from_rgb(88, 168, 108),
+                                )
+                            } else {
+                                (
+                                    Color32::from_rgb(252, 240, 220),
+                                    Color32::from_rgb(154, 78, 14),
+                                    Color32::from_rgb(218, 146, 72),
+                                )
+                            };
+                            draw_pill(ui, path_label, bg, fg, border);
+                        }
                         if room.is_host && !member.is_self {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if parchment_button(ui, "Ban", vec2(44.0, 22.0), true)
@@ -602,21 +891,43 @@ fn draw_connected_room(
                 draw_download_play_section(ui, menus, dlp, actions);
             }
         });
+    crate::pad_nav::record_active_scroll(
+        ui.ctx(),
+        ui.layer_id(),
+        scroll_out.id,
+        scroll_out.inner_rect,
+        scroll_out.content_size,
+    );
 
     ui.add_space(10.0);
     let inner_w = ui.available_width();
     ui.horizontal(|ui| {
-        let leave_label = if room.is_host {
-            "Close Room"
+        let (leave_label, leave_w, leave_tip) = if room.is_host {
+            (
+                "End & Close Room",
+                164.0,
+                "Disconnects all players and shuts down this room.",
+            )
         } else {
-            "Leave Room"
+            (
+                "Leave & Disconnect",
+                164.0,
+                "Disconnects you from this multiplayer room.",
+            )
         };
-        if parchment_button(ui, leave_label, vec2(124.0, 30.0), true).clicked() {
+        if parchment_button(ui, leave_label, vec2(leave_w, 30.0), true)
+            .on_hover_text(leave_tip)
+            .clicked()
+        {
             actions.push(Action::LeaveRoom);
         }
-        let spacer = (inner_w - 124.0 - 92.0 - 8.0).max(0.0);
+        let back_w = 126.0;
+        let spacer = (inner_w - leave_w - back_w - 8.0).max(0.0);
         ui.add_space(spacer);
-        if parchment_button(ui, "Done", vec2(92.0, 30.0), false).clicked() {
+        if parchment_button(ui, "Back to Game", vec2(back_w, 30.0), false)
+            .on_hover_text("Closes this window while staying connected to the room.")
+            .clicked()
+        {
             menus.multiplayer_open = false;
         }
     });
@@ -730,33 +1041,58 @@ fn draw_disconnected_tabs(
                     "Pretendo Online (Together → Far Away) is disabled for now. Use Public Rooms, Invite / Friends, or LAN instead.",
                 );
             } else if resp.clicked() {
-                menus.mp_ui.tab = *tab;
+                menus.mp_ui.select_tab(*tab);
             }
         }
     });
     ui.add_space(10.0);
 
+    let tab_eased = menus.mp_ui.step_tab_anim(ui.ctx());
+    let tab_alpha = (0.18 + 0.82 * tab_eased).clamp(0.0, 1.0);
+    let tab_shift = ((1.0 - tab_eased) * 22.0 * menus.mp_ui.tab_dir).clamp(-22.0, 22.0);
+
     let min_scroll_h = match menus.mp_ui.tab {
         MpTab::InviteFriends | MpTab::Lan | MpTab::PublicRooms => scroll_max_h.min(390.0),
         MpTab::PretendoOnline => scroll_max_h.min(260.0),
     };
-    egui::ScrollArea::vertical()
-        .id_salt("mp_disconnected_scroll")
+    let scroll_out = egui::ScrollArea::vertical()
+        .id_salt(("mp_disconnected_scroll", menus.mp_ui.tab.index()))
         .min_scrolled_height(min_scroll_h)
         .max_height(scroll_max_h)
         .auto_shrink([false, true])
-        .show(ui, |ui| match menus.mp_ui.tab {
-            MpTab::InviteFriends => draw_invite_friends_tab(ui, menus, settings, actions),
-            MpTab::Lan => draw_lan_tab(ui, menus, settings, lan_rooms, actions),
-            MpTab::PublicRooms => {
-                if !menus.mp_ui.ws_rooms_fetched && !menus.mp_ui.ws_rooms_loading {
-                    menus.mp_ui.ws_rooms_fetched = true;
-                    actions.push(Action::RefreshWsPublicRooms);
+        .show(ui, |ui| {
+            ui.multiply_opacity(tab_alpha);
+            let content_w = ui.available_width();
+            let base_rect = ui.available_rect_before_wrap();
+            let shifted_rect = egui::Rect::from_min_size(
+                egui::pos2(base_rect.min.x + tab_shift, base_rect.min.y),
+                vec2(content_w, base_rect.height().max(1.0)),
+            );
+            let inner_resp = ui.scope_builder(egui::UiBuilder::new().max_rect(shifted_rect), |ui| {
+                ui.set_width(content_w);
+                match menus.mp_ui.tab {
+                    MpTab::InviteFriends => draw_invite_friends_tab(ui, menus, settings, actions),
+                    MpTab::Lan => draw_lan_tab(ui, menus, settings, lan_rooms, actions),
+                    MpTab::PublicRooms => {
+                        if !menus.mp_ui.ws_rooms_fetched && !menus.mp_ui.ws_rooms_loading {
+                            menus.mp_ui.ws_rooms_fetched = true;
+                            actions.push(Action::RefreshWsPublicRooms);
+                        }
+                        draw_public_rooms_tab(ui, menus, settings, actions);
+                    }
+                    MpTab::PretendoOnline => draw_pretendo_tab(ui, menus, settings),
                 }
-                draw_public_rooms_tab(ui, menus, settings, actions);
-            }
-            MpTab::PretendoOnline => draw_pretendo_tab(ui, menus, settings),
+            });
+            let used_h = (inner_resp.response.rect.max.y - base_rect.min.y).max(0.0);
+            ui.allocate_space(vec2(content_w, (used_h - (ui.cursor().min.y - base_rect.min.y)).max(0.0)));
         });
+    crate::pad_nav::record_active_scroll(
+        ui.ctx(),
+        ui.layer_id(),
+        scroll_out.id,
+        scroll_out.inner_rect,
+        scroll_out.content_size,
+    );
 }
 
 fn draw_invite_friends_tab(
@@ -786,7 +1122,7 @@ fn draw_invite_friends_tab(
         });
         ui.label(
             RichText::new(if settings.p2p_hide_ip {
-                "Hosts unlisted private rooms on our encrypted Cloudflare edge relay so nobody ever sees each other's IP (full 6P speed)."
+                "Routes unlisted private rooms through our encrypted cloud relay so nobody sees each other's IP address."
             } else {
                 "Direct hole-punched Iroh P2P enabled for lowest ping (trusted friends only)."
             })
@@ -797,106 +1133,127 @@ fn draw_invite_friends_tab(
 
     ui.add_space(8.0);
 
-    section_card(ui, |ui| {
-        ui.label(RichText::new("Host Private Room").strong().size(14.0).color(INK));
-        ui.label(
-            RichText::new(if settings.p2p_hide_ip {
-                "Unlisted invite-code room routed through our IP-protected Cloudflare edge relay."
-            } else {
-                "Zero port-forwarding peer-to-peer room using encrypted Iroh QUIC."
-            })
-            .small()
-            .color(Color32::from_rgb(88, 78, 70)),
-        );
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let label_w = 82.0;
-            ui.add_sized(
-                vec2(label_w, 22.0),
-                egui::Label::new(RichText::new("Room Name").color(INK)),
-            );
-            let field_w = (ui.available_width() - 6.0).max(120.0);
-            ui.add_sized(
-                vec2(field_w, 24.0),
-                egui::TextEdit::singleline(&mut settings.room_name).hint_text("Skyworld Room"),
-            );
-        });
-        ui.add_space(5.0);
-        ui.horizontal(|ui| {
-            let label_w = 82.0;
-            ui.add_sized(
-                vec2(label_w, 22.0),
-                egui::Label::new(RichText::new("Password").color(INK)),
-            );
-            let field_w = (ui.available_width() - 6.0).max(120.0);
-            ui.add_sized(
-                vec2(field_w, 24.0),
-                egui::TextEdit::singleline(&mut menus.room_password)
-                    .password(true)
-                    .hint_text("Optional"),
-            );
-        });
-        ui.add_space(8.0);
-        if parchment_button(ui, "Host Room (Invite Code)", vec2(210.0, 30.0), true).clicked() {
-            actions.push(Action::HostP2pRoom);
+    // Clear 2-mode segmented toggle: Join a Room vs. Host a Room.
+    let gap = 6.0;
+    let half_w = ((ui.available_width() - gap) * 0.5).floor().max(110.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if parchment_button(
+            ui,
+            "Join a Room",
+            vec2(half_w, 28.0),
+            !menus.mp_ui.invite_host_mode,
+        )
+        .clicked()
+        {
+            menus.mp_ui.invite_host_mode = false;
+        }
+        ui.add_space(gap);
+        if parchment_button(
+            ui,
+            "Host a Room",
+            vec2(half_w, 28.0),
+            menus.mp_ui.invite_host_mode,
+        )
+        .clicked()
+        {
+            menus.mp_ui.invite_host_mode = true;
         }
     });
 
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
-    section_card(ui, |ui| {
-        ui.label(
-            RichText::new("Join with Invite Code")
-                .strong()
-                .size(14.0)
-                .color(INK),
-        );
-        ui.label(
-            RichText::new("Paste the host's Invite Code and enter the room password if one was set.")
+    if menus.mp_ui.invite_host_mode {
+        section_card(ui, |ui| {
+            ui.label(RichText::new("Host Private Room").strong().size(14.0).color(INK));
+            ui.label(
+                RichText::new(if settings.p2p_hide_ip {
+                    "Creates an unlisted invite-code room on our IP-protected cloud relay."
+                } else {
+                    "Zero port-forwarding peer-to-peer room using encrypted Iroh QUIC."
+                })
                 .small()
                 .color(Color32::from_rgb(88, 78, 70)),
-        );
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let label_w = 82.0;
-            ui.add_sized(
-                vec2(label_w, 22.0),
-                egui::Label::new(RichText::new("Invite Code").color(INK)),
             );
-            let field_w = (ui.available_width() - 6.0).max(120.0);
-            ui.add_sized(
-                vec2(field_w, 26.0),
-                egui::TextEdit::singleline(&mut menus.mp_ui.invite_input)
-                    .font(egui::TextStyle::Monospace)
-                    .hint_text("endpoint..."),
-            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let label_w = 82.0;
+                ui.add_sized(
+                    vec2(label_w, 24.0),
+                    egui::Label::new(RichText::new("Room Name").color(INK)),
+                );
+                let field_w = (ui.available_width() - 6.0).max(120.0);
+                singleline_input(ui, &mut settings.room_name, field_w, 24.0, |e| {
+                    e.hint_text("Skyworld Room")
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let label_w = 82.0;
+                ui.add_sized(
+                    vec2(label_w, 24.0),
+                    egui::Label::new(RichText::new("Password").color(INK)),
+                );
+                let field_w = (ui.available_width() - 6.0).max(120.0);
+                singleline_input(ui, &mut menus.room_password, field_w, 24.0, |e| {
+                    e.password(true).hint_text("Optional")
+                });
+            });
+            ui.add_space(10.0);
+            if parchment_button(ui, "Create Room & Get Invite Code", vec2(236.0, 30.0), true)
+                .clicked()
+            {
+                actions.push(Action::HostP2pRoom);
+            }
         });
-        ui.add_space(5.0);
-        ui.horizontal(|ui| {
-            let label_w = 82.0;
-            let btn_w = 104.0;
-            ui.add_sized(
-                vec2(label_w, 22.0),
-                egui::Label::new(RichText::new("Password").color(INK)),
+    } else {
+        section_card(ui, |ui| {
+            ui.label(
+                RichText::new("Join with Invite Code")
+                    .strong()
+                    .size(14.0)
+                    .color(INK),
             );
-            let field_w = (ui.available_width() - btn_w - 10.0).max(100.0);
-            ui.add_sized(
-                vec2(field_w, 24.0),
-                egui::TextEdit::singleline(&mut menus.mp_ui.join_password)
-                    .password(true)
-                    .hint_text("Optional"),
+            ui.label(
+                RichText::new("Paste the host's Invite Code and enter the room password if one was set.")
+                    .small()
+                    .color(Color32::from_rgb(88, 78, 70)),
             );
-            ui.add_space(4.0);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let label_w = 82.0;
+                ui.add_sized(
+                    vec2(label_w, 26.0),
+                    egui::Label::new(RichText::new("Invite Code").color(INK)),
+                );
+                let field_w = (ui.available_width() - 6.0).max(120.0);
+                singleline_input(ui, &mut menus.mp_ui.invite_input, field_w, 26.0, |e| {
+                    e.font(egui::TextStyle::Monospace).hint_text("endpoint...")
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let label_w = 82.0;
+                ui.add_sized(
+                    vec2(label_w, 24.0),
+                    egui::Label::new(RichText::new("Password").color(INK)),
+                );
+                let field_w = (ui.available_width() - 6.0).max(120.0);
+                singleline_input(ui, &mut menus.mp_ui.join_password, field_w, 24.0, |e| {
+                    e.password(true).hint_text("Optional (if locked)")
+                });
+            });
+            ui.add_space(10.0);
             let can_join = !menus.mp_ui.invite_input.trim().is_empty();
             ui.add_enabled_ui(can_join, |ui| {
-                if parchment_button(ui, "Join Room", vec2(btn_w, 28.0), true).clicked() {
+                if parchment_button(ui, "Join Room", vec2(148.0, 30.0), true).clicked() {
                     let invite_code = menus.mp_ui.invite_input.trim().to_owned();
                     let password = menus.mp_ui.join_password.clone();
                     actions.push(Action::JoinP2pRoom { invite_code, password });
                 }
             });
         });
-    });
+    }
 }
 
 fn draw_lan_tab(
@@ -930,19 +1287,15 @@ fn draw_lan_tab(
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Room Name").small().color(INK));
-            ui.add_sized(
-                vec2(140.0, 22.0),
-                egui::TextEdit::singleline(&mut settings.room_name).hint_text("Zakuro LAN"),
-            );
+            singleline_input(ui, &mut settings.room_name, 140.0, 22.0, |e| {
+                e.hint_text("Zakuro LAN")
+            });
             ui.add_space(8.0);
             ui.label(RichText::new("Password").small().color(INK));
             let pw_w = ui.available_width().max(80.0);
-            ui.add_sized(
-                vec2(pw_w, 22.0),
-                egui::TextEdit::singleline(&mut menus.room_password)
-                    .password(true)
-                    .hint_text("Optional"),
-            );
+            singleline_input(ui, &mut menus.room_password, pw_w, 22.0, |e| {
+                e.password(true).hint_text("Optional")
+            });
         });
     });
 
@@ -956,6 +1309,9 @@ fn draw_lan_tab(
             });
         });
         ui.add_space(6.0);
+        if matches!(menus.mp_ui.pending_locked_join, Some(PendingLockedJoin::Lan { .. })) {
+            draw_locked_join_prompt(ui, menus, actions);
+        }
         if lan_rooms.is_empty() {
             ui.label(
                 RichText::new("Listening for hosts on your local network...")
@@ -974,12 +1330,10 @@ fn draw_lan_tab(
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
-                                let title = if b.has_password {
-                                    format!("{} [Locked]", b.room_name)
-                                } else {
-                                    b.room_name.clone()
-                                };
-                                ui.label(RichText::new(title).strong().color(INK));
+                                ui.horizontal(|ui| {
+                                    draw_lock_icon(ui, b.has_password);
+                                    ui.label(RichText::new(&b.room_name).strong().color(INK));
+                                });
                                 let detail = if b.game_name.is_empty() {
                                     format!(
                                         "Host: {} · {}/{} · {}",
@@ -1006,9 +1360,20 @@ fn draw_lan_tab(
                                     if parchment_button(ui, "Join", vec2(74.0, 26.0), true)
                                         .clicked()
                                     {
-                                        actions.push(Action::JoinDirectRoom(
-                                            discovered.connect_address(),
-                                        ));
+                                        if b.has_password {
+                                            menus.mp_ui.pending_locked_join =
+                                                Some(PendingLockedJoin::Lan {
+                                                    address: discovered.connect_address(),
+                                                    room_name: b.room_name.clone(),
+                                                });
+                                            menus.mp_ui.locked_join_password.clear();
+                                            menus.mp_ui.locked_join_focus_requested = true;
+                                        } else {
+                                            menus.room_password.clear();
+                                            actions.push(Action::JoinDirectRoom(
+                                                discovered.connect_address(),
+                                            ));
+                                        }
                                     }
                                 },
                             );
@@ -1042,11 +1407,9 @@ fn draw_lan_tab(
                 ui.label(RichText::new("Address").color(INK));
                 let btn_w = 104.0;
                 let field_w = (ui.available_width() - btn_w - 8.0).max(120.0);
-                ui.add_sized(
-                    vec2(field_w, 24.0),
-                    egui::TextEdit::singleline(&mut settings.room_address)
-                        .hint_text("192.168.1.10:24873"),
-                );
+                singleline_input(ui, &mut settings.room_address, field_w, 24.0, |e| {
+                    e.hint_text("192.168.1.10:24873")
+                });
                 ui.add_space(4.0);
                 let can_join = !settings.room_address.trim().is_empty();
                 ui.add_enabled_ui(can_join, |ui| {
@@ -1109,12 +1472,10 @@ fn draw_room_chat_section(
         ui.horizontal(|ui| {
             let btn_w = 72.0;
             let field_w = (ui.available_width() - btn_w - 8.0).max(120.0);
-            let resp = ui.add_sized(
-                vec2(field_w, 24.0),
-                egui::TextEdit::singleline(&mut menus.mp_ui.chat_input)
-                    .char_limit(crate::citra_room::MAX_CITRA_CHAT_MESSAGE_BYTES)
-                    .hint_text("Send message to room..."),
-            );
+            let resp = singleline_input(ui, &mut menus.mp_ui.chat_input, field_w, 24.0, |e| {
+                e.char_limit(crate::citra_room::MAX_CITRA_CHAT_MESSAGE_BYTES)
+                    .hint_text("Send message to room...")
+            });
             let enter_send =
                 resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.add_space(4.0);
@@ -1167,20 +1528,12 @@ fn draw_public_rooms_tab(
                 Color32::from_rgb(88, 168, 108),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if menus.mp_ui.ws_rooms_loading {
-                    ui.spinner();
-                } else if parchment_button(ui, "Refresh", vec2(74.0, 24.0), false).clicked() {
-                    actions.push(Action::RefreshWsPublicRooms);
-                }
-                let host_btn = if menus.mp_ui.ws_host_open {
-                    "Cancel Host"
-                } else {
-                    "+ Host Public"
-                };
-                if parchment_button(ui, host_btn, vec2(106.0, 24.0), !menus.mp_ui.ws_host_open)
-                    .clicked()
-                {
-                    menus.mp_ui.ws_host_open = !menus.mp_ui.ws_host_open;
+                if !menus.mp_ui.ws_host_open {
+                    if menus.mp_ui.ws_rooms_loading {
+                        ui.spinner();
+                    } else if parchment_button(ui, "Refresh", vec2(74.0, 24.0), false).clicked() {
+                        actions.push(Action::RefreshWsPublicRooms);
+                    }
                 }
             });
         });
@@ -1192,9 +1545,39 @@ fn draw_public_rooms_tab(
             .small()
             .color(Color32::from_rgb(88, 78, 70)),
         );
+        ui.add_space(8.0);
+
+        // Clear 2-mode segmented toggle: Browse & Join vs. Create Public Room.
+        let gap = 6.0;
+        let half_w = ((ui.available_width() - gap) * 0.5).floor().max(110.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if parchment_button(
+                ui,
+                "Browse & Join",
+                vec2(half_w, 28.0),
+                !menus.mp_ui.ws_host_open,
+            )
+            .clicked()
+            {
+                menus.mp_ui.ws_host_open = false;
+            }
+            ui.add_space(gap);
+            if parchment_button(
+                ui,
+                "Create Public Room",
+                vec2(half_w, 28.0),
+                menus.mp_ui.ws_host_open,
+            )
+            .clicked()
+            {
+                menus.mp_ui.ws_host_open = true;
+            }
+        });
+
+        ui.add_space(8.0);
 
         if menus.mp_ui.ws_host_open {
-            ui.add_space(8.0);
             egui::Frame::new()
                 .fill(PAPER)
                 .stroke(Stroke::new(1.0, PAPER_SHADOW))
@@ -1202,37 +1585,31 @@ fn draw_public_rooms_tab(
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Create Public Room").strong().size(13.0).color(INK));
-                    ui.add_space(5.0);
                     ui.horizontal(|ui| {
                         ui.add_sized(
-                            vec2(78.0, 22.0),
+                            vec2(78.0, 24.0),
                             egui::Label::new(RichText::new("Room Name").small().color(INK)),
                         );
                         let w = (ui.available_width() - 4.0).max(120.0);
-                        ui.add_sized(
-                            vec2(w, 24.0),
-                            egui::TextEdit::singleline(&mut settings.room_name)
-                                .hint_text("Skyworld Together"),
-                        );
+                        singleline_input(ui, &mut settings.room_name, w, 24.0, |e| {
+                            e.hint_text("Skyworld Together")
+                        });
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(5.0);
                     ui.horizontal(|ui| {
                         ui.add_sized(
-                            vec2(78.0, 22.0),
+                            vec2(78.0, 24.0),
                             egui::Label::new(RichText::new("Note").small().color(INK)),
                         );
                         let w = (ui.available_width() - 4.0).max(120.0);
-                        ui.add_sized(
-                            vec2(w, 24.0),
-                            egui::TextEdit::singleline(&mut menus.mp_ui.ws_room_desc)
-                                .hint_text("Optional (e.g. Light vs. Dark, all regions)"),
-                        );
+                        singleline_input(ui, &mut menus.mp_ui.ws_room_desc, w, 24.0, |e| {
+                            e.hint_text("Optional (e.g. Light vs. Dark, all regions)")
+                        });
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(5.0);
                     ui.horizontal(|ui| {
                         ui.add_sized(
-                            vec2(78.0, 22.0),
+                            vec2(78.0, 24.0),
                             egui::Label::new(RichText::new("Region").small().color(INK)),
                         );
                         egui::ComboBox::from_id_salt("ws_room_region_combo")
@@ -1262,186 +1639,198 @@ fn draw_public_rooms_tab(
                                 }
                             });
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(5.0);
                     ui.horizontal(|ui| {
                         ui.add_sized(
-                            vec2(78.0, 22.0),
+                            vec2(78.0, 24.0),
                             egui::Label::new(RichText::new("Password").small().color(INK)),
                         );
-                        let btn_w = 148.0;
-                        let w = (ui.available_width() - btn_w - 8.0).max(90.0);
-                        ui.add_sized(
-                            vec2(w, 24.0),
-                            egui::TextEdit::singleline(&mut menus.mp_ui.ws_host_password)
-                                .password(true)
-                                .hint_text("Optional"),
-                        );
-                        ui.add_space(4.0);
-                        if parchment_button(ui, "Create & Join Room", vec2(btn_w, 26.0), true)
-                            .clicked()
-                        {
-                            actions.push(Action::HostWsPublicRoom {
-                                name: settings.room_name.clone(),
-                                description: menus.mp_ui.ws_room_desc.clone(),
-                                region: menus.mp_ui.ws_region,
-                                max_players: menus.mp_ui.ws_max_players.clamp(2, 6),
-                                password: menus.mp_ui.ws_host_password.clone(),
-                            });
-                        }
+                        let w = (ui.available_width() - 4.0).max(120.0);
+                        singleline_input(ui, &mut menus.mp_ui.ws_host_password, w, 24.0, |e| {
+                            e.password(true).hint_text("Optional")
+                        });
                     });
+                    ui.add_space(8.0);
+                    if parchment_button(ui, "Create Public Room", vec2(174.0, 28.0), true).clicked()
+                    {
+                        actions.push(Action::HostWsPublicRoom {
+                            name: settings.room_name.clone(),
+                            description: menus.mp_ui.ws_room_desc.clone(),
+                            region: menus.mp_ui.ws_region,
+                            max_players: menus.mp_ui.ws_max_players.clamp(2, 6),
+                            password: menus.mp_ui.ws_host_password.clone(),
+                        });
+                    }
                 });
-        }
-
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Join Password").small().color(INK));
-            let pw_w = (ui.available_width() - 120.0).max(100.0);
-            ui.add_sized(
-                vec2(pw_w, 22.0),
-                egui::TextEdit::singleline(&mut menus.mp_ui.ws_join_password)
-                    .password(true)
-                    .hint_text("If room is locked"),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let srv_lbl = if menus.mp_ui.ws_server_drawer_open {
-                    "v Server"
-                } else {
-                    "> Server"
-                };
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(srv_lbl).small().color(INK)).frame(false),
-                    )
-                    .clicked()
-                {
-                    menus.mp_ui.ws_server_drawer_open = !menus.mp_ui.ws_server_drawer_open;
-                }
-            });
-        });
-        if menus.mp_ui.ws_server_drawer_open {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("URL").small().color(INK));
-                let reset_w = 56.0;
-                let w = (ui.available_width() - reset_w - 8.0).max(120.0);
-                let resp = ui.add_sized(
-                    vec2(w, 22.0),
-                    egui::TextEdit::singleline(&mut settings.public_room_server_url)
-                        .font(egui::TextStyle::Monospace)
-                        .hint_text(crate::ws_room::DEFAULT_PUBLIC_ROOM_URL),
-                );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    actions.push(Action::RefreshWsPublicRooms);
-                }
-                if parchment_button(ui, "Reset", vec2(reset_w, 22.0), false).clicked() {
-                    settings.public_room_server_url =
-                        crate::ws_room::DEFAULT_PUBLIC_ROOM_URL.to_owned();
-                    actions.push(Action::RefreshWsPublicRooms);
-                }
-            });
-        }
-
-        ui.add_space(8.0);
-
-        if let Some(err) = &menus.mp_ui.ws_rooms_error {
-            ui.label(RichText::new(err).small().color(RED));
-            ui.add_space(4.0);
-        }
-
-        if menus.mp_ui.ws_rooms_loading && menus.mp_ui.ws_rooms.is_empty() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Loading IP-protected public rooms...")
-                        .small()
-                        .color(Color32::from_rgb(88, 78, 70)),
-                );
-            });
-        } else if menus.mp_ui.ws_rooms.is_empty() {
-            ui.label(
-                RichText::new(
-                    "No public rooms open right now. Click '+ Host Public' above to open one!",
-                )
-                .small()
-                .color(Color32::from_rgb(96, 86, 78)),
-            );
         } else {
-            for room in &menus.mp_ui.ws_rooms {
-                egui::Frame::new()
-                    .fill(PAPER)
-                    .stroke(Stroke::new(1.0, PAPER_SHADOW))
-                    .corner_radius(CornerRadius::same(5))
-                    .inner_margin(Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(truncate_preview(&room.name, 36))
-                                            .strong()
-                                            .color(INK),
-                                    );
-                                    draw_pill(
-                                        ui,
-                                        room.display_region(),
-                                        Color32::from_rgb(234, 242, 252),
-                                        Color32::from_rgb(32, 74, 135),
-                                        Color32::from_rgb(120, 160, 210),
-                                    );
-                                    if room.has_password {
+            if matches!(
+                menus.mp_ui.pending_locked_join,
+                Some(PendingLockedJoin::WsPublic { .. })
+            ) {
+                draw_locked_join_prompt(ui, menus, actions);
+            }
+
+            if let Some(err) = &menus.mp_ui.ws_rooms_error {
+                ui.label(RichText::new(err).small().color(RED));
+                ui.add_space(4.0);
+            }
+
+            if menus.mp_ui.ws_rooms_loading && menus.mp_ui.ws_rooms.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Loading IP-protected public rooms...")
+                            .small()
+                            .color(Color32::from_rgb(88, 78, 70)),
+                    );
+                });
+            } else if menus.mp_ui.ws_rooms.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "No public rooms open right now. Switch to 'Create Public Room' above to open one!",
+                    )
+                    .small()
+                    .color(Color32::from_rgb(96, 86, 78)),
+                );
+            } else {
+                let mut open_prompt: Option<PendingLockedJoin> = None;
+                for room in &menus.mp_ui.ws_rooms {
+                    egui::Frame::new()
+                        .fill(PAPER)
+                        .stroke(Stroke::new(1.0, PAPER_SHADOW))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        draw_lock_icon(ui, room.has_password);
+                                        ui.label(
+                                            RichText::new(truncate_preview(&room.name, 36))
+                                                .strong()
+                                                .color(INK),
+                                        );
                                         draw_pill(
                                             ui,
-                                            "Locked",
-                                            Color32::from_rgb(252, 240, 232),
-                                            Color32::from_rgb(160, 48, 32),
-                                            Color32::from_rgb(200, 120, 96),
+                                            room.display_region(),
+                                            Color32::from_rgb(234, 242, 252),
+                                            Color32::from_rgb(32, 74, 135),
+                                            Color32::from_rgb(120, 160, 210),
+                                        );
+                                    });
+                                    let meta = if room.host_nickname.is_empty() {
+                                        format!("{}/{} players", room.player_count, room.max_players)
+                                    } else {
+                                        format!(
+                                            "Host: {} · {}/{} players",
+                                            room.host_nickname, room.player_count, room.max_players
+                                        )
+                                    };
+                                    ui.label(
+                                        RichText::new(meta)
+                                            .small()
+                                            .color(Color32::from_rgb(86, 76, 68)),
+                                    );
+                                    if !room.description.trim().is_empty() {
+                                        ui.label(
+                                            RichText::new(truncate_preview(&room.description, 58))
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(112, 102, 92)),
                                         );
                                     }
                                 });
-                                let meta = if room.host_nickname.is_empty() {
-                                    format!("{}/{} players", room.player_count, room.max_players)
-                                } else {
-                                    format!(
-                                        "Host: {} · {}/{} players",
-                                        room.host_nickname, room.player_count, room.max_players
-                                    )
-                                };
-                                ui.label(
-                                    RichText::new(meta)
-                                        .small()
-                                        .color(Color32::from_rgb(86, 76, 68)),
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let can_join = !room.is_full();
+                                        ui.add_enabled_ui(can_join, |ui| {
+                                            let label = if room.is_full() { "Full" } else { "Join" };
+                                            if parchment_button(ui, label, vec2(68.0, 26.0), true)
+                                                .clicked()
+                                            {
+                                                if room.has_password {
+                                                    open_prompt =
+                                                        Some(PendingLockedJoin::WsPublic {
+                                                            room_id: room.id.clone(),
+                                                            room_name: room.name.clone(),
+                                                        });
+                                                } else {
+                                                    actions.push(Action::JoinWsPublicRoom {
+                                                        room_id: room.id.clone(),
+                                                        password: String::new(),
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    },
                                 );
-                                if !room.description.trim().is_empty() {
-                                    ui.label(
-                                        RichText::new(truncate_preview(&room.description, 58))
-                                            .size(11.0)
-                                            .color(Color32::from_rgb(112, 102, 92)),
-                                    );
-                                }
                             });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let can_join = !room.is_full();
-                                    ui.add_enabled_ui(can_join, |ui| {
-                                        let label = if room.is_full() { "Full" } else { "Join" };
-                                        if parchment_button(ui, label, vec2(68.0, 26.0), true)
-                                            .clicked()
-                                        {
-                                            actions.push(Action::JoinWsPublicRoom {
-                                                room_id: room.id.clone(),
-                                                password: menus.mp_ui.ws_join_password.clone(),
-                                            });
-                                        }
-                                    });
-                                },
-                            );
                         });
-                    });
-                ui.add_space(4.0);
+                    ui.add_space(4.0);
+                }
+                if let Some(prompt) = open_prompt {
+                    menus.mp_ui.pending_locked_join = Some(prompt);
+                    menus.mp_ui.locked_join_password.clear();
+                    menus.mp_ui.locked_join_focus_requested = true;
+                }
             }
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let srv_btn = if menus.mp_ui.ws_server_drawer_open {
+                "Hide Custom Server"
+            } else {
+                "Custom Server..."
+            };
+            if parchment_button(ui, srv_btn, vec2(138.0, 24.0), false).clicked() {
+                menus.mp_ui.ws_server_drawer_open = !menus.mp_ui.ws_server_drawer_open;
+            }
+        });
+        if menus.mp_ui.ws_server_drawer_open {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(Color32::from_rgb(252, 244, 224))
+                .stroke(Stroke::new(1.0, ORANGE))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(
+                            "Advanced: Don't change this unless you know what you're doing.",
+                        )
+                        .strong()
+                        .small()
+                        .color(Color32::from_rgb(154, 78, 14)),
+                    );
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Server URL").small().color(INK));
+                        let reset_w = 58.0;
+                        let w = (ui.available_width() - reset_w - 8.0).max(120.0);
+                        let resp = singleline_input(
+                            ui,
+                            &mut settings.public_room_server_url,
+                            w,
+                            24.0,
+                            |e| {
+                                e.font(egui::TextStyle::Monospace)
+                                    .hint_text(crate::ws_room::DEFAULT_PUBLIC_ROOM_URL)
+                            },
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            actions.push(Action::RefreshWsPublicRooms);
+                        }
+                        if parchment_button(ui, "Reset", vec2(reset_w, 24.0), false).clicked() {
+                            settings.public_room_server_url =
+                                crate::ws_room::DEFAULT_PUBLIC_ROOM_URL.to_owned();
+                            actions.push(Action::RefreshWsPublicRooms);
+                        }
+                    });
+                });
         }
     });
 
@@ -1489,11 +1878,15 @@ fn draw_public_rooms_tab(
                 let reset_w = 54.0;
                 let ref_w = 72.0;
                 let field_w = (ui.available_width() - reset_w - ref_w - 14.0).max(100.0);
-                let resp = ui.add_sized(
-                    vec2(field_w, 22.0),
-                    egui::TextEdit::singleline(&mut settings.lobby_api_url)
-                        .font(egui::TextStyle::Monospace)
-                        .hint_text(crate::lobby_directory::DEFAULT_LOBBY_URL),
+                let resp = singleline_input(
+                    ui,
+                    &mut settings.lobby_api_url,
+                    field_w,
+                    22.0,
+                    |e| {
+                        e.font(egui::TextStyle::Monospace)
+                            .hint_text(crate::lobby_directory::DEFAULT_LOBBY_URL)
+                    },
                 );
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     actions.push(Action::RefreshPublicRooms);
@@ -1515,14 +1908,17 @@ fn draw_public_rooms_tab(
                 ui.add_space(10.0);
                 ui.label(RichText::new("Password").small().color(INK));
                 let pw_w = ui.available_width().max(80.0);
-                ui.add_sized(
-                    vec2(pw_w, 22.0),
-                    egui::TextEdit::singleline(&mut menus.room_password)
-                        .password(true)
-                        .hint_text("Optional"),
-                );
+                singleline_input(ui, &mut menus.room_password, pw_w, 22.0, |e| {
+                    e.password(true).hint_text("Optional")
+                });
             });
             ui.add_space(6.0);
+            if matches!(
+                menus.mp_ui.pending_locked_join,
+                Some(PendingLockedJoin::Citra { .. })
+            ) {
+                draw_locked_join_prompt(ui, menus, actions);
+            }
 
             let total = menus.mp_ui.public_rooms.len();
             let filtered: Vec<&crate::lobby_directory::PublicRoom> = menus
@@ -1567,6 +1963,7 @@ fn draw_public_rooms_tab(
                         .color(Color32::from_rgb(96, 86, 78)),
                 );
             } else {
+                let mut open_citra_prompt: Option<PendingLockedJoin> = None;
                 for room in filtered {
                     egui::Frame::new()
                         .fill(PAPER)
@@ -1578,20 +1975,12 @@ fn draw_public_rooms_tab(
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
                                     ui.horizontal(|ui| {
+                                        draw_lock_icon(ui, room.has_password);
                                         ui.label(
                                             RichText::new(truncate_preview(&room.name, 40))
                                                 .strong()
                                                 .color(INK),
                                         );
-                                        if room.has_password {
-                                            draw_pill(
-                                                ui,
-                                                "Locked",
-                                                Color32::from_rgb(252, 240, 232),
-                                                Color32::from_rgb(160, 48, 32),
-                                                Color32::from_rgb(200, 120, 96),
-                                            );
-                                        }
                                         if room.is_kiu() {
                                             draw_pill(
                                                 ui,
@@ -1627,10 +2016,18 @@ fn draw_public_rooms_tab(
                                             if parchment_button(ui, label, vec2(68.0, 26.0), true)
                                                 .clicked()
                                             {
-                                                actions.push(Action::JoinCitraRoom {
-                                                    address: room.connect_address(),
-                                                    password: menus.room_password.clone(),
-                                                });
+                                                if room.has_password {
+                                                    open_citra_prompt =
+                                                        Some(PendingLockedJoin::Citra {
+                                                            address: room.connect_address(),
+                                                            room_name: room.name.clone(),
+                                                        });
+                                                } else {
+                                                    actions.push(Action::JoinCitraRoom {
+                                                        address: room.connect_address(),
+                                                        password: String::new(),
+                                                    });
+                                                }
                                             }
                                         });
                                     },
@@ -1639,6 +2036,11 @@ fn draw_public_rooms_tab(
                         });
                     ui.add_space(4.0);
                 }
+                if let Some(prompt) = open_citra_prompt {
+                    menus.mp_ui.pending_locked_join = Some(prompt);
+                    menus.mp_ui.locked_join_password.clear();
+                    menus.mp_ui.locked_join_focus_requested = true;
+                }
             }
 
             ui.add_space(6.0);
@@ -1646,11 +2048,9 @@ fn draw_public_rooms_tab(
                 ui.label(RichText::new("Direct Server").small().color(INK));
                 let btn_w = 96.0;
                 let field_w = (ui.available_width() - btn_w - 8.0).max(110.0);
-                ui.add_sized(
-                    vec2(field_w, 24.0),
-                    egui::TextEdit::singleline(&mut settings.citra_room_address)
-                        .hint_text("host:24872"),
-                );
+                singleline_input(ui, &mut settings.citra_room_address, field_w, 24.0, |e| {
+                    e.hint_text("host:24872")
+                });
                 ui.add_space(4.0);
                 let can_join = !settings.citra_room_address.trim().is_empty();
                 ui.add_enabled_ui(can_join, |ui| {
@@ -1773,10 +2173,17 @@ pub fn draw_room_badge(
                         3.5,
                         Color32::from_rgb(86, 214, 118),
                     );
-                    let summary = match (room.is_host, room.ping_ms) {
-                        (true, _) => format!("Room · {}P · Host", room.members.len()),
-                        (false, Some(ms)) => format!("Room · {}P · {ms} ms", room.members.len()),
-                        (false, None) => format!("Room · {}P", room.members.len()),
+                    let summary = match (room.is_host, room.ping_ms, room.path_badge) {
+                        (true, Some(ms), _) => {
+                            format!("Room · {}P · Host · {ms} ms", room.members.len())
+                        }
+                        (true, None, _) => format!("Room · {}P · Host", room.members.len()),
+                        (false, Some(ms), Some(path)) => {
+                            format!("Room · {}P · {ms} ms · {path}", room.members.len())
+                        }
+                        (false, Some(ms), None) => format!("Room · {}P · {ms} ms", room.members.len()),
+                        (false, None, Some(path)) => format!("Room · {}P · {path}", room.members.len()),
+                        (false, None, None) => format!("Room · {}P", room.members.len()),
                     };
                     ui.label(
                         RichText::new(summary)
@@ -2113,12 +2520,16 @@ mod tests {
                     game: "Kid Icarus: Uprising".into(),
                     mac: [0x02, 0x5A, 0x4B, 0, 0, 1],
                     is_self: true,
+                    path_label: None,
+                    path_is_direct: false,
                 },
                 RoomMemberView {
                     nickname: "DarkPit".into(),
                     game: "Kid Icarus: Uprising".into(),
                     mac: [0x02, 0x5A, 0x4B, 0, 0, 2],
                     is_self: false,
+                    path_label: Some("Relayed (US-West) · 42 ms".into()),
+                    path_is_direct: false,
                 },
             ],
             port: None,
@@ -2126,8 +2537,12 @@ mod tests {
             ping_ms: Some(0),
             transport: "P2P Relay",
             ip_protected: true,
+            path_label: None,
+            path_badge: None,
+            path_is_direct: false,
             region: None,
             is_host: true,
+            has_password: true,
             chat_lines: Vec::new(),
             supports_chat: false,
             download_play: None,
@@ -2151,12 +2566,16 @@ mod tests {
                     game: "Kid Icarus: Uprising".into(),
                     mac: [0x02, 0x5A, 0x4B, 0, 0, 1],
                     is_self: true,
+                    path_label: None,
+                    path_is_direct: false,
                 },
                 RoomMemberView {
                     nickname: "DarkPit".into(),
                     game: "Kid Icarus: Uprising".into(),
                     mac: [0x02, 0x5A, 0x4B, 0, 0, 2],
                     is_self: false,
+                    path_label: None,
+                    path_is_direct: false,
                 },
             ],
             port: None,
@@ -2164,8 +2583,12 @@ mod tests {
             ping_ms: Some(34),
             transport: "Azahar / Citra",
             ip_protected: false,
+            path_label: None,
+            path_badge: None,
+            path_is_direct: false,
             region: None,
             is_host: false,
+            has_password: false,
             chat_lines: vec![
                 "* Pit_ joined the room".into(),
                 "DarkPit: Opening Light vs. Dark lobby in Nearby now!".into(),

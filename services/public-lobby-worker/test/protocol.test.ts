@@ -44,32 +44,76 @@ describe("protocol constants & region resolution", () => {
       region: "enam",
       regionLabel: "NA-East",
     });
+    expect(resolveRegion("sam")).toEqual({
+      region: "sam",
+      regionLabel: "South America",
+    });
     expect(resolveRegion(" weur ")).toEqual({
       region: "weur",
-      regionLabel: "EU",
+      regionLabel: "EU-West",
+    });
+    expect(resolveRegion("eeur")).toEqual({
+      region: "eeur",
+      regionLabel: "EU-East",
+    });
+    expect(resolveRegion("me")).toEqual({
+      region: "me",
+      regionLabel: "Middle East",
+    });
+    expect(resolveRegion("afr")).toEqual({
+      region: "afr",
+      regionLabel: "Africa",
     });
     expect(resolveRegion("apac")).toEqual({
       region: "apac",
       regionLabel: "APAC",
     });
+    expect(resolveRegion("apac-ne")).toEqual({
+      region: "apac-ne",
+      regionLabel: "Asia-NE",
+    });
+    expect(resolveRegion("apac-se")).toEqual({
+      region: "apac-se",
+      regionLabel: "Asia-SE",
+    });
+    expect(resolveRegion("oc")).toEqual({
+      region: "oc",
+      regionLabel: "Oceania",
+    });
   });
 
   it("resolves auto region from cf geo hints", () => {
-    expect(resolveRegion("auto", { continent: "EU" })).toEqual({
+    expect(resolveRegion("auto", { continent: "EU", longitude: "2.35" })).toEqual({
       region: "weur",
-      regionLabel: "EU",
+      regionLabel: "EU-West",
+    });
+    expect(resolveRegion("auto", { continent: "EU", longitude: "21.0" })).toEqual({
+      region: "eeur",
+      regionLabel: "EU-East",
     });
     expect(resolveRegion("auto", { continent: "AF" })).toEqual({
-      region: "weur",
-      regionLabel: "EU",
+      region: "afr",
+      regionLabel: "Africa",
+    });
+    expect(resolveRegion("auto", { continent: "AS", country: "JP" })).toEqual({
+      region: "apac-ne",
+      regionLabel: "Asia-NE",
+    });
+    expect(resolveRegion("auto", { continent: "AS", country: "SG" })).toEqual({
+      region: "apac-se",
+      regionLabel: "Asia-SE",
+    });
+    expect(resolveRegion("auto", { continent: "AS", country: "AE" })).toEqual({
+      region: "me",
+      regionLabel: "Middle East",
     });
     expect(resolveRegion("auto", { continent: "AS" })).toEqual({
       region: "apac",
       regionLabel: "APAC",
     });
     expect(resolveRegion("auto", { continent: "OC" })).toEqual({
-      region: "apac",
-      regionLabel: "APAC",
+      region: "oc",
+      regionLabel: "Oceania",
     });
     expect(
       resolveRegion("auto", { continent: "NA", longitude: "-122.4" }),
@@ -84,10 +128,10 @@ describe("protocol constants & region resolution", () => {
       regionLabel: "NA-East",
     });
     expect(
-      resolveRegion("auto", { continent: "SA", longitude: -105 }),
+      resolveRegion("auto", { continent: "SA", longitude: -46.6 }),
     ).toEqual({
-      region: "wnam",
-      regionLabel: "NA-West",
+      region: "sam",
+      regionLabel: "South America",
     });
     expect(resolveRegion("auto", { continent: "NA" })).toEqual({
       region: "enam",

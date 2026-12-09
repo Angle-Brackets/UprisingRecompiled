@@ -83,7 +83,7 @@ impl Mode {
 }
 
 /// the aim and HUD keys, each the env var the runtime reads
-const CONTROLS: [(&str, &str); 12] = [
+const CONTROLS: [(&str, &str); 13] = [
     ("right_stick_aim", "UNX_RIGHT_STICK_AIM"),
     ("gyro_aim", "UNX_GYRO_AIM"),
     ("gyro_speed", "UNX_GYRO_SPEED"),
@@ -93,6 +93,7 @@ const CONTROLS: [(&str, &str); 12] = [
     ("aim_invert_y_land", "UNX_AIM_INVERT_Y_LAND"),
     ("aim_speed", "UNX_AIM_SPEED"),
     ("power_label", "ZAKURO_POWER_LABEL"),
+    ("aspect_ratio", "UNX_ASPECT_RATIO"),
     ("minus_button", "UNX_MINUS_BUTTON"),
     ("smooth_scale_drop", "UNX_SMOOTH_SCALE_DROP"),
     ("update_prerelease", "UNX_UPDATE_PRERELEASE"),
@@ -122,6 +123,7 @@ impl Default for Settings {
                 ("aim_invert_y_land".into(), "0".into()),
                 ("aim_speed".into(), "1.0".into()),
                 ("power_label".into(), "bottom".into()),
+                ("aspect_ratio".into(), "16:9".into()),
                 ("minus_button".into(), "menu".into()),
                 ("smooth_scale_drop".into(), "0".into()),
                 ("update_prerelease".into(), "0".into()),
@@ -255,6 +257,7 @@ impl Settings {
             "\n# aim: right_stick_aim / gyro_aim 1 or 0, left_stick_aim 0 (off) / 1 / 2,\n\
              # aim_modifier ZL, ZR, L, R, X, Y or A, aim_invert_y_air / aim_invert_y_land 1 or 0, speeds 1.0 = normal\n\
              # power_label: bottom (centered at bottom), bar (above power icons) or off\n\
+             # aspect_ratio: 16:9 (fills the Switch display; default) or 5:3 (original 3DS proportion)\n\
              # minus_button: menu (Minus alone opens the settings menu) or select (the 3DS's Select)\n\
              # smooth_scale_drop: 0 (keep battle resolution fixed; default) or 1 (drop 1x before pausing smooth mode)\n\
              # update_prerelease: 0 (stable releases only; default) or 1 (also check pre-releases / RCs)\n\
@@ -306,6 +309,30 @@ impl Settings {
             Some("bar" | "above" | "above_bar") => zakuro_gpu::PowerLabelMode::AboveBar,
             Some("off" | "0" | "none") => zakuro_gpu::PowerLabelMode::Off,
             _ => zakuro_gpu::PowerLabelMode::Bottom,
+        }
+    }
+
+    /// Whether the top screen expands to native 16:9 widescreen to fill the Switch display
+    /// without left/right black bars (default: `true`; `"5:3"` restores original 3DS proportion).
+    pub fn widescreen_16_9(&self) -> bool {
+        match self
+            .controls
+            .iter()
+            .find(|(k, _)| k == "aspect_ratio")
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("5:3" | "3ds" | "console" | "off" | "0" | "false") => false,
+            _ => true,
+        }
+    }
+
+    /// Preferred logical top-screen width at 240p height (`426.67` for 16:9, `400.0` for 5:3).
+    pub fn preferred_top_width(&self) -> f32 {
+        if self.widescreen_16_9() {
+            zakuro_gpu::backend::FUSE_DECK_WIDTH
+        } else {
+            zakuro_gpu::backend::TOP_WIDTH
         }
     }
 

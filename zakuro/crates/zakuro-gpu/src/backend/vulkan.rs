@@ -130,6 +130,8 @@ pub struct VulkanPresenter {
     pause_sub: u8,
     together_sub: u8,
     together_flags: u8,
+    together_teams_slide: f32,
+    together_teams_anim_last: Option<std::time::Instant>,
     profile_sub: u8,
     hub_pipeline_layout: vk::PipelineLayout,
     hub_pipeline: vk::Pipeline,
@@ -540,6 +542,8 @@ impl VulkanPresenter {
             pause_sub: 2,
             together_sub: 0,
             together_flags: 0,
+            together_teams_slide: 0.0,
+            together_teams_anim_last: None,
             profile_sub: 1,
             hub_pipeline_layout,
             hub_pipeline,
@@ -1366,8 +1370,15 @@ impl VulkanPresenter {
                     } else if self.arrangement == ScreenLayout::NewFileProfile {
                         (self.profile_sub as f32, 0.0)
                     } else if self.arrangement == ScreenLayout::Together {
-                        (self.together_sub as f32, self.together_flags as f32)
+                        let pad1 = super::step_together_teams_slide(
+                            &mut self.together_teams_slide,
+                            &mut self.together_teams_anim_last,
+                            self.together_sub,
+                            self.together_flags,
+                        );
+                        (self.together_sub as f32, pad1)
                     } else {
+                        self.together_teams_anim_last = None;
                         (0.0, 0.0)
                     };
                     device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, self.hub_pipeline);

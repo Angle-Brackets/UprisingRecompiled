@@ -208,6 +208,8 @@ impl Drop for LanBrowser {
 fn bind_discovery_listener() -> Option<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
     let _ = sock.set_reuse_address(true);
+    #[cfg(unix)]
+    let _ = sock.set_reuse_port(true);
     let addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, LAN_DISCOVERY_PORT);
     sock.bind(&addr.into()).ok()?;
     let udp: UdpSocket = sock.into();
