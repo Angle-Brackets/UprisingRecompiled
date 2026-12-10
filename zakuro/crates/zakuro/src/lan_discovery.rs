@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use zakuro_core::room::PROTOCOL_VERSION;
 
 pub const LAN_DISCOVERY_PORT: u16 = 24874;
@@ -53,6 +53,97 @@ pub fn new_lan_nonce() -> u64 {
     RandomState::new().build_hasher().finish()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LanInterface {
+    local_ip: Ipv4Addr,
+    broadcast_ip: Option<Ipv4Addr>,
+}
+
+/// Computes the directed subnet broadcast IPv4 address for `(local_ip, netmask)`,
+/// returning `None` for degenerate masks (`0.0.0.0` or `255.255.255.255`).
+fn subnet_broadcast(local_ip: Ipv4Addr, netmask: Ipv4Addr) -> Option<Ipv4Addr> {
+    let mask = u32::from(netmask);
+    if mask == 0 || mask == u32::MAX {
+        return None;
+    }
+    let bcast = Ipv4Addr::from(u32::from(local_ip) | !mask);
+    (!bcast.is_loopback() && !bcast.is_unspecified() && bcast != local_ip).then_some(bcast)
+}
+
+/// Probes the OS routing table via a non-transmitting UDP `connect` to discover
+/// the primary outbound LAN IPv4 address (and fallback `/24` directed broadcast).
+fn probe_primary_lan_ipv4() -> Option<LanInterface> {
+    let sock = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    for target in ["192.0.2.1:80", "192.168.1.1:80", "10.255.255.255:80"] {
+        if sock.connect(target).is_ok() {
+            if let Ok(std::net::SocketAddr::V4(local)) = sock.local_addr() {
+                let ip = *local.ip();
+                if !ip.is_loopback() && !ip.is_unspecified() {
+                    let bcast = subnet_broadcast(ip, Ipv4Addr::new(255, 255, 255, 0));
+                    return Some(LanInterface { local_ip: ip, broadcast_ip: bcast });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Enumerates active, non-loopback IPv4 LAN interfaces so macOS/BSD and multi-homed
+/// Linux/Windows machines advertise and listen on the actual Wi-Fi/Ethernet interface
+/// (e.g. `en0`, `wlo1`) rather than letting `255.255.255.255` or unset `IP_MULTICAST_IF`
+/// silently route out `lo0`, `awdl0`, `docker0`, or a VPN tunnel.
+fn active_lan_ipv4_interfaces() -> Vec<LanInterface> {
+    let mut out = Vec::new();
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+        // SAFETY: `getifaddrs` writes a valid linked list head into `addrs` on return 0,
+        // and we release it unconditionally with `freeifaddrs` before leaving the block.
+        if unsafe { libc::getifaddrs(&mut addrs) } == 0 && !addrs.is_null() {
+            let mut cur = addrs;
+            while !cur.is_null() {
+                let ifa = unsafe { &*cur };
+                cur = ifa.ifa_next;
+                let flags = ifa.ifa_flags as i32;
+                if (flags & libc::IFF_UP) == 0 || (flags & libc::IFF_LOOPBACK) != 0 {
+                    continue;
+                }
+                if ifa.ifa_addr.is_null() {
+                    continue;
+                }
+                let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
+                if family != libc::AF_INET {
+                    continue;
+                }
+                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                let local_ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                if local_ip.is_loopback() || local_ip.is_unspecified() {
+                    continue;
+                }
+                let broadcast_ip = if !ifa.ifa_netmask.is_null()
+                    && unsafe { (*ifa.ifa_netmask).sa_family as i32 } == libc::AF_INET
+                {
+                    let mask_sin = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) };
+                    let mask = Ipv4Addr::from(u32::from_be(mask_sin.sin_addr.s_addr));
+                    subnet_broadcast(local_ip, mask)
+                } else {
+                    None
+                };
+                if !out.iter().any(|existing: &LanInterface| existing.local_ip == local_ip) {
+                    out.push(LanInterface { local_ip, broadcast_ip });
+                }
+            }
+            unsafe { libc::freeifaddrs(addrs) };
+        }
+    }
+    if out.is_empty() {
+        if let Some(primary) = probe_primary_lan_ipv4() {
+            out.push(primary);
+        }
+    }
+    out
+}
+
 /// Periodically broadcasts a hosted TCP room's metadata onto the local LAN.
 pub struct LanAdvertiser {
     nonce: u64,
@@ -84,12 +175,42 @@ impl LanAdvertiser {
                 let multicast_dest = SocketAddrV4::new(LAN_MULTICAST_ADDR, LAN_DISCOVERY_PORT);
 
                 let mut last_sent = Instant::now() - ANNOUNCE_INTERVAL;
+                let mut warned_send_failure = false;
                 while !th_stop.load(Ordering::Acquire) {
                     if last_sent.elapsed() >= ANNOUNCE_INTERVAL {
                         if let Ok(snapshot) = th_state.lock().map(|g| g.clone()) {
                             if let Ok(payload) = serde_json::to_vec(&snapshot) {
-                                let _ = sock.send_to(&payload, broadcast_dest);
-                                let _ = sock.send_to(&payload, multicast_dest);
+                                let mut any_ok = false;
+                                if sock.send_to(&payload, broadcast_dest).is_ok() {
+                                    any_ok = true;
+                                }
+                                let ifaces = active_lan_ipv4_interfaces();
+                                if ifaces.is_empty() {
+                                    if sock.send_to(&payload, multicast_dest).is_ok() {
+                                        any_ok = true;
+                                    }
+                                } else {
+                                    for iface in &ifaces {
+                                        if let Some(bcast) = iface.broadcast_ip {
+                                            if sock
+                                                .send_to(&payload, SocketAddrV4::new(bcast, LAN_DISCOVERY_PORT))
+                                                .is_ok()
+                                            {
+                                                any_ok = true;
+                                            }
+                                        }
+                                        let _ = SockRef::from(&sock).set_multicast_if_v4(&iface.local_ip);
+                                        if sock.send_to(&payload, multicast_dest).is_ok() {
+                                            any_ok = true;
+                                        }
+                                    }
+                                }
+                                if !any_ok && !warned_send_failure {
+                                    warned_send_failure = true;
+                                    log::warn!("lan discovery: failed to send LAN beacon on any interface (check local network / firewall permission)");
+                                } else if any_ok {
+                                    warned_send_failure = false;
+                                }
                             }
                         }
                         last_sent = Instant::now();
@@ -214,7 +335,15 @@ fn bind_discovery_listener() -> Option<UdpSocket> {
     sock.bind(&addr.into()).ok()?;
     let udp: UdpSocket = sock.into();
     let _ = udp.set_read_timeout(Some(POLL_STEP));
-    let _ = udp.join_multicast_v4(&LAN_MULTICAST_ADDR, &Ipv4Addr::UNSPECIFIED);
+    let mut joined_any = false;
+    for iface in active_lan_ipv4_interfaces() {
+        if udp.join_multicast_v4(&LAN_MULTICAST_ADDR, &iface.local_ip).is_ok() {
+            joined_any = true;
+        }
+    }
+    if !joined_any {
+        let _ = udp.join_multicast_v4(&LAN_MULTICAST_ADDR, &Ipv4Addr::UNSPECIFIED);
+    }
     Some(udp)
 }
 
@@ -330,5 +459,28 @@ mod tests {
         // Expires after > 5s from last seen.
         prune_expired(&mut rooms, now + Duration::from_secs(8));
         assert!(rooms.is_empty());
+    }
+
+    #[test]
+    fn subnet_broadcast_and_interface_enumeration_are_valid() {
+        assert_eq!(
+            subnet_broadcast(Ipv4Addr::new(192, 168, 86, 194), Ipv4Addr::new(255, 255, 255, 0)),
+            Some(Ipv4Addr::new(192, 168, 86, 255))
+        );
+        assert_eq!(
+            subnet_broadcast(Ipv4Addr::new(10, 0, 4, 12), Ipv4Addr::new(255, 255, 252, 0)),
+            Some(Ipv4Addr::new(10, 0, 7, 255))
+        );
+        assert_eq!(subnet_broadcast(Ipv4Addr::new(192, 168, 1, 2), Ipv4Addr::new(255, 255, 255, 255)), None);
+        assert_eq!(subnet_broadcast(Ipv4Addr::new(192, 168, 1, 2), Ipv4Addr::new(0, 0, 0, 0)), None);
+
+        for iface in active_lan_ipv4_interfaces() {
+            assert!(!iface.local_ip.is_loopback());
+            assert!(!iface.local_ip.is_unspecified());
+            if let Some(bcast) = iface.broadcast_ip {
+                assert!(!bcast.is_loopback());
+                assert_ne!(bcast, iface.local_ip);
+            }
+        }
     }
 }

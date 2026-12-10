@@ -600,6 +600,7 @@ fn init_app(
         next_frame: Instant::now(),
         next_present: Instant::now(),
         last_coupled_present: None,
+        interp_load_guard: InterpLoadGuard::default(),
         monitor_refresh_mhz: None,
         skipped: 0,
         shown: 0,
@@ -1962,6 +1963,9 @@ struct App {
     /// timestamp of the most recent `coupled_60` present, used to keep `real`
     /// spaced apart from a slightly-late `between` frame in sleep-before-present mode.
     last_coupled_present: Option<Instant>,
+    /// adaptive weak-hardware guard that temporarily suspends frame interpolation
+    /// when GPU load causes sustained emulation slowdown (never mutates user settings).
+    interp_load_guard: InterpLoadGuard,
     /// cached current monitor refresh rate in millihertz (updated on window creation/move/resize).
     monitor_refresh_mhz: Option<u32>,
     /// frames in a row not shown while catching up.
@@ -2206,14 +2210,19 @@ fn apply_hardware_kiu_defaults(
                 || lower.contains("8060s")
                 || lower.contains("intel(r) arc")
                 || lower.contains("intel arc");
-            let mid_igpu = base_apple_silicon
-                || lower.contains("680m")
+            let mid_igpu = lower.contains("680m")
                 || lower.contains("760m")
                 || lower.contains("740m")
                 || lower.contains("660m");
             if high_end_igpu {
                 settings.resolution = display_scale.clamp(3, 6);
                 settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(16));
+                settings.frame_interpolation = true;
+            } else if base_apple_silicon {
+                // Base Apple M1-M4 over MoltenVK (CPU vertex shading + Retina swapchain)
+                // stay much smoother at 3x (720p) with 60 fps interpolation than 4x.
+                settings.resolution = display_scale.clamp(2, 3);
+                settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(8));
                 settings.frame_interpolation = true;
             } else if mid_igpu {
                 settings.resolution = display_scale.clamp(3, 4);
@@ -2452,6 +2461,112 @@ fn step_coupled_60_pacing(
         *next_frame = now;
     }
     unshown
+}
+
+/// Adaptive multiplayer-only safety net that prevents 60+ FPS frame interpolation
+/// (which doubles 3D draw workload) from dragging emulation below 100% real-time
+/// speed on weak or thermally throttled GPUs while in a multiplayer room.
+///
+/// Single-player is never affected. Fed once per ~0.5 s telemetry tick; a single
+/// shader-compile hitch never trips it, only sustained slowdown (multiple
+/// consecutive 0.5 s windows with audio underruns or `< 52` emulated VBlanks/s)
+/// pauses interpolation temporarily with exponential cooldown backoff
+/// (15 s -> 45 s -> 120 s). Leaving the room, changing resolution, or toggling
+/// interpolation resets the guard immediately.
+#[derive(Debug, Default)]
+struct InterpLoadGuard {
+    slow_streak: u8,
+    heavy_streak: u8,
+    throttled_until: Option<Instant>,
+    last_resumed: Option<Instant>,
+    backoff_tier: u8,
+}
+
+impl InterpLoadGuard {
+    const COOLDOWN_SECS: [u64; 3] = [15, 45, 120];
+    const QUICK_RELAPSE_WINDOW: Duration = Duration::from_secs(10);
+
+    fn reset(&mut self) {
+        self.slow_streak = 0;
+        self.heavy_streak = 0;
+        self.throttled_until = None;
+        self.last_resumed = None;
+        self.backoff_tier = 0;
+    }
+
+    fn is_throttled(&self, now: Instant) -> bool {
+        self.throttled_until.is_some_and(|until| now < until)
+    }
+
+    /// Updates overload tracking from a ~0.5 s telemetry window. Returns
+    /// `Some(cooldown_secs)` on the exact transition into throttled mode.
+    fn record_sample(
+        &mut self,
+        now: Instant,
+        playing: bool,
+        interpolating: bool,
+        underruns: u64,
+        emu_fps: Option<f32>,
+    ) -> Option<u64> {
+        if !playing {
+            self.slow_streak = 0;
+            self.heavy_streak = 0;
+            return None;
+        }
+        if let Some(until) = self.throttled_until {
+            if now < until {
+                return None;
+            }
+            self.throttled_until = None;
+            self.last_resumed = Some(now);
+            self.slow_streak = 0;
+            self.heavy_streak = 0;
+        }
+        if !interpolating {
+            self.slow_streak = 0;
+            self.heavy_streak = 0;
+            return None;
+        }
+        let slow_fps = emu_fps.is_some_and(|fps| fps > 1.0 && fps < 52.0);
+        let heavy_fps = emu_fps.is_some_and(|fps| fps > 1.0 && fps < 45.0);
+        let is_slow = underruns >= 2 || slow_fps;
+        let is_heavy = underruns >= 4 || heavy_fps;
+
+        if is_slow {
+            self.slow_streak = self.slow_streak.saturating_add(1);
+        } else {
+            self.slow_streak = 0;
+            if self
+                .last_resumed
+                .is_some_and(|resumed| now.saturating_duration_since(resumed) > Self::QUICK_RELAPSE_WINDOW)
+            {
+                self.backoff_tier = 0;
+                self.last_resumed = None;
+            }
+        }
+        if is_heavy {
+            self.heavy_streak = self.heavy_streak.saturating_add(1);
+        } else {
+            self.heavy_streak = 0;
+        }
+
+        if self.slow_streak >= 3 || self.heavy_streak >= 2 {
+            let quick_relapse = self
+                .last_resumed
+                .is_some_and(|resumed| now.saturating_duration_since(resumed) <= Self::QUICK_RELAPSE_WINDOW);
+            if quick_relapse {
+                self.backoff_tier = (self.backoff_tier + 1).min((Self::COOLDOWN_SECS.len() - 1) as u8);
+            } else {
+                self.backoff_tier = 0;
+            }
+            let secs = Self::COOLDOWN_SECS[self.backoff_tier as usize];
+            self.throttled_until = Some(now + Duration::from_secs(secs));
+            self.slow_streak = 0;
+            self.heavy_streak = 0;
+            return Some(secs);
+        }
+        None
+    }
 }
 
 /// Whether the emulated 3DS should advance frames on this tick.
@@ -6107,7 +6222,6 @@ impl App {
         let cli_res_pinned = self.options.resolution.is_some();
         let slider = self.settings.slider_3d();
         let interp = self.settings.frame_interpolation && self.settings.fps_limit != FpsLimit::Fps30;
-        let want_replay = interp && self.settings.fps_limit.is_high_fps();
         if let Some(game) = &mut self.game {
             if let Some(ptr) = game.kiu_sound_engine_ptr {
                 sync_kiu_voice_volume(
@@ -6119,18 +6233,25 @@ impl App {
             }
             if !cli_res_pinned && game.system.gpu.scale() != wanted_res {
                 let actual = game.system.set_resolution(wanted_res);
+                self.interp_load_guard.reset();
                 log::info!("internal resolution -> {actual}x");
             }
+            if !interp {
+                self.interp_load_guard.reset();
+            }
+            let mp_throttled = self.room.is_some() && self.interp_load_guard.is_throttled(Instant::now());
+            let effective_interp = interp && !mp_throttled;
+            let effective_replay = effective_interp && self.settings.fps_limit.is_high_fps();
             if !game.is_kiu {
-                if game.system.gpu.interpolates() != interp {
-                    let on = game.system.set_interpolation(interp);
+                if game.system.gpu.interpolates() != effective_interp {
+                    let on = game.system.set_interpolation(effective_interp);
                     log::info!("frame interpolation {}", if on { "on" } else { "off" });
                 }
-                game.system.set_interpolation_replay(want_replay);
-            } else if !interp && game.system.gpu.interpolates() {
+                game.system.set_interpolation_replay(effective_replay);
+            } else if !effective_interp && game.system.gpu.interpolates() {
                 game.system.set_interpolation(false);
             } else if game.system.gpu.interpolates() {
-                game.system.set_interpolation_replay(want_replay);
+                game.system.set_interpolation_replay(effective_replay);
             }
             // games read the 3D slider every frame
             if game.system.config.slider_3d != slider {
@@ -7727,6 +7848,62 @@ impl App {
             if underruns > 0 && playing {
                 log::warn!("the sound ran dry {underruns} times, the emulation is falling behind");
             }
+            if !fast {
+                let in_multiplayer = self.room.is_some();
+                if !in_multiplayer {
+                    let was_throttled = self.interp_load_guard.is_throttled(Instant::now());
+                    self.interp_load_guard.reset();
+                    if was_throttled {
+                        if let Some(game) = &mut self.game {
+                            if !game.is_kiu
+                                && self.settings.frame_interpolation
+                                && self.settings.fps_limit != FpsLimit::Fps30
+                            {
+                                let on = game.system.set_interpolation(true);
+                                game.system.set_interpolation_replay(on && self.settings.fps_limit.is_high_fps());
+                            }
+                        }
+                    }
+                } else {
+                    let now = Instant::now();
+                    let emu_fps = self.game.as_ref().map(|g| g.fps);
+                    let currently_interpolating = self
+                        .game
+                        .as_ref()
+                        .is_some_and(|g| g.system.gpu.interpolates());
+                    let was_throttled = self.interp_load_guard.is_throttled(now);
+                    if let Some(secs) = self.interp_load_guard.record_sample(
+                        now,
+                        playing,
+                        currently_interpolating,
+                        underruns,
+                        emu_fps,
+                    ) {
+                        log::warn!(
+                            "multiplayer: frame interpolation temporarily paused for {secs}s to keep 100% emulation speed (emu_fps={:.1}, underruns={underruns})",
+                            emu_fps.unwrap_or(0.0)
+                        );
+                        if let Some(game) = &mut self.game {
+                            if game.system.gpu.interpolates() {
+                                game.system.set_interpolation(false);
+                                game.system.set_interpolation_replay(false);
+                            }
+                        }
+                    } else if was_throttled && !self.interp_load_guard.is_throttled(now) {
+                        // Cooldown expired: non-KIU titles restore interpolation immediately here
+                        // (KIU restores automatically on the next battle frame in `emulate()`).
+                        if let Some(game) = &mut self.game {
+                            if !game.is_kiu
+                                && self.settings.frame_interpolation
+                                && self.settings.fps_limit != FpsLimit::Fps30
+                            {
+                                let on = game.system.set_interpolation(true);
+                                game.system.set_interpolation_replay(on && self.settings.fps_limit.is_high_fps());
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if !fast {
@@ -8335,8 +8512,11 @@ impl App {
                 // never drops interpolation back to 30 fps. Also give `out_of_play`
                 // ~8 refreshes (~133 ms) of hysteresis so a single [3, 1] cadence slip
                 // never resets interpolation into a 6-refresh warmup dead zone.
-                let effective_smooth = self.settings.frame_interpolation
+                let mp_throttled = self.room.is_some() && self.interp_load_guard.is_throttled(Instant::now());
+                let interp_allowed = self.settings.frame_interpolation
                     && self.settings.fps_limit != FpsLimit::Fps30
+                    && !mp_throttled;
+                let effective_smooth = interp_allowed
                     && pre.res_battle
                     && game.kiu.out_of_play <= 8
                     && !post.on_pause
@@ -8355,8 +8535,10 @@ impl App {
             } else if game.is_kiu {
                 // Manual screen layout (non-Auto) on KIU honors the user's frame
                 // interpolation setting whenever battle aim overrides report active gameplay.
+                let mp_throttled = self.room.is_some() && self.interp_load_guard.is_throttled(Instant::now());
                 let effective_smooth = self.settings.frame_interpolation
                     && self.settings.fps_limit != FpsLimit::Fps30
+                    && !mp_throttled
                     && game.out_of_play <= IN_PLAY_QUIET;
                 if game.system.gpu.interpolates() != effective_smooth {
                     game.system.set_interpolation(effective_smooth);
@@ -10098,7 +10280,7 @@ mod tests {
         );
         assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (6, 3, 16, true));
 
-        // Base Apple M1-M4 (7-10 GPU cores / fanless laptops over MoltenVK) -> 4x (960p), 8x AF, 60fps interp.
+        // Base Apple M1-M4 (7-10 GPU cores / fanless laptops over MoltenVK) -> 3x (720p), 8x AF, 60fps interp.
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
@@ -10106,7 +10288,7 @@ mod tests {
             Some(1600),
             Some(800),
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
 
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
@@ -10115,7 +10297,7 @@ mod tests {
             Some(1964),
             Some(982),
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
 
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
@@ -10124,7 +10306,7 @@ mod tests {
             Some(1964),
             Some(982),
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
 
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
@@ -10718,5 +10900,37 @@ mod tests {
         assert!(!dir.join("25.state").exists());
         assert!(!dir.join("12.state.new").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interp_load_guard_ignores_single_hitch_and_pauses_on_sustained_overload() {
+        let start = Instant::now();
+        let mut guard = InterpLoadGuard::default();
+
+        // Single shader-compile hitch (1 window of underruns, then clean) must never pause interp.
+        assert_eq!(guard.record_sample(start, true, true, 1, Some(59.0)), None);
+        assert_eq!(guard.record_sample(start + Duration::from_millis(500), true, true, 5, Some(40.0)), None);
+        assert_eq!(guard.record_sample(start + Duration::from_secs(1), true, true, 0, Some(59.8)), None);
+        assert!(!guard.is_throttled(start + Duration::from_secs(1)));
+
+        // Sustained moderate overload (3 consecutive windows) pauses interpolation for 15 s.
+        let t0 = start + Duration::from_secs(2);
+        assert_eq!(guard.record_sample(t0, true, true, 2, Some(50.0)), None);
+        assert_eq!(guard.record_sample(t0 + Duration::from_millis(500), true, true, 2, Some(50.0)), None);
+        assert_eq!(guard.record_sample(t0 + Duration::from_secs(1), true, true, 2, Some(50.0)), Some(15));
+        assert!(guard.is_throttled(t0 + Duration::from_secs(10)));
+
+        // Cooldown expires after 15 s; immediate heavy relapse backs off to 45 s.
+        let resume = t0 + Duration::from_secs(16);
+        assert!(!guard.is_throttled(resume));
+        assert_eq!(guard.record_sample(resume, true, true, 5, Some(38.0)), None);
+        assert_eq!(guard.record_sample(resume + Duration::from_millis(500), true, true, 6, Some(35.0)), Some(45));
+        assert!(guard.is_throttled(resume + Duration::from_secs(30)));
+
+        // Resetting (e.g. user lowered internal resolution) clears cooldown and backoff immediately.
+        guard.reset();
+        assert!(!guard.is_throttled(resume + Duration::from_secs(30)));
+        assert_eq!(guard.record_sample(resume + Duration::from_secs(31), true, true, 5, Some(38.0)), None);
+        assert_eq!(guard.record_sample(resume + Duration::from_secs(32), true, true, 5, Some(38.0)), Some(15));
     }
 }

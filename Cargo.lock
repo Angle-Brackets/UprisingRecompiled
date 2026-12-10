@@ -7301,6 +7301,7 @@ dependencies = [
  "iroh-tickets",
  "jni 0.21.1",
  "kiu-common",
+ "libc",
  "log",
  "nokhwa",
  "raw-window-handle",
