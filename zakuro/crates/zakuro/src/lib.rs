@@ -2974,6 +2974,7 @@ impl ApplicationHandler for App {
                 }
             }
             Err(error) => {
+                log::error!("could not start the {renderer:?} backend: {error}");
                 eprintln!("zakuro: could not start the {renderer:?} backend: {error}");
                 event_loop.exit();
             }

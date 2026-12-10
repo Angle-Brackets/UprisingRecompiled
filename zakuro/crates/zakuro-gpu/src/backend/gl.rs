@@ -79,7 +79,7 @@ uniform sampler2D screen;
 // how a screen drawn bigger than its pixels is filtered: 0 smooth, 1
 // pixels, 2 sharp, as in the Vulkan presenter's shader.
 uniform int mode;
-uniform vec4 uv_rect = vec4(0.0, 0.0, 1.0, 1.0);
+uniform vec4 uv_rect;
 vec3 shown(sampler2D image) {
     vec2 sample_uv = uv_rect.xy + uv * uv_rect.zw;
     vec2 size = vec2(textureSize(image, 0));
@@ -978,7 +978,8 @@ mod tests {
 
     #[test]
     fn sample_shader_supports_uv_rect_clamping() {
-        assert!(SAMPLE.contains("uniform vec4 uv_rect"));
+        assert!(SAMPLE.contains("uniform vec4 uv_rect;"));
+        assert!(!SAMPLE.contains("uniform vec4 uv_rect ="), "GLSL 330 core forbids uniform initializers");
         assert!(SAMPLE.contains("vec2 sample_uv = uv_rect.xy + uv * uv_rect.zw;"));
         assert!(SAMPLE.contains("fwidth(sample_uv)"));
         assert!(SAMPLE.contains("clamp(at, uv_min, uv_max)"));
