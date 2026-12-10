@@ -474,6 +474,9 @@ pub struct Unx {
     weapon_sub: u8,
     /// last seen KIU in-battle PauseMenu state (`1..=7`, `3` = Quit modal)
     pause_sub: u8,
+    together_sub: u8,
+    together_modal: bool,
+    together_drawer: bool,
     /// battle resolution steps dropped by smooth_guard during the current
     /// battle so smooth mode stays on (0 or 1, cleared when the scene changes)
     battle_scale_drop: u32,
@@ -711,9 +714,26 @@ impl Unx {
             && self.layout == ScreenLayout::TopOnly
     }
 
-    /// puts the settings for this mode in place: resolution (unless fixed)
-    /// and smooth mode (unless env.txt decides it)
+    fn effective_top_width(&self) -> f32 {
+        kiu_common::effective_top_width(
+            self.settings.preferred_top_width(),
+            self.layout,
+            self.on_title,
+        )
+    }
+
+    fn sync_aspect(&mut self) {
+        let eff_width = self.effective_top_width();
+        let eff_aspect = eff_width / 240.0;
+        zakuro_gpu::set_top_aspect(eff_aspect);
+        kiu_common::set_target_aspect(eff_aspect);
+        self.presenter.set_top_width(eff_width);
+    }
+
+    /// puts the settings for this mode in place: resolution (unless fixed),
+    /// aspect ratio, and smooth mode (unless env.txt decides it)
     fn apply_settings(&mut self) {
+        self.sync_aspect();
         if self.fixed_resolution.is_none() {
             let target = self.auto_scale();
             self.set_scale(target);
@@ -1123,7 +1143,16 @@ pub unsafe extern "C" fn unx_create(nwindow: *mut c_void, rom: *const c_char, da
         window.1,
         resolution,
     );
-    // start in fullscreen (top screen only) by default
+    // start in fullscreen (top screen only) by default, expanding to 16:9 widescreen unless 5:3 was chosen
+    let init_top_width = kiu_common::effective_top_width(
+        settings.preferred_top_width(),
+        ScreenLayout::TopOnly,
+        false,
+    );
+    let init_aspect = init_top_width / 240.0;
+    zakuro_gpu::set_top_aspect(init_aspect);
+    kiu_common::set_target_aspect(init_aspect);
+    presenter.set_top_width(init_top_width);
     presenter.set_layout(ScreenLayout::TopOnly);
     presenter.set_scaling(ScreenFilter::Smooth, false);
 
@@ -1278,6 +1307,9 @@ pub unsafe extern "C" fn unx_create(nwindow: *mut c_void, rom: *const c_char, da
         title_boosted: true,
         weapon_sub: 1,
         pause_sub: 2,
+        together_sub: 0,
+        together_modal: false,
+        together_drawer: false,
         battle_scale_drop: 0,
         host_last: 0,
         smooth: Smooth {
@@ -1329,15 +1361,25 @@ fn shown(system: &mut System, screen: Screen) -> (zakuro_core::Screen, Option<za
     (system.read_screen_scaled(screen), None)
 }
 
-use kiu_common::{pause_sub_mode, read_guest_pause_state};
+use kiu_common::{
+    pause_sub_mode, read_guest_pause_state, read_guest_together_state, touch_on_bottom_together,
+    TOGETHER_SUB_MATCH_HUD, TOGETHER_SUB_PODIUM, TOGETHER_SUB_PRACTICE, TOGETHER_SUB_ROOT,
+};
 
 /// where a touch on the 1280x720 screen lands on the 3DS bottom screen's 320x240,
 /// if it does. Delegates to `kiu_common::touch_on_bottom` shared with the PC port.
-fn touch_on_bottom(layout: ScreenLayout, weapon_sub: u8, pause_sub: u8, x: u16, y: u16) -> Option<(u16, u16)> {
+fn touch_on_bottom(
+    top_width: f32,
+    layout: ScreenLayout,
+    weapon_sub: u8,
+    pause_sub: u8,
+    x: u16,
+    y: u16,
+) -> Option<(u16, u16)> {
     kiu_common::touch_on_bottom(
         1280,
         720,
-        zakuro_gpu::backend::TOP_WIDTH,
+        top_width,
         false,
         layout,
         weapon_sub,
@@ -1567,7 +1609,31 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
             c_stick_x: input.c_stick_x,
             c_stick_y: input.c_stick_y,
             touch: game_touch
-                .then(|| touch_on_bottom(unx.layout, unx.weapon_sub, unx.pause_sub, input.touch_x, input.touch_y))
+                .then(|| {
+                    let top_width = unx.effective_top_width();
+                    if unx.layout == ScreenLayout::Together {
+                        touch_on_bottom_together(
+                            1280,
+                            720,
+                            top_width,
+                            false,
+                            unx.together_sub,
+                            unx.together_modal,
+                            unx.together_drawer,
+                            input.touch_x as f32,
+                            input.touch_y as f32,
+                        )
+                    } else {
+                        touch_on_bottom(
+                            top_width,
+                            unx.layout,
+                            unx.weapon_sub,
+                            unx.pause_sub,
+                            input.touch_x,
+                            input.touch_y,
+                        )
+                    }
+                })
                 .flatten(),
             tilt: [0.0, 0.0],
         };
@@ -1795,6 +1861,20 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
         }
     }
 
+    let guest_together_pre = read_guest_together_state(&mut unx.system.memory);
+    let together_hud_pre = matches!(
+        guest_together_pre,
+        Some(TOGETHER_SUB_PRACTICE | TOGETHER_SUB_PODIUM | TOGETHER_SUB_MATCH_HUD)
+    ) && !on_pause;
+    let together_menu_pre = guest_together_pre.is_some() && !on_pause;
+    let together_sub_pre = guest_together_pre.unwrap_or(unx.together_sub);
+    unx.system.set_together_state(
+        together_menu_pre,
+        together_hud_pre,
+        together_sub_pre,
+        unx.together_modal,
+    );
+
     let started = Instant::now();
     FRAME_PHASE.store(PHASE_EMULATING, std::sync::atomic::Ordering::Release);
     let outcome = unx.system.run_frame();
@@ -1849,6 +1929,20 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
                 let _ = std::fs::write(format!("sdmc:/switch/uprisingnx/{name}.ppm"), out);
             }
         }
+    }
+
+    let guest_together_post = read_guest_together_state(&mut unx.system.memory);
+    let steady_together_play = unx.layout == ScreenLayout::Together
+        && matches!(unx.together_sub, TOGETHER_SUB_PRACTICE | TOGETHER_SUB_MATCH_HUD)
+        && guest_together_pre == Some(unx.together_sub)
+        && guest_together_post == Some(unx.together_sub);
+    if !steady_together_play
+        && (together_menu_pre
+            || together_hud_pre
+            || unx.layout == ScreenLayout::Together
+            || guest_together_post.is_some())
+    {
+        unx.system.gpu.wait_idle();
     }
 
     if unx.system.gpu.flags().on_title.load(std::sync::atomic::Ordering::Relaxed) && !in_battle {
@@ -1955,6 +2049,12 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
         } else {
             ScreenLayout::FileSelect
         }
+    } else if guest_together_post.is_some() && !on_title_active {
+        if unx.bottom.fuse_override {
+            ScreenLayout::LargeTop
+        } else {
+            ScreenLayout::Together
+        }
     } else if on_title_active {
         if unx.bottom.fuse_override {
             ScreenLayout::LargeTop
@@ -1966,6 +2066,56 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
     } else {
         ScreenLayout::LargeTop
     };
+    let dialog_active = kiu_common::aot_overrides::tick_dialog_active();
+    if desired_layout == ScreenLayout::Together {
+        let (gpu_valid, gpu_active, gpu_sub, gpu_modal, gpu_drawer) = {
+            let gpu_flags = unx.system.gpu.flags();
+            let valid = gpu_flags.together_rendered_valid.load(std::sync::atomic::Ordering::Acquire);
+            let active = valid && gpu_flags.together_rendered_active.load(std::sync::atomic::Ordering::Relaxed);
+            let sub = gpu_flags.together_rendered_sub.load(std::sync::atomic::Ordering::Relaxed);
+            let modal = gpu_flags.on_together_modal_gpu.load(std::sync::atomic::Ordering::Relaxed);
+            let drawer = gpu_flags.on_together_drawer_gpu.load(std::sync::atomic::Ordering::Relaxed);
+            (valid, active, sub, modal, drawer)
+        };
+        let sub = if gpu_active {
+            gpu_sub
+        } else {
+            guest_together_post.unwrap_or(TOGETHER_SUB_ROOT)
+        };
+        if sub != unx.together_sub {
+            unx.together_sub = sub;
+            unx.system.reset_interpolation();
+        }
+        let is_native_sub = matches!(
+            sub,
+            TOGETHER_SUB_ROOT
+                | kiu_common::TOGETHER_SUB_MODE_SELECT
+                | kiu_common::TOGETHER_SUB_LOBBY
+                | kiu_common::TOGETHER_SUB_GEAR_SETS
+                | kiu_common::TOGETHER_SUB_RULES
+        );
+        unx.together_modal = if !gpu_valid {
+            sub <= kiu_common::TOGETHER_SUB_RULES && (dialog_active || gpu_modal)
+        } else if !gpu_active {
+            false
+        } else if is_native_sub {
+            gpu_modal
+        } else {
+            sub <= kiu_common::TOGETHER_SUB_RULES && (dialog_active || gpu_modal)
+        };
+        unx.together_drawer = matches!(sub, kiu_common::TOGETHER_SUB_LOBBY | kiu_common::TOGETHER_SUB_GEAR_SETS)
+            && !unx.together_modal
+            && (!gpu_valid || gpu_active)
+            && gpu_drawer;
+        let mut flags = if unx.together_modal { 2 } else { 0 };
+        if unx.together_drawer {
+            flags |= 4;
+        }
+        unx.presenter.set_together_state(sub, flags);
+    } else {
+        unx.together_modal = false;
+        unx.together_drawer = false;
+    }
     if let Some(sub) = guest_pause_post.filter(|_| on_pause_post) {
         if pause_sub_mode(sub) != pause_sub_mode(unx.pause_sub) {
             unx.system.reset_interpolation();
@@ -2034,6 +2184,7 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
             unx.set_smooth(false);
         }
     }
+    unx.sync_aspect();
 
     let overlay = unx.menu_overlay();
     FRAME_PHASE.store(PHASE_PRESENTING, std::sync::atomic::Ordering::Release);

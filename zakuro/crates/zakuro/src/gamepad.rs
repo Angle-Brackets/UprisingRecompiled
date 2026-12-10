@@ -1112,7 +1112,14 @@ impl Gamepads {
                 held.push(bound);
             }
         }
-        for extra in [Button::Select, Button::Mode, Button::LeftThumb, self.buttons.sprint, self.buttons.free_camera] {
+        for extra in [
+            Button::Select,
+            Button::Mode,
+            Button::LeftThumb,
+            self.buttons.sprint,
+            self.buttons.free_camera,
+            self.buttons.toggle_team_bars,
+        ] {
             if extra != Button::Unknown && self.holding(extra) && !held.contains(&extra) {
                 held.push(extra);
             }
@@ -1844,7 +1851,7 @@ mod tests {
             (1.0, 0.0), // full right on right stick -> +LAND_X_PX_PER_FRAME
             gyro,
         );
-        let kb_contrib = kb.take_aim_contribution(false, CameraPanMode::Hold);
+        let kb_contrib = kb.take_aim_contribution(false, CameraPanMode::Hold, false);
 
         assert!(pads.is_active(), "gamepad stays active during hybrid mouse/trackpad play");
         assert!(input.buttons.contains(PadState::L), "PadState::L fire preserved alongside active gamepad");
@@ -1880,7 +1887,7 @@ mod tests {
             (0.0, 1.0), // full up on right stick -> -AIR_PX_PER_FRAME
             GyroDelta::default(),
         );
-        let kb_air = kb.take_aim_contribution(false, CameraPanMode::Hold);
+        let kb_air = kb.take_aim_contribution(false, CameraPanMode::Hold, false);
         let merged_air = merge_aim_contributions(kb_air, pad_air);
         write_aim_mailbox(&mut mailbox, &mut untaken, merged_air);
         assert_eq!(mailbox[0], MOUSE_AIM_RECENTER);

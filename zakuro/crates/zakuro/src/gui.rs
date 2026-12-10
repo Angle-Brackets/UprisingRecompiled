@@ -50,11 +50,26 @@ impl Gui {
 
     /// hands egui an event, true when it wants it for itself.
     pub fn event(&mut self, window: &Window, event: &WindowEvent) -> bool {
-        if matches!(
-            event,
-            WindowEvent::MouseInput { state: winit::event::ElementState::Pressed, .. }
-        ) {
-            self.pad_focus.set_focus_visible(false);
+        match event {
+            WindowEvent::Resized(new_size) => {
+                let sf = window.scale_factor().max(1.0) as f32;
+                let zoom = adaptive_ui_zoom_from_raw(new_size.width, new_size.height, sf, self.stereo.mode);
+                if (self.ctx.zoom_factor() - zoom).abs() > 0.005 {
+                    self.ctx.set_zoom_factor(zoom);
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let size = window.inner_size();
+                let sf = (*scale_factor).max(1.0) as f32;
+                let zoom = adaptive_ui_zoom_from_raw(size.width, size.height, sf, self.stereo.mode);
+                if (self.ctx.zoom_factor() - zoom).abs() > 0.005 {
+                    self.ctx.set_zoom_factor(zoom);
+                }
+            }
+            WindowEvent::MouseInput { state: winit::event::ElementState::Pressed, .. } => {
+                self.pad_focus.set_focus_visible(false);
+            }
+            _ => {}
         }
         match event {
             WindowEvent::CursorMoved { device_id, position }
@@ -92,6 +107,11 @@ impl Gui {
     /// queues synthetic navigation events from the controller navigator for the next frame.
     pub fn queue_pad_events(&mut self, events: impl IntoIterator<Item = egui::Event>) {
         self.pad_focus.queue_events(events);
+    }
+
+    /// queues smooth Right Stick scroll delta for the topmost active menu ScrollArea.
+    pub fn queue_pad_scroll(&mut self, delta: f32) {
+        self.pad_focus.queue_scroll_delta(delta);
     }
 
     /// toggles visibility of the controller focus highlight ring.
@@ -337,35 +357,60 @@ pub(crate) fn expand_overlay_meshes_for_stereo(
     }
 }
 
-/// Computes a gentle UI zoom factor on short mobile screens so menus, tabs,
-/// and the Pause sheet stay readable without clipping off the top/bottom.
+/// Computes an adaptive UI zoom factor from the current window size and monitor
+/// DPI scale factor so the Escape/Pause menu, Settings sheet, and overlays scale
+/// naturally across small windows, desktop monitors, and living-room 1080p/4K TVs.
 pub fn adaptive_ui_zoom(window: &Window) -> f32 {
     adaptive_ui_zoom_with_stereo(window, StereoMode::Off)
 }
 
 fn adaptive_ui_zoom_with_stereo(window: &Window, stereo_mode: StereoMode) -> f32 {
-    #[cfg(target_os = "android")]
-    {
-        let sf = window.scale_factor().max(1.0) as f32;
-        let size = window.inner_size();
-        let eye_width = if stereo_mode == StereoMode::SideBySide {
-            (size.width / 2).max(1)
-        } else {
-            size.width
-        };
-        let logical_w = eye_width as f32 / sf;
-        let logical_h = size.height as f32 / sf;
-        if logical_w <= 0.0 || logical_h <= 0.0 {
-            return 1.0;
-        }
+    let sf = window.scale_factor().max(1.0) as f32;
+    let size = window.inner_size();
+    adaptive_ui_zoom_from_raw(size.width, size.height, sf, stereo_mode)
+}
+
+fn adaptive_ui_zoom_from_raw(width: u32, height: u32, scale_factor: f32, stereo_mode: StereoMode) -> f32 {
+    let eye_width = if stereo_mode == StereoMode::SideBySide {
+        (width / 2).max(1)
+    } else {
+        width
+    };
+    adaptive_ui_zoom_for_dimensions(eye_width, height, scale_factor, cfg!(target_os = "android"))
+}
+
+/// Pure UI zoom solver:
+/// - **Desktop / TV**: scales proportionally against the `1280×720` reference viewport
+///   using `min(logical_w / 1280, logical_h / 720)` so `1280×720` stays `1.0×`,
+///   `1920×1080` scales to `1.5×`, `2560×1440` scales to `2.0×`, and `3840×2160` (4K TV)
+///   scales to `3.0×` (while dividing by `scale_factor` so high OS DPI never double-scales).
+///   Caps effective `pixels_per_point = scale_factor * zoom` at `4.5` to keep the font atlas
+///   well within GPU texture limits.
+/// - **Android**: gently shrinks only on short mobile screens so menus never clip.
+pub(crate) fn adaptive_ui_zoom_for_dimensions(
+    eye_width: u32,
+    height: u32,
+    scale_factor: f32,
+    is_android: bool,
+) -> f32 {
+    let sf = scale_factor.max(1.0);
+    if eye_width == 0 || height == 0 {
+        return 1.0;
+    }
+    let logical_w = eye_width as f32 / sf;
+    let logical_h = height as f32 / sf;
+    if logical_w <= 0.0 || logical_h <= 0.0 {
+        return 1.0;
+    }
+    if is_android {
         let z_h = (logical_h / 540.0).clamp(0.62, 1.0);
         let z_w = (logical_w / 460.0).clamp(0.62, 1.0);
         z_h.min(z_w)
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = (window, stereo_mode);
-        1.0
+    } else {
+        let z_w = logical_w / 1280.0;
+        let z_h = logical_h / 720.0;
+        let max_zoom = (4.5 / sf).max(1.0);
+        z_w.min(z_h).clamp(0.70, max_zoom)
     }
 }
 
@@ -783,5 +828,37 @@ mod tests {
         }
         let img = image::RgbaImage::from_raw(w, h, fb).unwrap();
         img.save(out).expect("save SBS menu PNG");
+    }
+
+    #[test]
+    fn desktop_adaptive_ui_zoom_scales_across_monitors_and_tvs() {
+        let approx = |a: f32, b: f32| (a - b).abs() < 1e-3;
+
+        // 720p reference stays 1.0x
+        assert!(approx(adaptive_ui_zoom_for_dimensions(1280, 720, 1.0, false), 1.0));
+        // 1080p monitor / TV -> 1.5x
+        assert!(approx(adaptive_ui_zoom_for_dimensions(1920, 1080, 1.0, false), 1.5));
+        // 1440p monitor / TV -> 2.0x
+        assert!(approx(adaptive_ui_zoom_for_dimensions(2560, 1440, 1.0, false), 2.0));
+        // 4K TV at 100%, 150%, 200%, 300% OS DPI -> always effective ppp = 3.0 (never double-scales!)
+        for sf in [1.0_f32, 1.5, 2.0, 3.0] {
+            let zoom = adaptive_ui_zoom_for_dimensions(3840, 2160, sf, false);
+            assert!(
+                approx(zoom * sf, 3.0),
+                "4K @ {sf}x DPI: zoom={zoom}, effective ppp={}",
+                zoom * sf
+            );
+        }
+        // Ultrawide 3440x1440 is bounded by height (2.0x) so menus never clip vertically
+        assert!(approx(adaptive_ui_zoom_for_dimensions(3440, 1440, 1.0, false), 2.0));
+        // Side-by-side 3D splits width per eye (3840x1200 -> 1920x1200 eye -> 1.5x)
+        assert!(approx(adaptive_ui_zoom_from_raw(3840, 1200, 1.0, StereoMode::SideBySide), 1.5));
+        // Small desktop window clamps cleanly at 0.70x floor
+        assert!(approx(adaptive_ui_zoom_for_dimensions(640, 360, 1.0, false), 0.70));
+        // 8K caps effective pixels_per_point at 4.5 to keep font atlas safe
+        let z8k = adaptive_ui_zoom_for_dimensions(7680, 4320, 1.0, false);
+        assert!(approx(z8k, 4.5));
+        // Android mobile retains its <= 1.0 gentle shrink formula
+        assert!(approx(adaptive_ui_zoom_for_dimensions(2400, 1080, 3.0, true), 360.0 / 540.0));
     }
 }

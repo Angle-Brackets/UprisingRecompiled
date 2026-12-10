@@ -26,8 +26,8 @@ pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOTA2";
 pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOTX2";
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOT00";
-pub const FORMAT_VERSION: u32 = 8;
-pub const MAX_OVERRIDES: usize = 16;
+pub const FORMAT_VERSION: u32 = 9;
+pub const MAX_OVERRIDES: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CompileOptions {
@@ -79,9 +79,9 @@ pub struct AotExecContext {
     pub fn_media_parallel: usize,    // 256
     pub fn_vfp_vector: usize,        // 264
     pub fn_vfp_to_int: usize,        // 272
-    pub overrides: [usize; MAX_OVERRIDES], // 280..408
-    pub plugin_state: PluginState,         // 408..440
-    pub stale_ptr: *const u8,              // 440..448
+    pub overrides: [usize; MAX_OVERRIDES], // 280..536
+    pub plugin_state: PluginState,         // 536..568
+    pub stale_ptr: *const u8,              // 568..576
 }
 
 pub mod offsets {
@@ -123,7 +123,7 @@ pub mod offsets {
     pub const FN_VFP_VECTOR: u16 = 264;
     pub const FN_VFP_TO_INT: u16 = 272;
     pub const OVERRIDES_BASE: u16 = 280;
-    pub const STALE_PTR: u16 = 440;
+    pub const STALE_PTR: u16 = 568;
 }
 
 #[cfg(target_pointer_width = "64")]

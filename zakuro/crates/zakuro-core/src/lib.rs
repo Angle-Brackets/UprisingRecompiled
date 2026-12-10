@@ -39,6 +39,22 @@ use memory::{Memory, MemoryState, Permission};
 use services::hid::InputState;
 use services::ServiceState;
 
+/// Online infrastructure network target for `ac:u` and `frd:u`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnlineMode {
+    #[default]
+    Offline,
+    Pretendo,
+    Custom,
+}
+
+impl OnlineMode {
+    pub fn is_online(self) -> bool {
+        !matches!(self, OnlineMode::Offline)
+    }
+}
+
 /// console settings the frontend can change.
 #[derive(Clone)]
 pub struct Config {
@@ -113,6 +129,8 @@ pub struct Config {
     /// run GPU command lists on a dedicated worker thread (`None` respects
     /// `ZAKURO_GPU_THREAD`, `Some` provides a default when env is unset).
     pub gpu_thread: Option<bool>,
+    /// online network mode for `ac:u` / `frd:u` (`Offline`, `Pretendo`, `Custom`).
+    pub online_mode: OnlineMode,
 }
 
 impl std::fmt::Debug for Config {
@@ -147,6 +165,7 @@ impl std::fmt::Debug for Config {
             .field("wireless_reboot", &self.wireless_reboot)
             .field("skip_idle_loops", &self.skip_idle_loops)
             .field("gpu_thread", &self.gpu_thread)
+            .field("online_mode", &self.online_mode)
             .finish()
     }
 }
@@ -183,6 +202,7 @@ impl Default for Config {
             wireless_reboot: None,
             skip_idle_loops: true,
             gpu_thread: None,
+            online_mode: OnlineMode::Offline,
         }
     }
 }
@@ -566,9 +586,13 @@ impl System {
                 return StepOutcome::Ran;
             }
             let mut limit = deadline.unwrap_or(self.cpu.cycles + CYCLES_PER_FRAME);
-            // an audio thread waits on the DSP's interrupt, which only fires
-            // at an audio frame boundary, skipping past one would lose it.
-            if self.services.dsp.running {
+            // an audio thread waits on the DSP's interrupt, and UDS ticks on
+            // the audio-frame cadence to service beacons, scans, joins, and
+            // room packets even when DSP is idle.
+            if self.services.dsp.running
+                || self.services.uds.is_initialized()
+                || self.services.soc.has_pending_ops()
+            {
                 limit = limit.min(self.next_audio_frame);
             }
             let before = self.cpu.cycles;
@@ -928,6 +952,9 @@ impl System {
             (WaitSyscall::SleepThread, _) => {
                 self.cpu.regs[0] = 0;
             }
+            (WaitSyscall::SendSyncRequest, _) => {
+                self.cpu.regs[0] = 0;
+            }
         }
     }
 
@@ -1115,6 +1142,7 @@ impl System {
         services::cam::tick(self);
         services::uds::tick(self);
         services::dlp::tick(self);
+        services::soc::tick(self);
     }
 
     /// the stereo samples the console played since the last call, at
@@ -1148,6 +1176,12 @@ impl System {
 
     pub fn gpu_write_register(&mut self, offset: u32, value: u32) {
         self.queue_gx(Gx::Register { offset, value }, None);
+    }
+
+    /// Queues KIU Together menu/HUD state in-band on the GPU command stream so
+    /// threaded GPU execution always applies each frame's exact snapshot.
+    pub fn set_together_state(&mut self, menu_active: bool, hud_active: bool, sub: u8, dialog_active: bool) {
+        self.queue_gx(Gx::SetTogetherState { menu_active, hud_active, sub, dialog_active }, None);
     }
 
     pub fn set_framebuffer(
@@ -1801,6 +1835,7 @@ impl Drop for System {
     fn drop(&mut self) {
         // the GPU's thread works on memory, which goes first
         self.gpu.wait_idle();
+        services::uds::disconnect_room(self);
         if let Some(hints) = &mut self.hints {
             hints.save();
         }

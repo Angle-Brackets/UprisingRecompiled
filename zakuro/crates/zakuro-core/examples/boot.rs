@@ -87,6 +87,9 @@ fn main() {
     if std::env::var("ZAKURO_PROFILE").is_ok() {
         system.enable_profiler();
     }
+    if let Ok(sub) = std::env::var("ZAKURO_TOGETHER_SUB").and_then(|v| v.parse::<u8>().map_err(|_| std::env::VarError::NotPresent)) {
+        system.set_together_state(true, matches!(sub, 7 | 8 | 10), sub, false);
+    }
 
     // ZAKURO_ENHANCE="60 FPS" turns on the game's enhancements of those
     // names, separated by commas, and ZAKURO_ENHANCE_OFF_AT=frame turns them

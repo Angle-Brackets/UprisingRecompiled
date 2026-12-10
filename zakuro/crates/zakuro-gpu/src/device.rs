@@ -126,6 +126,8 @@ pub struct SharedDevice {
     pub(crate) cache_control: bool,
     /// Whether `VK_KHR_push_descriptor` is active (false uses rotating `DescriptorPool` fallback).
     pub(crate) use_push_descriptor: bool,
+    /// Whether `VK_KHR/EXT_present_mode_fifo_latest_ready` was enabled on this device.
+    pub(crate) fifo_latest_ready: bool,
 }
 
 impl SharedDevice {
@@ -367,6 +369,62 @@ pub(crate) fn enable_portability_enumeration(
     } else {
         vk::InstanceCreateFlags::empty()
     }
+}
+
+/// `VK_PRESENT_MODE_FIFO_LATEST_READY_EXT` / `VK_PRESENT_MODE_FIFO_LATEST_READY_KHR`
+/// (`1000361000`): tear-free VSync that dequeues up to the newest ready image at VBlank,
+/// cutting 1-2 frames of queued `FIFO` latency on drivers without `MAILBOX` (e.g. AMD Windows).
+pub(crate) const PRESENT_MODE_FIFO_LATEST_READY: vk::PresentModeKHR =
+    vk::PresentModeKHR::from_raw(1_000_361_000);
+const STYPE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES: vk::StructureType =
+    vk::StructureType::from_raw(1_000_361_000);
+const EXT_FIFO_LATEST_READY_KHR: &std::ffi::CStr = c"VK_KHR_present_mode_fifo_latest_ready";
+const EXT_FIFO_LATEST_READY_EXT: &std::ffi::CStr = c"VK_EXT_present_mode_fifo_latest_ready";
+
+/// `VkPhysicalDevicePresentModeFifoLatestReadyFeaturesEXT` / `...KHR`.
+#[repr(C)]
+pub(crate) struct PhysicalDevicePresentModeFifoLatestReadyFeatures {
+    pub s_type: vk::StructureType,
+    pub p_next: *mut std::ffi::c_void,
+    pub present_mode_fifo_latest_ready: vk::Bool32,
+}
+
+impl Default for PhysicalDevicePresentModeFifoLatestReadyFeatures {
+    fn default() -> Self {
+        Self {
+            s_type: STYPE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES,
+            p_next: std::ptr::null_mut(),
+            present_mode_fifo_latest_ready: vk::FALSE,
+        }
+    }
+}
+
+// SAFETY: Matches the exact Vulkan `VkPhysicalDevicePresentModeFifoLatestReadyFeaturesEXT` ABI
+// (`sType = 1000361000`, `pNext`, `VkBool32 presentModeFifoLatestReady`).
+unsafe impl vk::ExtendsDeviceCreateInfo for PhysicalDevicePresentModeFifoLatestReadyFeatures {}
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for PhysicalDevicePresentModeFifoLatestReadyFeatures {}
+
+/// Returns the device extension name to enable for `VK_PRESENT_MODE_FIFO_LATEST_READY`
+/// when the physical device advertises either the KHR or EXT extension and reports
+/// `presentModeFifoLatestReady == VK_TRUE`.
+pub(crate) fn query_fifo_latest_ready_extension(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> Option<&'static std::ffi::CStr> {
+    // SAFETY: `physical` came from `instance`.
+    let props = unsafe { instance.get_physical_device_properties(physical) };
+    if props.api_version < vk::API_VERSION_1_1 {
+        return None;
+    }
+    let available = unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+    let ext_name = [EXT_FIFO_LATEST_READY_KHR, EXT_FIFO_LATEST_READY_EXT]
+        .into_iter()
+        .find(|&want| available.iter().any(|e| e.extension_name_as_c_str() == Ok(want)))?;
+    let mut feat = PhysicalDevicePresentModeFifoLatestReadyFeatures::default();
+    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut feat);
+    // SAFETY: Vulkan >= 1.1 verified above and `feat` lives across the call.
+    unsafe { instance.get_physical_device_features2(physical, &mut features2) };
+    (feat.present_mode_fifo_latest_ready == vk::TRUE).then_some(ext_name)
 }
 
 /// Appends `VK_KHR_portability_subset` to `extensions` whenever the physical

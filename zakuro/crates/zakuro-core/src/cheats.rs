@@ -55,6 +55,8 @@ const ENABLED: &str = "*citra_enabled";
 /// lines one cheat runs in a frame at most, so that a loop that never ends
 /// does not stop the game.
 const MOST_STEPS: usize = 100_000;
+/// cap a single 0xE patch block so malformed cheat codes cannot stall the frame thread.
+const MAX_PATCH_BYTES: u32 = 64 * 1024;
 
 impl Line {
     fn parse(text: &str) -> Option<Line> {
@@ -179,8 +181,11 @@ struct CodeRanges {
     /// what the cheats changed of them, the text and the modules by index.
     text_changed: bool,
     modules_changed: Vec<usize>,
-    /// what the enhancement running overwrote, none for a player's cheat.
+    /// what the cheat running overwrote (all writes for builtin enhancements,
+    /// and code-page writes for user cheats so code patches restore in multiplayer).
     overwrote: Option<BTreeMap<u32, Overwrote>>,
+    /// true for built-in enhancements (record all writes); false for user cheats (record code writes only).
+    record_all_writes: bool,
 }
 
 impl CodeRanges {
@@ -190,7 +195,19 @@ impl CodeRanges {
             (text.address, text.address + text.num_pages * PAGE_SIZE)
         });
         let modules = system.cro.modules.iter().map(|module| (module.base, module.base + module.size)).collect();
-        CodeRanges { text, modules, text_changed: false, modules_changed: Vec::new(), overwrote: None }
+        CodeRanges {
+            text,
+            modules,
+            text_changed: false,
+            modules_changed: Vec::new(),
+            overwrote: None,
+            record_all_writes: false,
+        }
+    }
+
+    fn is_code(&self, addr: u32) -> bool {
+        (self.text.0..self.text.1).contains(&addr)
+            || self.modules.iter().any(|&(start, end)| (start..end).contains(&addr))
     }
 
     fn wrote(&mut self, addr: u32) {
@@ -213,19 +230,24 @@ pub fn run(system: &mut System) {
     if !system.cheats.iter().any(|cheat| cheat.enabled || !cheat.overwrote.is_empty()) {
         return;
     }
+    let in_multiplayer = system.room.as_ref().is_some_and(crate::room::Link::is_networked);
     let mut ranges = CodeRanges::of(system);
     let pad = system.services.hid.previous.bits();
     for index in 0..system.cheats.len() {
         let cheat = &mut system.cheats[index];
-        if !cheat.enabled && !cheat.overwrote.is_empty() {
+        // Suppress all user cheats while connected to a networked multiplayer room,
+        // restoring any patched code bytes while keeping built-in enhancements active.
+        let active = cheat.enabled && (cheat.builtin || !in_multiplayer);
+        if !active && !cheat.overwrote.is_empty() {
             let overwrote = std::mem::take(&mut cheat.overwrote);
             log::info!("enhancement {} is off, {} bytes it changed go back", cheat.name, overwrote.len());
             restore(system, &mut ranges, overwrote);
         }
         let cheat = &mut system.cheats[index];
-        if cheat.enabled {
+        if active {
             let code = std::mem::take(&mut cheat.code);
-            ranges.overwrote = cheat.builtin.then(|| std::mem::take(&mut cheat.overwrote));
+            ranges.record_all_writes = cheat.builtin;
+            ranges.overwrote = Some(std::mem::take(&mut cheat.overwrote));
             execute(system, &code, pad, &mut ranges);
             let cheat = &mut system.cheats[index];
             cheat.code = code;
@@ -279,14 +301,17 @@ fn write(system: &mut System, ranges: &mut CodeRanges, addr: u32, size: u32, val
     if !mapped(system, addr, size) || read(system, addr, size) == value & (u32::MAX >> (32 - size * 8)) {
         return;
     }
-    if let Some(overwrote) = ranges.overwrote.as_mut() {
-        for (i, byte) in value.to_le_bytes().into_iter().take(size as usize).enumerate() {
-            let at = addr.wrapping_add(i as u32);
-            let original = system.memory.read8(at);
-            overwrote.entry(at).or_insert(Overwrote { original, wrote: byte }).wrote = byte;
+    let writable = system.memory.mapping_at(addr).is_some_and(|mapping| mapping.permission.contains(crate::memory::Permission::WRITE));
+    let should_record = ranges.record_all_writes || !writable || ranges.is_code(addr);
+    if should_record {
+        if let Some(overwrote) = ranges.overwrote.as_mut() {
+            for (i, byte) in value.to_le_bytes().into_iter().take(size as usize).enumerate() {
+                let at = addr.wrapping_add(i as u32);
+                let original = system.memory.read8(at);
+                overwrote.entry(at).or_insert(Overwrote { original, wrote: byte }).wrote = byte;
+            }
         }
     }
-    let writable = system.memory.mapping_at(addr).is_some_and(|mapping| mapping.permission.contains(crate::memory::Permission::WRITE));
     match size {
         _ if !writable => {
             // the words the bytes are in, each written whole
@@ -319,7 +344,7 @@ fn execute(system: &mut System, code: &[Option<Line>], pad: u32, ranges: &mut Co
             // still skip their data
             match line.kind {
                 0x3..=0xA | 0xDD => s.if_flag += 1,
-                0xE => n = patch(system, ranges, &line, &s, code, n),
+                0xE => n = patch(system, ranges, &line, &s, code, n, &mut steps),
                 0xD0 => s.if_flag -= 1,
                 0xD2 if s.loop_flag => {
                     n = s.loop_back_line;
@@ -386,7 +411,7 @@ fn execute(system: &mut System, code: &[Option<Line>], pad: u32, ranges: &mut Co
                     s.if_flag += 1;
                 }
             }
-            0xE => n = patch(system, ranges, &line, &s, code, n),
+            0xE => n = patch(system, ranges, &line, &s, code, n, &mut steps),
             _ => {}
         }
         n += 1;
@@ -396,17 +421,19 @@ fn execute(system: &mut System, code: &[Option<Line>], pad: u32, ranges: &mut Co
 /// an E code, value bytes to write at its address, taken from the lines
 /// after it, both of their words. the last line of its data, where the code
 /// goes on after.
-fn patch(system: &mut System, ranges: &mut CodeRanges, line: &Line, s: &State, code: &[Option<Line>], n: usize) -> usize {
+fn patch(system: &mut System, ranges: &mut CodeRanges, line: &Line, s: &State, code: &[Option<Line>], n: usize, steps: &mut usize) -> usize {
     let word = |n: usize, first: bool| code.get(n).copied().flatten().map_or(0, |line| if first { line.first } else { line.value });
+    let clamped_len = line.value.min(MAX_PATCH_BYTES);
     if s.if_flag > 0 {
-        return n + line.value.div_ceil(8) as usize;
+        return n.saturating_add(clamped_len.div_ceil(8) as usize);
     }
-    let (mut left, mut addr) = (line.value, line.address.wrapping_add(s.offset));
+    let (mut left, mut addr) = (clamped_len, line.address.wrapping_add(s.offset));
     let (mut at, mut first, mut shift) = (n, true, 0);
     if left > 0 {
         at += 1;
     }
-    while left >= 4 {
+    while left >= 4 && *steps < MOST_STEPS {
+        *steps += 1;
         let value = word(at, first);
         if !first && left > 4 {
             at += 1;
@@ -416,7 +443,8 @@ fn patch(system: &mut System, ranges: &mut CodeRanges, line: &Line, s: &State, c
         addr = addr.wrapping_add(4);
         left -= 4;
     }
-    while left > 0 {
+    while left > 0 && *steps < MOST_STEPS {
+        *steps += 1;
         write(system, ranges, addr, 1, word(at, first) >> shift);
         addr = addr.wrapping_add(1);
         left -= 1;
@@ -505,6 +533,78 @@ mod tests {
         system.memory.read_bytes(0x0800_0010, &mut memory);
         assert_eq!(memory, [1, 0x99, 3, 4, 5, 6, 7, 0x77]);
         assert!(system.cheats[0].overwrote.is_empty());
+    }
+
+    #[test]
+    fn user_cheats_are_suppressed_in_multiplayer_while_builtin_enhancements_stay_active() {
+        use std::sync::Arc;
+        use crate::memory::{MemoryRegion, MemoryState, Permission};
+        use crate::room::{Link, Mac, Member, RoomBackend};
+
+        struct DummyRoom;
+        impl RoomBackend for DummyRoom {
+            fn room_name(&self) -> String { "Test".into() }
+            fn mac(&self) -> Mac { [0x02, 0, 0, 0, 0, 1] }
+            fn open(&self) -> bool { true }
+            fn members(&self) -> Vec<Member> { Vec::new() }
+            fn member_macs(&self) -> Option<Vec<Mac>> { Some(Vec::new()) }
+            fn playing(&self, _: &str) {}
+            fn send(&self, _: Mac, _: Vec<u8>) {}
+            fn receive(&self) -> Vec<(Mac, Vec<u8>)> { Vec::new() }
+            fn clear_inbox(&self) {}
+            fn ping_ms(&self) -> Option<u32> { None }
+        }
+
+        let (mut system, _) = crate::services::tests::system_with_thread();
+        let page = system.memory.phys.allocate(MemoryRegion::Application, 0x1000).unwrap();
+        system.memory.map(0x0800_0000, page.addr, 0x1000, Permission::RW, MemoryState::Private);
+        let code_page = system.memory.phys.allocate(MemoryRegion::Application, 0x1000).unwrap();
+        system.memory.map(0x0010_0000, code_page.addr, 0x1000, Permission::RX, MemoryState::Code);
+        system.memory.write_bytes(0x0800_0010, &[0x11, 0x22]);
+        system.memory.write32_privileged(0x0010_0000, 0xE12F_FF1E);
+
+        let mut builtin = Cheat::new("60 FPS", vec!["28000010 000000AA".into()], Vec::new());
+        builtin.builtin = true;
+        builtin.enabled = true;
+        let mut user_cheat = Cheat::new(
+            "Infinite HP + Code Patch",
+            vec!["28000011 000000BB".into(), "00100000 E320F000".into()],
+            Vec::new(),
+        );
+        user_cheat.enabled = true;
+        system.cheats = vec![builtin, user_cheat];
+
+        // Solo local_only() wireless must NOT suppress user cheats.
+        system.room = Some(Link::local_only());
+        run(&mut system);
+        let mut mem = [0u8; 2];
+        system.memory.read_bytes(0x0800_0010, &mut mem);
+        assert_eq!(mem, [0xAA, 0xBB], "solo local_only must allow user cheats");
+        assert_eq!(
+            system.memory.read32(0x0010_0000),
+            0xE320_F000,
+            "user code patch runs in solo"
+        );
+
+        // Reset RAM byte, then enter a networked multiplayer room: built-in stays active,
+        // user cheat is suppressed, AND patched code page bytes are automatically restored!
+        system.memory.write_bytes(0x0800_0011, &[0x22]);
+        system.room = Some(Link::from_backend(Arc::new(DummyRoom)));
+        run(&mut system);
+        system.memory.read_bytes(0x0800_0010, &mut mem);
+        assert_eq!(mem, [0xAA, 0x22], "builtin runs, user cheat is suppressed in MP");
+        assert_eq!(
+            system.memory.read32(0x0010_0000),
+            0xE12F_FF1E,
+            "user cheat code patch must be restored upon entering networked multiplayer"
+        );
+
+        // Leaving multiplayer allows enabled user cheats to run again.
+        system.room = None;
+        run(&mut system);
+        system.memory.read_bytes(0x0800_0010, &mut mem);
+        assert_eq!(mem, [0xAA, 0xBB], "user cheat resumes after leaving MP");
+        assert_eq!(system.memory.read32(0x0010_0000), 0xE320_F000);
     }
 
     #[test]

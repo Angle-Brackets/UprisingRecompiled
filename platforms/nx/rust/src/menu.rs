@@ -213,6 +213,7 @@ enum Row {
     MenuScale,
     Smooth,
     DynamicRes,
+    AspectRatio,
     PowerLabel,
     RightStick,
     Gyro,
@@ -239,6 +240,7 @@ const VIDEO_ROWS: &[Row] = &[
     Row::MenuScale,
     Row::Smooth,
     Row::DynamicRes,
+    Row::AspectRatio,
     Row::PowerLabel,
 ];
 
@@ -264,13 +266,14 @@ const SYSTEM_ROWS: &[Row] = &[
     Row::Quit,
 ];
 
-const ALL_ROWS: [Row; 23] = [
+const ALL_ROWS: [Row; 24] = [
     Row::Editing,
     Row::Preset,
     Row::BattleScale,
     Row::MenuScale,
     Row::Smooth,
     Row::DynamicRes,
+    Row::AspectRatio,
     Row::PowerLabel,
     Row::RightStick,
     Row::Gyro,
@@ -302,6 +305,7 @@ impl Row {
             Row::MenuScale => "Menu resolution",
             Row::Smooth => "Smooth mode (60 fps)",
             Row::DynamicRes => "Dynamic resolution",
+            Row::AspectRatio => "Aspect ratio",
             Row::PowerLabel => "Power label",
             Row::RightStick => "Right stick aim",
             Row::Gyro => "Gyro aim",
@@ -336,6 +340,7 @@ impl Row {
             Row::MenuScale => "How sharp everything outside battles is drawn: menus, the hub and cutscenes. Changing it makes the preset Custom.",
             Row::Smooth => "Draws an in-between frame at 1 step lower resolution for 60 fps. Briefly pauses and resumes automatically if the GPU falls behind. Changing it makes the preset Custom.",
             Row::DynamicRes => "Off (default): keeps your chosen battle resolution fixed; only in-between 60 fps frames render lower. On: tries dropping real battle resolution 1 step before pausing smooth mode.",
+            Row::AspectRatio => "16:9 Widescreen (default): fills the full Switch screen with native 16:9 3D rendering and no side black bars. 5:3 (3DS): original 3DS top-screen proportion.",
             Row::PowerLabel => "Where the selected power's name appears on foot. Bottom: centered at the bottom in crisp white text. Above bar: in a bubble over the power icons. Off: icons only.",
             Row::RightStick => "Aims the reticle in the air and turns the camera on foot with the right stick, in place of the touch screen.",
             Row::Gyro => "Fine aiming by tilting the console or controller. On foot: R quick-turns / Z-targets + centers reticle (flick right stick to switch), Y centers reticle only, L3 centers camera + reticle behind Pit. In air: R, Y, and L3 all recenter; holding pauses gyro.",
@@ -781,6 +786,11 @@ impl Menu {
                 set_control(settings, "smooth_scale_drop", value.into());
                 Changed::Video
             }
+            Row::AspectRatio => {
+                let value = if settings.widescreen_16_9() { "5:3" } else { "16:9" };
+                set_control(settings, "aspect_ratio", value.into());
+                Changed::Video
+            }
             Row::PowerLabel => {
                 let index = (power_label_index(settings) as i32 + delta).rem_euclid(POWER_LABELS.len() as i32) as usize;
                 set_control(settings, "power_label", POWER_LABELS[index].into());
@@ -994,6 +1004,13 @@ impl Menu {
                 Row::MenuScale => scale(video.menu_scale),
                 Row::Smooth => flag(video.smooth),
                 Row::DynamicRes => flag(settings.smooth_scale_drop()),
+                Row::AspectRatio => {
+                    if settings.widescreen_16_9() {
+                        "16:9 Widescreen".into()
+                    } else {
+                        "5:3 (3DS)".into()
+                    }
+                }
                 Row::PowerLabel => match settings.power_label_mode() {
                     zakuro_gpu::PowerLabelMode::Bottom => "Bottom".into(),
                     zakuro_gpu::PowerLabelMode::AboveBar => "Above bar".into(),

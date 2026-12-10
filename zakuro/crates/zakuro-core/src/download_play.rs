@@ -6,8 +6,8 @@
 use std::time::{Duration, Instant};
 
 use crate::room::{Link, Mac};
-use crate::services::dlp::Offer;
-use crate::services::uds::Wireless;
+use crate::services::dlp::{decode_message, encode_message, DlpMessage, Offer};
+use crate::services::uds_frame::{decode_envelope, WifiPacketType};
 
 /// an offer heard from a host, and when last.
 #[derive(Debug, Clone)]
@@ -82,7 +82,7 @@ impl Guest {
     /// when has_child.
     pub fn join(&mut self, host: Mac, node: Vec<u8>, has_child: bool) {
         self.leave();
-        self.send(host, &Wireless::DlpJoin { node });
+        self.send(host, &DlpMessage::Join { node });
         self.session = Some(Session { host, has_child, received: Vec::new(), phase: Phase::Asking });
     }
 
@@ -96,13 +96,13 @@ impl Guest {
     pub fn leave(&mut self) {
         if let Some(session) = self.session.take() {
             if !matches!(session.phase, Phase::Begun { .. } | Phase::Failed(_)) {
-                self.send(session.host, &Wireless::DlpLeave);
+                self.send(session.host, &DlpMessage::Leave);
             }
         }
     }
 
-    fn send(&self, to: Mac, message: &Wireless) {
-        if let Ok(body) = postcard::to_allocvec(message) {
+    fn send(&self, to: Mac, message: &DlpMessage) {
+        if let Ok(body) = encode_message(message) {
             self.link.send(to, body);
         }
     }
@@ -110,7 +110,8 @@ impl Guest {
     /// takes in what the room brought.
     pub fn poll(&mut self) {
         for (from, body) in self.link.receive() {
-            let Ok(message) = postcard::from_bytes::<Wireless>(&body) else { continue };
+            let Some((WifiPacketType::Dlp, _, payload)) = decode_envelope(&body) else { continue };
+            let Ok(message) = decode_message(payload) else { continue };
             self.take(from, message);
         }
         self.heard.retain(|heard| heard.at.elapsed() < FORGET);
@@ -123,8 +124,8 @@ impl Guest {
         }
     }
 
-    fn take(&mut self, from: Mac, message: Wireless) {
-        if let Wireless::DlpOffer(offer) = message {
+    fn take(&mut self, from: Mac, message: DlpMessage) {
+        if let DlpMessage::Offer(offer) = message {
             let at = Instant::now();
             match self.heard.iter_mut().find(|heard| heard.host == from) {
                 Some(heard) => *heard = Heard { host: from, offer, at },
@@ -135,27 +136,33 @@ impl Guest {
         let Some(session) = self.session.as_mut().filter(|session| session.host == from) else { return };
         let mut reply = None;
         match message {
-            Wireless::DlpTaken { .. } if session.phase == Phase::Asking => session.phase = Phase::Waiting,
-            Wireless::DlpRefused => session.phase = Phase::Failed("the host turned this console away".into()),
-            Wireless::DlpLeave => session.phase = Phase::Failed("the host ended the session".into()),
-            Wireless::DlpStart => {
+            DlpMessage::Taken { .. } if session.phase == Phase::Asking => session.phase = Phase::Waiting,
+            DlpMessage::Refused => session.phase = Phase::Failed("the host turned this console away".into()),
+            DlpMessage::Leave => session.phase = Phase::Failed("the host ended the session".into()),
+            DlpMessage::Start if session.phase == Phase::Waiting => {
+                session.received.clear();
                 let needs = !session.has_child;
                 session.phase = if needs { Phase::Receiving { got: 0, total: 0 } } else { Phase::Ready };
-                reply = Some(Wireless::DlpNeed { needs });
+                reply = Some(DlpMessage::Need { needs });
             }
-            Wireless::DlpPiece { offset, total, data } => {
-                if let Phase::Receiving { .. } = session.phase {
-                    if session.received.len() as u64 == offset && total <= 64 << 20 {
+            DlpMessage::Piece { offset, total, data } => {
+                if let Phase::Receiving { total: expected_total, .. } = session.phase {
+                    let max_total = 64u64 << 20;
+                    let total_ok = total > 0
+                        && total <= max_total
+                        && (expected_total == 0 || expected_total == total);
+                    let next_len = (session.received.len() as u64).saturating_add(data.len() as u64);
+                    if total_ok && session.received.len() as u64 == offset && next_len <= total {
                         session.received.extend_from_slice(&data);
                         let got = session.received.len() as u64;
                         session.phase = if got >= total { Phase::Ready } else { Phase::Receiving { got, total } };
                         if got >= total {
-                            reply = Some(Wireless::DlpReady);
+                            reply = Some(DlpMessage::Ready);
                         }
                     }
                 }
             }
-            Wireless::DlpBegin { passphrase } if session.phase == Phase::Ready => {
+            DlpMessage::Begin { passphrase } if session.phase == Phase::Ready => {
                 let child = (!session.has_child).then(|| std::mem::take(&mut session.received));
                 let mut reboot = [0u8; 16];
                 reboot[..6].copy_from_slice(&from);

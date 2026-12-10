@@ -151,6 +151,7 @@ pub enum WaitSyscall {
     WaitSynchronizationN,
     ArbitrateAddress,
     SleepThread,
+    SendSyncRequest,
 }
 
 /// why a blocked thread woke up.

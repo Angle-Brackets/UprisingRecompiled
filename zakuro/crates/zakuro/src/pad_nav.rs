@@ -19,13 +19,15 @@ pub const REPEAT_INTERVAL: Duration = Duration::from_millis(110);
 pub const STICK_NAV_THRESHOLD: f32 = 0.55;
 
 /// Snapshot of controller navigation inputs for a single frame.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PadNavInput {
     /// Held directional states (combined D-pad + Left Stick).
     pub up: bool,
     pub down: bool,
     pub left: bool,
     pub right: bool,
+    /// Analog Right Stick vertical deflection (`+1.0` = up, `-1.0` = down) for smooth scrolling.
+    pub scroll_y: f32,
     /// Rising-edge Confirm button (`settings.pad.a` — e.g. Nintendo A / East, or custom binding).
     pub confirm: bool,
     /// Rising-edge Cancel button (`settings.pad.b` — e.g. Nintendo B / South, or custom binding).
@@ -51,8 +53,12 @@ pub struct PadNavContext {
     pub settings_open: bool,
     /// Whether the legacy KIU options overlay is open (`menus.options_open`).
     pub options_open: bool,
-    /// Whether a secondary sub-window (Cheats / Multiplayer) is open.
+    /// Whether a secondary sub-window (Cheats / Multiplayer / Achievements / HUD Editor) is open.
     pub subwindow_open: bool,
+    /// Whether the Multiplayer parchment dialog is open (and disconnected, so L/R can cycle tabs).
+    pub multiplayer_tabs_active: bool,
+    /// Whether a modal error/notice message box (`menus.message`) is currently open.
+    pub message_open: bool,
     /// Whether an egui popup (such as a ComboBox dropdown) is currently open.
     pub popup_open: bool,
     /// Whether a controller button rebind is in progress (`menus.rebinding_pad.is_some()`).
@@ -66,7 +72,7 @@ pub struct PadNavContext {
 impl PadNavContext {
     /// Whether any menu or settings overlay controlled by [`PadNavigator`] is currently open.
     pub fn overlay_open(self) -> bool {
-        self.menu_open || self.settings_open || self.options_open || self.subwindow_open
+        self.menu_open || self.settings_open || self.options_open || self.subwindow_open || self.message_open
     }
 }
 
@@ -77,6 +83,8 @@ pub enum PadNavCommand {
     OpenMenu,
     /// Close all overlays (Pause, Settings, sub-windows) and resume gameplay.
     CloseAll,
+    /// Dismiss the active modal error/notice dialog (`menus.message`) without closing underlying menus.
+    DismissMessage,
     /// Close Settings / Options back to the Pause menu (or Setup screen).
     CloseSettings,
     /// Close secondary sub-windows (Cheats / Multiplayer) back to Pause.
@@ -87,6 +95,8 @@ pub enum PadNavCommand {
     OpenSettings(SettingsTab),
     /// Switch active Settings tab with horizontal slide direction (`-1.0` prev, `+1.0` next).
     SelectTab { tab: SettingsTab, dir: f32 },
+    /// Cycle active Multiplayer tab (`-1.0` prev, `+1.0` next) when disconnected.
+    CycleMpTab { dir: f32 },
 }
 
 /// Result of a single [`PadNavigator::update`] tick.
@@ -96,6 +106,9 @@ pub struct PadNavOutput {
     pub events: Vec<Event>,
     /// High-level menu/tab commands to apply to `Menus`.
     pub commands: Vec<PadNavCommand>,
+    /// Smooth scroll delta in egui points (`+` scrolls down toward bottom, `-` scrolls up)
+    /// driven by the Right Stick while an overlay is open.
+    pub scroll_delta: f32,
     /// True when focus should be reset and auto-assigned to the first focusable widget.
     pub reset_focus: bool,
     /// True when controller navigation interacted with the overlay this frame.
@@ -222,6 +235,7 @@ impl<T: Copy + Eq> AxisRepeater<T> {
 pub struct PadNavigator {
     vert: AxisRepeater<VertDir>,
     horiz: AxisRepeater<HorizDir>,
+    last_scroll_tick: Option<Instant>,
     was_overlay_open: bool,
 }
 
@@ -234,6 +248,7 @@ impl PadNavigator {
     pub fn reset_repeaters(&mut self) {
         self.vert.reset();
         self.horiz.reset();
+        self.last_scroll_tick = None;
     }
 
     /// Advances the navigation state machine for one frame at timestamp `now`.
@@ -247,6 +262,19 @@ impl PadNavigator {
         }
 
         let overlay_open = ctx.overlay_open();
+
+        // Modal error/notice dialog (`menus.message`) captures Confirm, Cancel, and Menu Toggle
+        // cleanly so controller users can always dismiss it with A or B without activating or
+        // closing the menu behind it.
+        if ctx.message_open {
+            self.reset_repeaters();
+            self.was_overlay_open = true;
+            if input.confirm || input.cancel || input.toggle_menu {
+                out.engaged = true;
+                out.commands.push(PadNavCommand::DismissMessage);
+            }
+            return out;
+        }
 
         // Select (Minus / View / Share in KIU mode) or Mode (Home) toggles the overlay cleanly.
         if input.toggle_menu {
@@ -279,11 +307,20 @@ impl PadNavigator {
         }
 
         // L / R bumpers: cycle Settings tabs when Settings is open (not behind a sub-window
-        // like the HUD Layout Designer), or jump straight into Settings from the Pause menu.
+        // like the HUD Layout Designer), cycle Multiplayer tabs when Multiplayer is open,
+        // or jump straight into Settings from the Pause menu.
         if input.prev_tab ^ input.next_tab {
             self.reset_repeaters();
             out.engaged = true;
             out.reset_focus = true;
+            if ctx.multiplayer_tabs_active {
+                if ctx.popup_open {
+                    out.events.extend(key_tap_events(Key::Escape, Modifiers::NONE));
+                }
+                let dir = if input.next_tab { 1.0 } else { -1.0 };
+                out.commands.push(PadNavCommand::CycleMpTab { dir });
+                return out;
+            }
             if (ctx.settings_open || ctx.options_open) && !ctx.subwindow_open {
                 if ctx.popup_open {
                     out.events.extend(key_tap_events(Key::Escape, Modifiers::NONE));
@@ -342,6 +379,11 @@ impl PadNavigator {
         }
 
         // Directional D-pad / Left Stick with initial delay + smooth repeat cadence.
+        // - Outside popups: ArrowUp / ArrowDown for true 2D vertical row navigation (never walking
+        //   sideways across horizontal buttons or tab bars).
+        // - Inside open ComboBox popups: Tab / Shift+Tab, because egui 0.36's modal layer strictly
+        //   confines Tab/Shift+Tab to the open popup layer (whereas ArrowUp/ArrowDown searches
+        //   egui's stale cross-layer `focus_widgets_cache` and can escape the dropdown).
         let vert_dir = match (input.up, input.down) {
             (true, false) => Some(VertDir::Up),
             (false, true) => Some(VertDir::Down),
@@ -350,17 +392,24 @@ impl PadNavigator {
         if let Some(dir) = self.vert.update(vert_dir, now) {
             out.engaged = true;
             match (dir, ctx.popup_open) {
-                (VertDir::Down, true) => out.events.extend(key_tap_events(Key::ArrowDown, Modifiers::NONE)),
-                (VertDir::Up, true) => out.events.extend(key_tap_events(Key::ArrowUp, Modifiers::NONE)),
-                (VertDir::Down, false) => out.events.extend(key_tap_events(Key::Tab, Modifiers::NONE)),
-                (VertDir::Up, false) => out.events.extend(key_tap_events(Key::Tab, Modifiers::SHIFT)),
+                (VertDir::Down, true) => out.events.extend(key_tap_events(Key::Tab, Modifiers::NONE)),
+                (VertDir::Up, true) => out.events.extend(key_tap_events(Key::Tab, Modifiers::SHIFT)),
+                (VertDir::Down, false) => out.events.extend(key_tap_events(Key::ArrowDown, Modifiers::NONE)),
+                (VertDir::Up, false) => out.events.extend(key_tap_events(Key::ArrowUp, Modifiers::NONE)),
             }
         }
 
-        let horiz_dir = match (input.left, input.right) {
-            (true, false) => Some(HorizDir::Left),
-            (false, true) => Some(HorizDir::Right),
-            _ => None,
+        // Ignore horizontal navigation while a dropdown popup is open so stray Left/Right
+        // input never escapes the popup.
+        let horiz_dir = if ctx.popup_open {
+            self.horiz.reset();
+            None
+        } else {
+            match (input.left, input.right) {
+                (true, false) => Some(HorizDir::Left),
+                (false, true) => Some(HorizDir::Right),
+                _ => None,
+            }
         };
         if let Some(dir) = self.horiz.update(horiz_dir, now) {
             out.engaged = true;
@@ -370,8 +419,211 @@ impl PadNavigator {
             }
         }
 
+        // Smooth Right Stick scrolling for any open ScrollArea (Settings, Changelog, Achievements,
+        // Multiplayer, Pause), suppressed while a ComboBox popup is open.
+        const RIGHT_STICK_SCROLL_DEADZONE: f32 = 0.15;
+        const RIGHT_STICK_SCROLL_SPEED_DPS: f32 = 520.0;
+        if !ctx.popup_open && input.scroll_y.abs() >= RIGHT_STICK_SCROLL_DEADZONE {
+            let dt = self
+                .last_scroll_tick
+                .map(|prev| now.saturating_duration_since(prev).as_secs_f32().clamp(0.004, 0.05))
+                .unwrap_or(1.0 / 60.0);
+            self.last_scroll_tick = Some(now);
+            let mag = ((input.scroll_y.abs() - RIGHT_STICK_SCROLL_DEADZONE)
+                / (1.0 - RIGHT_STICK_SCROLL_DEADZONE))
+                .clamp(0.0, 1.0);
+            // `scroll_y` is +up / -down; `ScrollArea::offset.y` is +down / -up.
+            out.scroll_delta = -input.scroll_y.signum() * mag * RIGHT_STICK_SCROLL_SPEED_DPS * dt;
+            out.engaged = true;
+        } else {
+            self.last_scroll_tick = None;
+        }
+
         out
     }
+}
+
+/// Vertical step in egui points when scrolling past the first/last focusable element
+/// (or inside pure-text/card modals like Changelog & Achievements) via D-pad / Left Stick.
+const PAD_SCROLL_STEP: f32 = 96.0;
+
+/// Per-frame record of a visible scrollable `ScrollArea` (Settings, Pause, Multiplayer,
+/// Changelog, Achievements, etc.) so controller navigation can always reach 0% top and 100% bottom.
+#[derive(Clone, Copy, Debug)]
+struct ActiveScrollEntry {
+    layer_id: egui::LayerId,
+    scroll_id: Id,
+    viewport_rect: egui::Rect,
+    content_size: egui::Vec2,
+}
+
+impl ActiveScrollEntry {
+    fn max_offset(&self) -> f32 {
+        (self.content_size.y - self.viewport_rect.height()).max(0.0)
+    }
+}
+
+const ACTIVE_SCROLL_META_ID: &str = "kiu_active_scroll_meta";
+
+/// Registers a rendered `ScrollArea` for the current frame so Right Stick and D-pad / Left Stick
+/// controller scrolling can reach the full top and bottom of its content.
+pub fn record_active_scroll(
+    ctx: &egui::Context,
+    layer_id: egui::LayerId,
+    scroll_id: Id,
+    viewport_rect: egui::Rect,
+    content_size: egui::Vec2,
+) {
+    ctx.data_mut(|d| {
+        let list = d.get_temp_mut_or_default::<Vec<ActiveScrollEntry>>(Id::new(ACTIVE_SCROLL_META_ID));
+        let entry = ActiveScrollEntry {
+            layer_id,
+            scroll_id,
+            viewport_rect,
+            content_size,
+        };
+        if let Some(existing) = list.iter_mut().find(|e| e.scroll_id == scroll_id) {
+            *existing = entry;
+        } else {
+            list.push(entry);
+        }
+    });
+}
+
+fn load_active_scrolls(ctx: &egui::Context) -> Vec<ActiveScrollEntry> {
+    ctx.data(|d| {
+        d.get_temp::<Vec<ActiveScrollEntry>>(Id::new(ACTIVE_SCROLL_META_ID))
+            .unwrap_or_default()
+    })
+}
+
+fn clear_active_scrolls(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::new(ACTIVE_SCROLL_META_ID), Vec::<ActiveScrollEntry>::new());
+    });
+}
+
+/// Lightweight per-frame layout metadata published by `kiu_options.rs` so [`PadFocusState`]
+/// can provide rock-solid 2D console navigation across the Tab Bar, ScrollArea rows, and Back footer.
+#[derive(Clone, Default)]
+struct SettingsNavMeta {
+    tab_index: usize,
+    tab_ids: Vec<Id>,
+    active_tab_id: Option<Id>,
+    back_id: Option<Id>,
+    scroll_id: Option<Id>,
+    scroll_rect: Option<egui::Rect>,
+    scroll_content_size: Option<egui::Vec2>,
+    in_scroll: bool,
+    row_ids: Vec<Id>,
+}
+
+const SETTINGS_NAV_META_ID: &str = "kiu_settings_nav_meta";
+
+/// Starts collecting per-frame Settings navigation metadata for `tab_index`.
+pub fn begin_settings_nav_frame(ctx: &egui::Context, tab_index: usize) {
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            Id::new(SETTINGS_NAV_META_ID),
+            SettingsNavMeta {
+                tab_index,
+                ..Default::default()
+            },
+        );
+    });
+}
+
+/// Marks whether `kiu_options.rs` is currently laying out widgets inside the active tab's `ScrollArea`.
+pub fn set_settings_nav_in_scroll(ctx: &egui::Context, in_scroll: bool) {
+    ctx.data_mut(|d| {
+        if let Some(meta) = d.get_temp_mut_or_default::<SettingsNavMeta>(Id::new(SETTINGS_NAV_META_ID)).into() {
+            meta.in_scroll = in_scroll;
+        }
+    });
+}
+
+/// Records a tab button in the Settings top tab bar.
+pub fn record_settings_tab(ctx: &egui::Context, id: Id, active: bool) {
+    ctx.data_mut(|d| {
+        let meta = d.get_temp_mut_or_default::<SettingsNavMeta>(Id::new(SETTINGS_NAV_META_ID));
+        if !meta.tab_ids.contains(&id) {
+            meta.tab_ids.push(id);
+        }
+        if active {
+            meta.active_tab_id = Some(id);
+        }
+    });
+}
+
+/// Records a focusable control inside the active Settings `ScrollArea` (no-op outside Settings scroll).
+pub fn record_settings_row(ctx: &egui::Context, id: Id) {
+    ctx.data_mut(|d| {
+        if let Some(meta) = d.get_temp::<SettingsNavMeta>(Id::new(SETTINGS_NAV_META_ID)) {
+            if !meta.in_scroll || meta.row_ids.contains(&id) {
+                return;
+            }
+            let mut updated = meta;
+            updated.row_ids.push(id);
+            d.insert_temp(Id::new(SETTINGS_NAV_META_ID), updated);
+        }
+    });
+}
+
+/// Records the Settings `ScrollArea` id, visible viewport rectangle, and full scrollable content size.
+pub fn record_settings_scroll(
+    ctx: &egui::Context,
+    layer_id: egui::LayerId,
+    scroll_id: Id,
+    scroll_rect: egui::Rect,
+    content_size: egui::Vec2,
+) {
+    ctx.data_mut(|d| {
+        let meta = d.get_temp_mut_or_default::<SettingsNavMeta>(Id::new(SETTINGS_NAV_META_ID));
+        meta.scroll_id = Some(scroll_id);
+        meta.scroll_rect = Some(scroll_rect);
+        meta.scroll_content_size = Some(content_size);
+    });
+    record_active_scroll(ctx, layer_id, scroll_id, scroll_rect, content_size);
+}
+
+/// Records the pinned Settings `← Back` button id.
+pub fn record_settings_back(ctx: &egui::Context, id: Id) {
+    ctx.data_mut(|d| {
+        let meta = d.get_temp_mut_or_default::<SettingsNavMeta>(Id::new(SETTINGS_NAV_META_ID));
+        meta.back_id = Some(id);
+    });
+}
+
+fn load_settings_nav_meta(ctx: &egui::Context) -> Option<SettingsNavMeta> {
+    ctx.data(|d| d.get_temp::<SettingsNavMeta>(Id::new(SETTINGS_NAV_META_ID)))
+}
+
+fn active_open_popup_layer(ctx: &egui::Context) -> Option<egui::LayerId> {
+    let layers: Vec<egui::LayerId> = ctx.memory(|m| {
+        m.layer_ids()
+            .filter(|l| l.order == egui::Order::Foreground)
+            .collect()
+    });
+    layers
+        .into_iter()
+        .filter(|l| egui::Popup::is_id_open(ctx, l.id))
+        .last()
+}
+
+fn is_popup_container_widget(id: Id, popup_layer: egui::LayerId) -> bool {
+    id == popup_layer.id || id == popup_layer.id.with("move")
+}
+
+fn strip_key_events(events: &mut Vec<Event>, target_key: Key) -> bool {
+    let mut removed = false;
+    events.retain(|ev| match ev {
+        Event::Key { key, .. } if *key == target_key => {
+            removed = true;
+            false
+        }
+        _ => true,
+    });
+    removed
 }
 
 /// Per-GUI focus, popup-restoration, scroll-tracking, and highlight-ring state driven by
@@ -379,11 +631,18 @@ impl PadNavigator {
 #[derive(Debug, Default)]
 pub struct PadFocusState {
     pending_events: Vec<Event>,
+    pending_scroll_delta: f32,
     focus_visible: bool,
     needs_initial_focus: bool,
+    initial_focus_wait_frames: u8,
+    needs_popup_initial_focus: bool,
+    popup_focus_entered: bool,
     was_popup_open: bool,
     pre_popup_focus: Option<Id>,
+    last_popup_focused: Option<Id>,
     last_focused: Option<Id>,
+    pending_vert_check: Option<(VertDir, Id)>,
+    pending_generic_scroll_check: Option<(VertDir, Id, Id)>,
     active_settings_tab: Option<usize>,
 }
 
@@ -392,10 +651,23 @@ impl PadFocusState {
         self.pending_events.extend(events);
     }
 
+    pub fn queue_scroll_delta(&mut self, delta: f32) {
+        if delta.is_finite() && delta != 0.0 {
+            self.pending_scroll_delta += delta;
+        }
+    }
+
     pub fn set_focus_visible(&mut self, visible: bool) {
         self.focus_visible = visible;
         if !visible {
             self.needs_initial_focus = false;
+            self.initial_focus_wait_frames = 0;
+            self.needs_popup_initial_focus = false;
+            self.popup_focus_entered = false;
+            self.last_popup_focused = None;
+            self.pending_vert_check = None;
+            self.pending_generic_scroll_check = None;
+            self.pending_scroll_delta = 0.0;
         }
     }
 
@@ -416,20 +688,35 @@ impl PadFocusState {
             }
         });
         self.needs_initial_focus = true;
+        self.initial_focus_wait_frames = 0;
+        self.needs_popup_initial_focus = false;
+        self.popup_focus_entered = false;
+        self.last_popup_focused = None;
         self.focus_visible = true;
         self.last_focused = None;
+        self.pending_vert_check = None;
+        self.pending_generic_scroll_check = None;
+        self.pending_scroll_delta = 0.0;
         ctx.request_repaint();
     }
 
     /// Resets all controller focus state and closes any open egui popups when the overlay closes.
     pub fn clear(&mut self, ctx: &egui::Context) {
         self.pending_events.clear();
+        self.pending_scroll_delta = 0.0;
         self.focus_visible = false;
         self.needs_initial_focus = false;
+        self.initial_focus_wait_frames = 0;
+        self.needs_popup_initial_focus = false;
+        self.popup_focus_entered = false;
         self.was_popup_open = false;
         self.pre_popup_focus = None;
+        self.last_popup_focused = None;
         self.last_focused = None;
+        self.pending_vert_check = None;
+        self.pending_generic_scroll_check = None;
         self.active_settings_tab = None;
+        clear_active_scrolls(ctx);
         ctx.memory_mut(|m| {
             if let Some(id) = m.focused() {
                 m.surrender_focus(id);
@@ -438,44 +725,408 @@ impl PadFocusState {
         egui::Popup::close_all(ctx);
     }
 
-    /// Appends queued synthetic controller navigation events (plus an initial-focus `Tab`
-    /// whenever controller nav is active and no widget currently holds focus, e.g. right
-    /// after a page/tab slide-in transition becomes interactable) into `raw_input.events`.
+    /// Appends queued synthetic controller navigation events (plus initial-focus placement
+    /// for newly opened overlays/popups and deterministic Settings zone transitions) into
+    /// `raw_input.events`.
     pub fn inject_into_raw_input(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let open_popup = active_open_popup_layer(ctx);
+        let popup_open = open_popup.is_some() || egui::Popup::is_any_open(ctx);
+        let active_scrolls = load_active_scrolls(ctx);
+        clear_active_scrolls(ctx);
+
+        // Apply Right Stick analog scroll to the topmost active modal's ScrollArea.
+        let scroll_delta = std::mem::take(&mut self.pending_scroll_delta);
+        if !popup_open && scroll_delta.abs() > 0.01 {
+            let focused_layer = ctx
+                .memory(|m| m.focused())
+                .and_then(|id| ctx.read_response(id))
+                .map(|r| r.layer_id);
+            if let Some(entry) = find_target_scroll_entry(ctx, &active_scrolls, focused_layer) {
+                let max_offset = entry.max_offset();
+                if max_offset > 0.5 {
+                    if let Some(mut st) = egui::scroll_area::State::load(ctx, entry.scroll_id) {
+                        let next_y = (st.offset.y + scroll_delta).clamp(0.0, max_offset);
+                        if (next_y - st.offset.y).abs() > 0.01 {
+                            st.offset.y = next_y;
+                            st.store(ctx, entry.scroll_id);
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        }
+
+        // Apply post-`end_pass` Settings vertical guard from the previous frame's ArrowUp/ArrowDown
+        // (egui's `find_widget_in_direction` runs during `end_pass`, after `post_frame`).
+        if !popup_open && self.focus_visible {
+            if let (Some((dir, prev_id)), Some(active_tab), Some(meta)) =
+                (self.pending_vert_check.take(), self.active_settings_tab, load_settings_nav_meta(ctx))
+            {
+                if meta.tab_index == active_tab {
+                    let curr = ctx.memory(|m| m.focused());
+                    if let Some(override_id) =
+                        resolve_settings_vert_fallback(ctx, &meta, dir, prev_id, curr)
+                    {
+                        ctx.memory_mut(|m| m.request_focus(override_id));
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            if let Some((dir, prev_id, scroll_id)) = self.pending_generic_scroll_check.take() {
+                if let Some(entry) = active_scrolls.iter().find(|e| e.scroll_id == scroll_id) {
+                    let max_offset = entry.max_offset();
+                    if max_offset > 1.0 {
+                        if let Some(mut st) = egui::scroll_area::State::load(ctx, scroll_id) {
+                            let curr = ctx.memory(|m| m.focused());
+                            let curr_rect = curr.and_then(|id| ctx.read_response(id)).map(|r| r.rect);
+                            match dir {
+                                VertDir::Down if st.offset.y < max_offset - 1.5 => {
+                                    let stuck_or_jumped_below = curr == Some(prev_id)
+                                        || curr.is_none()
+                                        || curr_rect.is_some_and(|r| r.min.y >= entry.viewport_rect.max.y - 2.0);
+                                    if stuck_or_jumped_below {
+                                        st.offset.y = (st.offset.y + PAD_SCROLL_STEP).min(max_offset);
+                                        st.store(ctx, scroll_id);
+                                        ctx.memory_mut(|m| m.request_focus(prev_id));
+                                        ctx.request_repaint();
+                                    }
+                                }
+                                VertDir::Up if st.offset.y > 1.5 => {
+                                    let stuck_or_jumped_above = curr == Some(prev_id)
+                                        || curr.is_none()
+                                        || curr_rect.is_some_and(|r| r.max.y <= entry.viewport_rect.min.y + 2.0);
+                                    if stuck_or_jumped_above {
+                                        st.offset.y = (st.offset.y - PAD_SCROLL_STEP).max(0.0);
+                                        st.store(ctx, scroll_id);
+                                        ctx.memory_mut(|m| m.request_focus(prev_id));
+                                        ctx.request_repaint();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.pending_vert_check = None;
+            self.pending_generic_scroll_check = None;
+        }
+
+        let currently_focused = ctx.memory(|m| m.focused());
+
+        // Inside an open popup, translate any stray ArrowUp/ArrowDown into Shift+Tab/Tab so focus
+        // stays strictly trapped inside the modal popup layer (even if queued directly in tests).
+        if popup_open && self.focus_visible {
+            for ev in &mut self.pending_events {
+                if let Event::Key { key, physical_key, modifiers, .. } = ev {
+                    match *key {
+                        Key::ArrowDown => {
+                            *key = Key::Tab;
+                            *physical_key = Some(Key::Tab);
+                            *modifiers = Modifiers::NONE;
+                        }
+                        Key::ArrowUp => {
+                            *key = Key::Tab;
+                            *physical_key = Some(Key::Tab);
+                            *modifiers = Modifiers::SHIFT;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Handle clean Settings Tab-Bar <-> Content <-> Back transitions AND ScrollArea continuation
+        // past the first/last focusable element so the user can always reach 0% top and 100% bottom.
+        if !popup_open && self.focus_visible {
+            let has_down = self.pending_events.iter().any(|ev| {
+                matches!(ev, Event::Key { key: Key::ArrowDown, pressed: true, .. })
+            });
+            let has_up = self.pending_events.iter().any(|ev| {
+                matches!(ev, Event::Key { key: Key::ArrowUp, pressed: true, .. })
+            });
+            let curr_resp = currently_focused.and_then(|id| ctx.read_response(id));
+            let in_settings_window = self.active_settings_tab.is_some()
+                && curr_resp
+                    .as_ref()
+                    .is_some_and(|r| r.layer_id.id == Id::new("kiu options"));
+
+            if in_settings_window {
+                if let (Some(active_tab), Some(meta), Some(curr)) =
+                    (self.active_settings_tab, load_settings_nav_meta(ctx), currently_focused)
+                {
+                    if meta.tab_index == active_tab {
+                        if has_down && meta.tab_ids.contains(&curr) {
+                            if let Some(&first_row) = meta.row_ids.first() {
+                                strip_key_events(&mut self.pending_events, Key::ArrowDown);
+                                ctx.memory_mut(|m| m.request_focus(first_row));
+                                if let Some(scroll_id) = meta.scroll_id {
+                                    if let Some(mut st) = egui::scroll_area::State::load(ctx, scroll_id) {
+                                        st.offset.y = 0.0;
+                                        st.store(ctx, scroll_id);
+                                    }
+                                }
+                                ctx.request_repaint();
+                            }
+                        } else if has_up && meta.back_id == Some(curr) {
+                            // If scrolled deep into trailing non-focusable content (so the last
+                            // focusable row is scrolled above the viewport), scroll back up first;
+                            // otherwise jump directly onto the last focusable row.
+                            let mut scrolled_up = false;
+                            if let (Some(scroll_id), Some(scroll_rect), Some(&last_row)) =
+                                (meta.scroll_id, meta.scroll_rect, meta.row_ids.last())
+                            {
+                                let last_above = ctx
+                                    .read_response(last_row)
+                                    .is_some_and(|r| r.rect.max.y < scroll_rect.min.y + 4.0);
+                                if last_above {
+                                    if let Some(mut st) = egui::scroll_area::State::load(ctx, scroll_id) {
+                                        if st.offset.y > 1.5 {
+                                            strip_key_events(&mut self.pending_events, Key::ArrowUp);
+                                            st.offset.y = (st.offset.y - PAD_SCROLL_STEP).max(0.0);
+                                            st.store(ctx, scroll_id);
+                                            ctx.request_repaint();
+                                            scrolled_up = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !scrolled_up {
+                                if let Some(&last_row) = meta.row_ids.last() {
+                                    strip_key_events(&mut self.pending_events, Key::ArrowUp);
+                                    ctx.memory_mut(|m| m.request_focus(last_row));
+                                    ctx.request_repaint();
+                                }
+                            }
+                        } else if has_down {
+                            self.pending_vert_check = Some((VertDir::Down, curr));
+                            ctx.request_repaint();
+                        } else if has_up {
+                            self.pending_vert_check = Some((VertDir::Up, curr));
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            } else if let (Some(curr), Some(resp)) = (currently_focused, curr_resp) {
+                if has_down || has_up {
+                    if let Some(entry) = find_target_scroll_entry(ctx, &active_scrolls, Some(resp.layer_id)) {
+                        let max_offset = entry.max_offset();
+                        if max_offset > 1.0 {
+                            let is_footer_btn = resp.rect.min.y >= entry.viewport_rect.max.y - 2.0;
+                            if is_footer_btn {
+                                if let Some(mut st) = egui::scroll_area::State::load(ctx, entry.scroll_id) {
+                                    if has_down && st.offset.y < max_offset - 1.5 {
+                                        strip_key_events(&mut self.pending_events, Key::ArrowDown);
+                                        st.offset.y = (st.offset.y + PAD_SCROLL_STEP).min(max_offset);
+                                        st.store(ctx, entry.scroll_id);
+                                        ctx.request_repaint();
+                                    } else if has_up && st.offset.y > 1.5 {
+                                        strip_key_events(&mut self.pending_events, Key::ArrowUp);
+                                        st.offset.y = (st.offset.y - PAD_SCROLL_STEP).max(0.0);
+                                        st.store(ctx, entry.scroll_id);
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            } else if has_down {
+                                self.pending_generic_scroll_check = Some((VertDir::Down, curr, entry.scroll_id));
+                                ctx.request_repaint();
+                            } else if has_up {
+                                self.pending_generic_scroll_check = Some((VertDir::Up, curr, entry.scroll_id));
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let had_events = !self.pending_events.is_empty();
         if had_events {
+            // Shift+Tab inside egui defers focus by one frame via `id_next_frame`; request repaint
+            // so the newly focused item renders immediately.
+            if self.pending_events.iter().any(|ev| {
+                matches!(ev, Event::Key { key: Key::Tab, modifiers, .. } if modifiers.shift)
+            }) {
+                ctx.request_repaint();
+            }
             raw_input.events.append(&mut self.pending_events);
         }
-        let currently_focused = ctx.memory(|m| m.focused());
-        if currently_focused.is_some() {
+
+        let focused_now = ctx.memory(|m| m.focused());
+        if popup_open && self.focus_visible {
+            // `Popup::new` registers its outer container `Area` (`popup_layer.id`) with
+            // `Sense::click()` before its items. Never leave controller focus parked on the
+            // invisible popup background:
+            // - If we already entered the popup's items (e.g. user pressed Up / Shift+Tab from
+            //   item 0 and wrapped onto `popup_layer.id`), clamp cleanly back to the item.
+            // - Otherwise (just opened), advance one `Tab` past `popup_layer.id` onto item 0.
+            if let Some(popup_layer) = open_popup {
+                if focused_now.is_some_and(|id| is_popup_container_widget(id, popup_layer)) {
+                    if self.popup_focus_entered {
+                        if let Some(last_item) = self.last_popup_focused {
+                            ctx.memory_mut(|m| m.request_focus(last_item));
+                            ctx.request_repaint();
+                        }
+                    } else if !had_events {
+                        raw_input.events.extend(key_tap_events(Key::Tab, Modifiers::NONE));
+                        ctx.request_repaint();
+                    }
+                    return;
+                }
+            }
+            if self.needs_popup_initial_focus && focused_now.is_none() && !had_events {
+                raw_input.events.extend(key_tap_events(Key::Tab, Modifiers::NONE));
+                ctx.request_repaint();
+            }
+            return;
+        }
+
+        if focused_now.is_some() {
             self.needs_initial_focus = false;
+            self.initial_focus_wait_frames = 0;
         } else if (self.needs_initial_focus || self.focus_visible) && !had_events {
+            // In Settings, land initial focus directly on the first setting control of the active tab
+            // (not on the first tab button in the top bar) once the tab's content has rendered.
+            if let Some(active_tab) = self.active_settings_tab {
+                if let Some(meta) = load_settings_nav_meta(ctx) {
+                    if meta.tab_index == active_tab {
+                        if let Some(&first_row) = meta.row_ids.first() {
+                            if ctx.read_response(first_row).is_some_and(|r| r.enabled() && r.sense.is_focusable()) {
+                                ctx.memory_mut(|m| m.request_focus(first_row));
+                                self.needs_initial_focus = false;
+                                self.initial_focus_wait_frames = 0;
+                                ctx.request_repaint();
+                                return;
+                            }
+                        }
+                    }
+                }
+                if self.initial_focus_wait_frames < 4 {
+                    self.initial_focus_wait_frames += 1;
+                    ctx.request_repaint();
+                    return;
+                }
+            }
             raw_input.events.extend(key_tap_events(Key::Tab, Modifiers::NONE));
         }
     }
 
     /// Runs at the end of the egui pass (inside `Context::run_ui`) to:
-    /// - restore ComboBox anchor focus when a popup closes via Cancel/Escape,
+    /// - trap controller focus strictly inside open ComboBox popups and auto-close on Confirm,
+    /// - restore ComboBox anchor focus when a popup closes via Confirm or Cancel,
     /// - scroll newly focused widgets into view (`scroll_to_me` + Settings `ScrollArea` offset),
-    /// - paint a clear high-contrast Kid Icarus focus ring around the focused widget.
+    /// - paint a filled interior glow + high-contrast Kid Icarus focus ring around the focused widget.
     pub fn post_frame(&mut self, ctx: &egui::Context) {
-        let popup_open = egui::Popup::is_any_open(ctx);
+        let open_popup = active_open_popup_layer(ctx);
+        let mut popup_open = open_popup.is_some() || egui::Popup::is_any_open(ctx);
         let mut focused = ctx.memory(|m| m.focused());
 
         if popup_open && !self.was_popup_open {
+            // Popup just opened: remember the ComboBox anchor and trap focus inside the popup layer.
             self.pre_popup_focus = focused.or(self.last_focused);
+            self.popup_focus_entered = false;
+            self.last_popup_focused = None;
+            if self.focus_visible {
+                if let Some(popup_layer) = open_popup {
+                    ctx.memory_mut(|m| {
+                        m.set_modal_layer(popup_layer);
+                        if let Some(id) = focused {
+                            m.surrender_focus(id);
+                        }
+                    });
+                    focused = None;
+                    self.needs_popup_initial_focus = true;
+                    ctx.request_repaint();
+                }
+            }
+        } else if popup_open && self.was_popup_open {
+            if self.focus_visible {
+                if let Some(popup_layer) = open_popup {
+                    let focused_on_popup_bg =
+                        focused.is_some_and(|id| is_popup_container_widget(id, popup_layer));
+                    let focused_in_popup_item = !focused_on_popup_bg
+                        && focused
+                            .and_then(|id| ctx.read_response(id))
+                            .is_some_and(|r| r.layer_id == popup_layer);
+                    if self.popup_focus_entered && focused_in_popup_item && ctx.input(|i| i.key_pressed(Key::Enter)) {
+                        // Confirming an item inside a ComboBox popup via controller Enter already fired
+                        // `selectable_value`'s `.clicked()` this frame; close the popup cleanly and
+                        // return focus to the ComboBox anchor button.
+                        egui::Popup::close_all(ctx);
+                        popup_open = false;
+                        self.popup_focus_entered = false;
+                        self.needs_popup_initial_focus = false;
+                        self.last_popup_focused = None;
+                        if let Some(prev) = self.pre_popup_focus.take() {
+                            ctx.memory_mut(|m| m.request_focus(prev));
+                            focused = Some(prev);
+                        }
+                        ctx.request_repaint();
+                    } else {
+                        ctx.memory_mut(|m| m.set_modal_layer(popup_layer));
+                        if focused_in_popup_item {
+                            self.popup_focus_entered = true;
+                            self.needs_popup_initial_focus = false;
+                            self.last_popup_focused = focused;
+                        } else if focused_on_popup_bg {
+                            if self.popup_focus_entered {
+                                // Shift+Tab from item 0 landed on the popup container Area; clamp
+                                // cleanly back onto item 0 so Up at the top never leaves item 0!
+                                if let Some(last_item) = self.last_popup_focused {
+                                    ctx.memory_mut(|m| m.request_focus(last_item));
+                                    focused = Some(last_item);
+                                }
+                            } else {
+                                // First Tab landed on the popup container Area; next frame's
+                                // `inject_into_raw_input` advances one Tab directly onto item 0.
+                                self.needs_popup_initial_focus = true;
+                            }
+                            ctx.request_repaint();
+                        } else if self.popup_focus_entered && focused.is_none() {
+                            // Tab past the bottom of the dropdown cleared focus; clamp cleanly on
+                            // the last focused popup item rather than dropping focus or exiting!
+                            if let Some(last_item) = self.last_popup_focused {
+                                ctx.memory_mut(|m| m.request_focus(last_item));
+                                focused = Some(last_item);
+                                ctx.request_repaint();
+                            } else {
+                                self.needs_popup_initial_focus = true;
+                                ctx.request_repaint();
+                            }
+                        } else {
+                            if let Some(id) = focused {
+                                ctx.memory_mut(|m| m.surrender_focus(id));
+                                focused = None;
+                            }
+                            self.needs_popup_initial_focus = true;
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
         } else if !popup_open && self.was_popup_open {
-            if focused.is_none() {
-                if let Some(prev) = self.pre_popup_focus.take() {
+            self.popup_focus_entered = false;
+            self.needs_popup_initial_focus = false;
+            self.last_popup_focused = None;
+            if let Some(prev) = self.pre_popup_focus.take() {
+                if self.focus_visible || focused.is_none() {
                     ctx.memory_mut(|m| m.request_focus(prev));
                     focused = Some(prev);
                     ctx.request_repaint();
                 }
-            } else {
-                self.pre_popup_focus = None;
             }
         }
         self.was_popup_open = popup_open;
+
+        // When Multiplayer modal is open (and no dropdown popup is open), trap focus inside it so
+        // controller navigation never escapes to the dimmed Pause menu underneath.
+        if !popup_open && self.focus_visible {
+            let mp_layer = egui::LayerId::new(egui::Order::Middle, Id::new("kiu_multiplayer_modal"));
+            if ctx.memory(|m| m.areas().is_visible(&mp_layer)) {
+                ctx.memory_mut(|m| m.set_modal_layer(mp_layer));
+            }
+        }
 
         if focused.is_some() {
             self.needs_initial_focus = false;
@@ -503,6 +1154,189 @@ impl PadFocusState {
     }
 }
 
+/// Picks the best visible scrollable `ScrollArea` to target for controller scrolling:
+/// prefers a scroll area on `preferred_layer` (if any), falling back to the topmost visible
+/// scroll area that has overflow (`max_offset > 0.5`).
+fn find_target_scroll_entry(
+    ctx: &egui::Context,
+    scrolls: &[ActiveScrollEntry],
+    preferred_layer: Option<egui::LayerId>,
+) -> Option<ActiveScrollEntry> {
+    if let Some(layer) = preferred_layer {
+        if let Some(&entry) = scrolls
+            .iter()
+            .rev()
+            .find(|e| e.layer_id == layer && e.max_offset() > 0.5)
+        {
+            return Some(entry);
+        }
+    }
+    scrolls
+        .iter()
+        .rev()
+        .find(|e| e.max_offset() > 0.5 && ctx.memory(|m| m.areas().is_visible(&e.layer_id)))
+        .copied()
+}
+
+/// Computes the maximum vertical scroll offset for the active Settings `ScrollArea`, if known.
+fn settings_scroll_max_offset(meta: &SettingsNavMeta) -> Option<(Id, f32)> {
+    let scroll_id = meta.scroll_id?;
+    let scroll_rect = meta.scroll_rect?;
+    let content_size = meta.scroll_content_size?;
+    Some((scroll_id, (content_size.y - scroll_rect.height()).max(0.0)))
+}
+
+/// Ensures vertical navigation inside Settings never skips narrow rows (e.g. Checkboxes),
+/// never gets stuck on horizontally offset buttons (e.g. `[Clear]`), never jumps prematurely
+/// to the pinned `← Back` button while scrolled rows or trailing content still lie below,
+/// and lets pressing Down/Up scroll all the way to 100% bottom / 0% top.
+fn resolve_settings_vert_fallback(
+    ctx: &egui::Context,
+    meta: &SettingsNavMeta,
+    dir: VertDir,
+    prev_id: Id,
+    curr_focused: Option<Id>,
+) -> Option<Id> {
+    let prev_resp = ctx.read_response(prev_id)?;
+    if prev_resp.layer_id.id != Id::new("kiu options") {
+        return None;
+    }
+    let prev_rect = prev_resp.rect;
+
+    let rows: Vec<(Id, egui::Rect)> = meta
+        .row_ids
+        .iter()
+        .filter_map(|&id| {
+            let r = ctx.read_response(id)?;
+            if r.enabled() && r.sense.is_focusable() {
+                Some((id, r.rect))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    match dir {
+        VertDir::Down => {
+            let next_row = rows
+                .iter()
+                .filter(|(_, r)| r.min.y > prev_rect.center().y + 4.0)
+                .min_by(|a, b| a.1.min.y.total_cmp(&b.1.min.y))
+                .copied();
+
+            // 1. Prevent premature jump to Back footer while rows or remaining scroll content exist below.
+            if curr_focused == meta.back_id {
+                if let Some((next_id, _)) = next_row {
+                    return Some(next_id);
+                }
+                if let Some((scroll_id, max_offset)) = settings_scroll_max_offset(meta) {
+                    if let Some(mut st) = egui::scroll_area::State::load(ctx, scroll_id) {
+                        if st.offset.y < max_offset - 1.5 {
+                            st.offset.y = (st.offset.y + PAD_SCROLL_STEP).min(max_offset);
+                            st.store(ctx, scroll_id);
+                            return Some(prev_id);
+                        }
+                    }
+                }
+                return None;
+            }
+            // 2. If focus stayed stuck on prev_id (cone miss or last row with trailing content),
+            //    advance to next row, keep scrolling to 100% bottom, or move to Back.
+            if curr_focused == Some(prev_id) || curr_focused.is_none() {
+                if let Some((next_id, _)) = next_row {
+                    return Some(next_id);
+                }
+                if let Some((scroll_id, max_offset)) = settings_scroll_max_offset(meta) {
+                    if let Some(mut st) = egui::scroll_area::State::load(ctx, scroll_id) {
+                        if st.offset.y < max_offset - 1.5 {
+                            st.offset.y = (st.offset.y + PAD_SCROLL_STEP).min(max_offset);
+                            st.store(ctx, scroll_id);
+                            return Some(prev_id);
+                        }
+                    }
+                }
+                if meta.back_id.is_some_and(|b| b != prev_id) {
+                    return meta.back_id;
+                }
+                return None;
+            }
+            // 3. If egui jumped over an intermediate row (e.g. from a right-hand button past a narrow Checkbox),
+            //    snap to the intermediate row instead.
+            if let (Some((next_id, next_rect)), Some(curr_id)) = (next_row, curr_focused) {
+                if curr_id != next_id {
+                    if let Some(curr_resp) = ctx.read_response(curr_id) {
+                        if curr_resp.rect.min.y > next_rect.max.y + 4.0 {
+                            return Some(next_id);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        VertDir::Up => {
+            let prev_row = rows
+                .iter()
+                .filter(|(_, r)| r.max.y < prev_rect.center().y - 4.0)
+                .max_by(|a, b| a.1.max.y.total_cmp(&b.1.max.y))
+                .copied();
+
+            // 1. Prevent jumping to the top Tab Bar while scrolled rows or top content still exist above.
+            if curr_focused.is_some_and(|id| meta.tab_ids.contains(&id)) {
+                if let Some((up_id, _)) = prev_row {
+                    return Some(up_id);
+                }
+                if let Some((scroll_id, _)) = settings_scroll_max_offset(meta) {
+                    if let Some(mut st) = egui::scroll_area::State::load(ctx, scroll_id) {
+                        if st.offset.y > 1.5 {
+                            st.offset.y = (st.offset.y - PAD_SCROLL_STEP).max(0.0);
+                            st.store(ctx, scroll_id);
+                            return Some(prev_id);
+                        }
+                    }
+                }
+                // Snap cleanly to the active tab button instead of an arbitrary horizontal tab.
+                if let Some(active_tab) = meta.active_tab_id {
+                    if curr_focused != Some(active_tab) {
+                        return Some(active_tab);
+                    }
+                }
+                return None;
+            }
+            // 2. If focus stayed stuck on prev_id (cone miss or top header still scrolled off),
+            //    move to previous row, scroll to 0% top, or jump to active tab.
+            if curr_focused == Some(prev_id) || curr_focused.is_none() {
+                if let Some((up_id, _)) = prev_row {
+                    return Some(up_id);
+                }
+                if !meta.tab_ids.contains(&prev_id) {
+                    if let Some((scroll_id, _)) = settings_scroll_max_offset(meta) {
+                        if let Some(mut st) = egui::scroll_area::State::load(ctx, scroll_id) {
+                            if st.offset.y > 1.5 {
+                                st.offset.y = (st.offset.y - PAD_SCROLL_STEP).max(0.0);
+                                st.store(ctx, scroll_id);
+                                return Some(prev_id);
+                            }
+                        }
+                    }
+                    return meta.active_tab_id;
+                }
+                return None;
+            }
+            // 3. If egui jumped over an intermediate row going upward, snap to it instead.
+            if let (Some((up_id, up_rect)), Some(curr_id)) = (prev_row, curr_focused) {
+                if curr_id != up_id {
+                    if let Some(curr_resp) = ctx.read_response(curr_id) {
+                        if curr_resp.rect.max.y < up_rect.min.y - 4.0 {
+                            return Some(up_id);
+                        }
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
 /// Computes the deterministic egui `Id` of `kiu_options.rs`'s `ScrollArea` for `tab_index`.
 fn kiu_settings_scroll_id(tab_index: usize) -> Id {
     // `Window::new("Settings").id(Id::new("kiu options")).title_bar(false)` nests 4 anonymous
@@ -516,52 +1350,97 @@ fn kiu_settings_scroll_id(tab_index: usize) -> Id {
 }
 
 /// Adjusts the KIU Settings `ScrollArea` offset when controller focus moves to a widget that
-/// lies above or below the scroll viewport.
+/// lies above, below, or near the edge of the visible scroll viewport, and snaps cleanly to
+/// 0% top / 100% bottom when landing on the first or last focusable row (so top section headers
+/// and trailing hint/footer text are never clipped off).
 fn scroll_kiu_settings_into_view(ctx: &egui::Context, tab_index: usize, resp: &egui::Response) {
     // Only scroll widgets living inside the `kiu options` window (not popups or Pause).
     if resp.layer_id.id != Id::new("kiu options") {
         return;
     }
-    let scroll_id = kiu_settings_scroll_id(tab_index);
+    let meta = load_settings_nav_meta(ctx).filter(|m| m.tab_index == tab_index);
+    if let Some(m) = &meta {
+        if m.tab_ids.contains(&resp.id) || m.back_id == Some(resp.id) {
+            return;
+        }
+    }
+
+    let scroll_id = meta
+        .as_ref()
+        .and_then(|m| m.scroll_id)
+        .unwrap_or_else(|| kiu_settings_scroll_id(tab_index));
     let Some(mut state) = egui::scroll_area::State::load(ctx, scroll_id) else {
         return;
     };
-    let Some(window_rect) = ctx.memory(|m| m.area_rect(Id::new("kiu options"))) else {
-        return;
-    };
 
-    // Approximate visible vertical bounds of the scroll viewport inside the parchment card
-    // (below title + tab bar, above the pinned Back footer).
-    let viewport_top = window_rect.min.y + 108.0;
-    let viewport_bottom = window_rect.max.y - 96.0;
+    let (viewport_top, viewport_bottom) = if let Some(sr) = meta.as_ref().and_then(|m| m.scroll_rect) {
+        (sr.min.y, sr.max.y)
+    } else {
+        let Some(window_rect) = ctx.memory(|m| m.area_rect(Id::new("kiu options"))) else {
+            return;
+        };
+        (window_rect.min.y + 108.0, window_rect.max.y - 96.0)
+    };
     if viewport_bottom <= viewport_top {
         return;
     }
 
+    let max_offset = meta
+        .as_ref()
+        .and_then(|m| m.scroll_content_size)
+        .map(|cs| (cs.y - (viewport_bottom - viewport_top)).max(0.0));
+
     let rect = resp.rect;
-    // Ignore header tabs (strictly above viewport_top while unclipped) and pinned Back footer
-    // (strictly below viewport_bottom while unclipped).
-    let is_clipped = !resp.interact_rect.is_positive()
-        || resp.interact_rect.height() + 1.0 < rect.height();
-    if !is_clipped {
-        return;
+    const PAD: f32 = 20.0;
+    let orig_offset = state.offset.y;
+    let mut new_offset = orig_offset;
+
+    if rect.min.y < viewport_top + PAD {
+        let delta = (viewport_top + PAD) - rect.min.y;
+        new_offset = (orig_offset - delta).max(0.0);
+    } else if rect.max.y > viewport_bottom - PAD {
+        let delta = rect.max.y - (viewport_bottom - PAD);
+        new_offset = orig_offset + delta;
     }
 
-    const PAD: f32 = 18.0;
-    if rect.min.y < viewport_top {
-        let delta = (viewport_top - rect.min.y) + PAD;
-        state.offset.y = (state.offset.y - delta).max(0.0);
-        state.store(ctx, scroll_id);
-    } else if rect.max.y > viewport_bottom {
-        let delta = (rect.max.y - viewport_bottom) + PAD;
-        state.offset.y += delta;
+    // If this is the first or last focusable row in the tab, snap cleanly to the very top (0.0)
+    // or very bottom (`max_offset`) whenever doing so keeps the focused row comfortably on-screen.
+    if let Some(m) = &meta {
+        let is_first = m.row_ids.first() == Some(&resp.id);
+        let is_last = m.row_ids.last() == Some(&resp.id);
+        if is_first && orig_offset > 0.0 {
+            let final_max_y = rect.max.y + orig_offset;
+            if final_max_y <= viewport_bottom - 8.0 {
+                new_offset = 0.0;
+            }
+        } else if is_last {
+            if let Some(max_off) = max_offset {
+                if max_off > 0.0 && new_offset < max_off {
+                    let final_min_y = rect.min.y - (max_off - orig_offset);
+                    if final_min_y >= viewport_top + 8.0 {
+                        new_offset = max_off;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(max_off) = max_offset {
+        new_offset = new_offset.clamp(0.0, max_off);
+    } else {
+        new_offset = new_offset.max(0.0);
+    }
+
+    if (new_offset - orig_offset).abs() > 0.01 {
+        state.offset.y = new_offset;
         state.store(ctx, scroll_id);
     }
 }
 
-/// Paints a high-contrast Kid Icarus gold-and-ink focus ring around the focused widget,
-/// so custom widgets like `parchment_button` and native egui controls alike show crystal-clear
-/// gamepad selection feedback.
+/// Paints a translucent warm golden interior fill plus a high-contrast Kid Icarus gold-and-ink
+/// focus ring around the focused widget, so both custom widgets (`parchment_button`) and native
+/// egui controls (`ComboBox`, dropdown options, `Checkbox`, `Slider`, `Button`) show unmistakable
+/// filled selection feedback under controller navigation.
 fn paint_pad_focus_ring(ctx: &egui::Context, resp: &egui::Response) {
     if !resp.interact_rect.is_positive() {
         return;
@@ -572,7 +1451,16 @@ fn paint_pad_focus_ring(ctx: &egui::Context, resp: &egui::Response) {
         .unwrap_or_else(|| ctx.content_rect())
         .expand(6.0);
     let painter = ctx.layer_painter(resp.layer_id).with_clip_rect(clip);
+    let inner_radius = CornerRadius::same(5);
     let radius = CornerRadius::same(7);
+
+    // Subtle warm Kid Icarus gold interior wash so native buttons, ComboBoxes, and dropdown items
+    // visibly fill inside (not just a thin outline) while keeping dark ink text sharp and readable.
+    painter.rect_filled(
+        resp.rect,
+        inner_radius,
+        Color32::from_rgba_unmultiplied(247, 201, 72, 62),
+    );
     // Crisp dark ink outer halo + bright Kid Icarus gold ring so it stands out on both
     // light cream parchment and crimson primary buttons.
     painter.rect_stroke(
@@ -768,10 +1656,10 @@ mod tests {
         let t0 = Instant::now();
         let ctx = PadNavContext { menu_open: true, settings_open: true, ..Default::default() };
 
-        // Initial press at t=0 fires immediately (Tab down) and emits paired press+release.
+        // Initial press at t=0 fires immediately (ArrowDown) and emits paired press+release.
         let out0 = nav.update(PadNavInput { down: true, ..Default::default() }, ctx, t0);
-        assert_eq!(pressed_keys(&out0.events), vec![(Key::Tab, Modifiers::NONE)]);
-        assert_eq!(released_keys(&out0.events), vec![(Key::Tab, Modifiers::NONE)]);
+        assert_eq!(pressed_keys(&out0.events), vec![(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(released_keys(&out0.events), vec![(Key::ArrowDown, Modifiers::NONE)]);
 
         // Still held before 320 ms -> silent.
         let out_wait1 = nav.update(
@@ -784,7 +1672,7 @@ mod tests {
         // Held at 320 ms -> first repeat fires.
         let t1 = t0 + INITIAL_REPEAT_DELAY;
         let out1 = nav.update(PadNavInput { down: true, ..Default::default() }, ctx, t1);
-        assert_eq!(pressed_keys(&out1.events), vec![(Key::Tab, Modifiers::NONE)]);
+        assert_eq!(pressed_keys(&out1.events), vec![(Key::ArrowDown, Modifiers::NONE)]);
 
         // Held before +110 ms -> silent.
         let out_wait2 = nav.update(
@@ -797,7 +1685,7 @@ mod tests {
         // Held at +110 ms -> second repeat fires.
         let t2 = t1 + REPEAT_INTERVAL;
         let out2 = nav.update(PadNavInput { down: true, ..Default::default() }, ctx, t2);
-        assert_eq!(pressed_keys(&out2.events), vec![(Key::Tab, Modifiers::NONE)]);
+        assert_eq!(pressed_keys(&out2.events), vec![(Key::ArrowDown, Modifiers::NONE)]);
 
         // Release resets repeater; re-pressing 10 ms later fires immediately.
         let t3 = t2 + Duration::from_millis(10);
@@ -806,12 +1694,12 @@ mod tests {
 
         let t4 = t3 + Duration::from_millis(10);
         let out_refire = nav.update(PadNavInput { down: true, ..Default::default() }, ctx, t4);
-        assert_eq!(pressed_keys(&out_refire.events), vec![(Key::Tab, Modifiers::NONE)]);
+        assert_eq!(pressed_keys(&out_refire.events), vec![(Key::ArrowDown, Modifiers::NONE)]);
 
-        // Instant direction reversal (Down -> Up) fires Shift+Tab immediately.
+        // Instant direction reversal (Down -> Up) fires ArrowUp immediately.
         let t5 = t4 + Duration::from_millis(15);
         let out_rev = nav.update(PadNavInput { up: true, ..Default::default() }, ctx, t5);
-        assert_eq!(pressed_keys(&out_rev.events), vec![(Key::Tab, Modifiers::SHIFT)]);
+        assert_eq!(pressed_keys(&out_rev.events), vec![(Key::ArrowUp, Modifiers::NONE)]);
 
         // Horizontal Left/Right repeat timing works identically with ArrowLeft/ArrowRight.
         let t6 = t5 + Duration::from_millis(20);
@@ -865,14 +1753,22 @@ mod tests {
         };
 
         let down = nav.update(PadNavInput { down: true, ..Default::default() }, popup_ctx, t0);
-        assert_eq!(pressed_keys(&down.events), vec![(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(pressed_keys(&down.events), vec![(Key::Tab, Modifiers::NONE)]);
 
         let up = nav.update(
             PadNavInput { up: true, ..Default::default() },
             popup_ctx,
             t0 + Duration::from_millis(20),
         );
-        assert_eq!(pressed_keys(&up.events), vec![(Key::ArrowUp, Modifiers::NONE)]);
+        assert_eq!(pressed_keys(&up.events), vec![(Key::Tab, Modifiers::SHIFT)]);
+
+        // Horizontal Left/Right are ignored while a dropdown popup is open.
+        let side = nav.update(
+            PadNavInput { right: true, ..Default::default() },
+            popup_ctx,
+            t0 + Duration::from_millis(40),
+        );
+        assert!(side.events.is_empty(), "Left/Right should be suppressed while dropdown popup is open");
     }
 
     #[test]
@@ -962,6 +1858,7 @@ mod tests {
         let mut settings = Settings::default();
         let mut focus_state = PadFocusState::default();
         focus_state.request_initial_focus(&ctx);
+        let empty_slots: [Option<String>; 9] = std::array::from_fn(|_| None);
 
         // Helper running one frame of Pause + Settings with PadFocusState hooked in.
         let step_frame = |time: f64, menus: &mut Menus, settings: &mut Settings, focus: &mut PadFocusState| {
@@ -969,7 +1866,7 @@ mod tests {
             focus.inject_into_raw_input(&ctx, &mut raw);
             let mut actions = Vec::new();
             ctx.run_ui(raw, |ui| {
-                actions.extend(menus.game(ui, "Kid Icarus: Uprising", None, true, false, &[], None));
+                actions.extend(menus.game(ui, "Kid Icarus: Uprising", None, true, false, &[], &empty_slots));
                 let mut hud_preview = crate::hud_preview::HudPreviewCache::default();
                 actions.extend(menus.options(ui.ctx(), settings, None, &mut hud_preview));
                 focus.post_frame(ui.ctx());
@@ -978,40 +1875,63 @@ mod tests {
             actions
         };
 
-        // Frame 0 is egui's initial Window sizing pass; by Frame 1 initial focus lands on "Resume".
+        // Settle egui's initial centered Window layout pass so rects are stable, then check focus on "Resume".
         let _ = step_frame(0.0, &mut menus, &mut settings, &mut focus_state);
         let _ = step_frame(0.016, &mut menus, &mut settings, &mut focus_state);
+        let _ = step_frame(0.032, &mut menus, &mut settings, &mut focus_state);
         let first_focus = ctx.memory(|m| m.focused());
         assert!(first_focus.is_some(), "expected first Pause button to auto-focus");
+        let first_rect = ctx.read_response(first_focus.unwrap()).unwrap().rect;
 
-        // Pressing Down (Tab) moves focus to the next button ("Settings"), and Confirm (Enter) opens Settings!
-        focus_state.queue_events(key_tap_events(Key::Tab, Modifiers::NONE));
+        // Pressing Down (ArrowDown) moves strictly downward to the Settings/Fullscreen row!
+        focus_state.queue_events(key_tap_events(Key::ArrowDown, Modifiers::NONE));
         let _ = step_frame(0.032, &mut menus, &mut settings, &mut focus_state);
         let second_focus = ctx.memory(|m| m.focused());
-        assert!(second_focus.is_some() && second_focus != first_focus, "Tab should move focus from Resume to Settings");
+        assert!(second_focus.is_some() && second_focus != first_focus, "ArrowDown should move focus from Resume to next row");
+        let second_rect = ctx.read_response(second_focus.unwrap()).unwrap().rect;
+        assert!(
+            second_rect.min.y > first_rect.max.y,
+            "ArrowDown must move vertically downward: first={first_focus:?} {first_rect:?} second={second_focus:?} {second_rect:?}"
+        );
 
-        focus_state.queue_events(key_tap_events(Key::Enter, Modifiers::NONE));
+        // Pressing Down again moves strictly downward to the Save State slot dropdown (NOT sideways to Fullscreen!).
+        focus_state.queue_events(key_tap_events(Key::ArrowDown, Modifiers::NONE));
         let _ = step_frame(0.048, &mut menus, &mut settings, &mut focus_state);
+        let third_focus = ctx.memory(|m| m.focused()).unwrap();
+        let third_rect = ctx.read_response(third_focus).unwrap().rect;
+        assert!(
+            third_rect.min.y > second_rect.max.y,
+            "second ArrowDown must move to the next vertical row (Save State dropdown), not sideways"
+        );
+
+        // Move back up to Settings row, press Left to guarantee we're on Settings, then Confirm (Enter)!
+        focus_state.queue_events(key_tap_events(Key::ArrowUp, Modifiers::NONE));
+        let _ = step_frame(0.064, &mut menus, &mut settings, &mut focus_state);
+        focus_state.queue_events(key_tap_events(Key::ArrowLeft, Modifiers::NONE));
+        let _ = step_frame(0.080, &mut menus, &mut settings, &mut focus_state);
+        focus_state.queue_events(key_tap_events(Key::Enter, Modifiers::NONE));
+        let _ = step_frame(0.096, &mut menus, &mut settings, &mut focus_state);
         assert!(menus.settings_open, "Confirming focused Settings button should open Settings");
 
         // Let the slide-in animation settle with initial focus requested on Settings.
         focus_state.set_active_settings_tab(Some(menus.settings_tab.index()));
         focus_state.request_initial_focus(&ctx);
         for i in 1..=20 {
-            let _ = step_frame(0.048 + i as f64 * 0.025, &mut menus, &mut settings, &mut focus_state);
+            let _ = step_frame(0.100 + i as f64 * 0.025, &mut menus, &mut settings, &mut focus_state);
         }
         assert!(ctx.memory(|m| m.focused()).is_some(), "Settings should auto-focus once settled");
 
-        // Verify the deterministic ScrollArea ID matches kiu_options's live ScrollArea state,
-        // and tabbing down through Graphics rows scrolls the ScrollArea as off-screen rows focus.
-        let scroll_id = kiu_settings_scroll_id(SettingsTab::Graphics.index());
+        // Verify ArrowDown walks straight down Graphics rows and auto-scrolls the ScrollArea.
+        let scroll_id = load_settings_nav_meta(&ctx)
+            .and_then(|m| m.scroll_id)
+            .unwrap_or_else(|| kiu_settings_scroll_id(SettingsTab::Graphics.index()));
         assert!(
             egui::scroll_area::State::load(&ctx, scroll_id).is_some(),
-            "expected kiu_settings_scroll State to exist at computed Id"
+            "expected kiu_settings_scroll State to exist"
         );
         let mut saw_scrolled = false;
-        for i in 0..25 {
-            focus_state.queue_events(key_tap_events(Key::Tab, Modifiers::NONE));
+        for i in 0..15 {
+            focus_state.queue_events(key_tap_events(Key::ArrowDown, Modifiers::NONE));
             let _ = step_frame(1.0 + i as f64 * 0.02, &mut menus, &mut settings, &mut focus_state);
             if let Some(st) = egui::scroll_area::State::load(&ctx, scroll_id) {
                 if st.offset.y > 0.5 {
@@ -1019,11 +1939,11 @@ mod tests {
                 }
             }
         }
-        assert!(saw_scrolled, "expected tabbing down Graphics settings to auto-scroll the ScrollArea");
+        assert!(saw_scrolled, "expected ArrowDown through Graphics settings to auto-scroll the ScrollArea");
     }
 
     #[test]
-    fn headless_egui_combobox_popup_open_cancel_restores_focus_and_slider_steps() {
+    fn headless_egui_combobox_popup_traps_up_confirms_and_slider_steps() {
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
         let mut menus = Menus::default();
@@ -1051,24 +1971,38 @@ mod tests {
             .drop_without_applying_deltas();
         };
 
-        // Settle initial Settings window & initial focus (6 tab buttons precede Graphics rows).
+        // Settle initial Settings window: initial focus lands DIRECTLY on the first Graphics control ("Backend" ComboBox)!
         for _ in 0..4 {
             step(&mut menus, &mut settings, &mut focus_state);
         }
-        assert!(ctx.memory(|m| m.focused()).is_some());
+        let combo_id = ctx.memory(|m| m.focused()).expect("first Graphics ComboBox should auto-focus directly");
 
-        // Walk Tab past the Settings tab buttons onto the first Graphics ComboBox ("Backend").
-        for _ in 0..SettingsTab::ALL.len() {
-            focus_state.queue_events(key_tap_events(Key::Tab, Modifiers::NONE));
-            step(&mut menus, &mut settings, &mut focus_state);
-        }
-        let combo_id = ctx.memory(|m| m.focused()).expect("ComboBox should have focus");
-
-        // Confirm (Enter) opens the ComboBox popup.
+        // Confirm (Enter) opens the ComboBox popup and traps focus inside the popup layer.
         focus_state.queue_events(key_tap_events(Key::Enter, Modifiers::NONE));
         step(&mut menus, &mut settings, &mut focus_state);
         step(&mut menus, &mut settings, &mut focus_state);
+        step(&mut menus, &mut settings, &mut focus_state);
         assert!(egui::Popup::is_any_open(&ctx), "Enter should open focused ComboBox popup");
+        let popup_layer = active_open_popup_layer(&ctx).expect("popup layer should be active");
+        let focused_item_0 = ctx.memory(|m| m.focused()).expect("first dropdown item should be focused");
+        assert_eq!(
+            ctx.read_response(focused_item_0).map(|r| r.layer_id),
+            Some(popup_layer),
+            "focus must move inside the open dropdown popup"
+        );
+
+        // Regression test for issue #67: pressing ArrowUp on item 0 MUST NOT exit the dropdown!
+        for _ in 0..3 {
+            focus_state.queue_events(key_tap_events(Key::ArrowUp, Modifiers::NONE));
+            step(&mut menus, &mut settings, &mut focus_state);
+        }
+        assert!(egui::Popup::is_any_open(&ctx), "ArrowUp at top of dropdown must NOT close/exit dropdown");
+        let still_in_popup = ctx.memory(|m| m.focused()).expect("focus must stay inside popup");
+        assert_eq!(
+            ctx.read_response(still_in_popup).map(|r| r.layer_id),
+            Some(popup_layer),
+            "ArrowUp at top of dropdown must stay trapped inside the popup layer"
+        );
 
         // Cancel (Escape) closes the popup and restores focus back to the ComboBox anchor!
         focus_state.queue_events(key_tap_events(Key::Escape, Modifiers::NONE));
@@ -1077,9 +2011,9 @@ mod tests {
         assert!(!egui::Popup::is_any_open(&ctx), "Escape should close ComboBox popup");
         assert_eq!(ctx.memory(|m| m.focused()), Some(combo_id), "focus should restore to ComboBox after Cancel");
 
-        // Tab twice: Backend ComboBox -> Hardware 3D rasterizer checkbox -> Internal resolution slider.
+        // ArrowDown twice: Backend ComboBox -> Hardware 3D rasterizer checkbox -> Internal resolution slider.
         for _ in 0..2 {
-            focus_state.queue_events(key_tap_events(Key::Tab, Modifiers::NONE));
+            focus_state.queue_events(key_tap_events(Key::ArrowDown, Modifiers::NONE));
             step(&mut menus, &mut settings, &mut focus_state);
         }
         // One settle frame so egui's Slider installs its horizontal_arrows focus lock filter.
@@ -1101,6 +2035,87 @@ mod tests {
     }
 
     #[test]
+    fn headless_egui_save_state_dropdown_9_slots_controller_selection() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut menus = Menus::default();
+        menus.kiu_mode = true;
+        menus.menu_open = true;
+        menus.slot = 1;
+        let mut slots: [Option<String>; 9] = std::array::from_fn(|_| None);
+        slots[3] = Some("saved 1 minute ago".to_owned());
+
+        let mut focus_state = PadFocusState::default();
+        focus_state.request_initial_focus(&ctx);
+
+        let mut time = 0.0;
+        let mut step = |menus: &mut Menus, focus: &mut PadFocusState| {
+            time += 0.02;
+            let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
+            focus.inject_into_raw_input(&ctx, &mut raw);
+            ctx.run_ui(raw, |ui| {
+                let _ = menus.game(ui, "Kid Icarus: Uprising", None, true, false, &[], &slots);
+                focus.post_frame(ui.ctx());
+            })
+            .drop_without_applying_deltas();
+        };
+
+        // Initial focus -> Resume -> Down -> Settings row -> Down -> Save State Slot ComboBox.
+        step(&mut menus, &mut focus_state);
+        step(&mut menus, &mut focus_state);
+        focus_state.queue_events(key_tap_events(Key::ArrowDown, Modifiers::NONE));
+        step(&mut menus, &mut focus_state);
+        focus_state.queue_events(key_tap_events(Key::ArrowDown, Modifiers::NONE));
+        step(&mut menus, &mut focus_state);
+        let slot_combo_id = ctx.memory(|m| m.focused()).expect("Save State dropdown should have focus");
+
+        // Confirm (Enter) opens the 9-slot dropdown and enters item 0 (Slot 1).
+        focus_state.queue_events(key_tap_events(Key::Enter, Modifiers::NONE));
+        for _ in 0..4 {
+            step(&mut menus, &mut focus_state);
+        }
+        assert!(egui::Popup::is_any_open(&ctx), "Save State dropdown should open on Confirm");
+        let popup_layer = active_open_popup_layer(&ctx).expect("dropdown popup layer should exist");
+        let item_0 = ctx.memory(|m| m.focused()).expect("Slot 1 item should be focused");
+        assert!(
+            !is_popup_container_widget(item_0, popup_layer),
+            "focus must skip popup container Area onto Slot 1"
+        );
+
+        // Pressing Up on Slot 1 must stay clamped on Slot 1 (never exit dropdown or land on Area).
+        focus_state.queue_events(key_tap_events(Key::ArrowUp, Modifiers::NONE));
+        step(&mut menus, &mut focus_state);
+        step(&mut menus, &mut focus_state);
+        assert!(egui::Popup::is_any_open(&ctx), "ArrowUp at Slot 1 must keep dropdown open");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(item_0), "ArrowUp at Slot 1 must clamp cleanly on Slot 1");
+
+        // Move Down past the bottom (12 times on a 9-slot dropdown): must clamp cleanly on Slot 9!
+        for _ in 0..12 {
+            focus_state.queue_events(key_tap_events(Key::ArrowDown, Modifiers::NONE));
+            step(&mut menus, &mut focus_state);
+        }
+        assert!(egui::Popup::is_any_open(&ctx), "ArrowDown past Slot 9 must keep dropdown open");
+
+        // Move back Up 5 times (Slot 9 -> Slot 4) and Confirm (Enter) -> selects Slot 4 and closes!
+        for _ in 0..5 {
+            focus_state.queue_events(key_tap_events(Key::ArrowUp, Modifiers::NONE));
+            step(&mut menus, &mut focus_state);
+            // Allow Shift+Tab's deferred id_next_frame to settle (matches real 60Hz frames).
+            step(&mut menus, &mut focus_state);
+        }
+        focus_state.queue_events(key_tap_events(Key::Enter, Modifiers::NONE));
+        step(&mut menus, &mut focus_state);
+        step(&mut menus, &mut focus_state);
+        assert_eq!(menus.slot, 4, "Navigating down to bottom and back up 5 to Slot 4 then confirming should select Slot 4");
+        assert!(!egui::Popup::is_any_open(&ctx), "Confirming a dropdown option must close the dropdown");
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(slot_combo_id),
+            "focus must return to the Save State dropdown button after selection"
+        );
+    }
+
+    #[test]
     fn bumpers_do_not_switch_settings_tabs_behind_open_subwindow() {
         let mut nav = PadNavigator::new();
         let ctx = PadNavContext {
@@ -1110,6 +2125,8 @@ mod tests {
             settings_open: true,
             options_open: false,
             subwindow_open: true, // e.g. HUD Layout Designer open
+            multiplayer_tabs_active: false,
+            message_open: false,
             popup_open: false,
             rebinding_pad: false,
             rebinding_key: false,
@@ -1167,5 +2184,248 @@ mod tests {
         // Typed text reaches the TextEdit across frames.
         step(vec![Event::Text("Pit".to_owned())], &mut text, &mut focus_state);
         assert_eq!(text, "Pit");
+    }
+
+    #[test]
+    fn modal_error_message_dismisses_with_confirm_or_cancel_without_closing_pause() {
+        let mut nav = PadNavigator::new();
+        let t0 = Instant::now();
+        let ctx = PadNavContext {
+            game_running: true,
+            kiu_mode: true,
+            menu_open: true,
+            message_open: true,
+            ..Default::default()
+        };
+
+        // Confirm (A) dismisses the error dialog without sending Enter to widgets behind it.
+        let ok = nav.update(PadNavInput { confirm: true, ..Default::default() }, ctx, t0);
+        assert_eq!(ok.commands, vec![PadNavCommand::DismissMessage]);
+        assert!(ok.events.is_empty(), "Confirm on error dialog must not leak Enter to Pause menu");
+
+        // Cancel (B) dismisses the error dialog without closing Pause menu behind it.
+        let back = nav.update(
+            PadNavInput { cancel: true, ..Default::default() },
+            ctx,
+            t0 + Duration::from_millis(20),
+        );
+        assert_eq!(back.commands, vec![PadNavCommand::DismissMessage]);
+        assert!(back.events.is_empty());
+
+        // Directional presses are suppressed while error dialog is up.
+        let dir = nav.update(
+            PadNavInput { down: true, ..Default::default() },
+            ctx,
+            t0 + Duration::from_millis(40),
+        );
+        assert!(dir.commands.is_empty());
+        assert!(dir.events.is_empty());
+    }
+
+    #[test]
+    fn headless_egui_settings_controls_tab_reaches_full_scroll_bottom_and_back() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut menus = Menus::default();
+        menus.kiu_mode = true;
+        menus.settings_open = true;
+        menus.settings_tab = SettingsTab::Controls;
+        menus.tab_anim = 1.0;
+        let mut settings = Settings::default();
+        let mut focus_state = PadFocusState::default();
+        focus_state.set_active_settings_tab(Some(SettingsTab::Controls.index()));
+        focus_state.request_initial_focus(&ctx);
+
+        let step_frame = |time: f64, menus: &mut Menus, settings: &mut Settings, focus: &mut PadFocusState| {
+            let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
+            focus.inject_into_raw_input(&ctx, &mut raw);
+            ctx.run_ui(raw, |ui| {
+                let mut hud_preview = crate::hud_preview::HudPreviewCache::default();
+                let _ = menus.options(ui.ctx(), settings, None, &mut hud_preview);
+                focus.post_frame(ui.ctx());
+            })
+            .drop_without_applying_deltas();
+        };
+
+        for i in 0..8 {
+            step_frame(i as f64 * 0.02, &mut menus, &mut settings, &mut focus_state);
+        }
+        let meta = load_settings_nav_meta(&ctx).expect("settings nav meta should exist");
+        let (scroll_id, max_offset) = settings_scroll_max_offset(&meta).expect("Controls tab should record scroll bounds");
+        assert!(max_offset > 100.0, "Controls tab should overflow vertically: max_offset={max_offset}");
+        let back_id = meta.back_id.expect("Back button id should be recorded");
+
+        // Walk all the way down through Controls rows + trailing tip text below Reset Default Keys.
+        let mut reached_full_bottom = false;
+        let mut reached_back = false;
+        let mut t = 1.0;
+        for _ in 0..90 {
+            focus_state.queue_events(key_tap_events(Key::ArrowDown, Modifiers::NONE));
+            step_frame(t, &mut menus, &mut settings, &mut focus_state);
+            t += 0.02;
+            step_frame(t, &mut menus, &mut settings, &mut focus_state);
+            t += 0.02;
+
+            let offset_y = egui::scroll_area::State::load(&ctx, scroll_id)
+                .map(|s| s.offset.y)
+                .unwrap_or(0.0);
+            if offset_y >= max_offset - 2.0 {
+                reached_full_bottom = true;
+            }
+            if ctx.memory(|m| m.focused()) == Some(back_id) {
+                reached_back = true;
+                assert!(
+                    offset_y >= max_offset - 2.0,
+                    "focus jumped to Back before scrolling to bottom: offset={offset_y}, max_offset={max_offset}"
+                );
+                break;
+            }
+        }
+        assert!(reached_full_bottom, "ArrowDown must reach 100% bottom of Controls ScrollArea (max_offset={max_offset})");
+        assert!(reached_back, "ArrowDown after reaching 100% bottom should land cleanly on Back");
+
+        // Walk back up and verify the ScrollArea reaches 0% top cleanly.
+        let mut reached_top = false;
+        for _ in 0..90 {
+            focus_state.queue_events(key_tap_events(Key::ArrowUp, Modifiers::NONE));
+            step_frame(t, &mut menus, &mut settings, &mut focus_state);
+            t += 0.02;
+            step_frame(t, &mut menus, &mut settings, &mut focus_state);
+            t += 0.02;
+
+            let offset_y = egui::scroll_area::State::load(&ctx, scroll_id)
+                .map(|s| s.offset.y)
+                .unwrap_or(0.0);
+            if offset_y <= 1.0 {
+                reached_top = true;
+                break;
+            }
+        }
+        assert!(reached_top, "ArrowUp must scroll Controls ScrollArea all the way back to 0.0");
+    }
+
+    #[test]
+    fn headless_egui_changelog_and_achievements_scroll_to_bottom_with_controller() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut menus = Menus::default();
+        menus.kiu_mode = true;
+        menus.changelog_open = true;
+        let mut focus_state = PadFocusState::default();
+        focus_state.request_initial_focus(&ctx);
+
+        let step_changelog = |time: f64, menus: &mut Menus, focus: &mut PadFocusState| {
+            let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
+            focus.inject_into_raw_input(&ctx, &mut raw);
+            ctx.run_ui(raw, |ui| {
+                menus.changelog_modal(ui.ctx());
+                focus.post_frame(ui.ctx());
+            })
+            .drop_without_applying_deltas();
+        };
+
+        for i in 0..5 {
+            step_changelog(i as f64 * 0.02, &mut menus, &mut focus_state);
+        }
+        let scrolls = load_active_scrolls(&ctx);
+        let entry = scrolls.first().copied().expect("Changelog ScrollArea should be recorded");
+        let max_offset = entry.max_offset();
+        assert!(max_offset > 100.0, "Changelog should overflow vertically: max_offset={max_offset}");
+
+        let mut t = 1.0;
+        for _ in 0..150 {
+            focus_state.queue_events(key_tap_events(Key::ArrowDown, Modifiers::NONE));
+            step_changelog(t, &mut menus, &mut focus_state);
+            t += 0.02;
+            let off = egui::scroll_area::State::load(&ctx, entry.scroll_id)
+                .map(|s| s.offset.y)
+                .unwrap_or(0.0);
+            if off >= max_offset - 2.0 {
+                break;
+            }
+        }
+        let bottom_off = egui::scroll_area::State::load(&ctx, entry.scroll_id)
+            .map(|s| s.offset.y)
+            .unwrap_or(0.0);
+        assert!(
+            bottom_off >= max_offset - 2.0,
+            "Changelog should scroll to 100% bottom with D-pad/Left Stick Down: off={bottom_off} max={max_offset}"
+        );
+
+        // Right Stick scroll smoothly returns Changelog to the very top.
+        let mut nav = PadNavigator::new();
+        let nav_ctx = PadNavContext {
+            game_running: true,
+            kiu_mode: true,
+            subwindow_open: true,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        for i in 0..500 {
+            let out = nav.update(
+                PadNavInput { scroll_y: 1.0, ..Default::default() },
+                nav_ctx,
+                t0 + Duration::from_millis(i * 45),
+            );
+            focus_state.queue_scroll_delta(out.scroll_delta);
+            step_changelog(t, &mut menus, &mut focus_state);
+            t += 0.045;
+            let off = egui::scroll_area::State::load(&ctx, entry.scroll_id)
+                .map(|s| s.offset.y)
+                .unwrap_or(0.0);
+            if off <= 1.0 {
+                break;
+            }
+        }
+        let top_off = egui::scroll_area::State::load(&ctx, entry.scroll_id)
+            .map(|s| s.offset.y)
+            .unwrap_or(999.0);
+        assert!(top_off <= 1.0, "Right Stick up should scroll Changelog back to top: off={top_off}");
+
+        // Now verify Achievements modal (focusable filter/toggle controls at top, non-focusable cards below).
+        menus.changelog_open = false;
+        menus.achievements_open = true;
+        focus_state.request_initial_focus(&ctx);
+        let mut settings = Settings::default();
+        let step_ach = |time: f64, menus: &mut Menus, settings: &mut Settings, focus: &mut PadFocusState| {
+            let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
+            focus.inject_into_raw_input(&ctx, &mut raw);
+            ctx.run_ui(raw, |ui| {
+                let _ = menus.achievements_modal(ui.ctx(), settings);
+                focus.post_frame(ui.ctx());
+            })
+            .drop_without_applying_deltas();
+        };
+        for _ in 0..5 {
+            step_ach(t, &mut menus, &mut settings, &mut focus_state);
+            t += 0.02;
+        }
+        let ach_scroll = load_active_scrolls(&ctx)
+            .into_iter()
+            .last()
+            .expect("Achievements ScrollArea should be recorded");
+        let ach_max = ach_scroll.max_offset();
+        assert!(ach_max > 100.0, "Achievements should overflow vertically: max={ach_max}");
+
+        for _ in 0..120 {
+            focus_state.queue_events(key_tap_events(Key::ArrowDown, Modifiers::NONE));
+            step_ach(t, &mut menus, &mut settings, &mut focus_state);
+            t += 0.02;
+            step_ach(t, &mut menus, &mut settings, &mut focus_state);
+            t += 0.02;
+            let off = egui::scroll_area::State::load(&ctx, ach_scroll.scroll_id)
+                .map(|s| s.offset.y)
+                .unwrap_or(0.0);
+            if off >= ach_max - 2.0 {
+                break;
+            }
+        }
+        let ach_bottom = egui::scroll_area::State::load(&ctx, ach_scroll.scroll_id)
+            .map(|s| s.offset.y)
+            .unwrap_or(0.0);
+        assert!(
+            ach_bottom >= ach_max - 2.0,
+            "Achievements should scroll all the way to 100% bottom with Down: off={ach_bottom} max={ach_max}"
+        );
     }
 }

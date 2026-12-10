@@ -277,6 +277,15 @@ pub struct Flags {
     pub on_weapon: std::sync::atomic::AtomicBool,
     pub weapon_sub: std::sync::atomic::AtomicU8,
     pub on_pause: std::sync::atomic::AtomicBool,
+    pub on_together_hud: std::sync::atomic::AtomicBool,
+    pub on_together_menu: std::sync::atomic::AtomicBool,
+    pub together_sub: std::sync::atomic::AtomicU8,
+    pub together_modal: std::sync::atomic::AtomicBool,
+    pub on_together_modal_gpu: std::sync::atomic::AtomicBool,
+    pub on_together_drawer_gpu: std::sync::atomic::AtomicBool,
+    pub together_rendered_valid: std::sync::atomic::AtomicBool,
+    pub together_rendered_active: std::sync::atomic::AtomicBool,
+    pub together_rendered_sub: std::sync::atomic::AtomicU8,
     pub on_frontend_menu: std::sync::atomic::AtomicBool,
     pub chapter_title_right: std::sync::atomic::AtomicU32,
     pub cauldron_hud: std::sync::atomic::AtomicBool,
@@ -644,14 +653,57 @@ impl Gpu {
                 self.resources.portraits.reset_eye_frame();
             }
         }
+        let together_active_now = {
+            let p = &self.resources.portraits;
+            (p.together_menu_active
+                && !p.together_suppressed
+                && !p.weapon_active
+                && !p.fuse_active
+                && !p.mode_active
+                && !p.solo_active
+                && !p.chapter_active
+                && !p.cauldron_active
+                && !p.file_active
+                && !p.profile_active)
+                || p.together_hud_active
+        };
+        if top {
+            use std::sync::atomic::Ordering::{Relaxed, Release};
+            self.flags
+                .together_rendered_sub
+                .store(self.resources.portraits.together_sub, Relaxed);
+            self.flags
+                .together_rendered_active
+                .store(together_active_now, Relaxed);
+            self.flags.together_rendered_valid.store(true, Release);
+            self.resources.portraits.together_top_parchment_seen = false;
+        }
         let bottom = [self.framebuffers[1].address_a_left, self.framebuffers[1].address_b_left].contains(&output_paddr)
             || (linear_screen_out && out_size == (240, 320));
         if bottom {
+            use std::sync::atomic::Ordering::{Relaxed, Release};
+            self.flags
+                .on_together_modal_gpu
+                .store(self.resources.portraits.together_modal_seen, Relaxed);
+            self.flags
+                .on_together_drawer_gpu
+                .store(self.resources.portraits.together_drawer_open, Relaxed);
+            self.flags
+                .together_rendered_sub
+                .store(self.resources.portraits.together_sub, Relaxed);
+            self.flags
+                .together_rendered_active
+                .store(together_active_now, Relaxed);
+            self.flags.together_rendered_valid.store(true, Release);
             self.resources.portraits.file_bot_painted = false;
             self.resources.portraits.file_bot_home_seen = false;
             self.resources.portraits.file_modal_seen = false;
             self.resources.portraits.profile_bot_painted = false;
             self.resources.portraits.weapon_bot_painted = false;
+            self.resources.portraits.together_bot_painted = false;
+            self.resources.portraits.together_modal_seen = false;
+            self.resources.portraits.together_drawer_open = false;
+            self.resources.portraits.item_card_box = None;
         }
         if (self.resources.portraits.in_play || raster::is_capturing_title(&self.resources.portraits))
             && !self.resources.portraits.fuse_active
@@ -663,6 +715,8 @@ impl Gpu {
             && !self.resources.portraits.profile_active
             && !self.resources.portraits.weapon_active
             && !self.resources.portraits.pause_active
+            && !(self.resources.portraits.together_menu_active && !self.resources.portraits.together_suppressed)
+            && !self.resources.portraits.together_hud_active
             && bottom
         {
             return;
@@ -1065,6 +1119,35 @@ impl Gpu {
         self.resources.portraits.active_battle = on;
     }
 
+    /// Sets Together / Multiplayer menu & HUD state in-band on the GPU command
+    /// stream so threaded GPU execution never races with out-of-band `Flags` atomics.
+    pub fn set_together_state(
+        &mut self,
+        menu_active: bool,
+        hud_active: bool,
+        sub: u8,
+        dialog_active: bool,
+    ) {
+        let p = &mut self.resources.portraits;
+        p.together_inband = true;
+        p.together_menu_active = menu_active;
+        p.together_hud_active = hud_active;
+        p.together_sub = sub;
+        p.together_modal = dialog_active;
+        p.together_suppressed = false;
+        // Direct entry into Power Configurator (`180.zrc`) from Together Lobby (`sub 3`)
+        // or Gear Sets (`sub 4`) bypasses Solo Gear Hub; keep `power_bot_latched` armed
+        // while in `sub 3 | 4` (surviving the black load frames into `180.zrc`) and disarm
+        // it again on other Together screens so Vault's Power Portrait stays unaffected.
+        if menu_active {
+            if matches!(sub, 3 | 4) {
+                p.power_bot_latched = true;
+            } else {
+                p.power_bot_latched = false;
+            }
+        }
+    }
+
     /// takes the frontend's flags before the GPU works on a command, in
     /// order, as they stand then.
     fn take_flags(&mut self) {
@@ -1073,6 +1156,12 @@ impl Gpu {
         self.resources.portraits.in_battle = self.flags.in_battle.load(Relaxed);
         self.resources.portraits.active_battle = self.flags.active_battle.load(Relaxed);
         self.resources.portraits.pause_active = self.flags.on_pause.load(Relaxed);
+        if !self.resources.portraits.together_inband {
+            self.resources.portraits.together_hud_active = self.flags.on_together_hud.load(Relaxed);
+            self.resources.portraits.together_menu_active = self.flags.on_together_menu.load(Relaxed);
+            self.resources.portraits.together_sub = self.flags.together_sub.load(Relaxed);
+            self.resources.portraits.together_modal = self.flags.together_modal.load(Relaxed);
+        }
         self.resources.portraits.menu_override = self.flags.menu_override.load(Relaxed);
         self.resources.self_chunks = self.flags.self_chunks.load(Relaxed);
         self.resources.refresh_hud_cfg();

@@ -7,6 +7,7 @@ mod achievements;
 pub mod android_bridge;
 mod audio;
 mod camera;
+mod citra_room;
 mod cli;
 mod discord;
 mod gamepad;
@@ -16,10 +17,15 @@ mod hud_preview;
 mod hud_rom_assets;
 mod icon_upscale;
 mod input;
+mod kiu_multiplayer;
 mod kiu_options;
+mod lan_discovery;
 mod library;
+mod lobby_directory;
 mod menus;
 pub mod mod_manager;
+mod p2p;
+mod ws_room;
 mod pad_nav;
 mod prompts;
 mod present;
@@ -584,6 +590,7 @@ fn init_app(
         last_applied_prompts: None,
         has_cursor: false,
         menu_hover: input::MenuHoverTracker::default(),
+        practice_touch_pulse: None,
         last_relative_motion: None,
         absolute_pointer_aim: false,
         manual_aim_off: false,
@@ -593,6 +600,7 @@ fn init_app(
         next_frame: Instant::now(),
         next_present: Instant::now(),
         last_coupled_present: None,
+        interp_load_guard: InterpLoadGuard::default(),
         monitor_refresh_mhz: None,
         skipped: 0,
         shown: 0,
@@ -609,8 +617,13 @@ fn init_app(
         next_shown: Instant::now(),
         stop: false,
         camera: None,
-        room_server: None,
         room: None,
+        p2p_client_key: p2p::generate_client_key(),
+        room_connecting: None,
+        room_has_password: false,
+        ws_public_rooms_rx: None,
+        public_rooms_rx: None,
+        lan_browser: None,
         dlp_guest: None,
         presence: discord::Presence::new(),
         dlp_own: None,
@@ -712,6 +725,36 @@ fn ago(time: std::time::SystemTime) -> String {
         86400..172800 => "saved yesterday".into(),
         _ => format!("saved {} days ago", seconds / 86400),
     }
+}
+
+/// Discards any save-state files outside the supported 1..=9 slot range (`0.state`, `10.state`, ...).
+fn prune_extra_save_states_in_dir(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let stem = file_name
+            .strip_suffix(".state.new")
+            .or_else(|| file_name.strip_suffix(".state"));
+        let Some(stem) = stem else {
+            continue;
+        };
+        if let Ok(slot) = stem.parse::<u32>() {
+            if !(1..=9).contains(&slot) && std::fs::remove_file(&path).is_ok() {
+                log::info!("discarded save state outside slots 1..=9: {}", path.display());
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 /// saves Zakuro kept in the working directory before it had a place for
@@ -1591,6 +1634,247 @@ fn resolve_active_sprint(
     }
 }
 
+enum ActiveRoom {
+    Direct {
+        // Drop order matters: disconnect member before stopping local server / advertiser.
+        conn: zakuro_core::room::Connection,
+        lan: Option<lan_discovery::LanAdvertiser>,
+        server: Option<zakuro_core::room::Server>,
+    },
+    P2pHost(p2p::P2pHost),
+    P2pClient(p2p::P2pConnection),
+    PublicWs(ws_room::WsRoomConnection),
+    Citra {
+        conn: citra_room::CitraRoomConnection,
+        address: String,
+    },
+}
+
+impl ActiveRoom {
+    fn room_name(&self) -> String {
+        match self {
+            Self::Direct { conn, .. } => conn.room().to_owned(),
+            Self::P2pHost(host) => host.room_name(),
+            Self::P2pClient(client) => client.room_name(),
+            Self::PublicWs(conn) => conn.room_name(),
+            Self::Citra { conn, .. } => conn.room_name(),
+        }
+    }
+
+    fn room_description(&self) -> Option<String> {
+        match self {
+            Self::PublicWs(conn) => conn.description(),
+            Self::Citra { conn, .. } => {
+                let d = conn.room_description();
+                (!d.is_empty()).then_some(d)
+            }
+            _ => None,
+        }
+    }
+
+    fn room_region(&self) -> Option<String> {
+        match self {
+            Self::PublicWs(conn) => conn.region_label(),
+            _ => None,
+        }
+    }
+
+    fn ip_protected(&self) -> bool {
+        match self {
+            Self::PublicWs(_) => true,
+            Self::P2pHost(host) => host.is_relay_only(),
+            Self::P2pClient(client) => client.is_relay_only(),
+            Self::Direct { .. } | Self::Citra { .. } => false,
+        }
+    }
+
+    fn room_address(&self) -> Option<String> {
+        match self {
+            Self::Citra { address, .. } => Some(address.clone()),
+            _ => None,
+        }
+    }
+
+    fn open(&self) -> bool {
+        match self {
+            Self::Direct { conn, .. } => conn.open(),
+            Self::P2pHost(host) => host.open(),
+            Self::P2pClient(client) => client.open(),
+            Self::PublicWs(conn) => conn.open(),
+            Self::Citra { conn, .. } => conn.open(),
+        }
+    }
+
+    fn members(&self) -> Vec<zakuro_core::room::Member> {
+        match self {
+            Self::Direct { conn, .. } => conn.members(),
+            Self::P2pHost(host) => host.members(),
+            Self::P2pClient(client) => client.members(),
+            Self::PublicWs(conn) => conn.members(),
+            Self::Citra { conn, .. } => conn.members(),
+        }
+    }
+
+    fn playing(&self, game: &str, title_id: u64) {
+        match self {
+            Self::Direct { conn, lan, .. } => {
+                conn.playing(game);
+                if let Some(adv) = lan {
+                    adv.update_state(conn.members().len().max(1), game);
+                }
+            }
+            Self::P2pHost(host) => host.backend().playing(game),
+            Self::P2pClient(client) => client.playing(game),
+            Self::PublicWs(conn) => conn.playing(game),
+            Self::Citra { conn, .. } => conn.set_game_info(game, title_id),
+        }
+    }
+
+    fn link(&self) -> zakuro_core::room::Link {
+        match self {
+            Self::Direct { conn, .. } => conn.link(),
+            Self::P2pHost(host) => host.link(),
+            Self::P2pClient(client) => client.link(),
+            Self::PublicWs(conn) => conn.link(),
+            Self::Citra { conn, .. } => conn.link(),
+        }
+    }
+
+    fn ping_ms(&self) -> Option<u32> {
+        match self {
+            Self::Direct { server, conn, .. } => {
+                if server.is_some() {
+                    None
+                } else {
+                    conn.ping_ms()
+                }
+            }
+            Self::P2pHost(host) => host.max_peer_rtt_ms(),
+            Self::P2pClient(client) => client.ping_ms(),
+            Self::PublicWs(conn) => conn.ping_ms(),
+            Self::Citra { conn, .. } => conn.ping_ms(),
+        }
+    }
+
+    fn p2p_path_info(&self) -> Option<p2p::P2pPathInfo> {
+        match self {
+            Self::P2pClient(client) => client.path_info(),
+            _ => None,
+        }
+    }
+
+    fn peer_path_info(&self, mac: zakuro_core::room::Mac) -> Option<p2p::P2pPathInfo> {
+        match self {
+            Self::P2pHost(host) => host.peer_path_info(mac),
+            _ => None,
+        }
+    }
+
+    fn invite_code(&self) -> Option<&str> {
+        match self {
+            Self::Direct { .. } | Self::Citra { .. } => None,
+            Self::P2pHost(host) => Some(host.invite_code()),
+            Self::P2pClient(client) => Some(client.invite_code()),
+            Self::PublicWs(conn) => conn.invite_code(),
+        }
+    }
+
+    fn lan_port(&self) -> Option<u16> {
+        match self {
+            Self::Direct { server, .. } => server.as_ref().map(|s| s.port()),
+            Self::P2pHost(_) | Self::P2pClient(_) | Self::PublicWs(_) | Self::Citra { .. } => None,
+        }
+    }
+
+    fn lan_nonce(&self) -> Option<u64> {
+        match self {
+            Self::Direct { lan, .. } => lan.as_ref().map(|a| a.nonce()),
+            Self::P2pHost(_) | Self::P2pClient(_) | Self::PublicWs(_) | Self::Citra { .. } => None,
+        }
+    }
+
+    fn is_host(&self) -> bool {
+        match self {
+            Self::Direct { server, .. } => server.is_some(),
+            Self::P2pHost(_) => true,
+            Self::PublicWs(conn) => conn.is_host(),
+            Self::P2pClient(_) | Self::Citra { .. } => false,
+        }
+    }
+
+    fn mac(&self) -> zakuro_core::room::Mac {
+        match self {
+            Self::Direct { conn, .. } => conn.mac(),
+            Self::P2pHost(host) => host.mac(),
+            Self::P2pClient(client) => client.mac(),
+            Self::PublicWs(conn) => conn.mac(),
+            Self::Citra { conn, .. } => conn.mac(),
+        }
+    }
+
+    fn kick_member(&self, mac: zakuro_core::room::Mac, ban: bool) -> bool {
+        match self {
+            Self::Direct { conn, server: Some(server), .. } => {
+                if mac == conn.mac() {
+                    return false;
+                }
+                server.kick_member(mac, ban)
+            }
+            Self::P2pHost(host) => host.kick_member(mac, ban),
+            Self::PublicWs(conn) => conn.kick_member(mac, ban),
+            Self::Direct { server: None, .. } | Self::P2pClient(_) | Self::Citra { .. } => false,
+        }
+    }
+
+    fn disconnect_reason(&self) -> Option<String> {
+        match self {
+            Self::Direct { conn, .. } => conn.disconnect_reason(),
+            Self::P2pClient(client) => client.disconnect_reason(),
+            Self::PublicWs(conn) => conn.disconnect_reason(),
+            Self::P2pHost(_) | Self::Citra { .. } => None,
+        }
+    }
+
+    fn transport_label(&self) -> &'static str {
+        match self {
+            Self::Direct { lan: Some(_), .. } => "LAN Host",
+            Self::Direct { .. } => "LAN / TCP",
+            Self::P2pHost(host) if host.is_relay_only() => "P2P Relay",
+            Self::P2pClient(client) if client.is_relay_only() => "P2P Relay",
+            Self::P2pHost(_) | Self::P2pClient(_) => "P2P Invite",
+            Self::PublicWs(conn) if conn.is_unlisted() => "Private Relay",
+            Self::PublicWs(_) => "Public Cloud",
+            Self::Citra { .. } => "Azahar / Citra",
+        }
+    }
+
+    fn chat_lines(&self) -> Vec<String> {
+        match self {
+            Self::PublicWs(conn) => conn.chat_lines(),
+            Self::Citra { conn, .. } => conn.chat_lines(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn supports_chat(&self) -> bool {
+        matches!(self, Self::PublicWs(_) | Self::Citra { .. })
+    }
+
+    fn send_chat(&self, message: &str) {
+        match self {
+            Self::PublicWs(conn) => conn.send_chat(message),
+            Self::Citra { conn, .. } => conn.send_chat(message),
+            _ => {}
+        }
+    }
+
+    fn update_advertiser(&self, game_name: &str) {
+        if let Self::Direct { conn, lan: Some(adv), .. } = self {
+            adv.update_state(conn.members().len().max(1), game_name);
+        }
+    }
+}
+
 struct App {
     options: cli::Options,
     settings: Settings,
@@ -1653,6 +1937,9 @@ struct App {
     has_cursor: bool,
     /// Mouse hover state tracker for KIU's native menus (Pause, Dialogs, Frontend).
     menu_hover: input::MenuHoverTracker,
+    /// Queued touch pulse `(bx, by, unpause_delay, hold_frames)` triggered by Practice Range
+    /// Pause-menu `Lobby Players` / `Lobby Options` buttons.
+    practice_touch_pulse: Option<(u16, u16, u8, u8)>,
     /// Last timestamp a raw relative `DeviceEvent::MouseMotion` arrived; used to distinguish
     /// regular mice from absolute pointing devices (Wii Remote IR / DolphinBar, `xwiimote`,
     /// Steam Input Mouse Region, lightguns, tablets) that only emit `WindowEvent::CursorMoved`.
@@ -1676,6 +1963,9 @@ struct App {
     /// timestamp of the most recent `coupled_60` present, used to keep `real`
     /// spaced apart from a slightly-late `between` frame in sleep-before-present mode.
     last_coupled_present: Option<Instant>,
+    /// adaptive weak-hardware guard that temporarily suspends frame interpolation
+    /// when GPU load causes sustained emulation slowdown (never mutates user settings).
+    interp_load_guard: InterpLoadGuard,
     /// cached current monitor refresh rate in millihertz (updated on window creation/move/resize).
     monitor_refresh_mhz: Option<u32>,
     /// frames in a row not shown while catching up.
@@ -1714,9 +2004,20 @@ struct App {
     /// Cached HUD combat-mode state (`Some(true)` = Air Combat, `Some(false)` = Ground Combat)
     /// so `zakuro_gpu::set_hud_config` switches live on Air <-> Ground transitions.
     last_hud_flying: Option<bool>,
-    /// the room this program holds open, and the one it is in.
-    room_server: Option<zakuro_core::room::Server>,
-    room: Option<zakuro_core::room::Connection>,
+    /// Active multiplayer room backend (Direct/LAN TCP, Iroh P2P, or Citra/Azahar ENet).
+    room: Option<ActiveRoom>,
+    /// Stable per-session Iroh client identity key so room bans hold across reconnects.
+    p2p_client_key: p2p::ClientKey,
+    /// Pending background room host/join worker so connecting never stalls UI/audio.
+    room_connecting: Option<std::sync::mpsc::Receiver<Result<ActiveRoom, String>>>,
+    room_has_password: bool,
+    /// Pending background fetch of IP-protected Cloudflare Durable Object public rooms.
+    ws_public_rooms_rx:
+        Option<std::sync::mpsc::Receiver<Result<Vec<ws_room::WsPublicRoom>, String>>>,
+    /// Pending background fetch of the legacy Citra/Azahar public rooms directory.
+    public_rooms_rx: Option<std::sync::mpsc::Receiver<Result<Vec<lobby_directory::PublicRoom>, String>>>,
+    /// Active LAN discovery listener while the Multiplayer dialog is open.
+    lan_browser: Option<lan_discovery::LanBrowser>,
     /// Download Play as a guest, while in a room with no game running.
     dlp_guest: Option<zakuro_core::download_play::Guest>,
     /// what the game is doing, on the player's Discord profile.
@@ -1873,7 +2174,10 @@ fn apply_hardware_kiu_defaults(
     }
     match profile.tier {
         zakuro_gpu::GpuTier::Discrete if profile.device_local_mb >= 8192 => {
-            settings.resolution = display_scale.clamp(4, 9);
+            // Cap first-launch auto-resolution at 6x (1440p) even on 4K displays so
+            // high-VRAM GPUs stay well within headroom out of the box; players can still
+            // raise the internal resolution slider up to 9x/16x in Settings -> Graphics.
+            settings.resolution = display_scale.clamp(4, 6);
             settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(16));
             settings.frame_interpolation = true;
         }
@@ -1906,14 +2210,19 @@ fn apply_hardware_kiu_defaults(
                 || lower.contains("8060s")
                 || lower.contains("intel(r) arc")
                 || lower.contains("intel arc");
-            let mid_igpu = base_apple_silicon
-                || lower.contains("680m")
+            let mid_igpu = lower.contains("680m")
                 || lower.contains("760m")
                 || lower.contains("740m")
                 || lower.contains("660m");
             if high_end_igpu {
                 settings.resolution = display_scale.clamp(3, 6);
                 settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(16));
+                settings.frame_interpolation = true;
+            } else if base_apple_silicon {
+                // Base Apple M1-M4 over MoltenVK (CPU vertex shading + Retina swapchain)
+                // stay much smoother at 3x (720p) with 60 fps interpolation than 4x.
+                settings.resolution = display_scale.clamp(2, 3);
+                settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(8));
                 settings.frame_interpolation = true;
             } else if mid_igpu {
                 settings.resolution = display_scale.clamp(3, 4);
@@ -2082,12 +2391,15 @@ fn coupled_60_sleep_before_present(waits: bool, refresh_millihertz: Option<u32>)
 }
 
 /// Computes the sleep target before presenting in `coupled_60` sleep-before-present
-/// mode. In non-blocking `MAILBOX`/`IMMEDIATE` mode (`!waits`), guards against a
-/// slightly-late even-VBlank `emulate()` (`T_even > FRAME_TIME`) causing the
-/// subsequent fast odd-VBlank `real` frame to fire `< 14 ms` after `between` and
-/// crush it inside the same 60 Hz scanout window. Blocking `FIFO` (`waits == true`)
-/// queues frames strictly in order and never overwrites `between`, so it returns
-/// `next_frame` directly without stretching cadence.
+/// mode. In non-blocking `MAILBOX`/`IMMEDIATE`/`FIFO_LATEST_READY` mode (`!waits`),
+/// guards against a slightly-late even-VBlank `emulate()` (`T_even > FRAME_TIME`)
+/// causing the subsequent fast odd-VBlank `real` frame to fire `< FRAME_TIME`
+/// (~16.715 ms) after `between` and crush it inside the same 60 Hz (16.67 ms)
+/// scanout window. Measuring from pre-present `start` with `MIN_COUPLED_GAP =
+/// FRAME_TIME` keeps on-time presents phase-locked with zero drift while ensuring
+/// late `between` -> `real` pairs always span separate 60 Hz scanout intervals.
+/// Blocking `FIFO` (`waits == true`) queues frames strictly in order and never
+/// overwrites `between`, so it returns `next_frame` directly without stretching cadence.
 #[inline]
 fn coupled_60_present_target(
     next_frame: Instant,
@@ -2095,10 +2407,9 @@ fn coupled_60_present_target(
     playing: bool,
     waits: bool,
 ) -> Instant {
-    const MIN_COUPLED_GAP: Duration = Duration::from_millis(14);
     if playing && !waits {
         if let Some(prev) = last_present {
-            return next_frame.max(prev + MIN_COUPLED_GAP);
+            return next_frame.max(prev + FRAME_TIME);
         }
     }
     next_frame
@@ -2150,6 +2461,137 @@ fn step_coupled_60_pacing(
         *next_frame = now;
     }
     unshown
+}
+
+/// Adaptive multiplayer-only safety net that prevents 60+ FPS frame interpolation
+/// (which doubles 3D draw workload) from dragging emulation below 100% real-time
+/// speed on weak or thermally throttled GPUs while in a multiplayer room.
+///
+/// Single-player is never affected. Fed once per ~0.5 s telemetry tick; a single
+/// shader-compile hitch never trips it, only sustained slowdown (multiple
+/// consecutive 0.5 s windows with audio underruns or `< 52` emulated VBlanks/s)
+/// pauses interpolation temporarily with exponential cooldown backoff
+/// (15 s -> 45 s -> 120 s). Leaving the room, changing resolution, or toggling
+/// interpolation resets the guard immediately.
+#[derive(Debug, Default)]
+struct InterpLoadGuard {
+    slow_streak: u8,
+    heavy_streak: u8,
+    throttled_until: Option<Instant>,
+    last_resumed: Option<Instant>,
+    backoff_tier: u8,
+}
+
+impl InterpLoadGuard {
+    const COOLDOWN_SECS: [u64; 3] = [15, 45, 120];
+    const QUICK_RELAPSE_WINDOW: Duration = Duration::from_secs(10);
+
+    fn reset(&mut self) {
+        self.slow_streak = 0;
+        self.heavy_streak = 0;
+        self.throttled_until = None;
+        self.last_resumed = None;
+        self.backoff_tier = 0;
+    }
+
+    fn is_throttled(&self, now: Instant) -> bool {
+        self.throttled_until.is_some_and(|until| now < until)
+    }
+
+    /// Updates overload tracking from a ~0.5 s telemetry window. Returns
+    /// `Some(cooldown_secs)` on the exact transition into throttled mode.
+    fn record_sample(
+        &mut self,
+        now: Instant,
+        playing: bool,
+        interpolating: bool,
+        underruns: u64,
+        emu_fps: Option<f32>,
+    ) -> Option<u64> {
+        if !playing {
+            self.slow_streak = 0;
+            self.heavy_streak = 0;
+            return None;
+        }
+        if let Some(until) = self.throttled_until {
+            if now < until {
+                return None;
+            }
+            self.throttled_until = None;
+            self.last_resumed = Some(now);
+            self.slow_streak = 0;
+            self.heavy_streak = 0;
+        }
+        if !interpolating {
+            self.slow_streak = 0;
+            self.heavy_streak = 0;
+            return None;
+        }
+        let slow_fps = emu_fps.is_some_and(|fps| fps > 1.0 && fps < 52.0);
+        let heavy_fps = emu_fps.is_some_and(|fps| fps > 1.0 && fps < 45.0);
+        let is_slow = underruns >= 2 || slow_fps;
+        let is_heavy = underruns >= 4 || heavy_fps;
+
+        if is_slow {
+            self.slow_streak = self.slow_streak.saturating_add(1);
+        } else {
+            self.slow_streak = 0;
+            if self
+                .last_resumed
+                .is_some_and(|resumed| now.saturating_duration_since(resumed) > Self::QUICK_RELAPSE_WINDOW)
+            {
+                self.backoff_tier = 0;
+                self.last_resumed = None;
+            }
+        }
+        if is_heavy {
+            self.heavy_streak = self.heavy_streak.saturating_add(1);
+        } else {
+            self.heavy_streak = 0;
+        }
+
+        if self.slow_streak >= 3 || self.heavy_streak >= 2 {
+            let quick_relapse = self
+                .last_resumed
+                .is_some_and(|resumed| now.saturating_duration_since(resumed) <= Self::QUICK_RELAPSE_WINDOW);
+            if quick_relapse {
+                self.backoff_tier = (self.backoff_tier + 1).min((Self::COOLDOWN_SECS.len() - 1) as u8);
+            } else {
+                self.backoff_tier = 0;
+            }
+            let secs = Self::COOLDOWN_SECS[self.backoff_tier as usize];
+            self.throttled_until = Some(now + Duration::from_secs(secs));
+            self.slow_streak = 0;
+            self.heavy_streak = 0;
+            return Some(secs);
+        }
+        None
+    }
+}
+
+/// Whether the emulated 3DS should advance frames on this tick.
+///
+/// In single-player, opening the Recomp overlay (`Esc` / Settings / Options) or pressing `F1`
+/// pauses emulation. While connected to a live multiplayer room (`in_multiplayer`), emulation
+/// keeps running continuously (Minecraft-style) so opening menus never makes the player
+/// invincible or causes a UDS heartbeat disconnect; gameplay inputs are still blocked while
+/// any overlay is open.
+fn should_step_emulation(
+    game_running: bool,
+    paused: bool,
+    menu_open: bool,
+    settings_open: bool,
+    options_open: bool,
+    typing: bool,
+    in_multiplayer: bool,
+) -> bool {
+    if !game_running || typing {
+        return false;
+    }
+    if in_multiplayer {
+        return true;
+    }
+    !paused && !menu_open && !settings_open && !options_open
 }
 
 /// Whether the OS mouse cursor should be hidden right now.
@@ -2532,6 +2974,7 @@ impl ApplicationHandler for App {
                 }
             }
             Err(error) => {
+                log::error!("could not start the {renderer:?} backend: {error}");
                 eprintln!("zakuro: could not start the {renderer:?} backend: {error}");
                 event_loop.exit();
             }
@@ -2744,7 +3187,7 @@ impl ApplicationHandler for App {
                 let in_top_only_battle = self.game.as_ref().is_some_and(|g| {
                     g.is_kiu
                         && !g.kiu.on_title
-                        && g.kiu.layout == zakuro_gpu::ScreenLayout::TopOnly
+                        && g.kiu.is_active_play_layout()
                         && (g.out_of_play <= IN_PLAY_QUIET || g.kiu.out_of_play <= 90)
                 });
                 // In KIU battle, clicking the mouse/trackpad seamlessly engages mouse aim
@@ -2854,6 +3297,19 @@ impl ApplicationHandler for App {
                                     game.toggle_bottom_pressed = true;
                                 }
                             }
+                        }
+                        if to_game
+                            && self.in_together_match_hud()
+                            && self.settings.keys.toggle_team_bars.contains_atom(atom)
+                            && self.settings.keys.is_active_held(
+                                self.settings.keys.toggle_team_bars,
+                                &held_keys,
+                                &next_mouse,
+                                self.modifiers,
+                                in_land,
+                            )
+                        {
+                            self.toggle_together_match_team_bars();
                         }
                         if to_game {
                             self.keyboard.mouse_bind(mb, true);
@@ -2976,6 +3432,18 @@ impl ApplicationHandler for App {
                                 game.toggle_bottom_pressed = true;
                             }
                         }
+                    }
+                    if self.in_together_match_hud()
+                        && self.settings.keys.is_active_wheel(
+                            self.settings.keys.toggle_team_bars,
+                            mb,
+                            held_keys,
+                            held_mouse,
+                            self.modifiers,
+                            in_kiu_land_battle,
+                        )
+                    {
+                        self.toggle_together_match_team_bars();
                     }
                     self.keyboard.mouse_wheel_bind(mb);
                 } else if in_kiu_land_battle && self.settings.scroll_wheel_zoom {
@@ -3194,6 +3662,7 @@ impl App {
             username: self.nickname(),
             console_id: self.settings.console_id,
             slider_3d: self.settings.slider_3d(),
+            online_mode: self.settings.online_mode,
             ..Config::default()
         }
     }
@@ -4021,7 +4490,7 @@ impl App {
             window.set_window_icon(None);
         }
         if let Some(room) = &self.room {
-            room.playing("");
+            room.playing("", 0);
         }
         if let Some(audio) = &self.audio {
             audio.clear();
@@ -4265,6 +4734,7 @@ impl App {
         self.keyboard.release();
         self.paused = false;
         self.next_frame = Instant::now();
+        self.prune_extra_save_states();
         // ZAKURO_LOAD_SLOT=<1-9> goes straight on from that slot's state, for
         // runs nobody has to steer to the same spot
         if let Some(slot) = std::env::var("ZAKURO_LOAD_SLOT").ok().and_then(|slot| slot.parse().ok()).filter(|slot| (1..=9).contains(slot)) {
@@ -4343,6 +4813,29 @@ impl App {
                 && g.kiu.layout != zakuro_gpu::ScreenLayout::Pause
                 && (g.game_mode != 0 || g.out_of_play <= IN_PLAY_QUIET)
         })
+    }
+
+    fn in_together_match_hud(&self) -> bool {
+        self.game.as_ref().is_some_and(|g| {
+            g.is_kiu
+                && g.kiu.layout == zakuro_gpu::ScreenLayout::Together
+                && g.kiu.together_sub == kiu_common::TOGETHER_SUB_MATCH_HUD
+        })
+    }
+
+    fn toggle_together_match_team_bars(&mut self) -> bool {
+        if !self.in_together_match_hud() {
+            return false;
+        }
+        let Some(game) = &mut self.game else { return false };
+        if game.kiu.toggle_pause_bottom() {
+            if let Some(backend) = &mut self.backend {
+                let (sub, flags) = game.kiu.effective_together_state();
+                backend.set_together_state(sub, flags);
+            }
+            return true;
+        }
+        false
     }
 
     fn apply_land_camera_zoom_step(&mut self, wheel_dy: f32) {
@@ -4429,10 +4922,11 @@ impl App {
 
         if code == KeyCode::Tab
             && !event.repeat
-            && !self.settings.keys.binds(KeyCode::Tab)
+            && !self.settings.keys.binds_outside_together_match(KeyCode::Tab)
             && !combo_matched
+            && !self.in_together_match_hud()
         {
-            // fast forward while it is held (never during 3DS software keyboard typing)
+            // fast forward while it is held (never during 3DS software keyboard typing or Together matches)
             self.fast_forward_key = pressed && self.game.is_some() && !keyboard_open;
         }
         if pressed && to_game && in_land {
@@ -4476,6 +4970,19 @@ impl App {
                         game.toggle_bottom_pressed = true;
                     }
                 }
+            }
+            if to_game
+                && self.in_together_match_hud()
+                && self.settings.keys.toggle_team_bars.contains_atom(atom)
+                && self.settings.keys.is_active_held(
+                    self.settings.keys.toggle_team_bars,
+                    &next_keys,
+                    &held_mouse,
+                    self.modifiers,
+                    in_land,
+                )
+            {
+                self.toggle_together_match_team_bars();
             }
             match code {
                 // Escape inside the Changelog modal closes it first (returning to Title Screen or System tab).
@@ -4533,7 +5040,7 @@ impl App {
                     self.keyboard.release();
                     return;
                 }
-                KeyCode::F1 if !keyboard_open => {
+                KeyCode::F1 if !keyboard_open && !self.in_multiplayer_session() => {
                     self.paused = !self.paused;
                     log::info!("{}", if self.paused { "paused" } else { "resumed" });
                 }
@@ -4550,10 +5057,31 @@ impl App {
                     if let Some(game) = &mut self.game {
                         if game.is_kiu && game.kiu.toggle_pause_bottom() {
                             if let Some(backend) = &mut self.backend {
-                                backend.set_pause_state(game.kiu.effective_pause_sub());
+                                if game.kiu.layout == zakuro_gpu::ScreenLayout::Together {
+                                    let (sub, flags) = game.kiu.effective_together_state();
+                                    backend.set_together_state(sub, flags);
+                                } else {
+                                    backend.set_pause_state(game.kiu.effective_pause_sub());
+                                }
                             }
                             return;
                         }
+                    }
+                }
+                KeyCode::Backspace
+                    if !self.menus.menu_open
+                        && !self.menus.settings_open
+                        && !self.menus.options_open
+                        && !self.menus.multiplayer_open
+                        && !keyboard_open
+                        && !consumed
+                        && !self.settings.keys.binds(KeyCode::Backspace)
+                        && !combo_matched
+                        && !self.gui.as_ref().is_some_and(Gui::wants_keyboard) =>
+                {
+                    if self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.in_together_practice) {
+                        self.trigger_practice_tab(82, 14);
+                        return;
                     }
                 }
                 KeyCode::F9 if !keyboard_open => {
@@ -4684,6 +5212,7 @@ impl App {
             down,
             left,
             right,
+            scroll_y: if overlay_open { rs_y } else { 0.0 },
             ..Default::default()
         };
 
@@ -4703,6 +5232,11 @@ impl App {
                 } else if button == cancel_btn {
                     nav_input.cancel = true;
                 }
+            } else if button != gilrs::Button::Unknown
+                && button == self.settings.pad.toggle_team_bars
+                && self.in_together_match_hud()
+            {
+                self.toggle_together_match_team_bars();
             } else if button == gilrs::Button::RightThumb
                 && self.settings.pad.free_camera != gilrs::Button::RightThumb
                 && !(self.settings.pad_sprint_mode.is_dedicated()
@@ -4736,6 +5270,10 @@ impl App {
                         false
                     }
                 },
+            multiplayer_tabs_active: self.menus.multiplayer_open
+                && self.room.is_none()
+                && self.room_connecting.is_none(),
+            message_open: self.menus.message.is_some(),
             popup_open: self.gui.as_ref().is_some_and(Gui::any_popup_open),
             rebinding_pad: false,
             rebinding_key: self.menus.rebinding.is_some(),
@@ -4767,6 +5305,8 @@ impl App {
                     self.menus.changelog_open = false;
                     self.menus.cheats_open = false;
                     self.menus.multiplayer_open = false;
+                    self.menus.message = None;
+                    self.menus.report = None;
                     #[cfg(not(target_os = "horizon"))]
                     {
                         self.menus.achievements_open = false;
@@ -4778,6 +5318,10 @@ impl App {
                     self.keyboard.release();
                     self.gamepads.suppress_held_until_released();
                     self.gamepads.discard_gyro_delta();
+                }
+                pad_nav::PadNavCommand::DismissMessage => {
+                    self.menus.message = None;
+                    self.menus.report = None;
                 }
                 pad_nav::PadNavCommand::CloseSettings => {
                     self.menus.options_open = false;
@@ -4832,6 +5376,9 @@ impl App {
                     self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
                 }
+                pad_nav::PadNavCommand::CycleMpTab { dir } => {
+                    self.menus.mp_ui.cycle_tab(dir);
+                }
             }
         }
 
@@ -4850,6 +5397,9 @@ impl App {
                 if !nav_out.events.is_empty() {
                     gui.queue_pad_events(nav_out.events);
                 }
+                if nav_out.scroll_delta.abs() > 0.01 {
+                    gui.queue_pad_scroll(nav_out.scroll_delta);
+                }
             }
         }
         self.overlay_was_open = now_open;
@@ -4863,6 +5413,7 @@ impl App {
             || self.menus.changelog_open
             || self.menus.cheats_open
             || self.menus.multiplayer_open
+            || self.menus.message.is_some()
             || {
                 #[cfg(not(target_os = "horizon"))]
                 {
@@ -4879,13 +5430,19 @@ impl App {
         self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some())
     }
 
-    /// whether an overlay menu/settings page or active 3DS software keyboard is currently blocking gameplay input.
+    /// whether an active or connecting multiplayer room is locking out cheats/save states/pause.
+    fn in_multiplayer_session(&self) -> bool {
+        self.room.is_some() || self.room_connecting.is_some()
+    }
+
     fn menus_blocking_game(&self) -> bool {
         self.menus.menu_open
             || self.menus.settings_open
             || self.menus.options_open
             || self.menus.hud_editor_open
             || self.menus.changelog_open
+            || self.menus.cheats_open
+            || self.menus.multiplayer_open
             || {
                 #[cfg(not(target_os = "horizon"))]
                 {
@@ -4911,7 +5468,7 @@ impl App {
             || !self.game.as_ref().is_some_and(|g| g.is_kiu)
             || (self.layout == Screens::Auto
                 && self.game.as_ref().is_some_and(|g| {
-                    g.is_kiu && g.kiu.layout != zakuro_gpu::ScreenLayout::TopOnly
+                    g.is_kiu && !g.kiu.is_active_play_layout()
                 }))
         {
             return;
@@ -5666,7 +6223,6 @@ impl App {
         let cli_res_pinned = self.options.resolution.is_some();
         let slider = self.settings.slider_3d();
         let interp = self.settings.frame_interpolation && self.settings.fps_limit != FpsLimit::Fps30;
-        let want_replay = interp && self.settings.fps_limit.is_high_fps();
         if let Some(game) = &mut self.game {
             if let Some(ptr) = game.kiu_sound_engine_ptr {
                 sync_kiu_voice_volume(
@@ -5678,18 +6234,25 @@ impl App {
             }
             if !cli_res_pinned && game.system.gpu.scale() != wanted_res {
                 let actual = game.system.set_resolution(wanted_res);
+                self.interp_load_guard.reset();
                 log::info!("internal resolution -> {actual}x");
             }
+            if !interp {
+                self.interp_load_guard.reset();
+            }
+            let mp_throttled = self.room.is_some() && self.interp_load_guard.is_throttled(Instant::now());
+            let effective_interp = interp && !mp_throttled;
+            let effective_replay = effective_interp && self.settings.fps_limit.is_high_fps();
             if !game.is_kiu {
-                if game.system.gpu.interpolates() != interp {
-                    let on = game.system.set_interpolation(interp);
+                if game.system.gpu.interpolates() != effective_interp {
+                    let on = game.system.set_interpolation(effective_interp);
                     log::info!("frame interpolation {}", if on { "on" } else { "off" });
                 }
-                game.system.set_interpolation_replay(want_replay);
-            } else if !interp && game.system.gpu.interpolates() {
+                game.system.set_interpolation_replay(effective_replay);
+            } else if !effective_interp && game.system.gpu.interpolates() {
                 game.system.set_interpolation(false);
             } else if game.system.gpu.interpolates() {
-                game.system.set_interpolation_replay(want_replay);
+                game.system.set_interpolation_replay(effective_replay);
             }
             // games read the 3D slider every frame
             if game.system.config.slider_3d != slider {
@@ -5702,6 +6265,12 @@ impl App {
                     "texture packs {} ({count} textures)",
                     if self.settings.texture_packs { "on" } else { "off" }
                 );
+            }
+            if game.system.config.online_mode != self.settings.online_mode {
+                game.system.config.online_mode = self.settings.online_mode;
+                if !self.settings.online_mode.is_online() {
+                    zakuro_core::services::ac::disconnect(&mut game.system);
+                }
             }
         }
         self.next_present = Instant::now();
@@ -6013,6 +6582,23 @@ impl App {
         }
     }
 
+    fn trigger_practice_tab(&mut self, bx: u16, by: u16) {
+        let in_kiu_pause = self.game.as_ref().is_some_and(|g| {
+            g.is_kiu && g.kiu.layout == zakuro_gpu::ScreenLayout::Pause
+        });
+        self.menus.menu_open = false;
+        self.menus.settings_open = false;
+        self.menus.options_open = false;
+        self.keyboard.release();
+        self.set_mouse_aim(None);
+        // If KIU's own Pause (`P` / `START`) screen is open over Practice Range,
+        // pulse START for 2 frames and wait for Practice Range (`sub 7`) to resume
+        // before tapping the bottom-screen PLAYERS/OPTIONS tab. Hold for 3 frames
+        // so KIU's 5-tick release-window timer (`0x9e42d0`) always fires on release.
+        let unpause_delay = if in_kiu_pause { 30 } else { 0 };
+        self.practice_touch_pulse = Some((bx, by, unpause_delay, 3));
+    }
+
     fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
         match action {
             Action::Play(path) => {
@@ -6042,12 +6628,51 @@ impl App {
             }
             Action::SaveState => self.save_state(),
             Action::LoadState => self.load_state(),
-            Action::HostRoom => self.host_room(),
-            Action::JoinRoom => {
-                let address = self.settings.room_address.clone();
-                self.join_room(&address);
+            Action::HostLanRoom => self.host_room(),
+            Action::JoinDirectRoom(address) => self.join_room(&address),
+            Action::RefreshWsPublicRooms => self.refresh_ws_public_rooms(),
+            Action::HostWsPublicRoom {
+                name,
+                description,
+                region,
+                max_players,
+                password,
+            } => self.host_ws_public_room(&name, &description, region, max_players, &password),
+            Action::JoinWsPublicRoom { room_id, password } => {
+                self.join_ws_public_room(&room_id, &password);
+            }
+            Action::RefreshPublicRooms => self.refresh_public_rooms(),
+            Action::JoinCitraRoom { address, password } => self.join_citra_room(&address, &password),
+            Action::SendRoomChat(message) => {
+                if let Some(room) = &self.room {
+                    room.send_chat(&message);
+                }
+            }
+            Action::HostP2pRoom => self.host_p2p_room(),
+            Action::JoinP2pRoom { invite_code, password } => {
+                self.join_p2p_room(&invite_code, &password);
+            }
+            Action::CopyInviteCode(code) => {
+                if let Some(gui) = &self.gui {
+                    gui.ctx.copy_text(code.clone());
+                }
+                let _ = android_bridge::copy_to_clipboard(&code);
+                self.menus.mp_ui.copied_until = Some(Instant::now() + Duration::from_secs(2));
+                self.menus.toast = Some(("Invite code copied to clipboard.".into(), Instant::now()));
             }
             Action::LeaveRoom => self.leave_room(),
+            Action::KickRoomMember { mac, ban } => {
+                if let Some(room) = &self.room {
+                    if room.kick_member(mac, ban) {
+                        let msg = if ban {
+                            "Player banned from this room."
+                        } else {
+                            "Player kicked from this room."
+                        };
+                        self.menus.toast = Some((msg.into(), Instant::now()));
+                    }
+                }
+            }
             Action::DlpJoin(index) => self.join_download_play(index),
             Action::DlpLeave => {
                 if let Some(guest) = &mut self.dlp_guest {
@@ -6073,6 +6698,9 @@ impl App {
                     self.menus.achievements_open = false;
                 }
                 self.keyboard.release();
+            }
+            Action::TogetherPracticePlayers => {
+                self.trigger_practice_tab(82, 14);
             }
             Action::Reset => {
                 if let Some(path) = self.game.as_ref().map(|game| game.path.clone()) {
@@ -6358,6 +6986,11 @@ impl App {
                 }
             }
             Action::Cheat(index, on) => {
+                if self.in_multiplayer_session() {
+                    self.menus.cheats_open = false;
+                    self.menus.toast = Some(("Cheats are disabled in multiplayer.".into(), Instant::now()));
+                    return;
+                }
                 let Some(game) = &mut self.game else { return };
                 let program_id = game.system.title.as_ref().map_or(0, |title| title.program_id());
                 let Some(cheat) = game.system.cheats.get_mut(index) else { return };
@@ -6382,6 +7015,11 @@ impl App {
                 }
             }
             Action::AddCheat(name, code) => {
+                if self.in_multiplayer_session() {
+                    self.menus.cheats_open = false;
+                    self.menus.toast = Some(("Cheats are disabled in multiplayer.".into(), Instant::now()));
+                    return;
+                }
                 let lines: Vec<String> = code.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect();
                 if lines.iter().any(|line| !zakuro_core::cheats::is_code(line)) {
                     self.menus.message = Some("Some of those lines aren't codes like 00000000 00000000, the cheat skips them.".into());
@@ -6403,6 +7041,11 @@ impl App {
                 self.save_cheats();
             }
             Action::ReloadCheats => {
+                if self.in_multiplayer_session() {
+                    self.menus.cheats_open = false;
+                    self.menus.toast = Some(("Cheats are disabled in multiplayer.".into(), Instant::now()));
+                    return;
+                }
                 if let (Some(path), Some(game)) = (self.cheats_path(), &mut self.game) {
                     let enhancements: Vec<_> = game.system.cheats.drain(..).filter(|cheat| cheat.builtin).collect();
                     game.system.cheats = zakuro_core::cheats::load(&path);
@@ -6886,11 +7529,20 @@ impl App {
             }
         }
         self.sync_touch_overlay();
+        self.poll_room_connect();
+        self.poll_ws_public_rooms();
+        self.poll_public_rooms();
         self.sync_cursor_visibility();
         // a room that went away takes the game's local wireless with it
         if self.room.as_ref().is_some_and(|room| !room.open()) {
+            let reason = self.room.as_ref().and_then(|room| room.disconnect_reason());
             self.leave_room();
-            self.menus.message = Some("The room closed, or the connection to it was lost.".into());
+            self.menus.message = Some(
+                reason.unwrap_or_else(|| "The room closed, or the connection to it was lost.".into()),
+            );
+        } else if let Some(room) = &self.room {
+            let game_name = self.game.as_ref().map_or("", |g| g.name.as_str());
+            room.update_advertiser(game_name);
         }
         self.download_play();
         if !cfg!(target_os = "android") {
@@ -6956,12 +7608,19 @@ impl App {
             self.android_ime_open = typing;
             android_bridge::set_soft_keyboard_visible(typing);
         }
-        let playing = self.game.is_some()
-            && !self.paused
-            && !self.menus.menu_open
-            && !self.menus.settings_open
-            && !self.menus.options_open
-            && !typing;
+        let mp_live = self.in_multiplayer_session();
+        if mp_live && self.paused {
+            self.paused = false;
+        }
+        let playing = should_step_emulation(
+            self.game.is_some(),
+            self.paused,
+            self.menus.menu_open,
+            self.menus.settings_open,
+            self.menus.options_open,
+            typing,
+            mp_live,
+        );
         if !playing {
             self.gamepads.discard_gyro_delta();
         }
@@ -6973,7 +7632,9 @@ impl App {
                 && self.settings.pad.map().iter().all(|&(_, bound)| bound != button)
         };
         let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
-        let fast = playing && (self.fast_forward_key || trigger.is_some_and(|trigger| self.gamepads.holding(trigger)));
+        let fast = playing
+            && !mp_live
+            && (self.fast_forward_key || trigger.is_some_and(|trigger| self.gamepads.holding(trigger)));
         if fast {
             // the output waits out fast forward rather than run dry
             if let Some(audio) = &self.audio {
@@ -7188,6 +7849,62 @@ impl App {
             if underruns > 0 && playing {
                 log::warn!("the sound ran dry {underruns} times, the emulation is falling behind");
             }
+            if !fast {
+                let in_multiplayer = self.room.is_some();
+                if !in_multiplayer {
+                    let was_throttled = self.interp_load_guard.is_throttled(Instant::now());
+                    self.interp_load_guard.reset();
+                    if was_throttled {
+                        if let Some(game) = &mut self.game {
+                            if !game.is_kiu
+                                && self.settings.frame_interpolation
+                                && self.settings.fps_limit != FpsLimit::Fps30
+                            {
+                                let on = game.system.set_interpolation(true);
+                                game.system.set_interpolation_replay(on && self.settings.fps_limit.is_high_fps());
+                            }
+                        }
+                    }
+                } else {
+                    let now = Instant::now();
+                    let emu_fps = self.game.as_ref().map(|g| g.fps);
+                    let currently_interpolating = self
+                        .game
+                        .as_ref()
+                        .is_some_and(|g| g.system.gpu.interpolates());
+                    let was_throttled = self.interp_load_guard.is_throttled(now);
+                    if let Some(secs) = self.interp_load_guard.record_sample(
+                        now,
+                        playing,
+                        currently_interpolating,
+                        underruns,
+                        emu_fps,
+                    ) {
+                        log::warn!(
+                            "multiplayer: frame interpolation temporarily paused for {secs}s to keep 100% emulation speed (emu_fps={:.1}, underruns={underruns})",
+                            emu_fps.unwrap_or(0.0)
+                        );
+                        if let Some(game) = &mut self.game {
+                            if game.system.gpu.interpolates() {
+                                game.system.set_interpolation(false);
+                                game.system.set_interpolation_replay(false);
+                            }
+                        }
+                    } else if was_throttled && !self.interp_load_guard.is_throttled(now) {
+                        // Cooldown expired: non-KIU titles restore interpolation immediately here
+                        // (KIU restores automatically on the next battle frame in `emulate()`).
+                        if let Some(game) = &mut self.game {
+                            if !game.is_kiu
+                                && self.settings.frame_interpolation
+                                && self.settings.fps_limit != FpsLimit::Fps30
+                            {
+                                let on = game.system.set_interpolation(true);
+                                game.system.set_interpolation_replay(on && self.settings.fps_limit.is_high_fps());
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if !fast {
@@ -7214,12 +7931,19 @@ impl App {
                     let toggle = std::mem::take(&mut game.toggle_bottom_pressed);
                     let flags = game.system.gpu.flags();
                     let pre = game.kiu.pre_frame(&flags, &mut game.system.memory, said, toggle);
+                    game.system.set_together_state(
+                        pre.together_menu,
+                        pre.together_hud,
+                        pre.together_sub,
+                        pre.together_dialog,
+                    );
                     if pre.reset_interpolation {
                         game.system.reset_interpolation();
                     }
                     Some(pre)
                 } else {
                     if game.is_kiu {
+                        game.system.set_together_state(false, false, 0, false);
                         let htp = kiu_common::read_guest_how_to_play(&mut game.system.memory);
                         game.kiu.how_to_play = htp;
                         if htp.is_none() {
@@ -7381,7 +8105,13 @@ impl App {
                     }
                 }
             }
-            let menu_blocks_pad = (self.menus.menu_open || self.menus.settings_open || self.menus.options_open)
+            let menu_blocks_pad = (self.menus.menu_open
+                || self.menus.settings_open
+                || self.menus.options_open
+                || self.menus.hud_editor_open
+                || self.menus.changelog_open
+                || self.menus.cheats_open
+                || self.menus.multiplayer_open)
                 && self.menus.rebinding_pad.is_none();
             let suppress_select = self.kiu_mode && self.menus.rebinding_pad.is_none();
             let in_battle_controls = is_kiu
@@ -7451,7 +8181,11 @@ impl App {
                 None
             };
             let kb_contrib = if self.focused && !menu_blocks_pad && game.replay.is_none() {
-                self.keyboard.take_aim_contribution(kb_sprint_dedicated, self.settings.land_camera_mode)
+                self.keyboard.take_aim_contribution(
+                    kb_sprint_dedicated,
+                    self.settings.land_camera_mode,
+                    self.settings.mouse_acceleration,
+                )
             } else {
                 None
             };
@@ -7498,10 +8232,16 @@ impl App {
                 input.buttons.remove(PadState::ZL | PadState::ZR);
                 input.buttons.insert(PadState::L);
             }
-            let merged_aim = input::merge_aim_contributions(
+            let in_mp = self.room.is_some() || self.room_connecting.is_some();
+            kiu_common::set_multiplayer_active(in_mp);
+            let mut merged_aim = input::merge_aim_contributions(
                 input::merge_aim_contributions(kb_contrib, pad_contrib),
                 touch_out.aim,
             );
+            if in_mp {
+                merged_aim = input::strip_ztarget_for_multiplayer(merged_aim);
+                input::clear_stale_ztarget_mailbox(&mut game.system.memory.host_mailbox);
+            }
             input::write_aim_mailbox(
                 &mut game.system.memory.host_mailbox,
                 &mut self.aim_untaken,
@@ -7605,6 +8345,44 @@ impl App {
                 }
             }
             self.keyboard.frame_done();
+            if let Some((bx, by, ref mut unpause_delay, ref mut hold_frames)) = self.practice_touch_pulse {
+                if *unpause_delay > 0 {
+                    if *unpause_delay >= 29 {
+                        input.buttons.insert(PadState::START);
+                    } else if *unpause_delay > 6
+                        && game.kiu.layout == zakuro_gpu::ScreenLayout::Together
+                        && game.kiu.together_sub == kiu_common::TOGETHER_SUB_PRACTICE
+                    {
+                        *unpause_delay = 6;
+                    }
+                    *unpause_delay -= 1;
+                    input.touch = None;
+                } else if *hold_frames > 0 {
+                    input.touch = Some((bx, by));
+                    *hold_frames -= 1;
+                } else {
+                    self.practice_touch_pulse = None;
+                }
+            }
+            let trimmed_nick = self.settings.nickname.trim();
+            let live_username = if trimmed_nick.is_empty() {
+                "Player"
+            } else {
+                trimmed_nick
+            };
+            if !game
+                .system
+                .config
+                .username
+                .chars()
+                .eq(live_username.chars().take(10))
+            {
+                game.system.config.username = live_username.chars().take(10).collect();
+            }
+            if is_kiu {
+                game.kiu
+                    .sync_multiplayer_nickname(&mut game.system.memory, &self.settings.nickname);
+            }
             game.system.set_input(input);
             let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
             let before = interpreted(&game.system);
@@ -7612,6 +8390,10 @@ impl App {
             zakuro_gpu::stats::set_timing_enabled(self.settings.show_fps);
             let started = Instant::now();
             let outcome = game.system.run_frame();
+            if is_kiu {
+                game.kiu
+                    .sync_multiplayer_nickname(&mut game.system.memory, &self.settings.nickname);
+            }
             // a frame far over its 16.7 ms is a hitch the player feels; the log
             // around it says what the game was doing
             let took = started.elapsed();
@@ -7671,6 +8453,15 @@ impl App {
                             self.cursor.1,
                         )
                     });
+                if pre.needs_together_gpu_sync(
+                    game.kiu.layout,
+                    game.kiu.together_sub,
+                    &mut game.system.memory,
+                ) {
+                    // Drain Frame N's GPU queue before `post_frame()` so `present_hub.frag`
+                    // receives the exact `(layout, sub, modal, drawer)` rasterized into Frame N.
+                    game.system.gpu.wait_idle();
+                }
                 let flags = game.system.gpu.flags();
                 let post = game.kiu.post_frame(
                     &flags,
@@ -7709,6 +8500,9 @@ impl App {
                     if let Some((cx, opacity, hud_flags)) = post.cauldron_state {
                         backend.set_cauldron_state(cx, opacity, hud_flags);
                     }
+                    if let Some((sub, flags)) = post.together_state {
+                        backend.set_together_state(sub, flags);
+                    }
                     if post.layout_changed {
                         log::info!("kiu: layout -> {:?} at frame {}", post.layout, game.frame);
                         backend.set_layout(post.layout);
@@ -7719,15 +8513,22 @@ impl App {
                 // never drops interpolation back to 30 fps. Also give `out_of_play`
                 // ~8 refreshes (~133 ms) of hysteresis so a single [3, 1] cadence slip
                 // never resets interpolation into a 6-refresh warmup dead zone.
-                let effective_smooth = self.settings.frame_interpolation
+                let mp_throttled = self.room.is_some() && self.interp_load_guard.is_throttled(Instant::now());
+                let interp_allowed = self.settings.frame_interpolation
                     && self.settings.fps_limit != FpsLimit::Fps30
+                    && !mp_throttled;
+                let effective_smooth = interp_allowed
                     && pre.res_battle
                     && game.kiu.out_of_play <= 8
                     && !post.on_pause
-                    && matches!(
+                    && (matches!(
                         post.layout,
                         zakuro_gpu::ScreenLayout::TopOnly | zakuro_gpu::ScreenLayout::LargeTop
-                    );
+                    ) || (post.layout == zakuro_gpu::ScreenLayout::Together
+                        && matches!(
+                            game.kiu.together_sub,
+                            kiu_common::TOGETHER_SUB_PRACTICE | kiu_common::TOGETHER_SUB_MATCH_HUD
+                        )));
                 if game.system.gpu.interpolates() != effective_smooth {
                     game.system.set_interpolation(effective_smooth);
                 }
@@ -7735,8 +8536,10 @@ impl App {
             } else if game.is_kiu {
                 // Manual screen layout (non-Auto) on KIU honors the user's frame
                 // interpolation setting whenever battle aim overrides report active gameplay.
+                let mp_throttled = self.room.is_some() && self.interp_load_guard.is_throttled(Instant::now());
                 let effective_smooth = self.settings.frame_interpolation
                     && self.settings.fps_limit != FpsLimit::Fps30
+                    && !mp_throttled
                     && game.out_of_play <= IN_PLAY_QUIET;
                 if game.system.gpu.interpolates() != effective_smooth {
                     game.system.set_interpolation(effective_smooth);
@@ -7798,48 +8601,382 @@ impl App {
                 .local_wireless
                 .then(zakuro_core::room::Link::local_only)
         });
+        zakuro_core::services::uds::sync_shared_page_mac(&mut game.system);
         if let Some(room) = &self.room {
-            room.playing(&game.name);
+            let title_id = game.system.title.as_ref().map_or(0, |t| t.program_id());
+            room.playing(&game.name, title_id);
         }
     }
 
-    /// opens a room on the port chosen, and joins it.
+    /// opens a LAN TCP room on the port chosen, starts UDP discovery, and joins it.
     fn host_room(&mut self) {
         let name = match self.settings.room_name.trim() {
             "" => format!("{}'s room", self.nickname()),
             name => name.to_owned(),
         };
+        let port = self.settings.room_port;
+        let nickname = self.nickname();
         let password = self.menus.room_password.clone();
-        match zakuro_core::room::Server::start(self.settings.room_port, &name, &password, 16) {
-            Ok(server) => {
-                let address = format!("127.0.0.1:{}", server.port());
-                self.room_server = Some(server);
-                self.join_room(&address);
-                if self.room.is_none() {
-                    self.room_server = None;
-                }
-            }
-            Err(error) => self.menus.message = Some(format!("The room could not be opened on port {}, {error}", self.settings.room_port)),
+        let game_name = self.game.as_ref().map_or_else(String::new, |g| g.name.clone());
+        let has_password = !password.is_empty();
+        self.start_room_task("Opening LAN room...", has_password, move || {
+            let server = zakuro_core::room::Server::start(port, &name, &password, 16)
+                .map_err(|error| format!("The room could not be opened on port {port}, {error}"))?;
+            let actual_port = server.port();
+            let address = format!("127.0.0.1:{actual_port}");
+            let conn = zakuro_core::room::Connection::join(&address, &nickname, &password)?;
+            let advertiser = lan_discovery::LanAdvertiser::start(lan_discovery::LanBeacon {
+                magic: lan_discovery::LAN_MAGIC.to_owned(),
+                nonce: lan_discovery::new_lan_nonce(),
+                room_name: name,
+                host_nickname: nickname,
+                tcp_port: actual_port,
+                player_count: 1,
+                max_players: 16,
+                has_password: !password.is_empty(),
+                game_name,
+                protocol_version: zakuro_core::room::PROTOCOL_VERSION,
+            });
+            Ok(ActiveRoom::Direct {
+                conn,
+                lan: Some(advertiser),
+                server: Some(server),
+            })
+        });
+    }
+
+    /// Hosts a private invite-code room:
+    /// - `p2p_hide_ip == true`: Unlisted IP-protected Cloudflare Durable Object room (full 6P speed, zero IP exposure).
+    /// - `p2p_hide_ip == false`: Direct hole-punched Iroh QUIC P2P room (lowest ping for trusted friends).
+    fn host_p2p_room(&mut self) {
+        let name = match self.settings.room_name.trim() {
+            "" => format!("{}'s room", self.nickname()),
+            name => name.to_owned(),
+        };
+        let nickname = self.nickname();
+        let password = self.menus.room_password.clone();
+        let has_password = !password.is_empty();
+        if self.settings.p2p_hide_ip {
+            let base_url = self.settings.public_room_server_url.clone();
+            self.start_room_task("Creating IP-hidden private room...", has_password, move || {
+                let conn = ws_room::WsRoomConnection::create_and_join_unlisted(
+                    &base_url, &name, &nickname, &password, 6,
+                )?;
+                Ok(ActiveRoom::PublicWs(conn))
+            });
+            return;
+        }
+        self.start_room_task("Starting P2P room & invite code...", has_password, move || {
+            let host = p2p::P2pHost::start_with_privacy(
+                &name,
+                &password,
+                &nickname,
+                16,
+                p2p::P2pPrivacyMode::Hybrid,
+            )?;
+            Ok(ActiveRoom::P2pHost(host))
+        });
+    }
+
+    /// Joins a private invite-code room (auto-detects unlisted Cloudflare relay codes vs. Iroh P2P tickets).
+    fn join_p2p_room(&mut self, invite_code: &str, password: &str) {
+        let invite_code = invite_code.trim().to_owned();
+        if invite_code.is_empty() {
+            return;
+        }
+        let nickname = self.nickname();
+        let password = password.to_owned();
+        let has_password = !password.is_empty();
+        if ws_room::parse_invite_code(&invite_code).is_some() {
+            let base_url = self.settings.public_room_server_url.clone();
+            self.start_room_task("Joining IP-hidden private room...", has_password, move || {
+                let conn = ws_room::WsRoomConnection::join_invite(
+                    &base_url,
+                    &invite_code,
+                    &nickname,
+                    &password,
+                )?;
+                Ok(ActiveRoom::PublicWs(conn))
+            });
+            return;
+        }
+        let privacy = if self.settings.p2p_hide_ip {
+            p2p::P2pPrivacyMode::RelayOnly
+        } else {
+            p2p::P2pPrivacyMode::Hybrid
+        };
+        let client_key = self.p2p_client_key.clone();
+        self.start_room_task("Connecting over P2P...", has_password, move || {
+            let conn = p2p::P2pConnection::join_with_privacy_and_key(
+                &invite_code,
+                &nickname,
+                &password,
+                privacy,
+                Some(client_key),
+            )?;
+            Ok(ActiveRoom::P2pClient(conn))
+        });
+    }
+
+    /// Creates and joins an IP-protected Public Room hosted on Cloudflare Durable Objects.
+    fn host_ws_public_room(
+        &mut self,
+        name: &str,
+        description: &str,
+        region: ws_room::RoomRegion,
+        max_players: usize,
+        password: &str,
+    ) {
+        let base_url = self.settings.public_room_server_url.clone();
+        let nickname = self.nickname();
+        let room_name = match name.trim() {
+            "" => format!("{nickname}'s Room"),
+            s => s.to_owned(),
+        };
+        let req = ws_room::CreateWsRoomRequest {
+            name: room_name,
+            description: description.trim().to_owned(),
+            region: region.code().to_owned(),
+            max_players: max_players.clamp(2, 6),
+            password: password.to_owned(),
+            host_nickname: nickname.clone(),
+            unlisted: false,
+        };
+        let pass = password.to_owned();
+        let has_password = !pass.is_empty();
+        self.start_room_task("Creating IP-protected public room...", has_password, move || {
+            let conn = ws_room::WsRoomConnection::create_and_join(&base_url, req, &nickname, &pass)?;
+            Ok(ActiveRoom::PublicWs(conn))
+        });
+    }
+
+    /// Joins an existing IP-protected Public Room on Cloudflare Durable Objects by ID.
+    fn join_ws_public_room(&mut self, room_id: &str, password: &str) {
+        let base_url = self.settings.public_room_server_url.clone();
+        let room_id = room_id.trim().to_owned();
+        if room_id.is_empty() {
+            return;
+        }
+        let nickname = self.nickname();
+        let pass = password.to_owned();
+        let has_password = !pass.is_empty();
+        self.start_room_task("Joining IP-protected public room...", has_password, move || {
+            let conn = ws_room::WsRoomConnection::join(&base_url, &room_id, &nickname, &pass)?;
+            Ok(ActiveRoom::PublicWs(conn))
+        });
+    }
+
+    /// Starts an asynchronous fetch of IP-protected Cloudflare Durable Object public rooms.
+    fn refresh_ws_public_rooms(&mut self) {
+        let url = self.settings.public_room_server_url.clone();
+        self.menus.mp_ui.ws_rooms_loading = true;
+        self.menus.mp_ui.ws_rooms_error = None;
+        self.menus.mp_ui.ws_rooms_fetched = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ws_public_rooms_rx = Some(rx);
+        if std::thread::Builder::new()
+            .name("ws public rooms".into())
+            .spawn(move || {
+                let _ = tx.send(ws_room::fetch_public_rooms(&url));
+            })
+            .is_err()
+        {
+            self.ws_public_rooms_rx = None;
+            self.menus.mp_ui.ws_rooms_loading = false;
+            self.menus.mp_ui.ws_rooms_error =
+                Some("Could not start public room request thread.".into());
         }
     }
 
-    /// joins the room at address.
+    /// Polls any pending Cloudflare Durable Object public room directory fetch.
+    fn poll_ws_public_rooms(&mut self) {
+        let Some(rx) = &self.ws_public_rooms_rx else { return };
+        match rx.try_recv() {
+            Ok(Ok(rooms)) => {
+                self.ws_public_rooms_rx = None;
+                self.menus.mp_ui.ws_rooms_loading = false;
+                self.menus.mp_ui.ws_rooms_error = None;
+                self.menus.mp_ui.ws_rooms = rooms;
+            }
+            Ok(Err(err)) => {
+                self.ws_public_rooms_rx = None;
+                self.menus.mp_ui.ws_rooms_loading = false;
+                self.menus.mp_ui.ws_rooms_error = Some(err);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ws_public_rooms_rx = None;
+                self.menus.mp_ui.ws_rooms_loading = false;
+                self.menus.mp_ui.ws_rooms_error =
+                    Some("Public rooms fetch stopped unexpectedly.".into());
+            }
+        }
+    }
+
+    /// joins the direct/LAN TCP room at `address` (`host:port`).
     fn join_room(&mut self, address: &str) {
+        let address = address.trim().to_owned();
+        if address.is_empty() {
+            return;
+        }
+        let nickname = self.nickname();
         let password = self.menus.room_password.clone();
-        match zakuro_core::room::Connection::join(address.trim(), &self.nickname(), &password) {
-            Ok(room) => {
+        let has_password = !password.is_empty();
+        self.start_room_task("Connecting to room...", has_password, move || {
+            let conn = zakuro_core::room::Connection::join(&address, &nickname, &password)?;
+            Ok(ActiveRoom::Direct {
+                conn,
+                lan: None,
+                server: None,
+            })
+        });
+    }
+
+    /// Joins a Citra/Azahar ENet UDP room at `address` (`host:port` or `host`).
+    fn join_citra_room(&mut self, address: &str, password: &str) {
+        let address = address.trim().to_owned();
+        if address.is_empty() {
+            return;
+        }
+        let nickname = self.nickname();
+        let password = password.to_owned();
+        let has_password = !password.is_empty();
+        let console_id = self.settings.console_id;
+        let initial_game = match &self.game {
+            Some(g) => (
+                g.name.clone(),
+                g.system.title.as_ref().map_or(0, |t| t.program_id()),
+            ),
+            None => (String::new(), 0),
+        };
+        let label = format!("Joining Azahar room {address}...");
+        self.start_room_task(&label, has_password, move || {
+            let conn = citra_room::CitraRoomConnection::join(
+                &address,
+                &nickname,
+                &password,
+                console_id,
+                (&initial_game.0, initial_game.1),
+            )?;
+            Ok(ActiveRoom::Citra { conn, address })
+        });
+    }
+
+    /// Starts an asynchronous fetch of the Citra/Azahar public room directory.
+    fn refresh_public_rooms(&mut self) {
+        let url = self.settings.lobby_api_url.clone();
+        self.menus.mp_ui.public_rooms_loading = true;
+        self.menus.mp_ui.public_rooms_error = None;
+        self.menus.mp_ui.public_rooms_fetched = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.public_rooms_rx = Some(rx);
+        if std::thread::Builder::new()
+            .name("lobby directory".into())
+            .spawn(move || {
+                let _ = tx.send(lobby_directory::fetch_public_rooms(&url));
+            })
+            .is_err()
+        {
+            self.public_rooms_rx = None;
+            self.menus.mp_ui.public_rooms_loading = false;
+            self.menus.mp_ui.public_rooms_error =
+                Some("Could not start lobby directory request thread.".into());
+        }
+    }
+
+    /// Polls any pending public room directory fetch without blocking UI/emulation.
+    fn poll_public_rooms(&mut self) {
+        let Some(rx) = &self.public_rooms_rx else { return };
+        match rx.try_recv() {
+            Ok(Ok(rooms)) => {
+                self.public_rooms_rx = None;
+                self.menus.mp_ui.public_rooms_loading = false;
+                self.menus.mp_ui.public_rooms_error = None;
+                self.menus.mp_ui.public_rooms = rooms;
+            }
+            Ok(Err(err)) => {
+                self.public_rooms_rx = None;
+                self.menus.mp_ui.public_rooms_loading = false;
+                self.menus.mp_ui.public_rooms_error = Some(err);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.public_rooms_rx = None;
+                self.menus.mp_ui.public_rooms_loading = false;
+                self.menus.mp_ui.public_rooms_error =
+                    Some("Public lobby fetch stopped unexpectedly.".into());
+            }
+        }
+    }
+
+    /// Tears down any previous room and launches a background host/join task.
+    fn start_room_task<F>(&mut self, status_label: &str, has_password: bool, f: F)
+    where
+        F: FnOnce() -> Result<ActiveRoom, String> + Send + 'static,
+    {
+        self.leave_room();
+        self.room_has_password = has_password;
+        self.menus.cheats_open = false;
+        kiu_common::set_multiplayer_active(true);
+        self.menus.mp_ui.connecting_label = status_label.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.room_connecting = Some(rx);
+        if std::thread::Builder::new()
+            .name("room connect".into())
+            .spawn(move || {
+                let _ = tx.send(f());
+            })
+            .is_err()
+        {
+            self.room_connecting = None;
+            kiu_common::set_multiplayer_active(false);
+            self.menus.message = Some("Could not start connecting to the room.".into());
+        }
+    }
+
+    /// polls a pending background room host/join task without blocking UI/audio.
+    fn poll_room_connect(&mut self) {
+        let Some(rx) = &self.room_connecting else { return };
+        match rx.try_recv() {
+            Ok(Ok(room)) => {
+                self.room_connecting = None;
+                let nonce = room.lan_nonce();
                 self.room = Some(room);
+                kiu_common::set_multiplayer_active(true);
+                if let Some(browser) = &self.lan_browser {
+                    browser.update_local_nonce(nonce);
+                }
                 self.link_room();
             }
-            Err(error) => self.menus.message = Some(format!("Could not join the room, {error}.")),
+            Ok(Err(error)) => {
+                log::warn!("multiplayer: connection failed: {error}");
+                self.room_connecting = None;
+                kiu_common::set_multiplayer_active(false);
+                self.menus.message = Some(format!("Multiplayer connection failed: {error}"));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.room_connecting = None;
+                kiu_common::set_multiplayer_active(false);
+                self.menus.message = Some("Could not join the room, connection ended unexpectedly.".into());
+            }
         }
     }
 
     /// leaves the room, and closes it when it is this program's.
     fn leave_room(&mut self) {
+        if let Some(game) = &mut self.game {
+            zakuro_core::services::uds::disconnect_room(&mut game.system);
+            game.system.room = None;
+        }
+        self.room_connecting = None;
+        self.room_has_password = false;
         self.dlp_guest = None;
         self.room = None;
-        self.room_server = None;
+        kiu_common::set_multiplayer_active(false);
+        if let Some(browser) = &self.lan_browser {
+            browser.update_local_nonce(None);
+        }
         self.link_room();
     }
 
@@ -7896,14 +9033,33 @@ impl App {
         Ok(path)
     }
 
-    /// the file of a slot of the running game's saved states.
-    fn state_path(&self, slot: u8) -> Option<PathBuf> {
+    /// the directory of the running game's saved states.
+    fn states_dir(&self) -> Option<PathBuf> {
         let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
-        Some(self.data_dir.as_ref()?.join("states").join(format!("{program_id:016X}")).join(format!("{slot}.state")))
+        Some(self.data_dir.as_ref()?.join("states").join(format!("{program_id:016X}")))
+    }
+
+    /// the file of a slot (1..=9) of the running game's saved states.
+    fn state_path(&self, slot: u8) -> Option<PathBuf> {
+        let slot = slot.clamp(1, 9);
+        Some(self.states_dir()?.join(format!("{slot}.state")))
+    }
+
+    /// discards any legacy save-state files outside slots 1..=9 for the running game.
+    fn prune_extra_save_states(&mut self) {
+        self.menus.slot = self.menus.slot.clamp(1, 9);
+        if let Some(dir) = self.states_dir() {
+            prune_extra_save_states_in_dir(&dir);
+        }
     }
 
     /// saves the running game's state to the slot chosen.
     fn save_state(&mut self) {
+        if self.in_multiplayer_session() {
+            self.menus.toast = Some(("Save states are disabled in multiplayer.".into(), Instant::now()));
+            return;
+        }
+        self.menus.slot = self.menus.slot.clamp(1, 9);
         let slot = self.menus.slot;
         let Some(path) = self.state_path(slot) else { return };
         let Some(game) = &mut self.game else { return };
@@ -7929,7 +9085,12 @@ impl App {
 
     /// loads the running game's state from the slot chosen.
     fn load_state(&mut self) {
+        if self.in_multiplayer_session() {
+            self.menus.message = Some("Save states cannot be loaded while connected to a multiplayer room.".into());
+            return;
+        }
         zakuro_core::services::shared_font::ensure_hd_sheets_registered();
+        self.menus.slot = self.menus.slot.clamp(1, 9);
         let slot = self.menus.slot;
         let Some(path) = self.state_path(slot) else { return };
         let Some(game) = &mut self.game else { return };
@@ -7980,14 +9141,17 @@ impl App {
 
     /// the menus, and the actions they asked for, done.
     fn interface(&mut self, event_loop: &ActiveEventLoop) -> Overlay {
-        // when the slot chosen was saved to, while the menu shows it
-        let saved = self
-            .menus
-            .menu_open
-            .then(|| self.state_path(self.menus.slot))
-            .flatten()
-            .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
-            .map(ago);
+        // when each of the 9 state slots (1..=9) was saved, while the pause menu shows them
+        self.menus.slot = self.menus.slot.clamp(1, 9);
+        let slot_saved: [Option<String>; 9] = std::array::from_fn(|idx| {
+            let slot = (idx + 1) as u8;
+            self.menus
+                .menu_open
+                .then(|| self.state_path(slot))
+                .flatten()
+                .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
+                .map(ago)
+        });
         let screens = self.screens();
         let was_overlay_open = self.overlay_open();
         let keyboard_open = self.keyboard_open();
@@ -8006,15 +9170,76 @@ impl App {
         let game = self.game.as_ref().map(|game| (game.name.clone(), display_fps, game.system.recompiled.is_some()));
         let fast = self.fast_forwarding;
         let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
-        let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
-            let members = connection.members();
-            menus::RoomView {
-                name: connection.room().to_owned(),
-                download_play: self.dlp_guest.as_ref().map(|guest| download_play_view(guest, &members, &self.library)),
-                members: members.into_iter().map(|member| (member.nickname, member.game)).collect(),
-                port: self.room_server.as_ref().map(|server| server.port()),
-            }
-        });
+        let lan_rooms = if self.menus.multiplayer_open {
+            let local_nonce = self.room.as_ref().and_then(|r| r.lan_nonce());
+            let browser = self
+                .lan_browser
+                .get_or_insert_with(|| lan_discovery::LanBrowser::start(local_nonce));
+            browser.update_local_nonce(local_nonce);
+            browser.rooms()
+        } else {
+            self.lan_browser = None;
+            Vec::new()
+        };
+        let room_connecting = self.room_connecting.is_some();
+        let room = self
+            .room
+            .as_ref()
+            .filter(|_| self.menus.multiplayer_open || self.game.is_some())
+            .map(|active| {
+                let members = active.members();
+                let self_mac = active.mac();
+                let path_info = active.p2p_path_info();
+                menus::RoomView {
+                    name: active.room_name(),
+                    description: active.room_description(),
+                    address: active.room_address(),
+                    download_play: self
+                        .menus
+                        .multiplayer_open
+                        .then(|| {
+                            self.dlp_guest
+                                .as_ref()
+                                .map(|guest| download_play_view(guest, &members, &self.library))
+                        })
+                        .flatten(),
+                    members: members
+                        .into_iter()
+                        .map(|member| {
+                            let peer_path = if member.mac != self_mac {
+                                active.peer_path_info(member.mac)
+                            } else {
+                                None
+                            };
+                            menus::RoomMemberView {
+                                is_self: member.mac == self_mac,
+                                nickname: member.nickname,
+                                game: member.game,
+                                mac: member.mac,
+                                path_is_direct: peer_path
+                                    .as_ref()
+                                    .is_some_and(p2p::P2pPathInfo::is_direct),
+                                path_label: peer_path.map(|p| p.member_label()),
+                            }
+                        })
+                        .collect(),
+                    port: active.lan_port(),
+                    invite_code: active.invite_code().map(str::to_owned),
+                    ping_ms: active.ping_ms(),
+                    transport: active.transport_label(),
+                    ip_protected: active.ip_protected(),
+                    path_is_direct: path_info
+                        .as_ref()
+                        .is_some_and(p2p::P2pPathInfo::is_direct),
+                    path_badge: path_info.as_ref().map(p2p::P2pPathInfo::badge_tag),
+                    path_label: path_info.map(|p| p.short_label()),
+                    region: active.room_region(),
+                    is_host: active.is_host(),
+                    has_password: self.room_has_password,
+                    chat_lines: active.chat_lines(),
+                    supports_chat: active.supports_chat(),
+                }
+            });
         let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
             game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
         });
@@ -8141,6 +9366,38 @@ impl App {
         }
         let preview_cache_dir = self.data_dir.as_deref().map(hud_preview::cache_dir);
         let draw_game_mode = self.game.as_ref().map_or(0, |g| g.game_mode);
+        let in_together_practice = self
+            .game
+            .as_ref()
+            .is_some_and(|g| g.is_kiu && g.kiu.in_together_practice);
+        let practice_ui_clear = !self.menus.menu_open
+            && !self.menus.settings_open
+            && !self.menus.options_open
+            && !self.menus.multiplayer_open
+            && !self.menus.cheats_open
+            && !self.menus.hud_editor_open
+            && keyboard.is_none();
+        let show_practice_pause_bar = in_together_practice
+            && practice_ui_clear
+            && self
+                .game
+                .as_ref()
+                .is_some_and(|g| g.kiu.layout == zakuro_gpu::ScreenLayout::Pause);
+        let show_practice_kit_hint = in_together_practice
+            && practice_ui_clear
+            && !cfg!(target_os = "android")
+            && self.game.as_ref().is_some_and(|g| {
+                g.kiu.layout == zakuro_gpu::ScreenLayout::Together
+                    && g.kiu.together_sub == kiu_common::TOGETHER_SUB_PRACTICE
+            });
+        let practice_kit_hint_text = if self.settings.keys.binds(KeyCode::Backspace) {
+            "Esc · Players & Teams"
+        } else {
+            "Backspace · Players & Teams"
+        };
+        let together_badge_sub = self.game.as_ref().and_then(|g| {
+            (g.is_kiu && g.kiu.layout == zakuro_gpu::ScreenLayout::Together).then_some(g.kiu.together_sub)
+        });
         let bottom_peeking = self
             .game
             .as_ref()
@@ -8185,6 +9442,7 @@ impl App {
         }
         let mut actions = Vec::new();
         let mut open_android_menu = false;
+        let mut open_multiplayer_badge = false;
         let overlay = gui.frame(window, |ui| {
             touch_overlay.draw(ui.ctx(), draw_game_mode, bottom_peeking, sprint_latched);
             if show_android_menu_btn {
@@ -8314,6 +9572,46 @@ impl App {
                             });
                     });
             }
+            if show_practice_pause_bar {
+                let top_offset = if room.is_some() { 42.0 } else { 12.0 };
+                egui::Area::new(egui::Id::new("kiu_practice_pause_bar"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, top_offset))
+                    .show(ui.ctx(), |ui| {
+                        menus::parchment_frame(6, 0.96).show(ui, |ui| {
+                            if menus::parchment_button(
+                                ui,
+                                "Players & Teams",
+                                egui::vec2(142.0, 26.0),
+                                false,
+                            )
+                            .clicked()
+                            {
+                                actions.push(menus::Action::TogetherPracticePlayers);
+                            }
+                        });
+                    });
+            }
+            if show_practice_kit_hint {
+                let hint_y = (ui.ctx().content_rect().height() * 0.118).max(32.0) + 4.0;
+                egui::Area::new(egui::Id::new("kiu_practice_kit_hint"))
+                    .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, hint_y))
+                    .interactable(false)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgba_unmultiplied(20, 15, 12, 178))
+                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(228, 198, 114, 165)))
+                            .corner_radius(5)
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(practice_kit_hint_text)
+                                        .small()
+                                        .color(egui::Color32::from_rgb(243, 235, 221)),
+                                );
+                            });
+                    });
+            }
             if show_how_to_play_skip_hint {
                 egui::Area::new(egui::Id::new("how_to_play_skip_hint"))
                     .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -12.0))
@@ -8350,7 +9648,12 @@ impl App {
             }
             match &game {
                 Some((name, fps, recompiled)) => {
-                    actions.extend(menus.game(ui, name, show_fps.then_some(*fps), *recompiled, fast, jobs, saved.as_deref()))
+                    menus.in_multiplayer = room.is_some() || room_connecting;
+                    menus.in_together_practice = in_together_practice;
+                    if menus.in_multiplayer {
+                        menus.cheats_open = false;
+                    }
+                    actions.extend(menus.game(ui, name, show_fps.then_some(*fps), *recompiled, fast, jobs, &slot_saved))
                 }
                 None if kiu_mode => {
                     let stage = match &compile_status {
@@ -8370,11 +9673,77 @@ impl App {
             }
             actions.extend(menus.options(ui.ctx(), settings, Some(&pad_snapshot), hud_preview));
             actions.extend(menus.settings(ui.ctx(), settings));
+            if let Some(room_view) = &room {
+                if game.is_some()
+                    && !menus.menu_open
+                    && !menus.settings_open
+                    && !menus.options_open
+                    && !menus.cheats_open
+                    && !menus.multiplayer_open
+                    && !menus.hud_editor_open
+                {
+                    let badge_right = if show_android_menu_btn {
+                        10.0 + android_menu_insets[2] + 48.0
+                    } else if fast {
+                        92.0
+                    } else {
+                        10.0
+                    };
+                    let badge_top = if show_android_menu_btn {
+                        10.0 + android_menu_insets[1]
+                    } else {
+                        10.0
+                    };
+                    let (badge_anchor, badge_x, badge_y) = match together_badge_sub {
+                        // Together menu screens (`0..=6`) & Final Standings (`11`): place neatly
+                        // in the empty right margin of KIU's black bottom footer bar so it never
+                        // collides with `Show/Hide Stats`, `LIGHT/DARK`, `RULES`, `OK!`, or
+                        // Final Standings rows.
+                        Some(sub)
+                            if sub <= kiu_common::TOGETHER_SUB_RULES
+                                || sub == kiu_common::TOGETHER_SUB_STANDINGS =>
+                        (
+                            kiu_multiplayer::RoomBadgeAnchor::BottomRight,
+                            10.0,
+                            3.0,
+                        ),
+                        // Practice Range (`7`): place in the empty black header gap between
+                        // the rule pills and `PLAYERS / OPTIONS`.
+                        Some(kiu_common::TOGETHER_SUB_PRACTICE) => (
+                            kiu_multiplayer::RoomBadgeAnchor::TopCenter,
+                            40.0,
+                            4.0,
+                        ),
+                        // Match HUD (`10`), Victory Podium (`8`), Mystery Bonus (`9`), & Solo:
+                        // top-right corner is clear of HUD chrome.
+                        _ => (
+                            kiu_multiplayer::RoomBadgeAnchor::TopRight,
+                            badge_right,
+                            badge_top,
+                        ),
+                    };
+                    if kiu_multiplayer::draw_room_badge(
+                        ui.ctx(),
+                        room_view,
+                        badge_anchor,
+                        badge_x,
+                        badge_y,
+                    ) {
+                        open_multiplayer_badge = true;
+                    }
+                }
+            }
             #[cfg(not(target_os = "horizon"))]
             actions.extend(menus.achievements_modal(ui.ctx(), settings));
             menus.changelog_modal(ui.ctx());
             if menus.multiplayer_open {
-                actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));
+                actions.extend(menus.multiplayer(
+                    ui.ctx(),
+                    settings,
+                    room.as_ref(),
+                    room_connecting,
+                    &lan_rooms,
+                ));
             }
             if let Some(cheats) = &cheats {
                 actions.extend(menus.cheats(ui.ctx(), cheats));
@@ -8395,6 +9764,11 @@ impl App {
         }
         if open_android_menu {
             self.menus.menu_open = true;
+            self.keyboard.release();
+            self.touch_overlay.reset();
+        }
+        if open_multiplayer_badge {
+            self.menus.multiplayer_open = true;
             self.keyboard.release();
             self.touch_overlay.reset();
         }
@@ -8857,7 +10231,7 @@ mod tests {
         use zakuro_gpu::{GpuProfile, GpuTier, VulkanCompatInfo};
         let compat = VulkanCompatInfo::default();
 
-        // High-VRAM discrete GPU on 4K monitor -> 9x (2160p), 16x AF, 60fps interp, 6x window.
+        // High-VRAM discrete GPU on 4K monitor -> capped at 6x (1440p) auto-default, 16x AF, 60fps interp, 6x window.
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
@@ -8865,7 +10239,7 @@ mod tests {
             Some(2160),
             Some(2160),
         );
-        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (9, 6, 16, true));
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (6, 6, 16, true));
 
         // High-VRAM discrete GPU on 1440p monitor -> 6x (1440p), 4x window, 16x AF, 60fps interp.
         let mut s = Settings::default();
@@ -8907,7 +10281,7 @@ mod tests {
         );
         assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (6, 3, 16, true));
 
-        // Base Apple M1-M4 (7-10 GPU cores / fanless laptops over MoltenVK) -> 4x (960p), 8x AF, 60fps interp.
+        // Base Apple M1-M4 (7-10 GPU cores / fanless laptops over MoltenVK) -> 3x (720p), 8x AF, 60fps interp.
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
@@ -8915,7 +10289,7 @@ mod tests {
             Some(1600),
             Some(800),
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
 
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
@@ -8924,7 +10298,7 @@ mod tests {
             Some(1964),
             Some(982),
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
 
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
@@ -8933,7 +10307,7 @@ mod tests {
             Some(1964),
             Some(982),
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
 
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
@@ -9344,6 +10718,26 @@ mod tests {
     }
 
     #[test]
+    fn multiplayer_keeps_emulation_running_when_overlays_or_pause_are_open() {
+        // Single-player: Esc menu, Settings, Options, and F1 pause all halt emulation.
+        assert!(should_step_emulation(true, false, false, false, false, false, false));
+        assert!(!should_step_emulation(true, true, false, false, false, false, false));
+        assert!(!should_step_emulation(true, false, true, false, false, false, false));
+        assert!(!should_step_emulation(true, false, false, true, false, false, false));
+        assert!(!should_step_emulation(true, false, false, false, true, false, false));
+
+        // Live multiplayer room: emulation keeps running (Minecraft-style) across overlays & F1.
+        assert!(should_step_emulation(true, true, false, false, false, false, true));
+        assert!(should_step_emulation(true, false, true, false, false, false, true));
+        assert!(should_step_emulation(true, false, false, true, false, false, true));
+        assert!(should_step_emulation(true, false, false, false, true, false, true));
+
+        // Software keyboard or no running game still halts stepping.
+        assert!(!should_step_emulation(false, false, false, false, false, false, true));
+        assert!(!should_step_emulation(true, false, false, false, false, true, true));
+    }
+
+    #[test]
     fn advance_present_deadline_never_leaves_deadline_in_the_past() {
         let base = Instant::now();
         let iv = Duration::from_nanos(1_000_000_000 / 120); // 8.333 ms
@@ -9379,17 +10773,18 @@ mod tests {
     #[test]
     fn coupled_60_present_target_prevents_late_between_from_being_crushed_by_real() {
         let start = Instant::now();
-        // In non-blocking MAILBOX (`waits == false`), an even VBlank (`between`) starting
-        // late at +21 ms while next odd VBlank (`real`) is scheduled at +33.4 ms (12.4 ms
-        // later) must wait to at least +35 ms (14 ms gap).
+        // In non-blocking MAILBOX / FIFO_LATEST_READY (`waits == false`), an even VBlank
+        // (`between`) starting late at +21 ms while next odd VBlank (`real`) is scheduled at
+        // +33.4 ms (12.4 ms later) must wait a full FRAME_TIME (~16.715 ms > 60 Hz scanout)
+        // so `real` cannot land in the same 60 Hz scanout window and overwrite `between`.
         let between_at = start + Duration::from_millis(21);
         let next_frame = start + FRAME_TIME * 2;
         let target = coupled_60_present_target(next_frame, Some(between_at), true, false);
         assert!(
-            target.duration_since(between_at) >= Duration::from_millis(14),
-            "MAILBOX real present must keep >= 14 ms spacing after a late between present"
+            target.duration_since(between_at) >= FRAME_TIME,
+            "MAILBOX real present must keep >= FRAME_TIME spacing after a late between present"
         );
-        // When `next_frame` is already >= 14 ms after pre-present `start` (even if `present()`
+        // When `next_frame` is already >= FRAME_TIME after pre-present `start` (even if `present()`
         // itself took P = 4 ms in MAILBOX), schedule stays locked to exact FRAME_TIME with zero drift.
         let mail_start = start + FRAME_TIME;
         let _mail_end = mail_start + Duration::from_millis(4);
@@ -9476,5 +10871,67 @@ mod tests {
         sync_kiu_voice_volume(&mut mem, ptr_addr, 1.0, &mut active);
         assert!(!active);
         assert!((f32::from_bits(mem_read_u32(&mut mem, players_voice + 44)) - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn prune_extra_save_states_discards_only_slots_outside_1_to_9() {
+        let dir = std::env::temp_dir().join(format!("zakuro_prune_states_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "0.state",
+            "1.state",
+            "5.state",
+            "9.state",
+            "10.state",
+            "25.state",
+            "12.state.new",
+            "notes.txt",
+        ] {
+            std::fs::write(dir.join(name), b"test").unwrap();
+        }
+        let removed = prune_extra_save_states_in_dir(&dir);
+        assert_eq!(removed, 4);
+        assert!(dir.join("1.state").exists());
+        assert!(dir.join("5.state").exists());
+        assert!(dir.join("9.state").exists());
+        assert!(dir.join("notes.txt").exists());
+        assert!(!dir.join("0.state").exists());
+        assert!(!dir.join("10.state").exists());
+        assert!(!dir.join("25.state").exists());
+        assert!(!dir.join("12.state.new").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interp_load_guard_ignores_single_hitch_and_pauses_on_sustained_overload() {
+        let start = Instant::now();
+        let mut guard = InterpLoadGuard::default();
+
+        // Single shader-compile hitch (1 window of underruns, then clean) must never pause interp.
+        assert_eq!(guard.record_sample(start, true, true, 1, Some(59.0)), None);
+        assert_eq!(guard.record_sample(start + Duration::from_millis(500), true, true, 5, Some(40.0)), None);
+        assert_eq!(guard.record_sample(start + Duration::from_secs(1), true, true, 0, Some(59.8)), None);
+        assert!(!guard.is_throttled(start + Duration::from_secs(1)));
+
+        // Sustained moderate overload (3 consecutive windows) pauses interpolation for 15 s.
+        let t0 = start + Duration::from_secs(2);
+        assert_eq!(guard.record_sample(t0, true, true, 2, Some(50.0)), None);
+        assert_eq!(guard.record_sample(t0 + Duration::from_millis(500), true, true, 2, Some(50.0)), None);
+        assert_eq!(guard.record_sample(t0 + Duration::from_secs(1), true, true, 2, Some(50.0)), Some(15));
+        assert!(guard.is_throttled(t0 + Duration::from_secs(10)));
+
+        // Cooldown expires after 15 s; immediate heavy relapse backs off to 45 s.
+        let resume = t0 + Duration::from_secs(16);
+        assert!(!guard.is_throttled(resume));
+        assert_eq!(guard.record_sample(resume, true, true, 5, Some(38.0)), None);
+        assert_eq!(guard.record_sample(resume + Duration::from_millis(500), true, true, 6, Some(35.0)), Some(45));
+        assert!(guard.is_throttled(resume + Duration::from_secs(30)));
+
+        // Resetting (e.g. user lowered internal resolution) clears cooldown and backoff immediately.
+        guard.reset();
+        assert!(!guard.is_throttled(resume + Duration::from_secs(30)));
+        assert_eq!(guard.record_sample(resume + Duration::from_secs(31), true, true, 5, Some(38.0)), None);
+        assert_eq!(guard.record_sample(resume + Duration::from_secs(32), true, true, 5, Some(38.0)), Some(15));
     }
 }

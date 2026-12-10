@@ -73,6 +73,8 @@ const LAND_DIST_MAX_UNITS: f32 = 120.0;
 static TARGET_ASPECT_BITS: AtomicU32 = AtomicU32::new(CONSOLE_ASPECT.to_bits());
 static EXPAND_LAND_PITCH: AtomicBool = AtomicBool::new(true);
 static REPOSITION_DASH_LOCK_ON_ONLY: AtomicBool = AtomicBool::new(false);
+static MULTIPLAYER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DIALOG_ACTIVE_TICKS: AtomicU32 = AtomicU32::new(0);
 static LAND_CAMERA_DISTANCE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static LAND_FOV_OFFSET_DEG_BITS: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
 static RETICLE_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
@@ -164,6 +166,38 @@ pub fn reposition_dash_lock_on_only() -> bool {
     REPOSITION_DASH_LOCK_ON_ONLY.load(Ordering::Relaxed)
 }
 
+/// Toggles multiplayer fair-play mode for KIU AOT overrides (disables Z-Target auto lock-on
+/// while connected to or joining a networked multiplayer room).
+pub fn set_multiplayer_active(active: bool) {
+    MULTIPLAYER_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+/// Whether networked multiplayer fair-play mode is active (Z-Targeting disabled).
+#[inline]
+pub fn multiplayer_active() -> bool {
+    MULTIPLAYER_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Decrements the guest dialog-active hysteresis counter once per frame and returns
+/// `true` while KIU's native `Dialog::UpdateInput` (`0x0072_26C4`) is actively running.
+pub fn tick_dialog_active() -> bool {
+    let mut cur = DIALOG_ACTIVE_TICKS.load(Ordering::Relaxed);
+    loop {
+        if cur == 0 {
+            return false;
+        }
+        match DIALOG_ACTIVE_TICKS.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+}
+
 /// Sets the live target 3D camera aspect ratio for KIU top-screen cameras
 /// (`4/3` for CRT, `16/10` for Steam Deck, `5/3` for Console, `16/9` for Widescreen,
 /// `21/9` for Ultrawide). Takes effect on the very next rendered frame without restarting.
@@ -205,6 +239,11 @@ struct KiuAddresses {
     fn_pause_input: u32,
     fn_dialog_input: u32,
     fn_menu_touch_update: u32,
+    fn_submit_fighter_marker: u32,
+    fn_push_fighter_marker: u32,
+    fn_mii_can_enqueue: u32,
+    fn_mii_rt_alloc: u32,
+    fn_players_update_slot: u32,
     fn_menu_raycast: u32,
     fn_menu_dispatch_down: u32,
     enemy_list_guard: u32,
@@ -218,7 +257,7 @@ struct KiuAddresses {
 }
 
 impl KiuAddresses {
-    const fn override_addrs(self) -> [u32; 16] {
+    const fn override_addrs(self) -> [u32; 21] {
         [
             self.fn_on_foot_mode,
             self.fn_flying_mode,
@@ -236,6 +275,11 @@ impl KiuAddresses {
             self.fn_pause_input,
             self.fn_dialog_input,
             self.fn_menu_touch_update,
+            self.fn_submit_fighter_marker,
+            self.fn_push_fighter_marker,
+            self.fn_mii_can_enqueue,
+            self.fn_mii_rt_alloc,
+            self.fn_players_update_slot,
         ]
     }
 }
@@ -257,6 +301,11 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     fn_pause_input: 0x0060_DC7C,
     fn_dialog_input: 0x0072_26C4,
     fn_menu_touch_update: 0x00A3_95E0,
+    fn_submit_fighter_marker: 0x007C_D5E0,
+    fn_push_fighter_marker: 0x006F_0C94,
+    fn_mii_can_enqueue: 0x002D_C310,
+    fn_mii_rt_alloc: 0x002D_8BE4,
+    fn_players_update_slot: 0x0031_7558,
     fn_menu_raycast: 0x00A3_8324,
     fn_menu_dispatch_down: 0x00A3_8728,
     enemy_list_guard: 0x00D6_3710,
@@ -286,6 +335,11 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     fn_pause_input: 0x0060_DDC8,
     fn_dialog_input: 0x0072_285C,
     fn_menu_touch_update: 0x00A3_9864,
+    fn_submit_fighter_marker: 0x007C_D778,
+    fn_push_fighter_marker: 0x006F_0DE0,
+    fn_mii_can_enqueue: 0x002D_C3A8,
+    fn_mii_rt_alloc: 0x002D_8C7C,
+    fn_players_update_slot: 0x0031_75F0,
     fn_menu_raycast: 0x00A3_85A8,
     fn_menu_dispatch_down: 0x00A3_89AC,
     enemy_list_guard: 0x00D6_3710,
@@ -312,8 +366,8 @@ impl KiuRegion for Eur {
     const ADDRS: KiuAddresses = EUR_ADDRS;
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 16] = USA_ADDRS.override_addrs();
-pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 16] = EUR_ADDRS.override_addrs();
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 21] = USA_ADDRS.override_addrs();
+pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 21] = EUR_ADDRS.override_addrs();
 
 pub fn default_plugin_state() -> PluginState {
     let mut state = PluginState::default();
@@ -330,7 +384,7 @@ pub fn aot_compile_options(program_id: u64) -> CompileOptions {
     }
 }
 
-const USA_OVERRIDES: [(u32, OverrideFn); 16] = [
+const USA_OVERRIDES: [(u32, OverrideFn); 21] = [
     (USA_ADDRS.fn_on_foot_mode, override_006ea040::<Usa>),
     (USA_ADDRS.fn_flying_mode, override_00a3edcc::<Usa>),
     (USA_ADDRS.fn_air_reticle_keep, override_006d269c::<Usa>),
@@ -347,9 +401,14 @@ const USA_OVERRIDES: [(u32, OverrideFn); 16] = [
     (USA_ADDRS.fn_pause_input, override_0060dc7c::<Usa>),
     (USA_ADDRS.fn_dialog_input, override_007226c4::<Usa>),
     (USA_ADDRS.fn_menu_touch_update, override_00a395e0::<Usa>),
+    (USA_ADDRS.fn_submit_fighter_marker, override_007cd5e0::<Usa>),
+    (USA_ADDRS.fn_push_fighter_marker, override_006f0c94::<Usa>),
+    (USA_ADDRS.fn_mii_can_enqueue, override_002dc310::<Usa>),
+    (USA_ADDRS.fn_mii_rt_alloc, override_002d8be4::<Usa>),
+    (USA_ADDRS.fn_players_update_slot, override_00317558::<Usa>),
 ];
 
-const EUR_OVERRIDES: [(u32, OverrideFn); 16] = [
+const EUR_OVERRIDES: [(u32, OverrideFn); 21] = [
     (EUR_ADDRS.fn_on_foot_mode, override_006ea040::<Eur>),
     (EUR_ADDRS.fn_flying_mode, override_00a3edcc::<Eur>),
     (EUR_ADDRS.fn_air_reticle_keep, override_006d269c::<Eur>),
@@ -366,6 +425,11 @@ const EUR_OVERRIDES: [(u32, OverrideFn); 16] = [
     (EUR_ADDRS.fn_pause_input, override_0060dc7c::<Eur>),
     (EUR_ADDRS.fn_dialog_input, override_007226c4::<Eur>),
     (EUR_ADDRS.fn_menu_touch_update, override_00a395e0::<Eur>),
+    (EUR_ADDRS.fn_submit_fighter_marker, override_007cd5e0::<Eur>),
+    (EUR_ADDRS.fn_push_fighter_marker, override_006f0c94::<Eur>),
+    (EUR_ADDRS.fn_mii_can_enqueue, override_002dc310::<Eur>),
+    (EUR_ADDRS.fn_mii_rt_alloc, override_002d8be4::<Eur>),
+    (EUR_ADDRS.fn_players_update_slot, override_00317558::<Eur>),
 ];
 
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
@@ -1428,27 +1492,8 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                 vfp_set_s(&mut ec.ctx, 0, s0 + free_dx * YAW_PER_PIXEL);
                 vfp_set_s(&mut ec.ctx, 1, s1 + free_dy * PITCH_PER_PIXEL);
             }
-        } else if mark == MOUSE_LOOK_FREE {
-            // Direct free camera pan/tilt (yaw + pitch) without centering,
-            // swinging behind Pit, Z-targeting, or firing.
-            *zstate(&mut ec.plugin_state) = ZTargetState::default();
-            let mut across = f32::from_bits(mem_read32(&mut ec.ctx, MAILBOX + 4));
-            let mut down = f32::from_bits(mem_read32(&mut ec.ctx, MAILBOX + 8));
-            mem_write32(&mut ec.ctx, MAILBOX + 4, 0);
-            mem_write32(&mut ec.ctx, MAILBOX + 8, 0);
-            if !across.is_finite() {
-                across = 0.0;
-            }
-            if !down.is_finite() {
-                down = 0.0;
-            }
-            across += free_dx;
-            down += free_dy;
-            let s0 = vfp_s(&ec.ctx, 0);
-            let s1 = vfp_s(&ec.ctx, 1);
-            vfp_set_s(&mut ec.ctx, 0, s0 + across * YAW_PER_PIXEL);
-            vfp_set_s(&mut ec.ctx, 1, s1 + down * PITCH_PER_PIXEL);
         } else if mark == MOUSE_LOOK
+            || mark == MOUSE_LOOK_FREE
             || mark == MOUSE_LOOK_RECENTER
             || mark == MOUSE_LOOK_HOLD
             || mark == MOUSE_LOOK_CENTER
@@ -1501,15 +1546,19 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
             let (sp, cp) = aim_pitch.sin_cos();
             let (aim_fx, aim_fy, aim_fz) = (sy * cp, -sp, cy * cp);
 
-            let mut holding = mark == MOUSE_LOOK_HOLD;
+            let ztarget_allowed = !multiplayer_active();
+            let mut holding = ztarget_allowed && mark == MOUSE_LOOK_HOLD;
             let pos_ok = px.is_finite() && py.is_finite() && pz.is_finite();
+            if !ztarget_allowed && zstate(&mut ec.plugin_state).locked_entity != 0 {
+                *zstate(&mut ec.plugin_state) = ZTargetState::default();
+            }
             if zstate(&mut ec.plugin_state).switch_cd > 0 {
                 zstate(&mut ec.plugin_state).switch_cd -= 1;
             }
 
-            if mark == MOUSE_LOOK_CENTER {
-                // Dedicated behind-Pit recenter (`L3`): always snap cleanly behind Pit,
-                // never hijacked by any nearby enemy.
+            if mark == MOUSE_LOOK_CENTER || (mark == MOUSE_LOOK_RECENTER && !ztarget_allowed) {
+                // Dedicated behind-Pit recenter (`L3`, or `R` while Z-Targeting is disabled in
+                // multiplayer): always snap cleanly behind Pit, never locking onto any target.
                 mem_write32(&mut ec.ctx, MAILBOX, MOUSE_LOOK);
                 holding = false;
                 let z = zstate(&mut ec.plugin_state);
@@ -1561,7 +1610,8 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
 
             // While holding R/L3 locked onto an enemy, flicking the right stick left or
             // right switches lock to the next visible enemy in that direction.
-            if holding
+            if ztarget_allowed
+                && holding
                 && zstate(&mut ec.plugin_state).locked_entity != 0
                 && zstate(&mut ec.plugin_state).switch_cd == 0
                 && pos_ok
@@ -1597,7 +1647,7 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
 
             // While R/L3 is held without a locked target, keep scanning the forward cone
             // so approaching or turning toward an enemy locks on automatically.
-            if holding && zstate(&mut ec.plugin_state).locked_entity == 0 && pos_ok {
+            if ztarget_allowed && holding && zstate(&mut ec.plugin_state).locked_entity == 0 && pos_ok {
                 let (found, part) = find_best_target(
                     &mut ec.ctx,
                     &R::ADDRS,
@@ -2330,7 +2380,8 @@ def_override!(fn override_004ecc78<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                 };
                 let lock_on_only = reposition_dash_lock_on_only();
                 let z = zstate(&mut ec.plugin_state);
-                let z_locked = z.locked_entity != 0
+                let z_locked = !multiplayer_active()
+                    && z.locked_entity != 0
                     && (mark == MOUSE_LOOK_HOLD || mark == MOUSE_LOOK_RECENTER || z.active != 0);
                 if should_force_reticle_active_flag_for_lock_on(
                     mask,
@@ -2849,6 +2900,14 @@ def_override!(fn override_0060dc7c<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
 def_override!(fn override_007226c4<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let dialog = (*aot_ctx).ctx.r[0];
+        if valid_guest_ptr(dialog) {
+            let flags = mem_read32(&mut (*aot_ctx).ctx, dialog.wrapping_add(0x270));
+            if (flags & DIALOG_FLAG_INTERACTIVE) != 0 {
+                // Keep dialog-modal state latched across 30 Hz -> 60 Hz frame cadence so
+                // Together's 16:9 presenter and touch mapper stay locked on the centered modal.
+                DIALOG_ACTIVE_TICKS.store(4, Ordering::Relaxed);
+            }
+        }
         let prev_sel = if valid_guest_ptr(dialog) {
             mem_read32(&mut (*aot_ctx).ctx, dialog.wrapping_add(0x294)) as i32
         } else {
@@ -3090,6 +3149,314 @@ def_override!(fn override_00a395e0<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
         (ec.ctx.n, ec.ctx.z, ec.ctx.c, ec.ctx.v, ec.ctx.q, ec.ctx.ge, ec.ctx.thumb) = saved_flags;
         for (i, &val) in saved_vfp.iter().enumerate() {
             *ec.ctx.vfp.add(i) = val;
+        }
+    }
+});
+
+const MARKER_OVERRIDE_NONE: u32 = 0;
+const MARKER_OVERRIDE_TEAMMATE: u32 = 1;
+const MARKER_OVERRIDE_OUT_OF_RANGE_ENEMY: u32 = 2;
+const MARKER_ENTRY_BYTES: u32 = 56;
+const MARKER_ENTRY_WORDS: usize = 14;
+const MARKER_ENTRY_COLOR_OFF: u32 = 0x28;
+const MARKER_TEAMMATE_WHITE_RGB: u32 = 0x00FF_FFFF;
+const MARKER_OUT_OF_RANGE_GREEN_RGB: u32 = 0x0077_F07C;
+
+/// Transient single-call marker mode passed synchronously from `override_007cd5e0`
+/// (`SubmitFighterMarker`) to its direct callee `override_006f0c94` (`PushFighterMarker`).
+static MARKER_OVERRIDE_KIND: AtomicU32 = AtomicU32::new(MARKER_OVERRIDE_NONE);
+
+/// Pure post-processing helper for `override_006f0c94` (`PushFighterMarker`) on a
+/// contiguous guest slice of `delta` 56-byte marker entries (`delta == 7` or `11`),
+/// returning the new entry count to commit at `[renderer + 0x08]`.
+fn rewrite_fighter_marker_entries(entries: &mut [[u32; MARKER_ENTRY_WORDS]], kind: u32) -> usize {
+    let delta = entries.len();
+    if delta != 7 && delta != 11 {
+        return delta;
+    }
+    const COLOR_WORD: usize = (MARKER_ENTRY_COLOR_OFF / 4) as usize;
+    match kind {
+        MARKER_OVERRIDE_TEAMMATE => {
+            // Keep +1 (Weapon Icon) and +2 (Teammate Team HP Bar).
+            entries[0] = entries[1];
+            entries[1] = entries[2];
+            if delta == 11 {
+                // Keep +7..+10 (3 name shadows + 1 foreground name) -> +2..+5.
+                for i in 0..4 {
+                    entries[2 + i] = entries[7 + i];
+                }
+                // Restore vanilla teammate white text on the foreground name quad (+5).
+                entries[5][COLOR_WORD] =
+                    (entries[5][COLOR_WORD] & 0xFF00_0000) | MARKER_TEAMMATE_WHITE_RGB;
+                6
+            } else {
+                2
+            }
+        }
+        MARKER_OVERRIDE_OUT_OF_RANGE_ENEMY => {
+            // Drop +0 (in-range lock-on diamond), shift +1..+delta down by 1.
+            for i in 0..(delta - 1) {
+                entries[i] = entries[i + 1];
+            }
+            // Recolor the 4 corner brackets (originally +3..+6, now +2..+5) to vanilla green.
+            for entry in entries.iter_mut().take(6).skip(2) {
+                entry[COLOR_WORD] = (entry[COLOR_WORD] & 0xFF00_0000) | MARKER_OUT_OF_RANGE_GREEN_RGB;
+            }
+            delta - 1
+        }
+        _ => delta,
+    }
+}
+
+// ============================================================================
+// Override: SubmitFighterMarker (`0x007CD5E0` USA / `0x007CD778` EUR)
+// ============================================================================
+// KIU natively draws `[Weapon Icon] + [Team-Colored HP Bar] + [Name]` overhead
+// ONLY for in-range enemies (`mode == 0`), hiding the HP bar & name on distant
+// enemies (`mode == 1`) and showing ONLY a floating white name on teammates
+// (`mode == 2`). Local player is already excluded by `FighterMarkerLoop`
+// (`0x00A2C2F0`) and double-checked here against `read_pit_fighter_entity`.
+//
+// Gated strictly on `OnlineManager::initialized` (`[0x00D6_35C0] + 0xB0 != 0`)
+// AND active battle engine (`[0x00EE_30A8] == 0x101`) so Solo chapters (e.g.
+// Magnus / Dark Pit) and Solo Practice Range are never altered.
+def_override!(fn override_007cd5e0<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let ec = &mut *aot_ctx;
+        // Only modify overhead markers during Together Mode battles / Practice Range.
+        let online_mgr = mem_read32(&mut ec.ctx, crate::KIU_ONLINE_MGR_GLOBAL);
+        let online_active = (0x00D0_0000..0x2000_0000).contains(&online_mgr)
+            && (online_mgr & 3) == 0
+            && mem_read8(&mut ec.ctx, online_mgr + crate::KIU_ONLINE_MGR_INIT_OFFSET) != 0;
+        if !online_active || mem_read32(&mut ec.ctx, 0x00EE_30A8) != 0x101 {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_submit_fighter_marker);
+            return;
+        }
+        let sp = ec.ctx.r[13];
+        let target_team = ec.ctx.r[3];
+        let fighter = mem_read32(&mut ec.ctx, sp.wrapping_add(4));
+        let local_player = read_pit_fighter_entity(&mut ec.ctx, &R::ADDRS);
+
+        // Never alter markers if the local player ever reaches SubmitFighterMarker.
+        if fighter != 0 && fighter == local_player {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_submit_fighter_marker);
+            return;
+        }
+
+        let orig_in_range = mem_read32(&mut ec.ctx, sp.wrapping_add(8));
+        let orig_local_team = mem_read32(&mut ec.ctx, sp.wrapping_add(12));
+        let is_teammate = target_team == orig_local_team;
+        let is_out_of_range_enemy = !is_teammate && orig_in_range == 0;
+
+        let kind = if is_teammate {
+            mem_write32(&mut ec.ctx, sp.wrapping_add(8), 1);
+            mem_write32(&mut ec.ctx, sp.wrapping_add(12), 0xFFFF_FFFF);
+            MARKER_OVERRIDE_TEAMMATE
+        } else if is_out_of_range_enemy {
+            mem_write32(&mut ec.ctx, sp.wrapping_add(8), 1);
+            MARKER_OVERRIDE_OUT_OF_RANGE_ENEMY
+        } else {
+            MARKER_OVERRIDE_NONE
+        };
+
+        MARKER_OVERRIDE_KIND.store(kind, Ordering::Relaxed);
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_submit_fighter_marker);
+        MARKER_OVERRIDE_KIND.store(MARKER_OVERRIDE_NONE, Ordering::Relaxed);
+
+        if kind != MARKER_OVERRIDE_NONE {
+            let ec = &mut *aot_ctx;
+            mem_write32(&mut ec.ctx, sp.wrapping_add(8), orig_in_range);
+            mem_write32(&mut ec.ctx, sp.wrapping_add(12), orig_local_team);
+        }
+    }
+});
+
+// ============================================================================
+// Override: PushFighterMarker (`0x006F0C94` USA / `0x006F0DE0` EUR)
+// ============================================================================
+// Post-processes the 56-byte 3D billboard entries just appended by `mode == 0`
+// (`+0`: target diamond, `+1`: weapon/angel/status icon, `+2`: team HP bar,
+// `+3..+6`: 4 target brackets, `+7..+10`: 3 name shadows + foreground name):
+//   - Teammates: strip target diamond & brackets so teammates are NEVER confused
+//     with enemies, keep `[Weapon Icon] + [Team-Colored HP Bar] + [White Name]`.
+//   - Out-of-range enemies: strip the lock-on diamond and recolor the 4 brackets
+//     to vanilla out-of-range green (`0x77F07C`) so players keep accurate range
+//     feedback while still seeing `[Weapon Icon] + [Enemy HP Bar] + [Red Name]`.
+def_override!(fn override_006f0c94<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let kind = MARKER_OVERRIDE_KIND.load(Ordering::Relaxed);
+        if kind == MARKER_OVERRIDE_NONE {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_push_fighter_marker);
+            return;
+        }
+
+        let renderer = (*aot_ctx).ctx.r[0];
+        if !valid_guest_ptr(renderer) {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_push_fighter_marker);
+            return;
+        }
+
+        let old_count = mem_read32(&mut (*aot_ctx).ctx, renderer.wrapping_add(0x08));
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_push_fighter_marker);
+        if !completed {
+            return;
+        }
+
+        let ec = &mut *aot_ctx;
+        let new_count = mem_read32(&mut ec.ctx, renderer.wrapping_add(0x08));
+        let buf = mem_read32(&mut ec.ctx, renderer.wrapping_add(0x208));
+        let delta = new_count.saturating_sub(old_count) as usize;
+        if !valid_guest_ptr(buf) || (delta != 7 && delta != 11) {
+            return;
+        }
+
+        let mut entries = [[0u32; 14]; 11];
+        for (i, entry) in entries.iter_mut().take(delta).enumerate() {
+            let base = buf.wrapping_add((old_count + i as u32).wrapping_mul(MARKER_ENTRY_BYTES));
+            for (w, slot) in entry.iter_mut().enumerate() {
+                *slot = mem_read32(&mut ec.ctx, base.wrapping_add((w as u32) * 4));
+            }
+        }
+        let kept = rewrite_fighter_marker_entries(&mut entries[..delta], kind);
+        for (i, entry) in entries.iter().take(kept).enumerate() {
+            let base = buf.wrapping_add((old_count + i as u32).wrapping_mul(MARKER_ENTRY_BYTES));
+            for (w, &val) in entry.iter().enumerate() {
+                mem_write32(&mut ec.ctx, base.wrapping_add((w as u32) * 4), val);
+            }
+        }
+        mem_write32(&mut ec.ctx, renderer.wrapping_add(0x08), old_count + kept as u32);
+    }
+});
+
+const MII_MGR_GLOBAL: u32 = 0x00D6_3658;
+const NET_MGR_GLOBAL: u32 = 0x00D6_36B4;
+const NET_MGR_PLAYERS_OFFSET: u32 = 0x2AC90;
+const NET_MGR_PLAYER_STRIDE: u32 = 0xD0;
+
+/// Returns `true` when `mii_mgr` (`[MiiMgr + 0xF8]`) holds a real dumped `CFL_Res.dat`
+/// (non-zero section offsets at `+0x04`) rather than Zakuro's all-zero placeholder.
+#[inline]
+unsafe fn mii_mgr_has_real_resource(ctx: &mut Context, mii_mgr: u32) -> bool {
+    if !valid_guest_ptr(mii_mgr) {
+        return false;
+    }
+    let res_buf = mem_read32(ctx, mii_mgr.wrapping_add(0xF8));
+    valid_guest_ptr(res_buf) && mem_read32(ctx, res_buf.wrapping_add(4)) != 0
+}
+
+// `MiiMgr::CanEnqueue` (`0x002DC310` USA / `0x002DC3A8` EUR):
+// Returns `0` when no real dumped `CFL_Res.dat` is loaded so KIU skips rendering
+// corrupted Mii FBOs and falls back to its built-in icons (e.g. `MenOnLocalBt_Dynamic0001`
+// little-person silhouette in Together Connection List and the default icon in Friends).
+// Always runs `call_original` (a 10-instruction read-only leaf) before overriding `r0 = 0`
+// so AOT return state (`r[15] = lr`, `thumb`, `budget`, `exit`) is updated properly even
+// when re-entered directly through `LoadedAot::enter()`.
+def_override!(fn override_002dc310<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let mii_mgr = (*aot_ctx).ctx.r[0];
+        let suppress = !mii_mgr_has_real_resource(&mut (*aot_ctx).ctx, mii_mgr);
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_mii_can_enqueue);
+        if completed && suppress {
+            (*aot_ctx).ctx.r[0] = 0;
+        }
+    }
+});
+
+// `MiiRT_alloc` (`0x002D8BE4` USA / `0x002D8C7C` EUR):
+// Zero-fills freshly allocated Morton-tiled RGBA8 Mii render target buffers (`w * h * 4`
+// bytes at `align128([rt + 0x08])`) so Save Select / Profile / StreetPass never display
+// uninitialized FCRAM garbage when `CFL_Res.dat` is absent.
+def_override!(fn override_002d8be4<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let rt = (*aot_ctx).ctx.r[0];
+        let w = (*aot_ctx).ctx.r[2];
+        let h = (*aot_ctx).ctx.r[3];
+        let sp = (*aot_ctx).ctx.r[13];
+        let ext_buf = if valid_guest_ptr(sp) {
+            mem_read32(&mut (*aot_ctx).ctx, sp)
+        } else {
+            1
+        };
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_mii_rt_alloc);
+        if !completed {
+            return;
+        }
+        let ec = &mut *aot_ctx;
+        if ext_buf == 0
+            && ec.ctx.r[0] != 0
+            && valid_guest_ptr(rt)
+            && w > 0
+            && w <= 256
+            && h > 0
+            && h <= 256
+        {
+            let raw = mem_read32(&mut ec.ctx, rt.wrapping_add(0x08));
+            if valid_guest_ptr(raw) {
+                let aligned = raw.wrapping_add(127) & !127;
+                if valid_guest_ptr(aligned) {
+                    let words = w.saturating_mul(h);
+                    for i in 0..words {
+                        mem_write32(&mut ec.ctx, aligned.wrapping_add(i * 4), 0);
+                    }
+                }
+            }
+        }
+    }
+});
+
+// `Players::UpdateSlot` (`0x00317558` USA / `0x003175F0` EUR):
+// In Together's Players list (`sub 5`), when no real `CFL_Res.dat` is present,
+// temporarily presents active human slots (`(flags & 5) == 1`) with the CPU icon
+// bit (`0x04`) set across the native call so KIU binds its crisp Light Angel /
+// Dark Angel / FFA Pit silhouette (`MenOnSeleq02Bt_Dynamic1001/1002/1011..`)
+// while preserving the host flag, player name, orange highlight, and weapon.
+def_override!(fn override_00317558<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let this_ptr = (*aot_ctx).ctx.r[0];
+        let slot_idx = (*aot_ctx).ctx.r[1];
+        let player_idx = (*aot_ctx).ctx.r[2];
+        let is_empty = (*aot_ctx).ctx.r[3];
+
+        let mut patched_player: Option<(u32, u8, Option<u8>)> = None;
+        if is_empty == 0 && player_idx < 16 && valid_guest_ptr(this_ptr) {
+            let mii_mgr = mem_read32(&mut (*aot_ctx).ctx, MII_MGR_GLOBAL);
+            if !mii_mgr_has_real_resource(&mut (*aot_ctx).ctx, mii_mgr) {
+                let net_mgr = mem_read32(&mut (*aot_ctx).ctx, NET_MGR_GLOBAL);
+                if valid_guest_ptr(net_mgr) {
+                    let player = net_mgr
+                        .wrapping_add(NET_MGR_PLAYERS_OFFSET)
+                        .wrapping_add(player_idx.wrapping_mul(NET_MGR_PLAYER_STRIDE));
+                    if valid_guest_ptr(player) {
+                        let flags = mem_read8(&mut (*aot_ctx).ctx, player.wrapping_add(0x24));
+                        if (flags & 0x05) == 0x01 {
+                            let ffa_mode = mem_read32(&mut (*aot_ctx).ctx, this_ptr.wrapping_add(0x1EC)) == 1;
+                            let mut saved_color = None;
+                            if ffa_mode {
+                                let cur_color = mem_read8(&mut (*aot_ctx).ctx, player.wrapping_add(0x25));
+                                if cur_color > 11 {
+                                    saved_color = Some(cur_color);
+                                    mem_write8(
+                                        &mut (*aot_ctx).ctx,
+                                        player.wrapping_add(0x25),
+                                        (slot_idx as u8) % 10,
+                                    );
+                                }
+                            }
+                            mem_write8(&mut (*aot_ctx).ctx, player.wrapping_add(0x24), flags | 0x04);
+                            patched_player = Some((player, flags, saved_color));
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_players_update_slot);
+
+        if let Some((player, orig_flags, saved_color)) = patched_player {
+            mem_write8(&mut (*aot_ctx).ctx, player.wrapping_add(0x24), orig_flags);
+            if let Some(orig_color) = saved_color {
+                mem_write8(&mut (*aot_ctx).ctx, player.wrapping_add(0x25), orig_color);
+            }
         }
     }
 });
@@ -3689,17 +4056,67 @@ mod tests {
 
     #[test]
     fn menu_hover_override_addrs_match_usa_and_eur() {
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 16);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 16);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 21);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 21);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[13], 0x0060_DC7C);
         assert_eq!(KIU_EUR_OVERRIDE_ADDRS[13], 0x0060_DDC8);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[14], 0x0072_26C4);
         assert_eq!(KIU_EUR_OVERRIDE_ADDRS[14], 0x0072_285C);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[15], 0x00A3_95E0);
         assert_eq!(KIU_EUR_OVERRIDE_ADDRS[15], 0x00A3_9864);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[16], 0x007C_D5E0);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[16], 0x007C_D778);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[17], 0x006F_0C94);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[17], 0x006F_0DE0);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[18], 0x002D_C310);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[18], 0x002D_C3A8);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[19], 0x002D_8BE4);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[19], 0x002D_8C7C);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[20], 0x0031_7558);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[20], 0x0031_75F0);
         assert_eq!(USA_ADDRS.fn_menu_raycast + 0x284, EUR_ADDRS.fn_menu_raycast);
         assert_eq!(USA_ADDRS.fn_menu_dispatch_down + 0x284, EUR_ADDRS.fn_menu_dispatch_down);
         assert_eq!(USA_ADDRS.menu_body_name_key, EUR_ADDRS.menu_body_name_key);
+    }
+
+    #[test]
+    fn fighter_marker_entry_rewrite_strips_teammate_brackets_and_recolors_distant_enemies() {
+        let make_batch = || {
+            let mut entries = [[0u32; 14]; 11];
+            for (i, e) in entries.iter_mut().enumerate() {
+                e[0] = 100 + i as u32;
+                e[10] = 0xAA_14_28_FA; // Red ABGR at +0x28
+            }
+            entries[10][10] = 0xAA_1C_50_FF; // Enemy red-orange name foreground
+            entries
+        };
+
+        // Teammate with name (11 -> 6: icon, hp bar, 4 name quads with white foreground).
+        let mut tm = make_batch();
+        assert_eq!(rewrite_fighter_marker_entries(&mut tm, MARKER_OVERRIDE_TEAMMATE), 6);
+        assert_eq!(tm[0][0], 101); // Weapon icon
+        assert_eq!(tm[1][0], 102); // Team-colored HP bar
+        assert_eq!(tm[2][0], 107); // Name shadow 0
+        assert_eq!(tm[5][0], 110); // Name foreground
+        assert_eq!(tm[5][10], 0xAA_FF_FF_FF);
+
+        // Teammate without name yet (7 -> 2: icon, hp bar).
+        let mut tm_no_name = make_batch();
+        assert_eq!(rewrite_fighter_marker_entries(&mut tm_no_name[..7], MARKER_OVERRIDE_TEAMMATE), 2);
+        assert_eq!(tm_no_name[0][0], 101);
+        assert_eq!(tm_no_name[1][0], 102);
+
+        // Out-of-range enemy (11 -> 10: drops diamond, keeps icon + hp + 4 green brackets + red name).
+        let mut oor = make_batch();
+        assert_eq!(rewrite_fighter_marker_entries(&mut oor, MARKER_OVERRIDE_OUT_OF_RANGE_ENEMY), 10);
+        assert_eq!(oor[0][0], 101); // Weapon icon
+        assert_eq!(oor[1][0], 102); // Enemy HP bar
+        for i in 2..6 {
+            assert_eq!(oor[i][0], 101 + i as u32);
+            assert_eq!(oor[i][10], 0xAA_77_F0_7C); // Vanilla out-of-range green
+        }
+        assert_eq!(oor[9][0], 110);
+        assert_eq!(oor[9][10], 0xAA_1C_50_FF); // Enemy red name preserved
     }
 
     #[test]

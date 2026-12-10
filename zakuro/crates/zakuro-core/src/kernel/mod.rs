@@ -81,7 +81,9 @@ impl Kernel {
             current_thread: None,
             next_tls_slot: 0,
             free_tls: std::collections::BTreeSet::new(),
-            next_guest_id: 0,
+            // Real 3DS thread IDs are non-zero (0 is treated as an unset/invalid
+            // thread ID by Nintendo SDK/NEX libraries such as Quazal Scheduler).
+            next_guest_id: 1,
             process_id: 0x22,
             program_id,
             memory_region,
@@ -143,7 +145,10 @@ impl Kernel {
             processor_id,
         );
         thread.guest_id = self.next_guest_id;
-        self.next_guest_id += 1;
+        self.next_guest_id = self.next_guest_id.wrapping_add(1);
+        if self.next_guest_id == 0 {
+            self.next_guest_id = 1;
+        }
         log::debug!(
             "created thread {id} '{}' entry=0x{entry:08X} sp=0x{stack_top:08X} prio={priority}",
             thread.name
@@ -807,7 +812,7 @@ mod tests {
         let third = kernel.create_thread("third", 0x0010_0000, 0x0FF0_0000, 0, 0x30, 0);
         assert_eq!(third, first);
         assert_eq!(kernel.thread(third).status, ThreadStatus::Ready);
-        assert_eq!(kernel.thread(third).guest_id, 3);
+        assert_eq!(kernel.thread(third).guest_id, 4);
         assert_eq!(kernel.thread(third).tls, tls);
         // the new thread's own object, not the one the ended thread had
         let object = kernel.thread_object(third);
@@ -851,5 +856,27 @@ mod tests {
         svc::dispatch(&mut system, 0x0A);
         let wakeup = system.kernel.thread(main).wakeup_at.expect("yielding thread sleeps for YIELD_TICKS");
         assert!(wakeup < crate::CYCLES_PER_FRAME, "negative sleep must not wrap into a long sleep: {wakeup}");
+    }
+
+    #[test]
+    fn thread_guest_ids_are_nonzero_for_main_and_wraparound() {
+        let mut system = crate::System::new(crate::Config::default());
+        let main = system.kernel.create_thread("main", 0x0010_0000, 0x1000_0000, 0, 0x30, 0);
+        system.kernel.schedule(&mut system.cpu, 0);
+        assert_eq!(system.kernel.current_thread, Some(main));
+        assert_ne!(system.kernel.thread(main).guest_id, 0);
+
+        // svcGetThreadId(CURRENT_THREAD) must return a non-zero thread ID for main thread.
+        system.cpu.regs[1] = 0xFFFF_8000;
+        svc::dispatch(&mut system, 0x37);
+        assert_eq!(system.cpu.regs[0], 0);
+        assert_eq!(system.cpu.regs[1], 1);
+
+        // Wraparound past u32::MAX must skip 0.
+        system.kernel.next_guest_id = u32::MAX;
+        let t_max = system.kernel.create_thread("max", 0x0010_0000, 0x0FF0_0000, 0, 0x30, 0);
+        let t_wrap = system.kernel.create_thread("wrap", 0x0010_0000, 0x0FE0_0000, 0, 0x30, 0);
+        assert_eq!(system.kernel.thread(t_max).guest_id, u32::MAX);
+        assert_eq!(system.kernel.thread(t_wrap).guest_id, 1);
     }
 }

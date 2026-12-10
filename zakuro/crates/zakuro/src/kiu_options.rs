@@ -86,6 +86,7 @@ impl Menus {
             .max_width(width)
             .max_height(max_height)
             .show(ctx, |ui| {
+                crate::pad_nav::begin_settings_nav_frame(ui.ctx(), self.settings_tab.index());
                 ui.multiply_opacity(vis);
                 paper(ui.visuals_mut());
                 ui.set_width(width - 2.0 * MARGIN as f32);
@@ -104,23 +105,27 @@ impl Menus {
                 let scroll_max_h = (max_height - 185.0 - tabs_h).max(110.0);
                 let scroll_min_h = scroll_max_h.min(340.0);
                 let tab_eased = smootherstep(self.tab_anim);
-                let tab_alpha = (0.35 + 0.65 * tab_eased).clamp(0.0, 1.0);
-                let tab_shift = ((1.0 - tab_eased) * 14.0 * self.tab_dir).clamp(-14.0, 14.0);
+                let tab_alpha = (0.18 + 0.82 * tab_eased).clamp(0.0, 1.0);
+                let tab_shift = ((1.0 - tab_eased) * 22.0 * self.tab_dir).clamp(-22.0, 22.0);
 
-                egui::ScrollArea::vertical()
+                let scroll_out = egui::ScrollArea::vertical()
                     .id_salt(("kiu_settings_scroll", self.settings_tab.index()))
                     .min_scrolled_height(scroll_min_h)
                     .max_height(scroll_max_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        crate::pad_nav::set_settings_nav_in_scroll(ui.ctx(), true);
                         ui.multiply_opacity(tab_alpha);
                         let content_w = (ui.available_width() - 8.0).max(240.0);
-                        ui.horizontal(|ui| {
-                            if tab_shift > 0.25 {
-                                ui.add_space(tab_shift);
-                            }
-                            ui.vertical(|ui| {
-                                ui.set_width((content_w - tab_shift.abs()).max(220.0));
+                        let base_rect = ui.available_rect_before_wrap();
+                        let shifted_rect = egui::Rect::from_min_size(
+                            pos2(base_rect.min.x + tab_shift, base_rect.min.y),
+                            vec2(content_w, base_rect.height().max(1.0)),
+                        );
+                        let inner_resp = ui.scope_builder(
+                            egui::UiBuilder::new().max_rect(shifted_rect),
+                            |ui| {
+                                ui.set_width(content_w);
                                 match self.settings_tab {
                                     SettingsTab::Graphics => tab_graphics(ui, self, settings, &mut actions),
                                     SettingsTab::Hud => tab_hud(
@@ -138,9 +143,20 @@ impl Menus {
                                     SettingsTab::Community => tab_community(ui, &mut actions),
                                 }
                                 ui.add_space(6.0);
-                            });
-                        });
+                            },
+                        );
+                        // Ensure the ScrollArea tracks the true vertical extent even while sliding horizontally.
+                        let used_h = (inner_resp.response.rect.max.y - base_rect.min.y).max(0.0);
+                        ui.allocate_space(vec2(content_w, (used_h - (ui.cursor().min.y - base_rect.min.y)).max(0.0)));
+                        crate::pad_nav::set_settings_nav_in_scroll(ui.ctx(), false);
                     });
+                crate::pad_nav::record_settings_scroll(
+                    ui.ctx(),
+                    ui.layer_id(),
+                    scroll_out.id,
+                    scroll_out.inner_rect,
+                    scroll_out.content_size,
+                );
 
                 ui.add_space(10.0);
                 // Subtle parchment rule above pinned Back bar.
@@ -157,13 +173,15 @@ impl Menus {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.add_space(back_lead);
-                    if parchment_button(ui, "← Back", vec2(back_w, 32.0), false).clicked() {
+                    let back_resp = parchment_button(ui, "← Back", vec2(back_w, 32.0), false);
+                    crate::pad_nav::record_settings_back(ui.ctx(), back_resp.id);
+                    if back_resp.clicked() {
                         close_requested = true;
                     }
                 });
                 ui.add_space(10.0);
 
-                footer(ui, "Esc goes back. Changes save automatically.", vis);
+                footer(ui, "Esc / B goes back · L / R switches tabs · Changes save automatically.", vis);
 
                 // Decorative black vines in the parchment's top corners.
                 let edge = ui.min_rect().expand(MARGIN as f32);
@@ -209,6 +227,7 @@ impl Menus {
 
         let draw_tab = |ui: &mut Ui, tab: SettingsTab, w: f32, h: f32, active: bool| -> bool {
             let mut resp = parchment_button(ui, tab.label(), vec2(w, h), active);
+            crate::pad_nav::record_settings_tab(ui.ctx(), resp.id, active);
             if tab == SettingsTab::System && has_update {
                 let badge_pos = pos2(resp.rect.right() - 4.0, resp.rect.top() + 3.0);
                 let painter = ui.painter().with_clip_rect(ui.ctx().content_rect());
@@ -382,9 +401,10 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                             for level in [1u32, 2, 4, 8, 16] {
                                 ui.selectable_value(&mut settings.anisotropy, level, af_label(level));
                             }
-                        });
+                        })
+                        .response
                 })
-                .response
+                .inner
             });
             row(ui, "FPS limit", "Target frame rate. Game speed & audio stay 1x; above 60 FPS, Frame interpolation renders smooth intermediate 3D frames (disable VSync to exceed monitor Hz).", |ui| {
                 egui::ComboBox::from_id_salt("kiu_fps_limit")
@@ -398,7 +418,7 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                     .response
             });
             let interpolates = gpu && settings.renderer == Renderer::Vulkan && settings.fps_limit != FpsLimit::Fps30;
-            row(ui, "Frame interpolation", "Interpolates 3D motion between Kid Icarus's 30 fps frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). Requires GPU + Vulkan.", |ui| {
+            row(ui, "Frame interpolation", "Interpolates 3D motion between Kid Icarus's 30 fps frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). Adds ~1 game frame (~33 ms) of input latency — disable for snappiest raw aiming at 30 fps. Requires GPU + Vulkan.", |ui| {
                 ui.add_enabled(interpolates, egui::Checkbox::new(&mut settings.frame_interpolation, ""))
             });
             row(ui, "VSync", "Syncs frames to display refresh. Disable for lowest mouse-aim latency or uncapped FPS above your monitor's refresh rate.", |ui| {
@@ -5271,6 +5291,14 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             row(ui, "Aim speed (Land battles)", "Camera turn sensitivity in land battles.", |ui| {
                 ui.add(egui::Slider::new(&mut settings.land_aim_speed, 0.1..=5.0))
             });
+            if !cfg!(target_os = "android") {
+                row(
+                    ui,
+                    "Mouse acceleration",
+                    "Off (default): 1:1 raw linear mouse aim in both Air and Land battles. On: softens small, slow mouse movements for finer micro-adjustments.",
+                    |ui| ui.checkbox(&mut settings.mouse_acceleration, ""),
+                );
+            }
             row(
                 ui,
                 "Invert Air aim",
@@ -5314,7 +5342,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                 row(
                     ui,
                     "Camera pan mode (Land)",
-                    "How free camera pan behaves on foot for Mouse & Keyboard: Box Aim lets you aim inside the center box and hold/toggle Free Camera Pan to look freely; Direct Camera moves Pit's camera 1:1 at all times.",
+                    "How on-foot mouse look behaves: Direct Camera (default) turns Pit's camera 1:1 at all times like a standard PC shooter; Box Aim moves the reticle inside the center box and lets you hold/toggle Free Camera Pan.",
                     |ui| {
                         egui::ComboBox::from_id_salt("kiu_kb_cam_mode_combo")
                             .width(cw)
@@ -5473,13 +5501,14 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
         draw_action_grid(ui, "kiu_kb_menus", &Keys::KIU_MENU_ACTIONS);
 
         ui.add_space(10.0);
-        egui::CollapsingHeader::new(RichText::new("Extra 3DS Buttons (ZR / C-Stick)").strong().color(INK))
+        let extra_hdr = egui::CollapsingHeader::new(RichText::new("Extra 3DS Buttons (ZR / C-Stick)").strong().color(INK))
             .id_salt("kiu_kb_extra_header")
             .default_open(false)
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 draw_action_grid(ui, "kiu_kb_extra", &Keys::KIU_EXTRA_ACTIONS);
             });
+        crate::pad_nav::record_settings_row(ui.ctx(), extra_hdr.header_response.id);
     }
     if let Some(idx) = pending_lmb_rebind {
         let bind = menus.rebind_capture.commit_with(InputAtom::Mouse(MouseBind::Left));
@@ -6801,7 +6830,7 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
             row(
                 ui,
                 "Player nickname",
-                "Console & default Mii nickname (up to 10 characters). Applies on next launch or Reset.",
+                "Console & Together multiplayer nickname (up to 10 characters). Applied live in Together mode.",
                 |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut settings.nickname)
@@ -7211,7 +7240,10 @@ fn row(ui: &mut Ui, name: &str, hint: &str, add: impl FnOnce(&mut Ui) -> egui::R
         ui.add_space(4.0);
         ui.label(name).on_hover_text(hint);
     });
-    add(ui).on_hover_text(hint);
+    let resp = add(ui).on_hover_text(hint);
+    if resp.enabled() && resp.sense.is_focusable() {
+        crate::pad_nav::record_settings_row(ui.ctx(), resp.id);
+    }
     ui.end_row();
 }
 
@@ -7248,7 +7280,7 @@ fn footer(ui: &mut Ui, text: &str, alpha: f32) {
         });
 }
 
-/// Parchment widget styling: crisp ink on white, crimson when hovered/selected.
+/// Parchment widget styling: crisp ink on white, warm gold-parchment fill on hover/active/open.
 fn paper(visuals: &mut egui::Visuals) {
     visuals.override_text_color = Some(INK);
     visuals.extreme_bg_color = Color32::WHITE;
@@ -7256,13 +7288,29 @@ fn paper(visuals: &mut egui::Visuals) {
     visuals.selection.bg_fill = RED;
     visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
     let widgets = &mut visuals.widgets;
-    for (widget, edge) in [(&mut widgets.inactive, INK), (&mut widgets.hovered, RED), (&mut widgets.active, RED), (&mut widgets.open, RED)] {
-        widget.bg_fill = Color32::WHITE;
-        widget.weak_bg_fill = Color32::WHITE;
-        widget.bg_stroke = Stroke::new(1.2, edge);
-        widget.fg_stroke = Stroke::new(1.5, INK);
-    }
-    widgets.hovered.weak_bg_fill = PAPER_LINE;
+    widgets.inactive.bg_fill = Color32::WHITE;
+    widgets.inactive.weak_bg_fill = Color32::from_rgb(252, 248, 240);
+    widgets.inactive.bg_stroke = Stroke::new(1.2, INK);
+    widgets.inactive.fg_stroke = Stroke::new(1.5, INK);
+
+    let hover_fill = Color32::from_rgb(248, 232, 190);
+    widgets.hovered.bg_fill = hover_fill;
+    widgets.hovered.weak_bg_fill = hover_fill;
+    widgets.hovered.bg_stroke = Stroke::new(1.6, RED);
+    widgets.hovered.fg_stroke = Stroke::new(1.6, INK);
+
+    let active_fill = Color32::from_rgb(252, 224, 146);
+    widgets.active.bg_fill = active_fill;
+    widgets.active.weak_bg_fill = active_fill;
+    widgets.active.bg_stroke = Stroke::new(1.8, RED);
+    widgets.active.fg_stroke = Stroke::new(1.8, INK);
+
+    let open_fill = Color32::from_rgb(250, 234, 192);
+    widgets.open.bg_fill = open_fill;
+    widgets.open.weak_bg_fill = open_fill;
+    widgets.open.bg_stroke = Stroke::new(1.6, RED);
+    widgets.open.fg_stroke = Stroke::new(1.6, INK);
+
     widgets.noninteractive.bg_stroke = Stroke::new(1.0, INK);
     widgets.noninteractive.fg_stroke = Stroke::new(1.0, INK);
 }
@@ -7518,7 +7566,7 @@ impl Menus {
         let subtitle = format!("v{cur_ver} — {}", kiu_common::VERSION_TAGLINE);
         let mut close_requested = false;
 
-        egui::Window::new("kiu changelog")
+        let win_resp = egui::Window::new("kiu changelog")
             .id(egui::Id::new("kiu changelog"))
             .order(egui::Order::Foreground)
             .title_bar(false)
@@ -7550,7 +7598,7 @@ impl Menus {
                 ui.add_space(10.0);
 
                 let scroll_h = (max_height - 196.0).max(110.0);
-                egui::ScrollArea::vertical()
+                let scroll_out = egui::ScrollArea::vertical()
                     .id_salt("kiu_changelog_scroll")
                     .max_height(scroll_h)
                     .auto_shrink([false, false])
@@ -7560,6 +7608,13 @@ impl Menus {
                         render_markdown_changelog(ui, RAW_CHANGELOG_MD);
                         ui.add_space(8.0);
                     });
+                crate::pad_nav::record_active_scroll(
+                    ui.ctx(),
+                    ui.layer_id(),
+                    scroll_out.id,
+                    scroll_out.inner_rect,
+                    scroll_out.content_size,
+                );
 
                 ui.add_space(10.0);
                 let (rule_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
@@ -7581,6 +7636,9 @@ impl Menus {
                     }
                 });
             });
+        if let Some(resp) = win_resp {
+            ctx.move_to_top(resp.response.layer_id);
+        }
 
         if close_requested {
             self.changelog_open = false;
@@ -7625,7 +7683,7 @@ impl Menus {
 
                 let scroll_max_h = (max_height - 178.0).max(120.0);
                 let scroll_min_h = scroll_max_h.min(360.0);
-                egui::ScrollArea::vertical()
+                let scroll_out = egui::ScrollArea::vertical()
                     .id_salt("kiu_achievements_scroll")
                     .min_scrolled_height(scroll_min_h)
                     .max_height(scroll_max_h)
@@ -7636,6 +7694,13 @@ impl Menus {
                         tab_achievements(ui, self, settings, &mut actions);
                         ui.add_space(6.0);
                     });
+                crate::pad_nav::record_active_scroll(
+                    ui.ctx(),
+                    ui.layer_id(),
+                    scroll_out.id,
+                    scroll_out.inner_rect,
+                    scroll_out.content_size,
+                );
 
                 ui.add_space(10.0);
                 let (rule_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
@@ -10270,6 +10335,8 @@ mod tests {
                 &out_dir.join("pause_menu.png"),
                 Box::new(move |ctx| {
                     egui::Area::new(egui::Id::new("qa_pause_host")).show(ctx, |ui| {
+                        let mut qa_slots: [Option<String>; 9] = std::array::from_fn(|_| None);
+                        qa_slots[0] = Some("saved 2m ago".to_owned());
                         let _ = menus.game(
                             ui,
                             "Kid Icarus: Uprising",
@@ -10277,7 +10344,7 @@ mod tests {
                             true,
                             false,
                             &[],
-                            Some("2m ago"),
+                            &qa_slots,
                         );
                     });
                 }),

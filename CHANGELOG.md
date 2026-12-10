@@ -2,6 +2,59 @@
 
 All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
 
+## [0.4.0] - 2026-12-10 — Together At Last
+
+### Added
+- **Online & Local Multiplayer — Full Together Mode (PC + Android, Cross-Play & USA ↔ EUR):**
+  - Play **Light vs. Dark** and **Free-for-All** online with up to 6 players across Windows, Linux / Steam Deck, macOS, and Android (including USA ↔ EUR cross-region matches) through a new parchment **Multiplayer** menu with Light vs. Dark Pit/Dark Pit backdrop, vector padlock icons, inline locked-room password prompts, and a live corner status badge (`Room · NP · Host / Ping · Direct / Relayed`).
+  - **Invite / Friends:** Zero port-forwarding private rooms over encrypted **Iroh QUIC P2P** with read-only `Direct` vs. `Relayed (<region>)` connection diagnostics and host ping readout, plus a **Hide IP (Private Cloud Relay)** toggle that routes unlisted invite-code rooms through Cloudflare edge relays so neither hosts nor players ever see each other's IP address.
+  - **Public Rooms:** Built-in **IP-protected Cloudflare edge public room browser** with dedicated **Browse & Join** and **Create Public Room** views, **11 selectable global regions** (`Auto (Nearest)`, `NA-West`, `NA-East`, `South America`, `EU-West`, `EU-East`, `Middle East`, `Africa`, `Asia-NE (JP/KR)`, `Asia-SE`, `Oceania`), selectable **Max Players** (`2–6`), optional room passwords, and an advanced **Custom Server...** drawer.
+  - **LAN & Legacy Citra / Azahar Compatibility:** Automatic UDP **LAN** room discovery alongside legacy **Citra / Azahar (UDP ENet)** room support.
+  - **Lobby & Fair-Play Features:** Persistent multiplayer **Nickname** (saved automatically and synced into Together mode in place of your save-file name), host **Kick / Ban** controls, automatic host promotion, continuous emulation while paused/in menus during online sessions, and automatic lockouts for Cheats, Save States, and Z-Target auto lock-on while connected to a room.
+  - *(Note: **Pretendo Online** is currently disabled/coming later, and Nintendo Switch remains offline/local-only for now.)*
+- **Full 16:9 Single-Screen Together Mode UI & Match HUD (PC + Android + NX):**
+  - Rebuilt Together mode end-to-end for 16:9 single-screen play: Hub, Mode Select, Gear Select, Waiting Room / Practice Range (with **Players & Teams** quick access in the Pause menu), Live Matches (**Light vs. Dark** and **Free-for-All**), and Post-Match **Podium**, **Mystery Bonus**, and **Final Standings** screens.
+  - Added **overhead player HP & weapon markers**, the **selected Power name** centered above the Light vs. Dark team bar, a **condensed picked-up item slot** beside the Powers tray, Mii silhouette fallbacks when no system Mii resource file is present, and a smooth **slide-off / slide-back team healthbar toggle** (rebindable — defaults to **`Tab`** on keyboard and **`D-Pad Up`** on controller, while keeping `F2` / `R3` as the classic dual-screen escape hatch).
+- **9-Slot Save State Dropdown Selector (PC + Android):**
+  - Replaced the sideways `DragValue` slot bar in the Pause menu with a full-width 9-slot (`1–9`) **Save State dropdown** showing each slot's saved timestamp or `Empty` status — fully navigable by controller — and automatically discards any legacy state files outside slots `1–9`.
+- **Automatic Desktop / TV UI Scaling & Smooth Major Tab Animations (PC + Android):**
+  - Automatically scales Pause, Settings, and Multiplayer menus with window size and TV / high-DPI displays so text and controls stay crisp and legible from couch distance.
+  - Added smooth bidirectional horizontal slide-and-fade transitions when switching major tabs in both **Settings** and **Multiplayer** (with **L / R** bumper cycling in both).
+- **Nintendo Switch 16:9 Widescreen Default (NX):**
+  - Made **16:9 Widescreen** the default aspect ratio on Nintendo Switch (eliminating side black bars on 1280×720 displays) with a toggleable `16:9 Widescreen` / `5:3 (3DS)` Video option and updated touchscreen coordinates.
+
+### Changed
+- **Refined Default Mouse Aim & Sprint Behavior (PC):**
+  - Updated default mouse aim to **Always On** with **Mouse Acceleration off**, and improved Walk/Run responsiveness so activating Sprint while already moving transitions cleanly without needing to stop first.
+- **Save State Schema Revision & Parchment Notice Dialog (PC + Android):**
+  - Tagged save states with schema revision `-r2` for the new multiplayer service state so incompatible states from older builds display a clear parchment **NOTICE** modal instead of raw binary decoder errors.
+
+### Performance
+- **Vulkan `FIFO_LATEST_READY` & Multiplayer Transport Tuning (PC + Android):**
+  - Preferred `VK_KHR/EXT_present_mode_fifo_latest_ready` before queued `FIFO` for lower-latency tear-free presentation on supported drivers, and capped first-launch auto-resolution at `6×` (`1440p`).
+  - Coalesced outbound P2P frame batches with buffered QUIC reads on a 4-worker Tokio runtime and omitted coarse Cloudflare `locationHint` on `Auto` region so public rooms spawn on the closest edge PoP.
+
+### Fixed
+- **Controller Menu Navigation, Dropdowns & Button Highlight Overhaul (#67, PC + Android):**
+  - Switched vertical controller navigation outside popups from linear `Tab` walking to true **2D spatial row navigation** (`ArrowUp`/`ArrowDown` across rows, `ArrowLeft`/`ArrowRight` across horizontal siblings and sliders) with deterministic Tab Bar ↔ ScrollArea ↔ Back bridging — eliminating `Up`/`Down` jumping sideways across buttons, tabs, and slider number boxes.
+  - Trapped controller focus strictly inside open `ComboBox` dropdown popups so pressing **Up** at the top or **Down** at the bottom never exits the dropdown, and pressing **Confirm (A)** selects the item, auto-closes the dropdown, and restores focus to the dropdown trigger.
+  - Filled focused and hovered interiors of parchment buttons, `ComboBox`es, checkboxes, and dropdown items with warm Kid Icarus gold/parchment highlights rather than only changing outlines.
+  - Made modal error/notice popups (`NOTICE`) cleanly dismissible via controller **A**, **B**, or **Esc** without leaking input to or closing menus underneath.
+  - Fixed controller scrollbars in Settings, Changelog, Achievements, and Multiplayer so D-Pad / Left Stick smoothly scrolls all the way to the bottom past the last focusable item, and added smooth **Right-Stick** scrolling across all overlay menus.
+- **60 FPS Frame Interpolation Pacing Under `MAILBOX` / `FIFO_LATEST_READY` on Steam Deck & 60 Hz Displays (PC):**
+  - Raised `coupled_60`'s minimum non-blocking present spacing to a full `FRAME_TIME` (`~16.715 ms`), preventing fast odd-VBlank `real` presents from overtaking slightly-late even-VBlank `between` presents inside the same 60 Hz scanout window and causing periodic 30 ↔ 60 FPS bursts.
+  - Added a multiplayer-only adaptive interpolation safety guard that temporarily pauses 60+ FPS interpolation if a weak or throttled GPU falls below 100% emulation speed during a match (single-player is unaffected), and tuned base Apple Silicon (M1–M4) first-launch defaults to `3×` internal resolution.
+- **macOS LAN Discovery & AMD Windows OpenGL 3.3 Core Startup Fixes (PC):**
+  - Added `NSLocalNetworkUsageDescription`, `SO_REUSEPORT`, per-interface `IP_MULTICAST_IF`, and directed subnet broadcasts so macOS Sequoia LAN hosting and browsing work reliably across multi-interface hosts.
+  - Removed a GLSL 4.20 uniform initializer from the OpenGL 3.30 Core presenter shader that caused strict AMD Windows Adrenalin drivers to fail startup, and routed backend startup errors to `zakuro.log`.
+- **Together Mode Stability, Tutorial Menu Lockout & Solo HUD Isolation (PC + Android + NX):**
+  - Fixed an issue where watching the initial Together mode tutorial could leave `Esc` clicking through submenus or lock out the Escape/Settings menu until restart.
+  - Scoped Together Waiting Room and Live Match HUD detection tightly so Solo Chapter 1 and the Practice Area are never misdetected, fixed blue HUD background artifacts when items/powers activate in matches, fixed loading-tip and angel-name alignment quirks, and fixed a prefetch-abort crash in `MiiMgr::CanEnqueue` / Together nickname sync.
+  - Fixed Multiplayer modal z-ordering so `Region` and `Max Players` dropdowns render cleanly above the modal, and fixed post-match UDS teardown hangs.
+- **Multiplayer Security Audit Fixes & RecompLauncher Pipe Reconnect (PC + Android):**
+  - Applied security hardening across the Cloudflare lobby worker, P2P, TCP, UDS, Download Play, and cheat-lockout layers.
+  - Dropped unused achievement events and added automatic Windows named-pipe reconnect retries for RecompLauncher syncing.
+
 ## [0.3.9] - 2026-12-06 — Treasure Hunt
 
 ### Added

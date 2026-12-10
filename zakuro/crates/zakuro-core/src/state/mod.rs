@@ -20,8 +20,10 @@ use crate::services::ServiceState;
 use crate::{GuestMemory, Pacing, System, HISTORY_LENGTH};
 
 const MAGIC: &[u8; 8] = b"ZAKUROST";
-/// what a state holds changes from one version to the next.
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// What a state holds changes whenever serialized console/service structs change.
+/// Includes a schema revision suffix so dev/pre-release format changes within the
+/// same crate version reject incompatible states cleanly instead of failing mid-decode.
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-r2");
 
 /// everything but memory, as it is written.
 #[derive(Serialize)]
@@ -174,13 +176,18 @@ impl System {
         let length = reader.u32()? as usize;
         let version = String::from_utf8_lossy(reader.take(length)?).into_owned();
         if version != VERSION {
-            return Err(format!("it was saved by Zakuro {version}, and this is {VERSION}"));
+            return Err(format!(
+                "it was saved by an older or different build ({version}; this build expects {VERSION}). Save a new state in this slot to replace it"
+            ));
         }
         if reader.u64()? != self.kernel.program_id {
             return Err("it was saved from another game".into());
         }
         let state = reader.section()?;
-        let saved: Saved = postcard::from_bytes(&state).map_err(|error| format!("the state could not be read, {error}"))?;
+        let saved: Saved = postcard::from_bytes(&state).map_err(|error| {
+            log::warn!("save state postcard decode failed: {error}");
+            "it is from an incompatible build or is corrupted. Save a new state in this slot to replace it".to_owned()
+        })?;
         let memories = [reader.section()?, reader.section()?, reader.section()?, reader.section()?];
         let phys = &self.memory.phys;
         let sizes = [phys.fcram.len(), phys.vram.len(), phys.dsp_ram.len(), phys.axi_wram.len()];
@@ -200,6 +207,17 @@ impl System {
         // wake the state's threads for jobs they never queued
         self.gpu.wait_idle();
         let _ = self.gpu.take_done();
+        {
+            use std::sync::atomic::Ordering::{Relaxed, Release};
+            let flags = self.gpu.flags();
+            flags.on_together_modal_gpu.store(false, Relaxed);
+            flags.on_together_drawer_gpu.store(false, Relaxed);
+            flags.together_rendered_active.store(false, Relaxed);
+            flags.together_rendered_valid.store(false, Release);
+        }
+        // Leave any active wireless session BEFORE overwriting memory/kernel/services
+        // so live peers receive `Wireless::Leave`.
+        crate::services::uds::disconnect_room(self);
         let phys = &mut self.memory.phys;
         for (memory, store) in memories.iter().zip([&mut phys.fcram, &mut phys.vram, &mut phys.dsp_ram, &mut phys.axi_wram]) {
             store.copy_from_slice(memory);
@@ -213,6 +231,10 @@ impl System {
         self.services.fs.files = files;
         // the computer's camera on while the state has a camera capturing
         crate::services::cam::capturing(self);
+        // drop any stale wireless session from the loaded state so it does not
+        // linger as a ghost network
+        crate::services::uds::end_after_load(self);
+        crate::services::soc::end_after_load(self);
         // the recompiled code of the modules goes where the state has them
         if let Some(library) = &mut self.recompiled {
             for module in &self.cro.modules {

@@ -3237,23 +3237,21 @@ mod tests {
         );
         assert!(dp_entry.has_romfs, "Dark Pit Over Pit should be classified as RomFS");
 
-        let rom_path = Path::new("/home/ankitjoju/.local/share/zakuro/game/kid_icarus_uprising.cci");
-        if rom_path.is_file() {
-            let mut title = zakuro_fs::Title::load(rom_path).expect("load real KIU ROM");
+        if let Some(rom_path) = std::env::var_os("KIU_TEST_ROM").map(PathBuf::from).filter(|p| p.is_file()) {
+            let mut title = zakuro_fs::Title::load(&rom_path).expect("load real KIU ROM");
             let summary = mods::lay(&mut title, Some(&data_dir));
             println!("Real ROM LayeredFS summary for Dark Pit Over Pit: {summary:?}");
             assert!(summary.replaced > 0 || summary.added > 0, "Dark Pit mod must replace/add real ROM files");
         }
 
         // 4. Real local 2.8GB Weapons HD zip import + Pack::open_many verification
-        let hd_zip = Path::new("/home/ankitjoju/Downloads/Kid Icarus Uprising Weapons HD (1.4.2).zip");
-        if hd_zip.is_file() {
+        if let Some(hd_zip) = std::env::var_os("KIU_TEST_HD_ZIP").map(PathBuf::from).filter(|p| p.is_file()) {
             let t0 = Instant::now();
             let progress_ticks = AtomicU64::new(0);
             let hd_entry = import_local_path(
                 &data_dir,
                 TEST_TID,
-                hd_zip,
+                &hd_zip,
                 None,
                 &|_| {
                     progress_ticks.fetch_add(1, Ordering::Relaxed);

@@ -32,5 +32,7 @@
 	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>Kid Icarus: Uprising Recompiled uses the camera when scanning AR Idol Cards.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Kid Icarus: Uprising Recompiled uses the local network to discover and connect to nearby LAN multiplayer rooms.</string>
 </dict>
 </plist>
