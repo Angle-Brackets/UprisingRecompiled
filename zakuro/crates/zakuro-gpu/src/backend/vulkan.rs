@@ -7,6 +7,7 @@ use std::sync::Arc;
 use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
+use super::vulkan_async::AsyncPresenter;
 use super::vulkan_overlay::OverlayPainter;
 use super::{place_slices, stereo_fuse_backdrops, stereo_stage_viewports, GpuScreen, Overlay, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport};
 use crate::raster::hardware::{can_render, render_device};
@@ -31,6 +32,9 @@ const HUB_CONSTANTS: u32 = 80;
 
 /// how many frames may be recorded before waiting on the oldest.
 const FRAMES_IN_FLIGHT: usize = 2;
+/// semaphores the present thread's acquires signal, handed out in turn; see
+/// vulkan_async for why this many are enough.
+const ACQUIRE_POOL: usize = FRAMES_IN_FLIGHT + 2;
 
 /// a whole image, as the area of it a screen takes and the bounds its
 /// samples keep within, for the fragment shader.
@@ -175,6 +179,22 @@ pub struct VulkanPresenter {
     stale: bool,
     /// consecutive Horizon swapchain acquire timeouts before rebuilding.
     acquire_timeouts: u32,
+    /// the thread presenting and acquiring when presents do not wait for
+    /// the display, see vulkan_async.
+    async_present: Option<AsyncPresenter>,
+    /// held to use the queue, the renderer's lock when it shares the device.
+    queue_lock: Arc<std::sync::Mutex<()>>,
+    /// the semaphores the present thread acquires with, and the next one.
+    acquire_pool: Vec<vk::Semaphore>,
+    acquire_next: usize,
+    /// a semaphore of the pool may be signalled with nothing to wait on it,
+    /// an acquired image dropped: the pool is made anew before it is used.
+    acquire_pool_dirty: bool,
+    /// the present thread was asked for the current swapchain's first image.
+    async_primed: bool,
+    /// the semaphore of an image taken from the present thread and not
+    /// submitted yet.
+    async_taken: Option<vk::Semaphore>,
 }
 
 impl VulkanPresenter {
@@ -578,7 +598,17 @@ impl VulkanPresenter {
             safe_area: 1.0,
             stale: false,
             acquire_timeouts: 0,
+            async_present: None,
+            queue_lock: Arc::new(std::sync::Mutex::new(())),
+            acquire_pool: Vec::new(),
+            acquire_next: 0,
+            acquire_pool_dirty: false,
+            async_primed: false,
+            async_taken: None,
         };
+        if let Some(shared) = &presenter.shared {
+            presenter.queue_lock = shared.queue_lock.clone();
+        }
 
         presenter.build_swapchain()?;
         Ok(presenter)
@@ -779,6 +809,97 @@ impl VulkanPresenter {
         Ok(())
     }
 
+    /// whether the present thread is used with the swapchain as it is: when
+    /// presents do not wait for the display, so FIFO paces as it always did.
+    fn wants_async(&self) -> bool {
+        !self.waits && AsyncPresenter::wanted() && !cfg!(any(target_os = "horizon", target_os = "android"))
+    }
+
+    /// has the present thread finish everything it was given, so the
+    /// swapchain is this thread's again, noting a dropped acquisition.
+    fn drain_async(&mut self) {
+        let dropped = self.async_present.as_ref().and_then(|async_present| async_present.drain());
+        let semaphores: Vec<vk::Semaphore> =
+            dropped.map(|acquired| acquired.semaphore).into_iter().chain(self.async_taken.take()).collect();
+        if !semaphores.is_empty() {
+            // an image acquired and never drawn: a submission waiting on its
+            // semaphore takes the signal, so the semaphore can be used again
+            // and the image is done with before the swapchain goes
+            let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; semaphores.len()];
+            let submit = vk::SubmitInfo::default().wait_semaphores(&semaphores).wait_dst_stage_mask(&stages);
+            let _queue = self.queue_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // SAFETY: the queue is held, the semaphores are signalled or about to be
+            if unsafe { self.device.queue_submit(self.queue, &[submit], vk::Fence::null()) }.is_err() {
+                self.acquire_pool_dirty = true;
+            }
+        }
+        self.async_primed = false;
+    }
+
+    /// makes the acquire semaphores anew, the device idle.
+    fn remake_acquire_pool(&mut self) -> Result<(), PresentError> {
+        unsafe {
+            for semaphore in self.acquire_pool.drain(..) {
+                self.device.destroy_semaphore(semaphore, None);
+            }
+            for _ in 0..ACQUIRE_POOL {
+                let semaphore = self
+                    .device
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                    .map_err(vk_fail("creating an acquire semaphore"))?;
+                self.acquire_pool.push(semaphore);
+            }
+        }
+        self.acquire_next = 0;
+        self.acquire_pool_dirty = false;
+        Ok(())
+    }
+
+    fn next_acquire_semaphore(&mut self) -> vk::Semaphore {
+        let semaphore = self.acquire_pool[self.acquire_next % self.acquire_pool.len()];
+        self.acquire_next = self.acquire_next.wrapping_add(1);
+        semaphore
+    }
+
+    /// starts or stops the present thread to match the swapchain, and has it
+    /// acquire the swapchain's first image. false when it is not used.
+    fn prime_async(&mut self) -> Result<bool, PresentError> {
+        if !self.wants_async() {
+            if self.async_present.is_some() {
+                self.drain_async();
+                self.async_present = None;
+            }
+            return Ok(false);
+        }
+        if self.async_present.is_none() {
+            match AsyncPresenter::new(self.swapchain_device.clone(), self.queue, self.queue_lock.clone()) {
+                Ok(async_present) => {
+                    log::info!("presenting on a thread of its own");
+                    self.async_present = Some(async_present);
+                }
+                Err(error) => {
+                    log::warn!("{error}, presenting from the drawing thread");
+                    return Ok(false);
+                }
+            }
+        }
+        if !self.async_primed {
+            if self.acquire_pool_dirty || self.acquire_pool.is_empty() {
+                {
+                    let _queue = self.queue_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    unsafe { self.device.device_wait_idle() }.map_err(vk_fail("waiting for idle"))?;
+                }
+                self.remake_acquire_pool()?;
+            }
+            let semaphore = self.next_acquire_semaphore();
+            if let Some(async_present) = &self.async_present {
+                async_present.start(self.swapchain, semaphore);
+            }
+            self.async_primed = true;
+        }
+        Ok(true)
+    }
+
     fn destroy_swapchain_resources(&mut self) {
         self.swapchain_images.clear();
         unsafe {
@@ -876,6 +997,7 @@ impl VulkanPresenter {
         if self.surface == vk::SurfaceKHR::null() && self.swapchain == vk::SwapchainKHR::null() {
             return;
         }
+        self.drain_async();
         let queue_lock = self.shared.as_ref().map(|shared| shared.queue_lock.clone());
         let _queue = queue_lock.as_ref().map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         unsafe {
@@ -1080,7 +1202,10 @@ impl VulkanPresenter {
                 )
                 .expect("begin command buffer");
         }
+        let probe = crate::stats::probe_start();
+        crate::stats::probe_count(crate::stats::P_OVERLAY_TEX, overlay.textures.len() as u64);
         painter.upload(device, &self.memory_properties, command_buffer, self.frame, overlay)?;
+        crate::stats::probe(crate::stats::P_REC_OVERLAY, probe);
         unsafe {
 
             for screen in &self.screens {
@@ -1508,12 +1633,28 @@ impl Presenter for VulkanPresenter {
             self.defer(overlay);
             return Ok(());
         }
+        // what the present thread found since the last frame
+        if let Some(async_present) = &self.async_present {
+            if async_present.take_stale() {
+                self.stale = true;
+            }
+            if let Some(error) = async_present.take_error() {
+                log::warn!("presenting failed on the present thread: {error}, rebuilding the swapchain");
+                self.stale = true;
+            }
+        }
+        if self.async_taken.is_some() {
+            // the last frame took an image and failed before submitting it,
+            // the rebuild below takes its semaphore's signal
+            self.stale = true;
+        }
         if self.stale {
             // the swapchain no longer matches the window. rebuilding it is
             // what lets a minimized window come back: while minimized the
             // surface has no size, nothing is built, and stale stays set
             // until the window is restored to a size again, so the guard
             // below for an empty extent must not come first.
+            self.drain_async();
             let queue_lock = self.shared.as_ref().map(|shared| shared.queue_lock.clone());
             let _queue = queue_lock.as_ref().map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
             unsafe { self.device.device_wait_idle() }.map_err(vk_fail("waiting for idle"))?;
@@ -1540,7 +1681,10 @@ impl Presenter for VulkanPresenter {
 
         let frame = self.frame;
         let fence = self.in_flight[frame];
-        match unsafe { self.device.wait_for_fences(&[fence], true, PRESENT_WAIT_NS) } {
+        let probe = crate::stats::probe_start();
+        let waited = unsafe { self.device.wait_for_fences(&[fence], true, PRESENT_WAIT_NS) };
+        crate::stats::probe(crate::stats::P_FENCE, probe);
+        match waited {
             Ok(()) => {}
             Err(vk::Result::TIMEOUT) => {
                 self.defer(overlay);
@@ -1556,18 +1700,49 @@ impl Presenter for VulkanPresenter {
             capture.flush_slot(frame);
         }
 
-        let acquired = unsafe {
-            self.swapchain_device.acquire_next_image(
-                self.swapchain,
-                PRESENT_WAIT_NS,
-                self.image_available[frame],
-                vk::Fence::null(),
-            )
+        let probe = crate::stats::probe_start();
+        let use_async = self.prime_async()?;
+        let mut wait_semaphore = self.image_available[frame];
+        let acquired = if use_async {
+            let taken = self.async_present.as_ref().map_or(Err(vk::Result::NOT_READY), |async_present| {
+                async_present.take_acquired(std::time::Duration::from_secs(1))
+            });
+            match taken {
+                Ok(acquired) => {
+                    self.async_taken = Some(acquired.semaphore);
+                    wait_semaphore = acquired.semaphore;
+                    Ok((acquired.index, acquired.suboptimal))
+                }
+                Err(vk::Result::NOT_READY) => {
+                    // nothing was being acquired: ask again next frame
+                    self.async_primed = false;
+                    Err(vk::Result::NOT_READY)
+                }
+                Err(error) => {
+                    self.async_primed = false;
+                    Err(error)
+                }
+            }
+        } else {
+            unsafe {
+                self.swapchain_device.acquire_next_image(
+                    self.swapchain,
+                    PRESENT_WAIT_NS,
+                    self.image_available[frame],
+                    vk::Fence::null(),
+                )
+            }
         };
+        crate::stats::probe(crate::stats::P_ACQUIRE, probe);
+        let probe = crate::stats::probe_start();
         let (image_index, suboptimal) = match acquired {
             Ok(result) => {
                 self.acquire_timeouts = 0;
                 result
+            }
+            Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) if use_async => {
+                self.defer(overlay);
+                return Ok(());
             }
             Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {
                 self.defer(overlay);
@@ -1648,6 +1823,7 @@ impl Presenter for VulkanPresenter {
         painter.free(frame, overlay);
         self.overlay = Some(painter);
         recorded?;
+        crate::stats::probe(crate::stats::P_RECORD, probe);
 
         for screen in &mut self.screens {
             if screen.dirty {
@@ -1655,7 +1831,7 @@ impl Presenter for VulkanPresenter {
             }
         }
 
-        let wait = [self.image_available[frame]];
+        let wait = [wait_semaphore];
         let signal = [self.render_finished[image_index as usize]];
         let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
         let buffers = [command_buffer];
@@ -1664,14 +1840,31 @@ impl Presenter for VulkanPresenter {
             .wait_dst_stage_mask(&stages)
             .command_buffers(&buffers)
             .signal_semaphores(&signal);
-        // the renderer submits on its own thread to the same queue
-        let queue_lock = self.shared.as_ref().map(|shared| shared.queue_lock.clone());
-        let _queue = queue_lock.as_ref().map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        // the renderer submits on its own thread to the same queue, and the
+        // present thread presents on it
+        let queue_lock = self.queue_lock.clone();
+        let probe = crate::stats::probe_start();
+        let _queue = queue_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let held = std::time::Instant::now();
         unsafe {
             self.device
                 .queue_submit(self.queue, &[submit], fence)
                 .map_err(vk_fail("submitting"))?;
+        }
+        crate::stats::probe(crate::stats::P_SUBMIT, probe);
+        if use_async {
+            drop(_queue);
+            crate::stats::QUEUE_HELD_NS.fetch_add(held.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.async_taken = None;
+            let next = self.next_acquire_semaphore();
+            if let Some(async_present) = &self.async_present {
+                async_present.present(self.swapchain, image_index, self.render_finished[image_index as usize], next);
+            }
+            self.frame = (self.frame + 1) % FRAMES_IN_FLIGHT;
+            if suboptimal && !cfg!(target_os = "android") {
+                self.stale = true;
+            }
+            return Ok(());
         }
 
         let swapchains = [self.swapchain];
@@ -1680,7 +1873,9 @@ impl Presenter for VulkanPresenter {
             .wait_semaphores(&signal)
             .swapchains(&swapchains)
             .image_indices(&indices);
+        let probe = crate::stats::probe_start();
         let result = unsafe { self.swapchain_device.queue_present(self.queue, &present) };
+        crate::stats::probe(crate::stats::P_PRESENT, probe);
         drop(_queue);
         crate::stats::QUEUE_HELD_NS.fetch_add(held.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 
@@ -1769,6 +1964,8 @@ impl Presenter for VulkanPresenter {
 
 impl Drop for VulkanPresenter {
     fn drop(&mut self) {
+        self.drain_async();
+        self.async_present = None;
         let queue_lock = self.shared.as_ref().map(|shared| shared.queue_lock.clone());
         let _queue = queue_lock.as_ref().map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         unsafe {
@@ -1788,6 +1985,9 @@ impl Drop for VulkanPresenter {
                 self.swapchain_device.destroy_swapchain(self.swapchain, None);
             }
             for semaphore in self.image_available.drain(..) {
+                self.device.destroy_semaphore(semaphore, None);
+            }
+            for semaphore in self.acquire_pool.drain(..) {
                 self.device.destroy_semaphore(semaphore, None);
             }
             for semaphore in self.render_finished.drain(..) {

@@ -610,6 +610,7 @@ fn init_app(
         replay_epoch: 0,
         replay_start: Instant::now(),
         last_replay_rendered: None,
+        uploaded_screens: [None, None],
         spent: Spent::default(),
         paused: false,
         away: Away::default(),
@@ -1990,6 +1991,10 @@ struct App {
     /// `(epoch, t)` of the most recent `prepare_replay(t)` GPU submit so Uncapped
     /// presentation does not flood the GPU queue with identical `t` replays.
     last_replay_rendered: Option<(u64, f32)>,
+    /// the pixels last handed to the Vulkan presenter for the top and bottom
+    /// screens, kept so the same picture is not copied up to the GPU again
+    /// at every presentation between two frames.
+    uploaded_screens: [Option<std::sync::Arc<Vec<u8>>>; 2],
     /// how long emulating and showing frames took since the title was last
     /// updated, for the frame rate's log.
     spent: Spent,
@@ -7910,10 +7915,14 @@ impl App {
         }
 
         if self.last_title_update.elapsed() >= Duration::from_millis(500) {
+            let shown_count = self.shown;
             let shown = self.shown as f32 / self.last_title_update.elapsed().as_secs_f32();
             self.shown_fps = shown;
             self.shown = 0;
             self.last_title_update = Instant::now();
+            if let Some(probes) = zakuro_gpu::stats::probe_report(shown_count as u64) {
+                log::info!(target: "zakuro::probe", "{shown:.0} shown/s, per shown picture (ms): {probes}");
+            }
             if let Some(game) = &self.game {
                 let Spent { emulating, showing } = std::mem::take(&mut self.spent);
                 log::debug!(
@@ -9911,7 +9920,9 @@ impl App {
             }
         }
         self.sync_cursor_visibility();
+        let probe = zakuro_gpu::stats::probe_start();
         let overlay = self.interface(event_loop);
+        zakuro_gpu::stats::probe(zakuro_gpu::stats::P_UI, probe);
         let blank = |screen: Screen| ((std::sync::Arc::new(Vec::new()), screen.width(), screen.height()), None);
         // the right eye's picture only while the 3D shows
         let stereo = self.settings.stereo != settings::Stereo3d::Off;
@@ -9924,11 +9935,13 @@ impl App {
                     let reuse = last_replay_rendered
                         .is_some_and(|(ep, prev_t)| ep == replay_epoch && (t - prev_t).abs() < min_step);
                     if !reuse {
+                        let probe = zakuro_gpu::stats::probe_start();
                         if game.system.prepare_replay(t) {
                             last_replay_rendered = Some((replay_epoch, t));
                         } else {
                             last_replay_rendered = None;
                         }
+                        zakuro_gpu::stats::probe(zakuro_gpu::stats::P_REPLAY, probe);
                     }
                 } else {
                     game.system.clear_replay_showing();
@@ -9947,11 +9960,14 @@ impl App {
                 } else {
                     game.last_secondary_frame = u64::MAX;
                 }
-                (
+                let probe = zakuro_gpu::stats::probe_start();
+                let screens = (
                     shown(&mut game.system, Screen::Top),
                     shown(&mut game.system, Screen::Bottom),
                     stereo.then(|| shown_right(&mut game.system)).flatten(),
-                )
+                );
+                zakuro_gpu::stats::probe(zakuro_gpu::stats::P_SCREENS, probe);
+                screens
             }
             None => {
                 last_replay_rendered = None;
@@ -9963,12 +9979,35 @@ impl App {
         let Some(backend) = &mut self.backend else { return true };
         let (((top, top_width, top_height), top_gpu), ((bottom, bottom_width, bottom_height), bottom_gpu)) = (top, bottom);
         let ((right, right_width, right_height), right_gpu) = right;
+        // a picture read from memory that the presenter already has is not
+        // copied up again: an empty one has it show what it has. only the
+        // Vulkan presenter keeps its pictures that way
+        let reuses = matches!(backend, present::Backend::Vulkan(_));
+        let mut fresh = [true; 2];
+        for (index, (pixels, gpu)) in [(&top, &top_gpu), (&bottom, &bottom_gpu)].into_iter().enumerate() {
+            let uploaded = &mut self.uploaded_screens[index];
+            if !reuses || gpu.is_some() || pixels.is_empty() {
+                *uploaded = None;
+            } else if uploaded.as_ref().is_some_and(|last| std::sync::Arc::ptr_eq(last, pixels)) {
+                fresh[index] = false;
+            } else {
+                *uploaded = Some(pixels.clone());
+            }
+        }
+        let top_pixels: &[u8] = if fresh[0] { &top } else { &[] };
+        let bottom_pixels: &[u8] = if fresh[1] { &bottom } else { &[] };
+        let probe = zakuro_gpu::stats::probe_start();
         let result = backend.present(
-            ScreenImage { width: top_width, height: top_height, pixels: &top, gpu: top_gpu },
-            ScreenImage { width: bottom_width, height: bottom_height, pixels: &bottom, gpu: bottom_gpu },
+            ScreenImage { width: top_width, height: top_height, pixels: top_pixels, gpu: top_gpu },
+            ScreenImage { width: bottom_width, height: bottom_height, pixels: bottom_pixels, gpu: bottom_gpu },
             ScreenImage { width: right_width, height: right_height, pixels: &right, gpu: right_gpu },
             &overlay,
         );
+        zakuro_gpu::stats::probe(zakuro_gpu::stats::P_BACKEND, probe);
+        if result.is_err() {
+            // what the presenter has is not known now, it gets the pixels again
+            self.uploaded_screens = [None, None];
+        }
         match result {
             Ok(()) | Err(PresentError::OutOfDate) => {}
             Err(error) => {
@@ -10032,6 +10071,7 @@ fn shown(system: &mut System, screen: Screen) -> (zakuro_core::Screen, Option<Gp
         let scale = system.gpu.scale();
         return ((std::sync::Arc::new(Vec::new()), screen.width() * scale, screen.height() * scale), Some(gpu));
     }
+    zakuro_gpu::stats::probe_count(zakuro_gpu::stats::P_CPU_SCREENS, 1);
     (system.read_screen_scaled(screen), None)
 }
 

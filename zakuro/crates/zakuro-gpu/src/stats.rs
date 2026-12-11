@@ -20,6 +20,107 @@ pub fn set_timing_enabled(enabled: bool) {
     TIMING_ENABLED.store(enabled, Ordering::Relaxed);
 }
 
+/// ZAKURO_PRESENT_PROBE=1: where the CPU time of each shown picture goes, by
+/// phase (see PROBE_NAMES), added up in nanoseconds and logged with the
+/// frame rate. Off by default, a single relaxed load per phase when off.
+pub static PROBE_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("ZAKURO_PRESENT_PROBE").is_some());
+pub static PROBE: [AtomicU64; PROBE_NAMES.len()] = [const { AtomicU64::new(0) }; PROBE_NAMES.len()];
+pub const PROBE_NAMES: [&str; 23] = [
+    "ui", "replay", "screens", "backend", "fence", "acquire", "record", "submit", "present",
+    "rp_begin", "rp_twin", "rp_draw", "rp_xfer", "rp_submit", "rp_other", "rp_mid_submits",
+    "twin_copies", "twin_clears", "twin_copy_mpix",
+    "rec_overlay", "overlay_tex_uploads", "scr_ref", "cpu_screens",
+];
+pub const P_UI: usize = 0;
+pub const P_REPLAY: usize = 1;
+pub const P_SCREENS: usize = 2;
+pub const P_BACKEND: usize = 3;
+pub const P_FENCE: usize = 4;
+pub const P_ACQUIRE: usize = 5;
+pub const P_RECORD: usize = 6;
+pub const P_SUBMIT: usize = 7;
+pub const P_PRESENT: usize = 8;
+pub const P_RP_BEGIN: usize = 9;
+pub const P_RP_TWIN: usize = 10;
+pub const P_RP_DRAW: usize = 11;
+pub const P_RP_XFER: usize = 12;
+pub const P_RP_SUBMIT: usize = 13;
+pub const P_RP_OTHER: usize = 14;
+/// counts, not times: batches a replay split into, twins restored by a
+/// copy and by a clear, and the megapixels copied
+pub const P_RP_MID: usize = 15;
+pub const P_TWIN_COPIES: usize = 16;
+pub const P_TWIN_CLEARS: usize = 17;
+pub const P_TWIN_MPIX: usize = 18;
+pub const P_REC_OVERLAY: usize = 19;
+/// a count
+pub const P_OVERLAY_TEX: usize = 20;
+pub const P_SCR_REF: usize = 21;
+/// a count: screens shown from pixels the CPU read rather than the GPU's image
+pub const P_CPU_SCREENS: usize = 22;
+
+/// adds to a count, when probing.
+#[inline(always)]
+pub fn probe_count(phase: usize, n: u64) {
+    if *PROBE_ON {
+        PROBE[phase].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// a start time when probing, else nothing.
+#[inline(always)]
+pub fn probe_start() -> Option<Instant> {
+    (*PROBE_ON).then(Instant::now)
+}
+
+/// adds the time since `start` to a phase, when probing.
+#[inline(always)]
+pub fn probe(phase: usize, start: Option<Instant>) {
+    if let Some(start) = start {
+        PROBE[phase].fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// adds the time until it is dropped to a phase, when probing.
+pub struct ProbeGuard(usize, Option<Instant>);
+
+impl ProbeGuard {
+    #[inline(always)]
+    pub fn new(phase: usize) -> Self {
+        ProbeGuard(phase, probe_start())
+    }
+}
+
+impl Drop for ProbeGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        probe(self.0, self.1);
+    }
+}
+
+/// the phases' average per shown picture since the last report, starting afresh.
+pub fn probe_report(shown: u64) -> Option<String> {
+    if !*PROBE_ON {
+        return None;
+    }
+    let n = shown.max(1) as f64;
+    let parts: Vec<String> = PROBE_NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let v = PROBE[i].swap(0, Ordering::Relaxed) as f64;
+            if i == P_TWIN_MPIX {
+                format!("{name}={:.2}", v / 1e6 / n)
+            } else if (P_RP_MID..=P_TWIN_CLEARS).contains(&i) || i == P_OVERLAY_TEX || i == P_CPU_SCREENS {
+                format!("{name}={:.2}", v / n)
+            } else {
+                format!("{name}={:.3}", v / 1e6 / n)
+            }
+        })
+        .collect();
+    Some(parts.join(" "))
+}
+
 /// nanoseconds, since the last take.
 pub static DRAWING: AtomicU64 = AtomicU64::new(0);
 pub static SHADING: AtomicU64 = AtomicU64::new(0);

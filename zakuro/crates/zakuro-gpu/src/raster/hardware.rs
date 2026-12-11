@@ -8485,9 +8485,11 @@ impl Hardware {
         }
         // Finish any partial emulation batch first so replay gets a clean command buffer
         // without interfering with the alternate build slot.
+        let probe = crate::stats::probe_start();
         if self.recording {
             self.submit()?;
         }
+        crate::stats::probe(crate::stats::P_RP_BEGIN, probe);
         let t = t.clamp(0.0, 1.0);
         self.replaying = true;
         let ops = std::mem::take(&mut self.replay_slots[slot_idx].ops);
@@ -8502,6 +8504,7 @@ impl Hardware {
             return Ok(false);
         };
         self.replay_gen = self.replay_gen.wrapping_add(1).max(1);
+        let probe = crate::stats::probe_start();
         // Pre-touch all HD replacement textures referenced by this replay tape
         // with the current batch before any mid-replay `submit()` can run.
         if !self.replaced_by_view.is_empty() {
@@ -8521,6 +8524,7 @@ impl Hardware {
             surface.twinned = false;
         }
         self.begin()?;
+        crate::stats::probe(crate::stats::P_RP_BEGIN, probe);
         let mut into: Option<(usize, Option<usize>)> = None;
         let close_pass = |this: &mut Self, into: &mut Option<(usize, Option<usize>)>| {
             if into.take().is_some() {
@@ -8532,6 +8536,12 @@ impl Hardware {
         };
 
         for op in ops {
+            let _probe = crate::stats::ProbeGuard::new(match op {
+                ReplayOp::InitTwin { .. } => crate::stats::P_RP_TWIN,
+                ReplayOp::Draw { .. } => crate::stats::P_RP_DRAW,
+                ReplayOp::DisplayTransfer { .. } => crate::stats::P_RP_XFER,
+                _ => crate::stats::P_RP_OTHER,
+            });
             match op {
                 ReplayOp::InitTwin { surface, cleared_to, init_index } => {
                     close_pass(self, &mut into);
@@ -8555,6 +8565,12 @@ impl Hardware {
                         .src_subresource(layers)
                         .dst_subresource(layers)
                         .extent(vk::Extent3D { width, height, depth: 1 })];
+                    if cleared_to.is_some() {
+                        crate::stats::probe_count(crate::stats::P_TWIN_CLEARS, 1);
+                    } else {
+                        crate::stats::probe_count(crate::stats::P_TWIN_COPIES, 1);
+                        crate::stats::probe_count(crate::stats::P_TWIN_MPIX, width as u64 * height as u64);
+                    }
                     // SAFETY: recording, outside rendering, images in general layout
                     unsafe {
                         self.unfenced = true;
@@ -8661,7 +8677,12 @@ impl Hardware {
                     self.barrier();
                 }
                 ReplayOp::Draw { recorded, delta, base_shading, placed_lerp } => {
+                    // the draws' time apart from the twins' restores, when timed
+                    self.mark(Work::Draw, false);
                     if self.used > RING_FLUSH {
+                        if *crate::stats::PROBE_ON {
+                            crate::stats::PROBE[crate::stats::P_RP_MID].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         close_pass(self, &mut into);
                         self.submit()?;
                         self.begin()?;
@@ -8771,7 +8792,9 @@ impl Hardware {
         let replay_batch = self.batch;
         self.replay_slots[slot_idx].last_batch = Some(replay_batch);
         self.replay_batch = Some(replay_batch);
+        let probe = crate::stats::probe_start();
         self.submit()?;
+        crate::stats::probe(crate::stats::P_RP_SUBMIT, probe);
         Ok(true)
     }
 
