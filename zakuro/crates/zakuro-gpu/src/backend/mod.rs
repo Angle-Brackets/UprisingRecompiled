@@ -6,6 +6,8 @@ pub mod gl;
 pub mod vulkan;
 #[cfg(feature = "vulkan")]
 mod vulkan_overlay;
+#[cfg(feature = "vulkan")]
+mod vulkan_async;
 
 /// Coarse hardware class reported by the active presentation backend for
 /// choosing safe, smooth first-launch defaults.

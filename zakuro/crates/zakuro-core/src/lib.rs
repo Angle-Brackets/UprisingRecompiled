@@ -273,6 +273,14 @@ pub struct System {
     /// the scaled picture each screen had at the last presentation, which
     /// goes up at the next, once the GPU had a frame's time to draw it.
     showing: [Option<zakuro_gpu::ScreenRef>; 3],
+    /// counts the times guest memory could have changed under the screens:
+    /// each frame run and each state loaded. a screen read from memory
+    /// stays the same until it moves on.
+    screen_epoch: u64,
+    /// the last picture read from memory for each screen (top, bottom, right
+    /// eye), with the epoch and framebuffer it was read at, so the many
+    /// presentations between two frames share one read and one scaling.
+    read_screens: [Option<(u64, (u32, u32, u32), Screen)>; 3],
     /// frame interpolation's count of the refreshes.
     pacing: Pacing,
     /// the dynamic module loader's state.
@@ -427,6 +435,8 @@ impl System {
             services_seen: BTreeSet::new(),
             lcd_force_black: false,
             showing: [None, None, None],
+            screen_epoch: 0,
+            read_screens: [None, None, None],
             pacing: Pacing::default(),
             cro: cro::CroManager::default(),
             camera: None,
@@ -517,6 +527,7 @@ impl System {
 
     /// runs one frame's worth of emulation.
     pub fn run_frame(&mut self) -> FrameOutcome {
+        self.screen_epoch += 1;
         // HID samples its inputs on its own, whether or not anyone pressed
         // anything
         let input = self.services.hid.input;
@@ -1361,11 +1372,33 @@ impl System {
         if let Some(scaled) = self.scaled_screen(screen, right) {
             return scaled;
         }
-        let native = self.read_screen_at(screen, right);
-        if scale == 1 {
-            return (std::sync::Arc::new(native), width, height);
+        // the same memory read and scaled again for every presentation
+        // between two frames would be the same picture: read it once
+        let slot = match screen {
+            _ if right => 2,
+            zakuro_common::Screen::Top => 0,
+            zakuro_common::Screen::Bottom => 1,
+        };
+        // the right eye's picture is the top screen's second buffer
+        let config = self.gpu.framebuffers[match screen {
+            zakuro_common::Screen::Top => 0,
+            zakuro_common::Screen::Bottom => 1,
+        }];
+        let address = if right { config.address_right() } else { config.address_left() };
+        let key = (address, config.format, config.stride | (self.lcd_force_black as u32) << 31);
+        if let Some((epoch, read_key, picture)) = &self.read_screens[slot] {
+            if *epoch == self.screen_epoch && *read_key == key && picture.1 == width * scale {
+                return picture.clone();
+            }
         }
-        (std::sync::Arc::new(grow(&native, width, scale)), width * scale, height * scale)
+        let native = self.read_screen_at(screen, right);
+        let picture = if scale == 1 {
+            (std::sync::Arc::new(native), width, height)
+        } else {
+            (std::sync::Arc::new(grow(&native, width, scale)), width * scale, height * scale)
+        };
+        self.read_screens[slot] = Some((self.screen_epoch, key, picture.clone()));
+        picture
     }
 
     /// whether the title draws the top screen in 3D, a picture for each
@@ -1548,13 +1581,16 @@ impl System {
         if !self.gpu.shows_directly() {
             return None;
         }
-        let now = self.screen_ref(screen, right)?;
+        let probe = zakuro_gpu::stats::probe_start();
+        let now = self.screen_ref(screen, right);
         let stereo_top = self.needs_stereo_eye_sync(screen);
         let other_ref = if stereo_top {
             self.screen_ref(zakuro_common::Screen::Top, !right)
         } else {
             None
         };
+        zakuro_gpu::stats::probe(zakuro_gpu::stats::P_SCR_REF, probe);
+        let now = now?;
         if self.pacing.replay_showing {
             let other_ready = !stereo_top
                 || other_ref.is_some_and(|other| self.gpu.replay_image(other).is_some());
