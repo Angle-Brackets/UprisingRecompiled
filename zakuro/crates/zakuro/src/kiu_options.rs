@@ -5217,7 +5217,10 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
             }
         });
 
-    ui.add_space(10.0);
+    ui.add_space(8.0);
+    binding_mode_selector(ui, menus);
+    let flight = menus.bind_flight;
+    ui.add_space(6.0);
     let draw_touch_section = |ui: &mut Ui, settings: &mut Settings| {
         plate(ui, "TOUCH OVERLAY");
         egui::Grid::new("kiu_touch_overlay")
@@ -5306,29 +5309,12 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
         .min_col_width(col_w)
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
-            row(ui, "Aim speed (Air battles)", "Reticle sensitivity in air battles.", |ui| {
-                ui.add(egui::Slider::new(&mut settings.air_aim_speed, 0.1..=3.0))
-            });
-            row(ui, "Aim speed (Land battles)", "Camera turn sensitivity in land battles.", |ui| {
-                ui.add(egui::Slider::new(&mut settings.land_aim_speed, 0.1..=5.0))
-            });
-            if !cfg!(target_os = "android") {
-                row(
-                    ui,
-                    "Mouse acceleration",
-                    "Off (default): 1:1 raw linear mouse aim in both Air and Land battles. On: softens small, slow mouse movements for finer micro-adjustments.",
-                    |ui| ui.checkbox(&mut settings.mouse_acceleration, ""),
-                );
-            }
-            row(
-                ui,
-                "Invert Air aim",
-                if cfg!(target_os = "android") {
-                    "Invert horizontal or vertical touch aim in air battles."
-                } else {
-                    "Invert horizontal or vertical mouse aim in air battles."
-                },
-                |ui| {
+            let aim_by = if cfg!(target_os = "android") { "touch" } else { "mouse" };
+            if flight {
+                row(ui, "Aim speed", "Reticle sensitivity in air battles.", |ui| {
+                    ui.add(egui::Slider::new(&mut settings.air_aim_speed, 0.1..=3.0))
+                });
+                row(ui, "Invert aim", &format!("Invert horizontal or vertical {aim_by} aim in air battles."), |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         let r1 = ui.checkbox(&mut settings.invert_air_aim_x, "Horizontal");
@@ -5336,17 +5322,12 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                         r1.union(r2)
                     })
                     .inner
-                },
-            );
-            row(
-                ui,
-                "Invert Land aim",
-                if cfg!(target_os = "android") {
-                    "Invert horizontal or vertical touch aim in land battles."
-                } else {
-                    "Invert horizontal or vertical mouse aim in land battles."
-                },
-                |ui| {
+                });
+            } else {
+                row(ui, "Aim speed", "Camera turn sensitivity in land battles.", |ui| {
+                    ui.add(egui::Slider::new(&mut settings.land_aim_speed, 0.1..=5.0))
+                });
+                row(ui, "Invert aim", &format!("Invert horizontal or vertical {aim_by} aim in land battles."), |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         let r1 = ui.checkbox(&mut settings.invert_land_aim_x, "Horizontal");
@@ -5354,33 +5335,41 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                         r1.union(r2)
                     })
                     .inner
-                },
-            );
-            row(ui, "Expanded vertical look (Land)", "Allow looking +10 deg higher and lower on foot (vs original 3DS stylus box limits).", |ui| {
-                ui.checkbox(&mut settings.expand_land_pitch, "")
-            });
+                });
+                row(ui, "Expanded vertical look", "Allow looking +10 deg higher and lower on foot (vs original 3DS stylus box limits).", |ui| {
+                    ui.checkbox(&mut settings.expand_land_pitch, "")
+                });
+                if !cfg!(target_os = "android") {
+                    row(
+                        ui,
+                        "Camera pan mode",
+                        "How on-foot mouse look behaves: Direct Camera (default) turns Pit's camera 1:1 at all times like a standard PC shooter; Box Aim moves the reticle inside the center box and lets you hold/toggle Free Camera Pan.",
+                        |ui| {
+                            egui::ComboBox::from_id_salt("kiu_kb_cam_mode_combo")
+                                .width(cw)
+                                .selected_text(settings.land_camera_mode.name())
+                                .show_ui(ui, |ui| {
+                                    for mode in CameraPanMode::ALL {
+                                        ui.selectable_value(&mut settings.land_camera_mode, mode, mode.name());
+                                    }
+                                })
+                                .response
+                        },
+                    );
+                    row(
+                        ui,
+                        "Scroll wheel zooms camera",
+                        "Scroll up/down during Land Battles to zoom the camera closer or farther out without holding a modifier (Air Battles still cycle powers; you can also customize Camera Zoom In / Out below).",
+                        |ui| ui.checkbox(&mut settings.scroll_wheel_zoom, ""),
+                    );
+                }
+            }
             if !cfg!(target_os = "android") {
                 row(
                     ui,
-                    "Camera pan mode (Land)",
-                    "How on-foot mouse look behaves: Direct Camera (default) turns Pit's camera 1:1 at all times like a standard PC shooter; Box Aim moves the reticle inside the center box and lets you hold/toggle Free Camera Pan.",
-                    |ui| {
-                        egui::ComboBox::from_id_salt("kiu_kb_cam_mode_combo")
-                            .width(cw)
-                            .selected_text(settings.land_camera_mode.name())
-                            .show_ui(ui, |ui| {
-                                for mode in CameraPanMode::ALL {
-                                    ui.selectable_value(&mut settings.land_camera_mode, mode, mode.name());
-                                }
-                            })
-                            .response
-                    },
-                );
-                row(
-                    ui,
-                    "Scroll wheel zooms camera (Land)",
-                    "Scroll up/down during Land Battles to zoom the camera closer or farther out without holding a modifier (Air Battles still cycle powers; you can also customize Camera Zoom In / Out below).",
-                    |ui| ui.checkbox(&mut settings.scroll_wheel_zoom, ""),
+                    "Mouse acceleration",
+                    "Off (default): 1:1 raw linear mouse aim in both Air and Land battles. On: softens small, slow mouse movements for finer micro-adjustments.",
+                    |ui| ui.checkbox(&mut settings.mouse_acceleration, ""),
                 );
                 row(
                     ui,
@@ -5392,44 +5381,47 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
         });
 
     ui.add_space(12.0);
-    plate(ui, "SPRINT, DODGE & BARREL ROLL");
+    plate(ui, if flight { "BARREL ROLL" } else { "SPRINT & DODGE" });
     egui::Grid::new("kiu_kb_sprint_mode")
         .num_columns(2)
         .min_col_width(col_w)
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
-            row(
-                ui,
-                "Sprint / Dodge mode",
-                if cfg!(target_os = "android") {
-                    "Controls how on-foot sprinting and the Touch Sprint pill behave (independent of Controller). Classic uses stick flick. Hold sprints while holding the Sprint pill; Toggle switches default movement between Walking and Sprinting."
-                } else {
-                    "Keyboard & Mouse sprint mode (independent of Controller). Classic uses WASD snap. Dedicated Button (Hold) sprints while holding the Sprint key; Dedicated Button (Toggle) toggles default movement between Walking and Sprinting."
-                },
-                |ui| {
-                    egui::ComboBox::from_id_salt("kiu_kb_sprint_mode_combo")
-                        .width(cw)
-                        .selected_text(settings.sprint_mode.name())
-                        .show_ui(ui, |ui| {
-                            for mode in SprintMode::ALL {
-                                ui.selectable_value(&mut settings.sprint_mode, mode, mode.name());
-                            }
-                        })
-                        .response
-                },
-            );
-            row(
-                ui,
-                "Manual barrel roll (Air)",
-                "Disable accidental stick-flick barrel rolls in Air Battles and press Sprint / Dodge to barrel roll in the direction you are holding.",
-                |ui| ui.checkbox(&mut settings.air_manual_barrel_roll, ""),
-            );
-            row(
-                ui,
-                "Lock-on only reposition dash",
-                "Only trigger Pit's close-range blue reposition dash while actively locked onto a target (prevents accidental reposition dashes when sweeping the reticle over nearby enemies).",
-                |ui| ui.checkbox(&mut settings.reposition_dash_lock_on_only, ""),
-            );
+            if flight {
+                row(
+                    ui,
+                    "Manual barrel roll",
+                    "Disable accidental stick-flick barrel rolls in Air Battles and press Barrel Roll to roll in the direction you are holding.",
+                    |ui| ui.checkbox(&mut settings.air_manual_barrel_roll, ""),
+                );
+            } else {
+                row(
+                    ui,
+                    "Sprint / Dodge mode",
+                    if cfg!(target_os = "android") {
+                        "Controls how on-foot sprinting and the Touch Sprint pill behave (independent of Controller). Classic uses stick flick. Hold sprints while holding the Sprint pill; Toggle switches default movement between Walking and Sprinting."
+                    } else {
+                        "Keyboard & Mouse sprint mode (independent of Controller). Classic uses WASD snap. Dedicated Button (Hold) sprints while holding the Sprint key; Dedicated Button (Toggle) toggles default movement between Walking and Sprinting."
+                    },
+                    |ui| {
+                        egui::ComboBox::from_id_salt("kiu_kb_sprint_mode_combo")
+                            .width(cw)
+                            .selected_text(settings.sprint_mode.name())
+                            .show_ui(ui, |ui| {
+                                for mode in SprintMode::ALL {
+                                    ui.selectable_value(&mut settings.sprint_mode, mode, mode.name());
+                                }
+                            })
+                            .response
+                    },
+                );
+                row(
+                    ui,
+                    "Lock-on only reposition dash",
+                    "Only trigger Pit's close-range blue reposition dash while actively locked onto a target (prevents accidental reposition dashes when sweeping the reticle over nearby enemies).",
+                    |ui| ui.checkbox(&mut settings.reposition_dash_lock_on_only, ""),
+                );
+            }
         });
 
     if cfg!(target_os = "android") {
@@ -5470,11 +5462,6 @@ fn binding_mode_selector(ui: &mut Ui, menus: &mut Menus) {
                 menus.rebind_capture.clear();
             }
         }
-        ui.label(
-            RichText::new(if menus.bind_flight { "Air battles" } else { "On foot and in vehicles" })
-                .small()
-                .color(MUTED_INK),
-        );
     });
     ui.add_space(4.0);
 }
@@ -5542,7 +5529,6 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
 
         ui.add_space(12.0);
         plate(ui, "MOVEMENT & COMBAT");
-        binding_mode_selector(ui, menus);
         if flight {
             draw_action_grid(ui, menus, "kiu_kb_flight", &Keys::KIU_FLIGHT_ACTIONS, true);
         } else {
@@ -5796,49 +5782,84 @@ fn tab_controller(
         });
 
     ui.add_space(12.0);
+    binding_mode_selector(ui, menus);
+    let flight = menus.bind_flight;
+    ui.add_space(6.0);
     plate(ui, "STICK & GYRO AIM");
     egui::Grid::new("kiu_pad_aim")
         .num_columns(2)
         .min_col_width(col_w)
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
-            row(ui, "Aim speed, flying", "Right-stick reticle speed multiplier in air battles.", |ui| {
-                ui.add(
-                    egui::Slider::new(&mut settings.pad_air_speed, 0.3..=2.5)
-                        .custom_formatter(|v, _| format!("{v:.2}x")),
-                )
+            let (speed, invert_x, invert_y, battles) = if flight {
+                (&mut settings.pad_air_speed, &mut settings.pad_invert_air_x, &mut settings.pad_invert_air_y, "air")
+            } else {
+                (&mut settings.pad_land_speed, &mut settings.pad_invert_land_x, &mut settings.pad_invert_land_y, "land")
+            };
+            let speed_tip = if flight {
+                "Right-stick reticle speed multiplier in air battles."
+            } else {
+                "Right-stick camera turn speed multiplier in land battles."
+            };
+            row(ui, "Aim speed", speed_tip, |ui| {
+                ui.add(egui::Slider::new(speed, 0.3..=2.5).custom_formatter(|v, _| format!("{v:.2}x")))
             });
-            row(ui, "Aim speed, on foot", "Right-stick camera turn speed multiplier in land battles.", |ui| {
-                ui.add(
-                    egui::Slider::new(&mut settings.pad_land_speed, 0.3..=2.5)
-                        .custom_formatter(|v, _| format!("{v:.2}x")),
-                )
+            row(ui, "Invert aim", &format!("Invert horizontal or vertical stick & gyro aiming in {battles} battles."), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let r1 = ui.checkbox(invert_x, "Horizontal");
+                    let r2 = ui.checkbox(invert_y, "Vertical");
+                    r1.union(r2)
+                })
+                .inner
             });
-            row(ui, "Stick deadzone", "Inner stick radius ignored to prevent drift (shown by red ring above).", |ui| {
+            if !flight {
+                row(
+                    ui,
+                    "Right stick camera",
+                    "How the Right Stick controls camera & reticle on foot, independent of Gyro. Set it to Direct Camera and Gyro to Box Aim to turn the camera with the stick while the gyro aims the reticle, like mouse aim.",
+                    |ui| {
+                        egui::ComboBox::from_id_salt("kiu_pad_stick_cam_mode_combo")
+                            .width(cw)
+                            .selected_text(settings.pad_stick_camera_mode.name())
+                            .show_ui(ui, |ui| {
+                                for mode in CameraPanMode::ALL {
+                                    ui.selectable_value(&mut settings.pad_stick_camera_mode, mode, mode.name());
+                                }
+                            })
+                            .response
+                    },
+                );
+                row(
+                    ui,
+                    "Gyro camera",
+                    "How Gyro controls camera & reticle on foot, independent of the Right Stick.",
+                    |ui| {
+                        ui.add_enabled_ui(settings.pad_gyro, |ui| {
+                            egui::ComboBox::from_id_salt("kiu_pad_gyro_cam_mode_combo")
+                                .width(cw)
+                                .selected_text(settings.pad_gyro_camera_mode.name())
+                                .show_ui(ui, |ui| {
+                                    for mode in CameraPanMode::ALL {
+                                        ui.selectable_value(&mut settings.pad_gyro_camera_mode, mode, mode.name());
+                                    }
+                                })
+                                .response
+                        })
+                        .inner
+                    },
+                );
+                row(ui, "Expanded vertical look", "Allow looking +10 deg higher and lower on foot (vs original 3DS stylus box limits).", |ui| {
+                    ui.checkbox(&mut settings.expand_land_pitch, "")
+                });
+            }
+            row(ui, "Stick deadzone", "Inner stick radius ignored to prevent drift (shown by red ring above). Both modes.", |ui| {
                 ui.add(
                     egui::Slider::new(&mut settings.pad_deadzone, 0.03..=0.30)
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                 )
             });
-            row(ui, "Invert Air aim", "Invert horizontal or vertical stick & gyro aiming in air battles.", |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    let r1 = ui.checkbox(&mut settings.pad_invert_air_x, "Horizontal");
-                    let r2 = ui.checkbox(&mut settings.pad_invert_air_y, "Vertical");
-                    r1.union(r2)
-                })
-                .inner
-            });
-            row(ui, "Invert Land aim", "Invert horizontal or vertical stick & gyro aiming in land battles.", |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    let r1 = ui.checkbox(&mut settings.pad_invert_land_x, "Horizontal");
-                    let r2 = ui.checkbox(&mut settings.pad_invert_land_y, "Vertical");
-                    r1.union(r2)
-                })
-                .inner
-            });
-            row(ui, "Gyro aiming", "Enable motion / IR aiming on DualSense, DualShock 4, Switch Pro, Joy-Con, Wii Remote, Steam Deck, or DS4Windows / Cemuhook DSU UDP.", |ui| {
+            row(ui, "Gyro aiming", "Enable motion / IR aiming on DualSense, DualShock 4, Switch Pro, Joy-Con, Wii Remote, Steam Deck, or DS4Windows / Cemuhook DSU UDP. Both modes.", |ui| {
                 ui.checkbox(&mut settings.pad_gyro, "")
             });
             #[cfg(not(target_os = "android"))]
@@ -5874,51 +5895,13 @@ fn tab_controller(
                     .response
                 },
             );
-            row(ui, "Expanded vertical look (Land)", "Allow looking +10 deg higher and lower on foot (vs original 3DS stylus box limits).", |ui| {
-                ui.checkbox(&mut settings.expand_land_pitch, "")
-            });
-            row(
-                ui,
-                "Right stick camera (Land)",
-                "How the controller Right Stick controls camera & reticle on foot (independent of Gyro, so Right Stick can pan the camera directly while Gyro aims the reticle inside the box).",
-                |ui| {
-                    egui::ComboBox::from_id_salt("kiu_pad_stick_cam_mode_combo")
-                        .width(cw)
-                        .selected_text(settings.pad_stick_camera_mode.name())
-                        .show_ui(ui, |ui| {
-                            for mode in CameraPanMode::ALL {
-                                ui.selectable_value(&mut settings.pad_stick_camera_mode, mode, mode.name());
-                            }
-                        })
-                        .response
-                },
-            );
-            row(ui, "Gyro sensitivity", "Motion-aim sensitivity multiplier.", |ui| {
+            row(ui, "Gyro sensitivity", "Motion-aim sensitivity multiplier. Both modes.", |ui| {
                 ui.add_enabled(
                     settings.pad_gyro,
                     egui::Slider::new(&mut settings.pad_gyro_speed, 0.2..=3.0)
                         .custom_formatter(|v, _| format!("{v:.2}x")),
                 )
             });
-            row(
-                ui,
-                "Gyro camera (Land)",
-                "How Gyro controls camera & reticle on foot (independent of Right Stick).",
-                |ui| {
-                    ui.add_enabled_ui(settings.pad_gyro, |ui| {
-                        egui::ComboBox::from_id_salt("kiu_pad_gyro_cam_mode_combo")
-                            .width(cw)
-                            .selected_text(settings.pad_gyro_camera_mode.name())
-                            .show_ui(ui, |ui| {
-                                for mode in CameraPanMode::ALL {
-                                    ui.selectable_value(&mut settings.pad_gyro_camera_mode, mode, mode.name());
-                                }
-                            })
-                            .response
-                    })
-                    .inner
-                },
-            );
             row(ui, "Zero-drift calibration", "Recalibrate resting gyro offset if you notice any slow drift.", |ui| {
                 let resp = parchment_button(ui, "Calibrate Gyro", vec2(138.0, 26.0), false);
                 if resp.clicked() {
@@ -5929,46 +5912,47 @@ fn tab_controller(
         });
 
     ui.add_space(12.0);
-    plate(ui, "SPRINT, DODGE & BARREL ROLL");
+    plate(ui, if flight { "BARREL ROLL" } else { "SPRINT & DODGE" });
     egui::Grid::new("kiu_pad_sprint_mode")
         .num_columns(2)
         .min_col_width(col_w)
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
-            row(
-                ui,
-                "Sprint / Dodge mode",
-                "Controller sprint mode (independent of Keyboard & Mouse). Classic dashes on Left Stick flick. Dedicated Button (Hold) sprints while holding the Sprint button; Dedicated Button (Toggle) toggles default movement between Walking and Sprinting.",
-                |ui| {
-                    egui::ComboBox::from_id_salt("kiu_pad_sprint_mode_combo")
-                        .width(cw)
-                        .selected_text(settings.pad_sprint_mode.name())
-                        .show_ui(ui, |ui| {
-                            for mode in SprintMode::ALL {
-                                ui.selectable_value(&mut settings.pad_sprint_mode, mode, mode.name());
-                            }
-                        })
-                        .response
-                },
-            );
-            row(
-                ui,
-                "Manual barrel roll (Air)",
-                "Disable accidental stick-flick barrel rolls in Air Battles and press Sprint / Dodge to barrel roll in the direction you are holding.",
-                |ui| ui.checkbox(&mut settings.air_manual_barrel_roll, ""),
-            );
-            row(
-                ui,
-                "Lock-on only reposition dash",
-                "Only trigger Pit's close-range blue reposition dash while actively locked onto a target (prevents accidental reposition dashes when sweeping the reticle over nearby enemies).",
-                |ui| ui.checkbox(&mut settings.reposition_dash_lock_on_only, ""),
-            );
+            if flight {
+                row(
+                    ui,
+                    "Manual barrel roll",
+                    "Disable accidental stick-flick barrel rolls in Air Battles and press Barrel Roll to roll in the direction you are holding.",
+                    |ui| ui.checkbox(&mut settings.air_manual_barrel_roll, ""),
+                );
+            } else {
+                row(
+                    ui,
+                    "Sprint / Dodge mode",
+                    "Controller sprint mode (independent of Keyboard & Mouse). Classic dashes on Left Stick flick. Dedicated Button (Hold) sprints while holding the Sprint button; Dedicated Button (Toggle) toggles default movement between Walking and Sprinting.",
+                    |ui| {
+                        egui::ComboBox::from_id_salt("kiu_pad_sprint_mode_combo")
+                            .width(cw)
+                            .selected_text(settings.pad_sprint_mode.name())
+                            .show_ui(ui, |ui| {
+                                for mode in SprintMode::ALL {
+                                    ui.selectable_value(&mut settings.pad_sprint_mode, mode, mode.name());
+                                }
+                            })
+                            .response
+                    },
+                );
+                row(
+                    ui,
+                    "Lock-on only reposition dash",
+                    "Only trigger Pit's close-range blue reposition dash while actively locked onto a target (prevents accidental reposition dashes when sweeping the reticle over nearby enemies).",
+                    |ui| ui.checkbox(&mut settings.reposition_dash_lock_on_only, ""),
+                );
+            }
         });
 
     ui.add_space(12.0);
     plate(ui, "ACTION BINDINGS");
-    binding_mode_selector(ui, menus);
-    let flight = menus.bind_flight;
     let draw_pad_grid = |ui: &mut Ui, menus: &mut Menus, id: &str, actions: &[(usize, &str, bool)], pad: &mut PadButtons, target_flight: bool| {
         let mut all = pad.all_mut();
         egui::Grid::new(id)
