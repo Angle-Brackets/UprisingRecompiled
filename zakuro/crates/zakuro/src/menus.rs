@@ -165,6 +165,8 @@ pub enum Action {
     ShareDiagnosticLog,
     /// Copy diagnostic summary + recent log tail to the system clipboard.
     CopyDiagnosticReport,
+    /// Open the folder textures are dumped to, for the running game.
+    OpenTextureDumpFolder,
     /// Check the game file against the checksums stored inside it.
     VerifyRom,
     /// Stop a running ROM check.

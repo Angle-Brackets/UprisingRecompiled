@@ -162,22 +162,34 @@ impl Pack {
             let mut files = Vec::new();
             let mut scanned = HashSet::from_iter(dir.canonicalize().ok());
             scan(dir, 0, &mut scanned, &mut files);
-            // the pack.json at the top, or for a pack put in with the folders
-            // around it, such as its title id's, the one nearest the top
-            let top = dir.join("pack.json");
-            let nested = files
-                .iter()
-                .filter(|path| path.file_name().is_some_and(|name| name == "pack.json"))
-                .min_by_key(|path| path.components().count());
-            let config = match nested {
-                Some(nested) if !top.is_file() => {
-                    log::info!("the texture pack's pack.json is {}", nested.display());
-                    Config::read(nested)
+            // Read every pack.json in this directory tree so nested/merged packs each
+            // govern their own subtree (nearest ancestor pack.json wins for flip_png_files,
+            // use_new_hash, and textures mapping).
+            let legacy_config = Config::legacy();
+            let mut configs_by_dir: HashMap<PathBuf, (PathBuf, Config)> = HashMap::new();
+            for path in &files {
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("pack.json"))
+                {
+                    if let Some(parent) = path.parent() {
+                        configs_by_dir
+                            .entry(parent.to_path_buf())
+                            .or_insert_with(|| (path.clone(), Config::read(path)));
+                    }
                 }
-                _ => Config::read(&top),
-            };
+            }
             let mut other_formats = 0usize;
             let mut added_from_dir = 0usize;
+            let mut dir_hashing: Option<Hashing> = None;
+            let mut used_configs: Vec<(Option<PathBuf>, bool, Hashing)> = Vec::new();
+            let mut record_config = |path: Option<&Path>, cfg: &Config| {
+                let key = (path.map(Path::to_path_buf), cfg.upright, cfg.hashing);
+                if !used_configs.contains(&key) {
+                    used_configs.push(key);
+                }
+            };
             let mut dynamic_jsons: Vec<PathBuf> = Vec::new();
             for path in files {
                 let in_dynamic_dir = is_dynamic_only_dir || is_inside_dynamic_input_dir(&path, dir);
@@ -192,6 +204,7 @@ impl Pack {
                     continue;
                 }
                 let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
+                let (cfg_path, config) = config_for_path(&path, dir, &configs_by_dir, &legacy_config);
                 let Some(hashes) = config.hashes(name, &mut other_formats) else { continue };
                 for hash in hashes {
                     // higher-priority dirs are scanned first, and within a dir
@@ -209,15 +222,20 @@ impl Pack {
                                 state: Mutex::new(State::OnDisk),
                             }));
                             added_from_dir += 1;
+                            dir_hashing.get_or_insert(config.hashing);
+                            record_config(cfg_path, config);
                         }
                     }
                 }
             }
             for json_path in dynamic_jsons {
+                let (cfg_path, config) = config_for_path(&json_path, dir, &configs_by_dir, &legacy_config);
                 for spec in load_dynamic_input_manifest(&json_path, !config.upright) {
                     if let std::collections::hash_map::Entry::Vacant(entry) = dynamic_specs.entry(spec.base_hash) {
                         entry.insert(Arc::new(spec));
                         added_from_dir += 1;
+                        dir_hashing.get_or_insert(config.hashing);
+                        record_config(cfg_path, config);
                     }
                 }
             }
@@ -226,7 +244,28 @@ impl Pack {
             }
             if added_from_dir > 0 {
                 packs_loaded += 1;
-                hashing.get_or_insert(config.hashing);
+                if let Some(dh) = dir_hashing {
+                    hashing.get_or_insert(dh);
+                }
+                let cfg_summary: Vec<String> = used_configs
+                    .iter()
+                    .map(|(p, upright, h)| {
+                        let src = p
+                            .as_ref()
+                            .and_then(|p| p.strip_prefix(dir).ok())
+                            .map(|rel| rel.display().to_string())
+                            .unwrap_or_else(|| "none (legacy)".to_owned());
+                        format!(
+                            "pack.json={src} flip_png_files={upright} use_new_hash={}",
+                            *h == Hashing::Bytes
+                        )
+                    })
+                    .collect();
+                log::info!(
+                    "texture pack: {} ({added_from_dir} pictures; {})",
+                    dir.display(),
+                    cfg_summary.join(" | ")
+                );
             }
         }
 
@@ -483,9 +522,13 @@ struct Config {
 }
 
 impl Config {
+    /// without a pack.json the hashes are Citra's from before pack.json.
+    fn legacy() -> Config {
+        Config { hashing: Hashing::Rows, upright: true, mapped: HashMap::new() }
+    }
+
     fn read(path: &Path) -> Config {
-        // without a pack.json the hashes are Citra's from before pack.json
-        let legacy = Config { hashing: Hashing::Rows, upright: true, mapped: HashMap::new() };
+        let legacy = Config::legacy();
         let text = match std::fs::read(path) {
             Ok(bytes) if !bytes.is_empty() => String::from_utf8_lossy(&bytes).into_owned(),
             _ => return legacy,
@@ -557,6 +600,27 @@ impl Config {
         }
         (!hashes.is_empty()).then_some(hashes)
     }
+}
+
+/// Resolves the governing `pack.json` for `path` by walking ancestor directories up
+/// to `root` (inclusive), returning the nearest `pack.json` config or `fallback`.
+fn config_for_path<'a>(
+    path: &Path,
+    root: &Path,
+    configs_by_dir: &'a HashMap<PathBuf, (PathBuf, Config)>,
+    fallback: &'a Config,
+) -> (Option<&'a Path>, &'a Config) {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if let Some((cfg_path, cfg)) = configs_by_dir.get(dir) {
+            return (Some(cfg_path.as_path()), cfg);
+        }
+        if dir == root {
+            break;
+        }
+        cur = dir.parent();
+    }
+    (None, fallback)
 }
 
 /// the hash in a picture's name, tex1_<width>x<height>_<hash>_<format>
@@ -1343,65 +1407,197 @@ fn halve(texels: &mut Vec<u8>, above: Level) -> Level {
     level
 }
 
-/// ZAKURO_TEXTURE_HASHES=<file> writes each texture's hashes there as it is
-/// first seen, its size and format, then by its bytes and as Citra uploaded
-/// it, to check them against a pack's names. ZAKURO_DUMP_TEXTURES=<folder>
-/// saves each one there as Citra names a picture without a pack.json, at
-/// ZAKURO_DUMP_SCALE times its size, as a start for a pack.
+/// a texture seen for the first time, for whichever of the recorders is on:
+/// ZAKURO_TEXTURE_HASHES=<file> writes its size, format and both hashes
+/// there, to check them against a pack's names, and dumping (the setting,
+/// or ZAKURO_DUMP_TEXTURES=<folder>) saves it as a PNG, see set_dump_dir.
 pub(crate) fn record(data: &[u8], texels: &[[u8; 4]], format: TextureFormat, width: u32, height: u32) {
-    /// the file, the folder, the scale, and the textures already seen.
-    type Record = Mutex<(Option<std::fs::File>, Option<PathBuf>, u32, std::collections::HashSet<u64>)>;
-    static RECORD: OnceLock<Record> = OnceLock::new();
-    let record = RECORD.get_or_init(|| {
-        let file = std::env::var_os("ZAKURO_TEXTURE_HASHES").and_then(|path| std::fs::OpenOptions::new().create(true).append(true).open(path).ok());
-        let dump = std::env::var_os("ZAKURO_DUMP_TEXTURES").map(PathBuf::from);
-        let scale = std::env::var("ZAKURO_DUMP_SCALE").ok().and_then(|scale| scale.parse().ok()).unwrap_or(1u32).clamp(1, 8);
-        Mutex::new((file, dump, scale, std::collections::HashSet::new()))
-    });
     let mut rows = Vec::new();
-    let (Some(bytes), Some(laid_out)) = (
-        hash(Hashing::Bytes, data, format, width, height, &mut rows),
-        hash(Hashing::Rows, data, format, width, height, &mut rows),
-    ) else {
+    let Some(bytes) = hash(Hashing::Bytes, data, format, width, height, &mut rows) else {
         return;
     };
-    let mut record = record.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (file, dump, scale, seen) = &mut *record;
-    if !seen.insert(bytes) {
-        return;
-    }
     let number = match format {
         TextureFormat::Unknown(number) => number,
         _ => (0..14).find(|&number| TextureFormat::from_raw(number) == format).unwrap_or(0),
     };
-    if let Some(file) = file {
-        let _ = std::io::Write::write_all(file, format!("{width}x{height} {number} {bytes:016X} {laid_out:016X}\n").as_bytes());
-    }
-    if let Some(dump) = dump.as_ref().filter(|_| width.is_power_of_two() && height.is_power_of_two()) {
-        let path = dump.join(format!("tex1_{width}x{height}_{laid_out:016X}_{number}_mip0.png"));
-        let (wide, high) = (width * *scale, height * *scale);
-        let mut scaled = Vec::with_capacity((wide * high * 4) as usize);
-        for y in 0..high {
-            for x in 0..wide {
-                scaled.extend_from_slice(&texels[((y / *scale) * width + x / *scale) as usize]);
+    if let Some(hashes) = hashes_file() {
+        let mut hashes = hashes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (file, seen) = &mut *hashes;
+        if seen.insert(bytes) {
+            if let Some(laid_out) = hash(Hashing::Rows, data, format, width, height, &mut rows) {
+                let line = format!("{width}x{height} {number} {bytes:016X} {laid_out:016X}\n");
+                let _ = std::io::Write::write_all(file, line.as_bytes());
             }
         }
-        let written = std::fs::create_dir_all(dump).and_then(|()| std::fs::File::create(&path)).map_err(|error| error.to_string()).and_then(|file| {
-            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), wide, high);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.write_header().and_then(|mut writer| writer.write_image_data(&scaled)).map_err(|error| error.to_string())
-        });
-        if let Err(error) = written {
-            log::warn!("could not save {}, {error}", path.display());
-        }
+    }
+    if DUMPING.load(Ordering::Relaxed) {
+        dump(bytes, number, texels, width, height);
     }
 }
 
-/// whether ZAKURO_TEXTURE_HASHES or ZAKURO_DUMP_TEXTURES asks for textures.
+/// whether a recorder wants the textures seen, which costs a hash of each.
 pub(crate) fn recording() -> bool {
-    static RECORDING: OnceLock<bool> = OnceLock::new();
-    *RECORDING.get_or_init(|| std::env::var_os("ZAKURO_TEXTURE_HASHES").is_some() || std::env::var_os("ZAKURO_DUMP_TEXTURES").is_some())
+    dump_from_env();
+    hashes_file().is_some() || DUMPING.load(Ordering::Relaxed)
+}
+
+/// ZAKURO_TEXTURE_HASHES's file and the textures written to it.
+fn hashes_file() -> Option<&'static Mutex<(std::fs::File, HashSet<u64>)>> {
+    static FILE: OnceLock<Option<Mutex<(std::fs::File, HashSet<u64>)>>> = OnceLock::new();
+    FILE.get_or_init(|| {
+        let path = std::env::var_os("ZAKURO_TEXTURE_HASHES")?;
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+        Some(Mutex::new((file, HashSet::new())))
+    })
+    .as_ref()
+}
+
+/// textures are dumped, quick to ask on every texture.
+static DUMPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// PNGs written since the program started.
+static DUMPED: AtomicU64 = AtomicU64::new(0);
+
+/// where textures are dumped, how many times larger, and those already
+/// sent to be written.
+struct Dump {
+    dir: PathBuf,
+    scale: u32,
+    seen: HashSet<u64>,
+}
+
+fn dump_state() -> &'static Mutex<Option<Dump>> {
+    static DUMP: Mutex<Option<Dump>> = Mutex::new(None);
+    &DUMP
+}
+
+/// ZAKURO_DUMP_TEXTURES=<folder> starts dumping there, once.
+fn dump_from_env() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Some(dir) = std::env::var_os("ZAKURO_DUMP_TEXTURES") {
+            set_dump_dir(Some(PathBuf::from(dir)));
+        }
+    });
+}
+
+/// dumps each texture the game reads from now on into dir, None to stop:
+/// a PNG named the way Azahar dumps it, tex1_<w>x<h>_<hash>_<format>_mip0
+/// with the hash of the texture's bytes, upright, beside a pack.json saying
+/// so, which makes the folder a texture pack to start from in Zakuro or
+/// Azahar. a texture already in the folder is left as it is. only textures
+/// decoded after this are seen, so clear the texture cache to dump those
+/// on screen too. ZAKURO_DUMP_SCALE scales them up, nearest neighbour.
+pub fn set_dump_dir(dir: Option<PathBuf>) {
+    let mut dump = dump_state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(dir) = dir else {
+        if dump.take().is_some() {
+            log::info!("texture dump: stopped, {} pictures written", DUMPED.load(Ordering::Relaxed));
+        }
+        DUMPING.store(false, Ordering::Relaxed);
+        return;
+    };
+    if dump.as_ref().is_some_and(|d| d.dir == dir) {
+        return;
+    }
+    if let Err(error) = write_dump_config(&dir) {
+        log::warn!("texture dump: could not set up {}, {error}", dir.display());
+    }
+    let scale = std::env::var("ZAKURO_DUMP_SCALE").ok().and_then(|scale| scale.parse().ok()).unwrap_or(1u32).clamp(1, 8);
+    log::info!("texture dump: dumping textures to {}", dir.display());
+    *dump = Some(Dump { dir, scale, seen: HashSet::new() });
+    DUMPING.store(true, Ordering::Relaxed);
+}
+
+/// how many PNGs dumping has written since the program started.
+pub fn dumped_count() -> u64 {
+    DUMPED.load(Ordering::Relaxed)
+}
+
+/// the pack.json Azahar writes in a dump folder, unless there is one.
+fn write_dump_config(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("pack.json");
+    if path.exists() {
+        return Ok(());
+    }
+    let config = serde_json::json!({
+        "author": "",
+        "version": "1.0.0",
+        "description": "Textures dumped by Zakuro",
+        "options": { "skip_mipmap": false, "flip_png_files": true, "use_new_hash": true },
+    });
+    std::fs::write(path, serde_json::to_string_pretty(&config).unwrap_or_default())
+}
+
+/// a texture dumped as a PNG of these RGBA bytes, written by the dump's
+/// thread so the GPU's never waits on a file.
+struct Job {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+fn dump(bytes: u64, number: u32, texels: &[[u8; 4]], width: u32, height: u32) {
+    // as Azahar, what is not a power of two across is a picture drawn,
+    // not a texture
+    if !width.is_power_of_two() || !height.is_power_of_two() || texels.len() < (width * height) as usize {
+        return;
+    }
+    let (path, scale) = {
+        let mut dump = dump_state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(dump) = dump.as_mut() else { return };
+        if !dump.seen.insert(bytes) {
+            return;
+        }
+        (dump.dir.join(format!("tex1_{width}x{height}_{bytes:016X}_{number}_mip0.png")), dump.scale)
+    };
+    let (wide, high) = (width * scale, height * scale);
+    let mut rgba = Vec::with_capacity((wide * high * 4) as usize);
+    for y in 0..high {
+        for x in 0..wide {
+            rgba.extend_from_slice(&texels[((y / scale) * width + x / scale) as usize]);
+        }
+    }
+    let job = Job { path, width: wide, height: high, rgba };
+    if let Some(writer) = dump_writer() {
+        let _ = writer.send(job);
+    }
+}
+
+/// the thread that writes dumped PNGs, started when first needed.
+fn dump_writer() -> Option<&'static std::sync::mpsc::Sender<Job>> {
+    static WRITER: OnceLock<Option<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("texture dump".into())
+                .spawn(move || {
+                    for job in rx {
+                        if job.path.exists() {
+                            continue;
+                        }
+                        match write_png(&job) {
+                            Ok(()) => {
+                                DUMPED.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(error) => log::warn!("texture dump: could not save {}, {error}", job.path.display()),
+                        }
+                    }
+                })
+                .ok()?;
+            Some(tx)
+        })
+        .as_ref()
+}
+
+fn write_png(job: &Job) -> Result<(), String> {
+    let file = std::fs::File::create(&job.path).map_err(|error| error.to_string())?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), job.width, job.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().and_then(|mut writer| writer.write_image_data(&job.rgba)).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -1921,5 +2117,91 @@ mod tests {
         register_builtin_dynamic(slot, hash_b, Arc::new(|| Ok((4, 4, vec![0; 4 * 4 * 4]))));
         assert!(find_builtin_for_test(&sheet_a, TextureFormat::A4, 256, 256, &mut rows).is_none());
         assert!(find_builtin_for_test(&sheet_b, TextureFormat::A4, 256, 256, &mut rows).is_some());
+    }
+
+    /// a dumped texture comes back from the dump folder, taken as a pack,
+    /// as the picture for the same texture, the right way up.
+    #[test]
+    fn a_dumped_texture_loads_back_as_its_own_replacement() {
+        let dir = std::env::temp_dir().join(format!("zakuro-dump-roundtrip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data: Vec<u8> = (0..8 * 8 * 4).map(|i| (i * 7 + 3) as u8).collect();
+        // every texel different, so a flip or a transpose would show
+        let texels: Vec<[u8; 4]> = (0..64u8).map(|i| [i, 255 - i, i.wrapping_mul(3), 255]).collect();
+
+        set_dump_dir(Some(dir.clone()));
+        assert!(recording());
+        record(&data, &texels, TextureFormat::Rgba8, 8, 8);
+        let mut rows = Vec::new();
+        let bytes = hash(Hashing::Bytes, &data, TextureFormat::Rgba8, 8, 8, &mut rows).unwrap();
+        let path = dir.join(format!("tex1_8x8_{bytes:016X}_0_mip0.png"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !path.exists() || std::fs::metadata(&path).map_or(0, |m| m.len()) == 0 {
+            assert!(std::time::Instant::now() < deadline, "the dump was never written");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // let the writer finish the file it just created
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        set_dump_dir(None);
+        assert!(!DUMPING.load(Ordering::Relaxed));
+
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("pack.json")).unwrap()).unwrap();
+        assert_eq!(config["options"]["use_new_hash"], true);
+        assert_eq!(config["options"]["flip_png_files"], true);
+
+        let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
+        let mut reader = decoder.read_info().unwrap();
+        let mut png = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut png).unwrap();
+        assert_eq!(png, texels.concat(), "saved as the texels are, upright");
+
+        let pack = Pack::open(&dir).unwrap();
+        let found = pack.find(&data, TextureFormat::Rgba8, 8, 8, &mut rows).expect("the dump replaces its texture");
+        assert_eq!(found.hash, bytes);
+        assert!(matches!(found.source, MaterialSource::File { flipped: false, .. }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nested_pack_jsons_govern_their_own_subtrees() {
+        let dir = std::env::temp_dir().join(format!("zakuro-pack-subtrees-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ui")).unwrap();
+        std::fs::create_dir_all(dir.join("legacy_sub/deep")).unwrap();
+        std::fs::create_dir_all(dir.join("sibling_flipped")).unwrap();
+
+        // Root pack.json: upright (flip_png_files: true)
+        std::fs::write(
+            dir.join("pack.json"),
+            "{\"options\": {\"use_new_hash\": true, \"flip_png_files\": true}}",
+        )
+        .unwrap();
+        // Nested pack.json inside legacy_sub/: flipped (flip_png_files: false) + custom mapped name
+        std::fs::write(
+            dir.join("legacy_sub/pack.json"),
+            "{\"options\": {\"use_new_hash\": false, \"flip_png_files\": false}, \"textures\": {\"CC\": \"custom.png\"}}",
+        )
+        .unwrap();
+        // Sibling pack.json: also flipped
+        std::fs::write(
+            dir.join("sibling_flipped/PACK.JSON"),
+            "{\"options\": {\"flip_png_files\": false}}",
+        )
+        .unwrap();
+
+        write_png(&dir.join("ui/tex1_8x8_00000000000000AA_4.png"), 1, 1, &[255, 0, 0, 255]);
+        write_png(&dir.join("legacy_sub/deep/tex1_8x8_00000000000000BB_10.png"), 1, 1, &[0, 255, 0, 255]);
+        write_png(&dir.join("legacy_sub/deep/custom.png"), 1, 1, &[0, 0, 255, 255]);
+        write_png(&dir.join("sibling_flipped/tex1_8x8_00000000000000DD_10.png"), 1, 1, &[255, 255, 0, 255]);
+
+        let pack = Pack::open(&dir).unwrap();
+        assert!(matches!(pack.materials[&0xAA].source, MaterialSource::File { flipped: false, .. }));
+        assert!(matches!(pack.materials[&0xBB].source, MaterialSource::File { flipped: true, .. }));
+        assert!(matches!(pack.materials[&0xCC].source, MaterialSource::File { flipped: true, .. }));
+        assert!(matches!(pack.materials[&0xDD].source, MaterialSource::File { flipped: true, .. }));
+        assert_eq!(pack.materials.len(), 4);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

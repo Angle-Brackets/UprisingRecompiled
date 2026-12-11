@@ -2643,6 +2643,9 @@ pub struct Settings {
     pub fps_limit: FpsLimit,
     /// draw the texture packs put in games' mods folders.
     pub texture_packs: bool,
+    /// save each texture the game reads as a PNG under dump/textures, named
+    /// for texture packs, to start one from.
+    pub dump_textures: bool,
     /// draw a picture in between each two of a game at 30 frames a second.
     pub frame_interpolation: bool,
     /// run a game's recompiled code when it has some, rather than
@@ -2911,6 +2914,7 @@ impl Default for Settings {
             vsync: true,
             fps_limit: FpsLimit::Fps60,
             texture_packs: true,
+            dump_textures: false,
             frame_interpolation: false,
             recompiled: true,
             scale: 3,

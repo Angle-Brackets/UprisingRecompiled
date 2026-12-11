@@ -602,6 +602,7 @@ fn init_app(
         next_present: Instant::now(),
         last_coupled_present: None,
         interp_load_guard: InterpLoadGuard::default(),
+        texture_dump_for: None,
         monitor_refresh_mhz: None,
         skipped: 0,
         shown: 0,
@@ -660,6 +661,11 @@ fn init_app(
 }
 
 /// opens a folder in the system's file manager.
+/// where a title's textures are dumped, as Azahar lays its dump folder out.
+fn texture_dump_dir(data_dir: &Path, program_id: u64) -> PathBuf {
+    data_dir.join("dump").join("textures").join(format!("{program_id:016X}"))
+}
+
 fn show_folder(folder: &Path) {
     #[cfg(target_os = "android")]
     {
@@ -1967,6 +1973,8 @@ struct App {
     /// adaptive weak-hardware guard that temporarily suspends frame interpolation
     /// when GPU load causes sustained emulation slowdown (never mutates user settings).
     interp_load_guard: InterpLoadGuard,
+    /// the title textures are being dumped for, while the setting is on.
+    texture_dump_for: Option<u64>,
     /// cached current monitor refresh rate in millihertz (updated on window creation/move/resize).
     monitor_refresh_mhz: Option<u32>,
     /// frames in a row not shown while catching up.
@@ -6889,6 +6897,14 @@ impl App {
                 let _ = android_bridge::copy_to_clipboard(&text);
                 self.menus.toast = Some(("Diagnostic report copied to clipboard.".into(), Instant::now()));
             }
+            Action::OpenTextureDumpFolder => match &self.data_dir {
+                Some(data_dir) => {
+                    let dir = texture_dump_dir(data_dir, self.active_mod_program_id());
+                    let _ = std::fs::create_dir_all(&dir);
+                    show_folder(&dir);
+                }
+                None => self.menus.message = Some("No data directory configured.".into()),
+            },
             Action::VerifyRom => {
                 let path = self
                     .game
@@ -7301,6 +7317,26 @@ impl App {
         }
     }
 
+    /// starts or stops dumping textures as the setting and the running game
+    /// change. starting clears the texture cache, so what is already on
+    /// screen is dumped too.
+    fn sync_texture_dump(&mut self) {
+        let want = if self.settings.dump_textures && self.data_dir.is_some() {
+            self.game.as_ref().and_then(|g| g.system.title.as_ref()).map(|t| t.program_id())
+        } else {
+            None
+        };
+        if want == self.texture_dump_for {
+            return;
+        }
+        self.texture_dump_for = want;
+        let dir = want.zip(self.data_dir.as_deref()).map(|(pid, data_dir)| texture_dump_dir(data_dir, pid));
+        zakuro_gpu::pack::set_dump_dir(dir);
+        if want.is_some() {
+            self.hot_reload_texture_packs();
+        }
+    }
+
     fn hot_reload_texture_packs(&mut self) {
         if let Some(game) = &mut self.game {
             let count = game.system.reload_texture_packs(self.settings.texture_packs);
@@ -7534,6 +7570,7 @@ impl App {
         self.poll_mod_worker();
         self.poll_voice_pack_worker();
         self.poll_rom_check();
+        self.sync_texture_dump();
         self.poll_jobs();
         self.poll_gamepads();
         if android_bridge::poll_back_pressed() {

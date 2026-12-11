@@ -6293,6 +6293,36 @@ fn tab_mods(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: &m
         }
     });
 
+    // Texture dumping, to start a texture pack from.
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut settings.dump_textures, "Dump textures")
+            .on_hover_text(
+                "Saves each texture the game shows as a PNG, named the way texture packs (and Azahar) expect, \
+                 with a pack.json. Edit the ones you want and put them in a texture pack folder. \
+                 Leave it off when you are not making a pack.",
+            );
+        if settings.dump_textures {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            mod_badge(
+                ui,
+                &format!("{} dumped", zakuro_gpu::pack::dumped_count()),
+                Color32::from_rgb(0xF3, 0xE8, 0xD2),
+                Color32::from_rgb(0x6B, 0x4A, 0x14),
+            );
+        }
+        if parchment_button(ui, "Open Dump Folder", vec2(150.0, 26.0), false).clicked() {
+            actions.push(Action::OpenTextureDumpFolder);
+        }
+    });
+    if settings.dump_textures {
+        ui.label(
+            RichText::new("Saved to dump/textures/<title ID>/ in the data folder. Textures already dumped are skipped.")
+                .small()
+                .color(MUTED_INK),
+        );
+    }
+
     // RomFS / Code pending reset banner.
     if menus.mods.worker.romfs_restart_needed {
         ui.add_space(6.0);
