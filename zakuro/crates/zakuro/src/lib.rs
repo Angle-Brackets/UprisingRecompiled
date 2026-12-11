@@ -2401,12 +2401,15 @@ fn coupled_60_sleep_before_present(waits: bool, refresh_millihertz: Option<u32>)
 
 /// Computes the sleep target before presenting in `coupled_60` sleep-before-present
 /// mode. In non-blocking `MAILBOX`/`IMMEDIATE`/`FIFO_LATEST_READY` mode (`!waits`),
-/// guards against a slightly-late even-VBlank `emulate()` (`T_even > FRAME_TIME`)
-/// causing the subsequent fast odd-VBlank `real` frame to fire `< FRAME_TIME`
-/// (~16.715 ms) after `between` and crush it inside the same 60 Hz (16.67 ms)
-/// scanout window. Measuring from pre-present `start` with `MIN_COUPLED_GAP =
-/// FRAME_TIME` keeps on-time presents phase-locked with zero drift while ensuring
-/// late `between` -> `real` pairs always span separate 60 Hz scanout intervals.
+/// ONLY when 60 FPS frame interpolation is active and we are about to present the fast
+/// odd-VBlank `real` frame (`interpolating && !showing_between`), guards against a
+/// slightly-late even-VBlank `between` frame (`T_even > FRAME_TIME`) being crushed
+/// inside the same scanout window by enforcing a 14 ms floor (`prev + MIN_COUPLED_GAP`).
+///
+/// Leaving `MIN_COUPLED_GAP` at 14 ms (instead of a full `FRAME_TIME`) and restricting
+/// it to `interpolating && !showing_between` keeps 2.7 ms of per-pair catch-up headroom
+/// so slight even-VBlank overshoots recover within the 33.43 ms 2-VBlank window without
+/// ratcheting behind `next_frame` or starving audio on menus / mid-range GPUs.
 /// Blocking `FIFO` (`waits == true`) queues frames strictly in order and never
 /// overwrites `between`, so it returns `next_frame` directly without stretching cadence.
 #[inline]
@@ -2415,10 +2418,13 @@ fn coupled_60_present_target(
     last_present: Option<Instant>,
     playing: bool,
     waits: bool,
+    interpolating: bool,
+    showing_between: bool,
 ) -> Instant {
-    if playing && !waits {
+    const MIN_COUPLED_GAP: Duration = Duration::from_millis(14);
+    if playing && !waits && interpolating && !showing_between {
         if let Some(prev) = last_present {
-            return next_frame.max(prev + FRAME_TIME);
+            return next_frame.max(prev + MIN_COUPLED_GAP);
         }
     }
     next_frame
@@ -7756,14 +7762,14 @@ impl App {
             // console's frame rate, waiting on the display for no more.
             // with 60 Hz frame interpolation active, allow one FRAME_TIME of
             // odd/even pair slack so FIFO VSync does not drop every t = 0.5 frame.
+            let interpolating = self.settings.frame_interpolation
+                && self.game.as_ref().is_some_and(|g| g.system.gpu.interpolates());
+            let showing_between = self.game.as_ref().is_some_and(|g| g.system.shows_between());
             let unshown = if fast {
                 // nothing to wait for
                 self.next_frame = now;
                 now < self.next_shown
             } else {
-                let interpolating = self.settings.frame_interpolation
-                    && self.game.as_ref().is_some_and(|g| g.system.gpu.interpolates());
-                let showing_between = self.game.as_ref().is_some_and(|g| g.system.shows_between());
                 step_coupled_60_pacing(
                     now,
                     &mut self.next_frame,
@@ -7779,7 +7785,14 @@ impl App {
             } else {
                 let sleep_before = coupled_60 && coupled_60_sleep_before_present(waits, self.monitor_refresh_mhz);
                 if sleep_before {
-                    let target = coupled_60_present_target(self.next_frame, self.last_coupled_present, playing, waits);
+                    let target = coupled_60_present_target(
+                        self.next_frame,
+                        self.last_coupled_present,
+                        playing,
+                        waits,
+                        interpolating,
+                        showing_between,
+                    );
                     sleep_until_precise(target, playing);
                     coupled_60_slept = true;
                 }
@@ -10850,29 +10863,40 @@ mod tests {
     #[test]
     fn coupled_60_present_target_prevents_late_between_from_being_crushed_by_real() {
         let start = Instant::now();
-        // In non-blocking MAILBOX / FIFO_LATEST_READY (`waits == false`), an even VBlank
-        // (`between`) starting late at +21 ms while next odd VBlank (`real`) is scheduled at
-        // +33.4 ms (12.4 ms later) must wait a full FRAME_TIME (~16.715 ms > 60 Hz scanout)
-        // so `real` cannot land in the same 60 Hz scanout window and overwrite `between`.
+        // In non-blocking MAILBOX / FIFO_LATEST_READY (`waits == false`) while interpolating,
+        // an odd-VBlank `real` frame (`showing_between == false`) following a late even-VBlank
+        // `between` at +21 ms keeps >= 14 ms separation so `real` cannot crush `between`.
         let between_at = start + Duration::from_millis(21);
         let next_frame = start + FRAME_TIME * 2;
-        let target = coupled_60_present_target(next_frame, Some(between_at), true, false);
+        let target = coupled_60_present_target(next_frame, Some(between_at), true, false, true, false);
         assert!(
-            target.duration_since(between_at) >= FRAME_TIME,
-            "MAILBOX real present must keep >= FRAME_TIME spacing after a late between present"
+            target.duration_since(between_at) >= Duration::from_millis(14),
+            "MAILBOX interpolated real present must keep >= 14 ms spacing after a late between present"
         );
-        // When `next_frame` is already >= FRAME_TIME after pre-present `start` (even if `present()`
-        // itself took P = 4 ms in MAILBOX), schedule stays locked to exact FRAME_TIME with zero drift.
-        let mail_start = start + FRAME_TIME;
-        let _mail_end = mail_start + Duration::from_millis(4);
-        let on_time_target = coupled_60_present_target(next_frame, Some(mail_start), true, false);
-        assert_eq!(on_time_target, next_frame, "MAILBOX with P=4ms and pre-present start must stay locked to FRAME_TIME");
+        // A slightly late `between` (+19 ms) absorbs its 2.3 ms overshoot inside the 33.43 ms
+        // 2-VBlank pair (`19 + 14 = 33 ms <= 33.43 ms`) without ratcheting behind `next_frame`.
+        let slightly_late_between = start + Duration::from_millis(19);
+        let absorbed = coupled_60_present_target(next_frame, Some(slightly_late_between), true, false, true, false);
+        assert_eq!(absorbed, next_frame, "slight even-VBlank overshoot must recover within the 2-VBlank pair");
+
+        // On menus / non-interpolated frames (`interpolating == false`) and on even-VBlank
+        // `between` presents (`showing_between == true`), never ratchet past `next_frame`.
+        assert_eq!(
+            coupled_60_present_target(next_frame, Some(between_at), true, false, false, false),
+            next_frame,
+            "non-interpolated menus must never stretch past next_frame"
+        );
+        assert_eq!(
+            coupled_60_present_target(next_frame, Some(between_at), true, false, true, true),
+            next_frame,
+            "even-VBlank between present must not ratchet behind next_frame"
+        );
 
         // In blocking FIFO (`waits == true`, e.g. 90 Hz Steam Deck OLED with P = 11 ms),
         // FIFO queues frames in order and never overwrites `between`, so `last_present`
         // must be ignored and `next_frame` returned directly (no 45 FPS lock).
-        let fifo_last = next_frame - Duration::from_millis(5); // simulated P = 11 ms overshoot
-        let fifo_target = coupled_60_present_target(next_frame, Some(fifo_last), true, true);
+        let fifo_last = next_frame - Duration::from_millis(5);
+        let fifo_target = coupled_60_present_target(next_frame, Some(fifo_last), true, true, true, false);
         assert_eq!(fifo_target, next_frame, "FIFO (waits=true) must ignore last_present and return next_frame directly");
     }
 
