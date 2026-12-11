@@ -19,6 +19,26 @@ pub enum Renderer {
     OpenGl,
 }
 
+impl Renderer {
+    pub fn name(self) -> &'static str {
+        match self {
+            Renderer::Vulkan => "Vulkan",
+            Renderer::OpenGl => "OpenGL",
+        }
+    }
+}
+
+/// What a launch does about an unconfirmed graphics backend change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RendererTrial {
+    /// no change waiting.
+    None,
+    /// this launch tries `renderer`; it is kept once the player confirms it.
+    Trying { back_to: Renderer },
+    /// the last launch tried `failed` and was never confirmed, so this one went back.
+    WentBack { failed: Renderer },
+}
+
 /// Controls when the built-in top-right KIU parchment achievement toast appears.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2750,6 +2770,12 @@ pub struct Settings {
     pub language: Language,
     #[serde(deserialize_with = "or_default")]
     pub renderer: Renderer,
+    /// While a backend change is unconfirmed: the backend to go back to. Set when the
+    /// backend is changed in the settings, cleared once the new one is kept.
+    pub renderer_trial: Option<Renderer>,
+    /// launches begun with the unconfirmed backend; one that never got confirmed (a crash,
+    /// a hang, a black screen closed) makes the next launch go back.
+    pub renderer_trial_launches: u8,
     /// draw the 3D on the GPU rather than in software.
     pub hardware_rasterizer: bool,
     /// how many times the console's resolution the GPU draws the 3D at.
@@ -3033,6 +3059,8 @@ impl Default for Settings {
             rom_path: None,
             language: Language::English,
             renderer: Renderer::Vulkan,
+            renderer_trial: None,
+            renderer_trial_launches: 0,
             hardware_rasterizer: true,
             resolution: 3,
             anisotropy: 16,
@@ -3394,6 +3422,51 @@ impl Settings {
         }
     }
 
+    /// Records a backend chosen in the settings: the first change from a confirmed backend
+    /// starts a trial; changing back to it before restarting cancels the trial.
+    pub fn choose_renderer(&mut self, previous: Renderer) {
+        match self.renderer_trial {
+            Some(original) if original == self.renderer => self.confirm_renderer(),
+            Some(_) => self.renderer_trial_launches = 0,
+            None if previous != self.renderer => {
+                self.renderer_trial = Some(previous);
+                self.renderer_trial_launches = 0;
+            }
+            None => {}
+        }
+    }
+
+    /// Called once at launch, before the backend starts (save right after, so a crash
+    /// while starting still counts).
+    pub fn begin_renderer_trial(&mut self) -> RendererTrial {
+        match self.renderer_trial {
+            None => RendererTrial::None,
+            Some(back_to) if self.renderer_trial_launches == 0 => {
+                self.renderer_trial_launches = 1;
+                RendererTrial::Trying { back_to }
+            }
+            Some(_) => {
+                let failed = self.renderer;
+                self.revert_renderer();
+                RendererTrial::WentBack { failed }
+            }
+        }
+    }
+
+    /// Keeps the backend on trial.
+    pub fn confirm_renderer(&mut self) {
+        self.renderer_trial = None;
+        self.renderer_trial_launches = 0;
+    }
+
+    /// Goes back to the backend used before the trial.
+    pub fn revert_renderer(&mut self) {
+        if let Some(back_to) = self.renderer_trial.take() {
+            self.renderer = back_to;
+        }
+        self.renderer_trial_launches = 0;
+    }
+
     /// The keyboard bindings being edited: Flight's or Ground's.
     pub fn keys_for_mut(&mut self, flight: bool) -> &mut Keys {
         if flight { &mut self.flight_keys } else { &mut self.keys }
@@ -3639,6 +3712,43 @@ mod tests {
             "exit vehicle: {:?} / {:?}, vehicle special: {:?} / {:?}",
             loaded.keys.exit_vehicle, loaded.pad.exit_vehicle, loaded.keys.vehicle_special, loaded.pad.vehicle_special
         );
+    }
+
+    #[test]
+    fn a_backend_change_is_tried_once_and_kept_only_when_confirmed() {
+        let mut settings = Settings::default();
+        settings.renderer = Renderer::OpenGl;
+        settings.choose_renderer(Renderer::Vulkan);
+        assert_eq!(settings.renderer_trial, Some(Renderer::Vulkan));
+
+        // the first launch tries it
+        assert_eq!(settings.begin_renderer_trial(), RendererTrial::Trying { back_to: Renderer::Vulkan });
+        assert_eq!(settings.renderer, Renderer::OpenGl);
+        // a launch that was never confirmed (crashed, hung, closed on a black screen) goes back
+        let saved = Settings::from_toml_str(&toml::to_string(&settings).unwrap()).unwrap();
+        let mut next = saved.clone();
+        assert_eq!(next.begin_renderer_trial(), RendererTrial::WentBack { failed: Renderer::OpenGl });
+        assert_eq!((next.renderer, next.renderer_trial), (Renderer::Vulkan, None));
+        assert_eq!(next.begin_renderer_trial(), RendererTrial::None);
+
+        // confirmed: kept for good
+        let mut kept = saved;
+        kept.confirm_renderer();
+        assert_eq!(kept.begin_renderer_trial(), RendererTrial::None);
+        assert_eq!(kept.renderer, Renderer::OpenGl);
+    }
+
+    #[test]
+    fn changing_the_backend_back_before_restarting_cancels_the_trial() {
+        let mut settings = Settings::default();
+        settings.renderer = Renderer::OpenGl;
+        settings.choose_renderer(Renderer::Vulkan);
+        settings.renderer = Renderer::Vulkan;
+        settings.choose_renderer(Renderer::OpenGl);
+        assert_eq!(settings.renderer_trial, None);
+        assert_eq!(settings.begin_renderer_trial(), RendererTrial::None);
+        // an older config without the fields has no trial
+        assert_eq!(Settings::from_toml_str("renderer = \"opengl\"\n").unwrap().renderer_trial, None);
     }
 
     #[test]

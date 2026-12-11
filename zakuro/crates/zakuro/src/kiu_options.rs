@@ -300,25 +300,46 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
         .min_col_width(col_w)
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
-            row(ui, "Backend", "Graphics API used to present frames. Takes effect on next launch.", |ui| {
-                #[cfg(target_os = "android")]
-                {
-                    settings.renderer = Renderer::Vulkan;
-                    ui.label(RichText::new("Vulkan (Android)").strong().color(INK))
-                }
-                #[cfg(not(target_os = "android"))]
-                egui::ComboBox::from_id_salt("kiu_renderer")
-                    .width(cw)
-                    .selected_text(match settings.renderer {
-                        Renderer::Vulkan => "Vulkan",
-                        Renderer::OpenGl => "OpenGL",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut settings.renderer, Renderer::Vulkan, "Vulkan");
-                        ui.selectable_value(&mut settings.renderer, Renderer::OpenGl, "OpenGL");
-                    })
-                    .response
-            });
+            row(
+                ui,
+                "Backend",
+                "Graphics API used to present frames. Takes effect after a restart; the new one must then be kept, or it goes back on its own after 15 seconds.",
+                |ui| {
+                    #[cfg(target_os = "android")]
+                    {
+                        settings.renderer = Renderer::Vulkan;
+                        ui.label(RichText::new("Vulkan (Android)").strong().color(INK))
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let previous = settings.renderer;
+                        let response = ui
+                            .horizontal(|ui| {
+                                let combo = egui::ComboBox::from_id_salt("kiu_renderer")
+                                    .width(cw)
+                                    .selected_text(settings.renderer.name())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut settings.renderer, Renderer::Vulkan, "Vulkan");
+                                        ui.selectable_value(&mut settings.renderer, Renderer::OpenGl, "OpenGL");
+                                    })
+                                    .response;
+                                if menus.active_renderer.is_some_and(|active| active != settings.renderer)
+                                    && parchment_button(ui, "Restart Now", vec2(120.0, 26.0), true)
+                                        .on_hover_text("Restarts with the new backend. You will be asked to keep it.")
+                                        .clicked()
+                                {
+                                    actions.push(Action::RestartForBackend);
+                                }
+                                combo
+                            })
+                            .inner;
+                        if settings.renderer != previous {
+                            settings.choose_renderer(previous);
+                        }
+                        response
+                    }
+                },
+            );
             if let Some(compat) = &menus.vulkan_compat {
                 let compat_desc = if compat.using_compat_fallback {
                     "Active Vulkan path. Compatibility fallback mode uses Vulkan 1.1/1.2 extensions automatically for older mobile GPUs."

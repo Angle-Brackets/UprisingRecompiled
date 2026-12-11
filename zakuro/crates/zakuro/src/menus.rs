@@ -167,6 +167,12 @@ pub enum Action {
     CopyDiagnosticReport,
     /// Open the folder textures are dumped to, for the running game.
     OpenTextureDumpFolder,
+    /// Restart now to start with the graphics backend chosen in the settings.
+    RestartForBackend,
+    /// Keep the graphics backend this launch is trying.
+    KeepBackend,
+    /// Go back to the graphics backend used before, restarting with it.
+    RevertBackend,
     /// Check the game file against the checksums stored inside it.
     VerifyRom,
     /// Stop a running ROM check.
@@ -394,6 +400,10 @@ pub struct Menus {
     pub bind_flight: bool,
     /// the binding waiting in `rebinding` / `rebinding_pad` is a Flight one.
     pub rebind_flight: bool,
+    /// a graphics backend this launch is trying: (its name, the one to go back to, when).
+    pub backend_trial: Option<(&'static str, &'static str, std::time::Instant)>,
+    /// the backend this launch presents with, to tell a pending change from the running one.
+    pub active_renderer: Option<crate::settings::Renderer>,
     /// something to tell the user, until they close it.
     pub message: Option<String>,
     /// something to tell the user for a moment, over the game, and since
@@ -1784,16 +1794,22 @@ impl Menus {
 
                 ui.separator();
                 ui.heading("Graphics");
+                let previous_renderer = settings.renderer;
                 egui::ComboBox::from_label("Presented with")
-                    .selected_text(match settings.renderer {
-                        Renderer::Vulkan => "Vulkan",
-                        Renderer::OpenGl => "OpenGL",
-                    })
+                    .selected_text(settings.renderer.name())
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut settings.renderer, Renderer::Vulkan, "Vulkan");
                         #[cfg(not(target_os = "android"))]
                         ui.selectable_value(&mut settings.renderer, Renderer::OpenGl, "OpenGL");
                     });
+                if settings.renderer != previous_renderer {
+                    settings.choose_renderer(previous_renderer);
+                }
+                if self.active_renderer.is_some_and(|active| active != settings.renderer)
+                    && ui.button(format!("Restart now to use {}", settings.renderer.name())).clicked()
+                {
+                    actions.push(Action::RestartForBackend);
+                }
                 ui.checkbox(&mut settings.hardware_rasterizer, "Draw the 3D on the GPU");
                 ui.add_enabled(
                     settings.hardware_rasterizer,
@@ -2307,6 +2323,79 @@ impl Menus {
                     });
                 }
             });
+    }
+
+    /// Asks whether to keep a graphics backend this launch is trying, going back on its own
+    /// when the time runs out (the player may be looking at a black screen).
+    pub fn backend_confirm(&mut self, ctx: &egui::Context) -> Vec<Action> {
+        let Some((trying, back_to, deadline)) = self.backend_trial else { return Vec::new() };
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            self.backend_trial = None;
+            return vec![Action::RevertBackend];
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        let seconds = left.as_secs() + 1;
+        let text = format!(
+            "The game is now drawn with {trying}. If it looks right, keep it. \
+             Otherwise this goes back to {back_to} in {seconds} s."
+        );
+        let keep_label = format!("Keep {trying}");
+        let back_label = format!("Go Back to {back_to}");
+        let mut action = None;
+        let screen = ctx.content_rect();
+        let width = (screen.width() - 48.0).clamp(280.0, 460.0);
+        let window = egui::Window::new("Keep graphics backend?")
+            .id(egui::Id::new("backend trial"))
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO);
+        let window = if self.kiu_mode {
+            window.title_bar(false).frame(parchment_frame(18, 1.0)).min_width(width).max_width(width)
+        } else {
+            window
+        };
+        let resp = window.show(ctx, |ui| {
+            if self.kiu_mode {
+                setup_parchment_visuals(ui.visuals_mut());
+                let inner_w = width - 36.0;
+                ui.set_width(inner_w);
+                let (title_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 34.0), egui::Sense::hover());
+                heavy_title(ui.painter(), "KEEP GRAPHICS BACKEND?", title_rect.center().x, title_rect.min.y, 0.85);
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(text.as_str()).color(INK)).wrap());
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let (keep_w, back_w, gap) = (150.0, 170.0, 10.0);
+                    ui.add_space(((inner_w - keep_w - back_w - gap) * 0.5).max(0.0));
+                    if parchment_button(ui, &keep_label, Vec2::new(keep_w, 30.0), true).clicked() {
+                        action = Some(Action::KeepBackend);
+                    }
+                    ui.add_space(gap);
+                    if parchment_button(ui, &back_label, Vec2::new(back_w, 30.0), false).clicked() {
+                        action = Some(Action::RevertBackend);
+                    }
+                });
+            } else {
+                ui.label(text.as_str());
+                ui.horizontal(|ui| {
+                    if ui.button(keep_label.as_str()).clicked() {
+                        action = Some(Action::KeepBackend);
+                    }
+                    if ui.button(back_label.as_str()).clicked() {
+                        action = Some(Action::RevertBackend);
+                    }
+                });
+            }
+        });
+        if let Some(resp) = resp {
+            ctx.move_to_top(resp.response.layer_id);
+        }
+        if action.is_some() {
+            self.backend_trial = None;
+        }
+        action.into_iter().collect()
     }
 
     pub fn message(&mut self, ctx: &egui::Context) {

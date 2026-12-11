@@ -666,6 +666,9 @@ fn init_app(
 }
 
 /// opens a folder in the system's file manager.
+/// how long a newly chosen graphics backend waits to be kept before going back.
+const BACKEND_TRIAL_TIME: Duration = Duration::from_secs(15);
+
 /// where a title's textures are dumped, as Azahar lays its dump folder out.
 fn texture_dump_dir(data_dir: &Path, program_id: u64) -> PathBuf {
     data_dir.join("dump").join("textures").join(format!("{program_id:016X}"))
@@ -2841,6 +2844,17 @@ impl ApplicationHandler for App {
                 }
             }
         }
+        // a backend change waiting to be confirmed: counted before the backend starts (and
+        // saved), so a launch that crashes or hangs in it still makes the next one go back
+        let trial = if self.options.renderer.is_none() && !cfg!(target_os = "android") {
+            self.settings.begin_renderer_trial()
+        } else {
+            settings::RendererTrial::None
+        };
+        if trial != settings::RendererTrial::None {
+            self.ensure_data_dir_initialized();
+            self.settings.save();
+        }
         let renderer = self.options.renderer.unwrap_or(match self.settings.renderer {
             Renderer::Vulkan => RendererKind::Vulkan,
             Renderer::OpenGl => {
@@ -2852,18 +2866,73 @@ impl ApplicationHandler for App {
             }
         });
 
+        // a backend that does not start hands over to the other one, either way round
+        let mut fell_back: Option<(RendererKind, String)> = None;
         let backend = Backend::create(event_loop, attributes.clone(), renderer).or_else(|error| {
-            if renderer != RendererKind::Vulkan {
-                return Err(error);
-            }
+            let error = error.trim().to_owned();
             if cfg!(target_os = "android") {
+                if renderer != RendererKind::Vulkan {
+                    return Err(error);
+                }
                 log::warn!("Vulkan initialization failed on Android ({error}); falling back to headless software presenter");
                 return Backend::create(event_loop, attributes, RendererKind::Software);
             }
-            // a machine without a working Vulkan driver still gets a window
-            log::warn!("could not start the Vulkan backend, {error}, presenting with OpenGL instead");
-            Backend::create(event_loop, attributes, RendererKind::OpenGl)
+            let other = match renderer {
+                RendererKind::Vulkan => RendererKind::OpenGl,
+                RendererKind::OpenGl => RendererKind::Vulkan,
+                RendererKind::Software => return Err(error),
+            };
+            log::warn!("could not start the {renderer:?} backend, {error}, presenting with {other:?} instead");
+            match Backend::create(event_loop, attributes, other) {
+                Ok(started) => {
+                    fell_back = Some((other, error));
+                    Ok(started)
+                }
+                Err(second) => Err(format!("{renderer:?}: {error}\n{other:?}: {}", second.trim())),
+            }
         });
+        let as_setting = |kind: RendererKind| if kind == RendererKind::OpenGl { Renderer::OpenGl } else { Renderer::Vulkan };
+        if backend.is_ok() {
+            let running = fell_back.as_ref().map_or(renderer, |(kind, _)| *kind);
+            self.menus.active_renderer = Some(as_setting(running));
+        }
+        match (&backend, &fell_back, trial) {
+            (Ok(_), Some((running, error)), _) if self.options.renderer.is_none() => {
+                // the chosen backend does not start here: use the one that did from now on
+                let (failed, now) = (as_setting(renderer), as_setting(*running));
+                self.settings.confirm_renderer();
+                self.settings.renderer = now;
+                self.ensure_data_dir_initialized();
+                self.settings.save();
+                self.menus.message = Some(format!(
+                    "{} could not start on this computer, so the game is drawn with {} instead \
+                     (Settings > Graphics > Backend).\n\n{error}",
+                    failed.name(),
+                    now.name()
+                ));
+            }
+            (Ok(_), None, settings::RendererTrial::Trying { back_to }) => {
+                self.menus.backend_trial = Some((
+                    self.settings.renderer.name(),
+                    back_to.name(),
+                    Instant::now() + BACKEND_TRIAL_TIME,
+                ));
+            }
+            (_, _, settings::RendererTrial::WentBack { failed }) => {
+                self.menus.message = Some(format!(
+                    "Went back to {}: the switch to {} was not confirmed last time \
+                     (it may have crashed or shown a black screen).",
+                    self.settings.renderer.name(),
+                    failed.name()
+                ));
+            }
+            (Err(_), _, settings::RendererTrial::Trying { .. }) => {
+                // nothing started: the next launch uses the backend from before the change
+                self.settings.revert_renderer();
+                self.settings.save();
+            }
+            _ => {}
+        }
         match backend {
             Ok((window, mut backend)) => {
                 log::info!("presenting with the {} backend", backend.name());
@@ -3003,6 +3072,24 @@ impl ApplicationHandler for App {
             Err(error) => {
                 log::error!("could not start the {renderer:?} backend: {error}");
                 eprintln!("zakuro: could not start the {renderer:?} backend: {error}");
+                // there is no window to say it in, so say it in the system's own
+                #[cfg(not(target_os = "android"))]
+                {
+                    let log = self
+                        .data_dir
+                        .as_deref()
+                        .map(|dir| format!("\n\nThe log is at {}", report::log_file_path(dir).display()))
+                        .unwrap_or_default();
+                    let _ = rfd::MessageDialog::new()
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_title("Graphics could not start")
+                        .set_description(format!(
+                            "Neither Vulkan nor OpenGL could start on this computer. Updating the \
+                             graphics driver usually fixes this.\n\n{error}{log}"
+                        ))
+                        .set_buttons(rfd::MessageButtons::Ok)
+                        .show();
+                }
                 event_loop.exit();
             }
         }
@@ -6022,6 +6109,24 @@ impl App {
     }
 
     /// saves the settings and puts to use what can change right away.
+    /// Starts a new copy of the app and closes this one, the game stopped (and saved) first.
+    /// Returns false when the new copy could not be started.
+    fn restart_app(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        self.flush_pending_zoom_save();
+        self.stop_active_game();
+        match updater::relaunch_updated_app(None) {
+            Ok(()) => {
+                self.stop = true;
+                event_loop.exit();
+                true
+            }
+            Err(err) => {
+                log::warn!("could not restart: {err}");
+                false
+            }
+        }
+    }
+
     fn ensure_data_dir_initialized(&mut self) {
         self.defer_first_run_writes = false;
         if !self.log_file_opened {
@@ -6863,6 +6968,31 @@ impl App {
             Action::InstallUpdate => {
                 self.updater.start_install(self.data_dir.as_deref());
                 self.menus.update_state = self.updater.state().clone();
+            }
+            Action::KeepBackend => {
+                self.menus.backend_trial = None;
+                self.settings.confirm_renderer();
+                self.settings.save();
+            }
+            Action::RevertBackend => {
+                self.menus.backend_trial = None;
+                let trying = self.settings.renderer;
+                self.settings.revert_renderer();
+                self.settings.save();
+                if !self.restart_app(event_loop) {
+                    self.menus.message = Some(format!(
+                        "Went back to {} from {}. Close and reopen the app to use it.",
+                        self.settings.renderer.name(),
+                        trying.name()
+                    ));
+                }
+            }
+            Action::RestartForBackend => {
+                self.settings.save();
+                if !self.restart_app(event_loop) {
+                    self.menus.message =
+                        Some("Could not restart by itself. Close and reopen the app to use the new backend.".into());
+                }
             }
             Action::RestartToUpdate => {
                 self.flush_pending_zoom_save();
@@ -9872,6 +10002,7 @@ impl App {
                 actions.extend(menus.keyboard(ui.ctx(), request));
             }
             actions.extend(menus.compiler_offer(ui.ctx()));
+            actions.extend(menus.backend_confirm(ui.ctx()));
             menus.message(ui.ctx());
             #[cfg(not(target_os = "horizon"))]
             menus.achievement_toast(ui.ctx());
