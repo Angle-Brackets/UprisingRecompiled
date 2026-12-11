@@ -8375,6 +8375,7 @@ impl App {
                 self.prompts_stale = true;
             }
             self.keyboard.set_in_vehicle(in_battle_controls && game.game_mode == input::GAME_VEHICLE);
+            self.gamepads.set_menu_dpad(is_kiu && !in_battle_controls);
             let kb_state = self.keyboard.state_for(kb_sprint_dedicated);
             let kb_moving = kb_state.circle_x.hypot(kb_state.circle_y) >= 0.2;
             let (plx, ply) = self.gamepads.left_stick(self.settings.pad_deadzone);

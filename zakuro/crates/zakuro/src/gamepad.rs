@@ -492,6 +492,8 @@ pub struct Gamepads {
     /// Buttons still physically held right after closing an overlay menu; ignored by
     /// gameplay input until the player releases them.
     suppress_until_released: Vec<Button>,
+    /// the game is in a menu: the D-pad is the 3DS D-pad, whatever the powers are bound to.
+    menu_dpad: bool,
 }
 
 impl Gamepads {
@@ -550,6 +552,7 @@ impl Gamepads {
             vehicle_b_held: false,
             vehicle_tap: None,
             suppress_until_released: Vec::new(),
+            menu_dpad: false,
         }
     }
 
@@ -769,6 +772,17 @@ impl Gamepads {
 
     pub fn set_buttons(&mut self, buttons: PadButtons) {
         self.buttons = buttons;
+    }
+
+    /// In a game menu the D-pad moves through it as on the console; in play the D-pad slots
+    /// are the powers and follow their bindings.
+    pub fn set_menu_dpad(&mut self, menu: bool) {
+        self.menu_dpad = menu;
+    }
+
+    /// The 3DS buttons and the controller buttons that press them right now.
+    fn live_map(&self) -> [(PadState, Button); 14] {
+        menu_dpad_map(self.buttons.map(), self.menu_dpad)
     }
 
     pub fn set_deadzone(&mut self, deadzone: f32) {
@@ -1049,14 +1063,15 @@ impl Gamepads {
     }
 
     /// Reads combined D-pad + Left Stick menu navigation directions `(up, down, left, right)`
-    /// without disturbing gameplay input state.
+    /// without disturbing gameplay input state. Only the D-pad itself counts: the D-pad
+    /// slots are powers in Kid Icarus, and a power bound to D-Up must not also move down.
     pub fn nav_directions(&self) -> (bool, bool, bool, bool) {
         #[cfg(not(target_os = "android"))]
         if let Some(sdl) = self.active_sdl_state() {
-            let up = sdl.buttons.contains(Button::DPadUp) || sdl.buttons.contains(self.buttons.up);
-            let down = sdl.buttons.contains(Button::DPadDown) || sdl.buttons.contains(self.buttons.down);
-            let left = sdl.buttons.contains(Button::DPadLeft) || sdl.buttons.contains(self.buttons.left);
-            let right = sdl.buttons.contains(Button::DPadRight) || sdl.buttons.contains(self.buttons.right);
+            let up = sdl.buttons.contains(Button::DPadUp);
+            let down = sdl.buttons.contains(Button::DPadDown);
+            let left = sdl.buttons.contains(Button::DPadLeft);
+            let right = sdl.buttons.contains(Button::DPadRight);
             return crate::pad_nav::stick_and_dpad_to_dirs((up, down, left, right), sdl.left_stick);
         }
         let hid = self.active_hid_gamepad();
@@ -1073,10 +1088,10 @@ impl Gamepads {
             .map(|h| (h.buttons, h.left_stick))
             .chain(xinput_slots.iter().flatten().map(|s| (s.buttons, s.left_stick)))
         {
-            up |= btns.contains(Button::DPadUp) || btns.contains(self.buttons.up);
-            down |= btns.contains(Button::DPadDown) || btns.contains(self.buttons.down);
-            left |= btns.contains(Button::DPadLeft) || btns.contains(self.buttons.left);
-            right |= btns.contains(Button::DPadRight) || btns.contains(self.buttons.right);
+            up |= btns.contains(Button::DPadUp);
+            down |= btns.contains(Button::DPadDown);
+            left |= btns.contains(Button::DPadLeft);
+            right |= btns.contains(Button::DPadRight);
             fold_stick_max(&mut stick, &mut stick_mag, lstick);
         }
         if let Some(gilrs) = &self.gilrs {
@@ -1085,16 +1100,12 @@ impl Gamepads {
                     continue;
                 }
                 up |= holding_on(pad, Button::DPadUp)
-                    || holding_on(pad, self.buttons.up)
                     || pad.value(Axis::DPadY) > 0.5;
                 down |= holding_on(pad, Button::DPadDown)
-                    || holding_on(pad, self.buttons.down)
                     || pad.value(Axis::DPadY) < -0.5;
                 left |= holding_on(pad, Button::DPadLeft)
-                    || holding_on(pad, self.buttons.left)
                     || pad.value(Axis::DPadX) < -0.5;
                 right |= holding_on(pad, Button::DPadRight)
-                    || holding_on(pad, self.buttons.right)
                     || pad.value(Axis::DPadX) > 0.5;
 
                 fold_stick_max(&mut stick, &mut stick_mag, (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY)));
@@ -1532,7 +1543,7 @@ impl Gamepads {
                                      btns: HidButtons,
                                      lstick: (f32, f32),
                                      rstick: (f32, f32)| {
-            for (button, bound) in self.buttons.map() {
+            for (button, bound) in self.live_map() {
                 if suppress_select_button && bound == Button::Select {
                     continue;
                 }
@@ -1594,7 +1605,7 @@ impl Gamepads {
                 if !Self::is_usable_gilrs_pad(pad, hid.as_ref(), xinput_active) {
                     continue;
                 }
-                for (button, bound) in self.buttons.map() {
+                for (button, bound) in self.live_map() {
                     if suppress_select_button && bound == Button::Select {
                         continue;
                     }
@@ -1613,14 +1624,19 @@ impl Gamepads {
                 }
                 // the d-pad of some controllers is a pair of axes; respect suppression & bindings
                 let dpad = [
-                    (PadState::RIGHT, Button::DPadRight, pad.value(Axis::DPadX) > 0.5),
-                    (PadState::LEFT, Button::DPadLeft, pad.value(Axis::DPadX) < -0.5),
-                    (PadState::UP, Button::DPadUp, pad.value(Axis::DPadY) > 0.5),
-                    (PadState::DOWN, Button::DPadDown, pad.value(Axis::DPadY) < -0.5),
+                    (Button::DPadRight, pad.value(Axis::DPadX) > 0.5),
+                    (Button::DPadLeft, pad.value(Axis::DPadX) < -0.5),
+                    (Button::DPadUp, pad.value(Axis::DPadY) > 0.5),
+                    (Button::DPadDown, pad.value(Axis::DPadY) < -0.5),
                 ];
-                for (button, dpad_btn, held) in dpad {
-                    if held && !self.suppress_until_released.contains(&dpad_btn) {
-                        state.buttons.set(button, true);
+                for (dpad_btn, held) in dpad {
+                    if !held || self.suppress_until_released.contains(&dpad_btn) {
+                        continue;
+                    }
+                    for (button, bound) in self.live_map() {
+                        if bound == dpad_btn {
+                            state.buttons.set(button, true);
+                        }
                     }
                 }
                 // the left stick is the circle pad and the right one the
@@ -1635,6 +1651,29 @@ impl Gamepads {
         state.c_stick_y = best_r.1;
         state
     }
+}
+
+/// `map` as the game reads it: in a menu the D-pad drives the 3DS D-pad and nothing else, so
+/// moving a power onto another D-pad direction (Use Power on D-Up) cannot turn menu
+/// directions around; in play the bindings stand as they are.
+fn menu_dpad_map(mut map: [(PadState, Button); 14], menu: bool) -> [(PadState, Button); 14] {
+    if !menu {
+        return map;
+    }
+    const DPAD: [(PadState, Button); 4] = [
+        (PadState::UP, Button::DPadUp),
+        (PadState::DOWN, Button::DPadDown),
+        (PadState::LEFT, Button::DPadLeft),
+        (PadState::RIGHT, Button::DPadRight),
+    ];
+    for (button, bound) in &mut map {
+        if let Some((_, own)) = DPAD.iter().find(|(direction, _)| direction == button) {
+            *bound = *own;
+        } else if DPAD.iter().any(|(_, pad)| pad == bound) {
+            *bound = Button::Unknown;
+        }
+    }
+    map
 }
 
 /// Controller button name formatted in the chosen glyph style (`Xbox`, `PlayStation`, `Nintendo`, `Generic`).
@@ -1724,6 +1763,28 @@ pub fn button_name(button: Button) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_power_on_another_dpad_direction_leaves_menu_directions_alone() {
+        // the report: Use Power (3DS D-Down) moved to D-Up
+        let mut buttons = crate::settings::PadButtons::default();
+        buttons.down = Button::DPadUp;
+        buttons.select = Button::DPadLeft;
+        let pressed_by = |map: [(PadState, Button); 14], pad: Button| {
+            map.iter().filter(|(_, bound)| *bound == pad).fold(PadState::empty(), |all, (b, _)| all | *b)
+        };
+
+        // in a menu D-Up is up only, D-Down is down again, D-Left is only left
+        let menu = super::menu_dpad_map(buttons.map(), true);
+        assert_eq!(pressed_by(menu, Button::DPadUp), PadState::UP);
+        assert_eq!(pressed_by(menu, Button::DPadDown), PadState::DOWN);
+        assert_eq!(pressed_by(menu, Button::DPadLeft), PadState::LEFT);
+
+        // in play D-Up uses the power, as bound
+        let play = super::menu_dpad_map(buttons.map(), false);
+        assert!(pressed_by(play, Button::DPadUp).contains(PadState::DOWN));
+        assert_eq!(pressed_by(play, Button::DPadDown), PadState::empty());
+    }
 
     /// with no controller, or no way to ask for one, the keyboard's input
     /// goes through as it was.
