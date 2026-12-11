@@ -354,16 +354,16 @@ void main() {
         vec2 b_half = vec2(32.5, 16.3);
         if (abs(p.x - bc.x) <= b_half.x + 14.0 && p.y >= bc.y - b_half.y - 11.0 && p.y <= bc.y + b_half.y + 8.0) {
             float opacity = clamp(crop.cursor_opacity, 0.0, 1.0);
-            float active = clamp((opacity - 0.48) / 0.52, 0.0, 1.0);
+            float drag_active = clamp((opacity - 0.48) / 0.52, 0.0, 1.0);
 
             float d_box = sd_round_box(p - bc, b_half, 4.6);
             float d_sh = sd_round_box(p - (bc + vec2(0.0, 1.3)), b_half, 4.6);
 
             // Soft drop shadow + warm golden active halo while dragging
             float sh_soft = clamp(1.0 - max(d_sh, 0.0) / 2.6, 0.0, 1.0);
-            col = mix(col, vec3(0.0), sh_soft * sh_soft * mix(0.24, 0.68, active) * scene_fade);
-            if (active > 0.01 && d_box > 0.0) {
-                float halo = exp(-d_box * 0.55) * active * 0.38 * scene_fade;
+            col = mix(col, vec3(0.0), sh_soft * sh_soft * mix(0.24, 0.68, drag_active) * scene_fade);
+            if (drag_active > 0.01 && d_box > 0.0) {
+                float halo = exp(-d_box * 0.55) * drag_active * 0.38 * scene_fade;
                 col = mix(col, vec3(1.0, 0.58, 0.22), halo);
             }
 
@@ -372,8 +372,8 @@ void main() {
             if (d_up < aa) {
                 float up_fill_a = clamp(0.5 - d_up * px_scale, 0.0, 1.0);
                 float up_edge_a = clamp(1.0 - abs(d_up) * px_scale, 0.0, 1.0);
-                vec3 up_fill = mix(vec3(0.42, 0.55, 1.0), vec3(0.52, 0.68, 1.0), active);
-                vec3 up_rim = mix(vec3(0.20, 0.28, 0.78), vec3(1.0, 0.85, 0.52), active * 0.85);
+                vec3 up_fill = mix(vec3(0.42, 0.55, 1.0), vec3(0.52, 0.68, 1.0), drag_active);
+                vec3 up_rim = mix(vec3(0.20, 0.28, 0.78), vec3(1.0, 0.85, 0.52), drag_active * 0.85);
                 vec3 up_col = mix(up_fill, up_rim, up_edge_a * 0.85);
                 col = mix(col, up_col, up_fill_a * opacity * scene_fade);
             }
@@ -385,8 +385,8 @@ void main() {
             if (d_chev < aa) {
                 float chev_fill_a = clamp(0.5 - d_chev * px_scale, 0.0, 1.0);
                 float chev_edge_a = clamp(1.0 - abs(d_chev) * px_scale, 0.0, 1.0);
-                vec3 ear_fill = mix(vec3(0.80, 0.24, 0.17), vec3(0.92, 0.20, 0.14), active);
-                vec3 ear_rim = mix(vec3(0.75, 0.53, 0.37), vec3(1.0, 0.84, 0.55), active);
+                vec3 ear_fill = mix(vec3(0.80, 0.24, 0.17), vec3(0.92, 0.20, 0.14), drag_active);
+                vec3 ear_rim = mix(vec3(0.75, 0.53, 0.37), vec3(1.0, 0.84, 0.55), drag_active);
                 vec3 ear_col = mix(ear_fill, ear_rim, chev_edge_a * 0.85);
                 col = mix(col, ear_col, chev_fill_a * opacity * scene_fade);
             }
@@ -401,8 +401,8 @@ void main() {
 
                 // Active warm gold border while dragging / nudging
                 float border_band = clamp(1.0 - abs(d_box + 0.32) * px_scale * 0.9, 0.0, 1.0);
-                vec3 rim_col = mix(vec3(0.72, 0.50, 0.35), vec3(1.0, 0.83, 0.48), active);
-                badge_col = mix(badge_col, rim_col, border_band * mix(0.25, 0.95, active));
+                vec3 rim_col = mix(vec3(0.72, 0.50, 0.35), vec3(1.0, 0.83, 0.48), drag_active);
+                badge_col = mix(badge_col, rim_col, border_band * mix(0.25, 0.95, drag_active));
 
                 float box_a = clamp(0.5 - d_box * px_scale, 0.0, 1.0);
                 col = mix(col, badge_col, box_a * opacity * scene_fade);

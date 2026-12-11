@@ -989,6 +989,96 @@ mod tests {
         assert!(hub.contains("int layout_kind;"));
     }
 
+    /// Every shader the OpenGL backend compiles, as it compiles them.
+    fn gl_shader_sources() -> Vec<(&'static str, String)> {
+        vec![
+            ("vertex", VERTEX_SHADER.to_owned()),
+            ("screen", format!("{SAMPLE}{SCREEN_MAIN}")),
+            ("stereo", format!("{SAMPLE}{STEREO_MAIN}")),
+            ("overlay vertex", OVERLAY_VERTEX_SHADER.to_owned()),
+            ("overlay fragment", OVERLAY_FRAGMENT_SHADER.to_owned()),
+            ("cauldron", vulkan_frag_to_gl330(include_str!("../../shaders/present_cauldron.frag"), "CauldronCrop")),
+            ("chapter", vulkan_frag_to_gl330(include_str!("../../shaders/present_chapter.frag"), "ChapterCrop")),
+            ("hub", vulkan_frag_to_gl330(include_str!("../../shaders/present_hub.frag"), "HubCrop")),
+            ("together", vulkan_frag_to_gl330(include_str!("../../shaders/present_together.frag"), "HubCrop")),
+        ]
+    }
+
+    /// GLSL without its comments.
+    fn strip_comments(src: &str) -> String {
+        let mut out = String::with_capacity(src.len());
+        let mut rest = src;
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix("//") {
+                rest = after.find('\n').map_or("", |end| &after[end..]);
+            } else if let Some(after) = rest.strip_prefix("/*") {
+                rest = after.find("*/").map_or("", |end| &after[end + 2..]);
+                out.push(' ');
+            } else {
+                let c = rest.chars().next().unwrap();
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+        out
+    }
+
+    /// Words GLSL reserves for future use (an error in every version, though NVIDIA lets
+    /// them pass) and the 4.x keywords drivers reject as names even in `#version 330`
+    /// shaders. Mesa (AMD / Intel on Linux, Steam Deck) and AMD on Windows refuse them, so
+    /// one in any shader stops the whole OpenGL presenter from starting.
+    const GLSL_RESERVED: &[&str] = &[
+        "common", "partition", "active", "asm", "class", "union", "enum", "typedef", "template", "this",
+        "resource", "goto", "inline", "noinline", "public", "static", "extern", "external", "interface",
+        "long", "short", "half", "fixed", "unsigned", "superp", "input", "output", "hvec2", "hvec3", "hvec4",
+        "fvec2", "fvec3", "fvec4", "sampler3DRect", "filter", "sizeof", "cast", "namespace", "using",
+        "sample", "patch", "subroutine", "precise", "coherent", "volatile", "restrict", "readonly",
+        "writeonly", "buffer", "shared", "atomic_uint", "double", "dvec2", "dvec3", "dvec4", "dmat2",
+        "dmat3", "dmat4", "image2D", "iimage2D", "uimage2D",
+    ];
+
+    #[test]
+    fn gl_shaders_avoid_words_strict_drivers_reject() {
+        for (name, src) in gl_shader_sources() {
+            let code = strip_comments(&src);
+            for word in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                assert!(!GLSL_RESERVED.contains(&word), "the {name} shader uses the reserved word `{word}`");
+            }
+            for statement in code.split(';') {
+                let statement = statement.trim();
+                let is_uniform = statement.starts_with("uniform ") || statement.contains("\nuniform ");
+                assert!(
+                    !(is_uniform && statement.contains('=')),
+                    "the {name} shader initializes a uniform (GLSL 4.20, AMD Windows refuses it): {statement}"
+                );
+            }
+        }
+    }
+
+    /// Runs the headless presenter test again on Mesa when it is installed beside another
+    /// vendor's driver, so a machine with an NVIDIA card also checks the strict compiler AMD
+    /// and Intel use on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_gl33_runs_on_mesa_too() {
+        let mesa = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
+        if std::env::var_os("__EGL_VENDOR_LIBRARY_FILENAMES").is_some() || !std::path::Path::new(mesa).exists() {
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backend::gl::tests::headless_surfaceless_gl33_compiles_shaders_and_presents_all_layouts",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("__EGL_VENDOR_LIBRARY_FILENAMES", mesa)
+            .output()
+            .expect("run the headless test on Mesa");
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "the OpenGL presenter fails on Mesa:\n{}{log}", String::from_utf8_lossy(&output.stdout));
+    }
+
     #[test]
     fn sample_shader_supports_uv_rect_clamping() {
         assert!(SAMPLE.contains("uniform vec4 uv_rect;"));

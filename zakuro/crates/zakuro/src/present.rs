@@ -310,14 +310,16 @@ fn create_opengl(
     let (window, config) = DisplayBuilder::new()
         .with_window_attributes(Some(attributes))
         .build(event_loop, template, |configs| {
-            // Prefer 8-bit alpha & higher sample counts when offered, without requiring alpha=8
-            // (Gamescope / some Wayland & X11 EGL configs expose only 24-bit RGB surfaces).
+            // Prefer a hardware-accelerated config (Windows also lists the GDI software ones),
+            // then 8-bit alpha without requiring it (Gamescope / some Wayland & X11 EGL configs
+            // expose only 24-bit RGB surfaces), then the FEWEST samples: every screen is a
+            // full-screen shader pass MSAA cannot smooth, and drivers offer up to 16-32x
+            // (NVIDIA on Windows), which at 4K costs hundreds of MB resolved every frame.
+            let key = |config: &glutin::config::Config| {
+                (config.hardware_accelerated(), config.alpha_size() >= 8, std::cmp::Reverse(config.num_samples()))
+            };
             configs
-                .reduce(|best, candidate| {
-                    let best_key = (best.alpha_size() >= 8, best.num_samples());
-                    let cand_key = (candidate.alpha_size() >= 8, candidate.num_samples());
-                    if cand_key > best_key { candidate } else { best }
-                })
+                .reduce(|best, candidate| if key(&candidate) > key(&best) { candidate } else { best })
                 .expect("glutin only invokes config picker when at least one config exists")
         })
         .map_err(|e| format!("no OpenGL configuration: {e}"))?;
