@@ -5434,15 +5434,41 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
     }
 }
 
-fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, col_w: f32) {
+/// Ground / Flight selector for the bindings tabs; switching drops any rebind in progress.
+fn binding_mode_selector(ui: &mut Ui, menus: &mut Menus) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        for (flight, name) in [(false, "Ground"), (true, "Flight")] {
+            if parchment_button(ui, name, vec2(138.0, 30.0), menus.bind_flight == flight).clicked()
+                && menus.bind_flight != flight
+            {
+                menus.bind_flight = flight;
+                menus.rebinding = None;
+                menus.rebinding_pad = None;
+                menus.rebind_capture.clear();
+            }
+        }
+        ui.label(
+            RichText::new(if menus.bind_flight { "Air battles" } else { "On foot and in vehicles" })
+                .small()
+                .color(MUTED_INK),
+        );
+    });
+    ui.add_space(4.0);
+}
 
+fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, col_w: f32) {
     let was_rebinding = menus.rebinding;
+    let flight = menus.bind_flight;
     let mut rebind_btn_clicked = false;
-    let mut pending_lmb_rebind: Option<usize> = None;
-    let mut pending_unbind: Option<usize> = None;
+    let mut pending_lmb_rebind: Option<(usize, bool)> = None;
+    let mut pending_unbind: Option<(usize, bool)> = None;
     {
-        let all = settings.keys.all_mut();
-        let mut draw_action_grid = |ui: &mut Ui, id: &str, actions: &[(usize, &str)]| {
+        let ground_binds = settings.keys.all();
+        let flight_binds = settings.flight_keys.all();
+        let mut draw_action_grid = |ui: &mut Ui, menus: &mut Menus, id: &str, actions: &[(usize, &str)], target_flight: bool| {
+            let binds = if target_flight { &flight_binds } else { &ground_binds };
             egui::Grid::new(id)
                 .num_columns(2)
                 .min_col_width(col_w)
@@ -5450,8 +5476,8 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
                 .show(ui, |ui| {
                     for &(idx, action_name) in actions {
                         ui.label(action_name);
-                        let active = menus.rebinding == Some(idx);
-                        let bound = *all[idx].1;
+                        let active = menus.rebinding == Some(idx) && menus.rebind_flight == target_flight;
+                        let bound = binds[idx];
                         let text = if active {
                             menus
                                 .rebind_capture
@@ -5465,10 +5491,11 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
                             if parchment_button(ui, &text, vec2(188.0, 26.0), active).clicked() {
                                 rebind_btn_clicked = true;
                                 if active {
-                                    pending_lmb_rebind = Some(idx);
+                                    pending_lmb_rebind = Some((idx, target_flight));
                                     menus.rebinding = None;
                                 } else {
                                     menus.rebinding = Some(idx);
+                                    menus.rebind_flight = target_flight;
                                     menus.rebind_capture.clear();
                                     menus.rebinding_pad = None;
                                 }
@@ -5479,8 +5506,8 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
                                     .clicked()
                                 {
                                     rebind_btn_clicked = true;
-                                    pending_unbind = Some(idx);
-                                    if menus.rebinding == Some(idx) {
+                                    pending_unbind = Some((idx, target_flight));
+                                    if active {
                                         menus.rebinding = None;
                                         menus.rebind_capture.clear();
                                     }
@@ -5494,11 +5521,19 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
 
         ui.add_space(12.0);
         plate(ui, "MOVEMENT & COMBAT");
-        draw_action_grid(ui, "kiu_kb_combat", &Keys::KIU_COMBAT_ACTIONS);
+        binding_mode_selector(ui, menus);
+        if flight {
+            draw_action_grid(ui, menus, "kiu_kb_flight", &Keys::KIU_FLIGHT_ACTIONS, true);
+        } else {
+            draw_action_grid(ui, menus, "kiu_kb_combat", &Keys::KIU_COMBAT_ACTIONS, false);
+            ui.add_space(6.0);
+            ui.label(RichText::new("Vehicles (Exo Tank, Cherubot, Aether Ring)").small().color(MUTED_INK));
+            draw_action_grid(ui, menus, "kiu_kb_vehicle", &Keys::KIU_VEHICLE_ACTIONS, false);
+        }
 
         ui.add_space(12.0);
-        plate(ui, "MENUS & SCREENS");
-        draw_action_grid(ui, "kiu_kb_menus", &Keys::KIU_MENU_ACTIONS);
+        plate(ui, "MENUS & SCREENS (BOTH MODES)");
+        draw_action_grid(ui, menus, "kiu_kb_menus", &Keys::KIU_MENU_ACTIONS, false);
 
         ui.add_space(10.0);
         let extra_hdr = egui::CollapsingHeader::new(RichText::new("Extra 3DS Buttons (ZR / C-Stick)").strong().color(INK))
@@ -5506,23 +5541,28 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
             .default_open(false)
             .show(ui, |ui| {
                 ui.add_space(4.0);
-                draw_action_grid(ui, "kiu_kb_extra", &Keys::KIU_EXTRA_ACTIONS);
+                draw_action_grid(ui, menus, "kiu_kb_extra", &Keys::KIU_EXTRA_ACTIONS, false);
             });
         crate::pad_nav::record_settings_row(ui.ctx(), extra_hdr.header_response.id);
     }
-    if let Some(idx) = pending_lmb_rebind {
+    if let Some((idx, target_flight)) = pending_lmb_rebind {
         let bind = menus.rebind_capture.commit_with(InputAtom::Mouse(MouseBind::Left));
-        settings.keys.rebind(idx, bind);
+        settings.keys_for_mut(target_flight).rebind(idx, bind);
     }
-    if let Some(idx) = pending_unbind {
-        settings.keys.rebind(idx, KeyBind::Unbound);
+    if let Some((idx, target_flight)) = pending_unbind {
+        settings.keys_for_mut(target_flight).rebind(idx, KeyBind::Unbound);
     }
 
     ui.add_space(10.0);
     let mut reset_clicked = false;
-    if parchment_button(ui, "Reset Default Keys", vec2(160.0, 28.0), false).clicked() {
+    let (reset_label, reset_tip) = if flight {
+        ("Reset Flight Keys", "Puts the Flight bindings back to the defaults. Ground bindings stay as they are.")
+    } else {
+        ("Reset Ground Keys", "Puts the Ground, vehicle, and menu bindings back to the defaults. Flight bindings stay as they are.")
+    };
+    if parchment_button(ui, reset_label, vec2(160.0, 28.0), false).on_hover_text(reset_tip).clicked() {
         reset_clicked = true;
-        settings.keys = Keys::default();
+        *settings.keys_for_mut(flight) = Keys::default();
         menus.rebinding = None;
         menus.rebind_capture.clear();
     }
@@ -5536,7 +5576,7 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
             && !ui.ctx().is_pointer_over_egui()
         {
             let bind = menus.rebind_capture.commit_with(InputAtom::Mouse(MouseBind::Left));
-            settings.keys.rebind(idx, bind);
+            settings.keys_for_mut(menus.rebind_flight).rebind(idx, bind);
             menus.rebinding = None;
         }
     }
@@ -5664,7 +5704,11 @@ fn tab_controller(
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         for (name, preset) in presets {
             let active = settings.pad == preset;
-            if parchment_button(ui, name, vec2(138.0, 28.0), active).clicked() {
+            if parchment_button(ui, name, vec2(138.0, 28.0), active)
+                .on_hover_text("Sets the Ground and Flight buttons to this layout.")
+                .clicked()
+            {
+                settings.flight_pad = preset.clone();
                 settings.pad = preset;
                 menus.rebinding_pad = None;
             }
@@ -5902,43 +5946,69 @@ fn tab_controller(
 
     ui.add_space(12.0);
     plate(ui, "ACTION BINDINGS");
-    let mut all = settings.pad.all_mut();
-    egui::Grid::new("kiu_pad_actions")
-        .num_columns(2)
-        .min_col_width(col_w)
-        .spacing([16.0, 6.0])
-        .show(ui, |ui| {
-            for (idx, action_name, optional) in PadButtons::KIU_ACTIONS {
-                ui.label(action_name);
-                let active = menus.rebinding_pad == Some(idx);
-                let bound = *all[idx].1;
-                let text = if active {
-                    "Press button..."
-                } else {
-                    button_label(bound, effective_style)
-                };
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if parchment_button(ui, text, vec2(138.0, 26.0), active).clicked() {
-                        menus.rebinding_pad = Some(idx);
-                        menus.rebinding = None;
-                        menus.rebind_capture.clear();
-                    }
-                    if optional && bound != gilrs::Button::Unknown {
-                        if parchment_button(ui, "×", vec2(28.0, 26.0), false)
-                            .on_hover_text("Clear optional binding (leave unbound)")
-                            .clicked()
-                        {
-                            *all[idx].1 = gilrs::Button::Unknown;
-                            if menus.rebinding_pad == Some(idx) {
-                                menus.rebinding_pad = None;
+    binding_mode_selector(ui, menus);
+    let flight = menus.bind_flight;
+    let draw_pad_grid = |ui: &mut Ui, menus: &mut Menus, id: &str, actions: &[(usize, &str, bool)], pad: &mut PadButtons, target_flight: bool| {
+        let mut all = pad.all_mut();
+        egui::Grid::new(id)
+            .num_columns(2)
+            .min_col_width(col_w)
+            .spacing([16.0, 6.0])
+            .show(ui, |ui| {
+                for &(idx, action_name, optional) in actions {
+                    ui.label(action_name);
+                    let active = menus.rebinding_pad == Some(idx) && menus.rebind_flight == target_flight;
+                    let bound = *all[idx].1;
+                    let text = if active {
+                        "Press button..."
+                    } else {
+                        button_label(bound, effective_style)
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if parchment_button(ui, text, vec2(138.0, 26.0), active).clicked() {
+                            menus.rebinding_pad = Some(idx);
+                            menus.rebind_flight = target_flight;
+                            menus.rebinding = None;
+                            menus.rebind_capture.clear();
+                        }
+                        if optional && bound != gilrs::Button::Unknown {
+                            if parchment_button(ui, "×", vec2(28.0, 26.0), false)
+                                .on_hover_text("Clear optional binding (leave unbound)")
+                                .clicked()
+                            {
+                                *all[idx].1 = gilrs::Button::Unknown;
+                                if active {
+                                    menus.rebinding_pad = None;
+                                }
                             }
                         }
-                    }
-                });
-                ui.end_row();
-            }
-        });
+                    });
+                    ui.end_row();
+                }
+            });
+    };
+    if flight {
+        draw_pad_grid(ui, menus, "kiu_pad_flight", &PadButtons::KIU_FLIGHT_ACTIONS, &mut settings.flight_pad, true);
+    } else {
+        draw_pad_grid(ui, menus, "kiu_pad_actions", &PadButtons::KIU_GROUND_ACTIONS, &mut settings.pad, false);
+        ui.add_space(6.0);
+        ui.label(RichText::new("Vehicles (Exo Tank, Cherubot, Aether Ring)").small().color(MUTED_INK));
+        draw_pad_grid(ui, menus, "kiu_pad_vehicle", &PadButtons::KIU_VEHICLE_ACTIONS, &mut settings.pad, false);
+    }
+    ui.add_space(12.0);
+    plate(ui, "MENUS & SCREENS (BOTH MODES)");
+    draw_pad_grid(ui, menus, "kiu_pad_shared", &PadButtons::KIU_SHARED_ACTIONS, &mut settings.pad, false);
+    ui.add_space(8.0);
+    let (reset_label, reset_tip) = if flight {
+        ("Reset Flight Buttons", "Puts the Flight buttons back to the default layout. Ground buttons stay as they are.")
+    } else {
+        ("Reset Ground Buttons", "Puts the Ground, vehicle, and menu buttons back to the default layout. Flight buttons stay as they are.")
+    };
+    if parchment_button(ui, reset_label, vec2(170.0, 28.0), false).on_hover_text(reset_tip).clicked() {
+        *settings.pad_for_mut(flight) = PadButtons::default();
+        menus.rebinding_pad = None;
+    }
 
     ui.add_space(8.0);
     let pad_hint = if settings.pad_sprint_mode.is_dedicated() && settings.pad.sprint == gilrs::Button::LeftThumb {

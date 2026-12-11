@@ -66,7 +66,7 @@ use menus::{Action, Menus};
 use present::Backend;
 use recompile::{Job, Stage, Toolchain};
 use settings::{
-    CameraSource, FpsLimit, InputAtom, MouseBind, Renderer, Screens, Settings, TouchOverlayMode,
+    CameraSource, FpsLimit, InputAtom, Keys, MouseBind, PadButtons, Renderer, Screens, Settings, TouchOverlayMode,
     VoiceLanguage, WindowMode,
 };
 
@@ -511,6 +511,7 @@ fn init_app(
         WindowMode::Borderless
     };
 
+    let (initial_keys, initial_pad) = (settings.keys.clone(), settings.pad.clone());
     let mut app = App {
         keyboard: {
             let mut kb = Keyboard::new(settings.keys.clone());
@@ -603,6 +604,10 @@ fn init_app(
         last_coupled_present: None,
         interp_load_guard: InterpLoadGuard::default(),
         texture_dump_for: None,
+        live_keys: initial_keys,
+        live_pad: initial_pad,
+        bindings_flying: false,
+        prompts_stale: false,
         monitor_refresh_mhz: None,
         skipped: 0,
         shown: 0,
@@ -1975,6 +1980,13 @@ struct App {
     interp_load_guard: InterpLoadGuard,
     /// the title textures are being dumped for, while the setting is on.
     texture_dump_for: Option<u64>,
+    /// the bindings in effect: Ground's, or in an Air Battle Ground's with Flight's actions.
+    live_keys: Keys,
+    live_pad: PadButtons,
+    /// whether `live_keys` / `live_pad` are the Air Battle ones.
+    bindings_flying: bool,
+    /// the in-game button prompts need rebuilding for new live bindings.
+    prompts_stale: bool,
     /// cached current monitor refresh rate in millihertz (updated on window creation/move/resize).
     monitor_refresh_mhz: Option<u32>,
     /// frames in a row not shown while catching up.
@@ -3172,7 +3184,7 @@ impl ApplicationHandler for App {
                     };
                     if let Some(bind) = committed {
                         if let Some(index) = self.menus.rebinding.take() {
-                            self.settings.keys.rebind(index, bind);
+                            self.settings.keys_for_mut(self.menus.rebind_flight).rebind(index, bind);
                             self.apply_settings();
                         }
                     }
@@ -3229,17 +3241,17 @@ impl ApplicationHandler for App {
 
                 if to_game && in_land {
                     let atom = InputAtom::Mouse(mb);
-                    let zoom_in = self.settings.keys.camera_zoom_in.contains_atom(atom)
-                        && self.settings.keys.is_active_held(
-                            self.settings.keys.camera_zoom_in,
+                    let zoom_in = self.live_keys.camera_zoom_in.contains_atom(atom)
+                        && self.live_keys.is_active_held(
+                            self.live_keys.camera_zoom_in,
                             &held_keys,
                             &next_mouse,
                             self.modifiers,
                             true,
                         );
-                    let zoom_out = self.settings.keys.camera_zoom_out.contains_atom(atom)
-                        && self.settings.keys.is_active_held(
-                            self.settings.keys.camera_zoom_out,
+                    let zoom_out = self.live_keys.camera_zoom_out.contains_atom(atom)
+                        && self.live_keys.is_active_held(
+                            self.live_keys.camera_zoom_out,
                             &held_keys,
                             &next_mouse,
                             self.modifiers,
@@ -3258,14 +3270,14 @@ impl ApplicationHandler for App {
                 // to camera pan) while not aiming — except in `TopOnly` battle where no bottom
                 // screen exists and LMB must always dispatch its combat bind (Fire / L).
                 let atom = InputAtom::Mouse(mb);
-                let non_camera_bound = self.settings.keys.matches_non_camera_held(
+                let non_camera_bound = self.live_keys.matches_non_camera_held(
                     atom,
                     &held_keys,
                     &next_mouse,
                     self.modifiers,
                 );
                 let handled_by_bind = if is_kiu {
-                    self.settings.keys.matches_any_held(
+                    self.live_keys.matches_any_held(
                         atom,
                         &held_keys,
                         &next_mouse,
@@ -3275,7 +3287,7 @@ impl ApplicationHandler for App {
                 } else {
                     non_camera_bound
                 };
-                let combo_matched = self.settings.keys.matches_combo_held(
+                let combo_matched = self.live_keys.matches_combo_held(
                     atom,
                     &held_keys,
                     &next_mouse,
@@ -3298,9 +3310,9 @@ impl ApplicationHandler for App {
                         }
                     } else {
                         if to_game
-                            && self.settings.keys.toggle_bottom.contains_atom(atom)
-                            && self.settings.keys.is_active_held(
-                                self.settings.keys.toggle_bottom,
+                            && self.live_keys.toggle_bottom.contains_atom(atom)
+                            && self.live_keys.is_active_held(
+                                self.live_keys.toggle_bottom,
                                 &held_keys,
                                 &next_mouse,
                                 self.modifiers,
@@ -3315,9 +3327,9 @@ impl ApplicationHandler for App {
                         }
                         if to_game
                             && self.in_together_match_hud()
-                            && self.settings.keys.toggle_team_bars.contains_atom(atom)
-                            && self.settings.keys.is_active_held(
-                                self.settings.keys.toggle_team_bars,
+                            && self.live_keys.toggle_team_bars.contains_atom(atom)
+                            && self.live_keys.is_active_held(
+                                self.live_keys.toggle_team_bars,
                                 &held_keys,
                                 &next_mouse,
                                 self.modifiers,
@@ -3386,7 +3398,7 @@ impl ApplicationHandler for App {
                 if self.menus.rebinding.is_some() {
                     if let Some(bind) = self.menus.rebind_capture.on_press(InputAtom::Mouse(mb)) {
                         if let Some(index) = self.menus.rebinding.take() {
-                            self.settings.keys.rebind(index, bind);
+                            self.settings.keys_for_mut(self.menus.rebind_flight).rebind(index, bind);
                             self.apply_settings();
                         }
                     }
@@ -3406,16 +3418,16 @@ impl ApplicationHandler for App {
                 let held_keys = self.keyboard.held_keys();
                 let held_mouse = self.keyboard.held_mouse();
                 if in_kiu_land_battle {
-                    let zoom_in = self.settings.keys.is_active_wheel(
-                        self.settings.keys.camera_zoom_in,
+                    let zoom_in = self.live_keys.is_active_wheel(
+                        self.live_keys.camera_zoom_in,
                         mb,
                         held_keys,
                         held_mouse,
                         self.modifiers,
                         true,
                     );
-                    let zoom_out = self.settings.keys.is_active_wheel(
-                        self.settings.keys.camera_zoom_out,
+                    let zoom_out = self.live_keys.is_active_wheel(
+                        self.live_keys.camera_zoom_out,
                         mb,
                         held_keys,
                         held_mouse,
@@ -3427,15 +3439,15 @@ impl ApplicationHandler for App {
                         return;
                     }
                 }
-                if self.settings.keys.matches_any_wheel(
+                if self.live_keys.matches_any_wheel(
                     mb,
                     held_keys,
                     held_mouse,
                     self.modifiers,
                     in_kiu_land_battle,
                 ) {
-                    if self.settings.keys.is_active_wheel(
-                        self.settings.keys.toggle_bottom,
+                    if self.live_keys.is_active_wheel(
+                        self.live_keys.toggle_bottom,
                         mb,
                         held_keys,
                         held_mouse,
@@ -3449,8 +3461,8 @@ impl ApplicationHandler for App {
                         }
                     }
                     if self.in_together_match_hud()
-                        && self.settings.keys.is_active_wheel(
-                            self.settings.keys.toggle_team_bars,
+                        && self.live_keys.is_active_wheel(
+                            self.live_keys.toggle_team_bars,
                             mb,
                             held_keys,
                             held_mouse,
@@ -4878,7 +4890,8 @@ impl App {
             }
             if matches!(code, KeyCode::Backspace | KeyCode::Delete) {
                 if let Some(index) = self.menus.rebinding_pad.take() {
-                    if let Some((_, bound)) = self.settings.pad.all_mut().into_iter().nth(index) {
+                    let flight = self.menus.rebind_flight;
+                    if let Some((_, bound)) = self.settings.pad_for_mut(flight).all_mut().into_iter().nth(index) {
                         *bound = gilrs::Button::Unknown;
                     }
                     self.apply_settings();
@@ -4904,7 +4917,7 @@ impl App {
             };
             if let Some(bind) = committed {
                 if let Some(index) = self.menus.rebinding.take() {
-                    self.settings.keys.rebind(index, bind);
+                    self.settings.keys_for_mut(self.menus.rebind_flight).rebind(index, bind);
                     self.apply_settings();
                 }
             }
@@ -4921,7 +4934,7 @@ impl App {
         let held_mouse = self.keyboard.held_mouse().to_vec();
         let atom = InputAtom::Key(code);
         let combo_matched = pressed
-            && self.settings.keys.matches_combo_held(
+            && self.live_keys.matches_combo_held(
                 atom,
                 &next_keys,
                 &held_mouse,
@@ -4937,7 +4950,7 @@ impl App {
 
         if code == KeyCode::Tab
             && !event.repeat
-            && !self.settings.keys.binds_outside_together_match(KeyCode::Tab)
+            && !self.live_keys.binds_outside_together_match(KeyCode::Tab)
             && !combo_matched
             && !self.in_together_match_hud()
         {
@@ -4945,17 +4958,17 @@ impl App {
             self.fast_forward_key = pressed && self.game.is_some() && !keyboard_open;
         }
         if pressed && to_game && in_land {
-            let zoom_in = self.settings.keys.camera_zoom_in.contains_atom(atom)
-                && self.settings.keys.is_active_held(
-                    self.settings.keys.camera_zoom_in,
+            let zoom_in = self.live_keys.camera_zoom_in.contains_atom(atom)
+                && self.live_keys.is_active_held(
+                    self.live_keys.camera_zoom_in,
                     &next_keys,
                     &held_mouse,
                     self.modifiers,
                     true,
                 );
-            let zoom_out = self.settings.keys.camera_zoom_out.contains_atom(atom)
-                && self.settings.keys.is_active_held(
-                    self.settings.keys.camera_zoom_out,
+            let zoom_out = self.live_keys.camera_zoom_out.contains_atom(atom)
+                && self.live_keys.is_active_held(
+                    self.live_keys.camera_zoom_out,
                     &next_keys,
                     &held_mouse,
                     self.modifiers,
@@ -4971,9 +4984,9 @@ impl App {
         }
         if pressed && !event.repeat {
             if to_game
-                && self.settings.keys.toggle_bottom.contains_atom(atom)
-                && self.settings.keys.is_active_held(
-                    self.settings.keys.toggle_bottom,
+                && self.live_keys.toggle_bottom.contains_atom(atom)
+                && self.live_keys.is_active_held(
+                    self.live_keys.toggle_bottom,
                     &next_keys,
                     &held_mouse,
                     self.modifiers,
@@ -4988,9 +5001,9 @@ impl App {
             }
             if to_game
                 && self.in_together_match_hud()
-                && self.settings.keys.toggle_team_bars.contains_atom(atom)
-                && self.settings.keys.is_active_held(
-                    self.settings.keys.toggle_team_bars,
+                && self.live_keys.toggle_team_bars.contains_atom(atom)
+                && self.live_keys.is_active_held(
+                    self.live_keys.toggle_team_bars,
                     &next_keys,
                     &held_mouse,
                     self.modifiers,
@@ -5065,7 +5078,7 @@ impl App {
                         && !self.menus.options_open
                         && !keyboard_open
                         && !consumed
-                        && !self.settings.keys.binds(KeyCode::KeyH)
+                        && !self.live_keys.binds(KeyCode::KeyH)
                         && !combo_matched
                         && !self.gui.as_ref().is_some_and(Gui::wants_keyboard) =>
                 {
@@ -5090,7 +5103,7 @@ impl App {
                         && !self.menus.multiplayer_open
                         && !keyboard_open
                         && !consumed
-                        && !self.settings.keys.binds(KeyCode::Backspace)
+                        && !self.live_keys.binds(KeyCode::Backspace)
                         && !combo_matched
                         && !self.gui.as_ref().is_some_and(Gui::wants_keyboard) =>
                 {
@@ -5126,7 +5139,7 @@ impl App {
                     if self.game.is_some()
                         && !keyboard_open
                         && !self.menus.menu_open
-                        && !self.settings.keys.binds(code)
+                        && !self.live_keys.binds(code)
                         && !combo_matched =>
                 {
                     let mode = match code {
@@ -5144,7 +5157,7 @@ impl App {
         }
         if self.game.as_ref().is_some_and(|g| g.is_kiu) {
             if let PhysicalKey::Code(code) = event.physical_key {
-                if !self.settings.keys.binds(code) && !combo_matched {
+                if !self.live_keys.binds(code) && !combo_matched {
                     let btn = match code {
                         KeyCode::ArrowUp => Some(PadState::UP),
                         KeyCode::ArrowDown => Some(PadState::DOWN),
@@ -5189,7 +5202,8 @@ impl App {
             self.pad_nav.reset_repeaters();
             if let Some(button) = pressed.into_iter().next() {
                 if let Some(index) = self.menus.rebinding_pad.take() {
-                    self.settings.pad.rebind(index, button);
+                    let flight = self.menus.rebind_flight;
+                    self.settings.pad_for_mut(flight).rebind(index, button);
                     self.apply_settings();
                 }
             }
@@ -5198,13 +5212,13 @@ impl App {
 
         let overlay_open = self.overlay_open();
         let keyboard_open = self.keyboard_open();
-        let confirm_btn = if self.settings.pad.a != gilrs::Button::Unknown {
-            self.settings.pad.a
+        let confirm_btn = if self.live_pad.a != gilrs::Button::Unknown {
+            self.live_pad.a
         } else {
             gilrs::Button::East
         };
-        let cancel_btn = if self.settings.pad.b != gilrs::Button::Unknown {
-            self.settings.pad.b
+        let cancel_btn = if self.live_pad.b != gilrs::Button::Unknown {
+            self.live_pad.b
         } else {
             gilrs::Button::South
         };
@@ -5248,14 +5262,14 @@ impl App {
                     nav_input.cancel = true;
                 }
             } else if button != gilrs::Button::Unknown
-                && button == self.settings.pad.toggle_team_bars
+                && button == self.live_pad.toggle_team_bars
                 && self.in_together_match_hud()
             {
                 self.toggle_together_match_team_bars();
             } else if button == gilrs::Button::RightThumb
-                && self.settings.pad.free_camera != gilrs::Button::RightThumb
+                && self.live_pad.free_camera != gilrs::Button::RightThumb
                 && !(self.settings.pad_sprint_mode.is_dedicated()
-                    && self.settings.pad.sprint == gilrs::Button::RightThumb)
+                    && self.live_pad.sprint == gilrs::Button::RightThumb)
             {
                 if let Some(game) = &mut self.game {
                     if game.is_kiu && self.layout == Screens::Auto {
@@ -6294,11 +6308,14 @@ impl App {
         self.settings.hud_scale = self.settings.hud.hud_scale;
         self.sync_hud_config();
         self.apply_camera();
-        self.keyboard.set_keys(self.settings.keys.clone());
+        self.bindings_flying = self.game.as_ref().is_some_and(|g| g.flying);
+        self.live_keys = self.settings.live_keys(self.bindings_flying);
+        self.live_pad = self.settings.live_pad(self.bindings_flying);
+        self.keyboard.set_keys(self.live_keys.clone());
         self.keyboard.set_sprint_mode(self.settings.sprint_mode);
         self.keyboard.set_air_manual_barrel_roll(self.settings.air_manual_barrel_roll);
         self.sprint.reset();
-        self.gamepads.set_buttons(self.settings.pad.clone());
+        self.gamepads.set_buttons(self.live_pad.clone());
         self.gamepads.set_deadzone(self.settings.pad_deadzone);
         self.gamepads.set_use_sdl_controller(self.settings.use_sdl_controller);
         self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
@@ -6334,11 +6351,11 @@ impl App {
             self.settings.pad_labels,
             detected,
         );
-        let glyph_set = prompts::build_prompt_glyph_set(device, &self.settings.keys, &self.settings.pad);
+        let glyph_set = prompts::build_prompt_glyph_set(device, &self.live_keys, &self.live_pad);
         if self.last_applied_prompts.as_ref() == Some(&glyph_set) {
             return;
         }
-        let dyn_state = prompts::build_dynamic_input_state(device, &self.settings.keys, &self.settings.pad);
+        let dyn_state = prompts::build_dynamic_input_state(device, &self.live_keys, &self.live_pad);
         game.system.set_button_prompts(glyph_set.clone(), dyn_state);
         self.last_applied_prompts = Some(glyph_set);
     }
@@ -7577,6 +7594,9 @@ impl App {
         self.poll_voice_pack_worker();
         self.poll_rom_check();
         self.sync_texture_dump();
+        if std::mem::take(&mut self.prompts_stale) {
+            self.sync_button_prompts();
+        }
         self.poll_jobs();
         self.poll_gamepads();
         if android_bridge::poll_back_pressed() {
@@ -7712,7 +7732,7 @@ impl App {
         let is_kiu = self.game.as_ref().is_some_and(|game| game.is_kiu);
         let free = |button: gilrs::Button| {
             (!is_kiu || !matches!(button, gilrs::Button::RightThumb | gilrs::Button::RightTrigger2))
-                && self.settings.pad.map().iter().all(|&(_, bound)| bound != button)
+                && self.live_pad.map().iter().all(|&(_, bound)| bound != button)
         };
         let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
         let fast = playing
@@ -8215,6 +8235,16 @@ impl App {
                 && self.settings.air_manual_barrel_roll;
             let kb_sprint_dedicated = (on_foot && self.settings.sprint_mode.is_dedicated()) || air_barrel_roll;
             let pad_sprint_dedicated = (on_foot && self.settings.pad_sprint_mode.is_dedicated()) || air_barrel_roll;
+            // Ground <-> Flight bindings follow the game, keys held across the switch acting on.
+            if game.flying != self.bindings_flying {
+                self.bindings_flying = game.flying;
+                self.live_keys = self.settings.live_keys(game.flying);
+                self.live_pad = self.settings.live_pad(game.flying);
+                self.keyboard.swap_keys(self.live_keys.clone());
+                self.gamepads.set_buttons(self.live_pad.clone());
+                self.prompts_stale = true;
+            }
+            self.keyboard.set_in_vehicle(in_battle_controls && game.game_mode == input::GAME_VEHICLE);
             let kb_state = self.keyboard.state_for(kb_sprint_dedicated);
             let kb_moving = kb_state.circle_x.hypot(kb_state.circle_y) >= 0.2;
             let (plx, ply) = self.gamepads.left_stick(self.settings.pad_deadzone);
@@ -9398,7 +9428,7 @@ impl App {
         }) && !self.menus.menu_open
             && !self.menus.settings_open
             && !self.menus.options_open
-            && !self.settings.keys.binds(KeyCode::KeyH);
+            && !self.live_keys.binds(KeyCode::KeyH);
         let show_how_to_play_skip_hint = !has_secondary
             && self.game.as_ref().is_some_and(|g| {
                 g.is_kiu
@@ -9480,7 +9510,7 @@ impl App {
                 g.kiu.layout == zakuro_gpu::ScreenLayout::Together
                     && g.kiu.together_sub == kiu_common::TOGETHER_SUB_PRACTICE
             });
-        let practice_kit_hint_text = if self.settings.keys.binds(KeyCode::Backspace) {
+        let practice_kit_hint_text = if self.live_keys.binds(KeyCode::Backspace) {
             "Esc · Players & Teams"
         } else {
             "Backspace · Players & Teams"
@@ -9515,8 +9545,8 @@ impl App {
         };
         let touch_overlay = &self.touch_overlay;
         let sprint_latched = self.sprint.is_toggled();
-        let (menus, library, settings, jobs, hud_preview) =
-            (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &mut self.hud_preview);
+        let (menus, library, settings, jobs, hud_preview, live_keys) =
+            (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &mut self.hud_preview, &self.live_keys);
         let captures = zakuro_gpu::take_hud_preview_captures();
         if !captures.is_empty() && !hud_preview.is_rom_extracted() {
             for cap in captures {
@@ -9734,7 +9764,7 @@ impl App {
                     .iter()
                     .map(|[x0, y0, x1, y1]| egui::Rect::from_min_max(egui::pos2(x0 / points, y0 / points), egui::pos2(x1 / points, y1 / points)))
                     .collect();
-                menus::controls_hint(ui.ctx(), &rects, &settings.keys, aim);
+                menus::controls_hint(ui.ctx(), &rects, live_keys, aim);
             }
             match &game {
                 Some((name, fps, recompiled)) => {

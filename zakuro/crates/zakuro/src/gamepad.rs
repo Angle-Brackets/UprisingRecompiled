@@ -319,8 +319,8 @@ const LAND_GYRO_Y_PX_PER_TURN_RATE: f32 = 44.0;
 const RECENTER_GRACE_FRAMES: u8 = 4;
 const QUIET_FRAMES: u8 = 10;
 
-const VEHICLE_SPECIAL_TOUCH: (u16, u16) = (28, 212);
-const VEHICLE_DISMOUNT_TOUCH: (u16, u16) = (86, 218);
+pub(crate) const VEHICLE_SPECIAL_TOUCH: (u16, u16) = (28, 212);
+pub(crate) const VEHICLE_DISMOUNT_TOUCH: (u16, u16) = (86, 218);
 const VEHICLE_TAP_FRAMES: u8 = 3;
 
 /// Live controller aim tuning passed from user settings.
@@ -1378,8 +1378,8 @@ impl Gamepads {
 
         // Vehicle Special Action (A) and Dismount (B) HUD touch pulses.
         if self.game == kiu_common::GAME_VEHICLE {
-            let a_now = self.holding_gameplay(self.buttons.a);
-            let b_now = self.holding_gameplay(self.buttons.b);
+            let a_now = self.holding_gameplay(self.buttons.vehicle_special);
+            let b_now = self.holding_gameplay(self.buttons.exit_vehicle);
             input.buttons.remove(PadState::A | PadState::B);
             if a_now && !self.vehicle_a_held {
                 self.vehicle_tap = Some((VEHICLE_SPECIAL_TOUCH, VEHICLE_TAP_FRAMES));

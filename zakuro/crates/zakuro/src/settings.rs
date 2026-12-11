@@ -1206,6 +1206,12 @@ pub struct Keys {
     pub camera_zoom_out: KeyBind,
     /// Smoothly slide Together live-match team healthbar strips off/on screen (default Tab).
     pub toggle_team_bars: KeyBind,
+    /// Leave a vehicle (Exo Tank, Cherubot, Aether Ring) by tapping its Dismount touch
+    /// button (default F). Only acts while in a vehicle.
+    pub exit_vehicle: KeyBind,
+    /// A vehicle's special action (dash, jump / hover, shield) by tapping its touch
+    /// button (default Left Shift). Only acts while in a vehicle.
+    pub vehicle_special: KeyBind,
 }
 
 impl Default for Keys {
@@ -1249,13 +1255,15 @@ impl Default for Keys {
                 InputAtom::Mouse(MouseBind::WheelDown),
             ]),
             toggle_team_bars: KeyBind::Key(KeyCode::Tab),
+            exit_vehicle: KeyBind::Key(KeyCode::KeyF),
+            vehicle_special: KeyBind::Key(KeyCode::ShiftLeft),
         }
     }
 }
 
 impl Keys {
-    /// All 29 configured bindings (indices match [`Self::all_mut`]).
-    pub fn all(&self) -> [KeyBind; 29] {
+    /// All 31 configured bindings (indices match [`Self::all_mut`]).
+    pub fn all(&self) -> [KeyBind; 31] {
         [
             self.a,
             self.b,
@@ -1286,6 +1294,8 @@ impl Keys {
             self.camera_zoom_in,
             self.camera_zoom_out,
             self.toggle_team_bars,
+            self.exit_vehicle,
+            self.vehicle_special,
         ]
     }
 
@@ -1305,7 +1315,7 @@ impl Keys {
         if target == KeyBind::Unbound {
             return false;
         }
-        self.all()[..24].contains(&target)
+        self.all()[..24].contains(&target) || self.exit_vehicle == target || self.vehicle_special == target
     }
 
     /// whether any console or camera action is bound to `bind` (a keyboard key, mouse button/wheel, or combo).
@@ -1324,7 +1334,7 @@ impl Keys {
         if target == KeyBind::Unbound {
             return false;
         }
-        self.all()[..28].contains(&target)
+        self.all()[..28].contains(&target) || self.exit_vehicle == target || self.vehicle_special == target
     }
 
     /// Whether `bind` is strictly shadowed by a longer, currently satisfied non-wheel binding.
@@ -1367,7 +1377,7 @@ impl Keys {
         held_mouse: &[MouseBind],
         modifiers: ModifiersState,
     ) -> bool {
-        self.all()[..24].iter().any(|&b| {
+        self.all()[..24].iter().chain(&[self.exit_vehicle, self.vehicle_special]).any(|&b| {
             b.contains_atom(trigger) && b.is_satisfied_held(held_keys, held_mouse, modifiers)
         })
     }
@@ -1437,7 +1447,7 @@ impl Keys {
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyBind); 29] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyBind); 31] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -1468,12 +1478,14 @@ impl Keys {
             ("Camera zoom in", &mut self.camera_zoom_in),
             ("Camera zoom out", &mut self.camera_zoom_out),
             ("Toggle match team bars", &mut self.toggle_team_bars),
+            ("Exit vehicle", &mut self.exit_vehicle),
+            ("Vehicle special", &mut self.vehicle_special),
         ]
     }
 
     /// Whether keyboard/mouse binding `index` (matching [`Self::all_mut`]) is optional and can be cleared to `Unbound`.
     pub const fn is_optional(index: usize) -> bool {
-        matches!(index, 16 | 17 | 23 | 24 | 25 | 26 | 27 | 28)
+        matches!(index, 16 | 17 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30)
     }
 
     /// Rebinds action `index` (matching [`Self::all_mut`]) to `bind`.
@@ -1513,11 +1525,61 @@ impl Keys {
         (22, "Toggle Bottom Screen"),
         (28, "Toggle Match Team Bars"),
         (0, "Confirm / Special (A)"),
-        (1, "Cancel / Dismount (B)"),
+        (1, "Cancel (B)"),
         (2, "Menu / Dodge (X)"),
         (6, "Pause (Start)"),
         (7, "Select"),
     ];
+
+    /// Vehicle actions, listed with the Ground bindings (vehicles are part of land battles).
+    pub const KIU_VEHICLE_ACTIONS: [(usize, &'static str); 2] =
+        [(29, "Exit Vehicle"), (30, "Vehicle Special (Dash / Jump / Shield)")];
+
+    /// The movement & combat actions Air Battles use, each with its own Flight binding
+    /// (`Settings::flight_keys`). Everything else in flight keeps the Ground binding.
+    pub const KIU_FLIGHT_ACTIONS: [(usize, &'static str); 12] = [
+        (12, "Fly Up (Circle Up)"),
+        (13, "Fly Down (Circle Down)"),
+        (14, "Fly Left (Circle Left)"),
+        (15, "Fly Right (Circle Right)"),
+        (23, "Barrel Roll"),
+        (4, "Fire / Attack (L)"),
+        (16, "Fire / Attack Alt (ZL)"),
+        (3, "Center Reticle (Y)"),
+        (8, "Alt Fire / D-Pad Up (D-Up)"),
+        (9, "Use Power (D-Down)"),
+        (10, "Previous Power (D-Left)"),
+        (11, "Next Power (D-Right)"),
+    ];
+
+    /// Ground-only actions (Z-target, cameras, zoom, vehicles). In flight they keep their
+    /// Ground binding unless a Flight action was given that input (a Flight binding that
+    /// differs from its Ground one), so a key moved for flying never also fires a Ground action.
+    const GROUND_ONLY: [usize; 7] = [5, 24, 25, 26, 27, 29, 30];
+
+    /// The bindings in effect during Air Battles: these Ground bindings with the Flight
+    /// actions taken from `flight`.
+    pub fn for_flight(&self, flight: &Keys) -> Keys {
+        let mut live = self.clone();
+        let flight_all = flight.all();
+        let mut flight_binds = Vec::new();
+        {
+            let slots = live.all_mut();
+            for &(idx, _) in &Self::KIU_FLIGHT_ACTIONS {
+                if *slots[idx].1 != flight_all[idx] {
+                    flight_binds.push(flight_all[idx]);
+                }
+                *slots[idx].1 = flight_all[idx];
+            }
+            for idx in Self::GROUND_ONLY {
+                let bind = *slots[idx].1;
+                if bind != KeyBind::Unbound && flight_binds.contains(&bind) {
+                    *slots[idx].1 = KeyBind::Unbound;
+                }
+            }
+        }
+        live
+    }
 
     /// Extra 3DS buttons (ZR and New 3DS C-stick) kept in a secondary section.
     pub const KIU_EXTRA_ACTIONS: [(usize, &'static str); 5] = [
@@ -1654,6 +1716,11 @@ pub struct PadButtons {
     pub free_camera: Button,
     /// Optional button to smoothly slide Together live-match team healthbar strips off/on screen (default D-Pad Up).
     pub toggle_team_bars: Button,
+    /// Leave a vehicle by tapping its Dismount touch button (default: the B button's, South).
+    pub exit_vehicle: Button,
+    /// A vehicle's special action (dash, jump / hover, shield) by tapping its touch
+    /// button (default: the A button's, East).
+    pub vehicle_special: Button,
 }
 
 impl Default for PadButtons {
@@ -1676,6 +1743,8 @@ impl Default for PadButtons {
             sprint: Button::LeftThumb,
             free_camera: Button::Unknown,
             toggle_team_bars: Button::DPadUp,
+            exit_vehicle: Button::South,
+            vehicle_special: Button::East,
         }
     }
 }
@@ -1700,7 +1769,7 @@ impl PadButtons {
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 17] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 19] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -1719,29 +1788,80 @@ impl PadButtons {
             ("Sprint / Dodge", &mut self.sprint),
             ("Free camera pan", &mut self.free_camera),
             ("Toggle match team bars", &mut self.toggle_team_bars),
+            ("Exit vehicle", &mut self.exit_vehicle),
+            ("Vehicle special", &mut self.vehicle_special),
         ]
     }
 
-    /// Action-first Kid Icarus labels with `(index_in_all_mut, label, optional)` for the parchment UI.
-    pub const KIU_ACTIONS: [(usize, &'static str, bool); 17] = [
+    /// Ground movement & combat actions `(index_in_all_mut, label, optional)` for the parchment UI.
+    pub const KIU_GROUND_ACTIONS: [(usize, &'static str, bool); 12] = [
         (14, "Sprint / Dodge", true),
         (4, "Fire / Attack (L)", false),
         (12, "Fire / Attack Alt (ZL)", true),
         (13, "Fire / Attack Alt (ZR)", true),
         (5, "Z-Target / Recenter (R)", false),
         (15, "Free Camera Pan", true),
-        (16, "Toggle Match Team Bars", true),
-        (0, "Confirm / Special (A)", false),
-        (1, "Cancel / Dismount (B)", false),
-        (2, "Menu / Dodge (X)", false),
         (3, "Recenter Reticle (Y)", false),
         (10, "Power Left (D-Left)", false),
         (11, "Power Right (D-Right)", false),
         (9, "Use Power (D-Down)", false),
         (8, "Alt Fire / D-Pad Up (D-Up)", false),
+        (2, "Menu / Dodge (X)", false),
+    ];
+
+    /// Vehicle actions, listed with the Ground bindings.
+    pub const KIU_VEHICLE_ACTIONS: [(usize, &'static str, bool); 2] =
+        [(17, "Exit Vehicle", true), (18, "Vehicle Special (Dash / Jump / Shield)", true)];
+
+    /// The actions Air Battles use, each with its own Flight binding (`Settings::flight_pad`).
+    pub const KIU_FLIGHT_ACTIONS: [(usize, &'static str, bool); 9] = [
+        (14, "Barrel Roll", true),
+        (4, "Fire / Attack (L)", false),
+        (12, "Fire / Attack Alt (ZL)", true),
+        (13, "Fire / Attack Alt (ZR)", true),
+        (3, "Recenter Reticle (Y)", false),
+        (10, "Power Left (D-Left)", false),
+        (11, "Power Right (D-Right)", false),
+        (9, "Use Power (D-Down)", false),
+        (8, "Alt Fire / D-Pad Up (D-Up)", false),
+    ];
+
+    /// Menu & screen actions, shared by both modes.
+    pub const KIU_SHARED_ACTIONS: [(usize, &'static str, bool); 5] = [
+        (0, "Confirm / Special (A)", false),
+        (1, "Cancel (B)", false),
         (6, "Pause (Start)", false),
         (7, "Select", false),
+        (16, "Toggle Match Team Bars", true),
     ];
+
+    /// Ground-only actions (Z-target, free camera, Menu / Dodge, vehicles), see [`Keys::for_flight`].
+    const GROUND_ONLY: [usize; 5] = [2, 5, 15, 17, 18];
+
+    /// The buttons in effect during Air Battles: these Ground buttons with the Flight
+    /// actions taken from `flight`.
+    pub fn for_flight(&self, flight: &PadButtons) -> PadButtons {
+        let mut live = self.clone();
+        let mut flight = flight.clone();
+        let flight_all: Vec<Button> = flight.all_mut().into_iter().map(|(_, b)| *b).collect();
+        let mut flight_buttons = Vec::new();
+        {
+            let slots = live.all_mut();
+            for &(idx, _, _) in &Self::KIU_FLIGHT_ACTIONS {
+                if *slots[idx].1 != flight_all[idx] {
+                    flight_buttons.push(flight_all[idx]);
+                }
+                *slots[idx].1 = flight_all[idx];
+            }
+            for idx in Self::GROUND_ONLY {
+                let button = *slots[idx].1;
+                if button != Button::Unknown && flight_buttons.contains(&button) {
+                    *slots[idx].1 = Button::Unknown;
+                }
+            }
+        }
+        live
+    }
 
     /// each of the console's buttons and the controller button it is on.
     pub fn map(&self) -> [(PadState, Button); 14] {
@@ -2756,6 +2876,11 @@ pub struct Settings {
     pub background_opacity: f32,
     pub keys: Keys,
     pub pad: PadButtons,
+    /// Air Battle bindings for the actions in [`Keys::KIU_FLIGHT_ACTIONS`]; the rest of
+    /// this set is unused. Starts as a copy of `keys`.
+    pub flight_keys: Keys,
+    /// Air Battle buttons for the actions in [`PadButtons::KIU_FLIGHT_ACTIONS`]. Starts as a copy of `pad`.
+    pub flight_pad: PadButtons,
     /// Keyboard & Mouse / Touch on-foot sprint / dodge mode: Classic, dedicated Hold button, or Toggle button.
     /// Defaults to `ToggleButton` on Android (one-tap Sprint/Walk toggle on touch controls) and `Classic` on desktop.
     #[serde(default = "default_sprint_mode", deserialize_with = "or_default_sprint_mode")]
@@ -2960,6 +3085,8 @@ impl Default for Settings {
             background_opacity: 0.35,
             keys: Keys::default(),
             pad: PadButtons::default(),
+            flight_keys: Keys::default(),
+            flight_pad: PadButtons::default(),
             sprint_mode: default_sprint_mode(),
             pad_sprint_mode: SprintMode::Classic,
             air_manual_barrel_roll: false,
@@ -3119,7 +3246,22 @@ impl Settings {
                 .and_then(|v| v.as_table().map(|t| t.contains_key(k)))
                 .unwrap_or(false)
         };
+        let has_nested = |table: &str, k: &str| {
+            parsed_val
+                .as_ref()
+                .and_then(|v| v.get(table))
+                .and_then(|t| t.as_table().map(|t| t.contains_key(k)))
+                .unwrap_or(false)
+        };
         let mut settings: Settings = toml::from_str(text)?;
+        settings.migrate_bindings(
+            has_key("keys") && !has_nested("keys", "exit_vehicle"),
+            has_key("keys") && !has_nested("keys", "vehicle_special"),
+            has_key("pad") && !has_nested("pad", "exit_vehicle"),
+            has_key("pad") && !has_nested("pad", "vehicle_special"),
+            !has_key("flight_keys"),
+            !has_key("flight_pad"),
+        );
         if !has_key("window_mode") && settings.fullscreen {
             settings.window_mode = WindowMode::Borderless;
         }
@@ -3208,6 +3350,68 @@ impl Settings {
         settings.hud.air.subtitle_offset =
             zakuro_gpu::hud::clamp_subtitle_offset(settings.hud.air.subtitle_offset);
         Ok(settings)
+    }
+
+    /// Brings bindings saved before vehicle actions and Flight bindings existed up to date
+    /// without changing how anything plays:
+    /// - controller Exit Vehicle / Vehicle Special start on the player's own B / A buttons,
+    ///   which is what tapped those touch buttons before;
+    /// - keyboard Exit Vehicle takes F and Vehicle Special Left Shift only when the player
+    ///   has not put that key on another action (F on Use Power and Shift on Sprint / Dodge
+    ///   are fine, they do not act in vehicles); otherwise they start on the player's B / A;
+    /// - Flight bindings start as a copy of the player's Ground bindings.
+    fn migrate_bindings(
+        &mut self,
+        keys_exit: bool,
+        keys_special: bool,
+        pad_exit: bool,
+        pad_special: bool,
+        flight_keys: bool,
+        flight_pad: bool,
+    ) {
+        let taken = |keys: &Keys, bind: KeyBind, own: usize| {
+            keys.all()[..29].iter().enumerate().any(|(i, &b)| i != own && b == bind)
+        };
+        if keys_exit {
+            let f = KeyBind::Key(KeyCode::KeyF);
+            self.keys.exit_vehicle = if taken(&self.keys, f, 9) { self.keys.b } else { f };
+        }
+        if keys_special {
+            let shift = KeyBind::Key(KeyCode::ShiftLeft);
+            self.keys.vehicle_special = if taken(&self.keys, shift, 23) { self.keys.a } else { shift };
+        }
+        if pad_exit {
+            self.pad.exit_vehicle = self.pad.b;
+        }
+        if pad_special {
+            self.pad.vehicle_special = self.pad.a;
+        }
+        if flight_keys {
+            self.flight_keys = self.keys.clone();
+        }
+        if flight_pad {
+            self.flight_pad = self.pad.clone();
+        }
+    }
+
+    /// The keyboard bindings being edited: Flight's or Ground's.
+    pub fn keys_for_mut(&mut self, flight: bool) -> &mut Keys {
+        if flight { &mut self.flight_keys } else { &mut self.keys }
+    }
+
+    /// The controller buttons being edited: Flight's or Ground's.
+    pub fn pad_for_mut(&mut self, flight: bool) -> &mut PadButtons {
+        if flight { &mut self.flight_pad } else { &mut self.pad }
+    }
+
+    /// The keyboard bindings in effect, in an Air Battle or not.
+    pub fn live_keys(&self, flying: bool) -> Keys {
+        if flying { self.keys.for_flight(&self.flight_keys) } else { self.keys.clone() }
+    }
+
+    /// The controller buttons in effect, in an Air Battle or not.
+    pub fn live_pad(&self, flying: bool) -> PadButtons {
+        if flying { self.pad.for_flight(&self.flight_pad) } else { self.pad.clone() }
     }
 
     /// the saved settings, or the defaults when there are none.
@@ -3362,6 +3566,140 @@ mod tests {
         assert_eq!(unknown.fps_limit, FpsLimit::Fps60);
     }
 
+    /// `settings` as a config saved before vehicle actions and Flight bindings existed.
+    fn saved_before_flight_bindings(settings: &Settings) -> String {
+        let mut value = toml::Value::try_from(settings).unwrap();
+        let table = value.as_table_mut().unwrap();
+        table.remove("flight_keys");
+        table.remove("flight_pad");
+        for set in ["keys", "pad"] {
+            let set = table.get_mut(set).unwrap().as_table_mut().unwrap();
+            set.remove("exit_vehicle");
+            set.remove("vehicle_special");
+        }
+        toml::to_string(&value).unwrap()
+    }
+
+    #[test]
+    fn older_bindings_migrate_without_changing_how_anything_plays() {
+        let mut old = Settings::default();
+        old.keys.circle_up = KeyBind::Key(KeyCode::KeyI);
+        old.keys.down = KeyBind::Key(KeyCode::KeyG);
+        old.keys.l = KeyBind::Mouse(MouseBind::Right);
+        old.pad.a = Button::South;
+        old.pad.b = Button::East;
+        old.pad.sprint = Button::RightThumb;
+        let loaded = Settings::from_toml_str(&saved_before_flight_bindings(&old)).unwrap();
+
+        // nothing the player set is lost
+        assert_eq!(loaded.keys.circle_up, KeyBind::Key(KeyCode::KeyI));
+        assert_eq!(loaded.keys.down, KeyBind::Key(KeyCode::KeyG));
+        assert_eq!(loaded.keys.l, KeyBind::Mouse(MouseBind::Right));
+        assert_eq!((loaded.pad.a, loaded.pad.b, loaded.pad.sprint), (Button::South, Button::East, Button::RightThumb));
+        // vehicles: the controller keeps tapping with the player's own B / A
+        assert_eq!(loaded.pad.exit_vehicle, Button::East);
+        assert_eq!(loaded.pad.vehicle_special, Button::South);
+        // the keyboard gets F and Left Shift, which nothing else of theirs uses
+        assert_eq!(loaded.keys.exit_vehicle, KeyBind::Key(KeyCode::KeyF));
+        assert_eq!(loaded.keys.vehicle_special, KeyBind::Key(KeyCode::ShiftLeft));
+        // Flight starts as their Ground bindings, so flying plays as it did
+        assert_eq!(loaded.flight_keys, loaded.keys);
+        assert_eq!(loaded.flight_pad, loaded.pad);
+        let (ground, flying) = (loaded.live_keys(false), loaded.live_keys(true));
+        for (idx, _) in Keys::KIU_COMBAT_ACTIONS.iter().chain(&Keys::KIU_MENU_ACTIONS).chain(&Keys::KIU_EXTRA_ACTIONS) {
+            assert_eq!(ground.all()[*idx], flying.all()[*idx], "action {idx} changed in flight");
+        }
+        assert_eq!(loaded.live_pad(true).map(), loaded.pad.map());
+
+        // and once saved, loading again changes nothing
+        let resaved = Settings::from_toml_str(&toml::to_string(&loaded).unwrap()).unwrap();
+        assert_eq!(resaved, loaded);
+    }
+
+    /// Loads a real settings.toml (`ZAKURO_SETTINGS_TOML=<path>`, only read) and checks no
+    /// binding it had changes and flying plays as before.
+    #[test]
+    #[ignore]
+    fn a_real_config_migrates_without_changes() {
+        let path = std::env::var("ZAKURO_SETTINGS_TOML").expect("set ZAKURO_SETTINGS_TOML");
+        let text = std::fs::read_to_string(path).unwrap();
+        let raw: toml::Value = toml::from_str(&text).unwrap();
+        let old: Settings = toml::from_str(&text).unwrap();
+        let loaded = Settings::from_toml_str(&text).unwrap();
+        for i in 0..29 {
+            assert_eq!(loaded.keys.all()[i], old.keys.all()[i], "key {i}");
+        }
+        assert_eq!(loaded.pad.map(), old.pad.map());
+        assert_eq!((loaded.pad.sprint, loaded.pad.free_camera), (old.pad.sprint, old.pad.free_camera));
+        if raw.get("flight_keys").is_none() {
+            assert_eq!(loaded.live_keys(true).all()[..29], loaded.live_keys(false).all()[..29]);
+            assert_eq!(loaded.live_pad(true), loaded.live_pad(false));
+        }
+        eprintln!(
+            "exit vehicle: {:?} / {:?}, vehicle special: {:?} / {:?}",
+            loaded.keys.exit_vehicle, loaded.pad.exit_vehicle, loaded.keys.vehicle_special, loaded.pad.vehicle_special
+        );
+    }
+
+    #[test]
+    fn keyboard_vehicle_keys_avoid_keys_the_player_put_elsewhere() {
+        let mut old = Settings::default();
+        old.keys.l = KeyBind::Key(KeyCode::KeyF);
+        old.keys.x = KeyBind::Key(KeyCode::ShiftLeft);
+        old.keys.b = KeyBind::Key(KeyCode::KeyQ);
+        old.keys.a = KeyBind::Key(KeyCode::KeyK);
+        let loaded = Settings::from_toml_str(&saved_before_flight_bindings(&old)).unwrap();
+        assert_eq!(loaded.keys.exit_vehicle, KeyBind::Key(KeyCode::KeyQ), "F fires, so exit goes on their B");
+        assert_eq!(loaded.keys.vehicle_special, KeyBind::Key(KeyCode::KeyK), "Shift is X, so special goes on their A");
+    }
+
+    #[test]
+    fn a_fresh_config_gets_the_default_vehicle_and_flight_bindings() {
+        let loaded = Settings::from_toml_str("show_fps = true\n").unwrap();
+        assert_eq!(loaded.keys.exit_vehicle, KeyBind::Key(KeyCode::KeyF));
+        assert_eq!(loaded.pad.exit_vehicle, Button::South);
+        assert_eq!(loaded.flight_keys, Keys::default());
+        assert_eq!(loaded.flight_pad, PadButtons::default());
+    }
+
+    #[test]
+    fn flight_bindings_round_trip_and_only_act_in_flight() {
+        let mut settings = Settings::default();
+        settings.flight_keys.circle_up = KeyBind::Key(KeyCode::KeyI);
+        settings.flight_keys.sprint = KeyBind::Mouse(MouseBind::Right);
+        settings.flight_pad.sprint = Button::RightTrigger;
+        let loaded = Settings::from_toml_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(loaded, settings);
+
+        let (ground, flying) = (loaded.live_keys(false), loaded.live_keys(true));
+        assert_eq!(ground.circle_up, KeyBind::Key(KeyCode::KeyW));
+        assert_eq!(flying.circle_up, KeyBind::Key(KeyCode::KeyI));
+        assert_eq!(flying.sprint, KeyBind::Mouse(MouseBind::Right));
+        // a Flight key takes its input off Ground-only actions while flying
+        assert_eq!(ground.free_camera, KeyBind::Mouse(MouseBind::Right));
+        assert_eq!(flying.free_camera, KeyBind::Unbound);
+        // shared menu bindings stay Ground's
+        assert_eq!(flying.start, ground.start);
+
+        let (ground_pad, flying_pad) = (loaded.live_pad(false), loaded.live_pad(true));
+        assert_eq!(ground_pad.r, Button::RightTrigger);
+        assert_eq!(flying_pad.sprint, Button::RightTrigger);
+        assert_eq!(flying_pad.r, Button::Unknown);
+    }
+
+    #[test]
+    fn a_reset_or_rebind_touches_only_the_mode_being_edited() {
+        let mut settings = Settings::default();
+        settings.keys_for_mut(true).rebind(12, KeyBind::Key(KeyCode::KeyI));
+        assert_eq!(settings.keys.circle_up, KeyBind::Key(KeyCode::KeyW));
+        settings.keys_for_mut(false).rebind(12, KeyBind::Key(KeyCode::KeyO));
+        *settings.keys_for_mut(false) = Keys::default();
+        assert_eq!(settings.flight_keys.circle_up, KeyBind::Key(KeyCode::KeyI));
+        settings.pad_for_mut(true).rebind(14, Button::RightTrigger);
+        *settings.pad_for_mut(false) = PadButtons::default();
+        assert_eq!(settings.flight_pad.sprint, Button::RightTrigger);
+    }
+
     #[test]
     fn kiu_keyboard_action_groups_cover_all_bindings() {
         let mut keys = Keys::default();
@@ -3370,6 +3708,7 @@ mod tests {
         let mut seen = vec![false; total];
         for &(idx, _) in Keys::KIU_COMBAT_ACTIONS
             .iter()
+            .chain(&Keys::KIU_VEHICLE_ACTIONS)
             .chain(&Keys::KIU_MENU_ACTIONS)
             .chain(&Keys::KIU_EXTRA_ACTIONS)
         {
@@ -3556,15 +3895,19 @@ mod tests {
             assert_eq!(loaded.pad.sprint, Button::LeftTrigger);
         }
 
-        // PadButtons::KIU_ACTIONS covers every PadButtons::all_mut() entry without duplicates.
+        // The KIU gamepad groups cover every PadButtons::all_mut() entry without duplicates.
         let mut pad = PadButtons::default();
         let total = pad.all_mut().len();
         let mut seen = vec![false; total];
-        for &(idx, _, _) in &PadButtons::KIU_ACTIONS {
+        for &(idx, _, _) in PadButtons::KIU_GROUND_ACTIONS
+            .iter()
+            .chain(&PadButtons::KIU_VEHICLE_ACTIONS)
+            .chain(&PadButtons::KIU_SHARED_ACTIONS)
+        {
             assert!(!seen[idx], "duplicate KIU gamepad action index {idx}");
             seen[idx] = true;
         }
-        assert!(seen.into_iter().all(|v| v), "every PadButtons::all_mut() entry should appear in KIU_ACTIONS");
+        assert!(seen.into_iter().all(|v| v), "every PadButtons::all_mut() entry should appear in a KIU group");
     }
 
     #[test]

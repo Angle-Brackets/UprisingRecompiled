@@ -390,6 +390,10 @@ pub struct Menus {
     /// the controller binding waiting for a button, by its place in
     /// PadButtons::all_mut.
     pub rebinding_pad: Option<usize>,
+    /// the KIU Controls tabs show (and rebind) the Flight bindings, not the Ground ones.
+    pub bind_flight: bool,
+    /// the binding waiting in `rebinding` / `rebinding_pad` is a Flight one.
+    pub rebind_flight: bool,
     /// something to tell the user, until they close it.
     pub message: Option<String>,
     /// something to tell the user for a moment, over the game, and since
@@ -1952,6 +1956,7 @@ impl Menus {
                                 self.rebinding = Some(i);
                                 self.rebind_capture.clear();
                                 self.rebinding_pad = None;
+                                self.rebind_flight = false;
                             }
                         }
                         if i % 2 == 1 {
@@ -1980,6 +1985,7 @@ impl Menus {
                         let text = if self.rebinding_pad == Some(i) { "press a button…" } else { button_name(*button) };
                         if ui.add_sized([110.0, 20.0], egui::Button::new(text)).clicked() {
                             self.rebinding_pad = Some(i);
+                            self.rebind_flight = false;
                             self.rebinding = None;
                             self.rebind_capture.clear();
                         }

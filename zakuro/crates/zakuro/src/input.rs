@@ -259,7 +259,17 @@ pub struct Keyboard {
     combo_consumed_mouse: Vec<MouseBind>,
     /// Whether Land Battle camera zoom bindings are currently eligible to match & shadow shorter binds.
     zoom_context_active: bool,
+    /// in a vehicle, where Exit Vehicle and Vehicle Special tap its touch buttons.
+    in_vehicle: bool,
+    vehicle_exit_held: bool,
+    vehicle_special_held: bool,
+    /// a vehicle touch button being tapped, and the frames left: the first lifts the
+    /// stylus (mouse aim may hold it elsewhere), the rest hold it on the button.
+    vehicle_tap: Option<((u16, u16), u8)>,
 }
+
+/// frames a vehicle touch button tap takes, its lift frame included.
+const VEHICLE_TAP_FRAMES: u8 = 4;
 
 /// frames a wheel notch holds its button, enough for a game to see it.
 const WHEEL_FRAMES: u8 = 4;
@@ -701,6 +711,28 @@ impl Keyboard {
         self.release();
     }
 
+    /// Changes bindings while play goes on (Ground <-> Flight): keys still held keep
+    /// acting, now as whatever they are bound to.
+    pub fn swap_keys(&mut self, keys: Keys) {
+        if self.keys != keys {
+            self.keys = keys;
+            self.recompute_held_actions(None);
+        }
+    }
+
+    /// Tells the keyboard whether Pit is in a vehicle, where Exit Vehicle and Vehicle
+    /// Special tap its touch buttons and the console buttons sharing their keys rest.
+    pub fn set_in_vehicle(&mut self, in_vehicle: bool) {
+        if self.in_vehicle != in_vehicle {
+            self.in_vehicle = in_vehicle;
+            self.vehicle_tap = None;
+            // a key held into the vehicle does not tap until pressed again
+            self.vehicle_exit_held = in_vehicle && self.is_bind_active_held(self.keys.exit_vehicle);
+            self.vehicle_special_held = in_vehicle && self.is_bind_active_held(self.keys.vehicle_special);
+            self.recompute_held_actions(None);
+        }
+    }
+
     pub fn set_sprint_mode(&mut self, mode: SprintMode) {
         if self.sprint_mode != mode {
             self.sprint_mode = mode;
@@ -785,6 +817,9 @@ impl Keyboard {
         self.combo_consumed_keys.clear();
         self.combo_consumed_mouse.clear();
         self.zoom_context_active = false;
+        self.vehicle_exit_held = false;
+        self.vehicle_special_held = false;
+        self.vehicle_tap = None;
     }
 
     /// turns mouse aim on in a mode, the stylus down in the middle, or off.
@@ -1117,6 +1152,7 @@ impl Keyboard {
         self.wheel = self.wheel.and_then(|(button, frames)| (frames > 1).then_some((button, frames - 1)));
         self.menu_wheel.frame_done();
         self.wheel_sprint = self.wheel_sprint.saturating_sub(1);
+        self.vehicle_tap = self.vehicle_tap.and_then(|(pos, frames)| (frames > 1).then_some((pos, frames - 1)));
         for rem in self.wheel_circle.iter_mut().chain(self.wheel_c_stick.iter_mut()) {
             *rem = rem.saturating_sub(1);
         }
@@ -1251,6 +1287,17 @@ impl Keyboard {
 
         self.sprint_held = self.is_bind_active_held(keys.sprint);
 
+        // Vehicle touch buttons, tapped on the press.
+        let exit_now = self.in_vehicle && self.is_bind_active_held(self.keys.exit_vehicle);
+        let special_now = self.in_vehicle && self.is_bind_active_held(self.keys.vehicle_special);
+        if exit_now && !self.vehicle_exit_held {
+            self.vehicle_tap = Some((crate::gamepad::VEHICLE_DISMOUNT_TOUCH, VEHICLE_TAP_FRAMES));
+        } else if special_now && !self.vehicle_special_held {
+            self.vehicle_tap = Some((crate::gamepad::VEHICLE_SPECIAL_TOUCH, VEHICLE_TAP_FRAMES));
+        }
+        self.vehicle_exit_held = exit_now;
+        self.vehicle_special_held = special_now;
+
         // Only drive camera actions when no non-camera action shares the exact same binding
         // (protects older configs that bound e.g. Right Click to R before `free_camera` existed).
         let free_bind = self.keys.free_camera;
@@ -1277,7 +1324,9 @@ impl Keyboard {
                 return false;
             }
             let is_sprint_key = bind == self.keys.sprint;
+            let is_vehicle_key = bind == self.keys.exit_vehicle || bind == self.keys.vehicle_special;
             self.buttons_matching(bind).is_empty()
+                && !(self.in_vehicle && is_vehicle_key)
                 && bind != self.keys.free_camera
                 && bind != self.keys.center_camera
                 && !((self.sprint_mode.is_dedicated() || self.air_manual_barrel_roll) && is_sprint_key)
@@ -1463,6 +1512,22 @@ impl Keyboard {
         if self.fire {
             buttons.set(PadState::L, true);
         }
+        if self.in_vehicle {
+            // the vehicle keys tap touch buttons only, as the controller's do
+            buttons.remove(self.buttons_matching(self.keys.exit_vehicle));
+            buttons.remove(self.buttons_matching(self.keys.vehicle_special));
+        }
+        if let Some((pos, frames)) = self.vehicle_tap {
+            return InputState {
+                buttons,
+                circle_x: axis(right, left) * pace,
+                circle_y: axis(up, down) * pace,
+                c_stick_x: axis(c_right, c_left),
+                c_stick_y: axis(c_up, c_down),
+                touch: (frames < VEHICLE_TAP_FRAMES).then_some(pos),
+                tilt: self.tilt,
+            };
+        }
         let touch = match self.aim {
             Some(_) if matches!(self.wrap, Some(Wrap::Lifted(_))) => None,
             Some(_) if self.wrap.is_none() && self.up() => None,
@@ -1484,6 +1549,60 @@ impl Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_keys_carry_over_a_ground_flight_switch() {
+        let mut keyboard = Keyboard::new(Keys::default());
+        keyboard.key(PhysicalKey::Code(KeyCode::KeyW), true);
+        assert_eq!(keyboard.state().circle_y, 1.0);
+        // flight with W on Fire: the held W fires now, without being pressed again
+        keyboard.swap_keys(Keys { circle_up: KeyBind::Key(KeyCode::KeyI), l: KeyBind::Key(KeyCode::KeyW), ..Keys::default() });
+        assert_eq!(keyboard.state().circle_y, 0.0);
+        assert!(keyboard.state().buttons.contains(PadState::L));
+        keyboard.swap_keys(Keys::default());
+        assert_eq!(keyboard.state().circle_y, 1.0);
+        assert!(!keyboard.state().buttons.contains(PadState::L));
+    }
+
+    #[test]
+    fn exit_vehicle_taps_the_dismount_button_only_in_a_vehicle() {
+        let mut keyboard = Keyboard::new(Keys::default());
+        keyboard.key(PhysicalKey::Code(KeyCode::KeyF), true);
+        assert!(keyboard.state().buttons.contains(PadState::DOWN), "on foot F is Use Power");
+        assert_eq!(keyboard.state().touch, None);
+        keyboard.key(PhysicalKey::Code(KeyCode::KeyF), false);
+
+        keyboard.set_in_vehicle(true);
+        keyboard.key(PhysicalKey::Code(KeyCode::KeyF), true);
+        let lift = keyboard.state();
+        assert_eq!(lift.touch, None, "the stylus lifts first");
+        assert!(!lift.buttons.contains(PadState::DOWN), "in a vehicle F only exits");
+        let mut held = 0;
+        for _ in 0..6 {
+            keyboard.frame_done();
+            if keyboard.state().touch == Some(crate::gamepad::VEHICLE_DISMOUNT_TOUCH) {
+                held += 1;
+            }
+        }
+        assert_eq!(held, 3, "then holds the Dismount button for three frames and lets go");
+        assert_eq!(keyboard.state().touch, None);
+        keyboard.frame_done();
+        assert_eq!(keyboard.state().touch, None, "holding F does not tap again");
+    }
+
+    #[test]
+    fn vehicle_special_taps_its_button_and_does_not_walk() {
+        let mut keyboard = Keyboard::new(Keys::default());
+        keyboard.set_in_vehicle(true);
+        keyboard.key(PhysicalKey::Code(KeyCode::KeyW), true);
+        keyboard.key(PhysicalKey::Code(KeyCode::ShiftLeft), true);
+        assert_eq!(keyboard.state().circle_y, 1.0, "Shift is the vehicle's special, not walk");
+        keyboard.frame_done();
+        assert_eq!(keyboard.state().touch, Some(crate::gamepad::VEHICLE_SPECIAL_TOUCH));
+        keyboard.set_in_vehicle(false);
+        assert_eq!(keyboard.state().circle_y, 0.5, "on foot Shift walks again");
+        assert_eq!(keyboard.state().touch, None);
+    }
 
     #[test]
     fn keys_press_the_buttons_they_are_bound_to() {
