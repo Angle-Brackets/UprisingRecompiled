@@ -16,6 +16,19 @@ import {
   sha256Hex,
   verifyPassword,
 } from "./protocol.js";
+import {
+  PING_SAMPLE_INTERVAL_MS,
+  type RoomCloseReason,
+  createInitialTelemetryState,
+  emitClientConnectMetric,
+  emitPingSampleMetric,
+  emitRoomClosedMetric,
+  ensureTelemetryState,
+  recordPeerJoin,
+  recordRelayedBatch,
+  sanitizeColo,
+  sanitizeRttMs,
+} from "./telemetry.js";
 import type {
   ClientAttachment,
   Env,
@@ -24,6 +37,7 @@ import type {
   RoomConfig,
   RoomInitPayload,
   RoomSummary,
+  RoomTelemetryState,
 } from "./types.js";
 
 const CONFIG_STORAGE_KEY = "config";
@@ -74,6 +88,28 @@ export class RoomDO extends DurableObject<Env> {
   private lastActivityAt = Date.now();
   private destroyed = false;
   private directoryQueue: Promise<unknown> = Promise.resolve();
+  private telemetry: RoomTelemetryState | null = null;
+  private telemetryDirty = false;
+  private cachedMeta: { region: string; unlisted: boolean; hostColo: string } | null = null;
+
+  private async hydrateTelemetry(): Promise<void> {
+    if (this.telemetry !== null && this.cachedMeta !== null) {
+      return;
+    }
+    const cfg = await this.loadConfig();
+    if (!cfg) {
+      return;
+    }
+    const stats = ensureTelemetryState(cfg);
+    if (this.telemetry === null) {
+      this.telemetry = stats;
+    }
+    this.cachedMeta = {
+      region: cfg.region,
+      unlisted: cfg.unlisted === true,
+      hostColo: stats.host_colo,
+    };
+  }
 
   private enqueueDirectory<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.directoryQueue.then(fn, fn);
@@ -93,6 +129,10 @@ export class RoomDO extends DurableObject<Env> {
   }
 
   private async saveConfig(cfg: RoomConfig): Promise<void> {
+    if (this.telemetry) {
+      cfg.stats = this.telemetry;
+      this.telemetryDirty = false;
+    }
     await this.ctx.storage.put(CONFIG_STORAGE_KEY, cfg);
   }
 
@@ -338,9 +378,23 @@ export class RoomDO extends DurableObject<Env> {
     });
   }
 
-  private async destroyRoom(roomId?: string, unlisted = false): Promise<void> {
+  private async destroyRoom(
+    cfg?: RoomConfig,
+    reason: RoomCloseReason = "other",
+  ): Promise<void> {
+    const wasDestroyed = this.destroyed;
     this.destroyed = true;
     this.wrongPasswordByIp.clear();
+
+    if (!wasDestroyed && cfg) {
+      if (this.telemetry) {
+        cfg.stats = this.telemetry;
+      }
+      emitRoomClosedMetric(this.env.ANALYTICS, cfg, reason, Date.now());
+    }
+    this.telemetry = null;
+    this.telemetryDirty = false;
+    this.cachedMeta = null;
 
     for (const ws of this.ctx.getWebSockets()) {
       this.closedSockets.add(ws);
@@ -360,8 +414,8 @@ export class RoomDO extends DurableObject<Env> {
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
 
-    if (roomId && !unlisted) {
-      await this.removeFromDirectory(roomId);
+    if (cfg?.id && cfg.unlisted !== true) {
+      await this.removeFromDirectory(cfg.id);
     }
   }
 
@@ -392,6 +446,7 @@ export class RoomDO extends DurableObject<Env> {
       }
 
       const now = Date.now();
+      const initialStats = createInitialTelemetryState(body.host_colo);
       const cfg: RoomConfig = {
         ...body,
         created_at: now,
@@ -400,6 +455,7 @@ export class RoomDO extends DurableObject<Env> {
         host_mac: null,
         ban_salt: generateSalt(),
         banned_ip_hashes: [],
+        stats: initialStats,
       };
 
       if (!cfg.unlisted) {
@@ -418,6 +474,13 @@ export class RoomDO extends DurableObject<Env> {
       this.destroyed = false;
       this.wrongPasswordByIp.clear();
       this.lastActivityAt = now;
+      this.telemetry = initialStats;
+      this.telemetryDirty = false;
+      this.cachedMeta = {
+        region: cfg.region,
+        unlisted: cfg.unlisted === true,
+        hostColo: initialStats.host_colo,
+      };
       await this.saveConfig(cfg);
       await this.ctx.storage.setAlarm(now + INITIAL_EMPTY_GRACE_MS);
 
@@ -485,6 +548,17 @@ export class RoomDO extends DurableObject<Env> {
       const client = pair[0];
       const server = pair[1];
 
+      const wsCf = (
+        request as Request & { cf?: { colo?: unknown; clientTcpRtt?: unknown } }
+      ).cf;
+      const clientColo = sanitizeColo(
+        request.headers.get("X-Uprising-Colo") ?? wsCf?.colo,
+      );
+      const rawTcpRttHeader = request.headers.get("X-Uprising-Tcp-Rtt");
+      const clientTcpRtt = sanitizeRttMs(
+        rawTcpRttHeader !== null ? Number(rawTcpRttHeader) : wsCf?.clientTcpRtt,
+      );
+
       const now = Date.now();
       const attachment: ClientAttachment = {
         authenticated: false,
@@ -493,6 +567,8 @@ export class RoomDO extends DurableObject<Env> {
         game: "",
         connectedAt: now,
         ipHash,
+        colo: clientColo,
+        tcpRttMs: clientTcpRtt,
       };
 
       this.ctx.acceptWebSocket(server);
@@ -560,6 +636,9 @@ export class RoomDO extends DurableObject<Env> {
       if (!att.authenticated || att.mac === null) {
         this.refuseAndClose(ws, "Expected hello handshake.");
         return;
+      }
+      if (this.telemetry === null) {
+        await this.hydrateTelemetry();
       }
       this.handleBinaryBatch(ws, att.mac, new Uint8Array(message));
     }
@@ -722,27 +801,40 @@ export class RoomDO extends DurableObject<Env> {
 
       const now = Date.now();
       this.lastActivityAt = now;
-      let cfgChanged = false;
       if (!cfg.had_player) {
         cfg.had_player = true;
-        cfgChanged = true;
       }
       if (claimedCreatorToken && cfg.host_token_hash) {
         cfg.host_nickname = nickname;
         cfg.host_mac = mac;
         cfg.host_token_hash = "";
-        cfgChanged = true;
       } else if (
         (existingPeers.length === 0 || !cfg.host_mac) &&
         !cfg.host_token_hash
       ) {
         cfg.host_nickname = nickname;
         cfg.host_mac = mac;
-        cfgChanged = true;
       }
-      if (cfgChanged) {
-        await this.saveConfig(cfg);
-      }
+
+      const allPeersAfterJoin = this.getAuthenticatedPeers();
+      const stats = this.telemetry ?? ensureTelemetryState(cfg);
+      this.telemetry = stats;
+      recordPeerJoin(stats, allPeersAfterJoin.length);
+      this.cachedMeta = {
+        region: cfg.region,
+        unlisted: cfg.unlisted === true,
+        hostColo: stats.host_colo,
+      };
+      await this.saveConfig(cfg);
+
+      emitClientConnectMetric(this.env.ANALYTICS, {
+        region: cfg.region,
+        unlisted: cfg.unlisted === true,
+        clientColo: att.colo ?? "UNK",
+        hostColo: stats.host_colo,
+        tcpRttMs: att.tcpRttMs ?? null,
+        playerCount: allPeersAfterJoin.length,
+      });
 
       if (this.destroyed || !this.isSocketOpen(ws)) {
         return;
@@ -825,12 +917,40 @@ export class RoomDO extends DurableObject<Env> {
       }
       case "ping": {
         if (typeof msg.n === "number" && Number.isFinite(msg.n)) {
-          const counter = this.getPeerTraffic(ws, Date.now());
+          const now = Date.now();
+          const counter = this.getPeerTraffic(ws, now);
           if (counter.pings >= MAX_PINGS_PER_SEC) {
             return;
           }
           counter.pings += 1;
           this.safeSend(ws, JSON.stringify({ t: "pong", n: msg.n }));
+
+          const wsRttMs = sanitizeRttMs(msg.rtt_ms);
+          if (
+            wsRttMs !== null &&
+            (!att.lastPingMetricAt ||
+              now - att.lastPingMetricAt >= PING_SAMPLE_INTERVAL_MS)
+          ) {
+            att.lastPingMetricAt = now;
+            try {
+              ws.serializeAttachment(att);
+            } catch {
+              // Ignore
+            }
+            if (this.cachedMeta === null) {
+              await this.hydrateTelemetry();
+            }
+            if (this.cachedMeta) {
+              emitPingSampleMetric(this.env.ANALYTICS, {
+                region: this.cachedMeta.region,
+                unlisted: this.cachedMeta.unlisted,
+                clientColo: att.colo ?? "UNK",
+                hostColo: this.cachedMeta.hostColo,
+                wsRttMs,
+                playerCount: this.getAuthenticatedPeers().length,
+              });
+            }
+          }
         }
         break;
       }
@@ -956,6 +1076,11 @@ export class RoomDO extends DurableObject<Env> {
       return;
     }
 
+    if (this.telemetry) {
+      recordRelayedBatch(this.telemetry, entries.length, frame.byteLength, now);
+      this.telemetryDirty = true;
+    }
+
     for (const entry of entries) {
       const encoded = encodeServerPacket(srcMac, entry.payload);
       if (isBroadcastMac(entry.destMac)) {
@@ -1007,7 +1132,7 @@ export class RoomDO extends DurableObject<Env> {
     const remainingPeers = this.getAuthenticatedPeers(ws);
     if (remainingPeers.length === 0) {
       cfg.active = false;
-      await this.destroyRoom(cfg.id, cfg.unlisted === true);
+      await this.destroyRoom(cfg, "empty");
       return;
     }
 
@@ -1054,7 +1179,7 @@ export class RoomDO extends DurableObject<Env> {
     const now = Date.now();
     const cfg = await this.loadConfig();
     if (!cfg || !cfg.active) {
-      await this.destroyRoom(cfg?.id, cfg?.unlisted === true);
+      await this.destroyRoom(cfg, "other");
       return;
     }
 
@@ -1089,14 +1214,18 @@ export class RoomDO extends DurableObject<Env> {
       }
 
       cfg.active = false;
-      await this.destroyRoom(cfg.id, cfg.unlisted === true);
+      await this.destroyRoom(cfg, cfg.had_player ? "empty" : "grace_expired");
       return;
+    }
+
+    if (this.telemetryDirty && this.telemetry) {
+      await this.saveConfig(cfg);
     }
 
     if (cfg.unlisted) {
       if (now - this.lastActivityAt >= UNLISTED_IDLE_TIMEOUT_MS) {
         cfg.active = false;
-        await this.destroyRoom(cfg.id, true);
+        await this.destroyRoom(cfg, "idle");
         return;
       }
       const nextIdle = this.lastActivityAt + UNLISTED_IDLE_TIMEOUT_MS;

@@ -14,6 +14,7 @@ import {
   sha256Hex,
 } from "./protocol.js";
 import type { CfGeoHint } from "./protocol.js";
+import { sanitizeColo, sanitizeRttMs } from "./telemetry.js";
 import type { Env, RoomInitPayload } from "./types.js";
 
 export { DirectoryDO } from "./directory.js";
@@ -268,7 +269,11 @@ export default {
         passwordHash = hashed.hash;
       }
 
-      const cf = (request as Request & { cf?: CfGeoHint }).cf;
+      const cf = (
+        request as Request & {
+          cf?: CfGeoHint & { colo?: unknown; clientTcpRtt?: unknown };
+        }
+      ).cf;
       const explicitRegion =
         typeof body.region === "string" &&
         isRegionCode(body.region.trim().toLowerCase());
@@ -291,6 +296,7 @@ export default {
         host_nickname: hostNickname,
         unlisted,
         host_token_hash: hostTokenHash,
+        host_colo: sanitizeColo(cf?.colo),
       };
 
       // Only pass locationHint when the host explicitly picked a region.
@@ -351,8 +357,26 @@ export default {
         );
       }
 
+      const wsCf = (
+        request as Request & {
+          cf?: { colo?: unknown; clientTcpRtt?: unknown };
+        }
+      ).cf;
+      const forwardedHeaders = new Headers(request.headers);
+      forwardedHeaders.delete("X-Uprising-Colo");
+      forwardedHeaders.delete("X-Uprising-Tcp-Rtt");
+      const clientColo = sanitizeColo(wsCf?.colo);
+      if (clientColo !== "UNK") {
+        forwardedHeaders.set("X-Uprising-Colo", clientColo);
+      }
+      const tcpRtt = sanitizeRttMs(wsCf?.clientTcpRtt);
+      if (tcpRtt !== null) {
+        forwardedHeaders.set("X-Uprising-Tcp-Rtt", String(tcpRtt));
+      }
+      const forwardedRequest = new Request(request, { headers: forwardedHeaders });
+
       const roomStub = env.ROOM.get(env.ROOM.idFromName(roomId));
-      const res = await roomStub.fetch(request);
+      const res = await roomStub.fetch(forwardedRequest);
       if (res.status === 101) {
         return res;
       }

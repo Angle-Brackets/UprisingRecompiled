@@ -1,8 +1,19 @@
 import type { RegionCode } from "./protocol.js";
 
+export interface AnalyticsEngineDataPoint {
+  blobs?: string[];
+  doubles?: number[];
+  indexes?: string[];
+}
+
+export interface AnalyticsEngineDataset {
+  writeDataPoint(event?: AnalyticsEngineDataPoint): void;
+}
+
 export interface Env {
   DIRECTORY: DurableObjectNamespace;
   ROOM: DurableObjectNamespace;
+  ANALYTICS?: AnalyticsEngineDataset;
   MAX_ROOMS?: string;
   MAX_PLAYERS_PER_ROOM?: string;
 }
@@ -24,6 +35,21 @@ export interface RoomSummary {
   updated_at: number;
 }
 
+export interface RoomTelemetryState {
+  peak_players: number;
+  total_joins: number;
+  relayed_packets: number;
+  relayed_bytes: number;
+  multi_active_ms: number;
+  matches_played: number;
+  burst_start_ms: number | null;
+  burst_last_active_ms: number | null;
+  burst_counted: boolean;
+  sec_bucket: number;
+  sec_packets: number;
+  host_colo: string;
+}
+
 export interface RoomInitPayload {
   id: string;
   name: string;
@@ -37,6 +63,7 @@ export interface RoomInitPayload {
   host_nickname: string;
   unlisted?: boolean;
   host_token_hash?: string;
+  host_colo?: string;
 }
 
 export interface RoomConfig extends RoomInitPayload {
@@ -46,6 +73,7 @@ export interface RoomConfig extends RoomInitPayload {
   host_mac?: MacAddress | null;
   ban_salt?: string;
   banned_ip_hashes?: string[];
+  stats?: RoomTelemetryState;
 }
 
 export interface ClientAttachment {
@@ -55,6 +83,9 @@ export interface ClientAttachment {
   game: string;
   connectedAt: number;
   ipHash?: string;
+  colo?: string;
+  tcpRttMs?: number | null;
+  lastPingMetricAt?: number;
 }
 
 export interface MemberEntry {

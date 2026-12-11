@@ -17,3 +17,7 @@ class_name = "RoomDO"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["DirectoryDO", "RoomDO"]
+
+[[analytics_engine_datasets]]
+binding = "ANALYTICS"
+dataset = "uprising_lobby_metrics"

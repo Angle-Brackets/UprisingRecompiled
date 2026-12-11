@@ -231,6 +231,8 @@ enum ClientControl<'a> {
     },
     Ping {
         n: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rtt_ms: Option<u32>,
     },
     Kick {
         mac: Mac,
@@ -962,7 +964,14 @@ impl WsRoomConnection {
                     if let Ok(mut pending) = writer_shared.pending_ping.lock() {
                         *pending = Some((seq, last_ping));
                     }
-                    if let Ok(json) = serde_json::to_string(&ClientControl::Ping { n: seq }) {
+                    let reported_rtt = match writer_shared.ping_ms.load(Ordering::Relaxed) {
+                        NO_PING => None,
+                        ms => Some(ms),
+                    };
+                    if let Ok(json) = serde_json::to_string(&ClientControl::Ping {
+                        n: seq,
+                        rtt_ms: reported_rtt,
+                    }) {
                         if ws_sink.send(Message::text(json)).await.is_err() {
                             writer_shared.open.store(false, Ordering::Release);
                             break;
