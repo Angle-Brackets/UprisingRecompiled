@@ -350,6 +350,38 @@ impl Voice {
         self.decoded_from = None;
     }
 
+    /// the title lengthened the buffer being played, never to less than
+    /// what already played. an ADPCM one is decoded again from its start,
+    /// as the firmware reads the whole buffer again, or the samples past
+    /// where it used to end would play as silence.
+    fn extend_playing(&mut self, memory: &mut impl SampleMemory, length: u32) {
+        let played = self.length - self.remaining;
+        self.length = length.max(played);
+        self.remaining = self.length - played;
+        let Some(playing) = &mut self.playing else {
+            return;
+        };
+        playing.length = self.length;
+        let buffer = *playing;
+        if buffer.format != Format::Adpcm {
+            return;
+        }
+        // decoding left the history at the buffer's old end. without a
+        // decoding, the buffer was not in memory and the history is still
+        // where it started.
+        if let Some(source) = &self.decoded_from {
+            self.history = source.start;
+        }
+        let bytes = buffer.length.div_ceil(14) * 8;
+        match memory.physical(buffer.address & !3, bytes) {
+            Some(data) => self.decode(data, buffer.length as usize),
+            None => {
+                self.forget_decoded();
+                log::debug!("dsp: a lengthened ADPCM buffer at 0x{:08X} is not in memory", buffer.address);
+            }
+        }
+    }
+
     /// plays one audio frame's worth of input.
     fn play_frame(&mut self, memory: &mut impl SampleMemory) {
         self.frame = [[0; 2]; FRAME_SAMPLES];
@@ -828,12 +860,7 @@ fn parse_config(voice: &mut Voice, memory: &mut Memory, base: u32, coefficients:
     // the title lengthened the buffer that is already playing.
     if flags & dirty::PARTIAL_EMBEDDED_BUFFER != 0 {
         let length = read_dsp32(memory, base + config::LENGTH);
-        let played = voice.length - voice.remaining;
-        voice.length = length.max(played);
-        voice.remaining = voice.length - played;
-        if let Some(playing) = &mut voice.playing {
-            playing.length = voice.length;
-        }
+        voice.extend_playing(memory, length);
     }
 
     if flags & dirty::EMBEDDED_BUFFER != 0 {
@@ -1101,6 +1128,38 @@ mod tests {
             let expected = reference::decode_adpcm(&data, count, &coefficients, &mut expected_history);
             assert_eq!((&samples, history), (&expected, expected_history), "case {case}");
         }
+    }
+
+    /// an ADPCM buffer the title lengthens while it plays goes on into the
+    /// new samples, decoded on from its start, rather than into silence.
+    #[test]
+    fn a_lengthened_adpcm_buffer_plays_its_new_samples() {
+        let mut data: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(37) | 0x11).collect();
+        data[0] = 0x12;
+        data[8] = 0x13;
+        let mut memory = Samples(data.clone());
+        let mut voice = voice_with(&[]);
+        voice.coefficients[2] = 1 << 11;
+        voice.coefficients[3] = -(1 << 9);
+        let start = [300, -200];
+        voice.queue.push(Buffer { format: Format::Adpcm, adpcm: Some(start), ..buffer(1, 14) });
+        voice.play_frame(&mut memory); // starts the buffer, 14 samples decoded
+        assert_eq!(voice.decoded.len(), 14);
+
+        voice.extend_playing(&mut memory, 28);
+        let (mut expected, mut end) = (Vec::new(), start);
+        decode_adpcm(&data, 28, &voice.coefficients, &mut end, &mut expected);
+        assert_eq!((&voice.decoded, voice.history), (&expected, end), "decoded again from the start");
+        assert_eq!((voice.length, voice.remaining), (28, 28));
+
+        voice.play_frame(&mut memory);
+        let played: Vec<i16> = voice.frame[..28].iter().map(|s| s[0]).collect();
+        assert_eq!(played, expected);
+        assert!(played[14..].iter().any(|&s| s != 0), "the new samples are not silence");
+
+        // a buffer never gets shorter than what already played
+        voice.extend_playing(&mut memory, 5);
+        assert_eq!((voice.length, voice.remaining), (28, 0));
     }
 
     /// an embedded buffer plays as long as it says, a sound of a second or
