@@ -13,6 +13,7 @@ pub mod patch;
 mod reader;
 pub mod romfs;
 pub mod romfs_build;
+pub mod verify;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod z3ds;

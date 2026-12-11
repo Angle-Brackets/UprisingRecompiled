@@ -40,6 +40,7 @@ mod settings;
 mod storage;
 mod touch_overlay;
 mod updater;
+pub mod rom_check;
 pub mod voice_pack;
 mod warm;
 mod zig;
@@ -6859,11 +6860,14 @@ impl App {
             Action::CopyReport => {
                 if let (Some(game), Some(gui)) = (&self.game, &self.gui) {
                     let compat = self.menus.vulkan_compat.as_ref().map(|c| c.summary());
-                    let text = report::diagnostic_summary(
+                    let mut text = report::diagnostic_summary(
                         Some((&game.name, &game.system)),
                         compat.as_deref(),
                         &self.menus.gpu_name,
                     );
+                    if let Some(line) = self.menus.rom_check.report_line() {
+                        text = format!("{line}\n{text}");
+                    }
                     gui.ctx.copy_text(text.clone());
                     let _ = android_bridge::copy_to_clipboard(&text);
                     self.menus.message = Some("The game's details and the end of the log are copied. Paste them in your report and fill in what happens.".into());
@@ -6871,17 +6875,33 @@ impl App {
             }
             Action::CopyDiagnosticReport => {
                 let compat = self.menus.vulkan_compat.as_ref().map(|c| c.summary());
-                let text = report::diagnostic_summary(
+                let mut text = report::diagnostic_summary(
                     self.game.as_ref().map(|g| (g.name.as_str(), &g.system)),
                     compat.as_deref(),
                     &self.menus.gpu_name,
                 );
+                if let Some(line) = self.menus.rom_check.report_line() {
+                    text = format!("{line}\n{text}");
+                }
                 if let Some(gui) = &self.gui {
                     gui.ctx.copy_text(text.clone());
                 }
                 let _ = android_bridge::copy_to_clipboard(&text);
                 self.menus.toast = Some(("Diagnostic report copied to clipboard.".into(), Instant::now()));
             }
+            Action::VerifyRom => {
+                let path = self
+                    .game
+                    .as_ref()
+                    .map(|g| g.path.clone())
+                    .or_else(|| self.settings.rom_path.as_ref().filter(|p| p.is_file()).cloned())
+                    .or_else(|| self.data_dir.as_deref().and_then(find_imported_kiu_rom));
+                match path {
+                    Some(path) => self.menus.rom_check.start(path),
+                    None => self.menus.message = Some("No game file to check yet. Select your ROM first.".into()),
+                }
+            }
+            Action::CancelVerifyRom => self.menus.rom_check.cancel(),
             Action::ShareDiagnosticLog => {
                 if let Some(dir) = &self.data_dir {
                     let log_path = report::log_file_path(dir);
@@ -7289,6 +7309,25 @@ impl App {
         }
     }
 
+    fn poll_rom_check(&mut self) {
+        let Some((_, outcome)) = self.menus.rom_check.poll() else {
+            return;
+        };
+        let toast = match outcome {
+            Ok(checked) if checked.report.cancelled => "ROM check cancelled.".to_owned(),
+            Ok(checked) if checked.report.is_damaged() => {
+                "ROM check: the game file is damaged. See Settings → System.".to_owned()
+            }
+            Ok(checked) if checked.report.is_good() => match checked.release {
+                kiu_common::ReleaseMatch::Official(r) => format!("ROM check: intact, official {} release.", r.name),
+                _ => "ROM check: the game file is intact.".to_owned(),
+            },
+            Ok(_) => "ROM check: this game file has no checksums to check.".to_owned(),
+            Err(error) => format!("ROM check failed: {error}"),
+        };
+        self.menus.toast = Some((toast, Instant::now()));
+    }
+
     fn poll_voice_pack_worker(&mut self) {
         let Some(result) = self.menus.voice_pack.worker.poll() else {
             return;
@@ -7494,6 +7533,7 @@ impl App {
         self.poll_storage_jobs();
         self.poll_mod_worker();
         self.poll_voice_pack_worker();
+        self.poll_rom_check();
         self.poll_jobs();
         self.poll_gamepads();
         if android_bridge::poll_back_pressed() {

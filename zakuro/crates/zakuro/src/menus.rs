@@ -165,6 +165,10 @@ pub enum Action {
     ShareDiagnosticLog,
     /// Copy diagnostic summary + recent log tail to the system clipboard.
     CopyDiagnosticReport,
+    /// Check the game file against the checksums stored inside it.
+    VerifyRom,
+    /// Stop a running ROM check.
+    CancelVerifyRom,
     /// Pick an Undub ROM, Japanese KIU ROM, or LayerFS archive to extract Japanese voices.
     ImportVoicePack,
     /// Permanently remove the extracted Japanese voice pack overlay.
@@ -346,6 +350,8 @@ pub struct Menus {
     pub mods: ModsUiState,
     /// live state and worker for the toggleable Japanese Voice Pack (Undub) extractor.
     pub voice_pack: crate::voice_pack::VoicePackUiState,
+    /// the System view's ROM check, running or last finished.
+    pub rom_check: crate::rom_check::RomCheckUiState,
     /// live state for the built-in Achievements modal, local store, and top-right toast queue.
     #[cfg(not(target_os = "horizon"))]
     pub achievements: crate::achievements::AchievementsUiState,

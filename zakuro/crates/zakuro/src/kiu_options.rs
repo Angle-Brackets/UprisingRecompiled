@@ -6818,6 +6818,12 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                 })
                 .response
             });
+            row(
+                ui,
+                "Verify ROM",
+                "Checks your game file against the checksums stored inside it. A damaged dump or copy can cause missing audio, crashes or glitches in some areas only.",
+                |ui| rom_check_row(ui, &menus.rom_check, actions),
+            );
         });
 
     ui.add_space(12.0);
@@ -7235,6 +7241,95 @@ fn draw_storage_section(ui: &mut Ui, menus: &mut Menus, col_w: f32, actions: &mu
 }
 
 /// A single settings row: top-aligned label on the left, control on the right, both with hover explanation.
+/// the Verify ROM button, the progress of a check while it runs and what the
+/// last one found.
+fn rom_check_row(ui: &mut Ui, check: &crate::rom_check::RomCheckUiState, actions: &mut Vec<Action>) -> egui::Response {
+    const GOOD: Color32 = Color32::from_rgb(0x1E, 0x6B, 0x3A);
+    ui.vertical(|ui| {
+        if check.is_busy() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            ui.horizontal(|ui| {
+                let frac = check.fraction();
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .desired_width(220.0)
+                        .text(format!("Checking... {:.0}%", frac * 100.0)),
+                );
+                if parchment_button(ui, "Cancel", vec2(80.0, 28.0), false).clicked() {
+                    actions.push(Action::CancelVerifyRom);
+                }
+            });
+            return;
+        }
+        if parchment_button(ui, "Verify ROM", vec2(120.0, 28.0), false).clicked() {
+            actions.push(Action::VerifyRom);
+        }
+        let Some((path, outcome)) = &check.last else {
+            return;
+        };
+        let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match outcome {
+            Err(error) => {
+                ui.label(RichText::new(error).small().strong().color(RED));
+            }
+            Ok(checked) if checked.report.cancelled => {
+                ui.label(RichText::new("Check cancelled.").small().color(MUTED_INK));
+            }
+            Ok(checked) if checked.report.is_damaged() => {
+                let report = &checked.report;
+                ui.label(RichText::new(format!("{file} is damaged.")).small().strong().color(RED));
+                for part in report.parts.iter().filter(|p| p.status == zakuro_fs::verify::Status::Bad) {
+                    let line = match &part.note {
+                        Some(note) => format!("{}: {note}", part.name),
+                        None => format!("{}: does not match its checksum", part.name),
+                    };
+                    ui.label(RichText::new(line).small().color(INK));
+                }
+                if !report.damaged_files.is_empty() {
+                    const SHOWN: usize = 6;
+                    let mut files = report.damaged_files.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+                    let more = report.damaged_file_count.saturating_sub(SHOWN);
+                    if more > 0 {
+                        files += &format!(" and {more} more");
+                    }
+                    ui.label(RichText::new(format!("Damaged files: {files}")).small().color(INK));
+                }
+                if let Some(release) = checked.release_text() {
+                    ui.label(RichText::new(release).small().color(INK));
+                }
+                ui.label(
+                    RichText::new("Dump or copy the game again, then select the new file.")
+                        .small()
+                        .color(MUTED_INK),
+                );
+            }
+            Ok(checked) if checked.report.is_good() => {
+                ui.label(
+                    RichText::new(format!(
+                        "{file} is intact: {} MiB of game data match their checksums.",
+                        checked.report.checked_bytes >> 20
+                    ))
+                    .small()
+                    .strong()
+                    .color(GOOD),
+                );
+                if let Some(release) = checked.release_text() {
+                    let official = matches!(checked.release, kiu_common::ReleaseMatch::Official(_));
+                    ui.label(RichText::new(release).small().color(if official { GOOD } else { INK }));
+                }
+            }
+            Ok(_) => {
+                ui.label(
+                    RichText::new(format!("{file} has no checksums to check, so it cannot be verified."))
+                        .small()
+                        .color(MUTED_INK),
+                );
+            }
+        }
+    })
+    .response
+}
+
 fn row(ui: &mut Ui, name: &str, hint: &str, add: impl FnOnce(&mut Ui) -> egui::Response) {
     ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
         ui.add_space(4.0);

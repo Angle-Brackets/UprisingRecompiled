@@ -14,6 +14,7 @@ use zakuro_gpu::{Flags, ScreenLayout};
 
 pub mod aot_overrides;
 pub mod hints;
+pub mod releases;
 pub mod rom;
 
 pub use aot_overrides::{
@@ -31,6 +32,7 @@ pub use hints::{
     is_kiu_program_id, parse_hints_text, KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH, KIU_JPN_PROGRAM_ID,
     KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH,
 };
+pub use releases::{identify_release, KnownRelease, ReleaseMatch, KIU_KNOWN_RELEASES};
 pub use rom::{validate_kiu_rom, validate_kiu_usa_rom, RomNotice};
 
 /// Release tagline displayed beside the version stamp on the Title Screen and in Settings.

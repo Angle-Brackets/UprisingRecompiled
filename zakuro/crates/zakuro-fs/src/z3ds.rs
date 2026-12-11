@@ -570,6 +570,31 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// a .zcci checks against the hashes of the cartridge inside it, read
+    /// through the compressed frames, damage and all.
+    #[test]
+    fn a_zcci_is_verified_through_its_frames() {
+        use crate::verify::{Progress, Status};
+        let asset: Vec<u8> = (0..60_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let ncch = crate::testing::hashed_ncch(0x0004_0000_0003_0100, &[0x5A; 2048], &[("us/sound/voice.bcstm", &asset)]);
+        let mut cci = ncsd_with_single_ncch(&ncch);
+        for (name, damaged) in [("good", false), ("damaged", true)] {
+            if damaged {
+                let len = cci.len();
+                cci[len / 2] ^= 0x10;
+            }
+            let zcci = build_z3ds(*b"NCSD", &cci, 4096, &[], false);
+            let path = crate::testing::write("z3ds-verify", &format!("{name}.zcci"), &zcci);
+            let report = Title::load(&path).unwrap().verify(&Progress::default());
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(report.is_good(), !damaged, "{name}: {report:?}");
+            assert_eq!(report.is_damaged(), damaged, "{name}: {report:?}");
+            if damaged {
+                assert!(report.parts.iter().any(|p| p.status == Status::Bad));
+            }
+        }
+    }
+
     #[test]
     fn rejects_invalid_z3ds_headers_and_seek_tables() {
         let valid = build_z3ds(*b"NCSD", b"hello z3ds world", 8, &[], false);
