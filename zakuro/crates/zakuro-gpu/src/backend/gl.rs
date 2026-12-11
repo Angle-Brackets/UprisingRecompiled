@@ -187,6 +187,7 @@ pub struct GlPresenter {
     cauldron_program: glow::Program,
     chapter_program: glow::Program,
     hub_program: glow::Program,
+    together_program: glow::Program,
     vertex_array: glow::VertexArray,
     overlay: GlOverlay,
     /// index 0 is the top screen, 1 the bottom, 2 the top one's picture
@@ -245,9 +246,14 @@ impl GlPresenter {
             include_str!("../../shaders/present_hub.frag"),
             "HubCrop",
         );
+        let together_frag = vulkan_frag_to_gl330(
+            include_str!("../../shaders/present_together.frag"),
+            "HubCrop",
+        );
         let cauldron_program = unsafe { link_program(&gl, VERTEX_SHADER, &cauldron_frag)? };
         let chapter_program = unsafe { link_program(&gl, VERTEX_SHADER, &chapter_frag)? };
         let hub_program = unsafe { link_program(&gl, VERTEX_SHADER, &hub_frag)? };
+        let together_program = unsafe { link_program(&gl, VERTEX_SHADER, &together_frag)? };
         let vertex_array = unsafe { gl.create_vertex_array() }
             .map_err(PresentError::Backend)?;
 
@@ -290,6 +296,7 @@ impl GlPresenter {
             cauldron_program,
             chapter_program,
             hub_program,
+            together_program,
             vertex_array,
             overlay,
             textures: [textures[0], textures[1], textures[2]],
@@ -614,8 +621,13 @@ impl Presenter for GlPresenter {
                     self.stereo,
                     has_right,
                 ) {
+                    let program = if self.arrangement == ScreenLayout::Together {
+                        self.together_program
+                    } else {
+                        self.hub_program
+                    };
                     self.draw_merged(
-                        self.hub_program,
+                        program,
                         shift(stage_vp),
                         if use_right { 2 } else { 0 },
                         |gl, program| unsafe {
@@ -717,6 +729,7 @@ impl Drop for GlPresenter {
             self.gl.delete_program(self.cauldron_program);
             self.gl.delete_program(self.chapter_program);
             self.gl.delete_program(self.hub_program);
+            self.gl.delete_program(self.together_program);
             self.gl.delete_vertex_array(self.vertex_array);
             self.gl.delete_program(self.overlay.program);
             self.gl.delete_vertex_array(self.overlay.vertex_array);
@@ -996,6 +1009,7 @@ mod tests {
             (include_str!("../../shaders/present_cauldron.frag"), "CauldronCrop"),
             (include_str!("../../shaders/present_chapter.frag"), "ChapterCrop"),
             (include_str!("../../shaders/present_hub.frag"), "HubCrop"),
+            (include_str!("../../shaders/present_together.frag"), "HubCrop"),
         ] {
             let gl330 = vulkan_frag_to_gl330(src, crop);
             let mut child = Command::new("glslangValidator")
@@ -1214,6 +1228,13 @@ mod tests {
                 "crop.layout_kind", "crop.mode",
             ] {
                 assert!(gl.get_uniform_location(presenter.hub_program, name).is_some(), "missing hub uniform {name}");
+            }
+            for name in [
+                "top_screen", "bot_screen", "crop.top_area", "crop.top_bounds",
+                "crop.bot_area", "crop.bot_bounds", "crop.pad0", "crop.pad1",
+                "crop.mode",
+            ] {
+                assert!(gl.get_uniform_location(presenter.together_program, name).is_some(), "missing together uniform {name}");
             }
 
             let top_pixels = vec![160u8; 400 * 240 * 4];

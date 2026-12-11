@@ -18,6 +18,7 @@ const STEREO_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_stere
 const CAULDRON_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_cauldron.frag.spv");
 const CHAPTER_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_chapter.frag.spv");
 const HUB_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_hub.frag.spv");
+const TOGETHER_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_together.frag.spv");
 
 /// the bytes of push constants the fragment shader reads: where the screen
 /// lies in its image, the bounds its samples keep in and the filter, and
@@ -135,6 +136,8 @@ pub struct VulkanPresenter {
     profile_sub: u8,
     hub_pipeline_layout: vk::PipelineLayout,
     hub_pipeline: vk::Pipeline,
+    together_pipeline_layout: vk::PipelineLayout,
+    together_pipeline: vk::Pipeline,
     sampler: vk::Sampler,
     /// a set per frame in flight and screen, pointed at the renderer's
     /// images when screens are drawn straight from them.
@@ -324,6 +327,8 @@ impl VulkanPresenter {
             create_pipeline(&device, render_pass, cauldron_layout, CHAPTER_FRAGMENT_SPIRV, CHAPTER_CONSTANTS)?;
         let (hub_pipeline_layout, hub_pipeline) =
             create_pipeline(&device, render_pass, cauldron_layout, HUB_FRAGMENT_SPIRV, HUB_CONSTANTS)?;
+        let (together_pipeline_layout, together_pipeline) =
+            create_pipeline(&device, render_pass, cauldron_layout, TOGETHER_FRAGMENT_SPIRV, HUB_CONSTANTS)?;
         let srgb = matches!(surface_format.format, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB);
         let overlay = OverlayPainter::new(&device, render_pass, FRAMES_IN_FLIGHT, srgb)?;
 
@@ -547,6 +552,8 @@ impl VulkanPresenter {
             profile_sub: 1,
             hub_pipeline_layout,
             hub_pipeline,
+            together_pipeline_layout,
+            together_pipeline,
             sampler,
             gpu_sets,
             shared: ManuallyDrop::into_inner(shared),
@@ -1381,7 +1388,12 @@ impl VulkanPresenter {
                         self.together_teams_anim_last = None;
                         (0.0, 0.0)
                     };
-                    device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, self.hub_pipeline);
+                    let (pipe, pipe_layout) = if self.arrangement == ScreenLayout::Together {
+                        (self.together_pipeline, self.together_pipeline_layout)
+                    } else {
+                        (self.hub_pipeline, self.hub_pipeline_layout)
+                    };
+                    device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipe);
                     for (stage_vp, use_right) in stereo_stage_viewports(
                         safe_w,
                         safe_h,
@@ -1409,14 +1421,14 @@ impl VulkanPresenter {
                         device.cmd_bind_descriptor_sets(
                             command_buffer,
                             vk::PipelineBindPoint::GRAPHICS,
-                            self.hub_pipeline_layout,
+                            pipe_layout,
                             0,
                             &[set],
                             &[],
                         );
                         device.cmd_push_constants(
                             command_buffer,
-                            self.hub_pipeline_layout,
+                            pipe_layout,
                             vk::ShaderStageFlags::FRAGMENT,
                             0,
                             &constants,
@@ -1794,6 +1806,8 @@ impl Drop for VulkanPresenter {
             self.device.destroy_pipeline(self.stereo_pipeline, None);
             self.device.destroy_pipeline_layout(self.stereo_pipeline_layout, None);
             self.device.destroy_descriptor_set_layout(self.stereo_layout, None);
+            self.device.destroy_pipeline(self.together_pipeline, None);
+            self.device.destroy_pipeline_layout(self.together_pipeline_layout, None);
             self.device.destroy_pipeline(self.hub_pipeline, None);
             self.device.destroy_pipeline_layout(self.hub_pipeline_layout, None);
             self.device.destroy_pipeline(self.chapter_pipeline, None);
@@ -2730,30 +2744,35 @@ mod tests {
         use naga::front::glsl;
         use naga::valid::{Capabilities, ValidationFlags, Validator};
 
-        let src_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/present_hub.frag");
-        let spv_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/present_hub.frag.spv");
-        let source = std::fs::read_to_string(&src_path).expect("read present_hub.frag");
-        let module = glsl::Frontend::default()
-            .parse(&glsl::Options::from(naga::ShaderStage::Fragment), &source)
-            .unwrap_or_else(|e| panic!("GLSL parse failed:\n{}", e.emit_to_string(&source)));
-        let info = Validator::new(ValidationFlags::all(), Capabilities::IMMEDIATES)
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("Naga validation failed:\n{}", e.emit_to_string(&source)));
-        let options = spv::Options {
-            lang_version: (1, 0),
-            flags: spv::WriterFlags::empty(),
-            force_loop_bounding: false,
-            ..spv::Options::default()
-        };
-        let pipeline = spv::PipelineOptions {
-            shader_stage: naga::ShaderStage::Fragment,
-            entry_point: "main".into(),
-        };
-        let words = spv::write_vec(&module, &info, &options, Some(&pipeline)).expect("emit SPIR-V");
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(words[0], 0x0723_0203);
-        if std::fs::read(&spv_path).ok().as_deref() != Some(bytes.as_slice()) {
-            std::fs::write(&spv_path, &bytes).expect("write present_hub.frag.spv");
+        for (src_rel, spv_rel) in [
+            ("shaders/present_hub.frag", "shaders/present_hub.frag.spv"),
+            ("shaders/present_together.frag", "shaders/present_together.frag.spv"),
+        ] {
+            let src_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(src_rel);
+            let spv_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(spv_rel);
+            let source = std::fs::read_to_string(&src_path).expect("read fragment shader");
+            let module = glsl::Frontend::default()
+                .parse(&glsl::Options::from(naga::ShaderStage::Fragment), &source)
+                .unwrap_or_else(|e| panic!("GLSL parse failed for {src_rel}:\n{}", e.emit_to_string(&source)));
+            let info = Validator::new(ValidationFlags::all(), Capabilities::IMMEDIATES)
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("Naga validation failed for {src_rel}:\n{}", e.emit_to_string(&source)));
+            let options = spv::Options {
+                lang_version: (1, 0),
+                flags: spv::WriterFlags::empty(),
+                force_loop_bounding: false,
+                ..spv::Options::default()
+            };
+            let pipeline = spv::PipelineOptions {
+                shader_stage: naga::ShaderStage::Fragment,
+                entry_point: "main".into(),
+            };
+            let words = spv::write_vec(&module, &info, &options, Some(&pipeline)).expect("emit SPIR-V");
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!(words[0], 0x0723_0203);
+            if std::fs::read(&spv_path).ok().as_deref() != Some(bytes.as_slice()) {
+                std::fs::write(&spv_path, &bytes).expect("write SPIR-V");
+            }
         }
     }
 }
