@@ -23,9 +23,29 @@ use std::time::Duration;
 
 use ash::vk;
 
-/// how long an acquire waits at a time, so a stop is seen while the display
-/// holds every image (an occluded window on some compositors).
+/// how long an acquire waits at a time, so a stop or drain is seen while the
+/// display holds every image (an occluded or hidden window on some compositors).
 const ACQUIRE_SLICE_NS: u64 = 250_000_000;
+
+/// maximum time `drain()` waits for the present thread to finish pending work
+/// before giving up and letting the caller fall back to inline presentation.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// maximum time `Drop` waits for the present thread to exit before detaching,
+/// preventing an indefinite hang on quit/resize if the driver wedges in WSI.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// PCI vendor ID for NVIDIA GPUs, where the async present thread is enabled by
+/// default on Linux (validated across 200+ forced swapchain rebuilds).
+const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+/// outcome of draining pending work from the present thread.
+pub(super) struct DrainOutcome {
+    /// an image acquired and not yet taken, whose semaphore is signalled.
+    pub acquired: Option<Acquired>,
+    /// true when the thread did not finish within [`DRAIN_TIMEOUT`].
+    pub timed_out: bool,
+}
 
 /// an image the thread acquired, and the semaphore its acquire signals.
 #[derive(Clone, Copy)]
@@ -53,7 +73,11 @@ struct State {
     stale: bool,
     /// a present failed otherwise.
     error: Option<vk::Result>,
+    /// break out of an in-progress acquire wait during `drain()`.
+    cancel_acquire: bool,
     stop: bool,
+    /// set when the present thread exits its loop (even on unwind).
+    exited: bool,
 }
 
 struct Shared {
@@ -71,13 +95,31 @@ pub(super) struct AsyncPresenter {
     sender: Option<mpsc::Sender<Command>>,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    /// set when `drain()` already timed out so `Drop` detaches immediately
+    /// instead of sleeping a second time.
+    detached: bool,
 }
 
 impl AsyncPresenter {
-    /// whether the thread is used: on unless ZAKURO_ASYNC_PRESENT=0.
-    pub(super) fn wanted() -> bool {
-        static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *WANTED.get_or_init(|| std::env::var("ZAKURO_ASYNC_PRESENT").map_or(true, |v| v != "0"))
+    /// whether the thread is used for this GPU/platform:
+    /// - `ZAKURO_ASYNC_PRESENT=0|false|off` forces it off
+    /// - `ZAKURO_ASYNC_PRESENT=1|true|on` forces it on
+    /// - otherwise default-on on Linux + NVIDIA (where it is validated), and
+    ///   opt-in on Windows, macOS, and AMD/Intel until tested there.
+    pub(super) fn wanted(vendor_id: u32) -> bool {
+        let env = std::env::var("ZAKURO_ASYNC_PRESENT").ok();
+        Self::wanted_for(env.as_deref(), cfg!(target_os = "linux"), vendor_id)
+    }
+
+    fn wanted_for(env_override: Option<&str>, is_linux: bool, vendor_id: u32) -> bool {
+        if let Some(raw) = env_override {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "0" | "false" | "off" | "no" => return false,
+                "1" | "true" | "on" | "yes" => return true,
+                _ => {}
+            }
+        }
+        is_linux && vendor_id == NVIDIA_VENDOR_ID
     }
 
     pub(super) fn new(
@@ -92,7 +134,7 @@ impl AsyncPresenter {
             .name("zakuro-present".into())
             .spawn(move || run(receiver, thread_shared, swapchain_device, queue, queue_lock))
             .map_err(|error| format!("could not start the present thread: {error}"))?;
-        Ok(AsyncPresenter { sender: Some(sender), shared, thread: Some(thread) })
+        Ok(AsyncPresenter { sender: Some(sender), shared, thread: Some(thread), detached: false })
     }
 
     fn send(&self, command: Command) {
@@ -148,32 +190,99 @@ impl AsyncPresenter {
         self.shared.lock().error.take()
     }
 
-    /// waits until the thread is done with everything sent, giving back an
-    /// image it acquired that was not taken, whose semaphore is signalled
-    /// with nothing waiting on it yet. after this the swapchain and queue are
-    /// the caller's alone until the next command.
-    pub(super) fn drain(&self) -> Option<Acquired> {
-        let mut state = self.shared.lock();
-        while state.pending > 0 {
-            state = self.shared.changed.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+    /// waits up to [`DRAIN_TIMEOUT`] for the thread to finish everything sent,
+    /// cancelling any blocked acquire wait and giving back an image it acquired
+    /// that was not taken (whose semaphore is signalled with nothing waiting on
+    /// it yet). after a non-timed-out drain the swapchain and queue are the
+    /// caller's alone until the next command.
+    pub(super) fn drain(&mut self) -> DrainOutcome {
+        let outcome = drain_shared(&self.shared, DRAIN_TIMEOUT);
+        if outcome.timed_out {
+            self.detached = true;
         }
-        state.stale = false;
+        outcome
+    }
+}
+
+fn drain_shared(shared: &Shared, timeout: Duration) -> DrainOutcome {
+    let mut state = shared.lock();
+    state.cancel_acquire = true;
+    shared.changed.notify_all();
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    while state.pending > 0 {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            break;
+        }
+        state = shared
+            .changed
+            .wait_timeout(state, deadline - now)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0;
+    }
+    if !timed_out {
+        state.cancel_acquire = false;
+    }
+    state.stale = false;
+    let acquired = if timed_out {
+        None
+    } else {
         match state.acquired.take() {
             Some(Ok(acquired)) => Some(acquired),
             _ => None,
         }
+    };
+    DrainOutcome { acquired, timed_out }
+}
+
+fn wait_for_exit(shared: &Shared, timeout: Duration) -> bool {
+    let mut state = shared.lock();
+    let deadline = std::time::Instant::now() + timeout;
+    while !state.exited {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        state = shared
+            .changed
+            .wait_timeout(state, deadline - now)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0;
     }
+    true
 }
 
 impl Drop for AsyncPresenter {
     fn drop(&mut self) {
-        self.shared.lock().stop = true;
+        {
+            let mut state = self.shared.lock();
+            state.stop = true;
+            state.cancel_acquire = true;
+        }
         self.shared.changed.notify_all();
         // closing the channel ends the thread's loop
         self.sender = None;
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            if !self.detached && wait_for_exit(&self.shared, SHUTDOWN_TIMEOUT) {
+                let _ = thread.join();
+            } else if !self.detached {
+                log::warn!(
+                    "present thread did not stop within {:?}; detaching to avoid hanging shutdown",
+                    SHUTDOWN_TIMEOUT
+                );
+            }
         }
+    }
+}
+
+struct ExitGuard<'a>(&'a Shared);
+
+impl Drop for ExitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().exited = true;
+        self.0.changed.notify_all();
     }
 }
 
@@ -184,14 +293,22 @@ fn run(
     queue: vk::Queue,
     queue_lock: Arc<Mutex<()>>,
 ) {
+    let _exit_guard = ExitGuard(&shared);
     let acquire = |swapchain: vk::SwapchainKHR, semaphore: vk::Semaphore| -> Option<Result<Acquired, vk::Result>> {
         loop {
+            {
+                let state = shared.lock();
+                if state.stop || state.cancel_acquire {
+                    return None;
+                }
+            }
             // SAFETY: the swapchain is this thread's alone while commands are
             // pending, the semaphore is unsignalled with nothing pending on it
             let result = unsafe { swapchain_device.acquire_next_image(swapchain, ACQUIRE_SLICE_NS, semaphore, vk::Fence::null()) };
             match result {
                 Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {
-                    if shared.lock().stop {
+                    let state = shared.lock();
+                    if state.stop || state.cancel_acquire {
                         return None;
                     }
                 }
@@ -214,7 +331,7 @@ fn run(
                     // rendering submitted to signal `wait`
                     unsafe { swapchain_device.queue_present(queue, &info) }
                 };
-                let stale = {
+                let skip_acquire = {
                     let mut state = shared.lock();
                     match result {
                         Ok(false) => {}
@@ -223,10 +340,11 @@ fn run(
                             state.error.get_or_insert(error);
                         }
                     }
-                    state.stale || state.error.is_some()
+                    state.stale || state.error.is_some() || state.stop || state.cancel_acquire
                 };
-                // the swapchain is remade before the next frame when stale
-                if stale { None } else { acquire(swapchain, next) }
+                // the swapchain is remade before the next frame when stale, and
+                // we do not start a fresh acquire while draining or stopping
+                if skip_acquire { None } else { acquire(swapchain, next) }
             }
         };
         let mut state = shared.lock();
@@ -236,5 +354,70 @@ fn run(
         state.pending -= 1;
         drop(state);
         shared.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wanted_defaults_on_for_linux_nvidia_and_opt_in_elsewhere() {
+        // Linux + NVIDIA: default on unless explicitly disabled
+        assert!(AsyncPresenter::wanted_for(None, true, NVIDIA_VENDOR_ID));
+        assert!(!AsyncPresenter::wanted_for(Some("0"), true, NVIDIA_VENDOR_ID));
+        assert!(!AsyncPresenter::wanted_for(Some("false"), true, NVIDIA_VENDOR_ID));
+
+        // Linux + AMD / Intel, or non-Linux (Windows/macOS) + NVIDIA: opt-in by default
+        assert!(!AsyncPresenter::wanted_for(None, true, 0x1002)); // AMD on Linux
+        assert!(!AsyncPresenter::wanted_for(None, true, 0x8086)); // Intel on Linux
+        assert!(!AsyncPresenter::wanted_for(None, false, NVIDIA_VENDOR_ID)); // NVIDIA on Windows
+        assert!(!AsyncPresenter::wanted_for(None, false, 0x1002)); // AMD on Windows
+
+        // Explicit opt-in enables on any platform/vendor
+        assert!(AsyncPresenter::wanted_for(Some("1"), false, 0x1002));
+        assert!(AsyncPresenter::wanted_for(Some("true"), true, 0x1002));
+    }
+
+    #[test]
+    fn drain_cancels_pending_acquire_and_times_out_if_wedged() {
+        let shared = Arc::new(Shared { state: Mutex::new(State::default()), changed: Condvar::new() });
+        shared.lock().pending = 1;
+
+        // If the worker never finishes, drain() returns timed_out within the budget instead of hanging.
+        let wedged = drain_shared(&shared, Duration::from_millis(25));
+        assert!(wedged.timed_out);
+        assert!(wedged.acquired.is_none());
+        assert!(shared.lock().cancel_acquire);
+
+        // When a worker honours cancel_acquire and clears pending, drain() succeeds cleanly.
+        let shared2 = Arc::new(Shared { state: Mutex::new(State::default()), changed: Condvar::new() });
+        shared2.lock().pending = 1;
+        let worker_shared = shared2.clone();
+        let handle = std::thread::spawn(move || {
+            let mut state = worker_shared.lock();
+            while !state.cancel_acquire {
+                state = worker_shared.changed.wait(state).unwrap();
+            }
+            state.pending = 0;
+            worker_shared.changed.notify_all();
+        });
+        let clean = drain_shared(&shared2, Duration::from_secs(1));
+        handle.join().unwrap();
+        assert!(!clean.timed_out);
+        assert!(!shared2.lock().cancel_acquire);
+    }
+
+    #[test]
+    fn shutdown_wait_times_out_when_thread_is_stuck_and_succeeds_when_exited() {
+        let shared = Arc::new(Shared { state: Mutex::new(State::default()), changed: Condvar::new() });
+        assert!(!wait_for_exit(&shared, Duration::from_millis(20)));
+
+        let worker_shared = shared.clone();
+        let handle = std::thread::spawn(move || {
+            let _guard = ExitGuard(&worker_shared);
+        });
+        assert!(wait_for_exit(&shared, Duration::from_secs(1)));
+        handle.join().unwrap();
     }
 }

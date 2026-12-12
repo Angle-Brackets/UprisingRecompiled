@@ -10403,8 +10403,10 @@ impl App {
             &overlay,
         );
         zakuro_gpu::stats::probe(zakuro_gpu::stats::P_BACKEND, probe);
-        if result.is_err() {
-            // what the presenter has is not known now, it gets the pixels again
+        if result.is_err() || !backend.last_present_submitted() {
+            // If Vulkan failed or dropped the frame (resize, minimize, timeout),
+            // it did not upload the new CPU screen pixels; re-upload on the next
+            // frame so a paused screen can never stay stale.
             self.uploaded_screens = [None, None];
         }
         match result {

@@ -179,9 +179,17 @@ pub struct VulkanPresenter {
     stale: bool,
     /// consecutive Horizon swapchain acquire timeouts before rebuilding.
     acquire_timeouts: u32,
+    /// PCI vendor ID of the presentation physical device.
+    vendor_id: u32,
     /// the thread presenting and acquiring when presents do not wait for
     /// the display, see vulkan_async.
     async_present: Option<AsyncPresenter>,
+    /// permanently disables the async present thread for this presenter if a
+    /// drain timed out (e.g., wedged WSI driver on a hidden window).
+    async_disabled: bool,
+    /// whether the last `present()` call actually uploaded screens and submitted
+    /// a frame to the GPU (false when skipped due to resize/minimize/timeout).
+    last_present_submitted: bool,
     /// held to use the queue, the renderer's lock when it shares the device.
     queue_lock: Arc<std::sync::Mutex<()>>,
     /// the semaphores the present thread acquires with, and the next one.
@@ -598,7 +606,10 @@ impl VulkanPresenter {
             safe_area: 1.0,
             stale: false,
             acquire_timeouts: 0,
+            vendor_id: properties.vendor_id,
             async_present: None,
+            async_disabled: false,
+            last_present_submitted: false,
             queue_lock: Arc::new(std::sync::Mutex::new(())),
             acquire_pool: Vec::new(),
             acquire_next: 0,
@@ -809,16 +820,37 @@ impl VulkanPresenter {
         Ok(())
     }
 
+    /// whether the most recent `present()` call uploaded screens and submitted
+    /// work to the GPU (false when a frame was dropped on minimize/resize/timeout).
+    pub fn last_present_submitted(&self) -> bool {
+        self.last_present_submitted
+    }
+
     /// whether the present thread is used with the swapchain as it is: when
     /// presents do not wait for the display, so FIFO paces as it always did.
     fn wants_async(&self) -> bool {
-        !self.waits && AsyncPresenter::wanted() && !cfg!(any(target_os = "horizon", target_os = "android"))
+        !self.waits
+            && !self.async_disabled
+            && AsyncPresenter::wanted(self.vendor_id)
+            && !cfg!(any(target_os = "horizon", target_os = "android"))
     }
 
     /// has the present thread finish everything it was given, so the
     /// swapchain is this thread's again, noting a dropped acquisition.
     fn drain_async(&mut self) {
-        let dropped = self.async_present.as_ref().and_then(|async_present| async_present.drain());
+        let outcome = self.async_present.as_mut().map(|async_present| async_present.drain());
+        if let Some(outcome) = &outcome {
+            if outcome.timed_out {
+                log::warn!("present thread did not drain in time; detaching and falling back to inline presentation");
+                self.async_disabled = true;
+                self.acquire_pool_dirty = true;
+                self.async_taken = None;
+                self.async_primed = false;
+                self.async_present = None;
+                return;
+            }
+        }
+        let dropped = outcome.and_then(|o| o.acquired);
         let semaphores: Vec<vk::Semaphore> =
             dropped.map(|acquired| acquired.semaphore).into_iter().chain(self.async_taken.take()).collect();
         if !semaphores.is_empty() {
@@ -1629,6 +1661,7 @@ impl Presenter for VulkanPresenter {
         right: ScreenImage<'_>,
         overlay: &Overlay,
     ) -> Result<(), PresentError> {
+        self.last_present_submitted = false;
         if self.surface == vk::SurfaceKHR::null() {
             self.defer(overlay);
             return Ok(());
@@ -1851,6 +1884,7 @@ impl Presenter for VulkanPresenter {
                 .queue_submit(self.queue, &[submit], fence)
                 .map_err(vk_fail("submitting"))?;
         }
+        self.last_present_submitted = true;
         crate::stats::probe(crate::stats::P_SUBMIT, probe);
         if use_async {
             drop(_queue);

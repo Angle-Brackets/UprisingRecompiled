@@ -201,6 +201,16 @@ impl Backend {
         matches!(self, Backend::Vulkan(_))
     }
 
+    /// whether the last `present()` call actually uploaded screens and submitted
+    /// work to the GPU (false when Vulkan skipped a frame due to minimize,
+    /// resize, or acquire/fence timeout).
+    pub fn last_present_submitted(&self) -> bool {
+        match self {
+            Backend::Vulkan(presenter) => presenter.last_present_submitted(),
+            _ => true,
+        }
+    }
+
     /// whether this backend supports the merged 16:9 KIU single-screen hub shaders.
     pub fn supports_merged_hubs(&self) -> bool {
         #[cfg(not(target_os = "android"))]
