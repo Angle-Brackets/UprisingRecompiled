@@ -7981,11 +7981,13 @@ impl Hardware {
     }
 
     /// like `holds`, and also keeps a GPU copy when the surface was already
-    /// written back to guest memory (`dirty == None`) while still carrying an
-    /// active interpolated twin whose covered rows in guest memory remain
-    /// unchanged since write-back. Without this, a self-sampling post-process
-    /// pass after a sync falls back to a static CPU texture upload of `now`,
-    /// overwriting the interpolated twin with uninterpolated pixels.
+    /// written back to guest memory (`dirty == None`) and the covered rows
+    /// there remain unchanged since, for a surface memory holds less of than
+    /// the GPU does: one drawn scaled, or one with an active interpolated
+    /// twin. Without this, a self-sampling post-process pass after a sync
+    /// falls back to a CPU texture upload of `now`, replacing the whole
+    /// picture with the console's own resolution (land battles, without frame
+    /// interpolation), or the interpolated twin with uninterpolated pixels.
     pub(crate) fn holds_in<M: GpuMemory>(&self, memory: &mut M, texture: &DrawnTexture) -> bool {
         let Some((index, row, _)) = self.holds_surface(texture) else { return false };
         let surface = &self.surfaces[index];
@@ -7997,7 +7999,7 @@ impl Hardware {
                 && self.twins
                 && !self.replay_slots[self.replay_build].overflowed
                 && self.replay_slots[self.replay_build].is_twinned(index));
-        if !has_twin {
+        if !has_twin && surface.scale == 1 {
             return false;
         }
         let covered_rows = (surface.height - row).min(texture.height);

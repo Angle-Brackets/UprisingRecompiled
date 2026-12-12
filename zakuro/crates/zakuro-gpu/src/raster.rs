@@ -20222,6 +20222,40 @@ pub(crate) mod tests {
         assert!(!hardware.holds_in(&mut memory, &texture));
     }
 
+    /// a picture drawn scaled and read back by a later pass stays scaled
+    /// after a sync, with no frame interpolation and whichever presenter
+    /// shows it. land battles copy their whole picture that way.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn holds_in_preserves_scaled_surface_after_sync_until_memory_changes() {
+        for (direct, scale) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
+            let Ok(device) = hardware::own_device() else { return };
+            let mut hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), direct, None).unwrap();
+            if hardware.set_scale(scale) != scale {
+                return;
+            }
+            let mut registers = target_registers();
+            sized(&mut registers, 8, 8);
+            let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+            let mut memory = ConsoleMemory::default();
+            rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, RED));
+            let hardware = resources.hardware.as_mut().unwrap();
+            let texture = DrawnTexture { addr: COLOR, width: 8, height: 8, format: ColorFormat::Rgba8 };
+            assert!(hardware.holds_in(&mut memory, &texture));
+
+            // memory has all there is of a picture at the console's own
+            // resolution, and a scaled one only at that resolution
+            hardware.sync(&mut memory, COLOR, 8 * 8 * 4).unwrap();
+            assert!(!hardware.holds(&texture));
+            assert_eq!(hardware.holds_in(&mut memory, &texture), scale > 1, "direct {direct}, {scale}x");
+
+            let mut green = [0u8; 4];
+            ColorFormat::Rgba8.encode([0, 255, 0, 255], &mut green);
+            memory.write(COLOR, &green);
+            assert!(!hardware.holds_in(&mut memory, &texture), "direct {direct}, {scale}x");
+        }
+    }
+
     /// a quad covering x from `x.0` to `x.1` and y from `y.0` to `y.1` in
     /// normalized device coordinates, as a list of two triangles.
     fn quad(x: (f32, f32), y: (f32, f32), color: Vec4) -> Vec<Vertex> {
