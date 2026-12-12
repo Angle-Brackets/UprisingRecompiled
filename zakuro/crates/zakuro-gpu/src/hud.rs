@@ -956,9 +956,7 @@ impl HudTestGuard {
     pub(crate) fn lock() -> Self {
         static MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let lock = MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        set_hud_config(HudConfig::default());
-        set_hud_preview_capture_mask(0);
-        let _ = take_hud_preview_captures();
+        reset_hud_test_globals();
         Self { _lock: lock }
     }
 }
@@ -966,10 +964,22 @@ impl HudTestGuard {
 #[cfg(test)]
 impl Drop for HudTestGuard {
     fn drop(&mut self) {
-        set_hud_config(HudConfig::default());
-        set_hud_preview_capture_mask(0);
-        let _ = take_hud_preview_captures();
+        reset_hud_test_globals();
     }
+}
+
+/// Puts every process-wide HUD knob a test may change back to its default, so a
+/// test that sets a 16:9 aspect or a larger HUD scale can't move the elements
+/// another test measures.
+#[cfg(test)]
+fn reset_hud_test_globals() {
+    set_hud_config(HudConfig::default());
+    set_hud_preview_capture_mask(0);
+    let _ = take_hud_preview_captures();
+    crate::set_top_aspect(crate::CONSOLE_ASPECT);
+    crate::set_hud_scale(1.0);
+    crate::set_reticle_scale(1.0);
+    crate::set_dual_screen_active(false);
 }
 
 #[cfg(test)]
