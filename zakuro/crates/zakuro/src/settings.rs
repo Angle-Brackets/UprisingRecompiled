@@ -1839,6 +1839,9 @@ pub struct PadButtons {
     /// A vehicle's special action (dash, jump / hover, shield) by tapping its touch
     /// button (default: the A button's, East).
     pub vehicle_special: Button,
+    /// Dedicated behind-Pit camera level & center, no lock-on (default L3). Configs saved
+    /// before it was bindable load with L3, which was the fixed button for it.
+    pub center_camera: Button,
 }
 
 impl Default for PadButtons {
@@ -1863,6 +1866,7 @@ impl Default for PadButtons {
             toggle_team_bars: Button::DPadUp,
             exit_vehicle: Button::South,
             vehicle_special: Button::East,
+            center_camera: Button::LeftThumb,
         }
     }
 }
@@ -1887,7 +1891,7 @@ impl PadButtons {
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 19] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 20] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -1908,17 +1912,19 @@ impl PadButtons {
             ("Toggle match team bars", &mut self.toggle_team_bars),
             ("Exit vehicle", &mut self.exit_vehicle),
             ("Vehicle special", &mut self.vehicle_special),
+            ("Center camera", &mut self.center_camera),
         ]
     }
 
     /// Ground movement & combat actions `(index_in_all_mut, label, optional)` for the parchment UI.
-    pub const KIU_GROUND_ACTIONS: [(usize, &'static str, bool); 12] = [
+    pub const KIU_GROUND_ACTIONS: [(usize, &'static str, bool); 13] = [
         (14, "Sprint / Dodge", true),
         (4, "Fire / Attack (L)", false),
         (12, "Fire / Attack Alt (ZL)", true),
         (13, "Fire / Attack Alt (ZR)", true),
         (5, "Z-Target / Recenter (R)", false),
         (15, "Free Camera Pan", true),
+        (19, "Center Camera", true),
         (3, "Recenter Reticle (Y)", false),
         (10, "Power Left (D-Left)", false),
         (11, "Power Right (D-Right)", false),
@@ -1953,8 +1959,9 @@ impl PadButtons {
         (16, "Toggle Match Team Bars", true),
     ];
 
-    /// Ground-only actions (Z-target, free camera, Menu / Dodge, vehicles), see [`Keys::for_flight`].
-    const GROUND_ONLY: [usize; 5] = [2, 5, 15, 17, 18];
+    /// Ground-only actions (Z-target, free camera, Menu / Dodge, vehicles, center camera), see
+    /// [`Keys::for_flight`]. In flight, Center Camera recenters the reticle on its Ground button.
+    const GROUND_ONLY: [usize; 6] = [2, 5, 15, 17, 18, 19];
 
     /// The buttons in effect during Air Battles: these Ground buttons with the Flight
     /// actions taken from `flight`.
@@ -1999,6 +2006,23 @@ impl PadButtons {
             (PadState::ZL, self.zl),
             (PadState::ZR, self.zr),
         ]
+    }
+
+    /// The on-foot action that takes Center Camera's button from it, if any: a dedicated
+    /// Sprint / Dodge, Free Camera Pan or fire on the same button wins, as the fixed L3 did.
+    pub fn center_camera_taken_by(&self, dedicated_sprint: bool) -> Option<&'static str> {
+        let center = self.center_camera;
+        if center == Button::Unknown {
+            None
+        } else if dedicated_sprint && self.sprint == center {
+            Some("Sprint / Dodge")
+        } else if self.l == center || self.zl == center || self.zr == center {
+            Some("Fire / Attack")
+        } else if self.free_camera == center {
+            Some("Free Camera Pan")
+        } else {
+            None
+        }
     }
 
     /// Rebinds action `index` (matching [`Self::all_mut`]) to `button`.
@@ -4304,6 +4328,7 @@ mod tests {
             set.remove("exit_vehicle");
             set.remove("vehicle_special");
         }
+        table.get_mut("pad").unwrap().as_table_mut().unwrap().remove("center_camera");
         toml::to_string(&value).unwrap()
     }
 
@@ -4358,6 +4383,9 @@ mod tests {
         }
         assert_eq!(loaded.pad.map(), old.pad.map());
         assert_eq!((loaded.pad.sprint, loaded.pad.free_camera), (old.pad.sprint, old.pad.free_camera));
+        if raw.get("pad").and_then(|pad| pad.get("center_camera")).is_none() {
+            assert_eq!(loaded.pad.center_camera, Button::LeftThumb, "Center Camera stays on L3");
+        }
         if raw.get("flight_keys").is_none() {
             assert_eq!(loaded.live_keys(true).all()[..29], loaded.live_keys(false).all()[..29]);
             assert_eq!(loaded.live_pad(true), loaded.live_pad(false));
@@ -4366,6 +4394,62 @@ mod tests {
             "exit vehicle: {:?} / {:?}, vehicle special: {:?} / {:?}",
             loaded.keys.exit_vehicle, loaded.pad.exit_vehicle, loaded.keys.vehicle_special, loaded.pad.vehicle_special
         );
+    }
+
+    #[test]
+    fn controller_center_camera_defaults_to_l3_and_rebinds() {
+        // the default, and configs saved while L3 was its fixed button, keep L3
+        assert_eq!(PadButtons::default().center_camera, Button::LeftThumb);
+        let mut old = Settings::default();
+        old.pad.sprint = Button::RightTrigger;
+        let loaded = Settings::from_toml_str(&saved_before_flight_bindings(&old)).unwrap();
+        assert_eq!(loaded.pad.center_camera, Button::LeftThumb);
+        assert_eq!(loaded.flight_pad.center_camera, Button::LeftThumb);
+        let mut value = toml::Value::try_from(&Settings::default()).unwrap();
+        for set in ["pad", "flight_pad"] {
+            value.get_mut(set).unwrap().as_table_mut().unwrap().remove("center_camera");
+        }
+        let loaded = Settings::from_toml_str(&toml::to_string(&value).unwrap()).unwrap();
+        assert_eq!((loaded.pad.center_camera, loaded.flight_pad.center_camera), (Button::LeftThumb, Button::LeftThumb));
+        assert_eq!(Settings::from_toml_str("[pad]\na = \"South\"\n").unwrap().pad.center_camera, Button::LeftThumb);
+
+        // rebinding moves it (and only it) off L3, and it saves
+        let mut settings = Settings::default();
+        let index = settings.pad.all_mut().iter().position(|(name, _)| *name == "Center camera").unwrap();
+        assert!(PadButtons::KIU_GROUND_ACTIONS.iter().any(|&(idx, label, optional)| idx == index && label == "Center Camera" && optional));
+        assert!(!PadButtons::KIU_FLIGHT_ACTIONS.iter().any(|&(idx, _, _)| idx == index));
+        settings.pad_for_mut(false).rebind(index, Button::RightThumb);
+        assert_eq!(settings.pad.center_camera, Button::RightThumb);
+        assert_eq!(settings.pad.sprint, Button::LeftThumb, "Sprint keeps L3");
+        assert!(!settings.pad.all_mut().iter().any(|(name, b)| *name != "Sprint / Dodge" && **b == Button::LeftThumb), "L3 is free");
+        let loaded = Settings::from_toml_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(loaded.pad.center_camera, Button::RightThumb);
+        settings.pad.rebind(index, Button::Unknown);
+        let loaded = Settings::from_toml_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(loaded.pad.center_camera, Button::Unknown);
+
+        // Ground-only: flying keeps its Ground button unless a Flight action takes that button
+        settings.pad.center_camera = Button::North;
+        assert_eq!(settings.live_pad(true).center_camera, Button::North);
+        settings.flight_pad.y = Button::North;
+        assert_eq!(settings.live_pad(true).center_camera, Button::Unknown);
+        assert_eq!(settings.live_pad(false).center_camera, Button::North);
+    }
+
+    #[test]
+    fn controller_center_camera_reports_what_takes_its_button() {
+        let mut pad = PadButtons::default();
+        assert_eq!(pad.center_camera_taken_by(false), None);
+        // L3 is Sprint / Dodge's default button too, which takes it only when dedicated
+        assert_eq!(pad.center_camera_taken_by(true), Some("Sprint / Dodge"));
+        pad.free_camera = Button::LeftThumb;
+        assert_eq!(pad.center_camera_taken_by(false), Some("Free Camera Pan"));
+        pad.center_camera = pad.zr;
+        assert_eq!(pad.center_camera_taken_by(false), Some("Fire / Attack"));
+        pad.center_camera = Button::RightThumb;
+        assert_eq!(pad.center_camera_taken_by(true), None);
+        pad.center_camera = Button::Unknown;
+        assert_eq!(pad.center_camera_taken_by(true), None);
     }
 
     #[test]

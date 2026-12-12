@@ -5419,6 +5419,7 @@ impl App {
                 self.toggle_together_match_team_bars();
             } else if button == gilrs::Button::RightThumb
                 && self.live_pad.free_camera != gilrs::Button::RightThumb
+                && self.live_pad.center_camera != gilrs::Button::RightThumb
                 && !(self.settings.pad_sprint_mode.is_dedicated()
                     && self.live_pad.sprint == gilrs::Button::RightThumb)
             {

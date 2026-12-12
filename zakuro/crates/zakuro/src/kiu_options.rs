@@ -5878,7 +5878,7 @@ fn tab_controller(
                     });
                     ui.add_space(2.0);
                     let status_sub = match &snap.gyro_device {
-                        Some(g) => format!("Gyro active ({g}) · Hold R / Y / L3 to pause gyro while ratcheting."),
+                        Some(g) => format!("Gyro active ({g}) · Hold R / Y / Center Camera to pause gyro while ratcheting."),
                         None => "Both triggers (LT/RT) and LB fire in battle. Supports DualSense, DS4, Switch Pro & Steam Deck gyro.".to_owned(),
                     };
                     ui.label(RichText::new(status_sub).small().color(MUTED_INK));
@@ -6213,12 +6213,19 @@ fn tab_controller(
     }
 
     ui.add_space(8.0);
-    let pad_hint = if settings.pad_sprint_mode.is_dedicated() && settings.pad.sprint == gilrs::Button::LeftThumb {
-        "Press Esc to cancel rebinding, or Backspace to unbind. Multiple actions can share the same button (e.g. Confirm + Sprint / Dodge). Fixed sticks: Left = Move, Right = Aim, L3 (Click) = Sprint / Dodge (On Foot), R3 (Click) = Bottom screen, Home = Pause."
-    } else {
-        "Press Esc to cancel rebinding, or Backspace to unbind. Multiple actions can share the same button (e.g. Confirm + Sprint / Dodge). Fixed sticks: Left = Move, Right = Aim, L3 (Click) = Center camera, R3 (Click) = Bottom screen, Home = Pause."
-    };
+    let pad_hint = "Press Esc to cancel rebinding, or Backspace to unbind. Multiple actions can share the same button (e.g. Confirm + Sprint / Dodge). Fixed sticks: Left = Move, Right = Aim, R3 (Click) = Bottom screen, Home = Pause.";
     ui.label(RichText::new(pad_hint).small().color(MUTED_INK));
+    if let Some(other) = settings.pad.center_camera_taken_by(settings.pad_sprint_mode.is_dedicated()).filter(|_| !flight) {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(format!(
+                "Center Camera shares {} with {other}, which takes it on foot. Move one of them to use both.",
+                button_label(settings.pad.center_camera, effective_style)
+            ))
+            .small()
+            .color(MUTED_INK),
+        );
+    }
     ui.add_space(2.0);
     ui.label(
         RichText::new("Tip: Firing requires Kid Icarus: Uprising's in-game Options → Controls to stay on the default layout (imported saves may change it).")

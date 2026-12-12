@@ -1137,13 +1137,13 @@ impl Gamepads {
         for extra in [
             Button::Select,
             Button::Mode,
-            Button::LeftThumb,
             Button::DPadUp,
             Button::DPadDown,
             Button::DPadLeft,
             Button::DPadRight,
             self.buttons.sprint,
             self.buttons.free_camera,
+            self.buttons.center_camera,
             self.buttons.toggle_team_bars,
             self.buttons.vehicle_special,
             self.buttons.exit_vehicle,
@@ -1392,10 +1392,13 @@ impl Gamepads {
         let r_now = !(sprint_owns && sprint_btn == self.buttons.r)
             && !fire_owns(self.buttons.r)
             && self.holding_gameplay(self.buttons.r);
-        let l3_now = !(sprint_owns && sprint_btn == Button::LeftThumb)
-            && !(free_cam_owns && free_cam_btn == Button::LeftThumb)
-            && !fire_owns(Button::LeftThumb)
-            && self.holding_gameplay(Button::LeftThumb);
+        // Center Camera (default L3) yields to a dedicated Sprint / Barrel Roll, Free Camera Pan
+        // or fire on the same button, as the fixed L3 did before it was bindable.
+        let center_btn = self.buttons.center_camera;
+        let center_now = !(sprint_owns && sprint_btn == center_btn)
+            && !(free_cam_owns && free_cam_btn == center_btn)
+            && !fire_owns(center_btn)
+            && self.holding_gameplay(center_btn);
         let y_now = !(sprint_owns && sprint_btn == self.buttons.y)
             && !fire_owns(self.buttons.y)
             && self.holding_gameplay(self.buttons.y);
@@ -1403,19 +1406,19 @@ impl Gamepads {
         if r_now && !self.recenter_held {
             self.recenter_pending = true;
         }
-        if l3_now && !self.center_held {
+        if center_now && !self.center_held {
             self.center_pending = true;
         }
         if y_now && !self.reticle_center_held {
             self.reticle_center_pending = true;
         }
-        if r_now || l3_now || y_now {
+        if r_now || center_now || y_now {
             self.recenter_grace = RECENTER_GRACE_FRAMES;
         } else {
             self.recenter_grace = self.recenter_grace.saturating_sub(1);
         }
         self.recenter_held = r_now;
-        self.center_held = l3_now;
+        self.center_held = center_now;
         self.reticle_center_held = y_now;
 
         // Match Switch UprisingNX: both bumpers (L) and triggers (ZL / ZR) fire in battle.
@@ -1471,7 +1474,7 @@ impl Gamepads {
         let air_mult = aim.air_speed.clamp(0.2, 3.0);
         let land_mult = aim.land_speed.clamp(0.2, 3.0);
         let gyro_mult = aim.gyro_speed.clamp(0.2, 3.0);
-        // Pause gyro while holding R/Y/L3 (+ brief settle grace) for comfortable hand ratcheting.
+        // Pause gyro while holding R/Y/Center Camera (+ brief settle grace) for comfortable hand ratcheting.
         let use_gyro = aim.gyro && self.recenter_grace == 0;
         let gyro_yaw_rate = if use_gyro { gyro_delta.yaw_right_turns * 60.0 } else { 0.0 };
         let gyro_pitch_rate = if use_gyro { gyro_delta.pitch_up_turns * 60.0 } else { 0.0 };
@@ -2397,6 +2400,60 @@ mod tests {
             contrib.mark, MOUSE_LOOK,
             "duplicate R/Y camera bindings must yield to fire instead of triggering recenter"
         );
+    }
+
+    #[test]
+    fn center_camera_fires_from_its_bound_button() {
+        fn mark(pads: &mut Gamepads, held: &[Button], game: u32, aim: PadAimSettings) -> (u32, PadState) {
+            let mut buttons = HidButtons::default();
+            for &button in held {
+                buttons.set(button, true);
+            }
+            pads.xinput.slots[0] = Some(XInputPadState { buttons, left_stick: (0.0, 0.0), right_stick: (0.0, 0.0) });
+            let _ = pads.poll();
+            let mut input = pads.apply_filtered(InputState::default(), false, false);
+            let contrib = pads.take_kiu_aim_contribution(game, aim, &mut input).expect("active gamepad in battle");
+            (contrib.mark, input.buttons)
+        }
+        let foot = kiu_common::GAME_ON_FOOT;
+        let aim = PadAimSettings::default();
+        let mut pads = Gamepads::new_deferred(PadButtons::default());
+        pads.use_xinput = true;
+        pads.use_hid_gamepad = false;
+
+        // default: L3 centers the camera behind Pit
+        assert_eq!(mark(&mut pads, &[Button::LeftThumb], foot, aim).0, MOUSE_LOOK_CENTER);
+        assert_eq!(mark(&mut pads, &[], foot, aim).0, MOUSE_LOOK);
+
+        // moved to R3: R3 centers, L3 is free and does nothing
+        pads.set_buttons(PadButtons { center_camera: Button::RightThumb, ..PadButtons::default() });
+        let (center, pressed) = mark(&mut pads, &[Button::RightThumb], foot, aim);
+        assert_eq!((center, pressed), (MOUSE_LOOK_CENTER, PadState::empty()));
+        assert_eq!(mark(&mut pads, &[], foot, aim).0, MOUSE_LOOK);
+        let (l3, pressed) = mark(&mut pads, &[Button::LeftThumb], foot, aim);
+        assert_eq!((l3, pressed), (MOUSE_LOOK, PadState::empty()));
+        assert_eq!(mark(&mut pads, &[], foot, aim).0, MOUSE_LOOK);
+
+        // one-shot: holding it does not keep re-centering
+        assert_eq!(mark(&mut pads, &[Button::RightThumb], foot, aim).0, MOUSE_LOOK_CENTER);
+        assert_eq!(mark(&mut pads, &[Button::RightThumb], foot, aim).0, MOUSE_LOOK);
+        assert_eq!(mark(&mut pads, &[], foot, aim).0, MOUSE_LOOK);
+
+        // in flight it recenters the reticle, as L3 did
+        assert_eq!(mark(&mut pads, &[Button::RightThumb], kiu_common::GAME_FLYING, aim).0, MOUSE_AIM_RECENTER);
+        assert_eq!(mark(&mut pads, &[], kiu_common::GAME_FLYING, aim).0, MOUSE_AIM);
+
+        // a dedicated Sprint / Dodge on the same button keeps it, as it kept L3
+        pads.set_buttons(PadButtons { center_camera: Button::RightThumb, sprint: Button::RightThumb, ..PadButtons::default() });
+        let dedicated = PadAimSettings { sprint_mode: SprintMode::HoldButton, ..PadAimSettings::default() };
+        assert_eq!(mark(&mut pads, &[Button::RightThumb], foot, dedicated).0, MOUSE_LOOK);
+        assert_eq!(mark(&mut pads, &[], foot, dedicated).0, MOUSE_LOOK);
+        assert_eq!(mark(&mut pads, &[Button::RightThumb], foot, aim).0, MOUSE_LOOK_CENTER);
+        assert_eq!(mark(&mut pads, &[], foot, aim).0, MOUSE_LOOK);
+
+        // unbound: nothing centers
+        pads.set_buttons(PadButtons { center_camera: Button::Unknown, ..PadButtons::default() });
+        assert_eq!(mark(&mut pads, &[Button::LeftThumb], foot, aim).0, MOUSE_LOOK);
     }
 
     #[test]
