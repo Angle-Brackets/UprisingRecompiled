@@ -2101,6 +2101,15 @@ pub struct AirHudSettings {
     pub powers_scale: f32,
     #[serde(default = "default_one")]
     pub item_card_scale: f32,
+    /// Per-element opacity, multiplied by `hud_opacity` like per-element scales are by
+    /// `hud_scale`. Missing from older configs, where `1.0` keeps the old shared opacity.
+    #[serde(default = "default_one")]
+    pub counters_opacity: f32,
+    /// Special Attack Orbs opacity (times `hud_opacity`).
+    #[serde(default = "default_one")]
+    pub powers_opacity: f32,
+    #[serde(default = "default_one")]
+    pub item_card_opacity: f32,
     #[serde(deserialize_with = "or_default")]
     pub counters_anchor: HudCorner,
     #[serde(deserialize_with = "or_default")]
@@ -2137,6 +2146,9 @@ impl Default for AirHudSettings {
             counters_scale: 1.0,
             powers_scale: 1.0,
             item_card_scale: 1.0,
+            counters_opacity: 1.0,
+            powers_opacity: 1.0,
+            item_card_opacity: 1.0,
             counters_anchor: HudCorner::Default,
             powers_anchor: HudCorner::Default,
             item_card_anchor: HudCorner::Default,
@@ -2226,6 +2238,9 @@ impl AirHudSettings {
             && approx(self.counters_scale, 1.0)
             && approx(self.powers_scale, 1.0)
             && approx(self.item_card_scale, 1.0)
+            && approx(self.counters_opacity, 1.0)
+            && approx(self.powers_opacity, 1.0)
+            && approx(self.item_card_opacity, 1.0)
             && default_subtitles;
 
         if !self.show_portraits
@@ -2334,6 +2349,17 @@ pub struct HudSettings {
     pub buffs_scale: f32,
     #[serde(default = "default_one")]
     pub item_card_scale: f32,
+    /// Per-element opacity of the mirrored islands, multiplied by `hud_opacity` like
+    /// per-element scales are by `hud_scale`. Missing from older configs, where `1.0`
+    /// keeps every island at the old shared `hud_opacity`.
+    #[serde(default = "default_one")]
+    pub counters_opacity: f32,
+    #[serde(default = "default_one")]
+    pub powers_opacity: f32,
+    #[serde(default = "default_one")]
+    pub buffs_opacity: f32,
+    #[serde(default = "default_one")]
+    pub item_card_opacity: f32,
     #[serde(deserialize_with = "or_default")]
     pub counters_anchor: HudCorner,
     #[serde(deserialize_with = "or_default")]
@@ -2381,6 +2407,10 @@ impl Default for HudSettings {
             powers_scale: 1.0,
             buffs_scale: 1.0,
             item_card_scale: 1.0,
+            counters_opacity: 1.0,
+            powers_opacity: 1.0,
+            buffs_opacity: 1.0,
+            item_card_opacity: 1.0,
             counters_anchor: HudCorner::Default,
             powers_anchor: HudCorner::Default,
             buffs_anchor: HudCorner::Default,
@@ -2409,6 +2439,8 @@ impl HudSettings {
     pub const HUD_SCALE_MAX: f32 = zakuro_gpu::hud::HUD_SCALE_MAX;
     pub const HUD_OPACITY_MIN: f32 = zakuro_gpu::hud::HUD_OPACITY_MIN;
     pub const HUD_OPACITY_MAX: f32 = zakuro_gpu::hud::HUD_OPACITY_MAX;
+    pub const ELEMENT_OPACITY_MIN: f32 = zakuro_gpu::hud::ELEMENT_OPACITY_MIN;
+    pub const ELEMENT_OPACITY_MAX: f32 = zakuro_gpu::hud::ELEMENT_OPACITY_MAX;
 
     pub const DEFAULT_COUNTERS_POS: [f32; 2] = zakuro_gpu::hud::DEFAULT_COUNTERS_POS;
     pub const DEFAULT_POWERS_POS: [f32; 2] = zakuro_gpu::hud::DEFAULT_POWERS_POS;
@@ -2443,6 +2475,10 @@ impl HudSettings {
                 powers_scale: self.powers_scale,
                 buffs_scale: self.buffs_scale,
                 item_card_scale: self.item_card_scale,
+                counters_opacity: self.counters_opacity,
+                powers_opacity: self.powers_opacity,
+                buffs_opacity: self.buffs_opacity,
+                item_card_opacity: self.item_card_opacity,
                 counters_anchor: self.counters_anchor.gpu_anchor(),
                 powers_anchor: self.powers_anchor.gpu_anchor(),
                 buffs_anchor: self.buffs_anchor.gpu_anchor(),
@@ -2475,6 +2511,10 @@ impl HudSettings {
                 powers_scale: self.air.powers_scale,
                 buffs_scale: 1.0,
                 item_card_scale: self.air.item_card_scale,
+                counters_opacity: self.air.counters_opacity,
+                powers_opacity: self.air.powers_opacity,
+                buffs_opacity: 1.0,
+                item_card_opacity: self.air.item_card_opacity,
                 counters_anchor: self.air.counters_anchor.gpu_anchor(),
                 powers_anchor: self.air.powers_anchor.gpu_anchor(),
                 buffs_anchor: zakuro_gpu::HudAnchor::Default,
@@ -2513,6 +2553,9 @@ impl HudSettings {
                 self.air.counters_scale = self.counters_scale;
                 self.air.powers_scale = self.powers_scale;
                 self.air.item_card_scale = self.item_card_scale;
+                self.air.counters_opacity = self.counters_opacity;
+                self.air.powers_opacity = self.powers_opacity;
+                self.air.item_card_opacity = self.item_card_opacity;
                 self.air.counters_anchor = self.counters_anchor;
                 self.air.powers_anchor = self.powers_anchor;
                 self.air.item_card_anchor = self.item_card_anchor;
@@ -2540,6 +2583,9 @@ impl HudSettings {
                 self.counters_scale = self.air.counters_scale;
                 self.powers_scale = self.air.powers_scale;
                 self.item_card_scale = self.air.item_card_scale;
+                self.counters_opacity = self.air.counters_opacity;
+                self.powers_opacity = self.air.powers_opacity;
+                self.item_card_opacity = self.air.item_card_opacity;
                 self.counters_anchor = self.air.counters_anchor;
                 self.powers_anchor = self.air.powers_anchor;
                 self.item_card_anchor = self.air.item_card_anchor;
@@ -2657,7 +2703,7 @@ impl HudSettings {
 
     /// Detects whether the current Ground Combat toggles, scales, opacity, and anchors match a
     /// built-in preset, returning `HudPreset::Custom` otherwise (including whenever any element
-    /// uses [`HudCorner::Custom`] or a non-100% per-element scale).
+    /// uses [`HudCorner::Custom`] or a non-100% per-element scale or opacity).
     pub fn detect_preset(&self) -> HudPreset {
         let approx = |a: f32, b: f32| (a - b).abs() < 0.005;
         let any_custom_anchor = matches!(self.counters_anchor, HudCorner::Custom)
@@ -2680,6 +2726,10 @@ impl HudSettings {
             && approx(self.powers_scale, 1.0)
             && approx(self.buffs_scale, 1.0)
             && approx(self.item_card_scale, 1.0)
+            && approx(self.counters_opacity, 1.0)
+            && approx(self.powers_opacity, 1.0)
+            && approx(self.buffs_opacity, 1.0)
+            && approx(self.item_card_opacity, 1.0)
             && default_subtitles;
 
         if !self.show_portraits
@@ -4344,6 +4394,95 @@ powers_pos = [22.0, 140.0]
         let saved = toml::to_string_pretty(&s).unwrap();
         let loaded = Settings::from_toml_str(&saved).unwrap();
         assert_eq!(loaded.hud, hud);
+    }
+
+    #[test]
+    fn hud_per_element_opacity_migrates_from_shared_opacity_and_roundtrips() {
+        // A v0.4.0 config: one shared opacity per profile, no per-element opacities.
+        let old_toml = r#"
+[hud]
+preset = "custom"
+hud_opacity = 0.70
+counters_scale = 1.20
+
+[hud.air]
+preset = "custom"
+hud_opacity = 0.55
+powers_scale = 0.90
+"#;
+        let old = Settings::from_toml_str(old_toml).unwrap();
+        assert!((old.hud.hud_opacity - 0.70).abs() < 1e-6);
+        assert!((old.hud.air.hud_opacity - 0.55).abs() < 1e-6);
+        assert_eq!(
+            [old.hud.counters_opacity, old.hud.powers_opacity, old.hud.buffs_opacity, old.hud.item_card_opacity],
+            [1.0; 4]
+        );
+        assert_eq!(
+            [old.hud.air.counters_opacity, old.hud.air.powers_opacity, old.hud.air.item_card_opacity],
+            [1.0; 3]
+        );
+        // Every island still renders at exactly the old shared opacity in both profiles.
+        use zakuro_gpu::hud::HudIslandKind as K;
+        let ground = old.hud.to_gpu_config(HudCombatMode::Ground);
+        let air = old.hud.to_gpu_config(HudCombatMode::Air);
+        for kind in [K::Counters, K::Powers, K::Buffs, K::ItemCard] {
+            assert!((ground.island_opacity(kind) - 0.70).abs() < 1e-6, "{kind:?}");
+        }
+        for kind in [K::Counters, K::Powers, K::ItemCard] {
+            assert!((air.island_opacity(kind) - 0.55).abs() < 1e-6, "{kind:?}");
+        }
+
+        // Older presets are still detected unchanged.
+        let mut clean = HudSettings::default();
+        clean.apply_preset(HudPreset::Clean);
+        clean.air.apply_preset(HudPreset::Minimal);
+        let text = toml::to_string_pretty(&Settings { hud: clean.clone(), ..Settings::default() }).unwrap();
+        let stripped: String = text.lines().filter(|l| !l.contains("_opacity =") || l.starts_with("hud_opacity")).collect::<Vec<_>>().join("\n");
+        let reloaded = Settings::from_toml_str(&stripped).unwrap();
+        assert_eq!(reloaded.hud.detect_preset(), HudPreset::Clean);
+        assert_eq!(reloaded.hud.air.detect_preset(), HudPreset::Minimal);
+        assert_eq!(reloaded.hud, clean);
+
+        // Special Orbs and Counters (Intensity + Hearts) are set separately, saved and loaded back.
+        let mut hud = old.hud.clone();
+        hud.air.hud_opacity = 1.0;
+        hud.air.powers_opacity = 1.0;
+        hud.air.counters_opacity = 0.40;
+        hud.counters_opacity = 0.65;
+        hud.buffs_opacity = 0.50;
+        hud.item_card_opacity = 0.80;
+        let air = hud.to_gpu_config(HudCombatMode::Air);
+        assert!((air.island_opacity(K::Powers) - 1.0).abs() < 1e-6);
+        assert!((air.island_opacity(K::Counters) - 0.40).abs() < 1e-6);
+        let ground = hud.to_gpu_config(HudCombatMode::Ground);
+        assert!((ground.island_opacity(K::Counters) - 0.70 * 0.65).abs() < 1e-6);
+        assert!((ground.island_opacity(K::Powers) - 0.70).abs() < 1e-6);
+        let saved = toml::to_string_pretty(&Settings { hud: hud.clone(), ..Settings::default() }).unwrap();
+        let loaded = Settings::from_toml_str(&saved).unwrap();
+        assert_eq!(loaded.hud, hud);
+
+        // A non-100% element opacity makes the profile Custom; presets reset it to 100%.
+        let mut full = HudSettings::default();
+        full.air.counters_opacity = 0.50;
+        assert_eq!(full.air.detect_preset(), HudPreset::Custom);
+        full.powers_opacity = 0.50;
+        assert_eq!(full.detect_preset(), HudPreset::Custom);
+        full.apply_preset(HudPreset::Full);
+        full.air.apply_preset(HudPreset::Full);
+        assert_eq!(full.powers_opacity, 1.0);
+        assert_eq!(full.air.counters_opacity, 1.0);
+        assert_eq!(full.detect_preset(), HudPreset::Full);
+        assert_eq!(full.air.detect_preset(), HudPreset::Full);
+
+        // copy_profile carries the shared element opacities across, keeping Ground-only buffs.
+        let mut hud = HudSettings::default();
+        hud.air.counters_opacity = 0.45;
+        hud.air.powers_opacity = 0.90;
+        hud.buffs_opacity = 0.35;
+        hud.copy_profile(HudCombatMode::Air, HudCombatMode::Ground);
+        assert!((hud.counters_opacity - 0.45).abs() < 1e-6);
+        assert!((hud.powers_opacity - 0.90).abs() < 1e-6);
+        assert!((hud.buffs_opacity - 0.35).abs() < 1e-6);
     }
 
     #[test]

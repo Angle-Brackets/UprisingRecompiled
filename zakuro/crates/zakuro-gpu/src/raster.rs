@@ -9737,7 +9737,8 @@ fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[
     const BASE_SCALE: f32 = 1.28;
     let scale = BASE_SCALE * (cfg.hud_scale * cfg.powers_scale).clamp(0.40, 2.0);
     let scale_x = crate::widescreen_scale_x();
-    let hud_opacity = cfg.hud_opacity.clamp(crate::hud::HUD_OPACITY_MIN, crate::hud::HUD_OPACITY_MAX);
+    // the label belongs to the Power bar, so it fades with that element's opacity
+    let hud_opacity = cfg.island_opacity(crate::hud::HudIslandKind::Powers);
     let pop_slide = ((low[0] - 61.5) * 0.35).clamp(-6.0, 2.0);
     let target_low_x = 12.0 + pop_slide;
     let mid_y = (low[1] + high[1]) * 0.5;
@@ -10030,7 +10031,9 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
         HudKind::Buffs => 0.86,
         HudKind::ItemCard => 0.92,
     };
-    let hud_opacity = cfg.hud_opacity.clamp(crate::hud::HUD_OPACITY_MIN, crate::hud::HUD_OPACITY_MAX);
+    // global HUD opacity times this island's own, so the Special Orbs / Power bar
+    // and the Counters badge (Intensity + Hearts) fade independently
+    let hud_opacity = cfg.island_opacity(kind.island_kind());
     let hud_alpha = (base_alpha * hud_opacity).clamp(0.0, 1.0);
     if (registers[0x0F8] & 0x000F_000F) == 0x000F_000F && registers[0x0FA] == 0 {
         if registers[REG_COLOR_OPERATION] & 0x100 == 0 {
@@ -19672,6 +19675,62 @@ pub(crate) mod tests {
         rasterize(&label_regs, &mut memory, &mut res2, Vertices::Shaded(&bottom_rect(18.0, 166.0, 120.0, 179.0)));
         assert!(res2.portraits.power_label.is_empty(), "power label must hide when show_powers=false");
         assert!(res2.portraits.hud.is_empty());
+    }
+
+    #[test]
+    fn mirror_hud_air_orbs_and_counters_fade_independently() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        let mut registers = target_registers();
+        sized(&mut registers, 240, 320);
+        let base = TEXTURE_UNIT_BASES[0];
+        registers[REG_TEXTURE_CONFIG] = 1;
+        registers[base + 1] = 64 << 16 | 64;
+        registers[base + 13] = 0; // Rgba8
+        registers[0x0F8] = 0x000F_000F;
+        registers[0x0FA] = 0;
+        let top = [0x1F08_0000 >> 3, 0, 256 | (511 << 12)];
+        let bottom_rect = |left: f32, upper: f32, right: f32, lower: f32| {
+            rect(240.0 - lower, 320.0 - right, 240.0 - upper, 320.0 - left, (240.0, 320.0))
+        };
+        let counters_q = bottom_rect(200.0, 5.0, 300.0, 40.0);
+        let orbs_q = bottom_rect(10.0, 195.0, 134.0, 233.0);
+
+        let alphas = |cfg: HudConfig| {
+            set_hud_config(cfg);
+            let mut resources = Resources::default();
+            resources.portraits.top = Some(top);
+            mirror_hud(&registers, &mut resources, Vertices::Shaded(&counters_q));
+            mirror_hud(&registers, &mut resources, Vertices::Shaded(&orbs_q));
+            assert_eq!(resources.portraits.hud.len(), 2);
+            let a = |i: usize| (resources.portraits.hud[i].registers[0x0FB] >> 24) as i32;
+            (a(0), a(1))
+        };
+
+        // Old configs: one shared HUD opacity (0.80) -> both 0.88 * 0.80 = 0.704 -> ~180.
+        let (counters, orbs) = alphas(HudConfig { air_mode: true, hud_opacity: 0.80, ..HudConfig::default() });
+        assert!((counters - 180).abs() <= 1 && (orbs - 180).abs() <= 1, "counters={counters} orbs={orbs}");
+
+        // Counters (Intensity + Hearts) faded to 40% while the Special Orbs stay fully opaque.
+        let (counters, orbs) = alphas(HudConfig {
+            air_mode: true,
+            hud_opacity: 1.0,
+            counters_opacity: 0.40,
+            powers_opacity: 1.0,
+            ..HudConfig::default()
+        });
+        assert!((counters - 90).abs() <= 1, "counters alpha={counters}");
+        assert!((orbs - 224).abs() <= 1, "orbs alpha={orbs}");
+
+        // And the other way round.
+        let (counters, orbs) = alphas(HudConfig {
+            air_mode: true,
+            hud_opacity: 1.0,
+            counters_opacity: 1.0,
+            powers_opacity: 0.50,
+            ..HudConfig::default()
+        });
+        assert!((counters - 224).abs() <= 1, "counters alpha={counters}");
+        assert!((orbs - 112).abs() <= 1, "orbs alpha={orbs}");
     }
 
     #[test]

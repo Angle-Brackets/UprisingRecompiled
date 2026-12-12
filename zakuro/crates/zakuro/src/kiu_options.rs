@@ -764,6 +764,10 @@ struct HudProfileView {
     health_scale: f32,
     score_scale: f32,
     powers_scale: f32,
+    counters_opacity: f32,
+    powers_opacity: f32,
+    buffs_opacity: f32,
+    item_card_opacity: f32,
 }
 
 impl HudProfileView {
@@ -789,6 +793,10 @@ impl HudProfileView {
                 health_scale: hud.health_scale,
                 score_scale: hud.score_scale,
                 powers_scale: hud.powers_scale,
+                counters_opacity: hud.counters_opacity,
+                powers_opacity: hud.powers_opacity,
+                buffs_opacity: hud.buffs_opacity,
+                item_card_opacity: hud.item_card_opacity,
             },
             HudCombatMode::Air => Self {
                 preset: hud.air.preset,
@@ -810,6 +818,10 @@ impl HudProfileView {
                 health_scale: hud.air.health_scale,
                 score_scale: hud.air.score_scale,
                 powers_scale: hud.air.powers_scale,
+                counters_opacity: hud.air.counters_opacity,
+                powers_opacity: hud.air.powers_opacity,
+                buffs_opacity: 1.0,
+                item_card_opacity: hud.air.item_card_opacity,
             },
         }
     }
@@ -1109,8 +1121,10 @@ fn paint_hud_scene(
         }
     }
 
-    let op = p.hud_opacity.clamp(HudSettings::HUD_OPACITY_MIN, HudSettings::HUD_OPACITY_MAX);
-    let tint = white_alpha(op);
+    // Each mirrored island fades by the global HUD opacity times its own opacity
+    // (the same product `zakuro_gpu::HudConfig::island_opacity` draws in-game).
+    let global_op = p.hud_opacity.clamp(HudSettings::HUD_OPACITY_MIN, HudSettings::HUD_OPACITY_MAX);
+    let elem_op = |v: f32| global_op * v.clamp(HudSettings::ELEMENT_OPACITY_MIN, HudSettings::ELEMENT_OPACITY_MAX);
     let master = p.hud_scale.clamp(HudSettings::HUD_SCALE_MIN, HudSettings::HUD_SCALE_MAX);
 
     // 2. Dialogue Portraits (flush to bottom-left / bottom-right corners, live-scaled by portrait_scale).
@@ -1155,6 +1169,8 @@ fn paint_hud_scene(
 
     // 5. Counters.
     if p.show_counters {
+        let op = elem_op(p.counters_opacity);
+        let tint = white_alpha(op);
         let [x, y, w, h] = layout.counters;
         if let Some((id, sz)) = tex.counters {
             let dst = fit_tex_in_rect(c.box_rect(x, y, w, h), sz, 1.0, 0.0);
@@ -1166,6 +1182,8 @@ fn paint_hud_scene(
 
     // 6. Buffs (Ground Combat only).
     if mode == HudCombatMode::Ground && p.show_buffs {
+        let op = elem_op(p.buffs_opacity);
+        let tint = white_alpha(op);
         let [x, y, w, h] = layout.buffs;
         if let Some((id, sz)) = tex.buffs {
             let dst = fit_tex_in_rect(c.box_rect(x, y, w, h), sz, 1.0, 0.0);
@@ -1177,6 +1195,8 @@ fn paint_hud_scene(
 
     // 7. Item Card (Ground & Air Combat — frosted pickup toast card or bare icon-only badge).
     if p.show_item_cards {
+        let op = elem_op(p.item_card_opacity);
+        let tint = white_alpha(op);
         let [x, y, w, h] = layout.item_card;
         if p.item_card_condensed {
             if let Some((id, sz)) = tex.item_card {
@@ -1219,6 +1239,8 @@ fn paint_hud_scene(
 
     // 8. Special Orbs (Air Combat) or Power Selector Bar + Power Label (Ground Combat).
     if p.show_powers {
+        let op = elem_op(p.powers_opacity);
+        let tint = white_alpha(op);
         let [x, y, w, h] = layout.powers;
         if mode == HudCombatMode::Air {
             if let Some((id, sz)) = tex.air_orbs {
@@ -1698,6 +1720,27 @@ impl EditorWidget {
         *self.scale_mut_in(hud, mode) = clamped;
     }
 
+    /// This element's own opacity (multiplied by the profile's HUD opacity), for the
+    /// mirrored islands the HUD opacity fades; `None` for Health, Score, Portraits and
+    /// Subtitles, which it does not touch, and for Buffs in Air Combat.
+    fn opacity_mut_in<'a>(self, hud: &'a mut HudSettings, mode: HudCombatMode) -> Option<&'a mut f32> {
+        match mode {
+            HudCombatMode::Ground => match self {
+                EditorWidget::Counters => Some(&mut hud.counters_opacity),
+                EditorWidget::Powers => Some(&mut hud.powers_opacity),
+                EditorWidget::Buffs => Some(&mut hud.buffs_opacity),
+                EditorWidget::ItemCard => Some(&mut hud.item_card_opacity),
+                _ => None,
+            },
+            HudCombatMode::Air => match self {
+                EditorWidget::Counters => Some(&mut hud.air.counters_opacity),
+                EditorWidget::Powers => Some(&mut hud.air.powers_opacity),
+                EditorWidget::ItemCard => Some(&mut hud.air.item_card_opacity),
+                _ => None,
+            },
+        }
+    }
+
     fn is_visible_in(self, hud: &HudSettings, mode: HudCombatMode) -> bool {
         match mode {
             HudCombatMode::Ground => match self {
@@ -1864,10 +1907,13 @@ impl EditorWidget {
         }
     }
 
-    /// Resets BOTH this element's per-element scale (back to `100%`) and its position/anchor
-    /// (back to `Default` if movable).
+    /// Resets this element's per-element scale and opacity (back to `100%`) and its
+    /// position/anchor (back to `Default` if movable).
     fn reset_element_in(self, hud: &mut HudSettings, mode: HudCombatMode) {
         self.set_scale_in(hud, mode, 1.0);
+        if let Some(opacity) = self.opacity_mut_in(hud, mode) {
+            *opacity = 1.0;
+        }
         match mode {
             HudCombatMode::Ground => match self {
                 EditorWidget::Counters => {
@@ -2383,6 +2429,16 @@ fn hud_element_toggle_pill(
     } else {
         HudElementPillAction::None
     }
+}
+
+/// Hover text for a HUD element's own opacity slider.
+fn element_opacity_hint(label: &str) -> String {
+    format!(
+        "Opacity of {} alone ({:.0}%–{:.0}%), applied on top of the HUD opacity.",
+        label,
+        HudSettings::ELEMENT_OPACITY_MIN * 100.0,
+        HudSettings::ELEMENT_OPACITY_MAX * 100.0,
+    )
 }
 
 /// Renders one labeled KIU red slider + crisp right-aligned percentage readout for the bottom strip.
@@ -3293,6 +3349,7 @@ fn draw_expanded_hud_editor(
                                         *sel_range.start() * 100.0,
                                         *sel_range.end() * 100.0,
                                     );
+                                    let sel_opacity_hint = element_opacity_hint(sel_label);
                                     egui::Frame::new()
                                         .fill(PAPER_LINE)
                                         .stroke(Stroke::new(1.1, PAPER_SHADOW))
@@ -3319,6 +3376,18 @@ fn draw_expanded_hud_editor(
                                                 box_w,
                                             ) {
                                                 manual_change = true;
+                                            }
+                                            if let Some(opacity) = sel.opacity_mut_in(hud, cur_mode) {
+                                                if hud_slider_control(
+                                                    ui,
+                                                    "Opacity",
+                                                    opacity,
+                                                    HudSettings::ELEMENT_OPACITY_MIN..=HudSettings::ELEMENT_OPACITY_MAX,
+                                                    &sel_opacity_hint,
+                                                    box_w,
+                                                ) {
+                                                    manual_change = true;
+                                                }
                                             }
                                             if sel == EditorWidget::Subtitles {
                                                 let off = match cur_mode {
@@ -3360,7 +3429,7 @@ fn draw_expanded_hud_editor(
                                                 });
                                             }
                                             if parchment_button(ui, "Reset Element", vec2(box_w, 24.0), false)
-                                                .on_hover_text("Reset this element's size to 100% and position to Default.")
+                                                .on_hover_text("Reset this element's size and opacity to 100% and position to Default.")
                                                 .clicked()
                                             {
                                                 sel.reset_element_in(hud, cur_mode);
@@ -3550,6 +3619,7 @@ fn draw_expanded_hud_editor(
                         *sel_range.start() * 100.0,
                         *sel_range.end() * 100.0,
                     );
+                    let sel_opacity_hint = element_opacity_hint(sel_label);
                     egui::Frame::new()
                         .fill(PAPER_LINE)
                         .stroke(Stroke::new(1.1, PAPER_SHADOW))
@@ -3565,7 +3635,12 @@ fn draw_expanded_hud_editor(
                                         manual_change = true;
                                     }
                                     let right_reserve = if sel == EditorWidget::Subtitles { 280.0 } else { 235.0 };
-                                    let slider_col_w = (ui.available_width() - right_reserve).clamp(168.0, 290.0);
+                                    let has_opacity = sel.opacity_mut_in(hud, cur_mode).is_some();
+                                    let slider_col_w = if has_opacity {
+                                        ((ui.available_width() - right_reserve - 10.0) * 0.5).clamp(150.0, 240.0)
+                                    } else {
+                                        (ui.available_width() - right_reserve).clamp(168.0, 290.0)
+                                    };
                                     if hud_slider_control(
                                         ui,
                                         sel_slider_label,
@@ -3575,6 +3650,18 @@ fn draw_expanded_hud_editor(
                                         slider_col_w,
                                     ) {
                                         manual_change = true;
+                                    }
+                                    if let Some(opacity) = sel.opacity_mut_in(hud, cur_mode) {
+                                        if hud_slider_control(
+                                            ui,
+                                            "Opacity",
+                                            opacity,
+                                            HudSettings::ELEMENT_OPACITY_MIN..=HudSettings::ELEMENT_OPACITY_MAX,
+                                            &sel_opacity_hint,
+                                            slider_col_w,
+                                        ) {
+                                            manual_change = true;
+                                        }
                                     }
                                     if sel == EditorWidget::Subtitles {
                                         let off = match cur_mode {
@@ -3620,7 +3707,7 @@ fn draw_expanded_hud_editor(
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if parchment_button(ui, "Reset Element", vec2(104.0, 24.0), false)
                                             .on_hover_text(
-                                                "Reset this element's size to 100% and position to Default (shortcut: R).",
+                                                "Reset this element's size and opacity to 100% and position to Default (shortcut: R).",
                                             )
                                             .clicked()
                                         {
@@ -3645,6 +3732,18 @@ fn draw_expanded_hud_editor(
                                         (inner_w - 30.0).max(160.0),
                                     ) {
                                         manual_change = true;
+                                    }
+                                    if let Some(opacity) = sel.opacity_mut_in(hud, cur_mode) {
+                                        if hud_slider_control(
+                                            ui,
+                                            "Opacity",
+                                            opacity,
+                                            HudSettings::ELEMENT_OPACITY_MIN..=HudSettings::ELEMENT_OPACITY_MAX,
+                                            &sel_opacity_hint,
+                                            (inner_w - 30.0).max(160.0),
+                                        ) {
+                                            manual_change = true;
+                                        }
                                     }
                                     if sel == EditorWidget::Subtitles {
                                         let off = match cur_mode {
@@ -4355,10 +4454,16 @@ fn tab_hud(
     };
 
     egui::Grid::new(("kiu_hud_elements", mode as u8))
-        .num_columns(3)
+        .num_columns(4)
         .min_col_width(120.0)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
+            ui.label("");
+            for heading in ["Size", "Opacity", "Position"] {
+                ui.label(RichText::new(heading).small().strong().color(MUTED_INK));
+            }
+            ui.end_row();
+
             let (
                 show_health,
                 health_scale,
@@ -4438,6 +4543,8 @@ fn tab_hud(
                 }
                 let enabled = *flag;
                 draw_elem_size(ui, enabled, scale, range, hint, &mut manual_change);
+                // Only the mirrored islands below are faded by the HUD opacity.
+                ui.label("");
                 ui.label(RichText::new(pos_note).small().color(MUTED_INK)).on_hover_text(hint);
                 ui.end_row();
             }
@@ -4448,6 +4555,7 @@ fn tab_hud(
                                     id: &str,
                                     flag: &mut bool,
                                     scale: &mut f32,
+                                    opacity: &mut f32,
                                     anchor: &mut HudCorner,
                                     pos: [f32; 2],
                                     changed: &mut bool| {
@@ -4461,6 +4569,14 @@ fn tab_hud(
                     scale,
                     HudSettings::ELEMENT_SCALE_MIN..=HudSettings::ELEMENT_SCALE_MAX,
                     hint,
+                    changed,
+                );
+                draw_elem_size(
+                    ui,
+                    enabled,
+                    opacity,
+                    HudSettings::ELEMENT_OPACITY_MIN..=HudSettings::ELEMENT_OPACITY_MAX,
+                    &element_opacity_hint(label),
                     changed,
                 );
                 let selected_label = if *anchor == HudCorner::Custom {
@@ -4495,6 +4611,7 @@ fn tab_hud(
                         "kiu_hud_anchor_counters",
                         &mut settings.hud.show_counters,
                         &mut settings.hud.counters_scale,
+                        &mut settings.hud.counters_opacity,
                         &mut settings.hud.counters_anchor,
                         c_pos,
                         &mut manual_change,
@@ -4507,6 +4624,7 @@ fn tab_hud(
                         "kiu_hud_anchor_powers",
                         &mut settings.hud.show_powers,
                         &mut settings.hud.powers_scale,
+                        &mut settings.hud.powers_opacity,
                         &mut settings.hud.powers_anchor,
                         p_pos,
                         &mut manual_change,
@@ -4519,6 +4637,7 @@ fn tab_hud(
                         "kiu_hud_anchor_buffs",
                         &mut settings.hud.show_buffs,
                         &mut settings.hud.buffs_scale,
+                        &mut settings.hud.buffs_opacity,
                         &mut settings.hud.buffs_anchor,
                         b_pos,
                         &mut manual_change,
@@ -4531,6 +4650,7 @@ fn tab_hud(
                         "kiu_hud_anchor_items",
                         &mut settings.hud.show_item_cards,
                         &mut settings.hud.item_card_scale,
+                        &mut settings.hud.item_card_opacity,
                         &mut settings.hud.item_card_anchor,
                         i_pos,
                         &mut manual_change,
@@ -4545,6 +4665,7 @@ fn tab_hud(
                         "kiu_hud_anchor_counters",
                         &mut settings.hud.air.show_counters,
                         &mut settings.hud.air.counters_scale,
+                        &mut settings.hud.air.counters_opacity,
                         &mut settings.hud.air.counters_anchor,
                         c_pos,
                         &mut manual_change,
@@ -4557,6 +4678,7 @@ fn tab_hud(
                         "kiu_hud_anchor_powers",
                         &mut settings.hud.air.show_powers,
                         &mut settings.hud.air.powers_scale,
+                        &mut settings.hud.air.powers_opacity,
                         &mut settings.hud.air.powers_anchor,
                         p_pos,
                         &mut manual_change,
@@ -4569,6 +4691,7 @@ fn tab_hud(
                         "kiu_hud_anchor_items",
                         &mut settings.hud.air.show_item_cards,
                         &mut settings.hud.air.item_card_scale,
+                        &mut settings.hud.air.item_card_opacity,
                         &mut settings.hud.air.item_card_anchor,
                         i_pos,
                         &mut manual_change,
@@ -4652,7 +4775,7 @@ fn tab_hud(
             row(
                 ui,
                 "HUD opacity",
-                "Transparency of battle HUD islands and power label (30%–100%).",
+                "Transparency of battle HUD islands and power label (30%–100%). Each island's own Opacity above is applied on top.",
                 |ui| {
                     let resp = ui.add(
                         egui::Slider::new(hud_opacity, HudSettings::HUD_OPACITY_MIN..=HudSettings::HUD_OPACITY_MAX)

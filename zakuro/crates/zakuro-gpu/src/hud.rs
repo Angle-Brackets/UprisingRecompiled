@@ -41,6 +41,12 @@ pub const HUD_SCALE_MAX: f32 = 1.40;
 pub const HUD_OPACITY_MIN: f32 = 0.30;
 pub const HUD_OPACITY_MAX: f32 = 1.00;
 
+/// Clamp bounds for per-element mirrored island opacities (`counters_opacity`,
+/// `powers_opacity`, `buffs_opacity`, `item_card_opacity`). Like per-element scales,
+/// they multiply the global [`HudConfig::hud_opacity`].
+pub const ELEMENT_OPACITY_MIN: f32 = 0.30;
+pub const ELEMENT_OPACITY_MAX: f32 = 1.00;
+
 /// Coordinate bounds for custom top-left island positions on the `400x240` top screen.
 pub const HUD_POS_X_MIN: f32 = 0.0;
 pub const HUD_POS_X_MAX: f32 = 400.0;
@@ -413,6 +419,10 @@ pub struct HudConfig {
     pub powers_scale: f32,         // clamped 0.50..=1.60, default 1.0
     pub buffs_scale: f32,          // clamped 0.50..=1.60, default 1.0
     pub item_card_scale: f32,      // clamped 0.50..=1.60, default 1.0
+    pub counters_opacity: f32,     // clamped 0.30..=1.00, default 1.0 (times hud_opacity)
+    pub powers_opacity: f32,       // clamped 0.30..=1.00, default 1.0 (times hud_opacity)
+    pub buffs_opacity: f32,        // clamped 0.30..=1.00, default 1.0 (times hud_opacity)
+    pub item_card_opacity: f32,    // clamped 0.30..=1.00, default 1.0 (times hud_opacity)
     pub counters_anchor: HudAnchor,
     pub powers_anchor: HudAnchor,
     pub buffs_anchor: HudAnchor,
@@ -448,6 +458,10 @@ impl Default for HudConfig {
             powers_scale: 1.0,
             buffs_scale: 1.0,
             item_card_scale: 1.0,
+            counters_opacity: 1.0,
+            powers_opacity: 1.0,
+            buffs_opacity: 1.0,
+            item_card_opacity: 1.0,
             counters_anchor: HudAnchor::Default,
             powers_anchor: HudAnchor::Default,
             buffs_anchor: HudAnchor::Default,
@@ -457,6 +471,22 @@ impl Default for HudConfig {
             buffs_pos: DEFAULT_BUFFS_POS,
             item_card_pos: DEFAULT_ITEM_CARD_POS,
         }
+    }
+}
+
+impl HudConfig {
+    /// Final opacity of one mirrored island: the global `hud_opacity` times that
+    /// island's own opacity, so Special Orbs / the Power bar and the Counters badge
+    /// (Intensity + Hearts) can be faded independently.
+    pub fn island_opacity(&self, kind: HudIslandKind) -> f32 {
+        let global = clamp_finite(self.hud_opacity, HUD_OPACITY_MIN, HUD_OPACITY_MAX, 1.0);
+        let elem = match kind {
+            HudIslandKind::Counters => self.counters_opacity,
+            HudIslandKind::Powers => self.powers_opacity,
+            HudIslandKind::Buffs => self.buffs_opacity,
+            HudIslandKind::ItemCard => self.item_card_opacity,
+        };
+        global * clamp_finite(elem, ELEMENT_OPACITY_MIN, ELEMENT_OPACITY_MAX, 1.0)
     }
 }
 
@@ -487,6 +517,10 @@ static HUD_COUNTERS_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static HUD_POWERS_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static HUD_BUFFS_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static HUD_ITEM_CARD_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static HUD_COUNTERS_OPACITY: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static HUD_POWERS_OPACITY: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static HUD_BUFFS_OPACITY: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static HUD_ITEM_CARD_OPACITY: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static HUD_COUNTERS_POS: [AtomicU32; 2] = [
     AtomicU32::new(DEFAULT_COUNTERS_POS[0].to_bits()),
     AtomicU32::new(DEFAULT_COUNTERS_POS[1].to_bits()),
@@ -625,6 +659,7 @@ pub fn set_hud_config(cfg: HudConfig) {
     let powers_scale = clamp_finite(cfg.powers_scale, ELEMENT_SCALE_MIN, ELEMENT_SCALE_MAX, 1.0);
     let buffs_scale = clamp_finite(cfg.buffs_scale, ELEMENT_SCALE_MIN, ELEMENT_SCALE_MAX, 1.0);
     let item_card_scale = clamp_finite(cfg.item_card_scale, ELEMENT_SCALE_MIN, ELEMENT_SCALE_MAX, 1.0);
+    let elem_opacity = |v: f32| clamp_finite(v, ELEMENT_OPACITY_MIN, ELEMENT_OPACITY_MAX, 1.0);
     HUD_PORTRAIT_SCALE.store(portrait_scale.to_bits(), Ordering::Relaxed);
     HUD_SUBTITLE_SCALE.store(subtitle_scale.to_bits(), Ordering::Relaxed);
     store_subtitle_offset(&HUD_SUBTITLE_OFFSET, cfg.subtitle_offset);
@@ -636,6 +671,10 @@ pub fn set_hud_config(cfg: HudConfig) {
     HUD_POWERS_SCALE.store(powers_scale.to_bits(), Ordering::Relaxed);
     HUD_BUFFS_SCALE.store(buffs_scale.to_bits(), Ordering::Relaxed);
     HUD_ITEM_CARD_SCALE.store(item_card_scale.to_bits(), Ordering::Relaxed);
+    HUD_COUNTERS_OPACITY.store(elem_opacity(cfg.counters_opacity).to_bits(), Ordering::Relaxed);
+    HUD_POWERS_OPACITY.store(elem_opacity(cfg.powers_opacity).to_bits(), Ordering::Relaxed);
+    HUD_BUFFS_OPACITY.store(elem_opacity(cfg.buffs_opacity).to_bits(), Ordering::Relaxed);
+    HUD_ITEM_CARD_OPACITY.store(elem_opacity(cfg.item_card_opacity).to_bits(), Ordering::Relaxed);
     store_pos(&HUD_COUNTERS_POS, cfg.counters_pos, DEFAULT_COUNTERS_POS);
     store_pos(&HUD_POWERS_POS, cfg.powers_pos, DEFAULT_POWERS_POS);
     store_pos(&HUD_BUFFS_POS, cfg.buffs_pos, DEFAULT_BUFFS_POS);
@@ -679,6 +718,14 @@ pub fn hud_config() -> HudConfig {
             1.0,
         )
     };
+    let load_elem_opacity = |atom: &AtomicU32| {
+        clamp_finite(
+            f32::from_bits(atom.load(Ordering::Relaxed)),
+            ELEMENT_OPACITY_MIN,
+            ELEMENT_OPACITY_MAX,
+            1.0,
+        )
+    };
     HudConfig {
         show_portraits: (flags & (1 << 0)) != 0,
         show_subtitles: (flags & (1 << 25)) != 0,
@@ -702,6 +749,10 @@ pub fn hud_config() -> HudConfig {
         powers_scale: load_elem_scale(&HUD_POWERS_SCALE),
         buffs_scale: load_elem_scale(&HUD_BUFFS_SCALE),
         item_card_scale: load_elem_scale(&HUD_ITEM_CARD_SCALE),
+        counters_opacity: load_elem_opacity(&HUD_COUNTERS_OPACITY),
+        powers_opacity: load_elem_opacity(&HUD_POWERS_OPACITY),
+        buffs_opacity: load_elem_opacity(&HUD_BUFFS_OPACITY),
+        item_card_opacity: load_elem_opacity(&HUD_ITEM_CARD_OPACITY),
         counters_anchor: HudAnchor::from_u8(((flags >> 8) & 0x7) as u8),
         powers_anchor: HudAnchor::from_u8(((flags >> 12) & 0x7) as u8),
         buffs_anchor: HudAnchor::from_u8(((flags >> 16) & 0x7) as u8),
@@ -958,6 +1009,10 @@ mod tests {
             powers_scale: 1.50,
             buffs_scale: 0.65,
             item_card_scale: 1.20,
+            counters_opacity: 0.45,
+            powers_opacity: 0.95,
+            buffs_opacity: 0.60,
+            item_card_opacity: 0.80,
             counters_anchor: HudAnchor::Custom,
             powers_anchor: HudAnchor::BottomRight,
             buffs_anchor: HudAnchor::Custom,
@@ -984,6 +1039,10 @@ mod tests {
             powers_scale: 0.0,
             buffs_scale: -0.5,
             item_card_scale: 0.25,
+            counters_opacity: 0.0,
+            powers_opacity: -1.0,
+            buffs_opacity: 0.10,
+            item_card_opacity: 0.29,
             counters_pos: [-50.0, -10.0],
             powers_pos: [-1.0, -999.0],
             ..custom
@@ -1000,6 +1059,10 @@ mod tests {
         assert_eq!(clamped_low.powers_scale, ELEMENT_SCALE_MIN);
         assert_eq!(clamped_low.buffs_scale, ELEMENT_SCALE_MIN);
         assert_eq!(clamped_low.item_card_scale, ELEMENT_SCALE_MIN);
+        assert_eq!(clamped_low.counters_opacity, ELEMENT_OPACITY_MIN);
+        assert_eq!(clamped_low.powers_opacity, ELEMENT_OPACITY_MIN);
+        assert_eq!(clamped_low.buffs_opacity, ELEMENT_OPACITY_MIN);
+        assert_eq!(clamped_low.item_card_opacity, ELEMENT_OPACITY_MIN);
         assert_eq!(clamped_low.counters_pos, [HUD_POS_X_MIN, HUD_POS_Y_MIN]);
         assert_eq!(clamped_low.powers_pos, [HUD_POS_X_MIN, HUD_POS_Y_MIN]);
 
@@ -1016,6 +1079,10 @@ mod tests {
             powers_scale: 9.0,
             buffs_scale: 1.9,
             item_card_scale: 10.0,
+            counters_opacity: 1.5,
+            powers_opacity: 7.0,
+            buffs_opacity: 1.01,
+            item_card_opacity: 3.0,
             buffs_pos: [900.0, 500.0],
             item_card_pos: [401.0, 241.0],
             ..custom
@@ -1032,6 +1099,10 @@ mod tests {
         assert_eq!(clamped_high.powers_scale, ELEMENT_SCALE_MAX);
         assert_eq!(clamped_high.buffs_scale, ELEMENT_SCALE_MAX);
         assert_eq!(clamped_high.item_card_scale, ELEMENT_SCALE_MAX);
+        assert_eq!(clamped_high.counters_opacity, ELEMENT_OPACITY_MAX);
+        assert_eq!(clamped_high.powers_opacity, ELEMENT_OPACITY_MAX);
+        assert_eq!(clamped_high.buffs_opacity, ELEMENT_OPACITY_MAX);
+        assert_eq!(clamped_high.item_card_opacity, ELEMENT_OPACITY_MAX);
         assert_eq!(clamped_high.buffs_pos, [HUD_POS_X_MAX, HUD_POS_Y_MAX]);
         assert_eq!(clamped_high.item_card_pos, [HUD_POS_X_MAX, HUD_POS_Y_MAX]);
 
@@ -1048,6 +1119,10 @@ mod tests {
             powers_scale: f32::NAN,
             buffs_scale: f32::INFINITY,
             item_card_scale: f32::NEG_INFINITY,
+            counters_opacity: f32::NAN,
+            powers_opacity: f32::INFINITY,
+            buffs_opacity: f32::NEG_INFINITY,
+            item_card_opacity: f32::NAN,
             counters_pos: [f32::NAN, f32::INFINITY],
             powers_pos: [f32::NEG_INFINITY, f32::NAN],
             buffs_pos: [f32::INFINITY, 50.0],
@@ -1066,10 +1141,34 @@ mod tests {
         assert_eq!(finite.powers_scale, 1.0);
         assert_eq!(finite.buffs_scale, 1.0);
         assert_eq!(finite.item_card_scale, 1.0);
+        assert_eq!(finite.counters_opacity, 1.0);
+        assert_eq!(finite.powers_opacity, 1.0);
+        assert_eq!(finite.buffs_opacity, 1.0);
+        assert_eq!(finite.item_card_opacity, 1.0);
         assert_eq!(finite.counters_pos, DEFAULT_COUNTERS_POS);
         assert_eq!(finite.powers_pos, DEFAULT_POWERS_POS);
         assert_eq!(finite.buffs_pos, [DEFAULT_BUFFS_POS[0], 50.0]);
         assert_eq!(finite.item_card_pos, [100.0, DEFAULT_ITEM_CARD_POS[1]]);
+    }
+
+    #[test]
+    fn island_opacity_is_global_times_element() {
+        let cfg = HudConfig {
+            hud_opacity: 0.80,
+            counters_opacity: 0.50,
+            powers_opacity: 1.0,
+            ..HudConfig::default()
+        };
+        // Orbs / Power bar and the Counters badge fade independently.
+        assert!((cfg.island_opacity(HudIslandKind::Powers) - 0.80).abs() < 1e-6);
+        assert!((cfg.island_opacity(HudIslandKind::Counters) - 0.40).abs() < 1e-6);
+        assert!((cfg.island_opacity(HudIslandKind::Buffs) - 0.80).abs() < 1e-6);
+        assert!((cfg.island_opacity(HudIslandKind::ItemCard) - 0.80).abs() < 1e-6);
+        // Default element opacity leaves every island at exactly the global opacity.
+        let legacy = HudConfig { hud_opacity: 0.65, ..HudConfig::default() };
+        for kind in [HudIslandKind::Counters, HudIslandKind::Powers, HudIslandKind::Buffs, HudIslandKind::ItemCard] {
+            assert_eq!(legacy.island_opacity(kind), 0.65);
+        }
     }
 
     #[test]
