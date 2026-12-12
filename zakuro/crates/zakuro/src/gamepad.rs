@@ -287,6 +287,14 @@ fn matches_hid_shadow(
     }
 }
 
+/// Steam launched the game with Steam Input on: SDL is handed only the virtual pads (Steam's
+/// remapped buttons and sticks, no motion sensors) and told to ignore the real controllers.
+/// Their gyro is then read straight from the device, the way the legacy backend does.
+#[cfg(not(target_os = "android"))]
+fn steam_virtual_needs_native_gyro(sdl: &crate::sdl_pad::SdlPollState) -> bool {
+    sdl.steam_virtual && !sdl.has_gyro
+}
+
 #[inline]
 fn fold_stick_max(best: &mut (f32, f32), best_mag: &mut f32, stick: (f32, f32)) {
     let (x, y) = (stick.0.clamp(-1.0, 1.0), stick.1.clamp(-1.0, 1.0));
@@ -456,6 +464,10 @@ pub struct Gamepads {
     sdl_state: crate::sdl_pad::SdlPollState,
     #[cfg(not(target_os = "android"))]
     sdl_prev_buttons: HidButtons,
+    /// SDL sees only Steam Input virtual pads, which carry no gyro: the native HID reader runs
+    /// alongside for the controllers' own gyro (its buttons stay unused, Steam's remaps win).
+    #[cfg(not(target_os = "android"))]
+    steam_native_gyro: bool,
     /// true on Windows (or `ZAKURO_XINPUT=1`) for zero-sleep synchronous `XInputGetStateEx` polling.
     use_xinput: bool,
     xinput: XInputPoller,
@@ -528,6 +540,8 @@ impl Gamepads {
             sdl_state: crate::sdl_pad::SdlPollState::default(),
             #[cfg(not(target_os = "android"))]
             sdl_prev_buttons: HidButtons::default(),
+            #[cfg(not(target_os = "android"))]
+            steam_native_gyro: false,
             use_xinput,
             xinput: XInputPoller::new(use_xinput),
             xinput_prev_buttons: [HidButtons::default(); 4],
@@ -681,8 +695,21 @@ impl Gamepads {
         if self.gyro.is_none() {
             let gyro = crate::gyro::GyroReader::start();
             gyro.set_enabled(self.gyro_enabled);
-            gyro.set_native_hid_paused(self.use_sdl_controller);
+            gyro.set_native_hid_paused(self.native_hid_paused());
             self.gyro = Some(gyro);
+        }
+    }
+
+    /// The native HID reader stays off while SDL drives the controllers (both would open the
+    /// same devices), unless SDL only has Steam Input's gyro-less virtual pads.
+    fn native_hid_paused(&self) -> bool {
+        #[cfg(not(target_os = "android"))]
+        {
+            self.use_sdl_controller && !self.steam_native_gyro
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.use_sdl_controller
         }
     }
 
@@ -697,10 +724,11 @@ impl Gamepads {
         {
             if enabled == self.use_sdl_controller && (!enabled || self.sdl_pad.is_some()) {
                 if let Some(gyro) = &self.gyro {
-                    gyro.set_native_hid_paused(enabled);
+                    gyro.set_native_hid_paused(self.native_hid_paused());
                 }
                 return;
             }
+            self.steam_native_gyro = false;
             if enabled {
                 if let Some(gyro) = &self.gyro {
                     gyro.set_native_hid_paused(true);
@@ -890,6 +918,18 @@ impl Gamepads {
         if self.use_sdl_controller {
             if let Some(sdl) = self.sdl_pad.as_mut() {
                 let state = sdl.poll(self.gyro_enabled);
+                let native_gyro = steam_virtual_needs_native_gyro(&state);
+                if native_gyro != self.steam_native_gyro {
+                    self.steam_native_gyro = native_gyro;
+                    if native_gyro {
+                        log::info!(
+                            "sdl_pad: only Steam Input virtual gamepads, without gyro; reading gyro from the controllers through native HID"
+                        );
+                    }
+                    if let Some(gyro) = &self.gyro {
+                        gyro.set_native_hid_paused(!native_gyro);
+                    }
+                }
                 let rising = state.buttons.rising_edges(self.sdl_prev_buttons);
                 self.sdl_prev_buttons = state.buttons;
                 if state.connected.is_empty() && state.active_gyro_device.is_none() {
@@ -1868,6 +1908,20 @@ mod tests {
         assert_eq!(detect_button_style("8BitDo SN30"), ButtonLabels::Generic);
         assert_eq!(detect_button_style("Nintendo Wii Remote Nunchuk"), ButtonLabels::Nintendo);
         assert_eq!(detect_button_style("Joy-Con (R)"), ButtonLabels::Nintendo);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "android"))]
+    fn steam_input_virtual_pads_borrow_the_controllers_gyro() {
+        use crate::sdl_pad::SdlPollState;
+        let pads = |steam_virtual, has_gyro| SdlPollState { steam_virtual, has_gyro, ..SdlPollState::default() };
+        // launched by Steam: only the gyro-less virtual pad, so the real pad's gyro is read natively
+        assert!(steam_virtual_needs_native_gyro(&pads(true, false)));
+        // a pad SDL reads gyro from itself (Steam Input off for it, or no Steam): SDL keeps it
+        assert!(!steam_virtual_needs_native_gyro(&pads(true, true)));
+        assert!(!steam_virtual_needs_native_gyro(&pads(false, true)));
+        // no Steam, no gyro pad, or no pad at all: nothing changes
+        assert!(!steam_virtual_needs_native_gyro(&pads(false, false)));
     }
 
     #[test]

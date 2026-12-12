@@ -172,6 +172,8 @@ pub enum Action {
     OpenTextureDumpFolder,
     /// Restart now to start with the graphics backend chosen in the settings.
     RestartForBackend,
+    /// Restart now to open the window on the window system chosen in the settings (Linux).
+    RestartForWindowSystem,
     /// Keep the graphics backend this launch is trying.
     KeepBackend,
     /// Go back to the graphics backend used before, restarting with it.
@@ -410,6 +412,11 @@ pub struct Menus {
     pub backend_trial: Option<(&'static str, &'static str, std::time::Instant)>,
     /// the backend this launch presents with, to tell a pending change from the running one.
     pub active_renderer: Option<crate::settings::Renderer>,
+    /// Linux: the window system this launch opened on, and the session it was picked from.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    pub window_system: Option<crate::window_system::Platform>,
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    pub window_session: crate::window_system::SessionEnv,
     /// something to tell the user, until they close it.
     pub message: Option<String>,
     /// something to tell the user for a moment, over the game, and since

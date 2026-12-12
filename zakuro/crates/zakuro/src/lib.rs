@@ -45,6 +45,8 @@ mod updater;
 pub mod rom_check;
 pub mod voice_pack;
 mod warm;
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+mod window_system;
 mod zig;
 
 use std::path::{Path, PathBuf};
@@ -376,7 +378,32 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
     };
     app.apply_volume();
 
-    let event_loop = EventLoop::new().expect("create an event loop");
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "android"))), allow(unused_mut))]
+    let mut builder = EventLoop::builder();
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        use winit::platform::wayland::EventLoopBuilderExtWayland;
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        let session = window_system::SessionEnv::from_env();
+        let decision = window_system::decide(app.settings.window_system, &session);
+        log::info!(
+            "window system: {}, {}",
+            decision.platform.map_or("none", window_system::Platform::name),
+            decision.reason
+        );
+        match decision.force {
+            Some(window_system::Platform::X11) => {
+                builder.with_x11();
+            }
+            Some(window_system::Platform::Wayland) => {
+                builder.with_wayland();
+            }
+            None => {}
+        }
+        app.menus.window_system = decision.platform;
+        app.menus.window_session = session;
+    }
+    let event_loop = builder.build().expect("create an event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("zakuro: {error}");
@@ -7084,6 +7111,13 @@ impl App {
                 if !self.restart_app(event_loop) {
                     self.menus.message =
                         Some("Could not restart by itself. Close and reopen the app to use the new backend.".into());
+                }
+            }
+            Action::RestartForWindowSystem => {
+                self.settings.save();
+                if !self.restart_app(event_loop) {
+                    self.menus.message =
+                        Some("Could not restart by itself. Close and reopen the app to use the new window system.".into());
                 }
             }
             Action::RestartToUpdate => {

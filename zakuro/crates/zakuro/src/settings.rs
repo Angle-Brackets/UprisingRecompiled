@@ -127,6 +127,32 @@ impl WindowMode {
     }
 }
 
+/// Linux: which window system the window opens on, read once at launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowSystem {
+    /// Wayland when the session has it, except X11 (XWayland) when Steam launched the game,
+    /// so Steam's overlay and Steam Input controller configs can find the window.
+    #[default]
+    Auto,
+    /// X11, through XWayland in a Wayland session.
+    X11,
+    Wayland,
+}
+
+#[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "android"))), allow(dead_code))]
+impl WindowSystem {
+    pub const ALL: [WindowSystem; 3] = [WindowSystem::Auto, WindowSystem::X11, WindowSystem::Wayland];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            WindowSystem::Auto => "Automatic",
+            WindowSystem::X11 => "X11 (XWayland)",
+            WindowSystem::Wayland => "Wayland",
+        }
+    }
+}
+
 /// Target frame rate cap for the desktop presenter.
 /// Guest emulation always runs at 1x console speed (~59.83 Hz VBlank, audio synced);
 /// above 60 FPS with Frame Interpolation + Vulkan GPU enabled, smooth intermediate
@@ -3437,6 +3463,9 @@ pub struct Settings {
     pub window_mode: WindowMode,
     /// legacy fullscreen flag kept in sync for backwards compatibility with older configs.
     pub fullscreen: bool,
+    /// Linux: Wayland or X11 (XWayland) for the window, from the next launch.
+    #[serde(deserialize_with = "or_default")]
+    pub window_system: WindowSystem,
     /// whether first-launch KIU hardware/layout defaults have already been applied.
     pub kiu_defaults_applied: bool,
     #[serde(deserialize_with = "or_default")]
@@ -3715,6 +3744,7 @@ impl Default for Settings {
             scale: 3,
             window_mode: WindowMode::Windowed,
             fullscreen: false,
+            window_system: WindowSystem::Auto,
             kiu_defaults_applied: false,
             layout: Screens::Auto,
             filter: Filter::Smooth,

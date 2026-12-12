@@ -22,8 +22,9 @@ use sdl3_sys::events::{
 use sdl3_sys::gamepad::{
     SDL_CloseGamepad, SDL_Gamepad, SDL_GamepadButton, SDL_GamepadConnected,
     SDL_GamepadHasSensor, SDL_GamepadType, SDL_GetGamepadAxis, SDL_GetGamepadButton,
-    SDL_GetGamepadName, SDL_GetGamepadProduct, SDL_GetGamepadSensorData, SDL_GetGamepadType,
-    SDL_GetGamepadVendor, SDL_GetGamepads, SDL_OpenGamepad, SDL_SetGamepadSensorEnabled,
+    SDL_GetGamepadGUIDForID, SDL_GetGamepadName, SDL_GetGamepadProduct, SDL_GetGamepadSensorData,
+    SDL_GetGamepadSteamHandle, SDL_GetGamepadType, SDL_GetGamepadVendor, SDL_GetGamepads,
+    SDL_OpenGamepad, SDL_SetGamepadSensorEnabled,
     SDL_UpdateGamepads, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY,
     SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY,
     SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_DPAD_DOWN,
@@ -43,7 +44,7 @@ use sdl3_sys::hints::{
     SDL_HINT_JOYSTICK_HIDAPI_WII, SDL_HINT_JOYSTICK_HIDAPI_XBOX, SDL_HINT_NO_SIGNAL_HANDLERS,
 };
 use sdl3_sys::init::{SDL_InitSubSystem, SDL_QuitSubSystem, SDL_INIT_GAMEPAD};
-use sdl3_sys::joystick::SDL_JoystickID;
+use sdl3_sys::joystick::{SDL_GetJoystickGUIDInfo, SDL_JoystickID};
 use sdl3_sys::sensor::SDL_SENSOR_GYRO;
 use sdl3_sys::stdinc::SDL_free;
 
@@ -56,6 +57,21 @@ const RAD_TO_DEG: f32 = 180.0 / std::f32::consts::PI;
 const ROLL_BLEND: f32 = 0.35;
 const RESCAN_INTERVAL: Duration = Duration::from_millis(500);
 const GYRO_ACTIVE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The Steam Virtual Gamepad's own IDs on Linux and Windows (`USB_VENDOR_VALVE` /
+/// `USB_PRODUCT_STEAM_VIRTUAL_GAMEPAD` in SDL). With Steam's `SteamVirtualGamepadInfo` file SDL
+/// reports the real controller's name and IDs for it instead, but the GUID keeps these.
+const STEAM_VIRTUAL_VID: u16 = 0x28DE;
+const STEAM_VIRTUAL_PID: u16 = 0x11FF;
+
+/// Whether a pad is a Steam Input virtual gamepad, from the IDs in its GUID and its Steam handle.
+///
+/// A game Steam launches gets `SDL_GAMECONTROLLER_IGNORE_DEVICES` listing the controllers Steam
+/// Input drives and `SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=1`, so SDL shows only the
+/// virtual pads: Steam's remapped buttons and sticks, but no motion sensors.
+fn is_steam_virtual_gamepad(guid_vid: u16, guid_pid: u16, steam_handle: u64) -> bool {
+    steam_handle != 0 || (guid_vid == STEAM_VIRTUAL_VID && guid_pid == STEAM_VIRTUAL_PID)
+}
 
 const SDL_BUTTON_MAP: [(SDL_GamepadButton, Button); 15] = [
     (SDL_GAMEPAD_BUTTON_SOUTH, Button::South),
@@ -81,6 +97,7 @@ struct SdlPadEntry {
     name: String,
     style: ButtonLabels,
     has_gyro: bool,
+    steam_virtual: bool,
     sensor_enabled: bool,
     bias: BiasFilter,
     last_sensor_ts_ns: Option<u64>,
@@ -107,6 +124,10 @@ pub struct SdlPollState {
     pub connected: Vec<String>,
     pub detected_style: ButtonLabels,
     pub active_gyro_device: Option<String>,
+    /// some open pad has a gyro SDL can read.
+    pub has_gyro: bool,
+    /// some open pad is a Steam Input virtual gamepad (the game was launched by Steam).
+    pub steam_virtual: bool,
 }
 
 /// Synchronous SDL3 gamepad + IMU driver state (owned on the calling thread on Linux/Windows,
@@ -313,14 +334,30 @@ impl SdlGamepadInner {
         let pid = unsafe { SDL_GetGamepadProduct(ptr) };
         let style = sdl_type_to_button_labels(sdl_type, &name);
         let has_gyro = unsafe { SDL_GamepadHasSensor(ptr, SDL_SENSOR_GYRO) };
+        let steam_virtual = {
+            let (mut guid_vid, mut guid_pid) = (0u16, 0u16);
+            // SAFETY: `id` is a live instance and the out-pointers are valid stack slots (or null).
+            let handle = unsafe {
+                SDL_GetJoystickGUIDInfo(
+                    SDL_GetGamepadGUIDForID(id),
+                    &mut guid_vid,
+                    &mut guid_pid,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                SDL_GetGamepadSteamHandle(ptr)
+            };
+            is_steam_virtual_gamepad(guid_vid, guid_pid, handle)
+        };
         let mut sensor_enabled = false;
         if has_gyro && gyro_enabled {
             sensor_enabled = unsafe { SDL_SetGamepadSensorEnabled(ptr, SDL_SENSOR_GYRO, true) };
         }
         log::info!(
-            "sdl_pad: opened '{name}' ({vid:04x}:{pid:04x}, id={}, type={}, style={style:?}, gyro={has_gyro})",
+            "sdl_pad: opened '{name}' ({vid:04x}:{pid:04x}, id={}, type={}, style={style:?}, gyro={has_gyro}{})",
             id.0,
-            sdl_type.0
+            sdl_type.0,
+            if steam_virtual { ", Steam Input virtual gamepad" } else { "" }
         );
         self.pads.push(SdlPadEntry {
             id,
@@ -328,6 +365,7 @@ impl SdlGamepadInner {
             name,
             style,
             has_gyro,
+            steam_virtual,
             sensor_enabled,
             bias: BiasFilter::new(),
             last_sensor_ts_ns: None,
@@ -402,6 +440,8 @@ impl SdlGamepadInner {
 
         for pad in &self.pads {
             out.connected.push(pad.name.clone());
+            out.has_gyro |= pad.has_gyro;
+            out.steam_virtual |= pad.steam_virtual;
             let (btns, left, right) = read_sdl_pad_state(pad.ptr);
             out.buttons.0 |= btns.0;
 
@@ -850,6 +890,18 @@ fn map_sdl_button(btn: SDL_GamepadButton) -> Option<Button> {
 mod tests {
     use super::*;
     use sdl3_sys::gamepad::SDL_GamepadAxis;
+
+    #[test]
+    fn tells_steam_virtual_gamepads_from_real_ones() {
+        // no SteamVirtualGamepadInfo: SDL shows it as itself
+        assert!(is_steam_virtual_gamepad(0x28DE, 0x11FF, 0));
+        // with it: the real pad's IDs are reported, the Steam handle gives it away
+        assert!(is_steam_virtual_gamepad(0x054C, 0x0CE6, 0x1234_5678));
+        // a real DualSense, Steam Deck and Steam Controller are not virtual
+        assert!(!is_steam_virtual_gamepad(0x054C, 0x0CE6, 0));
+        assert!(!is_steam_virtual_gamepad(0x28DE, 0x1205, 0));
+        assert!(!is_steam_virtual_gamepad(0x28DE, 0x1102, 0));
+    }
 
     #[test]
     fn sdl_stick_and_trigger_normalization_matches_zakuro_conventions() {

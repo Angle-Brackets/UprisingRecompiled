@@ -5182,6 +5182,40 @@ fn tab_audio_window(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, act
                     .response
                 });
             }
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+            row(
+                ui,
+                "Window system",
+                "Wayland, or X11 through XWayland. Automatic uses Wayland, but X11 when Steam launched the game, since the Steam overlay and Steam Input controller configs only work with X11 windows. Takes effect after a restart; ZAKURO_X11=1 or 0 overrides it for one launch.",
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let mut resp = egui::ComboBox::from_id_salt("kiu_window_system")
+                            .width(cw)
+                            .selected_text(settings.window_system.name())
+                            .show_ui(ui, |ui| {
+                                for system in crate::settings::WindowSystem::ALL {
+                                    ui.selectable_value(&mut settings.window_system, system, system.name());
+                                }
+                            })
+                            .response;
+                        let next = crate::window_system::decide(settings.window_system, &menus.window_session).platform;
+                        if menus.window_system.is_some() && next != menus.window_system {
+                            let btn = parchment_button(ui, "Restart Now", vec2(120.0, 26.0), true).on_hover_text(
+                                format!(
+                                    "Restarts on {}.",
+                                    next.map_or("another window system", crate::window_system::Platform::name)
+                                ),
+                            );
+                            if btn.clicked() {
+                                actions.push(Action::RestartForWindowSystem);
+                            }
+                            resp = resp.union(btn);
+                        }
+                        resp
+                    })
+                    .inner
+                },
+            );
             row(ui, "Pause in background", "Pause automatically when another window takes focus (disabled in multiplayer).", |ui| {
                 ui.checkbox(&mut settings.pause_unfocused, "")
             });
