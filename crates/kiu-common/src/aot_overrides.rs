@@ -738,6 +738,134 @@ def_override!(fn override_006d269c<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
     }
 });
 
+// Player camera input ends the game's automatic land camera turns (#81).
+//
+// Dodges, melee hits, reposition dashes and idling ask the camera manager to turn
+// toward a point through `f_003D5F48`, which hands the request by priority to one
+// of three turn modules (`f_00809F4C` each tick): `cam_mgr + 0x860` (>= 20000,
+// camera mode 4), `cam_mgr + 0x970` (>= 10000, mode 5) or `cam_mgr + 0xA80` (mode 6).
+// While the camera mode picker `f_00703268` keeps one selected, `f_00809F4C` runs
+// right after `f_007462A4` and every tick rebases on the camera angles and steps
+// back toward the goal fixed when the turn started, so our mouse / stick / gyro
+// camera delta, added inside `f_007462A4`, is pulled back. Even after the request
+// expires (`req == -1`), `f_00809D74` keeps the module selected in `state == 1`
+// until `f_00B460B4` sees the camera reach goal tolerance, so dragging away locks
+// the camera in continuous snap-back until the player stops moving.
+// On hardware, modes 5 and 6 back off when the player steers on the touchscreen
+// (`f_007F06AC` / `f_00817754` gate on touch / reticle state, then `f_00809D74`
+// sets `state = 2` and drops the mode). Our aim path never touches the screen and
+// keeps the reticle active (`flags84 |= 2`), so do the same here: while the player
+// steers, end the request, state and fade timer of modes 5 and 6, and drop
+// `[cam_mgr + 0x350]` to normal free land camera (`2`) before `f_007F0660` /
+// `f_00809F4C` run later in the same tick. Mode 4 is left alone: hardware does not
+// cancel it on touch either, and `f_007462A4` already lets stronger input through
+// there. A turn the player does not interrupt still plays out as on hardware.
+
+/// Free camera movement (bottom-screen px per 30 Hz tick) that counts as steering,
+/// so stick drift and gyro noise do not.
+pub const LAND_STEER_MIN_PX: f32 = 0.5;
+/// 30 Hz ticks steering lasts after the last camera movement (~0.2 s), bridging
+/// ticks where a moving mouse or stick happens to report nothing.
+pub const LAND_STEER_HOLD_TICKS: u32 = 6;
+
+/// Turn modules that give way to the player: `(offset, camera_mode)` for
+/// `cam_mgr + 0x970` (mode 5) and `cam_mgr + 0xA80` (mode 6).
+const PLAYER_CANCELLABLE_TURNS: [(u32, u8); 2] = [(0x970, 5), (0xA80, 6)];
+/// `[cam_mgr + 0x350]`: active land camera mode picked by `f_00703268` this tick.
+const CAM_MGR_ACTIVE_MODE: u32 = 0x350;
+/// Normal free land camera mode (what `f_00703268` picks when an auto-turn yields).
+const CAM_MODE_FREE: u8 = 2;
+/// `[module + 0x08]`: fade weight (`0.0..1.0`) stepped by `f_007460EC`.
+const TURN_FADE: u32 = 0x08;
+/// `[module + 0x0C]`: fade timer elapsed time (`f_005BF8B8` / `f_0029F6F8`).
+const TURN_FADE_ELAPSED: u32 = 0x0C;
+/// `[module + 0x88]`: the request being served, -1 for none.
+const TURN_REQUEST: u32 = 0x88;
+/// `[module + 0x8C]`: cleared alongside the request when it ends.
+const TURN_REQUEST_FLAG: u32 = 0x8C;
+/// `[module + 0x11]`: 0 starting, 1 turning/finishing, 2 done.
+const TURN_STATE: u32 = 0x11;
+const TURN_STATE_DONE: u8 = 2;
+
+/// Land reticle steering seen by `override_006d2abc` this tick (it consumes the
+/// reticle delta before `f_007462A4` runs).
+static LAND_RETICLE_STEERED: AtomicBool = AtomicBool::new(false);
+static LAND_STEER_TICKS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether one tick of land aim mailbox input is the player steering the camera:
+/// a Z-target / recenter command or enough reticle / free camera movement.
+/// Centering only the reticle (`MLRC`) keeps the camera, so it is not.
+pub fn land_camera_steer_input(mark: u32, dx: f32, dy: f32, cam_dx: f32, cam_dy: f32) -> bool {
+    match mark {
+        MOUSE_LOOK_RECENTER | MOUSE_LOOK_HOLD | MOUSE_LOOK_CENTER => return true,
+        MOUSE_LOOK | MOUSE_LOOK_FREE => {}
+        _ => return false,
+    }
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let reticle = finite(dx).hypot(finite(dy));
+    let camera = finite(cam_dx).hypot(finite(cam_dy));
+    reticle + camera >= LAND_STEER_MIN_PX
+}
+
+/// Advances the steering hold: refilled by input, otherwise counts down. The
+/// player is steering while the result is non-zero.
+pub fn step_land_steer_hold(ticks: u32, input: bool) -> u32 {
+    if input {
+        LAND_STEER_HOLD_TICKS
+    } else {
+        ticks.saturating_sub(1)
+    }
+}
+
+/// Whether a turn module should give way: the player steers while it holds a
+/// request, is still finishing a turn (`state != 2` after `req` expired to `-1`),
+/// or still has a non-zero fade weight pulling the camera back.
+pub fn turn_yields_to_player(steering: bool, request: u32, state: u8, fade: f32) -> bool {
+    steering && (request != u32::MAX || state != TURN_STATE_DONE || (fade.is_finite() && fade > 0.0))
+}
+
+/// If `f_00703268` selected `cancelled_mode` for this tick, returns `Some(2)`
+/// (normal free land camera) so `f_007F0660` / `f_00809F4C` skip the turn later
+/// in the same tick instead of pulling the camera back on re-submitted requests.
+pub fn cancelled_active_camera_mode(current_mode: u8, cancelled_mode: u8) -> Option<u8> {
+    (current_mode == cancelled_mode).then_some(CAM_MODE_FREE)
+}
+
+/// Runs in `f_007462A4`, after this tick's camera mode was picked (`f_00703268`)
+/// and before the turn modules (`f_007F0660` / `f_00809F4C`) run: while the player
+/// steers, cancels the turns that hardware lets the player interrupt.
+unsafe fn yield_auto_turns_to_player(ctx: &mut Context, cam_mgr: u32) {
+    let mark = unsafe { mem_read32(ctx, MAILBOX) };
+    let reticle_steered = LAND_RETICLE_STEERED.swap(false, Ordering::Relaxed);
+    let (cam_dx, cam_dy) = unsafe { (read_f32(ctx, FREE_CAM_DX), read_f32(ctx, FREE_CAM_DY)) };
+    let input = reticle_steered || land_camera_steer_input(mark, 0.0, 0.0, cam_dx, cam_dy);
+    let ticks = step_land_steer_hold(LAND_STEER_TICKS.load(Ordering::Relaxed), input);
+    LAND_STEER_TICKS.store(ticks, Ordering::Relaxed);
+    if !valid_heap_ptr(cam_mgr) {
+        return;
+    }
+    let steering = ticks > 0;
+    for (offset, turn_mode) in PLAYER_CANCELLABLE_TURNS {
+        let module = cam_mgr + offset;
+        unsafe {
+            let req = mem_read32(ctx, module + TURN_REQUEST);
+            let state = mem_read8(ctx, module + TURN_STATE);
+            let fade = read_f32(ctx, module + TURN_FADE);
+            if turn_yields_to_player(steering, req, state, fade) {
+                mem_write32(ctx, module + TURN_REQUEST, u32::MAX);
+                mem_write8(ctx, module + TURN_REQUEST_FLAG, 0xFF);
+                mem_write8(ctx, module + TURN_STATE, TURN_STATE_DONE);
+                mem_write32(ctx, module + TURN_FADE, 0);
+                mem_write32(ctx, module + TURN_FADE_ELAPSED, 0);
+                let active_mode = mem_read8(ctx, cam_mgr + CAM_MGR_ACTIVE_MODE);
+                if let Some(new_mode) = cancelled_active_camera_mode(active_mode, turn_mode) {
+                    mem_write8(ctx, cam_mgr + CAM_MGR_ACTIVE_MODE, new_mode);
+                }
+            }
+        }
+    }
+}
+
 def_override!(fn override_006d2abc<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let (reticle, cam_mgr) = {
@@ -819,6 +947,9 @@ def_override!(fn override_006d2abc<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                 } else if mark == MOUSE_LOOK || mark == MOUSE_AIM || mark == MOUSE_LOOK_FREE {
                     let dx = f32::from_bits(mem_read32(ctx, MAILBOX + 4));
                     let dy = f32::from_bits(mem_read32(ctx, MAILBOX + 8));
+                    if land_camera_steer_input(mark, dx, dy, 0.0, 0.0) {
+                        LAND_RETICLE_STEERED.store(true, Ordering::Relaxed);
+                    }
                     if dx != 0.0 || dy != 0.0 {
                         mem_write32(ctx, MAILBOX + 4, 0);
                         mem_write32(ctx, MAILBOX + 8, 0);
@@ -1433,6 +1564,11 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
         let ctrl = ec.ctx.r[0];
         let cam = ec.ctx.r[1];
         let cam_ok = (0x0800_0278..0x1800_0000).contains(&cam) && (cam & 3) == 0;
+        if cam_ok {
+            // This tick's camera mode is picked by now (`f_00703268`), and the turn
+            // modules (`f_007F0660` / `f_00809F4C`) run right after `f_007462A4`.
+            yield_auto_turns_to_player(&mut ec.ctx, cam - 0x278);
+        }
         let in_vehicle = cam_ok && mem_read8(&mut ec.ctx, cam - 0xFF) != 0xFF;
         mem_write32(&mut ec.ctx, MAILBOX + 12, if in_vehicle { 3 } else { 1 });
 
@@ -3464,6 +3600,75 @@ def_override!(fn override_00317558<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn land_steer_input_counts_steering_not_noise() {
+        // Reticle or free camera movement past the threshold steers.
+        assert!(land_camera_steer_input(MOUSE_LOOK, 0.6, 0.0, 0.0, 0.0));
+        assert!(land_camera_steer_input(MOUSE_LOOK, 0.0, 0.0, -0.4, 0.4));
+        assert!(land_camera_steer_input(MOUSE_LOOK_FREE, 0.0, 0.0, 3.0, 0.0));
+        // Tiny drift / gyro noise and an idle mailbox do not.
+        assert!(!land_camera_steer_input(MOUSE_LOOK, 0.1, -0.1, 0.05, 0.0));
+        assert!(!land_camera_steer_input(MOUSE_LOOK, 0.0, 0.0, 0.0, 0.0));
+        assert!(!land_camera_steer_input(MOUSE_LOOK, f32::NAN, f32::INFINITY, 0.0, 0.0));
+        // Z-target / recenter commands steer, centering only the reticle does not.
+        for mark in [MOUSE_LOOK_RECENTER, MOUSE_LOOK_HOLD, MOUSE_LOOK_CENTER] {
+            assert!(land_camera_steer_input(mark, 0.0, 0.0, 0.0, 0.0));
+        }
+        assert!(!land_camera_steer_input(MOUSE_RETICLE_CENTER, 0.0, 0.0, 0.0, 0.0));
+        // Flying (and anything that is not land aim) never steers the land camera.
+        assert!(!land_camera_steer_input(MOUSE_AIM, 10.0, 0.0, 0.0, 0.0));
+        assert!(!land_camera_steer_input(MOUSE_AIM_RECENTER, 0.0, 0.0, 0.0, 0.0));
+        assert!(!land_camera_steer_input(0, 10.0, 10.0, 10.0, 10.0));
+    }
+
+    #[test]
+    fn land_steer_holds_briefly_then_lets_go() {
+        let mut ticks = step_land_steer_hold(0, true);
+        assert_eq!(ticks, LAND_STEER_HOLD_TICKS);
+        // A gap shorter than the hold keeps steering, input refills it.
+        for _ in 0..LAND_STEER_HOLD_TICKS - 1 {
+            ticks = step_land_steer_hold(ticks, false);
+            assert!(ticks > 0);
+        }
+        ticks = step_land_steer_hold(ticks, true);
+        assert_eq!(ticks, LAND_STEER_HOLD_TICKS);
+        // Letting go ends steering after the hold so the game's own turns run again.
+        for _ in 0..LAND_STEER_HOLD_TICKS {
+            ticks = step_land_steer_hold(ticks, false);
+        }
+        assert_eq!(ticks, 0);
+        assert_eq!(step_land_steer_hold(0, false), 0);
+    }
+
+    #[test]
+    fn auto_turn_yields_only_to_a_steering_player() {
+        // A turn holding a request gives way while the player steers.
+        assert!(turn_yields_to_player(true, 7, 0, 1.0));
+        // A turn whose request already expired (`u32::MAX`) but is still finishing
+        // (`state == 1`) or fading out (`fade > 0.0`) also gives way when steering.
+        assert!(turn_yields_to_player(true, u32::MAX, 1, 1.0));
+        assert!(turn_yields_to_player(true, u32::MAX, 1, 0.0));
+        assert!(turn_yields_to_player(true, u32::MAX, 2, 0.5));
+        // Not without input, so an uninterrupted turn plays out as on hardware.
+        assert!(!turn_yields_to_player(false, 7, 0, 1.0));
+        assert!(!turn_yields_to_player(false, u32::MAX, 1, 1.0));
+        assert!(!turn_yields_to_player(false, u32::MAX, 2, 0.5));
+        // Idle module (no request, done, zero fade) needs no cancellation.
+        assert!(!turn_yields_to_player(true, u32::MAX, 2, 0.0));
+        assert!(!turn_yields_to_player(true, u32::MAX, 2, f32::NAN));
+    }
+
+    #[test]
+    fn cancelled_turn_drops_only_matching_active_mode() {
+        assert_eq!(cancelled_active_camera_mode(5, 5), Some(2));
+        assert_eq!(cancelled_active_camera_mode(6, 6), Some(2));
+        // Never disturb mode 4 (forced/scripted turns) or unrelated modes.
+        assert_eq!(cancelled_active_camera_mode(4, 5), None);
+        assert_eq!(cancelled_active_camera_mode(4, 6), None);
+        assert_eq!(cancelled_active_camera_mode(2, 5), None);
+        assert_eq!(cancelled_active_camera_mode(1, 6), None);
+    }
 
     #[test]
     fn target_aspect_clamps_and_identifies_top_screen_only() {
