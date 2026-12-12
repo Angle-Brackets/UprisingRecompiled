@@ -5347,6 +5347,8 @@ impl App {
                     nav_input.confirm = true;
                 } else if button == cancel_btn {
                     nav_input.cancel = true;
+                } else if button == gilrs::Button::North {
+                    nav_input.show_tip = true;
                 }
             } else if button != gilrs::Button::Unknown
                 && button == self.live_pad.toggle_team_bars
@@ -5515,6 +5517,9 @@ impl App {
                 }
                 if nav_out.scroll_delta.abs() > 0.01 {
                     gui.queue_pad_scroll(nav_out.scroll_delta);
+                }
+                if nav_out.toggle_tip {
+                    gui.queue_pad_tip_toggle();
                 }
             }
         }

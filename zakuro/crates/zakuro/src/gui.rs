@@ -114,6 +114,11 @@ impl Gui {
         self.pad_focus.queue_scroll_delta(delta);
     }
 
+    /// queues a Tip button press: the focused settings row shows or hides its hint card.
+    pub fn queue_pad_tip_toggle(&mut self) {
+        self.pad_focus.queue_tip_toggle();
+    }
+
     /// toggles visibility of the controller focus highlight ring.
     pub fn set_pad_focus_visible(&mut self, visible: bool) {
         self.pad_focus.set_focus_visible(visible);

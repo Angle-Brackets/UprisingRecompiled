@@ -38,6 +38,8 @@ pub struct PadNavInput {
     pub next_tab: bool,
     /// Rising-edge Menu Toggle (`Button::Select` in KIU mode, or `Button::Mode` / Home).
     pub toggle_menu: bool,
+    /// Rising-edge Tip button (`Button::North` — X on Nintendo, Y on Xbox, Triangle on PlayStation).
+    pub show_tip: bool,
 }
 
 /// Relevant UI state read by [`PadNavigator::update`] each frame.
@@ -113,6 +115,8 @@ pub struct PadNavOutput {
     pub reset_focus: bool,
     /// True when controller navigation interacted with the overlay this frame.
     pub engaged: bool,
+    /// True when the focused Settings row's hint card should open (or close, if it is open).
+    pub toggle_tip: bool,
 }
 
 /// Cycles to the next [`SettingsTab`], wrapping from `System` back to `Graphics`.
@@ -372,6 +376,17 @@ impl PadNavigator {
             }
         }
 
+        // Tip (X): shows or hides the hint card of the focused Settings row.
+        if input.show_tip
+            && (ctx.settings_open || ctx.options_open)
+            && !ctx.subwindow_open
+            && !ctx.popup_open
+            && !ctx.rebinding_key
+        {
+            out.engaged = true;
+            out.toggle_tip = true;
+        }
+
         // Confirm (A): activates focused button, toggles checkbox, or opens/selects ComboBox.
         if input.confirm {
             out.engaged = true;
@@ -594,6 +609,31 @@ pub fn record_settings_back(ctx: &egui::Context, id: Id) {
     });
 }
 
+/// Set for one frame when the Tip button was pressed; the Settings row holding focus takes it.
+const ROW_TIP_PRESS_ID: &str = "kiu_row_tip_press";
+/// The focused widget whose Settings row hint card the controller opened.
+const ROW_TIP_PINNED_ID: &str = "kiu_row_tip_pinned";
+
+/// Takes this frame's Tip button press, so that only one Settings row answers it.
+pub fn take_row_tip_press(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(Id::new(ROW_TIP_PRESS_ID))).unwrap_or(false)
+}
+
+/// The focused widget whose Settings row shows its hint card for the controller, if any.
+pub fn row_tip_pinned(ctx: &egui::Context) -> Option<Id> {
+    ctx.data(|d| d.get_temp::<Id>(Id::new(ROW_TIP_PINNED_ID)))
+}
+
+/// Opens the hint card of the row holding `focused`, or closes it with `None`.
+pub fn set_row_tip_pinned(ctx: &egui::Context, focused: Option<Id>) {
+    ctx.data_mut(|d| match focused {
+        Some(id) => {
+            d.insert_temp(Id::new(ROW_TIP_PINNED_ID), id);
+        }
+        None => d.remove::<Id>(Id::new(ROW_TIP_PINNED_ID)),
+    });
+}
+
 fn load_settings_nav_meta(ctx: &egui::Context) -> Option<SettingsNavMeta> {
     ctx.data(|d| d.get_temp::<SettingsNavMeta>(Id::new(SETTINGS_NAV_META_ID)))
 }
@@ -632,6 +672,7 @@ fn strip_key_events(events: &mut Vec<Event>, target_key: Key) -> bool {
 pub struct PadFocusState {
     pending_events: Vec<Event>,
     pending_scroll_delta: f32,
+    pending_tip_toggle: bool,
     focus_visible: bool,
     needs_initial_focus: bool,
     initial_focus_wait_frames: u8,
@@ -655,6 +696,11 @@ impl PadFocusState {
         if delta.is_finite() && delta != 0.0 {
             self.pending_scroll_delta += delta;
         }
+    }
+
+    /// Queues a Tip button press for the focused Settings row's hint card.
+    pub fn queue_tip_toggle(&mut self) {
+        self.pending_tip_toggle = true;
     }
 
     pub fn set_focus_visible(&mut self, visible: bool) {
@@ -704,6 +750,8 @@ impl PadFocusState {
     pub fn clear(&mut self, ctx: &egui::Context) {
         self.pending_events.clear();
         self.pending_scroll_delta = 0.0;
+        self.pending_tip_toggle = false;
+        set_row_tip_pinned(ctx, None);
         self.focus_visible = false;
         self.needs_initial_focus = false;
         self.initial_focus_wait_frames = 0;
@@ -733,6 +781,10 @@ impl PadFocusState {
         let popup_open = open_popup.is_some() || egui::Popup::is_any_open(ctx);
         let active_scrolls = load_active_scrolls(ctx);
         clear_active_scrolls(ctx);
+        if std::mem::take(&mut self.pending_tip_toggle) {
+            ctx.data_mut(|d| d.insert_temp(Id::new(ROW_TIP_PRESS_ID), true));
+            ctx.request_repaint();
+        }
 
         // Apply Right Stick analog scroll to the topmost active modal's ScrollArea.
         let scroll_delta = std::mem::take(&mut self.pending_scroll_delta);
@@ -1021,6 +1073,12 @@ impl PadFocusState {
         let open_popup = active_open_popup_layer(ctx);
         let mut popup_open = open_popup.is_some() || egui::Popup::is_any_open(ctx);
         let mut focused = ctx.memory(|m| m.focused());
+
+        // A Tip press no row took is dropped, and a row's hint card closes once focus leaves it.
+        ctx.data_mut(|d| d.remove::<bool>(Id::new(ROW_TIP_PRESS_ID)));
+        if row_tip_pinned(ctx).is_some_and(|id| Some(id) != focused) {
+            set_row_tip_pinned(ctx, None);
+        }
 
         if popup_open && !self.was_popup_open {
             // Popup just opened: remember the ComboBox anchor and trap focus inside the popup layer.
@@ -2427,5 +2485,104 @@ mod tests {
             ach_bottom >= ach_max - 2.0,
             "Achievements should scroll all the way to 100% bottom with Down: off={ach_bottom} max={ach_max}"
         );
+    }
+
+    #[test]
+    fn tip_button_toggles_hint_card_only_in_settings() {
+        let mut nav = PadNavigator::new();
+        let t0 = Instant::now();
+        let tip = PadNavInput { show_tip: true, ..Default::default() };
+        let settings = PadNavContext { kiu_mode: true, settings_open: true, ..Default::default() };
+
+        let out = nav.update(tip, settings, t0);
+        assert!(out.toggle_tip && out.engaged);
+        assert!(out.events.is_empty() && out.commands.is_empty(), "X must not move, confirm or close anything");
+
+        let popup = PadNavContext { popup_open: true, ..settings };
+        assert!(!nav.update(tip, popup, t0 + Duration::from_millis(50)).toggle_tip);
+        let pause = PadNavContext { kiu_mode: true, menu_open: true, ..Default::default() };
+        assert!(!nav.update(tip, pause, t0 + Duration::from_millis(100)).toggle_tip);
+        let designer = PadNavContext { subwindow_open: true, ..settings };
+        assert!(!nav.update(tip, designer, t0 + Duration::from_millis(150)).toggle_tip);
+    }
+
+    /// Whether any text painted this frame reads `needle`.
+    fn painted_text(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
+        fn walk(shape: &egui::Shape, needle: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text() == needle,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| walk(s, needle)),
+                _ => false,
+            }
+        }
+        shapes.iter().any(|clipped| walk(&clipped.shape, needle))
+    }
+
+    #[test]
+    fn headless_egui_tip_button_opens_focused_row_hint_and_closes_when_focus_moves() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut menus = Menus::default();
+        menus.kiu_mode = true;
+        menus.settings_open = true;
+        menus.settings_tab = SettingsTab::Graphics;
+        let mut settings = Settings::default();
+
+        let mut focus_state = PadFocusState::default();
+        focus_state.set_active_settings_tab(Some(SettingsTab::Graphics.index()));
+        focus_state.request_initial_focus(&ctx);
+
+        let mut time = 0.0;
+        // Runs one frame and says whether the first Graphics row's hint card ("BACKEND") was painted.
+        let mut step = |menus: &mut Menus, settings: &mut Settings, focus: &mut PadFocusState| {
+            time += 0.02;
+            let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
+            focus.inject_into_raw_input(&ctx, &mut raw);
+            let output = ctx.run_ui(raw, |ui| {
+                let mut hud_preview = crate::hud_preview::HudPreviewCache::default();
+                menus.options(ui.ctx(), settings, None, &mut hud_preview);
+                focus.post_frame(ui.ctx());
+            });
+            painted_text(&output.shapes, "BACKEND")
+        };
+
+        for _ in 0..4 {
+            step(&mut menus, &mut settings, &mut focus_state);
+        }
+        let backend = ctx.memory(|m| m.focused()).expect("first Graphics control should auto-focus");
+        for _ in 0..30 {
+            assert!(!step(&mut menus, &mut settings, &mut focus_state), "no hint card before X is pressed");
+        }
+
+        // X opens the focused row's card; it stays up while focus rests there.
+        focus_state.queue_tip_toggle();
+        assert!(step(&mut menus, &mut settings, &mut focus_state), "X should open the focused row's hint card");
+        assert_eq!(row_tip_pinned(&ctx), Some(backend));
+        for _ in 0..20 {
+            assert!(step(&mut menus, &mut settings, &mut focus_state), "the hint card should stay up");
+        }
+        assert_eq!(ctx.memory(|m| m.focused()), Some(backend), "X must not move focus");
+
+        // Moving down closes it: it fades out and is gone.
+        focus_state.queue_events(key_tap_events(Key::ArrowDown, Modifiers::NONE));
+        for _ in 0..3 {
+            step(&mut menus, &mut settings, &mut focus_state);
+        }
+        let next = ctx.memory(|m| m.focused()).expect("ArrowDown should focus the next row");
+        assert_ne!(next, backend);
+        assert_eq!(row_tip_pinned(&ctx), None, "moving focus closes the hint card");
+        for _ in 0..10 {
+            step(&mut menus, &mut settings, &mut focus_state);
+        }
+        assert!(!step(&mut menus, &mut settings, &mut focus_state), "the old row's card should have faded out");
+
+        // X on the next row opens its card, and X again puts it away.
+        focus_state.queue_tip_toggle();
+        step(&mut menus, &mut settings, &mut focus_state);
+        assert_eq!(row_tip_pinned(&ctx), Some(next));
+        focus_state.queue_tip_toggle();
+        step(&mut menus, &mut settings, &mut focus_state);
+        assert_eq!(row_tip_pinned(&ctx), None, "a second X closes the hint card");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(next));
     }
 }

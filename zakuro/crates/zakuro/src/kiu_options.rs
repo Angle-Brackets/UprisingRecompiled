@@ -7,7 +7,7 @@ use crate::gamepad::{button_label, GamepadSnapshot};
 use crate::hud_preview::{HudPreviewCache, PreviewAssetKind};
 use crate::menus::{
     bind_name, heavy_title, parchment_button, parchment_frame, smootherstep, vine, Action, Menus, SettingsTab,
-    CONTROLS_HINT_ENABLED, INK, ORANGE, PAPER, PAPER_LINE, PAPER_SHADOW, RED,
+    CONTROLS_HINT_ENABLED, INK, ORANGE, PAPER, PAPER_LINE, PAPER_SHADOW, RED, SHADOW,
 };
 use crate::settings::{
     AchievementPopupMode, AndroidOrientation, ButtonLabels, ButtonPromptStyle, CameraPanMode,
@@ -181,7 +181,7 @@ impl Menus {
                 });
                 ui.add_space(10.0);
 
-                footer(ui, "Esc / B goes back · L / R switches tabs · Changes save automatically.", vis);
+                footer(ui, "Esc / B goes back · L / R switches tabs · X shows a tip · Changes save automatically.", vis);
 
                 // Decorative black vines in the parchment's top corners.
                 let edge = ui.min_rect().expand(MARGIN as f32);
@@ -7436,15 +7436,218 @@ fn rom_check_row(ui: &mut Ui, check: &crate::rom_check::RomCheckUiState, actions
 }
 
 fn row(ui: &mut Ui, name: &str, hint: &str, add: impl FnOnce(&mut Ui) -> egui::Response) {
-    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-        ui.add_space(4.0);
-        ui.label(name).on_hover_text(hint);
-    });
-    let resp = add(ui).on_hover_text(hint);
+    let name_rect = ui
+        .with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+            ui.add_space(4.0);
+            ui.label(name);
+        })
+        .response
+        .rect;
+    let resp = add(ui);
     if resp.enabled() && resp.sense.is_focusable() {
         crate::pad_nav::record_settings_row(ui.ctx(), resp.id);
     }
+    row_tip(ui, name, hint, name_rect.union(resp.rect), &resp);
     ui.end_row();
+}
+
+/// Where the pointer rests on a settings row, and whether that row's hint card is up.
+#[derive(Clone, Copy)]
+struct RowTipHover {
+    tip: egui::Id,
+    since: f64,
+    open: bool,
+    dismissed: bool,
+}
+
+/// The hint card of a settings row. The mouse brings it up by resting anywhere on the row
+/// (name or control); a controller by pressing X while the row has focus, and X again or
+/// moving on puts it away.
+fn row_tip(ui: &Ui, name: &str, hint: &str, zone: Rect, control: &egui::Response) {
+    if hint.is_empty() {
+        return;
+    }
+    let ctx = ui.ctx();
+    let zone = zone.intersect(ui.clip_rect());
+    let tip = control.id.with("kiu_row_tip");
+
+    // The control itself, or a widget inside the row (rows that hold a few buttons), has focus.
+    let focused = ctx.memory(|m| m.focused()).filter(|&id| {
+        id == control.id
+            || ctx
+                .read_response(id)
+                .is_some_and(|r| r.layer_id == control.layer_id && zone.contains(r.rect.center()))
+    });
+    let mut pinned = focused.is_some() && crate::pad_nav::row_tip_pinned(ctx) == focused;
+    if focused.is_some() && crate::pad_nav::take_row_tip_press(ctx) {
+        pinned = !pinned;
+        crate::pad_nav::set_row_tip_pinned(ctx, if pinned { focused } else { None });
+    }
+
+    let shown = (pinned || row_tip_hovered(ctx, control.layer_id, zone, tip)) && !egui::Popup::is_any_open(ctx);
+    let t = ctx.animate_bool_with_time(tip, shown, if shown { 0.16 } else { 0.11 });
+    if t > 0.0 {
+        paint_row_tip(ctx, tip, name, hint, control.rect, t, shown);
+    }
+}
+
+/// Whether the pointer has rested on the row long enough for its hint card, as egui's own
+/// tooltips do. A click puts the card away until the pointer leaves the row.
+fn row_tip_hovered(ctx: &egui::Context, layer: egui::LayerId, zone: Rect, tip: egui::Id) -> bool {
+    let key = egui::Id::new("kiu_row_tip_hover");
+    let state: Option<RowTipHover> = ctx.data(|d| d.get_temp(key));
+    if !ctx.rect_contains_pointer(layer, zone) {
+        if state.is_some_and(|s| s.tip == tip) {
+            ctx.data_mut(|d| d.remove::<RowTipHover>(key));
+        }
+        return false;
+    }
+    let (now, moved, scrolled, released, dragging) = ctx.input(|i| {
+        (
+            i.time,
+            i.pointer.is_moving(),
+            i.is_scrolling() || i.smooth_scroll_delta != egui::Vec2::ZERO,
+            i.pointer.any_released(),
+            i.pointer.is_decidedly_dragging(),
+        )
+    });
+    let mut s = match state {
+        Some(s) if s.tip == tip => s,
+        _ => RowTipHover { tip, since: now, open: false, dismissed: false },
+    };
+    s.dismissed |= released;
+    if scrolled || dragging {
+        s.open = false;
+        s.since = now;
+    } else if !s.open && moved {
+        s.since = now;
+    }
+    let delay = f64::from(ctx.global_style().interaction.tooltip_delay);
+    if !s.open {
+        if now - s.since >= delay {
+            s.open = true;
+        } else {
+            ctx.request_repaint_after_secs((delay - (now - s.since)) as f32);
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(key, s));
+    // A widget inside the row with its own tooltip has it up: let that one speak.
+    let other_tooltip = ctx.memory(|m| {
+        m.areas()
+            .visible_layer_ids()
+            .iter()
+            .any(|layer| layer.order == egui::Order::Tooltip)
+    });
+    s.open && !s.dismissed && !other_tooltip
+}
+
+/// Paints the parchment hint card under (or, near the bottom of the screen, over) `anchor`:
+/// ink outline, hard drop shadow and a notch pointing at the control, with the row's name on a
+/// slanted ink plate. `t` runs 0 to 1 as it opens: it grows out of the notch with a slight
+/// overshoot while fading in, and shrinks back a little as it fades out.
+fn paint_row_tip(ctx: &egui::Context, tip: egui::Id, name: &str, hint: &str, anchor: Rect, t: f32, opening: bool) {
+    const CARD: Color32 = Color32::from_rgb(252, 248, 240);
+    const PAD: egui::Vec2 = vec2(12.0, 10.0);
+    const NOTCH_H: f32 = 7.0;
+    const NOTCH_HALF_W: f32 = 8.0;
+    const GAP: f32 = 2.0;
+    const ROUND: f32 = 6.0;
+    let (slant, plate_pad) = (4.0, 7.0);
+
+    let layer = egui::LayerId::new(egui::Order::Tooltip, tip);
+    let mut painter = ctx.layer_painter(layer);
+    let screen = ctx.content_rect().shrink(8.0);
+    let wrap = 320.0_f32.min(screen.width() - 2.0 * PAD.x).max(80.0);
+    let header = painter.layout_no_wrap(name.to_uppercase(), FontId::proportional(10.5), Color32::WHITE);
+    let body = painter.layout(hint.to_owned(), FontId::proportional(13.0), INK, wrap);
+    let plate_size = header.size() + vec2(2.0 * plate_pad + slant, 4.0);
+    let inner = vec2(plate_size.x.max(body.size().x), plate_size.y + 6.0 + body.size().y);
+    let size = inner + 2.0 * PAD;
+
+    // Below the control when it fits, otherwise above; always on screen.
+    let fits_below = anchor.max.y + GAP + NOTCH_H + size.y <= screen.max.y;
+    let below = fits_below || anchor.min.y - GAP - NOTCH_H - size.y < screen.min.y;
+    let x = (anchor.min.x - 6.0).clamp(screen.min.x, (screen.max.x - size.x).max(screen.min.x));
+    let y = if below { anchor.max.y + GAP + NOTCH_H } else { anchor.min.y - GAP - NOTCH_H - size.y };
+    let card = Rect::from_min_size(pos2(x, y), size);
+    let notch_x = (anchor.min.x + (anchor.width() * 0.5).min(22.0))
+        .clamp(card.min.x + ROUND + NOTCH_HALF_W, card.max.x - ROUND - NOTCH_HALF_W);
+    let (edge, dir) = if below { (card.min.y, -1.0) } else { (card.max.y, 1.0) };
+    let tip_point = pos2(notch_x, edge + dir * NOTCH_H);
+
+    let (alpha, scale) = if opening {
+        (egui::emath::easing::cubic_out(t), 0.9 + 0.1 * egui::emath::easing::back_out(t))
+    } else {
+        (t, 0.96 + 0.04 * t)
+    };
+    let slide = vec2(0.0, dir * 5.0 * (1.0 - alpha));
+    ctx.set_transform_layer(
+        layer,
+        egui::emath::TSTransform::new(tip_point.to_vec2() * (1.0 - scale) + slide, scale),
+    );
+    painter.set_opacity(alpha);
+
+    painter.rect_filled(card.translate(vec2(3.0, 4.0)), ROUND, SHADOW);
+    painter.rect_filled(card, ROUND, CARD);
+    // The notch's base reaches a pixel into the card so the fills join without a seam.
+    painter.add(Shape::convex_polygon(
+        vec![
+            pos2(notch_x - NOTCH_HALF_W, edge - dir),
+            tip_point,
+            pos2(notch_x + NOTCH_HALF_W, edge - dir),
+        ],
+        CARD,
+        Stroke::NONE,
+    ));
+    painter.add(Shape::closed_line(
+        tip_outline(card, ROUND, notch_x, NOTCH_HALF_W, tip_point.y, below),
+        Stroke::new(1.8, INK),
+    ));
+
+    let plate = Rect::from_min_size(card.min + PAD, plate_size);
+    painter.add(Shape::convex_polygon(
+        vec![
+            pos2(plate.min.x + slant, plate.min.y),
+            plate.right_top(),
+            pos2(plate.max.x - slant, plate.max.y),
+            plate.left_bottom(),
+        ],
+        INK,
+        Stroke::NONE,
+    ));
+    painter.galley(
+        pos2(plate.min.x + plate_pad + slant / 2.0, plate.center().y - header.size().y / 2.0),
+        header,
+        Color32::WHITE,
+    );
+    painter.galley(pos2(card.min.x + PAD.x, plate.max.y + 6.0), body, INK);
+}
+
+/// Outline of a rounded card with a notch on its top (`below`) or bottom edge, clockwise.
+fn tip_outline(card: Rect, round: f32, notch_x: f32, notch_half_w: f32, tip_y: f32, below: bool) -> Vec<Pos2> {
+    let arc = |out: &mut Vec<Pos2>, center: Pos2, from_deg: f32| {
+        for step in 0..=6 {
+            let angle = (from_deg + 15.0 * step as f32).to_radians();
+            out.push(center + round * vec2(angle.cos(), angle.sin()));
+        }
+    };
+    let notch = |out: &mut Vec<Pos2>, edge: f32, sign: f32| {
+        out.push(pos2(notch_x - sign * notch_half_w, edge));
+        out.push(pos2(notch_x, tip_y));
+        out.push(pos2(notch_x + sign * notch_half_w, edge));
+    };
+    let mut out = Vec::with_capacity(32);
+    arc(&mut out, pos2(card.min.x + round, card.min.y + round), 180.0);
+    if below {
+        notch(&mut out, card.min.y, 1.0);
+    }
+    arc(&mut out, pos2(card.max.x - round, card.min.y + round), 270.0);
+    arc(&mut out, pos2(card.max.x - round, card.max.y - round), 0.0);
+    if !below {
+        notch(&mut out, card.max.y, -1.0);
+    }
+    arc(&mut out, pos2(card.min.x + round, card.max.y - round), 90.0);
+    out
 }
 
 /// Section heading: white uppercase text on a slanted black Kid Icarus plate.
