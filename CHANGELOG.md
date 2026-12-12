@@ -2,6 +2,48 @@
 
 All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
 
+## [0.4.1] - 2026-12-11 — Autoreticle
+
+### Added
+- **Separate Ground & Flight Bindings, Vehicle Actions & Bindable Center Camera (#79, PC + Android):**
+  - Split **Keyboard & Mouse** and **Controller** bindings into independent **Ground** and **Flight** layouts with a shared **Ground / Flight** selector that also scopes aim speed and inversion settings cleanly per mode. Existing configs migrate automatically without changing how anything plays.
+  - Added dedicated **Exit Vehicle** and **Vehicle Special (Dash / Jump / Shield)** bindings for Exo Tank, Cherubot, and Aether Ring sections (`F` / `Left Shift` on keyboard, `B` / `A` on controller by default).
+  - Made controller **Center Camera** freely rebindable (defaults to `L3`, with clear conflict notices if shared with Sprint / Dodge, Free Camera Pan, or Fire).
+- **Gyro Pointer in Game Menus (PC):**
+  - Added an opt-in **Gyro pointer in menus** toggle under **Settings → Controller** so motion-capable controllers can point directly at KIU's native menus like a mouse, press/drag with `ZR`, and recenter with `Recenter Reticle (Y)` while keeping D-pad and stick navigation intact.
+- **Parchment UI & HUD Customization Polish (#74, #75, #76, #77, #78, PC + Android):**
+  - **Controller-Friendly Setting Tooltips (#74):** Replaced hover-only descriptions with parchment `(?)` hint buttons that open cleanly on controller focus or click and dismiss automatically as focus moves.
+  - **Remembered Custom HUD (#75):** Switching between built-in HUD presets (`Default`, `Compact`, `Minimal`, etc.) now preserves your saved **Custom** HUD layout and prompts before overwriting it when you edit a built-in preset.
+  - **Per-Category HUD Opacity (#76):** Added independent opacity sliders for **Orbs**, **Hearts**, **Buffs**, and **Pickups** in the HUD Layout Designer.
+  - **Pause Menu Icons (#77):** Added custom vector parchment icons to Pause menu action buttons.
+  - **Custom UI Font Picker (#78):** Added a **UI Font** selector under **Settings → System** and updated system font discovery to skip fonts lacking Latin/Japanese coverage.
+- **Safe Graphics Backend Fallback & Confirmation Trial (PC):**
+  - Automatically falls back to the alternate graphics backend (**Vulkan ↔ OpenGL**) if the chosen backend fails to initialize on launch, and guards manual backend switches with a **Keep / Revert** confirmation modal that auto-reverts if a new backend fails or crashes.
+- **ROM Integrity Verification & In-App Texture Dumping (PC + Android):**
+  - Added **Verify ROM** in **Settings → System** to validate ROM checksums in the background and identify known official USA / EUR releases vs. modified/corrupted dumps.
+  - Added an in-app **Dump Textures** toggle and **Open Texture Dump Folder** shortcut in **Settings → Mods**, plus nested `pack.json` scope support for organized HD texture packs.
+- **Linux Window System Selector & Steam Wayland Support (#80, Linux):**
+  - Added a **Window system** setting (`Automatic`, `X11 (XWayland)`, `Wayland`) under **Settings → Audio & Window** (overridable via `ZAKURO_X11=1/0`). In `Automatic` mode, launching under Steam in a Wayland session automatically selects **X11 (XWayland)** so the Steam Overlay and Steam Input controller configs attach properly, and falls back to native HID gyro whenever SDL only sees gyro-less Steam Input virtual gamepads.
+
+### Performance
+- **Dedicated Vulkan Present Thread & Cached CPU Screen Reads (PC + Android):**
+  - Cached CPU-side bottom-screen reads per emulated frame (invalidated on frame advance and state load) and skipped redundant Vulkan screen texture uploads when pixel buffers haven't changed (with dropped-frame invalidation so paused screens never go stale).
+  - Moved non-blocking Vulkan acquire/present (`MAILBOX` / `IMMEDIATE`) onto a dedicated `zakuro-present` thread with bounded 2-second drain/shutdown timeouts — cutting main-thread present overhead from ~1.4 ms down to ~0.22 ms per shown frame at 6× uncapped with frame interpolation. Enabled by default on **Linux + NVIDIA** and opt-in (`ZAKURO_ASYNC_PRESENT=1`, or `0` to force off) on Windows, macOS, and AMD/Intel GPUs.
+
+### Fixed
+- **Land Camera Auto-Turns Yielding to Player Steering (#81, PC + Android + NX):**
+  - Yielded KIU's on-foot automatic camera turns (melee combos, reposition dashes, and finish-the-pan follow-throughs) whenever the player is actively steering the camera, preventing sudden snap-backs while aiming or turning.
+- **Mouse Cursor Reappearing & Focus-Return Recapture (PC):**
+  - Prevented `egui-winit` from re-showing the OS cursor behind the app's back when the pointer re-enters the window after `CursorLeft`, preserved recapture state across duplicate Wayland/compositor `Focused(false)` events, re-asserted deferred cursor grabs on pointer entry/click, debounced `absolute_pointer_aim` detection during window re-entry, and recaptured immediately on Resume/Esc for KBM players.
+- **Controller Menu D-Pad Isolation (PC + Android):**
+  - Kept the physical D-pad acting as the 3DS D-pad inside game menus even when in-battle Power buttons are rebound away from the D-pad.
+- **v0.4.0 Menu & Gameplay Frame-Rate Dip Regression (#73, PC + Android):**
+  - Tightened `coupled_60` non-blocking present spacing (`MAILBOX` / `FIFO_LATEST_READY`) to a `14 ms` floor applied only on interpolated odd-VBlank `real` frames (leaving menus and non-interpolated frames untouched), eliminating the 40–55 FPS menu/gameplay dips and audio crackles introduced in v0.4.0.
+- **Mesa OpenGL Startup, OpenGL MSAA Overhead & DSP ADPCM Audio Fixes (PC + Android):**
+  - Renamed a GLSL reserved word (`active` → `drag_active`) in the OpenGL 3.30 Core presenter shader that prevented OpenGL from starting on Mesa (AMD/Intel/Steam Deck), and updated the OpenGL pixel-format picker to prefer hardware-accelerated configs with the fewest MSAA samples instead of 16–32× resolve buffers.
+  - Fixed DSP ADPCM audio glitches/truncation when KIU extends an active ADPCM buffer mid-playback.
+  - Added anonymous relay telemetry to the Cloudflare lobby worker via Workers Analytics Engine.
+
 ## [0.4.0] - 2026-12-10 — Together At Last
 
 ### Added

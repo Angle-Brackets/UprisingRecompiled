@@ -173,6 +173,7 @@ pub enum Action {
     /// Restart now to start with the graphics backend chosen in the settings.
     RestartForBackend,
     /// Restart now to open the window on the window system chosen in the settings (Linux).
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "android"))), allow(dead_code))]
     RestartForWindowSystem,
     /// Keep the graphics backend this launch is trying.
     KeepBackend,
