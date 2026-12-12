@@ -61,6 +61,9 @@ pub struct PadNavContext {
     pub multiplayer_tabs_active: bool,
     /// Whether a modal error/notice message box (`menus.message`) is currently open.
     pub message_open: bool,
+    /// Whether a question inside the Settings (such as replacing the saved Custom HUD) is open:
+    /// B answers it with Escape (Cancel) and closes nothing, and L / R do not switch tabs.
+    pub dialog_open: bool,
     /// Whether an egui popup (such as a ComboBox dropdown) is currently open.
     pub popup_open: bool,
     /// Whether a controller button rebind is in progress (`menus.rebinding_pad.is_some()`).
@@ -313,7 +316,9 @@ impl PadNavigator {
         // L / R bumpers: cycle Settings tabs when Settings is open (not behind a sub-window
         // like the HUD Layout Designer), cycle Multiplayer tabs when Multiplayer is open,
         // or jump straight into Settings from the Pause menu.
-        if input.prev_tab ^ input.next_tab {
+        if (input.prev_tab ^ input.next_tab) && ctx.dialog_open {
+            self.reset_repeaters();
+        } else if input.prev_tab ^ input.next_tab {
             self.reset_repeaters();
             out.engaged = true;
             out.reset_focus = true;
@@ -349,6 +354,10 @@ impl PadNavigator {
             out.engaged = true;
             if ctx.rebinding_key {
                 out.commands.push(PadNavCommand::CancelKeyRebind);
+                return out;
+            }
+            if ctx.dialog_open {
+                out.events.extend(key_tap_events(Key::Escape, Modifiers::NONE));
                 return out;
             }
             if ctx.popup_open {
@@ -1709,6 +1718,33 @@ mod tests {
     }
 
     #[test]
+    fn b_answers_an_open_settings_question_without_closing_anything() {
+        let t0 = Instant::now();
+        for subwindow_open in [false, true] {
+            let mut nav = PadNavigator::new();
+            let ctx = PadNavContext {
+                menu_open: true,
+                settings_open: true,
+                subwindow_open,
+                dialog_open: true,
+                ..Default::default()
+            };
+            // B: Escape for the question, no close command
+            let cancel = nav.update(PadNavInput { cancel: true, ..Default::default() }, ctx, t0);
+            assert_eq!(pressed_keys(&cancel.events), vec![(Key::Escape, Modifiers::NONE)]);
+            assert!(cancel.commands.is_empty());
+            // L / R do not switch tabs under it
+            let bumper = nav.update(PadNavInput { next_tab: true, ..Default::default() }, ctx, t0);
+            assert!(bumper.commands.is_empty() && bumper.events.is_empty());
+            // A and the D-pad work as usual for its buttons
+            let confirm = nav.update(PadNavInput { confirm: true, ..Default::default() }, ctx, t0);
+            assert_eq!(pressed_keys(&confirm.events), vec![(Key::Enter, Modifiers::NONE)]);
+            let right = nav.update(PadNavInput { right: true, ..Default::default() }, ctx, t0);
+            assert_eq!(pressed_keys(&right.events), vec![(Key::ArrowRight, Modifiers::NONE)]);
+        }
+    }
+
+    #[test]
     fn dpad_and_stick_repeat_delay_cadence_and_release_reset() {
         let mut nav = PadNavigator::new();
         let t0 = Instant::now();
@@ -2185,6 +2221,7 @@ mod tests {
             subwindow_open: true, // e.g. HUD Layout Designer open
             multiplayer_tabs_active: false,
             message_open: false,
+            dialog_open: false,
             popup_open: false,
             rebinding_pad: false,
             rebinding_key: false,

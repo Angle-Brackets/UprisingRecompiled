@@ -5125,6 +5125,9 @@ impl App {
                 self.toggle_together_match_team_bars();
             }
             match code {
+                // Escape answers the HUD "replace your Custom HUD?" question (in the settings UI)
+                // and closes nothing.
+                KeyCode::Escape if self.menus.hud_replace_prompt.is_some() => return,
                 // Escape inside the Changelog modal closes it first (returning to Title Screen or System tab).
                 KeyCode::Escape if self.menus.changelog_open => {
                     self.menus.changelog_open = false;
@@ -5417,6 +5420,7 @@ impl App {
                 && self.room.is_none()
                 && self.room_connecting.is_none(),
             message_open: self.menus.message.is_some(),
+            dialog_open: self.menus.hud_replace_prompt.is_some(),
             popup_open: self.gui.as_ref().is_some_and(Gui::any_popup_open),
             rebinding_pad: false,
             rebinding_key: self.menus.rebinding.is_some(),

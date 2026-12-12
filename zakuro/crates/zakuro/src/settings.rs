@@ -2122,6 +2122,182 @@ pub struct AirHudSettings {
     pub powers_pos: [f32; 2],
     #[serde(default = "default_item_card_pos")]
     pub item_card_pos: [f32; 2],
+    /// The player's own Custom layout, kept while another preset is picked so choosing
+    /// Custom again brings it back. `None` until Custom is first used.
+    #[serde(deserialize_with = "or_default")]
+    pub custom_layout: Option<AirHudCustomLayout>,
+}
+
+/// Everything a preset changes in the Air Combat profile, as saved for its Custom layout.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AirHudCustomLayout {
+    pub show_portraits: bool,
+    pub show_subtitles: bool,
+    pub show_counters: bool,
+    pub show_powers: bool,
+    pub show_item_cards: bool,
+    pub item_card_condensed: bool,
+    pub show_health: bool,
+    pub show_score: bool,
+    pub portrait_scale: f32,
+    pub subtitle_scale: f32,
+    pub subtitle_offset: [f32; 2],
+    pub hud_scale: f32,
+    pub hud_opacity: f32,
+    pub health_scale: f32,
+    pub score_scale: f32,
+    pub counters_scale: f32,
+    pub powers_scale: f32,
+    pub item_card_scale: f32,
+    pub counters_opacity: f32,
+    pub powers_opacity: f32,
+    pub item_card_opacity: f32,
+    #[serde(deserialize_with = "or_default")]
+    pub counters_anchor: HudCorner,
+    #[serde(deserialize_with = "or_default")]
+    pub powers_anchor: HudCorner,
+    #[serde(deserialize_with = "or_default")]
+    pub item_card_anchor: HudCorner,
+    pub counters_pos: [f32; 2],
+    pub powers_pos: [f32; 2],
+    pub item_card_pos: [f32; 2],
+}
+
+impl Default for AirHudCustomLayout {
+    fn default() -> Self {
+        Self::capture(&AirHudSettings::default())
+    }
+}
+
+impl AirHudCustomLayout {
+    fn capture(air: &AirHudSettings) -> Self {
+        // No `..`: a new profile field has to be added here (and so to the saved layout).
+        let AirHudSettings {
+            preset: _,
+            show_portraits,
+            show_subtitles,
+            show_counters,
+            show_powers,
+            show_item_cards,
+            item_card_condensed,
+            show_health,
+            show_score,
+            portrait_scale,
+            subtitle_scale,
+            subtitle_offset,
+            hud_scale,
+            hud_opacity,
+            health_scale,
+            score_scale,
+            counters_scale,
+            powers_scale,
+            item_card_scale,
+            counters_opacity,
+            powers_opacity,
+            item_card_opacity,
+            counters_anchor,
+            powers_anchor,
+            item_card_anchor,
+            counters_pos,
+            powers_pos,
+            item_card_pos,
+            custom_layout: _,
+        } = *air;
+        Self {
+            show_portraits,
+            show_subtitles,
+            show_counters,
+            show_powers,
+            show_item_cards,
+            item_card_condensed,
+            show_health,
+            show_score,
+            portrait_scale,
+            subtitle_scale,
+            subtitle_offset,
+            hud_scale,
+            hud_opacity,
+            health_scale,
+            score_scale,
+            counters_scale,
+            powers_scale,
+            item_card_scale,
+            counters_opacity,
+            powers_opacity,
+            item_card_opacity,
+            counters_anchor,
+            powers_anchor,
+            item_card_anchor,
+            counters_pos,
+            powers_pos,
+            item_card_pos,
+        }
+    }
+
+    /// Puts this layout back on `air`, on the Custom preset.
+    fn restore(self, air: &mut AirHudSettings) {
+        let Self {
+            show_portraits,
+            show_subtitles,
+            show_counters,
+            show_powers,
+            show_item_cards,
+            item_card_condensed,
+            show_health,
+            show_score,
+            portrait_scale,
+            subtitle_scale,
+            subtitle_offset,
+            hud_scale,
+            hud_opacity,
+            health_scale,
+            score_scale,
+            counters_scale,
+            powers_scale,
+            item_card_scale,
+            counters_opacity,
+            powers_opacity,
+            item_card_opacity,
+            counters_anchor,
+            powers_anchor,
+            item_card_anchor,
+            counters_pos,
+            powers_pos,
+            item_card_pos,
+        } = self;
+        *air = AirHudSettings {
+            preset: HudPreset::Custom,
+            show_portraits,
+            show_subtitles,
+            show_counters,
+            show_powers,
+            show_item_cards,
+            item_card_condensed,
+            show_health,
+            show_score,
+            portrait_scale,
+            subtitle_scale,
+            subtitle_offset,
+            hud_scale,
+            hud_opacity,
+            health_scale,
+            score_scale,
+            counters_scale,
+            powers_scale,
+            item_card_scale,
+            counters_opacity,
+            powers_opacity,
+            item_card_opacity,
+            counters_anchor,
+            powers_anchor,
+            item_card_anchor,
+            counters_pos,
+            powers_pos,
+            item_card_pos,
+            custom_layout: air.custom_layout,
+        };
+    }
 }
 
 impl Default for AirHudSettings {
@@ -2155,12 +2331,40 @@ impl Default for AirHudSettings {
             counters_pos: HudSettings::DEFAULT_COUNTERS_POS,
             powers_pos: HudSettings::DEFAULT_POWERS_POS,
             item_card_pos: HudSettings::DEFAULT_ITEM_CARD_POS,
+            custom_layout: None,
         }
     }
 }
 
 impl AirHudSettings {
+    /// While on Custom, saves the current values as the Custom layout.
+    fn remember_custom(&mut self) {
+        if self.preset == HudPreset::Custom {
+            self.custom_layout = Some(AirHudCustomLayout::capture(self));
+        }
+    }
+
+    /// Re-detects the preset after an edit; a layout that is now Custom becomes the saved one.
+    pub fn sync_preset(&mut self) {
+        self.preset = self.detect_preset();
+        self.remember_custom();
+    }
+
+    /// Applies a preset. Leaving Custom keeps its layout; choosing Custom from another preset
+    /// brings that layout back (or keeps the current values when none was saved yet).
     pub fn apply_preset(&mut self, preset: HudPreset) {
+        if preset == HudPreset::Custom {
+            if self.preset != HudPreset::Custom {
+                if let Some(layout) = self.custom_layout {
+                    layout.restore(self);
+                }
+            }
+            self.preset = HudPreset::Custom;
+            self.remember_custom();
+            return;
+        }
+        self.remember_custom();
+        let custom_layout = self.custom_layout.take();
         match preset {
             HudPreset::Full => {
                 *self = Self::default();
@@ -2213,10 +2417,9 @@ impl AirHudSettings {
                     ..Self::default()
                 };
             }
-            HudPreset::Custom => {
-                self.preset = HudPreset::Custom;
-            }
+            HudPreset::Custom => {} // handled above
         }
+        self.custom_layout = custom_layout;
     }
 
     pub fn detect_preset(&self) -> HudPreset {
@@ -2380,6 +2583,216 @@ pub struct HudSettings {
     /// Independent Air Combat HUD profile (automatically active during Air Battle / `GAME_FLYING`).
     #[serde(default)]
     pub air: AirHudSettings,
+    /// The player's own Ground Combat Custom layout, kept while another preset is picked so
+    /// choosing Custom again brings it back. `None` until Custom is first used.
+    #[serde(deserialize_with = "or_default")]
+    pub custom_layout: Option<HudCustomLayout>,
+}
+
+/// Everything a preset changes in the Ground Combat profile, as saved for its Custom layout.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HudCustomLayout {
+    pub show_portraits: bool,
+    pub show_subtitles: bool,
+    pub show_counters: bool,
+    pub show_powers: bool,
+    pub show_buffs: bool,
+    pub show_item_cards: bool,
+    pub item_card_condensed: bool,
+    pub show_health: bool,
+    pub show_score: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub power_label: HudPowerLabel,
+    pub portrait_scale: f32,
+    pub subtitle_scale: f32,
+    pub subtitle_offset: [f32; 2],
+    pub hud_scale: f32,
+    pub hud_opacity: f32,
+    pub health_scale: f32,
+    pub score_scale: f32,
+    pub counters_scale: f32,
+    pub powers_scale: f32,
+    pub buffs_scale: f32,
+    pub item_card_scale: f32,
+    pub counters_opacity: f32,
+    pub powers_opacity: f32,
+    pub buffs_opacity: f32,
+    pub item_card_opacity: f32,
+    #[serde(deserialize_with = "or_default")]
+    pub counters_anchor: HudCorner,
+    #[serde(deserialize_with = "or_default")]
+    pub powers_anchor: HudCorner,
+    #[serde(deserialize_with = "or_default")]
+    pub buffs_anchor: HudCorner,
+    #[serde(deserialize_with = "or_default")]
+    pub item_card_anchor: HudCorner,
+    pub counters_pos: [f32; 2],
+    pub powers_pos: [f32; 2],
+    pub buffs_pos: [f32; 2],
+    pub item_card_pos: [f32; 2],
+}
+
+impl Default for HudCustomLayout {
+    fn default() -> Self {
+        Self::capture(&HudSettings::default())
+    }
+}
+
+impl HudCustomLayout {
+    fn capture(hud: &HudSettings) -> Self {
+        // No `..`: a new profile field has to be added here (and so to the saved layout).
+        let HudSettings {
+            preset: _,
+            show_portraits,
+            show_subtitles,
+            show_counters,
+            show_powers,
+            show_buffs,
+            show_item_cards,
+            item_card_condensed,
+            show_health,
+            show_score,
+            power_label,
+            portrait_scale,
+            subtitle_scale,
+            subtitle_offset,
+            hud_scale,
+            hud_opacity,
+            health_scale,
+            score_scale,
+            counters_scale,
+            powers_scale,
+            buffs_scale,
+            item_card_scale,
+            counters_opacity,
+            powers_opacity,
+            buffs_opacity,
+            item_card_opacity,
+            counters_anchor,
+            powers_anchor,
+            buffs_anchor,
+            item_card_anchor,
+            counters_pos,
+            powers_pos,
+            buffs_pos,
+            item_card_pos,
+            air: _,
+            custom_layout: _,
+        } = *hud;
+        Self {
+            show_portraits,
+            show_subtitles,
+            show_counters,
+            show_powers,
+            show_buffs,
+            show_item_cards,
+            item_card_condensed,
+            show_health,
+            show_score,
+            power_label,
+            portrait_scale,
+            subtitle_scale,
+            subtitle_offset,
+            hud_scale,
+            hud_opacity,
+            health_scale,
+            score_scale,
+            counters_scale,
+            powers_scale,
+            buffs_scale,
+            item_card_scale,
+            counters_opacity,
+            powers_opacity,
+            buffs_opacity,
+            item_card_opacity,
+            counters_anchor,
+            powers_anchor,
+            buffs_anchor,
+            item_card_anchor,
+            counters_pos,
+            powers_pos,
+            buffs_pos,
+            item_card_pos,
+        }
+    }
+
+    /// Puts this layout back on the Ground profile of `hud`, on the Custom preset.
+    fn restore(self, hud: &mut HudSettings) {
+        let Self {
+            show_portraits,
+            show_subtitles,
+            show_counters,
+            show_powers,
+            show_buffs,
+            show_item_cards,
+            item_card_condensed,
+            show_health,
+            show_score,
+            power_label,
+            portrait_scale,
+            subtitle_scale,
+            subtitle_offset,
+            hud_scale,
+            hud_opacity,
+            health_scale,
+            score_scale,
+            counters_scale,
+            powers_scale,
+            buffs_scale,
+            item_card_scale,
+            counters_opacity,
+            powers_opacity,
+            buffs_opacity,
+            item_card_opacity,
+            counters_anchor,
+            powers_anchor,
+            buffs_anchor,
+            item_card_anchor,
+            counters_pos,
+            powers_pos,
+            buffs_pos,
+            item_card_pos,
+        } = self;
+        *hud = HudSettings {
+            preset: HudPreset::Custom,
+            show_portraits,
+            show_subtitles,
+            show_counters,
+            show_powers,
+            show_buffs,
+            show_item_cards,
+            item_card_condensed,
+            show_health,
+            show_score,
+            power_label,
+            portrait_scale,
+            subtitle_scale,
+            subtitle_offset,
+            hud_scale,
+            hud_opacity,
+            health_scale,
+            score_scale,
+            counters_scale,
+            powers_scale,
+            buffs_scale,
+            item_card_scale,
+            counters_opacity,
+            powers_opacity,
+            buffs_opacity,
+            item_card_opacity,
+            counters_anchor,
+            powers_anchor,
+            buffs_anchor,
+            item_card_anchor,
+            counters_pos,
+            powers_pos,
+            buffs_pos,
+            item_card_pos,
+            air: std::mem::take(&mut hud.air),
+            custom_layout: hud.custom_layout,
+        };
+    }
 }
 
 impl Default for HudSettings {
@@ -2420,6 +2833,7 @@ impl Default for HudSettings {
             buffs_pos: Self::DEFAULT_BUFFS_POS,
             item_card_pos: Self::DEFAULT_ITEM_CARD_POS,
             air: AirHudSettings::default(),
+            custom_layout: None,
         }
     }
 }
@@ -2562,7 +2976,7 @@ impl HudSettings {
                 self.air.counters_pos = self.counters_pos;
                 self.air.powers_pos = self.powers_pos;
                 self.air.item_card_pos = self.item_card_pos;
-                self.air.preset = self.air.detect_preset();
+                self.air.sync_preset();
             }
             (HudCombatMode::Air, HudCombatMode::Ground) => {
                 self.show_portraits = self.air.show_portraits;
@@ -2592,23 +3006,16 @@ impl HudSettings {
                 self.counters_pos = self.air.counters_pos;
                 self.powers_pos = self.air.powers_pos;
                 self.item_card_pos = self.air.item_card_pos;
-                self.preset = self.detect_preset();
+                self.sync_preset();
             }
             _ => {}
         }
     }
 
-    /// Resets only the specified combat mode's HUD profile back to canonical defaults.
+    /// Resets only the specified combat mode's HUD profile back to canonical defaults (the
+    /// Full preset). Its saved Custom layout is kept, so choosing Custom brings it back.
     pub fn reset_profile(&mut self, mode: HudCombatMode) {
-        match mode {
-            HudCombatMode::Ground => {
-                let air = self.air.clone();
-                *self = HudSettings { air, ..HudSettings::default() };
-            }
-            HudCombatMode::Air => {
-                self.air = AirHudSettings::default();
-            }
-        }
+        self.apply_preset_for(mode, HudPreset::Full);
     }
 
     pub fn preset_for(&self, mode: HudCombatMode) -> HudPreset {
@@ -2625,17 +3032,71 @@ impl HudSettings {
         }
     }
 
+    /// Re-detects a profile's preset after an edit; a layout that is now Custom becomes that
+    /// profile's saved Custom layout.
     pub fn sync_preset_for(&mut self, mode: HudCombatMode) {
         match mode {
-            HudCombatMode::Ground => self.preset = self.detect_preset(),
-            HudCombatMode::Air => self.air.preset = self.air.detect_preset(),
+            HudCombatMode::Ground => self.sync_preset(),
+            HudCombatMode::Air => self.air.sync_preset(),
+        }
+    }
+
+    /// Ground Combat half of [`Self::sync_preset_for`].
+    pub fn sync_preset(&mut self) {
+        self.preset = self.detect_preset();
+        self.remember_custom();
+    }
+
+    /// While the Ground profile is on Custom, saves its current values as the Custom layout.
+    fn remember_custom(&mut self) {
+        if self.preset == HudPreset::Custom {
+            self.custom_layout = Some(HudCustomLayout::capture(self));
+        }
+    }
+
+    /// The profiles whose saved Custom layout an edit from `before` to `self` replaced while
+    /// they were on a built-in preset (the edits to ask about first).
+    pub fn replaced_custom_layouts(&self, before: &HudSettings) -> Vec<HudCombatMode> {
+        let ground = before.preset != HudPreset::Custom
+            && before.custom_layout.is_some()
+            && self.custom_layout != before.custom_layout;
+        let air = before.air.preset != HudPreset::Custom
+            && before.air.custom_layout.is_some()
+            && self.air.custom_layout != before.air.custom_layout;
+        [(HudCombatMode::Ground, ground), (HudCombatMode::Air, air)]
+            .into_iter()
+            .filter_map(|(mode, replaced)| replaced.then_some(mode))
+            .collect()
+    }
+
+    /// Gives a profile on Custom with no saved layout (a config from before layouts were
+    /// saved) its current values as the saved layout.
+    fn seed_custom_layouts(&mut self) {
+        if self.custom_layout.is_none() {
+            self.remember_custom();
+        }
+        if self.air.custom_layout.is_none() {
+            self.air.remember_custom();
         }
     }
 
     /// Applies a named HUD preset to the Ground Combat profile (preserving the Air profile),
     /// resetting toggles, scales, opacity, corner anchors, and custom drag positions to that
-    /// preset's canonical values. Selecting `Custom` keeps all current values.
+    /// preset's canonical values. Leaving Custom keeps its layout; selecting `Custom` from
+    /// another preset brings that layout back, or keeps the current values when none was saved.
     pub fn apply_preset(&mut self, preset: HudPreset) {
+        if preset == HudPreset::Custom {
+            if self.preset != HudPreset::Custom {
+                if let Some(layout) = self.custom_layout {
+                    layout.restore(self);
+                }
+            }
+            self.preset = HudPreset::Custom;
+            self.remember_custom();
+            return;
+        }
+        self.remember_custom();
+        let custom_layout = self.custom_layout.take();
         let air = self.air.clone();
         match preset {
             HudPreset::Full => {
@@ -2695,10 +3156,9 @@ impl HudSettings {
                     ..HudSettings::default()
                 };
             }
-            HudPreset::Custom => {
-                self.preset = HudPreset::Custom;
-            }
+            HudPreset::Custom => {} // handled above
         }
+        self.custom_layout = custom_layout;
     }
 
     /// Detects whether the current Ground Combat toggles, scales, opacity, and anchors match a
@@ -3433,6 +3893,24 @@ impl Settings {
         };
         settings.hud.air.subtitle_offset =
             zakuro_gpu::hud::clamp_subtitle_offset(settings.hud.air.subtitle_offset);
+        let clamp_subtitle_scale = |scale: f32| {
+            if scale.is_finite() {
+                scale.clamp(HudSettings::SUBTITLE_SCALE_MIN, HudSettings::SUBTITLE_SCALE_MAX)
+            } else {
+                1.0
+            }
+        };
+        if let Some(layout) = settings.hud.custom_layout.as_mut() {
+            layout.subtitle_scale = clamp_subtitle_scale(layout.subtitle_scale);
+            layout.subtitle_offset = zakuro_gpu::hud::clamp_subtitle_offset(layout.subtitle_offset);
+        }
+        if let Some(layout) = settings.hud.air.custom_layout.as_mut() {
+            layout.subtitle_scale = clamp_subtitle_scale(layout.subtitle_scale);
+            layout.subtitle_offset = zakuro_gpu::hud::clamp_subtitle_offset(layout.subtitle_offset);
+        }
+        // Configs from before Custom layouts were saved: a profile on Custom keeps its values
+        // and they become its saved layout.
+        settings.hud.seed_custom_layouts();
         Ok(settings)
     }
 
@@ -4416,6 +4894,291 @@ powers_pos = [22.0, 140.0]
         let saved = toml::to_string_pretty(&s).unwrap();
         let loaded = Settings::from_toml_str(&saved).unwrap();
         assert_eq!(loaded.hud, hud);
+    }
+
+    /// A Ground layout no preset matches, made the way the HUD tab makes one.
+    fn edited_ground_hud(hud: &mut HudSettings) {
+        hud.show_buffs = false;
+        hud.power_label = HudPowerLabel::AboveBar;
+        hud.health_scale = 1.35;
+        hud.subtitle_offset = [12.0, -8.0];
+        hud.hud_opacity = 0.70;
+        hud.counters_anchor = HudCorner::Custom;
+        hud.counters_pos = [140.0, 20.0];
+        hud.item_card_anchor = HudCorner::BottomLeft;
+        hud.sync_preset_for(HudCombatMode::Ground);
+    }
+
+    #[test]
+    fn custom_hud_layout_comes_back_after_trying_other_presets() {
+        let mut hud = HudSettings::default();
+        assert_eq!(hud.custom_layout, None);
+        edited_ground_hud(&mut hud);
+        assert_eq!(hud.preset, HudPreset::Custom);
+        let custom = hud.clone();
+        assert_eq!(hud.custom_layout, Some(HudCustomLayout::capture(&custom)));
+
+        for preset in [HudPreset::Full, HudPreset::Clean, HudPreset::Minimal, HudPreset::Off] {
+            hud.apply_preset_for(HudCombatMode::Ground, preset);
+            assert_eq!(hud.preset, preset);
+            assert_eq!(hud.detect_preset(), preset, "{preset:?} values are the preset's own");
+            assert_eq!(hud.custom_layout, custom.custom_layout, "{preset:?} keeps the Custom layout");
+        }
+        hud.apply_preset_for(HudCombatMode::Ground, HudPreset::Custom);
+        assert_eq!(hud, custom);
+        // choosing Custom while on Custom changes nothing
+        hud.apply_preset_for(HudCombatMode::Ground, HudPreset::Custom);
+        assert_eq!(hud, custom);
+
+        // the Air profile keeps its own Custom layout, untouched by the Ground one
+        hud.air.show_counters = false;
+        hud.air.powers_anchor = HudCorner::Custom;
+        hud.air.powers_pos = [300.0, 200.0];
+        hud.air.score_scale = 1.45;
+        // per-element opacities belong to the layout too (orbs faded, counters not)
+        hud.air.powers_opacity = 0.45;
+        hud.air.counters_opacity = 0.8;
+        hud.sync_preset_for(HudCombatMode::Air);
+        let air_custom = hud.air.clone();
+        assert_eq!(air_custom.preset, HudPreset::Custom);
+        hud.apply_preset_for(HudCombatMode::Air, HudPreset::Minimal);
+        hud.apply_preset_for(HudCombatMode::Ground, HudPreset::Clean);
+        assert_eq!(hud.air.preset, HudPreset::Minimal);
+        assert_eq!(hud.air.powers_opacity, 1.0, "presets show every element at full opacity");
+        hud.apply_preset_for(HudCombatMode::Air, HudPreset::Custom);
+        assert_eq!(hud.air, air_custom);
+        assert_eq!((hud.air.powers_opacity, hud.air.counters_opacity), (0.45, 0.8));
+        assert_eq!(hud.preset, HudPreset::Clean);
+        hud.apply_preset_for(HudCombatMode::Ground, HudPreset::Custom);
+        assert_eq!(HudSettings { air: air_custom.clone(), ..custom.clone() }, hud);
+
+        // Reset goes back to Full and keeps both saved layouts
+        hud.reset_profile(HudCombatMode::Ground);
+        hud.reset_profile(HudCombatMode::Air);
+        assert_eq!((hud.preset, hud.air.preset), (HudPreset::Full, HudPreset::Full));
+        assert_eq!(hud.custom_layout, Some(HudCustomLayout::capture(&custom)));
+        assert_eq!(hud.air.custom_layout, Some(AirHudCustomLayout::capture(&air_custom)));
+        hud.apply_preset_for(HudCombatMode::Ground, HudPreset::Custom);
+        hud.apply_preset_for(HudCombatMode::Air, HudPreset::Custom);
+        assert_eq!(HudSettings { air: air_custom.clone(), ..custom.clone() }, hud);
+    }
+
+    #[test]
+    fn custom_hud_layout_is_kept_across_restarts() {
+        let mut settings = Settings::default();
+        edited_ground_hud(&mut settings.hud);
+        settings.hud.air.hud_scale = 0.75;
+        settings.hud.sync_preset_for(HudCombatMode::Air);
+        let custom = settings.hud.clone();
+        settings.hud.apply_preset(HudPreset::Minimal);
+        settings.hud.air.apply_preset(HudPreset::Off);
+
+        let saved = toml::to_string_pretty(&settings).unwrap();
+        assert!(saved.contains("[hud.custom_layout]") && saved.contains("[hud.air.custom_layout]"), "{saved}");
+        let mut loaded = Settings::from_toml_str(&saved).unwrap();
+        assert_eq!(loaded.hud, settings.hud);
+        assert_eq!((loaded.hud.preset, loaded.hud.air.preset), (HudPreset::Minimal, HudPreset::Off));
+        loaded.hud.apply_preset_for(HudCombatMode::Ground, HudPreset::Custom);
+        loaded.hud.apply_preset_for(HudCombatMode::Air, HudPreset::Custom);
+        assert_eq!(loaded.hud, custom);
+
+        // saved while on Custom: loads the same, and stays the saved layout
+        let saved = toml::to_string_pretty(&loaded).unwrap();
+        assert_eq!(Settings::from_toml_str(&saved).unwrap(), loaded);
+    }
+
+    #[test]
+    fn custom_hud_layout_seeds_from_older_configs() {
+        // an older config on Custom: its layout stays and becomes the saved one
+        let mut old = Settings::default();
+        edited_ground_hud(&mut old.hud);
+        old.hud.custom_layout = None;
+        let text = toml::to_string_pretty(&old).unwrap();
+        assert!(!text.contains("custom_layout"));
+        let mut loaded = Settings::from_toml_str(&text).unwrap();
+        assert_eq!(HudSettings { custom_layout: None, ..loaded.hud.clone() }, old.hud);
+        assert_eq!(loaded.hud.custom_layout, Some(HudCustomLayout::capture(&old.hud)));
+        // the Air profile was on Full: nothing saved for it
+        assert_eq!(loaded.hud.air, AirHudSettings::default());
+        // loading what it saves changes nothing more
+        let resaved = toml::to_string_pretty(&loaded).unwrap();
+        assert_eq!(Settings::from_toml_str(&resaved).unwrap(), loaded);
+        // and the layout comes back after trying a preset
+        loaded.hud.apply_preset(HudPreset::Off);
+        loaded.hud.apply_preset(HudPreset::Custom);
+        assert_eq!(HudSettings { custom_layout: None, ..loaded.hud }, old.hud);
+
+        // an older config on a preset loads exactly as it did, with nothing saved
+        let mut clean = Settings::default();
+        clean.hud.apply_preset(HudPreset::Clean);
+        let text = toml::to_string_pretty(&clean).unwrap();
+        let loaded = Settings::from_toml_str(&text).unwrap();
+        assert_eq!(loaded.hud, clean.hud);
+        assert_eq!(loaded.hud.custom_layout, None);
+
+        // a hand-written v0.3-style [hud] table on Custom
+        let legacy = Settings::from_toml_str(
+            "[hud]\npreset = \"custom\"\nshow_counters = false\nhud_scale = 1.2\n\n[hud.air]\npreset = \"clean\"\n",
+        )
+        .unwrap();
+        assert!(!legacy.hud.show_counters);
+        let layout = legacy.hud.custom_layout.expect("seeded");
+        assert!(!layout.show_counters && (layout.hud_scale - 1.2).abs() < 1e-6);
+        assert_eq!(legacy.hud.air.custom_layout, None);
+
+        // a saved layout missing fields (or with unknown values) fills in the defaults
+        let partial = Settings::from_toml_str(
+            "[hud]\npreset = \"full\"\n\n[hud.custom_layout]\nshow_score = false\ncounters_anchor = \"middle\"\n",
+        )
+        .unwrap();
+        let layout = partial.hud.custom_layout.expect("kept");
+        assert_eq!(layout, HudCustomLayout { show_score: false, ..HudCustomLayout::default() });
+        // one that cannot be read is dropped, and a profile on Custom saves its values again
+        let unreadable = Settings::from_toml_str(
+            "[hud]\npreset = \"custom\"\nshow_score = false\ncustom_layout = \"oops\"\n\n[hud.air]\ncustom_layout = 3\n",
+        )
+        .unwrap();
+        assert!(!unreadable.hud.custom_layout.expect("seeded").show_score);
+        assert_eq!(unreadable.hud.air.custom_layout, None);
+    }
+
+    /// Loads a real settings.toml (`ZAKURO_SETTINGS_TOML=<path>`, only read) and checks its HUD
+    /// is unchanged, with a saved Custom layout only for a profile on Custom.
+    #[test]
+    #[ignore]
+    fn a_real_config_keeps_its_hud() {
+        let path = std::env::var("ZAKURO_SETTINGS_TOML").expect("set ZAKURO_SETTINGS_TOML");
+        let text = std::fs::read_to_string(path).unwrap();
+        let old: Settings = toml::from_str(&text).unwrap();
+        let loaded = Settings::from_toml_str(&text).unwrap();
+        let without_layouts = |hud: &HudSettings| {
+            let mut hud = hud.clone();
+            hud.custom_layout = None;
+            hud.air.custom_layout = None;
+            hud
+        };
+        assert_eq!(without_layouts(&loaded.hud), without_layouts(&old.hud));
+        assert_eq!(
+            loaded.hud.custom_layout.is_some(),
+            loaded.hud.preset == HudPreset::Custom || old.hud.custom_layout.is_some()
+        );
+        assert_eq!(
+            loaded.hud.air.custom_layout.is_some(),
+            loaded.hud.air.preset == HudPreset::Custom || old.hud.air.custom_layout.is_some()
+        );
+        let mut back = loaded.clone();
+        back.hud.apply_preset(HudPreset::Full);
+        back.hud.apply_preset(HudPreset::Custom);
+        if loaded.hud.preset == HudPreset::Custom {
+            assert_eq!(back.hud, loaded.hud);
+        }
+        eprintln!(
+            "ground: {:?} (layout saved: {}), air: {:?} (layout saved: {})",
+            loaded.hud.preset,
+            loaded.hud.custom_layout.is_some(),
+            loaded.hud.air.preset,
+            loaded.hud.air.custom_layout.is_some()
+        );
+    }
+
+    #[test]
+    fn only_edits_replacing_a_saved_custom_layout_on_a_preset_are_asked_about() {
+        let edit = |hud: &HudSettings, change: fn(&mut HudSettings)| {
+            let mut after = hud.clone();
+            change(&mut after);
+            after.sync_preset_for(HudCombatMode::Ground);
+            after.sync_preset_for(HudCombatMode::Air);
+            after.replaced_custom_layouts(hud)
+        };
+        let score_off: fn(&mut HudSettings) = |h| h.show_score = false;
+
+        // no saved layout: edits on a preset go through silently
+        let fresh = HudSettings::default();
+        assert!(edit(&fresh, score_off).is_empty());
+
+        // a saved layout and a built-in preset: the edit would replace it
+        let mut hud = HudSettings::default();
+        edited_ground_hud(&mut hud);
+        hud.apply_preset(HudPreset::Clean);
+        assert_eq!(edit(&hud, score_off), vec![HudCombatMode::Ground]);
+        // on Custom: edits just update the saved layout
+        let mut custom = hud.clone();
+        custom.apply_preset(HudPreset::Custom);
+        assert!(edit(&custom, score_off).is_empty());
+
+        // choosing presets, choosing Custom and Reset never ask
+        for change in [
+            (|h: &mut HudSettings| h.apply_preset(HudPreset::Off)) as fn(&mut HudSettings),
+            |h| h.apply_preset(HudPreset::Custom),
+            |h| h.reset_profile(HudCombatMode::Ground),
+            |h| h.reset_profile(HudCombatMode::Air),
+        ] {
+            let mut after = hud.clone();
+            change(&mut after);
+            assert!(after.replaced_custom_layouts(&hud).is_empty());
+        }
+
+        // a copy asks about the profile copied to, Ground and Air separately
+        let mut both = hud.clone();
+        both.air.show_counters = false;
+        both.air.sync_preset();
+        both.air.apply_preset(HudPreset::Full);
+        let mut copied = both.clone();
+        copied.health_scale = 1.3; // a Ground layout no preset matches, being copied over
+        copied.copy_profile(HudCombatMode::Ground, HudCombatMode::Air);
+        assert_eq!(copied.replaced_custom_layouts(&both), vec![HudCombatMode::Air]);
+        let mut copied = both.clone();
+        copied.copy_profile(HudCombatMode::Air, HudCombatMode::Ground);
+        assert_eq!(copied.replaced_custom_layouts(&both), vec![HudCombatMode::Ground]);
+    }
+
+    #[test]
+    fn editing_a_preset_makes_the_edit_the_custom_layout() {
+        let mut hud = HudSettings::default();
+        edited_ground_hud(&mut hud);
+        let first = hud.custom_layout;
+        hud.apply_preset(HudPreset::Full);
+
+        // an edit on a preset switches to Custom, and that layout is now the saved one
+        hud.show_score = false;
+        hud.sync_preset_for(HudCombatMode::Ground);
+        assert_eq!(hud.preset, HudPreset::Custom);
+        assert_ne!(hud.custom_layout, first);
+        let expected = HudSettings { show_score: false, ..HudSettings::default() };
+        assert_eq!(hud.custom_layout, Some(HudCustomLayout::capture(&expected)));
+
+        // edits on Custom keep the saved layout up to date
+        hud.score_scale = 0.8;
+        hud.sync_preset_for(HudCombatMode::Ground);
+        assert!((hud.custom_layout.unwrap().score_scale - 0.8).abs() < 1e-6);
+
+        // an edit that lands on a preset's values switches to it; the last Custom layout stays
+        let mut hud = HudSettings::default();
+        hud.show_score = false;
+        hud.sync_preset_for(HudCombatMode::Ground);
+        hud.show_score = true;
+        hud.sync_preset_for(HudCombatMode::Ground);
+        assert_eq!(hud.preset, HudPreset::Full);
+        assert!(!hud.custom_layout.unwrap().show_score);
+
+        // copying a profile is an edit of the profile copied to
+        let mut hud = HudSettings::default();
+        hud.air.apply_preset(HudPreset::Custom);
+        assert_eq!(hud.air.custom_layout, Some(AirHudCustomLayout::default()));
+        hud.air.apply_preset(HudPreset::Full);
+        hud.counters_scale = 1.4;
+        hud.copy_profile(HudCombatMode::Ground, HudCombatMode::Air);
+        assert_eq!(hud.air.preset, HudPreset::Custom);
+        assert!((hud.air.custom_layout.unwrap().counters_scale - 1.4).abs() < 1e-6);
+
+        // Custom chosen before any layout was saved starts from the current values
+        let mut hud = HudSettings::default();
+        hud.apply_preset(HudPreset::Minimal);
+        let minimal = hud.clone();
+        hud.apply_preset(HudPreset::Custom);
+        assert_eq!(hud.preset, HudPreset::Custom);
+        assert_eq!(HudSettings { preset: HudPreset::Minimal, custom_layout: None, ..hud.clone() }, minimal);
+        assert_eq!(hud.custom_layout, Some(HudCustomLayout::capture(&minimal)));
     }
 
     #[test]

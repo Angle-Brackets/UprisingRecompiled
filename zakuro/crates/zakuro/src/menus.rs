@@ -384,6 +384,9 @@ pub struct Menus {
     pub changelog_open: bool,
     /// Active combat HUD profile selected in Settings -> HUD and the HUD Layout Designer.
     pub hud_combat_mode: crate::settings::HudCombatMode,
+    /// An edit on a built-in HUD preset held back until the player agrees it replaces their
+    /// saved Custom HUD.
+    pub hud_replace_prompt: Option<crate::kiu_options::HudReplacePrompt>,
     /// Active tab in the unified parchment settings page.
     pub settings_tab: SettingsTab,
     /// Page navigation animation progress: 0.0 = Setup/Pause, 1.0 = Settings page.

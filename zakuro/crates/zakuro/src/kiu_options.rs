@@ -39,6 +39,10 @@ impl Menus {
         let mut actions = Vec::new();
         let eased = self.step_settings_anim(ctx);
         let vis = ((eased - 0.35) / 0.65).clamp(0.0, 1.0);
+        if !self.parchment_settings_target() {
+            // closing the settings cancels a held HUD edit
+            self.hud_replace_prompt = None;
+        }
         if vis <= 0.01 {
             if !self.parchment_settings_target() {
                 self.hud_editor_open = false;
@@ -50,6 +54,9 @@ impl Menus {
         }
 
         let before = settings.clone();
+        // Esc / B answers an open HUD prompt with Cancel, before the editor or page below sees it.
+        let prompt_escape = self.hud_replace_prompt.is_some()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let screen = ctx.content_rect();
         let outer_pad = 32.0_f32;
         let width = (screen.width() - outer_pad).clamp(320.0, 756.0);
@@ -202,11 +209,51 @@ impl Menus {
             self.rebinding = None;
             self.rebind_capture.clear();
             self.rebinding_pad = None;
+            self.hud_replace_prompt = None;
         }
+        self.hold_hud_edit_replacing_custom(ctx, &before.hud, &mut settings.hud, prompt_escape);
         if *settings != before {
             actions.push(Action::Settings);
         }
         actions
+    }
+
+    /// Holds back an edit made on a built-in HUD preset that would replace the profile's saved
+    /// Custom layout, and asks first. While the question is open, nothing else changes the HUD.
+    fn hold_hud_edit_replacing_custom(
+        &mut self,
+        ctx: &egui::Context,
+        before: &HudSettings,
+        hud: &mut HudSettings,
+        escape: bool,
+    ) {
+        if self.hud_replace_prompt.is_none() {
+            let modes = hud.replaced_custom_layouts(before);
+            if modes.is_empty() {
+                return;
+            }
+            self.hud_replace_prompt = Some(HudReplacePrompt { edited: hud.clone(), modes, focus: 0, focus_placed: false });
+        }
+        *hud = before.clone();
+        let viewed = self.hud_combat_mode;
+        let Some(prompt) = self.hud_replace_prompt.as_mut() else { return };
+        let choice = if escape { Some(HudReplaceChoice::Cancel) } else { draw_hud_replace_prompt(ctx, prompt, viewed) };
+        match choice {
+            None => {}
+            Some(HudReplaceChoice::Cancel) => self.hud_replace_prompt = None,
+            Some(HudReplaceChoice::Replace) => {
+                if let Some(prompt) = self.hud_replace_prompt.take() {
+                    *hud = prompt.edited;
+                }
+            }
+            Some(HudReplaceChoice::EditCustom) => {
+                if let Some(prompt) = self.hud_replace_prompt.take() {
+                    for mode in prompt.modes {
+                        hud.apply_preset_for(mode, HudPreset::Custom);
+                    }
+                }
+            }
+        }
     }
 
     fn draw_tab_bar(&mut self, ui: &mut Ui, vis: f32) {
@@ -4715,7 +4762,7 @@ fn tab_hud(
             row(
                 ui,
                 "HUD preset",
-                "Quickly switch between Full, Clean, Minimal, Off, or your own Custom layout for this combat mode.",
+                "Quickly switch between Full, Clean, Minimal, Off, or your own Custom layout for this combat mode. Your Custom layout is remembered while you try the others.",
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -4730,7 +4777,10 @@ fn tab_hud(
                                     }
                                 }
                             });
-                        if parchment_button(ui, reset_btn_label, vec2(138.0, 26.0), false).clicked() {
+                        if parchment_button(ui, reset_btn_label, vec2(138.0, 26.0), false)
+                            .on_hover_text("Back to the Full preset. Your saved Custom layout is kept.")
+                            .clicked()
+                        {
                             settings.hud.reset_profile(mode);
                         }
                     })
@@ -7864,6 +7914,129 @@ fn footer(ui: &mut Ui, text: &str, alpha: f32) {
 }
 
 /// Parchment widget styling: crisp ink on white, warm gold-parchment fill on hover/active/open.
+/// An edit made on a built-in HUD preset, held until the player agrees that it replaces their
+/// saved Custom HUD.
+pub struct HudReplacePrompt {
+    /// The HUD with the edit made (on Custom, with the edit as the saved layout).
+    edited: HudSettings,
+    /// The profiles whose saved Custom layout the edit replaces.
+    modes: Vec<HudCombatMode>,
+    /// The button keyboard / controller focus is on (0 Cancel, 1 Replace Custom, 2 Edit my
+    /// Custom HUD instead).
+    focus: usize,
+    /// Focus has been put on Cancel, so a stray A / Enter changes nothing.
+    focus_placed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HudReplaceChoice {
+    Cancel,
+    Replace,
+    EditCustom,
+}
+
+/// Parchment question shown before an edit on a built-in preset replaces the saved Custom HUD.
+fn draw_hud_replace_prompt(
+    ctx: &egui::Context,
+    prompt: &mut HudReplacePrompt,
+    viewed: HudCombatMode,
+) -> Option<HudReplaceChoice> {
+    // An edit of the profile on screen can go to its Custom HUD instead; a copy into the
+    // other profile only asks whether to replace.
+    let own_profile = prompt.modes == [viewed];
+    let (title, text) = if own_profile {
+        ("EDIT THIS PRESET?", format!("Your changes will replace your saved Custom HUD for {}.", viewed.name()))
+    } else {
+        let names: Vec<&str> = prompt.modes.iter().map(|mode| mode.name()).collect();
+        ("REPLACE CUSTOM HUD?", format!("This will replace your saved Custom HUD for {}.", names.join(" and ")))
+    };
+    let screen = ctx.content_rect();
+    let width = (screen.width() - 48.0).clamp(280.0, 460.0);
+    let inner_w = width - 36.0;
+    let mut choice = None;
+    // Buttons in order: Cancel, Replace Custom, then Edit my Custom HUD instead (if shown).
+    let mut buttons: Vec<egui::Response> = Vec::with_capacity(3);
+    let modal = egui::Modal::new(egui::Id::new("kiu_hud_replace_custom"))
+        .frame(parchment_frame(18, 1.0))
+        .backdrop_color(Color32::from_black_alpha(110))
+        .show(ctx, |ui| {
+            paper(ui.visuals_mut());
+            ui.set_width(inner_w);
+            let (title_rect, _) = ui.allocate_exact_size(vec2(inner_w, 34.0), Sense::hover());
+            heavy_title(ui.painter(), title, title_rect.center().x, title_rect.min.y, 0.85);
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(text.as_str()).color(INK)).wrap());
+            ui.add_space(12.0);
+            let (cancel_w, replace_w, gap) = (120.0, 160.0, 10.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(((inner_w - cancel_w - replace_w - gap) * 0.5).max(0.0));
+                buttons.push(parchment_button(ui, "Cancel", vec2(cancel_w, 30.0), false));
+                ui.add_space(gap);
+                buttons.push(parchment_button(ui, "Replace Custom", vec2(replace_w, 30.0), true));
+            });
+            if own_profile {
+                ui.add_space(8.0);
+                let edit_w = (cancel_w + replace_w + gap).min(inner_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(((inner_w - edit_w) * 0.5).max(0.0));
+                    buttons.push(
+                        parchment_button(ui, "Edit my Custom HUD instead", vec2(edit_w, 30.0), false)
+                            .on_hover_text("Switch to your saved Custom HUD and leave this preset as it is."),
+                    );
+                });
+            }
+        });
+    let picks = [HudReplaceChoice::Cancel, HudReplaceChoice::Replace, HudReplaceChoice::EditCustom];
+    if let Some(index) = buttons.iter().position(egui::Response::clicked) {
+        choice = Some(picks[index]);
+    } else if modal.backdrop_response.clicked() {
+        choice = Some(HudReplaceChoice::Cancel);
+    }
+
+    // Keep keyboard / controller focus on these buttons (focus starts on Cancel, so a stray
+    // A / Enter changes nothing): arrows and Tab move between them and never to the page below.
+    let count = buttons.len();
+    let current = buttons.iter().position(egui::Response::has_focus).unwrap_or(prompt.focus).min(count - 1);
+    let (left, right, up, down, next, prev) = ctx.input(|i| {
+        let tab = i.key_pressed(egui::Key::Tab);
+        (
+            i.key_pressed(egui::Key::ArrowLeft),
+            i.key_pressed(egui::Key::ArrowRight),
+            i.key_pressed(egui::Key::ArrowUp),
+            i.key_pressed(egui::Key::ArrowDown),
+            tab && !i.modifiers.shift,
+            tab && i.modifiers.shift,
+        )
+    });
+    let target = if !prompt.focus_placed {
+        0
+    } else if right && current == 0 {
+        1
+    } else if left && current == 1 {
+        0
+    } else if down && current < 2 && count > 2 {
+        2
+    } else if up && current == 2 {
+        0
+    } else if next {
+        (current + 1) % count
+    } else if prev {
+        (current + count - 1) % count
+    } else {
+        current
+    };
+    prompt.focus = target;
+    prompt.focus_placed = true;
+    let target_id = buttons[target].id;
+    ctx.memory_mut(|m| {
+        m.move_focus(egui::FocusDirection::None);
+        m.request_focus(target_id);
+    });
+    choice
+}
+
 fn paper(visuals: &mut egui::Visuals) {
     visuals.override_text_color = Some(INK);
     visuals.extreme_bg_color = Color32::WHITE;
@@ -10161,6 +10334,7 @@ mod tests {
         .drop_without_applying_deltas();
         assert!((settings.hud.air.counters_scale - 1.05).abs() < 1e-4, "Air counters scale={}", settings.hud.air.counters_scale);
         assert!((settings.hud.counters_scale - 1.0).abs() < 1e-4, "Ground counters scale must stay untouched");
+        assert!(menus.hud_replace_prompt.is_none(), "no saved Custom HUD: nothing to ask");
         assert_eq!(settings.hud.air.preset, HudPreset::Custom);
         assert_eq!(settings.hud.preset, HudPreset::Full);
 
@@ -10179,6 +10353,10 @@ mod tests {
         .drop_without_applying_deltas();
         assert!((settings.hud.air.counters_scale - 1.0).abs() < 1e-4);
         assert_eq!(settings.hud.air.preset, HudPreset::Full);
+        // the Custom layout made with '+' is kept, for choosing Custom again
+        let saved = settings.hud.air.custom_layout.expect("Air Custom layout saved by the edit");
+        assert!((saved.counters_scale - 1.05).abs() < 1e-4);
+        assert_eq!(settings.hud.custom_layout, None);
 
         // Also render Air mode in tab_hud (non-modal) cleanly.
         menus.hud_editor_open = false;
@@ -10186,6 +10364,202 @@ mod tests {
             let _ = menus.options(ui.ctx(), &mut settings, None, &mut hud_preview);
         })
         .drop_without_applying_deltas();
+    }
+
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// One settings frame with `keys` pressed; returns the frame's actions and output events.
+    fn settings_frame(
+        ctx: &egui::Context,
+        menus: &mut Menus,
+        settings: &mut Settings,
+        hud_preview: &mut HudPreviewCache,
+        keys: &[egui::Key],
+    ) -> (Vec<Action>, Vec<egui::output::OutputEvent>) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        input.events.extend(keys.iter().map(|&key| key_event(key)));
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(input, |ui| {
+            actions = menus.options(ui.ctx(), settings, None, hud_preview);
+        });
+        let events = std::mem::take(&mut output.platform_output.events);
+        output.drop_without_applying_deltas();
+        (actions, events)
+    }
+
+    #[test]
+    fn hud_editor_asks_before_an_edit_on_a_preset_replaces_the_custom_hud() {
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        // a saved Air Custom HUD (score hidden), then the Full preset
+        settings.hud.air.show_score = false;
+        settings.hud.air.sync_preset();
+        settings.hud.air.apply_preset(HudPreset::Full);
+        let saved = settings.hud.air.custom_layout.expect("saved Custom HUD");
+        let mut menus = Menus::default();
+        menus.kiu_mode = true;
+        menus.settings_open = true;
+        menus.settings_anim = 1.0;
+        menus.settings_tab = SettingsTab::Hud;
+        menus.hud_editor_open = true;
+        menus.hud_combat_mode = HudCombatMode::Air;
+        let mut hud_preview = HudPreviewCache::default();
+        let mut frame = |menus: &mut Menus, settings: &mut Settings, keys: &[egui::Key]| {
+            settings_frame(&ctx, menus, settings, &mut hud_preview, keys).0
+        };
+        frame(&mut menus, &mut settings, &[]);
+        let full = settings.hud.clone();
+
+        // '+' on Full would replace the saved Custom HUD: held, and asked about
+        let actions = frame(&mut menus, &mut settings, &[egui::Key::Plus]);
+        assert!(menus.hud_replace_prompt.is_some());
+        assert_eq!(settings.hud, full, "the edit waits for an answer");
+        assert!(!actions.contains(&Action::Settings));
+        // nothing below changes the HUD while it is open
+        frame(&mut menus, &mut settings, &[egui::Key::Plus, egui::Key::ArrowLeft]);
+        assert_eq!(settings.hud, full);
+        // focus starts on Cancel: Enter (A) changes nothing
+        frame(&mut menus, &mut settings, &[egui::Key::Enter]);
+        assert!(menus.hud_replace_prompt.is_none());
+        assert_eq!(settings.hud, full);
+
+        // Esc (B) cancels too, and leaves the HUD Layout editor open
+        frame(&mut menus, &mut settings, &[egui::Key::Plus]);
+        assert!(menus.hud_replace_prompt.is_some());
+        frame(&mut menus, &mut settings, &[egui::Key::Escape]);
+        assert!(menus.hud_replace_prompt.is_none());
+        assert!(menus.hud_editor_open && menus.settings_open);
+        assert_eq!(settings.hud, full);
+        assert_eq!(settings.hud.air.custom_layout, Some(saved));
+
+        // Replace Custom applies the edit, switches to Custom and saves it as the Custom HUD
+        frame(&mut menus, &mut settings, &[egui::Key::Plus]);
+        frame(&mut menus, &mut settings, &[egui::Key::ArrowRight]);
+        let actions = frame(&mut menus, &mut settings, &[egui::Key::Enter]);
+        assert!(menus.hud_replace_prompt.is_none());
+        assert!(actions.contains(&Action::Settings));
+        assert_eq!(settings.hud.air.preset, HudPreset::Custom);
+        assert!((settings.hud.air.counters_scale - 1.05).abs() < 1e-4);
+        let replaced = settings.hud.air.custom_layout.expect("saved");
+        assert!(replaced.show_score && (replaced.counters_scale - 1.05).abs() < 1e-4);
+        assert_eq!(settings.hud.custom_layout, None, "the Ground profile is not touched");
+
+        // on Custom, further edits are not asked about
+        frame(&mut menus, &mut settings, &[egui::Key::Plus]);
+        assert!(menus.hud_replace_prompt.is_none());
+        assert!((settings.hud.air.counters_scale - 1.10).abs() < 1e-4);
+        let custom = settings.hud.air.clone();
+
+        // back on a preset it asks again; "Edit my Custom HUD instead" drops the edit and
+        // goes to the saved Custom HUD
+        settings.hud.air.apply_preset(HudPreset::Minimal);
+        frame(&mut menus, &mut settings, &[egui::Key::Plus]);
+        assert!(menus.hud_replace_prompt.is_some());
+        frame(&mut menus, &mut settings, &[egui::Key::ArrowDown]);
+        frame(&mut menus, &mut settings, &[egui::Key::Enter]);
+        assert!(menus.hud_replace_prompt.is_none());
+        assert_eq!(settings.hud.air, custom);
+
+        // closing the settings drops a held edit
+        settings.hud.air.apply_preset(HudPreset::Clean);
+        frame(&mut menus, &mut settings, &[egui::Key::Plus]);
+        assert!(menus.hud_replace_prompt.is_some());
+        menus.settings_open = false;
+        frame(&mut menus, &mut settings, &[]);
+        assert!(menus.hud_replace_prompt.is_none());
+        assert_eq!(settings.hud.air.preset, HudPreset::Clean);
+    }
+
+    #[test]
+    fn hud_tab_asks_before_an_edit_on_a_preset_replaces_the_custom_hud() {
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        // a saved Ground Custom HUD (health bar hidden), then the Full preset
+        settings.hud.show_health = false;
+        settings.hud.sync_preset();
+        settings.hud.apply_preset(HudPreset::Full);
+        let saved = settings.hud.custom_layout;
+        let mut menus = Menus::default();
+        menus.kiu_mode = true;
+        menus.settings_open = true;
+        menus.settings_anim = 1.0;
+        menus.settings_tab = SettingsTab::Hud;
+        let mut hud_preview = HudPreviewCache::default();
+        let mut frame = |menus: &mut Menus, settings: &mut Settings, keys: &[egui::Key]| {
+            settings_frame(&ctx, menus, settings, &mut hud_preview, keys).1
+        };
+        for _ in 0..3 {
+            frame(&mut menus, &mut settings, &[]);
+        }
+        // Tab (as the keyboard and controller do) to the "Score" checkbox in the HUD tab rows
+        let mut score = None;
+        for _ in 0..120 {
+            let events = frame(&mut menus, &mut settings, &[egui::Key::Tab]);
+            let found = events.iter().any(|event| {
+                matches!(event, egui::output::OutputEvent::FocusGained(info)
+                    if info.typ == egui::WidgetType::Checkbox && info.label.as_deref() == Some("Score"))
+            });
+            if found {
+                score = ctx.memory(|m| m.focused());
+                break;
+            }
+        }
+        let score = score.expect("Score checkbox reachable with Tab");
+        let full = settings.hud.clone();
+
+        // ticking it off on Full asks first
+        frame(&mut menus, &mut settings, &[egui::Key::Space]);
+        assert!(menus.hud_replace_prompt.is_some());
+        assert_eq!(settings.hud, full);
+        frame(&mut menus, &mut settings, &[egui::Key::Escape]);
+        assert!(menus.hud_replace_prompt.is_none());
+        assert!(menus.settings_open, "Esc answered the question, the settings stay open");
+        assert_eq!(settings.hud, full);
+        assert_eq!(settings.hud.custom_layout, saved);
+
+        // asked again, and replaced
+        ctx.memory_mut(|m| m.request_focus(score));
+        frame(&mut menus, &mut settings, &[]);
+        frame(&mut menus, &mut settings, &[egui::Key::Space]);
+        assert!(menus.hud_replace_prompt.is_some());
+        frame(&mut menus, &mut settings, &[egui::Key::ArrowRight]);
+        frame(&mut menus, &mut settings, &[egui::Key::Enter]);
+        assert!(menus.hud_replace_prompt.is_none());
+        assert_eq!(settings.hud.preset, HudPreset::Custom);
+        assert!(!settings.hud.show_score && settings.hud.show_health);
+        let layout = settings.hud.custom_layout.expect("saved");
+        assert!(!layout.show_score && layout.show_health);
+
+        // with no saved Custom HUD, the same edit goes straight through
+        let mut fresh = Settings::default();
+        let mut fresh_menus = Menus::default();
+        fresh_menus.kiu_mode = true;
+        fresh_menus.settings_open = true;
+        fresh_menus.settings_anim = 1.0;
+        fresh_menus.settings_tab = SettingsTab::Hud;
+        let ctx = egui::Context::default();
+        let mut hud_preview = HudPreviewCache::default();
+        for _ in 0..3 {
+            settings_frame(&ctx, &mut fresh_menus, &mut fresh, &mut hud_preview, &[]);
+        }
+        let mut found = false;
+        for _ in 0..120 {
+            let (_, events) = settings_frame(&ctx, &mut fresh_menus, &mut fresh, &mut hud_preview, &[egui::Key::Tab]);
+            if events.iter().any(|event| {
+                matches!(event, egui::output::OutputEvent::FocusGained(info) if info.label.as_deref() == Some("Score"))
+            }) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found);
+        settings_frame(&ctx, &mut fresh_menus, &mut fresh, &mut hud_preview, &[egui::Key::Space]);
+        assert!(fresh_menus.hud_replace_prompt.is_none());
+        assert_eq!(fresh.hud.preset, HudPreset::Custom);
+        assert!(!fresh.hud.show_score);
     }
 
     #[test]
