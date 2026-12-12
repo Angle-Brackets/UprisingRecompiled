@@ -33,6 +33,8 @@ pub enum Action {
     ChooseBackground,
     /// pick the picture the cameras see.
     ChooseCameraPicture,
+    /// pick a font file for the game's text.
+    ChooseFont,
     /// save the game's state to the slot chosen, or load it from there.
     SaveState,
     LoadState,

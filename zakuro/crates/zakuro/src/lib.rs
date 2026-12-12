@@ -412,6 +412,7 @@ fn init_app(
     if kiu_mode {
         settings.language = settings.language.clamp_for_kiu_eur();
     }
+    zakuro_core::services::shared_font::set_font_override(settings.font_path.clone());
     #[cfg(target_os = "android")]
     {
         settings.renderer = Renderer::Vulkan;
@@ -2124,6 +2125,7 @@ enum PendingDialogKind {
     ChooseFolder,
     ChooseCameraPicture,
     ChooseBackground,
+    ChooseFont,
 }
 
 enum DialogMode {
@@ -4159,6 +4161,7 @@ impl App {
                 PendingDialogKind::ChooseBackground => {
                     (android_bridge::PICK_BACKGROUND, "image/*", "background")
                 }
+                PendingDialogKind::ChooseFont => (android_bridge::PICK_FONT, "*/*", "font"),
                 PendingDialogKind::ImportSaveFiles => {
                     (android_bridge::PICK_SAVE_FILES, "*/*", "save")
                 }
@@ -4240,6 +4243,12 @@ impl App {
                     rfd::FileDialog::new()
                         .set_title("A picture for the library")
                         .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"]),
+                    DialogMode::PickFile,
+                ),
+                PendingDialogKind::ChooseFont => (
+                    rfd::FileDialog::new()
+                        .set_title("A font for the game's text")
+                        .add_filter("Fonts (.ttf, .otf, .ttc, .otc)", &["ttf", "otf", "ttc", "otc", "TTF", "OTF", "TTC", "OTC"]),
                     DialogMode::PickFile,
                 ),
             };
@@ -4502,6 +4511,21 @@ impl App {
             (PendingDialogKind::ChooseBackground, DialogOutcome::File(Some(file))) => {
                 self.settings.background = Some(file);
                 self.settings.save();
+            }
+            (PendingDialogKind::ChooseFont, DialogOutcome::File(Some(file))) => {
+                let name = file.file_name().map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned());
+                match zakuro_core::services::shared_font::check_font_file(&file) {
+                    Ok(draws) => {
+                        log::info!("font for the game's text set to {} ({draws})", file.display());
+                        self.settings.font_path = Some(file);
+                        self.apply_settings();
+                        self.menus.toast = Some((format!("{name} will draw the game's text after a restart."), Instant::now()));
+                    }
+                    Err(why) => {
+                        log::warn!("font {} turned down: it {why}", file.display());
+                        self.menus.message = Some(format!("{name} can't draw the game's text: it {why}."));
+                    }
+                }
             }
             _ => {}
         }
@@ -6359,6 +6383,9 @@ impl App {
         self.ensure_data_dir_initialized();
         self.zoom_save_deadline = None;
         self.settings.save();
+        // the shared font's stand-in is made once, a change here shows from
+        // the next start, or from this one before a game has asked for it.
+        zakuro_core::services::shared_font::set_font_override(self.settings.font_path.clone());
         let wanted_res = self.settings.resolution.clamp(1, zakuro_gpu::MAX_SCALE);
         let cli_res_pinned = self.options.resolution.is_some();
         let slider = self.settings.slider_3d();
@@ -6828,6 +6855,9 @@ impl App {
             }
             Action::ChooseBackground => {
                 self.open_picker(PendingDialogKind::ChooseBackground);
+            }
+            Action::ChooseFont => {
+                self.open_picker(PendingDialogKind::ChooseFont);
             }
             Action::Rescan => {
                 if let Some(folder) = self.settings.games.clone() {

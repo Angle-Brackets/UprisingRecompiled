@@ -2948,6 +2948,11 @@ pub struct Settings {
     pub achievement_popups: AchievementPopupMode,
     /// a picture behind the library.
     pub background: Option<PathBuf>,
+    /// a font file for the shared font's stand-in (the game's text) to draw
+    /// with in place of the one found on the system, None to search. the
+    /// ZAKURO_FONT variable still comes first.
+    #[serde(default)]
+    pub font_path: Option<PathBuf>,
     /// how much of it shows, 0 to 1.
     pub background_opacity: f32,
     pub keys: Keys,
@@ -3160,6 +3165,7 @@ impl Default for Settings {
             discord_presence: false,
             achievement_popups: AchievementPopupMode::Auto,
             background: None,
+            font_path: None,
             background_opacity: 0.35,
             keys: Keys::default(),
             pad: PadButtons::default(),
@@ -3674,6 +3680,22 @@ mod tests {
         let text = toml::to_string_pretty(&settings).unwrap();
         let loaded: Settings = toml::from_str(&text).unwrap();
         assert_eq!(loaded.rom_path, Some(PathBuf::from("/roms/kiu_usa.cci")));
+    }
+
+    /// settings saved before the font could be chosen load with the search
+    /// left to choose, and a chosen font comes back as it was saved.
+    #[test]
+    fn font_path_roundtrips_and_defaults_to_the_search() {
+        let older: Settings = toml::from_str("show_fps = false\nbackground_opacity = 0.5\n").unwrap();
+        assert_eq!(older.font_path, None);
+        assert_eq!(older.background_opacity, 0.5);
+
+        let settings = Settings { font_path: Some(PathBuf::from("/userdata/fonts/NotoSansCJK-Medium.ttc")), ..Settings::default() };
+        let text = toml::to_string_pretty(&settings).unwrap();
+        let loaded: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(loaded.font_path, settings.font_path);
+        let cleared: Settings = toml::from_str(&toml::to_string_pretty(&Settings::default()).unwrap()).unwrap();
+        assert_eq!(cleared.font_path, None);
     }
 
     #[test]

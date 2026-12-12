@@ -422,22 +422,35 @@ fn pua_stand_in(character: char) -> Option<char> {
 fn host_face() -> Option<&'static Face> {
     static FACE: std::sync::OnceLock<Option<Face>> = std::sync::OnceLock::new();
     FACE.get_or_init(|| {
-        let (path, data, fallbacks) = host_font()?;
-        let fb_slices: Vec<&[u8]> = fallbacks.iter().map(Vec::as_slice).collect();
-        #[allow(unused_mut)]
-        let mut face = rasterize_with_fallbacks(&data, &fb_slices)?;
-        let glyph_count = face.glyphs.len();
-        let fb_count = fb_slices.len();
-        #[cfg(not(target_os = "horizon"))]
-        {
-            face.hd_font = Some(std::sync::Arc::new(HdFontSource { primary: data, fallbacks }));
+        let face = host_font().and_then(|HostFont { path, data, fallbacks, borrowed, active }| {
+            let fb_slices: Vec<&[u8]> = fallbacks.iter().map(Vec::as_slice).collect();
+            #[allow(unused_mut)]
+            let mut face = rasterize_with_fallbacks(&data, &fb_slices)?;
+            let glyph_count = face.glyphs.len();
+            let fb_count = fb_slices.len();
+            #[cfg(not(target_os = "horizon"))]
+            {
+                face.hd_font = Some(std::sync::Arc::new(HdFontSource { primary: data, fallbacks }));
+            }
+            log::info!(
+                "the shared font's stand-in draws {glyph_count} characters from {} (from {}{borrowed}, +{fb_count} fallback font(s){})",
+                path.display(),
+                active.origin.describe(),
+                if cfg!(not(target_os = "horizon")) { ", 4x HD vector sheets enabled" } else { "" },
+            );
+            let _ = ACTIVE_FONT.set(active);
+            Some(face)
+        });
+        if face.is_none() {
+            log::warn!("no font found can draw a title's text, the shared font's stand-in draws ASCII with its bitmap font");
+            let _ = ACTIVE_FONT.set(ActiveFont {
+                path: "the built-in bitmap font".into(),
+                summary: "the built-in bitmap font (ASCII only)".into(),
+                origin: FontOrigin::Bitmap,
+                requested: FONT_OVERRIDE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
+            });
         }
-        log::info!(
-            "the shared font's stand-in draws {glyph_count} characters from {} (+{fb_count} fallback font(s){})",
-            path.display(),
-            if cfg!(not(target_os = "horizon")) { ", 4x HD vector sheets enabled" } else { "" },
-        );
-        Some(face)
+        face
     })
     .as_ref()
 }
@@ -718,8 +731,13 @@ pub fn set_frontend_cjk_font(data: &[u8]) {
     let _ = FRONTEND_CJK_FONT.set(data.to_vec());
 }
 
-/// font files the user may place by hand: the ZAKURO_FONT variable first,
-/// then these. any TrueType/OpenType font with kana in it will do.
+/// the variable naming a font file to draw with, ahead of the frontend's
+/// setting and the search.
+pub const FONT_VARIABLE: &str = "ZAKURO_FONT";
+
+/// font files the user may place by hand, tried after the font the
+/// ZAKURO_FONT variable or the frontend's setting names. any TrueType or
+/// OpenType font with kana and Latin letters in it will do.
 const USER_FONT_PATHS: &[&str] = &[
     "sdmc:/switch/uprisingnx/data/font.ttf",
     "sdmc:/switch/uprisingnx/data/font.otf",
@@ -727,10 +745,337 @@ const USER_FONT_PATHS: &[&str] = &[
     "sdmc:/switch/uprisingnx/font.ttf",
 ];
 
-/// the first font for Japanese (or user-placed Latin/serif font backed by
-/// FRONTEND_FONT / CJK fallbacks for missing glyphs) the host has, and where it is.
-fn host_font() -> Option<(std::path::PathBuf, Vec<u8>, Vec<Vec<u8>>)> {
-    let frontend = FRONTEND_FONT.get().filter(|d| usable(d)).cloned();
+/// the font file the frontend's settings name, if any.
+static FONT_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// names a font file for the stand-in to draw with in place of the one the
+/// search finds, None to search. the ZAKURO_FONT variable still comes
+/// first. the stand-in is made once, the first time a title asks for the
+/// shared font, so a change after that shows at the next start.
+pub fn set_font_override(path: Option<std::path::PathBuf>) {
+    *FONT_OVERRIDE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+}
+
+/// where the font the stand-in draws with came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontOrigin {
+    /// the ZAKURO_FONT variable named it.
+    Variable,
+    /// the frontend's setting named it.
+    Setting,
+    /// it was placed by hand where the stand-in looks.
+    PlacedByHand,
+    /// the search found it among the system's fonts.
+    System,
+    /// the frontend handed it over.
+    Frontend,
+    /// no font would do, the small bitmap font of our own draws ASCII.
+    Bitmap,
+}
+
+impl FontOrigin {
+    fn describe(self) -> &'static str {
+        match self {
+            FontOrigin::Variable => "the ZAKURO_FONT variable",
+            FontOrigin::Setting => "the font setting",
+            FontOrigin::PlacedByHand => "the places for a font placed by hand",
+            FontOrigin::System => "the search of the system's fonts",
+            FontOrigin::Frontend => "the frontend",
+            FontOrigin::Bitmap => "the built-in bitmap font",
+        }
+    }
+}
+
+/// the font the stand-in was made with, for a frontend to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveFont {
+    /// the font file, or a description where there is none.
+    pub path: std::path::PathBuf,
+    /// its file name and those of any fonts it borrows characters from.
+    pub summary: String,
+    pub origin: FontOrigin,
+    /// the font the frontend's setting named when the stand-in was made.
+    pub requested: Option<std::path::PathBuf>,
+}
+
+static ACTIVE_FONT: std::sync::OnceLock<ActiveFont> = std::sync::OnceLock::new();
+
+/// the font the stand-in was made with, None until a title first asks for
+/// the shared font (or ever, when a dump of the console's font is used).
+pub fn active_font() -> Option<&'static ActiveFont> {
+    ACTIVE_FONT.get()
+}
+
+/// what a font file can draw, as far as the stand-in is concerned: kana for
+/// Japanese, the Latin letters and digits every language's text uses, and
+/// Simplified Chinese for fan translations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Coverage {
+    kana: bool,
+    latin: bool,
+    simplified: bool,
+}
+
+impl Coverage {
+    fn complete(self) -> bool {
+        self.kana && self.latin
+    }
+
+    /// why the font cannot draw a title's text on its own, if it cannot.
+    fn lacking(self) -> Option<&'static str> {
+        match (self.kana, self.latin) {
+            (true, true) => None,
+            (true, false) => Some("has Japanese but no Latin letters"),
+            (false, true) => Some("has Latin letters but no Japanese"),
+            (false, false) => Some("has neither Japanese nor Latin letters"),
+        }
+    }
+}
+
+/// a font file that could not be used, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Unread {
+    /// there is no file there, which for the places searched is no news.
+    Missing,
+    Broken(String),
+}
+
+/// the characters a font needs outlines for to count as having kana, and
+/// as having the Latin alphabet. DroidSansFallback, which fontconfig names
+/// for Japanese on some systems (Batocera), has the kana and no letters.
+const KANA_PROBES: &[char] = &['\u{3042}', '\u{30A2}', '\u{3093}'];
+const LATIN_PROBES: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/// what a font file's face for Japanese (or its first face) can draw, an
+/// error where it is no font ab_glyph can read.
+fn coverage(data: &[u8]) -> Result<Coverage, String> {
+    use ab_glyph::Font;
+    let face = open_font_for(data, Some('\u{3042}')).ok_or("is not a font file this build can read")?;
+    if face.units_per_em().is_none() {
+        return Err("has no units per em".into());
+    }
+    let draws = |character: char| {
+        let id = face.glyph_id(character);
+        id.0 != 0 && face.outline(id).is_some()
+    };
+    Ok(Coverage {
+        kana: KANA_PROBES.iter().all(|&character| draws(character)),
+        latin: LATIN_PROBES.chars().all(draws),
+        simplified: usable_cjk_sc(data),
+    })
+}
+
+/// a font file read from where it is and looked over.
+fn read_font(path: &std::path::Path) -> Result<(Vec<u8>, Coverage), Unread> {
+    let data = std::fs::read(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => Unread::Missing,
+        _ => Unread::Broken(format!("could not be read ({error})")),
+    })?;
+    let coverage = coverage(&data).map_err(Unread::Broken)?;
+    Ok((data, coverage))
+}
+
+/// what a font file the player picks would draw, said for a frontend to
+/// show, or why it cannot be used.
+pub fn check_font_file(path: &std::path::Path) -> Result<&'static str, String> {
+    let coverage = match read_font(path) {
+        Ok((_, coverage)) => coverage,
+        Err(Unread::Missing) => return Err("is not there".into()),
+        Err(Unread::Broken(why)) => return Err(why),
+    };
+    match (coverage.kana, coverage.latin) {
+        (true, true) => Ok("Japanese and Latin letters"),
+        (true, false) => Ok("Japanese only, Latin letters come from a system font"),
+        (false, true) => Ok("Latin letters only, Japanese comes from a system font"),
+        (false, false) => Err("has neither Japanese nor Latin letters".into()),
+    }
+}
+
+/// a font file read and looked over.
+#[derive(Clone)]
+struct Checked {
+    path: std::path::PathBuf,
+    data: Vec<u8>,
+    coverage: Coverage,
+}
+
+/// the font the stand-in draws with, and the fonts it borrows the
+/// characters it lacks from.
+struct Chosen {
+    font: Checked,
+    origin: FontOrigin,
+    partners: Vec<Checked>,
+}
+
+type FontLoader<'a> = dyn Fn(&std::path::Path) -> Result<(Vec<u8>, Coverage), Unread> + 'a;
+type FontStage<'a> = Box<dyn FnOnce() -> Vec<std::path::PathBuf> + 'a>;
+
+/// the system's fonts, read in turn as the search reaches them, the places
+/// most likely first and the ones that take asking fontconfig after.
+/// those with kana or Latin letters are kept for pairing.
+struct SystemFonts<'a> {
+    stages: std::collections::VecDeque<FontStage<'a>>,
+    queue: std::collections::VecDeque<std::path::PathBuf>,
+    seen: std::collections::HashSet<std::path::PathBuf>,
+    read: Vec<Checked>,
+    load: &'a FontLoader<'a>,
+}
+
+impl<'a> SystemFonts<'a> {
+    fn new(stages: Vec<FontStage<'a>>, load: &'a FontLoader<'a>) -> Self {
+        Self { stages: stages.into(), queue: Default::default(), seen: Default::default(), read: Vec::new(), load }
+    }
+
+    /// keeps a path out of the search, a font already looked at.
+    fn pass_over(&mut self, path: &std::path::Path) {
+        self.seen.insert(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()));
+    }
+
+    fn next_path(&mut self) -> Option<std::path::PathBuf> {
+        loop {
+            if let Some(path) = self.queue.pop_front() {
+                let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if self.seen.insert(key) {
+                    return Some(path);
+                }
+                continue;
+            }
+            let stage = self.stages.pop_front()?;
+            self.queue.extend(stage());
+        }
+    }
+
+    /// reads the next font of use, false when there are no more.
+    fn read_next(&mut self) -> bool {
+        while let Some(path) = self.next_path() {
+            match (self.load)(&path) {
+                Err(Unread::Missing) => {}
+                Err(Unread::Broken(why)) => log::info!("the shared font's stand-in passes over {}: it {why}", path.display()),
+                Ok((data, coverage)) => {
+                    if let Some(why) = coverage.lacking() {
+                        log::info!("the shared font's stand-in found {}, which {why}", path.display());
+                    }
+                    if coverage.kana || coverage.latin {
+                        self.read.push(Checked { path, data, coverage });
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// the first of the system's fonts with what is wanted.
+    fn find(&mut self, wanted: impl Fn(Coverage) -> bool) -> Option<&Checked> {
+        let mut from = 0;
+        loop {
+            if let Some(at) = self.read[from..].iter().position(|font| wanted(font.coverage)) {
+                return Some(&self.read[from + at]);
+            }
+            from = self.read.len();
+            if !self.read_next() {
+                return None;
+            }
+        }
+    }
+}
+
+/// the fonts to borrow from for what a font lacks, nothing where the
+/// frontend's font has it, or why the font cannot be used.
+fn partners_for(coverage: Coverage, frontend: Option<&Checked>, system: &mut SystemFonts) -> Result<Vec<Checked>, String> {
+    let Some(lacking) = coverage.lacking() else { return Ok(Vec::new()) };
+    let (wanted, what): (fn(Coverage) -> bool, &str) = match (coverage.kana, coverage.latin) {
+        (true, _) => (|coverage| coverage.latin, "Latin letters"),
+        (false, true) => (|coverage| coverage.kana, "Japanese"),
+        (false, false) => return Err(lacking.to_owned()),
+    };
+    if frontend.is_some_and(|font| wanted(font.coverage)) {
+        return Ok(Vec::new());
+    }
+    match system.find(wanted) {
+        Some(font) => Ok(vec![font.clone()]),
+        None => Err(format!("{lacking}, and no font with {what} was found to go with it")),
+    }
+}
+
+/// the font the stand-in draws with: the first font named (by the
+/// ZAKURO_FONT variable, the frontend's setting, or placed by hand) that
+/// can draw a title's text, with a font for what it lacks where it has
+/// only Japanese or only Latin letters; failing those the first of the
+/// system's fonts with both; then the frontend's; then a font with only
+/// Japanese paired with one with Latin letters; then one with Latin
+/// letters alone. None leaves the bitmap font.
+fn choose_font(named: &[(std::path::PathBuf, FontOrigin)], frontend: Option<&Checked>, system: &mut SystemFonts) -> Option<Chosen> {
+    for (path, origin) in named {
+        system.pass_over(path);
+        let font = match (system.load)(path) {
+            Ok((data, coverage)) => Checked { path: path.clone(), data, coverage },
+            Err(Unread::Missing) if *origin == FontOrigin::PlacedByHand => continue,
+            Err(Unread::Missing) => {
+                log::warn!("{}, from {}, is not there; looking for a font instead", path.display(), origin.describe());
+                continue;
+            }
+            Err(Unread::Broken(why)) => {
+                log::warn!("{}, from {}, {why}; looking for a font instead", path.display(), origin.describe());
+                continue;
+            }
+        };
+        match partners_for(font.coverage, frontend, system) {
+            Ok(partners) => return Some(Chosen { font, origin: *origin, partners }),
+            Err(why) => log::warn!("{}, from {}, {why}; looking for a font instead", path.display(), origin.describe()),
+        }
+    }
+    if let Some(font) = system.find(Coverage::complete) {
+        return Some(Chosen { font: font.clone(), origin: FontOrigin::System, partners: Vec::new() });
+    }
+    if let Some(font) = frontend.filter(|font| font.coverage.kana) {
+        return Some(Chosen { font: font.clone(), origin: FontOrigin::Frontend, partners: Vec::new() });
+    }
+    if let Some(font) = system.find(|coverage| coverage.kana).cloned() {
+        if let Ok(partners) = partners_for(font.coverage, frontend, system) {
+            return Some(Chosen { font, origin: FontOrigin::System, partners });
+        }
+    }
+    let font = system.find(|coverage| coverage.latin)?.clone();
+    Some(Chosen { font, origin: FontOrigin::System, partners: Vec::new() })
+}
+
+/// the fonts named to draw with, in the order they are tried: the
+/// ZAKURO_FONT variable's, the frontend setting's, then those placed by hand.
+fn named_fonts(variable: Option<std::ffi::OsString>, setting: Option<std::path::PathBuf>) -> Vec<(std::path::PathBuf, FontOrigin)> {
+    variable
+        .filter(|value| !value.is_empty())
+        .map(|value| (value.into(), FontOrigin::Variable))
+        .into_iter()
+        .chain(setting.map(|path| (path, FontOrigin::Setting)))
+        .chain(USER_FONT_PATHS.iter().map(|path| (std::path::PathBuf::from(*path), FontOrigin::PlacedByHand)))
+        .collect()
+}
+
+/// the font the stand-in draws with, the fonts it falls back on for
+/// characters it lacks, and how it came to be chosen.
+struct HostFont {
+    path: std::path::PathBuf,
+    data: Vec<u8>,
+    fallbacks: Vec<Vec<u8>>,
+    /// what it borrows from which font, said for the log.
+    borrowed: String,
+    active: ActiveFont,
+}
+
+/// a file's name, for saying which fonts are drawn with.
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
+}
+
+/// the font for Japanese and Latin letters the stand-in draws with (see
+/// choose_font), with the frontend's font and one for Simplified Chinese
+/// behind it for characters it lacks.
+fn host_font() -> Option<HostFont> {
+    let frontend = FRONTEND_FONT
+        .get()
+        .and_then(|data| Some(Checked { path: "the frontend's system font".into(), data: data.clone(), coverage: coverage(data).ok()? }))
+        .filter(|font| font.coverage.kana || font.coverage.latin);
     let cjk_fallback = FRONTEND_CJK_FONT
         .get()
         .filter(|d| usable_cjk_sc(d))
@@ -743,65 +1088,42 @@ fn host_font() -> Option<(std::path::PathBuf, Vec<u8>, Vec<Vec<u8>>)> {
                     usable_cjk_sc(&data).then_some(data)
                 })
         });
-    let user = std::env::var_os("ZAKURO_FONT")
-        .map(std::path::PathBuf::from)
-        .into_iter()
-        .chain(USER_FONT_PATHS.iter().map(std::path::PathBuf::from));
-    for path in user {
-        if let Ok(data) = std::fs::read(&path) {
-            if usable(&data) || (frontend.is_some() && usable_latin(&data)) {
-                let mut fallbacks = Vec::new();
-                if let Some(f) = frontend {
-                    fallbacks.push(f);
-                }
-                if !usable_cjk_sc(&data) {
-                    if let Some(cjk) = cjk_fallback {
-                        fallbacks.push(cjk);
-                    }
-                }
-                return Some((path, data, fallbacks));
-            }
+    let requested = FONT_OVERRIDE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let named = named_fonts(std::env::var_os(FONT_VARIABLE), requested.clone());
+    let load = |path: &std::path::Path| read_font(path);
+    let mut system = SystemFonts::new(
+        vec![Box::new(font_candidates) as FontStage, Box::new(fontconfig_candidates), Box::new(latin_candidates)],
+        &load,
+    );
+    let chosen = choose_font(&named, frontend.as_ref(), &mut system)?;
+
+    let borrowed: String = chosen
+        .partners
+        .iter()
+        .map(|partner| {
+            let what = if partner.coverage.latin && !chosen.font.coverage.latin { "Latin letters" } else { "Japanese" };
+            format!(", {what} from {}", file_name(&partner.path))
+        })
+        .collect();
+    let summary = format!("{}{borrowed}", file_name(&chosen.font.path));
+    let mut fallbacks: Vec<Vec<u8>> = chosen.partners.into_iter().map(|partner| partner.data).collect();
+    if chosen.origin != FontOrigin::Frontend {
+        if let Some(font) = frontend {
+            fallbacks.push(font.data);
         }
     }
-    let candidates = font_candidates();
-    let system_files = candidates.iter().find_map(|path| {
-        let data = std::fs::read(path).ok()?;
-        let has_kana = usable(&data);
-        if !has_kana && !(cfg!(target_os = "android") && usable_latin(&data)) {
-            return None;
+    if !chosen.font.coverage.simplified {
+        if let Some(cjk) = cjk_fallback {
+            fallbacks.push(cjk);
         }
-        let mut fallbacks = Vec::new();
-        if !usable_cjk_sc(&data) {
-            if let Some(cjk) = cjk_fallback.clone() {
-                fallbacks.push(cjk);
-            }
-        }
-        Some((path.clone(), data, fallbacks))
-    });
-    system_files
-        .or_else(|| {
-            let data = frontend?;
-            let mut fallbacks = Vec::new();
-            if !usable_cjk_sc(&data) {
-                if let Some(cjk) = cjk_fallback.clone() {
-                    fallbacks.push(cjk);
-                }
-            }
-            Some(("the frontend's system font".into(), data, fallbacks))
-        })
-        .or_else(|| {
-            candidates.into_iter().find_map(|path| {
-                let data = std::fs::read(&path).ok()?;
-                if !usable_latin(&data) {
-                    return None;
-                }
-                let mut fallbacks = Vec::new();
-                if let Some(cjk) = cjk_fallback.clone() {
-                    fallbacks.push(cjk);
-                }
-                Some((path, data, fallbacks))
-            })
-        })
+    }
+    Some(HostFont {
+        borrowed,
+        active: ActiveFont { path: chosen.font.path.clone(), summary, origin: chosen.origin, requested },
+        path: chosen.font.path,
+        data: chosen.font.data,
+        fallbacks,
+    })
 }
 
 /// System font paths searched on Android for the Japanese/CJK-capable vector font.
@@ -822,23 +1144,10 @@ const ANDROID_LATIN_FALLBACKS: &[&str] = &[
     "/system/fonts/SourceSansPro-Regular.ttf",
 ];
 
-/// whether a font file is one the stand-in can use standalone (has kana in any TTC face).
-fn usable(data: &[u8]) -> bool {
-    use ab_glyph::Font;
-    open_font_for(data, Some('\u{3042}')).is_some_and(|font| font.glyph_id('\u{3042}').0 != 0)
-}
-
 /// whether a font file (any face in a TTC) covers Simplified Chinese glyphs.
 fn usable_cjk_sc(data: &[u8]) -> bool {
     use ab_glyph::Font;
     open_font_for(data, Some('进')).is_some_and(|font| font.glyph_id('进').0 != 0 && font.glyph_id('场').0 != 0)
-}
-
-/// whether a user-supplied font file has printable Latin glyphs (missing kana
-/// will be filled from FRONTEND_FONT).
-fn usable_latin(data: &[u8]) -> bool {
-    use ab_glyph::{Font, FontRef};
-    FontRef::try_from_slice_and_index(data, 0).is_ok_and(|font| font.glyph_id('A').0 != 0)
 }
 
 /// where Windows keeps its system fonts (Japanese-capable first for full 3DS
@@ -859,6 +1168,14 @@ fn font_candidates() -> Vec<std::path::PathBuf> {
 fn cjk_fallback_candidates() -> Vec<std::path::PathBuf> {
     let folder = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
     ["msyh.ttc", "simhei.ttf", "simsun.ttc"].iter().map(|name| folder.join(name)).collect()
+}
+
+/// Latin fonts every Windows install has, for a Japanese font without
+/// Latin letters to borrow from.
+#[cfg(windows)]
+fn latin_candidates() -> Vec<std::path::PathBuf> {
+    let folder = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
+    ["segoeui.ttf", "arial.ttf"].iter().map(|name| folder.join(name)).collect()
 }
 
 /// where macOS keeps its fonts for Japanese.
@@ -883,6 +1200,16 @@ fn cjk_fallback_candidates() -> Vec<std::path::PathBuf> {
     .collect()
 }
 
+/// Latin fonts macOS has, for a Japanese font without Latin letters to
+/// borrow from.
+#[cfg(target_os = "macos")]
+fn latin_candidates() -> Vec<std::path::PathBuf> {
+    ["/System/Library/Fonts/Helvetica.ttc", "/System/Library/Fonts/Supplemental/Arial.ttf", "/Library/Fonts/Arial.ttf"]
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect()
+}
+
 /// where Android stores system fonts (AOSP `/system/fonts/`).
 #[cfg(target_os = "android")]
 fn font_candidates() -> Vec<std::path::PathBuf> {
@@ -899,36 +1226,87 @@ fn cjk_fallback_candidates() -> Vec<std::path::PathBuf> {
     ANDROID_FONT_CANDIDATES.iter().map(std::path::PathBuf::from).collect()
 }
 
+/// Android's Latin fonts, for a font for Japanese without Latin letters
+/// (`DroidSansFallback.ttf`) to borrow from.
+#[cfg(target_os = "android")]
+fn latin_candidates() -> Vec<std::path::PathBuf> {
+    ANDROID_LATIN_FALLBACKS.iter().map(std::path::PathBuf::from).collect()
+}
+
+/// only Linux asks fontconfig; elsewhere the places searched are all known.
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
+fn fontconfig_candidates() -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
+
 /// where Linux distributions put Noto's fonts for Japanese, the medium
-/// weight nearest the console's, or else the font fontconfig picks.
+/// weight nearest the console's. the font fontconfig picks comes after
+/// (fontconfig_candidates).
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 fn font_candidates() -> Vec<std::path::PathBuf> {
     let folders = ["/usr/share/fonts/noto-cjk", "/usr/share/fonts/opentype/noto", "/usr/share/fonts/google-noto-cjk", "/usr/share/fonts/noto"];
-    let mut paths: Vec<std::path::PathBuf> = ["NotoSansCJK-Medium.ttc", "NotoSansCJK-Regular.ttc", "NotoSansCJK-Bold.ttc"]
+    ["NotoSansCJK-Medium.ttc", "NotoSansCJK-Regular.ttc", "NotoSansCJK-Bold.ttc"]
         .iter()
         .flat_map(|name| folders.iter().map(move |folder| std::path::Path::new(folder).join(name)))
-        .collect();
-    if !paths.iter().any(|path| path.exists()) {
-        let matched = std::process::Command::new("fc-match").args(["--format=%{file}", ":lang=ja"]).output();
-        if let Some(output) = matched.ok().filter(|output| output.status.success()) {
-            paths.push(String::from_utf8_lossy(&output.stdout).into_owned().into());
-        }
-    }
-    paths
+        .collect()
+}
+
+/// the font file fontconfig picks for a pattern, which it names even when
+/// the system has no font for the language asked for.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "horizon")))]
+fn fontconfig_match(pattern: &str) -> Option<std::path::PathBuf> {
+    let output = std::process::Command::new("fc-match").args(["--format=%{file}", pattern]).output().ok()?;
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (output.status.success() && !path.is_empty()).then(|| path.into())
+}
+
+/// the font fontconfig picks for Japanese, asked for only when the places
+/// Noto's fonts go have none that will do.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "horizon")))]
+fn fontconfig_candidates() -> Vec<std::path::PathBuf> {
+    fontconfig_match(":lang=ja").into_iter().collect()
+}
+
+/// fonts with Latin letters, for a font for Japanese without them
+/// (Batocera's DroidSansFallback) to borrow from: the one fontconfig picks,
+/// then where distributions put DejaVu, Liberation and Noto Sans.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "horizon")))]
+fn latin_candidates() -> Vec<std::path::PathBuf> {
+    fontconfig_match("sans-serif:lang=en")
+        .into_iter()
+        .chain(
+            [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            ]
+            .iter()
+            .map(std::path::PathBuf::from),
+        )
+        .collect()
 }
 
 /// where Linux distributions keep Simplified Chinese fallback fonts.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "horizon")))]
 fn cjk_fallback_candidates() -> Vec<std::path::PathBuf> {
-    let mut paths = Vec::new();
-    let matched = std::process::Command::new("fc-match").args(["--format=%{file}", ":lang=zh-cn"]).output();
-    if let Some(output) = matched.ok().filter(|output| output.status.success()) {
-        let p = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if !p.is_empty() {
-            paths.push(std::path::PathBuf::from(p));
-        }
-    }
-    paths
+    fontconfig_match(":lang=zh-cn").into_iter().collect()
+}
+
+/// the Switch has no fontconfig, nor fonts of its own in files; the
+/// frontend hands its system font over (set_frontend_font).
+#[cfg(target_os = "horizon")]
+fn fontconfig_candidates() -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
+
+#[cfg(target_os = "horizon")]
+fn latin_candidates() -> Vec<std::path::PathBuf> {
+    Vec::new()
 }
 
 /// Nintendo Switch supplies its Simplified Chinese system font via `set_frontend_cjk_font`.
@@ -1668,7 +2046,7 @@ mod tests {
         assert_eq!(glyph_horizontal_span(0.0, 30.0), (0, CELL_WIDTH));
 
         use ab_glyph::{point, Font, FontRef, PxScale};
-        let Some((_, data, _)) = host_font() else {
+        let Some(HostFont { data, .. }) = host_font() else {
             return;
         };
         let font_ref = FontRef::try_from_slice_and_index(&data, 0).unwrap();
@@ -1919,4 +2297,211 @@ mod tests {
             assert_eq!(dump_block, dump_orig, "switching back to Original3ds must restore dumped font bit-for-bit");
         }
     }
+
+    /// coverage of a font in the tests below: what it has, by letter.
+    fn has(kana: bool, latin: bool) -> Result<Coverage, Unread> {
+        Ok(Coverage { kana, latin, simplified: false })
+    }
+
+    /// a loader over made-up files, each path's coverage or why it cannot
+    /// be read, counting the reads; a font's data is its path.
+    fn made_up(files: &[(&str, Result<Coverage, Unread>)]) -> (impl Fn(&std::path::Path) -> Result<(Vec<u8>, Coverage), Unread>, std::rc::Rc<std::cell::Cell<usize>>) {
+        let files: std::collections::HashMap<std::path::PathBuf, Result<Coverage, Unread>> =
+            files.iter().map(|(path, coverage)| (path.into(), coverage.clone())).collect();
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = reads.clone();
+        let load = move |path: &std::path::Path| {
+            counted.set(counted.get() + 1);
+            let coverage = files.get(path).cloned().unwrap_or(Err(Unread::Missing))?;
+            Ok((path.to_string_lossy().into_owned().into_bytes(), coverage))
+        };
+        (load, reads)
+    }
+
+    fn paths(list: &[&str]) -> Vec<std::path::PathBuf> {
+        list.iter().map(std::path::PathBuf::from).collect()
+    }
+
+    fn stages<'a>(list: &[&[&str]]) -> Vec<FontStage<'a>> {
+        list.iter()
+            .map(|stage| {
+                let stage = paths(stage);
+                Box::new(move || stage) as FontStage<'a>
+            })
+            .collect()
+    }
+
+    fn chosen_names(chosen: &Chosen) -> (String, FontOrigin, Vec<String>) {
+        let name = |font: &Checked| font.path.display().to_string();
+        (name(&chosen.font), chosen.origin, chosen.partners.iter().map(name).collect())
+    }
+
+    /// the ZAKURO_FONT variable comes before the setting, the setting
+    /// before fonts placed by hand, and an empty variable names nothing.
+    #[test]
+    fn fonts_are_named_by_the_variable_then_the_setting() {
+        let named = named_fonts(Some("/variable.ttf".into()), Some("/setting.ttf".into()));
+        assert_eq!(named[0], ("/variable.ttf".into(), FontOrigin::Variable));
+        assert_eq!(named[1], ("/setting.ttf".into(), FontOrigin::Setting));
+        assert!(named[2..].iter().all(|(_, origin)| *origin == FontOrigin::PlacedByHand));
+        let named = named_fonts(Some("".into()), Some("/setting.ttf".into()));
+        assert_eq!(named[0], ("/setting.ttf".into(), FontOrigin::Setting));
+        assert_eq!(named_fonts(None, None).len(), USER_FONT_PATHS.len());
+    }
+
+    /// a named font that will do is drawn with ahead of the system's, the
+    /// variable's ahead of the setting's.
+    #[test]
+    fn a_named_font_comes_before_the_search() {
+        let (load, _) = made_up(&[("/variable.ttf", has(true, true)), ("/setting.ttc", has(true, true)), ("/noto.ttc", has(true, true))]);
+        let named = [("/variable.ttf".into(), FontOrigin::Variable), ("/setting.ttc".into(), FontOrigin::Setting)];
+        let mut system = SystemFonts::new(stages(&[&["/noto.ttc"]]), &load);
+        let chosen = choose_font(&named, None, &mut system).unwrap();
+        assert_eq!(chosen_names(&chosen), ("/variable.ttf".into(), FontOrigin::Variable, vec![]));
+
+        let mut system = SystemFonts::new(stages(&[&["/noto.ttc"]]), &load);
+        let chosen = choose_font(&named[1..], None, &mut system).unwrap();
+        assert_eq!(chosen_names(&chosen), ("/setting.ttc".into(), FontOrigin::Setting, vec![]));
+    }
+
+    /// a named font that is not there, is no font, or has neither kana nor
+    /// letters leaves the choice to the search.
+    #[test]
+    fn a_named_font_that_will_not_do_falls_back_to_the_search() {
+        let (load, _) = made_up(&[
+            ("/broken.ttf", Err(Unread::Broken("is not a font file this build can read".into()))),
+            ("/symbols.ttf", has(false, false)),
+            ("/noto.ttc", has(true, true)),
+        ]);
+        for named in ["/broken.ttf", "/symbols.ttf", "/gone.ttf"] {
+            let mut system = SystemFonts::new(stages(&[&["/noto.ttc"]]), &load);
+            let chosen = choose_font(&[(named.into(), FontOrigin::Setting)], None, &mut system).unwrap();
+            assert_eq!(chosen_names(&chosen), ("/noto.ttc".into(), FontOrigin::System, vec![]), "{named}");
+        }
+    }
+
+    /// a font for Japanese without Latin letters, which fontconfig names on
+    /// Batocera, is passed over for one with both, even one found later.
+    #[test]
+    fn a_font_without_latin_letters_is_passed_over() {
+        let (load, _) = made_up(&[("/droid/DroidSansFallback.ttf", has(true, false)), ("/noto.ttc", has(true, true)), ("/dejavu.ttf", has(false, true))]);
+        let mut system = SystemFonts::new(stages(&[&["/missing.ttc", "/droid/DroidSansFallback.ttf"], &["/noto.ttc"], &["/dejavu.ttf"]]), &load);
+        let chosen = choose_font(&[], None, &mut system).unwrap();
+        assert_eq!(chosen_names(&chosen), ("/noto.ttc".into(), FontOrigin::System, vec![]));
+    }
+
+    /// with no font that has both, the font for Japanese borrows its Latin
+    /// letters from a Latin font, ahead of a Latin font alone.
+    #[test]
+    fn a_font_for_japanese_alone_borrows_latin_letters() {
+        let (load, _) = made_up(&[("/droid.ttf", has(true, false)), ("/dejavu.ttf", has(false, true))]);
+        let mut system = SystemFonts::new(stages(&[&["/droid.ttf"], &[], &["/dejavu.ttf"]]), &load);
+        let chosen = choose_font(&[], None, &mut system).unwrap();
+        assert_eq!(chosen_names(&chosen), ("/droid.ttf".into(), FontOrigin::System, vec!["/dejavu.ttf".into()]));
+
+        // no Latin font at all: Japanese alone would draw no English, which
+        // the bitmap font at least does.
+        let mut system = SystemFonts::new(stages(&[&["/droid.ttf"]]), &load);
+        assert!(choose_font(&[], None, &mut system).is_none());
+
+        // a Latin font alone still beats the bitmap font.
+        let mut system = SystemFonts::new(stages(&[&["/dejavu.ttf"]]), &load);
+        let chosen = choose_font(&[], None, &mut system).unwrap();
+        assert_eq!(chosen_names(&chosen), ("/dejavu.ttf".into(), FontOrigin::System, vec![]));
+    }
+
+    /// a named font with only Latin letters (or only Japanese) is drawn
+    /// with, borrowing the rest from the system's fonts or the frontend's.
+    #[test]
+    fn a_named_font_borrows_what_it_lacks() {
+        let (load, _) = made_up(&[("/serif.ttf", has(false, true)), ("/kana.ttf", has(true, false)), ("/noto.ttc", has(true, true))]);
+        let mut system = SystemFonts::new(stages(&[&["/noto.ttc"]]), &load);
+        let chosen = choose_font(&[("/serif.ttf".into(), FontOrigin::Setting)], None, &mut system).unwrap();
+        assert_eq!(chosen_names(&chosen), ("/serif.ttf".into(), FontOrigin::Setting, vec!["/noto.ttc".into()]));
+
+        let frontend = Checked { path: "frontend".into(), data: Vec::new(), coverage: Coverage { kana: true, latin: true, simplified: false } };
+        let mut system = SystemFonts::new(stages(&[&["/noto.ttc"]]), &load);
+        let chosen = choose_font(&[("/kana.ttf".into(), FontOrigin::PlacedByHand)], Some(&frontend), &mut system).unwrap();
+        assert_eq!(chosen_names(&chosen), ("/kana.ttf".into(), FontOrigin::PlacedByHand, vec![]), "the frontend's font has the letters");
+
+        // a named font for Japanese alone takes its letters from a system font.
+        let mut system = SystemFonts::new(stages(&[&["/serif.ttf"]]), &load);
+        let chosen = choose_font(&[("/kana.ttf".into(), FontOrigin::Setting)], None, &mut system).unwrap();
+        assert_eq!(chosen_names(&chosen), ("/kana.ttf".into(), FontOrigin::Setting, vec!["/serif.ttf".into()]));
+    }
+
+    /// later places are only asked for (fontconfig run) once the search
+    /// reaches them, and a font named twice is read once.
+    #[test]
+    fn the_search_reads_no_further_than_it_needs() {
+        let (load, reads) = made_up(&[("/noto.ttc", has(true, true))]);
+        let asked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let later = asked.clone();
+        let mut system = SystemFonts::new(
+            vec![
+                Box::new(|| paths(&["/gone.ttc", "/noto.ttc", "/noto.ttc"])) as FontStage,
+                Box::new(move || {
+                    later.set(true);
+                    paths(&["/fc-match.ttf"])
+                }),
+            ],
+            &load,
+        );
+        let chosen = choose_font(&[("/noto.ttc".into(), FontOrigin::Setting)], None, &mut system).unwrap();
+        assert_eq!(chosen.origin, FontOrigin::Setting);
+        assert!(!asked.get());
+        assert_eq!(reads.get(), 1);
+
+        let (load, reads) = made_up(&[("/droid.ttf", has(true, false))]);
+        let mut system = SystemFonts::new(stages(&[&["/droid.ttf", "/droid.ttf"], &["/droid.ttf"]]), &load);
+        assert!(choose_font(&[], None, &mut system).is_none());
+        assert_eq!(reads.get(), 1, "a font found twice is read once");
+    }
+
+    /// a file that is no font is said to be none, not taken for one.
+    #[test]
+    fn files_that_are_no_fonts_are_turned_down() {
+        assert!(coverage(b"not a font, just some bytes that go on for a while").is_err());
+        let dir = std::env::temp_dir().join(format!("zakuro-font-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let junk = dir.join("junk.ttf");
+        std::fs::write(&junk, b"junk").unwrap();
+        assert!(matches!(read_font(&junk), Err(Unread::Broken(_))));
+        assert!(check_font_file(&junk).is_err());
+        assert_eq!(read_font(&dir.join("gone.ttf")).err(), Some(Unread::Missing));
+        assert!(check_font_file(&dir.join("gone.ttf")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DroidSansFallback, where it is installed, has kana and no Latin
+    /// letters, and drawn with a Latin font behind it has both.
+    #[test]
+    fn droid_sans_fallback_borrows_its_latin_letters() {
+        let droid = [
+            "/usr/share/fonts/truetype/droid/DroidSansFallback.ttf",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+            "/usr/share/fonts-droid-fallback/truetype/DroidSansFallback.ttf",
+        ]
+        .iter()
+        .find_map(|path| std::fs::read(path).ok());
+        let Some(droid) = droid else {
+            eprintln!("no DroidSansFallback on this host");
+            return;
+        };
+        let droid_coverage = coverage(&droid).unwrap();
+        assert!(droid_coverage.kana && !droid_coverage.latin, "{droid_coverage:?}");
+        let Some(latin) = latin_candidates().into_iter().find_map(|path| {
+            let (data, coverage) = read_font(&path).ok()?;
+            coverage.latin.then_some(data)
+        }) else {
+            eprintln!("no Latin font on this host");
+            return;
+        };
+        let face = rasterize_with_fallbacks(&droid, &[&latin]).unwrap();
+        for character in ['A', 'z', '0', '\u{3042}'] {
+            let glyph = face.glyphs.iter().find(|glyph| glyph.code == character as u16).unwrap_or_else(|| panic!("no {character}"));
+            assert!(glyph.alpha.iter().filter(|&&alpha| alpha != 0).count() > 4, "{character} draws nothing");
+        }
+    }
+
 }

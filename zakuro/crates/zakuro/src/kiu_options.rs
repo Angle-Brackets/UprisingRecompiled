@@ -7108,6 +7108,12 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                     })
                     .response
             });
+            row(
+                ui,
+                "Text font",
+                "The font file the game's text is drawn with in place of the one found on this system (.ttf / .otf / .ttc). It needs Japanese, Latin letters, or both; what it lacks comes from a system font. Applies after restarting the app. Not used when a shared_font.bin dump from a console is installed.",
+                |ui| font_row(ui, menus, settings, actions),
+            );
             row(ui, "Camera source", "What the virtual camera sees (useful for AR Idol Cards).", |ui| {
                 egui::ComboBox::from_id_salt("kiu_cam")
                     .width(cw)
@@ -7150,6 +7156,57 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
             .small()
             .color(MUTED_INK),
     );
+}
+
+/// System → Text font: the font file chosen (or Automatic), Choose / Automatic
+/// buttons, and a line on the font the game's text is drawn with this run.
+fn font_row(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &mut Vec<Action>) -> egui::Response {
+    use zakuro_core::services::shared_font::{self, FontOrigin};
+
+    ui.vertical(|ui| {
+        match &settings.font_path {
+            Some(path) => {
+                let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                ui.label(RichText::new(name).strong().color(INK)).on_hover_text(path.display().to_string());
+            }
+            None => {
+                ui.label(RichText::new("Automatic").color(MUTED_INK));
+            }
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.add_enabled_ui(!menus.dialog_open, |ui| {
+                if parchment_button(ui, "Choose Font...", vec2(124.0, 28.0), false).clicked() {
+                    actions.push(Action::ChooseFont);
+                }
+            });
+            if settings.font_path.is_some() && parchment_button(ui, "Use Automatic", vec2(124.0, 28.0), false).clicked() {
+                settings.font_path = None;
+            }
+        });
+
+        let variable = std::env::var_os(shared_font::FONT_VARIABLE).filter(|value| !value.is_empty());
+        let active = shared_font::active_font();
+        let (text, color) = if let Some(variable) = variable {
+            (format!("{} is set ({}), which comes before this setting.", shared_font::FONT_VARIABLE, variable.to_string_lossy()), MUTED_INK)
+        } else if let Some(active) = active {
+            if active.requested != settings.font_path {
+                ("Applies after restarting the app.".to_owned(), MUTED_INK)
+            } else if settings.font_path.is_some() && active.origin != FontOrigin::Setting {
+                (format!("This font could not be used (see zakuro.log), drawing with {} instead.", active.summary), Color32::from_rgb(0x9A, 0x4E, 0x00))
+            } else {
+                (format!("Drawing with {}.", active.summary), MUTED_INK)
+            }
+        } else {
+            (String::new(), MUTED_INK)
+        };
+        if !text.is_empty() {
+            ui.add_space(2.0);
+            ui.label(RichText::new(text).small().color(color));
+        }
+    })
+    .response
 }
 
 fn draw_storage_section(ui: &mut Ui, menus: &mut Menus, col_w: f32, actions: &mut Vec<Action>) {
