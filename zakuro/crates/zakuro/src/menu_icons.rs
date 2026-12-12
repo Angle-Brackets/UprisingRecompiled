@@ -28,8 +28,10 @@ pub(crate) enum MenuIcon {
     /// a wand and its sparkles.
     Cheats,
     /// a trophy.
+    #[cfg_attr(target_os = "horizon", allow(dead_code))]
     Achievements,
     /// a camera.
+    #[cfg_attr(target_os = "horizon", allow(dead_code))]
     Camera,
     /// two people.
     Multiplayer,
@@ -200,7 +202,7 @@ fn save_state(pen: &Pen) {
 
 fn load_state(pen: &Pen) {
     pen.line(&[(-7.0, 1.6), (-7.0, 6.8), (7.0, 6.8), (7.0, 1.6)]);
-    pen.painter.line_segment([pen.at(0.0, 3.6), pen.at(0.0, -5.2)], pen.stroke);
+    pen.painter.line_segment([pen.at(0.0, 3.6), pen.at(0.0, -6.0)], pen.stroke);
     pen.line(&[(-3.8, -3.0), (0.0, -6.8), (3.8, -3.0)]);
 }
 
@@ -338,9 +340,10 @@ mod tests {
         let ctx = egui::Context::default();
         let center = pos2(100.0, 100.0);
         for icon in ALL {
-            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 paint(ui.painter(), icon, center, ICON_SIZE, Color32::RED);
             });
+            output.textures_delta.clear();
             let shapes: Vec<_> = output.shapes.iter().map(|clipped| &clipped.shape).collect();
             assert!(!shapes.is_empty(), "{icon:?} drew nothing");
             let mut bounds = egui::Rect::NOTHING;

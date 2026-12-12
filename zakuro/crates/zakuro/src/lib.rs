@@ -13,6 +13,7 @@ mod discord;
 mod gamepad;
 mod gui;
 mod gyro;
+mod gyro_pointer;
 mod hud_preview;
 mod hud_rom_assets;
 mod icon_upscale;
@@ -594,6 +595,8 @@ fn init_app(
         last_applied_prompts: None,
         has_cursor: false,
         menu_hover: input::MenuHoverTracker::default(),
+        gyro_pointer: gyro_pointer::GyroPointer::default(),
+        gyro_pointer_on: false,
         practice_touch_pulse: None,
         last_relative_motion: None,
         absolute_pointer_aim: false,
@@ -668,6 +671,18 @@ fn init_app(
 }
 
 /// opens a folder in the system's file manager.
+/// The gyro pointer, at window position `(x, y)` in physical pixels: a stylus tip, light with
+/// a dark rim so it reads on the menus' bright and dark backgrounds alike.
+fn draw_gyro_pointer(ctx: &egui::Context, x: f32, y: f32) {
+    let ppp = ctx.pixels_per_point();
+    let at = egui::pos2(x / ppp, y / ppp);
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("gyro pointer")));
+    painter.circle_filled(at + egui::vec2(1.5, 2.0), 13.0, egui::Color32::from_black_alpha(80));
+    painter.circle(at, 13.0, egui::Color32::from_rgb(246, 238, 222), egui::Stroke::new(2.5, egui::Color32::from_rgb(38, 30, 26)));
+    painter.circle_filled(at, 4.5, egui::Color32::from_rgb(214, 38, 38));
+    ctx.request_repaint();
+}
+
 /// how long a newly chosen graphics backend waits to be kept before going back.
 const BACKEND_TRIAL_TIME: Duration = Duration::from_secs(15);
 
@@ -1954,6 +1969,10 @@ struct App {
     has_cursor: bool,
     /// Mouse hover state tracker for KIU's native menus (Pause, Dialogs, Frontend).
     menu_hover: input::MenuHoverTracker,
+    /// the gyro's pointer over the game's menus (Controller > Gyro pointer in menus).
+    gyro_pointer: gyro_pointer::GyroPointer,
+    /// the gyro pointer may act: set each frame for the next (a game menu, the setting on).
+    gyro_pointer_on: bool,
     /// Queued touch pulse `(bx, by, unpause_delay, hold_frames)` triggered by Practice Range
     /// Pause-menu `Lobby Players` / `Lobby Options` buttons.
     practice_touch_pulse: Option<(u16, u16, u8, u8)>,
@@ -3073,6 +3092,7 @@ impl ApplicationHandler for App {
                 }
             }
             Err(error) => {
+                self.ensure_data_dir_initialized();
                 log::error!("could not start the {renderer:?} backend: {error}");
                 eprintln!("zakuro: could not start the {renderer:?} backend: {error}");
                 // there is no window to say it in, so say it in the system's own
@@ -3632,6 +3652,7 @@ impl ApplicationHandler for App {
                 }
                 if moved {
                     self.gamepad_hid_cursor = false;
+                    self.gyro_pointer.hide();
                     self.sync_cursor_visibility();
                 }
                 if moved && !self.pointer_taken(consumed) {
@@ -4619,6 +4640,19 @@ impl App {
     fn stop_active_game(&mut self) {
         self.game = None;
         self.menu_hover.clear();
+        self.gyro_pointer_on = false;
+        self.gyro_pointer.hide();
+        self.gamepads.set_menu_pointer(false);
+        self.gamepads.set_menu_dpad(false);
+        self.keyboard.set_in_vehicle(false);
+        if self.bindings_flying {
+            self.bindings_flying = false;
+            self.live_keys = self.settings.live_keys(false);
+            self.live_pad = self.settings.live_pad(false);
+            self.keyboard.swap_keys(self.live_keys.clone());
+            self.gamepads.set_buttons(self.live_pad.clone());
+            self.prompts_stale = true;
+        }
         kiu_common::aot_overrides::reset_menu_hover_override_state();
         #[cfg(not(target_os = "horizon"))]
         {
@@ -5420,7 +5454,7 @@ impl App {
                 && self.room.is_none()
                 && self.room_connecting.is_none(),
             message_open: self.menus.message.is_some(),
-            dialog_open: self.menus.hud_replace_prompt.is_some(),
+            dialog_open: self.menus.hud_replace_prompt.is_some() || self.menus.backend_trial.is_some(),
             popup_open: self.gui.as_ref().is_some_and(Gui::any_popup_open),
             rebinding_pad: false,
             rebinding_key: self.menus.rebinding.is_some(),
@@ -5564,6 +5598,7 @@ impl App {
             || self.menus.cheats_open
             || self.menus.multiplayer_open
             || self.menus.message.is_some()
+            || self.menus.backend_trial.is_some()
             || {
                 #[cfg(not(target_os = "horizon"))]
                 {
@@ -5593,6 +5628,7 @@ impl App {
             || self.menus.changelog_open
             || self.menus.cheats_open
             || self.menus.multiplayer_open
+            || self.menus.backend_trial.is_some()
             || {
                 #[cfg(not(target_os = "horizon"))]
                 {
@@ -5764,21 +5800,33 @@ impl App {
     /// (`0..=319`, `0..=239`), respecting Stereo 3D SBS / Half-SBS pointer unmapping,
     /// merged 16:9 KIU layouts, aspect ratios, and integer scaling.
     fn map_cursor_to_bottom_touch(&self) -> Option<(u16, u16)> {
+        self.map_window_to_bottom_touch(self.cursor)
+    }
+
+    /// Where on the bottom screen a window position (physical pixels) lands, if on it.
+    fn map_window_to_bottom_touch(&self, pos: (f32, f32)) -> Option<(u16, u16)> {
         let window = self.window.as_ref()?;
         let size = window.inner_size();
+        let (win_w, win_h, cursor_x, cursor_y) =
+            zakuro_gpu::stereo_unmap_pointer(size.width, size.height, self.settings.stereo(), pos.0, pos.1);
+        self.map_eye_to_bottom_touch(win_w, win_h, cursor_x, cursor_y)
+    }
+
+    /// Where on the bottom screen a single-eye physical position `(cursor_x, cursor_y)` in an
+    /// `(eye_w, eye_h)` eye viewport lands, if on it.
+    fn map_eye_to_bottom_touch(
+        &self,
+        eye_w: u32,
+        eye_h: u32,
+        cursor_x: f32,
+        cursor_y: f32,
+    ) -> Option<(u16, u16)> {
         let eff_w = self.effective_top_width();
-        let (win_w, win_h, cursor_x, cursor_y) = zakuro_gpu::stereo_unmap_pointer(
-            size.width,
-            size.height,
-            self.settings.stereo(),
-            self.cursor.0,
-            self.cursor.1,
-        );
         if let Some(game) = &self.game {
             if game.is_kiu && self.layout == Screens::Auto {
                 return game.kiu.touch(
-                    win_w,
-                    win_h,
+                    eye_w,
+                    eye_h,
                     eff_w,
                     self.settings.integer_scale,
                     cursor_x,
@@ -5786,7 +5834,7 @@ impl App {
                 );
             }
         }
-        let (_, bottom) = layout(win_w, win_h, self.screens(), eff_w, self.settings.integer_scale);
+        let (_, bottom) = layout(eye_w, eye_h, self.screens(), eff_w, self.settings.integer_scale);
         let bottom = bottom?;
         let x = cursor_x - bottom.x;
         let y = cursor_y - bottom.y;
@@ -6386,6 +6434,9 @@ impl App {
     fn apply_settings(&mut self) {
         self.ensure_data_dir_initialized();
         self.zoom_save_deadline = None;
+        if self.settings.renderer_trial.is_none() {
+            self.menus.backend_trial = None;
+        }
         self.settings.save();
         // the shared font's stand-in is made once, a change here shows from
         // the next start, or from this one before a game has asked for it.
@@ -8277,6 +8328,7 @@ impl App {
         }
 
         let win_size = self.window.as_ref().map(|w| w.inner_size());
+        let preferred_top_w = self.preferred_top_width();
         let supports_merged = self.backend.as_ref().is_some_and(Backend::supports_merged_hubs);
         let mut post_paused = false;
 
@@ -8391,7 +8443,8 @@ impl App {
                 || self.menus.hud_editor_open
                 || self.menus.changelog_open
                 || self.menus.cheats_open
-                || self.menus.multiplayer_open)
+                || self.menus.multiplayer_open
+                || self.menus.backend_trial.is_some())
                 && self.menus.rebinding_pad.is_none();
             let suppress_select = self.kiu_mode && self.menus.rebinding_pad.is_none();
             let in_battle_controls = is_kiu
@@ -8400,22 +8453,94 @@ impl App {
                 && game.replay.is_none()
                 && game.out_of_play <= IN_PLAY_QUIET;
             let on_foot = in_battle_controls && game.game_mode == input::GAME_ON_FOOT;
+            let want_flight_bindings = in_battle_controls && game.game_mode == input::GAME_FLYING;
             let air_barrel_roll = in_battle_controls
                 && game.game_mode == input::GAME_FLYING
                 && self.settings.air_manual_barrel_roll;
             let kb_sprint_dedicated = (on_foot && self.settings.sprint_mode.is_dedicated()) || air_barrel_roll;
             let pad_sprint_dedicated = (on_foot && self.settings.pad_sprint_mode.is_dedicated()) || air_barrel_roll;
-            // Ground <-> Flight bindings follow the game, keys held across the switch acting on.
-            if game.flying != self.bindings_flying {
-                self.bindings_flying = game.flying;
-                self.live_keys = self.settings.live_keys(game.flying);
-                self.live_pad = self.settings.live_pad(game.flying);
+            // Ground <-> Flight bindings follow active combat mode (menus/lobby always use Ground).
+            if want_flight_bindings != self.bindings_flying {
+                self.bindings_flying = want_flight_bindings;
+                self.live_keys = self.settings.live_keys(want_flight_bindings);
+                self.live_pad = self.settings.live_pad(want_flight_bindings);
                 self.keyboard.swap_keys(self.live_keys.clone());
                 self.gamepads.set_buttons(self.live_pad.clone());
                 self.prompts_stale = true;
             }
             self.keyboard.set_in_vehicle(in_battle_controls && game.game_mode == input::GAME_VEHICLE);
             self.gamepads.set_menu_dpad(is_kiu && !in_battle_controls);
+            // the gyro points at the game's menus (not at this app's own windows)
+            self.gyro_pointer_on = is_kiu
+                && !in_battle_controls
+                && !menu_blocks_pad
+                && self.focused
+                && game.replay.is_none()
+                && self.settings.pad_gyro
+                && self.settings.pad_gyro_menu_pointer;
+            self.gamepads.set_menu_pointer(self.gyro_pointer_on);
+            // Update gyro pointer after `gyro_pointer_on` is decided for this frame so entering
+            // battle never steals a frame of battle gyro aim.
+            let gyro_touch = if !self.gyro_pointer_on {
+                let was_visible = self.gyro_pointer.position().is_some();
+                self.gyro_pointer.hide();
+                if was_visible {
+                    self.menu_hover.clear();
+                }
+                None
+            } else if let Some(size) = win_size {
+                let was_visible = self.gyro_pointer.position().is_some();
+                let eye_w = match self.settings.stereo().mode {
+                    zakuro_gpu::StereoMode::SideBySide => (size.width / 2).max(1),
+                    _ => size.width.max(1),
+                };
+                let eye_h = size.height.max(1);
+                let delta = self.gamepads.take_gyro_delta();
+                let (_, recenter) = self.gamepads.menu_pointer_buttons();
+                if self.gyro_pointer.update(
+                    delta,
+                    (eye_w as f32, eye_h as f32),
+                    self.settings.pad_gyro_speed,
+                    recenter,
+                ) {
+                    self.gamepad_hid_cursor = true;
+                    if let Some(window) = &self.window {
+                        window.set_cursor_visible(false);
+                    }
+                }
+                let pos = self.gyro_pointer.position();
+                if was_visible && pos.is_none() {
+                    self.menu_hover.clear();
+                }
+                pos.and_then(|p| {
+                    let screens = if self.layout == Screens::Auto {
+                        self.layout.screens_in(game.out_of_play <= IN_PLAY_QUIET)
+                    } else {
+                        self.layout.screens()
+                    };
+                    let eff_w = kiu_common::effective_top_width(
+                        preferred_top_w,
+                        screens,
+                        game.is_kiu && game.kiu.on_title,
+                    );
+                    if game.is_kiu && self.layout == Screens::Auto {
+                        game.kiu.touch(eye_w, eye_h, eff_w, self.settings.integer_scale, p.0, p.1)
+                    } else {
+                        let (_, bottom) = layout(eye_w, eye_h, screens, eff_w, self.settings.integer_scale);
+                        let bottom = bottom?;
+                        let x = p.0 - bottom.x;
+                        let y = p.1 - bottom.y;
+                        (x >= 0.0 && y >= 0.0 && x < bottom.width && y < bottom.height).then(|| {
+                            (
+                                ((x / bottom.width) * 320.0).clamp(0.0, 319.0) as u16,
+                                ((y / bottom.height) * 240.0).clamp(0.0, 239.0) as u16,
+                            )
+                        })
+                    }
+                })
+            } else {
+                None
+            };
             let kb_state = self.keyboard.state_for(kb_sprint_dedicated);
             let kb_moving = kb_state.circle_x.hypot(kb_state.circle_y) >= 0.2;
             let (plx, ply) = self.gamepads.left_stick(self.settings.pad_deadzone);
@@ -8610,6 +8735,31 @@ impl App {
                     self.keyboard.clear_menu_wheel();
                     self.menu_hover.clear();
                     game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] = 0;
+                } else if self.gyro_pointer.position().is_some() && self.gyro_pointer_on {
+                    // the gyro pointer always hovers (no select-then-confirm), and its tap
+                    // button touches where it points, held to drag
+                    let (tap, _) = self.gamepads.menu_pointer_buttons();
+                    if input
+                        .buttons
+                        .intersects(PadState::UP | PadState::DOWN | PadState::LEFT | PadState::RIGHT)
+                        || input.circle_x.abs() > 0.35
+                        || input.circle_y.abs() > 0.35
+                    {
+                        // button navigation takes over until the controller points again
+                        self.gyro_pointer.hide();
+                        self.menu_hover.on_non_mouse_nav();
+                        game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] = 0;
+                    } else {
+                        self.menu_hover.on_pointer_move(gyro_touch);
+                        if tap && gyro_touch.is_some() {
+                            input.touch = gyro_touch;
+                        }
+                        let eligible = self.focused && !self.paused && !game.kiu.pause_hidden;
+                        let frontend_safe =
+                            kiu_common::menu_hover_frontend_safe(game.kiu.layout, game.kiu.on_title);
+                        game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] =
+                            self.menu_hover.mailbox_word(eligible, tap, frontend_safe);
+                    }
                 } else if !self.settings.menu_mouse_hover {
                     self.menu_hover.clear();
                     game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] = 0;
@@ -9657,6 +9807,13 @@ impl App {
         }
         let preview_cache_dir = self.data_dir.as_deref().map(hud_preview::cache_dir);
         let draw_game_mode = self.game.as_ref().map_or(0, |g| g.game_mode);
+        let gyro_pointer_at = self.gyro_pointer.position().filter(|_| {
+            self.gyro_pointer_on
+                && self.game.is_some()
+                && !self.paused
+                && !was_overlay_open
+                && !keyboard_open
+        });
         let in_together_practice = self
             .game
             .as_ref()
@@ -9737,6 +9894,9 @@ impl App {
         let mut open_multiplayer_badge = false;
         let overlay = gui.frame(window, |ui| {
             touch_overlay.draw(ui.ctx(), draw_game_mode, bottom_peeking, sprint_latched);
+            if let Some((x, y)) = gyro_pointer_at {
+                draw_gyro_pointer(ui.ctx(), x, y);
+            }
             if show_android_menu_btn {
                 let inset_right = android_menu_insets[2];
                 let inset_top = android_menu_insets[1];

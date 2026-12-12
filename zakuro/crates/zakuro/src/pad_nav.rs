@@ -390,6 +390,7 @@ impl PadNavigator {
             && (ctx.settings_open || ctx.options_open)
             && !ctx.subwindow_open
             && !ctx.popup_open
+            && !ctx.dialog_open
             && !ctx.rebinding_key
         {
             out.engaged = true;
@@ -444,10 +445,10 @@ impl PadNavigator {
         }
 
         // Smooth Right Stick scrolling for any open ScrollArea (Settings, Changelog, Achievements,
-        // Multiplayer, Pause), suppressed while a ComboBox popup is open.
+        // Multiplayer, Pause), suppressed while a ComboBox popup or modal dialog is open.
         const RIGHT_STICK_SCROLL_DEADZONE: f32 = 0.15;
         const RIGHT_STICK_SCROLL_SPEED_DPS: f32 = 520.0;
-        if !ctx.popup_open && input.scroll_y.abs() >= RIGHT_STICK_SCROLL_DEADZONE {
+        if !ctx.popup_open && !ctx.dialog_open && input.scroll_y.abs() >= RIGHT_STICK_SCROLL_DEADZONE {
             let dt = self
                 .last_scroll_tick
                 .map(|prev| now.saturating_duration_since(prev).as_secs_f32().clamp(0.004, 0.05))
@@ -622,6 +623,11 @@ pub fn record_settings_back(ctx: &egui::Context, id: Id) {
 const ROW_TIP_PRESS_ID: &str = "kiu_row_tip_press";
 /// The focused widget whose Settings row hint card the controller opened.
 const ROW_TIP_PINNED_ID: &str = "kiu_row_tip_pinned";
+/// Whether controller navigation focus feedback is currently active in egui temp data.
+const PAD_FOCUS_VISIBLE_ID: &str = "kiu_pad_focus_visible";
+/// Frame number on which an in-UI modal dialog (e.g. Custom HUD replace prompt, backend trial)
+/// was actively open so [`PadFocusState`] suppresses background scrolling and ComboBox restoration.
+const ACTIVE_DIALOG_FRAME_ID: &str = "kiu_active_dialog_frame";
 
 /// Takes this frame's Tip button press, so that only one Settings row answers it.
 pub fn take_row_tip_press(ctx: &egui::Context) -> bool {
@@ -641,6 +647,37 @@ pub fn set_row_tip_pinned(ctx: &egui::Context, focused: Option<Id>) {
         }
         None => d.remove::<Id>(Id::new(ROW_TIP_PINNED_ID)),
     });
+}
+
+/// Whether controller navigation focus feedback is currently active.
+pub fn is_focus_visible(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(Id::new(PAD_FOCUS_VISIBLE_ID)).unwrap_or(false))
+}
+
+fn set_ctx_focus_visible(ctx: &egui::Context, visible: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::new(PAD_FOCUS_VISIBLE_ID), visible));
+}
+
+/// Marks that an in-UI modal dialog is actively open on the current frame.
+pub fn record_active_dialog(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(Id::new(ACTIVE_DIALOG_FRAME_ID), frame));
+}
+
+/// Clears the active in-UI modal dialog marker immediately when a dialog closes.
+pub fn clear_active_dialog(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<u64>(Id::new(ACTIVE_DIALOG_FRAME_ID)));
+}
+
+fn is_dialog_active_prev_frame(ctx: &egui::Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<u64>(Id::new(ACTIVE_DIALOG_FRAME_ID)))
+        .is_some_and(|recorded| frame.saturating_sub(recorded) <= 1)
+}
+
+fn is_dialog_active_this_frame(ctx: &egui::Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<u64>(Id::new(ACTIVE_DIALOG_FRAME_ID))) == Some(frame)
 }
 
 fn load_settings_nav_meta(ctx: &egui::Context) -> Option<SettingsNavMeta> {
@@ -723,6 +760,7 @@ impl PadFocusState {
             self.pending_vert_check = None;
             self.pending_generic_scroll_check = None;
             self.pending_scroll_delta = 0.0;
+            self.pending_tip_toggle = false;
         }
     }
 
@@ -748,6 +786,7 @@ impl PadFocusState {
         self.popup_focus_entered = false;
         self.last_popup_focused = None;
         self.focus_visible = true;
+        set_ctx_focus_visible(ctx, true);
         self.last_focused = None;
         self.pending_vert_check = None;
         self.pending_generic_scroll_check = None;
@@ -761,7 +800,9 @@ impl PadFocusState {
         self.pending_scroll_delta = 0.0;
         self.pending_tip_toggle = false;
         set_row_tip_pinned(ctx, None);
+        clear_active_dialog(ctx);
         self.focus_visible = false;
+        set_ctx_focus_visible(ctx, false);
         self.needs_initial_focus = false;
         self.initial_focus_wait_frames = 0;
         self.needs_popup_initial_focus = false;
@@ -786,18 +827,24 @@ impl PadFocusState {
     /// for newly opened overlays/popups and deterministic Settings zone transitions) into
     /// `raw_input.events`.
     pub fn inject_into_raw_input(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        set_ctx_focus_visible(ctx, self.focus_visible);
+        if !self.focus_visible {
+            self.pending_tip_toggle = false;
+            set_row_tip_pinned(ctx, None);
+        }
         let open_popup = active_open_popup_layer(ctx);
         let popup_open = open_popup.is_some() || egui::Popup::is_any_open(ctx);
+        let dialog_open = is_dialog_active_prev_frame(ctx);
         let active_scrolls = load_active_scrolls(ctx);
         clear_active_scrolls(ctx);
-        if std::mem::take(&mut self.pending_tip_toggle) {
+        if std::mem::take(&mut self.pending_tip_toggle) && !dialog_open && self.focus_visible {
             ctx.data_mut(|d| d.insert_temp(Id::new(ROW_TIP_PRESS_ID), true));
             ctx.request_repaint();
         }
 
         // Apply Right Stick analog scroll to the topmost active modal's ScrollArea.
         let scroll_delta = std::mem::take(&mut self.pending_scroll_delta);
-        if !popup_open && scroll_delta.abs() > 0.01 {
+        if !popup_open && !dialog_open && scroll_delta.abs() > 0.01 {
             let focused_layer = ctx
                 .memory(|m| m.focused())
                 .and_then(|id| ctx.read_response(id))
@@ -819,7 +866,7 @@ impl PadFocusState {
 
         // Apply post-`end_pass` Settings vertical guard from the previous frame's ArrowUp/ArrowDown
         // (egui's `find_widget_in_direction` runs during `end_pass`, after `post_frame`).
-        if !popup_open && self.focus_visible {
+        if !popup_open && !dialog_open && self.focus_visible {
             if let (Some((dir, prev_id)), Some(active_tab), Some(meta)) =
                 (self.pending_vert_check.take(), self.active_settings_tab, load_settings_nav_meta(ctx))
             {
@@ -900,7 +947,7 @@ impl PadFocusState {
 
         // Handle clean Settings Tab-Bar <-> Content <-> Back transitions AND ScrollArea continuation
         // past the first/last focusable element so the user can always reach 0% top and 100% bottom.
-        if !popup_open && self.focus_visible {
+        if !popup_open && !dialog_open && self.focus_visible {
             let has_down = self.pending_events.iter().any(|ev| {
                 matches!(ev, Event::Key { key: Key::ArrowDown, pressed: true, .. })
             });
@@ -1049,24 +1096,26 @@ impl PadFocusState {
         } else if (self.needs_initial_focus || self.focus_visible) && !had_events {
             // In Settings, land initial focus directly on the first setting control of the active tab
             // (not on the first tab button in the top bar) once the tab's content has rendered.
-            if let Some(active_tab) = self.active_settings_tab {
-                if let Some(meta) = load_settings_nav_meta(ctx) {
-                    if meta.tab_index == active_tab {
-                        if let Some(&first_row) = meta.row_ids.first() {
-                            if ctx.read_response(first_row).is_some_and(|r| r.enabled() && r.sense.is_focusable()) {
-                                ctx.memory_mut(|m| m.request_focus(first_row));
-                                self.needs_initial_focus = false;
-                                self.initial_focus_wait_frames = 0;
-                                ctx.request_repaint();
-                                return;
+            if !dialog_open {
+                if let Some(active_tab) = self.active_settings_tab {
+                    if let Some(meta) = load_settings_nav_meta(ctx) {
+                        if meta.tab_index == active_tab {
+                            if let Some(&first_row) = meta.row_ids.first() {
+                                if ctx.read_response(first_row).is_some_and(|r| r.enabled() && r.sense.is_focusable()) {
+                                    ctx.memory_mut(|m| m.request_focus(first_row));
+                                    self.needs_initial_focus = false;
+                                    self.initial_focus_wait_frames = 0;
+                                    ctx.request_repaint();
+                                    return;
+                                }
                             }
                         }
                     }
-                }
-                if self.initial_focus_wait_frames < 4 {
-                    self.initial_focus_wait_frames += 1;
-                    ctx.request_repaint();
-                    return;
+                    if self.initial_focus_wait_frames < 4 {
+                        self.initial_focus_wait_frames += 1;
+                        ctx.request_repaint();
+                        return;
+                    }
                 }
             }
             raw_input.events.extend(key_tap_events(Key::Tab, Modifiers::NONE));
@@ -1079,13 +1128,16 @@ impl PadFocusState {
     /// - scroll newly focused widgets into view (`scroll_to_me` + Settings `ScrollArea` offset),
     /// - paint a filled interior glow + high-contrast Kid Icarus focus ring around the focused widget.
     pub fn post_frame(&mut self, ctx: &egui::Context) {
+        set_ctx_focus_visible(ctx, self.focus_visible);
         let open_popup = active_open_popup_layer(ctx);
         let mut popup_open = open_popup.is_some() || egui::Popup::is_any_open(ctx);
+        let dialog_open = is_dialog_active_this_frame(ctx);
         let mut focused = ctx.memory(|m| m.focused());
 
-        // A Tip press no row took is dropped, and a row's hint card closes once focus leaves it.
+        // A Tip press no row took is dropped, and a row's hint card closes once focus leaves it
+        // (or when controller mode ends / a modal dialog opens).
         ctx.data_mut(|d| d.remove::<bool>(Id::new(ROW_TIP_PRESS_ID)));
-        if row_tip_pinned(ctx).is_some_and(|id| Some(id) != focused) {
+        if !self.focus_visible || dialog_open || row_tip_pinned(ctx).is_some_and(|id| Some(id) != focused) {
             set_row_tip_pinned(ctx, None);
         }
 
@@ -1125,9 +1177,12 @@ impl PadFocusState {
                         self.popup_focus_entered = false;
                         self.needs_popup_initial_focus = false;
                         self.last_popup_focused = None;
-                        if let Some(prev) = self.pre_popup_focus.take() {
-                            ctx.memory_mut(|m| m.request_focus(prev));
-                            focused = Some(prev);
+                        let prev = self.pre_popup_focus.take();
+                        if !dialog_open {
+                            if let Some(prev) = prev {
+                                ctx.memory_mut(|m| m.request_focus(prev));
+                                focused = Some(prev);
+                            }
                         }
                         ctx.request_repaint();
                     } else {
@@ -1176,11 +1231,14 @@ impl PadFocusState {
             self.popup_focus_entered = false;
             self.needs_popup_initial_focus = false;
             self.last_popup_focused = None;
-            if let Some(prev) = self.pre_popup_focus.take() {
-                if self.focus_visible || focused.is_none() {
-                    ctx.memory_mut(|m| m.request_focus(prev));
-                    focused = Some(prev);
-                    ctx.request_repaint();
+            let prev = self.pre_popup_focus.take();
+            if !dialog_open {
+                if let Some(prev) = prev {
+                    if self.focus_visible || focused.is_none() {
+                        ctx.memory_mut(|m| m.request_focus(prev));
+                        focused = Some(prev);
+                        ctx.request_repaint();
+                    }
                 }
             }
         }
@@ -2541,6 +2599,14 @@ mod tests {
         assert!(!nav.update(tip, pause, t0 + Duration::from_millis(100)).toggle_tip);
         let designer = PadNavContext { subwindow_open: true, ..settings };
         assert!(!nav.update(tip, designer, t0 + Duration::from_millis(150)).toggle_tip);
+        let dialog = PadNavContext { dialog_open: true, ..settings };
+        assert!(!nav.update(tip, dialog, t0 + Duration::from_millis(200)).toggle_tip);
+        let scroll_in_dialog = nav.update(
+            PadNavInput { scroll_y: -1.0, ..Default::default() },
+            dialog,
+            t0 + Duration::from_millis(250),
+        );
+        assert_eq!(scroll_in_dialog.scroll_delta, 0.0, "Right Stick scroll must be suppressed while a dialog is open");
     }
 
     /// Whether any text painted this frame reads `needle`.
@@ -2575,11 +2641,12 @@ mod tests {
             time += 0.02;
             let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
             focus.inject_into_raw_input(&ctx, &mut raw);
-            let output = ctx.run_ui(raw, |ui| {
+            let mut output = ctx.run_ui(raw, |ui| {
                 let mut hud_preview = crate::hud_preview::HudPreviewCache::default();
                 menus.options(ui.ctx(), settings, None, &mut hud_preview);
                 focus.post_frame(ui.ctx());
             });
+            output.textures_delta.clear();
             painted_text(&output.shapes, "BACKEND")
         };
 
@@ -2621,5 +2688,215 @@ mod tests {
         step(&mut menus, &mut settings, &mut focus_state);
         assert_eq!(row_tip_pinned(&ctx), None, "a second X closes the hint card");
         assert_eq!(ctx.memory(|m| m.focused()), Some(next));
+    }
+
+    #[test]
+    fn headless_egui_row_tip_no_ghost_flash_and_clears_on_mouse_and_scroll() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut menus = Menus::default();
+        menus.kiu_mode = true;
+        menus.settings_open = true;
+        menus.settings_anim = 1.0;
+        menus.settings_tab = SettingsTab::Graphics;
+        menus.tab_anim = 1.0;
+        let mut settings = Settings::default();
+
+        let mut focus_state = PadFocusState::default();
+        focus_state.set_active_settings_tab(Some(SettingsTab::Graphics.index()));
+        focus_state.request_initial_focus(&ctx);
+
+        let mut time = 0.0;
+        let mut step = |menus: &mut Menus,
+                        settings: &mut Settings,
+                        focus: &mut PadFocusState,
+                        pointer: Option<egui::Pos2>| {
+            time += 0.05;
+            let mut events = Vec::new();
+            if let Some(pos) = pointer {
+                events.push(Event::PointerMoved(pos));
+            }
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            focus.inject_into_raw_input(&ctx, &mut raw);
+            let mut output = ctx.run_ui(raw, |ui| {
+                let mut hud_preview = crate::hud_preview::HudPreviewCache::default();
+                menus.options(ui.ctx(), settings, None, &mut hud_preview);
+                focus.post_frame(ui.ctx());
+            });
+            output.textures_delta.clear();
+            painted_text(&output.shapes, "BACKEND")
+        };
+
+        for _ in 0..4 {
+            step(&mut menus, &mut settings, &mut focus_state, None);
+        }
+        let backend = ctx.memory(|m| m.focused()).expect("first Graphics control should auto-focus");
+        let backend_center = ctx.read_response(backend).expect("backend response").rect.center();
+
+        // Stationary pointer resting over BACKEND while controller focus is visible must NOT open tip.
+        step(&mut menus, &mut settings, &mut focus_state, Some(backend_center));
+        for _ in 0..25 {
+            assert!(
+                !step(&mut menus, &mut settings, &mut focus_state, None),
+                "stationary cursor must not trigger hover tooltip in controller mode"
+            );
+        }
+
+        // Open tip with X, then switch to mouse mode (`set_focus_visible(false)`): pin clears cleanly.
+        focus_state.queue_tip_toggle();
+        assert!(step(&mut menus, &mut settings, &mut focus_state, None));
+        assert_eq!(row_tip_pinned(&ctx), Some(backend));
+        focus_state.queue_tip_toggle();
+        focus_state.set_focus_visible(false);
+        step(&mut menus, &mut settings, &mut focus_state, None);
+        assert_eq!(row_tip_pinned(&ctx), None, "set_focus_visible(false) must clear row_tip_pinned and pending toggle");
+
+        // Re-enable controller mode, open tip fully, switch tabs away and back -> must NOT ghost-flash!
+        focus_state.set_focus_visible(true);
+        ctx.memory_mut(|m| m.request_focus(backend));
+        focus_state.queue_tip_toggle();
+        for _ in 0..6 {
+            assert!(step(&mut menus, &mut settings, &mut focus_state, None));
+        }
+        menus.settings_tab = SettingsTab::AudioWindow;
+        focus_state.set_active_settings_tab(Some(SettingsTab::AudioWindow.index()));
+        for _ in 0..2 {
+            step(&mut menus, &mut settings, &mut focus_state, None);
+        }
+        menus.settings_tab = SettingsTab::Graphics;
+        focus_state.set_active_settings_tab(Some(SettingsTab::Graphics.index()));
+        assert!(
+            !step(&mut menus, &mut settings, &mut focus_state, None),
+            "returning to a tab must not ghost-flash a previously open tooltip"
+        );
+
+        // Pin BACKEND, then scroll it out of the ScrollArea -> pin must auto-close.
+        ctx.memory_mut(|m| m.request_focus(backend));
+        focus_state.queue_tip_toggle();
+        assert!(step(&mut menus, &mut settings, &mut focus_state, None));
+        assert_eq!(row_tip_pinned(&ctx), Some(backend));
+        let scroll_id = load_settings_nav_meta(&ctx)
+            .and_then(|m| m.scroll_id)
+            .expect("Graphics scroll_id");
+        if let Some(mut st) = egui::scroll_area::State::load(&ctx, scroll_id) {
+            st.offset.y = 400.0;
+            st.store(&ctx, scroll_id);
+        }
+        step(&mut menus, &mut settings, &mut focus_state, None);
+        assert_eq!(
+            row_tip_pinned(&ctx),
+            None,
+            "scrolling a pinned row out of the ScrollArea must auto-close its tooltip"
+        );
+    }
+
+    #[test]
+    fn headless_egui_modal_dialog_blocks_combobox_restore_and_background_scroll() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut menus = Menus::default();
+        menus.kiu_mode = true;
+        menus.settings_open = true;
+        menus.settings_anim = 1.0;
+        menus.settings_tab = SettingsTab::Hud;
+        menus.tab_anim = 1.0;
+
+        let mut settings = Settings::default();
+        // Save a Ground Custom HUD (health hidden), then switch back to Full preset.
+        settings.hud.show_health = false;
+        settings.hud.sync_preset();
+        settings.hud.apply_preset(crate::settings::HudPreset::Full);
+
+        let mut focus_state = PadFocusState::default();
+        focus_state.set_active_settings_tab(Some(SettingsTab::Hud.index()));
+        focus_state.request_initial_focus(&ctx);
+
+        let mut time = 0.0;
+        let mut step = |menus: &mut Menus, settings: &mut Settings, focus: &mut PadFocusState| {
+            time += 0.02;
+            let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
+            focus.inject_into_raw_input(&ctx, &mut raw);
+            let mut out = ctx.run_ui(raw, |ui| {
+                let mut hud_preview = crate::hud_preview::HudPreviewCache::default();
+                let _ = menus.options(ui.ctx(), settings, None, &mut hud_preview);
+                focus.post_frame(ui.ctx());
+            });
+            let events = std::mem::take(&mut out.platform_output.events);
+            out.drop_without_applying_deltas();
+            events
+        };
+
+        for _ in 0..4 {
+            step(&mut menus, &mut settings, &mut focus_state);
+        }
+        let anchor_id = ctx.memory(|m| m.focused()).expect("first HUD control should be focused");
+
+        // Walk with Tab to the "Score" checkbox so toggling it on the Full preset opens the modal.
+        let mut found_score = false;
+        for _ in 0..120 {
+            focus_state.queue_events(key_tap_events(Key::Tab, Modifiers::NONE));
+            let events = step(&mut menus, &mut settings, &mut focus_state);
+            if events.iter().any(|ev| {
+                matches!(ev, egui::output::OutputEvent::FocusGained(info)
+                    if info.typ == egui::WidgetType::Checkbox && info.label.as_deref() == Some("Score"))
+            }) {
+                found_score = true;
+                break;
+            }
+        }
+        assert!(found_score, "expected Score checkbox to be reachable on HUD tab");
+
+        // Simulate a ComboBox closing on the exact same frame the replace modal opens.
+        focus_state.was_popup_open = true;
+        focus_state.pre_popup_focus = Some(anchor_id);
+        focus_state.queue_events(key_tap_events(Key::Space, Modifiers::NONE));
+        step(&mut menus, &mut settings, &mut focus_state);
+
+        assert!(menus.hud_replace_prompt.is_some(), "modal should be open");
+        let modal_cancel = ctx.memory(|m| m.focused()).expect("modal Cancel button should hold focus");
+        assert_ne!(
+            modal_cancel, anchor_id,
+            "ComboBox close must not steal focus back behind the newly opened modal"
+        );
+
+        let scroll_id = load_settings_nav_meta(&ctx)
+            .and_then(|m| m.scroll_id)
+            .expect("HUD scroll_id");
+        let scroll_before = egui::scroll_area::State::load(&ctx, scroll_id)
+            .map(|s| s.offset.y)
+            .unwrap_or(0.0);
+
+        // Pressing ArrowDown while modal is open must move inside the modal (not scroll Settings behind it).
+        focus_state.queue_events(key_tap_events(Key::ArrowDown, Modifiers::NONE));
+        step(&mut menus, &mut settings, &mut focus_state);
+        let modal_edit_custom = ctx.memory(|m| m.focused()).expect("modal should still hold focus");
+        assert_ne!(
+            modal_edit_custom, modal_cancel,
+            "ArrowDown must reach 'Edit my Custom HUD instead' without being stripped"
+        );
+        let scroll_after = egui::scroll_area::State::load(&ctx, scroll_id)
+            .map(|s| s.offset.y)
+            .unwrap_or(0.0);
+        assert!(
+            (scroll_after - scroll_before).abs() < 0.5,
+            "ArrowDown inside modal must not scroll Settings behind it: before={scroll_before}, after={scroll_after}"
+        );
+
+        // Cancel closes the modal and does not leave focus stuck on a modal button.
+        focus_state.queue_events(key_tap_events(Key::ArrowUp, Modifiers::NONE));
+        step(&mut menus, &mut settings, &mut focus_state);
+        focus_state.queue_events(key_tap_events(Key::Enter, Modifiers::NONE));
+        step(&mut menus, &mut settings, &mut focus_state);
+        assert!(menus.hud_replace_prompt.is_none(), "Enter on Cancel should close modal");
+        assert_ne!(
+            ctx.memory(|m| m.focused()),
+            Some(modal_cancel),
+            "closing modal must not leave stale focus on the dismissed Cancel button"
+        );
     }
 }

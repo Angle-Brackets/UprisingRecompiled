@@ -1319,23 +1319,43 @@ impl Keys {
         ]
     }
 
-    /// Iterates configured bindings that are active in the current context (skips Land Battle
-    /// camera zoom slots `26..=27` when `include_zoom` is `false`).
-    pub fn active_slots(&self, include_zoom: bool) -> impl Iterator<Item = KeyBind> {
+    /// Iterates configured bindings active in the current context (skips Land Battle camera
+    /// zoom slots `26..=27` when `include_zoom` is `false`, and vehicle action slots `29..=30`
+    /// when `include_vehicle` is `false`).
+    pub fn active_slots_in(
+        &self,
+        include_zoom: bool,
+        include_vehicle: bool,
+    ) -> impl Iterator<Item = KeyBind> {
         self.all()
             .into_iter()
             .enumerate()
-            .filter(move |&(i, _)| include_zoom || (i != 26 && i != 27))
+            .filter(move |&(i, _)| {
+                (include_zoom || (i != 26 && i != 27))
+                    && (include_vehicle || (i != 29 && i != 30))
+            })
             .map(|(_, b)| b)
     }
 
-    /// whether any non-camera console action (buttons, sticks, sprint, toggle bottom) is bound to `bind`.
-    pub fn binds_non_camera(&self, bind: impl Into<KeyBind>) -> bool {
+    /// Iterates configured bindings active outside vehicles (skips Land Battle camera zoom
+    /// slots `26..=27` when `include_zoom` is `false` and vehicle-only slots `29..=30`).
+    pub fn active_slots(&self, include_zoom: bool) -> impl Iterator<Item = KeyBind> {
+        self.active_slots_in(include_zoom, false)
+    }
+
+    /// whether any non-camera console action active in the current context is bound to `bind`.
+    pub fn binds_non_camera_in(&self, bind: impl Into<KeyBind>, include_vehicle: bool) -> bool {
         let target = bind.into();
         if target == KeyBind::Unbound {
             return false;
         }
-        self.all()[..24].contains(&target) || self.exit_vehicle == target || self.vehicle_special == target
+        self.all()[..24].contains(&target)
+            || (include_vehicle && (self.exit_vehicle == target || self.vehicle_special == target))
+    }
+
+    /// whether any non-camera console action (buttons, sticks, sprint, toggle bottom) is bound to `bind`.
+    pub fn binds_non_camera(&self, bind: impl Into<KeyBind>) -> bool {
+        self.binds_non_camera_in(bind, false)
     }
 
     /// whether any console or camera action is bound to `bind` (a keyboard key, mouse button/wheel, or combo).
@@ -1358,22 +1378,44 @@ impl Keys {
     }
 
     /// Whether `bind` is strictly shadowed by a longer, currently satisfied non-wheel binding.
-    pub fn is_shadowed_held(
+    pub fn is_shadowed_held_in(
         &self,
         bind: KeyBind,
         held_keys: &[KeyCode],
         held_mouse: &[MouseBind],
         modifiers: ModifiersState,
         include_zoom: bool,
+        include_vehicle: bool,
     ) -> bool {
         if bind == KeyBind::Unbound {
             return false;
         }
-        self.active_slots(include_zoom).any(|other| {
+        self.active_slots_in(include_zoom, include_vehicle).any(|other| {
             other.len() > bind.len()
                 && other.covers(bind)
                 && other.is_satisfied_held(held_keys, held_mouse, modifiers)
         })
+    }
+
+    /// Whether non-wheel binding `bind` is currently satisfied and not shadowed by a longer combo.
+    pub fn is_active_held_in(
+        &self,
+        bind: KeyBind,
+        held_keys: &[KeyCode],
+        held_mouse: &[MouseBind],
+        modifiers: ModifiersState,
+        include_zoom: bool,
+        include_vehicle: bool,
+    ) -> bool {
+        bind.is_satisfied_held(held_keys, held_mouse, modifiers)
+            && !self.is_shadowed_held_in(
+                bind,
+                held_keys,
+                held_mouse,
+                modifiers,
+                include_zoom,
+                include_vehicle,
+            )
     }
 
     /// Whether non-wheel binding `bind` is currently satisfied and not shadowed by a longer combo.
@@ -1385,8 +1427,26 @@ impl Keys {
         modifiers: ModifiersState,
         include_zoom: bool,
     ) -> bool {
-        bind.is_satisfied_held(held_keys, held_mouse, modifiers)
-            && !self.is_shadowed_held(bind, held_keys, held_mouse, modifiers, include_zoom)
+        self.is_active_held_in(bind, held_keys, held_mouse, modifiers, include_zoom, false)
+    }
+
+    /// Whether any non-camera binding active in the current context containing `trigger` is
+    /// currently satisfied (non-wheel).
+    pub fn matches_non_camera_held_in(
+        &self,
+        trigger: InputAtom,
+        held_keys: &[KeyCode],
+        held_mouse: &[MouseBind],
+        modifiers: ModifiersState,
+        include_vehicle: bool,
+    ) -> bool {
+        let base = self.all()[..24].iter().any(|&b| {
+            b.contains_atom(trigger) && b.is_satisfied_held(held_keys, held_mouse, modifiers)
+        });
+        base || (include_vehicle
+            && [self.exit_vehicle, self.vehicle_special].iter().any(|&b| {
+                b.contains_atom(trigger) && b.is_satisfied_held(held_keys, held_mouse, modifiers)
+            }))
     }
 
     /// Whether any non-camera binding containing `trigger` is currently satisfied (non-wheel).
@@ -1397,7 +1457,20 @@ impl Keys {
         held_mouse: &[MouseBind],
         modifiers: ModifiersState,
     ) -> bool {
-        self.all()[..24].iter().chain(&[self.exit_vehicle, self.vehicle_special]).any(|&b| {
+        self.matches_non_camera_held_in(trigger, held_keys, held_mouse, modifiers, false)
+    }
+
+    /// Whether any binding active in the current context containing `trigger` is currently satisfied (non-wheel).
+    pub fn matches_any_held_in(
+        &self,
+        trigger: InputAtom,
+        held_keys: &[KeyCode],
+        held_mouse: &[MouseBind],
+        modifiers: ModifiersState,
+        include_zoom: bool,
+        include_vehicle: bool,
+    ) -> bool {
+        self.active_slots_in(include_zoom, include_vehicle).any(|b| {
             b.contains_atom(trigger) && b.is_satisfied_held(held_keys, held_mouse, modifiers)
         })
     }
@@ -1412,9 +1485,7 @@ impl Keys {
         modifiers: ModifiersState,
         include_zoom: bool,
     ) -> bool {
-        self.active_slots(include_zoom).any(|b| {
-            b.contains_atom(trigger) && b.is_satisfied_held(held_keys, held_mouse, modifiers)
-        })
+        self.matches_any_held_in(trigger, held_keys, held_mouse, modifiers, include_zoom, false)
     }
 
     /// Whether any multi-key combo (`len >= 2`) containing `trigger` is currently satisfied (non-wheel).
@@ -1434,6 +1505,27 @@ impl Keys {
     }
 
     /// Whether wheel binding `bind` is satisfied for `wheel` and not shadowed by a longer wheel combo.
+    pub fn is_active_wheel_in(
+        &self,
+        bind: KeyBind,
+        wheel: MouseBind,
+        held_keys: &[KeyCode],
+        held_mouse: &[MouseBind],
+        modifiers: ModifiersState,
+        include_zoom: bool,
+        include_vehicle: bool,
+    ) -> bool {
+        if !bind.is_satisfied_wheel(wheel, held_keys, held_mouse, modifiers) {
+            return false;
+        }
+        !self.active_slots_in(include_zoom, include_vehicle).any(|other| {
+            other.len() > bind.len()
+                && other.covers(bind)
+                && other.is_satisfied_wheel(wheel, held_keys, held_mouse, modifiers)
+        })
+    }
+
+    /// Whether wheel binding `bind` is satisfied for `wheel` and not shadowed by a longer wheel combo.
     pub fn is_active_wheel(
         &self,
         bind: KeyBind,
@@ -1443,14 +1535,21 @@ impl Keys {
         modifiers: ModifiersState,
         include_zoom: bool,
     ) -> bool {
-        if !bind.is_satisfied_wheel(wheel, held_keys, held_mouse, modifiers) {
-            return false;
-        }
-        !self.active_slots(include_zoom).any(|other| {
-            other.len() > bind.len()
-                && other.covers(bind)
-                && other.is_satisfied_wheel(wheel, held_keys, held_mouse, modifiers)
-        })
+        self.is_active_wheel_in(bind, wheel, held_keys, held_mouse, modifiers, include_zoom, false)
+    }
+
+    /// Whether any binding active in the current context fires on `wheel`.
+    pub fn matches_any_wheel_in(
+        &self,
+        wheel: MouseBind,
+        held_keys: &[KeyCode],
+        held_mouse: &[MouseBind],
+        modifiers: ModifiersState,
+        include_zoom: bool,
+        include_vehicle: bool,
+    ) -> bool {
+        self.active_slots_in(include_zoom, include_vehicle)
+            .any(|b| b.is_satisfied_wheel(wheel, held_keys, held_mouse, modifiers))
     }
 
     /// Whether any binding (optionally including Land Battle zoom) fires on `wheel`.
@@ -1462,8 +1561,7 @@ impl Keys {
         modifiers: ModifiersState,
         include_zoom: bool,
     ) -> bool {
-        self.active_slots(include_zoom)
-            .any(|b| b.is_satisfied_wheel(wheel, held_keys, held_mouse, modifiers))
+        self.matches_any_wheel_in(wheel, held_keys, held_mouse, modifiers, include_zoom, false)
     }
 
     /// every binding with the name it goes by, to show and change them.
@@ -3282,6 +3380,7 @@ pub struct Settings {
     pub renderer: Renderer,
     /// While a backend change is unconfirmed: the backend to go back to. Set when the
     /// backend is changed in the settings, cleared once the new one is kept.
+    #[serde(default, deserialize_with = "or_default")]
     pub renderer_trial: Option<Renderer>,
     /// launches begun with the unconfirmed backend; one that never got confirmed (a crash,
     /// a hang, a black screen closed) makes the next launch go back.
@@ -3444,6 +3543,10 @@ pub struct Settings {
     /// Controller Gyro on-foot camera pan mode (Hold/Toggle or Always-On Direct Camera).
     #[serde(default, deserialize_with = "or_default")]
     pub pad_gyro_camera_mode: CameraPanMode,
+    /// The gyro points at the game's menus like a mouse: buttons highlight under it and the
+    /// tap button presses them. Off by default.
+    #[serde(default)]
+    pub pad_gyro_menu_pointer: bool,
     /// Glyph / label style for controller button names.
     #[serde(deserialize_with = "or_default")]
     pub pad_labels: ButtonLabels,
@@ -3637,6 +3740,7 @@ impl Default for Settings {
             reposition_dash_lock_on_only: false,
             pad_stick_camera_mode: CameraPanMode::Hold,
             pad_gyro_camera_mode: CameraPanMode::Hold,
+            pad_gyro_menu_pointer: false,
             pad_labels: ButtonLabels::Auto,
             button_prompts: ButtonPromptStyle::Auto,
             pad_air_speed: 1.0,

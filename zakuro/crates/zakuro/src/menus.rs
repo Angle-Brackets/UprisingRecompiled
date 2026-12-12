@@ -730,10 +730,10 @@ fn parchment_button_with(ui: &mut egui::Ui, icon: Option<MenuIcon>, label: &str,
         );
         let mut text_pos = btn_rect.center() - galley.size() / 2.0;
         if let Some(icon) = icon {
-            let icon_size = menu_icons::ICON_SIZE.min(btn_rect.height() - 12.0);
+            let icon_size = menu_icons::ICON_SIZE.min(btn_rect.height() - 12.0).max(0.0);
             let icon_left = btn_rect.left() + ICON_INSET;
             let label_left = text_pos.x.max(icon_left + icon_size + ICON_GAP);
-            if label_left + galley.size().x <= btn_rect.right() - ICON_GAP {
+            if icon_size > 0.0 && label_left + galley.size().x <= btn_rect.right() - ICON_GAP {
                 text_pos.x = label_left;
                 let icon_center = egui::pos2(icon_left + icon_size / 2.0, btn_rect.center().y);
                 menu_icons::paint(painter, icon, icon_center, icon_size, text_color);
@@ -2372,17 +2372,21 @@ impl Menus {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             self.backend_trial = None;
+            crate::pad_nav::clear_active_dialog(ctx);
+            ctx.request_repaint();
             return vec![Action::RevertBackend];
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        let seconds = left.as_secs() + 1;
+        let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let seconds = (left.as_secs_f32().ceil() as u64).clamp(1, 15);
         let text = format!(
             "The game is now drawn with {trying}. If it looks right, keep it. \
              Otherwise this goes back to {back_to} in {seconds} s."
         );
         let keep_label = format!("Keep {trying}");
         let back_label = format!("Go Back to {back_to}");
-        let mut action = None;
+        let mut action = escape.then_some(Action::RevertBackend);
+        let mut any_focused = false;
         let screen = ctx.content_rect();
         let width = (screen.width() - 48.0).clamp(280.0, 460.0);
         let window = egui::Window::new("Keep graphics backend?")
@@ -2409,31 +2413,49 @@ impl Menus {
                 ui.horizontal(|ui| {
                     let (keep_w, back_w, gap) = (150.0, 170.0, 10.0);
                     ui.add_space(((inner_w - keep_w - back_w - gap) * 0.5).max(0.0));
-                    if parchment_button(ui, &keep_label, Vec2::new(keep_w, 30.0), true).clicked() {
-                        action = Some(Action::KeepBackend);
-                    }
+                    let keep_resp = parchment_button(ui, &keep_label, Vec2::new(keep_w, 30.0), true);
                     ui.add_space(gap);
-                    if parchment_button(ui, &back_label, Vec2::new(back_w, 30.0), false).clicked() {
-                        action = Some(Action::RevertBackend);
+                    let back_resp = parchment_button(ui, &back_label, Vec2::new(back_w, 30.0), false);
+                    any_focused = keep_resp.has_focus() || back_resp.has_focus();
+                    if action.is_none() {
+                        if keep_resp.clicked() {
+                            action = Some(Action::KeepBackend);
+                        } else if back_resp.clicked() {
+                            action = Some(Action::RevertBackend);
+                        }
                     }
                 });
             } else {
                 ui.label(text.as_str());
                 ui.horizontal(|ui| {
-                    if ui.button(keep_label.as_str()).clicked() {
-                        action = Some(Action::KeepBackend);
-                    }
-                    if ui.button(back_label.as_str()).clicked() {
-                        action = Some(Action::RevertBackend);
+                    let keep_resp = ui.button(keep_label.as_str());
+                    let back_resp = ui.button(back_label.as_str());
+                    any_focused = keep_resp.has_focus() || back_resp.has_focus();
+                    if action.is_none() {
+                        if keep_resp.clicked() {
+                            action = Some(Action::KeepBackend);
+                        } else if back_resp.clicked() {
+                            action = Some(Action::RevertBackend);
+                        }
                     }
                 });
             }
         });
+        if action.is_none() && !any_focused && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            action = Some(Action::KeepBackend);
+        }
         if let Some(resp) = resp {
             ctx.move_to_top(resp.response.layer_id);
+            if action.is_none() {
+                ctx.memory_mut(|m| m.set_modal_layer(resp.response.layer_id));
+            }
         }
         if action.is_some() {
             self.backend_trial = None;
+            crate::pad_nav::clear_active_dialog(ctx);
+            ctx.request_repaint();
+        } else {
+            crate::pad_nav::record_active_dialog(ctx);
         }
         action.into_iter().collect()
     }
@@ -3236,5 +3258,64 @@ mod tests {
             "FPS badge must not wrap onto a second line when digits grow (60={h60}, 120={h120}, 240={h240})"
         );
         assert!(toast_h > 0.0 && toast_h < 44.0, "update toast must stay compact single-line, got height {toast_h}");
+    }
+
+    #[test]
+    fn backend_confirm_clamps_countdown_and_handles_escape_and_enter() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1280.0, 720.0));
+        let mut menus = Menus { kiu_mode: true, ..Menus::default() };
+        menus.backend_trial = Some((
+            "OpenGL",
+            "Vulkan",
+            std::time::Instant::now() + std::time::Duration::from_secs(15),
+        ));
+
+        let run = |menus: &mut Menus, key: Option<egui::Key>| -> (Vec<Action>, Vec<String>) {
+            let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            if let Some(k) = key {
+                input.events.extend(crate::pad_nav::key_tap_events(k, egui::Modifiers::NONE));
+            }
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(input, |ui| {
+                actions = menus.backend_confirm(ui.ctx());
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            fn collect(shape: &egui::Shape, texts: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => texts.push(t.galley.text().to_owned()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, texts)),
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                collect(&c.shape, &mut texts);
+            }
+            (actions, texts)
+        };
+
+        // Initial 15s deadline must show "15 s", never "16 s" (frame 0 is egui's window sizing pass).
+        let (actions0, _) = run(&mut menus, None);
+        assert!(actions0.is_empty());
+        let (actions, texts) = run(&mut menus, None);
+        assert!(actions.is_empty());
+        assert!(texts.iter().any(|t| t.contains("15 s")), "expected 15 s countdown, got: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("16 s")), "countdown must never show 16 s");
+
+        // Escape reverts immediately and clears backend_trial.
+        let (actions, _) = run(&mut menus, Some(egui::Key::Escape));
+        assert!(matches!(actions.as_slice(), [Action::RevertBackend]));
+        assert!(menus.backend_trial.is_none());
+
+        // Enter (when neither button is focused) falls back to KeepBackend.
+        menus.backend_trial = Some((
+            "OpenGL",
+            "Vulkan",
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        ));
+        let (actions, _) = run(&mut menus, Some(egui::Key::Enter));
+        assert!(matches!(actions.as_slice(), [Action::KeepBackend]));
+        assert!(menus.backend_trial.is_none());
     }
 }

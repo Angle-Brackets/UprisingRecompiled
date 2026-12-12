@@ -13,6 +13,7 @@ pub struct Gui {
     state: egui_winit::State,
     pad_focus: crate::pad_nav::PadFocusState,
     stereo: Stereo,
+    last_cursor_pos: Option<(f64, f64)>,
 }
 
 impl Gui {
@@ -33,6 +34,7 @@ impl Gui {
             state,
             pad_focus: crate::pad_nav::PadFocusState::default(),
             stereo: Stereo::default(),
+            last_cursor_pos: None,
         }
     }
 
@@ -68,6 +70,19 @@ impl Gui {
             }
             WindowEvent::MouseInput { state: winit::event::ElementState::Pressed, .. } => {
                 self.pad_focus.set_focus_visible(false);
+                crate::pad_nav::set_row_tip_pinned(&self.ctx, None);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let moved_far = self
+                    .last_cursor_pos
+                    .is_some_and(|(lx, ly)| (position.x - lx).hypot(position.y - ly) >= 4.0);
+                if moved_far || self.last_cursor_pos.is_none() {
+                    self.last_cursor_pos = Some((position.x, position.y));
+                    if moved_far && self.pad_focus.is_focus_visible() {
+                        self.pad_focus.set_focus_visible(false);
+                        crate::pad_nav::set_row_tip_pinned(&self.ctx, None);
+                    }
+                }
             }
             _ => {}
         }
@@ -122,6 +137,9 @@ impl Gui {
     /// toggles visibility of the controller focus highlight ring.
     pub fn set_pad_focus_visible(&mut self, visible: bool) {
         self.pad_focus.set_focus_visible(visible);
+        if !visible {
+            crate::pad_nav::set_row_tip_pinned(&self.ctx, None);
+        }
     }
 
     /// whether controller navigation focus feedback is currently active.

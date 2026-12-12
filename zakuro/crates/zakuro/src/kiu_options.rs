@@ -41,7 +41,9 @@ impl Menus {
         let vis = ((eased - 0.35) / 0.65).clamp(0.0, 1.0);
         if !self.parchment_settings_target() {
             // closing the settings cancels a held HUD edit
-            self.hud_replace_prompt = None;
+            if self.hud_replace_prompt.take().is_some() {
+                crate::pad_nav::clear_active_dialog(ctx);
+            }
         }
         if vis <= 0.01 {
             if !self.parchment_settings_target() {
@@ -67,6 +69,7 @@ impl Menus {
 
         let mut close_requested = false;
         let mut open_hud_editor = false;
+        let prompt_open = self.hud_replace_prompt.is_some();
 
         if self.hud_editor_open {
             draw_expanded_hud_editor(
@@ -76,6 +79,7 @@ impl Menus {
                 hud_preview,
                 &mut self.hud_editor_open,
                 vis,
+                !prompt_open,
             );
             if !self.hud_editor_open {
                 ctx.request_repaint();
@@ -86,7 +90,7 @@ impl Menus {
             .title_bar(false)
             .resizable(false)
             .collapsible(false)
-            .interactable(vis >= 0.95)
+            .interactable(vis >= 0.95 && !prompt_open)
             .anchor(egui::Align2::CENTER_CENTER, vec2(offset_x, 0.0))
             .frame(frame)
             .min_width(width)
@@ -209,7 +213,9 @@ impl Menus {
             self.rebinding = None;
             self.rebind_capture.clear();
             self.rebinding_pad = None;
-            self.hud_replace_prompt = None;
+            if self.hud_replace_prompt.take().is_some() {
+                crate::pad_nav::clear_active_dialog(ctx);
+            }
         }
         self.hold_hud_edit_replacing_custom(ctx, &before.hud, &mut settings.hud, prompt_escape);
         if *settings != before {
@@ -237,7 +243,15 @@ impl Menus {
         *hud = before.clone();
         let viewed = self.hud_combat_mode;
         let Some(prompt) = self.hud_replace_prompt.as_mut() else { return };
-        let choice = if escape { Some(HudReplaceChoice::Cancel) } else { draw_hud_replace_prompt(ctx, prompt, viewed) };
+        let choice = if escape {
+            crate::pad_nav::clear_active_dialog(ctx);
+            Some(HudReplaceChoice::Cancel)
+        } else {
+            draw_hud_replace_prompt(ctx, prompt, viewed)
+        };
+        if choice.is_some() {
+            ctx.request_repaint();
+        }
         match choice {
             None => {}
             Some(HudReplaceChoice::Cancel) => self.hud_replace_prompt = None,
@@ -2595,6 +2609,7 @@ fn draw_expanded_hud_editor(
     hud_preview: &mut HudPreviewCache,
     open: &mut bool,
     vis: f32,
+    interactive: bool,
 ) {
     let screen = ctx.content_rect();
     if screen.width() < 64.0 || screen.height() < 64.0 {
@@ -2612,86 +2627,89 @@ fn draw_expanded_hud_editor(
         state.resize_widget = None;
     }
 
-    // Keyboard shortcuts inside the HUD Layout Designer (Esc closes, Tab cycles widgets,
-    // Arrow keys nudge selected movable widget, +/- resizes selected element by 5%,
-    // Space/H toggles visibility, R/Backspace resets element position & scale).
-    let (esc, tab_fwd, tab_rev, nudge_x, nudge_y, scale_delta, toggle_vis_key, reset_key) = ctx.input(|i| {
-        let shift = i.modifiers.shift;
-        let step = if shift { 8.0_f32 } else { 2.0_f32 };
-        let mut dx = 0.0_f32;
-        let mut dy = 0.0_f32;
-        if i.key_pressed(egui::Key::ArrowLeft) {
-            dx -= step;
-        }
-        if i.key_pressed(egui::Key::ArrowRight) {
-            dx += step;
-        }
-        if i.key_pressed(egui::Key::ArrowUp) {
-            dy -= step;
-        }
-        if i.key_pressed(egui::Key::ArrowDown) {
-            dy += step;
-        }
-        let mut ds = 0.0_f32;
-        if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
-            ds += 0.05;
-        }
-        if i.key_pressed(egui::Key::Minus) {
-            ds -= 0.05;
-        }
-        let tab = i.key_pressed(egui::Key::Tab);
-        (
-            i.key_pressed(egui::Key::Escape),
-            tab && !shift,
-            tab && shift,
-            dx,
-            dy,
-            ds,
-            i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::H),
-            i.key_pressed(egui::Key::R) || i.key_pressed(egui::Key::Backspace),
-        )
-    });
-
-    if esc {
-        *open = false;
-        state.drag_widget = None;
-        state.resize_widget = None;
-        ctx.data_mut(|d| d.insert_temp(state_id, state));
-        return;
-    }
-    if tab_fwd {
-        state.selected = Some(state.selected.map_or(EditorWidget::Counters, |w| w.next_in(*mode)));
-    } else if tab_rev {
-        state.selected = Some(state.selected.map_or(EditorWidget::Portraits, |w| w.prev_in(*mode)));
-    }
-
     let textures = ResolvedHudTextures::resolve(ctx, hud_preview);
-    let key_layout = HudPreviewLayout::compute(hud, *mode, &textures);
 
-    if let Some(sel) = state.selected {
-        if toggle_vis_key {
-            sel.toggle_visible_in(hud, *mode);
-            manual_change = true;
-        }
-        if reset_key {
-            sel.reset_element_in(hud, *mode);
-            manual_change = true;
-        }
-        if scale_delta != 0.0 {
-            let cur = sel.scale_in(hud, *mode);
-            sel.set_scale_in(hud, *mode, cur + scale_delta);
-            manual_change = true;
-        }
-        if (nudge_x != 0.0 || nudge_y != 0.0) && sel.is_movable() {
-            let [cx, cy, cw, ch] = sel.rect_400(&key_layout);
-            let next = clamp_island_pos([cx + nudge_x, cy + nudge_y], [cw, ch], 0.0);
-            sel.set_custom_screen_pos_in(hud, *mode, next, [cw, ch]);
-            manual_change = true;
-        }
-    }
+    if interactive {
+        // Keyboard shortcuts inside the HUD Layout Designer (Esc closes, Tab cycles widgets,
+        // Arrow keys nudge selected movable widget, +/- resizes selected element by 5%,
+        // Space/H toggles visibility, R/Backspace resets element position & scale).
+        let (esc, tab_fwd, tab_rev, nudge_x, nudge_y, scale_delta, toggle_vis_key, reset_key) = ctx.input(|i| {
+            let shift = i.modifiers.shift;
+            let step = if shift { 8.0_f32 } else { 2.0_f32 };
+            let mut dx = 0.0_f32;
+            let mut dy = 0.0_f32;
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                dx -= step;
+            }
+            if i.key_pressed(egui::Key::ArrowRight) {
+                dx += step;
+            }
+            if i.key_pressed(egui::Key::ArrowUp) {
+                dy -= step;
+            }
+            if i.key_pressed(egui::Key::ArrowDown) {
+                dy += step;
+            }
+            let mut ds = 0.0_f32;
+            if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
+                ds += 0.05;
+            }
+            if i.key_pressed(egui::Key::Minus) {
+                ds -= 0.05;
+            }
+            let tab = i.key_pressed(egui::Key::Tab);
+            (
+                i.key_pressed(egui::Key::Escape),
+                tab && !shift,
+                tab && shift,
+                dx,
+                dy,
+                ds,
+                i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::H),
+                i.key_pressed(egui::Key::R) || i.key_pressed(egui::Key::Backspace),
+            )
+        });
 
-    if manual_change {
-        hud.sync_preset_for(*mode);
+        if esc {
+            *open = false;
+            state.drag_widget = None;
+            state.resize_widget = None;
+            ctx.data_mut(|d| d.insert_temp(state_id, state));
+            return;
+        }
+        if tab_fwd {
+            state.selected = Some(state.selected.map_or(EditorWidget::Counters, |w| w.next_in(*mode)));
+        } else if tab_rev {
+            state.selected = Some(state.selected.map_or(EditorWidget::Portraits, |w| w.prev_in(*mode)));
+        }
+
+        let key_layout = HudPreviewLayout::compute(hud, *mode, &textures);
+
+        if let Some(sel) = state.selected {
+            if toggle_vis_key {
+                sel.toggle_visible_in(hud, *mode);
+                manual_change = true;
+            }
+            if reset_key {
+                sel.reset_element_in(hud, *mode);
+                manual_change = true;
+            }
+            if scale_delta != 0.0 {
+                let cur = sel.scale_in(hud, *mode);
+                sel.set_scale_in(hud, *mode, cur + scale_delta);
+                manual_change = true;
+            }
+            if (nudge_x != 0.0 || nudge_y != 0.0) && sel.is_movable() {
+                let [cx, cy, cw, ch] = sel.rect_400(&key_layout);
+                let next = clamp_island_pos([cx + nudge_x, cy + nudge_y], [cw, ch], 0.0);
+                sel.set_custom_screen_pos_in(hud, *mode, next, [cw, ch]);
+                manual_change = true;
+            }
+        }
+
+        if manual_change {
+            hud.sync_preset_for(*mode);
+        }
     }
 
     // Size the unified parchment card generously while staying cleanly inside every viewport:
@@ -2753,7 +2771,7 @@ fn draw_expanded_hud_editor(
         .title_bar(false)
         .resizable(false)
         .collapsible(false)
-        .interactable(vis >= 0.95)
+        .interactable(vis >= 0.95 && interactive)
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .frame(frame)
         .min_width(card_w)
@@ -6075,6 +6093,12 @@ fn tab_controller(
                         .custom_formatter(|v, _| format!("{v:.2}x")),
                 )
             });
+            row(
+                ui,
+                "Gyro pointer in menus",
+                "Point at the game's menus with the gyro like a mouse: buttons highlight as you point at them and ZR presses them (hold to drag). Your Recenter Reticle button recenters the pointer, and in menus it does nothing else. The D-pad and stick still navigate; the pointer hides until you point again.",
+                |ui| ui.add_enabled(settings.pad_gyro, egui::Checkbox::without_text(&mut settings.pad_gyro_menu_pointer)),
+            );
             row(ui, "Zero-drift calibration", "Recalibrate resting gyro offset if you notice any slow drift.", |ui| {
                 let resp = parchment_button(ui, "Calibrate Gyro", vec2(138.0, 26.0), false);
                 if resp.clicked() {
@@ -7698,26 +7722,65 @@ fn row_tip(ui: &Ui, name: &str, hint: &str, zone: Rect, control: &egui::Response
         return;
     }
     let ctx = ui.ctx();
-    let zone = zone.intersect(ui.clip_rect());
+    let orig_zone = zone;
+    let clip = ui.clip_rect();
+    let zone = orig_zone.intersect(clip);
     let tip = control.id.with("kiu_row_tip");
+    let control_visible = clip.contains(control.rect.center());
 
     // The control itself, or a widget inside the row (rows that hold a few buttons), has focus.
-    let focused = ctx.memory(|m| m.focused()).filter(|&id| {
+    let focused_in_row = ctx.memory(|m| m.focused()).filter(|&id| {
         id == control.id
             || ctx
                 .read_response(id)
-                .is_some_and(|r| r.layer_id == control.layer_id && zone.contains(r.rect.center()))
+                .is_some_and(|r| r.layer_id == control.layer_id && orig_zone.contains(r.rect.center()))
     });
+    let focused = focused_in_row.filter(|&id| {
+        if id == control.id {
+            control_visible
+        } else {
+            ctx.read_response(id)
+                .is_some_and(|r| r.layer_id == control.layer_id && zone.contains(r.rect.center()))
+        }
+    });
+    if focused_in_row.is_some() && focused.is_none() && crate::pad_nav::row_tip_pinned(ctx) == focused_in_row {
+        crate::pad_nav::set_row_tip_pinned(ctx, None);
+    }
+
     let mut pinned = focused.is_some() && crate::pad_nav::row_tip_pinned(ctx) == focused;
     if focused.is_some() && crate::pad_nav::take_row_tip_press(ctx) {
         pinned = !pinned;
         crate::pad_nav::set_row_tip_pinned(ctx, if pinned { focused } else { None });
     }
 
-    let shown = (pinned || row_tip_hovered(ctx, control.layer_id, zone, tip)) && !egui::Popup::is_any_open(ctx);
-    let t = ctx.animate_bool_with_time(tip, shown, if shown { 0.16 } else { 0.11 });
-    if t > 0.0 {
-        paint_row_tip(ctx, tip, name, hint, control.rect, t, shown);
+    let hovered = if crate::pad_nav::is_focus_visible(ctx) {
+        ctx.data_mut(|d| d.remove::<RowTipHover>(egui::Id::new("kiu_row_tip_hover")));
+        false
+    } else {
+        row_tip_hovered(ctx, control.layer_id, zone, tip)
+    };
+
+    let frame = ctx.cumulative_frame_nr();
+    let seen_key = tip.with("seen_frame");
+    let prev_frame = ctx.data_mut(|d| {
+        let prev = d.get_temp::<u64>(seen_key);
+        d.insert_temp(seen_key, frame);
+        prev
+    });
+    let was_absent = prev_frame.is_none_or(|prev| frame.saturating_sub(prev) > 1);
+
+    let shown = (pinned || hovered) && !egui::Popup::is_any_open(ctx);
+    let anim_time = if !shown && was_absent {
+        0.0
+    } else if shown {
+        0.16
+    } else {
+        0.11
+    };
+    let t = ctx.animate_bool_with_time(tip, shown, anim_time);
+    let ui_opacity = ui.opacity();
+    if t > 0.0 && ui_opacity > 0.0 {
+        paint_row_tip(ctx, tip, name, hint, control.rect, t, shown, ui_opacity);
     }
 }
 
@@ -7775,7 +7838,16 @@ fn row_tip_hovered(ctx: &egui::Context, layer: egui::LayerId, zone: Rect, tip: e
 /// ink outline, hard drop shadow and a notch pointing at the control, with the row's name on a
 /// slanted ink plate. `t` runs 0 to 1 as it opens: it grows out of the notch with a slight
 /// overshoot while fading in, and shrinks back a little as it fades out.
-fn paint_row_tip(ctx: &egui::Context, tip: egui::Id, name: &str, hint: &str, anchor: Rect, t: f32, opening: bool) {
+fn paint_row_tip(
+    ctx: &egui::Context,
+    tip: egui::Id,
+    name: &str,
+    hint: &str,
+    anchor: Rect,
+    t: f32,
+    opening: bool,
+    ui_opacity: f32,
+) {
     const CARD: Color32 = Color32::from_rgb(252, 248, 240);
     const PAD: egui::Vec2 = vec2(12.0, 10.0);
     const NOTCH_H: f32 = 7.0;
@@ -7798,7 +7870,8 @@ fn paint_row_tip(ctx: &egui::Context, tip: egui::Id, name: &str, hint: &str, anc
     let fits_below = anchor.max.y + GAP + NOTCH_H + size.y <= screen.max.y;
     let below = fits_below || anchor.min.y - GAP - NOTCH_H - size.y < screen.min.y;
     let x = (anchor.min.x - 6.0).clamp(screen.min.x, (screen.max.x - size.x).max(screen.min.x));
-    let y = if below { anchor.max.y + GAP + NOTCH_H } else { anchor.min.y - GAP - NOTCH_H - size.y };
+    let raw_y = if below { anchor.max.y + GAP + NOTCH_H } else { anchor.min.y - GAP - NOTCH_H - size.y };
+    let y = raw_y.clamp(screen.min.y, (screen.max.y - size.y).max(screen.min.y));
     let card = Rect::from_min_size(pos2(x, y), size);
     let notch_x = (anchor.min.x + (anchor.width() * 0.5).min(22.0))
         .clamp(card.min.x + ROUND + NOTCH_HALF_W, card.max.x - ROUND - NOTCH_HALF_W);
@@ -7815,7 +7888,7 @@ fn paint_row_tip(ctx: &egui::Context, tip: egui::Id, name: &str, hint: &str, anc
         layer,
         egui::emath::TSTransform::new(tip_point.to_vec2() * (1.0 - scale) + slide, scale),
     );
-    painter.set_opacity(alpha);
+    painter.set_opacity(alpha * ui_opacity);
 
     painter.rect_filled(card.translate(vec2(3.0, 4.0)), ROUND, SHADOW);
     painter.rect_filled(card, ROUND, CARD);
@@ -7913,7 +7986,6 @@ fn footer(ui: &mut Ui, text: &str, alpha: f32) {
         });
 }
 
-/// Parchment widget styling: crisp ink on white, warm gold-parchment fill on hover/active/open.
 /// An edit made on a built-in HUD preset, held until the player agrees that it replaces their
 /// saved Custom HUD.
 pub struct HudReplacePrompt {
@@ -7998,7 +8070,6 @@ fn draw_hud_replace_prompt(
     // Keep keyboard / controller focus on these buttons (focus starts on Cancel, so a stray
     // A / Enter changes nothing): arrows and Tab move between them and never to the page below.
     let count = buttons.len();
-    let current = buttons.iter().position(egui::Response::has_focus).unwrap_or(prompt.focus).min(count - 1);
     let (left, right, up, down, next, prev) = ctx.input(|i| {
         let tab = i.key_pressed(egui::Key::Tab);
         (
@@ -8010,6 +8081,14 @@ fn draw_hud_replace_prompt(
             tab && i.modifiers.shift,
         )
     });
+    // Use `prompt.focus` as the base when stepping with Tab/Shift+Tab so egui's own
+    // pass-start Tab advance doesn't cause a double step (0 -> 1 -> 2).
+    let current = if next || prev {
+        prompt.focus
+    } else {
+        buttons.iter().position(egui::Response::has_focus).unwrap_or(prompt.focus)
+    }
+    .min(count - 1);
     let target = if !prompt.focus_placed {
         0
     } else if right && current == 0 {
@@ -8029,14 +8108,28 @@ fn draw_hud_replace_prompt(
     };
     prompt.focus = target;
     prompt.focus_placed = true;
-    let target_id = buttons[target].id;
-    ctx.memory_mut(|m| {
-        m.move_focus(egui::FocusDirection::None);
-        m.request_focus(target_id);
-    });
+    if choice.is_none() {
+        let target_id = buttons[target].id;
+        ctx.memory_mut(|m| {
+            m.move_focus(egui::FocusDirection::None);
+            m.request_focus(target_id);
+        });
+        crate::pad_nav::record_active_dialog(ctx);
+    } else {
+        crate::pad_nav::clear_active_dialog(ctx);
+        ctx.memory_mut(|m| {
+            if let Some(focused) = m.focused() {
+                if buttons.iter().any(|b| b.id == focused) {
+                    m.surrender_focus(focused);
+                }
+            }
+        });
+        ctx.request_repaint();
+    }
     choice
 }
 
+/// Parchment widget styling: crisp ink on white, warm gold-parchment fill on hover/active/open.
 fn paper(visuals: &mut egui::Visuals) {
     visuals.override_text_color = Some(INK);
     visuals.extreme_bg_color = Color32::WHITE;
@@ -10418,12 +10511,23 @@ mod tests {
         assert!(menus.hud_replace_prompt.is_some());
         assert_eq!(settings.hud, full, "the edit waits for an answer");
         assert!(!actions.contains(&Action::Settings));
-        // nothing below changes the HUD while it is open
-        frame(&mut menus, &mut settings, &[egui::Key::Plus, egui::Key::ArrowLeft]);
+        // nothing below changes the HUD or editor selection while it is open
+        let selected_before = ctx
+            .data(|d| d.get_temp::<HudEditorState>(egui::Id::new("kiu_hud_editor_state")))
+            .and_then(|s| s.selected);
+        frame(&mut menus, &mut settings, &[egui::Key::Tab, egui::Key::H, egui::Key::R, egui::Key::Plus]);
+        let selected_after = ctx
+            .data(|d| d.get_temp::<HudEditorState>(egui::Id::new("kiu_hud_editor_state")))
+            .and_then(|s| s.selected);
+        assert_eq!(selected_after, selected_before, "HUD Layout Designer shortcuts must not fire behind modal");
         assert_eq!(settings.hud, full);
-        // focus starts on Cancel: Enter (A) changes nothing
+        // Tab moved modal focus from Cancel (0) to Replace (1); ArrowLeft returns to Cancel (0)
+        frame(&mut menus, &mut settings, &[egui::Key::ArrowLeft]);
+        // focus is back on Cancel: Enter (A) changes nothing
+        let cancel_id = ctx.memory(|m| m.focused());
         frame(&mut menus, &mut settings, &[egui::Key::Enter]);
         assert!(menus.hud_replace_prompt.is_none());
+        assert_ne!(ctx.memory(|m| m.focused()), cancel_id, "closing modal must not leave stale focus on Cancel");
         assert_eq!(settings.hud, full);
 
         // Esc (B) cancels too, and leaves the HUD Layout editor open

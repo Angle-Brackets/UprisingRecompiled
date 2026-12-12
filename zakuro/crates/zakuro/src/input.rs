@@ -1188,12 +1188,13 @@ impl Keyboard {
     }
 
     fn is_bind_active_held(&self, bind: KeyBind) -> bool {
-        if !self.keys.is_active_held(
+        if !self.keys.is_active_held_in(
             bind,
             &self.held_keys,
             &self.held_mouse,
             self.modifiers,
             self.zoom_context_active,
+            self.in_vehicle,
         ) {
             return false;
         }
@@ -1207,14 +1208,15 @@ impl Keyboard {
     fn recompute_held_actions(&mut self, trigger: Option<InputAtom>) {
         // Any multi-key combo (`len >= 2`) that is currently active consumes its non-modifier
         // atoms (and its trigger atom) so releasing the modifier first cannot misfire a single-key bind.
-        for slot in self.keys.active_slots(self.zoom_context_active) {
+        for slot in self.keys.active_slots_in(self.zoom_context_active, self.in_vehicle) {
             if !slot.is_combo()
-                || !self.keys.is_active_held(
+                || !self.keys.is_active_held_in(
                     slot,
                     &self.held_keys,
                     &self.held_mouse,
                     self.modifiers,
                     self.zoom_context_active,
+                    self.in_vehicle,
                 )
             {
                 continue;
@@ -1302,8 +1304,10 @@ impl Keyboard {
         // (protects older configs that bound e.g. Right Click to R before `free_camera` existed).
         let free_bind = self.keys.free_camera;
         let center_bind = self.keys.center_camera;
-        let free_active = self.is_bind_active_held(free_bind) && !self.keys.binds_non_camera(free_bind);
-        let center_active = self.is_bind_active_held(center_bind) && !self.keys.binds_non_camera(center_bind);
+        let free_active = self.is_bind_active_held(free_bind)
+            && !self.keys.binds_non_camera_in(free_bind, self.in_vehicle);
+        let center_active = self.is_bind_active_held(center_bind)
+            && !self.keys.binds_non_camera_in(center_bind, self.in_vehicle);
         self.free_camera(free_active);
         self.center_camera(center_active);
 
@@ -1314,12 +1318,13 @@ impl Keyboard {
                 return false;
             }
             let bind = KeyBind::Key(code);
-            if self.keys.is_shadowed_held(
+            if self.keys.is_shadowed_held_in(
                 bind,
                 &self.held_keys,
                 &self.held_mouse,
                 self.modifiers,
                 self.zoom_context_active,
+                self.in_vehicle,
             ) {
                 return false;
             }
@@ -1344,22 +1349,24 @@ impl Keyboard {
             if !self.held_mouse.contains(&bind) {
                 self.held_mouse.push(bind);
             }
-            let matched = self.keys.matches_any_held(
+            let matched = self.keys.matches_any_held_in(
                 InputAtom::Mouse(bind),
                 &self.held_keys,
                 &self.held_mouse,
                 self.modifiers,
                 self.zoom_context_active,
+                self.in_vehicle,
             );
             self.recompute_held_actions(Some(InputAtom::Mouse(bind)));
             matched
         } else {
-            let was_combo = self.keys.matches_any_held(
+            let was_combo = self.keys.matches_any_held_in(
                 InputAtom::Mouse(bind),
                 &self.held_keys,
                 &self.held_mouse,
                 self.modifiers,
                 self.zoom_context_active,
+                self.in_vehicle,
             );
             self.held_mouse.retain(|&m| m != bind);
             self.combo_consumed_mouse.retain(|&m| m != bind);
@@ -1377,25 +1384,34 @@ impl Keyboard {
         if !bind.is_wheel() {
             return false;
         }
-        if !self.keys.matches_any_wheel(
+        if !self.keys.matches_any_wheel_in(
             bind,
             &self.held_keys,
             &self.held_mouse,
             self.modifiers,
             self.zoom_context_active,
+            self.in_vehicle,
         ) {
             return false;
         }
         let active = |slot: KeyBind| {
-            self.keys.is_active_wheel(
+            self.keys.is_active_wheel_in(
                 slot,
                 bind,
                 &self.held_keys,
                 &self.held_mouse,
                 self.modifiers,
                 self.zoom_context_active,
+                self.in_vehicle,
             )
         };
+        if self.in_vehicle {
+            if active(self.keys.exit_vehicle) {
+                self.vehicle_tap = Some((crate::gamepad::VEHICLE_DISMOUNT_TOUCH, VEHICLE_TAP_FRAMES));
+            } else if active(self.keys.vehicle_special) {
+                self.vehicle_tap = Some((crate::gamepad::VEHICLE_SPECIAL_TOUCH, VEHICLE_TAP_FRAMES));
+            }
+        }
         let is_sprint = active(self.keys.sprint);
         if is_sprint {
             self.wheel_sprint = WHEEL_FRAMES;

@@ -494,6 +494,8 @@ pub struct Gamepads {
     suppress_until_released: Vec<Button>,
     /// the game is in a menu: the D-pad is the 3DS D-pad, whatever the powers are bound to.
     menu_dpad: bool,
+    /// the gyro pointer owns its buttons in the game's menus.
+    menu_pointer: bool,
 }
 
 impl Gamepads {
@@ -553,6 +555,7 @@ impl Gamepads {
             vehicle_tap: None,
             suppress_until_released: Vec::new(),
             menu_dpad: false,
+            menu_pointer: false,
         }
     }
 
@@ -782,7 +785,15 @@ impl Gamepads {
 
     /// The 3DS buttons and the controller buttons that press them right now.
     fn live_map(&self) -> [(PadState, Button); 14] {
-        menu_dpad_map(self.buttons.map(), self.menu_dpad)
+        let mut map = menu_dpad_map(self.buttons.map(), self.menu_dpad);
+        if self.menu_dpad && self.menu_pointer {
+            for (_, bound) in &mut map {
+                if *bound == self.buttons.y || *bound == self.buttons.zr {
+                    *bound = Button::Unknown;
+                }
+            }
+        }
+        map
     }
 
     pub fn set_deadzone(&mut self, deadzone: f32) {
@@ -1118,7 +1129,7 @@ impl Gamepads {
     /// until released (prevents menu-closing A/B/Select presses from leaking into the game).
     pub fn suppress_held_until_released(&mut self) {
         let mut held = Vec::new();
-        for (_, bound) in self.buttons.map() {
+        for (_, bound) in self.live_map() {
             if bound != Button::Unknown && self.holding(bound) && !held.contains(&bound) {
                 held.push(bound);
             }
@@ -1127,9 +1138,15 @@ impl Gamepads {
             Button::Select,
             Button::Mode,
             Button::LeftThumb,
+            Button::DPadUp,
+            Button::DPadDown,
+            Button::DPadLeft,
+            Button::DPadRight,
             self.buttons.sprint,
             self.buttons.free_camera,
             self.buttons.toggle_team_bars,
+            self.buttons.vehicle_special,
+            self.buttons.exit_vehicle,
         ] {
             if extra != Button::Unknown && self.holding(extra) && !held.contains(&extra) {
                 held.push(extra);
@@ -1227,6 +1244,16 @@ impl Gamepads {
         aim: PadAimSettings,
         input: &mut InputState,
     ) -> Option<AimContribution> {
+        let gyro_delta = self.take_gyro_delta();
+        let dz = aim.deadzone.clamp(0.03, 0.30);
+        let left_stick = self.left_stick(dz);
+        let right_stick = self.right_stick(dz);
+        self.take_kiu_aim_contribution_with(said, aim, input, left_stick, right_stick, gyro_delta)
+    }
+
+    /// The controller's rotation since the last call, from whichever gyro is in use (SDL's
+    /// own, or DSU over UDP when it is preferred or the only one).
+    pub fn take_gyro_delta(&mut self) -> GyroDelta {
         let dsu_delta = self.gyro.as_ref().map(|g| g.take_delta()).unwrap_or_default();
         #[cfg(not(target_os = "android"))]
         let gyro_delta = if self.use_sdl_controller {
@@ -1249,10 +1276,19 @@ impl Gamepads {
         };
         #[cfg(target_os = "android")]
         let gyro_delta = dsu_delta;
-        let dz = aim.deadzone.clamp(0.03, 0.30);
-        let left_stick = self.left_stick(dz);
-        let right_stick = self.right_stick(dz);
-        self.take_kiu_aim_contribution_with(said, aim, input, left_stick, right_stick, gyro_delta)
+        gyro_delta
+    }
+
+    /// The gyro pointer's buttons in the game's menus: (tap, recenter). Tap is the ZR
+    /// binding; recenter is the player's Recenter Reticle (Y) binding, as in battle.
+    pub fn menu_pointer_buttons(&self) -> (bool, bool) {
+        (self.holding_gameplay(self.buttons.zr), self.holding_gameplay(self.buttons.y))
+    }
+
+    /// While the gyro points at a menu, its tap and recenter buttons belong to it and press
+    /// nothing in the game (so recentering never confirms).
+    pub fn set_menu_pointer(&mut self, on: bool) {
+        self.menu_pointer = on;
     }
 
     fn take_kiu_aim_contribution_with(
@@ -1269,6 +1305,7 @@ impl Gamepads {
         input.c_stick_x = 0.0;
         input.c_stick_y = 0.0;
 
+        let prev_game = self.game;
         if said != 0 {
             self.game = said;
             self.quiet = 0;
@@ -1391,14 +1428,27 @@ impl Gamepads {
         if self.game == kiu_common::GAME_VEHICLE {
             let a_now = self.holding_gameplay(self.buttons.vehicle_special);
             let b_now = self.holding_gameplay(self.buttons.exit_vehicle);
-            input.buttons.remove(PadState::A | PadState::B);
-            if a_now && !self.vehicle_a_held {
-                self.vehicle_tap = Some((VEHICLE_SPECIAL_TOUCH, VEHICLE_TAP_FRAMES));
-            } else if b_now && !self.vehicle_b_held {
-                self.vehicle_tap = Some((VEHICLE_DISMOUNT_TOUCH, VEHICLE_TAP_FRAMES));
+            for (pad_btn, bound) in self.live_map() {
+                if bound != Button::Unknown
+                    && (bound == self.buttons.vehicle_special || bound == self.buttons.exit_vehicle)
+                {
+                    input.buttons.remove(pad_btn);
+                }
             }
-            self.vehicle_a_held = a_now;
-            self.vehicle_b_held = b_now;
+            if prev_game != kiu_common::GAME_VEHICLE {
+                // Seed held state on vehicle entry so holding the bound button while boarding
+                // does not immediately trigger a vehicle tap on frame 1.
+                self.vehicle_a_held = a_now;
+                self.vehicle_b_held = b_now;
+            } else {
+                if a_now && !self.vehicle_a_held {
+                    self.vehicle_tap = Some((VEHICLE_SPECIAL_TOUCH, VEHICLE_TAP_FRAMES));
+                } else if b_now && !self.vehicle_b_held {
+                    self.vehicle_tap = Some((VEHICLE_DISMOUNT_TOUCH, VEHICLE_TAP_FRAMES));
+                }
+                self.vehicle_a_held = a_now;
+                self.vehicle_b_held = b_now;
+            }
             if let Some((pos, rem)) = self.vehicle_tap {
                 input.touch = Some(pos);
                 self.vehicle_tap = (rem > 1).then_some((pos, rem - 1));
@@ -1631,6 +1681,12 @@ impl Gamepads {
                 ];
                 for (dpad_btn, held) in dpad {
                     if !held || self.suppress_until_released.contains(&dpad_btn) {
+                        continue;
+                    }
+                    if suppress_sprint_button
+                        && self.buttons.sprint != Button::Unknown
+                        && dpad_btn == self.buttons.sprint
+                    {
                         continue;
                     }
                     for (button, bound) in self.live_map() {

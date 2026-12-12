@@ -66,10 +66,13 @@ struct Glyph {
 
 /// Vector font bytes retained so the GPU can lazily rasterize 4× HD (1024×1024)
 /// replacement font sheets on demand with sub-pixel alignment to the 1× BCFNT UVs.
+/// Each fallback carries the probe character used to select its subfont in a TTC
+/// (`Some('\u{3042}')` for Japanese partners/frontend fonts, `Some('进')` for
+/// Simplified Chinese fallbacks).
 #[cfg(not(target_os = "horizon"))]
 struct HdFontSource {
     primary: Vec<u8>,
-    fallbacks: Vec<Vec<u8>>,
+    fallbacks: Vec<(Vec<u8>, Option<char>)>,
 }
 
 /// a font's glyphs in the order of their characters, the row its baseline
@@ -423,7 +426,7 @@ fn host_face() -> Option<&'static Face> {
     static FACE: std::sync::OnceLock<Option<Face>> = std::sync::OnceLock::new();
     FACE.get_or_init(|| {
         let face = host_font().and_then(|HostFont { path, data, fallbacks, borrowed, active }| {
-            let fb_slices: Vec<&[u8]> = fallbacks.iter().map(Vec::as_slice).collect();
+            let fb_slices: Vec<(&[u8], Option<char>)> = fallbacks.iter().map(|(bytes, probe)| (bytes.as_slice(), *probe)).collect();
             #[allow(unused_mut)]
             let mut face = rasterize_with_fallbacks(&data, &fb_slices)?;
             let glyph_count = face.glyphs.len();
@@ -461,24 +464,54 @@ fn rasterize(data: &[u8]) -> Option<Face> {
     rasterize_with_fallbacks(data, &[])
 }
 
+/// whether `face` has a non-empty outline for `ch` (rejecting `.notdef` and
+/// empty-outline stub glyphs such as DroidSansFallback's Latin placeholders).
+fn has_glyph_outline(face: &ab_glyph::FontRef<'_>, ch: char) -> bool {
+    use ab_glyph::Font;
+    let id = face.glyph_id(ch);
+    id.0 != 0 && face.outline(id).is_some()
+}
+
 /// Opens a font slice, preferring a subfont index in a TrueType Collection
-/// that carries `probe` when index 0 lacks it (e.g. NotoSansCJK `.ttc` where
+/// that draws `probe` when index 0 lacks it (e.g. NotoSansCJK `.ttc` where
 /// JP is index 0 and Simplified Chinese is index 2).
 fn open_font_for<'a>(data: &'a [u8], probe: Option<char>) -> Option<ab_glyph::FontRef<'a>> {
-    use ab_glyph::{Font, FontRef};
+    use ab_glyph::FontRef;
     let first = FontRef::try_from_slice_and_index(data, 0).ok()?;
     if let Some(ch) = probe {
-        if first.glyph_id(ch).0 != 0 {
+        if has_glyph_outline(&first, ch) {
             return Some(first);
         }
         for idx in 1..8u32 {
             let Ok(face) = FontRef::try_from_slice_and_index(data, idx) else { break };
-            if face.glyph_id(ch).0 != 0 {
+            if has_glyph_outline(&face, ch) {
                 return Some(face);
             }
         }
     }
     Some(first)
+}
+
+/// Opens `data` with `probe` and, when opening a Japanese face (`Some('\u{3042}')`)
+/// from a multi-face TTC whose chosen subfont lacks Simplified Chinese (`'进'`),
+/// also returns any Simplified Chinese subfont in the same TTC so callers do not
+/// need a duplicate font buffer.
+fn open_face_and_sc_subfont<'a>(
+    data: &'a [u8],
+    probe: Option<char>,
+) -> (Option<ab_glyph::FontRef<'a>>, Option<ab_glyph::FontRef<'a>>) {
+    use ab_glyph::FontRef;
+    let Some(face) = open_font_for(data, probe) else {
+        return (None, None);
+    };
+    let sc = if probe == Some('\u{3042}') && !has_glyph_outline(&face, '进') {
+        (0..8u32)
+            .map_while(|idx| FontRef::try_from_slice_and_index(data, idx).ok())
+            .find(|sub| has_glyph_outline(sub, '进'))
+    } else {
+        None
+    };
+    (Some(face), sc)
 }
 
 /// Computes BCFNT `CWDH` `(left, glyph_width)` from `ab_glyph`'s `px_bounds`
@@ -493,35 +526,37 @@ fn glyph_horizontal_span(min_x: f32, max_x: f32) -> (i8, u8) {
     (left, drawn)
 }
 
-fn rasterize_with_fallbacks(data: &[u8], fallbacks: &[&[u8]]) -> Option<Face> {
+fn rasterize_with_fallbacks(data: &[u8], fallbacks: &[(&[u8], Option<char>)]) -> Option<Face> {
     use ab_glyph::{point, Font, FontRef, PxScale};
 
-    let font = open_font_for(data, Some('\u{3042}'))?;
+    let (Some(font), primary_sc) = open_face_and_sc_subfont(data, Some('\u{3042}')) else {
+        return None;
+    };
     let per_unit = EM / font.units_per_em()?;
     let scale = PxScale::from(font.height_unscaled() * per_unit);
     let mut fb_faces: Vec<(FontRef<'_>, f32, PxScale)> = Vec::new();
-    // If the primary file itself is a multi-face TTC (e.g. NotoSansCJK), also
-    // check whether another subfont carries Simplified Chinese ('进') that the primary face lacks.
-    if font.glyph_id('进').0 == 0 {
-        for idx in 0..8u32 {
-            let Ok(sc) = FontRef::try_from_slice_and_index(data, idx) else { break };
-            if sc.glyph_id('进').0 != 0 {
-                if let Some(upem) = sc.units_per_em() {
-                    let u = EM / upem;
-                    let s = PxScale::from(sc.height_unscaled() * u);
-                    fb_faces.push((sc, u, s));
-                    break;
-                }
-            }
-        }
+    let mut deferred_sc: Vec<FontRef<'_>> = Vec::new();
+    if let Some(sc) = primary_sc {
+        deferred_sc.push(sc);
     }
-    for bytes in fallbacks {
-        if let Some(f) = open_font_for(bytes, Some('进')) {
+    for &(bytes, probe) in fallbacks {
+        let (face, sc) = open_face_and_sc_subfont(bytes, probe);
+        if let Some(f) = face {
             if let Some(upem) = f.units_per_em() {
                 let u = EM / upem;
                 let s = PxScale::from(f.height_unscaled() * u);
                 fb_faces.push((f, u, s));
             }
+        }
+        if let Some(sc) = sc {
+            deferred_sc.push(sc);
+        }
+    }
+    for sc in deferred_sc {
+        if let Some(upem) = sc.units_per_em() {
+            let u = EM / upem;
+            let s = PxScale::from(sc.height_unscaled() * u);
+            fb_faces.push((sc, u, s));
         }
     }
     let (width, height) = (CELL_WIDTH as usize, CELL_HEIGHT as usize);
@@ -544,6 +579,8 @@ fn rasterize_with_fallbacks(data: &[u8], fallbacks: &[&[u8]]) -> Option<Face> {
                     *pixel = (*pixel).max((coverage * 15.0).round().clamp(0.0, 15.0) as u8);
                 }
             });
+        } else if !character.is_whitespace() {
+            return None;
         }
         Some(Glyph { code: character as u16, alpha, left, width: drawn, advance })
     };
@@ -581,9 +618,9 @@ fn rasterize_with_fallbacks(data: &[u8], fallbacks: &[&[u8]]) -> Option<Face> {
     if !has_kana && !has_latin {
         return None;
     }
-    let wide_ref = if font.glyph_id('\u{3042}').0 != 0 {
+    let wide_ref = if has_glyph_outline(&font, '\u{3042}') {
         (font.h_advance_unscaled(font.glyph_id('\u{3042}')) * per_unit).round()
-    } else if let Some((f, u, _)) = fb_faces.iter().find(|(f, _, _)| f.glyph_id('\u{3042}').0 != 0) {
+    } else if let Some((f, u, _)) = fb_faces.iter().find(|(f, _, _)| has_glyph_outline(f, '\u{3042}')) {
         (f.h_advance_unscaled(f.glyph_id('\u{3042}')) * *u).round()
     } else {
         EM
@@ -616,30 +653,32 @@ fn render_hd_sheet(
     const HD_CELL_H: i32 = CELL_HEIGHT as i32 * HD_SCALE as i32;
     let em_hd = EM * HD_SCALE as f32;
 
-    let primary = open_font_for(&font_src.primary, Some('\u{3042}'))
-        .ok_or_else(|| "primary HD font could not be parsed".to_owned())?;
+    let (primary, primary_sc) = open_face_and_sc_subfont(&font_src.primary, Some('\u{3042}'));
+    let primary = primary.ok_or_else(|| "primary HD font could not be parsed".to_owned())?;
     let primary_upem = primary.units_per_em().ok_or("primary HD font missing upem")?;
     let primary_scale = PxScale::from(primary.height_unscaled() * (em_hd / primary_upem));
 
     let mut fb_faces: Vec<(FontRef<'_>, PxScale)> = Vec::new();
-    if primary.glyph_id('进').0 == 0 {
-        for idx in 0..8u32 {
-            let Ok(sc) = FontRef::try_from_slice_and_index(&font_src.primary, idx) else { break };
-            if sc.glyph_id('进').0 != 0 {
-                if let Some(upem) = sc.units_per_em() {
-                    let s = PxScale::from(sc.height_unscaled() * (em_hd / upem));
-                    fb_faces.push((sc, s));
-                    break;
-                }
-            }
-        }
+    let mut deferred_sc: Vec<FontRef<'_>> = Vec::new();
+    if let Some(sc) = primary_sc {
+        deferred_sc.push(sc);
     }
-    for bytes in &font_src.fallbacks {
-        if let Some(f) = open_font_for(bytes, Some('进')) {
+    for (bytes, probe) in &font_src.fallbacks {
+        let (face, sc) = open_face_and_sc_subfont(bytes, *probe);
+        if let Some(f) = face {
             if let Some(upem) = f.units_per_em() {
                 let s = PxScale::from(f.height_unscaled() * (em_hd / upem));
                 fb_faces.push((f, s));
             }
+        }
+        if let Some(sc) = sc {
+            deferred_sc.push(sc);
+        }
+    }
+    for sc in deferred_sc {
+        if let Some(upem) = sc.units_per_em() {
+            let s = PxScale::from(sc.height_unscaled() * (em_hd / upem));
+            fb_faces.push((sc, s));
         }
     }
 
@@ -669,8 +708,10 @@ fn render_hd_sheet(
                     *slot = (*slot).max(a);
                 }
             });
+            true
+        } else {
+            ch.is_whitespace()
         }
-        true
     };
 
     let draw_chain = |ch: char, cell: u16, left_1x: i8, rgba: &mut [u8]| -> bool {
@@ -865,12 +906,42 @@ fn coverage(data: &[u8]) -> Result<Coverage, String> {
     })
 }
 
+/// maximum font file size `read_font` will load into memory (64 MiB: plenty
+/// for large CJK TTCs like NotoSansCJK while refusing ROMs, `/dev/zero`, or FIFOs).
+const MAX_FONT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// a font file read from where it is and looked over.
 fn read_font(path: &std::path::Path) -> Result<(Vec<u8>, Coverage), Unread> {
-    let data = std::fs::read(path).map_err(|error| match error.kind() {
+    use std::io::Read;
+
+    let meta = std::fs::metadata(path).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => Unread::Missing,
         _ => Unread::Broken(format!("could not be read ({error})")),
     })?;
+    if !meta.is_file() {
+        return Err(Unread::Broken("is not a regular file".into()));
+    }
+    if meta.len() > MAX_FONT_FILE_BYTES {
+        return Err(Unread::Broken(format!(
+            "is too large ({} bytes; maximum is {} MiB)",
+            meta.len(),
+            MAX_FONT_FILE_BYTES / (1024 * 1024),
+        )));
+    }
+    let file = std::fs::File::open(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => Unread::Missing,
+        _ => Unread::Broken(format!("could not be read ({error})")),
+    })?;
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_FONT_FILE_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|error| Unread::Broken(format!("could not be read ({error})")))?;
+    if data.len() as u64 > MAX_FONT_FILE_BYTES {
+        return Err(Unread::Broken(format!(
+            "is too large (maximum is {} MiB)",
+            MAX_FONT_FILE_BYTES / (1024 * 1024),
+        )));
+    }
     let coverage = coverage(&data).map_err(Unread::Broken)?;
     Ok((data, coverage))
 }
@@ -981,12 +1052,13 @@ impl<'a> SystemFonts<'a> {
 }
 
 /// the fonts to borrow from for what a font lacks, nothing where the
-/// frontend's font has it, or why the font cannot be used.
+/// frontend's font has it, or why the font cannot be used. a Latin-only
+/// font still works on its own when the system has no Japanese font.
 fn partners_for(coverage: Coverage, frontend: Option<&Checked>, system: &mut SystemFonts) -> Result<Vec<Checked>, String> {
     let Some(lacking) = coverage.lacking() else { return Ok(Vec::new()) };
-    let (wanted, what): (fn(Coverage) -> bool, &str) = match (coverage.kana, coverage.latin) {
-        (true, _) => (|coverage| coverage.latin, "Latin letters"),
-        (false, true) => (|coverage| coverage.kana, "Japanese"),
+    let (wanted, what, required): (fn(Coverage) -> bool, &str, bool) = match (coverage.kana, coverage.latin) {
+        (true, _) => (|coverage| coverage.latin, "Latin letters", true),
+        (false, true) => (|coverage| coverage.kana, "Japanese", false),
         (false, false) => return Err(lacking.to_owned()),
     };
     if frontend.is_some_and(|font| wanted(font.coverage)) {
@@ -994,6 +1066,7 @@ fn partners_for(coverage: Coverage, frontend: Option<&Checked>, system: &mut Sys
     }
     match system.find(wanted) {
         Some(font) => Ok(vec![font.clone()]),
+        None if !required => Ok(Vec::new()),
         None => Err(format!("{lacking}, and no font with {what} was found to go with it")),
     }
 }
@@ -1057,7 +1130,7 @@ fn named_fonts(variable: Option<std::ffi::OsString>, setting: Option<std::path::
 struct HostFont {
     path: std::path::PathBuf,
     data: Vec<u8>,
-    fallbacks: Vec<Vec<u8>>,
+    fallbacks: Vec<(Vec<u8>, Option<char>)>,
     /// what it borrows from which font, said for the log.
     borrowed: String,
     active: ActiveFont,
@@ -1068,6 +1141,37 @@ fn file_name(path: &std::path::Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
 }
 
+/// builds the ordered `(font_bytes, ttc_probe)` fallback chain: Japanese/Latin
+/// partners and frontend font probed for Japanese (`'\u{3042}'`), followed by
+/// an optional Simplified Chinese fallback (`'进'`) only when neither the
+/// primary font nor any partner/frontend font already carries Simplified Chinese.
+fn assemble_fallbacks(
+    chosen_simplified: bool,
+    chosen_origin: FontOrigin,
+    partners: Vec<Checked>,
+    frontend: Option<Checked>,
+    load_cjk_fallback: impl FnOnce() -> Option<Vec<u8>>,
+) -> Vec<(Vec<u8>, Option<char>)> {
+    let has_simplified = chosen_simplified
+        || partners.iter().any(|partner| partner.coverage.simplified)
+        || (chosen_origin != FontOrigin::Frontend && frontend.as_ref().is_some_and(|font| font.coverage.simplified));
+    let mut fallbacks: Vec<(Vec<u8>, Option<char>)> = partners
+        .into_iter()
+        .map(|partner| (partner.data, Some('\u{3042}')))
+        .collect();
+    if chosen_origin != FontOrigin::Frontend {
+        if let Some(font) = frontend {
+            fallbacks.push((font.data, Some('\u{3042}')));
+        }
+    }
+    if !has_simplified {
+        if let Some(cjk) = load_cjk_fallback() {
+            fallbacks.push((cjk, Some('进')));
+        }
+    }
+    fallbacks
+}
+
 /// the font for Japanese and Latin letters the stand-in draws with (see
 /// choose_font), with the frontend's font and one for Simplified Chinese
 /// behind it for characters it lacks.
@@ -1076,18 +1180,6 @@ fn host_font() -> Option<HostFont> {
         .get()
         .and_then(|data| Some(Checked { path: "the frontend's system font".into(), data: data.clone(), coverage: coverage(data).ok()? }))
         .filter(|font| font.coverage.kana || font.coverage.latin);
-    let cjk_fallback = FRONTEND_CJK_FONT
-        .get()
-        .filter(|d| usable_cjk_sc(d))
-        .cloned()
-        .or_else(|| {
-            cjk_fallback_candidates()
-                .into_iter()
-                .find_map(|path| {
-                    let data = std::fs::read(&path).ok()?;
-                    usable_cjk_sc(&data).then_some(data)
-                })
-        });
     let requested = FONT_OVERRIDE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let named = named_fonts(std::env::var_os(FONT_VARIABLE), requested.clone());
     let load = |path: &std::path::Path| read_font(path);
@@ -1106,17 +1198,24 @@ fn host_font() -> Option<HostFont> {
         })
         .collect();
     let summary = format!("{}{borrowed}", file_name(&chosen.font.path));
-    let mut fallbacks: Vec<Vec<u8>> = chosen.partners.into_iter().map(|partner| partner.data).collect();
-    if chosen.origin != FontOrigin::Frontend {
-        if let Some(font) = frontend {
-            fallbacks.push(font.data);
-        }
-    }
-    if !chosen.font.coverage.simplified {
-        if let Some(cjk) = cjk_fallback {
-            fallbacks.push(cjk);
-        }
-    }
+    let fallbacks = assemble_fallbacks(
+        chosen.font.coverage.simplified,
+        chosen.origin,
+        chosen.partners,
+        frontend,
+        || {
+            FRONTEND_CJK_FONT
+                .get()
+                .filter(|d| usable_cjk_sc(d))
+                .cloned()
+                .or_else(|| {
+                    cjk_fallback_candidates().into_iter().find_map(|path| {
+                        let (data, cov) = read_font(&path).ok()?;
+                        cov.simplified.then_some(data)
+                    })
+                })
+        },
+    );
     Some(HostFont {
         borrowed,
         active: ActiveFont { path: chosen.font.path.clone(), summary, origin: chosen.origin, requested },
@@ -1146,8 +1245,7 @@ const ANDROID_LATIN_FALLBACKS: &[&str] = &[
 
 /// whether a font file (any face in a TTC) covers Simplified Chinese glyphs.
 fn usable_cjk_sc(data: &[u8]) -> bool {
-    use ab_glyph::Font;
-    open_font_for(data, Some('进')).is_some_and(|font| font.glyph_id('进').0 != 0 && font.glyph_id('场').0 != 0)
+    open_font_for(data, Some('进')).is_some_and(|font| has_glyph_outline(&font, '进') && has_glyph_outline(&font, '场'))
 }
 
 /// where Windows keeps its system fonts (Japanese-capable first for full 3DS
@@ -2497,11 +2595,380 @@ mod tests {
             eprintln!("no Latin font on this host");
             return;
         };
-        let face = rasterize_with_fallbacks(&droid, &[&latin]).unwrap();
+        let face = rasterize_with_fallbacks(&droid, &[(&latin, Some('\u{3042}'))]).unwrap();
         for character in ['A', 'z', '0', '\u{3042}'] {
             let glyph = face.glyphs.iter().find(|glyph| glyph.code == character as u16).unwrap_or_else(|| panic!("no {character}"));
             assert!(glyph.alpha.iter().filter(|&&alpha| alpha != 0).count() > 4, "{character} draws nothing");
         }
+    }
+
+    /// Builds a minimal valid TrueType font (or single face for a TTC) with
+    /// optional rectangular outlines for each listed BMP character. `None`
+    /// produces a mapped glyph (`id.0 != 0`) with an empty `glyf` outline.
+    fn build_sfnt_face(glyphs: &[(char, Option<(i16, i16, i16, i16)>)], base_offset: u32) -> Vec<u8> {
+        let mut sorted: Vec<(u16, Option<(i16, i16, i16, i16)>)> = glyphs
+            .iter()
+            .map(|&(ch, rect)| (ch as u16, rect))
+            .collect();
+        sorted.sort_by_key(|&(code, _)| code);
+        let num_glyphs = (sorted.len() + 1) as u16;
+
+        // glyf + loca (long 32-bit offsets)
+        let mut glyf = Vec::new();
+        let mut loca_offsets: Vec<u32> = Vec::with_capacity(num_glyphs as usize + 1);
+        loca_offsets.push(0); // .notdef start
+        loca_offsets.push(0); // .notdef end (empty)
+        for &(_, rect) in &sorted {
+            if let Some((x0, y0, x1, y1)) = rect {
+                glyf.extend_from_slice(&1i16.to_be_bytes()); // numberOfContours
+                glyf.extend_from_slice(&x0.to_be_bytes());
+                glyf.extend_from_slice(&y0.to_be_bytes());
+                glyf.extend_from_slice(&x1.to_be_bytes());
+                glyf.extend_from_slice(&y1.to_be_bytes());
+                glyf.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0]
+                glyf.extend_from_slice(&0u16.to_be_bytes()); // instructionLength
+                glyf.extend_from_slice(&[1u8, 1, 1, 1]); // 4 on-curve points, 16-bit deltas
+                for dx in [x0, x1 - x0, 0, x0 - x1] {
+                    glyf.extend_from_slice(&dx.to_be_bytes());
+                }
+                for dy in [y0, 0, y1 - y0, 0] {
+                    glyf.extend_from_slice(&dy.to_be_bytes());
+                }
+                while glyf.len() % 4 != 0 {
+                    glyf.push(0);
+                }
+            }
+            loca_offsets.push(glyf.len() as u32);
+        }
+        if glyf.is_empty() {
+            glyf.resize(4, 0);
+        }
+        let mut loca = Vec::with_capacity(loca_offsets.len() * 4);
+        for off in loca_offsets {
+            loca.extend_from_slice(&off.to_be_bytes());
+        }
+
+        // cmap format 4 (platform 3, encoding 1)
+        let seg_count = (sorted.len() + 1) as u16;
+        let seg_count_x2 = seg_count * 2;
+        let max_pow2 = 1u16 << (15 - seg_count.leading_zeros());
+        let search_range = max_pow2 * 2;
+        let entry_selector = max_pow2.trailing_zeros() as u16;
+        let range_shift = seg_count_x2 - search_range;
+        let subtable_len = 16 + seg_count * 8;
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+        cmap.extend_from_slice(&12u32.to_be_bytes()); // offset to subtable
+        cmap.extend_from_slice(&4u16.to_be_bytes()); // format = 4
+        cmap.extend_from_slice(&subtable_len.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // language
+        cmap.extend_from_slice(&seg_count_x2.to_be_bytes());
+        cmap.extend_from_slice(&search_range.to_be_bytes());
+        cmap.extend_from_slice(&entry_selector.to_be_bytes());
+        cmap.extend_from_slice(&range_shift.to_be_bytes());
+        for &(code, _) in &sorted {
+            cmap.extend_from_slice(&code.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+        for &(code, _) in &sorted {
+            cmap.extend_from_slice(&code.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        for (idx, &(code, _)) in sorted.iter().enumerate() {
+            let gid = (idx + 1) as u16;
+            let delta = gid.wrapping_sub(code) as i16;
+            cmap.extend_from_slice(&delta.to_be_bytes());
+        }
+        cmap.extend_from_slice(&1i16.to_be_bytes());
+        for _ in 0..seg_count {
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+        }
+
+        // head (54 bytes)
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+        head[36..38].copy_from_slice(&0i16.to_be_bytes());
+        head[38..40].copy_from_slice(&(-200i16).to_be_bytes());
+        head[40..42].copy_from_slice(&1000i16.to_be_bytes());
+        head[42..44].copy_from_slice(&800i16.to_be_bytes());
+        head[50..52].copy_from_slice(&1i16.to_be_bytes()); // indexToLocFormat = long
+
+        // hhea (36 bytes)
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes()); // ascent
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes()); // descent
+        hhea[10..12].copy_from_slice(&600u16.to_be_bytes()); // advanceWidthMax
+        hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes()); // numberOfHMetrics
+
+        // hmtx
+        let mut hmtx = Vec::with_capacity(num_glyphs as usize * 4);
+        for _ in 0..num_glyphs {
+            hmtx.extend_from_slice(&600u16.to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+        }
+
+        // maxp (32 bytes, version 1.0)
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+        maxp[6..8].copy_from_slice(&4u16.to_be_bytes()); // maxPoints
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes()); // maxContours
+
+        let tables: [(&[u8; 4], Vec<u8>); 7] = [
+            (b"cmap", cmap),
+            (b"glyf", glyf),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+        ];
+
+        let dir_size = 12 + tables.len() * 16;
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+        out.extend_from_slice(&64u16.to_be_bytes());
+        out.extend_from_slice(&2u16.to_be_bytes());
+        out.extend_from_slice(&48u16.to_be_bytes());
+
+        let mut data_offset = base_offset + dir_size as u32;
+        for (tag, data) in &tables {
+            out.extend_from_slice(*tag);
+            out.extend_from_slice(&0u32.to_be_bytes()); // checksum
+            out.extend_from_slice(&data_offset.to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let padded = (data.len() + 3) & !3;
+            data_offset += padded as u32;
+        }
+        for (_, data) in tables {
+            out.extend_from_slice(&data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    fn build_test_ttf(glyphs: &[(char, Option<(i16, i16, i16, i16)>)]) -> Vec<u8> {
+        build_sfnt_face(glyphs, 0)
+    }
+
+    fn build_test_ttc(faces: &[&[(char, Option<(i16, i16, i16, i16)>)]]) -> Vec<u8> {
+        let header_size = 12 + faces.len() * 4;
+        let mut face_blobs = Vec::with_capacity(faces.len());
+        let mut offsets = Vec::with_capacity(faces.len());
+        let mut cur = header_size as u32;
+        for &face in faces {
+            offsets.push(cur);
+            let blob = build_sfnt_face(face, cur);
+            cur += blob.len() as u32;
+            face_blobs.push(blob);
+        }
+        let mut out = Vec::with_capacity(cur as usize);
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&(faces.len() as u32).to_be_bytes());
+        for off in offsets {
+            out.extend_from_slice(&off.to_be_bytes());
+        }
+        for blob in face_blobs {
+            out.extend_from_slice(&blob);
+        }
+        out
+    }
+
+    /// Bug 1: a user-selected Latin-only font must still be used (with empty
+    /// partners) even when the system has no Japanese font installed, instead
+    /// of being rejected and replaced by a different system Latin font.
+    #[test]
+    fn latin_only_named_font_is_accepted_without_japanese_system_font() {
+        let (load, _) = made_up(&[
+            ("/custom-latin.ttf", has(false, true)),
+            ("/system-latin.ttf", has(false, true)),
+            ("/kana-only.ttf", has(true, false)),
+            ("/symbols.ttf", has(false, false)),
+        ]);
+
+        // System has only another Latin font -> keep the user's chosen Latin font!
+        let mut system = SystemFonts::new(stages(&[&["/system-latin.ttf"]]), &load);
+        let chosen = choose_font(&[("/custom-latin.ttf".into(), FontOrigin::Setting)], None, &mut system).unwrap();
+        assert_eq!(chosen_names(&chosen), ("/custom-latin.ttf".into(), FontOrigin::Setting, vec![]));
+
+        // System has no fonts at all -> still keep the user's chosen Latin font!
+        let mut system = SystemFonts::new(stages(&[&[]]), &load);
+        let chosen = choose_font(&[("/custom-latin.ttf".into(), FontOrigin::Variable)], None, &mut system).unwrap();
+        assert_eq!(chosen_names(&chosen), ("/custom-latin.ttf".into(), FontOrigin::Variable, vec![]));
+
+        // A user font with neither Latin nor kana is still rejected.
+        let mut system = SystemFonts::new(stages(&[&["/system-latin.ttf"]]), &load);
+        let chosen = choose_font(&[("/symbols.ttf".into(), FontOrigin::Setting)], None, &mut system).unwrap();
+        assert_eq!(chosen_names(&chosen), ("/system-latin.ttf".into(), FontOrigin::System, vec![]));
+
+        // A kana-only user font with no Latin font anywhere is still rejected.
+        let mut system = SystemFonts::new(stages(&[&[]]), &load);
+        assert!(choose_font(&[("/kana-only.ttf".into(), FontOrigin::Setting)], None, &mut system).is_none());
+    }
+
+    /// Bug 2: mapped empty-outline stub glyphs (`id.0 != 0` with no outline)
+    /// must fall through to fallback faces in both 1× A4 and 4× HD rendering,
+    /// while true whitespace characters (`' '`, `'\u{3000}'`) still preserve
+    /// their advance without pixels.
+    #[test]
+    fn empty_outline_stub_glyphs_fall_through_while_whitespace_keeps_advance() {
+        let primary = build_test_ttf(&[
+            (' ', None),
+            ('\u{3000}', None),
+            ('A', None), // stub glyph: mapped in cmap, empty outline!
+            ('\u{3042}', Some((100, 100, 700, 700))),
+        ]);
+        let fallback = build_test_ttf(&[
+            ('A', Some((100, 100, 700, 700))),
+        ]);
+
+        let face = rasterize_with_fallbacks(&primary, &[(&fallback, Some('\u{3042}'))]).unwrap();
+
+        let glyph_a = face.glyphs.iter().find(|g| g.code == b'A' as u16).expect("'A' should fall through to fallback");
+        let lit_a = glyph_a.alpha.iter().filter(|&&a| a != 0).count();
+        assert!(lit_a > 10, "'A' stub must fall through and draw lit pixels, got {lit_a}");
+
+        for ws in [' ', '\u{3000}'] {
+            let g = face.glyphs.iter().find(|g| g.code == ws as u16).unwrap_or_else(|| panic!("whitespace {ws:?} missing"));
+            assert!(g.advance > 0, "whitespace {ws:?} should preserve advance");
+            assert!(g.alpha.iter().all(|&a| a == 0), "whitespace {ws:?} should have no lit pixels");
+        }
+
+        #[cfg(not(target_os = "horizon"))]
+        {
+            let hd_src = HdFontSource {
+                primary,
+                fallbacks: vec![(fallback, Some('\u{3042}'))],
+            };
+            let entries = [(0u16, b'A' as u16, glyph_a.left), (1u16, b' ' as u16, 0)];
+            let (_, _, rgba) = render_hd_sheet(&hd_src, &entries, None).unwrap();
+            let lit_hd = rgba.chunks_exact(4).filter(|p| p[3] >= 128).count();
+            assert!(lit_hd > 100, "4x HD 'A' stub must fall through to fallback, got {lit_hd} lit pixels");
+        }
+    }
+
+    /// Bug 3: Japanese partner TTCs must open their Japanese subfont (`'\u{3042}'`)
+    /// rather than Simplified Chinese (`'进'`), still extract any SC subfont in
+    /// the same TTC for SC-only characters, and skip loading a duplicate CJK
+    /// fallback buffer when a partner already covers Simplified Chinese.
+    #[test]
+    fn japanese_partner_ttc_uses_jp_face_and_avoids_duplicate_cjk_fallback() {
+        let primary_latin = build_test_ttf(&[('A', Some((100, 100, 700, 700)))]);
+        // Face 0 = Japanese (has 'あ' and a LARGE '漢', lacks '进')
+        // Face 1 = Simplified Chinese (has 'あ', a TINY '漢', and '进' / '场')
+        let partner_ttc = build_test_ttc(&[
+            &[
+                ('\u{3042}', Some((100, 100, 700, 700))),
+                ('漢', Some((50, 50, 900, 750))),
+            ],
+            &[
+                ('\u{3042}', Some((100, 100, 700, 700))),
+                ('漢', Some((100, 100, 220, 220))),
+                ('进', Some((100, 100, 700, 700))),
+                ('场', Some((100, 100, 700, 700))),
+            ],
+        ]);
+
+        // Assembling fallbacks with a partner that already has `simplified: true`
+        // must tag the partner with `Some('\u{3042}')` and NOT invoke `load_cjk_fallback`.
+        let partner_checked = Checked {
+            path: "/noto-cjk.ttc".into(),
+            data: partner_ttc.clone(),
+            coverage: Coverage { kana: true, latin: false, simplified: true },
+        };
+        let mut cjk_loaded = false;
+        let fallbacks = assemble_fallbacks(false, FontOrigin::Setting, vec![partner_checked], None, || {
+            cjk_loaded = true;
+            Some(vec![1, 2, 3])
+        });
+        assert!(!cjk_loaded, "must not load duplicate CJK fallback when a partner already has simplified coverage");
+        assert_eq!(fallbacks.len(), 1);
+        assert_eq!(fallbacks[0].1, Some('\u{3042}'));
+
+        // Without simplified coverage anywhere, CJK fallback IS loaded and tagged `Some('进')`.
+        let jp_only_partner = Checked {
+            path: "/jp-only.ttf".into(),
+            data: vec![9],
+            coverage: Coverage { kana: true, latin: false, simplified: false },
+        };
+        let fallbacks_with_cjk = assemble_fallbacks(false, FontOrigin::Setting, vec![jp_only_partner], None, || {
+            Some(vec![42])
+        });
+        assert_eq!(fallbacks_with_cjk.len(), 2);
+        assert_eq!(fallbacks_with_cjk[0].1, Some('\u{3042}'));
+        assert_eq!(fallbacks_with_cjk[1].1, Some('进'));
+
+        // Rasterizing with `(partner_ttc, Some('\u{3042}'))` draws the LARGE JP '漢'
+        // (face 0) AND still draws '进' from the SC subfont (face 1).
+        let face = rasterize_with_fallbacks(&primary_latin, &[(&partner_ttc, Some('\u{3042}'))]).unwrap();
+        let han = face.glyphs.iter().find(|g| g.code == '漢' as u16).expect("'漢' present");
+        let lit_han = han.alpha.iter().filter(|&&a| a != 0).count();
+        assert!(lit_han > 80, "'漢' should use large JP face 0, not tiny SC face 1 (got {lit_han} lit px)");
+        let jin = face.glyphs.iter().find(|g| g.code == '进' as u16).expect("'进' present from TTC SC subfont");
+        let lit_jin = jin.alpha.iter().filter(|&&a| a != 0).count();
+        assert!(lit_jin > 10, "'进' should draw from TTC SC subfont (got {lit_jin} lit px)");
+
+        #[cfg(not(target_os = "horizon"))]
+        {
+            let hd_src = HdFontSource {
+                primary: primary_latin,
+                fallbacks: vec![(partner_ttc, Some('\u{3042}'))],
+            };
+            let (_, _, rgba_han) = render_hd_sheet(&hd_src, &[(0, '漢' as u16, han.left)], None).unwrap();
+            let lit_han_hd = rgba_han.chunks_exact(4).filter(|p| p[3] >= 128).count();
+            assert!(lit_han_hd > 1500, "4x HD '漢' should use large JP face 0 (got {lit_han_hd} lit px)");
+
+            let (_, _, rgba_jin) = render_hd_sheet(&hd_src, &[(0, '进' as u16, jin.left)], None).unwrap();
+            let lit_jin_hd = rgba_jin.chunks_exact(4).filter(|p| p[3] >= 128).count();
+            assert!(lit_jin_hd > 100, "4x HD '进' should draw from TTC SC subfont (got {lit_jin_hd} lit px)");
+        }
+    }
+
+    /// Bug 4: `read_font` rejects non-regular files (directories, devices) and
+    /// oversized files (> 64 MiB) before reading them into memory.
+    #[test]
+    fn read_font_rejects_non_regular_and_oversized_files() {
+        let dir = std::env::temp_dir().join(format!("zakuro-font-bounds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Directory is not a regular file.
+        match read_font(&dir) {
+            Err(Unread::Broken(why)) => assert!(why.contains("regular file"), "unexpected error: {why}"),
+            other => panic!("expected Unread::Broken for directory, got {other:?}"),
+        }
+
+        // Oversized sparse file (> MAX_FONT_FILE_BYTES) is rejected without reading.
+        let huge = dir.join("huge.ttf");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(MAX_FONT_FILE_BYTES + 1).unwrap();
+        drop(file);
+        match read_font(&huge) {
+            Err(Unread::Broken(why)) => assert!(why.contains("too large"), "unexpected error: {why}"),
+            other => panic!("expected Unread::Broken for oversized file, got {other:?}"),
+        }
+        assert!(check_font_file(&huge).is_err());
+
+        #[cfg(unix)]
+        {
+            match read_font(std::path::Path::new("/dev/null")) {
+                Err(Unread::Broken(why)) => assert!(why.contains("regular file"), "unexpected error: {why}"),
+                other => panic!("expected Unread::Broken for /dev/null, got {other:?}"),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }
