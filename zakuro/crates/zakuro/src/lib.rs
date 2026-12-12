@@ -617,6 +617,7 @@ fn init_app(
         cursor: (0.0, 0.0),
         cursor_inside: false,
         cursor_visible: true,
+        cursor_grab_pending: false,
         gamepad_hid_cursor: false,
         last_prompt_gamepad: false,
         last_applied_prompts: None,
@@ -627,6 +628,7 @@ fn init_app(
         practice_touch_pulse: None,
         last_relative_motion: None,
         absolute_pointer_aim: false,
+        abs_pointer_streak: 0,
         manual_aim_off: false,
         aim_untaken: 0,
         last_title_update: Instant::now(),
@@ -1988,6 +1990,10 @@ struct App {
     cursor_inside: bool,
     /// cached OS cursor visibility state passed to `window.set_cursor_visible`.
     cursor_visible: bool,
+    /// true when active mouse aim requested a cursor grab while the pointer was
+    /// outside the window or the grab call failed, so we re-assert the grab on
+    /// `CursorEntered` / click (prevents Wayland/X11/Windows focus-return drops).
+    cursor_grab_pending: bool,
     /// whether recent gamepad input hid the cursor outside battle (cleared on mouse movement/clicks).
     gamepad_hid_cursor: bool,
     /// whether the last active input device was a gamepad (vs keyboard & mouse) for Auto dynamic button prompts.
@@ -2011,6 +2017,10 @@ struct App {
     /// True when the active pointing device is an absolute pointer (do not lock cursor grab
     /// so X11/Wayland/Gamescope keep delivering `CursorMoved` events across the screen).
     absolute_pointer_aim: bool,
+    /// Consecutive `CursorMoved` events observed without any `DeviceEvent::MouseMotion`,
+    /// debouncing `absolute_pointer_aim` so normal mice re-entering a window do not
+    /// unlock the cursor grab on the first 1-2 events.
+    abs_pointer_streak: u8,
     /// true when the player manually turned mouse aim off with `1` until `2`/`3` or mode change.
     manual_aim_off: bool,
     /// frames in a row merged KBM+gamepad aim deltas sat untaken in `host_mailbox`.
@@ -2763,6 +2773,23 @@ struct Away {
     aim: Option<AimMode>,
 }
 
+/// Consecutive `CursorMoved` events without `DeviceEvent::MouseMotion` required before
+/// classifying the active pointer as an absolute device (Wii Remote IR / tablet / Mouse Region)
+/// and releasing locked cursor grab. Prevents normal relative mice from unlocking on window re-entry.
+const ABSOLUTE_POINTER_STREAK: u8 = 4;
+
+/// Advances the consecutive absolute-pointer streak and returns true once it reaches
+/// [`ABSOLUTE_POINTER_STREAK`].
+fn bump_absolute_pointer_streak(streak: &mut u8, has_abs_delta: bool) -> bool {
+    if has_abs_delta {
+        *streak = streak.saturating_add(1);
+        *streak >= ABSOLUTE_POINTER_STREAK
+    } else {
+        *streak = 0;
+        false
+    }
+}
+
 /// pauses only a game the player had not paused, and keeps the aim when the
 /// mouse is to be taken back.
 fn leave(pause: bool, already_paused: bool, aim: Option<AimMode>, recapture: bool) -> Away {
@@ -3209,14 +3236,20 @@ impl ApplicationHandler for App {
             }
             // keys let go while another window has the keyboard never come
             WindowEvent::Focused(false) => {
+                let was_focused = self.focused;
                 self.focused = false;
                 self.cursor_inside = false;
                 self.has_cursor = false;
-                // a room's others keep playing, so it never pauses there
-                let pause = self.settings.pause_unfocused && self.game.is_some() && self.room.is_none();
-                // the aim in use, read before release() forgets it
-                self.away = leave(pause, self.paused, self.keyboard.aim_mode(), self.settings.recapture_mouse);
-                self.paused |= self.away.paused;
+                self.abs_pointer_streak = 0;
+                // Preserve the original `Away` across duplicate `Focused(false)` events
+                // (common on Wayland Overview / Alt+Tab / popups) so recapture is not lost.
+                if was_focused {
+                    // a room's others keep playing, so it never pauses there
+                    let pause = self.settings.pause_unfocused && self.game.is_some() && self.room.is_none();
+                    // the aim in use, read before release() forgets it
+                    self.away = leave(pause, self.paused, self.keyboard.aim_mode(), self.settings.recapture_mouse);
+                    self.paused |= self.away.paused;
+                }
                 self.fast_forward_key = false;
                 self.mouse_down = false;
                 self.tilting_from = None;
@@ -3230,12 +3263,13 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(true) => {
                 self.focused = true;
+                self.abs_pointer_streak = 0;
                 self.gamepads.discard_gyro_delta();
                 let away = std::mem::take(&mut self.away);
                 if away.paused {
                     self.paused = false;
                 }
-                if away.aim.is_some() && self.game.is_some() && !self.menus.menu_open {
+                if away.aim.is_some() && self.game.is_some() && !self.menus_blocking_game() {
                     self.set_mouse_aim(away.aim);
                 }
                 self.sync_cursor_visibility();
@@ -3368,6 +3402,9 @@ impl ApplicationHandler for App {
                         self.manual_aim_off = false;
                     }
                     self.maybe_engage_battle_mouse_aim();
+                    if self.focused && self.keyboard.aiming() && !self.absolute_pointer_aim && self.cursor_grab_pending {
+                        self.reapply_cursor_grab();
+                    }
                 }
                 let to_game = self.game.is_some()
                     && !self.menus_blocking_game()
@@ -3653,9 +3690,20 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorEntered { .. } => {
                 self.cursor_inside = true;
+                self.abs_pointer_streak = 0;
+                if self.focused && self.keyboard.aiming() && !self.absolute_pointer_aim && self.cursor_grab_pending {
+                    self.reapply_cursor_grab();
+                }
+                self.sync_cursor_visibility();
+                if !self.cursor_visible {
+                    if let Some(window) = &self.window {
+                        window.set_cursor_visible(false);
+                    }
+                }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_inside = false;
+                self.abs_pointer_streak = 0;
                 self.menu_hover.clear();
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -3674,7 +3722,9 @@ impl ApplicationHandler for App {
                     self.last_relative_motion,
                     Instant::now(),
                 );
-                if abs_delta.is_some() && !self.absolute_pointer_aim {
+                if bump_absolute_pointer_streak(&mut self.abs_pointer_streak, abs_delta.is_some())
+                    && !self.absolute_pointer_aim
+                {
                     self.absolute_pointer_aim = true;
                     // If aim is already active with a locked grab, switch to unlocked hidden cursor
                     // immediately so X11/Wayland/Gamescope stop clamping absolute pointer updates.
@@ -3747,6 +3797,7 @@ impl ApplicationHandler for App {
         if let DeviceEvent::MouseMotion { delta } = event {
             if delta.0 != 0.0 || delta.1 != 0.0 {
                 self.last_relative_motion = Some(Instant::now());
+                self.abs_pointer_streak = 0;
                 self.gamepad_hid_cursor = false;
                 if delta.0.hypot(delta.1) > 8.0 && !self.overlay_open() {
                     self.last_prompt_gamepad = false;
@@ -5247,6 +5298,9 @@ impl App {
                     self.menus.menu_open = !self.menus.menu_open;
                     self.set_mouse_aim(None);
                     self.keyboard.release();
+                    if !self.menus.menu_open && !self.last_prompt_gamepad {
+                        self.maybe_engage_battle_mouse_aim();
+                    }
                     return;
                 }
                 KeyCode::F1 if !keyboard_open && !self.in_multiplayer_session() => {
@@ -5692,7 +5746,17 @@ impl App {
         {
             return;
         }
-        if let Some(battle_mode) = self.keyboard.game_aim_mode() {
+        let battle_mode = self.keyboard.game_aim_mode().or_else(|| {
+            self.game
+                .as_ref()
+                .filter(|g| g.out_of_play <= IN_PLAY_QUIET)
+                .and_then(|g| match g.game_mode {
+                    input::GAME_ON_FOOT | input::GAME_VEHICLE => Some(AimMode::Land),
+                    input::GAME_FLYING => Some(AimMode::Air),
+                    _ => None,
+                })
+        });
+        if let Some(battle_mode) = battle_mode {
             self.set_mouse_aim(Some(battle_mode));
         }
     }
@@ -5781,17 +5845,35 @@ impl App {
             self.keyboard.touch(None);
         }
         if let Some(window) = &self.window {
-            let grab = if on && !self.absolute_pointer_aim {
+            let want_grab = on && !self.absolute_pointer_aim;
+            let grab = if want_grab {
                 CursorGrabMode::Locked
             } else {
                 CursorGrabMode::None
             };
             // Windows has no locked mode, confined does there
-            if window.set_cursor_grab(grab).is_err() && on && !self.absolute_pointer_aim {
-                let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+            let mut ok = window.set_cursor_grab(grab).is_ok();
+            if !ok && want_grab {
+                ok = window.set_cursor_grab(CursorGrabMode::Confined).is_ok();
             }
+            self.cursor_grab_pending = want_grab && (!ok || !self.cursor_inside);
+        } else {
+            self.cursor_grab_pending = on && !self.absolute_pointer_aim;
         }
         self.sync_cursor_visibility();
+    }
+
+    /// Re-asserts a locked/confined cursor grab after pointer entry or click when
+    /// an earlier grab ran before the window/pointer was ready (e.g. Wayland focus
+    /// return where `Focused(true)` precedes `CursorEntered`). Bounces through
+    /// `CursorGrabMode::None` first so `winit`'s Wayland backend does not skip
+    /// re-locking when its cached `user_grab_mode` is already `Locked`.
+    fn reapply_cursor_grab(&mut self) {
+        let Some(window) = &self.window else { return };
+        let _ = window.set_cursor_grab(CursorGrabMode::None);
+        let ok = window.set_cursor_grab(CursorGrabMode::Locked).is_ok()
+            || window.set_cursor_grab(CursorGrabMode::Confined).is_ok();
+        self.cursor_grab_pending = !ok;
     }
 
     /// Synchronizes OS cursor visibility with active mouse aim, menu/pause overlays,
@@ -6959,6 +7041,9 @@ impl App {
                     self.menus.achievements_open = false;
                 }
                 self.keyboard.release();
+                if !self.last_prompt_gamepad {
+                    self.maybe_engage_battle_mouse_aim();
+                }
             }
             Action::TogetherPracticePlayers => {
                 self.trigger_practice_tab(82, 14);
@@ -8548,8 +8633,11 @@ impl App {
                     recenter,
                 ) {
                     self.gamepad_hid_cursor = true;
-                    if let Some(window) = &self.window {
-                        window.set_cursor_visible(false);
+                    if self.cursor_visible {
+                        if let Some(window) = &self.window {
+                            window.set_cursor_visible(false);
+                        }
+                        self.cursor_visible = false;
                     }
                 }
                 let pos = self.gyro_pointer.position();
@@ -9936,7 +10024,8 @@ impl App {
         let mut actions = Vec::new();
         let mut open_android_menu = false;
         let mut open_multiplayer_badge = false;
-        let overlay = gui.frame(window, |ui| {
+        let hide_cursor = !self.cursor_visible;
+        let overlay = gui.frame(window, hide_cursor, |ui| {
             touch_overlay.draw(ui.ctx(), draw_game_mode, bottom_peeking, sprint_latched);
             if let Some((x, y)) = gyro_pointer_at {
                 draw_gyro_pointer(ui.ctx(), x, y);
@@ -10929,6 +11018,23 @@ mod tests {
         // First cursor event after focus (has_cursor = false) or huge warp (>400px) ignored:
         assert_eq!(absolute_pointer_delta((0.0, 0.0), (120.0, 80.0), false, None, now), None);
         assert_eq!(absolute_pointer_delta((10.0, 10.0), (600.0, 400.0), true, None, now), None);
+    }
+
+    #[test]
+    fn absolute_pointer_streak_ignores_brief_reentry_motion_and_triggers_on_sustained_absolute_input() {
+        let mut streak = 0u8;
+        // Brief 1-3 CursorMoved events on window re-entry must NOT unlock a normal mouse.
+        for _ in 0..(ABSOLUTE_POINTER_STREAK - 1) {
+            assert!(!bump_absolute_pointer_streak(&mut streak, true));
+        }
+        // Any paired relative motion resets the streak.
+        assert!(!bump_absolute_pointer_streak(&mut streak, false));
+        assert_eq!(streak, 0);
+        // Sustained absolute-only CursorMoved events (Wiimote IR / tablet) trigger cleanly.
+        for _ in 0..(ABSOLUTE_POINTER_STREAK - 1) {
+            assert!(!bump_absolute_pointer_streak(&mut streak, true));
+        }
+        assert!(bump_absolute_pointer_streak(&mut streak, true));
     }
 
     #[test]

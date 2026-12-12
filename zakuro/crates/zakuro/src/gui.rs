@@ -173,7 +173,11 @@ impl Gui {
     }
 
     /// runs the interface for a frame and returns what to draw.
-    pub fn frame(&mut self, window: &Window, mut ui: impl FnMut(&mut egui::Ui)) -> Overlay {
+    ///
+    /// When `hide_cursor` is true, overrides egui's platform cursor output to
+    /// `CursorIcon::None` so `egui-winit` never calls `window.set_cursor_visible(true)`
+    /// behind the app's back (e.g. when the pointer re-enters after `CursorLeft`).
+    pub fn frame(&mut self, window: &Window, hide_cursor: bool, mut ui: impl FnMut(&mut egui::Ui)) -> Overlay {
         let size = window.inner_size();
         let zoom = adaptive_ui_zoom_with_stereo(window, self.stereo.mode);
         if (self.ctx.zoom_factor() - zoom).abs() > 0.005 {
@@ -195,6 +199,10 @@ impl Gui {
             ui(frame_ui);
             pad_focus.post_frame(frame_ui.ctx());
         });
+        if hide_cursor {
+            output.platform_output.cursor_icon = egui::CursorIcon::None;
+            output.platform_output.cursor_image = None;
+        }
         self.state.handle_platform_output(window, output.platform_output);
         let pixels_per_point = output.pixels_per_point;
         let base_width = match self.stereo.mode {
