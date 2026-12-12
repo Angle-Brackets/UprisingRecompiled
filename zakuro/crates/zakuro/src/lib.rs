@@ -22,6 +22,7 @@ mod kiu_options;
 mod lan_discovery;
 mod library;
 mod lobby_directory;
+mod menu_icons;
 mod menus;
 pub mod mod_manager;
 mod p2p;
@@ -9626,6 +9627,7 @@ impl App {
             .game
             .as_ref()
             .is_some_and(|g| g.is_kiu && g.kiu.in_together_practice);
+        let window_fullscreen = self.active_window_mode.is_fullscreen_like();
         let practice_ui_clear = !self.menus.menu_open
             && !self.menus.settings_open
             && !self.menus.options_open
@@ -9906,6 +9908,7 @@ impl App {
                 Some((name, fps, recompiled)) => {
                     menus.in_multiplayer = room.is_some() || room_connecting;
                     menus.in_together_practice = in_together_practice;
+                    menus.fullscreen = window_fullscreen;
                     if menus.in_multiplayer {
                         menus.cheats_open = false;
                     }

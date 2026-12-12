@@ -9,6 +9,7 @@ use winit::keyboard::KeyCode;
 use zakuro_core::services::keyboard::Request;
 
 use crate::library::{Library, ICON_SIZE};
+use crate::menu_icons::{self, MenuIcon};
 use crate::recompile::{Job, Stage};
 use crate::gamepad::button_name;
 use crate::settings::{
@@ -417,6 +418,8 @@ pub struct Menus {
     pub in_multiplayer: bool,
     /// true while in KIU's Together Practice Range waiting room (exposes Players & Options in Pause).
     pub in_together_practice: bool,
+    /// the window is fullscreen (or borderless), so the pause menu's Fullscreen button offers the way back out.
+    pub fullscreen: bool,
     pub room_password: String,
     pub mp_ui: crate::kiu_multiplayer::MpUiState,
     /// the icons of the games offered for Download Play.
@@ -616,6 +619,11 @@ pub(crate) fn smootherstep(t: f32) -> f32 {
     x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
 }
 
+/// how far a [`parchment_icon_button`]'s icon sits in from the button's
+/// left edge, and the least room between it and the label.
+const ICON_INSET: f32 = 11.0;
+const ICON_GAP: f32 = 7.0;
+
 pub(crate) fn parchment_frame(margin: i8, alpha: f32) -> egui::Frame {
     let a = alpha.clamp(0.0, 1.0);
     egui::Frame::new()
@@ -632,6 +640,17 @@ pub(crate) fn parchment_frame(margin: i8, alpha: f32) -> egui::Frame {
 }
 
 pub(crate) fn parchment_button(ui: &mut egui::Ui, label: &str, size: Vec2, primary: bool) -> egui::Response {
+    parchment_button_with(ui, None, label, size, primary)
+}
+
+/// a [`parchment_button`] with a line icon in a slot at its left, in the
+/// label's colour; the label stays centred on the button. a label too long
+/// to clear the slot drops the icon rather than crowd it.
+pub(crate) fn parchment_icon_button(ui: &mut egui::Ui, icon: MenuIcon, label: &str, size: Vec2, primary: bool) -> egui::Response {
+    parchment_button_with(ui, Some(icon), label, size, primary)
+}
+
+fn parchment_button_with(ui: &mut egui::Ui, icon: Option<MenuIcon>, label: &str, size: Vec2, primary: bool) -> egui::Response {
     let enabled = ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
@@ -704,7 +723,17 @@ pub(crate) fn parchment_button(ui: &mut egui::Ui, label: &str, size: Vec2, prima
             egui::FontId::proportional(if primary { 14.0 } else { 13.5 }),
             text_color,
         );
-        let text_pos = btn_rect.center() - galley.size() / 2.0;
+        let mut text_pos = btn_rect.center() - galley.size() / 2.0;
+        if let Some(icon) = icon {
+            let icon_size = menu_icons::ICON_SIZE.min(btn_rect.height() - 12.0);
+            let icon_left = btn_rect.left() + ICON_INSET;
+            let label_left = text_pos.x.max(icon_left + icon_size + ICON_GAP);
+            if label_left + galley.size().x <= btn_rect.right() - ICON_GAP {
+                text_pos.x = label_left;
+                let icon_center = egui::pos2(icon_left + icon_size / 2.0, btn_rect.center().y);
+                menu_icons::paint(painter, icon, icon_center, icon_size, text_color);
+            }
+        }
         painter.galley(text_pos, galley.clone(), text_color);
         if primary && enabled {
             // Slight ink boldness matching `heavy_title`.
@@ -1343,27 +1372,28 @@ impl Menus {
                             let content_w = ui.available_width().min(inner_w);
                             ui.set_width(content_w);
 
-                            if parchment_button(ui, "Resume", Vec2::new(content_w, 36.0), true).clicked() {
+                            if parchment_icon_button(ui, MenuIcon::Resume, "Resume", Vec2::new(content_w, 36.0), true).clicked() {
                                 actions.push(Action::Resume);
                             }
                             ui.add_space(10.0);
 
                             let gap = 10.0_f32;
                             let half = ((content_w - gap) * 0.5).floor();
-                            let pair = |ui: &mut egui::Ui, a: &str, b: &str| -> (bool, bool) {
+                            let pair = |ui: &mut egui::Ui, a: (MenuIcon, &str), b: (MenuIcon, &str)| -> (bool, bool) {
                                 let mut res = (false, false);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 0.0;
-                                    res.0 = parchment_button(ui, a, Vec2::new(half, 30.0), false).clicked();
+                                    res.0 = parchment_icon_button(ui, a.0, a.1, Vec2::new(half, 30.0), false).clicked();
                                     ui.add_space(gap);
-                                    res.1 = parchment_button(ui, b, Vec2::new(half, 30.0), false).clicked();
+                                    res.1 = parchment_icon_button(ui, b.0, b.1, Vec2::new(half, 30.0), false).clicked();
                                 });
                                 res
                             };
 
                             if self.in_together_practice {
-                                if parchment_button(
+                                if parchment_icon_button(
                                     ui,
+                                    MenuIcon::Team,
                                     "Players & Teams",
                                     Vec2::new(content_w, 30.0),
                                     false,
@@ -1377,12 +1407,17 @@ impl Menus {
                             }
 
                             let has_update = self.has_pending_update();
+                            let (fullscreen_icon, fullscreen_label) = if self.fullscreen {
+                                (MenuIcon::ExitFullscreen, "Exit Fullscreen")
+                            } else {
+                                (MenuIcon::Fullscreen, "Fullscreen")
+                            };
                             let mut settings_clicked = false;
                             let mut fs_clicked = false;
                             let mut share_log_clicked = false;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
-                                let mut settings_resp = parchment_button(ui, "Settings", Vec2::new(half, 30.0), false);
+                                let mut settings_resp = parchment_icon_button(ui, MenuIcon::Settings, "Settings", Vec2::new(half, 30.0), false);
                                 if has_update {
                                     let badge_pos = egui::pos2(
                                         settings_resp.rect.right() - 12.0,
@@ -1396,10 +1431,10 @@ impl Menus {
                                 ui.add_space(gap);
                                 if cfg!(target_os = "android") {
                                     share_log_clicked =
-                                        parchment_button(ui, "Share Log", Vec2::new(half, 30.0), false).clicked();
+                                        parchment_icon_button(ui, MenuIcon::Share, "Share Log", Vec2::new(half, 30.0), false).clicked();
                                 } else {
                                     fs_clicked =
-                                        parchment_button(ui, "Fullscreen", Vec2::new(half, 30.0), false).clicked();
+                                        parchment_icon_button(ui, fullscreen_icon, fullscreen_label, Vec2::new(half, 30.0), false).clicked();
                                 }
                             });
                             if settings_clicked {
@@ -1441,7 +1476,7 @@ impl Menus {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 0.0;
                                         ui.add_enabled_ui(!self.in_multiplayer, |ui| {
-                                            if parchment_button(ui, "Save State", Vec2::new(slot_half, 28.0), false)
+                                            if parchment_icon_button(ui, MenuIcon::SaveState, "Save State", Vec2::new(slot_half, 28.0), false)
                                                 .on_hover_text("F5 saves to this slot while playing.")
                                                 .on_disabled_hover_text(mp_disabled_tip)
                                                 .clicked()
@@ -1457,7 +1492,7 @@ impl Menus {
                                             "No save state in this slot yet."
                                         };
                                         ui.add_enabled_ui(load_enabled, |ui| {
-                                            if parchment_button(ui, "Load State", Vec2::new(slot_half, 28.0), false)
+                                            if parchment_icon_button(ui, MenuIcon::LoadState, "Load State", Vec2::new(slot_half, 28.0), false)
                                                 .on_hover_text("F8 loads this slot while playing.")
                                                 .on_disabled_hover_text(load_disabled_tip)
                                                 .clicked()
@@ -1473,10 +1508,10 @@ impl Menus {
                             let mut cheats_clicked = false;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
-                                reset_clicked = parchment_button(ui, "Reset Game", Vec2::new(half, 30.0), false).clicked();
+                                reset_clicked = parchment_icon_button(ui, MenuIcon::Reset, "Reset Game", Vec2::new(half, 30.0), false).clicked();
                                 ui.add_space(gap);
                                 ui.add_enabled_ui(!self.in_multiplayer, |ui| {
-                                    cheats_clicked = parchment_button(ui, "Cheats", Vec2::new(half, 30.0), false)
+                                    cheats_clicked = parchment_icon_button(ui, MenuIcon::Cheats, "Cheats", Vec2::new(half, 30.0), false)
                                         .on_disabled_hover_text("Disabled while connected to a multiplayer room.")
                                         .clicked();
                                 });
@@ -1491,7 +1526,7 @@ impl Menus {
 
                             #[cfg(not(target_os = "horizon"))]
                             {
-                                let (ach_clicked, cam_clicked) = pair(ui, "Achievements", "Camera Image");
+                                let (ach_clicked, cam_clicked) = pair(ui, (MenuIcon::Achievements, "Achievements"), (MenuIcon::Camera, "Camera Image"));
                                 if ach_clicked {
                                     self.achievements_open = true;
                                 }
@@ -1505,9 +1540,9 @@ impl Menus {
                             let mut rom_clicked = false;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
-                                mp_clicked = parchment_button(ui, "Multiplayer", Vec2::new(half, 30.0), false).clicked();
+                                mp_clicked = parchment_icon_button(ui, MenuIcon::Multiplayer, "Multiplayer", Vec2::new(half, 30.0), false).clicked();
                                 ui.add_space(gap);
-                                rom_clicked = parchment_button(ui, "Change ROM...", Vec2::new(half, 30.0), false).clicked();
+                                rom_clicked = parchment_icon_button(ui, MenuIcon::ChangeRom, "Change ROM...", Vec2::new(half, 30.0), false).clicked();
                             });
                             if mp_clicked {
                                 self.multiplayer_open = true;
@@ -1527,7 +1562,7 @@ impl Menus {
                             );
                             ui.add_space(8.0);
 
-                            let (report_clicked, quit_clicked) = pair(ui, "Copy Report", "Quit");
+                            let (report_clicked, quit_clicked) = pair(ui, (MenuIcon::Report, "Copy Report"), (MenuIcon::Quit, "Quit"));
                             if report_clicked {
                                 actions.push(Action::CopyReport);
                             }
@@ -1599,7 +1634,7 @@ impl Menus {
                 if wide(ui, "Reset") {
                     actions.push(Action::Reset);
                 }
-                if wide(ui, "Fullscreen") {
+                if wide(ui, if self.fullscreen { "Exit Fullscreen" } else { "Fullscreen" }) {
                     actions.push(Action::Fullscreen);
                 }
                 ui.add_space(4.0);
