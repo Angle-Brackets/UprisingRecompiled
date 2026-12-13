@@ -13205,6 +13205,7 @@ pub fn draw<M: GpuMemory>(
     let gpu_shades = false;
     if scratch.unique.len() >= 128
         && vcache_enabled()
+        && !resources.twins()
         && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2
         && !looks_at_vertices(registers)
         && !gpu_shades
@@ -13509,6 +13510,93 @@ fn assemble(topology: u32, count: usize) -> impl Iterator<Item = (usize, usize, 
         2 => (0, i + 1, i + 2),
         _ => (i * 3, i * 3 + 1, i * 3 + 2),
     })
+}
+
+/// Clips, back-face culls, and projects CPU-shaded clip-space vertices for the
+/// Vulkan `Geometry::Placed` path. Used during arbitrary-`t` replay for meshes
+/// that cross `clip.w < 1e-5` (e.g. 3D floors/walls on integrated GPUs).
+#[cfg(feature = "vulkan")]
+fn clip_and_place_hardware(
+    shaded: &[Vertex],
+    triangles: &[u32],
+    viewport: (f32, f32, f32, f32),
+    cull_mode: u32,
+    placed: &mut Vec<Screen>,
+    slots: &mut Vec<u32>,
+    indices: &mut Vec<u32>,
+) {
+    const OUTSIDE: u32 = u32::MAX;
+    placed.clear();
+    slots.clear();
+    indices.clear();
+    placed.reserve(shaded.len());
+    slots.reserve(shaded.len());
+    indices.reserve(triangles.len());
+
+    let mut all_inside = true;
+    for vertex in shaded {
+        if vertex.clip[3] >= 1e-5 {
+            if let Some(screen) = to_screen(vertex, viewport) {
+                placed.push(screen);
+                slots.push(placed.len() as u32 - 1);
+                continue;
+            }
+        }
+        all_inside = false;
+        slots.push(OUTSIDE);
+    }
+    let culls = |p: &Screen, q: &Screen, r: &Screen| {
+        if cull_mode == 0 {
+            return false;
+        }
+        let counter_clockwise = (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x) > 0.0;
+        counter_clockwise == (cull_mode == 1)
+    };
+    if all_inside {
+        for tri in triangles.chunks_exact(3) {
+            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if !culls(&placed[a], &placed[b], &placed[c]) {
+                indices.extend([a as u32, b as u32, c as u32]);
+            }
+        }
+    } else {
+        for tri in triangles.chunks_exact(3) {
+            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let [sa, sb, sc] = [slots[a], slots[b], slots[c]];
+            if sa != OUTSIDE && sb != OUTSIDE && sc != OUTSIDE {
+                if !culls(&placed[sa as usize], &placed[sb as usize], &placed[sc as usize]) {
+                    indices.extend([sa, sb, sc]);
+                }
+                continue;
+            }
+            if shaded[a].clip[3] < 1e-5 && shaded[b].clip[3] < 1e-5 && shaded[c].clip[3] < 1e-5 {
+                continue;
+            }
+            let polygon = clip_triangle([shaded[a], shaded[b], shaded[c]]);
+            let poly_slice = polygon.as_slice();
+            let mut screen = [Screen::default(); 16];
+            let mut screen_len = 0;
+            for v in poly_slice {
+                if let Some(s) = to_screen(v, viewport) {
+                    screen[screen_len] = s;
+                    screen_len += 1;
+                } else {
+                    break;
+                }
+            }
+            if screen_len < 3 || screen_len != poly_slice.len() {
+                continue;
+            }
+            if culls(&screen[0], &screen[1], &screen[2]) {
+                continue;
+            }
+            let first = placed.len() as u32;
+            placed.extend_from_slice(&screen[..screen_len]);
+            for i in 1..screen_len as u32 - 1 {
+                indices.extend([first, first + i, first + i + 1]);
+            }
+        }
+    }
 }
 
 /// assembles shaded vertices into triangles the way the primitive configuration
@@ -14593,6 +14681,26 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
     if let Some(hardware) = resources.hardware.as_mut() {
         // tiles are whole in any buffer a title really draws into
         if target.buffer_width.is_multiple_of(8) && target.buffer_height.is_multiple_of(8) {
+            let unclipped = hardware::PlacedUnclipped {
+                shaded,
+                order,
+                topology,
+                all_inside,
+                viewport,
+                cull_mode,
+            };
+            if hardware.pass == Pass::ReplayPlacedBefore {
+                let geometry = hardware::Geometry::Placed {
+                    vertices: &placed,
+                    indices: &indices,
+                    unclipped: Some(unclipped),
+                };
+                let _ = hardware.draw(memory, &hw_base.with(geometry));
+                resources.placed = placed;
+                resources.slots = slots;
+                resources.shaded_indices = indices;
+                return Some(0);
+            }
             if indices.is_empty() {
                 resources.placed = placed;
                 resources.slots = slots;
@@ -14613,7 +14721,7 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                 let per = triangles.div_ceil(chunks).max(1);
                 let mut result = Ok(());
                 for run in indices.chunks(per * 3) {
-                    let geometry = hardware::Geometry::Placed { vertices: &placed, indices: run };
+                    let geometry = hardware::Geometry::Placed { vertices: &placed, indices: run, unclipped: None };
                     result = hardware.draw(memory, &hw_base.with(geometry));
                     if result.is_err() {
                         break;
@@ -14621,7 +14729,11 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                 }
                 result
             } else {
-                let geometry = hardware::Geometry::Placed { vertices: &placed, indices: &indices };
+                let geometry = hardware::Geometry::Placed {
+                    vertices: &placed,
+                    indices: &indices,
+                    unclipped: Some(unclipped),
+                };
                 hardware.draw(memory, &hw_base.with(geometry))
             };
             drop(hardware_timer);
@@ -18189,6 +18301,109 @@ pub(crate) mod tests {
         }
         for pair in rendered.windows(2) {
             assert_ne!(pair[0], pair[1], "CPU-placed HUD/reticle draw must advance smoothly at every t");
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn replay_mode_interpolates_clipped_3d_placed_floor_at_arbitrary_t() {
+        use crate::format::ColorFormat::Rgba8;
+        // Regression test for CPU-shaded (`shades = false`, e.g. Apple M1 / iGPU)
+        // 3D floor meshes crossing `clip.w < 1e-5` during arbitrary-t replay.
+        // Previously, `placed_lerp` zipped post-clip `Screen` vertex buffers by
+        // index, which shifted vertex slots and corrupted UVs/positions whenever
+        // different vertices crossed `w < 1e-5` between `before` and `now`.
+        const SIZE: u32 = 32;
+        const OUTPUT: u32 = 0x10_0000;
+        let mut registers = target_registers();
+        sized(&mut registers, SIZE, SIZE);
+        let transfer = hardware::Transfer {
+            input: COLOR,
+            output: OUTPUT,
+            input_width: SIZE,
+            output_width: SIZE,
+            output_height: SIZE,
+            copy: (SIZE, SIZE),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: false,
+            input_format: Rgba8,
+            output_format: Rgba8,
+        };
+        let v = |clip: [f32; 4], color: [f32; 4]| Vertex { clip, color, ..Vertex::default() };
+        // Two triangles whose vertices cross `w < 1e-5` in opposite directions between
+        // `before` (t=0) and `now` (t=1), shifting compacted `placed` vertex slots.
+        let floor_before: [Vertex; 6] = [
+            v([-1.2, -1.0, -0.2, -0.4], RED),
+            v([1.2, -1.0, -0.3, 1.0], GREEN),
+            v([0.8, 0.8, -0.5, 1.4], RED),
+            v([-0.8, -0.8, -0.3, 1.0], GREEN),
+            v([0.8, -0.2, -0.4, 1.2], RED),
+            v([-0.6, 0.9, -0.6, 1.6], GREEN),
+        ];
+        let floor_now: [Vertex; 6] = [
+            v([-0.8, -0.6, -0.3, 0.8], RED),
+            v([1.0, -0.8, -0.4, 1.2], GREEN),
+            v([0.6, 0.9, -0.6, 1.6], RED),
+            v([-0.6, -0.6, -0.4, 1.2], GREEN),
+            v([1.0, 0.0, -0.5, 1.4], RED),
+            v([-1.0, 1.2, -0.2, -0.4], GREEN),
+        ];
+        let lerp_floor = |t: f32| -> [Vertex; 6] {
+            std::array::from_fn(|i| {
+                let mut out = floor_now[i];
+                for k in 0..4 {
+                    out.clip[k] = floor_before[i].clip[k] + (floor_now[i].clip[k] - floor_before[i].clip[k]) * t;
+                }
+                out
+            })
+        };
+
+        let Ok(device) = hardware::own_device() else { return };
+        let device = std::sync::Arc::new(device);
+
+        // Record one replay frame with `floor_now` (t=1) and `floor_before` (t=0).
+        let mut hardware = hardware::Hardware::with_device(device.clone(), true, None).unwrap();
+        hardware.set_replay_mode(true);
+        hardware.set_twins(true);
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        let mut memory = ConsoleMemory::default();
+
+        rasterize_shaded(&registers, &mut memory, &mut resources, &cover(0.0, BLUE));
+        resources.set_replay_delta(Some(crate::interpolation::UniformDelta {
+            entries: vec![(0, [-1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0])],
+        }));
+        resources.set_pass(Pass::Real);
+        rasterize_shaded(&registers, &mut memory, &mut resources, &floor_now);
+        resources.set_replay_delta(None);
+        assert!(resources.take_replay_placed_delta().is_some(), "clipped placed draw must request t=0 capture");
+        resources.set_pass(Pass::ReplayPlacedBefore);
+        rasterize_shaded(&registers, &mut memory, &mut resources, &floor_before);
+        resources.set_pass(Pass::Real);
+
+        let hardware = resources.hardware.as_mut().unwrap();
+        assert!(hardware.display_transfer(&mut memory, &transfer).unwrap());
+        let screen = hardware.screen(OUTPUT, (SIZE, SIZE), SIZE, Rgba8, &[]).expect("drawn on GPU");
+        assert!(hardware.commit_replay_frame(), "replay frame should commit");
+
+        // Compare every interpolated `t` against a fresh direct render of `lerp_floor(t)`.
+        let mut ref_hw = hardware::Hardware::with_device(device, true, None).unwrap();
+        ref_hw.set_replay_mode(false);
+        let mut ref_res = Resources { hardware: Some(ref_hw), ..Default::default() };
+        let mut ref_mem = ConsoleMemory::default();
+
+        for t in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            assert!(hardware.replay_between(t).unwrap(), "replay_between({t}) failed");
+            let (actual, _) = hardware.replay_pixels(screen).unwrap();
+
+            rasterize_shaded(&registers, &mut ref_mem, &mut ref_res, &cover(0.0, BLUE));
+            rasterize_shaded(&registers, &mut ref_mem, &mut ref_res, &lerp_floor(t));
+            let rhw = ref_res.hardware.as_mut().unwrap();
+            assert!(rhw.display_transfer(&mut ref_mem, &transfer).unwrap());
+            let ref_screen = rhw.screen(OUTPUT, (SIZE, SIZE), SIZE, Rgba8, &[]).expect("ref drawn on GPU");
+            let (expected, _) = rhw.upright_pixels(ref_screen, false).unwrap();
+            assert_eq!(actual, expected, "clipped 3D placed floor replay must match clip-space interpolation at t={t}");
         }
     }
 
