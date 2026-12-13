@@ -4248,9 +4248,28 @@ fn draw_file_bot<M: GpuMemory>(
         lower = lower.max(sy);
     }
 
-    // 2. Pass full-screen fade quads through unmodified so `present_hub.frag` normalizes
-    //    transitions seamlessly, and detect semi-transparent modal dimmers so subsequent
-    //    sub-prompt dialogs & buttons fit inside `[wy = 119..239]`.
+    // 2. Omit oversized untextured delete-screen backdrops (`MenSelfileBt0100` `len=12`
+    //    black+red dual-panel quad and `len=66` red starburst mesh) plus `MenCmnWindowBt0000`'s
+    //    oversized `128x64 Etc1A4` modal dimmer quad (`~405x303`). Otherwise `draw_file_bot`
+    //    shrinks them onto the `#00FFFF` chroma canvas where `present_hub.frag` composites them
+    //    as opaque black/red blocks clipped at `y = 114`.
+    if !textured && shaded.len() != 6 && (right - left) >= 400.0 && (lower - upper) >= 240.0 {
+        return Some(0);
+    }
+    if textured
+        && dims == (128 << 16 | 64)
+        && fmt == TextureFormat::Etc1A4
+        && shaded.len() == 6
+        && (right - left) >= 340.0
+        && (lower - upper) >= 260.0
+    {
+        resources.portraits.file_modal_seen = true;
+        return Some(0);
+    }
+
+    // 2b. Pass full-screen fade quads through unmodified so `present_hub.frag` normalizes
+    //     transitions seamlessly, and detect semi-transparent modal dimmers so subsequent
+    //     sub-prompt dialogs & buttons fit inside `[wy = 119..239]`.
     if !textured && shaded.len() == 6 && (right - left) >= 300.0 && (lower - upper) >= 220.0 {
         let alpha = shaded[0].color[3];
         if alpha > 0.05 && alpha < 0.90 {
