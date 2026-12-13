@@ -549,6 +549,9 @@ impl Language {
         Language::Spanish,
     ];
 
+    /// Languages included in the Kid Icarus: Uprising Japanese ROM (`0004000000030000`).
+    pub const KIU_JPN: [Language; 1] = [Language::Japanese];
+
     /// Clamps any language unsupported by the USA release back to English so
     /// voiceovers and subtitles stay working.
     pub fn clamp_for_kiu_usa(self) -> Self {
@@ -571,10 +574,12 @@ impl Language {
     }
 
     /// Clamps `self` according to the active KIU Title ID (3 languages for USA,
-    /// 5 languages for Europe).
+    /// 5 languages for Europe, Japanese-only for Japan).
     pub fn clamp_for_kiu_program(self, program_id: u64) -> Self {
         if program_id == kiu_common::KIU_USA_PROGRAM_ID {
             self.clamp_for_kiu_usa()
+        } else if program_id == kiu_common::KIU_JPN_PROGRAM_ID {
+            Language::Japanese
         } else {
             self.clamp_for_kiu_eur()
         }
@@ -585,6 +590,7 @@ impl Language {
     pub fn kiu_supported_for_program(program_id: Option<u64>) -> &'static [Language] {
         match program_id {
             Some(pid) if pid == kiu_common::KIU_USA_PROGRAM_ID => &Self::KIU_USA,
+            Some(pid) if pid == kiu_common::KIU_JPN_PROGRAM_ID => &Self::KIU_JPN,
             _ => &Self::KIU_EUR,
         }
     }
@@ -5042,12 +5048,24 @@ toggle_bottom = "F2"
             Language::English
         );
         assert_eq!(
+            Language::English.clamp_for_kiu_program(kiu_common::KIU_JPN_PROGRAM_ID),
+            Language::Japanese
+        );
+        assert_eq!(
+            Language::Japanese.clamp_for_kiu_program(kiu_common::KIU_JPN_PROGRAM_ID),
+            Language::Japanese
+        );
+        assert_eq!(
             Language::kiu_supported_for_program(Some(kiu_common::KIU_USA_PROGRAM_ID)),
             &Language::KIU_USA
         );
         assert_eq!(
             Language::kiu_supported_for_program(Some(kiu_common::KIU_EUR_PROGRAM_ID)),
             &Language::KIU_EUR
+        );
+        assert_eq!(
+            Language::kiu_supported_for_program(Some(kiu_common::KIU_JPN_PROGRAM_ID)),
+            &Language::KIU_JPN
         );
         assert_eq!(Language::kiu_supported_for_program(None), &Language::KIU_EUR);
     }

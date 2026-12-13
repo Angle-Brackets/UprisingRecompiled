@@ -35,8 +35,8 @@ use zakuro_aot::runtime::{mem_read32, mem_read8, mem_write32, mem_write8};
 use zakuro_aot::{AotExecContext, CompileOptions, OverrideFn, PluginState};
 
 use crate::hints::{
-    is_kiu_program_id, KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH, KIU_USA_PROGRAM_ID,
-    KIU_USA_TEXT_HASH,
+    is_kiu_program_id, KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH, KIU_JPN_PROGRAM_ID,
+    KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH,
 };
 use crate::{
     unpack_menu_hover, MenuHoverMailbox, MAILBOX_MENU_HOVER_WORD, SPRINT_FLAG_ACTIVE,
@@ -461,9 +461,17 @@ struct KiuAddresses {
     menu_body_name_key: u32,
     air_reticle_vtable: u32,
     perspective_proj_vtable: u32,
+    /// `.bss` offset relative to USA/EUR for globals in `0x00D4_9DE4..0x00DC_5000`
+    /// (`0` for USA/EUR, `-0x68` for JPN).
+    bss_delta: i32,
 }
 
 impl KiuAddresses {
+    #[inline]
+    const fn bss(&self, usa_addr: u32) -> u32 {
+        usa_addr.wrapping_add_signed(self.bss_delta)
+    }
+
     const fn override_addrs(self) -> [u32; 46] {
         [
             self.fn_on_foot_mode,
@@ -584,6 +592,7 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     menu_body_name_key: 0x00D7_1744,
     air_reticle_vtable: 0x00CF_1B40,
     perspective_proj_vtable: 0x00D2_0080,
+    bss_delta: 0,
 };
 
 const EUR_ADDRS: KiuAddresses = KiuAddresses {
@@ -654,6 +663,78 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     menu_body_name_key: 0x00D7_1744,
     air_reticle_vtable: 0x00CF_1BE0,
     perspective_proj_vtable: 0x00D2_0120,
+    bss_delta: 0,
+};
+
+const JPN_ADDRS: KiuAddresses = KiuAddresses {
+    fn_on_foot_mode: 0x006E_9F40,
+    fn_flying_mode: 0x00A3_EEB8,
+    fn_air_reticle_keep: 0x006D_259C,
+    fn_air_reticle_delta: 0x006D_29BC,
+    fn_land_camera: 0x0074_6110,
+    fn_cam_proj_matrix: 0x0039_00BC,
+    fn_cam_frustum: 0x0056_4784,
+    fn_cam_aspect_ratio: 0x0090_DBBC,
+    fn_sprint_flick: 0x0060_F84C,
+    fn_sprint_exit: 0x004B_BE2C,
+    fn_reposition_dash: 0x004E_CB70,
+    fn_reticle_visual_transform: 0x007C_46CC,
+    fn_air_barrel_roll: 0x004E_366C,
+    fn_pause_input: 0x0060_DB7C,
+    fn_dialog_input: 0x0072_2530,
+    fn_menu_touch_update: 0x00A3_96CC,
+    fn_submit_fighter_marker: 0x007C_D458,
+    fn_push_fighter_marker: 0x006F_0B94,
+    fn_mii_can_enqueue: 0x002D_C214,
+    fn_mii_rt_alloc: 0x002D_8AE8,
+    fn_players_update_slot: 0x0031_745C,
+    fn_sched_init: 0x0048_A68C,
+    fn_present_vsync: 0x0091_0204,
+    fn_present_parity: 0x0091_0294,
+    fn_present_alt: 0x0091_6514,
+    fn_step_apply: 0x0060_794C,
+    fn_sched_update_batch: 0x0082_8CAC,
+    fn_lip_check: 0x0057_A884,
+    fn_script_clear_works: 0x0048_C470,
+    fn_sound_doppler: 0x008F_F9C4,
+    fn_sound_listener_limit: 0x0092_9AB0,
+    fn_weapon_reload_cmp: 0x004D_45AC,
+    fn_weapon_interval_cmp: 0x004D_49FC,
+    fn_enemy_rand_interval: 0x0061_FEFC,
+    fn_item_ground_physics: 0x0040_5A80,
+    fn_item_destroy: 0x007F_F7E4,
+    fn_net_item_set_deadline: 0x00A2_8DFC,
+    fn_net_item_adj_deadline: 0x00A2_90B8,
+    fn_item_tick_timeout: 0x007C_5C9C,
+    fn_actor_get_component: 0x0056_44D0,
+    fn_arena_alloc_interval: 0x0092_A8A4,
+    fn_pool_init_sub: 0x0011_0C80,
+    fn_idol_init_award: 0x002D_BEAC,
+    fn_idol_attach_award: 0x002D_8CD0,
+    fn_file_select_delete_tick: 0x0030_10C0,
+    fn_file_select_delete_chord: 0x0033_7EC8,
+    fn_menu_raycast: 0x00A3_8410,
+    fn_menu_dispatch_down: 0x00A3_8814,
+    fn_item_get_state: 0x0054_A298,
+    fn_idol_native_work: 0x002F_2CE4,
+    fn_idol_param_key: 0x001F_53A4,
+    fn_idol_find_param: 0x0032_6C6C,
+    enemy_reset_lr: 0x0062_0A80,
+    net_item_set_lr_hp: 0x007F_B598,
+    net_item_set_lr_cfg: 0x007D_1A70,
+    net_item_adj_lr_hp: 0x007D_14D0,
+    net_item_adj_lr_evt: 0x007C_F21C,
+    wait296_vtable: 0x00D0_C8B0,
+    fade296_vtable: 0x00D0_C7C0,
+    enemy_list_guard: 0x00D6_36A8,
+    enemy_list_head: 0x00F2_5A78,
+    fighter_list_guard: 0x00D6_36A0,
+    fighter_list_head: 0x00F2_5A68,
+    target_comp_key: 0x00D7_61DC,
+    menu_body_name_key: 0x00D7_16DC,
+    air_reticle_vtable: 0x00CF_1A20,
+    perspective_proj_vtable: 0x00D1_FF60,
+    bss_delta: -0x68,
 };
 
 trait KiuRegion {
@@ -670,8 +751,14 @@ impl KiuRegion for Eur {
     const ADDRS: KiuAddresses = EUR_ADDRS;
 }
 
+struct Jpn;
+impl KiuRegion for Jpn {
+    const ADDRS: KiuAddresses = JPN_ADDRS;
+}
+
 pub const KIU_USA_OVERRIDE_ADDRS: [u32; 46] = USA_ADDRS.override_addrs();
 pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 46] = EUR_ADDRS.override_addrs();
+pub const KIU_JPN_OVERRIDE_ADDRS: [u32; 46] = JPN_ADDRS.override_addrs();
 
 pub fn default_plugin_state() -> PluginState {
     let mut state = PluginState::default();
@@ -741,11 +828,13 @@ const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 46] {
 
 const USA_OVERRIDES: [(u32, OverrideFn); 46] = overrides_for_region::<Usa>();
 const EUR_OVERRIDES: [(u32, OverrideFn); 46] = overrides_for_region::<Eur>();
+const JPN_OVERRIDES: [(u32, OverrideFn); 46] = overrides_for_region::<Jpn>();
 
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
     match (program_id, text_hash) {
         (KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH) => &USA_OVERRIDES,
         (KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH) => &EUR_OVERRIDES,
+        (KIU_JPN_PROGRAM_ID, _) => &JPN_OVERRIDES,
         _ => &[],
     }
 }
@@ -4022,7 +4111,7 @@ def_override!(fn override_007cd5e0<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
     unsafe {
         let ec = &mut *aot_ctx;
         // Only modify overhead markers during Together Mode battles / Practice Range.
-        let online_mgr = mem_read32(&mut ec.ctx, crate::KIU_ONLINE_MGR_GLOBAL);
+        let online_mgr = mem_read32(&mut ec.ctx, R::ADDRS.bss(crate::KIU_ONLINE_MGR_GLOBAL));
         let online_active = (0x00D0_0000..0x2000_0000).contains(&online_mgr)
             && (online_mgr & 3) == 0
             && mem_read8(&mut ec.ctx, online_mgr + crate::KIU_ONLINE_MGR_INIT_OFFSET) != 0;
@@ -4217,9 +4306,9 @@ def_override!(fn override_00317558<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
 
         let mut patched_player: Option<(u32, u8, Option<u8>)> = None;
         if is_empty == 0 && player_idx < 16 && valid_guest_ptr(this_ptr) {
-            let mii_mgr = mem_read32(&mut (*aot_ctx).ctx, MII_MGR_GLOBAL);
+            let mii_mgr = mem_read32(&mut (*aot_ctx).ctx, R::ADDRS.bss(MII_MGR_GLOBAL));
             if !mii_mgr_has_real_resource(&mut (*aot_ctx).ctx, mii_mgr) {
-                let net_mgr = mem_read32(&mut (*aot_ctx).ctx, NET_MGR_GLOBAL);
+                let net_mgr = mem_read32(&mut (*aot_ctx).ctx, R::ADDRS.bss(NET_MGR_GLOBAL));
                 if valid_guest_ptr(net_mgr) {
                     let player = net_mgr
                         .wrapping_add(NET_MGR_PLAYERS_OFFSET)
@@ -4372,11 +4461,11 @@ fn convert_scheduler_queue(
 ///   `OnlineManager::initialized`), or a foreground 30 FPS movie is active (host `movie_active()`
 ///   or guest movie owner `0x00D4_9450` outside title/menu states `3`/`4`).
 /// - Defers rate transitions while a scheduler batch is in flight (`[sched + 8] != 0`).
-unsafe fn apply_frame_policy(ctx: &mut Context, present: u32) {
+unsafe fn apply_frame_policy<R: KiuRegion>(ctx: &mut Context, present: u32) {
     let mut want = native_60fps_wanted();
 
     if want {
-        let online_mgr = unsafe { mem_read32(ctx, crate::KIU_ONLINE_MGR_GLOBAL) };
+        let online_mgr = unsafe { mem_read32(ctx, R::ADDRS.bss(crate::KIU_ONLINE_MGR_GLOBAL)) };
         let guest_together = valid_kiu_ptr(online_mgr)
             && unsafe { mem_read8(ctx, online_mgr.wrapping_add(crate::KIU_ONLINE_MGR_INIT_OFFSET)) }
                 != 0;
@@ -4386,7 +4475,7 @@ unsafe fn apply_frame_policy(ctx: &mut Context, present: u32) {
     }
 
     if want {
-        let world = unsafe { mem_read32(ctx, KIU_WORLD_GLOBAL) };
+        let world = unsafe { mem_read32(ctx, R::ADDRS.bss(KIU_WORLD_GLOBAL)) };
         let world_state = if valid_kiu_ptr(world) {
             unsafe { mem_read8(ctx, world.wrapping_add(0x12C)) }
         } else {
@@ -4466,18 +4555,19 @@ unsafe fn finish296<R: KiuRegion>(ctx: &mut Context, works: u32) {
     let end = works.wrapping_add(4);
     let mut node = unsafe { mem_read32(ctx, works.wrapping_add(8)) };
     let mut found = end;
+    let waitkey = R::ADDRS.bss(KIU_WAITKEY296);
     for _ in 0..64 {
         if !valid_kiu_ptr(node) || unsafe { mem_read8(ctx, node.wrapping_add(0x10)) } == 0 {
             break;
         }
-        if unsafe { mem_read32(ctx, node.wrapping_add(0x14)) } < KIU_WAITKEY296 {
+        if unsafe { mem_read32(ctx, node.wrapping_add(0x14)) } < waitkey {
             node = unsafe { mem_read32(ctx, node.wrapping_add(0x0C)) };
         } else {
             found = node;
             node = unsafe { mem_read32(ctx, node.wrapping_add(8)) };
         }
     }
-    if found == end || unsafe { mem_read32(ctx, found.wrapping_add(0x14)) } != KIU_WAITKEY296 {
+    if found == end || unsafe { mem_read32(ctx, found.wrapping_add(0x14)) } != waitkey {
         return;
     }
     let work = unsafe { mem_read32(ctx, found) };
@@ -4493,7 +4583,7 @@ unsafe fn finish296<R: KiuRegion>(ctx: &mut Context, works: u32) {
         return;
     }
     let frames = unsafe { read_f32(ctx, fade.wrapping_add(0x14)) };
-    let manager = unsafe { mem_read32(ctx, KIU_FADES296) };
+    let manager = unsafe { mem_read32(ctx, R::ADDRS.bss(KIU_FADES296)) };
     if !valid_kiu_ptr(manager) || !(frames > 0.0_f32) {
         return;
     }
@@ -4639,11 +4729,11 @@ def_override!(fn override_0048a794<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
     }
 });
 
-// `fn_present_vsync` (`0x0091_038C` USA / `0x0091_0524` EUR)
+// `fn_present_vsync` (`0x0091_038C` USA / `0x0091_0524` EUR / `0x0091_0204` JPN)
 def_override!(fn override_0091038c<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let present = (*aot_ctx).ctx.r[0];
-        apply_frame_policy(&mut (*aot_ctx).ctx, present);
+        apply_frame_policy::<R>(&mut (*aot_ctx).ctx, present);
         let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_present_vsync);
     }
 });
@@ -4664,11 +4754,11 @@ def_override!(fn override_0091041c<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
     }
 });
 
-// `fn_present_alt` (`0x0091_669C` USA / `0x0091_6834` EUR)
+// `fn_present_alt` (`0x0091_669C` USA / `0x0091_6834` EUR / `0x0091_6514` JPN)
 def_override!(fn override_0091669c<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let present = (*aot_ctx).ctx.r[0];
-        apply_frame_policy(&mut (*aot_ctx).ctx, present);
+        apply_frame_policy::<R>(&mut (*aot_ctx).ctx, present);
         let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_present_alt);
     }
 });
@@ -4696,7 +4786,7 @@ def_override!(fn override_00828e34<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
         let mut orig_pending: Option<u32> = None;
         if arg1 == 0 && native_60fps_active() && valid_kiu_ptr(sched) {
             let ctx = &mut (*aot_ctx).ctx;
-            let present = mem_read32(ctx, KIU_PRESENT_GLOBAL);
+            let present = mem_read32(ctx, R::ADDRS.bss(KIU_PRESENT_GLOBAL));
             if valid_kiu_ptr(present) {
                 let vblanks = mem_read32(ctx, present.wrapping_add(0xB0));
                 let extra = vblanks.wrapping_sub(vblanks >> 1);
@@ -4714,8 +4804,8 @@ def_override!(fn override_00828e34<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
         }
         if completed && (*aot_ctx).ctx.r[0] == 0 {
             let ctx = &mut (*aot_ctx).ctx;
-            let present = mem_read32(ctx, KIU_PRESENT_GLOBAL);
-            apply_frame_policy(ctx, present);
+            let present = mem_read32(ctx, R::ADDRS.bss(KIU_PRESENT_GLOBAL));
+            apply_frame_policy::<R>(ctx, present);
         }
     }
 });
@@ -5282,7 +5372,7 @@ def_override!(fn override_003011bc<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
             let delete_state = mem_read32(ctx, ctrl.wrapping_add(FILE_CTRL_DELETE_STATE_OFF));
             let flags = mem_read8(ctx, ctrl.wrapping_add(FILE_CTRL_FLAGS_OFF));
             let slot = mem_read8(ctx, ctrl.wrapping_add(FILE_CTRL_SLOT_OFF));
-            let save_mgr = mem_read32(ctx, SAVE_DATA_MGR_GLOBAL);
+            let save_mgr = mem_read32(ctx, R::ADDRS.bss(SAVE_DATA_MGR_GLOBAL));
             let populated = valid_guest_ptr(save_mgr)
                 && slot < 3
                 && mem_read8(
@@ -5587,10 +5677,27 @@ mod tests {
             assert_ne!(addr, KIU_USA_OVERRIDE_ADDRS[i]);
         }
 
+        let jpn = overrides_for(KIU_JPN_PROGRAM_ID, 0xDEAD_BEEF);
+        assert_eq!(jpn.len(), KIU_JPN_OVERRIDE_ADDRS.len());
+        assert!(
+            jpn.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
+            "zakuro-aot runtime supports at most {} override slots",
+            zakuro_aot::runtime::MAX_OVERRIDES
+        );
+        let jpn_set: std::collections::BTreeSet<u32> = KIU_JPN_OVERRIDE_ADDRS.iter().copied().collect();
+        assert_eq!(jpn_set.len(), KIU_JPN_OVERRIDE_ADDRS.len(), "duplicate JPN override addr");
+        for (i, &(addr, _)) in jpn.iter().enumerate() {
+            assert_eq!(addr, KIU_JPN_OVERRIDE_ADDRS[i]);
+            assert_ne!(addr, KIU_USA_OVERRIDE_ADDRS[i]);
+            assert_ne!(addr, KIU_EUR_OVERRIDE_ADDRS[i]);
+            assert_eq!(addr & 3, 0, "JPN override addr {i} not 4-byte aligned");
+        }
+
         assert!(overrides_for(KIU_EUR_PROGRAM_ID, 0x1234).is_empty());
         assert!(!aot_compile_options(KIU_USA_PROGRAM_ID).emit_vfp_vectors);
         assert!(!aot_compile_options(KIU_EUR_PROGRAM_ID).emit_vfp_vectors);
-        assert!(aot_compile_options(0x0004_0000_0003_0000).emit_vfp_vectors);
+        assert!(!aot_compile_options(KIU_JPN_PROGRAM_ID).emit_vfp_vectors);
+        assert!(aot_compile_options(0x0004_0000_0005_5D00).emit_vfp_vectors);
     }
 
     #[test]
@@ -5599,8 +5706,16 @@ mod tests {
         assert_eq!(USA_ADDRS.perspective_proj_vtable, 0x00D2_0080);
         assert_eq!(EUR_ADDRS.air_reticle_vtable, 0x00CF_1BE0);
         assert_eq!(EUR_ADDRS.perspective_proj_vtable, 0x00D2_0120);
+        assert_eq!(JPN_ADDRS.air_reticle_vtable, 0x00CF_1A20);
+        assert_eq!(JPN_ADDRS.perspective_proj_vtable, 0x00D1_FF60);
         assert_eq!(EUR_ADDRS.enemy_list_guard, USA_ADDRS.enemy_list_guard);
         assert_eq!(EUR_ADDRS.fighter_list_guard, USA_ADDRS.fighter_list_guard);
+        assert_eq!(JPN_ADDRS.enemy_list_guard, JPN_ADDRS.bss(USA_ADDRS.enemy_list_guard));
+        assert_eq!(JPN_ADDRS.fighter_list_guard, JPN_ADDRS.bss(USA_ADDRS.fighter_list_guard));
+        assert_eq!(JPN_ADDRS.target_comp_key, JPN_ADDRS.bss(USA_ADDRS.target_comp_key));
+        assert_eq!(JPN_ADDRS.menu_body_name_key, JPN_ADDRS.bss(USA_ADDRS.menu_body_name_key));
+        assert_eq!(JPN_ADDRS.enemy_list_head, USA_ADDRS.enemy_list_head);
+        assert_eq!(JPN_ADDRS.fighter_list_head, USA_ADDRS.fighter_list_head);
     }
 
     #[test]
@@ -6491,7 +6606,7 @@ mod tests {
             mem_write32(&mut ctx, sched.wrapping_add(4), 6);
             mem_write32(&mut ctx, sched.wrapping_add(8), 0);
 
-            apply_frame_policy(&mut ctx, present);
+            apply_frame_policy::<Usa>(&mut ctx, present);
             assert!(native_60fps_active(), "60->60 load must stay active at 60 FPS");
             assert_eq!(mem_read32(&mut ctx, sched.wrapping_add(4)), 6, "60->60 load must not double queue");
             assert_eq!(mem_read32(&mut ctx, present.wrapping_add(0x50)), 60);
@@ -6507,7 +6622,7 @@ mod tests {
             mem_write32(&mut ctx, sched.wrapping_add(4), 7);
             mem_write32(&mut ctx, sched.wrapping_add(8), 0);
 
-            apply_frame_policy(&mut ctx, present);
+            apply_frame_policy::<Usa>(&mut ctx, present);
             assert!(!native_60fps_active(), "60->30 load must transition to 30 FPS");
             assert_eq!(mem_read32(&mut ctx, sched.wrapping_add(4)), 3, "60->30 load must halve pending 7 -> 3");
             assert_eq!(SCHEDULER_REMAINDER.load(Ordering::Relaxed), 1, "odd vblank remainder must be saved");
@@ -6524,15 +6639,15 @@ mod tests {
             mem_write32(&mut ctx, present.wrapping_add(0x54), 1);
             mem_write32(&mut ctx, sched.wrapping_add(4), 4);
             mem_write8(&mut ctx, world.wrapping_add(0x12C), 3);
-            apply_frame_policy(&mut ctx, present);
+            apply_frame_policy::<Usa>(&mut ctx, present);
             assert!(native_60fps_active(), "world_state 3 must exempt background Y2R movie");
 
             mem_write8(&mut ctx, world.wrapping_add(0x12C), 4);
-            apply_frame_policy(&mut ctx, present);
+            apply_frame_policy::<Usa>(&mut ctx, present);
             assert!(native_60fps_active(), "world_state 4 must exempt background Y2R movie");
 
             mem_write8(&mut ctx, world.wrapping_add(0x12C), 10);
-            apply_frame_policy(&mut ctx, present);
+            apply_frame_policy::<Usa>(&mut ctx, present);
             assert!(!native_60fps_active(), "foreground movie in state 10 must drop to 30 FPS");
         }
 

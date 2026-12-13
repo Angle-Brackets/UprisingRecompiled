@@ -6,9 +6,7 @@ use std::path::Path;
 
 use zakuro_fs::{FsError, Title};
 
-use crate::{
-    canonical_kiu_product_code, canonical_kiu_program_id, is_kiu_program_id, KIU_JPN_PROGRAM_ID,
-};
+use crate::{canonical_kiu_product_code, canonical_kiu_program_id, is_kiu_program_id};
 
 #[derive(Debug, Clone)]
 pub struct RomNotice {
@@ -21,7 +19,7 @@ impl RomNotice {
         Self {
             heading: "ROM Required".to_owned(),
             paragraphs: vec![
-                "Select or provide a decrypted USA or European copy of Kid Icarus: Uprising (.cia, .3ds, .cci, or .zcci):".to_owned(),
+                "Select or provide a decrypted USA, European, or Japanese copy of Kid Icarus: Uprising (.cia, .3ds, .cci, or .zcci):".to_owned(),
                 dir_hint.to_owned(),
                 String::new(),
                 "Any filename works (for example: baserom.cia, baserom.3ds, baserom.cci, or baserom.zcci).".to_owned(),
@@ -43,16 +41,12 @@ impl RomNotice {
     }
 
     pub fn wrong_title(name: &str, found_id: u64, dir_hint: &str) -> Self {
-        let region_hint = match found_id {
-            KIU_JPN_PROGRAM_ID => " (this is the Japanese release)",
-            _ => "",
-        };
         Self {
             heading: "Unsupported ROM Version".to_owned(),
             paragraphs: vec![
-                format!("Found '{name}' with Title ID {found_id:016X}{region_hint}."),
+                format!("Found '{name}' with Title ID {found_id:016X}."),
                 String::new(),
-                "This port supports the USA (0004000000030100, CTR-P-AKDE) and European (0004000000030200, CTR-P-AKDP) releases of Kid Icarus: Uprising.".to_owned(),
+                "This port supports the USA (0004000000030100, CTR-P-AKDE), European (0004000000030200, CTR-P-AKDP), and Japanese (0004000000030000, CTR-P-AKDJ) releases of Kid Icarus: Uprising.".to_owned(),
                 dir_hint.to_owned(),
             ],
         }
@@ -144,11 +138,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wrong_title_notice_mentions_supported_title_ids_and_jp_hint() {
-        let wrong = RomNotice::wrong_title("test.3ds", 0x0004_0000_0003_0000, "/roms");
-        assert!(wrong.paragraphs[0].contains("Japanese release"));
+    fn wrong_title_notice_mentions_all_supported_title_ids() {
+        let wrong = RomNotice::wrong_title("test.3ds", 0x0004_0000_0005_5D00, "/roms");
         assert!(wrong.paragraphs[2].contains("0004000000030100"));
         assert!(wrong.paragraphs[2].contains("0004000000030200"));
+        assert!(wrong.paragraphs[2].contains("0004000000030000"));
     }
 
     #[test]

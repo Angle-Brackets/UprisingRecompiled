@@ -1807,7 +1807,7 @@ fn read_keys(cache: &std::path::Path, use_baked: bool) -> Vec<PipelineKey> {
     let old = std::fs::read(cache.with_extension("keys")).unwrap_or_default();
     let is_kiu_cache = matches!(
         cache.file_name().and_then(|n| n.to_str()),
-        Some("0004000000030100.bin" | "0004000000030200.bin")
+        Some("0004000000030100.bin" | "0004000000030200.bin" | "0004000000030000.bin")
     );
     let baked: &[u8] = if use_baked && is_kiu_cache {
         KIU_USA_BAKED_KEYS

@@ -1,12 +1,12 @@
-//! Shared Kid Icarus: Uprising (USA `0004000000030100` & Europe
-//! `0004000000030200`) single-screen 16:9 UI state machine, guest pause-menu
-//! inspection, and screen-to-3DS touch coordinate mapping.
+//! Shared Kid Icarus: Uprising (USA `0004000000030100`, Europe
+//! `0004000000030200`, & Japan `0004000000030000`) single-screen 16:9 UI state
+//! machine, guest pause-menu inspection, and screen-to-3DS touch coordinate mapping.
 //!
 //! Used by both the Nintendo Switch frontend (`uprising_nx`) and the desktop PC
 //! frontend (`zakuro`) so all 10 merged 16:9 hubs, touch hitboxes, and battle
 //! presentation transitions stay in lockstep across platforms.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use zakuro_core::memory::Memory;
 use zakuro_gpu::backend::{FUSE_DECK_WIDTH, TOP_WIDTH};
@@ -24,7 +24,8 @@ pub use aot_overrides::{
     set_expand_land_pitch, set_land_camera_distance, set_land_fov_offset, set_movie_active,
     set_multiplayer_active, set_native_60fps_wanted, set_reposition_dash_lock_on_only,
     set_reticle_scale, set_target_aspect, set_together_active, target_aspect, together_active,
-    CLASSIC_4X3_ASPECT, CONSOLE_ASPECT, KIU_EUR_OVERRIDE_ADDRS, KIU_USA_OVERRIDE_ADDRS,
+    CLASSIC_4X3_ASPECT, CONSOLE_ASPECT, KIU_EUR_OVERRIDE_ADDRS, KIU_JPN_OVERRIDE_ADDRS,
+    KIU_USA_OVERRIDE_ADDRS,
     LAND_CAMERA_DISTANCE_MAX, LAND_CAMERA_DISTANCE_MIN, LAND_FOV_OFFSET_MAX_DEG,
     LAND_FOV_OFFSET_MIN_DEG, RETICLE_SCALE_MAX, RETICLE_SCALE_MIN, WIDE_16X10_ASPECT,
     WIDE_16X9_ASPECT, WIDE_21X9_ASPECT,
@@ -238,10 +239,33 @@ pub const fn menu_hover_frontend_safe(layout: ScreenLayout, on_title: bool) -> b
     )
 }
 
+/// Active `.bss` address shift for KIU globals in `0x00D4_9DE4..0x00DC_5000`
+/// (`0` for USA/EUR, `-0x68` for JPN). Set when a KIU ROM boots via
+/// [`set_kiu_bss_shift_for_program`].
+static KIU_BSS_SHIFT: AtomicI32 = AtomicI32::new(0);
+
+/// Configures the active KIU `.bss` global offset shift for the booted title ID
+/// (`-0x68` for JPN `0004000000030000`, `0` for USA/EUR).
+pub fn set_kiu_bss_shift_for_program(program_id: u64) {
+    let shift = if program_id == KIU_JPN_PROGRAM_ID {
+        -0x68
+    } else {
+        0
+    };
+    KIU_BSS_SHIFT.store(shift, Ordering::Relaxed);
+}
+
+/// Translates a USA/EUR `.bss` address in `0x00D4_9DE4..0x00DC_5000` to the
+/// active region's address (shifted by `-0x68` on JPN).
+#[inline]
+pub(crate) fn kiu_bss(usa_addr: u32) -> u32 {
+    usa_addr.wrapping_add_signed(KIU_BSS_SHIFT.load(Ordering::Relaxed))
+}
+
 /// Reads KIU in-battle PauseMenu state from guest RAM.
 ///
-/// Addresses (`0x00D6_36C0`, `0x00EE_3158`, `0x00EE_31D8`) are identical across
-/// both USA (`0004000000030100`) and Europe (`0004000000030200`) releases.
+/// Addresses (`0x00D6_36C0` shifted by [`kiu_bss`], plus `0x00EE_3158` and
+/// `0x00EE_31D8` which are unshifted across USA, EUR, and JPN).
 ///
 /// Returns `Some(sub)` strictly while the in-battle Pause menu is open
 /// (`InfoManager+0xC0` bit 16):
@@ -250,7 +274,7 @@ pub const fn menu_hover_frontend_safe(layout: ScreenLayout, on_title: bool) -> b
 /// - `5, 6, 7` = Options / Controls / Volume
 /// - `9` = Remove Display (photo mode, `info_btl + 0x243C` bit 30)
 pub fn read_guest_pause_state(memory: &mut Memory) -> Option<u8> {
-    if (memory.peek32(0x00D6_36C0) & 1) == 0 {
+    if (memory.peek32(kiu_bss(0x00D6_36C0)) & 1) == 0 {
         return None;
     }
     if (memory.peek32(0x00EE_3158) & 0x0001_0000) == 0 {
@@ -288,11 +312,11 @@ pub const TOGETHER_SUB_BONUS: u8 = 9;
 pub const TOGETHER_SUB_MATCH_HUD: u8 = 10;
 pub const TOGETHER_SUB_STANDINGS: u8 = 11;
 
-/// Global `.bss` pointer to KIU's `OnlineManager` singleton (identical across USA & EUR).
+/// Global `.bss` pointer to KIU's `OnlineManager` singleton (USA/EUR base; `-0x68` on JPN).
 pub const KIU_ONLINE_MGR_GLOBAL: u32 = 0x00D6_35C0;
 /// `OnlineManager::initialized` (`u8`, `1` while Together Mode is active, `0` on shutdown).
 pub(crate) const KIU_ONLINE_MGR_INIT_OFFSET: u32 = 0xB0;
-/// Global `.bss` pointer to KIU's `GameInfo` / `GameStageMgr` singleton (`0x00EB_7858`, identical across USA & EUR).
+/// Global `.bss` pointer to KIU's `GameInfo` / `GameStageMgr` singleton (USA/EUR base; `-0x68` on JPN).
 pub const KIU_GAME_STAGE_MGR_GLOBAL: u32 = 0x00D6_36B4;
 /// `GameStageMgr::stage_flags` (`u32`, cleared to `0` on every stage exit).
 const KIU_GAME_STAGE_FLAGS_OFFSET: u32 = 0x3F20;
@@ -315,7 +339,7 @@ pub const KIU_MP_NAME_MAX_CHARS: usize = 10;
 /// preventing `InfoManager` (`0x00EE_30A8 == 0x101`) from misclassifying Solo
 /// 3D gameplay as Together Mode.
 pub fn is_online_manager_active(memory: &mut Memory) -> bool {
-    let online_mgr = memory.peek32(KIU_ONLINE_MGR_GLOBAL);
+    let online_mgr = memory.peek32(kiu_bss(KIU_ONLINE_MGR_GLOBAL));
     (0x00D0_0000..0x2000_0000).contains(&online_mgr)
         && (online_mgr & 3) == 0
         && (memory.peek32(online_mgr + KIU_ONLINE_MGR_INIT_OFFSET) & 0xFF) != 0
@@ -432,7 +456,7 @@ pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
                 27 | 28 => Some(TOGETHER_SUB_MODE_SELECT),
                 31 => Some(TOGETHER_SUB_RULES),
                 32 => {
-                    if memory.peek32(0x00DB_7B40) != 0 {
+                    if memory.peek32(kiu_bss(0x00DB_7B40)) != 0 {
                         Some(TOGETHER_SUB_LOBBY)
                     } else {
                         Some(TOGETHER_SUB_GEAR_SETS)
@@ -474,7 +498,7 @@ pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
             }
         }
         43 => {
-            if memory.peek32(0x00DB_7B40) != 0 {
+            if memory.peek32(kiu_bss(0x00DB_7B40)) != 0 {
                 Some(TOGETHER_SUB_LOBBY)
             } else {
                 Some(TOGETHER_SUB_GEAR_SETS)
@@ -612,13 +636,13 @@ pub enum HowToPlayMode {
 ///
 /// Also returns `None` unconditionally while any Together Mode screen is active.
 pub fn read_guest_how_to_play(memory: &mut Memory) -> Option<HowToPlayMode> {
-    if (memory.peek32(0x00D6_36B8) & 1) == 0 {
+    if (memory.peek32(kiu_bss(0x00D6_36B8)) & 1) == 0 {
         return None;
     }
     if read_guest_together_state(memory).is_some() {
         return None;
     }
-    let stage_mgr = memory.peek32(KIU_GAME_STAGE_MGR_GLOBAL);
+    let stage_mgr = memory.peek32(kiu_bss(KIU_GAME_STAGE_MGR_GLOBAL));
     let flags_addr = if (0x00D0_0000..0x2000_0000).contains(&stage_mgr) && (stage_mgr & 3) == 0 {
         stage_mgr + KIU_GAME_STAGE_FLAGS_OFFSET
     } else {
@@ -1246,7 +1270,7 @@ impl KiuUiState {
     /// If `nickname` is blank, restores the original save-file profile name that
     /// `OnlineProfile::InitLocalProfile` loaded when entering Together Mode.
     pub fn sync_multiplayer_nickname(&mut self, memory: &mut Memory, nickname: &str) {
-        let online_mgr = memory.peek32(KIU_ONLINE_MGR_GLOBAL);
+        let online_mgr = memory.peek32(kiu_bss(KIU_ONLINE_MGR_GLOBAL));
         if !(0x00D0_0000..0x2000_0000).contains(&online_mgr) || (online_mgr & 3) != 0 {
             self.mp_orig_save_name = None;
             return;

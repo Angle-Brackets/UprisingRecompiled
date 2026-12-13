@@ -1520,6 +1520,7 @@ fn attach_kiu_overrides(
         });
         return loaded;
     }
+    kiu_common::set_kiu_bss_shift_for_program(program_id);
     let overrides = kiu_common::overrides_for(program_id, text_hash);
     if overrides.is_empty() && kiu_common::is_kiu_program_id(program_id) {
         log::warn!(
@@ -3861,6 +3862,7 @@ impl App {
         let hardware_renderer = self.options.hardware_rasterizer.unwrap_or(self.settings.hardware_rasterizer);
         let (aot_overrides, aot_plugin_state, aot_hints) = if self.kiu_mode && !interpret {
             let pid = self.active_mod_program_id();
+            kiu_common::set_kiu_bss_shift_for_program(pid);
             let hash = kiu_common::default_text_hash(pid);
             #[cfg(not(target_os = "horizon"))]
             let skip_overrides = zakuro_core::lockstep::is_enabled();
@@ -4826,6 +4828,7 @@ impl App {
                 config.extra_mod_dirs.push(overlay);
             }
         }
+        kiu_common::set_kiu_bss_shift_for_program(program_id);
         if !self.options.interpreter && self.settings.recompiled {
             #[cfg(not(target_os = "horizon"))]
             let skip_overrides = zakuro_core::lockstep::is_enabled();

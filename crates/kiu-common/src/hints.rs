@@ -1,8 +1,10 @@
 //! Built-in indirect-branch control-flow hints (pure integer word deltas, zero
-//! ROM code) for Kid Icarus: Uprising (USA `0004000000030100` & Europe
-//! `0004000000030200`), plus optional external `.hints` text parsing.
+//! ROM code) for Kid Icarus: Uprising (USA `0004000000030100`, Europe
+//! `0004000000030200`, and Japan `0004000000030000`), plus optional external
+//! `.hints` text parsing.
 
 pub const KIU_JPN_PROGRAM_ID: u64 = 0x0004_0000_0003_0000;
+pub const KIU_JPN_TEXT_BASE: u32 = 0x0010_0000;
 
 pub const KIU_USA_PROGRAM_ID: u64 = 0x0004_0000_0003_0100;
 pub const KIU_USA_TEXT_HASH: u64 = 0xD6E0_28C6_175A_2B07;
@@ -14,12 +16,16 @@ pub const KIU_EUR_TEXT_BASE: u32 = 0x0010_0000;
 
 static KIU_USA_DELTAS: &[u8] = include_bytes!("hints_kiu_usa.bin");
 static KIU_EUR_DELTAS: &[u8] = include_bytes!("hints_kiu_eur.bin");
+static KIU_JPN_DELTAS: &[u8] = include_bytes!("hints_kiu_jpn.bin");
 
 /// Returns `true` if `program_id` is a supported Kid Icarus: Uprising release
-/// (USA `0004000000030100` or Europe `0004000000030200`).
+/// (USA `0004000000030100`, Europe `0004000000030200`, or Japan `0004000000030000`).
 #[inline]
 pub const fn is_kiu_program_id(program_id: u64) -> bool {
-    matches!(program_id, KIU_USA_PROGRAM_ID | KIU_EUR_PROGRAM_ID)
+    matches!(
+        program_id,
+        KIU_USA_PROGRAM_ID | KIU_EUR_PROGRAM_ID | KIU_JPN_PROGRAM_ID
+    )
 }
 
 /// Resolves the canonical supported Kid Icarus: Uprising program ID
@@ -43,12 +49,13 @@ pub const fn canonical_kiu_program_id(program_id: u64, text_hash: u64) -> Option
 }
 
 /// Canonical 3DS product code for a supported KIU program ID (`CTR-P-AKDE` for
-/// USA, `CTR-P-AKDP` for Europe).
+/// USA, `CTR-P-AKDP` for Europe, `CTR-P-AKDJ` for Japan).
 #[inline]
 pub const fn canonical_kiu_product_code(program_id: u64) -> Option<&'static str> {
     match program_id {
         KIU_USA_PROGRAM_ID => Some("CTR-P-AKDE"),
         KIU_EUR_PROGRAM_ID => Some("CTR-P-AKDP"),
+        KIU_JPN_PROGRAM_ID => Some("CTR-P-AKDJ"),
         _ => None,
     }
 }
@@ -93,6 +100,9 @@ pub fn builtin_hints(program_id: u64, text_hash: u64) -> Vec<u32> {
         (KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH) => {
             decode_word_deltas(KIU_EUR_TEXT_BASE, KIU_EUR_DELTAS, 37_100)
         }
+        (KIU_JPN_PROGRAM_ID, _) => {
+            decode_word_deltas(KIU_JPN_TEXT_BASE, KIU_JPN_DELTAS, 36_000)
+        }
         _ => Vec::new(),
     }
 }
@@ -136,10 +146,22 @@ mod tests {
     }
 
     #[test]
-    fn region_helpers_identify_usa_and_eur() {
+    fn decodes_kiu_jpn_hints() {
+        let hints = builtin_hints(KIU_JPN_PROGRAM_ID, 0);
+        assert_eq!(hints.len(), 35_663);
+        assert_eq!(hints.first().copied(), Some(0x0010_004C));
+        assert_eq!(hints.last().copied(), Some(0x00C9_3750));
+        assert!(hints
+            .iter()
+            .all(|&a| a >= KIU_JPN_TEXT_BASE && a < 0x00CA_0000));
+        assert!(hints.windows(2).all(|w| w[0] < w[1] && w[0] & 3 == 0));
+    }
+
+    #[test]
+    fn region_helpers_identify_usa_eur_and_jpn() {
         assert!(is_kiu_program_id(KIU_USA_PROGRAM_ID));
         assert!(is_kiu_program_id(KIU_EUR_PROGRAM_ID));
-        assert!(!is_kiu_program_id(KIU_JPN_PROGRAM_ID));
+        assert!(is_kiu_program_id(KIU_JPN_PROGRAM_ID));
         assert_eq!(default_text_hash(KIU_USA_PROGRAM_ID), KIU_USA_TEXT_HASH);
         assert_eq!(default_text_hash(KIU_EUR_PROGRAM_ID), KIU_EUR_TEXT_HASH);
         // Custom rom-hack / Undub Title ID with retail USA/EUR .text hash resolves canonically.
@@ -157,5 +179,6 @@ mod tests {
         );
         assert_eq!(canonical_kiu_product_code(KIU_USA_PROGRAM_ID), Some("CTR-P-AKDE"));
         assert_eq!(canonical_kiu_product_code(KIU_EUR_PROGRAM_ID), Some("CTR-P-AKDP"));
+        assert_eq!(canonical_kiu_product_code(KIU_JPN_PROGRAM_ID), Some("CTR-P-AKDJ"));
     }
 }

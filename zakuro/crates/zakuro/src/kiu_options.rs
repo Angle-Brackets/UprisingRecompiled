@@ -7234,13 +7234,18 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                     Language::kiu_supported_for_program(Some(pid)),
                     settings.language.clamp_for_kiu_program(pid),
                 ),
+                Some(pid) if pid == kiu_common::KIU_JPN_PROGRAM_ID => (
+                    "In-game text and subtitles (Japanese ROM uses Japanese text and voiceovers). Applies on next launch or Reset.",
+                    Language::kiu_supported_for_program(Some(pid)),
+                    settings.language.clamp_for_kiu_program(pid),
+                ),
                 Some(pid) => (
                     "In-game text and subtitles (European ROM supports English, French, German, Italian, and Spanish). Applies on next launch or Reset.",
                     Language::kiu_supported_for_program(Some(pid)),
                     settings.language.clamp_for_kiu_program(pid),
                 ),
                 None => (
-                    "In-game text and subtitles (USA ROM supports EN/FR/ES; European ROM supports EN/FR/DE/IT/ES). Applies on next launch or Reset.",
+                    "In-game text and subtitles (USA ROM supports EN/FR/ES; European ROM supports EN/FR/DE/IT/ES; Japanese ROM uses JA). Applies on next launch or Reset.",
                     Language::kiu_supported_for_program(None),
                     settings.language.clamp_for_kiu_eur(),
                 ),
