@@ -3451,6 +3451,10 @@ pub struct Settings {
     /// save each texture the game reads as a PNG under dump/textures, named
     /// for texture packs, to start one from.
     pub dump_textures: bool,
+    /// run Kid Icarus: Uprising's gameplay simulation natively at 60 Hz (with
+    /// automatic 30 FPS fallback in Together Mode and 30 FPS cutscenes/movies).
+    #[serde(default)]
+    pub native_60fps: bool,
     /// draw a picture in between each two of a game at 30 frames a second.
     pub frame_interpolation: bool,
     /// run a game's recompiled code when it has some, rather than
@@ -3739,6 +3743,7 @@ impl Default for Settings {
             fps_limit: FpsLimit::Fps60,
             texture_packs: true,
             dump_textures: false,
+            native_60fps: false,
             frame_interpolation: false,
             recompiled: true,
             scale: 3,
@@ -4345,6 +4350,19 @@ mod tests {
         }
         let unknown: Settings = toml::from_str("fps_limit = \"fps999\"\n").unwrap();
         assert_eq!(unknown.fps_limit, FpsLimit::Fps60);
+    }
+
+    #[test]
+    fn native_60fps_roundtrips_and_defaults_false_when_missing() {
+        let legacy: Settings = toml::from_str("fps_limit = \"fps60\"\n").unwrap();
+        assert!(!legacy.native_60fps);
+
+        for enabled in [false, true] {
+            let settings = Settings { native_60fps: enabled, ..Settings::default() };
+            let text = toml::to_string_pretty(&settings).unwrap();
+            let loaded: Settings = toml::from_str(&text).unwrap();
+            assert_eq!(loaded.native_60fps, enabled);
+        }
     }
 
     /// `settings` as a config saved before vehicle actions and Flight bindings existed.

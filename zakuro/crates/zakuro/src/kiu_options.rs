@@ -499,10 +499,35 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                     })
                     .response
             });
+            let can_native_60 = settings.recompiled && settings.fps_limit != FpsLimit::Fps30;
+            row(
+                ui,
+                "Native 60 FPS",
+                "Runs Kid Icarus: Uprising's gameplay simulation natively at 60 Hz with 0 frames of interpolation latency (requires Native AOT recompiled code and an FPS limit above 30). Automatically falls back to 30 FPS in Together Mode and during 30 FPS cutscenes/movies. Pairs with Frame interpolation for 90–240/Uncapped FPS.",
+                |ui| {
+                    ui.add_enabled(can_native_60, egui::Checkbox::new(&mut settings.native_60fps, ""))
+                },
+            );
             let interpolates = gpu && settings.renderer == Renderer::Vulkan && settings.fps_limit != FpsLimit::Fps30;
-            row(ui, "Frame interpolation", "Interpolates 3D motion between Kid Icarus's 30 fps frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). Adds ~1 game frame (~33 ms) of input latency — disable for snappiest raw aiming at 30 fps. Requires GPU + Vulkan.", |ui| {
-                ui.add_enabled(interpolates, egui::Checkbox::new(&mut settings.frame_interpolation, ""))
-            });
+            row(
+                ui,
+                "Frame interpolation",
+                "Interpolates 3D motion between rendered frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). At 30 FPS base, adds ~1 game frame (~33 ms) of input latency; with Native 60 FPS and an FPS limit above 60, interpolates native 60 Hz frames. Requires GPU + Vulkan.",
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let resp = ui.add_enabled(interpolates, egui::Checkbox::new(&mut settings.frame_interpolation, ""));
+                        if settings.native_60fps && settings.fps_limit == FpsLimit::Fps60 {
+                            ui.label(
+                                RichText::new("Applies to Together Mode (30→60 fallback) or >60 FPS limit")
+                                    .small()
+                                    .color(MUTED_INK),
+                            );
+                        }
+                        resp
+                    })
+                    .inner
+                },
+            );
             row(ui, "VSync", "Syncs frames to display refresh. Disable for lowest mouse-aim latency or uncapped FPS above your monitor's refresh rate.", |ui| {
                 ui.checkbox(&mut settings.vsync, "")
             });

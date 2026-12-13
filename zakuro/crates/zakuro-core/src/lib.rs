@@ -222,7 +222,6 @@ pub enum FrameOutcome {
 pub type Screen = (std::sync::Arc<Vec<u8>>, u32, u32);
 
 /// frame interpolation's count of the refreshes, see System::pace.
-#[derive(Default)]
 struct Pacing {
     refreshes: u64,
     /// the refresh the top screen got its last new picture at, and that
@@ -232,6 +231,13 @@ struct Pacing {
     /// a 30 fps title does not turn twins off for the normal gap == 2 frame
     /// right after it.
     last_gap: u64,
+    /// most recently established steady flip cadence (`1` for 60 Hz, `2` for 30 Hz),
+    /// updated whenever two consecutive flips share the same gap of 1 or 2 VBlanks.
+    steady_gap: u64,
+    /// true when the previous flip was a 30 Hz `[3, 1]` catch-up frame
+    /// (`gap == 1 && prev_gap == 3 && steady_gap == 2`), allowing the immediately
+    /// following normal `gap == 2` frame to recover replay without double-dropping.
+    prev_was_catchup: bool,
     last: Option<zakuro_gpu::ScreenRef>,
     /// how the draws of the frame before it matched the frame before that.
     matches: Option<zakuro_gpu::Matches>,
@@ -240,12 +246,34 @@ struct Pacing {
     between: bool,
     /// arbitrary-t replay tape is committed and ready for > 60 FPS presents.
     replay_ready: bool,
-    /// incremented every time a new smooth 30 Hz replay tape commits.
+    /// number of VBlanks spanned by the currently committed replay tape (`1` for 60 Hz, `2` for 30 Hz).
+    replay_span_vblanks: u8,
+    /// incremented every time a new smooth replay tape commits.
     replay_epoch: u64,
     /// true for the duration of a present after `prepare_replay(t)` succeeded.
     replay_showing: bool,
     /// the refreshes that showed pictures in between so far.
     shown: u64,
+}
+
+impl Default for Pacing {
+    fn default() -> Self {
+        Pacing {
+            refreshes: 0,
+            new_at: 0,
+            last_gap: 0,
+            steady_gap: 0,
+            prev_was_catchup: false,
+            last: None,
+            matches: None,
+            between: false,
+            replay_ready: false,
+            replay_span_vblanks: 2,
+            replay_epoch: 0,
+            replay_showing: false,
+            shown: 0,
+        }
+    }
 }
 
 pub struct System {
@@ -383,6 +411,15 @@ pub enum StepOutcome {
 /// pictures a player sees, counted for the frontends' frame rate.
 pub static TOP_SWAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether an idle (no top-screen flip) refresh has exceeded the active replay
+/// tape's VBlank span and must clear `replay_ready` / `replay_showing` so the
+/// presenter does not linger at `t == 1.0`.
+#[inline]
+fn pace_idle_clears_replay(elapsed: u64, replay_span_vblanks: u8) -> bool {
+    let span = u64::from(replay_span_vblanks.max(1));
+    elapsed >= span
+}
+
 /// Whether an idle (no top-screen flip) refresh has waited long enough to tear
 /// down twin rendering. After steady 30 fps (`last_gap == 2`), allow an isolated
 /// 3-VBlank dip before disarming twins so the next `gap == 2` frame immediately
@@ -396,10 +433,24 @@ fn pace_idle_disarms_twins(elapsed: u64, last_gap: u64) -> bool {
 /// Whether twin rendering should stay armed after a top-screen flip with spacing
 /// `gap` following `prev_gap`. Preserves twins across a single isolated `gap == 3`
 /// dip (`[2, 3, 2]`) or `[3, 1]` catch-up while disarming on sustained slowdowns
-/// (`[3, 3, ...]`, `gap >= 4`, or steady 60 fps `gap == 1`).
+/// (`[3, 3, ...]`, `gap >= 4`). In arbitrary-`t` replay mode, also keeps twins
+/// armed at steady 60 Hz (`gap == 1`) so 60 -> >60 FPS interpolation stays hot.
 #[inline]
-fn pace_keep_twins(gap: u64, prev_gap: u64) -> bool {
-    gap == 2 || (gap == 3 && prev_gap == 2) || (gap == 1 && prev_gap == 3)
+fn pace_keep_twins(gap: u64, prev_gap: u64, replay: bool) -> bool {
+    if replay {
+        gap == 1 || gap == 2 || (gap == 3 && prev_gap == 2)
+    } else {
+        gap == 2 || (gap == 3 && prev_gap == 2) || (gap == 1 && prev_gap == 3)
+    }
+}
+
+/// Whether a flip with spacing `gap` following `prev_gap`, established
+/// `steady_gap`, and `prev_was_catchup` is safe to commit as an arbitrary-`t`
+/// replay tape.
+#[inline]
+fn pace_replay_gap_ok(gap: u64, prev_gap: u64, steady_gap: u64, prev_was_catchup: bool) -> bool {
+    (gap == 1 && (prev_gap == 1 || steady_gap == 1))
+        || (gap == 2 && (prev_gap == 2 || (steady_gap == 2 && (prev_gap == 3 || prev_was_catchup))))
 }
 
 impl System {
@@ -994,6 +1045,7 @@ impl System {
             }
         }
 
+        self.services.y2r.tick_frame();
         self.queue_gx(Gx::EndFrame, None);
 
         // pick up any buffer swap the game queued directly in GSP shared
@@ -1028,25 +1080,38 @@ impl System {
         let pacing = &mut self.pacing;
         if top.is_none() || top == pacing.last {
             let elapsed = pacing.refreshes - pacing.new_at;
-            if elapsed > 2 {
+            if pace_idle_clears_replay(elapsed, pacing.replay_span_vblanks) {
                 // the title slowed down or stopped, the pictures in between
                 // of its next frame would be shown too late
                 pacing.replay_ready = false;
                 pacing.replay_showing = false;
-                if pace_idle_disarms_twins(elapsed, pacing.last_gap) {
-                    self.gpu.set_twins(false);
-                }
+            }
+            if elapsed > 2 && pace_idle_disarms_twins(elapsed, pacing.last_gap) {
+                pacing.steady_gap = 0;
+                pacing.prev_was_catchup = false;
+                self.gpu.set_twins(false);
             }
             return;
         }
         let gap = pacing.refreshes - pacing.new_at;
         let prev_gap = std::mem::replace(&mut pacing.last_gap, gap);
+        let prev_was_catchup = pacing.prev_was_catchup;
+        if gap == prev_gap && (gap == 1 || gap == 2) {
+            pacing.steady_gap = gap;
+        }
+        let steady_gap = pacing.steady_gap;
+        pacing.prev_was_catchup = gap == 1 && prev_gap == 3 && steady_gap == 2;
         pacing.new_at = pacing.refreshes;
         pacing.last = top;
         let matches = self.gpu.frame_done();
-        let smooth = gap == 2 && matches.is_some_and(|matches| matches.smooth());
-        let keep_twins = pace_keep_twins(gap, prev_gap);
+        let keep_twins = pace_keep_twins(gap, prev_gap, replay);
+        if !keep_twins {
+            self.pacing.steady_gap = 0;
+            self.pacing.prev_was_catchup = false;
+        }
         if replay {
+            let gap_ok = pace_replay_gap_ok(gap, prev_gap, steady_gap, prev_was_catchup);
+            let smooth = gap_ok && matches.is_some_and(|matches| matches.smooth());
             let committed = smooth && self.gpu.commit_replay_frame();
             if !committed {
                 self.gpu.discard_replay_frame();
@@ -1055,6 +1120,7 @@ impl System {
             pacing.matches = matches;
             pacing.replay_ready = committed;
             if committed {
+                pacing.replay_span_vblanks = gap as u8;
                 pacing.replay_epoch = pacing.replay_epoch.wrapping_add(1);
                 pacing.shown += 1;
             } else {
@@ -1062,6 +1128,7 @@ impl System {
             }
             self.gpu.set_twins(keep_twins);
         } else {
+            let smooth = gap == 2 && matches.is_some_and(|matches| matches.smooth());
             let pacing = &mut self.pacing;
             pacing.matches = matches;
             pacing.replay_ready = false;
@@ -1099,9 +1166,14 @@ impl System {
         self.pacing.replay_ready
     }
 
-    /// monotonically incremented each time a new smooth 30 Hz replay tape commits.
+    /// monotonically incremented each time a new smooth replay tape commits.
     pub fn replay_epoch(&self) -> u64 {
         self.pacing.replay_epoch
+    }
+
+    /// number of VBlanks spanned by the active replay tape (`1` for 60 Hz, `2` for 30 Hz).
+    pub fn replay_span_vblanks(&self) -> u8 {
+        self.pacing.replay_span_vblanks.max(1)
     }
 
     /// renders the active 30 Hz frame's replay tape at fraction `t` (`0.0..=1.0`)
@@ -2531,10 +2603,101 @@ mod pace_tests {
             let prev_gap = std::mem::replace(&mut last_gap, actual_gap);
             new_at = refreshes;
             let smooth = actual_gap == 2 && twins;
-            twins = pace_keep_twins(actual_gap, prev_gap);
+            twins = pace_keep_twins(actual_gap, prev_gap, false);
             out.push((smooth, twins));
         }
         out
+    }
+
+    /// Simulates arbitrary-`t` replay pacing across a sequence of flip gaps,
+    /// returning `(committed, twins, replay_span_vblanks)` per flip.
+    fn simulate_replay_gaps(gaps: &[u64]) -> Vec<(bool, bool, u8)> {
+        let mut refreshes = 0u64;
+        let mut new_at = 0u64;
+        let mut last_gap = 0u64;
+        let mut steady_gap = 0u64;
+        let mut prev_was_catchup = false;
+        let mut replay_span_vblanks = 2u8;
+        let mut twins = false;
+        let mut out = Vec::new();
+        for &gap in gaps {
+            for _ in 1..gap {
+                refreshes += 1;
+                let elapsed = refreshes - new_at;
+                if elapsed > 2 && pace_idle_disarms_twins(elapsed, last_gap) {
+                    steady_gap = 0;
+                    prev_was_catchup = false;
+                    twins = false;
+                }
+            }
+            refreshes += 1;
+            let actual_gap = refreshes - new_at;
+            assert_eq!(actual_gap, gap);
+            let prev_gap = std::mem::replace(&mut last_gap, actual_gap);
+            let was_catchup = prev_was_catchup;
+            if actual_gap == prev_gap && (actual_gap == 1 || actual_gap == 2) {
+                steady_gap = actual_gap;
+            }
+            prev_was_catchup = actual_gap == 1 && prev_gap == 3 && steady_gap == 2;
+            new_at = refreshes;
+            let keep_twins = pace_keep_twins(actual_gap, prev_gap, true);
+            let committed = pace_replay_gap_ok(actual_gap, prev_gap, steady_gap, was_catchup) && twins;
+            if committed {
+                replay_span_vblanks = actual_gap as u8;
+            }
+            if !keep_twins {
+                steady_gap = 0;
+                prev_was_catchup = false;
+            }
+            twins = keep_twins;
+            out.push((committed, twins, replay_span_vblanks));
+        }
+        out
+    }
+
+    #[test]
+    fn steady_60hz_replay_commits_with_1_vblank_span() {
+        let res = simulate_replay_gaps(&[1, 1, 1, 1]);
+        let committed: Vec<bool> = res.iter().map(|&(c, _, _)| c).collect();
+        let twins: Vec<bool> = res.iter().map(|&(_, t, _)| t).collect();
+        let spans: Vec<u8> = res.iter().map(|&(_, _, s)| s).collect();
+        assert_eq!(committed, vec![false, true, true, true]);
+        assert_eq!(twins, vec![true, true, true, true]);
+        assert_eq!(spans[1..], [1, 1, 1]);
+    }
+
+    #[test]
+    fn isolated_60hz_dip_skips_commit_and_recovers_on_next_1() {
+        let res = simulate_replay_gaps(&[1, 1, 2, 1, 1]);
+        let committed: Vec<bool> = res.iter().map(|&(c, _, _)| c).collect();
+        let twins: Vec<bool> = res.iter().map(|&(_, t, _)| t).collect();
+        let spans: Vec<u8> = res.iter().map(|&(_, _, s)| s).collect();
+        // Dip at index 2 must NOT commit a 2-vblank tape; index 3 recovers immediately at span 1.
+        assert_eq!(committed, vec![false, true, false, true, true]);
+        assert_eq!(twins, vec![true, true, true, true, true]);
+        assert_eq!(spans[1..], [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn transition_30hz_to_60hz_skips_mixed_frame_and_commits_on_second_1() {
+        let res = simulate_replay_gaps(&[2, 2, 1, 1]);
+        let committed: Vec<bool> = res.iter().map(|&(c, _, _)| c).collect();
+        let twins: Vec<bool> = res.iter().map(|&(_, t, _)| t).collect();
+        let spans: Vec<u8> = res.iter().map(|&(_, _, s)| s).collect();
+        assert_eq!(committed, vec![false, true, false, true]);
+        assert_eq!(twins, vec![true, true, true, true]);
+        assert_eq!(spans, vec![2, 2, 2, 1]);
+    }
+
+    #[test]
+    fn replay_30hz_isolated_gap_3_matches_existing_behavior() {
+        let res = simulate_replay_gaps(&[2, 2, 3, 2, 2]);
+        let committed: Vec<bool> = res.iter().map(|&(c, _, _)| c).collect();
+        let twins: Vec<bool> = res.iter().map(|&(_, t, _)| t).collect();
+        let spans: Vec<u8> = res.iter().map(|&(_, _, s)| s).collect();
+        assert_eq!(committed, vec![false, true, false, true, true]);
+        assert_eq!(twins, vec![true, true, true, true, true]);
+        assert_eq!(spans, vec![2, 2, 2, 2, 2]);
     }
 
     #[test]
@@ -2558,6 +2721,42 @@ mod pace_tests {
         let twins: Vec<bool> = res.iter().map(|&(_, t)| t).collect();
         assert_eq!(smooth, vec![false, true, false, false, false]);
         assert_eq!(twins, vec![true, true, true, false, false]);
+    }
+
+    #[test]
+    fn missed_60hz_and_30hz_flips_clear_replay_ready_immediately() {
+        // At 60 Hz (`span == 1`), a single missed flip (`elapsed == 1`) must
+        // clear `replay_ready` right away instead of lingering at `t == 1.0`.
+        assert!(pace_idle_clears_replay(1, 1));
+        // At 30 Hz (`span == 2`), the first idle refresh (`elapsed == 1`) is
+        // still inside the 2-VBlank span, while `elapsed == 2` is a missed flip.
+        assert!(!pace_idle_clears_replay(1, 2));
+        assert!(pace_idle_clears_replay(2, 2));
+    }
+
+    #[test]
+    fn stale_steady_gap_cleared_across_load_screen() {
+        // Steady 60 Hz `[1, 1]`, followed by a 10-VBlank load screen (`10`),
+        // then a mixed `[2, 1]` pair: clearing `steady_gap` on disarm ensures
+        // the trailing `1` does NOT falsely commit a mixed-frame tape.
+        let res = simulate_replay_gaps(&[1, 1, 10, 2, 1]);
+        let committed: Vec<bool> = res.iter().map(|&(c, _, _)| c).collect();
+        let twins: Vec<bool> = res.iter().map(|&(_, t, _)| t).collect();
+        assert_eq!(committed, vec![false, true, false, false, false]);
+        assert_eq!(twins, vec![true, true, false, true, true]);
+    }
+
+    #[test]
+    fn replay_30hz_catchup_recovers_on_first_normal_gap_2() {
+        // Steady 30 Hz `[2, 2]`, single `[3, 1]` catch-up slip, then normal
+        // `2`: the very first `2` after the catch-up commits without a double drop.
+        let res = simulate_replay_gaps(&[2, 2, 3, 1, 2, 2]);
+        let committed: Vec<bool> = res.iter().map(|&(c, _, _)| c).collect();
+        let twins: Vec<bool> = res.iter().map(|&(_, t, _)| t).collect();
+        let spans: Vec<u8> = res.iter().map(|&(_, _, s)| s).collect();
+        assert_eq!(committed, vec![false, true, false, false, true, true]);
+        assert_eq!(twins, vec![true, true, true, true, true, true]);
+        assert_eq!(spans, vec![2, 2, 2, 2, 2, 2]);
     }
 
     #[test]

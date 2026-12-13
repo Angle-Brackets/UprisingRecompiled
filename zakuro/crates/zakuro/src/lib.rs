@@ -991,6 +991,8 @@ struct Running {
     kiu_sound_engine_ptr: Option<u32>,
     /// True once host Voice Lines volume scaling has modified `nw::snd::SoundPlayer::mVolume`.
     kiu_voice_vol_active: bool,
+    /// Last observed `kiu_common::native_60fps_active()` state so transitions reset interpolation pacing cleanly.
+    prev_native_60fps_active: bool,
 }
 
 impl Running {
@@ -1046,6 +1048,7 @@ impl Running {
             kiu_save_tracker: recomp_ach::KiuSaveTracker::new(),
             kiu_sound_engine_ptr,
             kiu_voice_vol_active: false,
+            prev_native_60fps_active: false,
         }
     }
 
@@ -2388,6 +2391,28 @@ fn present_interval_for(limit: FpsLimit, playing: bool) -> Option<Duration> {
             }
         }
         other => other.hz().map(|hz| Duration::from_nanos(1_000_000_000 / hz as u64)),
+    }
+}
+
+/// Whether GPU 3D frame interpolation should be enabled for the given settings
+/// and live native-60 Hz simulation state.
+///
+/// - At `30 FPS`, interpolation is always off.
+/// - At `60 FPS`, native 60 Hz gameplay simulation already produces 60 unique
+///   frames/sec with 0-frame latency, so GPU interpolation is only active when
+///   native 60 Hz is inactive (e.g. Together Mode 30 FPS fallback or disabled).
+/// - Above `60 FPS` (`90..=240`, `Uncapped`), GPU arbitrary-`t` replay
+///   interpolation runs on top of either 30 Hz (2-VBlank span) or native 60 Hz
+///   (1-VBlank span) gameplay whenever `frame_interpolation` is enabled.
+fn wants_gpu_interpolation(
+    frame_interpolation: bool,
+    fps_limit: FpsLimit,
+    native_60fps_active: bool,
+) -> bool {
+    match fps_limit {
+        FpsLimit::Fps30 => false,
+        FpsLimit::Fps60 => frame_interpolation && !native_60fps_active,
+        _ => frame_interpolation,
     }
 }
 
@@ -4737,6 +4762,10 @@ impl App {
             self.prompts_stale = true;
         }
         kiu_common::aot_overrides::reset_menu_hover_override_state();
+        kiu_common::reset_60fps_runtime_state();
+        kiu_common::set_together_active(false);
+        kiu_common::set_movie_active(false);
+        kiu_common::set_native_60fps_wanted(false);
         #[cfg(not(target_os = "horizon"))]
         {
             self.menus.achievements.rl_connected = false;
@@ -4926,6 +4955,7 @@ impl App {
             window.set_window_icon(None);
         }
         if game.is_kiu {
+            kiu_common::reset_60fps_runtime_state();
             self.ensure_hud_preview_assets_for_rom(path);
             #[cfg(not(target_os = "horizon"))]
             self.ensure_achievement_portraits_for_rom(path);
@@ -4935,7 +4965,11 @@ impl App {
             // during active TopOnly battles so 16:9 merged hubs never flicker.
             game.system.set_interpolation(false);
         } else if !game.is_kiu {
-            let want_interp = self.settings.frame_interpolation && self.settings.fps_limit != FpsLimit::Fps30;
+            let want_interp = wants_gpu_interpolation(
+                self.settings.frame_interpolation,
+                self.settings.fps_limit,
+                false,
+            );
             if game.system.gpu.interpolates() != want_interp {
                 game.system.set_interpolation(want_interp);
             }
@@ -6559,7 +6593,17 @@ impl App {
         let wanted_res = self.settings.resolution.clamp(1, zakuro_gpu::MAX_SCALE);
         let cli_res_pinned = self.options.resolution.is_some();
         let slider = self.settings.slider_3d();
-        let interp = self.settings.frame_interpolation && self.settings.fps_limit != FpsLimit::Fps30;
+        kiu_common::set_native_60fps_wanted(
+            self.settings.native_60fps
+                && self.settings.fps_limit != FpsLimit::Fps30
+                && !kiu_common::together_active(),
+        );
+        let native_60_active = self.game.as_ref().is_some_and(|g| g.is_kiu) && kiu_common::native_60fps_active();
+        let interp = wants_gpu_interpolation(
+            self.settings.frame_interpolation,
+            self.settings.fps_limit,
+            native_60_active,
+        );
         if let Some(game) = &mut self.game {
             if let Some(ptr) = game.kiu_sound_engine_ptr {
                 sync_kiu_voice_volume(
@@ -8184,23 +8228,21 @@ impl App {
             // If a capped high-FPS present is already due right when an emulation
             // tick also becomes due, present first so a heavy even-VBlank `emulate()`
             // cannot delay this present into the next present tick and overwrite it in MAILBOX.
+            // Skip the pre-emulate present once emulation is already >= half a frame
+            // behind so heavy 60 Hz gameplay frames never starve emulation/audio on
+            // MAILBOX/IMMEDIATE swapchains.
             if playing && fps_limit.is_high_fps() && interval.is_some() {
                 let now = Instant::now();
-                if now >= self.next_present {
-                    let behind = now > self.next_frame + FRAME_TIME / 2;
-                    if skips_showing(playing, behind, waits, self.skipped) {
-                        self.skipped += 1;
-                    } else {
-                        self.skipped = 0;
-                        let start = Instant::now();
-                        if self.present(event_loop, true) {
-                            presented = true;
-                            if let Some(iv) = interval {
-                                self.next_present = advance_present_deadline(self.next_present, start, Instant::now(), iv);
-                            }
-                            self.spent.showing.add(start.elapsed());
-                            self.shown += 1;
+                if now >= self.next_present && now < self.next_frame + FRAME_TIME / 2 {
+                    self.skipped = 0;
+                    let start = Instant::now();
+                    if self.present(event_loop, true) {
+                        presented = true;
+                        if let Some(iv) = interval {
+                            self.next_present = advance_present_deadline(self.next_present, start, Instant::now(), iv);
                         }
+                        self.spent.showing.add(start.elapsed());
+                        self.shown += 1;
                     }
                 }
             }
@@ -8317,8 +8359,11 @@ impl App {
                     if was_throttled {
                         if let Some(game) = &mut self.game {
                             if !game.is_kiu
-                                && self.settings.frame_interpolation
-                                && self.settings.fps_limit != FpsLimit::Fps30
+                                && wants_gpu_interpolation(
+                                    self.settings.frame_interpolation,
+                                    self.settings.fps_limit,
+                                    false,
+                                )
                             {
                                 let on = game.system.set_interpolation(true);
                                 game.system.set_interpolation_replay(on && self.settings.fps_limit.is_high_fps());
@@ -8355,8 +8400,11 @@ impl App {
                         // (KIU restores automatically on the next battle frame in `emulate()`).
                         if let Some(game) = &mut self.game {
                             if !game.is_kiu
-                                && self.settings.frame_interpolation
-                                && self.settings.fps_limit != FpsLimit::Fps30
+                                && wants_gpu_interpolation(
+                                    self.settings.frame_interpolation,
+                                    self.settings.fps_limit,
+                                    false,
+                                )
                             {
                                 let on = game.system.set_interpolation(true);
                                 game.system.set_interpolation_replay(on && self.settings.fps_limit.is_high_fps());
@@ -8459,6 +8507,7 @@ impl App {
         let win_size = self.window.as_ref().map(|w| w.inner_size());
         let preferred_top_w = self.preferred_top_width();
         let supports_merged = self.backend.as_ref().is_some_and(Backend::supports_merged_hubs);
+        let in_mp_session = self.in_multiplayer_session();
         let mut post_paused = false;
 
         let outcome = {
@@ -8955,6 +9004,17 @@ impl App {
             if is_kiu {
                 game.kiu
                     .sync_multiplayer_nickname(&mut game.system.memory, &self.settings.nickname);
+                let in_together = in_mp_session
+                    || game.system.services.uds.is_initialized()
+                    || kiu_common::is_online_manager_active(&mut game.system.memory)
+                    || kiu_common::read_guest_together_state(&mut game.system.memory).is_some();
+                let wanted = self.settings.native_60fps
+                    && self.settings.fps_limit != FpsLimit::Fps30
+                    && !in_together
+                    && game.kiu.how_to_play.is_none();
+                kiu_common::set_together_active(in_together);
+                kiu_common::set_movie_active(game.system.services.y2r.is_movie_active());
+                kiu_common::set_native_60fps_wanted(wanted);
             }
             game.system.set_input(input);
             let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
@@ -8966,6 +9026,20 @@ impl App {
             if is_kiu {
                 game.kiu
                     .sync_multiplayer_nickname(&mut game.system.memory, &self.settings.nickname);
+            }
+            let now_native_60 = game.is_kiu && kiu_common::native_60fps_active();
+            if now_native_60 != game.prev_native_60fps_active {
+                game.prev_native_60fps_active = now_native_60;
+                log::info!(
+                    "kiu: native 60 FPS -> {}",
+                    if now_native_60 { "active" } else { "inactive" }
+                );
+                game.system.reset_interpolation();
+                game.system.clear_replay_showing();
+                self.last_replay_rendered = None;
+                self.replay_epoch = game.system.replay_epoch();
+                self.replay_start = Instant::now();
+                self.last_coupled_present = None;
             }
             // a frame far over its 16.7 ms is a hitch the player feels; the log
             // around it says what the game was doing
@@ -9087,9 +9161,11 @@ impl App {
                 // ~8 refreshes (~133 ms) of hysteresis so a single [3, 1] cadence slip
                 // never resets interpolation into a 6-refresh warmup dead zone.
                 let mp_throttled = self.room.is_some() && self.interp_load_guard.is_throttled(Instant::now());
-                let interp_allowed = self.settings.frame_interpolation
-                    && self.settings.fps_limit != FpsLimit::Fps30
-                    && !mp_throttled;
+                let interp_allowed = wants_gpu_interpolation(
+                    self.settings.frame_interpolation,
+                    self.settings.fps_limit,
+                    now_native_60,
+                ) && !mp_throttled;
                 let effective_smooth = interp_allowed
                     && pre.res_battle
                     && game.kiu.out_of_play <= 8
@@ -9110,9 +9186,11 @@ impl App {
                 // Manual screen layout (non-Auto) on KIU honors the user's frame
                 // interpolation setting whenever battle aim overrides report active gameplay.
                 let mp_throttled = self.room.is_some() && self.interp_load_guard.is_throttled(Instant::now());
-                let effective_smooth = self.settings.frame_interpolation
-                    && self.settings.fps_limit != FpsLimit::Fps30
-                    && !mp_throttled
+                let effective_smooth = wants_gpu_interpolation(
+                    self.settings.frame_interpolation,
+                    self.settings.fps_limit,
+                    now_native_60,
+                ) && !mp_throttled
                     && game.out_of_play <= IN_PLAY_QUIET;
                 if game.system.gpu.interpolates() != effective_smooth {
                     game.system.set_interpolation(effective_smooth);
@@ -9683,6 +9761,14 @@ impl App {
                 }
                 game.kiu.on_state_loaded();
                 game.game_mode = 0;
+                game.prev_native_60fps_active = false;
+                if game.is_kiu {
+                    kiu_common::reset_60fps_runtime_state();
+                }
+                self.replay_epoch = game.system.replay_epoch();
+                self.replay_start = Instant::now();
+                self.last_replay_rendered = None;
+                self.last_coupled_present = None;
                 self.keyboard.clear_game();
                 self.gamepads.clear_kiu_game();
                 self.manual_aim_off = false;
@@ -10386,18 +10472,18 @@ impl App {
     fn present(&mut self, event_loop: &ActiveEventLoop, high_fps_replay: bool) -> bool {
         let replay_start = self.replay_start;
         let replay_epoch = self.replay_epoch;
-        let mut last_replay_rendered = self.last_replay_rendered;
+        let last_replay_rendered = self.last_replay_rendered;
         let uncapped_nonblocking = self.settings.fps_limit == FpsLimit::Uncapped
             && !self.backend.as_ref().is_some_and(Backend::waits_for_display);
         // In Uncapped + MAILBOX/IMMEDIATE mode, skip redundant `backend.present()`
         // calls while the replay fraction `t` has not advanced by at least `min_step`
-        // (0.03 ~= 1.0 ms = ~1000 Hz ceiling, smooth on 240/360/480 Hz displays while
+        // (~1.0 ms = ~1000 Hz ceiling, smooth on 240/360/480 Hz displays while
         // preventing 2500-3500 Hz queue spin and `queue_lock` starvation).
-        let min_step = if uncapped_nonblocking { 0.03 } else { 0.002 };
         if uncapped_nonblocking && high_fps_replay && !self.menus.menu_open && !self.paused {
             if let Some(game) = &self.game {
                 if game.system.replay_ready() {
-                    let span = (FRAME_TIME * 2).as_secs_f32();
+                    let span = (FRAME_TIME * u32::from(game.system.replay_span_vblanks())).as_secs_f32();
+                    let min_step = (0.001 / span).min(0.06);
                     let t = (Instant::now().saturating_duration_since(replay_start).as_secs_f32() / span).clamp(0.0, 1.0);
                     if last_replay_rendered
                         .is_some_and(|(ep, prev_t)| ep == replay_epoch && (t - prev_t).abs() < min_step)
@@ -10411,6 +10497,13 @@ impl App {
         let probe = zakuro_gpu::stats::probe_start();
         let overlay = self.interface(event_loop);
         zakuro_gpu::stats::probe(zakuro_gpu::stats::P_UI, probe);
+        // Re-read replay anchors after `interface()` so mutations from
+        // `apply_settings()` or `load_state()` are never overwritten by stale locals.
+        let replay_start = self.replay_start;
+        let replay_epoch = self.replay_epoch;
+        let mut last_replay_rendered = self.last_replay_rendered;
+        let uncapped_nonblocking = self.settings.fps_limit == FpsLimit::Uncapped
+            && !self.backend.as_ref().is_some_and(Backend::waits_for_display);
         let blank = |screen: Screen| ((std::sync::Arc::new(Vec::new()), screen.width(), screen.height()), None);
         // the right eye's picture only while the 3D shows
         let stereo = self.settings.stereo != settings::Stereo3d::Off;
@@ -10418,7 +10511,8 @@ impl App {
         let (top, bottom, right) = match &mut self.game {
             Some(game) => {
                 if high_fps_replay && game.system.replay_ready() {
-                    let span = (FRAME_TIME * 2).as_secs_f32();
+                    let span = (FRAME_TIME * u32::from(game.system.replay_span_vblanks())).as_secs_f32();
+                    let min_step = if uncapped_nonblocking { (0.001 / span).min(0.06) } else { 0.002 };
                     let t = (Instant::now().saturating_duration_since(replay_start).as_secs_f32() / span).clamp(0.0, 1.0);
                     let reuse = last_replay_rendered
                         .is_some_and(|(ep, prev_t)| ep == replay_epoch && (t - prev_t).abs() < min_step);
@@ -11581,5 +11675,36 @@ mod tests {
         assert!(!guard.is_throttled(resume + Duration::from_secs(30)));
         assert_eq!(guard.record_sample(resume + Duration::from_secs(31), true, true, 5, Some(38.0)), None);
         assert_eq!(guard.record_sample(resume + Duration::from_secs(32), true, true, 5, Some(38.0)), Some(15));
+    }
+
+    #[test]
+    fn wants_gpu_interpolation_respects_fps_limit_and_native_60fps() {
+        // 30 FPS never interpolates.
+        for interp in [false, true] {
+            for native_60 in [false, true] {
+                assert!(!wants_gpu_interpolation(interp, FpsLimit::Fps30, native_60));
+            }
+        }
+
+        // 60 FPS interpolates only when frame_interpolation is on AND native 60 Hz is inactive.
+        assert!(!wants_gpu_interpolation(false, FpsLimit::Fps60, false));
+        assert!(!wants_gpu_interpolation(false, FpsLimit::Fps60, true));
+        assert!(wants_gpu_interpolation(true, FpsLimit::Fps60, false));
+        assert!(!wants_gpu_interpolation(true, FpsLimit::Fps60, true));
+
+        // >60 FPS limits always follow frame_interpolation regardless of native 60 Hz state.
+        for limit in [
+            FpsLimit::Fps90,
+            FpsLimit::Fps120,
+            FpsLimit::Fps144,
+            FpsLimit::Fps165,
+            FpsLimit::Fps240,
+            FpsLimit::Uncapped,
+        ] {
+            assert!(!wants_gpu_interpolation(false, limit, false));
+            assert!(!wants_gpu_interpolation(false, limit, true));
+            assert!(wants_gpu_interpolation(true, limit, false));
+            assert!(wants_gpu_interpolation(true, limit, true));
+        }
     }
 }

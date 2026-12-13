@@ -4669,6 +4669,23 @@ impl Hardware {
         self.twins
     }
 
+    /// waits for every in-flight batch referencing any replay slot before
+    /// clearing its recording state, preventing live 30 <-> 60 transitions from
+    /// overwriting a replay buffer while the GPU is still accessing it.
+    fn reset_all_replay_slots(&mut self) {
+        for slot in &mut self.replay_slots {
+            slot.batch_dirty = false;
+        }
+        for idx in 0..self.replay_slots.len() {
+            if let Some(batch) = self.replay_slots[idx].last_batch.take() {
+                if batch < self.batch {
+                    let _ = self.wait_for(batch);
+                }
+            }
+            self.replay_slots[idx].reset_recording();
+        }
+    }
+
     /// draws pictures in between into twins of the surfaces from now on,
     /// for frame interpolation, or stops, the twins no longer different.
     pub(crate) fn set_twins(&mut self, twins: bool) {
@@ -4682,9 +4699,7 @@ impl Hardware {
             self.replay_active = None;
             self.replay_batch = None;
             self.replay_placed_pending = None;
-            for slot in &mut self.replay_slots {
-                slot.reset_recording();
-            }
+            self.reset_all_replay_slots();
             for surface in &mut self.surfaces {
                 surface.untwin();
             }
@@ -4710,9 +4725,8 @@ impl Hardware {
         self.pending_delta = None;
         self.replay_active = None;
         self.replay_batch = None;
-        for slot in &mut self.replay_slots {
-            slot.reset_recording();
-        }
+        self.replay_placed_pending = None;
+        self.reset_all_replay_slots();
         for surface in &mut self.surfaces {
             surface.untwin();
         }
@@ -7328,13 +7342,17 @@ impl Hardware {
     /// been put back as a saved state had it. each buffer takes memory's
     /// bytes at its next use.
     pub(crate) fn forget(&mut self) {
+        if self.recording {
+            self.end_rendering();
+        }
+        self.twin_draws.clear();
         self.pending_delta = None;
         self.replay_active = None;
         self.replay_batch = None;
+        self.replay_placed_pending = None;
+        self.twins = false;
         self.last_target = None;
-        for slot in &mut self.replay_slots {
-            slot.reset_recording();
-        }
+        self.reset_all_replay_slots();
         for surface in &mut self.surfaces {
             surface.untwin();
             surface.shadow.clear();
@@ -8621,8 +8639,10 @@ impl Hardware {
         self.replay_active = Some(build);
         self.replay_build = (build + 1) % self.replay_slots.len();
         let next = self.replay_build;
-        if let Some(batch) = self.replay_slots[next].last_batch {
-            let _ = self.wait_for(batch);
+        if let Some(batch) = self.replay_slots[next].last_batch.take() {
+            if batch < self.batch {
+                let _ = self.wait_for(batch);
+            }
         }
         self.replay_slots[next].reset_recording();
         true
@@ -8630,12 +8650,13 @@ impl Hardware {
 
     /// clears all replay tapes (e.g. across a camera cut or menu).
     pub(crate) fn discard_replay_frame(&mut self) {
+        if self.recording {
+            self.end_rendering();
+        }
         self.replay_active = None;
         self.replay_batch = None;
         self.replay_placed_pending = None;
-        for slot in &mut self.replay_slots {
-            slot.reset_recording();
-        }
+        self.reset_all_replay_slots();
     }
 
     /// replays the active 30 Hz frame's twin tape at interpolation fraction `t`
@@ -9040,11 +9061,11 @@ impl Hardware {
         }
         close_pass(self, &mut into);
         let replay_batch = self.batch;
-        self.replay_slots[slot_idx].last_batch = Some(replay_batch);
-        self.replay_batch = Some(replay_batch);
         let probe = crate::stats::probe_start();
         self.submit()?;
         crate::stats::probe(crate::stats::P_RP_SUBMIT, probe);
+        self.replay_slots[slot_idx].last_batch = Some(replay_batch);
+        self.replay_batch = Some(replay_batch);
         Ok(true)
     }
 

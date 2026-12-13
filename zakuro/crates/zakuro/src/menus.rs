@@ -1892,9 +1892,21 @@ impl Menus {
                     .on_hover_text("Waits for the display refresh. Uncheck for minimum input lag or uncapped FPS above monitor refresh.");
                 ui.add_enabled(settings.hardware_rasterizer, egui::Checkbox::new(&mut settings.texture_packs, "Texture packs"))
                     .on_hover_text("Draw a game's texture pack, made for Citra or Azahar, put in the textures folder of the game's mods folder.");
+                let can_native_60 = settings.recompiled && settings.fps_limit != FpsLimit::Fps30;
+                ui.add_enabled(can_native_60, egui::Checkbox::new(&mut settings.native_60fps, "Native 60 FPS"))
+                    .on_hover_text("Runs Kid Icarus: Uprising's gameplay simulation natively at 60 Hz with 0 frames of interpolation latency (requires Native AOT recompiled code and an FPS limit above 30). Automatically falls back to 30 FPS in Together Mode and during 30 FPS cutscenes/movies. Pairs with Frame interpolation for 90–240/Uncapped FPS.");
                 let interpolates = settings.hardware_rasterizer && settings.renderer == Renderer::Vulkan && settings.fps_limit != FpsLimit::Fps30;
-                ui.add_enabled(interpolates, egui::Checkbox::new(&mut settings.frame_interpolation, "Frame interpolation"))
-                    .on_hover_text("Interpolates 3D motion between 30 fps frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). Adds ~1 game frame (~33 ms) of input latency — disable for snappiest raw aiming at 30 fps. Requires GPU + Vulkan.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled(interpolates, egui::Checkbox::new(&mut settings.frame_interpolation, "Frame interpolation"))
+                        .on_hover_text("Interpolates 3D motion between rendered frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). At 30 FPS base, adds ~1 game frame (~33 ms) of input latency; with Native 60 FPS and an FPS limit above 60, interpolates native 60 Hz frames. Requires GPU + Vulkan.");
+                    if settings.native_60fps && settings.fps_limit == FpsLimit::Fps60 {
+                        ui.label(
+                            RichText::new("(applies to Together Mode 30→60 fallback or >60 FPS limit)")
+                                .small()
+                                .weak(),
+                        );
+                    }
+                });
                 ui.add(egui::Slider::new(&mut settings.scale, 1..=9).text("Window scale"));
                 egui::ComboBox::from_label("Screens").selected_text(settings.layout.name()).show_ui(ui, |ui| {
                     for layout in Screens::ALL {
