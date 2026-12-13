@@ -27,7 +27,7 @@
 //!    (`0x004E3774` USA / `0x004E3844` EUR) and triggers a crisp native barrel roll in the
 //!    currently held movement direction when the Sprint / Dodge binding is pressed.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use recomp_abi::{Context, EXIT_UNWIND};
 
@@ -435,6 +435,9 @@ struct KiuAddresses {
     fn_pool_init_sub: u32,
     fn_idol_init_award: u32,
     fn_idol_attach_award: u32,
+    // File Select direct delete confirmation hooks (USA & EUR)
+    fn_file_select_delete_tick: u32,
+    fn_file_select_delete_chord: u32,
     // Non-overridden guest helpers & return-address / data constants
     fn_menu_raycast: u32,
     fn_menu_dispatch_down: u32,
@@ -460,7 +463,7 @@ struct KiuAddresses {
 }
 
 impl KiuAddresses {
-    const fn override_addrs(self) -> [u32; 44] {
+    const fn override_addrs(self) -> [u32; 46] {
         [
             self.fn_on_foot_mode,
             self.fn_flying_mode,
@@ -506,6 +509,8 @@ impl KiuAddresses {
             self.fn_pool_init_sub,
             self.fn_idol_init_award,
             self.fn_idol_attach_award,
+            self.fn_file_select_delete_tick,
+            self.fn_file_select_delete_chord,
         ]
     }
 }
@@ -555,6 +560,8 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     fn_pool_init_sub: 0x0011_0CA4,
     fn_idol_init_award: 0x002D_BFA8,
     fn_idol_attach_award: 0x002D_8DCC,
+    fn_file_select_delete_tick: 0x0030_11BC,
+    fn_file_select_delete_chord: 0x0033_7FD0,
     fn_menu_raycast: 0x00A3_8324,
     fn_menu_dispatch_down: 0x00A3_8728,
     fn_item_get_state: 0x0054_A3A0,
@@ -623,6 +630,8 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     fn_pool_init_sub: 0x0011_0CC0,
     fn_idol_init_award: 0x002D_C040,
     fn_idol_attach_award: 0x002D_8E64,
+    fn_file_select_delete_tick: 0x0030_1254,
+    fn_file_select_delete_chord: 0x0033_8068,
     fn_menu_raycast: 0x00A3_85A8,
     fn_menu_dispatch_down: 0x00A3_89AC,
     fn_item_get_state: 0x0054_A470,
@@ -660,8 +669,8 @@ impl KiuRegion for Eur {
     const ADDRS: KiuAddresses = EUR_ADDRS;
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 44] = USA_ADDRS.override_addrs();
-pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 44] = EUR_ADDRS.override_addrs();
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 46] = USA_ADDRS.override_addrs();
+pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 46] = EUR_ADDRS.override_addrs();
 
 pub fn default_plugin_state() -> PluginState {
     let mut state = PluginState::default();
@@ -678,7 +687,7 @@ pub fn aot_compile_options(program_id: u64) -> CompileOptions {
     }
 }
 
-const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 44] {
+const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 46] {
     [
         (R::ADDRS.fn_on_foot_mode, override_006ea040::<R>),
         (R::ADDRS.fn_flying_mode, override_00a3edcc::<R>),
@@ -724,11 +733,13 @@ const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 44] {
         (R::ADDRS.fn_pool_init_sub, override_00110ca4::<R>),
         (R::ADDRS.fn_idol_init_award, override_002dbfa8::<R>),
         (R::ADDRS.fn_idol_attach_award, override_002d8dcc::<R>),
+        (R::ADDRS.fn_file_select_delete_tick, override_003011bc::<R>),
+        (R::ADDRS.fn_file_select_delete_chord, override_00337fd0::<R>),
     ]
 }
 
-const USA_OVERRIDES: [(u32, OverrideFn); 44] = overrides_for_region::<Usa>();
-const EUR_OVERRIDES: [(u32, OverrideFn); 44] = overrides_for_region::<Eur>();
+const USA_OVERRIDES: [(u32, OverrideFn); 46] = overrides_for_region::<Usa>();
+const EUR_OVERRIDES: [(u32, OverrideFn); 46] = overrides_for_region::<Eur>();
 
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
     match (program_id, text_hash) {
@@ -5029,6 +5040,139 @@ def_override!(fn override_002d8dcc<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
     }
 });
 
+// ---------------------------------------------------------------------------
+// 11. File Select Direct Delete Confirmation (`0x0030_11BC` / `0x0033_7FD0`)
+// ---------------------------------------------------------------------------
+// On 3DS, deleting a save file on File Select requires holding a 5-button chord
+// (`L + R + A + B + X + Y`) for 6 frames while a populated save book is focused.
+// These two hooks let PC/controller users click our File Select trash icon or
+// press `Delete` to open KIU's own native `"Delete this file?"` confirmation
+// dialog directly (preserving all native safety prompts and animations) while
+// leaving the original 3DS chord untouched.
+
+/// Global `.bss` pointer to KIU's SaveData manager (`0x00D6_36C4`, USA & EUR).
+const SAVE_DATA_MGR_GLOBAL: u32 = 0x00D6_36C4;
+/// Byte offset of save slot 0 inside `SaveDataMgr`.
+const SAVE_SLOT_BASE_OFF: u32 = 0x6C;
+/// Stride in bytes between consecutive save slots (`99 * 4 = 0x18C`).
+const SAVE_SLOT_STRIDE: u32 = 0x18C;
+/// Byte offset of the populated flag within a save slot entry (`ldrsb [entry + 0x124]`).
+const SAVE_SLOT_POPULATED_OFF: u32 = 0x124;
+/// `[file_select_ctrl + 0xD4]`: currently focused save book index (`0..=2`).
+const FILE_CTRL_SLOT_OFF: u32 = 0xD4;
+/// `[file_select_ctrl + 0xD5]`: 6-frame chord hold counter checked before opening the delete dialog.
+const FILE_CTRL_CHORD_TICKS_OFF: u32 = 0xD5;
+/// `[file_select_ctrl + 0x270]`: delete state machine (`0` idle, `1` enter chord, `2` check chord, `3+` dialogs/delete).
+const FILE_CTRL_DELETE_STATE_OFF: u32 = 0x270;
+/// `[file_select_ctrl + 0x278]`: flags (`0x04` chord satisfied; `0x02 | 0x40` opening/transitioning a file).
+const FILE_CTRL_FLAGS_OFF: u32 = 0x278;
+const FILE_CTRL_FLAG_CHORD_DONE: u8 = 0x04;
+const FILE_CTRL_FLAGS_BUSY: u8 = 0x42;
+
+/// Currently deletable save book index (`0`, `1`, or `2`), or `u8::MAX` when none.
+static FILE_SELECT_DELETABLE_SLOT: AtomicU8 = AtomicU8::new(u8::MAX);
+/// Host UI request (trash icon click or keyboard `Delete`) awaiting the next File Select tick.
+static FILE_SELECT_DELETE_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// One-shot bypass armed in state 1 so `override_00337fd0` satisfies the chord in state 2.
+static FILE_SELECT_DELETE_BYPASS: AtomicBool = AtomicBool::new(false);
+
+/// Returns the highlighted save slot index (`0`, `1`, or `2`) when File Select is
+/// idle on a populated save book and ready to open KIU's native delete dialog.
+pub fn file_select_deletable_slot() -> Option<u8> {
+    let slot = FILE_SELECT_DELETABLE_SLOT.load(Ordering::Relaxed);
+    (slot < 3).then_some(slot)
+}
+
+/// Requests KIU's native `"Delete this file?"` confirmation dialog for the
+/// currently highlighted populated save book on the next File Select tick.
+pub fn request_file_select_delete() {
+    if FILE_SELECT_DELETABLE_SLOT.load(Ordering::Relaxed) < 3 {
+        FILE_SELECT_DELETE_REQUESTED.store(true, Ordering::Release);
+    }
+}
+
+/// Clears transient File Select delete UI state when leaving File Select or unloading a game.
+pub fn clear_file_select_delete_state() {
+    FILE_SELECT_DELETABLE_SLOT.store(u8::MAX, Ordering::Relaxed);
+    FILE_SELECT_DELETE_REQUESTED.store(false, Ordering::Relaxed);
+    FILE_SELECT_DELETE_BYPASS.store(false, Ordering::Relaxed);
+}
+
+/// Pure eligibility check for File Select direct delete: idle delete state machine
+/// (`delete_state == 0`), not opening a file (`flags & 0x42 == 0`), valid book slot
+/// (`0..3`), and populated save data.
+#[inline]
+pub fn file_select_slot_can_delete(
+    delete_state: u32,
+    flags: u8,
+    slot: u8,
+    populated: bool,
+) -> Option<u8> {
+    (delete_state == 0 && (flags & FILE_CTRL_FLAGS_BUSY) == 0 && slot < 3 && populated)
+        .then_some(slot)
+}
+
+// `fn_file_select_delete_tick` (`0x0030_11BC` USA / `0x0030_1254` EUR)
+def_override!(fn override_003011bc<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let ctrl = (*aot_ctx).ctx.r[0];
+        if valid_kiu_ptr(ctrl) {
+            let ctx = &mut (*aot_ctx).ctx;
+            let delete_state = mem_read32(ctx, ctrl.wrapping_add(FILE_CTRL_DELETE_STATE_OFF));
+            let flags = mem_read8(ctx, ctrl.wrapping_add(FILE_CTRL_FLAGS_OFF));
+            let slot = mem_read8(ctx, ctrl.wrapping_add(FILE_CTRL_SLOT_OFF));
+            let save_mgr = mem_read32(ctx, SAVE_DATA_MGR_GLOBAL);
+            let populated = valid_guest_ptr(save_mgr)
+                && slot < 3
+                && mem_read8(
+                    ctx,
+                    save_mgr
+                        .wrapping_add(SAVE_SLOT_BASE_OFF)
+                        .wrapping_add((slot as u32) * SAVE_SLOT_STRIDE)
+                        .wrapping_add(SAVE_SLOT_POPULATED_OFF),
+                ) != 0;
+            if let Some(deletable) = file_select_slot_can_delete(delete_state, flags, slot, populated) {
+                if FILE_SELECT_DELETE_REQUESTED.swap(false, Ordering::AcqRel) {
+                    FILE_SELECT_DELETE_BYPASS.store(true, Ordering::Release);
+                    FILE_SELECT_DELETABLE_SLOT.store(u8::MAX, Ordering::Relaxed);
+                    mem_write32(ctx, ctrl.wrapping_add(FILE_CTRL_DELETE_STATE_OFF), 1);
+                } else {
+                    FILE_SELECT_DELETABLE_SLOT.store(deletable, Ordering::Relaxed);
+                }
+            } else {
+                FILE_SELECT_DELETABLE_SLOT.store(u8::MAX, Ordering::Relaxed);
+                FILE_SELECT_DELETE_REQUESTED.store(false, Ordering::Relaxed);
+                if delete_state == 0 || delete_state >= 3 {
+                    FILE_SELECT_DELETE_BYPASS.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_file_select_delete_tick);
+    }
+});
+
+// `fn_file_select_delete_chord` (`0x0033_7FD0` USA / `0x0033_8068` EUR)
+def_override!(fn override_00337fd0<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        if FILE_SELECT_DELETE_BYPASS.swap(false, Ordering::AcqRel) {
+            let ctrl = (*aot_ctx).ctx.r[0];
+            if valid_kiu_ptr(ctrl) {
+                let ctx = &mut (*aot_ctx).ctx;
+                let flags = mem_read8(ctx, ctrl.wrapping_add(FILE_CTRL_FLAGS_OFF));
+                mem_write8(
+                    ctx,
+                    ctrl.wrapping_add(FILE_CTRL_FLAGS_OFF),
+                    flags | FILE_CTRL_FLAG_CHORD_DONE,
+                );
+                mem_write8(ctx, ctrl.wrapping_add(FILE_CTRL_CHORD_TICKS_OFF), 6);
+                return_to_lr(ctx);
+                return;
+            }
+        }
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_file_select_delete_chord);
+    }
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5727,8 +5871,8 @@ mod tests {
 
     #[test]
     fn menu_hover_override_addrs_match_usa_and_eur() {
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 44);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 44);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 46);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 46);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[13], 0x0060_DC7C);
         assert_eq!(KIU_EUR_OVERRIDE_ADDRS[13], 0x0060_DDC8);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[14], 0x0072_26C4);
@@ -5866,12 +6010,32 @@ mod tests {
     }
 
     #[test]
+    fn file_select_delete_eligibility_gates_on_idle_populated_slot() {
+        assert_eq!(file_select_slot_can_delete(0, 0x00, 0, true), Some(0));
+        assert_eq!(file_select_slot_can_delete(0, 0x00, 1, true), Some(1));
+        assert_eq!(file_select_slot_can_delete(0, 0x00, 2, true), Some(2));
+        // Empty slot or out-of-range slot never offers delete.
+        assert_eq!(file_select_slot_can_delete(0, 0x00, 0, false), None);
+        assert_eq!(file_select_slot_can_delete(0, 0x00, 3, true), None);
+        // Active confirmation dialog / delete state machine hides the button.
+        assert_eq!(file_select_slot_can_delete(1, 0x00, 0, true), None);
+        assert_eq!(file_select_slot_can_delete(3, 0x00, 0, true), None);
+        // Opening/transitioning a save file (`flags & 0x42 != 0`) hides the button.
+        assert_eq!(file_select_slot_can_delete(0, 0x02, 0, true), None);
+        assert_eq!(file_select_slot_can_delete(0, 0x40, 0, true), None);
+    }
+
+    #[test]
     fn native_60fps_and_crash_guard_override_tables_unique_and_within_limit() {
         use std::collections::BTreeSet;
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 44);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 44);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 46);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 46);
         assert!(KIU_USA_OVERRIDE_ADDRS.len() <= zakuro_aot::runtime::MAX_OVERRIDES);
         assert!(KIU_EUR_OVERRIDE_ADDRS.len() <= zakuro_aot::runtime::MAX_OVERRIDES);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[44], 0x0030_11BC);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[44], 0x0030_1254);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[45], 0x0033_7FD0);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[45], 0x0033_8068);
 
         let usa_set: BTreeSet<u32> = KIU_USA_OVERRIDE_ADDRS.iter().copied().collect();
         let eur_set: BTreeSet<u32> = KIU_EUR_OVERRIDE_ADDRS.iter().copied().collect();

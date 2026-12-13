@@ -5421,6 +5421,18 @@ impl App {
                 }
                 KeyCode::F5 if self.game.is_some() && !keyboard_open => self.save_state(),
                 KeyCode::F8 if self.game.is_some() && !keyboard_open => self.load_state(),
+                KeyCode::Delete
+                    if !keyboard_open
+                        && !self.overlay_open()
+                        && !self.paused
+                        && self.game.as_ref().is_some_and(|g| {
+                            g.is_kiu
+                                && g.kiu.layout == zakuro_gpu::ScreenLayout::FileSelect
+                                && !g.kiu.file_modal
+                        }) =>
+                {
+                    kiu_common::aot_overrides::request_file_select_delete();
+                }
                 _ => {}
             }
         }
@@ -10044,6 +10056,21 @@ impl App {
             && !self.menus.cheats_open
             && !self.menus.hud_editor_open
             && keyboard.is_none();
+        let show_file_select_delete_slot = if self.game.as_ref().is_some_and(|g| {
+            g.is_kiu
+                && g.kiu.layout == zakuro_gpu::ScreenLayout::FileSelect
+                && !g.kiu.file_modal
+        }) {
+            if !self.paused && practice_ui_clear {
+                kiu_common::aot_overrides::file_select_deletable_slot()
+            } else {
+                None
+            }
+        } else {
+            kiu_common::aot_overrides::clear_file_select_delete_state();
+            None
+        };
+        let mut file_select_delete_clicked = false;
         let show_practice_pause_bar = in_together_practice
             && practice_ui_clear
             && self
@@ -10283,6 +10310,74 @@ impl App {
                             });
                     });
             }
+            if let Some(slot) = show_file_select_delete_slot {
+                let right_offset = if show_android_menu_btn {
+                    -(16.0 + android_menu_insets[2] + 48.0)
+                } else {
+                    -16.0
+                };
+                let top_offset = if show_android_menu_btn {
+                    14.0 + android_menu_insets[1]
+                } else {
+                    14.0
+                };
+                egui::Area::new(egui::Id::new("kiu_file_select_delete_btn"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(right_offset, top_offset))
+                    .show(ui.ctx(), |ui| {
+                        let btn_size = egui::vec2(38.0, 34.0);
+                        let (rect, resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
+                        let (fill, stroke_col, icon_col) = if resp.is_pointer_button_down_on() {
+                            (
+                                egui::Color32::from_rgba_unmultiplied(112, 30, 26, 240),
+                                egui::Color32::from_rgba_unmultiplied(244, 152, 134, 240),
+                                egui::Color32::from_rgb(255, 240, 232),
+                            )
+                        } else if resp.hovered() {
+                            (
+                                egui::Color32::from_rgba_unmultiplied(84, 26, 24, 228),
+                                egui::Color32::from_rgba_unmultiplied(238, 168, 132, 225),
+                                egui::Color32::from_rgb(252, 234, 224),
+                            )
+                        } else {
+                            (
+                                egui::Color32::from_rgba_unmultiplied(20, 15, 12, 192),
+                                egui::Color32::from_rgba_unmultiplied(228, 198, 114, 180),
+                                egui::Color32::from_rgb(243, 235, 221),
+                            )
+                        };
+                        let painter = ui.painter();
+                        painter.rect(
+                            rect,
+                            egui::CornerRadius::same(7),
+                            fill,
+                            egui::Stroke::new(1.2, stroke_col),
+                            egui::StrokeKind::Inside,
+                        );
+                        menu_icons::paint(
+                            painter,
+                            menu_icons::MenuIcon::Trash,
+                            rect.center(),
+                            17.0,
+                            icon_col,
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp
+                            .on_hover_ui(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("Delete File {} (Del)", slot + 1))
+                                        .small()
+                                        .color(egui::Color32::from_rgb(245, 238, 224)),
+                                );
+                            })
+                            .clicked()
+                        {
+                            file_select_delete_clicked = true;
+                        }
+                    });
+            }
             if show_how_to_play_skip_hint {
                 egui::Area::new(egui::Id::new("how_to_play_skip_hint"))
                     .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -12.0))
@@ -10434,6 +10529,9 @@ impl App {
             if let Some(game) = &mut self.game {
                 game.kiu.request_how_to_play_skip();
             }
+        }
+        if file_select_delete_clicked {
+            kiu_common::aot_overrides::request_file_select_delete();
         }
         if open_android_menu {
             self.menus.menu_open = true;
