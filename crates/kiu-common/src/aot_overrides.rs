@@ -1107,6 +1107,19 @@ const PLAYER_CANCELLABLE_TURNS: [(u32, u8); 2] = [(0x970, 5), (0xA80, 6)];
 const CAM_MGR_ACTIVE_MODE: u32 = 0x350;
 /// Normal free land camera mode (what `f_00703268` picks when an auto-turn yields).
 const CAM_MODE_FREE: u8 = 2;
+/// Aerial / Sky Jump / jump-pad camera mode (`cam_mgr + 0xBC0`, picked by `f_0080A474`).
+/// Unlike modes 5 and 6, `f_007462A4` also discards player camera deltas when mode 8 is
+/// active (`[sp + 4] == 8`), and `f_0080A474` gates on `[cam_info + 0xCC] == 0`
+/// (`cam_mgr + 0x164`, set by `f_006D75A8` while touching the bottom screen or attacking).
+const CAM_MODE_AERIAL: u8 = 8;
+/// `[cam_mgr + 0xBC0]`: mode 8 aerial / Sky Jump camera module.
+const CAM_MGR_MODE8: u32 = 0xBC0;
+/// `[cam_mgr + 0xC08]` (`0xBC0 + 0x48`): non-zero while Sky Jump / jump-pad camera is active.
+const CAM_MGR_MODE8_ENABLED: u32 = 0xC08;
+/// `[cam_mgr + 0x164]` (`cam_info = cam_mgr + 0x98`, `+0xCC`): 1 while touching screen or attacking.
+const CAM_INFO_TOUCH_ACTIVE: u32 = 0x164;
+/// `[cam_mgr + 0x168]` (`cam_info + 0xD0`): seconds since `CAM_INFO_TOUCH_ACTIVE` last changed.
+const CAM_INFO_TOUCH_ELAPSED: u32 = 0x168;
 /// `[module + 0x08]`: fade weight (`0.0..1.0`) stepped by `f_007460EC`.
 const TURN_FADE: u32 = 0x08;
 /// `[module + 0x0C]`: fade timer elapsed time (`f_005BF8B8` / `f_0029F6F8`).
@@ -1123,6 +1136,10 @@ const TURN_STATE_DONE: u8 = 2;
 /// reticle delta before `f_007462A4` runs).
 static LAND_RETICLE_STEERED: AtomicBool = AtomicBool::new(false);
 static LAND_STEER_TICKS: AtomicU32 = AtomicU32::new(0);
+/// Latches true once the player steers during an active mode 8 jump (Sky Jump /
+/// jump pad) so briefly holding aim steady mid-air does not let mode 8 snap the
+/// camera back behind Pit; clears automatically when `[cam_mgr + 0xC08]` drops to 0.
+static LAND_AERIAL_CAMERA_RELEASED: AtomicBool = AtomicBool::new(false);
 
 /// Whether one tick of land aim mailbox input is the player steering the camera:
 /// a Z-target / recenter command or enough reticle / free camera movement.
@@ -1167,9 +1184,68 @@ pub fn cancelled_active_camera_mode(current_mode: u8, cancelled_mode: u8) -> Opt
     (current_mode == cancelled_mode).then_some(CAM_MODE_FREE)
 }
 
+/// Tracks whether the player has taken manual camera control during an active
+/// mode 8 aerial launch (Sky Jump / jump pad). Once released, mode 8 stays yielded
+/// until Pit lands (`mode8_enabled == false`) so steady mid-air aiming is not
+/// yanked back behind Pit.
+pub fn step_aerial_camera_release(released: bool, mode8_enabled: bool, steering: bool) -> bool {
+    if !mode8_enabled {
+        false
+    } else {
+        released || steering
+    }
+}
+
+/// Whether `override_006d2abc` should report touch-active camera state
+/// (`[cam_mgr + 0x164] = 1`, `[cam_mgr + 0x168] = 0.0`) before `f_00703268` picks
+/// this tick's land camera mode (#83).
+pub fn should_mark_land_cam_touch_active(steering: bool, aerial_released: bool) -> bool {
+    steering || aerial_released
+}
+
+/// Bridges player mouse / stick / gyro land steering into KIU's native
+/// `[cam_info + 0xCC]` / `[cam_info + 0xD0]` touch-active camera fields right after
+/// `f_006D75A8` and right before `f_00703B68` -> `f_00703268` picks this tick's
+/// camera mode. On 3DS hardware, touching the bottom screen sets `+0xCC = 1` and
+/// resets `+0xD0 = 0.0`, which makes Sky Jump / jump-pad mode 8 (`f_0080A474`)
+/// yield cleanly to normal free camera mode 2 so `f_007462A4` accepts player
+/// rotation and `f_0080A65C` does not pull the camera back.
+unsafe fn sync_land_cam_touch_before_mode_pick(
+    ctx: &mut Context,
+    cam_mgr: u32,
+    mark: u32,
+    dx: f32,
+    dy: f32,
+) {
+    if !valid_heap_ptr(cam_mgr) {
+        LAND_AERIAL_CAMERA_RELEASED.store(false, Ordering::Relaxed);
+        return;
+    }
+    let (free_dx, free_dy) = unsafe { (read_f32(ctx, FREE_CAM_DX), read_f32(ctx, FREE_CAM_DY)) };
+    let steer_now = land_camera_steer_input(mark, dx, dy, free_dx, free_dy);
+    let steering = steer_now || LAND_STEER_TICKS.load(Ordering::Relaxed) > 0;
+    let mode8_enabled = unsafe { mem_read8(ctx, cam_mgr + CAM_MGR_MODE8_ENABLED) != 0 };
+    let aerial_released = step_aerial_camera_release(
+        LAND_AERIAL_CAMERA_RELEASED.load(Ordering::Relaxed),
+        mode8_enabled,
+        steering,
+    );
+    LAND_AERIAL_CAMERA_RELEASED.store(aerial_released, Ordering::Relaxed);
+    if should_mark_land_cam_touch_active(steering, aerial_released) {
+        unsafe {
+            mem_write8(ctx, cam_mgr + CAM_INFO_TOUCH_ACTIVE, 1);
+            mem_write32(ctx, cam_mgr + CAM_INFO_TOUCH_ELAPSED, 0);
+            if mode8_enabled {
+                mem_write32(ctx, cam_mgr + CAM_MGR_MODE8 + TURN_FADE, 0);
+                mem_write32(ctx, cam_mgr + CAM_MGR_MODE8 + TURN_FADE_ELAPSED, 0);
+            }
+        }
+    }
+}
+
 /// Runs in `f_007462A4`, after this tick's camera mode was picked (`f_00703268`)
-/// and before the turn modules (`f_007F0660` / `f_00809F4C`) run: while the player
-/// steers, cancels the turns that hardware lets the player interrupt.
+/// and before the turn modules (`f_007F0660` / `f_00809F4C` / `f_0080A65C`) run:
+/// while the player steers, cancels the turns that hardware lets the player interrupt.
 unsafe fn yield_auto_turns_to_player(ctx: &mut Context, cam_mgr: u32) {
     let mark = unsafe { mem_read32(ctx, MAILBOX) };
     let reticle_steered = LAND_RETICLE_STEERED.swap(false, Ordering::Relaxed);
@@ -1178,9 +1254,36 @@ unsafe fn yield_auto_turns_to_player(ctx: &mut Context, cam_mgr: u32) {
     let ticks = step_land_steer_hold(LAND_STEER_TICKS.load(Ordering::Relaxed), input);
     LAND_STEER_TICKS.store(ticks, Ordering::Relaxed);
     if !valid_heap_ptr(cam_mgr) {
+        LAND_AERIAL_CAMERA_RELEASED.store(false, Ordering::Relaxed);
         return;
     }
     let steering = ticks > 0;
+    let mode8_enabled = unsafe { mem_read8(ctx, cam_mgr + CAM_MGR_MODE8_ENABLED) != 0 };
+    let aerial_released = step_aerial_camera_release(
+        LAND_AERIAL_CAMERA_RELEASED.load(Ordering::Relaxed),
+        mode8_enabled,
+        steering,
+    );
+    LAND_AERIAL_CAMERA_RELEASED.store(aerial_released, Ordering::Relaxed);
+    if aerial_released {
+        unsafe {
+            mem_write8(ctx, cam_mgr + CAM_INFO_TOUCH_ACTIVE, 1);
+            mem_write32(ctx, cam_mgr + CAM_INFO_TOUCH_ELAPSED, 0);
+            mem_write32(ctx, cam_mgr + CAM_MGR_MODE8 + TURN_FADE, 0);
+            mem_write32(ctx, cam_mgr + CAM_MGR_MODE8 + TURN_FADE_ELAPSED, 0);
+            let active_mode = mem_read8(ctx, cam_mgr + CAM_MGR_ACTIVE_MODE);
+            if let Some(new_mode) = cancelled_active_camera_mode(active_mode, CAM_MODE_AERIAL) {
+                mem_write8(ctx, cam_mgr + CAM_MGR_ACTIVE_MODE, new_mode);
+            }
+            // Fallback in case `f_00703268` already passed mode 8 via `[sp + 4]`
+            // (e.g. first tick after loading a savestate mid-jump): `f_007462A4`
+            // discards `s0, s1` whenever stack arg `[sp + 4] == 8`.
+            let sp = ctx.r[13];
+            if valid_guest_ptr(sp) && mem_read32(ctx, sp + 4) == CAM_MODE_AERIAL as u32 {
+                mem_write32(ctx, sp + 4, CAM_MODE_FREE as u32);
+            }
+        }
+    }
     for (offset, turn_mode) in PLAYER_CANCELLABLE_TURNS {
         let module = cam_mgr + offset;
         unsafe {
@@ -1230,8 +1333,10 @@ def_override!(fn override_006d2abc<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
             let ctx = &mut (*aot_ctx).ctx;
             // Report `GAME_FLYING` for full-screen Air/Orbit modes (`0x81 == 0`) without
             // clobbering `GAME_ON_FOOT` / `GAME_VEHICLE` when `0x81 != 0`.
-            if mem_read8(ctx, reticle + 0x81) == 0 {
+            let on_land = mem_read8(ctx, reticle + 0x81) != 0;
+            if !on_land {
                 mem_write32(ctx, MAILBOX + 12, GAME_FLYING);
+                LAND_AERIAL_CAMERA_RELEASED.store(false, Ordering::Relaxed);
             }
 
             if mem_read8(ctx, reticle + 0xD5) == 0 {
@@ -1240,6 +1345,17 @@ def_override!(fn override_006d2abc<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                 mem_write32(ctx, reticle + 0x84, flags84 | 2);
 
                 let mark = mem_read32(ctx, MAILBOX);
+                if on_land {
+                    let (steer_dx, steer_dy) = if mark == MOUSE_LOOK || mark == MOUSE_LOOK_FREE {
+                        (
+                            f32::from_bits(mem_read32(ctx, MAILBOX + 4)),
+                            f32::from_bits(mem_read32(ctx, MAILBOX + 8)),
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    sync_land_cam_touch_before_mode_pick(ctx, cam_mgr, mark, steer_dx, steer_dy);
+                }
                 if mark == MOUSE_LOOK_RECENTER
                     || mark == MOUSE_LOOK_HOLD
                     || mark == MOUSE_LOOK_CENTER
@@ -1310,6 +1426,8 @@ def_override!(fn override_006d2abc<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                         mem_write32(ctx, reticle + 0xA8, y.to_bits());
                     }
                 }
+            } else {
+                LAND_AERIAL_CAMERA_RELEASED.store(false, Ordering::Relaxed);
             }
         }
 
@@ -4985,6 +5103,36 @@ mod tests {
         assert_eq!(cancelled_active_camera_mode(4, 6), None);
         assert_eq!(cancelled_active_camera_mode(2, 5), None);
         assert_eq!(cancelled_active_camera_mode(1, 6), None);
+        assert_eq!(cancelled_active_camera_mode(CAM_MODE_AERIAL, CAM_MODE_AERIAL), Some(CAM_MODE_FREE));
+        assert_eq!(cancelled_active_camera_mode(4, CAM_MODE_AERIAL), None);
+    }
+
+    #[test]
+    fn sky_jump_camera_releases_on_steer_and_resets_on_landing() {
+        // Uninterrupted Sky Jump leaves mode 8 alone so camera behaves like hardware.
+        let mut released = step_aerial_camera_release(false, true, false);
+        assert!(!released);
+        assert!(!should_mark_land_cam_touch_active(false, released));
+
+        // The first steering input mid-jump latches mode 8 release.
+        released = step_aerial_camera_release(released, true, true);
+        assert!(released);
+        assert!(should_mark_land_cam_touch_active(true, released));
+
+        // Holding aim steady mid-air (no active steering delta) keeps mode 8 yielded.
+        released = step_aerial_camera_release(released, true, false);
+        assert!(released);
+        assert!(should_mark_land_cam_touch_active(false, released));
+
+        // Landing (`mode8_enabled == false`) clears the latch immediately.
+        released = step_aerial_camera_release(released, false, false);
+        assert!(!released);
+        assert!(!should_mark_land_cam_touch_active(false, released));
+
+        // Steering on the ground still marks touch-active without latching aerial release.
+        released = step_aerial_camera_release(released, false, true);
+        assert!(!released);
+        assert!(should_mark_land_cam_touch_active(true, released));
     }
 
     #[test]
