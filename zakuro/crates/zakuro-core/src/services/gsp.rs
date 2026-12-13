@@ -445,6 +445,7 @@ fn ensure_shared_memory(system: &mut System) -> u32 {
             size: SHARED_MEMORY_SIZE,
             paddr: block.addr,
             mapped_at: None,
+            owns_physical: false,
         }));
     let handle = system
         .kernel

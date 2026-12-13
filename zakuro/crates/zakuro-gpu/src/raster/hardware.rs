@@ -58,14 +58,24 @@ const DEPTH_FORMAT: vk::Format = vk::Format::D24_UNORM_S8_UINT;
 /// floats standing for the console's 24 bits, see float_depth.
 const FLOAT_DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT_S8_UINT;
 
-/// where a batch keeps its vertices, uniforms and uploads.
-const RING_SIZE: u64 = 64 << 20;
+/// Initial and maximum size of each per-batch staging ring (vertices, uniforms, uploads).
+/// Rings start at 8 MiB to save ~224 MiB of pinned host-visible VRAM at boot and lazily
+/// double up to `RING_MAX` (64 MiB) whenever a batch needs more room.
+const RING_INITIAL: u64 = 8 << 20;
+const RING_MAX: u64 = 64 << 20;
+/// Minimum headroom reserved past the ring flush threshold so one draw always fits.
+const RING_MIN_HEADROOM: u64 = 5 << 20;
 /// batches the GPU may be running while the next one is recorded, so the
 /// emulation goes on meanwhile.
 const IN_FLIGHT: usize = 3;
-/// a batch past this much is run before the next draw, so a draw always
-/// finds room.
-const RING_FLUSH: u64 = RING_SIZE / 2;
+
+fn ring_usage() -> vk::BufferUsageFlags {
+    vk::BufferUsageFlags::VERTEX_BUFFER
+        | vk::BufferUsageFlags::INDEX_BUFFER
+        | vk::BufferUsageFlags::UNIFORM_BUFFER
+        | vk::BufferUsageFlags::STORAGE_BUFFER
+        | vk::BufferUsageFlags::TRANSFER_SRC
+}
 
 /// a vertex is six vectors, position, color, texture coordinates 0 and 1,
 /// coordinate 2 with the mapped depth, the quaternion and the view vector.
@@ -2813,6 +2823,7 @@ pub struct Hardware {
     skip_screen_sync: bool,
     ring: Buffer,
     used: u64,
+    ring_target_size: u64,
     readback: Option<Buffer>,
     surfaces: Vec<Surface>,
     /// by the address of the decoded texels.
@@ -3249,6 +3260,7 @@ impl Hardware {
                 max_anisotropy,
                 skip_screen_sync: false,
                 used: 0,
+                ring_target_size: RING_INITIAL,
                 readback: None,
                 surfaces: Vec::new(),
                 textures: QuickMap::default(),
@@ -3347,14 +3359,10 @@ impl Hardware {
                 pipeline_cache_dirty,
                 known_keys: std::collections::HashSet::new(),
             };
-            let ring_usage = vk::BufferUsageFlags::VERTEX_BUFFER
-                | vk::BufferUsageFlags::INDEX_BUFFER
-                | vk::BufferUsageFlags::UNIFORM_BUFFER
-                | vk::BufferUsageFlags::STORAGE_BUFFER
-                | vk::BufferUsageFlags::TRANSFER_SRC;
-            hardware.ring = hardware.buffer(RING_SIZE, ring_usage, false)?;
+            let usage = ring_usage();
+            hardware.ring = hardware.buffer(RING_INITIAL, usage, false)?;
             for i in 0..hardware.free.len() {
-                hardware.free[i].ring = hardware.buffer(RING_SIZE, ring_usage, false)?;
+                hardware.free[i].ring = hardware.buffer(RING_INITIAL, usage, false)?;
             }
             hardware.begin()?;
             hardware.blank = hardware.image(
@@ -4262,11 +4270,24 @@ impl Hardware {
         }
     }
 
+    /// flush threshold for the current ring, keeping at least `RING_MIN_HEADROOM` free for one draw.
+    fn ring_flush(&self) -> u64 {
+        (self.ring.size / 2).min(self.ring.size.saturating_sub(RING_MIN_HEADROOM))
+    }
+
     /// room for size bytes in the ring, where it starts.
     fn stage(&mut self, size: u64, align: u64) -> Result<u64, String> {
         let offset = self.used.next_multiple_of(align);
         if offset + size > self.ring.size {
-            return Err(format!("a draw needs {size} more bytes than a batch has"));
+            if self.used == 0 && offset + size <= RING_MAX {
+                let needed = (offset + size).next_power_of_two().clamp(RING_INITIAL, RING_MAX);
+                let grown = self.buffer(needed, ring_usage(), false)?;
+                let old = std::mem::replace(&mut self.ring, grown);
+                self.destroy_buffer(&old);
+                self.ring_target_size = self.ring_target_size.max(needed);
+            } else {
+                return Err(format!("a draw needs {size} more bytes than a batch has"));
+            }
         }
         self.used = offset + size;
         Ok(offset)
@@ -4894,7 +4915,7 @@ impl Hardware {
                     stencil = scale_up(&stencil, width, height, n);
                 }
                 let texels = values.len() as u64;
-                let in_ring = n == 1 || (texels * 5 <= RING_PICTURE && self.used + texels * 5 + 16 <= RING_FLUSH);
+                let in_ring = n == 1 || (texels * 5 <= RING_PICTURE && self.used + texels * 5 + 16 <= self.ring_flush());
                 let (buffer, depths, staging) = if in_ring {
                     (self.ring.buffer, self.stage(texels * 5, 16)?, None)
                 } else {
@@ -5206,7 +5227,7 @@ impl Hardware {
             Reusable(usize),
             OneShot(Buffer),
         }
-        let staging = if size <= RING_PICTURE && self.used.next_multiple_of(16) + size <= RING_FLUSH {
+        let staging = if size <= RING_PICTURE && self.used.next_multiple_of(16) + size <= self.ring_flush() {
             match self.stage(size, 16) {
                 Ok(offset) => {
                     self.ring(offset, size).copy_from_slice(&picture.texels);
@@ -6393,7 +6414,10 @@ impl Hardware {
         // blocks used again add nothing to the ring, so a batch can run on
         // past where it used to be handed over, which moves when that
         // happens but not what is drawn
-        if self.used > RING_FLUSH {
+        if self.used > self.ring_flush() {
+            if self.ring_target_size < RING_MAX {
+                self.ring_target_size = (self.ring_target_size * 2).min(RING_MAX);
+            }
             self.submit()?;
         }
         self.begin()?;
@@ -8870,9 +8894,12 @@ impl Hardware {
                 ReplayOp::Draw { recorded, delta, base_shading, placed_lerp } => {
                     // the draws' time apart from the twins' restores, when timed
                     self.mark(Work::Draw, false);
-                    if self.used > RING_FLUSH {
+                    if self.used > self.ring_flush() {
                         if *crate::stats::PROBE_ON {
                             crate::stats::PROBE[crate::stats::P_RP_MID].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if self.ring_target_size < RING_MAX {
+                            self.ring_target_size = (self.ring_target_size * 2).min(RING_MAX);
                         }
                         close_pass(self, &mut into);
                         self.submit()?;
@@ -9431,6 +9458,12 @@ impl Hardware {
             surface.checked = false;
         }
         self.used = 0;
+        if self.ring.size < self.ring_target_size {
+            if let Ok(grown) = self.buffer(self.ring_target_size, ring_usage(), false) {
+                let old = std::mem::replace(&mut self.ring, grown);
+                self.destroy_buffer(&old);
+            }
+        }
         self.tables = None;
         self.programs.clear();
         self.uniforms.at = None;
@@ -11281,7 +11314,7 @@ mod tests {
             // mirroring real multi-frame streaming.
             if hw.replacing.0 >= REPLACING_TIME
                 || hw.replacing.1 >= REPLACING_BYTES
-                || hw.used > RING_FLUSH
+                || hw.used > hw.ring_flush()
             {
                 hw.submit().expect("submit batch during 2600-texture stream");
             }
@@ -11806,6 +11839,24 @@ mod tests {
         );
         let (px, _) = hw.replay_pixels(screen).expect("replay_pixels");
         assert_eq!(&px[0..4], &cyan);
+    }
+
+    #[test]
+    fn staging_ring_starts_small_and_grows_on_demand() {
+        let _guard = HD_VK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut hw) = Hardware::new() else { return };
+        assert_eq!(hw.ring.size, RING_INITIAL);
+        assert_eq!(hw.ring_target_size, RING_INITIAL);
+        for slot in &hw.free {
+            assert_eq!(slot.ring.size, RING_INITIAL);
+        }
+        // A single staging request larger than RING_INITIAL on an empty batch lazily doubles the ring.
+        hw.used = 0;
+        let big = RING_INITIAL + 4096;
+        let off = hw.stage(big, 16).expect("grow ring on demand");
+        assert_eq!(off, 0);
+        assert_eq!(hw.ring.size, RING_INITIAL * 2);
+        assert_eq!(hw.ring_target_size, RING_INITIAL * 2);
     }
 }
 

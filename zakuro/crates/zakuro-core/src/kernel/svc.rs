@@ -168,20 +168,24 @@ fn control_memory(system: &mut System) {
                 addr0
             };
             let region = system.kernel.memory_region;
-            let Some(block) = system.memory.phys.allocate_top(region, size) else {
+            let Some(blocks) = system.memory.phys.allocate_pages_top(region, size) else {
                 log::error!("out of heap memory allocating 0x{size:X}");
                 system.cpu.regs[0] = errors::OUT_OF_MEMORY.0;
                 return;
             };
-            system.memory.map(
-                base,
-                block.addr,
-                block.size,
-                perm | Permission::READ,
-                MemoryState::Private,
-            );
-            system.kernel.heap_top = system.kernel.heap_top.max(base + block.size);
-            log::debug!("heap alloc 0x{size:X} at 0x{base:08X}");
+            let mut cursor = base;
+            for block in &blocks {
+                system.memory.map(
+                    cursor,
+                    block.addr,
+                    block.size,
+                    perm | Permission::READ,
+                    MemoryState::Private,
+                );
+                cursor = cursor.wrapping_add(block.size);
+            }
+            system.kernel.heap_top = system.kernel.heap_top.max(cursor);
+            log::debug!("heap alloc 0x{size:X} at 0x{base:08X} ({} physical chunks)", blocks.len());
             system.cpu.regs[0] = 0;
             system.cpu.regs[1] = base;
         }
@@ -296,11 +300,11 @@ fn create_memory_block(system: &mut System) {
     } else {
         crate::memory::MemoryRegion::Base
     };
-    let paddr = if addr == 0 {
+    let (paddr, owns_physical) = if addr == 0 {
         match system.memory.phys.allocate(region, size) {
             Some(block) => {
                 system.memory.zero_physical(block.addr, block.size);
-                block.addr
+                (block.addr, true)
             }
             None => {
                 system.cpu.regs[0] = errors::OUT_OF_MEMORY.0;
@@ -309,7 +313,7 @@ fn create_memory_block(system: &mut System) {
         }
     } else {
         match system.memory.mapping_at(addr) {
-            Some(mapping) => mapping.paddr + (addr - mapping.base),
+            Some(mapping) => (mapping.paddr + (addr - mapping.base), false),
             None => {
                 system.cpu.regs[0] = errors::INVALID_ADDRESS.0;
                 return;
@@ -326,6 +330,7 @@ fn create_memory_block(system: &mut System) {
             size,
             paddr,
             mapped_at: None,
+            owns_physical,
         }));
     let handle = system
         .kernel
@@ -929,10 +934,19 @@ fn wait_synchronization_n(system: &mut System) {
 
 fn close_handle(system: &mut System) {
     let handle = system.cpu.regs[0];
-    system
-        .kernel
-        .handles
-        .close(&mut system.kernel.objects, handle);
+    if let (_, Some(KObject::SharedMemory(block))) =
+        system.kernel.handles.close_returning(&mut system.kernel.objects, handle)
+    {
+        if block.owns_physical {
+            if let Some(mapped) = block.mapped_at {
+                system.memory.unmap(mapped, block.size);
+            }
+            system.memory.phys.free(crate::memory::PhysicalBlock {
+                addr: block.paddr,
+                size: block.size,
+            });
+        }
+    }
     system.cpu.regs[0] = 0;
 }
 

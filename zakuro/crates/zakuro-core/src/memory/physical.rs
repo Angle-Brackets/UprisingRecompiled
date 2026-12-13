@@ -170,6 +170,59 @@ impl PhysicalMemory {
         None
     }
 
+    /// Allocates `size` bytes of FCRAM from the top of `region`, coalescing
+    /// contiguous runs into as few [`PhysicalBlock`]s as possible so fragmented
+    /// virtual heap commits (`MEMOP_ALLOC`) succeed without needing one contiguous run.
+    pub fn allocate_pages_top(
+        &mut self,
+        region: MemoryRegion,
+        size: u32,
+    ) -> Option<Vec<PhysicalBlock>> {
+        let needed = (align_up(size, PAGE_SIZE) / PAGE_SIZE) as usize;
+        if needed == 0 {
+            return Some(Vec::new());
+        }
+        if let Some(block) = self.allocate_top(region, size) {
+            return Some(vec![block]);
+        }
+        let (start, count) = self.region_pages(region);
+        let (start, count) = (start as usize, count as usize);
+        let free_count = self.allocated[start..start + count]
+            .iter()
+            .filter(|&&taken| !taken)
+            .count();
+        if free_count < needed {
+            return None;
+        }
+        let mut blocks = Vec::new();
+        let mut remaining = needed;
+        let mut i = start + count;
+        while i > start && remaining > 0 {
+            i -= 1;
+            if self.allocated[i] {
+                continue;
+            }
+            let run_end = i + 1;
+            let mut run_start = i;
+            let mut run_len = 1usize;
+            while run_start > start && run_len < remaining && !self.allocated[run_start - 1] {
+                run_start -= 1;
+                run_len += 1;
+            }
+            for page in &mut self.allocated[run_start..run_end] {
+                *page = true;
+            }
+            blocks.push(PhysicalBlock {
+                addr: FCRAM_PADDR + (run_start as u32 * PAGE_SIZE),
+                size: run_len as u32 * PAGE_SIZE,
+            });
+            remaining -= run_len;
+            i = run_start;
+        }
+        debug_assert_eq!(remaining, 0);
+        Some(blocks)
+    }
+
     pub fn free(&mut self, block: PhysicalBlock) {
         let first = ((block.addr - FCRAM_PADDR) / PAGE_SIZE) as usize;
         let count = (block.size / PAGE_SIZE) as usize;
@@ -284,5 +337,22 @@ mod tests {
         assert_eq!(phys.region_size(MemoryRegion::Application), 64 << 20);
         assert_eq!(phys.region_size(MemoryRegion::System), 32 << 20);
         assert_eq!(phys.region_size(MemoryRegion::Base), 32 << 20);
+    }
+
+    #[test]
+    fn allocate_pages_top_handles_fragmented_fcram() {
+        let mut phys = PhysicalMemory::new(false, 0x6000);
+        let a = phys.allocate(MemoryRegion::Application, 0x2000).unwrap();
+        let _b = phys.allocate(MemoryRegion::Application, 0x1000).unwrap();
+        let c = phys.allocate(MemoryRegion::Application, 0x2000).unwrap();
+        let _d = phys.allocate(MemoryRegion::Application, 0x1000).unwrap();
+        // Free two non-adjacent 8 KiB holes -> contiguous 16 KiB fails, scattered succeeds.
+        phys.free(a);
+        phys.free(c);
+        assert!(phys.allocate_top(MemoryRegion::Application, 0x4000).is_none());
+        let blocks = phys.allocate_pages_top(MemoryRegion::Application, 0x4000).unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks.iter().map(|b| b.size).sum::<u32>(), 0x4000);
+        assert_eq!(phys.region_free(MemoryRegion::Application), 0);
     }
 }
