@@ -1770,6 +1770,8 @@ pub(crate) struct Portraits {
     pub(crate) profile_sub: u8,
     /// state machine step (`0..=2`) matching Weapon Select / Category Select's top pass.
     weapon_step: u8,
+    /// state machine step (`0..=2`) matching Convert to Hearts top pass (`128x64 Etc1A4` bowl -> `256x256 Etc1` parchment).
+    c2h_step: u8,
     /// state machine step (`0..=3`) matching Gear Hub's top pass
     /// (`1` = Viridi `256x256 L4`, `3` = Palutena `128x256 L4`, `2` = matched `MenEqipUp0005`).
     gear_step: u8,
@@ -1788,9 +1790,9 @@ pub(crate) struct Portraits {
     power_set_shift: f32,
     /// whether `~Power Set X~` has 8+ powers populating its second pill column.
     power_set_two_cols: bool,
-    /// sub-screen (`1` = Weapon List, `2` = Category, `3` = Gear Hub, `4` = Power Configurator) seen since flush.
+    /// sub-screen (`1` = Weapon List, `2` = Category, `3` = Gear Hub, `4` = Power Configurator, `5` = Convert to Hearts) seen since flush.
     weapon_sub_seen: u8,
-    /// active sub-screen (`1` = Weapon List, `2` = Category, `3` = Gear Hub, `4` = Power Configurator).
+    /// active sub-screen (`1` = Weapon List, `2` = Category, `3` = Gear Hub, `4` = Power Configurator, `5` = Convert to Hearts).
     pub(crate) weapon_sub: u8,
     /// consecutive top-screen transfers without Weapon / Category / Gear Hub draws.
     weapon_missed: u8,
@@ -4781,6 +4783,16 @@ fn needs_weapon_top_adjust(registers: &[u32], sub: u8, vertex_count: usize) -> b
                 || (dims == (16 << 16 | 16) && fmt == TextureFormat::Etc1A4)
                 || (dims == (256 << 16 | 32) && fmt == TextureFormat::Etc1A4)
         }
+        5 => {
+            (dims == (16 << 16 | 16) && fmt == TextureFormat::Etc1 && vertex_count >= 100)
+                || (dims == (128 << 16 | 64) && fmt == TextureFormat::Etc1A4 && vertex_count >= 100)
+                || (dims == (128 << 16 | 64) && fmt == TextureFormat::L4)
+                || (dims == (32 << 16 | 64) && fmt == TextureFormat::Etc1A4 && vertex_count >= 50)
+                || (dims == (256 << 16 | 128) && matches!(fmt, TextureFormat::La4 | TextureFormat::Etc1A4))
+                || (dims == (128 << 16 | 32) && fmt == TextureFormat::La4)
+                || (dims == (64 << 16 | 64) && matches!(fmt, TextureFormat::L4 | TextureFormat::Rgba4))
+                || (dims == (256 << 16 | 256) && fmt == TextureFormat::A4)
+        }
         _ => false,
     }
 }
@@ -5335,6 +5347,178 @@ fn draw_weapon_top<M: GpuMemory>(
                 }
             }
         }
+    } else if sub == 5 {
+        // Convert to Hearts (Single-Screen 16:9: Heart Converter Bar Top-Left | Armory List Bottom-Left | Weapon Inspector Right):
+        const BAR_X0: f32 = 2.0;
+        const BAR_Y0: f32 = 9.0;
+        const BAR_SX: f32 = 0.62;
+        const BAR_SY: f32 = 0.56;
+        const PLAQUE_X_S: f32 = 0.80;
+        const PLAQUE_S: f32 = 0.76;
+        const MOD_S: f32 = 0.75;
+        const MOD_Y0: f32 = 79.0;
+
+        let map_bar = |sx: f32, sy: f32| -> (f32, f32) {
+            (BAR_X0 + sx * BAR_SX, BAR_Y0 + (sy - 173.0) * BAR_SY)
+        };
+
+        if dims == (128 << 16 | 64) && fmt == TextureFormat::L4 {
+            // Omit giant Back-hover arrow watermark on the top screen.
+            return Some(0);
+        } else if (dims == (128 << 16 | 64) && fmt == TextureFormat::Etc1A4 && shaded.len() >= 100)
+            || (dims == (16 << 16 | 16) && fmt == TextureFormat::Etc1 && shaded.len() >= 100)
+            || (dims == (32 << 16 | 64) && fmt == TextureFormat::Etc1A4 && shaded.len() >= 50)
+        {
+            if upper < 150.0 && lower > 0.0 && right > 0.0 && left < 420.0 {
+                // During the `Convert all selected items into hearts?` confirmation & cutscene,
+                // KIU raises the 3D Heart Grinder + press to center-stage — frame it cleanly
+                // in the Right Showcase beside the confirmation modal!
+                for v in &mut shaded {
+                    let [sx, sy] = to_top_xy(v);
+                    set_wide_top(
+                        v,
+                        340.0 + (sx - 200.0) * 0.72,
+                        138.0 + (sy - 120.0) * 0.72,
+                    );
+                }
+            } else {
+                // Idle: 3D Heart Grinder Bowl docked at far-left of the Top-Left Heart Converter Bar:
+                for v in &mut shaded {
+                    let [sx, sy] = to_top_xy(v);
+                    let (wx, wy) = map_bar(sx, sy);
+                    set_wide_top(v, wx, wy);
+                }
+            }
+        } else if dims == (128 << 16 | 32) && fmt == TextureFormat::La4 {
+            // Crimson Heart Converter ribbon, pink selected-value pill, and 3 pink `>>>` arrows:
+            for v in &mut shaded {
+                let [sx, sy] = to_top_xy(v);
+                let (wx, wy) = map_bar(sx.clamp(-10.0, 400.0), sy.clamp(169.0, 241.0));
+                set_wide_top(v, wx, wy);
+            }
+        } else if dims == (64 << 16 | 64) && fmt == TextureFormat::Rgba4 && shaded.len() == 6 {
+            if left > 500.0 || right < -100.0 {
+                return Some(0);
+            }
+            if upper >= 150.0 {
+                // Total Hearts pouch at right end of the Top-Left Heart Converter Bar:
+                for v in &mut shaded {
+                    let [sx, sy] = to_top_xy(v);
+                    let (wx, wy) = map_bar(sx, sy);
+                    set_wide_top(v, wx, wy);
+                }
+            } else {
+                // Big floating gold-rimmed Heart emblem (shown when `CONVERT!` is focused):
+                for v in &mut shaded {
+                    let [sx, sy] = to_top_xy(v);
+                    set_wide_top(v, 340.0 + (sx - 200.25), 126.0 + (sy - 97.15));
+                }
+            }
+        } else if dims == (256 << 16 | 128) && fmt == TextureFormat::La4 && shaded.len() == 18 {
+            if right < 180.0 {
+                // `Ranged / Melee / Value` cream Stars Plaque: mirror & right-align flush to `wx = 426.67`:
+                if right < -10.0 {
+                    return Some(0);
+                }
+                disable_cull = true;
+                for v in &mut shaded {
+                    let [sx, sy] = to_top_xy(v);
+                    set_wide_top(
+                        v,
+                        426.66666 - sx * PLAQUE_X_S,
+                        24.0 + (sy - 24.0) * PLAQUE_S,
+                    );
+                }
+            } else {
+                // 6 staggered Modifier pills + curved black-thorn spine, right-aligned at `wx = 426.67`:
+                if left > 395.0 {
+                    return Some(0);
+                }
+                for v in &mut shaded {
+                    let [sx, sy] = to_top_xy(v);
+                    set_wide_top(
+                        v,
+                        426.66666 + (sx - 400.0) * MOD_S,
+                        MOD_Y0 + (sy - 24.6) * MOD_S,
+                    );
+                }
+            }
+        } else if dims == (64 << 16 | 64) && fmt == TextureFormat::L4 && shaded.len() == 6 {
+            // Circular Weapon-Type Medallion placed to the left of the mirrored Stars Plaque:
+            if left > 395.0 {
+                return Some(0);
+            }
+            const MED_S: f32 = 0.66;
+            for v in &mut shaded {
+                let [sx, sy] = to_top_xy(v);
+                set_wide_top(
+                    v,
+                    264.0 + (sx - 274.95) * MED_S,
+                    51.5 + (sy - 174.15) * MED_S,
+                );
+            }
+        } else if dims == (256 << 16 | 128) && fmt == TextureFormat::Etc1A4 && shaded.len() == 6 {
+            // 3D Weapon showcase & shadow below the 6 Modifier pills on the Right Inspector:
+            if right < 10.0 {
+                return Some(0);
+            }
+            const WEP_S: f32 = 0.68;
+            let cx = 0.5 * (left + right);
+            let slide_out = (115.45 - cx).max(0.0);
+            for v in &mut shaded {
+                let [sx, sy] = to_top_xy(v);
+                set_wide_top(
+                    v,
+                    340.0 + (sx - 115.45) * WEP_S + slide_out * 1.6,
+                    195.0 + (sy - 145.65) * WEP_S,
+                );
+            }
+        } else if dims == (256 << 16 | 256)
+            && fmt == TextureFormat::A4
+            && (registers[REG_PRIMITIVE_CONFIG] >> 8 & 3) == 0
+        {
+            for tri in shaded.chunks_exact_mut(3) {
+                let pts = [to_top_xy(&tri[0]), to_top_xy(&tri[1]), to_top_xy(&tri[2])];
+                let cx = (pts[0][0] + pts[1][0] + pts[2][0]) / 3.0;
+                let cy = (pts[0][1] + pts[1][1] + pts[2][1]) / 3.0;
+                if cy >= 195.0 {
+                    // Heart Converter Bar numbers (selected weapon value + Total Hearts pouch count):
+                    for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                        let (wx, wy) = map_bar(sx, sy);
+                        set_wide_top(v, wx, wy);
+                    }
+                } else if cy < 23.0 {
+                    // Header weapon name (`"Bear Claws"`), centered over Right Inspector:
+                    for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                        set_wide_top(v, 340.0 + (sx - 156.0) * 0.92, sy);
+                    }
+                } else if cx < 168.0 {
+                    // `Ranged / Melee / Value` + stars inside mirrored Stars Plaque:
+                    if cx < -10.0 {
+                        for (v, [_, sy]) in tri.iter_mut().zip(pts) {
+                            set_wide_top(v, 500.0, sy);
+                        }
+                    } else {
+                        for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                            set_wide_top(
+                                v,
+                                323.0 + (sx - 23.0) * PLAQUE_S,
+                                24.0 + (sy - 24.0) * PLAQUE_S,
+                            );
+                        }
+                    }
+                } else {
+                    // 6 Modifier pill labels:
+                    for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                        set_wide_top(
+                            v,
+                            426.66666 + (sx - 400.0) * MOD_S,
+                            MOD_Y0 + (sy - 24.6) * MOD_S,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     resources.portraits.adding = true;
@@ -5442,10 +5626,11 @@ fn draw_weapon_bot<M: GpuMemory>(
         return Some(0);
     }
 
-    // On Weapon List (`sub == 1`), `64x8 Rgb565` (`v == 12`) is KIU's top & bottom scroll-clip
-    // mask over scrolled weapon rows — paint as `#FF00FF`; omit `64x8 Rgb565` wallpaper otherwise.
+    // On Weapon List (`sub == 1`) and Convert to Hearts (`sub == 5`), `64x8 Rgb565` (`v == 12`)
+    // is KIU's top & bottom scroll-clip mask over scrolled weapon rows — paint as `#FF00FF`;
+    // omit `64x8 Rgb565` wallpaper otherwise.
     if textured && dims == (64 << 16 | 8) && fmt == TextureFormat::Rgb565 {
-        if sub == 1 && shaded.len() >= 12 {
+        if matches!(sub, 1 | 5) && shaded.len() >= 12 {
             return rasterize_magenta_mask(registers, memory, resources, &mut shaded);
         }
         return Some(0);
@@ -5517,17 +5702,33 @@ fn draw_weapon_bot<M: GpuMemory>(
             let [sx, sy] = to_bot_xy(v);
             set_bot_xy(v, sx + dx, sy);
         }
-    } else if sub == 1 {
+    } else if matches!(sub, 1 | 5) {
         if textured && dims == (256 << 16 | 128) && fmt == TextureFormat::L4 {
             // Clamp the dark well (`v == 24`) and header/side/bottom frame (`v == 39`) strictly
-            // to `[3.0..315.0, 0.0..194.5]` so `[Back]` and `[< ALL Page >]` float cleanly on `#FF00FF`.
+            // to `[3.0..315.0, 0.0..194.5]` so `[Back]` and `[< ALL Page >]` / `[CONVERT!]` float cleanly on `#FF00FF`.
             let y_min = if shaded.len() <= 24 { 29.0 } else { 0.0 };
             for v in &mut shaded {
                 let [sx, sy] = to_bot_xy(v);
                 set_bot_xy(v, sx.clamp(3.0, 315.0), sy.clamp(y_min, 194.5));
             }
+        } else if sub == 5
+            && textured
+            && dims == (128 << 16 | 64)
+            && matches!(fmt, TextureFormat::Etc1A4 | TextureFormat::Rgba4)
+            && shaded.len() == 6
+            && (right - left) > 300.0
+        {
+            // Convert to Hearts on-screen confirmation / Sort / Equipped modal backdrop:
+            // mark modal active so modal text isn't clipped by the weapon-list scroll window,
+            // and keep the 4 corner `#FF00FF` chroma-key probes (`(318.5, 238.5)`, `(318.5, 2.0)`,
+            // `(72.0, 234.0)`, `(1.5, 2.0)`) uncovered so opaque modal backdrops stay visible!
+            resources.portraits.weapon_bot_modal = true;
+            for v in &mut shaded {
+                let [sx, sy] = to_bot_xy(v);
+                set_bot_xy(v, sx.clamp(3.0, 315.0), sy.clamp(4.0, 230.0));
+            }
         } else if !textured && (right - left) > 340.0 {
-            if shaded.len() == 6 {
+            if sub == 1 && shaded.len() == 6 {
                 resources.portraits.weapon_bot_modal = true;
             }
             for v in &mut shaded {
@@ -5539,10 +5740,10 @@ fn draw_weapon_bot<M: GpuMemory>(
             && fmt == TextureFormat::A4
             && (registers[REG_PRIMITIVE_CONFIG] >> 8 & 3) == 0
             && !resources.portraits.weapon_bot_modal
-            && !(lower <= 24.0 || (upper >= 208.0 && lower <= 227.0))
+            && !(lower <= 24.0 || (upper >= 205.0 && lower <= 235.0))
         {
             // Clip partially scrolled weapon-row names & values (`"Viridi Palm 282"`) strictly inside
-            // `[30.0..192.5]` while preserving `"Equipped"`, `"Strength"`, `"1/33"`, and modal text.
+            // `[30.0..192.5]` while preserving `"Equipped"`, `"Strength"`, `"1/33"`, `CONVERT!` heart total, and modal text.
             let mut kept = Vec::with_capacity(shaded.len());
             for tri in shaded.chunks_exact(3) {
                 let ys = [to_bot_xy(&tri[0])[1], to_bot_xy(&tri[1])[1], to_bot_xy(&tri[2])[1]];
@@ -7538,6 +7739,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
         portraits.profile_sub = 0;
         portraits.profile_missed = 0;
         portraits.weapon_step = 0;
+        portraits.c2h_step = 0;
         portraits.gear_step = 0;
         portraits.last_top_color_addr = 0;
         portraits.power_step = 0;
@@ -7573,6 +7775,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
             portraits.mode_top_step = 0;
             portraits.solo_top_step = 0;
             portraits.weapon_step = 0;
+            portraits.c2h_step = 0;
             portraits.gear_step = 0;
             portraits.power_step = 0;
         }
@@ -7950,6 +8153,44 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.solo_top_step = 0;
             }
 
+            // Convert to Hearts (`128x64 Etc1A4` 3D Heart Grinder Bowl `v >= 500` -> `256x256 Etc1` parchment `v >= 100`):
+            if dims == (128 << 16 | 64) && fmt == TextureFormat::Etc1A4 && vertex_count >= 500 {
+                portraits.c2h_step = 1;
+            } else if portraits.c2h_step == 1
+                && dims == (256 << 16 | 256)
+                && fmt == TextureFormat::Etc1
+                && vertex_count >= 100
+            {
+                portraits.c2h_step = 2;
+                portraits.weapon_sub_seen = 5;
+                portraits.weapon_sub = 5;
+                portraits.weapon_active = true;
+                portraits.weapon_missed = 0;
+                portraits.weapon_modal_top = false;
+                portraits.cauldron_active = false;
+                portraits.cauldron_hud_active = false;
+                portraits.chapter_active = false;
+                portraits.chapter_palutena = false;
+                portraits.mode_active = false;
+                portraits.mode_top_latched = false;
+                portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
+                portraits.file_active = false;
+                portraits.profile_active = false;
+                portraits.profile_sub = 0;
+                portraits.profile_missed = 0;
+                portraits.power_set_overlay = false;
+                portraits.power_set_two_cols = false;
+                portraits.together_suppressed = true;
+                portraits.frontend_menu_seen = true;
+            } else {
+                portraits.c2h_step = 0;
+            }
+
             // Weapon List (`512x256 Etc1` -> `256x128 La4`) & Weapon Category (`512x256 Etc1` -> `128x128 L4`):
             if dims == (512 << 16 | 256) && fmt == TextureFormat::Etc1 {
                 portraits.weapon_step = 1;
@@ -8114,6 +8355,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
             portraits.mode_top_step = 0;
             portraits.solo_top_step = 0;
             portraits.weapon_step = 0;
+            portraits.c2h_step = 0;
             portraits.gear_step = 0;
             portraits.power_step = 0;
         }
@@ -21719,5 +21961,16 @@ pub(crate) mod tests {
         note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut p2, 6);
         note_title_draw(&top_tex_regs(128, 64, TextureFormat::L4), &mut p2, 6);
         assert!(p2.weapon_active && p2.weapon_sub == 4 && p2.power_bot_latched && p2.together_suppressed);
+
+        // 4. Convert to Hearts (`128x64 Etc1A4` 3D Heart Grinder Bowl `v >= 500` -> `256x256 Etc1`
+        //    parchment `v >= 100`) latches `weapon_sub == 5` cleanly without false-triggering on
+        //    small quads (`v = 6`).
+        let mut p3 = Portraits::default();
+        note_title_draw(&top_tex_regs(128, 64, TextureFormat::Etc1A4), &mut p3, 6);
+        note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut p3, 6);
+        assert!(!p3.weapon_active && p3.weapon_sub == 0, "small quads must not trigger Convert to Hearts");
+        note_title_draw(&top_tex_regs(128, 64, TextureFormat::Etc1A4), &mut p3, 1530);
+        note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut p3, 186);
+        assert!(p3.weapon_active && p3.weapon_sub == 5 && p3.together_suppressed);
     }
 }

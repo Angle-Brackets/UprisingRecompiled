@@ -11273,9 +11273,12 @@ mod tests {
         assert!(decoded.iter().all(|k| k.vertex == VertexStage::Placed));
         let decoded_eur = read_keys(std::path::Path::new("/nonexistent/0004000000030200.bin"), true);
         assert_eq!(decoded_eur.len(), expected);
+        let decoded_jpn = read_keys(std::path::Path::new("/nonexistent/0004000000030000.bin"), true);
+        assert_eq!(decoded_jpn.len(), expected);
         // Drivers without dynamic blend (e.g. macOS MoltenVK) skip baked dynamic-blend keys.
         assert!(read_keys(std::path::Path::new("/nonexistent/0004000000030100.bin"), false).is_empty());
         assert!(read_keys(std::path::Path::new("/nonexistent/0004000000030200.bin"), false).is_empty());
+        assert!(read_keys(std::path::Path::new("/nonexistent/0004000000030000.bin"), false).is_empty());
         // Non-KIU title should not receive KIU baked keys.
         assert!(read_keys(std::path::Path::new("/nonexistent/0004000000053F00.bin"), true).is_empty());
     }
