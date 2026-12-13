@@ -695,6 +695,10 @@ impl Gpu {
                 .together_rendered_active
                 .store(together_active_now, Relaxed);
             self.flags.together_rendered_valid.store(true, Release);
+            let file_modal_now =
+                self.resources.portraits.file_active && self.resources.portraits.file_modal_seen;
+            self.resources.portraits.file_modal_active = file_modal_now;
+            self.flags.on_file_modal.store(file_modal_now, Relaxed);
             self.resources.portraits.file_bot_painted = false;
             self.resources.portraits.file_bot_home_seen = false;
             self.resources.portraits.file_modal_seen = false;

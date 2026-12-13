@@ -4040,6 +4040,13 @@ fn draw_solo_bot<M: GpuMemory>(
 pub const FILE_BOT_SCALE: f32 = 0.66;
 /// vertical destination center (in `240p` space) for Tome shelf center `(160.0, 95.0)`.
 pub const FILE_BOT_TOMES_Y: f32 = 178.0;
+/// 1:1 unstretched scale factor for File Select sub-prompt modals (e.g. `"Delete this file?"`)
+/// centered on the full `426.67x240` widescreen stage.
+pub const FILE_MODAL_SCALE: f32 = 0.65;
+/// Horizontal destination center (in `426.67x240` space) for File Select modals.
+pub const FILE_MODAL_CENTER_X: f32 = 213.33333;
+/// Vertical destination center (in `426.67x240` space) for File Select modals.
+pub const FILE_MODAL_CENTER_Y: f32 = 120.0;
 
 fn needs_file_top_adjust(registers: &[u32]) -> bool {
     if registers[REG_TEXTURE_CONFIG] & 1 == 0 {
@@ -4249,21 +4256,10 @@ fn draw_file_bot<M: GpuMemory>(
     }
 
     // 2. Omit oversized untextured delete-screen backdrops (`MenSelfileBt0100` `len=12`
-    //    black+red dual-panel quad and `len=66` red starburst mesh) plus `MenCmnWindowBt0000`'s
-    //    oversized `128x64 Etc1A4` modal dimmer quad (`~405x303`). Otherwise `draw_file_bot`
+    //    black+red dual-panel quad and `len=66` red starburst mesh). Otherwise `draw_file_bot`
     //    shrinks them onto the `#00FFFF` chroma canvas where `present_hub.frag` composites them
     //    as opaque black/red blocks clipped at `y = 114`.
     if !textured && shaded.len() != 6 && (right - left) >= 400.0 && (lower - upper) >= 240.0 {
-        return Some(0);
-    }
-    if textured
-        && dims == (128 << 16 | 64)
-        && fmt == TextureFormat::Etc1A4
-        && shaded.len() == 6
-        && (right - left) >= 340.0
-        && (lower - upper) >= 260.0
-    {
-        resources.portraits.file_modal_seen = true;
         return Some(0);
     }
 
@@ -4300,8 +4296,24 @@ fn draw_file_bot<M: GpuMemory>(
     }
 
     // 4. Omit draws parked off-screen (`upper > 350` or `right < -50`).
+    //    Must run before `MenCmnWindowBt0000` modal detection because KIU keeps its dialog
+    //    parked off-screen to the left (`right ~ -143`) on idle File Select.
     if upper > 350.0 || right < -50.0 {
         return Some(0);
+    }
+
+    // 4b. Ignore `MenCmnWindowBt0000` draws parked off-screen on any side (left before
+    //     opening, right after dismissing `No`, or below the viewport), and omit its
+    //     oversized `128x64 Etc1A4` modal dimmer quad (`~405x303`) once on-screen so
+    //     `present_hub.frag` applies a clean full-screen scrim behind the centered modal.
+    if textured && dims == (128 << 16 | 64) && fmt == TextureFormat::Etc1A4 {
+        if right <= 0.0 || left >= 320.0 || lower <= 0.0 || upper >= 240.0 {
+            return Some(0);
+        }
+        if shaded.len() == 6 && (right - left) >= 340.0 && (lower - upper) >= 260.0 {
+            resources.portraits.file_modal_seen = true;
+            return Some(0);
+        }
     }
 
     let triggers_modal = resources.portraits.file_modal_seen
@@ -4317,7 +4329,11 @@ fn draw_file_bot<M: GpuMemory>(
         resources.portraits.file_modal_seen = true;
         for v in &mut shaded {
             let [sx, sy] = to_bot_xy(v);
-            set_wide_xy(v, 213.33333 + (sx - 160.0) * 0.50, 179.0 + (sy - 120.0) * 0.50);
+            set_wide_xy(
+                v,
+                FILE_MODAL_CENTER_X + (sx - 160.0) * FILE_MODAL_SCALE,
+                FILE_MODAL_CENTER_Y + (sy - 120.0) * FILE_MODAL_SCALE,
+            );
         }
         resources.portraits.adding = true;
         let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
@@ -4327,6 +4343,9 @@ fn draw_file_bot<M: GpuMemory>(
 
     // 5. Bottom-left `Back` button (`64x32 La4`, `[3.2, 197.9 .. 50.7, 239.5]`).
     if textured && dims == (64 << 16 | 32) && fmt == TextureFormat::La4 {
+        if resources.portraits.file_modal_active {
+            return Some(0);
+        }
         for v in &mut shaded {
             let [sx, sy] = to_bot_xy(v);
             set_wide_xy(v, 26.0 + (sx - 27.0) * 0.85, 219.5 + (sy - 218.7) * 0.85);
@@ -4342,6 +4361,9 @@ fn draw_file_bot<M: GpuMemory>(
         && ((dims == (128 << 16 | 64) && fmt == TextureFormat::L4)
             || (dims == (32 << 16 | 32) && fmt == TextureFormat::Rgba4 && upper >= 180.0))
     {
+        if resources.portraits.file_modal_active {
+            return Some(0);
+        }
         for v in &mut shaded {
             let [sx, sy] = to_bot_xy(v);
             set_wide_xy(v, 370.0 + (sx - 258.0) * 0.78, 221.0 + (sy - 220.0) * 0.78);
@@ -10532,7 +10554,9 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         resources.portraits.file_missed = 0;
     } else if file_top {
         resources.portraits.file_active = true;
-        resources.portraits.file_modal_active = std::mem::take(&mut resources.portraits.file_modal_seen);
+        if std::mem::take(&mut resources.portraits.file_modal_seen) {
+            resources.portraits.file_modal_active = true;
+        }
         resources.portraits.file_missed = 0;
     } else if resources.portraits.file_active {
         resources.portraits.file_missed = resources.portraits.file_missed.saturating_add(1);

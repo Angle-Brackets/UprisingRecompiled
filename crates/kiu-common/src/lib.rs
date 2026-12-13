@@ -1053,6 +1053,7 @@ pub struct PostFrame {
     pub on_pause: bool,
     pub pause_state: Option<u8>,
     pub profile_state: Option<u8>,
+    pub file_modal: bool,
     pub how_to_play: Option<HowToPlayMode>,
     pub chapter_title_right: Option<f32>,
     pub chapter_palutena: bool,
@@ -1679,6 +1680,7 @@ impl KiuUiState {
             on_pause: on_pause_post,
             pause_state,
             profile_state,
+            file_modal: self.file_modal,
             how_to_play: how_to_play_post,
             chapter_title_right,
             chapter_palutena,
@@ -1722,8 +1724,8 @@ impl KiuUiState {
                 if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
                     let wx = u * 426.66666;
                     let wy = v * 240.0;
-                    let sx = 160.0 + (wx - 213.33333) / 0.50;
-                    let sy = 120.0 + (wy - 179.0) / 0.50;
+                    let sx = 160.0 + (wx - 213.33333) / 0.65;
+                    let sy = 120.0 + (wy - 120.0) / 0.65;
                     if (0.0..=319.0).contains(&sx) && (0.0..=239.0).contains(&sy) {
                         return Some((sx as u16, sy as u16));
                     }
@@ -1891,15 +1893,15 @@ mod tests {
     }
 
     #[test]
-    fn file_modal_touch_maps_lower_center_coordinates_without_bottom_crop() {
+    fn file_modal_touch_maps_centered_coordinates_without_bottom_crop() {
         let mut ui = KiuUiState::new();
         ui.layout = ScreenLayout::FileSelect;
         ui.file_modal = true;
-        // Center of 1280x720 lower half (`wx = 213.333`, `wy = 179.0`) maps to bottom `(160, 120)`.
-        let center = ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 640.0, 179.0 * 3.0);
+        // Center of 1280x720 (`wx = 213.333`, `wy = 120.0`) maps to bottom `(160, 120)`.
+        let center = ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 640.0, 120.0 * 3.0);
         assert_eq!(center, Some((160, 120)));
-        // Bottom Confirm/Cancel band (`sy = 220` -> `wy = 229`) remains inside 240p and hits cleanly!
-        let bottom_btn = ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 640.0, 229.0 * 3.0);
+        // Bottom Confirm/Cancel band (`sy = 220` -> `wy = 185.0`) remains inside 240p and hits cleanly!
+        let bottom_btn = ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 640.0, 185.0 * 3.0);
         assert_eq!(bottom_btn, Some((160, 220)));
     }
 

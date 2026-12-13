@@ -865,6 +865,10 @@ pub trait Presenter {
     /// chroma-keyed pills, `2` = Birthday Entry framed card, `3` = Notice dialog framed card).
     fn set_profile_state(&mut self, _sub: u8) {}
 
+    /// whether `ScreenLayout::FileSelect` is currently displaying a centered sub-prompt modal
+    /// (such as `"Delete this file?"`), unclipping `p.y >= 114.0` and dimming the backdrop.
+    fn set_file_modal(&mut self, _active: bool) {}
+
     /// fraction (`0.80..=1.0`) of the window/swapchain used for the active
     /// display area, centering it inside black overscan borders on TVs.
     fn set_safe_area(&mut self, _factor: f32) {}

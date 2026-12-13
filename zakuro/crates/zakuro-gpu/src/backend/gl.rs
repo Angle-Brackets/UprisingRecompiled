@@ -213,6 +213,7 @@ pub struct GlPresenter {
     together_teams_slide: f32,
     together_teams_anim_last: Option<std::time::Instant>,
     profile_sub: u8,
+    file_modal: bool,
 }
 
 impl GlPresenter {
@@ -318,6 +319,7 @@ impl GlPresenter {
             together_teams_slide: 0.0,
             together_teams_anim_last: None,
             profile_sub: 1,
+            file_modal: false,
         })
     }
 
@@ -600,6 +602,8 @@ impl Presenter for GlPresenter {
                     (self.pause_sub as f32, 0.0)
                 } else if self.arrangement == ScreenLayout::NewFileProfile {
                     (self.profile_sub as f32, 0.0)
+                } else if self.arrangement == ScreenLayout::FileSelect {
+                    (if self.file_modal { 1.0 } else { 0.0 }, 0.0)
                 } else if self.arrangement == ScreenLayout::Together {
                     let pad1 = super::step_together_teams_slide(
                         &mut self.together_teams_slide,
@@ -714,6 +718,10 @@ impl Presenter for GlPresenter {
 
     fn set_profile_state(&mut self, sub: u8) {
         self.profile_sub = sub;
+    }
+
+    fn set_file_modal(&mut self, active: bool) {
+        self.file_modal = active;
     }
 
     fn set_safe_area(&mut self, factor: f32) {

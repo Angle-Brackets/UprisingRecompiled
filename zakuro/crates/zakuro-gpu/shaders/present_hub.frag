@@ -168,13 +168,18 @@ void main() {
         // 1. Native Top-Screen lined rainbow parchment + outer corner vines/wings/wave +
         //    1:1 Speech-Bubble Save Summary in the upper half.
         vec3 col = sample_top(uv, duv);
+        bool file_modal = crop.pad0 > 0.5;
+        if (file_modal) {
+            col *= 0.55;
+        }
 
         // 2. Superimpose KIU's 3 leather-bound Tomes (`I / II / III`), connected speech-bubble
         //    pointer tail (`p.y >= 114.0`, emerging from the black Speech Bubble below text),
-        //    `Back`, `How to Play`, and sub-prompts keyed analytically from `#00FFFF` (`0, 1, 1`).
+        //    `Back`, `How to Play`, and centered sub-prompt modals (`file_modal` unclips `p.y`)
+        //    keyed analytically from `#00FFFF` (`0, 1, 1`).
         vec3 ref_bg = sample_bot_fast(vec2(4.0 / W, 4.0 / H));
         float ref_cyan = min(ref_bg.g, ref_bg.b) - ref_bg.r;
-        if (ref_cyan > 0.05 && p.y >= 114.0) {
+        if (ref_cyan > 0.05 && (file_modal || p.y >= 114.0)) {
             vec3 b_col = sample_bot(uv, duv);
             vec3 c_norm = clamp((b_col - ref_bg) / ref_cyan + vec3(0.0, 1.0, 1.0), 0.0, 1.0);
             float bg_amt = clamp(

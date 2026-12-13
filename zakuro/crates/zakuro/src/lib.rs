@@ -9149,6 +9149,7 @@ impl App {
                     if let Some(sub) = post.profile_state {
                         backend.set_profile_state(sub);
                     }
+                    backend.set_file_modal(post.file_modal);
                     if let Some(title_r) = post.chapter_title_right {
                         backend.set_chapter_state(title_r);
                         backend.set_chapter_palutena(post.chapter_palutena);
