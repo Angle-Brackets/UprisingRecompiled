@@ -547,6 +547,7 @@ fn init_app(
             let mut kb = Keyboard::new(settings.keys.clone());
             kb.set_sprint_mode(settings.sprint_mode);
             kb.set_air_manual_barrel_roll(settings.air_manual_barrel_roll);
+            kb.set_walk_by_default(settings.walk_by_default);
             kb
         },
         sprint: input::SprintController::default(),
@@ -6678,6 +6679,7 @@ impl App {
         self.keyboard.set_keys(self.live_keys.clone());
         self.keyboard.set_sprint_mode(self.settings.sprint_mode);
         self.keyboard.set_air_manual_barrel_roll(self.settings.air_manual_barrel_roll);
+        self.keyboard.set_walk_by_default(self.settings.walk_by_default);
         self.sprint.reset();
         self.gamepads.set_buttons(self.live_pad.clone());
         self.gamepads.set_deadzone(self.settings.pad_deadzone);
@@ -8659,6 +8661,8 @@ impl App {
                 self.prompts_stale = true;
             }
             self.keyboard.set_in_vehicle(in_battle_controls && game.game_mode == input::GAME_VEHICLE);
+            self.keyboard.set_on_foot(on_foot);
+            self.keyboard.set_sprint_latched(self.sprint.is_toggled());
             self.gamepads.set_menu_dpad(is_kiu && !in_battle_controls);
             // the gyro points at the game's menus (not at this app's own windows)
             self.gyro_pointer_on = is_kiu

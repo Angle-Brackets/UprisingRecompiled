@@ -3594,6 +3594,10 @@ pub struct Settings {
     /// reposition dashes when sweeping the reticle across enemies (#50).
     #[serde(default)]
     pub reposition_dash_lock_on_only: bool,
+    /// When enabled, keyboard WASD moves at walking pace (`0.5x` Circle Pad) on foot by default.
+    /// Holding Shift (Classic) or using the Sprint binding (Dedicated) restores full speed (`1.0x`).
+    #[serde(default)]
+    pub walk_by_default: bool,
     /// Controller Right Stick on-foot camera pan mode (Hold/Toggle or Always-On Direct Camera).
     #[serde(default, deserialize_with = "or_default")]
     pub pad_stick_camera_mode: CameraPanMode,
@@ -3797,6 +3801,7 @@ impl Default for Settings {
             pad_sprint_mode: SprintMode::Classic,
             air_manual_barrel_roll: false,
             reposition_dash_lock_on_only: false,
+            walk_by_default: false,
             pad_stick_camera_mode: CameraPanMode::Hold,
             pad_gyro_camera_mode: CameraPanMode::Hold,
             pad_gyro_menu_pointer: false,

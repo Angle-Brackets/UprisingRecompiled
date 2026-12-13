@@ -5671,6 +5671,14 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                     "Only trigger Pit's close-range blue reposition dash while actively locked onto a target (prevents accidental reposition dashes when sweeping the reticle over nearby enemies).",
                     |ui| ui.checkbox(&mut settings.reposition_dash_lock_on_only, ""),
                 );
+                if !cfg!(target_os = "android") {
+                    row(
+                        ui,
+                        "Walk by default",
+                        "Move at walking pace with WASD on foot by default. Hold Shift (Classic) or use Sprint (Dedicated) to move at full speed.",
+                        |ui| ui.checkbox(&mut settings.walk_by_default, ""),
+                    );
+                }
             }
         });
 

@@ -186,6 +186,9 @@ pub struct Keyboard {
     keys: Keys,
     sprint_mode: SprintMode,
     air_manual_barrel_roll: bool,
+    walk_by_default: bool,
+    on_foot: bool,
+    sprint_latched: bool,
     buttons: PadState,
     /// the circle pad keys held, up, down, left, right.
     circle: [bool; 4],
@@ -753,6 +756,18 @@ impl Keyboard {
                 self.walk = false;
             }
         }
+    }
+
+    pub fn set_walk_by_default(&mut self, enabled: bool) {
+        self.walk_by_default = enabled;
+    }
+
+    pub fn set_on_foot(&mut self, on_foot: bool) {
+        self.on_foot = on_foot;
+    }
+
+    pub fn set_sprint_latched(&mut self, latched: bool) {
+        self.sprint_latched = latched;
     }
 
     pub fn sprint_held(&self) -> bool {
@@ -1505,7 +1520,18 @@ impl Keyboard {
         // holding two opposite keys cancels out, which is what a real stick
         // would do
         let axis = |plus: bool, minus: bool| plus as i8 as f32 - minus as i8 as f32;
-        let pace = if self.walk { 0.5 } else { 1.0 };
+        let pace = if self.walk_by_default && self.on_foot && !self.in_vehicle {
+            let run_requested = match self.sprint_mode {
+                SprintMode::Classic => self.walk || (self.air_manual_barrel_roll && self.sprint_held()),
+                SprintMode::HoldButton => self.sprint_held(),
+                SprintMode::ToggleButton => self.sprint_latched,
+            };
+            if run_requested { 1.0 } else { 0.5 }
+        } else if self.walk {
+            0.5
+        } else {
+            1.0
+        };
         let up = self.circle[0] || self.wheel_circle[0] > 0;
         let down = self.circle[1] || self.wheel_circle[1] > 0;
         let left = self.circle[2] || self.wheel_circle[2] > 0;
@@ -1845,6 +1871,45 @@ mod tests {
         keyboard.key(PhysicalKey::Code(KeyCode::KeyD), true);
         keyboard.key(PhysicalKey::Code(KeyCode::ShiftLeft), true);
         assert_eq!(keyboard.state().circle_x, 0.5);
+    }
+
+    #[test]
+    fn walk_by_default_throttles_on_foot_and_restores_on_shift_or_sprint() {
+        let mut keyboard = Keyboard::new(Keys::default());
+        keyboard.set_walk_by_default(true);
+        keyboard.key(PhysicalKey::Code(KeyCode::KeyW), true);
+
+        // Menus / flight (`on_foot == false`) stay at full 1.0 pace.
+        assert_eq!(keyboard.state().circle_y, 1.0);
+
+        // On foot in Classic mode: walks at 0.5 by default, Shift runs at 1.0.
+        keyboard.set_on_foot(true);
+        assert_eq!(keyboard.state().circle_y, 0.5);
+        keyboard.key(PhysicalKey::Code(KeyCode::ShiftLeft), true);
+        assert_eq!(keyboard.state().circle_y, 1.0);
+        // Works even when Air Manual Barrel Roll is also enabled.
+        keyboard.set_air_manual_barrel_roll(true);
+        assert_eq!(keyboard.state().circle_y, 1.0);
+        keyboard.key(PhysicalKey::Code(KeyCode::ShiftLeft), false);
+        assert_eq!(keyboard.state().circle_y, 0.5);
+
+        // Dedicated Hold mode: walks at 0.5 until Sprint is held.
+        keyboard.set_sprint_mode(SprintMode::HoldButton);
+        assert_eq!(keyboard.state().circle_y, 0.5);
+        keyboard.key(PhysicalKey::Code(KeyCode::ShiftLeft), true);
+        assert_eq!(keyboard.state().circle_y, 1.0);
+        keyboard.key(PhysicalKey::Code(KeyCode::ShiftLeft), false);
+
+        // Dedicated Toggle mode: follows latched sprint state.
+        keyboard.set_sprint_mode(SprintMode::ToggleButton);
+        assert_eq!(keyboard.state().circle_y, 0.5);
+        keyboard.set_sprint_latched(true);
+        assert_eq!(keyboard.state().circle_y, 1.0);
+        keyboard.set_sprint_latched(false);
+
+        // Vehicles stay at full 1.0 pace even if on_foot were set.
+        keyboard.set_in_vehicle(true);
+        assert_eq!(keyboard.state().circle_y, 1.0);
     }
 
     #[test]
