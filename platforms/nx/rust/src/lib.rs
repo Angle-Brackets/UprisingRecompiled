@@ -477,6 +477,8 @@ pub struct Unx {
     together_sub: u8,
     together_modal: bool,
     together_drawer: bool,
+    /// last observed `kiu_common::native_60fps_active()` state for clean 30 <-> 60 transitions
+    prev_native_60fps_active: bool,
     /// battle resolution steps dropped by smooth_guard during the current
     /// battle so smooth mode stays on (0 or 1, cleared when the scene changes)
     battle_scale_drop: u32,
@@ -631,7 +633,12 @@ impl Bench {
 /// loads a save state from the SD card, see the cmd.txt commands.
 fn load_slot(system: &mut System, slot: &str) -> Result<String, String> {
     let file = format!("sdmc:/switch/uprisingnx/{slot}.zst");
-    std::fs::read(&file).map_err(|e| e.to_string()).and_then(|bytes| system.load_state(&bytes).map(|_| "loaded".to_string()))
+    std::fs::read(&file).map_err(|e| e.to_string()).and_then(|bytes| {
+        system.load_state(&bytes).map(|_| {
+            kiu_common::reset_60fps_runtime_state();
+            "loaded".to_string()
+        })
+    })
 }
 
 /// starts the next slot of a benchmark, or ends it, writing what it has.
@@ -709,6 +716,7 @@ impl Unx {
     /// and menu transitions never display morphed in-between frames.
     fn smooth_allowed(&self) -> bool {
         self.smooth.wanted
+            && !kiu_common::native_60fps_active()
             && !self.title_boosted
             && self.out_of_play <= 2
             && self.layout == ScreenLayout::TopOnly
@@ -734,6 +742,9 @@ impl Unx {
     /// aspect ratio, and smooth mode (unless env.txt decides it)
     fn apply_settings(&mut self) {
         self.sync_aspect();
+        kiu_common::set_native_60fps_wanted(
+            self.settings.native_60fps() && !kiu_common::together_active(),
+        );
         if self.fixed_resolution.is_none() {
             let target = self.auto_scale();
             self.set_scale(target);
@@ -754,6 +765,11 @@ impl Unx {
             }
             let on = self.smooth_allowed();
             self.set_smooth(on);
+        } else {
+            let on = self.smooth_allowed();
+            if on != self.smooth.on {
+                self.set_smooth(on);
+            }
         }
     }
 
@@ -763,7 +779,7 @@ impl Unx {
             return Overlay::default();
         }
         let (width, height) = self.presenter.extent();
-        let now = (self.system.gpu.scale(), self.smooth.on);
+        let now = (self.system.gpu.scale(), self.smooth.on, kiu_common::native_60fps_active());
         let badge = self.updater.title_badge();
         self.menu.overlay(&self.settings, self.docked, now, width, height, self.on_title, badge)
     }
@@ -1265,6 +1281,10 @@ pub unsafe extern "C" fn unx_create(nwindow: *mut c_void, rom: *const c_char, da
             }
         });
     start_watchdog();
+    kiu_common::reset_60fps_runtime_state();
+    kiu_common::set_together_active(false);
+    kiu_common::set_movie_active(false);
+    kiu_common::set_native_60fps_wanted(settings.native_60fps());
     log::info!("unx: loaded {rom} in {:?}", started.elapsed());
     let update_prerelease = settings.update_prerelease();
     Box::into_raw(Box::new(UnxHandle::Running(Box::new(Unx {
@@ -1310,6 +1330,7 @@ pub unsafe extern "C" fn unx_create(nwindow: *mut c_void, rom: *const c_char, da
         together_sub: 0,
         together_modal: false,
         together_drawer: false,
+        prev_native_60fps_active: false,
         battle_scale_drop: 0,
         host_last: 0,
         smooth: Smooth {
@@ -1874,6 +1895,13 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
         together_sub_pre,
         unx.together_modal,
     );
+    let in_together = unx.system.services.uds.is_initialized()
+        || kiu_common::is_online_manager_active(&mut unx.system.memory)
+        || guest_together_pre.is_some();
+    let movie_active = unx.system.services.y2r.is_movie_active();
+    kiu_common::set_together_active(in_together);
+    kiu_common::set_movie_active(movie_active);
+    kiu_common::set_native_60fps_wanted(unx.settings.native_60fps() && !in_together);
 
     let started = Instant::now();
     FRAME_PHASE.store(PHASE_EMULATING, std::sync::atomic::Ordering::Release);
@@ -1881,6 +1909,19 @@ pub unsafe extern "C" fn unx_frame(handle: *mut UnxHandle, input: *const UnxInpu
     FRAME_PHASE.store(PHASE_IDLE, std::sync::atomic::Ordering::Release);
     let took = started.elapsed();
     unx.frame += 1;
+    let now_native_60 = kiu_common::native_60fps_active();
+    if now_native_60 != unx.prev_native_60fps_active {
+        unx.prev_native_60fps_active = now_native_60;
+        log::info!(
+            "unx: native 60 FPS -> {}",
+            if now_native_60 { "active" } else { "inactive" }
+        );
+        unx.system.reset_interpolation();
+        let on = unx.smooth_allowed();
+        if on != unx.smooth.on {
+            unx.set_smooth(on);
+        }
+    }
     let audio = unx.system.take_audio();
     if !audio.is_empty() {
         nx_audio_play(audio.as_ptr() as *const i16, audio.len() as u32);
@@ -2428,5 +2469,9 @@ pub unsafe extern "C" fn unx_destroy(handle: *mut UnxHandle) {
         }
         drop(boxed);
     }
+    kiu_common::reset_60fps_runtime_state();
+    kiu_common::set_together_active(false);
+    kiu_common::set_movie_active(false);
+    kiu_common::set_native_60fps_wanted(false);
     stop_reporter();
 }

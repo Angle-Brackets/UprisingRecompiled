@@ -211,6 +211,7 @@ enum Row {
     Preset,
     BattleScale,
     MenuScale,
+    Native60Fps,
     Smooth,
     DynamicRes,
     AspectRatio,
@@ -238,6 +239,7 @@ const VIDEO_ROWS: &[Row] = &[
     Row::Preset,
     Row::BattleScale,
     Row::MenuScale,
+    Row::Native60Fps,
     Row::Smooth,
     Row::DynamicRes,
     Row::AspectRatio,
@@ -266,11 +268,12 @@ const SYSTEM_ROWS: &[Row] = &[
     Row::Quit,
 ];
 
-const ALL_ROWS: [Row; 24] = [
+const ALL_ROWS: [Row; 25] = [
     Row::Editing,
     Row::Preset,
     Row::BattleScale,
     Row::MenuScale,
+    Row::Native60Fps,
     Row::Smooth,
     Row::DynamicRes,
     Row::AspectRatio,
@@ -303,6 +306,7 @@ impl Row {
             Row::Preset => "Preset",
             Row::BattleScale => "Battle resolution",
             Row::MenuScale => "Menu resolution",
+            Row::Native60Fps => "Native 60 fps (exp.)",
             Row::Smooth => "Smooth mode (60 fps)",
             Row::DynamicRes => "Dynamic resolution",
             Row::AspectRatio => "Aspect ratio",
@@ -338,6 +342,7 @@ impl Row {
             }
             Row::BattleScale => "How sharp battles are drawn, in multiples of the 3DS screen. Higher looks better but can drop below 30 fps or turn smooth mode off. Changing it makes the preset Custom.",
             Row::MenuScale => "How sharp everything outside battles is drawn: menus, the hub and cutscenes. Changing it makes the preset Custom.",
+            Row::Native60Fps => "Runs gameplay natively at 60 Hz with zero interpolation latency (auto-30 in Together Mode & 30 fps movies). Doubles CPU/GPU load; best at 1x-2x or docked. Disables Smooth mode while active.",
             Row::Smooth => "Draws an in-between frame at 1 step lower resolution for 60 fps. Briefly pauses and resumes automatically if the GPU falls behind. Changing it makes the preset Custom.",
             Row::DynamicRes => "Off (default): keeps your chosen battle resolution fixed; only in-between 60 fps frames render lower. On: tries dropping real battle resolution 1 step before pausing smooth mode.",
             Row::AspectRatio => "16:9 Widescreen (default): fills the full Switch screen with native 16:9 3D rendering and no side black bars. 5:3 (3DS): original 3DS top-screen proportion.",
@@ -776,6 +781,11 @@ impl Menu {
                 *scale = (*scale as i32 + delta).clamp(1, 4) as u32;
                 Changed::Video
             }
+            Row::Native60Fps => {
+                let value = if settings.native_60fps() { "0" } else { "1" };
+                set_control(settings, "native_60fps", value.into());
+                Changed::Video
+            }
             Row::Smooth => {
                 let video = mode.customize(docked);
                 video.smooth = !video.smooth;
@@ -919,7 +929,7 @@ impl Menu {
         &mut self,
         settings: &Settings,
         docked: bool,
-        now: (u32, bool),
+        now: (u32, bool, bool),
         width: u32,
         height: u32,
         show_version: bool,
@@ -982,7 +992,7 @@ impl Menu {
         overlay
     }
 
-    fn paint_menu(&self, painter: &mut Painter, settings: &Settings, docked_now: bool, now: (u32, bool), width: u32, height: u32) {
+    fn paint_menu(&self, painter: &mut Painter, settings: &Settings, docked_now: bool, now: (u32, bool, bool), width: u32, height: u32) {
         let atlas = painter.atlas;
         let docked = self.editing_docked;
         let mode = settings.mode(docked);
@@ -1002,6 +1012,7 @@ impl Menu {
                 },
                 Row::BattleScale => scale(video.battle_scale),
                 Row::MenuScale => scale(video.menu_scale),
+                Row::Native60Fps => flag(settings.native_60fps()),
                 Row::Smooth => flag(video.smooth),
                 Row::DynamicRes => flag(settings.smooth_scale_drop()),
                 Row::AspectRatio => {
@@ -1290,8 +1301,12 @@ impl Menu {
         }
 
         // Footer bar: live video state on left, navigation hints on right.
-        let (now_scale, now_smooth) = now;
-        let left_help = format!("Running {now_scale}x, smooth {}", if now_smooth { "on" } else { "off" });
+        let (now_scale, now_smooth, now_native_60) = now;
+        let left_help = if now_native_60 {
+            format!("Running {now_scale}x, native 60 fps")
+        } else {
+            format!("Running {now_scale}x, smooth {}", if now_smooth { "on" } else { "off" })
+        };
         let right_help = "L/R: Tab   A/Left/Right: Change   B: Close";
         let fy = top + panel_h - line * 0.92;
         painter.text(left + margin, fy, &left_help, small, color(135, 146, 174, 255));

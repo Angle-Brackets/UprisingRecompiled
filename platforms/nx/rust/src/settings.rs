@@ -83,7 +83,7 @@ impl Mode {
 }
 
 /// the aim and HUD keys, each the env var the runtime reads
-const CONTROLS: [(&str, &str); 13] = [
+const CONTROLS: [(&str, &str); 14] = [
     ("right_stick_aim", "UNX_RIGHT_STICK_AIM"),
     ("gyro_aim", "UNX_GYRO_AIM"),
     ("gyro_speed", "UNX_GYRO_SPEED"),
@@ -96,6 +96,7 @@ const CONTROLS: [(&str, &str); 13] = [
     ("aspect_ratio", "UNX_ASPECT_RATIO"),
     ("minus_button", "UNX_MINUS_BUTTON"),
     ("smooth_scale_drop", "UNX_SMOOTH_SCALE_DROP"),
+    ("native_60fps", "UNX_NATIVE_60FPS"),
     ("update_prerelease", "UNX_UPDATE_PRERELEASE"),
 ];
 
@@ -126,6 +127,7 @@ impl Default for Settings {
                 ("aspect_ratio".into(), "16:9".into()),
                 ("minus_button".into(), "menu".into()),
                 ("smooth_scale_drop".into(), "0".into()),
+                ("native_60fps".into(), "0".into()),
                 ("update_prerelease".into(), "0".into()),
             ],
         }
@@ -260,6 +262,7 @@ impl Settings {
              # aspect_ratio: 16:9 (fills the Switch display; default) or 5:3 (original 3DS proportion)\n\
              # minus_button: menu (Minus alone opens the settings menu) or select (the 3DS's Select)\n\
              # smooth_scale_drop: 0 (keep battle resolution fixed; default) or 1 (drop 1x before pausing smooth mode)\n\
+             # native_60fps: 0 (off; default) or 1 (experimental native 60 Hz simulation; auto-30 in Together/movies)\n\
              # update_prerelease: 0 (stable releases only; default) or 1 (also check pre-releases / RCs)\n\
              [controls]\n",
         );
@@ -292,6 +295,15 @@ impl Settings {
         self.controls
             .iter()
             .find(|(k, _)| k == "smooth_scale_drop")
+            .is_some_and(|(_, v)| on_off(&v.trim().to_ascii_lowercase()).unwrap_or(false))
+    }
+
+    /// Whether experimental native 60 Hz gameplay simulation is enabled
+    /// (automatically falls back to 30 FPS in Together Mode and 30 FPS movies).
+    pub fn native_60fps(&self) -> bool {
+        self.controls
+            .iter()
+            .find(|(k, _)| k == "native_60fps")
             .is_some_and(|(_, v)| on_off(&v.trim().to_ascii_lowercase()).unwrap_or(false))
     }
 
@@ -385,5 +397,14 @@ mod tests {
         let override_one = Settings::parse("[controls]\naim_invert_y = 1\naim_invert_y_land = 0\n");
         assert_eq!(override_one.controls.iter().find(|(k, _)| k == "aim_invert_y_air").map(|(_, v)| v.as_str()), Some("1"));
         assert_eq!(override_one.controls.iter().find(|(k, _)| k == "aim_invert_y_land").map(|(_, v)| v.as_str()), Some("0"));
+    }
+
+    #[test]
+    fn native_60fps_defaults_off_and_round_trips() {
+        let defaults = Settings::default();
+        assert!(!defaults.native_60fps());
+        let parsed = Settings::parse("[controls]\nnative_60fps = 1\n");
+        assert!(parsed.native_60fps());
+        assert!(Settings::parse(&parsed.to_text()).native_60fps());
     }
 }
