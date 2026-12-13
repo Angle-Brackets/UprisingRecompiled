@@ -8651,6 +8651,7 @@ impl App {
                 && self.settings.air_manual_barrel_roll;
             let kb_sprint_dedicated = (on_foot && self.settings.sprint_mode.is_dedicated()) || air_barrel_roll;
             let pad_sprint_dedicated = (on_foot && self.settings.pad_sprint_mode.is_dedicated()) || air_barrel_roll;
+            let in_dodge_battle = on_foot || want_flight_bindings;
             // Ground <-> Flight bindings follow active combat mode (menus/lobby always use Ground).
             if want_flight_bindings != self.bindings_flying {
                 self.bindings_flying = want_flight_bindings;
@@ -8749,6 +8750,7 @@ impl App {
                     kb_state,
                     suppress_select,
                     pad_sprint_dedicated,
+                    in_dodge_battle,
                 ),
             };
             if kiu_pre.is_some_and(|pre| pre.on_title) && (!input.buttons.is_empty() || self.mouse_down) {
@@ -8909,6 +8911,12 @@ impl App {
                 };
                 self.menus.toast = Some((msg.to_owned(), Instant::now()));
             }
+            let tap_dodge_held = self.keyboard.dodge_held() || self.gamepads.dodge_held();
+            self.sprint.step_tap_dodge(
+                in_dodge_battle,
+                tap_dodge_held,
+                &mut game.system.memory.host_mailbox[kiu_common::MAILBOX_SPRINT_WORD],
+            );
             if input.touch.is_none()
                 && !menu_blocks_pad
                 && self.android_secondary_active == Some(Screen::Bottom)

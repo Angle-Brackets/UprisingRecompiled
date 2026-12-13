@@ -22,6 +22,9 @@ pub struct SprintController {
     air_mode: bool,
     trigger_ttl: u8,
     trigger_sent: bool,
+    dodge_prev_held: bool,
+    dodge_ttl: u8,
+    dodge_sent: bool,
 }
 
 impl SprintController {
@@ -178,6 +181,33 @@ impl SprintController {
         }
         *mailbox_word = flags;
     }
+
+    /// ORs the Dedicated Tap Dodge bit (`SPRINT_FLAG_TAP_DODGE`) into `mailbox_word`
+    /// on the press edge of the Dodge binding during Land or Air Battles, without
+    /// disturbing Sprint / Manual Air Barrel Roll bits.
+    pub fn step_tap_dodge(&mut self, in_battle: bool, dodge_held: bool, mailbox_word: &mut u32) {
+        if !in_battle {
+            self.dodge_prev_held = dodge_held;
+            self.dodge_ttl = 0;
+            self.dodge_sent = false;
+            return;
+        }
+        if self.dodge_sent && (*mailbox_word & kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED) != 0 {
+            self.dodge_ttl = 0;
+            self.dodge_sent = false;
+        }
+        if dodge_held && !self.dodge_prev_held {
+            self.dodge_ttl = SPRINT_TRIGGER_BUFFER_FRAMES;
+        }
+        self.dodge_prev_held = dodge_held;
+        if self.dodge_ttl > 0 {
+            *mailbox_word |= kiu_common::SPRINT_FLAG_TAP_DODGE;
+            self.dodge_ttl -= 1;
+            self.dodge_sent = true;
+        } else {
+            self.dodge_sent = false;
+        }
+    }
 }
 
 /// accumulates key state between frames.
@@ -224,6 +254,10 @@ pub struct Keyboard {
     sprint_held: bool,
     /// Remaining frames for a scroll-wheel-bound Sprint / Dodge pulse.
     wheel_sprint: u8,
+    /// Dedicated Tap Dodge (Land & Air) key currently held.
+    dodge_held: bool,
+    /// Remaining frames for a scroll-wheel-bound Tap Dodge pulse.
+    wheel_dodge: u8,
     /// Remaining frames for scroll-wheel-bound circle pad / C-stick pulses.
     wheel_circle: [u8; 4],
     wheel_c_stick: [u8; 4],
@@ -774,6 +808,10 @@ impl Keyboard {
         self.sprint_held || self.wheel_sprint > 0
     }
 
+    pub fn dodge_held(&self) -> bool {
+        self.dodge_held || self.wheel_dodge > 0
+    }
+
     /// The live KIU battle aim mode reported by the game overrides, even when mouse aim
     /// has not yet been engaged (e.g. while playing with a gamepad).
     pub fn game_aim_mode(&self) -> Option<AimMode> {
@@ -808,6 +846,8 @@ impl Keyboard {
         self.walk = false;
         self.sprint_held = false;
         self.wheel_sprint = 0;
+        self.dodge_held = false;
+        self.wheel_dodge = 0;
         self.wheel_circle = [0; 4];
         self.wheel_c_stick = [0; 4];
         // the game's mode is told again once the keyboard is back
@@ -1167,6 +1207,7 @@ impl Keyboard {
         self.wheel = self.wheel.and_then(|(button, frames)| (frames > 1).then_some((button, frames - 1)));
         self.menu_wheel.frame_done();
         self.wheel_sprint = self.wheel_sprint.saturating_sub(1);
+        self.wheel_dodge = self.wheel_dodge.saturating_sub(1);
         self.vehicle_tap = self.vehicle_tap.and_then(|(pos, frames)| (frames > 1).then_some((pos, frames - 1)));
         for rem in self.wheel_circle.iter_mut().chain(self.wheel_c_stick.iter_mut()) {
             *rem = rem.saturating_sub(1);
@@ -1303,6 +1344,7 @@ impl Keyboard {
         }
 
         self.sprint_held = self.is_bind_active_held(keys.sprint);
+        self.dodge_held = self.is_bind_active_held(keys.dodge);
 
         // Vehicle touch buttons, tapped on the press.
         let exit_now = self.in_vehicle && self.is_bind_active_held(self.keys.exit_vehicle);
@@ -1431,6 +1473,10 @@ impl Keyboard {
         if is_sprint {
             self.wheel_sprint = WHEEL_FRAMES;
         }
+        let is_dodge = active(self.keys.dodge);
+        if is_dodge {
+            self.wheel_dodge = WHEEL_FRAMES;
+        }
         let mut matched = PadState::default();
         for (bound, button) in [
             (self.keys.a, PadState::A),
@@ -1549,6 +1595,13 @@ impl Keyboard {
         }
         if suppress_sprint_overlap && self.sprint_held() {
             let overlap = self.buttons_matching(self.keys.sprint);
+            buttons.remove(overlap);
+        }
+        if (self.on_foot || self.game == Some(AimMode::Air))
+            && self.dodge_held()
+            && self.keys.dodge != KeyBind::Unbound
+        {
+            let overlap = self.buttons_matching(self.keys.dodge);
             buttons.remove(overlap);
         }
         if self.fire {

@@ -126,6 +126,14 @@ pub const SPRINT_FLAG_AIR_TRIGGER_ROLL: u32 = 1 << 5;
 /// written into `[roll_state + 0x18]` so the host stops re-sending the trigger
 /// immediately and a single button press never double-rolls.
 pub const SPRINT_FLAG_AIR_ROLL_CONSUMED: u32 = 1 << 6;
+/// One-shot Dedicated Tap Dodge trigger (Land & Air Battles). Works in both
+/// Classic and Dedicated Sprint modes: triggers KIU's native dash/dodge flick on
+/// land (in the held movement direction, or backward when neutral) and native air
+/// barrel roll in flight (respecting firing/cooldown blocks).
+pub const SPRINT_FLAG_TAP_DODGE: u32 = 1 << 7;
+/// Set by `override_0060f94c` / `override_004e3774` once `SPRINT_FLAG_TAP_DODGE`
+/// has been consumed on the current game tick so a single tap never double-dodges.
+pub const SPRINT_FLAG_TAP_DODGE_CONSUMED: u32 = 1 << 8;
 
 /// Host mailbox sixth and seventh words (`HOST_MAILBOX_VADDR + 20` / `+ 24`)
 /// holding direct on-foot free-camera pan deltas `(dx, dy)` in bottom-screen pixels.

@@ -1258,6 +1258,9 @@ pub struct Keys {
     /// A vehicle's special action (dash, jump / hover, shield) by tapping its touch
     /// button (default Left Shift). Only acts while in a vehicle.
     pub vehicle_special: KeyBind,
+    /// Dedicated Tap Dodge binding for Land Battles (dash/dodge flick) and Air Battles
+    /// (barrel roll), default Left Ctrl.
+    pub dodge: KeyBind,
 }
 
 impl Default for Keys {
@@ -1303,13 +1306,14 @@ impl Default for Keys {
             toggle_team_bars: KeyBind::Key(KeyCode::Tab),
             exit_vehicle: KeyBind::Key(KeyCode::KeyF),
             vehicle_special: KeyBind::Key(KeyCode::ShiftLeft),
+            dodge: KeyBind::Key(KeyCode::ControlLeft),
         }
     }
 }
 
 impl Keys {
-    /// All 31 configured bindings (indices match [`Self::all_mut`]).
-    pub fn all(&self) -> [KeyBind; 31] {
+    /// All 32 configured bindings (indices match [`Self::all_mut`]).
+    pub fn all(&self) -> [KeyBind; 32] {
         [
             self.a,
             self.b,
@@ -1342,6 +1346,7 @@ impl Keys {
             self.toggle_team_bars,
             self.exit_vehicle,
             self.vehicle_special,
+            self.dodge,
         ]
     }
 
@@ -1376,6 +1381,7 @@ impl Keys {
             return false;
         }
         self.all()[..24].contains(&target)
+            || self.dodge == target
             || (include_vehicle && (self.exit_vehicle == target || self.vehicle_special == target))
     }
 
@@ -1400,7 +1406,10 @@ impl Keys {
         if target == KeyBind::Unbound {
             return false;
         }
-        self.all()[..28].contains(&target) || self.exit_vehicle == target || self.vehicle_special == target
+        self.all()[..28].contains(&target)
+            || self.exit_vehicle == target
+            || self.vehicle_special == target
+            || self.dodge == target
     }
 
     /// Whether `bind` is strictly shadowed by a longer, currently satisfied non-wheel binding.
@@ -1469,10 +1478,12 @@ impl Keys {
         let base = self.all()[..24].iter().any(|&b| {
             b.contains_atom(trigger) && b.is_satisfied_held(held_keys, held_mouse, modifiers)
         });
-        base || (include_vehicle
-            && [self.exit_vehicle, self.vehicle_special].iter().any(|&b| {
-                b.contains_atom(trigger) && b.is_satisfied_held(held_keys, held_mouse, modifiers)
-            }))
+        base || (self.dodge.contains_atom(trigger)
+            && self.dodge.is_satisfied_held(held_keys, held_mouse, modifiers))
+            || (include_vehicle
+                && [self.exit_vehicle, self.vehicle_special].iter().any(|&b| {
+                    b.contains_atom(trigger) && b.is_satisfied_held(held_keys, held_mouse, modifiers)
+                }))
     }
 
     /// Whether any non-camera binding containing `trigger` is currently satisfied (non-wheel).
@@ -1591,7 +1602,7 @@ impl Keys {
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyBind); 31] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyBind); 32] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -1624,12 +1635,13 @@ impl Keys {
             ("Toggle match team bars", &mut self.toggle_team_bars),
             ("Exit vehicle", &mut self.exit_vehicle),
             ("Vehicle special", &mut self.vehicle_special),
+            ("Tap dodge", &mut self.dodge),
         ]
     }
 
     /// Whether keyboard/mouse binding `index` (matching [`Self::all_mut`]) is optional and can be cleared to `Unbound`.
     pub const fn is_optional(index: usize) -> bool {
-        matches!(index, 16 | 17 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30)
+        matches!(index, 16 | 17 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31)
     }
 
     /// Rebinds action `index` (matching [`Self::all_mut`]) to `bind`.
@@ -1644,12 +1656,13 @@ impl Keys {
     }
 
     /// Action-first Kid Icarus movement & combat keyboard bindings `(index_in_all_mut, label)`.
-    pub const KIU_COMBAT_ACTIONS: [(usize, &'static str); 17] = [
+    pub const KIU_COMBAT_ACTIONS: [(usize, &'static str); 18] = [
         (12, "Move Forward (Circle Up)"),
         (13, "Move Backward (Circle Down)"),
         (14, "Move Left (Circle Left)"),
         (15, "Move Right (Circle Right)"),
         (23, "Sprint / Dodge"),
+        (31, "Tap Dodge (Land & Air)"),
         (4, "Fire / Attack (L)"),
         (16, "Fire / Attack Alt (ZL)"),
         (5, "Z-Target / Level Camera (R)"),
@@ -1681,12 +1694,13 @@ impl Keys {
 
     /// The movement & combat actions Air Battles use, each with its own Flight binding
     /// (`Settings::flight_keys`). Everything else in flight keeps the Ground binding.
-    pub const KIU_FLIGHT_ACTIONS: [(usize, &'static str); 12] = [
+    pub const KIU_FLIGHT_ACTIONS: [(usize, &'static str); 13] = [
         (12, "Fly Up (Circle Up)"),
         (13, "Fly Down (Circle Down)"),
         (14, "Fly Left (Circle Left)"),
         (15, "Fly Right (Circle Right)"),
         (23, "Barrel Roll"),
+        (31, "Tap Dodge (Barrel Roll)"),
         (4, "Fire / Attack (L)"),
         (16, "Fire / Attack Alt (ZL)"),
         (3, "Center Reticle (Y)"),
@@ -1868,6 +1882,9 @@ pub struct PadButtons {
     /// Dedicated behind-Pit camera level & center, no lock-on (default L3). Configs saved
     /// before it was bindable load with L3, which was the fixed button for it.
     pub center_camera: Button,
+    /// Dedicated Tap Dodge button for Land Battles (dash/dodge flick) and Air Battles
+    /// (barrel roll), default South (Xbox A / Switch B / DualSense Cross).
+    pub dodge: Button,
 }
 
 impl Default for PadButtons {
@@ -1893,6 +1910,7 @@ impl Default for PadButtons {
             exit_vehicle: Button::South,
             vehicle_special: Button::East,
             center_camera: Button::LeftThumb,
+            dodge: Button::South,
         }
     }
 }
@@ -1917,7 +1935,7 @@ impl PadButtons {
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 20] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 21] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -1939,12 +1957,14 @@ impl PadButtons {
             ("Exit vehicle", &mut self.exit_vehicle),
             ("Vehicle special", &mut self.vehicle_special),
             ("Center camera", &mut self.center_camera),
+            ("Tap dodge", &mut self.dodge),
         ]
     }
 
     /// Ground movement & combat actions `(index_in_all_mut, label, optional)` for the parchment UI.
-    pub const KIU_GROUND_ACTIONS: [(usize, &'static str, bool); 13] = [
+    pub const KIU_GROUND_ACTIONS: [(usize, &'static str, bool); 14] = [
         (14, "Sprint / Dodge", true),
+        (20, "Tap Dodge (Land & Air)", true),
         (4, "Fire / Attack (L)", false),
         (12, "Fire / Attack Alt (ZL)", true),
         (13, "Fire / Attack Alt (ZR)", true),
@@ -1964,8 +1984,9 @@ impl PadButtons {
         [(17, "Exit Vehicle", true), (18, "Vehicle Special (Dash / Jump / Shield)", true)];
 
     /// The actions Air Battles use, each with its own Flight binding (`Settings::flight_pad`).
-    pub const KIU_FLIGHT_ACTIONS: [(usize, &'static str, bool); 9] = [
+    pub const KIU_FLIGHT_ACTIONS: [(usize, &'static str, bool); 10] = [
         (14, "Barrel Roll", true),
+        (20, "Tap Dodge (Barrel Roll)", true),
         (4, "Fire / Attack (L)", false),
         (12, "Fire / Attack Alt (ZL)", true),
         (13, "Fire / Attack Alt (ZR)", true),

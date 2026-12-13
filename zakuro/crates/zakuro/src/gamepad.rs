@@ -1182,6 +1182,7 @@ impl Gamepads {
             Button::DPadLeft,
             Button::DPadRight,
             self.buttons.sprint,
+            self.buttons.dodge,
             self.buttons.free_camera,
             self.buttons.center_camera,
             self.buttons.toggle_team_bars,
@@ -1199,6 +1200,12 @@ impl Gamepads {
     /// suppressed after closing a menu).
     pub fn sprint_held(&self) -> bool {
         self.holding_gameplay(self.buttons.sprint)
+    }
+
+    /// Whether the bound controller Tap Dodge button is currently held (and not
+    /// suppressed after closing a menu).
+    pub fn dodge_held(&self) -> bool {
+        self.holding_gameplay(self.buttons.dodge)
     }
 
     /// Clears suppressed buttons once the player has released them.
@@ -1610,18 +1617,19 @@ impl Gamepads {
     /// what the controllers hold down, over what the keyboard does.
     #[cfg(test)]
     pub fn apply(&self, state: InputState) -> InputState {
-        self.apply_filtered(state, false, false)
+        self.apply_filtered(state, false, false, false)
     }
 
     /// Applies controller buttons and sticks to `state`, optionally suppressing the physical
     /// `Button::Select` (Minus / View / Share) button when it is reserved for the KIU menu,
-    /// and optionally suppressing `buttons.sprint` when dedicated Sprint / Dodge mode is active
-    /// on foot so rebinding Sprint to LB / RB / B does not simultaneously fire or cancel.
+    /// `buttons.sprint` when dedicated Sprint / Dodge mode is active, and `buttons.dodge`
+    /// during Land / Air Battles so Tap Dodge (default South / B) does not also fire/cancel.
     pub fn apply_filtered(
         &self,
         mut state: InputState,
         suppress_select_button: bool,
         suppress_sprint_button: bool,
+        suppress_dodge_button: bool,
     ) -> InputState {
         let dz = self.deadzone.max(0.05);
         let mut best_l = (state.circle_x, state.circle_y);
@@ -1643,6 +1651,12 @@ impl Gamepads {
                 if suppress_sprint_button
                     && self.buttons.sprint != Button::Unknown
                     && bound == self.buttons.sprint
+                {
+                    continue;
+                }
+                if suppress_dodge_button
+                    && self.buttons.dodge != Button::Unknown
+                    && bound == self.buttons.dodge
                 {
                     continue;
                 }
@@ -2130,7 +2144,7 @@ mod tests {
         assert_eq!(pads.left_stick(0.1), (0.90, 0.20));
         assert_eq!(pads.right_stick(0.1), (-0.50, 0.60));
 
-        let mut input = pads.apply_filtered(InputState::default(), false, false);
+        let mut input = pads.apply_filtered(InputState::default(), false, false, false);
         assert!(input.buttons.contains(PadState::ZR));
         assert!(input.buttons.contains(PadState::B));
         assert!((input.circle_x - 0.90).abs() < 1e-4 && (input.circle_y - 0.20).abs() < 1e-4);
@@ -2394,7 +2408,7 @@ mod tests {
         assert!((pads.left_stick(0.10).0 - 0.85).abs() < 1e-3);
         assert!((pads.right_stick(0.10).1 - 0.60).abs() < 1e-3);
 
-        let mut input = pads.apply_filtered(InputState::default(), false, false);
+        let mut input = pads.apply_filtered(InputState::default(), false, false, false);
         assert!(input.buttons.contains(PadState::ZR));
         assert!(input.buttons.contains(PadState::A));
         assert!((input.circle_x - 0.85).abs() < 1e-3);
@@ -2445,7 +2459,7 @@ mod tests {
         });
         let _ = pads.poll();
 
-        let mut input = pads.apply_filtered(InputState::default(), false, false);
+        let mut input = pads.apply_filtered(InputState::default(), false, false, false);
         let contrib = pads
             .take_kiu_aim_contribution(kiu_common::GAME_ON_FOOT, PadAimSettings::default(), &mut input)
             .expect("active gamepad in battle");
@@ -2465,7 +2479,7 @@ mod tests {
             }
             pads.xinput.slots[0] = Some(XInputPadState { buttons, left_stick: (0.0, 0.0), right_stick: (0.0, 0.0) });
             let _ = pads.poll();
-            let mut input = pads.apply_filtered(InputState::default(), false, false);
+            let mut input = pads.apply_filtered(InputState::default(), false, false, false);
             let contrib = pads.take_kiu_aim_contribution(game, aim, &mut input).expect("active gamepad in battle");
             (contrib.mark, input.buttons)
         }
@@ -2529,7 +2543,7 @@ mod tests {
         });
         let _ = pads.poll();
 
-        let mut input = pads.apply_filtered(InputState::default(), false, false);
+        let mut input = pads.apply_filtered(InputState::default(), false, false, false);
         let contrib = pads
             .take_kiu_aim_contribution(kiu_common::GAME_ON_FOOT, PadAimSettings::default(), &mut input)
             .expect("active gamepad in battle");
