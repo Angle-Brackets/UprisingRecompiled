@@ -196,15 +196,19 @@ void main() {
     }
 
     if (crop.layout_kind == 3) {
-        // WeaponSelect (Gear Hub, Weapon Category Select, Weapon List, & Power Configurator):
+        // WeaponSelect (Gear Hub, Weapon Category Select, Weapon List, Power Configurator, & Convert to Hearts):
         vec3 col = sample_top(uv, duv);
         float bot_x0 = crop.pad0;
-        bool is_power = crop.pad1 < 0.0;
-        bool is_list = crop.pad1 > 0.0 && crop.pad1 < 0.775;
+        bool is_modal = bot_x0 > 50.0;
+        bool is_power = !is_modal && crop.pad1 < 0.0;
+        bool is_list = !is_modal && crop.pad1 > 0.0 && crop.pad1 < 0.775;
         float bot_s = max(abs(crop.pad1), 0.01);
         float bot_w = 320.0 * bot_s;
         float bot_h = 240.0 * bot_s;
-        float bot_y0 = 240.0 - bot_h;
+        float bot_y0 = is_modal ? 0.5 * (240.0 - bot_h) : (240.0 - bot_h);
+        if (is_modal) {
+            col *= 0.50;
+        }
         vec3 ref_bg = sample_bot_fast(vec2(318.5 / 320.0, 238.5 / 240.0));
         float ref_mag = min(ref_bg.r, ref_bg.b) - ref_bg.g;
         const vec2 probes[3] = vec2[3](

@@ -1529,6 +1529,7 @@ impl VulkanPresenter {
                             2 => (0.0, 0.78),
                             3 => (4.0, 0.78),
                             4 => (4.0, -0.80),
+                            6 => (85.33333, 0.80),
                             _ => (4.0, 0.77),
                         }
                     } else if self.arrangement == ScreenLayout::Pause {

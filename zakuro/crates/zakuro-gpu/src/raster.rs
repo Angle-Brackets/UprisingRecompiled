@@ -1802,6 +1802,11 @@ pub(crate) struct Portraits {
     pub(crate) weapon_bot_painted: bool,
     /// whether Weapon List's bottom modal dimmer (`Try It! / Equip It! / Back`) has drawn this frame.
     weapon_bot_modal: bool,
+    /// Convert to Hearts confirmation modal observed during the current bottom pass (`0` = none,
+    /// `1` = `Return without converting?` parchment dialog, `2` = `Convert all selected items?` dialog).
+    pub(crate) c2h_modal_seen: u8,
+    /// latched Convert to Hearts confirmation modal kind (`0` = none, `1` = Return, `2` = Convert).
+    pub(crate) c2h_modal_active: u8,
     /// whether `Try It! / Equip It! / Back` modal banner is active on Weapon List's top screen.
     weapon_modal_top: bool,
     /// horizontal slide delta keeping `Ranged / Melee / Value` text aligned with the Stars Plaque.
@@ -5703,29 +5708,80 @@ fn draw_weapon_bot<M: GpuMemory>(
             set_bot_xy(v, sx + dx, sy);
         }
     } else if matches!(sub, 1 | 5) {
-        if textured && dims == (256 << 16 | 128) && fmt == TextureFormat::L4 {
+        if sub == 5
+            && textured
+            && dims == (128 << 16 | 64)
+            && fmt == TextureFormat::Etc1A4
+            && shaded.len() == 6
+            && left < 20.0
+            && right > 300.0
+            && upper < 20.0
+            && lower > 220.0
+        {
+            // Convert to Hearts `Return without converting?` modal dimmer (`Draw 116`):
+            // omit the raw 3DS dimmer quad (the 16:9 presenter dims the whole top screen)
+            // and latch centered modal mode (`c2h_modal_seen = 1`).
+            resources.portraits.weapon_bot_modal = true;
+            resources.portraits.c2h_modal_seen = 1;
+            return Some(0);
+        } else if sub == 5
+            && textured
+            && dims == (128 << 16 | 64)
+            && fmt == TextureFormat::Rgba4
+            && shaded.len() == 6
+            && left < 20.0
+            && right > 300.0
+            && upper < 20.0
+            && lower > 220.0
+        {
+            // Convert to Hearts `Convert all selected items into hearts?` charcoal modal backdrop
+            // (`Draw 124`): wipe earlier weapon-list/button draws to `#FF00FF` first so nothing
+            // peeks behind the centered card, and keep the 4 corner `#FF00FF` chroma-key probes
+            // uncovered (`[4..316, 6..234]`) so `ref_mag == 1.0`.
+            resources.portraits.weapon_bot_modal = true;
+            resources.portraits.c2h_modal_seen = 2;
+            let mut cover: [Vertex; 3] = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]].map(|[x, y]| Vertex {
+                clip: [x, y, 0.0, 1.0],
+                color: [1.0, 0.0, 1.0, 1.0],
+                quaternion: [0.0, 0.0, 0.0, 1.0],
+                ..Default::default()
+            });
+            let _ = rasterize_magenta_mask(registers, memory, resources, &mut cover);
+            for v in &mut shaded {
+                let [sx, sy] = to_bot_xy(v);
+                set_bot_xy(v, sx.clamp(4.0, 316.0), sy.clamp(6.0, 234.0));
+            }
+        } else if sub == 5 && resources.portraits.c2h_modal_active == 1 {
+            // While the `Return without converting?` parchment modal is centered, drop the
+            // underlying weapon list, `Equipped` / `Order Used` bar, `[Back]`, and `CONVERT!`
+            // so only the crisp parchment dialog card (`128x64 Etc1A4`) and its text render.
+            let is_modal_card = textured && dims == (128 << 16 | 64) && fmt == TextureFormat::Etc1A4;
+            let is_modal_text = textured
+                && dims == (256 << 16 | 256)
+                && fmt == TextureFormat::A4
+                && (registers[REG_PRIMITIVE_CONFIG] >> 8 & 3) == 0;
+            if is_modal_text {
+                let mut kept = Vec::with_capacity(shaded.len());
+                for tri in shaded.chunks_exact(3) {
+                    let ys = [to_bot_xy(&tri[0])[1], to_bot_xy(&tri[1])[1], to_bot_xy(&tri[2])[1]];
+                    if ys.into_iter().all(|y| (28.0..=210.0).contains(&y)) {
+                        kept.extend_from_slice(tri);
+                    }
+                }
+                if kept.is_empty() {
+                    return Some(0);
+                }
+                shaded = kept;
+            } else if !is_modal_card {
+                return Some(0);
+            }
+        } else if textured && dims == (256 << 16 | 128) && fmt == TextureFormat::L4 {
             // Clamp the dark well (`v == 24`) and header/side/bottom frame (`v == 39`) strictly
             // to `[3.0..315.0, 0.0..194.5]` so `[Back]` and `[< ALL Page >]` / `[CONVERT!]` float cleanly on `#FF00FF`.
             let y_min = if shaded.len() <= 24 { 29.0 } else { 0.0 };
             for v in &mut shaded {
                 let [sx, sy] = to_bot_xy(v);
                 set_bot_xy(v, sx.clamp(3.0, 315.0), sy.clamp(y_min, 194.5));
-            }
-        } else if sub == 5
-            && textured
-            && dims == (128 << 16 | 64)
-            && matches!(fmt, TextureFormat::Etc1A4 | TextureFormat::Rgba4)
-            && shaded.len() == 6
-            && (right - left) > 300.0
-        {
-            // Convert to Hearts on-screen confirmation / Sort / Equipped modal backdrop:
-            // mark modal active so modal text isn't clipped by the weapon-list scroll window,
-            // and keep the 4 corner `#FF00FF` chroma-key probes (`(318.5, 238.5)`, `(318.5, 2.0)`,
-            // `(72.0, 234.0)`, `(1.5, 2.0)`) uncovered so opaque modal backdrops stay visible!
-            resources.portraits.weapon_bot_modal = true;
-            for v in &mut shaded {
-                let [sx, sy] = to_bot_xy(v);
-                set_bot_xy(v, sx.clamp(3.0, 315.0), sy.clamp(4.0, 230.0));
             }
         } else if !textured && (right - left) > 340.0 {
             if sub == 1 && shaded.len() == 6 {
@@ -7752,6 +7808,8 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
         portraits.weapon_sub = 0;
         portraits.weapon_active = false;
         portraits.weapon_bot_modal = false;
+        portraits.c2h_modal_seen = 0;
+        portraits.c2h_modal_active = 0;
         portraits.weapon_missed = 0;
         portraits.weapon_modal_top = false;
         return;
@@ -10853,10 +10911,16 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         resources.portraits.weapon_sub = 0;
         resources.portraits.weapon_missed = 0;
         resources.portraits.weapon_modal_top = false;
+        resources.portraits.c2h_modal_seen = 0;
+        resources.portraits.c2h_modal_active = 0;
         resources.portraits.power_bot_latched = false;
         resources.portraits.power_set_overlay = false;
     } else if weapon_sub_seen != 0 {
         resources.portraits.weapon_active = true;
+        if weapon_sub_seen != 5 {
+            resources.portraits.c2h_modal_seen = 0;
+            resources.portraits.c2h_modal_active = 0;
+        }
         resources.portraits.weapon_sub = weapon_sub_seen;
         resources.portraits.weapon_missed = 0;
     } else if resources.portraits.weapon_active {
@@ -10865,6 +10929,8 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
             resources.portraits.weapon_active = false;
             resources.portraits.weapon_sub = 0;
             resources.portraits.weapon_modal_top = false;
+            resources.portraits.c2h_modal_seen = 0;
+            resources.portraits.c2h_modal_active = 0;
             resources.portraits.power_bot_latched = false;
             resources.portraits.power_set_overlay = false;
         }

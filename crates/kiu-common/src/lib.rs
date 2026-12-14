@@ -899,13 +899,18 @@ pub fn touch_on_bottom(
         }
         let wx = u * 426.66666;
         let wy = v * 240.0;
-        let (bot_x0, bot_s) = match weapon_sub {
-            2 => (0.0, 0.78),
-            3 => (4.0, 0.78),
-            4 => (4.0, 0.80),
-            _ => (4.0, 0.77),
+        let (bot_x0, bot_s, centered) = match weapon_sub {
+            2 => (0.0, 0.78, false),
+            3 => (4.0, 0.78, false),
+            4 => (4.0, 0.80, false),
+            6 => (85.33333, 0.80, true),
+            _ => (4.0, 0.77, false),
         };
-        let bot_y0 = 240.0 - 240.0 * bot_s;
+        let bot_y0 = if centered {
+            0.5 * (240.0 - 240.0 * bot_s)
+        } else {
+            240.0 - 240.0 * bot_s
+        };
         let bx = (wx - bot_x0) / bot_s;
         let by = (wy - bot_y0) / bot_s;
         if !(0.0..320.0).contains(&bx) || !(0.0..240.0).contains(&by) {

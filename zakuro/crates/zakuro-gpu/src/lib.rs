@@ -703,6 +703,20 @@ impl Gpu {
             self.resources.portraits.file_bot_home_seen = false;
             self.resources.portraits.file_modal_seen = false;
             self.resources.portraits.profile_bot_painted = false;
+            let c2h_modal_now = if self.resources.portraits.weapon_active
+                && self.resources.portraits.weapon_sub == 5
+            {
+                self.resources.portraits.c2h_modal_seen
+            } else {
+                0
+            };
+            self.resources.portraits.c2h_modal_active = c2h_modal_now;
+            self.resources.portraits.c2h_modal_seen = 0;
+            if self.resources.portraits.weapon_active && self.resources.portraits.weapon_sub == 5 {
+                self.flags
+                    .weapon_sub
+                    .store(if c2h_modal_now != 0 { 6 } else { 5 }, Relaxed);
+            }
             self.resources.portraits.weapon_bot_painted = false;
             self.resources.portraits.together_bot_painted = false;
             self.resources.portraits.together_modal_seen = false;
@@ -1226,9 +1240,16 @@ impl Gpu {
         self.flags
             .on_weapon
             .store(self.resources.portraits.weapon_active, std::sync::atomic::Ordering::Relaxed);
+        let exported_weapon_sub = if self.resources.portraits.weapon_sub == 5
+            && self.resources.portraits.c2h_modal_active != 0
+        {
+            6
+        } else {
+            self.resources.portraits.weapon_sub
+        };
         self.flags
             .weapon_sub
-            .store(self.resources.portraits.weapon_sub, std::sync::atomic::Ordering::Relaxed);
+            .store(exported_weapon_sub, std::sync::atomic::Ordering::Relaxed);
         if std::mem::take(&mut self.resources.portraits.frontend_menu_seen) {
             self.flags.on_frontend_menu.store(true, std::sync::atomic::Ordering::Relaxed);
         }
