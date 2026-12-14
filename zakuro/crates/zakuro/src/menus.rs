@@ -1844,11 +1844,11 @@ impl Menus {
                 ui.heading("Graphics");
                 let previous_renderer = settings.renderer;
                 egui::ComboBox::from_label("Presented with")
-                    .selected_text(settings.renderer.name())
+                    .selected_text(settings.renderer.display_name())
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut settings.renderer, Renderer::Vulkan, "Vulkan");
+                        ui.selectable_value(&mut settings.renderer, Renderer::Vulkan, Renderer::Vulkan.display_name());
                         #[cfg(not(target_os = "android"))]
-                        ui.selectable_value(&mut settings.renderer, Renderer::OpenGl, "OpenGL");
+                        ui.selectable_value(&mut settings.renderer, Renderer::OpenGl, Renderer::OpenGl.display_name());
                     });
                 if settings.renderer != previous_renderer {
                     settings.choose_renderer(previous_renderer);
@@ -2399,9 +2399,15 @@ impl Menus {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
         let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let seconds = (left.as_secs_f32().ceil() as u64).clamp(1, 15);
+        let is_opengl = trying.starts_with("OpenGL");
+        let trying_display = if is_opengl { "OpenGL (Software)" } else { trying };
         let text = format!(
-            "The game is now drawn with {trying}. If it looks right, keep it. \
+            "The game is now drawn with {trying_display}. If it looks right, keep it. \
              Otherwise this goes back to {back_to} in {seconds} s."
+        );
+        let opengl_warning = is_opengl.then_some(
+            "Warning: OpenGL (Software) is a legacy fallback and is not performant for 3D gameplay. \
+             Use Vulkan whenever your GPU supports it."
         );
         let keep_label = format!("Keep {trying}");
         let back_label = format!("Go Back to {back_to}");
@@ -2429,6 +2435,10 @@ impl Menus {
                 heavy_title(ui.painter(), "KEEP GRAPHICS BACKEND?", title_rect.center().x, title_rect.min.y, 0.85);
                 ui.add_space(6.0);
                 ui.add(egui::Label::new(RichText::new(text.as_str()).color(INK)).wrap());
+                if let Some(warn) = opengl_warning {
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(RichText::new(warn).strong().color(Color32::from_rgb(168, 34, 34))).wrap());
+                }
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     let (keep_w, back_w, gap) = (150.0, 170.0, 10.0);
@@ -2447,6 +2457,9 @@ impl Menus {
                 });
             } else {
                 ui.label(text.as_str());
+                if let Some(warn) = opengl_warning {
+                    ui.colored_label(Color32::from_rgb(220, 80, 70), warn);
+                }
                 ui.horizontal(|ui| {
                     let keep_resp = ui.button(keep_label.as_str());
                     let back_resp = ui.button(back_label.as_str());
@@ -3322,6 +3335,10 @@ mod tests {
         assert!(actions.is_empty());
         assert!(texts.iter().any(|t| t.contains("15 s")), "expected 15 s countdown, got: {texts:?}");
         assert!(!texts.iter().any(|t| t.contains("16 s")), "countdown must never show 16 s");
+        assert!(
+            texts.iter().any(|t| t.contains("OpenGL (Software)") && t.contains("not performant")),
+            "OpenGL trial popup must warn that OpenGL (Software) is not performant, got: {texts:?}"
+        );
 
         // Escape reverts immediately and clears backend_trial.
         let (actions, _) = run(&mut menus, Some(egui::Key::Escape));

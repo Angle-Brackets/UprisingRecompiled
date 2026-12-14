@@ -26,6 +26,13 @@ impl Renderer {
             Renderer::OpenGl => "OpenGL",
         }
     }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Renderer::Vulkan => "Vulkan",
+            Renderer::OpenGl => "OpenGL (Software)",
+        }
+    }
 }
 
 /// What a launch does about an unconfirmed graphics backend change.

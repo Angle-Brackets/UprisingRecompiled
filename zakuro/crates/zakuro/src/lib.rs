@@ -3012,11 +3012,16 @@ impl ApplicationHandler for App {
                 self.settings.renderer = now;
                 self.ensure_data_dir_initialized();
                 self.settings.save();
+                let warning = if now == Renderer::OpenGl {
+                    "\n\nWarning: OpenGL (Software) is a legacy fallback and is not performant for 3D gameplay. Updating your GPU drivers may enable Vulkan."
+                } else {
+                    ""
+                };
                 self.menus.message = Some(format!(
                     "{} could not start on this computer, so the game is drawn with {} instead \
-                     (Settings > Graphics > Backend).\n\n{error}",
-                    failed.name(),
-                    now.name()
+                     (Settings > Graphics > Backend).{warning}\n\n{error}",
+                    failed.display_name(),
+                    now.display_name()
                 ));
             }
             (Ok(_), None, settings::RendererTrial::Trying { back_to }) => {

@@ -364,7 +364,7 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
             row(
                 ui,
                 "Backend",
-                "Graphics API used to present frames. Takes effect after a restart; the new one must then be kept, or it goes back on its own after 15 seconds.",
+                "Graphics API used to present frames. Vulkan is strongly recommended; OpenGL (Software) is a legacy fallback and is not performant. Takes effect after a restart; the new one must then be kept, or it goes back on its own after 15 seconds.",
                 |ui| {
                     #[cfg(target_os = "android")]
                     {
@@ -375,21 +375,36 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                     {
                         let previous = settings.renderer;
                         let response = ui
-                            .horizontal(|ui| {
-                                let combo = egui::ComboBox::from_id_salt("kiu_renderer")
-                                    .width(cw)
-                                    .selected_text(settings.renderer.name())
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut settings.renderer, Renderer::Vulkan, "Vulkan");
-                                        ui.selectable_value(&mut settings.renderer, Renderer::OpenGl, "OpenGL");
+                            .vertical(|ui| {
+                                let combo = ui
+                                    .horizontal(|ui| {
+                                        let combo = egui::ComboBox::from_id_salt("kiu_renderer")
+                                            .width(cw)
+                                            .selected_text(settings.renderer.display_name())
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(&mut settings.renderer, Renderer::Vulkan, Renderer::Vulkan.display_name());
+                                                ui.selectable_value(&mut settings.renderer, Renderer::OpenGl, Renderer::OpenGl.display_name());
+                                            })
+                                            .response;
+                                        if menus.active_renderer.is_some_and(|active| active != settings.renderer)
+                                            && parchment_button(ui, "Restart Now", vec2(120.0, 26.0), true)
+                                                .on_hover_text("Restarts with the new backend. You will be asked to keep it.")
+                                                .clicked()
+                                        {
+                                            actions.push(Action::RestartForBackend);
+                                        }
+                                        combo
                                     })
-                                    .response;
-                                if menus.active_renderer.is_some_and(|active| active != settings.renderer)
-                                    && parchment_button(ui, "Restart Now", vec2(120.0, 26.0), true)
-                                        .on_hover_text("Restarts with the new backend. You will be asked to keep it.")
-                                        .clicked()
-                                {
-                                    actions.push(Action::RestartForBackend);
+                                    .inner;
+                                if settings.renderer == Renderer::OpenGl {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Warning: OpenGL (Software) is a legacy fallback and is not performant for 3D gameplay.")
+                                                .small()
+                                                .color(Color32::from_rgb(168, 34, 34)),
+                                        )
+                                        .wrap(),
+                                    );
                                 }
                                 combo
                             })
