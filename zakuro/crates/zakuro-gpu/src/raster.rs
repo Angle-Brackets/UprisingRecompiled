@@ -5375,15 +5375,21 @@ fn draw_weapon_top<M: GpuMemory>(
             || (dims == (32 << 16 | 64) && fmt == TextureFormat::Etc1A4 && shaded.len() >= 50)
         {
             if upper < 150.0 && lower > 0.0 && right > 0.0 && left < 420.0 {
-                // During the `Convert all selected items into hearts?` confirmation & cutscene,
-                // KIU raises the 3D Heart Grinder + press to center-stage — frame it cleanly
-                // in the Right Showcase beside the confirmation modal!
+                // During the `Convert all selected items into hearts?` confirmation & grinding
+                // cutscene, KIU raises the 3D Heart Grinder + press to center-stage.
+                // Center it prominently at 1:1 on the full 16:9 canvas during the grinding
+                // animation, or frame it cleanly to the right while the confirmation modal is open.
+                let (cx_dst, cy_dst, scale) = if resources.portraits.c2h_modal_active == 2 {
+                    (340.0, 138.0, 0.72)
+                } else {
+                    (220.0, 132.0, 0.96)
+                };
                 for v in &mut shaded {
                     let [sx, sy] = to_top_xy(v);
                     set_wide_top(
                         v,
-                        340.0 + (sx - 200.0) * 0.72,
-                        138.0 + (sy - 120.0) * 0.72,
+                        cx_dst + (sx - 200.0) * scale,
+                        cy_dst + (sy - 120.0) * scale,
                     );
                 }
             } else {
@@ -5735,11 +5741,12 @@ fn draw_weapon_bot<M: GpuMemory>(
             && lower > 220.0
         {
             // Convert to Hearts `Convert all selected items into hearts?` charcoal modal backdrop
-            // (`Draw 124`): wipe earlier weapon-list/button draws to `#FF00FF` first so nothing
-            // peeks behind the centered card, and keep the 4 corner `#FF00FF` chroma-key probes
-            // uncovered (`[4..316, 6..234]`) so `ref_mag == 1.0`.
+            // (`Draw 124`): wipe earlier weapon-list/button draws to `#FF00FF` so nothing peeks
+            // behind the centered card or grinding countdown bar. Only render the charcoal card
+            // itself while the `No`/`Yes` confirmation buttons (`Draw 125`, `256x128 L4 v=54`)
+            // are on-screen (`c2h_modal_active == 2`) — during the grinding cutscene and fade-out,
+            // omit the empty black backdrop so the 3D Heart Grinder Guy plays unobstructed!
             resources.portraits.weapon_bot_modal = true;
-            resources.portraits.c2h_modal_seen = 2;
             let mut cover: [Vertex; 3] = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]].map(|[x, y]| Vertex {
                 clip: [x, y, 0.0, 1.0],
                 color: [1.0, 0.0, 1.0, 1.0],
@@ -5747,10 +5754,27 @@ fn draw_weapon_bot<M: GpuMemory>(
                 ..Default::default()
             });
             let _ = rasterize_magenta_mask(registers, memory, resources, &mut cover);
+            if resources.portraits.c2h_modal_active != 2 {
+                return Some(0);
+            }
             for v in &mut shaded {
                 let [sx, sy] = to_bot_xy(v);
                 set_bot_xy(v, sx.clamp(4.0, 316.0), sy.clamp(6.0, 234.0));
             }
+        } else if sub == 5
+            && resources.portraits.weapon_bot_modal
+            && textured
+            && dims == (256 << 16 | 128)
+            && fmt == TextureFormat::L4
+            && shaded.len() == 54
+            && left >= -10.0
+            && right <= 330.0
+            && upper >= 70.0
+            && lower <= 185.0
+        {
+            // `No` / `Yes` button frames inside `Convert all selected items into hearts?`:
+            // confirms the confirmation dialog (not just the grinding countdown) is active.
+            resources.portraits.c2h_modal_seen = 2;
         } else if sub == 5 && resources.portraits.c2h_modal_active == 1 {
             // While the `Return without converting?` parchment modal is centered, drop the
             // underlying weapon list, `Equipped` / `Order Used` bar, `[Back]`, and `CONVERT!`
