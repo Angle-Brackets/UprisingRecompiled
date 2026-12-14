@@ -5741,11 +5741,10 @@ fn draw_weapon_bot<M: GpuMemory>(
             && lower > 220.0
         {
             // Convert to Hearts `Convert all selected items into hearts?` charcoal modal backdrop
-            // (`Draw 124`): wipe earlier weapon-list/button draws to `#FF00FF` so nothing peeks
-            // behind the centered card or grinding countdown bar. Only render the charcoal card
-            // itself while the `No`/`Yes` confirmation buttons (`Draw 125`, `256x128 L4 v=54`)
-            // are on-screen (`c2h_modal_active == 2`) — during the grinding cutscene and fade-out,
-            // omit the empty black backdrop so the 3D Heart Grinder Guy plays unobstructed!
+            // (`Draw 124`): wipe earlier weapon-list/button draws to `#FF00FF` and omit the flat
+            // black box itself so the gold header, filigree divider, `No`/`Yes` buttons, and
+            // heart counter float cleanly over the dimmed 16:9 backdrop (and the 3D Heart Grinder
+            // cutscene plays completely unobstructed once `No`/`Yes` vanish).
             resources.portraits.weapon_bot_modal = true;
             let mut cover: [Vertex; 3] = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]].map(|[x, y]| Vertex {
                 clip: [x, y, 0.0, 1.0],
@@ -5754,13 +5753,7 @@ fn draw_weapon_bot<M: GpuMemory>(
                 ..Default::default()
             });
             let _ = rasterize_magenta_mask(registers, memory, resources, &mut cover);
-            if resources.portraits.c2h_modal_active != 2 {
-                return Some(0);
-            }
-            for v in &mut shaded {
-                let [sx, sy] = to_bot_xy(v);
-                set_bot_xy(v, sx.clamp(4.0, 316.0), sy.clamp(6.0, 234.0));
-            }
+            return Some(0);
         } else if sub == 5
             && resources.portraits.weapon_bot_modal
             && textured

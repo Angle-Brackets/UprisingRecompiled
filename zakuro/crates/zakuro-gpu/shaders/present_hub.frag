@@ -207,7 +207,7 @@ void main() {
         float bot_h = 240.0 * bot_s;
         float bot_y0 = is_modal ? 0.5 * (240.0 - bot_h) : (240.0 - bot_h);
         if (is_modal) {
-            col *= 0.50;
+            col *= 0.26;
         }
         vec3 ref_bg = sample_bot_fast(vec2(318.5 / 320.0, 238.5 / 240.0));
         float ref_mag = min(ref_bg.r, ref_bg.b) - ref_bg.g;
@@ -234,7 +234,8 @@ void main() {
                 (bp.x >= 1.0 && bp.x <= 148.0 && bp.y >= 50.0 && bp.y <= 200.0) ||
                 (bp.x >= 147.0 && bp.x <= 307.0 && bp.y >= 26.0 && bp.y <= 200.0)
             )) || (is_list && bp.x >= 3.5 && bp.x <= 314.5 && bp.y >= 31.0 && bp.y <= 192.0);
-            float raw_mag = min(c_norm.r, c_norm.b) - c_norm.g - 3.2 * abs(c_norm.r - c_norm.b);
+            float rb_penalty = is_modal ? 0.55 : 3.2;
+            float raw_mag = min(c_norm.r, c_norm.b) - c_norm.g - rb_penalty * abs(c_norm.r - c_norm.b);
             float bg_amt = in_opaque_well
                 ? smoothstep(0.90, 0.97, raw_mag)
                 : clamp((raw_mag - 0.03) / 0.97, 0.0, 1.0);
