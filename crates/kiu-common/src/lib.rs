@@ -332,8 +332,67 @@ pub const TOGETHER_SUB_STANDINGS: u8 = 11;
 pub const KIU_ONLINE_MGR_GLOBAL: u32 = 0x00D6_35C0;
 /// `OnlineManager::initialized` (`u8`, `1` while Together Mode is active, `0` on shutdown).
 pub(crate) const KIU_ONLINE_MGR_INIT_OFFSET: u32 = 0xB0;
+/// Global `.bss` pointer to KIU's `SceneManager` singleton (USA/EUR base; `-0x68` on JPN).
+pub const KIU_SCENE_MGR_GLOBAL: u32 = 0x00D6_3608;
+/// `SceneManager::active_flow` (`StageFlow*` / `MenuFlow*` heap pointer, `0` during scene loads).
+const KIU_SCENE_MGR_FLOW_OFFSET: u32 = 0x64;
 /// Global `.bss` pointer to KIU's `GameInfo` / `GameStageMgr` singleton (USA/EUR base; `-0x68` on JPN).
 pub const KIU_GAME_STAGE_MGR_GLOBAL: u32 = 0x00D6_36B4;
+
+/// Active scene flow controller kind read from KIU's `SceneManager` (`[[kiu_bss(0x00D6_3608)] + 0x64]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestFlowKind {
+    /// One of KIU's 8 battle/stage scenes (`Stage`, `ShootStage`, `TryStage`,
+    /// `BossBattleStage`, `ReverseTrialStage`, `MatchingStage`, `HowToPlayStage*`).
+    Stage,
+    /// One of KIU's 57 menu scenes (`Title`, `FileSelect`, `ModeSelect`, `SoloHub`,
+    /// `ChapterSelect`, `FiendsCauldron`, `Continue` Game Over, `Results`, `Vault`, `Options`, etc.).
+    Menu,
+    /// `SceneManager` is initialized, but `active_flow == 0` (mid-stage loading / scene handoff).
+    Transition,
+}
+
+/// Reads KIU's active scene flow controller kind from guest RAM (region-independent across
+/// USA, EUR, and JPN via [`kiu_bss`] and `StageFlow` vs `MenuFlow` vtable signatures).
+///
+/// Returns `None` when `SceneManager` is not yet initialized (e.g. boot or synthetic unit tests).
+pub fn read_guest_flow_kind(memory: &mut Memory) -> Option<GuestFlowKind> {
+    const ARM_BX_LR: u32 = 0xE12F_FF1E;
+    let valid_ptr = |p: u32| (0x00D0_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let valid_code = |p: u32| (0x0010_0000..0x00D0_0000).contains(&p) && (p & 3) == 0;
+
+    let scene_mgr = memory.peek32(kiu_bss(KIU_SCENE_MGR_GLOBAL));
+    if !valid_ptr(scene_mgr) {
+        return None;
+    }
+    let flow = memory.peek32(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET);
+    if flow == 0 {
+        return Some(GuestFlowKind::Transition);
+    }
+    if !valid_ptr(flow) {
+        return None;
+    }
+    let vtable = memory.peek32(flow);
+    if !valid_code(vtable) {
+        return None;
+    }
+    // `StageFlow` vtable (`0x00CFC598` USA): slot +0x10 (`Tick`) is non-trivial, slot +0x18 (`OnEvent`) is `bx lr`.
+    // `MenuFlow`  vtable (`0x00CFC5C0` USA): slot +0x10 (`Tick`) is `bx lr`, slot +0x18 (`OnEvent`) is non-trivial.
+    let tick_fn = memory.peek32(vtable + 0x10);
+    let event_fn = memory.peek32(vtable + 0x18);
+    if !valid_code(tick_fn) || !valid_code(event_fn) {
+        return None;
+    }
+    let tick_is_noop = memory.peek32(tick_fn) == ARM_BX_LR;
+    let event_is_noop = memory.peek32(event_fn) == ARM_BX_LR;
+    if !tick_is_noop && event_is_noop {
+        Some(GuestFlowKind::Stage)
+    } else if tick_is_noop && !event_is_noop {
+        Some(GuestFlowKind::Menu)
+    } else {
+        None
+    }
+}
 /// `GameStageMgr::stage_flags` (`u32`, cleared to `0` on every stage exit).
 const KIU_GAME_STAGE_FLAGS_OFFSET: u32 = 0x3F20;
 /// Bit 1: `TryStage` (Solo Practice Range / Weapon Try Out).
@@ -1529,9 +1588,30 @@ impl KiuUiState {
             self.pause_sub = sub;
         }
 
+        let guest_flow = read_guest_flow_kind(memory);
+        let guest_stage_battle = matches!(guest_flow, Some(GuestFlowKind::Stage))
+            && guest_together.is_none()
+            && how_to_play.is_none();
+        // While transitioning between segments of an active chapter (e.g. Air -> Midstage Progress -> Land/Boss/Air 2),
+        // `active_flow` is temporarily `0` (`Transition`) while `self.bottom.played` is still `true` (until KIU
+        // actually enters a `MenuFlow` such as Continue / Results / SoloHub). Hold `in_battle` across that load
+        // so the 3DS battery icon never flips `BottomToggle` into 2-screen `LargeTop` mid-chapter!
+        let guest_midstage_load = matches!(guest_flow, Some(GuestFlowKind::Transition))
+            && self.bottom.played
+            && guest_together.is_none()
+            && how_to_play.is_none();
+        let guest_menu_flow = matches!(guest_flow, Some(GuestFlowKind::Menu));
+
         let big_portrait = gpu_flags.big_portrait.swap(false, Ordering::Relaxed);
-        self.out_of_play = if said != 0 || big_portrait || on_together_play {
+        self.out_of_play = if said != 0
+            || big_portrait
+            || on_together_play
+            || guest_stage_battle
+            || guest_midstage_load
+        {
             0
+        } else if guest_menu_flow {
+            u32::MAX
         } else {
             self.out_of_play.saturating_add(1)
         };
@@ -1559,11 +1639,20 @@ impl KiuUiState {
             || on_profile_pre)
             && !in_battle;
 
-        let res_battle = said != 0 || on_together_play || (self.bottom.played && !in_frontend_menu && !on_special_pre);
+        let effective_said = if said != 0 {
+            said
+        } else if guest_stage_battle {
+            1
+        } else {
+            0
+        };
+        let res_battle = effective_said != 0
+            || on_together_play
+            || (self.bottom.played && !in_frontend_menu && !on_special_pre);
         let on_tutorial_movie = how_to_play.is_some() || (in_battle && !res_battle);
         let bottom_shown = self.bottom.update(
             toggle_bottom_pressed,
-            said,
+            effective_said,
             on_special_pre || on_together_hud,
             on_pause,
             on_tutorial_movie,
@@ -3213,5 +3302,100 @@ mod tests {
         set_cur(&mut mem, 0, 1, -1, 0, 1 << 9);
         assert!(debug_step_chapter_segment(&mut mem, -1).is_err());
         assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 0xFF);
+    }
+
+    #[test]
+    fn guest_flow_kind_prevents_mid_battle_largetop_and_exits_cleanly_to_menus() {
+        use zakuro_core::memory::{MemoryState, Permission};
+        let mut ui = KiuUiState::new();
+        let flags = Flags::default();
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        // Map mock code/rodata vtable pages (0x00A3_0000, 0x00CF_0000), BSS (0x00D6_0000), and heap (0x0800_0000).
+        mem.map(0x00A3_0000, 0x2000_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00CF_0000, 0x2001_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00D6_0000, 0x2002_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x0800_0000, 0x2003_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+
+        let fn_noop: u32 = 0x00A3_A110;
+        let fn_work: u32 = 0x00A3_A250;
+        mem.write_bytes(fn_noop, &0xE12F_FF1Eu32.to_le_bytes()); // bx lr
+        mem.write_bytes(fn_work, &0xE590_1000u32.to_le_bytes()); // ldr r1, [r0]
+
+        let vt_stage: u32 = 0x00CF_C598;
+        mem.write_bytes(vt_stage + 0x10, &fn_work.to_le_bytes());
+        mem.write_bytes(vt_stage + 0x18, &fn_noop.to_le_bytes());
+
+        let vt_menu: u32 = 0x00CF_C5C0;
+        mem.write_bytes(vt_menu + 0x10, &fn_noop.to_le_bytes());
+        mem.write_bytes(vt_menu + 0x18, &fn_work.to_le_bytes());
+
+        let scene_mgr: u32 = 0x0800_1000;
+        let stage_flow: u32 = 0x0800_2000;
+        let menu_flow: u32 = 0x0800_3000;
+        mem.write_bytes(KIU_SCENE_MGR_GLOBAL, &scene_mgr.to_le_bytes());
+        mem.write_bytes(stage_flow, &vt_stage.to_le_bytes());
+        mem.write_bytes(menu_flow, &vt_menu.to_le_bytes());
+
+        let set_flow = |m: &mut Memory, ptr: u32| {
+            m.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &ptr.to_le_bytes());
+        };
+
+        // 1. Entering StageFlow switches straight to TopOnly even before `said != 0`.
+        set_flow(&mut mem, stage_flow);
+        assert_eq!(read_guest_flow_kind(&mut mem), Some(GuestFlowKind::Stage));
+        flags.bottom_blank.store(false, Ordering::Relaxed);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(pre.in_battle);
+        assert!(!pre.bottom_shown);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::TopOnly);
+
+        // 2. 240 consecutive frames of `said == 0` + `!big_portrait` + `on_frontend_menu = true`
+        //    (Chaos Kin cutscene / Air 2 Dark Pit dive + 3DS battery icon) inside StageFlow:
+        //    must NEVER pop into LargeTop!
+        for frame in 0..240 {
+            flags.on_frontend_menu.store(true, Ordering::Relaxed);
+            let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+            assert!(pre.in_battle, "frame {frame} must stay in_battle inside StageFlow");
+            assert!(!pre.bottom_shown, "frame {frame} must not reset bottom_shown");
+            let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+            assert_eq!(post.layout, ScreenLayout::TopOnly, "frame {frame} must stay TopOnly");
+        }
+
+        // 3. Long Midstage Progress load (`active_flow == 0`, 240 frames) between segments
+        //    holds TopOnly and NEVER pops into LargeTop!
+        set_flow(&mut mem, 0);
+        assert_eq!(read_guest_flow_kind(&mut mem), Some(GuestFlowKind::Transition));
+        for frame in 0..240 {
+            flags.on_frontend_menu.store(true, Ordering::Relaxed);
+            let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+            assert!(pre.in_battle, "midstage load frame {frame} must hold in_battle");
+            let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+            assert_eq!(post.layout, ScreenLayout::TopOnly, "midstage load frame {frame} must stay TopOnly");
+        }
+
+        // 4. Manual F2 toggle during StageFlow still works cleanly.
+        set_flow(&mut mem, stage_flow);
+        let pre_f2_on = ui.pre_frame(&flags, &mut mem, 1, true);
+        let post_f2_on = ui.post_frame(&flags, &mut mem, pre_f2_on, false, true);
+        assert_eq!(post_f2_on.layout, ScreenLayout::LargeTop);
+        let pre_f2_off = ui.pre_frame(&flags, &mut mem, 1, true);
+        let post_f2_off = ui.post_frame(&flags, &mut mem, pre_f2_off, false, true);
+        assert_eq!(post_f2_off.layout, ScreenLayout::TopOnly);
+
+        // 5. Exiting StageFlow to MenuFlow (Continue? Game Over / Results / SoloHub)
+        //    immediately clears `in_battle` on Frame 0 (no 90-frame stall!).
+        set_flow(&mut mem, menu_flow);
+        assert_eq!(read_guest_flow_kind(&mut mem), Some(GuestFlowKind::Menu));
+        flags.on_frontend_menu.store(true, Ordering::Relaxed);
+        let pre_go = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(!pre_go.in_battle, "MenuFlow must clear in_battle immediately");
+        assert!(pre_go.bottom_shown, "MenuFlow must re-enable bottom screen");
+        let mut last_layout = ScreenLayout::TopOnly;
+        for _ in 0..8 {
+            let p = ui.pre_frame(&flags, &mut mem, 0, false);
+            last_layout = ui.post_frame(&flags, &mut mem, p, false, true).layout;
+        }
+        assert_eq!(last_layout, ScreenLayout::LargeTop);
     }
 }
