@@ -11,6 +11,7 @@ use crate::menus::{
 };
 use crate::settings::{
     AchievementPopupMode, AndroidOrientation, ButtonLabels, ButtonPromptStyle, CameraPanMode,
+    GyroSpace,
     CameraSource, Filter,
     FpsLimit, HudCombatMode, HudCorner, HudPowerLabel, HudPreset, HudSettings, InputAtom, KeyBind,
     Keys, Language, MouseBind, PadButtons, Renderer, Screens, SecondaryDisplayMode, Settings,
@@ -6135,6 +6136,26 @@ fn tab_controller(
             row(ui, "Gyro aiming", "Enable motion / IR aiming on DualSense, DualShock 4, Switch Pro, Joy-Con, Wii Remote, Steam Deck, or DS4Windows / Cemuhook DSU UDP. Both modes.", |ui| {
                 ui.checkbox(&mut settings.pad_gyro, "")
             });
+            row(
+                ui,
+                "Gyro space",
+                "Local uses controller-local yaw with a slight roll blend. Global (World) aligns horizontal turning to real-world gravity so aiming feels consistent whether you hold the controller flat, tilted back, or upright (requires accelerometer; falls back to Local if unavailable).",
+                |ui| {
+                    ui.add_enabled_ui(settings.pad_gyro, |ui| {
+                        let cw = 186.0f32.min(ui.available_width());
+                        egui::ComboBox::from_id_salt("kiu_pad_gyro_space_combo")
+                            .width(cw)
+                            .selected_text(settings.pad_gyro_space.name())
+                            .show_ui(ui, |ui| {
+                                for space in GyroSpace::ALL {
+                                    ui.selectable_value(&mut settings.pad_gyro_space, space, space.name());
+                                }
+                            })
+                            .response
+                    })
+                    .inner
+                },
+            );
             #[cfg(not(target_os = "android"))]
             row(
                 ui,

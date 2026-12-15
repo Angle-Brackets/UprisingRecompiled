@@ -9,7 +9,7 @@ use crate::input::{
     AimContribution, MOUSE_AIM, MOUSE_AIM_RECENTER, MOUSE_LOOK, MOUSE_LOOK_CENTER,
     MOUSE_LOOK_FREE, MOUSE_LOOK_HOLD, MOUSE_LOOK_RECENTER, MOUSE_RETICLE_CENTER,
 };
-use crate::settings::{ButtonLabels, CameraPanMode, PadButtons, SprintMode};
+use crate::settings::{ButtonLabels, CameraPanMode, GyroSpace, PadButtons, SprintMode};
 
 /// On Windows, `gilrs` WGI `RawGameController` drops wired DualSense input and misreads
 /// Switch Pro / 8BitDo Switch-mode `0x30` full-mode stick packets. On macOS, `gilrs` uses
@@ -457,6 +457,7 @@ pub struct Gamepads {
     /// Opt-in SDL3 controller + gyro backend (`Settings::use_sdl_controller`).
     use_sdl_controller: bool,
     gyro_enabled: bool,
+    gyro_space: GyroSpace,
     dsu_prefer: bool,
     #[cfg(not(target_os = "android"))]
     sdl_pad: Option<crate::sdl_pad::SdlGamepadBackend>,
@@ -533,6 +534,7 @@ impl Gamepads {
             test_hid_state: None,
             use_sdl_controller: false,
             gyro_enabled: true,
+            gyro_space: GyroSpace::Local,
             dsu_prefer: false,
             #[cfg(not(target_os = "android"))]
             sdl_pad: None,
@@ -770,6 +772,14 @@ impl Gamepads {
         }
     }
 
+    /// Selects Local (controller-relative) vs Global (world/gravity-aligned) gyro aiming space.
+    pub fn set_gyro_space(&mut self, space: GyroSpace) {
+        self.gyro_space = space;
+        if let Some(gyro) = &self.gyro {
+            gyro.set_gyro_space(space);
+        }
+    }
+
     /// Updates Cemuhook / DSU UDP gyro server settings (DS4Windows, BetterJoy, etc.).
     pub fn set_dsu_config(&mut self, config: crate::gyro::DsuConfig) {
         self.dsu_prefer = config.prefer;
@@ -917,7 +927,7 @@ impl Gamepads {
         #[cfg(not(target_os = "android"))]
         if self.use_sdl_controller {
             if let Some(sdl) = self.sdl_pad.as_mut() {
-                let state = sdl.poll(self.gyro_enabled);
+                let state = sdl.poll(self.gyro_enabled, self.gyro_space);
                 let native_gyro = steam_virtual_needs_native_gyro(&state);
                 if native_gyro != self.steam_native_gyro {
                     self.steam_native_gyro = native_gyro;

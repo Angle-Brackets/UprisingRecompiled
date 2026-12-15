@@ -8,7 +8,7 @@
 //! Runs on a lightweight background thread so high-rate HID/IMU packets (60–1000 Hz)
 //! are cleanly integrated with zero dropped motion and zero frame-time stalls.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_os = "android"))]
 use std::thread::{self, JoinHandle};
@@ -16,6 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use gilrs::Button;
+use crate::settings::GyroSpace;
 
 const SONY_VID: u16 = 0x054C;
 const NINTENDO_VID: u16 = 0x057E;
@@ -207,10 +208,19 @@ impl SwitchStickCalib {
 
 /// Standard Bosch BMI055 / BMI270 ±2000 deg/s sensitivity (DS4, DualSense, Steam Deck).
 const SONY_DPS_PER_LSB: f32 = 2000.0 / 32768.0;
+/// DualSense / DualShock 4 ±4g accelerometer sensitivity (`8192 LSB/g`).
+const SONY_ACCEL_LSB_PER_G: f32 = 8192.0;
 /// 8BitDo D-Input HID IMU sensitivity (±2000 deg/s mapped to ±32767, per SDL_hidapi_8bitdo.c).
 const EIGHTBITDO_DPS_PER_LSB: f32 = 2000.0 / 32767.0;
-/// Nintendo Switch Pro / Joy-Con LSM6DS3 ±2000 deg/s sensitivity (70 mdps / LSB).
+/// Nintendo Switch Pro / Joy-Con / 8BitDo LSM6DS3 ±2000 deg/s sensitivity (70 mdps / LSB).
 const SWITCH_PRO_DPS_PER_LSB: f32 = 0.070;
+/// Nintendo Switch Pro / Joy-Con / 8BitDo ±8g accelerometer sensitivity (`4096 LSB/g`).
+const SWITCH_ACCEL_LSB_PER_G: f32 = 4096.0;
+/// Valve Steam Deck ±2g accelerometer sensitivity (`16384 LSB/g`, per SDL_hidapi_steamdeck.c).
+const STEAM_DECK_ACCEL_LSB_PER_G: f32 = 16384.0;
+const DEG_TO_RAD: f32 = std::f32::consts::PI / 180.0;
+/// Complementary-filter time constant (seconds) for fusing accelerometer gravity with gyro integration.
+const GRAVITY_COMPLEMENTARY_TAU_SECS: f32 = 0.60;
 /// Wii MotionPlus raw 14-bit ADC sensitivity (centered at 8192):
 /// slow mode = ±440 deg/s (`440 / 8192`), fast mode = ±2000 deg/s (`2000 / 8192`).
 const WIIMOTE_MP_SLOW_DPS_PER_COUNT: f32 = 440.0 / 8192.0;
@@ -367,6 +377,8 @@ pub struct GyroReader {
     stop: Arc<AtomicBool>,
     gyro_enabled: Arc<AtomicBool>,
     #[cfg_attr(target_os = "android", allow(dead_code))]
+    gyro_space: Arc<AtomicU8>,
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     native_hid_paused: Arc<AtomicBool>,
     #[cfg(not(target_os = "android"))]
     thread: Option<JoinHandle<()>>,
@@ -377,16 +389,18 @@ impl GyroReader {
         let shared = Arc::new(Mutex::new(SharedState::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let gyro_enabled = Arc::new(AtomicBool::new(true));
+        let gyro_space = Arc::new(AtomicU8::new(GyroSpace::default().to_u8()));
         let native_hid_paused = Arc::new(AtomicBool::new(false));
         #[cfg(not(target_os = "android"))]
         let thread = {
             let shared_bg = Arc::clone(&shared);
             let stop_bg = Arc::clone(&stop);
             let enabled_bg = Arc::clone(&gyro_enabled);
+            let space_bg = Arc::clone(&gyro_space);
             let paused_bg = Arc::clone(&native_hid_paused);
             thread::Builder::new()
                 .name("zakuro-gyro".into())
-                .spawn(move || poll_loop(shared_bg, stop_bg, enabled_bg, paused_bg))
+                .spawn(move || poll_loop(shared_bg, stop_bg, enabled_bg, space_bg, paused_bg))
                 .ok()
         };
         #[cfg(target_os = "android")]
@@ -395,6 +409,7 @@ impl GyroReader {
             shared,
             stop,
             gyro_enabled,
+            gyro_space,
             native_hid_paused,
             #[cfg(not(target_os = "android"))]
             thread,
@@ -413,6 +428,11 @@ impl GyroReader {
         self.gyro_enabled.store(enabled, Ordering::Relaxed);
         #[cfg(target_os = "android")]
         crate::android_bridge::set_gyro_enabled(enabled);
+    }
+
+    /// Updates whether gyro aiming operates in Local (controller-relative) or Global (world/gravity) space.
+    pub fn set_gyro_space(&self, space: GyroSpace) {
+        self.gyro_space.store(space.to_u8(), Ordering::Relaxed);
     }
 
     /// Updates Cemuhook / DSU UDP server settings (DS4Windows, BetterJoy, etc.) live.
@@ -1036,13 +1056,19 @@ pub fn build_dsu_data_request(client_id: u32, slot: Option<u8>) -> [u8; 28] {
 pub struct DsuGyroSample {
     pub slot: u8,
     pub timestamp_us: u64,
-    /// Horizontal rotation rate (`+` = turning right) in deg/s.
+    /// Local-space horizontal rotation rate (`+` = turning right) in deg/s.
     pub yaw_right_dps: f32,
-    /// Vertical rotation rate (`+` = pitching nose up) in deg/s.
+    /// Local-space vertical rotation rate (`+` = pitching nose up) in deg/s.
     pub pitch_up_dps: f32,
+    /// 3-axis angular velocity `[wx, wy, wz]` in deg/s in SDL right-handed coordinates
+    /// (`+X` right / pitch-up, `+Y` up / yaw-left, `+Z` toward player / roll-CCW).
+    pub gyro_dps: [f32; 3],
+    /// Optional 3-axis proper acceleration `[ax, ay, az]` in `g` in SDL coordinates
+    /// (at rest flat face-up: `[0, +1, 0]`).
+    pub accel_g: Option<[f32; 3]>,
 }
 
-/// Parses a Cemuhook DSU `0x100002` server Pad Data response (`>= 100` bytes) into `(yaw_right_dps, pitch_up_dps)`.
+/// Parses a Cemuhook DSU `0x100002` server Pad Data response (`>= 100` bytes).
 pub fn parse_dsu_pad_data(pkt: &[u8]) -> Option<DsuGyroSample> {
     if pkt.len() < 100 || &pkt[0..4] != b"DSUS" {
         return None;
@@ -1072,23 +1098,45 @@ pub fn parse_dsu_pad_data(pkt: &[u8]) -> Option<DsuGyroSample> {
         return None;
     }
     let timestamp_us = u64::from_le_bytes(pkt[68..76].try_into().ok()?);
+    let ax = f32::from_le_bytes(pkt[76..80].try_into().ok()?);
+    let ay = f32::from_le_bytes(pkt[80..84].try_into().ok()?);
+    let az = f32::from_le_bytes(pkt[84..88].try_into().ok()?);
     let pitch = f32::from_le_bytes(pkt[88..92].try_into().ok()?);
     let yaw = f32::from_le_bytes(pkt[92..96].try_into().ok()?);
     let roll = f32::from_le_bytes(pkt[96..100].try_into().ok()?);
     if !(pitch.is_finite() && yaw.is_finite() && roll.is_finite()) {
         return None;
     }
-    // Cemuhook / DS4Windows convention: +pitch = nose up, +yaw = turning right, +roll = rolling right (CW).
+    // Cemuhook / DS4Windows convention:
+    //   gyro: +pitch = nose up (+X), +yaw = turning right (-Y), +roll = rolling right/CW (-Z).
+    //   accel (g): X = -X_sdl, Y = -Y_sdl (-1g flat face-up), Z = +Z_sdl.
+    let accel_g = if ax.is_finite() && ay.is_finite() && az.is_finite() {
+        let v = [-ax, -ay, az];
+        let mag_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        (mag_sq > 0.04).then_some(v)
+    } else {
+        None
+    };
     Some(DsuGyroSample {
         slot,
         timestamp_us,
         yaw_right_dps: yaw + ROLL_BLEND * roll,
         pitch_up_dps: pitch,
+        gyro_dps: [pitch, -yaw, -roll],
+        accel_g,
     })
 }
 
-/// Parses raw `(yaw_right_dps, pitch_up_dps)` in degrees/second from a controller HID report.
-pub fn parse_report_dps(kind: GyroKind, buf: &[u8], is_bluetooth: bool) -> Option<(f32, f32)> {
+/// 3-axis gyro (deg/s) and optional accelerometer (g) decoded in the unified SDL right-handed
+/// controller frame (`+X` right / pitch-up, `+Y` up / yaw-left, `+Z` toward player / roll-CCW).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GyroImuSample {
+    pub gyro_dps: [f32; 3],
+    pub accel_g: Option<[f32; 3]>,
+}
+
+/// Parses 3-axis gyro (deg/s) and optional accelerometer (g) in the unified SDL controller frame.
+pub fn parse_report_imu(kind: GyroKind, buf: &[u8], is_bluetooth: bool) -> Option<GyroImuSample> {
     let i16_le = |off: usize| -> Option<f32> {
         let bytes: [u8; 2] = buf.get(off..off + 2)?.try_into().ok()?;
         Some(i16::from_le_bytes(bytes) as f32)
@@ -1104,10 +1152,22 @@ pub fn parse_report_dps(kind: GyroKind, buf: &[u8], is_bluetooth: bool) -> Optio
             if buf[base..base + 6].iter().all(|&b| b == 0) {
                 return None;
             }
-            let pitch = i16_le(base)? * SONY_DPS_PER_LSB;
-            let yaw = i16_le(base + 2)? * SONY_DPS_PER_LSB;
-            let roll = i16_le(base + 4)? * SONY_DPS_PER_LSB;
-            Some((-(yaw + ROLL_BLEND * roll), pitch))
+            let wx = i16_le(base)? * SONY_DPS_PER_LSB;
+            let wy = i16_le(base + 2)? * SONY_DPS_PER_LSB;
+            let wz = i16_le(base + 4)? * SONY_DPS_PER_LSB;
+            let accel_g = if buf.len() >= base + 12 && !buf[base + 6..base + 12].iter().all(|&b| b == 0) {
+                Some([
+                    i16_le(base + 6)? / SONY_ACCEL_LSB_PER_G,
+                    i16_le(base + 8)? / SONY_ACCEL_LSB_PER_G,
+                    i16_le(base + 10)? / SONY_ACCEL_LSB_PER_G,
+                ])
+            } else {
+                None
+            };
+            Some(GyroImuSample {
+                gyro_dps: [wx, wy, wz],
+                accel_g,
+            })
         }
         GyroKind::DualShock4 => {
             let base = match *buf.first()? {
@@ -1118,13 +1178,26 @@ pub fn parse_report_dps(kind: GyroKind, buf: &[u8], is_bluetooth: bool) -> Optio
             if buf[base..base + 6].iter().all(|&b| b == 0) {
                 return None;
             }
-            let pitch = i16_le(base)? * SONY_DPS_PER_LSB;
-            let yaw = i16_le(base + 2)? * SONY_DPS_PER_LSB;
-            let roll = i16_le(base + 4)? * SONY_DPS_PER_LSB;
-            Some((-(yaw + ROLL_BLEND * roll), pitch))
+            let wx = i16_le(base)? * SONY_DPS_PER_LSB;
+            let wy = i16_le(base + 2)? * SONY_DPS_PER_LSB;
+            let wz = i16_le(base + 4)? * SONY_DPS_PER_LSB;
+            let accel_g = if buf.len() >= base + 12 && !buf[base + 6..base + 12].iter().all(|&b| b == 0) {
+                Some([
+                    i16_le(base + 6)? / SONY_ACCEL_LSB_PER_G,
+                    i16_le(base + 8)? / SONY_ACCEL_LSB_PER_G,
+                    i16_le(base + 10)? / SONY_ACCEL_LSB_PER_G,
+                ])
+            } else {
+                None
+            };
+            Some(GyroImuSample {
+                gyro_dps: [wx, wy, wz],
+                accel_g,
+            })
         }
         GyroKind::SwitchPro | GyroKind::JoyConLeft | GyroKind::JoyConRight => {
-            // Standard 60 Hz full input report `0x30`: 3 IMU frames starting at byte 13 (12 B each).
+            // Standard 60 Hz full input report `0x30`: 3 IMU frames starting at byte 13 (12 B each:
+            // 6 B accel XYZ followed by 6 B gyro XYZ).
             if *buf.first()? != 0x30 || buf.len() < 49 {
                 return None;
             }
@@ -1134,24 +1207,37 @@ pub fn parse_report_dps(kind: GyroKind, buf: &[u8], is_bluetooth: bool) -> Optio
                 return None;
             }
             // LSM6DS3 orientation on Switch Pro & Left Joy-Con (`SDL_hidapi_switch.c` /
-            // Linux `hid-nintendo.c`): +X forward (triggers/USB-C), +Y left, +Z up.
+            // Linux `hid-nintendo.c`): +X forward (-Z_sdl), +Y left (-X_sdl), +Z up (+Y_sdl).
             // On Right Joy-Con (`0x2007`), physical PCB placement negates raw Y and Z relative
-            // to Left Joy-Con & Pro Controller (`hid-nintendo.c` negates Y & Z to normalize).
-            // Mapping to standard player/SDL space (+pitch up, +yaw left, +roll CCW):
-            //   pitch = -gy, yaw = +gz, roll = -gx
-            //   => (-(yaw + ROLL_BLEND * roll), pitch) = (-gz + ROLL_BLEND * gx, -gy).
+            // to Left Joy-Con & Pro Controller (`SDL_hidapi_switch.c` flips data[0] & data[1]).
             let yz_sign = if kind == GyroKind::JoyConRight { -1.0f32 } else { 1.0f32 };
-            let mut sum_yaw = 0.0f32;
-            let mut sum_pitch = 0.0f32;
+            let mut sum_g = [0.0f32; 3];
+            let mut sum_a = [0.0f32; 3];
+            let mut has_accel = false;
             for sample in 0..3 {
-                let off = 13 + sample * 12 + 6;
-                let gx = i16_le(off)? * SWITCH_PRO_DPS_PER_LSB;
-                let gy = i16_le(off + 2)? * SWITCH_PRO_DPS_PER_LSB * yz_sign;
-                let gz = i16_le(off + 4)? * SWITCH_PRO_DPS_PER_LSB * yz_sign;
-                sum_yaw += -gz + ROLL_BLEND * gx;
-                sum_pitch += -gy;
+                let aoff = 13 + sample * 12;
+                let goff = aoff + 6;
+                if !buf[aoff..aoff + 6].iter().all(|&b| b == 0) {
+                    has_accel = true;
+                }
+                let ax = i16_le(aoff)? / SWITCH_ACCEL_LSB_PER_G;
+                let ay = i16_le(aoff + 2)? / SWITCH_ACCEL_LSB_PER_G * yz_sign;
+                let az = i16_le(aoff + 4)? / SWITCH_ACCEL_LSB_PER_G * yz_sign;
+                sum_a[0] += -ay;
+                sum_a[1] += az;
+                sum_a[2] += -ax;
+
+                let gx = i16_le(goff)? * SWITCH_PRO_DPS_PER_LSB;
+                let gy = i16_le(goff + 2)? * SWITCH_PRO_DPS_PER_LSB * yz_sign;
+                let gz = i16_le(goff + 4)? * SWITCH_PRO_DPS_PER_LSB * yz_sign;
+                sum_g[0] += -gy;
+                sum_g[1] += gz;
+                sum_g[2] += -gx;
             }
-            Some((sum_yaw / 3.0, sum_pitch / 3.0))
+            Some(GyroImuSample {
+                gyro_dps: [sum_g[0] / 3.0, sum_g[1] / 3.0, sum_g[2] / 3.0],
+                accel_g: has_accel.then_some([sum_a[0] / 3.0, sum_a[1] / 3.0, sum_a[2] / 3.0]),
+            })
         }
         GyroKind::Wiimote => {
             let ext = match *buf.first()? {
@@ -1160,15 +1246,18 @@ pub fn parse_report_dps(kind: GyroKind, buf: &[u8], is_bluetooth: bool) -> Optio
                 0x37 if buf.len() >= 22 => &buf[16..22],
                 _ => return None,
             };
-            parse_wiimote_motionplus_ext(ext)
+            let (yaw_right, pitch_up) = parse_wiimote_motionplus_ext(ext)?;
+            Some(GyroImuSample {
+                gyro_dps: [pitch_up, -yaw_right, 0.0],
+                accel_g: None,
+            })
         }
         GyroKind::SteamDeck => {
             // Valve `ID_CONTROLLER_DECK_STATE` (`0x09`) 64-byte HID report:
             //   [0..2] unReportVersion (0x0001), [2] ucType (0x09), [3] ucLength,
             //   [4..8] unPacketNum, [8..16] ulButtons, [16..24] pads, [24..30] accel XYZ,
-            //   [30..32] sGyroX (+pitch up), [32..34] sGyroY (-roll CCW), [34..36] sGyroZ (+yaw left).
-            // Matches Linux `drivers/hid/hid-steam.c` (`steam_do_deck_sensors_event`) and
-            // SDL `SDL_hidapi_steamdeck.c`. Support optional leading 0x00 Report ID byte.
+            //   [30..32] sGyroX (+X), [32..34] sGyroY (-Z), [34..36] sGyroZ (+Y).
+            // Matches `SDL_hidapi_steamdeck.c`. Support optional leading 0x00 Report ID byte.
             let base = if buf.len() >= 36 && buf[0] == 0x01 && buf[2] == 0x09 {
                 0usize
             } else if buf.len() >= 37 && buf[0] == 0x00 && buf[1] == 0x01 && buf[3] == 0x09 {
@@ -1176,15 +1265,25 @@ pub fn parse_report_dps(kind: GyroKind, buf: &[u8], is_bluetooth: bool) -> Optio
             } else {
                 return None;
             };
-            // When the Deck's IMU is asleep/disabled (e.g. Steam Input layout with gyro off),
-            // bytes 30..36 are all zeros; ignore so resting bias calibration isn't poisoned.
             if buf[base + 30..base + 36].iter().all(|&b| b == 0) {
                 return None;
             }
-            let pitch = i16_le(base + 30)? * SONY_DPS_PER_LSB;
-            let roll = -i16_le(base + 32)? * SONY_DPS_PER_LSB;
-            let yaw = i16_le(base + 34)? * SONY_DPS_PER_LSB;
-            Some((-(yaw + ROLL_BLEND * roll), pitch))
+            let wx = i16_le(base + 30)? * SONY_DPS_PER_LSB;
+            let wz = -i16_le(base + 32)? * SONY_DPS_PER_LSB;
+            let wy = i16_le(base + 34)? * SONY_DPS_PER_LSB;
+            let accel_g = if !buf[base + 24..base + 30].iter().all(|&b| b == 0) {
+                Some([
+                    i16_le(base + 24)? / STEAM_DECK_ACCEL_LSB_PER_G,
+                    i16_le(base + 28)? / STEAM_DECK_ACCEL_LSB_PER_G,
+                    -i16_le(base + 26)? / STEAM_DECK_ACCEL_LSB_PER_G,
+                ])
+            } else {
+                None
+            };
+            Some(GyroImuSample {
+                gyro_dps: [wx, wy, wz],
+                accel_g,
+            })
         }
         GyroKind::EightBitDoDInput => {
             if buf.len() < 27 || !matches!(buf[0], 0x04 | 0x01) {
@@ -1196,9 +1295,197 @@ pub fn parse_report_dps(kind: GyroKind, buf: &[u8], is_bluetooth: bool) -> Optio
             let gx = i16_le(21)? * EIGHTBITDO_DPS_PER_LSB;
             let gy = i16_le(23)? * EIGHTBITDO_DPS_PER_LSB;
             let gz = i16_le(25)? * EIGHTBITDO_DPS_PER_LSB;
+            let accel_g = if !buf[15..21].iter().all(|&b| b == 0) {
+                let ax = i16_le(15)? / SWITCH_ACCEL_LSB_PER_G;
+                let ay = i16_le(17)? / SWITCH_ACCEL_LSB_PER_G;
+                let az = i16_le(19)? / SWITCH_ACCEL_LSB_PER_G;
+                Some([-ay, az, -ax])
+            } else {
+                None
+            };
             // Per SDL_hidapi_8bitdo.c: pitch = -sGyroY, yaw = +sGyroZ, roll = -sGyroX.
-            Some((-(gz - ROLL_BLEND * gx), -gy))
+            Some(GyroImuSample {
+                gyro_dps: [-gy, gz, -gx],
+                accel_g,
+            })
         }
+    }
+}
+
+/// Parses raw Local-space `(yaw_right_dps, pitch_up_dps)` in degrees/second from a controller HID report.
+pub fn parse_report_dps(kind: GyroKind, buf: &[u8], is_bluetooth: bool) -> Option<(f32, f32)> {
+    let sample = parse_report_imu(kind, buf, is_bluetooth)?;
+    let [wx, wy, wz] = sample.gyro_dps;
+    Some((-(wy + ROLL_BLEND * wz), wx))
+}
+
+/// 3-axis MEMS zero-drift bias filter paired with a complementary-filter world-up gravity
+/// estimator for switching cleanly between Local (controller-relative) and Global (world/gravity)
+/// gyro aiming spaces.
+pub(crate) struct GyroProcessor {
+    bias: [f32; 3],
+    sum: [f32; 3],
+    samples: u32,
+    calib_elapsed: f32,
+    /// Unit vector pointing toward real-world UP (opposite gravity) in controller local SDL axes.
+    world_up: [f32; 3],
+    has_gravity: bool,
+    pending_accel: Option<([f32; 3], f32)>,
+}
+
+impl GyroProcessor {
+    pub(crate) const fn new() -> Self {
+        Self {
+            bias: [0.0; 3],
+            sum: [0.0; 3],
+            samples: 0,
+            calib_elapsed: 0.0,
+            world_up: [0.0, 1.0, 0.0],
+            has_gravity: false,
+            pending_accel: None,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.bias = [0.0; 3];
+        self.sum = [0.0; 3];
+        self.samples = 0;
+        self.calib_elapsed = 0.0;
+        // Preserve `world_up` / `has_gravity` across zero-drift recalibrations so Global aim stays
+        // aligned immediately, while clearing any stale pending accel sample.
+        self.pending_accel = None;
+    }
+
+    /// Feeds a proper-acceleration sample `[ax, ay, az]` (in `g`, SDL right-handed coordinates where
+    /// flat face-up at rest is `[0, +1, 0]`) into the gravity estimator.
+    pub(crate) fn update_accel(&mut self, accel_g: [f32; 3]) {
+        if !(accel_g[0].is_finite() && accel_g[1].is_finite() && accel_g[2].is_finite()) {
+            return;
+        }
+        let mag = (accel_g[0] * accel_g[0] + accel_g[1] * accel_g[1] + accel_g[2] * accel_g[2]).sqrt();
+        if !(0.25..=4.0).contains(&mag) {
+            return;
+        }
+        let hat = [accel_g[0] / mag, accel_g[1] / mag, accel_g[2] / mag];
+        if !self.has_gravity {
+            self.world_up = hat;
+            self.has_gravity = true;
+        }
+        self.pending_accel = Some((hat, mag));
+    }
+
+    fn step_gravity(&mut self, omega_dps: [f32; 3], dt: f32) {
+        if !self.has_gravity {
+            return;
+        }
+        // World-fixed up vector rotates in body frame as du/dt = u x omega.
+        let wx = omega_dps[0] * DEG_TO_RAD;
+        let wy = omega_dps[1] * DEG_TO_RAD;
+        let wz = omega_dps[2] * DEG_TO_RAD;
+        let u = self.world_up;
+        let nx = u[0] + (u[1] * wz - u[2] * wy) * dt;
+        let ny = u[1] + (u[2] * wx - u[0] * wz) * dt;
+        let nz = u[2] + (u[0] * wy - u[1] * wx) * dt;
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        if len > 1e-5 {
+            self.world_up = [nx / len, ny / len, nz / len];
+        }
+
+        // Fuse with accelerometer only when magnitude is near 1g (ignores violent linear shakes).
+        if let Some((a_hat, mag)) = self.pending_accel.take() {
+            if (mag - 1.0).abs() <= 0.35 {
+                let alpha = (dt / (GRAVITY_COMPLEMENTARY_TAU_SECS + dt)).clamp(0.001, 0.25);
+                let bx = self.world_up[0] * (1.0 - alpha) + a_hat[0] * alpha;
+                let by = self.world_up[1] * (1.0 - alpha) + a_hat[1] * alpha;
+                let bz = self.world_up[2] * (1.0 - alpha) + a_hat[2] * alpha;
+                let blen = (bx * bx + by * by + bz * bz).sqrt();
+                if blen > 1e-5 {
+                    self.world_up = [bx / blen, by / blen, bz / blen];
+                }
+            }
+        }
+    }
+
+    /// Removes resting 3D MEMS bias, updates the gravity orientation estimate, projects into either
+    /// Local or Global (gravity-aligned) space, and applies radial deadband, returning
+    /// `(yaw_right_tps, pitch_up_tps)` in turns/sec.
+    pub(crate) fn process_gyro(
+        &mut self,
+        raw_dps: [f32; 3],
+        dt: f32,
+        space: GyroSpace,
+    ) -> (f32, f32) {
+        if !(raw_dps[0].is_finite() && raw_dps[1].is_finite() && raw_dps[2].is_finite()) {
+            return (0.0, 0.0);
+        }
+        let dt = dt.clamp(0.0005, 0.05);
+        if self.samples < CALIB_MIN_SAMPLES || self.calib_elapsed < CALIB_MIN_SECS {
+            let mag = (raw_dps[0] * raw_dps[0] + raw_dps[1] * raw_dps[1] + raw_dps[2] * raw_dps[2]).sqrt();
+            if mag <= CALIB_MAX_DPS {
+                self.sum[0] += raw_dps[0];
+                self.sum[1] += raw_dps[1];
+                self.sum[2] += raw_dps[2];
+                self.samples += 1;
+                self.calib_elapsed += dt;
+                let n = self.samples as f32;
+                self.bias = [self.sum[0] / n, self.sum[1] / n, self.sum[2] / n];
+            }
+            // Keep gravity estimate warm during initial calibration.
+            let approx = [
+                raw_dps[0] - self.bias[0],
+                raw_dps[1] - self.bias[1],
+                raw_dps[2] - self.bias[2],
+            ];
+            self.step_gravity(approx, dt);
+            return (0.0, 0.0);
+        }
+
+        let w = [
+            raw_dps[0] - self.bias[0],
+            raw_dps[1] - self.bias[1],
+            raw_dps[2] - self.bias[2],
+        ];
+        let w_mag = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt();
+        if w_mag < DRIFT_TRACK_DPS {
+            let alpha = (dt / DRIFT_TRACK_TAU_SECS).min(0.05);
+            self.bias[0] += w[0] * alpha;
+            self.bias[1] += w[1] * alpha;
+            self.bias[2] += w[2] * alpha;
+        }
+
+        self.step_gravity(w, dt);
+
+        let (yaw_right_dps, pitch_up_dps) = match space {
+            GyroSpace::Global if self.has_gravity => {
+                let u = self.world_up;
+                // Horizontal turn around real-world vertical axis (`-dot(w, u)` = CW looking down = turn right).
+                let yaw = -(w[0] * u[0] + w[1] * u[1] + w[2] * u[2]);
+                // Orthogonal horizontal-right pitch axis (projection of +X onto horizontal plane
+                // perpendicular to `u`): eliminates yaw/pitch cross-talk even when held crooked,
+                // with zero gimbal lock at any pitch angle.
+                let rx = 1.0 - u[0] * u[0];
+                let ry = -u[0] * u[1];
+                let rz = -u[0] * u[2];
+                let r_len_sq = rx * rx + ry * ry + rz * rz;
+                let pitch = if r_len_sq > 0.04 {
+                    let inv = 1.0 / r_len_sq.sqrt();
+                    (w[0] * rx + w[1] * ry + w[2] * rz) * inv
+                } else {
+                    w[0]
+                };
+                (yaw, pitch)
+            }
+            _ => (-(w[1] + ROLL_BLEND * w[2]), w[0]),
+        };
+
+        let yaw_tps = yaw_right_dps / 360.0;
+        let pitch_tps = pitch_up_dps / 360.0;
+        let mag = yaw_tps.hypot(pitch_tps);
+        if mag <= GYRO_DEAD_ZONE_TURNS_PER_SEC {
+            return (0.0, 0.0);
+        }
+        let scale = (mag - GYRO_DEAD_ZONE_TURNS_PER_SEC) / mag;
+        (yaw_tps * scale, pitch_tps * scale)
     }
 }
 
@@ -1713,6 +2000,7 @@ fn try_poll_dsu_session(
     shared: &Arc<Mutex<SharedState>>,
     stop: &Arc<AtomicBool>,
     gyro_enabled: &Arc<AtomicBool>,
+    gyro_space: &Arc<AtomicU8>,
 ) -> bool {
     if !gyro_enabled.load(Ordering::Relaxed) {
         return false;
@@ -1790,7 +2078,10 @@ fn try_poll_dsu_session(
         s.recalibrate = false;
     }
 
-    let mut filter = BiasFilter::new();
+    let mut processor = GyroProcessor::new();
+    if let Some(accel_g) = first.accel_g {
+        processor.update_accel(accel_g);
+    }
     let mut last_ts_us = Some(first.timestamp_us);
     let mut last_pkt_at = Instant::now();
     let mut last_keepalive = Instant::now();
@@ -1802,7 +2093,7 @@ fn try_poll_dsu_session(
             }
             if s.recalibrate {
                 s.recalibrate = false;
-                filter.reset();
+                processor.reset();
             }
         }
         if last_keepalive.elapsed() >= Duration::from_secs(1) {
@@ -1819,6 +2110,7 @@ fn try_poll_dsu_session(
             Ok((first_n, _)) => {
                 let mut batch_dyaw = 0.0f32;
                 let mut batch_dpitch = 0.0f32;
+                let space = GyroSpace::from_u8(gyro_space.load(Ordering::Relaxed));
                 let mut process = |bytes: &[u8]| {
                     let Some(sample) = parse_dsu_pad_data(bytes) else {
                         return;
@@ -1839,8 +2131,11 @@ fn try_poll_dsu_session(
                     };
                     last_ts_us = Some(sample.timestamp_us);
                     last_pkt_at = now;
+                    if let Some(accel_g) = sample.accel_g {
+                        processor.update_accel(accel_g);
+                    }
                     let (yaw_tps, pitch_tps) =
-                        filter.filter_turns_per_sec(sample.yaw_right_dps, sample.pitch_up_dps, dt);
+                        processor.process_gyro(sample.gyro_dps, dt, space);
                     batch_dyaw = (batch_dyaw + yaw_tps * dt).clamp(-1.0, 1.0);
                     batch_dpitch = (batch_dpitch + pitch_tps * dt).clamp(-1.0, 1.0);
                 };
@@ -1955,6 +2250,7 @@ pub(super) fn poll_loop(
     shared: Arc<Mutex<SharedState>>,
     stop: Arc<AtomicBool>,
     gyro_enabled: Arc<AtomicBool>,
+    gyro_space: Arc<AtomicU8>,
     native_hid_paused: Arc<AtomicBool>,
 ) {
     let mut api = match hidapi::HidApi::new() {
@@ -1987,7 +2283,7 @@ pub(super) fn poll_loop(
             if let Ok(mut s) = shared.lock() {
                 s.gamepad = None;
             }
-            if try_poll_dsu_session(&shared, &stop, &gyro_enabled) {
+            if try_poll_dsu_session(&shared, &stop, &gyro_enabled, &gyro_space) {
                 continue;
             }
             if let Ok(mut s) = shared.lock() {
@@ -2005,7 +2301,7 @@ pub(super) fn poll_loop(
         if dsu_enabled
             && dsu_prefer
             && gyro_enabled.load(Ordering::Relaxed)
-            && try_poll_dsu_session(&shared, &stop, &gyro_enabled)
+            && try_poll_dsu_session(&shared, &stop, &gyro_enabled, &gyro_space)
         {
             continue;
         }
@@ -2071,7 +2367,7 @@ pub(super) fn poll_loop(
         }
 
         let Some((dev, kind, vid, pid, is_bluetooth, opened_path, name)) = opened else {
-            if try_poll_dsu_session(&shared, &stop, &gyro_enabled) {
+            if try_poll_dsu_session(&shared, &stop, &gyro_enabled, &gyro_space) {
                 continue;
             }
             if let Ok(mut s) = shared.lock() {
@@ -2125,7 +2421,7 @@ pub(super) fn poll_loop(
             s.recalibrate = false;
         }
 
-        let mut filter = BiasFilter::new();
+        let mut processor = GyroProcessor::new();
         let mut switch_calib = SwitchStickCalib::default();
         let mut wiimote_ir = WiimoteIrTracker::default();
         let mut last_wiimote_ir_visible: Option<Instant> = None;
@@ -2157,7 +2453,7 @@ pub(super) fn poll_loop(
                 }
                 if s.recalibrate {
                     s.recalibrate = false;
-                    filter.reset();
+                    processor.reset();
                     wiimote_ir.reset();
                 }
             }
@@ -2306,7 +2602,7 @@ pub(super) fn poll_loop(
                         }
 
                         let parsed_pad = parse_gamepad_report(kind, pkt, is_bluetooth, &mut switch_calib);
-                        let parsed_gyro = parse_report_dps(kind, pkt, is_bluetooth);
+                        let parsed_gyro = parse_report_imu(kind, pkt, is_bluetooth);
                         let parsed_ir = if kind == GyroKind::Wiimote {
                             parse_wiimote_ir_report(pkt).and_then(|dots| wiimote_ir.update(&dots))
                         } else {
@@ -2323,7 +2619,8 @@ pub(super) fn poll_loop(
                         if parsed_gyro.is_some() || parsed_ir.is_some() {
                             let ir_active = last_wiimote_ir_visible
                                 .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(120));
-                            let gyro_integration = parsed_gyro.map(|(raw_yaw_dps, raw_pitch_dps)| {
+                            let space = GyroSpace::from_u8(gyro_space.load(Ordering::Relaxed));
+                            let gyro_integration = parsed_gyro.map(|imu| {
                                 zero_imu_reads = 0;
                                 sony_zero_imu_reads = 0;
                                 wake_attempts = 0;
@@ -2333,7 +2630,10 @@ pub(super) fn poll_loop(
                                     .map(|prev| now.saturating_duration_since(prev).as_secs_f32().clamp(0.0005, 0.05))
                                     .unwrap_or(1.0 / 60.0);
                                 last_gyro_sample = Some(now);
-                                let (yaw_tps, pitch_tps) = filter.filter_turns_per_sec(raw_yaw_dps, raw_pitch_dps, dt);
+                                if let Some(accel_g) = imu.accel_g {
+                                    processor.update_accel(accel_g);
+                                }
+                                let (yaw_tps, pitch_tps) = processor.process_gyro(imu.gyro_dps, dt, space);
                                 (yaw_tps * dt, pitch_tps * dt)
                             });
                             if let Some((dyaw, dpitch)) = parsed_ir {
@@ -3141,5 +3441,129 @@ mod tests {
         let dsu = parse_dsu_pad_data(&rsp).expect("Connected state==2 with active==0 must parse");
         assert!((dsu.pitch_up_dps + 30.0).abs() < 1e-4);
         assert!((dsu.yaw_right_dps - 60.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn gyro_processor_global_world_space_aligns_yaw_to_gravity() {
+        let mut p = GyroProcessor::new();
+        // Prime resting calibration at 60 Hz for 0.6 s with flat face-up gravity [0, +1g, 0].
+        p.update_accel([0.0, 1.0, 0.0]);
+        for _ in 0..40 {
+            let (y, pt) = p.process_gyro([0.0, 0.0, 0.0], 1.0 / 60.0, GyroSpace::Global);
+            assert_eq!((y, pt), (0.0, 0.0));
+        }
+
+        // 1. Flat controller: pure CW yaw around +Y (-180 dps) produces +0.5 turns/s right;
+        //    pure roll around +Z produces ZERO yaw in Global space (unlike Local roll blend).
+        p.update_accel([0.0, 1.0, 0.0]);
+        let (yaw_flat, pitch_flat) = p.process_gyro([0.0, -180.0, 0.0], 1.0 / 60.0, GyroSpace::Global);
+        assert!((yaw_flat - (0.5 - GYRO_DEAD_ZONE_TURNS_PER_SEC)).abs() < 0.005, "yaw_flat={yaw_flat}");
+        assert!(pitch_flat.abs() < 1e-4, "pitch_flat={pitch_flat}");
+
+        p.update_accel([0.0, 1.0, 0.0]);
+        let (yaw_roll_global, _) = p.process_gyro([0.0, 0.0, -180.0], 1.0 / 60.0, GyroSpace::Global);
+        let (yaw_roll_local, _) = p.process_gyro([0.0, 0.0, -180.0], 1.0 / 60.0, GyroSpace::Local);
+        assert!(yaw_roll_global.abs() < 0.01, "rolling flat controller should not yaw in Global: {yaw_roll_global}");
+        assert!(yaw_roll_local > 0.15, "rolling flat controller blends into yaw in Local: {yaw_roll_local}");
+
+        // 2. Controller tilted 45° back (typical couch hold): world-up in body frame is [0, +0.707, -0.707].
+        let mut p45 = GyroProcessor::new();
+        let s45 = std::f32::consts::FRAC_1_SQRT_2;
+        p45.update_accel([0.0, s45, -s45]);
+        for _ in 0..40 {
+            let _ = p45.process_gyro([0.0, 0.0, 0.0], 1.0 / 60.0, GyroSpace::Global);
+        }
+        // Turning right around real-world vertical axis: omega = -180 * u = [0, -180*s45, +180*s45].
+        let (yaw_global_45, pitch_global_45) =
+            p45.process_gyro([0.0, -180.0 * s45, 180.0 * s45], 1.0 / 60.0, GyroSpace::Global);
+        let (yaw_local_45, _) =
+            p45.process_gyro([0.0, -180.0 * s45, 180.0 * s45], 1.0 / 60.0, GyroSpace::Local);
+        assert!(
+            (yaw_global_45 - (0.5 - GYRO_DEAD_ZONE_TURNS_PER_SEC)).abs() < 0.005,
+            "Global yaw at 45° tilt must stay full 1:1 speed: {yaw_global_45}"
+        );
+        assert!(pitch_global_45.abs() < 1e-4, "pitch_global_45={pitch_global_45}");
+        assert!(yaw_local_45 < 0.30, "Local mode loses speed at 45° back tilt: {yaw_local_45}");
+
+        // 3. Handheld held upright (triggers up): world-up is [0, 0, -1].
+        let mut p_up = GyroProcessor::new();
+        p_up.update_accel([0.0, 0.0, -1.0]);
+        for _ in 0..40 {
+            let _ = p_up.process_gyro([0.0, 0.0, 0.0], 1.0 / 60.0, GyroSpace::Global);
+        }
+        let (yaw_up, pitch_up) = p_up.process_gyro([0.0, 0.0, 180.0], 1.0 / 60.0, GyroSpace::Global);
+        assert!((yaw_up - (0.5 - GYRO_DEAD_ZONE_TURNS_PER_SEC)).abs() < 0.005, "yaw_up={yaw_up}");
+        assert!(pitch_up.abs() < 1e-4, "pitch_up={pitch_up}");
+
+        // 4. Crooked roll (20° right): horizontal turn produces zero pitch cross-talk.
+        let mut p_crooked = GyroProcessor::new();
+        let angle = 20.0_f32.to_radians();
+        let u = [-angle.sin(), angle.cos(), 0.0];
+        p_crooked.update_accel(u);
+        for _ in 0..40 {
+            let _ = p_crooked.process_gyro([0.0, 0.0, 0.0], 1.0 / 60.0, GyroSpace::Global);
+        }
+        let (yc, pc) = p_crooked.process_gyro(
+            [-180.0 * u[0], -180.0 * u[1], -180.0 * u[2]],
+            1.0 / 60.0,
+            GyroSpace::Global,
+        );
+        assert!((yc - (0.5 - GYRO_DEAD_ZONE_TURNS_PER_SEC)).abs() < 0.005, "yc={yc}");
+        assert!(pc.abs() < 1e-3, "crooked hold must not leak yaw into pitch: pc={pc}");
+
+        // 5. Fallback to Local when no accelerometer data has ever arrived.
+        let mut p_no_accel = GyroProcessor::new();
+        for _ in 0..40 {
+            let _ = p_no_accel.process_gyro([0.0, 0.0, 0.0], 1.0 / 60.0, GyroSpace::Global);
+        }
+        let (y_fb, _) = p_no_accel.process_gyro([0.0, 0.0, -180.0], 1.0 / 60.0, GyroSpace::Global);
+        assert!(y_fb > 0.15, "without accel, Global falls back to Local roll blend: {y_fb}");
+    }
+
+    #[test]
+    fn hid_and_dsu_accel_parsing_matches_sdl_world_up_frame() {
+        // DualSense USB flat face-up: accel = [0, +8192, 0] -> [0, +1g, 0].
+        let mut ds = [0u8; 28];
+        ds[0] = 0x01;
+        ds[16..18].copy_from_slice(&100i16.to_le_bytes()); // non-zero gyro
+        ds[24..26].copy_from_slice(&8192i16.to_le_bytes()); // +1g Y
+        let imu = parse_report_imu(GyroKind::DualSense, &ds, false).unwrap();
+        let a = imu.accel_g.unwrap();
+        assert!((a[0]).abs() < 1e-4 && (a[1] - 1.0).abs() < 1e-4 && (a[2]).abs() < 1e-4);
+
+        // Switch Pro flat face-up: raw +Z = +4096 -> SDL +Y = +1g.
+        let mut sp = [0u8; 49];
+        sp[0] = 0x30;
+        for s in 0..3 {
+            let off = 13 + s * 12;
+            sp[off + 4..off + 6].copy_from_slice(&4096i16.to_le_bytes());
+        }
+        let imu_sp = parse_report_imu(GyroKind::SwitchPro, &sp, false).unwrap();
+        let a_sp = imu_sp.accel_g.unwrap();
+        assert!((a_sp[0]).abs() < 1e-4 && (a_sp[1] - 1.0).abs() < 1e-4 && (a_sp[2]).abs() < 1e-4);
+
+        // Steam Deck flat screen-up: raw +Z = +16384 -> SDL +Y = +1g.
+        let mut deck = [0u8; 64];
+        deck[0] = 0x01;
+        deck[2] = 0x09;
+        deck[28..30].copy_from_slice(&16384i16.to_le_bytes());
+        deck[30..32].copy_from_slice(&10i16.to_le_bytes());
+        let imu_dk = parse_report_imu(GyroKind::SteamDeck, &deck, false).unwrap();
+        let a_dk = imu_dk.accel_g.unwrap();
+        assert!((a_dk[0]).abs() < 1e-4 && (a_dk[1] - 1.0).abs() < 1e-4 && (a_dk[2]).abs() < 1e-4);
+
+        // DSU flat face-up: Cemuhook sends accel = [0, -1.0, 0] -> SDL [0, +1g, 0].
+        let mut rsp = [0u8; 100];
+        rsp[0..4].copy_from_slice(b"DSUS");
+        rsp[4..6].copy_from_slice(&1001u16.to_le_bytes());
+        rsp[6..8].copy_from_slice(&84u16.to_le_bytes());
+        rsp[16..20].copy_from_slice(&0x0010_0002u32.to_le_bytes());
+        rsp[21] = 2;
+        rsp[80..84].copy_from_slice(&(-1.0_f32).to_le_bytes());
+        let crc = crc32_ieee(&rsp);
+        rsp[8..12].copy_from_slice(&crc.to_le_bytes());
+        let dsu = parse_dsu_pad_data(&rsp).unwrap();
+        let a_dsu = dsu.accel_g.unwrap();
+        assert!((a_dsu[0]).abs() < 1e-4 && (a_dsu[1] - 1.0).abs() < 1e-4 && (a_dsu[2]).abs() < 1e-4);
     }
 }

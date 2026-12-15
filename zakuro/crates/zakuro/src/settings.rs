@@ -728,6 +728,46 @@ impl CameraPanMode {
     }
 }
 
+/// Coordinate space used to map 3D controller gyroscope motion into horizontal yaw and vertical pitch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GyroSpace {
+    /// Controller-local yaw + fixed roll blend (steering-wheel feel, works without accelerometer).
+    #[default]
+    Local,
+    /// Gravity-aligned world space: horizontal aim rotates around real-world vertical gravity
+    /// regardless of how tilted or upright the controller is held (falls back to Local if the
+    /// controller has no accelerometer).
+    Global,
+}
+
+impl GyroSpace {
+    pub const ALL: [GyroSpace; 2] = [GyroSpace::Local, GyroSpace::Global];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            GyroSpace::Local => "Local (Controller)",
+            GyroSpace::Global => "Global (World / Gravity)",
+        }
+    }
+
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            GyroSpace::Local => 0,
+            GyroSpace::Global => 1,
+        }
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => GyroSpace::Global,
+            _ => GyroSpace::Local,
+        }
+    }
+}
+
 /// A bindable mouse button or scroll wheel notch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MouseBind {
@@ -3670,6 +3710,10 @@ pub struct Settings {
     pub pad_invert_land_y: bool,
     /// Enable native HID gyro aiming on DualSense / DualShock 4 / Switch Pro / Steam Deck.
     pub pad_gyro: bool,
+    /// Coordinate space for controller gyro aiming (`local` = controller-relative with roll blend,
+    /// `global` = gravity-aligned world space).
+    #[serde(default, deserialize_with = "or_default")]
+    pub pad_gyro_space: GyroSpace,
     /// Gyro aim sensitivity multiplier (0.2..=3.0).
     pub pad_gyro_speed: f32,
     /// Enable Cemuhook / DSU UDP gyro client fallback (DS4Windows, BetterJoy, DualSenseX, SteamDeckGyroDSU).
@@ -3851,6 +3895,7 @@ impl Default for Settings {
             pad_invert_land_x: false,
             pad_invert_land_y: false,
             pad_gyro: true,
+            pad_gyro_space: GyroSpace::Local,
             pad_gyro_speed: 1.0,
             dsu_prefer: false,
             use_sdl_controller: true,
@@ -4996,20 +5041,26 @@ toggle_bottom = "F2"
         assert!(!legacy.mouse_acceleration);
         assert_eq!(legacy.pad_stick_camera_mode, CameraPanMode::Hold);
         assert_eq!(legacy.pad_gyro_camera_mode, CameraPanMode::Hold);
+        assert_eq!(legacy.pad_gyro_space, GyroSpace::Local);
 
         let mut s = Settings::default();
         assert_eq!(s.land_camera_mode, CameraPanMode::AlwaysOn);
         assert!(!s.mouse_acceleration);
+        assert_eq!(s.pad_gyro_space, GyroSpace::Local);
         s.land_camera_mode = CameraPanMode::Toggle;
         s.mouse_acceleration = true;
         s.pad_stick_camera_mode = CameraPanMode::AlwaysOn;
         s.pad_gyro_camera_mode = CameraPanMode::Hold;
+        s.pad_gyro_space = GyroSpace::Global;
         let saved = toml::to_string_pretty(&s).unwrap();
         let loaded = Settings::from_toml_str(&saved).unwrap();
         assert_eq!(loaded.land_camera_mode, CameraPanMode::Toggle);
         assert!(loaded.mouse_acceleration);
         assert_eq!(loaded.pad_stick_camera_mode, CameraPanMode::AlwaysOn);
         assert_eq!(loaded.pad_gyro_camera_mode, CameraPanMode::Hold);
+        assert_eq!(loaded.pad_gyro_space, GyroSpace::Global);
+        assert_eq!(GyroSpace::from_u8(GyroSpace::Local.to_u8()), GyroSpace::Local);
+        assert_eq!(GyroSpace::from_u8(GyroSpace::Global.to_u8()), GyroSpace::Global);
     }
 
     #[test]

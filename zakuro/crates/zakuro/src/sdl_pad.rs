@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, CStr};
 #[cfg(any(target_os = "macos", test))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(any(target_os = "macos", test))]
 use std::sync::{mpsc, Arc, Mutex};
 #[cfg(target_os = "macos")]
@@ -45,12 +45,12 @@ use sdl3_sys::hints::{
 };
 use sdl3_sys::init::{SDL_InitSubSystem, SDL_QuitSubSystem, SDL_INIT_GAMEPAD};
 use sdl3_sys::joystick::{SDL_GetJoystickGUIDInfo, SDL_JoystickID};
-use sdl3_sys::sensor::SDL_SENSOR_GYRO;
+use sdl3_sys::sensor::{SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO, SDL_STANDARD_GRAVITY};
 use sdl3_sys::stdinc::SDL_free;
 
 use crate::gamepad::{detect_button_style, norm_i16_axis};
-use crate::gyro::{BiasFilter, GyroDelta, HidButtons};
-use crate::settings::ButtonLabels;
+use crate::gyro::{GyroDelta, GyroProcessor, HidButtons};
+use crate::settings::{ButtonLabels, GyroSpace};
 
 const TRIGGER_THRESHOLD: f32 = 0.40;
 const RAD_TO_DEG: f32 = 180.0 / std::f32::consts::PI;
@@ -97,12 +97,15 @@ struct SdlPadEntry {
     name: String,
     style: ButtonLabels,
     has_gyro: bool,
+    has_accel: bool,
     steam_virtual: bool,
     sensor_enabled: bool,
-    bias: BiasFilter,
+    accel_enabled: bool,
+    processor: GyroProcessor,
     last_sensor_ts_ns: Option<u64>,
     last_wall_ts: Option<Instant>,
     saw_sensor_event: bool,
+    saw_accel_event: bool,
 }
 
 impl Drop for SdlPadEntry {
@@ -192,7 +195,7 @@ impl SdlGamepadInner {
     }
 
     /// Pumps SDL3 gamepad/sensor events and samples buttons, triggers, sticks, and IMU deltas.
-    pub fn poll(&mut self, gyro_enabled: bool) -> SdlPollState {
+    pub fn poll(&mut self, gyro_enabled: bool, gyro_space: GyroSpace) -> SdlPollState {
         // SAFETY: SDL gamepad subsystem stays initialized for the lifetime of `self`.
         unsafe { SDL_UpdateGamepads() };
 
@@ -214,13 +217,16 @@ impl SdlGamepadInner {
             } else if kind == SDL_EVENT_GAMEPAD_SENSOR_UPDATE {
                 // SAFETY: `gsensor` is the active union member for `SDL_EVENT_GAMEPAD_SENSOR_UPDATE`.
                 let gsensor = unsafe { ev.gsensor };
-                if gsensor.sensor == SDL_SENSOR_GYRO.0 {
+                if gsensor.sensor == SDL_SENSOR_ACCEL.0 {
+                    self.handle_accel_sample(gsensor.which, gsensor.data, gsensor.sensor_timestamp);
+                } else if gsensor.sensor == SDL_SENSOR_GYRO.0 {
                     self.handle_sensor_sample(
                         gsensor.which,
                         gsensor.data,
                         gsensor.sensor_timestamp,
                         now,
                         gyro_enabled,
+                        gyro_space,
                     );
                 }
             }
@@ -242,8 +248,26 @@ impl SdlGamepadInner {
             self.sync_sensor_enable(gyro_enabled);
         }
 
-        // Fallback sensor read when a backend enables SDL_SENSOR_GYRO without queued events.
+        // Fallback sensor read when a backend enables SDL sensors without queued events.
         for idx in 0..self.pads.len() {
+            if self.pads[idx].has_accel
+                && self.pads[idx].accel_enabled
+                && !self.pads[idx].saw_accel_event
+            {
+                let mut data = [0.0f32; 3];
+                let ok = unsafe {
+                    SDL_GetGamepadSensorData(
+                        self.pads[idx].ptr,
+                        SDL_SENSOR_ACCEL,
+                        data.as_mut_ptr(),
+                        3,
+                    )
+                };
+                if ok && data.iter().any(|&v| v.is_finite() && v.abs() > 1e-4) {
+                    let id = self.pads[idx].id;
+                    self.handle_accel_sample(id, data, 0);
+                }
+            }
             if self.pads[idx].has_gyro
                 && self.pads[idx].sensor_enabled
                 && !self.pads[idx].saw_sensor_event
@@ -260,7 +284,7 @@ impl SdlGamepadInner {
                 };
                 if ok && data.iter().any(|&v| v.is_finite() && v.abs() > 1e-6) {
                     let id = self.pads[idx].id;
-                    self.handle_sensor_sample(id, data, 0, now, gyro_enabled);
+                    self.handle_sensor_sample(id, data, 0, now, gyro_enabled, gyro_space);
                 }
             }
         }
@@ -277,7 +301,7 @@ impl SdlGamepadInner {
         self.pending_yaw_turns = 0.0;
         self.pending_pitch_turns = 0.0;
         for pad in &mut self.pads {
-            pad.bias.reset();
+            pad.processor.reset();
             pad.last_sensor_ts_ns = None;
             pad.last_wall_ts = None;
         }
@@ -334,6 +358,7 @@ impl SdlGamepadInner {
         let pid = unsafe { SDL_GetGamepadProduct(ptr) };
         let style = sdl_type_to_button_labels(sdl_type, &name);
         let has_gyro = unsafe { SDL_GamepadHasSensor(ptr, SDL_SENSOR_GYRO) };
+        let has_accel = unsafe { SDL_GamepadHasSensor(ptr, SDL_SENSOR_ACCEL) };
         let steam_virtual = {
             let (mut guid_vid, mut guid_pid) = (0u16, 0u16);
             // SAFETY: `id` is a live instance and the out-pointers are valid stack slots (or null).
@@ -350,11 +375,15 @@ impl SdlGamepadInner {
             is_steam_virtual_gamepad(guid_vid, guid_pid, handle)
         };
         let mut sensor_enabled = false;
+        let mut accel_enabled = false;
         if has_gyro && gyro_enabled {
             sensor_enabled = unsafe { SDL_SetGamepadSensorEnabled(ptr, SDL_SENSOR_GYRO, true) };
         }
+        if has_accel && gyro_enabled {
+            accel_enabled = unsafe { SDL_SetGamepadSensorEnabled(ptr, SDL_SENSOR_ACCEL, true) };
+        }
         log::info!(
-            "sdl_pad: opened '{name}' ({vid:04x}:{pid:04x}, id={}, type={}, style={style:?}, gyro={has_gyro}{})",
+            "sdl_pad: opened '{name}' ({vid:04x}:{pid:04x}, id={}, type={}, style={style:?}, gyro={has_gyro}, accel={has_accel}{})",
             id.0,
             sdl_type.0,
             if steam_virtual { ", Steam Input virtual gamepad" } else { "" }
@@ -365,12 +394,15 @@ impl SdlGamepadInner {
             name,
             style,
             has_gyro,
+            has_accel,
             steam_virtual,
             sensor_enabled,
-            bias: BiasFilter::new(),
+            accel_enabled,
+            processor: GyroProcessor::new(),
             last_sensor_ts_ns: None,
             last_wall_ts: None,
             saw_sensor_event: false,
+            saw_accel_event: false,
         });
     }
 
@@ -387,18 +419,31 @@ impl SdlGamepadInner {
 
     fn sync_sensor_enable(&mut self, gyro_enabled: bool) {
         for pad in &mut self.pads {
-            if !pad.has_gyro {
-                continue;
-            }
-            if pad.sensor_enabled != gyro_enabled {
+            if pad.has_gyro && pad.sensor_enabled != gyro_enabled {
                 // SAFETY: `pad.ptr` is open.
                 let ok = unsafe { SDL_SetGamepadSensorEnabled(pad.ptr, SDL_SENSOR_GYRO, gyro_enabled) };
                 pad.sensor_enabled = if gyro_enabled { ok } else { false };
-                pad.bias.reset();
+                pad.processor.reset();
                 pad.last_sensor_ts_ns = None;
                 pad.last_wall_ts = None;
             }
+            if pad.has_accel && pad.accel_enabled != gyro_enabled {
+                // SAFETY: `pad.ptr` is open.
+                let ok = unsafe { SDL_SetGamepadSensorEnabled(pad.ptr, SDL_SENSOR_ACCEL, gyro_enabled) };
+                pad.accel_enabled = if gyro_enabled { ok } else { false };
+            }
         }
+    }
+
+    fn handle_accel_sample(&mut self, which: SDL_JoystickID, data: [f32; 3], sensor_ts_ns: u64) {
+        let Some(pad) = self.pads.iter_mut().find(|p| p.id == which) else {
+            return;
+        };
+        if sensor_ts_ns > 0 {
+            pad.saw_accel_event = true;
+        }
+        let inv_g = 1.0 / SDL_STANDARD_GRAVITY;
+        pad.processor.update_accel([data[0] * inv_g, data[1] * inv_g, data[2] * inv_g]);
     }
 
     fn handle_sensor_sample(
@@ -408,6 +453,7 @@ impl SdlGamepadInner {
         sensor_ts_ns: u64,
         now: Instant,
         gyro_enabled: bool,
+        gyro_space: GyroSpace,
     ) {
         let Some(pad) = self.pads.iter_mut().find(|p| p.id == which) else {
             return;
@@ -424,8 +470,8 @@ impl SdlGamepadInner {
         if !gyro_enabled {
             return;
         }
-        let (raw_yaw_dps, raw_pitch_dps) = sdl_gyro_rad_to_dps(data);
-        let (yaw_tps, pitch_tps) = pad.bias.filter_turns_per_sec(raw_yaw_dps, raw_pitch_dps, dt);
+        let omega_dps = [data[0] * RAD_TO_DEG, data[1] * RAD_TO_DEG, data[2] * RAD_TO_DEG];
+        let (yaw_tps, pitch_tps) = pad.processor.process_gyro(omega_dps, dt, gyro_space);
         self.pending_yaw_turns = (self.pending_yaw_turns + yaw_tps * dt).clamp(-1.0, 1.0);
         self.pending_pitch_turns = (self.pending_pitch_turns + pitch_tps * dt).clamp(-1.0, 1.0);
         self.active_gyro_name = Some(pad.name.clone());
@@ -506,7 +552,7 @@ enum SdlWorkerCmd {
 #[cfg(any(target_os = "macos", test))]
 trait SdlDriverOps: Sized {
     fn init() -> Option<Self>;
-    fn poll(&mut self, gyro_enabled: bool) -> SdlPollState;
+    fn poll(&mut self, gyro_enabled: bool, gyro_space: GyroSpace) -> SdlPollState;
     fn recalibrate_gyro(&mut self);
     fn take_gyro_delta(&mut self) -> GyroDelta;
 }
@@ -516,8 +562,8 @@ impl SdlDriverOps for SdlGamepadInner {
     fn init() -> Option<Self> {
         SdlGamepadInner::new()
     }
-    fn poll(&mut self, gyro_enabled: bool) -> SdlPollState {
-        SdlGamepadInner::poll(self, gyro_enabled)
+    fn poll(&mut self, gyro_enabled: bool, gyro_space: GyroSpace) -> SdlPollState {
+        SdlGamepadInner::poll(self, gyro_enabled, gyro_space)
     }
     fn recalibrate_gyro(&mut self) {
         SdlGamepadInner::recalibrate_gyro(self)
@@ -531,6 +577,7 @@ impl SdlDriverOps for SdlGamepadInner {
 struct SdlWorkerHandle {
     tx: Mutex<mpsc::Sender<SdlWorkerCmd>>,
     gyro_enabled: Arc<AtomicBool>,
+    gyro_space: Arc<AtomicU8>,
     shared: Arc<Mutex<SdlWorkerShared>>,
 }
 
@@ -556,8 +603,10 @@ impl SdlWorkerHandle {
     fn spawn<D: SdlDriverOps + 'static>(name: &str) -> Option<Self> {
         let (tx, rx) = mpsc::channel::<SdlWorkerCmd>();
         let gyro_enabled = Arc::new(AtomicBool::new(false));
+        let gyro_space = Arc::new(AtomicU8::new(GyroSpace::default().to_u8()));
         let shared = Arc::new(Mutex::new(SdlWorkerShared::default()));
         let worker_gyro = Arc::clone(&gyro_enabled);
+        let worker_space = Arc::clone(&gyro_space);
         let worker_shared = Arc::clone(&shared);
 
         std::thread::Builder::new()
@@ -573,7 +622,8 @@ impl SdlWorkerHandle {
                             let ok = active.is_some();
                             if let Some(drv) = active.as_mut() {
                                 let gyro = worker_gyro.load(Ordering::Relaxed);
-                                let polled = drv.poll(gyro);
+                                let space = GyroSpace::from_u8(worker_space.load(Ordering::Relaxed));
+                                let polled = drv.poll(gyro, space);
                                 let _ = drv.take_gyro_delta();
                                 if let Ok(mut guard) = worker_shared.lock() {
                                     guard.state = polled;
@@ -640,7 +690,8 @@ impl SdlWorkerHandle {
 
                     if let Some(drv) = active.as_mut() {
                         let gyro = worker_gyro.load(Ordering::Relaxed);
-                        let polled = drv.poll(gyro);
+                        let space = GyroSpace::from_u8(worker_space.load(Ordering::Relaxed));
+                        let polled = drv.poll(gyro, space);
                         let delta = drv.take_gyro_delta();
                         if let Ok(mut guard) = worker_shared.lock() {
                             guard.state = polled;
@@ -662,6 +713,7 @@ impl SdlWorkerHandle {
         Some(Self {
             tx: Mutex::new(tx),
             gyro_enabled,
+            gyro_space,
             shared,
         })
     }
@@ -688,8 +740,9 @@ impl SdlWorkerHandle {
         }
     }
 
-    fn poll(&self, gyro_enabled: bool) -> SdlPollState {
+    fn poll(&self, gyro_enabled: bool, gyro_space: GyroSpace) -> SdlPollState {
         self.gyro_enabled.store(gyro_enabled, Ordering::Relaxed);
+        self.gyro_space.store(gyro_space.to_u8(), Ordering::Relaxed);
         if let Ok(mut guard) = self.shared.lock() {
             if !gyro_enabled {
                 guard.pending_yaw_turns = 0.0;
@@ -734,8 +787,8 @@ impl SdlGamepadBackend {
         SdlGamepadInner::new().map(Self)
     }
 
-    pub fn poll(&mut self, gyro_enabled: bool) -> SdlPollState {
-        self.0.poll(gyro_enabled)
+    pub fn poll(&mut self, gyro_enabled: bool, gyro_space: GyroSpace) -> SdlPollState {
+        self.0.poll(gyro_enabled, gyro_space)
     }
 
     pub fn recalibrate_gyro(&mut self) {
@@ -770,8 +823,8 @@ impl SdlGamepadBackend {
         }
     }
 
-    pub fn poll(&mut self, gyro_enabled: bool) -> SdlPollState {
-        self.worker.poll(gyro_enabled)
+    pub fn poll(&mut self, gyro_enabled: bool, gyro_space: GyroSpace) -> SdlPollState {
+        self.worker.poll(gyro_enabled, gyro_space)
     }
 
     pub fn recalibrate_gyro(&mut self) {
@@ -1002,7 +1055,7 @@ mod tests {
                 Some(Self { ticks: 0 })
             }
 
-            fn poll(&mut self, gyro_enabled: bool) -> SdlPollState {
+            fn poll(&mut self, gyro_enabled: bool, _gyro_space: GyroSpace) -> SdlPollState {
                 Self::assert_on_worker();
                 self.ticks += 1;
                 SdlPollState {
@@ -1041,7 +1094,7 @@ mod tests {
         assert!(worker.enable());
         assert_eq!(INIT_COUNT.load(Ordering::SeqCst), 1);
 
-        let polled = worker.poll(true);
+        let polled = worker.poll(true, GyroSpace::Global);
         assert_eq!(polled.connected, vec!["Switch 2 Pro Controller"]);
         assert_eq!(polled.detected_style, ButtonLabels::Nintendo);
 
@@ -1059,7 +1112,7 @@ mod tests {
         // Disable & re-enable must tear down and re-init on the exact same worker thread.
         worker.disable();
         assert_eq!(DROP_COUNT.load(Ordering::SeqCst), 1);
-        assert!(worker.poll(false).connected.is_empty());
+        assert!(worker.poll(false, GyroSpace::Local).connected.is_empty());
 
         assert!(worker.enable());
         assert_eq!(INIT_COUNT.load(Ordering::SeqCst), 2);

@@ -3155,6 +3155,7 @@ impl ApplicationHandler for App {
                 self.gamepads.set_use_sdl_controller(self.settings.use_sdl_controller);
                 self.gamepads.start_gyro();
                 self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
+                self.gamepads.set_gyro_space(self.settings.pad_gyro_space);
                 self.gamepads.set_dsu_config(gyro::DsuConfig {
                     enabled: self.settings.dsu_gyro,
                     host: self.settings.dsu_host.clone(),
@@ -6693,6 +6694,7 @@ impl App {
         self.gamepads.set_deadzone(self.settings.pad_deadzone);
         self.gamepads.set_use_sdl_controller(self.settings.use_sdl_controller);
         self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
+        self.gamepads.set_gyro_space(self.settings.pad_gyro_space);
         self.gamepads.set_dsu_config(gyro::DsuConfig {
             enabled: self.settings.dsu_gyro,
             host: self.settings.dsu_host.clone(),
