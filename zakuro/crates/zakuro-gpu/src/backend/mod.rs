@@ -858,6 +858,9 @@ pub trait Presenter {
     /// live sub-state for `ScreenLayout::Pause` (`PauseMenu + 0x04`: `1..=2, 4` Main Pause,
     /// `3` Quit Confirmation modal, `5..=7` Options / Controls / Sound).
     fn set_pause_state(&mut self, _sub: u8) {}
+    /// Enables runtime FMV edge-directed upscaling (`0` = off, `2..=6` = active at resolution scale)
+    /// when a 30 FPS Moflex / Y2R movie is playing on the top screen.
+    fn set_fmv_upscale(&mut self, _scale: u8) {}
     /// live sub-state (`0..=10`) and flags for `ScreenLayout::Together`.
     fn set_together_state(&mut self, _sub: u8, _flags: u8) {}
 

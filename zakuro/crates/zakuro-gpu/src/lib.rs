@@ -264,6 +264,7 @@ pub struct Flags {
     pub active_battle: std::sync::atomic::AtomicBool,
     pub big_portrait: std::sync::atomic::AtomicBool,
     pub on_title: std::sync::atomic::AtomicBool,
+    pub on_title_sizzle: std::sync::atomic::AtomicBool,
     pub on_fuse: std::sync::atomic::AtomicBool,
     pub on_cauldron: std::sync::atomic::AtomicBool,
     pub on_chapter: std::sync::atomic::AtomicBool,
@@ -1198,6 +1199,9 @@ impl Gpu {
         if std::mem::take(&mut self.resources.portraits.title_seen) {
             self.flags.on_title.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        self.flags
+            .on_title_sizzle
+            .store(self.resources.portraits.title_sizzle_active, std::sync::atomic::Ordering::Relaxed);
         self.flags
             .on_fuse
             .store(self.resources.portraits.fuse_active, std::sync::atomic::Ordering::Relaxed);

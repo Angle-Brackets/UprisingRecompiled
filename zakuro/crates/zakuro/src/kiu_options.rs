@@ -480,7 +480,7 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                 ui.checkbox(&mut settings.hardware_rasterizer, "")
             });
             let gpu = settings.hardware_rasterizer;
-            row(ui, "Internal resolution", "Internal 3D rendering resolution (changes live; up to 16x = 6400x3840).", |ui| {
+            row(ui, "Internal resolution", "Internal 3D rendering resolution (changes live; up to 16x = 6400x3840). Values above 1x also enable edge-directed upscaling for intro and cutscene FMVs.", |ui| {
                 ui.add_enabled(
                     gpu,
                     egui::Slider::new(&mut settings.resolution, 1..=zakuro_gpu::MAX_SCALE).custom_formatter(|v, _| {

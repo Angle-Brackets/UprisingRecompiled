@@ -262,6 +262,22 @@ pub(crate) fn kiu_bss(usa_addr: u32) -> u32 {
     usa_addr.wrapping_add_signed(KIU_BSS_SHIFT.load(Ordering::Relaxed))
 }
 
+/// Returns `true` when KIU's native Moflex movie player (`0x00D4_9450`, unshifted across
+/// USA/EUR/JPN) is actively decoding a video (`dec_state in 1..=3`, not stopping).
+pub fn read_guest_movie_active(memory: &mut Memory) -> bool {
+    let valid_ptr = |p: u32| (0x0010_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let owner = memory.peek32(0x00D4_9450);
+    if !valid_ptr(owner) || (memory.peek32(owner.wrapping_add(0x14)) & 0xFF) != 0 {
+        return false;
+    }
+    let decoder = memory.peek32(owner);
+    if !valid_ptr(decoder) {
+        return false;
+    }
+    let dec_state = (memory.peek32(decoder.wrapping_add(0xEC)) & 0xFF) as u8;
+    (1..=3).contains(&dec_state)
+}
+
 /// Reads KIU in-battle PauseMenu state from guest RAM.
 ///
 /// Addresses (`0x00D6_36C0` shifted by [`kiu_bss`], plus `0x00EE_3158` and
@@ -2476,6 +2492,33 @@ mod tests {
         let pre_f2 = ui.pre_frame(&flags, &mut mem, 0, true);
         let post_f2 = ui.post_frame(&flags, &mut mem, pre_f2, false, true);
         assert_eq!(post_f2.layout, ScreenLayout::LargeTop);
+    }
+
+    #[test]
+    fn read_guest_movie_active_detects_moflex_player_states() {
+        use zakuro_core::memory::{MemoryState, Permission};
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        mem.map(0x00D4_0000, 0x2000_0000, 0x0002_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x1400_0000, 0x2002_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+
+        assert!(!read_guest_movie_active(&mut mem));
+
+        let owner = 0x1400_1000u32;
+        let decoder = 0x1400_2000u32;
+        mem.write_bytes(0x00D4_9450, &owner.to_le_bytes());
+        mem.write_bytes(owner, &decoder.to_le_bytes());
+        mem.write_bytes(owner + 0x14, &0u32.to_le_bytes());
+        mem.write_bytes(decoder + 0xEC, &2u32.to_le_bytes());
+        assert!(read_guest_movie_active(&mut mem));
+
+        // Stopping flag at owner+0x14 disables movie-active detection.
+        mem.write_bytes(owner + 0x14, &1u32.to_le_bytes());
+        assert!(!read_guest_movie_active(&mut mem));
+
+        // Idle dec_state (0) disables movie-active detection.
+        mem.write_bytes(owner + 0x14, &0u32.to_le_bytes());
+        mem.write_bytes(decoder + 0xEC, &0u32.to_le_bytes());
+        assert!(!read_guest_movie_active(&mut mem));
     }
 
     #[test]

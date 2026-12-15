@@ -560,6 +560,7 @@ fn init_app(
         pad_nav: pad_nav::PadNavigator::new(),
         overlay_was_open: false,
         scale: options.scale.unwrap_or(settings.scale).max(1),
+        fmv_upscale_active: 0,
         layout: settings.layout,
         top_shape: settings.top_shape,
         options,
@@ -1980,6 +1981,7 @@ struct App {
     audio: Option<audio::Audio>,
     /// the window's size, times the console's.
     scale: u32,
+    fmv_upscale_active: u8,
     /// how the screens are arranged.
     layout: Screens,
     /// how wide the top screen shows.
@@ -4774,6 +4776,10 @@ impl App {
         kiu_common::reset_60fps_runtime_state();
         kiu_common::set_together_active(false);
         kiu_common::set_movie_active(false);
+        self.fmv_upscale_active = 0;
+        if let Some(backend) = &mut self.backend {
+            backend.set_fmv_upscale(0);
+        }
         kiu_common::set_native_60fps_wanted(false);
         #[cfg(not(target_os = "horizon"))]
         {
@@ -9047,7 +9053,36 @@ impl App {
                     && !in_together
                     && game.kiu.how_to_play.is_none();
                 kiu_common::set_together_active(in_together);
-                kiu_common::set_movie_active(game.system.services.y2r.is_movie_active());
+                let y2r_movie = game.system.services.y2r.is_movie_active();
+                let guest_movie = kiu_common::read_guest_movie_active(&mut game.system.memory);
+                let title_sizzle = game
+                    .system
+                    .gpu
+                    .flags()
+                    .on_title_sizzle
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                kiu_common::set_movie_active(y2r_movie);
+                if let Some(backend) = &mut self.backend {
+                    let res_scale = self
+                        .options
+                        .resolution
+                        .unwrap_or(self.settings.resolution)
+                        .clamp(1, zakuro_gpu::MAX_SCALE);
+                    let fmv_active = y2r_movie || guest_movie || title_sizzle || game.kiu.how_to_play.is_some();
+                    let fmv_scale = if fmv_active && res_scale > 1 {
+                        res_scale.min(6) as u8
+                    } else {
+                        0
+                    };
+                    if fmv_scale != self.fmv_upscale_active {
+                        self.fmv_upscale_active = fmv_scale;
+                        log::info!(
+                            "kiu: FMV upscaler -> {}x (res={res_scale}x, y2r={y2r_movie}, moflex={guest_movie}, sizzle={title_sizzle})",
+                            fmv_scale
+                        );
+                    }
+                    backend.set_fmv_upscale(fmv_scale);
+                }
                 kiu_common::set_native_60fps_wanted(wanted);
             }
             game.system.set_input(input);

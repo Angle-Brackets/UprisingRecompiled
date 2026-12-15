@@ -1609,7 +1609,7 @@ pub(crate) struct Portraits {
     /// consecutive top-screen transfers without a title-screen logo draw.
     title_sky_missed: u8,
     /// whether the title screen's sizzle-reel attract video is playing.
-    title_sizzle_active: bool,
+    pub(crate) title_sizzle_active: bool,
     /// whether the bottom-screen title sky was seen since the last flush during the sizzle reel.
     title_sizzle_seen: bool,
     /// consecutive flushes without bottom-screen title sky during the sizzle reel.
