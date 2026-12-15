@@ -333,10 +333,11 @@ void main() {
         vec3 bot_paper = sample_bot_fast(vec2(160.0 / 320.0, 102.0 / 240.0));
         // Guard against pink rose-thorn frame touching (160, 102): take max with (20, 104)
         bot_paper = max(bot_paper, sample_bot_fast(vec2(20.0 / 320.0, 104.0 / 240.0)));
+        float bot_fade = smoothstep(0.005, 0.04, max3(bot_paper));
 
         float fx = smoothstep(0.0, 5.0, p.x - b_min.x) * smoothstep(0.0, 5.0, b_max.x - p.x);
         float fy = smoothstep(0.0, 3.0, p.y - b_min.y) * smoothstep(0.0, 2.0, b_max.y - p.y);
-        col = blend_parchment(col, b_col, bot_paper * 0.985, fx * fy);
+        col = blend_parchment(col, b_col, bot_paper * 0.985, fx * fy * bot_fade);
     }
 
     // 7. Authentic Golden Pit & Crimson Rose Crest tucked cleanly into bottom-right corner
@@ -357,5 +358,8 @@ void main() {
         }
     }
 
-    colour = vec4(clamp(col, 0.0, 1.0), 1.0);
+    // Gate final output cleanly on top-screen parchment brightness so full-screen black
+    // transitions & scene unloads never flash stale bottom strips or uninitialized headers.
+    float top_fade = smoothstep(0.004, 0.035, max3(top_paper));
+    colour = vec4(clamp(col * top_fade, 0.0, 1.0), 1.0);
 }

@@ -9134,13 +9134,13 @@ impl App {
                             self.cursor.1,
                         )
                     });
-                if pre.needs_together_gpu_sync(
+                if pre.needs_frontend_gpu_sync(
                     game.kiu.layout,
                     game.kiu.together_sub,
                     &mut game.system.memory,
                 ) {
-                    // Drain Frame N's GPU queue before `post_frame()` so `present_hub.frag`
-                    // receives the exact `(layout, sub, modal, drawer)` rasterized into Frame N.
+                    // Drain Frame N's GPU queue before `post_frame()` so 16:9 menu presenters
+                    // receive the exact layout and sub-state rasterized into Frame N.
                     game.system.gpu.wait_idle();
                 }
                 let flags = game.system.gpu.flags();

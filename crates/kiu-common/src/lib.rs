@@ -1040,6 +1040,7 @@ pub struct PreFrame {
     pub in_battle: bool,
     pub res_battle: bool,
     pub bottom_shown: bool,
+    pub toggle_bottom_pressed: bool,
     pub in_play: bool,
     pub reset_interpolation: bool,
     /// In-band Together state snapshot for `System::set_together_state(...)` before `run_frame()`.
@@ -1078,6 +1079,23 @@ impl PreFrame {
             return false;
         }
         true
+    }
+
+    /// Whether the caller should drain `gpu_thread` (`gpu.wait_idle()`) before `post_frame()`
+    /// so Frame N's exact rasterized menu/hub flags are visible before configuring the 16:9
+    /// presenter. Runs on frontend menus (where frames rasterize in <1 ms) and Together menu
+    /// transitions, while returning `false` during live Solo/Multiplayer 3D gameplay so async
+    /// GPU pipelining runs at full speed.
+    pub fn needs_frontend_gpu_sync(
+        &self,
+        prev_layout: ScreenLayout,
+        prev_sub: u8,
+        memory: &mut Memory,
+    ) -> bool {
+        if self.needs_together_gpu_sync(prev_layout, prev_sub, memory) {
+            return true;
+        }
+        !self.in_battle && !self.in_play && !self.res_battle && !self.on_pause
     }
 }
 
@@ -1131,6 +1149,11 @@ pub struct KiuUiState {
     /// Short black-screen transition holdover frames preventing `LargeTop` flash while leaving
     /// `ScreenLayout::Together` into `ModeSelect` / `WeaponSelect` / `Mystery Bonus`.
     pub together_hold: u8,
+    /// Consecutive frames that an automatic `ScreenLayout::LargeTop` fallback has been requested
+    /// while transitioning out of a single-screen layout (`TopOnly` or a merged 16:9 hub).
+    /// Prevents 1-6 frame dual-screen flashes during menu fade/load handoffs while letting genuine
+    /// un-merged dual-screen menus (`Vault`, `Options`, `Treasure Hunt`, etc.) open cleanly.
+    pub large_top_debounce: u8,
     /// Whether the user hid compact team HP strips during Live Multiplayer Combat (`Tab`/`H`).
     pub together_hide_teams: bool,
     pub cauldron_cursor_x: f32,
@@ -1169,6 +1192,7 @@ impl KiuUiState {
             together_dialog_active: false,
             together_drawer: false,
             together_hold: 0,
+            large_top_debounce: 0,
             together_hide_teams: false,
             cauldron_cursor_x: 0.0,
             cauldron_opacity: 0.48,
@@ -1410,6 +1434,7 @@ impl KiuUiState {
             in_battle,
             res_battle,
             bottom_shown,
+            toggle_bottom_pressed,
             in_play,
             reset_interpolation,
             together_menu,
@@ -1540,7 +1565,7 @@ impl KiuUiState {
 
         self.in_together_practice = guest_together_post == Some(TOGETHER_SUB_PRACTICE);
 
-        let desired_layout = if on_pause_post {
+        let raw_desired_layout = if on_pause_post {
             merged(ScreenLayout::Pause)
         } else if on_fuse_post {
             merged(ScreenLayout::FuseSplitDeck)
@@ -1570,6 +1595,35 @@ impl KiuUiState {
             ScreenLayout::TopOnly
         } else {
             ScreenLayout::LargeTop
+        };
+
+        // Debounce automatic fallbacks from single-screen layouts into dual-screen `LargeTop`
+        // so brief 1-6 frame hub-handoff / fade-out / `solo_pending_active` gaps stay in clean
+        // 16:9 `TopOnly` instead of flashing side-by-side dual screens. Explicit user toggles
+        // (`F2` / `R-Stick`), OpenGL fallback (`!supports_merged_hubs`), and live battle bypass
+        // debounce immediately.
+        const LARGE_TOP_DEBOUNCE_FRAMES: u8 = 8;
+        let desired_layout = if raw_desired_layout == ScreenLayout::LargeTop {
+            let bypass = self.layout == ScreenLayout::LargeTop
+                || !supports_merged_hubs
+                || self.bottom.menu_override
+                || self.bottom.tutorial_override
+                || pre.toggle_bottom_pressed
+                || in_battle;
+            if bypass {
+                self.large_top_debounce = LARGE_TOP_DEBOUNCE_FRAMES;
+                ScreenLayout::LargeTop
+            } else {
+                self.large_top_debounce = self.large_top_debounce.saturating_add(1);
+                if self.large_top_debounce >= LARGE_TOP_DEBOUNCE_FRAMES {
+                    ScreenLayout::LargeTop
+                } else {
+                    ScreenLayout::TopOnly
+                }
+            }
+        } else {
+            self.large_top_debounce = 0;
+            raw_desired_layout
         };
 
         let mut reset_interpolation = pre.reset_interpolation;
@@ -2367,6 +2421,61 @@ mod tests {
             !post_to_top.reset_interpolation,
             "LargeTop -> TopOnly F2 toggle during battle must not reset interpolation"
         );
+    }
+
+    #[test]
+    fn menu_transition_debounces_spurious_large_top_flash_but_allows_real_dual_screen_and_f2() {
+        let flags = zakuro_gpu::Flags::default();
+        let mut mem = zakuro_core::memory::Memory::new(false, 0x0400_0000);
+        let mut ui = KiuUiState::new();
+
+        // Start in ModeSelect.
+        flags.on_mode.store(true, Ordering::Relaxed);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(pre.needs_frontend_gpu_sync(ui.layout, ui.together_sub, &mut mem));
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::ModeSelect);
+
+        // Leave ModeSelect with a 3-frame handoff gap (simulating `solo_pending_active` / unload)
+        // while `bottom_blank` is false: must hold `TopOnly` and NEVER flash `LargeTop`.
+        flags.on_mode.store(false, Ordering::Relaxed);
+        for frame in 0..3 {
+            let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+            let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+            assert_eq!(
+                post.layout,
+                ScreenLayout::TopOnly,
+                "handoff frame {frame} must stay TopOnly, not flash LargeTop"
+            );
+        }
+
+        // SoloHub latches on frame 3 -> switches directly from TopOnly to SoloHub.
+        flags.on_solo.store(true, Ordering::Relaxed);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::SoloHub);
+
+        // Now leave SoloHub into a genuine un-merged dual-screen menu (e.g. Vault / Options):
+        // holds TopOnly during the 7-frame debounce window, then reveals LargeTop on frame 8.
+        flags.on_solo.store(false, Ordering::Relaxed);
+        for _ in 0..7 {
+            let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+            let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+            assert_eq!(post.layout, ScreenLayout::TopOnly);
+        }
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::LargeTop);
+
+        // Re-enter SoloHub and verify manual F2 (`toggle_bottom_pressed`) bypasses debounce immediately.
+        flags.on_solo.store(true, Ordering::Relaxed);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::SoloHub);
+
+        let pre_f2 = ui.pre_frame(&flags, &mut mem, 0, true);
+        let post_f2 = ui.post_frame(&flags, &mut mem, pre_f2, false, true);
+        assert_eq!(post_f2.layout, ScreenLayout::LargeTop);
     }
 
     #[test]

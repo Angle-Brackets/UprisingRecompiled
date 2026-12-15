@@ -3317,6 +3317,12 @@ fn adjust_chapter_bot(registers: &[u32], mut shaded: Vec<Vertex>) -> Option<Vec<
     // 1. Omit the 3DS book-unroll page cylinder, gutter shadow, and dark sanctuary-floor
     //    backing (`256x256 Etc1`, `height > 200`) across the entire transition & idle state
     //    so all Chapter Cards appear cleanly without a 0.45x-compressed black floor slab!
+    if !textured && (right - left) >= 310.0 && (lower - upper) >= 230.0 {
+        // Keep full-screen fade-to-black / clear quads at full 0..320 width so fade-out
+        // transitions darken the entire 16:9 chapter carousel evenly instead of shrinking
+        // into a 0.45x center box!
+        return Some(shaded);
+    }
     if !textured && (lower - upper) > 180.0 && (right - left) < 310.0 {
         return None;
     }

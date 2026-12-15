@@ -54,6 +54,7 @@ use crate::settings::{ButtonLabels, GyroSpace};
 
 const TRIGGER_THRESHOLD: f32 = 0.40;
 const RAD_TO_DEG: f32 = 180.0 / std::f32::consts::PI;
+#[cfg(test)]
 const ROLL_BLEND: f32 = 0.35;
 const RESCAN_INTERVAL: Duration = Duration::from_millis(500);
 const GYRO_ACTIVE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -899,6 +900,7 @@ pub fn sdl_trigger_pressed(raw: i16) -> bool {
 }
 
 /// Maps `SDL_SENSOR_GYRO` (`[pitch_rad_s, yaw_ccw_rad_s, roll_ccw_rad_s]`) into `(yaw_right_dps, pitch_up_dps)`.
+#[cfg(test)]
 #[inline]
 pub fn sdl_gyro_rad_to_dps(data: [f32; 3]) -> (f32, f32) {
     let pitch_up_dps = data[0] * RAD_TO_DEG;
