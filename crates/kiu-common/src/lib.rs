@@ -675,6 +675,150 @@ pub fn read_guest_how_to_play(memory: &mut Memory) -> Option<HowToPlayMode> {
     }
 }
 
+/// Dev-only helper: steps forward (`delta = +1`) or backward (`delta = -1`) through
+/// the active solo chapter's segment sequence (Air ↔ Land ↔ Boss) using Sora's
+/// built-in `StageFlow::Update` (`0x00A3B2FC` USA) transition codes `8` (`+1`) and
+/// `9` (`-1`) on `StageManager + 0xE8` (`*[kiu_bss(0x00D6_35E0)] + 0xE8`).
+///
+/// Strictly excluded from release/dist builds (`#[cfg(any(debug_assertions, feature = "dev-tools"))]`).
+#[cfg(any(debug_assertions, feature = "dev-tools"))]
+pub fn debug_step_chapter_segment(memory: &mut Memory, delta: i8) -> Result<String, &'static str> {
+    /// Global `.bss` pointer to KIU's `StageManager` singleton (USA/EUR base; `-0x68` on JPN).
+    const KIU_STAGE_MANAGER_GLOBAL: u32 = 0x00D6_35E0;
+    /// `StageManager::exit_request` (`i8`, `-1` during play; `8` = next segment, `9` = prev segment).
+    const KIU_STAGE_EXIT_REQUEST_OFFSET: u32 = 0xE8;
+    /// Current stage descriptor inside `GameInfo`:
+    /// `+0x1EFC`: `chapter_id: i8`, `+0x1EFD`: `stage_type: i8` (`0` = Air, `1` = Land/Boss),
+    /// `+0x1F00`: `stage_id: i32` (`-1` = normal Air/Land, `0..` = Boss/sub), `+0x1F04`: `area_id: u32`.
+    const KIU_GAME_INFO_CUR_STAGE_OFFSET: u32 = 0x1EFC;
+    /// Special non-chapter stage flags in `GameInfo + 0x3F20`:
+    /// TryStage (`1<<1`), MatchingStage (`1<<2`), ReverseTrial (`1<<4`),
+    /// BossBattleStage (`1<<9`), HowToPlay (`1<<14` | `1<<16`).
+    const KIU_NON_CHAPTER_STAGE_FLAGS: u32 =
+        (1 << 1) | (1 << 2) | (1 << 4) | (1 << 9) | (1 << 14) | (1 << 16);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Seg(i8, i32, u32); // (stage_type: 0=Air/1=Land, stage_id, area_id)
+
+    const STD: &[Seg] = &[Seg(0, -1, 0), Seg(1, -1, 0), Seg(1, 0, 0)];
+    const CH09: &[Seg] = &[
+        Seg(0, -1, 0),
+        Seg(1, 4, 0),
+        Seg(1, 0, 0),
+        Seg(1, 1, 0),
+        Seg(1, 2, 0),
+        Seg(1, -1, 0),
+        Seg(0, 0, 0),
+    ];
+    const CH18: &[Seg] = &[Seg(1, -1, 0), Seg(1, 0, 0), Seg(0, -1, 0)];
+    const CH19: &[Seg] = &[Seg(0, -1, 0), Seg(1, -1, 0), Seg(1, -1, 1), Seg(1, 0, 0)];
+    const CH21: &[Seg] = &[
+        Seg(0, -1, 0),
+        Seg(1, -1, 0),
+        Seg(1, -1, 1),
+        Seg(1, 0, 0),
+        Seg(0, -1, 1),
+    ];
+    const CH22: &[Seg] = &[Seg(0, -1, 0), Seg(0, -1, 1), Seg(1, 0, 0)];
+    const CH24: &[Seg] = &[
+        Seg(0, -1, 0),
+        Seg(1, -1, 0),
+        Seg(1, 0, 0),
+        Seg(1, 1, 0),
+        Seg(1, 2, 0),
+        Seg(1, 3, 0),
+        Seg(1, 4, 0),
+    ];
+    const CH25: &[Seg] = &[
+        Seg(0, -1, 0),
+        Seg(0, -1, 1),
+        Seg(0, -1, 2),
+        Seg(0, -1, 3),
+        Seg(0, -1, 4),
+    ];
+
+    fn seg_label(s: Seg) -> String {
+        match (s.0, s.1, s.2) {
+            (0, -1, 0) => "Air".to_string(),
+            (0, -1, a) => format!("Air {}", a + 1),
+            (0, id, _) => format!("Air Boss {}", id + 1),
+            (1, -1, 0) => "Land".to_string(),
+            (1, -1, a) => format!("Land {}", a + 1),
+            (1, 0, _) => "Boss".to_string(),
+            (1, id, _) => format!("Boss {}", id + 1),
+            _ => format!("Stage({}/{}/{})", s.0, s.1, s.2),
+        }
+    }
+
+    if delta != 1 && delta != -1 {
+        return Err("invalid segment delta");
+    }
+    if is_online_manager_active(memory) || read_guest_together_state(memory).is_some() {
+        return Err("disabled in multiplayer");
+    }
+
+    let valid_ptr = |p: u32| (0x00D0_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let stage_mgr = memory.peek32(kiu_bss(KIU_STAGE_MANAGER_GLOBAL));
+    let game_info = memory.peek32(kiu_bss(KIU_GAME_STAGE_MGR_GLOBAL));
+    if !valid_ptr(stage_mgr) || !valid_ptr(game_info) {
+        return Err("not in an active chapter");
+    }
+
+    let stage_flags = memory.peek32(game_info + KIU_GAME_STAGE_FLAGS_OFFSET);
+    if (stage_flags & KIU_NON_CHAPTER_STAGE_FLAGS) != 0 {
+        return Err("only available in solo story chapters");
+    }
+
+    let cur_exit = (memory.peek32(stage_mgr + KIU_STAGE_EXIT_REQUEST_OFFSET) & 0xFF) as u8 as i8;
+    if cur_exit != -1 {
+        return Err("stage transition already in progress");
+    }
+
+    let ch_and_type = memory.peek32(game_info + KIU_GAME_INFO_CUR_STAGE_OFFSET);
+    let ch = (ch_and_type & 0xFF) as u8 as i8;
+    let stage_type = ((ch_and_type >> 8) & 0xFF) as u8 as i8;
+    let stage_id = memory.peek32(game_info + KIU_GAME_INFO_CUR_STAGE_OFFSET + 4) as i32;
+    let area_id = memory.peek32(game_info + KIU_GAME_INFO_CUR_STAGE_OFFSET + 8);
+
+    if !(0..=24).contains(&ch) {
+        return Err("not in a solo story chapter");
+    }
+    let seq: &[Seg] = match ch {
+        8 => CH09,
+        17 => CH18,
+        18 => CH19,
+        20 => CH21,
+        21 => CH22,
+        23 => CH24,
+        24 => CH25,
+        _ => STD,
+    };
+    let cur = Seg(stage_type, stage_id, area_id);
+    let Some(idx) = seq.iter().position(|&s| s == cur) else {
+        return Err("unknown chapter segment");
+    };
+    let next_idx = idx as isize + delta as isize;
+    if next_idx < 0 {
+        return Err("already at first segment of chapter");
+    }
+    let next_idx = next_idx as usize;
+    if next_idx >= seq.len() {
+        return Err("already at last segment of chapter");
+    }
+
+    let exit_code: u8 = if delta > 0 { 8 } else { 9 };
+    memory.write_bytes(stage_mgr + KIU_STAGE_EXIT_REQUEST_OFFSET, &[exit_code]);
+
+    Ok(format!(
+        "[DEV] Ch {}: {} -> {} ({}/{})",
+        ch as i32 + 1,
+        seg_label(cur),
+        seg_label(seq[next_idx]),
+        next_idx + 1,
+        seq.len()
+    ))
+}
+
 /// Maps a pointer/touch position `(x, y)` in host window pixels `(win_w x win_h)`
 /// onto the 3DS bottom screen (`320 x 240`) for `ScreenLayout::NewFileProfile`.
 ///
@@ -3010,5 +3154,64 @@ mod tests {
         ui.sync_multiplayer_nickname(&mut mem, "");
         assert_eq!(read_22(&mut mem, name_addr), orig_pit);
         assert_eq!(read_22(&mut mem, goco_addr), goco_sentinel);
+    }
+
+    #[cfg(any(debug_assertions, feature = "dev-tools"))]
+    #[test]
+    fn debug_step_chapter_segment_steps_and_bounds_checks() {
+        use zakuro_core::memory::{MemoryState, Permission};
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        // Map BSS globals (0x00D6_0000..0x00D7_0000) and mock heap objects (0x0800_0000..0x0801_0000).
+        mem.map(0x00D6_0000, 0x2000_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x0800_0000, 0x2001_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+
+        let stage_mgr: u32 = 0x0800_1000;
+        let game_info: u32 = 0x0800_2000;
+        mem.write_bytes(0x00D6_35E0, &stage_mgr.to_le_bytes());
+        mem.write_bytes(0x00D6_36B4, &game_info.to_le_bytes());
+
+        // Ch 1 Air: (ch=0, type=0, id=-1, area=0), exit=-1, stage_flags=8 (ShootStage).
+        let set_cur = |mem: &mut Memory, ch: i8, ty: i8, id: i32, area: u32, flags: u32| {
+            mem.write_bytes(stage_mgr + 0xE8, &[0xFF]);
+            mem.write_bytes(game_info + 0x1EFC, &[ch as u8, ty as u8, 0, 0]);
+            mem.write_bytes(game_info + 0x1F00, &id.to_le_bytes());
+            mem.write_bytes(game_info + 0x1F04, &area.to_le_bytes());
+            mem.write_bytes(game_info + 0x3F20, &flags.to_le_bytes());
+        };
+
+        // Already at first segment (Ch 1 Air): F6 (-1) must fail and leave +0xE8 == 0xFF.
+        set_cur(&mut mem, 0, 0, -1, 0, 8);
+        assert!(debug_step_chapter_segment(&mut mem, -1).is_err());
+        assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 0xFF);
+
+        // F7 (+1) from Ch 1 Air -> Land writes 8.
+        let msg = debug_step_chapter_segment(&mut mem, 1).unwrap();
+        assert_eq!(msg, "[DEV] Ch 1: Air -> Land (2/3)");
+        assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 8);
+
+        // Second press while transition pending (+0xE8 != -1) is rejected.
+        assert!(debug_step_chapter_segment(&mut mem, 1).is_err());
+
+        // F6 (-1) from Ch 1 Land -> Air writes 9.
+        set_cur(&mut mem, 0, 1, -1, 0, 0);
+        let msg = debug_step_chapter_segment(&mut mem, -1).unwrap();
+        assert_eq!(msg, "[DEV] Ch 1: Land -> Air (1/3)");
+        assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 9);
+
+        // F7 (+1) from Ch 1 Land -> Boss writes 8.
+        set_cur(&mut mem, 0, 1, -1, 0, 0);
+        let msg = debug_step_chapter_segment(&mut mem, 1).unwrap();
+        assert_eq!(msg, "[DEV] Ch 1: Land -> Boss (3/3)");
+        assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 8);
+
+        // Already at last segment (Ch 1 Boss): F7 (+1) must fail.
+        set_cur(&mut mem, 0, 1, 0, 0, 0);
+        assert!(debug_step_chapter_segment(&mut mem, 1).is_err());
+        assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 0xFF);
+
+        // Non-chapter stage (e.g. Boss Rush bit 9 or Practice bit 1) must reject.
+        set_cur(&mut mem, 0, 1, -1, 0, 1 << 9);
+        assert!(debug_step_chapter_segment(&mut mem, -1).is_err());
+        assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 0xFF);
     }
 }

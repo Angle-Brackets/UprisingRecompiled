@@ -5436,6 +5436,24 @@ impl App {
                     self.pick_aim(mode);
                 }
                 KeyCode::F5 if self.game.is_some() && !keyboard_open => self.save_state(),
+                #[cfg(any(debug_assertions, feature = "dev-tools"))]
+                KeyCode::F6
+                    if !keyboard_open
+                        && !self.overlay_open()
+                        && !self.paused
+                        && self.game.as_ref().is_some_and(|g| g.is_kiu) =>
+                {
+                    self.debug_step_kiu_segment(-1);
+                }
+                #[cfg(any(debug_assertions, feature = "dev-tools"))]
+                KeyCode::F7
+                    if !keyboard_open
+                        && !self.overlay_open()
+                        && !self.paused
+                        && self.game.as_ref().is_some_and(|g| g.is_kiu) =>
+                {
+                    self.debug_step_kiu_segment(1);
+                }
                 KeyCode::F8 if self.game.is_some() && !keyboard_open => self.load_state(),
                 KeyCode::Delete
                     if !keyboard_open
@@ -9802,6 +9820,36 @@ impl App {
         }
         // the time it took is not the game's to make up
         self.next_frame = Instant::now();
+    }
+
+    /// Dev-only hotkey handler (`F6` = prev segment, `F7` = next segment) that
+    /// steps through the active Kid Icarus: Uprising solo chapter sequence
+    /// (Air ↔ Land ↔ Boss). Compiled out of dist/release builds.
+    #[cfg(any(debug_assertions, feature = "dev-tools"))]
+    fn debug_step_kiu_segment(&mut self, delta: i8) {
+        if self.in_multiplayer_session() {
+            self.menus.toast = Some(("[DEV] Stage step disabled in multiplayer".into(), Instant::now()));
+            return;
+        }
+        let Some(game) = &mut self.game else { return };
+        if !game.is_kiu {
+            return;
+        }
+        if game.kiu.out_of_play > 90 {
+            self.menus.toast = Some(("[DEV] Enter a solo chapter first".into(), Instant::now()));
+            return;
+        }
+        match kiu_common::debug_step_chapter_segment(&mut game.system.memory, delta) {
+            Ok(msg) => {
+                log::info!("{msg}");
+                self.menus.toast = Some((msg, Instant::now()));
+            }
+            Err(reason) => {
+                let msg = format!("[DEV] Stage step skipped: {reason}");
+                log::info!("{msg}");
+                self.menus.toast = Some((msg, Instant::now()));
+            }
+        }
     }
 
     /// loads the running game's state from the slot chosen.

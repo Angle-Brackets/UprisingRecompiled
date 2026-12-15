@@ -12,6 +12,10 @@ path = "src/lib.rs"
 name = "zakuro"
 path = "src/main.rs"
 
+[features]
+# Dev-only debugging helpers (never enabled in dist/release builds).
+dev-tools = ["kiu-common/dev-tools"]
+
 [dependencies]
 zakuro-common.workspace = true
 zakuro-core.workspace = true
