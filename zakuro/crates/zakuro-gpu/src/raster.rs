@@ -3735,6 +3735,8 @@ fn adjust_solo_top(
                 .subtitle_scale
                 .clamp(crate::hud::SUBTITLE_SCALE_MIN, crate::hud::SUBTITLE_SCALE_MAX);
             let [off_x, off_y] = crate::hud::clamp_subtitle_offset(cfg.subtitle_offset);
+            let sub_rgb = rgb_u8_to_f32(cfg.subtitle_color);
+            let tint_sub = cfg.subtitle_color != crate::hud::DEFAULT_TEXT_COLOR;
             let is_identity = (sub_scale - 1.0).abs() <= 1e-4 && off_x.abs() <= 1e-4 && off_y.abs() <= 1e-4;
             if is_identity {
                 for tri in shaded.chunks_exact_mut(3) {
@@ -3742,6 +3744,11 @@ fn adjust_solo_top(
                     if pts.iter().all(|&[x, y]| x < 420.0 && y >= 180.0) {
                         for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
                             set_top_xy(v, TALK_DST_X + (sx - TALK_SRC_X) * talk_sx, sy);
+                            if tint_sub {
+                                v.color[0] *= sub_rgb[0];
+                                v.color[1] *= sub_rgb[1];
+                                v.color[2] *= sub_rgb[2];
+                            }
                         }
                     }
                 }
@@ -3789,6 +3796,11 @@ fn adjust_solo_top(
                             let nx = anchor_x + (base_x - anchor_x) * eff_scale + clamped_dx;
                             let ny = anchor_y + (sy - anchor_y) * eff_scale + clamped_dy;
                             set_top_xy(v, nx, ny);
+                            if tint_sub {
+                                v.color[0] *= sub_rgb[0];
+                                v.color[1] *= sub_rgb[1];
+                                v.color[2] *= sub_rgb[2];
+                            }
                         }
                     }
                 }
@@ -8624,6 +8636,33 @@ fn on_bottom(registers: &[u32]) -> bool {
 
 /// Kid Icarus Uprising's subtitles: its 512x128 RGBA8 text buffer drawn on
 /// the top screen.
+#[inline]
+fn rgb_u8_to_f32(rgb: [u8; 3]) -> [f32; 3] {
+    [rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0]
+}
+
+/// Applies an RGB tint to a PICA200 text draw by modulating `Previous` with
+/// `Constant` on TEV stage 5 (`0x0F8`) when stage 5 is pass-through. Leaves
+/// `DEFAULT_TEXT_COLOR` (`[255, 255, 255]`) completely untouched.
+fn apply_tev_rgb_tint(registers: &mut [u32], rgb: [u8; 3]) {
+    if rgb == crate::hud::DEFAULT_TEXT_COLOR {
+        return;
+    }
+    if registers.len() > 0x0FC
+        && (registers[0x0F8] & 0x000F_000F) == 0x000F_000F
+        && registers[0x0FA] == 0
+    {
+        registers[0x0F8] = 0x000F_00EF;
+        registers[0x0F9] = 0x0000_0000;
+        registers[0x0FA] = 0x0000_0001;
+        registers[0x0FB] = (rgb[0] as u32)
+            | ((rgb[1] as u32) << 8)
+            | ((rgb[2] as u32) << 16)
+            | 0xFF00_0000;
+        registers[0x0FC] = 0x0000_0000;
+    }
+}
+
 fn is_subtitle(registers: &[u32]) -> bool {
     let base = TEXTURE_UNIT_BASES[0];
     registers[REG_TEXTURE_CONFIG] & 1 != 0
@@ -10103,8 +10142,16 @@ fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[
     let scale_x = crate::widescreen_scale_x();
     // the label belongs to the Power bar, so it fades with that element's opacity
     let hud_opacity = cfg.island_opacity(crate::hud::HudIslandKind::Powers);
+    let [off_x, off_y] = crate::hud::clamp_power_label_offset(cfg.power_label_offset);
+    let label_rgb = rgb_u8_to_f32(cfg.power_label_color);
     let pop_slide = ((low[0] - 61.5) * 0.35).clamp(-6.0, 2.0);
-    let target_low_x = 12.0 + pop_slide;
+    let src_h = (high[0] - low[0]).max(1.0);
+    let h_scaled = src_h * scale;
+    let target_low_x = if off_x.abs() <= 1e-4 && off_y.abs() <= 1e-4 {
+        12.0 + pop_slide
+    } else {
+        (12.0 + pop_slide - off_y).clamp(4.0, (236.0 - h_scaled).max(4.0))
+    };
     let mid_y = (low[1] + high[1]) * 0.5;
     let mut moved: Vec<Vertex> = vertices
         .iter()
@@ -10119,8 +10166,13 @@ fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[
             vertex.clip[0] = (above[0] / 120.0 - 1.0) * w;
             vertex.clip[1] = (above[1] / 200.0 - 1.0) * w;
             // KIU tints the bottom-screen speech-bubble text black; on the top
-            // screen's open scene it draws crisp white over draw_subtitle_shadow.
-            vertex.color = [1.0, 1.0, 1.0, (vertex.color[3] * 0.92 * hud_opacity).clamp(0.0, 1.0)];
+            // screen's open scene it draws crisp white (or user-picked RGB) over draw_power_label_outline.
+            vertex.color = [
+                label_rgb[0],
+                label_rgb[1],
+                label_rgb[2],
+                (vertex.color[3] * 0.92 * hud_opacity).clamp(0.0, 1.0),
+            ];
             vertex
         })
         .collect();
@@ -10128,6 +10180,25 @@ fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[
     let buf_lines = resources.portraits.text_lines_for(tex_addr);
     if let Some(centered) = centered_subtitle(&moved, &buf_lines) {
         moved = centered;
+    }
+    if off_x.abs() > 1e-4 {
+        let (mut min_ndc_y, mut max_ndc_y) = (f32::MAX, f32::MIN);
+        for v in &moved {
+            if v.clip[3].abs() > 1e-6 {
+                let ny = v.clip[1] / v.clip[3];
+                min_ndc_y = min_ndc_y.min(ny);
+                max_ndc_y = max_ndc_y.max(ny);
+            }
+        }
+        if min_ndc_y <= max_ndc_y {
+            let want_shift = -(off_x / 200.0);
+            let min_shift = (-0.96 - min_ndc_y).min(0.0);
+            let max_shift = (0.96 - max_ndc_y).max(0.0);
+            let shift = want_shift.clamp(min_shift, max_shift);
+            for v in &mut moved {
+                v.clip[1] += shift * v.clip[3];
+            }
+        }
     }
     let mut registers = onto_top(registers, top, 1.0, 0.0, 0.0);
     registers[REG_VIEWPORT_HEIGHT] = float24(200.0);
@@ -10172,8 +10243,9 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
                 && lower <= cb + SLACK
         },
     );
+    let power_label_draw = is_subtitle(registers) && is_power_label_text(&resources.portraits, &vertices);
     let is_item_card = in_item_card_region
-        && !is_power_label_text(&resources.portraits, &vertices)
+        && !power_label_draw
         && (is_item_card_backing
             || inside_active_item_card
             || right >= 230.0
@@ -10414,6 +10486,18 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
             vertex.color[3] *= hud_opacity;
         }
     }
+    // Custom text color for `PowerLabelMode::AboveBar` speech-bubble power name.
+    if kind == HudKind::Powers
+        && power_label_draw
+        && cfg.power_label_color != crate::hud::DEFAULT_TEXT_COLOR
+    {
+        let rgb = rgb_u8_to_f32(cfg.power_label_color);
+        for vertex in &mut vertices {
+            vertex.color[0] = rgb[0];
+            vertex.color[1] = rgb[1];
+            vertex.color[2] = rgb[2];
+        }
+    }
     resources.portraits.hud.push(PortraitDraw { registers, vertices });
 }
 
@@ -10515,6 +10599,9 @@ fn mirror_dialogue(registers: &[u32], resources: &mut Resources, vertices: Verti
     let mut registers = onto_top(registers, top, 1.0, 0.0, 0.0);
     registers[REG_VIEWPORT_HEIGHT] = float24(200.0);
     registers[TEXTURE_UNIT_BASES[0] + 2] |= 0x6;
+    if !tutorial {
+        apply_tev_rgb_tint(&mut registers, cfg.subtitle_color);
+    }
     resources.portraits.dialogue_shadow_scale = shadow_scale;
     resources.portraits.dialogue.push(PortraitDraw { registers, vertices });
 }
@@ -11271,7 +11358,9 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     } else {
         1.0
     };
-    let lift_power_label = hud_cfg.show_subtitles && (subtitle_up || !dialogue.is_empty());
+    let power_label_custom = hud_cfg.power_label_offset[0].abs() > 1e-4
+        || hud_cfg.power_label_offset[1].abs() > 1e-4;
+    let lift_power_label = !power_label_custom && hud_cfg.show_subtitles && (subtitle_up || !dialogue.is_empty());
     let power_label_lift = if lift_power_label {
         let sub_s = hud_cfg
             .subtitle_scale
@@ -14263,7 +14352,14 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                         None => vertices,
                     };
                     draw_subtitle_shadow_scaled(registers, memory, resources, draw_vertices, shadow_scale);
-                    rasterize(registers, memory, resources, draw_vertices);
+                    if hud_cfg.subtitle_color != crate::hud::DEFAULT_TEXT_COLOR {
+                        let mut tinted_buf = copy_regs(registers);
+                        let tinted = &mut tinted_buf[..registers.len()];
+                        apply_tev_rgb_tint(tinted, hud_cfg.subtitle_color);
+                        rasterize(tinted, memory, resources, draw_vertices);
+                    } else {
+                        rasterize(registers, memory, resources, draw_vertices);
+                    }
                     resources.portraits.adding = false;
                     return Some(0);
                 }
@@ -19289,6 +19385,83 @@ pub(crate) mod tests {
             max_u >= 98.0,
             "power label right UV ({max_u}) must expand past 91.5 to cover overflowing name at 98.0"
         );
+    }
+
+    #[test]
+    fn mirror_power_label_applies_custom_offset_and_text_color() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        let mut cfg = crate::HudConfig::default();
+        cfg.power_label = PowerLabelMode::Bottom;
+        cfg.power_label_offset = [40.0, -50.0];
+        cfg.power_label_color = [135, 232, 255];
+        crate::set_hud_config(cfg);
+
+        let mut registers = target_registers();
+        sized(&mut registers, 240, 320);
+        let tex_base = TEXTURE_UNIT_BASES[0];
+        let tex_addr = 0x1810_0000u32;
+        registers[REG_TEXTURE_CONFIG] = 1;
+        registers[tex_base + 1] = (512 << 16) | 128;
+        registers[tex_base + 4] = tex_addr >> 3;
+        registers[tex_base + 13] = 0; // Rgba8
+        let mut resources = Resources::default();
+        resources.portraits.top = Some([0x1F08_0000 >> 3, 0, 256 | (511 << 12)]);
+        resources.portraits.text_lines.push(TextLine {
+            bottom: 83.0,
+            top: 95.0,
+            left: 9.0,
+            right: 98.0,
+        });
+        resources.portraits.text_line_addrs.push(tex_addr);
+
+        let bsize = (240.0, 320.0);
+        let bc = |x: f32, y: f32, u: f32, v: f32| at(x, y, bsize, [u, v]);
+        let (u0, u1, v0, v1) = (6.0 / 512.0, 91.5 / 512.0, 82.5 / 128.0, 95.0 / 128.0);
+        let pquad = [
+            bc(58.0, 298.0, u0, v1),
+            bc(58.0, 212.5, u1, v1),
+            bc(45.5, 298.0, u0, v0),
+            bc(58.0, 212.5, u1, v1),
+            bc(45.5, 212.5, u1, v0),
+            bc(45.5, 298.0, u0, v0),
+        ];
+        mirror_power_label(&registers, &mut resources, &pquad);
+        let [draw] = &resources.portraits.power_label[..] else {
+            panic!("expected 1 mirrored power label draw");
+        };
+        // Custom RGB tint applied to vertex colors.
+        let v0 = draw.vertices[0];
+        assert!((v0.color[0] - 135.0 / 255.0).abs() < 1e-3);
+        assert!((v0.color[1] - 232.0 / 255.0).abs() < 1e-3);
+        assert!((v0.color[2] - 1.0).abs() < 1e-3);
+
+        // Positive X offset shifts center right (negative clip[1] in 3DS top framebuffer coords).
+        let avg_ndc_y: f32 =
+            draw.vertices.iter().map(|v| v.clip[1] / v.clip[3]).sum::<f32>() / draw.vertices.len() as f32;
+        assert!(avg_ndc_y < -0.1, "expected rightward shift (negative ndc_y), got {avg_ndc_y}");
+
+        // Negative Y offset lifts label upward (higher clip[0] than default ~ -0.85).
+        let min_ndc_x = draw.vertices.iter().map(|v| v.clip[0] / v.clip[3]).fold(f32::MAX, f32::min);
+        assert!(min_ndc_x > -0.6, "expected upward lift (higher min_ndc_x), got {min_ndc_x}");
+
+        // TEV RGB tint helper: white is a zero-cost no-op; custom RGB programs pass-through TEV stage 5
+        // and leaves an already-occupied TEV stage 5 untouched.
+        let mut regs_white = vec![0u32; 0x300];
+        regs_white[0x0F8] = 0x000F_000F;
+        apply_tev_rgb_tint(&mut regs_white, [255, 255, 255]);
+        assert_eq!(regs_white[0x0F8], 0x000F_000F);
+        assert_eq!(regs_white[0x0FB], 0);
+
+        let mut regs_busy = vec![0u32; 0x300];
+        apply_tev_rgb_tint(&mut regs_busy, [255, 224, 102]);
+        assert_eq!(regs_busy[0x0F8], 0);
+
+        let mut regs_gold = vec![0u32; 0x300];
+        regs_gold[0x0F8] = 0x000F_000F;
+        apply_tev_rgb_tint(&mut regs_gold, [255, 224, 102]);
+        assert_eq!(regs_gold[0x0F8], 0x000F_00EF);
+        assert_eq!(regs_gold[0x0FA], 0x0000_0001);
+        assert_eq!(regs_gold[0x0FB], 0xFF00_0000 | (102 << 16) | (224 << 8) | 255);
     }
 
     /// a portrait fades in over 8 frames, the next picture fades in over it

@@ -25,6 +25,7 @@ pub const PICK_SAVE_FILES: i32 = 6;
 pub const PICK_MOD_FOLDER: i32 = 7;
 pub const PICK_VOICE_PACK: i32 = 8;
 pub const PICK_FONT: i32 = 9;
+pub const PICK_SETTINGS_PRESET: i32 = 10;
 
 const TRIGGER_AXIS_THRESHOLD: f32 = 0.40;
 const AXIS_WAKE_THRESHOLD: f32 = 0.15;

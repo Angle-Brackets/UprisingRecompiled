@@ -2273,6 +2273,10 @@ fn default_one() -> f32 {
     1.0
 }
 
+fn default_text_color() -> [u8; 3] {
+    zakuro_gpu::hud::DEFAULT_TEXT_COLOR
+}
+
 fn default_counters_pos() -> [f32; 2] {
     HudSettings::DEFAULT_COUNTERS_POS
 }
@@ -2311,6 +2315,8 @@ pub struct AirHudSettings {
     pub subtitle_scale: f32,
     #[serde(default)]
     pub subtitle_offset: [f32; 2],
+    #[serde(default = "default_text_color")]
+    pub subtitle_color: [u8; 3],
     pub hud_scale: f32,
     pub hud_opacity: f32,
     #[serde(default = "default_one")]
@@ -2365,6 +2371,8 @@ pub struct AirHudCustomLayout {
     pub portrait_scale: f32,
     pub subtitle_scale: f32,
     pub subtitle_offset: [f32; 2],
+    #[serde(default = "default_text_color")]
+    pub subtitle_color: [u8; 3],
     pub hud_scale: f32,
     pub hud_opacity: f32,
     pub health_scale: f32,
@@ -2408,6 +2416,7 @@ impl AirHudCustomLayout {
             portrait_scale,
             subtitle_scale,
             subtitle_offset,
+            subtitle_color,
             hud_scale,
             hud_opacity,
             health_scale,
@@ -2438,6 +2447,7 @@ impl AirHudCustomLayout {
             portrait_scale,
             subtitle_scale,
             subtitle_offset,
+            subtitle_color,
             hud_scale,
             hud_opacity,
             health_scale,
@@ -2471,6 +2481,7 @@ impl AirHudCustomLayout {
             portrait_scale,
             subtitle_scale,
             subtitle_offset,
+            subtitle_color,
             hud_scale,
             hud_opacity,
             health_scale,
@@ -2501,6 +2512,7 @@ impl AirHudCustomLayout {
             portrait_scale,
             subtitle_scale,
             subtitle_offset,
+            subtitle_color,
             hud_scale,
             hud_opacity,
             health_scale,
@@ -2537,6 +2549,7 @@ impl Default for AirHudSettings {
             portrait_scale: 1.0,
             subtitle_scale: 1.0,
             subtitle_offset: zakuro_gpu::hud::DEFAULT_SUBTITLE_OFFSET,
+            subtitle_color: zakuro_gpu::hud::DEFAULT_TEXT_COLOR,
             hud_scale: 1.0,
             hud_opacity: 1.0,
             health_scale: 1.0,
@@ -2657,7 +2670,8 @@ impl AirHudSettings {
             && self.item_card_anchor == HudCorner::Default;
         let default_subtitles = approx(self.subtitle_scale, 1.0)
             && approx(self.subtitle_offset[0], 0.0)
-            && approx(self.subtitle_offset[1], 0.0);
+            && approx(self.subtitle_offset[1], 0.0)
+            && self.subtitle_color == zakuro_gpu::hud::DEFAULT_TEXT_COLOR;
         let default_elem_scales = approx(self.health_scale, 1.0)
             && approx(self.score_scale, 1.0)
             && approx(self.counters_scale, 1.0)
@@ -2760,6 +2774,12 @@ pub struct HudSettings {
     pub subtitle_scale: f32,
     #[serde(default)]
     pub subtitle_offset: [f32; 2],
+    #[serde(default = "default_text_color")]
+    pub subtitle_color: [u8; 3],
+    #[serde(default)]
+    pub power_label_offset: [f32; 2],
+    #[serde(default = "default_text_color")]
+    pub power_label_color: [u8; 3],
     pub hud_scale: f32,
     pub hud_opacity: f32,
     #[serde(default = "default_one")]
@@ -2829,6 +2849,11 @@ pub struct HudCustomLayout {
     pub portrait_scale: f32,
     pub subtitle_scale: f32,
     pub subtitle_offset: [f32; 2],
+    #[serde(default = "default_text_color")]
+    pub subtitle_color: [u8; 3],
+    pub power_label_offset: [f32; 2],
+    #[serde(default = "default_text_color")]
+    pub power_label_color: [u8; 3],
     pub hud_scale: f32,
     pub hud_opacity: f32,
     pub health_scale: f32,
@@ -2879,6 +2904,9 @@ impl HudCustomLayout {
             portrait_scale,
             subtitle_scale,
             subtitle_offset,
+            subtitle_color,
+            power_label_offset,
+            power_label_color,
             hud_scale,
             hud_opacity,
             health_scale,
@@ -2916,6 +2944,9 @@ impl HudCustomLayout {
             portrait_scale,
             subtitle_scale,
             subtitle_offset,
+            subtitle_color,
+            power_label_offset,
+            power_label_color,
             hud_scale,
             hud_opacity,
             health_scale,
@@ -2955,6 +2986,9 @@ impl HudCustomLayout {
             portrait_scale,
             subtitle_scale,
             subtitle_offset,
+            subtitle_color,
+            power_label_offset,
+            power_label_color,
             hud_scale,
             hud_opacity,
             health_scale,
@@ -2991,6 +3025,9 @@ impl HudCustomLayout {
             portrait_scale,
             subtitle_scale,
             subtitle_offset,
+            subtitle_color,
+            power_label_offset,
+            power_label_color,
             hud_scale,
             hud_opacity,
             health_scale,
@@ -3034,6 +3071,9 @@ impl Default for HudSettings {
             portrait_scale: 1.0,
             subtitle_scale: 1.0,
             subtitle_offset: zakuro_gpu::hud::DEFAULT_SUBTITLE_OFFSET,
+            subtitle_color: zakuro_gpu::hud::DEFAULT_TEXT_COLOR,
+            power_label_offset: zakuro_gpu::hud::DEFAULT_POWER_LABEL_OFFSET,
+            power_label_color: zakuro_gpu::hud::DEFAULT_TEXT_COLOR,
             hud_scale: 1.0,
             hud_opacity: 1.0,
             health_scale: 1.0,
@@ -3069,6 +3109,10 @@ impl HudSettings {
     pub const SUBTITLE_OFFSET_X_MAX: f32 = zakuro_gpu::hud::SUBTITLE_OFFSET_X_MAX;
     pub const SUBTITLE_OFFSET_Y_MIN: f32 = zakuro_gpu::hud::SUBTITLE_OFFSET_Y_MIN;
     pub const SUBTITLE_OFFSET_Y_MAX: f32 = zakuro_gpu::hud::SUBTITLE_OFFSET_Y_MAX;
+    pub const POWER_LABEL_OFFSET_X_MIN: f32 = zakuro_gpu::hud::POWER_LABEL_OFFSET_X_MIN;
+    pub const POWER_LABEL_OFFSET_X_MAX: f32 = zakuro_gpu::hud::POWER_LABEL_OFFSET_X_MAX;
+    pub const POWER_LABEL_OFFSET_Y_MIN: f32 = zakuro_gpu::hud::POWER_LABEL_OFFSET_Y_MIN;
+    pub const POWER_LABEL_OFFSET_Y_MAX: f32 = zakuro_gpu::hud::POWER_LABEL_OFFSET_Y_MAX;
     pub const ELEMENT_SCALE_MIN: f32 = zakuro_gpu::hud::ELEMENT_SCALE_MIN;
     pub const ELEMENT_SCALE_MAX: f32 = zakuro_gpu::hud::ELEMENT_SCALE_MAX;
     pub const HUD_SCALE_MIN: f32 = zakuro_gpu::hud::HUD_SCALE_MIN;
@@ -3103,6 +3147,9 @@ impl HudSettings {
                 portrait_scale: self.portrait_scale,
                 subtitle_scale: self.subtitle_scale,
                 subtitle_offset: self.subtitle_offset,
+                subtitle_color: self.subtitle_color,
+                power_label_offset: self.power_label_offset,
+                power_label_color: self.power_label_color,
                 hud_scale: self.hud_scale,
                 hud_opacity: self.hud_opacity,
                 health_scale: self.health_scale,
@@ -3139,6 +3186,9 @@ impl HudSettings {
                 portrait_scale: self.air.portrait_scale,
                 subtitle_scale: self.air.subtitle_scale,
                 subtitle_offset: self.air.subtitle_offset,
+                subtitle_color: self.air.subtitle_color,
+                power_label_offset: zakuro_gpu::hud::DEFAULT_POWER_LABEL_OFFSET,
+                power_label_color: self.power_label_color,
                 hud_scale: self.air.hud_scale,
                 hud_opacity: self.air.hud_opacity,
                 health_scale: self.air.health_scale,
@@ -3182,6 +3232,7 @@ impl HudSettings {
                 self.air.portrait_scale = self.portrait_scale;
                 self.air.subtitle_scale = self.subtitle_scale;
                 self.air.subtitle_offset = self.subtitle_offset;
+                self.air.subtitle_color = self.subtitle_color;
                 self.air.hud_scale = self.hud_scale;
                 self.air.hud_opacity = self.hud_opacity;
                 self.air.health_scale = self.health_scale;
@@ -3212,6 +3263,7 @@ impl HudSettings {
                 self.portrait_scale = self.air.portrait_scale;
                 self.subtitle_scale = self.air.subtitle_scale;
                 self.subtitle_offset = self.air.subtitle_offset;
+                self.subtitle_color = self.air.subtitle_color;
                 self.hud_scale = self.air.hud_scale;
                 self.hud_opacity = self.air.hud_opacity;
                 self.health_scale = self.air.health_scale;
@@ -3401,7 +3453,11 @@ impl HudSettings {
             && self.item_card_anchor == HudCorner::Default;
         let default_subtitles = approx(self.subtitle_scale, 1.0)
             && approx(self.subtitle_offset[0], 0.0)
-            && approx(self.subtitle_offset[1], 0.0);
+            && approx(self.subtitle_offset[1], 0.0)
+            && self.subtitle_color == zakuro_gpu::hud::DEFAULT_TEXT_COLOR
+            && approx(self.power_label_offset[0], 0.0)
+            && approx(self.power_label_offset[1], 0.0)
+            && self.power_label_color == zakuro_gpu::hud::DEFAULT_TEXT_COLOR;
         let default_elem_scales = approx(self.health_scale, 1.0)
             && approx(self.score_scale, 1.0)
             && approx(self.counters_scale, 1.0)
@@ -4088,77 +4144,112 @@ impl Settings {
                 .hud_scale
                 .clamp(HudSettings::HUD_SCALE_MIN, HudSettings::HUD_SCALE_MAX);
         }
-        // Clamp touch overlay customization ranges so hand-edited configs remain valid.
-        settings.touch_scale = if settings.touch_scale.is_finite() {
-            settings.touch_scale.clamp(Self::TOUCH_SCALE_MIN, Self::TOUCH_SCALE_MAX)
-        } else {
-            default_unit_scale()
-        };
-        settings.touch_opacity = if settings.touch_opacity.is_finite() {
-            settings.touch_opacity.clamp(Self::TOUCH_OPACITY_MIN, Self::TOUCH_OPACITY_MAX)
-        } else {
-            default_touch_opacity()
-        };
-        settings.reticle_scale = if settings.reticle_scale.is_finite() {
-            settings
-                .reticle_scale
-                .clamp(kiu_common::RETICLE_SCALE_MIN, kiu_common::RETICLE_SCALE_MAX)
-        } else {
-            default_unit_scale()
-        };
-        settings.land_camera_distance = if settings.land_camera_distance.is_finite() {
-            settings
-                .land_camera_distance
-                .clamp(kiu_common::LAND_CAMERA_DISTANCE_MIN, kiu_common::LAND_CAMERA_DISTANCE_MAX)
-        } else {
-            default_unit_scale()
-        };
-        settings.land_fov_offset = if settings.land_fov_offset.is_finite() {
-            settings
-                .land_fov_offset
-                .clamp(kiu_common::LAND_FOV_OFFSET_MIN_DEG, kiu_common::LAND_FOV_OFFSET_MAX_DEG)
-        } else {
-            0.0
-        };
-        settings.hud.subtitle_scale = if settings.hud.subtitle_scale.is_finite() {
-            settings
-                .hud
-                .subtitle_scale
-                .clamp(HudSettings::SUBTITLE_SCALE_MIN, HudSettings::SUBTITLE_SCALE_MAX)
-        } else {
-            1.0
-        };
-        settings.hud.subtitle_offset = zakuro_gpu::hud::clamp_subtitle_offset(settings.hud.subtitle_offset);
-        settings.hud.air.subtitle_scale = if settings.hud.air.subtitle_scale.is_finite() {
-            settings
-                .hud
-                .air
-                .subtitle_scale
-                .clamp(HudSettings::SUBTITLE_SCALE_MIN, HudSettings::SUBTITLE_SCALE_MAX)
-        } else {
-            1.0
-        };
-        settings.hud.air.subtitle_offset =
-            zakuro_gpu::hud::clamp_subtitle_offset(settings.hud.air.subtitle_offset);
-        let clamp_subtitle_scale = |scale: f32| {
-            if scale.is_finite() {
-                scale.clamp(HudSettings::SUBTITLE_SCALE_MIN, HudSettings::SUBTITLE_SCALE_MAX)
-            } else {
-                1.0
-            }
-        };
-        if let Some(layout) = settings.hud.custom_layout.as_mut() {
-            layout.subtitle_scale = clamp_subtitle_scale(layout.subtitle_scale);
-            layout.subtitle_offset = zakuro_gpu::hud::clamp_subtitle_offset(layout.subtitle_offset);
-        }
-        if let Some(layout) = settings.hud.air.custom_layout.as_mut() {
-            layout.subtitle_scale = clamp_subtitle_scale(layout.subtitle_scale);
-            layout.subtitle_offset = zakuro_gpu::hud::clamp_subtitle_offset(layout.subtitle_offset);
-        }
+        settings.clamp_in_place();
         // Configs from before Custom layouts were saved: a profile on Custom keeps its values
         // and they become its saved layout.
         settings.hud.seed_custom_layouts();
         Ok(settings)
+    }
+
+    /// Clamps numeric settings (aim speeds, HUD scales/offsets, touch overlay) to valid finite
+    /// ranges so hand-edited configs or imported presets can never leave out-of-range or NaN values.
+    pub fn clamp_in_place(&mut self) {
+        let clamp_f = |v: f32, min: f32, max: f32, fallback: f32| {
+            if v.is_finite() { v.clamp(min, max) } else { fallback }
+        };
+        self.touch_scale = clamp_f(self.touch_scale, Self::TOUCH_SCALE_MIN, Self::TOUCH_SCALE_MAX, default_unit_scale());
+        self.touch_opacity = clamp_f(self.touch_opacity, Self::TOUCH_OPACITY_MIN, Self::TOUCH_OPACITY_MAX, default_touch_opacity());
+        self.reticle_scale = clamp_f(self.reticle_scale, kiu_common::RETICLE_SCALE_MIN, kiu_common::RETICLE_SCALE_MAX, default_unit_scale());
+        self.land_camera_distance = clamp_f(
+            self.land_camera_distance,
+            kiu_common::LAND_CAMERA_DISTANCE_MIN,
+            kiu_common::LAND_CAMERA_DISTANCE_MAX,
+            default_unit_scale(),
+        );
+        self.land_fov_offset = clamp_f(
+            self.land_fov_offset,
+            kiu_common::LAND_FOV_OFFSET_MIN_DEG,
+            kiu_common::LAND_FOV_OFFSET_MAX_DEG,
+            0.0,
+        );
+        self.air_aim_speed = clamp_f(self.air_aim_speed, 0.05, 3.0, 0.3);
+        self.land_aim_speed = clamp_f(self.land_aim_speed, 0.05, 3.0, 0.3);
+        self.pad_air_speed = clamp_f(self.pad_air_speed, 0.2, 3.0, 1.0);
+        self.pad_land_speed = clamp_f(self.pad_land_speed, 0.2, 3.0, 1.0);
+        self.pad_deadzone = clamp_f(self.pad_deadzone, 0.03, 0.30, 0.10);
+        self.pad_gyro_speed = clamp_f(self.pad_gyro_speed, 0.2, 3.0, 1.0);
+
+        let clamp_hud_scale = |v: f32| clamp_f(v, HudSettings::HUD_SCALE_MIN, HudSettings::HUD_SCALE_MAX, 1.0);
+        let clamp_hud_opacity = |v: f32| clamp_f(v, HudSettings::HUD_OPACITY_MIN, HudSettings::HUD_OPACITY_MAX, 1.0);
+        let clamp_portrait_scale = |v: f32| clamp_f(v, HudSettings::PORTRAIT_SCALE_MIN, HudSettings::PORTRAIT_SCALE_MAX, 1.0);
+        let clamp_subtitle_scale = |v: f32| clamp_f(v, HudSettings::SUBTITLE_SCALE_MIN, HudSettings::SUBTITLE_SCALE_MAX, 1.0);
+        let clamp_elem_scale = |v: f32| clamp_f(v, HudSettings::ELEMENT_SCALE_MIN, HudSettings::ELEMENT_SCALE_MAX, 1.0);
+        let clamp_elem_opacity = |v: f32| clamp_f(v, HudSettings::ELEMENT_OPACITY_MIN, HudSettings::ELEMENT_OPACITY_MAX, 1.0);
+
+        self.hud.portrait_scale = clamp_portrait_scale(self.hud.portrait_scale);
+        self.hud.subtitle_scale = clamp_subtitle_scale(self.hud.subtitle_scale);
+        self.hud.subtitle_offset = zakuro_gpu::hud::clamp_subtitle_offset(self.hud.subtitle_offset);
+        self.hud.power_label_offset = zakuro_gpu::hud::clamp_power_label_offset(self.hud.power_label_offset);
+        self.hud.hud_scale = clamp_hud_scale(self.hud.hud_scale);
+        self.hud.hud_opacity = clamp_hud_opacity(self.hud.hud_opacity);
+        self.hud.health_scale = clamp_elem_scale(self.hud.health_scale);
+        self.hud.score_scale = clamp_elem_scale(self.hud.score_scale);
+        self.hud.counters_scale = clamp_elem_scale(self.hud.counters_scale);
+        self.hud.powers_scale = clamp_elem_scale(self.hud.powers_scale);
+        self.hud.buffs_scale = clamp_elem_scale(self.hud.buffs_scale);
+        self.hud.item_card_scale = clamp_elem_scale(self.hud.item_card_scale);
+        self.hud.counters_opacity = clamp_elem_opacity(self.hud.counters_opacity);
+        self.hud.powers_opacity = clamp_elem_opacity(self.hud.powers_opacity);
+        self.hud.buffs_opacity = clamp_elem_opacity(self.hud.buffs_opacity);
+        self.hud.item_card_opacity = clamp_elem_opacity(self.hud.item_card_opacity);
+
+        self.hud.air.portrait_scale = clamp_portrait_scale(self.hud.air.portrait_scale);
+        self.hud.air.subtitle_scale = clamp_subtitle_scale(self.hud.air.subtitle_scale);
+        self.hud.air.subtitle_offset = zakuro_gpu::hud::clamp_subtitle_offset(self.hud.air.subtitle_offset);
+        self.hud.air.hud_scale = clamp_hud_scale(self.hud.air.hud_scale);
+        self.hud.air.hud_opacity = clamp_hud_opacity(self.hud.air.hud_opacity);
+        self.hud.air.health_scale = clamp_elem_scale(self.hud.air.health_scale);
+        self.hud.air.score_scale = clamp_elem_scale(self.hud.air.score_scale);
+        self.hud.air.counters_scale = clamp_elem_scale(self.hud.air.counters_scale);
+        self.hud.air.powers_scale = clamp_elem_scale(self.hud.air.powers_scale);
+        self.hud.air.item_card_scale = clamp_elem_scale(self.hud.air.item_card_scale);
+        self.hud.air.counters_opacity = clamp_elem_opacity(self.hud.air.counters_opacity);
+        self.hud.air.powers_opacity = clamp_elem_opacity(self.hud.air.powers_opacity);
+        self.hud.air.item_card_opacity = clamp_elem_opacity(self.hud.air.item_card_opacity);
+
+        if let Some(layout) = self.hud.custom_layout.as_mut() {
+            layout.portrait_scale = clamp_portrait_scale(layout.portrait_scale);
+            layout.subtitle_scale = clamp_subtitle_scale(layout.subtitle_scale);
+            layout.subtitle_offset = zakuro_gpu::hud::clamp_subtitle_offset(layout.subtitle_offset);
+            layout.power_label_offset = zakuro_gpu::hud::clamp_power_label_offset(layout.power_label_offset);
+            layout.hud_scale = clamp_hud_scale(layout.hud_scale);
+            layout.hud_opacity = clamp_hud_opacity(layout.hud_opacity);
+            layout.health_scale = clamp_elem_scale(layout.health_scale);
+            layout.score_scale = clamp_elem_scale(layout.score_scale);
+            layout.counters_scale = clamp_elem_scale(layout.counters_scale);
+            layout.powers_scale = clamp_elem_scale(layout.powers_scale);
+            layout.buffs_scale = clamp_elem_scale(layout.buffs_scale);
+            layout.item_card_scale = clamp_elem_scale(layout.item_card_scale);
+            layout.counters_opacity = clamp_elem_opacity(layout.counters_opacity);
+            layout.powers_opacity = clamp_elem_opacity(layout.powers_opacity);
+            layout.buffs_opacity = clamp_elem_opacity(layout.buffs_opacity);
+            layout.item_card_opacity = clamp_elem_opacity(layout.item_card_opacity);
+        }
+        if let Some(layout) = self.hud.air.custom_layout.as_mut() {
+            layout.portrait_scale = clamp_portrait_scale(layout.portrait_scale);
+            layout.subtitle_scale = clamp_subtitle_scale(layout.subtitle_scale);
+            layout.subtitle_offset = zakuro_gpu::hud::clamp_subtitle_offset(layout.subtitle_offset);
+            layout.hud_scale = clamp_hud_scale(layout.hud_scale);
+            layout.hud_opacity = clamp_hud_opacity(layout.hud_opacity);
+            layout.health_scale = clamp_elem_scale(layout.health_scale);
+            layout.score_scale = clamp_elem_scale(layout.score_scale);
+            layout.counters_scale = clamp_elem_scale(layout.counters_scale);
+            layout.powers_scale = clamp_elem_scale(layout.powers_scale);
+            layout.item_card_scale = clamp_elem_scale(layout.item_card_scale);
+            layout.counters_opacity = clamp_elem_opacity(layout.counters_opacity);
+            layout.powers_opacity = clamp_elem_opacity(layout.powers_opacity);
+            layout.item_card_opacity = clamp_elem_opacity(layout.item_card_opacity);
+        }
     }
 
     /// Brings bindings saved before vehicle actions and Flight bindings existed up to date
@@ -4350,6 +4441,314 @@ pub fn existing_top_level_keys() -> std::collections::HashSet<String> {
         .ok()
         .and_then(|v| v.as_table().map(|t| t.keys().cloned().collect()))
         .unwrap_or_default()
+}
+
+/// Which portable sections to include when exporting a shareable settings preset file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresetExportScope {
+    Controls,
+    Ui,
+    Both,
+}
+
+impl PresetExportScope {
+    pub fn default_filename(self) -> &'static str {
+        match self {
+            PresetExportScope::Controls => "kiu-controls-preset.toml",
+            PresetExportScope::Ui => "kiu-ui-preset.toml",
+            PresetExportScope::Both => "kiu-controls-and-ui-preset.toml",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PresetExportScope::Controls => "Controls",
+            PresetExportScope::Ui => "UI & HUD",
+            PresetExportScope::Both => "Controls & UI",
+        }
+    }
+}
+
+fn default_preset_version() -> u32 {
+    1
+}
+
+/// Shareable Keyboard, Mouse, Controller, Gyro, Camera, and Touch control settings.
+/// Excludes local machine/hardware paths (ROM path, DSU host/port, SDL toggle, renderer).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControlsPreset {
+    pub keys: Keys,
+    pub flight_keys: Keys,
+    pub pad: PadButtons,
+    pub flight_pad: PadButtons,
+    pub air_aim_speed: f32,
+    pub land_aim_speed: f32,
+    pub mouse_acceleration: bool,
+    pub invert_air_aim_x: bool,
+    pub invert_air_aim_y: bool,
+    pub invert_land_aim_x: bool,
+    pub invert_land_aim_y: bool,
+    #[serde(default = "default_land_camera_mode", deserialize_with = "or_default_land_camera_mode")]
+    pub land_camera_mode: CameraPanMode,
+    #[serde(default = "default_sprint_mode", deserialize_with = "or_default_sprint_mode")]
+    pub sprint_mode: SprintMode,
+    #[serde(default, deserialize_with = "or_default")]
+    pub pad_sprint_mode: SprintMode,
+    pub walk_by_default: bool,
+    pub scroll_wheel_zoom: bool,
+    pub menu_mouse_hover: bool,
+    pub recapture_mouse: bool,
+    #[serde(default = "default_true")]
+    pub expand_land_pitch: bool,
+    #[serde(default = "default_unit_scale")]
+    pub land_camera_distance: f32,
+    pub land_fov_offset: f32,
+    pub air_manual_barrel_roll: bool,
+    pub reposition_dash_lock_on_only: bool,
+    #[serde(default, deserialize_with = "or_default")]
+    pub pad_stick_camera_mode: CameraPanMode,
+    #[serde(default, deserialize_with = "or_default")]
+    pub pad_gyro_camera_mode: CameraPanMode,
+    pub pad_gyro_menu_pointer: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub pad_labels: ButtonLabels,
+    #[serde(default, deserialize_with = "or_default")]
+    pub button_prompts: ButtonPromptStyle,
+    pub pad_air_speed: f32,
+    pub pad_land_speed: f32,
+    pub pad_deadzone: f32,
+    pub pad_invert_air_x: bool,
+    pub pad_invert_air_y: bool,
+    pub pad_invert_land_x: bool,
+    pub pad_invert_land_y: bool,
+    pub pad_gyro: bool,
+    #[serde(default, deserialize_with = "or_default")]
+    pub pad_gyro_space: GyroSpace,
+    pub pad_gyro_speed: f32,
+    #[serde(deserialize_with = "or_default")]
+    pub touch_overlay: TouchOverlayMode,
+    pub touch_fire_while_aiming: bool,
+    #[serde(default = "default_unit_scale")]
+    pub touch_scale: f32,
+    #[serde(default = "default_touch_opacity")]
+    pub touch_opacity: f32,
+    pub touch_left_handed: bool,
+    pub touch_separate_fire: bool,
+    #[serde(default = "default_true")]
+    pub touch_show_sprint_pill: bool,
+    pub touch_show_free_cam_pill: bool,
+}
+
+impl Default for ControlsPreset {
+    fn default() -> Self {
+        Self::from_settings(&Settings::default())
+    }
+}
+
+impl ControlsPreset {
+    pub fn from_settings(s: &Settings) -> Self {
+        Self {
+            keys: s.keys.clone(),
+            flight_keys: s.flight_keys.clone(),
+            pad: s.pad.clone(),
+            flight_pad: s.flight_pad.clone(),
+            air_aim_speed: s.air_aim_speed,
+            land_aim_speed: s.land_aim_speed,
+            mouse_acceleration: s.mouse_acceleration,
+            invert_air_aim_x: s.invert_air_aim_x,
+            invert_air_aim_y: s.invert_air_aim_y,
+            invert_land_aim_x: s.invert_land_aim_x,
+            invert_land_aim_y: s.invert_land_aim_y,
+            land_camera_mode: s.land_camera_mode,
+            sprint_mode: s.sprint_mode,
+            pad_sprint_mode: s.pad_sprint_mode,
+            walk_by_default: s.walk_by_default,
+            scroll_wheel_zoom: s.scroll_wheel_zoom,
+            menu_mouse_hover: s.menu_mouse_hover,
+            recapture_mouse: s.recapture_mouse,
+            expand_land_pitch: s.expand_land_pitch,
+            land_camera_distance: s.land_camera_distance,
+            land_fov_offset: s.land_fov_offset,
+            air_manual_barrel_roll: s.air_manual_barrel_roll,
+            reposition_dash_lock_on_only: s.reposition_dash_lock_on_only,
+            pad_stick_camera_mode: s.pad_stick_camera_mode,
+            pad_gyro_camera_mode: s.pad_gyro_camera_mode,
+            pad_gyro_menu_pointer: s.pad_gyro_menu_pointer,
+            pad_labels: s.pad_labels,
+            button_prompts: s.button_prompts,
+            pad_air_speed: s.pad_air_speed,
+            pad_land_speed: s.pad_land_speed,
+            pad_deadzone: s.pad_deadzone,
+            pad_invert_air_x: s.pad_invert_air_x,
+            pad_invert_air_y: s.pad_invert_air_y,
+            pad_invert_land_x: s.pad_invert_land_x,
+            pad_invert_land_y: s.pad_invert_land_y,
+            pad_gyro: s.pad_gyro,
+            pad_gyro_space: s.pad_gyro_space,
+            pad_gyro_speed: s.pad_gyro_speed,
+            touch_overlay: s.touch_overlay,
+            touch_fire_while_aiming: s.touch_fire_while_aiming,
+            touch_scale: s.touch_scale,
+            touch_opacity: s.touch_opacity,
+            touch_left_handed: s.touch_left_handed,
+            touch_separate_fire: s.touch_separate_fire,
+            touch_show_sprint_pill: s.touch_show_sprint_pill,
+            touch_show_free_cam_pill: s.touch_show_free_cam_pill,
+        }
+    }
+
+    pub fn apply_to(&self, s: &mut Settings) {
+        s.keys = self.keys.clone();
+        s.flight_keys = self.flight_keys.clone();
+        s.pad = self.pad.clone();
+        s.flight_pad = self.flight_pad.clone();
+        s.air_aim_speed = self.air_aim_speed;
+        s.land_aim_speed = self.land_aim_speed;
+        s.mouse_acceleration = self.mouse_acceleration;
+        s.invert_air_aim_x = self.invert_air_aim_x;
+        s.invert_air_aim_y = self.invert_air_aim_y;
+        s.invert_land_aim_x = self.invert_land_aim_x;
+        s.invert_land_aim_y = self.invert_land_aim_y;
+        s.land_camera_mode = self.land_camera_mode;
+        s.sprint_mode = self.sprint_mode;
+        s.pad_sprint_mode = self.pad_sprint_mode;
+        s.walk_by_default = self.walk_by_default;
+        s.scroll_wheel_zoom = self.scroll_wheel_zoom;
+        s.menu_mouse_hover = self.menu_mouse_hover;
+        s.recapture_mouse = self.recapture_mouse;
+        s.expand_land_pitch = self.expand_land_pitch;
+        s.land_camera_distance = self.land_camera_distance;
+        s.land_fov_offset = self.land_fov_offset;
+        s.air_manual_barrel_roll = self.air_manual_barrel_roll;
+        s.reposition_dash_lock_on_only = self.reposition_dash_lock_on_only;
+        s.pad_stick_camera_mode = self.pad_stick_camera_mode;
+        s.pad_gyro_camera_mode = self.pad_gyro_camera_mode;
+        s.pad_gyro_menu_pointer = self.pad_gyro_menu_pointer;
+        s.pad_labels = self.pad_labels;
+        s.button_prompts = self.button_prompts;
+        s.pad_air_speed = self.pad_air_speed;
+        s.pad_land_speed = self.pad_land_speed;
+        s.pad_deadzone = self.pad_deadzone;
+        s.pad_invert_air_x = self.pad_invert_air_x;
+        s.pad_invert_air_y = self.pad_invert_air_y;
+        s.pad_invert_land_x = self.pad_invert_land_x;
+        s.pad_invert_land_y = self.pad_invert_land_y;
+        s.pad_gyro = self.pad_gyro;
+        s.pad_gyro_space = self.pad_gyro_space;
+        s.pad_gyro_speed = self.pad_gyro_speed;
+        s.touch_overlay = self.touch_overlay;
+        s.touch_fire_while_aiming = self.touch_fire_while_aiming;
+        s.touch_scale = self.touch_scale;
+        s.touch_opacity = self.touch_opacity;
+        s.touch_left_handed = self.touch_left_handed;
+        s.touch_separate_fire = self.touch_separate_fire;
+        s.touch_show_sprint_pill = self.touch_show_sprint_pill;
+        s.touch_show_free_cam_pill = self.touch_show_free_cam_pill;
+    }
+}
+
+/// Shareable HUD layout, text colors, reticle scale, screen layout, and overlay UI settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiPreset {
+    pub hud: HudSettings,
+    #[serde(deserialize_with = "or_default")]
+    pub layout: Screens,
+    #[serde(deserialize_with = "or_default")]
+    pub top_shape: TopShape,
+    #[serde(default = "default_unit_scale")]
+    pub reticle_scale: f32,
+    pub show_fps: bool,
+    pub show_controls: bool,
+    #[serde(default, deserialize_with = "or_default")]
+    pub achievement_popups: AchievementPopupMode,
+}
+
+impl Default for UiPreset {
+    fn default() -> Self {
+        Self::from_settings(&Settings::default())
+    }
+}
+
+impl UiPreset {
+    pub fn from_settings(s: &Settings) -> Self {
+        Self {
+            hud: s.hud.clone(),
+            layout: s.layout,
+            top_shape: s.top_shape,
+            reticle_scale: s.reticle_scale,
+            show_fps: s.show_fps,
+            show_controls: s.show_controls,
+            achievement_popups: s.achievement_popups,
+        }
+    }
+
+    pub fn apply_to(&self, s: &mut Settings) {
+        s.hud = self.hud.clone();
+        s.layout = self.layout;
+        s.top_shape = self.top_shape;
+        s.reticle_scale = self.reticle_scale;
+        s.show_fps = self.show_fps;
+        s.show_controls = self.show_controls;
+        s.achievement_popups = self.achievement_popups;
+    }
+}
+
+/// Portable TOML preset envelope for exporting/importing Controller and/or UI settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsPreset {
+    #[serde(default = "default_preset_version")]
+    pub format_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls: Option<ControlsPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<UiPreset>,
+}
+
+impl Settings {
+    /// Serializes the selected portable sections (`Controls`, `Ui`, or `Both`) as a pretty TOML
+    /// preset string suitable for sharing or backup.
+    pub fn export_preset_toml(&self, scope: PresetExportScope) -> Result<String, String> {
+        let preset = SettingsPreset {
+            format_version: default_preset_version(),
+            controls: matches!(scope, PresetExportScope::Controls | PresetExportScope::Both)
+                .then(|| ControlsPreset::from_settings(self)),
+            ui: matches!(scope, PresetExportScope::Ui | PresetExportScope::Both)
+                .then(|| UiPreset::from_settings(self)),
+        };
+        let body = toml::to_string_pretty(&preset)
+            .map_err(|e| format!("Failed to serialize preset: {e}"))?;
+        Ok(format!(
+            "# Kid Icarus: Uprising Recompiled — {} Preset\n{body}",
+            scope.label()
+        ))
+    }
+
+    /// Parses and applies a TOML preset exported by [`Settings::export_preset_toml`].
+    /// Only sections present in the file (`[controls]` and/or `[ui]`) are overwritten;
+    /// local machine settings (ROM path, graphics backend, audio, saves, nickname) are untouched.
+    pub fn import_preset_str(&mut self, text: &str) -> Result<String, String> {
+        let preset: SettingsPreset =
+            toml::from_str(text).map_err(|e| format!("Invalid preset TOML: {e}"))?;
+        if preset.controls.is_none() && preset.ui.is_none() {
+            return Err(
+                "No [controls] or [ui] section found in this preset file.".to_owned(),
+            );
+        }
+        let mut applied = Vec::new();
+        if let Some(controls) = &preset.controls {
+            controls.apply_to(self);
+            applied.push("Controls");
+        }
+        if let Some(ui) = &preset.ui {
+            ui.apply_to(self);
+            applied.push("UI & HUD");
+        }
+        self.clamp_in_place();
+        self.hud.seed_custom_layouts();
+        Ok(format!("Imported {} settings", applied.join(" & ")))
+    }
 }
 
 #[cfg(test)]
@@ -5912,5 +6311,133 @@ subtitle_offset = [-500.0, 400.0]
             let parsed: Settings = toml::from_str(&raw).unwrap();
             assert_eq!(parsed.button_prompts, style);
         }
+    }
+
+    #[test]
+    fn power_label_offset_and_text_colors_roundtrip_clamp_and_detect_custom() {
+        // Legacy settings without new fields default cleanly to [0, 0] and white [255, 255, 255].
+        let legacy = Settings::from_toml_str("[hud]\npreset = \"full\"\n").unwrap();
+        assert_eq!(legacy.hud.power_label_offset, [0.0, 0.0]);
+        assert_eq!(legacy.hud.subtitle_color, [255, 255, 255]);
+        assert_eq!(legacy.hud.power_label_color, [255, 255, 255]);
+        assert_eq!(legacy.hud.air.subtitle_color, [255, 255, 255]);
+        assert_eq!(legacy.hud.detect_preset(), HudPreset::Full);
+        assert_eq!(legacy.hud.air.detect_preset(), HudPreset::Full);
+
+        // Non-default power label offset or text color triggers Custom preset detection and
+        // survives Custom layout capture/restore + TOML roundtrip.
+        let mut s = Settings::default();
+        s.hud.power_label_offset = [35.0, -40.0];
+        s.hud.subtitle_color = [255, 224, 102];
+        s.hud.power_label_color = [135, 232, 255];
+        s.hud.sync_preset();
+        assert_eq!(s.hud.preset, HudPreset::Custom);
+
+        // Switch away to Minimal and back to Custom -> restores offset & colors.
+        s.hud.apply_preset(HudPreset::Minimal);
+        assert_eq!(s.hud.power_label_offset, [0.0, 0.0]);
+        assert_eq!(s.hud.subtitle_color, [255, 255, 255]);
+        assert_eq!(s.hud.power_label_color, [255, 255, 255]);
+        s.hud.apply_preset(HudPreset::Custom);
+        assert_eq!(s.hud.power_label_offset, [35.0, -40.0]);
+        assert_eq!(s.hud.subtitle_color, [255, 224, 102]);
+        assert_eq!(s.hud.power_label_color, [135, 232, 255]);
+
+        // Copy Ground -> Air copies subtitle_color too.
+        s.hud.copy_profile(HudCombatMode::Ground, HudCombatMode::Air);
+        assert_eq!(s.hud.air.subtitle_color, [255, 224, 102]);
+        assert_eq!(s.hud.air.detect_preset(), HudPreset::Custom);
+
+        // GPU config receives all three values.
+        let gpu_g = s.hud.to_gpu_config(HudCombatMode::Ground);
+        assert_eq!(gpu_g.power_label_offset, [35.0, -40.0]);
+        assert_eq!(gpu_g.subtitle_color, [255, 224, 102]);
+        assert_eq!(gpu_g.power_label_color, [135, 232, 255]);
+        let gpu_a = s.hud.to_gpu_config(HudCombatMode::Air);
+        assert_eq!(gpu_a.subtitle_color, [255, 224, 102]);
+
+        // Out-of-range offsets get clamped cleanly on load.
+        let clamped = Settings::from_toml_str(
+            "[hud]\npower_label_offset = [999.0, -999.0]\nsubtitle_color = [10, 20, 30]\npower_label_color = [40, 50, 60]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            clamped.hud.power_label_offset,
+            [HudSettings::POWER_LABEL_OFFSET_X_MAX, HudSettings::POWER_LABEL_OFFSET_Y_MIN]
+        );
+        assert_eq!(clamped.hud.subtitle_color, [10, 20, 30]);
+        assert_eq!(clamped.hud.power_label_color, [40, 50, 60]);
+    }
+
+    #[test]
+    fn settings_preset_export_import_scopes_and_isolation() {
+        let mut src = Settings::default();
+        src.nickname = "Pit".to_owned();
+        src.rom_path = Some(PathBuf::from("/secret/kiu.cci"));
+        src.pad_air_speed = 1.85;
+        src.pad_gyro_space = GyroSpace::Global;
+        src.pad.a = Button::South;
+        src.keys.a = KeyBind::Key(KeyCode::KeyJ);
+        src.hud.subtitle_color = [255, 224, 102];
+        src.hud.power_label_color = [145, 255, 175];
+        src.hud.power_label_offset = [24.0, -32.0];
+        src.hud.sync_preset();
+        src.reticle_scale = 1.25;
+        src.show_fps = true;
+
+        // 1. Controls-only export imports controls without disturbing UI or local paths.
+        let controls_toml = src.export_preset_toml(PresetExportScope::Controls).unwrap();
+        assert!(!controls_toml.contains("rom_path"));
+        assert!(!controls_toml.contains("nickname"));
+        let mut dst = Settings::default();
+        dst.nickname = "Palutena".to_owned();
+        dst.rom_path = Some(PathBuf::from("/local/game.cci"));
+        dst.show_fps = false;
+        dst.hud.subtitle_color = [10, 20, 30];
+        let summary = dst.import_preset_str(&controls_toml).unwrap();
+        assert!(summary.contains("Controls"));
+        assert_eq!(dst.pad_air_speed, 1.85);
+        assert_eq!(dst.pad_gyro_space, GyroSpace::Global);
+        assert_eq!(dst.pad.a, Button::South);
+        assert_eq!(dst.keys.a, KeyBind::Key(KeyCode::KeyJ));
+        // Untouched:
+        assert_eq!(dst.nickname, "Palutena");
+        assert_eq!(dst.rom_path, Some(PathBuf::from("/local/game.cci")));
+        assert!(!dst.show_fps);
+        assert_eq!(dst.hud.subtitle_color, [10, 20, 30]);
+
+        // 2. UI-only export imports HUD/UI without disturbing controls or local paths.
+        let ui_toml = src.export_preset_toml(PresetExportScope::Ui).unwrap();
+        let mut dst2 = Settings::default();
+        dst2.pad_air_speed = 0.75;
+        dst2.keys.a = KeyBind::Key(KeyCode::KeyZ);
+        let summary2 = dst2.import_preset_str(&ui_toml).unwrap();
+        assert!(summary2.contains("UI"));
+        assert_eq!(dst2.hud.subtitle_color, [255, 224, 102]);
+        assert_eq!(dst2.hud.power_label_color, [145, 255, 175]);
+        assert_eq!(dst2.hud.power_label_offset, [24.0, -32.0]);
+        assert_eq!(dst2.reticle_scale, 1.25);
+        assert!(dst2.show_fps);
+        // Untouched:
+        assert_eq!(dst2.pad_air_speed, 0.75);
+        assert_eq!(dst2.keys.a, KeyBind::Key(KeyCode::KeyZ));
+
+        // 3. Both scope imports both and clamps extreme values.
+        let both_toml = src.export_preset_toml(PresetExportScope::Both).unwrap();
+        let mut dst3 = Settings::default();
+        let summary3 = dst3.import_preset_str(&both_toml).unwrap();
+        assert!(summary3.contains("Controls") && summary3.contains("UI"));
+        assert_eq!(dst3.pad_gyro_space, GyroSpace::Global);
+        assert_eq!(dst3.hud.power_label_offset, [24.0, -32.0]);
+
+        // 4. Empty or unrelated TOML fails cleanly without mutating settings.
+        let err = dst3.import_preset_str("show_fps = true\n").unwrap_err();
+        assert!(err.contains("[controls]"));
+        let mut clamped_dst = Settings::default();
+        clamped_dst
+            .import_preset_str("[controls]\npad_deadzone = 9.0\n[ui]\nreticle_scale = 99.0\n")
+            .unwrap();
+        assert!((clamped_dst.pad_deadzone - 0.30).abs() < 1e-6);
+        assert!((clamped_dst.reticle_scale - kiu_common::RETICLE_SCALE_MAX).abs() < 1e-6);
     }
 }

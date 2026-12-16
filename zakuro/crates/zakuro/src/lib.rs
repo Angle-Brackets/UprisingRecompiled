@@ -2185,6 +2185,8 @@ enum PendingDialogKind {
     ImportSaveFiles,
     ImportSaveFolder,
     ExportSave,
+    ExportSettingsPreset(settings::PresetExportScope),
+    ImportSettingsPreset,
     ImportModArchive,
     ImportModFolder,
     ImportVoicePack,
@@ -2200,6 +2202,7 @@ enum DialogMode {
     PickFile,
     PickFiles,
     PickFolder,
+    SaveFile,
 }
 
 enum DialogOutcome {
@@ -4305,6 +4308,23 @@ impl App {
                 PendingDialogKind::ImportSaveFiles => {
                     (android_bridge::PICK_SAVE_FILES, "*/*", "save")
                 }
+                PendingDialogKind::ImportSettingsPreset => {
+                    (android_bridge::PICK_SETTINGS_PRESET, "*/*", "presets")
+                }
+                PendingDialogKind::ExportSettingsPreset(scope) => {
+                    let Some(data_dir) = self.data_dir.clone() else {
+                        self.menus.preset_notice =
+                            Some((true, "No data directory configured.".to_owned()));
+                        return;
+                    };
+                    let dir = data_dir.join("presets");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let dest = dir.join(scope.default_filename());
+                    if self.export_settings_preset(scope, &dest) {
+                        let _ = android_bridge::share_log_file(&dest);
+                    }
+                    return;
+                }
                 PendingDialogKind::ImportSaveFolder
                 | PendingDialogKind::ExportSave
                 | PendingDialogKind::ChooseFolder => {
@@ -4340,6 +4360,19 @@ impl App {
                 PendingDialogKind::ExportSave => (
                     rfd::FileDialog::new().set_title("Choose Folder for 3DS Save Backup Export"),
                     DialogMode::PickFolder,
+                ),
+                PendingDialogKind::ExportSettingsPreset(scope) => (
+                    rfd::FileDialog::new()
+                        .set_title(format!("Export {} Preset", scope.label()))
+                        .set_file_name(scope.default_filename())
+                        .add_filter("Uprising Preset (.toml)", &["toml"]),
+                    DialogMode::SaveFile,
+                ),
+                PendingDialogKind::ImportSettingsPreset => (
+                    rfd::FileDialog::new()
+                        .set_title("Import Controller / UI Settings Preset (.toml)")
+                        .add_filter("Uprising Preset (.toml)", &["toml", "TOML"]),
+                    DialogMode::PickFile,
                 ),
                 PendingDialogKind::ImportModArchive => (
                     rfd::FileDialog::new()
@@ -4420,6 +4453,7 @@ impl App {
                         DialogMode::PickFile => DialogOutcome::File(dialog.pick_file()),
                         DialogMode::PickFiles => DialogOutcome::Files(dialog.pick_files()),
                         DialogMode::PickFolder => DialogOutcome::File(dialog.pick_folder()),
+                        DialogMode::SaveFile => DialogOutcome::File(dialog.save_file()),
                     };
                     let _ = tx.send(outcome);
                 });
@@ -4532,6 +4566,7 @@ impl App {
                 DialogMode::PickFile => DialogOutcome::File(dialog.pick_file()),
                 DialogMode::PickFiles => DialogOutcome::Files(dialog.pick_files()),
                 DialogMode::PickFolder => DialogOutcome::File(dialog.pick_folder()),
+                DialogMode::SaveFile => DialogOutcome::File(dialog.save_file()),
             };
             self.next_frame = Instant::now();
             self.finish_file_dialog(kind, outcome);
@@ -4574,6 +4609,15 @@ impl App {
             }
             (PendingDialogKind::ExportSave, DialogOutcome::File(Some(dest))) => {
                 self.export_kiu_saves(&dest);
+            }
+            (PendingDialogKind::ExportSettingsPreset(scope), DialogOutcome::File(Some(mut dest))) => {
+                if dest.extension().is_none() {
+                    dest.set_extension("toml");
+                }
+                self.export_settings_preset(scope, &dest);
+            }
+            (PendingDialogKind::ImportSettingsPreset, DialogOutcome::File(Some(path))) => {
+                self.import_settings_preset(&path);
             }
             (PendingDialogKind::ImportModArchive, DialogOutcome::File(Some(path)))
             | (PendingDialogKind::ImportModFolder, DialogOutcome::File(Some(path))) => {
@@ -4689,6 +4733,86 @@ impl App {
             }
             Err(err) => {
                 self.menus.save_notice = Some((true, err));
+            }
+        }
+    }
+
+    fn export_settings_preset(&mut self, scope: settings::PresetExportScope, dest: &Path) -> bool {
+        let toml_text = match self.settings.export_preset_toml(scope) {
+            Ok(text) => text,
+            Err(err) => {
+                self.menus.preset_notice = Some((true, err));
+                return false;
+            }
+        };
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        match std::fs::write(dest, toml_text) {
+            Ok(()) => {
+                let name = dest
+                    .file_name()
+                    .map_or_else(|| dest.display().to_string(), |n| n.to_string_lossy().into_owned());
+                let msg = format!("Exported {} preset to {}", scope.label(), dest.display());
+                log::info!("kiu: {msg}");
+                self.menus.preset_notice = Some((false, msg));
+                self.menus.toast = Some((format!("Exported {} preset ({name}).", scope.label()), Instant::now()));
+                true
+            }
+            Err(err) => {
+                let msg = format!("Could not save preset to {}: {err}", dest.display());
+                log::warn!("kiu: {msg}");
+                self.menus.preset_notice = Some((true, msg));
+                false
+            }
+        }
+    }
+
+    fn import_settings_preset(&mut self, path: &Path) {
+        const MAX_PRESET_BYTES: u64 = 2 * 1024 * 1024;
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.len() > MAX_PRESET_BYTES => {
+                self.menus.preset_notice = Some((
+                    true,
+                    "Selected file is too large to be a settings preset (.toml).".to_owned(),
+                ));
+                return;
+            }
+            Err(err) => {
+                self.menus.preset_notice = Some((
+                    true,
+                    format!("Could not read preset {}: {err}", path.display()),
+                ));
+                return;
+            }
+            Ok(_) => {}
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) => {
+                self.menus.preset_notice = Some((
+                    true,
+                    format!("Could not read preset as UTF-8 text: {err}"),
+                ));
+                return;
+            }
+        };
+        match self.settings.import_preset_str(&text) {
+            Ok(summary) => {
+                self.apply_settings();
+                let name = path
+                    .file_name()
+                    .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                let msg = format!("{summary} from {name}.");
+                log::info!("kiu: {msg}");
+                self.menus.preset_notice = Some((false, msg.clone()));
+                self.menus.toast = Some((msg, Instant::now()));
+            }
+            Err(err) => {
+                log::warn!("kiu: preset import failed ({}): {err}", path.display());
+                self.menus.preset_notice = Some((true, err));
             }
         }
     }
@@ -7216,6 +7340,14 @@ impl App {
                     return;
                 }
                 self.open_picker(PendingDialogKind::ExportSave);
+            }
+            Action::ExportSettingsPreset(scope) => {
+                self.menus.preset_notice = None;
+                self.open_picker(PendingDialogKind::ExportSettingsPreset(scope));
+            }
+            Action::ImportSettingsPreset => {
+                self.menus.preset_notice = None;
+                self.open_picker(PendingDialogKind::ImportSettingsPreset);
             }
             Action::OpenSaveFolder => {
                 if let Some(data_dir) = &self.data_dir {

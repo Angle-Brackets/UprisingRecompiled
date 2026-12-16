@@ -14,7 +14,7 @@ use crate::settings::{
     GyroSpace,
     CameraSource, Filter,
     FpsLimit, HudCombatMode, HudCorner, HudPowerLabel, HudPreset, HudSettings, InputAtom, KeyBind,
-    Keys, Language, MouseBind, PadButtons, Renderer, Screens, SecondaryDisplayMode, Settings,
+    Keys, Language, MouseBind, PadButtons, PresetExportScope, Renderer, Screens, SecondaryDisplayMode, Settings,
     SprintMode, Stereo3d, TopShape, TouchOverlayMode, VoiceLanguage, WindowMode,
 };
 
@@ -142,13 +142,14 @@ impl Menus {
                                     SettingsTab::Graphics => tab_graphics(ui, self, settings, &mut actions),
                                     SettingsTab::Hud => tab_hud(
                                         ui,
+                                        self,
                                         settings,
-                                        &mut self.hud_combat_mode,
                                         hud_preview,
                                         &mut open_hud_editor,
+                                        &mut actions,
                                     ),
                                     SettingsTab::AudioWindow => tab_audio_window(ui, self, settings, &mut actions),
-                                    SettingsTab::Controls => tab_controls(ui, self, settings),
+                                    SettingsTab::Controls => tab_controls(ui, self, settings, &mut actions),
                                     SettingsTab::Controller => tab_controller(ui, self, settings, pad_snapshot, &mut actions),
                                     SettingsTab::Mods => tab_mods(ui, self, settings, &mut actions),
                                     SettingsTab::System => tab_system(ui, self, settings, &mut actions),
@@ -861,6 +862,9 @@ struct HudProfileView {
     portrait_scale: f32,
     subtitle_scale: f32,
     subtitle_offset: [f32; 2],
+    subtitle_color: [u8; 3],
+    power_label_offset: [f32; 2],
+    power_label_color: [u8; 3],
     hud_scale: f32,
     hud_opacity: f32,
     health_scale: f32,
@@ -890,6 +894,9 @@ impl HudProfileView {
                 portrait_scale: hud.portrait_scale,
                 subtitle_scale: hud.subtitle_scale,
                 subtitle_offset: hud.subtitle_offset,
+                subtitle_color: hud.subtitle_color,
+                power_label_offset: hud.power_label_offset,
+                power_label_color: hud.power_label_color,
                 hud_scale: hud.hud_scale,
                 hud_opacity: hud.hud_opacity,
                 health_scale: hud.health_scale,
@@ -915,6 +922,9 @@ impl HudProfileView {
                 portrait_scale: hud.air.portrait_scale,
                 subtitle_scale: hud.air.subtitle_scale,
                 subtitle_offset: hud.air.subtitle_offset,
+                subtitle_color: hud.air.subtitle_color,
+                power_label_offset: zakuro_gpu::hud::DEFAULT_POWER_LABEL_OFFSET,
+                power_label_color: hud.power_label_color,
                 hud_scale: hud.air.hud_scale,
                 hud_opacity: hud.air.hud_opacity,
                 health_scale: hud.air.health_scale,
@@ -950,6 +960,8 @@ struct HudPreviewLayout {
     portrait_right: [f32; 4],
     subtitles: [f32; 4],
     subtitles_eff_scale: f32,
+    power_label: [f32; 4],
+    power_label_eff_scale: f32,
     health: [f32; 4],
     score: [f32; 4],
     counters: [f32; 4],
@@ -1009,6 +1021,21 @@ impl HudPreviewLayout {
             zakuro_gpu::hud::resolve_island_for_config(zakuro_gpu::hud::HudIslandKind::Powers, &gpu_cfg, sx);
         let (subtitles_eff_scale, subtitles) =
             zakuro_gpu::hud::resolve_subtitle_rect(p.subtitle_scale, p.subtitle_offset, sx);
+        let (power_label_eff_scale, mut power_label) = zakuro_gpu::hud::resolve_power_label_rect(
+            p.hud_scale,
+            p.powers_scale,
+            p.power_label_offset,
+            sx,
+        );
+        if p.power_label_offset[0].abs() < 0.5
+            && p.power_label_offset[1].abs() < 0.5
+            && p.show_subtitles
+            && subtitles[1] > 140.0
+        {
+            // Match in-game `flush_portraits` automatic lift above subtitles when using the default position.
+            let lifted_center_y = (subtitles[1] - 11.0).clamp(40.0, 214.0);
+            power_label[1] = (lifted_center_y - power_label[3] * 0.5).clamp(0.0, (240.0 - power_label[3]).max(0.0));
+        }
 
         let powers_above_bar = mode == HudCombatMode::Ground && p.power_label == HudPowerLabel::AboveBar;
         let (powers_tray_y, powers_tray_w, powers_tray_h, powers_bubble_h) = if powers_above_bar {
@@ -1027,6 +1054,8 @@ impl HudPreviewLayout {
             portrait_right,
             subtitles,
             subtitles_eff_scale,
+            power_label,
+            power_label_eff_scale,
             health,
             score,
             counters,
@@ -1361,21 +1390,23 @@ fn paint_hud_scene(
                 draw_preview_powers(painter, c, x, layout.powers_tray_y, layout.powers_tray_w, layout.powers_tray_h, op);
             }
             if layout.powers_above_bar {
-                draw_preview_power_bubble(painter, c, x, y, w, layout.powers_bubble_h, op);
+                draw_preview_power_bubble(painter, c, x, y, w, layout.powers_bubble_h, op, p.power_label_color);
             } else if p.power_label == HudPowerLabel::Bottom {
-                let lift_y = if p.show_subtitles && layout.subtitles[1] > 140.0 {
-                    (layout.subtitles[1] - 11.0).clamp(40.0, 214.0)
-                } else {
-                    222.0
-                };
-                draw_preview_power_bottom_label(painter, c, op, powers_eff_scale, lift_y);
+                draw_preview_power_bottom_label(
+                    painter,
+                    c,
+                    layout.power_label,
+                    op,
+                    layout.power_label_eff_scale.min(powers_eff_scale),
+                    p.power_label_color,
+                );
             }
         }
     }
 
     // 9. Dialogue Subtitles (centered between portraits, drawn over portraits with dark drop shadow).
     if p.show_subtitles {
-        draw_preview_subtitles(painter, c, layout.subtitles, layout.subtitles_eff_scale);
+        draw_preview_subtitles(painter, c, layout.subtitles, layout.subtitles_eff_scale, p.subtitle_color);
     }
 }
 
@@ -1650,6 +1681,7 @@ fn draw_hud_preview(
 enum EditorWidget {
     Counters,
     Powers,
+    PowerLabel,
     Buffs,
     ItemCard,
     Health,
@@ -1659,9 +1691,10 @@ enum EditorWidget {
 }
 
 impl EditorWidget {
-    const ALL: [EditorWidget; 8] = [
+    const ALL: [EditorWidget; 9] = [
         EditorWidget::Counters,
         EditorWidget::Powers,
+        EditorWidget::PowerLabel,
         EditorWidget::Buffs,
         EditorWidget::ItemCard,
         EditorWidget::Health,
@@ -1681,11 +1714,12 @@ impl EditorWidget {
     ];
 
     /// Display order for the visibility toggle pills strip beneath the preview canvas.
-    const TOGGLE_ORDER: [EditorWidget; 8] = [
+    const TOGGLE_ORDER: [EditorWidget; 9] = [
         EditorWidget::Health,
         EditorWidget::Score,
         EditorWidget::Counters,
         EditorWidget::Powers,
+        EditorWidget::PowerLabel,
         EditorWidget::Buffs,
         EditorWidget::ItemCard,
         EditorWidget::Portraits,
@@ -1720,6 +1754,7 @@ impl EditorWidget {
         match self {
             EditorWidget::Counters => "hud_ed_counters",
             EditorWidget::Powers => "hud_ed_powers",
+            EditorWidget::PowerLabel => "hud_ed_power_label",
             EditorWidget::Buffs => "hud_ed_buffs",
             EditorWidget::ItemCard => "hud_ed_item_card",
             EditorWidget::Health => "hud_ed_health",
@@ -1733,6 +1768,7 @@ impl EditorWidget {
         match (self, mode) {
             (EditorWidget::Powers, HudCombatMode::Air) => "Special Orbs",
             (EditorWidget::Powers, HudCombatMode::Ground) => "Powers",
+            (EditorWidget::PowerLabel, _) => "Power Name",
             (EditorWidget::Counters, _) => "Counters",
             (EditorWidget::Buffs, _) => "Buffs",
             (EditorWidget::ItemCard, _) => "Pickups",
@@ -1748,10 +1784,23 @@ impl EditorWidget {
             self,
             EditorWidget::Counters
                 | EditorWidget::Powers
+                | EditorWidget::PowerLabel
                 | EditorWidget::Buffs
                 | EditorWidget::ItemCard
                 | EditorWidget::Subtitles
         )
+    }
+
+    fn is_movable_in(self, hud: &HudSettings, mode: HudCombatMode) -> bool {
+        match (self, mode) {
+            (EditorWidget::PowerLabel, HudCombatMode::Ground) => hud.power_label == HudPowerLabel::Bottom,
+            (EditorWidget::PowerLabel, HudCombatMode::Air) => false,
+            _ => self.is_movable(),
+        }
+    }
+
+    fn is_resizable(self) -> bool {
+        self != EditorWidget::PowerLabel
     }
 
     fn scale_range(self) -> std::ops::RangeInclusive<f32> {
@@ -1768,7 +1817,7 @@ impl EditorWidget {
                 EditorWidget::Health => hud.health_scale,
                 EditorWidget::Score => hud.score_scale,
                 EditorWidget::Counters => hud.counters_scale,
-                EditorWidget::Powers => hud.powers_scale,
+                EditorWidget::Powers | EditorWidget::PowerLabel => hud.powers_scale,
                 EditorWidget::Buffs => hud.buffs_scale,
                 EditorWidget::ItemCard => hud.item_card_scale,
                 EditorWidget::Portraits => hud.portrait_scale,
@@ -1782,13 +1831,16 @@ impl EditorWidget {
                 EditorWidget::ItemCard => hud.air.item_card_scale,
                 EditorWidget::Portraits => hud.air.portrait_scale,
                 EditorWidget::Subtitles => hud.air.subtitle_scale,
-                EditorWidget::Buffs => 1.0,
+                EditorWidget::Buffs | EditorWidget::PowerLabel => 1.0,
             },
         }
     }
 
-    fn scale_mut_in<'a>(self, hud: &'a mut HudSettings, mode: HudCombatMode) -> &'a mut f32 {
-        match mode {
+    fn scale_mut_in<'a>(self, hud: &'a mut HudSettings, mode: HudCombatMode) -> Option<&'a mut f32> {
+        if !self.is_resizable() {
+            return None;
+        }
+        Some(match mode {
             HudCombatMode::Ground => match self {
                 EditorWidget::Health => &mut hud.health_scale,
                 EditorWidget::Score => &mut hud.score_scale,
@@ -1798,6 +1850,7 @@ impl EditorWidget {
                 EditorWidget::ItemCard => &mut hud.item_card_scale,
                 EditorWidget::Portraits => &mut hud.portrait_scale,
                 EditorWidget::Subtitles => &mut hud.subtitle_scale,
+                EditorWidget::PowerLabel => unreachable!(),
             },
             HudCombatMode::Air => match self {
                 EditorWidget::Health => &mut hud.air.health_scale,
@@ -1808,23 +1861,27 @@ impl EditorWidget {
                 EditorWidget::Portraits => &mut hud.air.portrait_scale,
                 EditorWidget::Subtitles => &mut hud.air.subtitle_scale,
                 EditorWidget::Buffs => &mut hud.buffs_scale,
+                EditorWidget::PowerLabel => unreachable!(),
             },
-        }
+        })
     }
 
     fn set_scale_in(self, hud: &mut HudSettings, mode: HudCombatMode, val: f32) {
+        let Some(slot) = self.scale_mut_in(hud, mode) else {
+            return;
+        };
         let range = self.scale_range();
         let clamped = if val.is_finite() {
             val.clamp(*range.start(), *range.end())
         } else {
             1.0
         };
-        *self.scale_mut_in(hud, mode) = clamped;
+        *slot = clamped;
     }
 
     /// This element's own opacity (multiplied by the profile's HUD opacity), for the
-    /// mirrored islands the HUD opacity fades; `None` for Health, Score, Portraits and
-    /// Subtitles, which it does not touch, and for Buffs in Air Combat.
+    /// mirrored islands the HUD opacity fades; `None` for Health, Score, Portraits,
+    /// PowerLabel, and Subtitles, which it does not touch, and for Buffs in Air Combat.
     fn opacity_mut_in<'a>(self, hud: &'a mut HudSettings, mode: HudCombatMode) -> Option<&'a mut f32> {
         match mode {
             HudCombatMode::Ground => match self {
@@ -1848,6 +1905,7 @@ impl EditorWidget {
             HudCombatMode::Ground => match self {
                 EditorWidget::Counters => hud.show_counters,
                 EditorWidget::Powers => hud.show_powers,
+                EditorWidget::PowerLabel => hud.show_powers && hud.power_label != HudPowerLabel::Off,
                 EditorWidget::Buffs => hud.show_buffs,
                 EditorWidget::ItemCard => hud.show_item_cards,
                 EditorWidget::Health => hud.show_health,
@@ -1863,13 +1921,26 @@ impl EditorWidget {
                 EditorWidget::Score => hud.air.show_score,
                 EditorWidget::Portraits => hud.air.show_portraits,
                 EditorWidget::Subtitles => hud.air.show_subtitles,
-                EditorWidget::Buffs => false,
+                EditorWidget::Buffs | EditorWidget::PowerLabel => false,
             },
         }
     }
 
-    fn visible_mut_in<'a>(self, hud: &'a mut HudSettings, mode: HudCombatMode) -> &'a mut bool {
-        match mode {
+    fn set_visible_in(self, hud: &mut HudSettings, mode: HudCombatMode, visible: bool) {
+        if self == EditorWidget::PowerLabel {
+            if mode == HudCombatMode::Ground {
+                if visible {
+                    hud.show_powers = true;
+                    if hud.power_label == HudPowerLabel::Off {
+                        hud.power_label = HudPowerLabel::Bottom;
+                    }
+                } else {
+                    hud.power_label = HudPowerLabel::Off;
+                }
+            }
+            return;
+        }
+        let flag = match mode {
             HudCombatMode::Ground => match self {
                 EditorWidget::Counters => &mut hud.show_counters,
                 EditorWidget::Powers => &mut hud.show_powers,
@@ -1879,6 +1950,7 @@ impl EditorWidget {
                 EditorWidget::Score => &mut hud.show_score,
                 EditorWidget::Portraits => &mut hud.show_portraits,
                 EditorWidget::Subtitles => &mut hud.show_subtitles,
+                EditorWidget::PowerLabel => unreachable!(),
             },
             HudCombatMode::Air => match self {
                 EditorWidget::Counters => &mut hud.air.show_counters,
@@ -1889,19 +1961,22 @@ impl EditorWidget {
                 EditorWidget::Portraits => &mut hud.air.show_portraits,
                 EditorWidget::Subtitles => &mut hud.air.show_subtitles,
                 EditorWidget::Buffs => &mut hud.show_buffs,
+                EditorWidget::PowerLabel => unreachable!(),
             },
-        }
+        };
+        *flag = visible;
     }
 
     fn toggle_visible_in(self, hud: &mut HudSettings, mode: HudCombatMode) {
-        let flag = self.visible_mut_in(hud, mode);
-        *flag = !*flag;
+        let next = !self.is_visible_in(hud, mode);
+        self.set_visible_in(hud, mode, next);
     }
 
     fn rect_400(self, layout: &HudPreviewLayout) -> [f32; 4] {
         match self {
             EditorWidget::Counters => layout.counters,
             EditorWidget::Powers => layout.powers,
+            EditorWidget::PowerLabel => layout.power_label,
             EditorWidget::Buffs => layout.buffs,
             EditorWidget::ItemCard => layout.item_card,
             EditorWidget::Health => layout.health,
@@ -1958,6 +2033,13 @@ impl EditorWidget {
             }
             return;
         }
+        if self == EditorWidget::PowerLabel {
+            if mode == HudCombatMode::Ground {
+                hud.power_label = HudPowerLabel::Bottom;
+                hud.power_label_offset = zakuro_gpu::hud::screen_pos_to_power_label_offset(screen_pos, screen_size);
+            }
+            return;
+        }
         let w_5x3 = (screen_size[0] / PREVIEW_SCALE_X).max(0.0);
         let canon_x = zakuro_gpu::hud::screen_x_to_custom_x(screen_pos[0], w_5x3, PREVIEW_SCALE_X);
         self.set_custom_pos_in(hud, mode, [canon_x, screen_pos[1]]);
@@ -1985,7 +2067,8 @@ impl EditorWidget {
                 EditorWidget::Health
                 | EditorWidget::Score
                 | EditorWidget::Portraits
-                | EditorWidget::Subtitles => {}
+                | EditorWidget::Subtitles
+                | EditorWidget::PowerLabel => {}
             },
             HudCombatMode::Air => match self {
                 EditorWidget::Counters => {
@@ -2004,13 +2087,14 @@ impl EditorWidget {
                 | EditorWidget::Health
                 | EditorWidget::Score
                 | EditorWidget::Portraits
-                | EditorWidget::Subtitles => {}
+                | EditorWidget::Subtitles
+                | EditorWidget::PowerLabel => {}
             },
         }
     }
 
     /// Resets this element's per-element scale and opacity (back to `100%`) and its
-    /// position/anchor (back to `Default` if movable).
+    /// position/anchor/text color (back to `Default` if movable or tinted).
     fn reset_element_in(self, hud: &mut HudSettings, mode: HudCombatMode) {
         self.set_scale_in(hud, mode, 1.0);
         if let Some(opacity) = self.opacity_mut_in(hud, mode) {
@@ -2026,6 +2110,10 @@ impl EditorWidget {
                     hud.powers_anchor = HudCorner::Default;
                     hud.powers_pos = HudSettings::DEFAULT_POWERS_POS;
                 }
+                EditorWidget::PowerLabel => {
+                    hud.power_label_offset = zakuro_gpu::hud::DEFAULT_POWER_LABEL_OFFSET;
+                    hud.power_label_color = zakuro_gpu::hud::DEFAULT_TEXT_COLOR;
+                }
                 EditorWidget::Buffs => {
                     hud.buffs_anchor = HudCorner::Default;
                     hud.buffs_pos = HudSettings::DEFAULT_BUFFS_POS;
@@ -2040,6 +2128,7 @@ impl EditorWidget {
                 }
                 EditorWidget::Subtitles => {
                     hud.subtitle_offset = zakuro_gpu::hud::DEFAULT_SUBTITLE_OFFSET;
+                    hud.subtitle_color = zakuro_gpu::hud::DEFAULT_TEXT_COLOR;
                 }
                 EditorWidget::Health | EditorWidget::Score | EditorWidget::Portraits => {}
             },
@@ -2062,8 +2151,10 @@ impl EditorWidget {
                 }
                 EditorWidget::Subtitles => {
                     hud.air.subtitle_offset = zakuro_gpu::hud::DEFAULT_SUBTITLE_OFFSET;
+                    hud.air.subtitle_color = zakuro_gpu::hud::DEFAULT_TEXT_COLOR;
                 }
                 EditorWidget::Buffs
+                | EditorWidget::PowerLabel
                 | EditorWidget::Health
                 | EditorWidget::Score
                 | EditorWidget::Portraits => {}
@@ -2092,6 +2183,12 @@ impl EditorWidget {
             (EditorWidget::Portraits, _) => "Pinned Bottom".to_owned(),
             (EditorWidget::Subtitles, HudCombatMode::Ground) => fmt_sub_offset(hud.subtitle_offset),
             (EditorWidget::Subtitles, HudCombatMode::Air) => fmt_sub_offset(hud.air.subtitle_offset),
+            (EditorWidget::PowerLabel, HudCombatMode::Ground) => match hud.power_label {
+                HudPowerLabel::Bottom => fmt_sub_offset(hud.power_label_offset),
+                HudPowerLabel::AboveBar => "Above Powers Bar".to_owned(),
+                HudPowerLabel::Off => "Hidden".to_owned(),
+            },
+            (EditorWidget::PowerLabel, HudCombatMode::Air) => "Ground only".to_owned(),
             (EditorWidget::Counters, HudCombatMode::Ground) => fmt_anchor(hud.counters_anchor, hud.counters_pos),
             (EditorWidget::Powers, HudCombatMode::Ground) => fmt_anchor(hud.powers_anchor, hud.powers_pos),
             (EditorWidget::Buffs, HudCombatMode::Ground) => fmt_anchor(hud.buffs_anchor, hud.buffs_pos),
@@ -2223,6 +2320,7 @@ fn compute_corner_resize(
         }
         EditorWidget::Counters
         | EditorWidget::Powers
+        | EditorWidget::PowerLabel
         | EditorWidget::Buffs
         | EditorWidget::ItemCard
         | EditorWidget::Subtitles => corner.opposite(),
@@ -2408,7 +2506,7 @@ fn hud_element_toggle_pill(
     select_tip: &str,
 ) -> HudElementPillAction {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let check_zone_w = (size.y + 4.0).clamp(24.0, 32.0).min(size.x * 0.45);
+    let check_zone_w = (size.y - 1.0).clamp(22.0, 26.0).min(size.x * 0.42);
     let check_hit_rect = Rect::from_min_max(rect.min, pos2(rect.min.x + check_zone_w, rect.max.y));
     let label_hit_rect = Rect::from_min_max(pos2(rect.min.x + check_zone_w, rect.min.y), rect.max);
 
@@ -2513,10 +2611,10 @@ fn hud_element_toggle_pill(
             );
         }
 
-        let font = FontId::proportional(if size.x < 92.0 { 11.2 } else { 12.0 });
+        let font = FontId::proportional(if size.x < 88.0 { 10.6 } else if size.x < 104.0 { 11.2 } else { 12.0 });
         let galley = painter.layout_no_wrap(label.to_owned(), font, text_color);
-        let text_x = sep_x + if size.x < 92.0 { 5.0 } else { 7.0 };
-        let text_clip = Rect::from_min_max(pos2(sep_x + 2.0, btn_rect.min.y), pos2(btn_rect.max.x - 4.0, btn_rect.max.y));
+        let text_x = sep_x + if size.x < 88.0 { 4.5 } else { 6.5 };
+        let text_clip = Rect::from_min_max(pos2(sep_x + 2.0, btn_rect.min.y), pos2(btn_rect.max.x - 3.0, btn_rect.max.y));
         painter.with_clip_rect(text_clip).galley(
             pos2(text_x, btn_rect.center().y - galley.size().y * 0.5),
             galley,
@@ -2620,6 +2718,148 @@ fn draw_resize_handle(painter: &egui::Painter, center: Pos2, active_or_hovered: 
 }
 
 /// Draws a crisp dark-ink & gold floating percentage pill (e.g. `125%`) while corner-resizing.
+/// Curated high-contrast text color swatches for dialogue subtitles and power names.
+const TEXT_COLOR_PRESETS: [(&str, [u8; 3]); 6] = [
+    ("White (Default)", [255, 255, 255]),
+    ("Warm Gold", [255, 224, 102]),
+    ("Sky Cyan", [135, 232, 255]),
+    ("Mint", [145, 255, 175]),
+    ("Coral Pink", [255, 165, 195]),
+    ("Lavender", [205, 175, 255]),
+];
+
+/// Compact row of KIU parchment-framed color swatches, an `egui` RGB picker button, and a
+/// one-click Default reset when non-white. Returns `true` when `color` changed.
+fn draw_text_color_picker(ui: &mut Ui, id_salt: &str, color: &mut [u8; 3], compact: bool) -> bool {
+    let mut changed = false;
+    ui.push_id(id_salt, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(if compact { 4.0 } else { 5.0 }, 4.0);
+            let sz = if compact { 16.0 } else { 18.0 };
+            for (name, rgb) in TEXT_COLOR_PRESETS {
+                let selected = *color == rgb;
+                let (rect, resp) = ui.allocate_exact_size(vec2(sz, sz), Sense::click());
+                if ui.is_rect_visible(rect) {
+                    let painter = ui.painter();
+                    let fill = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                    let round = CornerRadius::same(4);
+                    painter.rect_filled(rect, round, fill);
+                    let stroke = if selected {
+                        Stroke::new(2.0, RED)
+                    } else if resp.hovered() {
+                        Stroke::new(1.5, INK)
+                    } else {
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(36, 30, 28, 170))
+                    };
+                    painter.rect_stroke(rect, round, stroke, StrokeKind::Inside);
+                }
+                if resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if *color != rgb {
+                        *color = rgb;
+                        changed = true;
+                    }
+                }
+            }
+            if ui
+                .color_edit_button_srgb(color)
+                .on_hover_text("Pick any custom RGB text color.")
+                .changed()
+            {
+                changed = true;
+            }
+            if *color != zakuro_gpu::hud::DEFAULT_TEXT_COLOR {
+                let reset_w = if compact { 44.0 } else { 56.0 };
+                let reset_h = if compact { 20.0 } else { 22.0 };
+                if parchment_button(ui, "Reset", vec2(reset_w, reset_h), false)
+                    .on_hover_text("Restore default white text color.")
+                    .clicked()
+                {
+                    *color = zakuro_gpu::hud::DEFAULT_TEXT_COLOR;
+                    changed = true;
+                }
+            }
+        });
+    });
+    changed
+}
+
+/// Reusable "PRESETS & BACKUP" section for exporting/importing portable `.toml` controller and UI presets.
+fn draw_preset_transfer_section(
+    ui: &mut Ui,
+    menus: &Menus,
+    actions: &mut Vec<Action>,
+    primary_scope: PresetExportScope,
+    id_salt: &str,
+) {
+    let col_w = label_col_width(ui);
+    ui.add_space(12.0);
+    plate(ui, "PRESETS & BACKUP");
+    if let Some((is_err, msg)) = &menus.preset_notice {
+        let (fill, stroke, fg) = if *is_err {
+            (Color32::from_rgb(252, 232, 230), RED, RED)
+        } else {
+            (PAPER_LINE, PAPER_SHADOW, INK)
+        };
+        egui::Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(1.1, stroke))
+            .corner_radius(6)
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(msg).small().color(fg));
+            });
+        ui.add_space(6.0);
+    }
+    let primary_label = match primary_scope {
+        PresetExportScope::Controls => "Export Controls...",
+        PresetExportScope::Ui => "Export UI & HUD...",
+        PresetExportScope::Both => "Export Controls + UI...",
+    };
+    egui::Grid::new(id_salt)
+        .num_columns(2)
+        .min_col_width(col_w)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            row(
+                ui,
+                "Export preset",
+                "Save your bindings, sensitivities, gyro, and/or HUD layout as a portable .toml file to share or back up (ROM paths and saves are never included).",
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        let primary_btn = parchment_button(ui, primary_label, vec2(158.0, 28.0), false);
+                        if primary_btn.clicked() {
+                            actions.push(Action::ExportSettingsPreset(primary_scope));
+                        }
+                        if primary_scope != PresetExportScope::Both {
+                            if parchment_button(ui, "Export Controls + UI...", vec2(174.0, 28.0), false)
+                                .on_hover_text("Export both controller/keyboard controls and HUD/UI layout in one .toml file.")
+                                .clicked()
+                            {
+                                actions.push(Action::ExportSettingsPreset(PresetExportScope::Both));
+                            }
+                        }
+                        primary_btn
+                    })
+                    .inner
+                },
+            );
+            row(
+                ui,
+                "Import preset",
+                "Load a shared Controls, UI & HUD, or combined .toml preset file. Only the sections inside the file are updated; ROM path, graphics, audio, and saves stay untouched.",
+                |ui| {
+                    let resp = parchment_button(ui, "Import Preset (.toml)...", vec2(174.0, 28.0), false);
+                    if resp.clicked() {
+                        actions.push(Action::ImportSettingsPreset);
+                    }
+                    resp
+                },
+            );
+        });
+}
+
 fn draw_live_scale_pill(painter: &egui::Painter, anchor: Pos2, canvas_rect: Rect, scale: f32) {
     let text = format!("{:.0}%", scale * 100.0);
     let font = FontId::proportional(12.0);
@@ -2735,12 +2975,12 @@ fn draw_expanded_hud_editor(
                 sel.reset_element_in(hud, *mode);
                 manual_change = true;
             }
-            if scale_delta != 0.0 {
+            if scale_delta != 0.0 && sel.is_resizable() {
                 let cur = sel.scale_in(hud, *mode);
                 sel.set_scale_in(hud, *mode, cur + scale_delta);
                 manual_change = true;
             }
-            if (nudge_x != 0.0 || nudge_y != 0.0) && sel.is_movable() {
+            if (nudge_x != 0.0 || nudge_y != 0.0) && sel.is_movable_in(hud, *mode) {
                 let [cx, cy, cw, ch] = sel.rect_400(&key_layout);
                 let next = clamp_island_pos([cx + nudge_x, cy + nudge_y], [cw, ch], 0.0);
                 sel.set_custom_screen_pos_in(hud, *mode, next, [cw, ch]);
@@ -2922,7 +3162,7 @@ fn draw_expanded_hud_editor(
                     let mut hovered_handle: Option<(EditorWidget, ResizeCorner, bool)> = None;
                     let mut resizing_active = false;
                     if let Some(sel) = state.selected {
-                        if active_list.contains(&sel) {
+                        if active_list.contains(&sel) && sel.is_resizable() {
                             let boxes: Vec<([f32; 4], bool)> = if sel == EditorWidget::Portraits {
                                 vec![(hit_layout.portrait_left, false), (hit_layout.portrait_right, true)]
                             } else {
@@ -3000,9 +3240,18 @@ fn draw_expanded_hud_editor(
                     let mut dragged_flags = [false; EditorWidget::ALL.len()];
 
                     for (idx, widget) in active_list.iter().copied().enumerate() {
+                        // When Power Name is attached inside the Powers speech bubble (`AboveBar`),
+                        // it is not a separate free-floating element on the canvas.
+                        if widget == EditorWidget::PowerLabel
+                            && cur_mode == HudCombatMode::Ground
+                            && hud.power_label == HudPowerLabel::AboveBar
+                        {
+                            continue;
+                        }
                         let [wx, wy, ww, wh] = widget.rect_400(&hit_layout);
                         let w_rect = c.box_rect(wx, wy, ww, wh);
-                        let sense = if widget.is_movable() {
+                        let movable = widget.is_movable_in(hud, cur_mode);
+                        let sense = if movable {
                             Sense::click_and_drag()
                         } else {
                             Sense::click()
@@ -3038,7 +3287,7 @@ fn draw_expanded_hud_editor(
                             *manual_change = true;
                         }
 
-                        if widget.is_movable() && !resizing_active {
+                        if movable && !resizing_active {
                             if resp.drag_started() {
                                 state.selected = Some(widget);
                                 state.drag_widget = Some(widget);
@@ -3078,7 +3327,7 @@ fn draw_expanded_hud_editor(
                         if hovered_flags[idx] && hovered_handle.is_none() && !resizing_active {
                             ui.ctx().set_cursor_icon(if resp.dragged() {
                                 egui::CursorIcon::Grabbing
-                            } else if widget.is_movable() {
+                            } else if movable {
                                 egui::CursorIcon::Grab
                             } else {
                                 egui::CursorIcon::PointingHand
@@ -3097,6 +3346,12 @@ fn draw_expanded_hud_editor(
                     // Paint ghost outlines for hidden widgets + bounding box + 4 corner resize handles
                     // + KIU parchment floating selection pill (or live `%` pill while resizing).
                     for (idx, widget) in active_list.iter().copied().enumerate() {
+                        if widget == EditorWidget::PowerLabel
+                            && cur_mode == HudCombatMode::Ground
+                            && hud.power_label == HudPowerLabel::AboveBar
+                        {
+                            continue;
+                        }
                         let visible = widget.is_visible_in(hud, cur_mode);
                         let elem_scale = widget.scale_in(hud, cur_mode);
                         let [wx, wy, ww, wh] = widget.rect_400(&layout);
@@ -3111,6 +3366,8 @@ fn draw_expanded_hud_editor(
                         let w_label = widget.label_for(cur_mode);
                         let tag_text = if !visible {
                             format!("{w_label} · Hidden")
+                        } else if !widget.is_resizable() {
+                            w_label.to_owned()
                         } else {
                             format!("{w_label} · {:.0}%", elem_scale * 100.0)
                         };
@@ -3198,10 +3455,12 @@ fn draw_expanded_hud_editor(
                                 Stroke::new(border_w, border_col),
                                 StrokeKind::Outside,
                             );
-                            for corner in ResizeCorner::ALL {
-                                let active = hovered_handle == Some((widget, corner, false))
-                                    || state.resize_widget == Some((widget, corner, false));
-                                draw_resize_handle(&painter, corner.point(draw_rect), active);
+                            if widget.is_resizable() {
+                                for corner in ResizeCorner::ALL {
+                                    let active = hovered_handle == Some((widget, corner, false))
+                                        || state.resize_widget == Some((widget, corner, false));
+                                    draw_resize_handle(&painter, corner.point(draw_rect), active);
+                                }
                             }
 
                             if let Some(r_rect) = right_rect {
@@ -3473,15 +3732,17 @@ fn draw_expanded_hud_editor(
                                                     },
                                                 );
                                             });
-                                            if hud_slider_control(
-                                                ui,
-                                                sel_slider_label,
-                                                sel.scale_mut_in(hud, cur_mode),
-                                                sel_range.clone(),
-                                                &sel_hint,
-                                                box_w,
-                                            ) {
-                                                manual_change = true;
+                                            if let Some(scale_mut) = sel.scale_mut_in(hud, cur_mode) {
+                                                if hud_slider_control(
+                                                    ui,
+                                                    sel_slider_label,
+                                                    scale_mut,
+                                                    sel_range.clone(),
+                                                    &sel_hint,
+                                                    box_w,
+                                                ) {
+                                                    manual_change = true;
+                                                }
                                             }
                                             if let Some(opacity) = sel.opacity_mut_in(hud, cur_mode) {
                                                 if hud_slider_control(
@@ -3496,9 +3757,9 @@ fn draw_expanded_hud_editor(
                                                 }
                                             }
                                             if sel == EditorWidget::Subtitles {
-                                                let off = match cur_mode {
-                                                    HudCombatMode::Ground => &mut hud.subtitle_offset,
-                                                    HudCombatMode::Air => &mut hud.air.subtitle_offset,
+                                                let (off, color) = match cur_mode {
+                                                    HudCombatMode::Ground => (&mut hud.subtitle_offset, &mut hud.subtitle_color),
+                                                    HudCombatMode::Air => (&mut hud.air.subtitle_offset, &mut hud.air.subtitle_color),
                                                 };
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -3530,6 +3791,70 @@ fn draw_expanded_hud_editor(
                                                         )
                                                         .changed()
                                                     {
+                                                        manual_change = true;
+                                                    }
+                                                });
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new("Color").small().color(INK));
+                                                    if draw_text_color_picker(ui, "hud_ed_sub_col_sb", color, true) {
+                                                        manual_change = true;
+                                                    }
+                                                });
+                                            } else if sel == EditorWidget::PowerLabel && cur_mode == HudCombatMode::Ground {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new("Style").small().color(INK));
+                                                    egui::ComboBox::from_id_salt("hud_ed_pl_mode_sb")
+                                                        .width(106.0)
+                                                        .selected_text(hud.power_label.name())
+                                                        .show_ui(ui, |ui| {
+                                                            for pl_mode in HudPowerLabel::ALL {
+                                                                if ui
+                                                                    .selectable_value(&mut hud.power_label, pl_mode, pl_mode.name())
+                                                                    .changed()
+                                                                {
+                                                                    manual_change = true;
+                                                                }
+                                                            }
+                                                        });
+                                                });
+                                                if hud.power_label == HudPowerLabel::Bottom {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                        ui.label(RichText::new("Offset X").small().color(INK));
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut hud.power_label_offset[0])
+                                                                    .speed(1.0)
+                                                                    .range(
+                                                                        HudSettings::POWER_LABEL_OFFSET_X_MIN
+                                                                            ..=HudSettings::POWER_LABEL_OFFSET_X_MAX,
+                                                                    )
+                                                                    .max_decimals(0),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            manual_change = true;
+                                                        }
+                                                        ui.label(RichText::new("Y").small().color(INK));
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut hud.power_label_offset[1])
+                                                                    .speed(1.0)
+                                                                    .range(
+                                                                        HudSettings::POWER_LABEL_OFFSET_Y_MIN
+                                                                            ..=HudSettings::POWER_LABEL_OFFSET_Y_MAX,
+                                                                    )
+                                                                    .max_decimals(0),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            manual_change = true;
+                                                        }
+                                                    });
+                                                }
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new("Color").small().color(INK));
+                                                    if draw_text_color_picker(ui, "hud_ed_pl_col_sb", &mut hud.power_label_color, true) {
                                                         manual_change = true;
                                                     }
                                                 });
@@ -3670,14 +3995,35 @@ fn draw_expanded_hud_editor(
                     let toggle_list = EditorWidget::toggle_order(cur_mode);
                     if !narrow {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0;
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             plate_inline(ui, "ELEMENTS");
-                            ui.add_space(2.0);
+                            ui.add_space(1.0);
                             let count = toggle_list.len() as f32;
-                            let remaining = (ui.available_width() - (count - 1.0) * 5.0).max(280.0);
-                            let pill_w = (remaining / count).clamp(66.0, 132.0);
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            for &widget in toggle_list {
+                            let gap = 4.0_f32;
+                            let remaining = (ui.available_width() - (count - 1.0) * gap).max(280.0);
+                            // Measure each pill's label so longer names ("Power Name", "Portraits")
+                            // get proportional room instead of clipping at a uniform narrow width.
+                            let min_widths: Vec<f32> = toggle_list
+                                .iter()
+                                .map(|&w| {
+                                    let text_w = ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            w.label_for(cur_mode).to_owned(),
+                                            FontId::proportional(11.0),
+                                            INK,
+                                        )
+                                        .size()
+                                        .x;
+                                    (24.0 + 11.0 + text_w).clamp(56.0, 128.0)
+                                })
+                                .collect();
+                            let sum_min: f32 = min_widths.iter().sum::<f32>().max(1.0);
+                            let extra_each = ((remaining - sum_min) / count).max(0.0);
+                            let scale_down = if sum_min > remaining { remaining / sum_min } else { 1.0 };
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for (&widget, min_w) in toggle_list.iter().zip(min_widths) {
+                                let pill_w = (min_w * scale_down + extra_each).clamp(52.0, 132.0);
                                 render_element_pill(
                                     ui,
                                     widget,
@@ -3737,7 +4083,9 @@ fn draw_expanded_hud_editor(
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 10.0;
                                     plate_inline(ui, &sel_label.to_uppercase());
-                                    if ui.checkbox(sel.visible_mut_in(hud, cur_mode), "Show").changed() {
+                                    let mut show = sel.is_visible_in(hud, cur_mode);
+                                    if ui.checkbox(&mut show, "Show").changed() {
+                                        sel.set_visible_in(hud, cur_mode, show);
                                         manual_change = true;
                                     }
                                     let right_reserve = if sel == EditorWidget::Subtitles { 280.0 } else { 235.0 };
@@ -3747,15 +4095,17 @@ fn draw_expanded_hud_editor(
                                     } else {
                                         (ui.available_width() - right_reserve).clamp(168.0, 290.0)
                                     };
-                                    if hud_slider_control(
-                                        ui,
-                                        sel_slider_label,
-                                        sel.scale_mut_in(hud, cur_mode),
-                                        sel_range.clone(),
-                                        &sel_hint,
-                                        slider_col_w,
-                                    ) {
-                                        manual_change = true;
+                                    if let Some(scale_mut) = sel.scale_mut_in(hud, cur_mode) {
+                                        if hud_slider_control(
+                                            ui,
+                                            sel_slider_label,
+                                            scale_mut,
+                                            sel_range.clone(),
+                                            &sel_hint,
+                                            slider_col_w,
+                                        ) {
+                                            manual_change = true;
+                                        }
                                     }
                                     if let Some(opacity) = sel.opacity_mut_in(hud, cur_mode) {
                                         if hud_slider_control(
@@ -3807,13 +4157,67 @@ fn draw_expanded_hud_editor(
                                         {
                                             manual_change = true;
                                         }
+                                    } else if sel == EditorWidget::PowerLabel && cur_mode == HudCombatMode::Ground {
+                                        egui::ComboBox::from_id_salt("hud_ed_pl_mode")
+                                            .width(96.0)
+                                            .selected_text(hud.power_label.name())
+                                            .show_ui(ui, |ui| {
+                                                for pl_mode in HudPowerLabel::ALL {
+                                                    if ui
+                                                        .selectable_value(&mut hud.power_label, pl_mode, pl_mode.name())
+                                                        .changed()
+                                                    {
+                                                        manual_change = true;
+                                                    }
+                                                }
+                                            });
+                                        if hud.power_label == HudPowerLabel::Bottom {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            ui.label(RichText::new("X").small().color(MUTED_INK));
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut hud.power_label_offset[0])
+                                                        .speed(1.0)
+                                                        .range(
+                                                            HudSettings::POWER_LABEL_OFFSET_X_MIN
+                                                                ..=HudSettings::POWER_LABEL_OFFSET_X_MAX,
+                                                        )
+                                                        .max_decimals(0),
+                                                )
+                                                .on_hover_text("Horizontal power-name offset in top-screen pixels (0 = centered).")
+                                                .changed()
+                                            {
+                                                manual_change = true;
+                                            }
+                                            ui.label(RichText::new("Y").small().color(MUTED_INK));
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut hud.power_label_offset[1])
+                                                        .speed(1.0)
+                                                        .range(
+                                                            HudSettings::POWER_LABEL_OFFSET_Y_MIN
+                                                                ..=HudSettings::POWER_LABEL_OFFSET_Y_MAX,
+                                                        )
+                                                        .max_decimals(0),
+                                                )
+                                                .on_hover_text("Vertical power-name offset in top-screen pixels (negative lifts up).")
+                                                .changed()
+                                            {
+                                                manual_change = true;
+                                            }
+                                        } else {
+                                            ui.label(RichText::new(&sel_pos).small().color(MUTED_INK));
+                                        }
+                                        if draw_text_color_picker(ui, "hud_ed_pl_col", &mut hud.power_label_color, true) {
+                                            manual_change = true;
+                                        }
                                     } else {
                                         ui.label(RichText::new(&sel_pos).small().color(MUTED_INK));
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if parchment_button(ui, "Reset Element", vec2(104.0, 24.0), false)
                                             .on_hover_text(
-                                                "Reset this element's size and opacity to 100% and position to Default (shortcut: R).",
+                                                "Reset this element's size, color, and opacity to default and position to Default (shortcut: R).",
                                             )
                                             .clicked()
                                         {
@@ -3822,22 +4226,40 @@ fn draw_expanded_hud_editor(
                                         }
                                     });
                                 });
+                                if sel == EditorWidget::Subtitles {
+                                    let sub_col = match cur_mode {
+                                        HudCombatMode::Ground => &mut hud.subtitle_color,
+                                        HudCombatMode::Air => &mut hud.air.subtitle_color,
+                                    };
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.label(RichText::new("Text color").small().color(MUTED_INK));
+                                        if draw_text_color_picker(ui, "hud_ed_sub_col", sub_col, true) {
+                                            manual_change = true;
+                                        }
+                                    });
+                                }
                             } else {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
                                     plate_inline(ui, &sel_label.to_uppercase());
-                                    if ui.checkbox(sel.visible_mut_in(hud, cur_mode), "Show").changed() {
+                                    let mut show = sel.is_visible_in(hud, cur_mode);
+                                    if ui.checkbox(&mut show, "Show").changed() {
+                                        sel.set_visible_in(hud, cur_mode, show);
                                         manual_change = true;
                                     }
-                                    if hud_slider_control(
-                                        ui,
-                                        sel_slider_label,
-                                        sel.scale_mut_in(hud, cur_mode),
-                                        sel_range.clone(),
-                                        &sel_hint,
-                                        (inner_w - 30.0).max(160.0),
-                                    ) {
-                                        manual_change = true;
+                                    if let Some(scale_mut) = sel.scale_mut_in(hud, cur_mode) {
+                                        if hud_slider_control(
+                                            ui,
+                                            sel_slider_label,
+                                            scale_mut,
+                                            sel_range.clone(),
+                                            &sel_hint,
+                                            (inner_w - 30.0).max(160.0),
+                                        ) {
+                                            manual_change = true;
+                                        }
                                     }
                                     if let Some(opacity) = sel.opacity_mut_in(hud, cur_mode) {
                                         if hud_slider_control(
@@ -3852,9 +4274,9 @@ fn draw_expanded_hud_editor(
                                         }
                                     }
                                     if sel == EditorWidget::Subtitles {
-                                        let off = match cur_mode {
-                                            HudCombatMode::Ground => &mut hud.subtitle_offset,
-                                            HudCombatMode::Air => &mut hud.air.subtitle_offset,
+                                        let (off, color) = match cur_mode {
+                                            HudCombatMode::Ground => (&mut hud.subtitle_offset, &mut hud.subtitle_color),
+                                            HudCombatMode::Air => (&mut hud.air.subtitle_offset, &mut hud.air.subtitle_color),
                                         };
                                         ui.label(RichText::new("X").small().color(MUTED_INK));
                                         if ui
@@ -3884,6 +4306,60 @@ fn draw_expanded_hud_editor(
                                             )
                                             .changed()
                                         {
+                                            manual_change = true;
+                                        }
+                                        if draw_text_color_picker(ui, "hud_ed_sub_col_narrow", color, true) {
+                                            manual_change = true;
+                                        }
+                                    } else if sel == EditorWidget::PowerLabel && cur_mode == HudCombatMode::Ground {
+                                        egui::ComboBox::from_id_salt("hud_ed_pl_mode_narrow")
+                                            .width(96.0)
+                                            .selected_text(hud.power_label.name())
+                                            .show_ui(ui, |ui| {
+                                                for pl_mode in HudPowerLabel::ALL {
+                                                    if ui
+                                                        .selectable_value(&mut hud.power_label, pl_mode, pl_mode.name())
+                                                        .changed()
+                                                    {
+                                                        manual_change = true;
+                                                    }
+                                                }
+                                            });
+                                        if hud.power_label == HudPowerLabel::Bottom {
+                                            ui.label(RichText::new("X").small().color(MUTED_INK));
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut hud.power_label_offset[0])
+                                                        .speed(1.0)
+                                                        .range(
+                                                            HudSettings::POWER_LABEL_OFFSET_X_MIN
+                                                                ..=HudSettings::POWER_LABEL_OFFSET_X_MAX,
+                                                        )
+                                                        .max_decimals(0),
+                                                )
+                                                .changed()
+                                            {
+                                                manual_change = true;
+                                            }
+                                            ui.label(RichText::new("Y").small().color(MUTED_INK));
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut hud.power_label_offset[1])
+                                                        .speed(1.0)
+                                                        .range(
+                                                            HudSettings::POWER_LABEL_OFFSET_Y_MIN
+                                                                ..=HudSettings::POWER_LABEL_OFFSET_Y_MAX,
+                                                        )
+                                                        .max_decimals(0),
+                                                )
+                                                .changed()
+                                            {
+                                                manual_change = true;
+                                            }
+                                        } else {
+                                            ui.label(RichText::new(&sel_pos).small().color(MUTED_INK));
+                                        }
+                                        if draw_text_color_picker(ui, "hud_ed_pl_col_narrow", &mut hud.power_label_color, true) {
                                             manual_change = true;
                                         }
                                     } else {
@@ -4284,7 +4760,16 @@ fn draw_preview_powers(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, y:
     }
 }
 
-fn draw_preview_power_bubble(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, y: f32, w: f32, h: f32, op: f32) {
+fn draw_preview_power_bubble(
+    painter: &egui::Painter,
+    c: &HudPreviewCanvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    op: f32,
+    text_rgb: [u8; 3],
+) {
     let rect = c.box_rect(x + w * 0.08, y, w * 0.84, h);
     let rr = c.u((h * 0.34).clamp(2.0, 5.0)) as u8;
     painter.rect_filled(rect, CornerRadius::same(rr), rgba_mul(252, 249, 242, 232, op));
@@ -4302,12 +4787,17 @@ fn draw_preview_power_bubble(painter: &egui::Painter, c: &HudPreviewCanvas, x: f
         Stroke::NONE,
     ));
     let font_sz = c.u((h * 0.54).clamp(5.2, 9.2)).max(5.8);
+    let text_col = if text_rgb == zakuro_gpu::hud::DEFAULT_TEXT_COLOR {
+        rgba_mul(24, 20, 18, 245, op)
+    } else {
+        rgba_mul(text_rgb[0], text_rgb[1], text_rgb[2], 248, op)
+    };
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
         "Auto Reticle",
         FontId::proportional(font_sz),
-        rgba_mul(24, 20, 18, 245, op),
+        text_col,
     );
 }
 
@@ -4361,17 +4851,43 @@ fn draw_preview_air_orbs(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, 
     }
 }
 
-fn draw_preview_power_bottom_label(painter: &egui::Painter, c: &HudPreviewCanvas, op: f32, eff_scale: f32, y_400: f32) {
+fn draw_preview_power_bottom_label(
+    painter: &egui::Painter,
+    c: &HudPreviewCanvas,
+    rect_400: [f32; 4],
+    op: f32,
+    eff_scale: f32,
+    text_rgb: [u8; 3],
+) {
+    let [x, y, w, h] = rect_400;
     let font = FontId::proportional(c.u((9.6 * eff_scale).clamp(5.5, 18.0)).max(6.5));
-    let pos = c.pt(200.0, y_400);
-    // Crisp dark shadow + white label (matching `draw_power_label_outline` in raster.rs).
+    let pos = c.pt(x + w * 0.5, y + h * 0.5);
+    // Crisp dark shadow + tinted label (matching `draw_power_label_outline` in raster.rs).
     for &(dx, dy) in &[(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (0.0, 1.4)] {
-        painter.text(pos + vec2(dx, dy), Align2::CENTER_CENTER, "Auto Reticle", font.clone(), rgba_mul(12, 16, 24, 215, op));
+        painter.text(
+            pos + vec2(dx, dy),
+            Align2::CENTER_CENTER,
+            "Auto Reticle",
+            font.clone(),
+            rgba_mul(12, 16, 24, 215, op),
+        );
     }
-    painter.text(pos, Align2::CENTER_CENTER, "Auto Reticle", font, rgba_mul(255, 255, 255, 248, op));
+    painter.text(
+        pos,
+        Align2::CENTER_CENTER,
+        "Auto Reticle",
+        font,
+        rgba_mul(text_rgb[0], text_rgb[1], text_rgb[2], 248, op),
+    );
 }
 
-fn draw_preview_subtitles(painter: &egui::Painter, c: &HudPreviewCanvas, rect_400: [f32; 4], eff_scale: f32) {
+fn draw_preview_subtitles(
+    painter: &egui::Painter,
+    c: &HudPreviewCanvas,
+    rect_400: [f32; 4],
+    eff_scale: f32,
+    text_rgb: [u8; 3],
+) {
     let [x, y, w, h] = rect_400;
     let cx = x + w * 0.5;
     let line1_y = y + h * 0.28;
@@ -4382,7 +4898,7 @@ fn draw_preview_subtitles(painter: &egui::Painter, c: &HudPreviewCanvas, rect_40
     let outline_d = (shadow_d * 0.65).max(0.6);
     let shadow_col = Color32::from_rgba_unmultiplied(8, 10, 16, 220);
     let outline_col = Color32::from_rgba_unmultiplied(12, 16, 24, 155);
-    let text_col = Color32::WHITE;
+    let text_col = Color32::from_rgb(text_rgb[0], text_rgb[1], text_rgb[2]);
 
     for (line, ly) in [
         ("Ready to take to the skies, Pit?", line1_y),
@@ -4492,11 +5008,13 @@ fn draw_preview_item_card_condensed(painter: &egui::Painter, c: &HudPreviewCanva
 
 fn tab_hud(
     ui: &mut Ui,
+    menus: &mut Menus,
     settings: &mut Settings,
-    combat_mode: &mut HudCombatMode,
     hud_preview: &mut HudPreviewCache,
     open_hud_editor: &mut bool,
+    actions: &mut Vec<Action>,
 ) {
+    let combat_mode = &mut menus.hud_combat_mode;
     let col_w = label_col_width(ui);
     let cw = combo_width(ui);
     let avail_w = ui.available_width();
@@ -4900,7 +5418,7 @@ fn tab_hud(
                 row(
                     ui,
                     "Power name label",
-                    "Where the selected land-battle power's name appears (centered at Bottom, in a bubble Above Bar, or Off).",
+                    "Where the selected land-battle power's name appears (centered at Bottom, in a bubble Above Bar, or Off). In Bottom mode, drag Power Name anywhere in the HUD Designer.",
                     |ui| {
                         ui.add_enabled_ui(settings.hud.show_powers, |ui| {
                             egui::ComboBox::from_id_salt("kiu_hud_power_label")
@@ -4917,7 +5435,45 @@ fn tab_hud(
                         .response
                     },
                 );
+                row(
+                    ui,
+                    "Power name color",
+                    "Tint the scrolled power-name label text (both Bottom and Above Bar modes) with any preset swatch or custom RGB color.",
+                    |ui| {
+                        ui.add_enabled_ui(settings.hud.show_powers && settings.hud.power_label != HudPowerLabel::Off, |ui| {
+                            if draw_text_color_picker(ui, "kiu_hud_power_label_color", &mut settings.hud.power_label_color, false) {
+                                manual_change = true;
+                            }
+                        })
+                        .response
+                    },
+                );
             }
+            let (show_subtitles_cur, subtitle_color_mut) = match mode {
+                HudCombatMode::Ground => (settings.hud.show_subtitles, &mut settings.hud.subtitle_color),
+                HudCombatMode::Air => (settings.hud.air.show_subtitles, &mut settings.hud.air.subtitle_color),
+            };
+            row(
+                ui,
+                "Dialogue text color",
+                "Tint battle and hub dialogue subtitles with any preset swatch or custom RGB color.",
+                |ui| {
+                    ui.add_enabled_ui(show_subtitles_cur, |ui| {
+                        if draw_text_color_picker(
+                            ui,
+                            match mode {
+                                HudCombatMode::Ground => "kiu_hud_subtitle_color_g",
+                                HudCombatMode::Air => "kiu_hud_subtitle_color_a",
+                            },
+                            subtitle_color_mut,
+                            false,
+                        ) {
+                            manual_change = true;
+                        }
+                    })
+                    .response
+                },
+            );
             let (show_items, condensed_mut) = match mode {
                 HudCombatMode::Ground => (settings.hud.show_item_cards, &mut settings.hud.item_card_condensed),
                 HudCombatMode::Air => (settings.hud.air.show_item_cards, &mut settings.hud.air.item_card_condensed),
@@ -4989,6 +5545,8 @@ fn tab_hud(
             .small()
             .color(MUTED_INK),
     );
+
+    draw_preset_transfer_section(ui, menus, actions, PresetExportScope::Ui, "kiu_hud_presets");
 }
 
 fn tab_audio_window(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: &mut Vec<Action>) {
@@ -5433,7 +5991,7 @@ fn tab_community(ui: &mut Ui, actions: &mut Vec<Action>) {
         });
 }
 
-fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
+fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: &mut Vec<Action>) {
     let col_w = label_col_width(ui);
     let cw = combo_width(ui);
 
@@ -5709,6 +6267,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                 ui.add_space(4.0);
                 draw_keyboard_rebind_sections(ui, menus, settings, col_w);
             });
+        draw_preset_transfer_section(ui, menus, actions, PresetExportScope::Controls, "kiu_controls_presets_android");
         return;
     }
 
@@ -5719,6 +6278,8 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
         ui.add_space(12.0);
         draw_touch_section(ui, settings);
     }
+
+    draw_preset_transfer_section(ui, menus, actions, PresetExportScope::Controls, "kiu_controls_presets");
 }
 
 /// Ground / Flight selector for the bindings tabs; switching drops any rebind in progress.
@@ -6335,6 +6896,8 @@ fn tab_controller(
             .small()
             .color(MUTED_INK),
     );
+
+    draw_preset_transfer_section(ui, menus, actions, PresetExportScope::Controls, "kiu_controller_presets");
 }
 
 fn format_mod_size(bytes: u64) -> String {
@@ -11675,6 +12238,62 @@ mod tests {
     }
 
     #[test]
+    fn hud_designer_power_label_move_color_and_reset() {
+        let mut hud = HudSettings::default();
+        let empty_tex = ResolvedHudTextures {
+            is_rom_extracted: false,
+            backdrop: None,
+            health: None,
+            score: None,
+            counters: None,
+            powers: None,
+            air_orbs: None,
+            buffs: None,
+            item_card: None,
+            portrait_left: None,
+            portrait_right: None,
+        };
+
+        assert!(EditorWidget::for_mode(HudCombatMode::Ground).contains(&EditorWidget::PowerLabel));
+        assert!(EditorWidget::toggle_order(HudCombatMode::Ground).contains(&EditorWidget::PowerLabel));
+        assert!(!EditorWidget::for_mode(HudCombatMode::Air).contains(&EditorWidget::PowerLabel));
+        assert!(EditorWidget::PowerLabel.is_movable_in(&hud, HudCombatMode::Ground));
+        assert!(!EditorWidget::PowerLabel.is_resizable());
+        assert!(EditorWidget::PowerLabel.is_visible_in(&hud, HudCombatMode::Ground));
+
+        // Dragging updates power_label_offset and roundtrips through HudPreviewLayout.
+        let base_layout = HudPreviewLayout::compute(&hud, HudCombatMode::Ground, &empty_tex);
+        let [rx, ry, rw, rh] = base_layout.power_label;
+        EditorWidget::PowerLabel.set_custom_screen_pos_in(
+            &mut hud,
+            HudCombatMode::Ground,
+            [rx + 36.0, ry - 40.0],
+            [rw, rh],
+        );
+        let moved_layout = HudPreviewLayout::compute(&hud, HudCombatMode::Ground, &empty_tex);
+        assert!((moved_layout.power_label[0] - (rx + 36.0)).abs() < 0.75);
+        assert!((moved_layout.power_label[1] - (ry - 40.0)).abs() < 0.75);
+
+        // Toggling visibility hides PowerLabel (`Off`) and toggling back restores `Bottom`.
+        EditorWidget::PowerLabel.toggle_visible_in(&mut hud, HudCombatMode::Ground);
+        assert_eq!(hud.power_label, HudPowerLabel::Off);
+        assert!(!EditorWidget::PowerLabel.is_visible_in(&hud, HudCombatMode::Ground));
+        EditorWidget::PowerLabel.toggle_visible_in(&mut hud, HudCombatMode::Ground);
+        assert_eq!(hud.power_label, HudPowerLabel::Bottom);
+        assert!(EditorWidget::PowerLabel.is_visible_in(&hud, HudCombatMode::Ground));
+
+        // Reset Element restores offset and color back to defaults.
+        hud.power_label_color = [135, 232, 255];
+        EditorWidget::PowerLabel.reset_element_in(&mut hud, HudCombatMode::Ground);
+        assert_eq!(hud.power_label_offset, [0.0, 0.0]);
+        assert_eq!(hud.power_label_color, [255, 255, 255]);
+        assert_eq!(
+            EditorWidget::PowerLabel.position_readout_in(&hud, HudCombatMode::Ground),
+            "Bottom-Center"
+        );
+    }
+
+    #[test]
     #[ignore = "renders HUD Designer with Subtitles selected at 135% scale for visual QA"]
     fn render_hud_designer_text_scale_qa() {
         use std::collections::HashMap;
@@ -11867,5 +12486,205 @@ mod tests {
         let raw: Vec<u8> = fb.into_iter().flat_map(|p| p).collect();
         let img = image::RgbaImage::from_raw(W, H, raw).expect("valid 1280x720 buffer");
         img.save(&out_path).expect("saved QA HUD Designer PNG");
+    }
+
+    #[test]
+    #[ignore = "renders HUD Designer with Power Name selected and tinted text + HUD tab presets for visual QA"]
+    fn render_hud_power_label_and_presets_qa() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        const W: u32 = 1280;
+        const H: u32 = 720;
+
+        let out_dir = PathBuf::from(
+            std::env::var("KIU_PRESETS_QA_DIR").expect("set KIU_PRESETS_QA_DIR to output directory"),
+        );
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        let render_scene = |out_file: &std::path::Path,
+                            hud_editor: bool,
+                            scroll_y: f32,
+                            selected: Option<EditorWidget>| {
+            let ctx = egui::Context::default();
+            for candidate in [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ] {
+                if let Ok(bytes) = std::fs::read(candidate) {
+                    let mut fonts = egui::FontDefinitions::default();
+                    fonts
+                        .font_data
+                        .insert("sys_fallback".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                        fonts.families.entry(family).or_default().push("sys_fallback".to_owned());
+                    }
+                    ctx.set_fonts(fonts);
+                    break;
+                }
+            }
+            if let Some(sel) = selected {
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::new("kiu_hud_editor_state"),
+                        HudEditorState { selected: Some(sel), ..HudEditorState::default() },
+                    );
+                });
+            }
+
+            let mut settings = Settings::default();
+            settings.hud.subtitle_color = [255, 224, 102];
+            settings.hud.power_label_color = [135, 232, 255];
+            settings.hud.power_label_offset = [34.0, -44.0];
+            settings.hud.sync_preset();
+
+            let mut menus = Menus::default();
+            menus.kiu_mode = true;
+            menus.settings_open = true;
+            menus.settings_anim = 1.0;
+            menus.settings_tab = SettingsTab::Hud;
+            menus.hud_editor_open = hud_editor;
+            menus.hud_combat_mode = HudCombatMode::Ground;
+            let mut hud_preview = HudPreviewCache::default();
+
+            let mut textures: HashMap<egui::TextureId, (u32, u32, Vec<[u8; 4]>)> = HashMap::new();
+            let mut final_primitives = Vec::new();
+            for frame in 0..7 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W as f32, H as f32))),
+                    time: Some(frame as f64 * 0.15),
+                    ..Default::default()
+                };
+                if scroll_y != 0.0 && (2..=5).contains(&frame) {
+                    input.events.push(egui::Event::PointerMoved(pos2(640.0, 420.0)));
+                    input.events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, scroll_y),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let mut out = ctx.run_ui(input, |ui| {
+                    let _ = menus.options(ui.ctx(), &mut settings, None, &mut hud_preview);
+                });
+                for (id, deltas) in std::mem::take(&mut out.textures_delta.set) {
+                    for delta in deltas {
+                        let egui::ImageData::Color(img) = delta.image;
+                        let (tw, th) = (img.width() as u32, img.height() as u32);
+                        if let Some([ox, oy]) = delta.pos {
+                            if let Some((ew, _eh, pix)) = textures.get_mut(&id) {
+                                for y in 0..th {
+                                    for x in 0..tw {
+                                        let src = img.pixels[(y * tw + x) as usize].to_array();
+                                        let idx = ((oy as u32 + y) * *ew + (ox as u32 + x)) as usize;
+                                        if idx < pix.len() {
+                                            pix[idx] = src;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let pix: Vec<[u8; 4]> = img.pixels.iter().map(|c| c.to_array()).collect();
+                            textures.insert(id, (tw, th, pix));
+                        }
+                    }
+                }
+                let _ = std::mem::take(&mut out.textures_delta.free);
+                if frame == 6 {
+                    final_primitives = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+                }
+            }
+
+            let mut fb = vec![[22u8, 26, 36, 255]; (W * H) as usize];
+            let sample_tex = |id: egui::TextureId, u: f32, v: f32| -> [f32; 4] {
+                let Some((tw, th, pix)) = textures.get(&id) else {
+                    return [1.0, 1.0, 1.0, 1.0];
+                };
+                let fx = (u.clamp(0.0, 1.0) * (*tw as f32) - 0.5).clamp(0.0, (*tw - 1) as f32);
+                let fy = (v.clamp(0.0, 1.0) * (*th as f32) - 0.5).clamp(0.0, (*th - 1) as f32);
+                let x0 = fx.floor() as u32;
+                let y0 = fy.floor() as u32;
+                let x1 = (x0 + 1).min(*tw - 1);
+                let y1 = (y0 + 1).min(*th - 1);
+                let tx = fx - x0 as f32;
+                let ty = fy - y0 as f32;
+                let p00 = pix[(y0 * *tw + x0) as usize];
+                let p10 = pix[(y0 * *tw + x1) as usize];
+                let p01 = pix[(y1 * *tw + x0) as usize];
+                let p11 = pix[(y1 * *tw + x1) as usize];
+                let mut out = [0.0f32; 4];
+                for c in 0..4 {
+                    let top = p00[c] as f32 * (1.0 - tx) + p10[c] as f32 * tx;
+                    let bot = p01[c] as f32 * (1.0 - tx) + p11[c] as f32 * tx;
+                    out[c] = (top * (1.0 - ty) + bot * ty) / 255.0;
+                }
+                out
+            };
+
+            for clipped in final_primitives {
+                let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive else {
+                    continue;
+                };
+                let cx0 = (clipped.clip_rect.min.x.floor() as i32).clamp(0, W as i32);
+                let cy0 = (clipped.clip_rect.min.y.floor() as i32).clamp(0, H as i32);
+                let cx1 = (clipped.clip_rect.max.x.ceil() as i32).clamp(0, W as i32);
+                let cy1 = (clipped.clip_rect.max.y.ceil() as i32).clamp(0, H as i32);
+                for tri in mesh.indices.chunks_exact(3) {
+                    let v0 = mesh.vertices[tri[0] as usize];
+                    let v1 = mesh.vertices[tri[1] as usize];
+                    let v2 = mesh.vertices[tri[2] as usize];
+                    let bx0 = (v0.pos.x.min(v1.pos.x).min(v2.pos.x).floor() as i32).max(cx0);
+                    let bx1 = (v0.pos.x.max(v1.pos.x).max(v2.pos.x).ceil() as i32).min(cx1 - 1);
+                    let by0 = (v0.pos.y.min(v1.pos.y).min(v2.pos.y).floor() as i32).max(cy0);
+                    let by1 = (v0.pos.y.max(v1.pos.y).max(v2.pos.y).ceil() as i32).min(cy1 - 1);
+                    if bx0 > bx1 || by0 > by1 {
+                        continue;
+                    }
+                    let area = (v1.pos.x - v0.pos.x) * (v2.pos.y - v0.pos.y)
+                        - (v2.pos.x - v0.pos.x) * (v1.pos.y - v0.pos.y);
+                    if area.abs() < 1e-5 {
+                        continue;
+                    }
+                    let inv_area = 1.0 / area;
+                    let c0 = v0.color.to_array();
+                    let c1 = v1.color.to_array();
+                    let c2 = v2.color.to_array();
+                    for py in by0..=by1 {
+                        let y = py as f32 + 0.5;
+                        for px in bx0..=bx1 {
+                            let x = px as f32 + 0.5;
+                            let w0 = ((v1.pos.x - x) * (v2.pos.y - y) - (v2.pos.x - x) * (v1.pos.y - y)) * inv_area;
+                            let w1 = ((v2.pos.x - x) * (v0.pos.y - y) - (v0.pos.x - x) * (v2.pos.y - y)) * inv_area;
+                            let w2 = 1.0 - w0 - w1;
+                            if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                                continue;
+                            }
+                            let u = w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x;
+                            let v = w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y;
+                            let tex = sample_tex(mesh.texture_id, u, v);
+                            let mut sr = [0.0f32; 4];
+                            for i in 0..4 {
+                                let vc = (w0 * c0[i] as f32 + w1 * c1[i] as f32 + w2 * c2[i] as f32) / 255.0;
+                                sr[i] = vc * tex[i];
+                            }
+                            let dst = &mut fb[(py as u32 * W + px as u32) as usize];
+                            let inv_a = (1.0 - sr[3]).clamp(0.0, 1.0);
+                            dst[0] = ((sr[0] + (dst[0] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[1] = ((sr[1] + (dst[1] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[2] = ((sr[2] + (dst[2] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[3] = 255;
+                        }
+                    }
+                }
+            }
+            let raw: Vec<u8> = fb.into_iter().flat_map(|p| p).collect();
+            image::RgbaImage::from_raw(W, H, raw)
+                .expect("valid buffer")
+                .save(out_file)
+                .expect("saved QA PNG");
+        };
+
+        render_scene(&out_dir.join("hud_editor_power_label.png"), true, 0.0, Some(EditorWidget::PowerLabel));
+        render_scene(&out_dir.join("hud_tab_colors_and_presets.png"), false, -450.0, None);
     }
 }

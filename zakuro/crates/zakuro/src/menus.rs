@@ -97,6 +97,10 @@ pub enum Action {
     ImportSaveFolder,
     /// export KIU's live save files to a chosen folder.
     ExportSave,
+    /// export controller and/or UI settings as a portable `.toml` preset file.
+    ExportSettingsPreset(crate::settings::PresetExportScope),
+    /// import a portable controller / UI `.toml` settings preset file.
+    ImportSettingsPreset,
     /// open KIU's live save folder in the OS file manager.
     OpenSaveFolder,
     /// toggle Portable / Local mode on the first-run setup screen before ROM import.
@@ -350,6 +354,8 @@ pub struct Menus {
     pub kiu_program_id: Option<u64>,
     /// transient status banner shown under 3DS Save Data in Settings -> System `(is_error, msg)`.
     pub save_notice: Option<(bool, String)>,
+    /// transient status banner shown under Presets & Backup in HUD / Controls tabs `(is_error, msg)`.
+    pub preset_notice: Option<(bool, String)>,
     /// true while a native OS file/folder picker is open in the background.
     pub dialog_open: bool,
     /// active GPU adapter name for diagnostics / Graphics status display.
