@@ -54,7 +54,9 @@ abi_triple() {
 }
 
 stage_runtime_libs() {
+    local mode="$1"
     local prebuilt="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+    local strip_bin="$prebuilt/bin/llvm-strip"
     local vvl_root
     vvl_root="$(ls -d "$ANDROID_HOME/vulkan-validation-layers"/android-binaries-* 2>/dev/null | sort -V | tail -n 1 || true)"
 
@@ -63,6 +65,11 @@ stage_runtime_libs() {
         triple="$(abi_triple "$abi")"
         mkdir -p "$JNILIBS_MAIN/$abi" "$JNILIBS_DEBUG/$abi"
 
+        # Prune unused dependency cdylibs (e.g. libiroh.so / libiroh_relay.so) that
+        # cargo-ndk copies into jniLibs even though libuprising_android.so links them
+        # statically via .rlib.
+        find "$JNILIBS_MAIN/$abi" -maxdepth 1 -type f -name '*.so' ! -name 'libuprising_android.so' -delete
+
         local cxx_src="$prebuilt/sysroot/usr/lib/$triple/libc++_shared.so"
         if [[ ! -f "$cxx_src" ]]; then
             echo "error: missing NDK libc++_shared.so at $cxx_src" >&2
@@ -70,16 +77,24 @@ stage_runtime_libs() {
         fi
         cp -f "$cxx_src" "$JNILIBS_MAIN/$abi/libc++_shared.so"
 
+        if [[ "$mode" == "release" && -x "$strip_bin" ]]; then
+            "$strip_bin" --strip-unneeded "$JNILIBS_MAIN/$abi/libuprising_android.so" "$JNILIBS_MAIN/$abi/libc++_shared.so"
+        fi
+
         if [[ -n "$vvl_root" && -f "$vvl_root/$abi/libVkLayer_khronos_validation.so" ]]; then
             cp -f "$vvl_root/$abi/libVkLayer_khronos_validation.so" \
                 "$JNILIBS_DEBUG/$abi/libVkLayer_khronos_validation.so"
         fi
+        echo "==> Staged jniLibs/$abi ($mode):"
+        ls -lh "$JNILIBS_MAIN/$abi"
     done
 
     local readelf="$prebuilt/bin/llvm-readelf"
     if [[ " ${ABIS[*]} " == *" arm64-v8a "* && -x "$readelf" && -f "$JNILIBS_MAIN/arm64-v8a/libuprising_android.so" ]]; then
         echo "==> Verifying 16 KB ELF LOAD alignment on arm64-v8a/libuprising_android.so"
         "$readelf" -l "$JNILIBS_MAIN/arm64-v8a/libuprising_android.so" | grep -E "Type|LOAD"
+        echo "==> Verifying DT_NEEDED on arm64-v8a/libuprising_android.so"
+        "$readelf" -d "$JNILIBS_MAIN/arm64-v8a/libuprising_android.so" | grep NEEDED || true
     fi
 }
 
@@ -96,9 +111,14 @@ build_rust() {
     (
         cd "$RUST_DIR"
         rm -rf "$JNILIBS_MAIN" "$JNILIBS_DEBUG"
-        cargo ndk "${ndk_args[@]}" -P 30 -o "$JNILIBS_MAIN" build "${profile_flag[@]}"
+        if [[ "$1" == "release" ]]; then
+            CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=symbols \
+                cargo ndk "${ndk_args[@]}" -P 30 -o "$JNILIBS_MAIN" build "${profile_flag[@]}"
+        else
+            cargo ndk "${ndk_args[@]}" -P 30 -o "$JNILIBS_MAIN" build "${profile_flag[@]}"
+        fi
     )
-    stage_runtime_libs
+    stage_runtime_libs "$1"
 }
 
 GRADLE_BIN="$(resolve_gradle)"
