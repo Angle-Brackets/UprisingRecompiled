@@ -1847,11 +1847,14 @@ impl KiuUiState {
         };
 
         // Debounce automatic fallbacks from single-screen layouts into dual-screen `LargeTop`
-        // so brief 1-6 frame hub-handoff / fade-out / `solo_pending_active` gaps stay in clean
-        // 16:9 `TopOnly` instead of flashing side-by-side dual screens. Explicit user toggles
-        // (`F2` / `R-Stick`), OpenGL fallback (`!supports_merged_hubs`), and live battle bypass
-        // debounce immediately.
+        // so brief hub-handoff / fade-out / `solo_pending_active` gaps stay in clean 16:9
+        // `TopOnly` instead of flashing side-by-side dual screens. While KIU's SceneManager
+        // is mid-load (`GuestFlowKind::Transition`, `active_flow == 0` — e.g. launching a
+        // chapter from Fiend's Cauldron), no genuine dual-screen menu (`Vault`, `Options`,
+        // `Continue?`) is loaded yet, so hold `TopOnly` across the entire load instead of
+        // letting the 8-frame debounce expire mid-transition!
         const LARGE_TOP_DEBOUNCE_FRAMES: u8 = 8;
+        let guest_flow_post = read_guest_flow_kind(memory);
         let desired_layout = if raw_desired_layout == ScreenLayout::LargeTop {
             let bypass = self.layout == ScreenLayout::LargeTop
                 || !supports_merged_hubs
@@ -1862,6 +1865,9 @@ impl KiuUiState {
             if bypass {
                 self.large_top_debounce = LARGE_TOP_DEBOUNCE_FRAMES;
                 ScreenLayout::LargeTop
+            } else if matches!(guest_flow_post, Some(GuestFlowKind::Transition)) {
+                self.large_top_debounce = 0;
+                ScreenLayout::TopOnly
             } else {
                 self.large_top_debounce = self.large_top_debounce.saturating_add(1);
                 if self.large_top_debounce >= LARGE_TOP_DEBOUNCE_FRAMES {
@@ -3397,5 +3403,64 @@ mod tests {
             last_layout = ui.post_frame(&flags, &mut mem, p, false, true).layout;
         }
         assert_eq!(last_layout, ScreenLayout::LargeTop);
+    }
+
+    #[test]
+    fn menu_to_stage_transition_holds_top_only_instead_of_flashing_largetop() {
+        use zakuro_core::memory::{MemoryState, Permission};
+        let mut ui = KiuUiState::new();
+        let flags = Flags::default();
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        mem.map(0x00A3_0000, 0x2000_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00CF_0000, 0x2001_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00D6_0000, 0x2002_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x0800_0000, 0x2003_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+
+        let fn_noop: u32 = 0x00A3_A110;
+        let fn_work: u32 = 0x00A3_A250;
+        mem.write_bytes(fn_noop, &0xE12F_FF1Eu32.to_le_bytes());
+        mem.write_bytes(fn_work, &0xE590_1000u32.to_le_bytes());
+
+        let vt_menu: u32 = 0x00CF_C5C0;
+        mem.write_bytes(vt_menu + 0x10, &fn_noop.to_le_bytes());
+        mem.write_bytes(vt_menu + 0x18, &fn_work.to_le_bytes());
+
+        let scene_mgr: u32 = 0x0800_1000;
+        let menu_flow: u32 = 0x0800_3000;
+        mem.write_bytes(KIU_SCENE_MGR_GLOBAL, &scene_mgr.to_le_bytes());
+        mem.write_bytes(menu_flow, &vt_menu.to_le_bytes());
+
+        // 1. Start on Fiend's Cauldron inside MenuFlow.
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &menu_flow.to_le_bytes());
+        flags.on_cauldron.store(true, Ordering::Relaxed);
+        flags.bottom_blank.store(false, Ordering::Relaxed);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::FiendsCauldron);
+
+        // 2. Player hits Move Out!: SceneManager clears active_flow to 0 (`Transition`)
+        //    and cauldron unloads for ~22-30 frames before StageFlow mounts.
+        //    Must hold `TopOnly` across the whole transition (never flash `LargeTop`)!
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &0u32.to_le_bytes());
+        flags.on_cauldron.store(false, Ordering::Relaxed);
+        for frame in 0..30 {
+            let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+            let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+            assert_eq!(
+                post.layout,
+                ScreenLayout::TopOnly,
+                "transition frame {frame} must stay TopOnly instead of flashing LargeTop"
+            );
+        }
+
+        // 3. When a genuine un-merged dual-screen MenuFlow screen mounts (e.g. Vault/Options),
+        //    8 frames of debounce still open `LargeTop` cleanly.
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &menu_flow.to_le_bytes());
+        let mut last = ScreenLayout::TopOnly;
+        for _ in 0..8 {
+            let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+            last = ui.post_frame(&flags, &mut mem, pre, false, true).layout;
+        }
+        assert_eq!(last, ScreenLayout::LargeTop);
     }
 }

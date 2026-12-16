@@ -156,14 +156,33 @@ void main() {
     vec2 p = uv * vec2(W, H);
     vec2 dp = max(fwidth(p), vec2(0.05));
 
-    // Track screen fade-in/fade-out from clean parchment patches on top_screen.
-    // Taking max with (380, 74) guards against Palutena's animated bottom-right
-    // ornament touching (380, 100) while leaving Viridi identical.
+    // Track screen fade-in/fade-out cleanly.
+    // On `ChapterSelect` entry (e.g. returning from Fiend's Cauldron), KIU's top screen plays
+    // a ~400ms page-reveal animation where `(380, 100)` sweeps brown -> grey -> white -> peach
+    // before settling to cream parchment, while the bottom screen's parchment gap fades cleanly
+    // from black to steady cream with zero color strobing. Drive the 16:9 parchment luminance
+    // from the bottom-screen gap (`bot_paper`, 3 samples so the cursor frame never covers all 3)
+    // and gate on `top_luma` so black screens / scene unloads stay pure black.
     vec3 top_paper = max(
         sample_top_fast(vec2(380.0 / 400.0, 100.0 / 240.0)),
         sample_top_fast(vec2(380.0 / 400.0, 74.0 / 240.0))
     );
-    vec3 fade_scale = clamp(top_paper / vec3(0.935, 0.895, 0.825), 0.0, 1.06);
+    vec3 bot_paper = max(
+        sample_bot_fast(vec2(160.0 / 320.0, 102.0 / 240.0)),
+        max(
+            sample_bot_fast(vec2(20.0 / 320.0, 104.0 / 240.0)),
+            sample_bot_fast(vec2(300.0 / 320.0, 104.0 / 240.0))
+        )
+    );
+    float top_luma = dot(top_paper, vec3(0.299, 0.587, 0.114));
+    float bot_luma = dot(bot_paper, vec3(0.299, 0.587, 0.114));
+    float fade_lum = clamp(bot_luma / 0.895, 0.0, 1.0);
+    vec3 fade_scale = vec3(fade_lum);
+    // Ratio of top-to-bottom parchment luminance: ~1.0 in steady state AND throughout normal
+    // synchronized fade-outs, but drops to ~0.55..0.65 during the first ~5 frames of Chapter
+    // Select entry while the top screen is still unrolling (causing washed-out stage art &
+    // top-left ribbon streaks). Smoothly gate top-screen artwork & ribbon on `top_ready`.
+    float top_ready = smoothstep(0.68, 0.84, top_luma / max(bot_luma, 0.05));
 
     // 1. Full-bleed 16:9 laid-parchment page
     float g1 = vnoise(p * 1.65) - 0.5;
@@ -231,21 +250,23 @@ void main() {
 
             // Sample KIU's pure un-occluded rainbow gradient at t_y = 26.6 stretched smoothly across 0..W.
             // Palutena (`pad1 != 0`) uses `48..340` to stay clear of both corner ornaments (`0..33` and `358..400`).
+            // Guard against dark unrolling scroll edges on entry frames where `t_y = 26.6` hasn't unrolled yet!
             float r_x0 = (crop.pad1 != 0) ? 48.0 : 22.0;
             float r_x1 = (crop.pad1 != 0) ? 340.0 : 352.0;
             float r_x = mix(r_x0, r_x1, clamp(p.x / W, 0.0, 1.0));
-            vec3 full_rainbow = clamp(sample_top_fast(vec2(r_x / 400.0, 26.6 / 240.0)) * v_prof, 0.0, 1.0);
-            col = mix(col, full_rainbow, rib_fy * 0.95);
+            vec3 raw_rib = sample_top_fast(vec2(r_x / 400.0, 26.6 / 240.0));
+            float rib_rel = max3(raw_rib) / max(fade_lum, 0.05);
+            float rib_valid = smoothstep(0.68, 0.84, rib_rel) * top_ready;
+            vec3 full_rainbow = clamp(raw_rib * v_prof, 0.0, 1.0);
+            col = mix(col, full_rainbow, rib_fy * 0.95 * rib_valid);
 
             // Overlay ONLY the centered [Laurel + Chapter XX + Title] ink & leaves onto full_rainbow!
             if (p.x >= dst_x0 && p.x <= dst_x1) {
                 float t_x = src_x0 + (p.x - dst_x0) / S_HDR;
                 vec3 hdr_c = sample_top(vec2(t_x / 400.0, t_y / 240.0), duv);
-                vec3 orig_rib = clamp(
-                    sample_top_fast(vec2(clamp(t_x, r_x0, r_x1) / 400.0, 26.6 / 240.0)) * v_prof,
-                    vec3(0.08),
-                    vec3(1.0)
-                );
+                vec3 orig_rib_raw = sample_top_fast(vec2(clamp(t_x, r_x0, r_x1) / 400.0, 26.6 / 240.0));
+                float orig_rib_valid = smoothstep(0.68, 0.84, max3(orig_rib_raw) / max(fade_lum, 0.05)) * top_ready;
+                vec3 orig_rib = clamp(orig_rib_raw * v_prof, vec3(0.08), vec3(1.0));
                 float edge_x = smoothstep(dst_x0, dst_x0 + 2.5, p.x) * smoothstep(dst_x1, dst_x1 - 2.5, p.x);
 
                 // Dark sepia text & laurel drop shadow multiplied seamlessly over full_rainbow
@@ -253,7 +274,7 @@ void main() {
                 float rib_lum = max(dot(orig_rib, vec3(0.299, 0.587, 0.114)), 0.08);
                 float ink_a = smoothstep(0.94, 0.52, hdr_lum / rib_lum);
                 vec3 ink_mul = col * clamp(hdr_c / orig_rib, 0.0, 1.0);
-                col = mix(col, ink_mul, ink_a * edge_x * rib_fy);
+                col = mix(col, ink_mul, ink_a * edge_x * rib_fy * orig_rib_valid);
 
                 // Gold or Green Laurel Wreath leaves composited over full_rainbow
                 // On Palutena (`pad1 != 0`), use `g - b` instead of `max(r, g) - b` so
@@ -267,7 +288,7 @@ void main() {
                     : (max(orig_rib.r, orig_rib.g) - orig_rib.b);
                 float wreath_a = smoothstep(0.06, 0.18, hdr_warm - rib_warm)
                     * smoothstep(0.20, 0.40, max(hdr_c.r, hdr_c.g));
-                col = mix(col, hdr_c, wreath_a * edge_x * rib_fy);
+                col = mix(col, hdr_c, wreath_a * edge_x * rib_fy * orig_rib_valid);
             }
         }
 
@@ -289,7 +310,7 @@ void main() {
         vec3 a_col = sample_top(t_px / vec2(400.0, 240.0), a_duv);
         float fx = smoothstep(0.0, 3.5, p.x - a_min.x) * smoothstep(0.0, 4.5, a_max.x - p.x);
         float fy = smoothstep(0.0, 2.8, p.y - a_min.y) * smoothstep(0.0, 3.5, a_max.y - p.y);
-        col = blend_parchment(col, a_col, top_paper * 0.98, fx * fy);
+        col = blend_parchment(col, a_col, top_paper * 0.98, fx * fy * top_ready);
     }
 
     // 4. Upper-Right Chapter Records (High Score / Enemies Defeated / Intensity, 1:1 aspect, zero box!)
@@ -330,9 +351,6 @@ void main() {
         vec2 b_px = vec2(b_uv.x * 320.0, 4.0 + b_uv.y * 234.5);
         vec2 b_duv = (dp / b_size) * vec2(1.0, 234.5 / 240.0);
         vec3 b_col = sample_bot(b_px / vec2(320.0, 240.0), b_duv);
-        vec3 bot_paper = sample_bot_fast(vec2(160.0 / 320.0, 102.0 / 240.0));
-        // Guard against pink rose-thorn frame touching (160, 102): take max with (20, 104)
-        bot_paper = max(bot_paper, sample_bot_fast(vec2(20.0 / 320.0, 104.0 / 240.0)));
         float bot_fade = smoothstep(0.005, 0.04, max3(bot_paper));
 
         float fx = smoothstep(0.0, 5.0, p.x - b_min.x) * smoothstep(0.0, 5.0, b_max.x - p.x);
@@ -358,8 +376,8 @@ void main() {
         }
     }
 
-    // Gate final output cleanly on top-screen parchment brightness so full-screen black
-    // transitions & scene unloads never flash stale bottom strips or uninitialized headers.
-    float top_fade = smoothstep(0.004, 0.035, max3(top_paper));
+    // Gate final output cleanly on both screens being alive so full-screen black transitions
+    // & scene unloads never flash stale bottom strips or uninitialized headers.
+    float top_fade = smoothstep(0.004, 0.22, top_luma) * smoothstep(0.004, 0.035, max3(bot_paper));
     colour = vec4(clamp(col * top_fade, 0.0, 1.0), 1.0);
 }
