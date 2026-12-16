@@ -6112,6 +6112,13 @@ impl App {
         {
             let Some(window) = &self.window else { return };
         let prev = self.active_window_mode;
+        log::info!(
+            "window mode: {prev:?} -> {mode:?} (maximized={}, decorated={}, inner={}x{})",
+            window.is_maximized(),
+            window.is_decorated(),
+            window.inner_size().width,
+            window.inner_size().height,
+        );
 
         // Snapshot current windowed geometry when leaving Windowed mode.
         if prev == WindowMode::Windowed && mode.is_fullscreen_like() {
@@ -6196,8 +6203,21 @@ impl App {
                 }
                 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 {
+                    // On Windows (winit 0.30), entering fullscreen while `WS_MAXIMIZE` is still
+                    // set (and especially after `set_decorations(false)`) triggers winit's
+                    // `WM_NCCALCSIZE` maximized clamp to `rcWork` (e.g. 1920x1040 instead of
+                    // 1920x1080), leaving black bars where the hidden taskbar was plus 16:9
+                    // pillarboxes. Clear maximize first (`maximized_before_full_screen` is
+                    // already snapshotted above) and keep `MARKER_DECORATIONS` intact because
+                    // `set_fullscreen` strips `WS_OVERLAPPEDWINDOW` on its own without the
+                    // undecorated-shadow `WM_NCCALCSIZE` offset.
+                    if window.is_maximized() {
+                        window.set_maximized(false);
+                    }
+                    if !window.is_decorated() {
+                        window.set_decorations(true);
+                    }
                     let monitor = window.current_monitor().or_else(|| window.primary_monitor());
-                    window.set_decorations(false);
                     window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
                 }
             }
@@ -6232,7 +6252,15 @@ impl App {
                 }
                 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 {
-                    window.set_decorations(false);
+                    // Clear maximize before entering exclusive fullscreen and keep winit's
+                    // `MARKER_DECORATIONS` intact so `WM_NCCALCSIZE` never clamps the
+                    // fullscreen client rect to the taskbar work area (`rcWork`).
+                    if window.is_maximized() {
+                        window.set_maximized(false);
+                    }
+                    if !window.is_decorated() {
+                        window.set_decorations(true);
+                    }
                     let monitor = window.current_monitor().or_else(|| window.primary_monitor());
                     if let Some(exclusive) = Self::best_exclusive_mode(window) {
                         window.set_fullscreen(Some(Fullscreen::Exclusive(exclusive)));
