@@ -724,7 +724,8 @@ impl Gpu {
             self.resources.portraits.together_drawer_open = false;
             self.resources.portraits.item_card_box = None;
         }
-        if (self.resources.portraits.in_play || raster::is_capturing_title(&self.resources.portraits))
+        if !dual_screen_active()
+            && (self.resources.portraits.in_play || raster::is_capturing_title(&self.resources.portraits))
             && !self.resources.portraits.fuse_active
             && !self.resources.portraits.cauldron_active
             && !self.resources.portraits.chapter_active

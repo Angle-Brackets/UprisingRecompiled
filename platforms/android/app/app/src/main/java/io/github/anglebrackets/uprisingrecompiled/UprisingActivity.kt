@@ -797,7 +797,26 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
 
         override fun onCreate(savedInstanceState: Bundle?) {
             super.onCreate(savedInstanceState)
-            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            window?.let { w ->
+                // Keep primary Activity focused so touching the secondary 3DS screen never
+                // steals input focus or interrupts physical gamepad events.
+                w.addFlags(
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    w.attributes = w.attributes.apply {
+                        layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    }
+                }
+                WindowCompat.setDecorFitsSystemWindows(w, false)
+                WindowInsetsControllerCompat(w, w.decorView).apply {
+                    hide(WindowInsetsCompat.Type.systemBars())
+                    systemBarsBehavior =
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            }
             val view = SurfaceView(context)
             view.holder.addCallback(this)
             view.setOnTouchListener { _, ev ->
@@ -873,9 +892,17 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
                 }
                 bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba, 0, expected))
                 val canvas = try {
-                    holder.lockCanvas()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        holder.lockHardwareCanvas()
+                    } else {
+                        holder.lockCanvas()
+                    }
                 } catch (_: Throwable) {
-                    null
+                    try {
+                        holder.lockCanvas()
+                    } catch (_: Throwable) {
+                        null
+                    }
                 } ?: return
                 try {
                     canvas.drawColor(Color.BLACK)

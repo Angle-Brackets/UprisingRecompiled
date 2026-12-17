@@ -2918,6 +2918,10 @@ impl ApplicationHandler for App {
             }
             self.next_frame = Instant::now();
             self.next_present = Instant::now();
+            if cfg!(target_os = "android") {
+                self.android_secondary_mode_code = -1;
+                self.apply_layout();
+            }
             self.poll_android_launch_rom();
             return;
         }
@@ -3195,6 +3199,9 @@ impl ApplicationHandler for App {
                     // windowed configure; force a proper size when later returning to Windowed.
                     self.resize_after_full_screen = true;
                     self.apply_window_mode(launch_window_mode);
+                }
+                if cfg!(target_os = "android") {
+                    self.apply_layout();
                 }
                 // the game the command line names starts on the device the
                 // presenter may lend the renderer, once there is one
@@ -4992,7 +4999,7 @@ impl App {
         {
             self.menus.achievements.rl_connected = false;
         }
-        zakuro_gpu::set_dual_screen_active(false);
+        zakuro_gpu::set_dual_screen_active(self.active_secondary_screen().is_some());
         if let Some(window) = &self.window {
             window.set_window_icon(None);
         }
@@ -6567,7 +6574,12 @@ impl App {
         flags.anisotropy.store(self.settings.anisotropy.clamp(1, 16) as u8, Relaxed);
         flags.skip_right_eye.store(self.settings.stereo == settings::Stereo3d::Off, Relaxed);
         let is_vulkan = self.backend.as_ref().is_some_and(Backend::is_vulkan);
-        flags.skip_screen_sync.store(game.is_kiu && is_vulkan, Relaxed);
+        let sec_active = self.active_secondary_screen();
+        zakuro_gpu::set_dual_screen_active(sec_active.is_some());
+        flags.skip_screen_sync.store(
+            game.is_kiu && is_vulkan && sec_active != Some(Screen::Top),
+            Relaxed,
+        );
         flags.self_chunks.store(if game.is_kiu { 8 } else { 1 }, Relaxed);
     }
 
@@ -7208,6 +7220,9 @@ impl App {
             }
         }
         zakuro_gpu::set_dual_screen_active(sec_active.is_some());
+        if sec_changed {
+            self.sync_gpu_flags();
+        }
         let eff_width = self.effective_top_width();
         let eff_aspect = eff_width / 240.0;
         let cur_screens = sec_changed.then(|| self.screens());
@@ -8819,6 +8834,9 @@ impl App {
 
     /// runs one frame of the game.
     fn emulate(&mut self) {
+        if cfg!(target_os = "android") && self.active_secondary_screen() != self.android_secondary_active {
+            self.apply_layout();
+        }
         // what game overrides say the game is doing picks the mouse aim mode,
         // see input::GAME_ON_FOOT; not while the window or a menu has it
         let has_secondary = self.active_secondary_screen().is_some();
@@ -9581,8 +9599,13 @@ impl App {
                         backend.set_together_state(sub, flags);
                     }
                     if post.layout_changed {
-                        log::info!("kiu: layout -> {:?} at frame {}", post.layout, game.frame);
-                        backend.set_layout(post.layout);
+                        let target_layout = match self.android_secondary_active {
+                            Some(Screen::Bottom) => zakuro_gpu::ScreenLayout::TopOnly,
+                            Some(Screen::Top) => zakuro_gpu::ScreenLayout::BottomOnly,
+                            None => post.layout,
+                        };
+                        log::info!("kiu: layout -> {:?} at frame {}", target_layout, game.frame);
+                        backend.set_layout(target_layout);
                     }
                 }
                 // Allow both TopOnly and LargeTop during active battle so toggling the
