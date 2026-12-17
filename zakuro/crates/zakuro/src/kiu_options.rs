@@ -116,10 +116,7 @@ impl Menus {
                 // Scrollable tab content sized to leave room for header + wrapped tab bar + pinned footer.
                 let scroll_max_h = (max_height - 185.0 - tabs_h).max(110.0);
                 let scroll_min_h = scroll_max_h.min(340.0);
-                let t = self.tab_anim.clamp(0.0, 1.0);
-                let tab_eased = 1.0 - (1.0 - t).powi(3);
-                let tab_alpha = tab_eased.clamp(0.0, 1.0);
-                let tab_shift_y = ((1.0 - tab_eased) * 32.0).clamp(0.0, 32.0);
+                let tab_progress = self.tab_anim.clamp(0.0, 1.0);
 
                 let scroll_out = egui::ScrollArea::vertical()
                     .id_salt(("kiu_settings_scroll", self.settings_tab.index()))
@@ -128,37 +125,29 @@ impl Menus {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         crate::pad_nav::set_settings_nav_in_scroll(ui.ctx(), true);
+                        let layer_id = ui.layer_id();
+                        let start_idx = ui.ctx().graphics_mut(|g| g.entry(layer_id).next_idx());
                         let content_w = (ui.available_width() - 8.0).max(240.0);
-                        let base_rect = ui.available_rect_before_wrap();
-                        let shifted_rect = egui::Rect::from_min_size(
-                            pos2(base_rect.min.x, base_rect.min.y + tab_shift_y),
-                            vec2(content_w, base_rect.height().max(1.0)),
-                        );
-                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(shifted_rect));
-                        child.multiply_opacity(tab_alpha);
-                        child.set_width(content_w);
+                        ui.set_width(content_w);
                         match self.settings_tab {
-                            SettingsTab::Graphics => tab_graphics(&mut child, self, settings, &mut actions),
+                            SettingsTab::Graphics => tab_graphics(ui, self, settings, &mut actions),
                             SettingsTab::Hud => tab_hud(
-                                &mut child,
+                                ui,
                                 self,
                                 settings,
                                 hud_preview,
                                 &mut open_hud_editor,
                                 &mut actions,
                             ),
-                            SettingsTab::AudioWindow => tab_audio_window(&mut child, self, settings, &mut actions),
-                            SettingsTab::Controls => tab_controls(&mut child, self, settings, &mut actions),
-                            SettingsTab::Controller => tab_controller(&mut child, self, settings, pad_snapshot, &mut actions),
-                            SettingsTab::Mods => tab_mods(&mut child, self, settings, &mut actions),
-                            SettingsTab::System => tab_system(&mut child, self, settings, &mut actions),
-                            SettingsTab::Community => tab_community(&mut child, &mut actions),
+                            SettingsTab::AudioWindow => tab_audio_window(ui, self, settings, &mut actions),
+                            SettingsTab::Controls => tab_controls(ui, self, settings, &mut actions),
+                            SettingsTab::Controller => tab_controller(ui, self, settings, pad_snapshot, &mut actions),
+                            SettingsTab::Mods => tab_mods(ui, self, settings, &mut actions),
+                            SettingsTab::System => tab_system(ui, self, settings, &mut actions),
+                            SettingsTab::Community => tab_community(ui, &mut actions),
                         }
-                        child.add_space(6.0);
-                        // Keep ScrollArea content height constant during the upward fly-in
-                        // so the scrollbar never jitters or flashes while items glide into place.
-                        let used_h = (child.min_rect().max.y - shifted_rect.min.y).max(0.0);
-                        ui.allocate_space(vec2(content_w, used_h));
+                        ui.add_space(6.0);
+                        Menus::stagger_fly_in_up(ui.ctx(), layer_id, start_idx, tab_progress);
                         crate::pad_nav::set_settings_nav_in_scroll(ui.ctx(), false);
                     });
                 crate::pad_nav::record_settings_scroll(

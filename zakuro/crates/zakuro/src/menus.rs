@@ -879,7 +879,7 @@ impl Menus {
     /// the eased page progress `0.0` (setup/pause) .. `1.0` (settings page).
     pub(crate) fn step_settings_anim(&mut self, ctx: &egui::Context) -> f32 {
         const PAGE_SECS: f32 = 0.28;
-        const TAB_SECS: f32 = 0.20;
+        const TAB_SECS: f32 = 0.34;
         let target = if self.parchment_settings_target() { 1.0 } else { 0.0 };
         let now = ctx.input(|i| i.time);
         match self.settings_anim_time {
@@ -913,6 +913,110 @@ impl Menus {
             ctx.request_repaint();
         }
         smootherstep(self.settings_anim)
+    }
+
+    /// Post-processes shapes painted into `layer_id` from `start_idx` onward so each
+    /// distinct visual row / card flies in individually from the bottom up in a smooth
+    /// cascading wave (`progress` in `0.0..=1.0`).
+    ///
+    /// Shapes whose vertical spans overlap (e.g. a row's label + control, a button's
+    /// shadow + fill + text, or a tall card/preview canvas) are automatically merged
+    /// into a single element group so nothing tears apart mid-flight, while consecutive
+    /// rows cascade upward one by one.
+    pub(crate) fn stagger_fly_in_up(
+        ctx: &egui::Context,
+        layer_id: egui::LayerId,
+        start_idx: egui::layers::ShapeIdx,
+        progress: f32,
+    ) {
+        let t = progress.clamp(0.0, 1.0);
+        if t >= 1.0 {
+            return;
+        }
+        // Per-element stagger timing across the 0.34s tab transition:
+        // each row launches ~13 ms after the one above it and glides up 28 pt over ~197 ms.
+        const STAGGER_STEP: f32 = 0.038;
+        const MAX_DELAY: f32 = 0.42;
+        const ITEM_SPAN: f32 = 0.58;
+        const FLY_DISTANCE: f32 = 28.0;
+        const OVERLAP_MARGIN: f32 = 1.5;
+
+        ctx.graphics_mut(|graphics| {
+            let list = graphics.entry(layer_id);
+            let end_idx = list.next_idx().0;
+            if start_idx.0 >= end_idx {
+                return;
+            }
+
+            // 1. Collect vertical intervals of all painted shapes in this tab pass.
+            let mut spans: Vec<(f32, f32, usize, bool)> = Vec::with_capacity(end_idx - start_idx.0);
+            for (rel, clipped) in list.all_entries().skip(start_idx.0).enumerate() {
+                let abs_idx = start_idx.0 + rel;
+                if abs_idx >= end_idx {
+                    break;
+                }
+                if matches!(clipped.shape, egui::Shape::Noop) {
+                    continue;
+                }
+                let rect = clipped.shape.visual_bounding_rect();
+                if !rect.is_finite() || rect.height() <= 0.0 {
+                    continue;
+                }
+                let clip = clipped.clip_rect;
+                let visible = rect.max.y >= clip.min.y && rect.min.y <= clip.max.y + FLY_DISTANCE;
+                spans.push((rect.min.y, rect.max.y, abs_idx, visible));
+            }
+            if spans.is_empty() {
+                return;
+            }
+
+            // 2. Merge overlapping vertical intervals into cohesive per-row / per-card groups.
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            let mut groups: Vec<(f32, f32, bool, Vec<usize>)> = Vec::new();
+            for (min_y, max_y, idx, visible) in spans {
+                if let Some(last) = groups.last_mut() {
+                    if min_y < last.1 - OVERLAP_MARGIN {
+                        last.1 = last.1.max(max_y);
+                        last.2 |= visible;
+                        last.3.push(idx);
+                        continue;
+                    }
+                }
+                groups.push((min_y, max_y, visible, vec![idx]));
+            }
+
+            // 3. Assign staggered bottom-up fly-in offsets & opacity per visible group.
+            let mut visible_rank = 0usize;
+            for (_, _, visible, indices) in groups {
+                let rank = if visible {
+                    let r = visible_rank;
+                    visible_rank += 1;
+                    r
+                } else {
+                    0
+                };
+                let delay = (rank as f32 * STAGGER_STEP).min(MAX_DELAY);
+                let local_t = ((t - delay) / ITEM_SPAN).clamp(0.0, 1.0);
+                let eased = 1.0 - (1.0 - local_t).powi(3);
+                let dy = (1.0 - eased) * FLY_DISTANCE;
+                let alpha = eased;
+
+                for idx in indices {
+                    list.mutate_shape(egui::layers::ShapeIdx(idx), |clipped| {
+                        if alpha <= 0.005 {
+                            clipped.shape = egui::Shape::Noop;
+                        } else {
+                            if dy > 0.01 {
+                                clipped.shape.translate(egui::vec2(0.0, dy));
+                            }
+                            if alpha < 0.999 {
+                                multiply_shape_opacity(&mut clipped.shape, alpha);
+                            }
+                        }
+                    });
+                }
+            }
+        });
     }
 
     /// Centered KIU-first setup and AOT cache builder UI (replaces generic ROM library).
@@ -3380,5 +3484,65 @@ mod tests {
         let (actions, _) = run(&mut menus, Some(egui::Key::Enter));
         assert!(matches!(actions.as_slice(), [Action::KeepBackend]));
         assert!(menus.backend_trial.is_none());
+    }
+
+    #[test]
+    fn stagger_fly_in_up_cascades_distinct_rows_and_keeps_same_row_together() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0)));
+        let mut out = ctx.run_ui(raw, |ui| {
+            let layer_id = ui.layer_id();
+            let start = ui.ctx().graphics_mut(|g| g.entry(layer_id).next_idx());
+            let painter = ui.painter();
+            // Row 0: two overlapping rects (label + control on same row) at y = 20..40.
+            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(100.0, 40.0)), 0.0, Color32::WHITE);
+            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(120.0, 22.0), egui::pos2(240.0, 38.0)), 0.0, Color32::WHITE);
+            // Row 1: distinct row below gap at y = 52..72.
+            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(10.0, 52.0), egui::pos2(240.0, 72.0)), 0.0, Color32::WHITE);
+            // Row 2: distinct row further down at y = 84..104.
+            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(10.0, 84.0), egui::pos2(240.0, 104.0)), 0.0, Color32::WHITE);
+            Menus::stagger_fly_in_up(ui.ctx(), layer_id, start, 0.25);
+        });
+        out.textures_delta.clear();
+        let rects: Vec<egui::Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r) => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rects.len(), 4);
+        // Row 0's two elements must translate by the exact same dy.
+        let dy0_a = rects[0].min.y - 20.0;
+        let dy0_b = rects[1].min.y - 22.0;
+        assert!((dy0_a - dy0_b).abs() < 1e-4, "same-row elements split: {dy0_a} vs {dy0_b}");
+        // Row 1 and Row 2 lag progressively further below their target positions than Row 0.
+        let dy1 = rects[2].min.y - 52.0;
+        let dy2 = rects[3].min.y - 84.0;
+        assert!(dy0_a > 0.0 && dy1 > dy0_a && dy2 > dy1, "expected cascading upward stagger: {dy0_a}, {dy1}, {dy2}");
+    }
+}
+
+/// Multiplies a painted `egui::Shape`'s opacity without cloning text galleys.
+fn multiply_shape_opacity(shape: &mut egui::Shape, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    match shape {
+        egui::Shape::Noop | egui::Shape::Callback(_) => {}
+        egui::Shape::Vec(shapes) => {
+            for s in shapes {
+                multiply_shape_opacity(s, a);
+            }
+        }
+        egui::Shape::Text(text) => {
+            text.opacity_factor *= a;
+            text.underline.color = text.underline.color.gamma_multiply(a);
+        }
+        other => {
+            egui::epaint::shape_transform::adjust_colors(other, move |c| {
+                *c = c.gamma_multiply(a);
+            });
+        }
     }
 }
