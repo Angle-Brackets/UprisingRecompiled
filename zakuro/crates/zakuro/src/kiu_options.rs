@@ -7465,7 +7465,7 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
             if kiu_mode {
-                row(ui, "Imported ROM", "Your decrypted USA or European Kid Icarus: Uprising ROM copied into app data.", |ui| {
+                row(ui, "Imported ROM", "Your decrypted USA, European, or Japanese Kid Icarus: Uprising ROM copied into app data.", |ui| {
                     ui.vertical(|ui| {
                         match &settings.rom_path {
                             Some(path) => {

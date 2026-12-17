@@ -946,7 +946,7 @@ impl Menus {
                             KiuSetupStage::NeedsRom { notice, hovered_file } => {
                                 ui.label(
                                     RichText::new(
-                                        "Provide a decrypted USA or European copy of Kid Icarus: Uprising (.3ds, .cci, .zcci, or .cia) to import and launch.",
+                                        "Provide a decrypted USA, European, or Japanese copy of Kid Icarus: Uprising (.3ds, .cci, .zcci, or .cia) to import and launch.",
                                     )
                                     .color(INK),
                                 );
