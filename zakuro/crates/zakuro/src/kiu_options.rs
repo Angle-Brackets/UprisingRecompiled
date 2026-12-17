@@ -6299,25 +6299,88 @@ fn binding_mode_selector(ui: &mut Ui, menus: &mut Menus) {
     ui.add_space(4.0);
 }
 
-/// Explanatory parchment hover/X-tip descriptions for custom rebindable actions in
-/// **Settings → Keyboard & Mouse** and **Settings → Controller**.
-fn binding_action_hint(action_name: &str) -> &'static str {
+/// Explanatory parchment hover/X-tip descriptions and active state for custom rebindable
+/// actions in **Settings → Keyboard & Mouse** and **Settings → Controller**.
+/// Returns `(inactive, hint)`: when `inactive` is true (e.g. `Barrel Roll` while `Manual barrel roll`
+/// is off, or `Sprint / Dodge` while `Sprint / Dodge mode` is `Classic`), the row is dimmed and
+/// hovering/pressing X explicitly warns the player to enable the parent toggle above.
+fn binding_action_state(
+    action_name: &str,
+    manual_barrel_roll: bool,
+    dedicated_sprint: bool,
+    is_keyboard: bool,
+) -> (bool, &'static str) {
     match action_name {
-        "Tap Dodge (Land)" => "Triggers an instant dash/dodge burst on Land in your held movement direction (or a quick backstep when standing still) without flicking the stick — works even while sprinting.",
-        "Sprint / Dodge" => "Used when Sprint / Dodge mode is set to Dedicated Button (Hold or Toggle). Hold to sprint on foot, or press to toggle default movement between Walking and Sprinting.",
-        "Barrel Roll" => "Used when Manual barrel roll is enabled in Air Battles: disables accidental stick-flick rolls and rolls in your held flight direction (or your last direction if neutral), even while firing.",
-        "Z-Target / Level Camera (R)" | "Z-Target / Recenter (R)" => "Tap on foot to snap the camera and reticle onto a nearby enemy, or hold to stay locked on while circle-strafing. Outside combat, levels the camera.",
-        "Free Camera Pan (Hold)" | "Free Camera Pan" => "Hold on foot to pan the camera freely without moving Pit's aiming reticle.",
-        "Center Camera" => "Instantly centers both the camera and reticle directly behind Pit without locking onto an enemy.",
-        "Camera Zoom In (Land)" => "Zooms the on-foot camera closer to Pit in 5% steps.",
-        "Camera Zoom Out (Land)" => "Zooms the on-foot camera further behind Pit in 5% steps.",
-        "Cycle Camera Zoom (Land)" => "Cycles the on-foot camera distance through Default (100%), Far (135%), and Very Far (170%) on a single button.",
-        "Center Reticle (Y)" | "Recenter Reticle (Y)" => "Centers only the aiming reticle (and pauses gyro aim while held so you can recenter your wrists).",
-        "Exit Vehicle" => "Dismounts from the Exo Tank, Cherubot, or Aether Ring directly without tapping the bottom touch screen.",
-        "Vehicle Special (Dash / Jump / Shield)" => "Triggers the Exo Tank dash, Cherubot jump/hover, or Aether Ring shield directly without tapping the touch screen.",
-        "Toggle Bottom Screen" => "Shows or hides the classic 3DS bottom screen overlay at any time.",
-        "Toggle Match Team Bars" => "Smoothly slides the Light vs. Dark team healthbars off-screen or back on during Together mode matches.",
-        _ => "",
+        "Barrel Roll" => {
+            if !manual_barrel_roll {
+                let warn = if is_keyboard {
+                    "Inactive — enable \"Manual barrel roll\" above to use this binding! While off, Air Battles use classic opposite-direction snap rolls and Left Shift acts as slow-walk."
+                } else {
+                    "Inactive — enable \"Manual barrel roll\" above to use this binding! While off, Air Battles use classic Left Stick flick rolls and this button does not trigger a roll."
+                };
+                (true, warn)
+            } else {
+                (
+                    false,
+                    "Triggers a barrel roll in your held flight direction (or your last direction if neutral) in Air Battles, even while firing. Stick-flick barrel rolls are disabled.",
+                )
+            }
+        }
+        "Sprint / Dodge" => {
+            if !dedicated_sprint {
+                let warn = if is_keyboard {
+                    "Inactive — set \"Sprint / Dodge mode\" above to Dedicated Button (Hold or Toggle) to use this binding! In Classic mode, double-tap WASD to dash and hold Shift to walk."
+                } else {
+                    "Inactive — set \"Sprint / Dodge mode\" above to Dedicated Button (Hold or Toggle) to use this binding! In Classic mode, flick the Left Stick to dash."
+                };
+                (true, warn)
+            } else {
+                (
+                    false,
+                    "Hold to sprint on foot (Hold mode), or press to toggle default movement between Walking and Sprinting (Toggle mode).",
+                )
+            }
+        }
+        "Tap Dodge (Land)" => (
+            false,
+            "Triggers an instant dash/dodge burst on Land in your held movement direction (or a quick backstep when standing still) without flicking the stick — works even while sprinting.",
+        ),
+        "Z-Target / Level Camera (R)" | "Z-Target / Recenter (R)" => (
+            false,
+            "Tap on foot to snap the camera and reticle onto a nearby enemy, or hold to stay locked on while circle-strafing. Outside combat, levels the camera.",
+        ),
+        "Free Camera Pan (Hold)" | "Free Camera Pan" => (
+            false,
+            "Hold on foot to pan the camera freely without moving Pit's aiming reticle.",
+        ),
+        "Center Camera" => (
+            false,
+            "Instantly centers both the camera and reticle directly behind Pit without locking onto an enemy.",
+        ),
+        "Camera Zoom In (Land)" => (false, "Zooms the on-foot camera closer to Pit in 5% steps."),
+        "Camera Zoom Out (Land)" => (false, "Zooms the on-foot camera further behind Pit in 5% steps."),
+        "Cycle Camera Zoom (Land)" => (
+            false,
+            "Cycles the on-foot camera distance through Default (100%), Far (135%), and Very Far (170%) on a single button.",
+        ),
+        "Center Reticle (Y)" | "Recenter Reticle (Y)" => (
+            false,
+            "Centers only the aiming reticle (and pauses gyro aim while held so you can recenter your wrists).",
+        ),
+        "Exit Vehicle" => (
+            false,
+            "Dismounts from the Exo Tank, Cherubot, or Aether Ring directly without tapping the bottom touch screen.",
+        ),
+        "Vehicle Special (Dash / Jump / Shield)" => (
+            false,
+            "Triggers the Exo Tank dash, Cherubot jump/hover, or Aether Ring shield directly without tapping the touch screen.",
+        ),
+        "Toggle Bottom Screen" => (false, "Shows or hides the classic 3DS bottom screen overlay at any time."),
+        "Toggle Match Team Bars" => (
+            false,
+            "Smoothly slides the Light vs. Dark team healthbars off-screen or back on during Together mode matches.",
+        ),
+        _ => (false, ""),
     }
 }
 
@@ -6330,6 +6393,8 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
     {
         let ground_binds = settings.keys.all();
         let flight_binds = settings.flight_keys.all();
+        let manual_barrel_roll = settings.air_manual_barrel_roll;
+        let dedicated_sprint = settings.sprint_mode.is_dedicated();
         let mut draw_action_grid = |ui: &mut Ui, menus: &mut Menus, id: &str, actions: &[(usize, &str)], target_flight: bool| {
             let binds = if target_flight { &flight_binds } else { &ground_binds };
             egui::Grid::new(id)
@@ -6338,7 +6403,13 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
                 .spacing([16.0, 6.0])
                 .show(ui, |ui| {
                     for &(idx, action_name) in actions {
-                        let label_rect = ui.label(action_name).rect;
+                        let (inactive, action_hint) =
+                            binding_action_state(action_name, manual_barrel_roll, dedicated_sprint, true);
+                        let label_rect = if inactive {
+                            ui.label(RichText::new(action_name).color(MUTED_INK)).rect
+                        } else {
+                            ui.label(action_name).rect
+                        };
                         let active = menus.rebinding == Some(idx) && menus.rebind_flight == target_flight;
                         let bound = binds[idx];
                         let text = if active {
@@ -6351,6 +6422,9 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
                         };
                         let row_resp = ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
+                            if inactive && !active {
+                                ui.multiply_opacity(0.55);
+                            }
                             let btn = parchment_button(ui, &text, vec2(188.0, 26.0), active);
                             if btn.clicked() {
                                 rebind_btn_clicked = true;
@@ -6379,7 +6453,7 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
                             }
                             btn
                         });
-                        let hint = if active { "" } else { binding_action_hint(action_name) };
+                        let hint = if active { "" } else { action_hint };
                         row_tip(ui, action_name, hint, label_rect.union(row_resp.response.rect), &row_resp.inner);
                         ui.end_row();
                     }
@@ -6838,6 +6912,8 @@ fn tab_controller(
 
     ui.add_space(12.0);
     plate(ui, "ACTION BINDINGS");
+    let manual_barrel_roll = settings.air_manual_barrel_roll;
+    let pad_dedicated_sprint = settings.pad_sprint_mode.is_dedicated();
     let draw_pad_grid = |ui: &mut Ui, menus: &mut Menus, id: &str, actions: &[(usize, &str, bool)], pad: &mut PadButtons, target_flight: bool| {
         let mut all = pad.all_mut();
         egui::Grid::new(id)
@@ -6846,7 +6922,13 @@ fn tab_controller(
             .spacing([16.0, 6.0])
             .show(ui, |ui| {
                 for &(idx, action_name, optional) in actions {
-                    let label_rect = ui.label(action_name).rect;
+                    let (inactive, action_hint) =
+                        binding_action_state(action_name, manual_barrel_roll, pad_dedicated_sprint, false);
+                    let label_rect = if inactive {
+                        ui.label(RichText::new(action_name).color(MUTED_INK)).rect
+                    } else {
+                        ui.label(action_name).rect
+                    };
                     let active = menus.rebinding_pad == Some(idx) && menus.rebind_flight == target_flight;
                     let bound = *all[idx].1;
                     let text = if active {
@@ -6856,6 +6938,9 @@ fn tab_controller(
                     };
                     let row_resp = ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        if inactive && !active {
+                            ui.multiply_opacity(0.55);
+                        }
                         let btn = parchment_button(ui, text, vec2(138.0, 26.0), active);
                         if btn.clicked() {
                             menus.rebinding_pad = Some(idx);
@@ -6876,7 +6961,7 @@ fn tab_controller(
                         }
                         btn
                     });
-                    let hint = if active { "" } else { binding_action_hint(action_name) };
+                    let hint = if active { "" } else { action_hint };
                     row_tip(ui, action_name, hint, label_rect.union(row_resp.response.rect), &row_resp.inner);
                     ui.end_row();
                 }
