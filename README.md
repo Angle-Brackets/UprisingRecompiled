@@ -507,3 +507,4 @@ This project was developed with the help of AI tools. Pull requests that use AI 
 ## Credits
 
 - **Logo:** [@suirenrose](https://x.com/suirenrose) on Twitter / X
+- **60 FPS Patch & Contributions:** **Darkshade** — for the native 60 FPS patch research/implementation and additional technical insights and contributions (including gyro aiming and gameplay/menu fixes)
