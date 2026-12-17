@@ -10733,28 +10733,21 @@ fn renders_on(instance: &ash::Instance, device: vk::PhysicalDevice) -> bool {
 /// one of the two, AMD's only the floats. ZAKURO_FLOAT_DEPTH set has the
 /// floats wherever the GPU does them, to tell the two apart.
 fn depth_format(instance: &ash::Instance, device: vk::PhysicalDevice) -> Option<vk::Format> {
-    let features = |format| {
+    let draws_into = |format| {
         // SAFETY: a query on a GPU of the instance
-        unsafe { instance.get_physical_device_format_properties(device, format) }.optimal_tiling_features
-    };
-    let draws_into = |format| features(format).contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT);
-    let draws_and_blits = |format| {
-        features(format).contains(
-            vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
-                | vk::FormatFeatureFlags::BLIT_SRC
-                | vk::FormatFeatureFlags::BLIT_DST,
-        )
+        let features = unsafe { instance.get_physical_device_format_properties(device, format) }.optimal_tiling_features;
+        features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
     };
     let mut formats = [DEPTH_FORMAT, FLOAT_DEPTH_FORMAT];
     if std::env::var_os("ZAKURO_FLOAT_DEPTH").is_some() {
         formats.reverse();
     }
-    // Prefer a format that supports both depth/stencil rendering AND hardware blits
-    // so drivers that only support blitting D32F_S8 don't fall back to unblitted depth.
-    formats
-        .into_iter()
-        .find(|&format| draws_and_blits(format))
-        .or_else(|| formats.into_iter().find(|&format| draws_into(format)))
+    // Always preserve the v0.4.1 D24_UNORM_S8_UINT-first selection so existing
+    // VkPipelineCache files stay valid across updates (especially on Switch NVK,
+    // where switching to D32F_S8 invalidates every cached pipeline and causes a
+    // massive NIR recompile storm). Drivers without depth blits use the GPU
+    // `depth_downscale.comp` compute shader directly on D24_UNORM_S8_UINT.
+    formats.into_iter().find(|&format| draws_into(format))
 }
 
 /// whether the renderer can draw on a GPU through a family of its queues,
