@@ -2136,9 +2136,10 @@ struct App {
     saved_windowed_size: Option<winit::dpi::PhysicalSize<u32>>,
     /// last windowed outer position before entering fullscreen / borderless.
     saved_windowed_pos: Option<winit::dpi::PhysicalPosition<i32>>,
-    /// target windowed size + expiry deadline requested when leaving fullscreen/borderless
-    /// (guards against asynchronous Wayland `0x0` or `2x1` configure events collapsing the window).
-    pending_windowed_restore: Option<(winit::dpi::Size, Instant)>,
+    /// target windowed geometry + expiry deadline requested when leaving fullscreen/borderless
+    /// (guards against asynchronous Wayland `0x0`/`2x1` collapses and Windows/Wine/WM fullscreen-exit
+    /// bounces back to monitor dimensions overwriting `saved_windowed_size`).
+    pending_windowed_restore: Option<PendingWindowedRestore>,
     /// active keyboard modifiers (for Alt+Enter / Cmd+Ctrl+F fullscreen).
     modifiers: ModifiersState,
     /// true on first launch before hardware-aware KIU quality defaults have been selected.
@@ -2179,6 +2180,13 @@ struct App {
     ach_portrait_extracted_rom: Option<PathBuf>,
     /// Debounce deadline for saving `land_camera_distance` after scroll-wheel zoom adjustments.
     zoom_save_deadline: Option<Instant>,
+}
+
+struct PendingWindowedRestore {
+    target: winit::dpi::Size,
+    pos: Option<winit::dpi::PhysicalPosition<i32>>,
+    until: Instant,
+    retries_left: u8,
 }
 
 enum PendingDialogKind {
@@ -3332,8 +3340,8 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
-                // Expire any stale post-fullscreen restore window once its 500ms guard elapses.
-                if self.pending_windowed_restore.is_some_and(|(_, until)| Instant::now() >= until) {
+                // Expire any stale post-fullscreen restore guard once its settle window elapses.
+                if self.pending_windowed_restore.as_ref().is_some_and(|p| Instant::now() >= p.until) {
                     self.pending_windowed_restore = None;
                 }
                 // Detect external OS/WM un-fullscreen (e.g. clicking a titlebar/compositor shrink action).
@@ -3351,19 +3359,31 @@ impl ApplicationHandler for App {
                         }
                     }
                 }
+                let minimized = self.window.as_ref().is_some_and(|w| w.is_minimized() == Some(true));
                 // Guard against degenerate 0x0 / 2x1 sizes sent by Wayland/GNOME Mutter during
                 // un-fullscreen or CSD transitions (never collapse the swapchain to 2x1).
                 if size.width < 200 || size.height < 150 {
-                    let minimized = self.window.as_ref().is_some_and(|w| w.is_minimized() == Some(true));
                     if !minimized && self.active_window_mode == WindowMode::Windowed {
                         if let Some(window) = &self.window {
-                            let restore = self
-                                .pending_windowed_restore
-                                .map(|(s, _)| s)
-                                .or_else(|| self.saved_windowed_size.map(winit::dpi::Size::Physical))
-                                .unwrap_or_else(|| self.clamped_window_size(window));
-                            self.pending_windowed_restore = Some((restore, Instant::now() + Duration::from_millis(500)));
+                            let (restore, restore_pos) = match self.pending_windowed_restore.as_ref() {
+                                Some(p) => (p.target, p.pos),
+                                None => (
+                                    self.saved_windowed_size
+                                        .map(winit::dpi::Size::Physical)
+                                        .unwrap_or_else(|| self.clamped_window_size(window)),
+                                    self.saved_windowed_pos,
+                                ),
+                            };
+                            self.pending_windowed_restore = Some(PendingWindowedRestore {
+                                target: restore,
+                                pos: restore_pos,
+                                until: Instant::now() + Duration::from_millis(600),
+                                retries_left: 4,
+                            });
                             let _ = window.request_inner_size(restore);
+                            if let Some(pos) = restore_pos {
+                                window.set_outer_position(pos);
+                            }
                             window.set_visible(true);
                             window.focus_window();
                             window.request_redraw();
@@ -3371,7 +3391,30 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
+                // Guard against stale async fullscreen-exit resizes (e.g. Win32 `SWP_ASYNCWINDOWPOS` /
+                // Wine / X11 WM bouncing back to full monitor dimensions right after `set_fullscreen(None)`).
+                if !minimized && self.active_window_mode == WindowMode::Windowed {
+                    if let Some(pending) = self.pending_windowed_restore.as_mut() {
+                        if let Some(window) = &self.window {
+                            let target_phys = pending.target.to_physical::<u32>(window.scale_factor().max(1.0));
+                            let drifted = size.width.abs_diff(target_phys.width) > 32
+                                || size.height.abs_diff(target_phys.height) > 32;
+                            if drifted && pending.retries_left > 0 {
+                                pending.retries_left -= 1;
+                                if window.is_maximized() {
+                                    window.set_maximized(false);
+                                }
+                                let _ = window.request_inner_size(pending.target);
+                                if let Some(pos) = pending.pos {
+                                    window.set_outer_position(pos);
+                                }
+                                window.request_redraw();
+                            }
+                        }
+                    }
+                }
                 if self.active_window_mode == WindowMode::Windowed
+                    && self.pending_windowed_restore.is_none()
                     && self.window.as_ref().is_some_and(|w| !w.is_maximized())
                 {
                     self.saved_windowed_size = Some(size);
@@ -6244,16 +6287,19 @@ impl App {
             window.inner_size().height,
         );
 
-        // Snapshot current windowed geometry when leaving Windowed mode.
+        // Snapshot current windowed geometry when leaving Windowed mode (skip overwriting
+        // if a previous un-fullscreen restore is still settling so a transient bounce can't clobber it).
         if prev == WindowMode::Windowed && mode.is_fullscreen_like() {
-            self.maximized_before_full_screen = window.is_maximized();
-            if !self.maximized_before_full_screen {
-                let inner = window.inner_size();
-                if inner.width >= 200 && inner.height >= 150 {
-                    self.saved_windowed_size = Some(inner);
-                }
-                if let Ok(pos) = window.outer_position() {
-                    self.saved_windowed_pos = Some(pos);
+            if self.pending_windowed_restore.is_none() {
+                self.maximized_before_full_screen = window.is_maximized();
+                if !self.maximized_before_full_screen {
+                    let inner = window.inner_size();
+                    if inner.width >= 200 && inner.height >= 150 {
+                        self.saved_windowed_size = Some(inner);
+                    }
+                    if let Ok(pos) = window.outer_position() {
+                        self.saved_windowed_pos = Some(pos);
+                    }
                 }
             }
             self.resize_after_full_screen = false;
@@ -6286,17 +6332,25 @@ impl App {
                     } else {
                         self.clamped_window_size(window)
                     };
-                    self.pending_windowed_restore = Some((target, Instant::now() + Duration::from_millis(500)));
+                    let restore_pos = self.saved_windowed_pos.or_else(|| {
+                        window.current_monitor().or_else(|| window.primary_monitor()).map(|monitor| {
+                            let mon_pos = monitor.position();
+                            let mon_size = monitor.size();
+                            let phys = target.to_physical::<u32>(window.scale_factor().max(1.0));
+                            let x = mon_pos.x + (mon_size.width.saturating_sub(phys.width) / 2) as i32;
+                            let y = mon_pos.y + (mon_size.height.saturating_sub(phys.height) / 2) as i32;
+                            winit::dpi::PhysicalPosition::new(x, y)
+                        })
+                    });
+                    self.pending_windowed_restore = Some(PendingWindowedRestore {
+                        target,
+                        pos: restore_pos,
+                        until: Instant::now() + Duration::from_millis(600),
+                        retries_left: 4,
+                    });
                     let _ = window.request_inner_size(target);
-                    if let Some(pos) = self.saved_windowed_pos {
+                    if let Some(pos) = restore_pos {
                         window.set_outer_position(pos);
-                    } else if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
-                        let mon_pos = monitor.position();
-                        let mon_size = monitor.size();
-                        let phys = target.to_physical::<u32>(window.scale_factor().max(1.0));
-                        let x = mon_pos.x + (mon_size.width.saturating_sub(phys.width) / 2) as i32;
-                        let y = mon_pos.y + (mon_size.height.saturating_sub(phys.height) / 2) as i32;
-                        window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
                     }
                 }
                 self.resize_after_full_screen = false;
