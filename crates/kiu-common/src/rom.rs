@@ -32,9 +32,9 @@ impl RomNotice {
         Self {
             heading: "Encrypted ROM Detected".to_owned(),
             paragraphs: vec![
-                format!("Found '{name}', but it is still encrypted."),
+                format!("'{name}' is encrypted. Please provide a decrypted ROM (.3ds, .cci, .zcci, or .cia)."),
                 String::new(),
-                "Please export a decrypted .cia, .3ds, or .cci using GodMode9 on your 3DS (NCSD/CIA image options -> Build CIA / Decrypt file) and try again:".to_owned(),
+                "Export a decrypted copy on your 3DS using GodMode9 (NCSD/CIA image options -> Build CIA / Decrypt file) and try again:".to_owned(),
                 dir_hint.to_owned(),
             ],
         }
@@ -156,5 +156,35 @@ mod tests {
         assert_eq!(notice.heading, "Incomplete / Truncated ROM");
         assert!(notice.paragraphs[0].contains("1024.0 MiB"));
         assert!(notice.paragraphs[0].contains("1600.0 MiB"));
+    }
+
+    #[test]
+    fn encrypted_pre_7x_ncch_reports_encrypted_rom_notice() {
+        // Minimal NCCH header with crypto_method=0x00 (Slot 0x2C, used by 2012 titles like KIU),
+        // flags[7]=0x00 (NoCrypto clear), valid ExHeader/ExeFS offsets, and encrypted RomFS bytes.
+        let mut buf = vec![0u8; 0x3000];
+        buf[0x100..0x104].copy_from_slice(b"NCCH");
+        buf[0x104..0x108].copy_from_slice(&(6u32).to_le_bytes()); // 6 * 0x200 = 0xC00
+        buf[0x118..0x120].copy_from_slice(&0x0004_0000_0003_0000u64.to_le_bytes());
+        buf[0x188 + 3] = 0x00; // crypto_method = 0 (Slot 0x2C)
+        buf[0x188 + 7] = 0x00; // NoCrypto clear -> encrypted
+        buf[0x1A0..0x1A4].copy_from_slice(&(0x1000u32 / 0x200).to_le_bytes()); // exefs_offset = 0x1000
+        buf[0x1A4..0x1A8].copy_from_slice(&(1u32).to_le_bytes()); // exefs_size = 0x200
+        buf[0x1B0..0x1B4].copy_from_slice(&(0x2000u32 / 0x200).to_le_bytes()); // romfs_offset = 0x2000
+        buf[0x1B4..0x1B8].copy_from_slice(&(2u32).to_le_bytes()); // romfs_size = 0x400
+        // Encrypted garbage at RomFS start (not "IVFC")
+        buf[0x2000..0x2004].copy_from_slice(&[24, 132, 112, 169]);
+
+        let tmp = std::env::temp_dir().join("kiu_encrypted_slot2c_test.cxi");
+        std::fs::write(&tmp, &buf).unwrap();
+        let res = validate_kiu_rom(&tmp, "Drag and drop a ROM");
+        let _ = std::fs::remove_file(&tmp);
+
+        let err = match res {
+            Err(notice) => notice,
+            Ok(_) => panic!("encrypted NCCH must fail validation"),
+        };
+        assert_eq!(err.heading, "Encrypted ROM Detected");
+        assert!(err.paragraphs[0].contains("is encrypted. Please provide a decrypted ROM"));
     }
 }
