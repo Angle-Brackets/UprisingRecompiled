@@ -6,7 +6,7 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect
 use crate::gamepad::{button_label, GamepadSnapshot};
 use crate::hud_preview::{HudPreviewCache, PreviewAssetKind};
 use crate::menus::{
-    bind_name, heavy_title, parchment_button, parchment_frame, smootherstep, vine, Action, Menus, SettingsTab,
+    bind_name, heavy_title, parchment_button, parchment_frame, vine, Action, Menus, SettingsTab,
     CONTROLS_HINT_ENABLED, INK, ORANGE, PAPER, PAPER_LINE, PAPER_SHADOW, RED, SHADOW,
 };
 use crate::settings::{
@@ -116,9 +116,10 @@ impl Menus {
                 // Scrollable tab content sized to leave room for header + wrapped tab bar + pinned footer.
                 let scroll_max_h = (max_height - 185.0 - tabs_h).max(110.0);
                 let scroll_min_h = scroll_max_h.min(340.0);
-                let tab_eased = smootherstep(self.tab_anim);
-                let tab_alpha = (0.18 + 0.82 * tab_eased).clamp(0.0, 1.0);
-                let tab_shift = ((1.0 - tab_eased) * 22.0 * self.tab_dir).clamp(-22.0, 22.0);
+                let t = self.tab_anim.clamp(0.0, 1.0);
+                let tab_eased = 1.0 - (1.0 - t).powi(3);
+                let tab_alpha = tab_eased.clamp(0.0, 1.0);
+                let tab_shift_y = ((1.0 - tab_eased) * 32.0).clamp(0.0, 32.0);
 
                 let scroll_out = egui::ScrollArea::vertical()
                     .id_salt(("kiu_settings_scroll", self.settings_tab.index()))
@@ -127,40 +128,37 @@ impl Menus {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         crate::pad_nav::set_settings_nav_in_scroll(ui.ctx(), true);
-                        ui.multiply_opacity(tab_alpha);
                         let content_w = (ui.available_width() - 8.0).max(240.0);
                         let base_rect = ui.available_rect_before_wrap();
                         let shifted_rect = egui::Rect::from_min_size(
-                            pos2(base_rect.min.x + tab_shift, base_rect.min.y),
+                            pos2(base_rect.min.x, base_rect.min.y + tab_shift_y),
                             vec2(content_w, base_rect.height().max(1.0)),
                         );
-                        let inner_resp = ui.scope_builder(
-                            egui::UiBuilder::new().max_rect(shifted_rect),
-                            |ui| {
-                                ui.set_width(content_w);
-                                match self.settings_tab {
-                                    SettingsTab::Graphics => tab_graphics(ui, self, settings, &mut actions),
-                                    SettingsTab::Hud => tab_hud(
-                                        ui,
-                                        self,
-                                        settings,
-                                        hud_preview,
-                                        &mut open_hud_editor,
-                                        &mut actions,
-                                    ),
-                                    SettingsTab::AudioWindow => tab_audio_window(ui, self, settings, &mut actions),
-                                    SettingsTab::Controls => tab_controls(ui, self, settings, &mut actions),
-                                    SettingsTab::Controller => tab_controller(ui, self, settings, pad_snapshot, &mut actions),
-                                    SettingsTab::Mods => tab_mods(ui, self, settings, &mut actions),
-                                    SettingsTab::System => tab_system(ui, self, settings, &mut actions),
-                                    SettingsTab::Community => tab_community(ui, &mut actions),
-                                }
-                                ui.add_space(6.0);
-                            },
-                        );
-                        // Ensure the ScrollArea tracks the true vertical extent even while sliding horizontally.
-                        let used_h = (inner_resp.response.rect.max.y - base_rect.min.y).max(0.0);
-                        ui.allocate_space(vec2(content_w, (used_h - (ui.cursor().min.y - base_rect.min.y)).max(0.0)));
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(shifted_rect));
+                        child.multiply_opacity(tab_alpha);
+                        child.set_width(content_w);
+                        match self.settings_tab {
+                            SettingsTab::Graphics => tab_graphics(&mut child, self, settings, &mut actions),
+                            SettingsTab::Hud => tab_hud(
+                                &mut child,
+                                self,
+                                settings,
+                                hud_preview,
+                                &mut open_hud_editor,
+                                &mut actions,
+                            ),
+                            SettingsTab::AudioWindow => tab_audio_window(&mut child, self, settings, &mut actions),
+                            SettingsTab::Controls => tab_controls(&mut child, self, settings, &mut actions),
+                            SettingsTab::Controller => tab_controller(&mut child, self, settings, pad_snapshot, &mut actions),
+                            SettingsTab::Mods => tab_mods(&mut child, self, settings, &mut actions),
+                            SettingsTab::System => tab_system(&mut child, self, settings, &mut actions),
+                            SettingsTab::Community => tab_community(&mut child, &mut actions),
+                        }
+                        child.add_space(6.0);
+                        // Keep ScrollArea content height constant during the upward fly-in
+                        // so the scrollbar never jitters or flashes while items glide into place.
+                        let used_h = (child.min_rect().max.y - shifted_rect.min.y).max(0.0);
+                        ui.allocate_space(vec2(content_w, used_h));
                         crate::pad_nav::set_settings_nav_in_scroll(ui.ctx(), false);
                     });
                 crate::pad_nav::record_settings_scroll(

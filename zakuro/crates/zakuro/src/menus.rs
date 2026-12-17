@@ -879,7 +879,7 @@ impl Menus {
     /// the eased page progress `0.0` (setup/pause) .. `1.0` (settings page).
     pub(crate) fn step_settings_anim(&mut self, ctx: &egui::Context) -> f32 {
         const PAGE_SECS: f32 = 0.28;
-        const TAB_SECS: f32 = 0.16;
+        const TAB_SECS: f32 = 0.20;
         let target = if self.parchment_settings_target() { 1.0 } else { 0.0 };
         let now = ctx.input(|i| i.time);
         match self.settings_anim_time {
