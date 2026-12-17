@@ -499,9 +499,6 @@ pub fn record_active_scroll(
     viewport_rect: egui::Rect,
     content_size: egui::Vec2,
 ) {
-    if let Some(state) = egui::scroll_area::State::load(ctx, scroll_id) {
-        crate::ui_sfx::track_scroll(ctx, scroll_id, state.offset.y);
-    }
     ctx.data_mut(|d| {
         let list = d.get_temp_mut_or_default::<Vec<ActiveScrollEntry>>(Id::new(ACTIVE_SCROLL_META_ID));
         let entry = ActiveScrollEntry {

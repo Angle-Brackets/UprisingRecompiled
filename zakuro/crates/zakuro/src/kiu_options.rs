@@ -3669,7 +3669,7 @@ fn draw_expanded_hud_editor(
                         vec2(sidebar_w, body_h),
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
-                            let side_scroll = egui::ScrollArea::vertical()
+                            egui::ScrollArea::vertical()
                                 .id_salt("kiu_hud_ed_side_scroll")
                                 .max_height(body_h)
                                 .auto_shrink([false, false])
@@ -3910,7 +3910,6 @@ fn draw_expanded_hud_editor(
                                         }
                                     });
                                 });
-                            crate::ui_sfx::track_scroll(ui.ctx(), side_scroll.id, side_scroll.state.offset.y);
                         },
                     );
                 });
@@ -4461,7 +4460,7 @@ fn draw_expanded_hud_editor(
 
                 if narrow {
                     let scroll_h = (max_card_h - 118.0).max(160.0);
-                    let narrow_scroll = egui::ScrollArea::vertical()
+                    egui::ScrollArea::vertical()
                         .id_salt("kiu_hud_ed_narrow_scroll")
                         .max_height(scroll_h)
                         .auto_shrink([false, true])
@@ -4469,7 +4468,6 @@ fn draw_expanded_hud_editor(
                             ui.set_width((inner_w - 8.0).max(200.0));
                             draw_body(ui);
                         });
-                    crate::ui_sfx::track_scroll(ui.ctx(), narrow_scroll.id, narrow_scroll.state.offset.y);
                 } else {
                     draw_body(ui);
                 }
@@ -5582,7 +5580,7 @@ fn tab_audio_window(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, act
             row(
                 ui,
                 "Menu sound effects",
-                "Play Kid Icarus: Uprising click and scrollbar sounds in the pause and settings menus (extracted from your ROM).",
+                "Play Kid Icarus: Uprising click, slider, and back sounds in the pause and settings menus (extracted from your ROM).",
                 |ui| ui.checkbox(&mut settings.menu_sfx, ""),
             );
 

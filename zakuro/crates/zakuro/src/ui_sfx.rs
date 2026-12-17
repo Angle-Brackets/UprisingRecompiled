@@ -12,7 +12,6 @@
 //! - Wave 18 (`20000 Hz * 1.2 = 24000 Hz`, 45 ms) -> [`UiSfxKind::Scroll`]
 //!   (Chapter Select scrollbar tick, pitched 1.2x matching `CWSD[0]` entry 25)
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -128,41 +127,18 @@ impl UiSfxBank {
 }
 
 // ---------------------------------------------------------------------------
-// egui per-frame UI SFX queue & scrollbar/slider trackers
+// egui per-frame UI SFX queue & slider tracker
 // ---------------------------------------------------------------------------
 
 const SFX_QUEUE_ID: &str = "kiu_ui_sfx_queue";
-const SCROLL_TRACK_ID: &str = "kiu_ui_sfx_scroll_track";
 const SLIDER_TRACK_ID: &str = "kiu_ui_sfx_slider_track";
 
-/// Minimum accumulated scroll distance (in logical points) before firing a
-/// scrollbar tick. Tuned so a single mouse wheel notch (~40-50 pt) ticks once
-/// and smooth drags tick rhythmically without chattering.
-const SCROLL_TICK_DISTANCE: f32 = 22.0;
-/// Minimum time between consecutive scrollbar ticks (~18 ticks/sec max).
-const SCROLL_TICK_COOLDOWN: Duration = Duration::from_millis(55);
-/// Single-frame offset jumps larger than this are treated as tab switches or
-/// programmatic resets rather than user scrolling.
-const SCROLL_JUMP_THRESHOLD: f32 = 240.0;
 /// Minimum time between slider drag tick SFX.
 const SLIDER_TICK_COOLDOWN: Duration = Duration::from_millis(75);
 
 #[derive(Clone, Default)]
 struct PendingSfxQueue {
     events: Vec<UiSfxKind>,
-}
-
-#[derive(Clone, Copy)]
-struct ScrollEntry {
-    last_y: f32,
-    accum: f32,
-    last_tick: Instant,
-    last_seen: Instant,
-}
-
-#[derive(Clone, Default)]
-struct ScrollTrackers {
-    entries: HashMap<egui::Id, ScrollEntry>,
 }
 
 #[derive(Clone, Default)]
@@ -191,73 +167,7 @@ pub fn take_pending(ctx: &egui::Context) -> Vec<UiSfxKind> {
     })
 }
 
-/// Tracks vertical scroll offset changes for a `ScrollArea` and emits a KIU
-/// scrollbar tick (`UiSfxKind::Scroll`) whenever the user scrolls by at least
-/// [`SCROLL_TICK_DISTANCE`] points (rate-limited by [`SCROLL_TICK_COOLDOWN`]).
-pub fn track_scroll(ctx: &egui::Context, scroll_id: egui::Id, offset_y: f32) {
-    if !offset_y.is_finite() {
-        return;
-    }
-    let now = Instant::now();
-    let store_id = egui::Id::new(SCROLL_TRACK_ID);
-    let mut should_tick = false;
-    ctx.data_mut(|data| {
-        let trackers = data.get_temp_mut_or_default::<ScrollTrackers>(store_id);
-        // Prune stale scroll areas that haven't been rendered for > 30 seconds.
-        if trackers.entries.len() > 32 {
-            trackers
-                .entries
-                .retain(|_, e| now.saturating_duration_since(e.last_seen) < Duration::from_secs(30));
-        }
-        match trackers.entries.get_mut(&scroll_id) {
-            Some(entry) => {
-                let stale = now.saturating_duration_since(entry.last_seen) > Duration::from_millis(500);
-                entry.last_seen = now;
-                if stale {
-                    // ScrollArea was hidden (e.g. menu reopened or tab revisited).
-                    entry.last_y = offset_y;
-                    entry.accum = 0.0;
-                    return;
-                }
-                let dy = (offset_y - entry.last_y).abs();
-                entry.last_y = offset_y;
-                if dy > SCROLL_JUMP_THRESHOLD {
-                    // Programmatic reset / layout jump.
-                    entry.accum = 0.0;
-                    return;
-                }
-                if dy >= 0.5 {
-                    entry.accum += dy;
-                    if entry.accum >= SCROLL_TICK_DISTANCE
-                        && now.saturating_duration_since(entry.last_tick) >= SCROLL_TICK_COOLDOWN
-                    {
-                        entry.accum = 0.0;
-                        entry.last_tick = now;
-                        should_tick = true;
-                    }
-                } else if now.saturating_duration_since(entry.last_tick) > Duration::from_millis(250) {
-                    entry.accum = 0.0;
-                }
-            }
-            None => {
-                trackers.entries.insert(
-                    scroll_id,
-                    ScrollEntry {
-                        last_y: offset_y,
-                        accum: 0.0,
-                        last_tick: now.checked_sub(SCROLL_TICK_COOLDOWN).unwrap_or(now),
-                        last_seen: now,
-                    },
-                );
-            }
-        }
-    });
-    if should_tick {
-        emit(ctx, UiSfxKind::Scroll);
-    }
-}
-
-/// Emits a throttled scroll/tick SFX when a slider or drag-value changes while
+/// Emits a throttled tick SFX when a slider or drag-value changes while
 /// dragged.
 pub fn emit_slider_tick(ctx: &egui::Context) {
     let now = Instant::now();
@@ -754,24 +664,6 @@ mod tests {
         assert_eq!(clip.samples.len(), 4);
         assert!((clip.samples[0] - 0.5).abs() < 1e-5);
         assert!((clip.samples[1] - (-0.5)).abs() < 1e-5);
-    }
-
-    #[test]
-    fn scroll_tracker_skips_initial_frame_and_ticks_on_scroll() {
-        let ctx = egui::Context::default();
-        let sid = egui::Id::new("test_scroll");
-        // First frame initializes without ticking.
-        track_scroll(&ctx, sid, 0.0);
-        assert!(take_pending(&ctx).is_empty());
-        // Small delta < threshold -> no tick yet.
-        track_scroll(&ctx, sid, 10.0);
-        assert!(take_pending(&ctx).is_empty());
-        // Crossing threshold -> ticks once!
-        track_scroll(&ctx, sid, 30.0);
-        assert_eq!(take_pending(&ctx), vec![UiSfxKind::Scroll]);
-        // Huge programmatic jump -> suppressed.
-        track_scroll(&ctx, sid, 500.0);
-        assert!(take_pending(&ctx).is_empty());
     }
 
     #[test]
