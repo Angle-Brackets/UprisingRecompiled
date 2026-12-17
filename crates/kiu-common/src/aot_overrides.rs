@@ -42,7 +42,7 @@ use crate::{
     unpack_menu_hover, MenuHoverMailbox, MAILBOX_MENU_HOVER_WORD, SPRINT_FLAG_ACTIVE,
     SPRINT_FLAG_AIR_ROLL_CONSUMED, SPRINT_FLAG_AIR_SUPPRESS_ROLL, SPRINT_FLAG_AIR_TRIGGER_ROLL,
     SPRINT_FLAG_CONSUMED, SPRINT_FLAG_SUPPRESS_FLICK, SPRINT_FLAG_TAP_DODGE,
-    SPRINT_FLAG_TAP_DODGE_AIR, SPRINT_FLAG_TAP_DODGE_CONSUMED, SPRINT_FLAG_TRIGGER_DASH,
+    SPRINT_FLAG_TAP_DODGE_CONSUMED, SPRINT_FLAG_TRIGGER_DASH,
 };
 
 /// Classic 4:3 CRT aspect ratio (`320 / 240`).
@@ -3293,8 +3293,8 @@ fn air_barrel_roll_override_decision(
 }
 
 /// Packed last non-zero Air Battle stick direction `(stick_x, stick_y)` so a
-/// neutral-stick Tap Dodge in flight rolls along the last movement direction
-/// (defaulting to left `[-1.0, 0.0]`).
+/// neutral-stick Manual Barrel Roll in flight rolls along the last movement
+/// direction (defaulting to left `[-1.0, 0.0]`).
 static LAST_AIR_DODGE_DIR: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
@@ -3320,53 +3320,6 @@ fn store_last_air_dodge_dir(x: f32, y: f32) {
     }
 }
 
-/// Pure decision helper for Dedicated Tap Dodge in Air Battles (`override_004e3774`).
-///
-/// Works regardless of whether `air_manual_barrel_roll` (`SPRINT_FLAG_AIR_SUPPRESS_ROLL`)
-/// is enabled, and works while shooting (matching [`air_barrel_roll_override_decision`] so
-/// `StAirShootWait` transitions cleanly into `anmShotRollingL_/R_`). Honors native cooldown
-/// (`[glide + 0x80] <= 0.0`) and active-roll blocks (`existing_roll == 0`). When neutral,
-/// falls back to `last_dir` (defaulting to left `[-1.0, 0.0]`) and returns `Some((nx, ny))`
-/// velocity seed when `[glide + 0x48..0x50]` is near-zero or neutral so KIU's glide roll
-/// normalization never divides by zero.
-#[inline]
-pub fn air_tap_dodge_override_decision(
-    ctrl: u32,
-    stick_x: f32,
-    stick_y: f32,
-    last_dir: (f32, f32),
-    existing_roll: u8,
-    cooldown: f32,
-    vx: f32,
-    vy: f32,
-    vz: f32,
-) -> (u8, u32, Option<(f32, f32)>) {
-    if (ctrl & SPRINT_FLAG_TAP_DODGE_AIR) == 0 || (ctrl & SPRINT_FLAG_TAP_DODGE_CONSUMED) != 0 {
-        return (KIU_AIR_ROLL_NONE, ctrl, None);
-    }
-    if existing_roll != KIU_AIR_ROLL_NONE || !cooldown.is_finite() || cooldown > 0.0 {
-        return (KIU_AIR_ROLL_NONE, ctrl, None);
-    }
-    let has_stick =
-        stick_x.is_finite() && stick_y.is_finite() && stick_x * stick_x + stick_y * stick_y >= SPRINT_MIN_STICK_SQ;
-    let (dx, dy) = if has_stick { (stick_x, stick_y) } else { last_dir };
-    let len = (dx * dx + dy * dy).sqrt();
-    if !len.is_finite() || len <= 1e-4 {
-        return (KIU_AIR_ROLL_NONE, ctrl, None);
-    }
-    let vel_ok = vx.is_finite()
-        && vy.is_finite()
-        && vz.is_finite()
-        && vx * vx + vy * vy + vz * vz > 1e-6;
-    let seed = if !has_stick || !vel_ok {
-        Some((dx / len, -dy / len))
-    } else {
-        None
-    };
-    let cmd = if dx > 0.0 { KIU_AIR_ROLL_RIGHT } else { KIU_AIR_ROLL_LEFT };
-    (cmd, ctrl | SPRINT_FLAG_TAP_DODGE_CONSUMED, seed)
-}
-
 // KIU Air Battle glide input & barrel roll handler (`0x004E3774` USA / `0x004E3844` EUR),
 // entered from `StGlide` (`0x004E376C` fallthrough) and `StAirShootWait` / all other
 // air flight states (`0x004C4BC4..0x004C4BF0` thunks).
@@ -3387,8 +3340,7 @@ def_override!(fn override_004e3774<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
 
         let state_valid = valid_guest_ptr(roll_state_ptr);
         let pre_ctrl = mem_read32(&mut ec.ctx, SPRINT_CTRL);
-        let need_sentinel = state_valid
-            && (pre_ctrl & (SPRINT_FLAG_AIR_SUPPRESS_ROLL | SPRINT_FLAG_TAP_DODGE_AIR)) != 0;
+        let need_sentinel = state_valid && (pre_ctrl & SPRINT_FLAG_AIR_SUPPRESS_ROLL) != 0;
         let old_roll = if need_sentinel {
             let prev = mem_read8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18));
             mem_write8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18), ROLL_SENTINEL);
@@ -3433,22 +3385,15 @@ def_override!(fn override_004e3774<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
         store_last_air_dodge_dir(stick_x, stick_y);
 
         let ctrl = mem_read32(&mut ec.ctx, SPRINT_CTRL);
-        let suppress_roll = (ctrl & SPRINT_FLAG_AIR_SUPPRESS_ROLL) != 0;
-        let tap_dodge = (ctrl & SPRINT_FLAG_TAP_DODGE_AIR) != 0;
-        if !suppress_roll && !tap_dodge {
+        if (ctrl & SPRINT_FLAG_AIR_SUPPRESS_ROLL) == 0 {
             return;
         }
 
-        if suppress_roll {
-            // Suppress any native stick-reversal barrel roll trigger written by `orig_body`.
-            mem_write8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18), KIU_AIR_ROLL_NONE);
-        }
+        // Suppress any native stick-reversal barrel roll trigger written by `orig_body`.
+        mem_write8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18), KIU_AIR_ROLL_NONE);
 
         // Verify KIU's native active-flight input guards (`0x004E38B0`: `[input_ctx + 0x2D] != 0`,
-        // `0x004E380C`: `([roll_state + 0x1A] & 1) == 0`, and `dt > 0`).
-        // Previously this checked `new_timer != old_timer || new_dir != old_dir`, which broke
-        // after holding any direction or flying neutral for > `rollingInputTime_` (0.20 s)
-        // because `0x004E3B70` stops incrementing `timer` once `timer >= rollingInputTime_`.
+        // `0x004E380C`/`0x004E3A80`: `([roll_state + 0x1A] & 1) == 0`, and `dt > 0`).
         let dt = read_f32(&mut ec.ctx, time_ctx_ptr.wrapping_add(12));
         let input_enabled = mem_read8(&mut ec.ctx, input_ctx_ptr.wrapping_add(0x2D)) != 0;
         let roll_locked = (mem_read8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x1A)) & 1) != 0;
@@ -3467,54 +3412,25 @@ def_override!(fn override_004e3774<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
         let vy = read_f32(&mut ec.ctx, glide_ptr.wrapping_add(0x4C));
         let vz = read_f32(&mut ec.ctx, glide_ptr.wrapping_add(0x50));
 
-        if tap_dodge {
-            let existing = mem_read8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18));
-            let (roll_cmd, new_ctrl, seed) = air_tap_dodge_override_decision(
-                ctrl,
-                stick_x,
-                stick_y,
-                load_last_air_dodge_dir(),
-                existing,
-                cooldown,
-                vx,
-                vy,
-                vz,
-            );
-            if roll_cmd != KIU_AIR_ROLL_NONE {
-                if let Some((sx, sy)) = seed {
-                    mem_write32(&mut ec.ctx, glide_ptr.wrapping_add(0x48), sx.to_bits());
-                    mem_write32(&mut ec.ctx, glide_ptr.wrapping_add(0x4C), sy.to_bits());
-                    mem_write32(&mut ec.ctx, glide_ptr.wrapping_add(0x50), 0.0_f32.to_bits());
-                }
-                mem_write8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18), roll_cmd);
-                if new_ctrl != ctrl {
-                    mem_write32(&mut ec.ctx, SPRINT_CTRL, new_ctrl);
-                }
-                return;
+        let (roll_cmd, new_ctrl, seed) = air_barrel_roll_override_decision(
+            ctrl,
+            stick_x,
+            stick_y,
+            load_last_air_dodge_dir(),
+            cooldown,
+            vx,
+            vy,
+            vz,
+        );
+        if roll_cmd != KIU_AIR_ROLL_NONE {
+            if let Some((sx, sy)) = seed {
+                mem_write32(&mut ec.ctx, glide_ptr.wrapping_add(0x48), sx.to_bits());
+                mem_write32(&mut ec.ctx, glide_ptr.wrapping_add(0x4C), sy.to_bits());
+                mem_write32(&mut ec.ctx, glide_ptr.wrapping_add(0x50), 0.0_f32.to_bits());
             }
-        }
-
-        if suppress_roll {
-            let (roll_cmd, new_ctrl, seed) = air_barrel_roll_override_decision(
-                ctrl,
-                stick_x,
-                stick_y,
-                load_last_air_dodge_dir(),
-                cooldown,
-                vx,
-                vy,
-                vz,
-            );
-            if roll_cmd != KIU_AIR_ROLL_NONE {
-                if let Some((sx, sy)) = seed {
-                    mem_write32(&mut ec.ctx, glide_ptr.wrapping_add(0x48), sx.to_bits());
-                    mem_write32(&mut ec.ctx, glide_ptr.wrapping_add(0x4C), sy.to_bits());
-                    mem_write32(&mut ec.ctx, glide_ptr.wrapping_add(0x50), 0.0_f32.to_bits());
-                }
-                mem_write8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18), roll_cmd);
-                if new_ctrl != ctrl {
-                    mem_write32(&mut ec.ctx, SPRINT_CTRL, new_ctrl);
-                }
+            mem_write8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18), roll_cmd);
+            if new_ctrl != ctrl {
+                mem_write32(&mut ec.ctx, SPRINT_CTRL, new_ctrl);
             }
         }
     }
@@ -5651,7 +5567,7 @@ mod tests {
     }
 
     #[test]
-    fn tap_dodge_land_and_air_decisions_handle_direction_neutral_and_blocks() {
+    fn tap_dodge_land_decision_handles_direction_neutral_and_subsamples() {
         // Land: moving stick in Classic mode keeps held direction and injects flick.
         assert_eq!(
             tap_dodge_land_override_result(SPRINT_FLAG_TAP_DODGE, 0x04, -1.0, 0.0),
@@ -5669,34 +5585,8 @@ mod tests {
             tap_dodge_land_override_result(ded | SPRINT_FLAG_TAP_DODGE_CONSUMED, 0x40, 0.0, 0.0),
             Some((KIU_FLICK_BIT | KIU_DIR_SOUTH_BIT, ded | SPRINT_FLAG_TAP_DODGE_CONSUMED, true))
         );
-        // Land: Air Tap Dodge flag alone must NEVER be stolen/consumed by Land HID poll!
-        assert_eq!(tap_dodge_land_override_result(SPRINT_FLAG_TAP_DODGE_AIR, 0, 0.0, 0.0), None);
         // Land: no tap dodge flag -> None.
         assert_eq!(tap_dodge_land_override_result(0, 0, 1.0, 0.0), None);
-
-        // Air: Land flag alone does not fire Air barrel roll; Air flag rolls right when holding right.
-        assert_eq!(
-            air_tap_dodge_override_decision(SPRINT_FLAG_TAP_DODGE, 1.0, 0.0, (-1.0, 0.0), 0, 0.0, 1.0, 0.0, 0.0),
-            (KIU_AIR_ROLL_NONE, SPRINT_FLAG_TAP_DODGE, None)
-        );
-        assert_eq!(
-            air_tap_dodge_override_decision(SPRINT_FLAG_TAP_DODGE_AIR, 1.0, 0.0, (-1.0, 0.0), 0, 0.0, 1.0, 0.0, 0.0),
-            (KIU_AIR_ROLL_RIGHT, SPRINT_FLAG_TAP_DODGE_AIR | SPRINT_FLAG_TAP_DODGE_CONSUMED, None)
-        );
-        // Air: neutral stick falls back to last_dir (default left) and seeds velocity.
-        assert_eq!(
-            air_tap_dodge_override_decision(SPRINT_FLAG_TAP_DODGE_AIR, 0.0, 0.0, (-1.0, 0.0), 0, 0.0, 0.0, 0.0, 0.0),
-            (KIU_AIR_ROLL_LEFT, SPRINT_FLAG_TAP_DODGE_AIR | SPRINT_FLAG_TAP_DODGE_CONSUMED, Some((-1.0, 0.0)))
-        );
-        // Air: cooldown > 0 or existing native roll blocks Tap Dodge cleanly.
-        assert_eq!(
-            air_tap_dodge_override_decision(SPRINT_FLAG_TAP_DODGE_AIR, 1.0, 0.0, (-1.0, 0.0), 0, 0.2, 1.0, 0.0, 0.0),
-            (KIU_AIR_ROLL_NONE, SPRINT_FLAG_TAP_DODGE_AIR, None)
-        );
-        assert_eq!(
-            air_tap_dodge_override_decision(SPRINT_FLAG_TAP_DODGE_AIR, 1.0, 0.0, (-1.0, 0.0), 1, 0.0, 1.0, 0.0, 0.0),
-            (KIU_AIR_ROLL_NONE, SPRINT_FLAG_TAP_DODGE_AIR, None)
-        );
     }
 
     #[test]

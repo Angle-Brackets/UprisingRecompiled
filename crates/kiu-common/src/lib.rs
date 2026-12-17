@@ -132,14 +132,9 @@ pub const SPRINT_FLAG_AIR_ROLL_CONSUMED: u32 = 1 << 6;
 /// KIU's native dash/dodge flick in the held movement direction (or backward when
 /// neutral), breaking out of continuous `StDash` sprint if Pit is already sprinting.
 pub const SPRINT_FLAG_TAP_DODGE: u32 = 1 << 7;
-/// Set by `override_0060f94c` (Land) or `override_004e3774` (Air) once Tap Dodge
-/// has been consumed on the current game tick so a single tap never double-dodges.
+/// Set by `override_0060f94c` once Land Tap Dodge has been consumed on the current
+/// game tick so a single tap never double-dodges.
 pub const SPRINT_FLAG_TAP_DODGE_CONSUMED: u32 = 1 << 8;
-/// One-shot Dedicated Tap Dodge trigger for Air Battles (`override_004e3774`).
-/// Kept separate from `SPRINT_FLAG_TAP_DODGE` so `override_0060f94c` (which runs
-/// before flight updates on every HID poll) never steals or consumes Air Battle
-/// barrel-roll presses or injects downward stick lean during flight.
-pub const SPRINT_FLAG_TAP_DODGE_AIR: u32 = 1 << 9;
 
 /// Host mailbox sixth and seventh words (`HOST_MAILBOX_VADDR + 20` / `+ 24`)
 /// holding direct on-foot free-camera pan deltas `(dx, dy)` in bottom-screen pixels.

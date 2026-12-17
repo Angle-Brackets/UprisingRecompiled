@@ -1747,13 +1747,12 @@ impl Keys {
 
     /// The movement & combat actions Air Battles use, each with its own Flight binding
     /// (`Settings::flight_keys`). Everything else in flight keeps the Ground binding.
-    pub const KIU_FLIGHT_ACTIONS: [(usize, &'static str); 13] = [
+    pub const KIU_FLIGHT_ACTIONS: [(usize, &'static str); 12] = [
         (12, "Fly Up (Circle Up)"),
         (13, "Fly Down (Circle Down)"),
         (14, "Fly Left (Circle Left)"),
         (15, "Fly Right (Circle Right)"),
         (23, "Barrel Roll"),
-        (31, "Tap Dodge (Barrel Roll)"),
         (4, "Fire / Attack (L)"),
         (16, "Fire / Attack Alt (ZL)"),
         (3, "Center Reticle (Y)"),
@@ -1763,10 +1762,10 @@ impl Keys {
         (11, "Next Power (D-Right)"),
     ];
 
-    /// Ground-only actions (Z-target, cameras, zoom, vehicles). In flight they keep their
+    /// Ground-only actions (Z-target, cameras, zoom, vehicles, Land Tap Dodge). In flight they keep their
     /// Ground binding unless a Flight action was given that input (a Flight binding that
     /// differs from its Ground one), so a key moved for flying never also fires a Ground action.
-    const GROUND_ONLY: [usize; 7] = [5, 24, 25, 26, 27, 29, 30];
+    const GROUND_ONLY: [usize; 8] = [5, 24, 25, 26, 27, 29, 30, 31];
 
     /// The bindings in effect during Air Battles: these Ground bindings with the Flight
     /// actions taken from `flight`.
@@ -2037,9 +2036,8 @@ impl PadButtons {
         [(17, "Exit Vehicle", true), (18, "Vehicle Special (Dash / Jump / Shield)", true)];
 
     /// The actions Air Battles use, each with its own Flight binding (`Settings::flight_pad`).
-    pub const KIU_FLIGHT_ACTIONS: [(usize, &'static str, bool); 10] = [
+    pub const KIU_FLIGHT_ACTIONS: [(usize, &'static str, bool); 9] = [
         (14, "Barrel Roll", true),
-        (20, "Tap Dodge (Barrel Roll)", true),
         (4, "Fire / Attack (L)", false),
         (12, "Fire / Attack Alt (ZL)", true),
         (13, "Fire / Attack Alt (ZR)", true),
@@ -2059,9 +2057,9 @@ impl PadButtons {
         (16, "Toggle Match Team Bars", true),
     ];
 
-    /// Ground-only actions (Z-target, free camera, Menu / Dodge, vehicles, center camera), see
+    /// Ground-only actions (Z-target, free camera, Menu / Dodge, vehicles, center camera, Land Tap Dodge), see
     /// [`Keys::for_flight`]. In flight, Center Camera recenters the reticle on its Ground button.
-    const GROUND_ONLY: [usize; 6] = [2, 5, 15, 17, 18, 19];
+    const GROUND_ONLY: [usize; 7] = [2, 5, 15, 17, 18, 19, 20];
 
     /// The buttons in effect during Air Battles: these Ground buttons with the Flight
     /// actions taken from `flight`.

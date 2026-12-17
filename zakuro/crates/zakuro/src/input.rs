@@ -184,23 +184,13 @@ impl SprintController {
         *mailbox_word = flags | tap_dodge_consumed;
     }
 
-    /// ORs the Dedicated Tap Dodge bit (`SPRINT_FLAG_TAP_DODGE` on foot or
-    /// `SPRINT_FLAG_TAP_DODGE_AIR` while flying) into `mailbox_word` on the press
-    /// edge of the Dodge binding, without disturbing Sprint / Manual Air Barrel
-    /// Roll bits or letting Land HID polling steal Air barrel rolls.
-    pub fn step_tap_dodge(
-        &mut self,
-        on_foot: bool,
-        flying: bool,
-        dodge_held: bool,
-        mailbox_word: &mut u32,
-    ) {
+    /// ORs the Dedicated Tap Dodge bit (`SPRINT_FLAG_TAP_DODGE`) into `mailbox_word`
+    /// on the press edge of the Dodge binding during Land Battles, without disturbing
+    /// Sprint / Manual Air Barrel Roll bits.
+    pub fn step_tap_dodge(&mut self, on_foot: bool, dodge_held: bool, mailbox_word: &mut u32) {
         let consumed = (*mailbox_word & kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED) != 0;
-        *mailbox_word &= !(kiu_common::SPRINT_FLAG_TAP_DODGE
-            | kiu_common::SPRINT_FLAG_TAP_DODGE_AIR
-            | kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED);
-        let in_battle = on_foot || flying;
-        if !in_battle {
+        *mailbox_word &= !(kiu_common::SPRINT_FLAG_TAP_DODGE | kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED);
+        if !on_foot {
             self.dodge_prev_held = dodge_held;
             self.dodge_ttl = 0;
             self.dodge_sent = false;
@@ -215,11 +205,7 @@ impl SprintController {
         }
         self.dodge_prev_held = dodge_held;
         if self.dodge_ttl > 0 {
-            *mailbox_word |= if flying {
-                kiu_common::SPRINT_FLAG_TAP_DODGE_AIR
-            } else {
-                kiu_common::SPRINT_FLAG_TAP_DODGE
-            };
+            *mailbox_word |= kiu_common::SPRINT_FLAG_TAP_DODGE;
             self.dodge_ttl -= 1;
             self.dodge_sent = true;
         } else {
@@ -1615,7 +1601,7 @@ impl Keyboard {
             let overlap = self.buttons_matching(self.keys.sprint);
             buttons.remove(overlap);
         }
-        if (self.on_foot || self.game == Some(AimMode::Air))
+        if self.on_foot
             && self.dodge_held()
             && self.keys.dodge != KeyBind::Unbound
         {
@@ -2804,9 +2790,8 @@ mod tests {
 
         // Frame 1: press Tap Dodge in Classic mode on foot -> SPRINT_FLAG_TAP_DODGE set.
         sc.step(SprintMode::Classic, true, false, false, &mut word);
-        sc.step_tap_dodge(true, false, true, &mut word);
+        sc.step_tap_dodge(true, true, &mut word);
         assert_ne!(word & kiu_common::SPRINT_FLAG_TAP_DODGE, 0);
-        assert_eq!(word & kiu_common::SPRINT_FLAG_TAP_DODGE_AIR, 0);
 
         // Guest override consumes Tap Dodge on Tick 1.
         word |= kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED;
@@ -2814,15 +2799,13 @@ mod tests {
         // Frame 2: `step()` runs before `step_tap_dodge()` and must preserve CONSUMED
         // so `step_tap_dodge()` immediately cancels the remaining TTL buffer.
         sc.step(SprintMode::Classic, true, false, false, &mut word);
-        sc.step_tap_dodge(true, false, true, &mut word);
+        sc.step_tap_dodge(true, true, &mut word);
         assert_eq!(word & kiu_common::SPRINT_FLAG_TAP_DODGE, 0, "must not re-fire after guest consumed");
         assert_eq!(word & kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED, 0, "consumed ack must be cleared");
 
-        // In Air Battle, pressing Tap Dodge sets ONLY SPRINT_FLAG_TAP_DODGE_AIR so Land HID
-        // polling (`override_0060f94c`) never steals or consumes Air barrel rolls.
-        sc.step_tap_dodge(false, true, false, &mut word);
-        sc.step_tap_dodge(false, true, true, &mut word);
+        // Off-foot (e.g. Air Battle), Tap Dodge stays inactive (Air uses Barrel Roll).
+        sc.step_tap_dodge(false, false, &mut word);
+        sc.step_tap_dodge(false, true, &mut word);
         assert_eq!(word & kiu_common::SPRINT_FLAG_TAP_DODGE, 0);
-        assert_ne!(word & kiu_common::SPRINT_FLAG_TAP_DODGE_AIR, 0);
     }
 }
