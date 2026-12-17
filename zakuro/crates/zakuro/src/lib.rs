@@ -4370,18 +4370,50 @@ impl App {
                     };
                     let dir = data_dir.join("presets");
                     let _ = std::fs::create_dir_all(&dir);
-                    let dest = dir.join(scope.default_filename());
+                    let suggested = scope.default_filename();
+                    let dest = dir.join(suggested);
                     if self.export_settings_preset(scope, &dest) {
-                        let _ = android_bridge::share_log_file(&dest);
+                        let _ = android_bridge::export_file_to_user(&dest, suggested, "application/toml");
                     }
                     return;
                 }
-                PendingDialogKind::ImportSaveFolder
-                | PendingDialogKind::ExportSave
-                | PendingDialogKind::ChooseFolder => {
+                PendingDialogKind::ExportSave => {
+                    let Some(data_dir) = self.data_dir.clone() else {
+                        self.menus.save_notice =
+                            Some((true, "No data directory configured.".to_owned()));
+                        return;
+                    };
+                    let program_id = self.active_mod_program_id();
+                    let suggested = format!("uprising-save-{}.zip", saves::title_id_hex(program_id));
+                    let dest_zip = data_dir.join("save_backups").join(&suggested);
+                    match saves::export_to_zip_for(&data_dir, program_id, &dest_zip) {
+                        Ok(files) => {
+                            if android_bridge::export_file_to_user(&dest_zip, &suggested, "application/zip") {
+                                self.menus.save_notice = Some((
+                                    false,
+                                    format!(
+                                        "Prepared {} save file(s) ({}) — choose where to save {suggested}.",
+                                        files.len(),
+                                        files.join(", ")
+                                    ),
+                                ));
+                            } else {
+                                self.menus.save_notice = Some((
+                                    true,
+                                    "Could not open Android file saver for save backup.".to_owned(),
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            self.menus.save_notice = Some((true, err));
+                        }
+                    }
+                    return;
+                }
+                PendingDialogKind::ImportSaveFolder | PendingDialogKind::ChooseFolder => {
                     self.menus.save_notice = Some((
                         true,
-                        "Select individual files (.SAV / .zip) on Android instead of folders.".to_owned(),
+                        "Select a .zip backup or .SAV files via Import .SAV Files on Android.".to_owned(),
                     ));
                     return;
                 }
@@ -4399,8 +4431,8 @@ impl App {
             let (dialog, mode) = match kind {
                 PendingDialogKind::ImportSaveFiles => (
                     rfd::FileDialog::new()
-                        .set_title("Select Decrypted 3DS Save Files (.SAV)")
-                        .add_filter("3DS Save Files (.SAV)", &["sav", "SAV"]),
+                        .set_title("Select Decrypted 3DS Save Files (.SAV or .zip Backup)")
+                        .add_filter("3DS Saves (.SAV / .zip)", &["sav", "SAV", "zip", "ZIP"]),
                     DialogMode::PickFiles,
                 ),
                 PendingDialogKind::ImportSaveFolder => (

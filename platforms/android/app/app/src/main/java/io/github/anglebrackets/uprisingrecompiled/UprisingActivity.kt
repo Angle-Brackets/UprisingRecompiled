@@ -60,8 +60,17 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         object CustomDriver : PickerRequest()
     }
 
+    private data class ExportRequest(
+        val sourcePath: String,
+        val suggestedName: String,
+        val mimeType: String,
+    )
+
     @Volatile
     private var activePicker: PickerRequest? = null
+
+    @Volatile
+    private var activeExport: ExportRequest? = null
 
     @Volatile
     private var gyroRequestedByGame: Boolean = false
@@ -108,6 +117,61 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
     private external fun nativeOnGyroSample(gx: Float, gy: Float, gz: Float, dtSec: Float)
     private external fun nativeOnFilePicked(requestId: Int, path: String?)
     private external fun nativeSetCustomDriverResult(path: String?, name: String?)
+
+    private val createDocumentLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val req = activeExport
+            activeExport = null
+            val uri = result.data?.data
+            if (req == null || result.resultCode != RESULT_OK || uri == null) {
+                return@registerForActivityResult
+            }
+            Thread({
+                try {
+                    val src = File(req.sourcePath)
+                    if (!src.isFile) {
+                        Log.w(TAG, "exportFileToUser: missing source ${req.sourcePath}")
+                        return@Thread
+                    }
+                    contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                        src.inputStream().use { inp -> inp.copyTo(out, 262_144) }
+                    }
+                    Log.i(TAG, "Exported ${req.suggestedName} to $uri")
+                } catch (t: Throwable) {
+                    Log.e(TAG, "exportFileToUser failed for ${req.suggestedName}", t)
+                }
+            }, "uprising-saf-export").start()
+        }
+
+    private val openMultipleDocumentsLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
+            val req = activePicker
+            activePicker = null
+            if (req == null) return@registerForActivityResult
+            if (uris.isEmpty()) {
+                when (req) {
+                    is PickerRequest.Document -> nativeOnFilePicked(req.requestId, null)
+                    is PickerRequest.CustomDriver -> nativeSetCustomDriverResult(null, null)
+                }
+                return@registerForActivityResult
+            }
+            Thread({
+                when (req) {
+                    is PickerRequest.Document -> {
+                        val importedPath = if (uris.size == 1) {
+                            importDocumentToAppDir(uris[0], req.subdirHint)
+                        } else {
+                            importDocumentsToBatchDir(uris, req.subdirHint)
+                        }
+                        nativeOnFilePicked(req.requestId, importedPath)
+                    }
+                    is PickerRequest.CustomDriver -> {
+                        val (drvPath, drvName) = installCustomDriverFromUri(uris[0])
+                        nativeSetCustomDriverResult(drvPath, drvName)
+                    }
+                }
+            }, "uprising-saf-import-multi").start()
+        }
 
     private val openDocumentLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -446,7 +510,11 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
             } else {
                 arrayOf("*/*")
             }
-            openDocumentLauncher.launch(mimes)
+            if (subdirHint == "save") {
+                openMultipleDocumentsLauncher.launch(mimes)
+            } else {
+                openDocumentLauncher.launch(mimes)
+            }
         }
     }
 
@@ -456,6 +524,45 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
             if (activePicker != null) return@runOnUiThread
             activePicker = PickerRequest.CustomDriver
             openDocumentLauncher.launch(arrayOf("*/*"))
+        }
+    }
+
+    // Called from Rust JNI (`android_bridge.rs`) — opens Android's native "Save As..."
+    // document picker (ACTION_CREATE_DOCUMENT) so users can save backups or presets
+    // straight to Downloads, Documents, or Drive (falls back to Share sheet if unavailable).
+    fun exportFileToUser(sourcePath: String, suggestedName: String, mimeType: String) {
+        runOnUiThread {
+            val file = File(sourcePath)
+            if (!file.isFile) {
+                Log.w(TAG, "exportFileToUser: missing $sourcePath")
+                return@runOnUiThread
+            }
+            if (activeExport != null) return@runOnUiThread
+            val safeMime = mimeType.ifBlank { "application/octet-stream" }
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = safeMime
+                putExtra(Intent.EXTRA_TITLE, suggestedName.ifBlank { file.name })
+            }
+            try {
+                activeExport = ExportRequest(sourcePath, suggestedName.ifBlank { file.name }, safeMime)
+                createDocumentLauncher.launch(intent)
+            } catch (t: Throwable) {
+                activeExport = null
+                Log.w(TAG, "ACTION_CREATE_DOCUMENT unavailable, falling back to Share sheet", t)
+                try {
+                    val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+                    val share = Intent(Intent.ACTION_SEND).apply {
+                        type = safeMime
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        putExtra(Intent.EXTRA_SUBJECT, suggestedName.ifBlank { file.name })
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(Intent.createChooser(share, "Save ${suggestedName.ifBlank { file.name }}"))
+                } catch (t2: Throwable) {
+                    Log.e(TAG, "Fallback share failed for $sourcePath", t2)
+                }
+            }
         }
     }
 
@@ -1032,6 +1139,48 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
             destFile.absolutePath
         } catch (t: Throwable) {
             Log.e(TAG, "SAF import failed for $uri", t)
+            null
+        }
+    }
+
+    private fun importDocumentsToBatchDir(uris: List<Uri>, subdirHint: String): String? {
+        return try {
+            val safeSubdir = subdirHint.replace(Regex("[^A-Za-z0-9_-]"), "").ifBlank { "misc" }
+            val parentDir = File(resolveAppDataDir(), "imported/$safeSubdir").apply { mkdirs() }
+            parentDir.listFiles { f -> f.isDirectory && f.name.startsWith("batch-") }?.forEach { old ->
+                old.deleteRecursively()
+            }
+            val batchDir = File(parentDir, "batch-${System.currentTimeMillis()}").apply { mkdirs() }
+            var copied = 0
+            for (uri in uris) {
+                val filename = queryDisplayName(uri)
+                val destFile = File(batchDir, filename)
+                val tmpFile = File(batchDir, "$filename.tmp")
+                try {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            input.copyTo(output, 262_144)
+                        }
+                    } ?: continue
+                    if (destFile.exists()) destFile.delete()
+                    if (!tmpFile.renameTo(destFile)) {
+                        tmpFile.copyTo(destFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+                    copied++
+                } catch (t: Throwable) {
+                    tmpFile.delete()
+                    Log.w(TAG, "SAF multi-import skipped $uri", t)
+                }
+            }
+            if (copied > 0) {
+                batchDir.absolutePath
+            } else {
+                batchDir.deleteRecursively()
+                null
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "SAF multi-import failed", t)
             null
         }
     }

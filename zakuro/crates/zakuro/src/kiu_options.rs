@@ -7552,15 +7552,26 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                 row(
                     ui,
                     "Import 3DS save",
-                    "Import decrypted 00.SAV–03.SAV files or a Checkpoint / JKSM / Citra / Azahar / Switch save folder. Replaces active save after backing it up to save_backups/.",
+                    if cfg!(target_os = "android") {
+                        "Pick a save backup .zip or multi-select decrypted 00.SAV–03.SAV files (Checkpoint / Citra / Azahar / Switch). Replaces active save after backing it up to save_backups/."
+                    } else {
+                        "Import decrypted 00.SAV–03.SAV files, a .zip backup, or a Checkpoint / JKSM / Citra / Azahar / Switch save folder. Replaces active save after backing it up to save_backups/."
+                    },
                     |ui| {
                         ui.add_enabled_ui(!menus.dialog_open, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
-                                if parchment_button(ui, "Import .SAV Files...", vec2(152.0, 28.0), true).clicked() {
+                                let import_label = if cfg!(target_os = "android") {
+                                    "Import .SAV / .zip..."
+                                } else {
+                                    "Import .SAV Files..."
+                                };
+                                if parchment_button(ui, import_label, vec2(158.0, 28.0), true).clicked() {
                                     actions.push(Action::ImportSaveFiles);
                                 }
-                                if parchment_button(ui, "Import Folder...", vec2(146.0, 28.0), false).clicked() {
+                                if !cfg!(target_os = "android")
+                                    && parchment_button(ui, "Import Folder...", vec2(146.0, 28.0), false).clicked()
+                                {
                                     actions.push(Action::ImportSaveFolder);
                                 }
                             });
@@ -7570,17 +7581,28 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                 );
                 row(
                     ui,
-                    "Backup & folder",
-                    "Export a 3DS/Switch-compatible backup or open the live save folder.",
+                    if cfg!(target_os = "android") { "Export backup" } else { "Backup & folder" },
+                    if cfg!(target_os = "android") {
+                        "Save a 3DS/Switch/PC-compatible .zip backup of your live save via Android's Save As picker."
+                    } else {
+                        "Export a 3DS/Switch-compatible backup or open the live save folder."
+                    },
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             ui.add_enabled_ui(!menus.dialog_open, |ui| {
-                                if parchment_button(ui, "Export Backup...", vec2(152.0, 28.0), false).clicked() {
+                                let export_label = if cfg!(target_os = "android") {
+                                    "Export Backup (.zip)..."
+                                } else {
+                                    "Export Backup..."
+                                };
+                                if parchment_button(ui, export_label, vec2(158.0, 28.0), false).clicked() {
                                     actions.push(Action::ExportSave);
                                 }
                             });
-                            if parchment_button(ui, "Open Save Folder", vec2(146.0, 28.0), false).clicked() {
+                            if !cfg!(target_os = "android")
+                                && parchment_button(ui, "Open Save Folder", vec2(146.0, 28.0), false).clicked()
+                            {
                                 actions.push(Action::OpenSaveFolder);
                             }
                         })

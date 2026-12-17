@@ -587,6 +587,21 @@ mod imp {
         })
     }
 
+    pub fn export_file_to_user(path: &Path, suggested_name: &str, mime_type: &str) -> bool {
+        with_activity(|env, act| {
+            let p = env.new_string(path.to_string_lossy().as_ref())?;
+            let name = env.new_string(suggested_name)?;
+            let mime = env.new_string(mime_type)?;
+            env.call_method(
+                act,
+                "exportFileToUser",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&p), JValue::Object(&name), JValue::Object(&mime)],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn copy_to_clipboard(text: &str) -> bool {
         with_activity(|env, act| {
             let jtext = env.new_string(text)?;
@@ -961,6 +976,10 @@ mod imp {
         false
     }
 
+    pub fn export_file_to_user(_path: &Path, _suggested_name: &str, _mime_type: &str) -> bool {
+        false
+    }
+
     pub fn copy_to_clipboard(_text: &str) -> bool {
         false
     }
@@ -995,10 +1014,10 @@ mod imp {
 }
 
 pub use imp::{
-    app_installed_unix_secs, copy_to_clipboard, finish_and_exit, http_get_text, open_custom_driver_picker,
-    open_saf_document, open_url, push_secondary_screen_frame, set_gyro_enabled, set_orientation_mode,
-    set_secondary_display_mode, set_soft_keyboard_visible, set_task_icon, share_log_file, system_property,
-    vibrate_ms,
+    app_installed_unix_secs, copy_to_clipboard, export_file_to_user, finish_and_exit, http_get_text,
+    open_custom_driver_picker, open_saf_document, open_url, push_secondary_screen_frame,
+    set_gyro_enabled, set_orientation_mode, set_secondary_display_mode, set_soft_keyboard_visible,
+    set_task_icon, share_log_file, system_property, vibrate_ms,
 };
 
 #[cfg(test)]
