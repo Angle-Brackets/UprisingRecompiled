@@ -2814,7 +2814,14 @@ pub fn tap_dodge_land_override_result(
     stick_x: f32,
     stick_y: f32,
 ) -> Option<(u32, u32, bool)> {
-    if (ctrl & SPRINT_FLAG_TAP_DODGE) == 0 || (ctrl & SPRINT_FLAG_TAP_DODGE_CONSUMED) != 0 {
+    // Do NOT bail on `SPRINT_FLAG_TAP_DODGE_CONSUMED` within the same KIU tick:
+    // at 30 FPS KIU runs `f_0060F94C` on two 60 Hz HID sub-samples back-to-back
+    // before `TryStartDash` reads `[ctrl_state + 0x1C]`. If sub-sample #2 returned
+    // 0, it would overwrite sub-sample #1's rising edge and neutral lean before
+    // `StStand`/`StWalk` ever saw it. Instead, `SprintController::step_tap_dodge`
+    // clears `SPRINT_FLAG_TAP_DODGE` on the very next host frame once `CONSUMED`
+    // is observed.
+    if (ctrl & SPRINT_FLAG_TAP_DODGE) == 0 {
         return None;
     }
     let len_sq = if stick_x.is_finite() && stick_y.is_finite() {
@@ -5616,10 +5623,11 @@ mod tests {
             tap_dodge_land_override_result(ded, 0x40, 0.0, 0.0),
             Some((KIU_FLICK_BIT | KIU_DIR_SOUTH_BIT, ded | SPRINT_FLAG_TAP_DODGE_CONSUMED, true))
         );
-        // Once consumed on the current tick, subsequent 60 Hz sub-samples must NOT re-trigger.
+        // Second 60 Hz HID sub-sample in the same KIU tick must still emit the flick
+        // so it does not wipe sub-sample #1's `[ctrl_state + 0x1C]` rising edge.
         assert_eq!(
             tap_dodge_land_override_result(ded | SPRINT_FLAG_TAP_DODGE_CONSUMED, 0x40, 0.0, 0.0),
-            None
+            Some((KIU_FLICK_BIT | KIU_DIR_SOUTH_BIT, ded | SPRINT_FLAG_TAP_DODGE_CONSUMED, true))
         );
         // Land: no tap dodge flag -> None.
         assert_eq!(tap_dodge_land_override_result(0, 0, 1.0, 0.0), None);
