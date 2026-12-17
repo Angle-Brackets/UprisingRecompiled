@@ -13392,9 +13392,14 @@ struct Pending {
 }
 
 /// whether draws shade ahead, ZAKURO_SHADE_AHEAD=0 for one at a time.
+/// Enabled by default on Android so stock mobile GPUs using CPU vertex shading
+/// pipeline shading across Snapdragon/big.LITTLE cores instead of stalling the GPU thread.
 fn shade_ahead_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZAKURO_SHADE_AHEAD").is_ok_and(|value| value != "0"))
+    *ON.get_or_init(|| match std::env::var("ZAKURO_SHADE_AHEAD") {
+        Ok(value) => value != "0",
+        Err(_) => cfg!(target_os = "android"),
+    })
 }
 
 /// whether a draw has anything of its own to do before its vertices are

@@ -843,7 +843,7 @@ impl VulkanPresenter {
         !self.waits
             && !self.async_disabled
             && AsyncPresenter::wanted(self.vendor_id)
-            && !cfg!(any(target_os = "horizon", target_os = "android"))
+            && !cfg!(target_os = "horizon")
     }
 
     /// has the present thread finish everything it was given, so the
@@ -1041,6 +1041,7 @@ impl VulkanPresenter {
             return;
         }
         self.drain_async();
+        self.acquire_pool_dirty = true;
         let queue_lock = self.shared.as_ref().map(|shared| shared.queue_lock.clone());
         let _queue = queue_lock.as_ref().map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         unsafe {

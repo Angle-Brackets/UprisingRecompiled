@@ -17,11 +17,17 @@ fn queue() -> &'static Queue {
     static QUEUE: OnceLock<&'static Queue> = OnceLock::new();
     QUEUE.get_or_init(|| {
         let queue: &'static Queue = Box::leak(Box::new(Queue { jobs: Mutex::new(VecDeque::new()), wake: Condvar::new() }));
-        let helpers = std::env::var("ZAKURO_SHADE_HELPERS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1);
+        let default_helpers = if cfg!(target_os = "android") { 2 } else { 1 };
+        let helpers = std::env::var("ZAKURO_SHADE_HELPERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(default_helpers)
+            .max(1);
+        let stack_size = if cfg!(target_os = "android") { 512 * 1024 } else { 256 * 1024 };
         for index in 0..helpers {
             std::thread::Builder::new()
                 .name(format!("shade helper {index}"))
-                .stack_size(256 * 1024)
+                .stack_size(stack_size)
                 .spawn(move || {
                     crate::thread_role("shade", index);
                     loop {

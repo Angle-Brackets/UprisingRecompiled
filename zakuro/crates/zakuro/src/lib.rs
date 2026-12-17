@@ -116,9 +116,25 @@ pub fn run_kiu_with_icon(window_icon: Option<&'static [u8]>) {
 
 /// Runs Kid Icarus: Uprising Recompiled on Android using `GameActivity`.
 #[cfg(target_os = "android")]
+fn android_thread_role(role: &str, _index: usize) {
+    if role == "compiler" {
+        // Lower background shader compiler thread priority so pipeline compilation
+        // does not starve the CPU/GPU emulation or shading threads on big.LITTLE SoCs.
+        unsafe extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        const PRIO_PROCESS: i32 = 0;
+        unsafe {
+            setpriority(PRIO_PROCESS, 0, 6);
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
 pub fn run_android(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
+    let _ = zakuro_gpu::THREAD_ROLE.set(android_thread_role);
     report::init();
     if let Some(prop) = android_bridge::system_property("debug.zakuro.force_vk11") {
         if matches!(prop.trim(), "1" | "true" | "yes" | "TRUE") {

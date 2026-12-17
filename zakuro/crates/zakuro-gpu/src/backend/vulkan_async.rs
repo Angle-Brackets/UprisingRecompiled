@@ -108,7 +108,7 @@ impl AsyncPresenter {
     /// whether the thread is used for this GPU/platform:
     /// - `ZAKURO_ASYNC_PRESENT=0|false|off` forces it off
     /// - `ZAKURO_ASYNC_PRESENT=1|true|on` forces it on
-    /// - otherwise default-on on Linux + NVIDIA, Windows (non-AMD), and macOS,
+    /// - otherwise default-on on Linux + NVIDIA, Windows (non-AMD), macOS, and Android,
     ///   and opt-in on AMD/non-NVIDIA Linux and Windows + AMD.
     pub(super) fn wanted(vendor_id: u32) -> bool {
         let env = std::env::var("ZAKURO_ASYNC_PRESENT").ok();
@@ -117,6 +117,7 @@ impl AsyncPresenter {
             cfg!(target_os = "linux"),
             cfg!(target_os = "windows"),
             cfg!(target_os = "macos"),
+            cfg!(target_os = "android"),
             vendor_id,
         )
     }
@@ -126,6 +127,7 @@ impl AsyncPresenter {
         is_linux: bool,
         is_windows: bool,
         is_macos: bool,
+        is_android: bool,
         vendor_id: u32,
     ) -> bool {
         if let Some(raw) = env_override {
@@ -138,6 +140,7 @@ impl AsyncPresenter {
         (is_linux && vendor_id == NVIDIA_VENDOR_ID)
             || (is_windows && vendor_id != AMD_VENDOR_ID)
             || is_macos
+            || is_android
     }
 
     pub(super) fn new(
@@ -242,6 +245,7 @@ fn drain_shared(shared: &Shared, timeout: Duration) -> DrainOutcome {
     }
     if !timed_out {
         state.cancel_acquire = false;
+        state.error = None;
     }
     state.stale = false;
     let acquired = if timed_out {
@@ -382,32 +386,37 @@ mod tests {
     #[test]
     fn wanted_defaults_on_for_linux_nvidia_and_windows_non_amd() {
         // Linux + NVIDIA: default on unless explicitly disabled
-        assert!(AsyncPresenter::wanted_for(None, true, false, false, NVIDIA_VENDOR_ID));
-        assert!(!AsyncPresenter::wanted_for(Some("0"), true, false, false, NVIDIA_VENDOR_ID));
-        assert!(!AsyncPresenter::wanted_for(Some("false"), true, false, false, NVIDIA_VENDOR_ID));
+        assert!(AsyncPresenter::wanted_for(None, true, false, false, false, NVIDIA_VENDOR_ID));
+        assert!(!AsyncPresenter::wanted_for(Some("0"), true, false, false, false, NVIDIA_VENDOR_ID));
+        assert!(!AsyncPresenter::wanted_for(Some("false"), true, false, false, false, NVIDIA_VENDOR_ID));
 
         // Linux + AMD / Intel: opt-in by default
-        assert!(!AsyncPresenter::wanted_for(None, true, false, false, AMD_VENDOR_ID));
-        assert!(!AsyncPresenter::wanted_for(None, true, false, false, 0x8086));
+        assert!(!AsyncPresenter::wanted_for(None, true, false, false, false, AMD_VENDOR_ID));
+        assert!(!AsyncPresenter::wanted_for(None, true, false, false, false, 0x8086));
 
         // Windows + non-AMD (NVIDIA, Intel): default on unless explicitly disabled
-        assert!(AsyncPresenter::wanted_for(None, false, true, false, NVIDIA_VENDOR_ID));
-        assert!(AsyncPresenter::wanted_for(None, false, true, false, 0x8086));
-        assert!(!AsyncPresenter::wanted_for(Some("0"), false, true, false, NVIDIA_VENDOR_ID));
+        assert!(AsyncPresenter::wanted_for(None, false, true, false, false, NVIDIA_VENDOR_ID));
+        assert!(AsyncPresenter::wanted_for(None, false, true, false, false, 0x8086));
+        assert!(!AsyncPresenter::wanted_for(Some("0"), false, true, false, false, NVIDIA_VENDOR_ID));
 
         // Windows + AMD: opt-in by default
-        assert!(!AsyncPresenter::wanted_for(None, false, true, false, AMD_VENDOR_ID));
+        assert!(!AsyncPresenter::wanted_for(None, false, true, false, false, AMD_VENDOR_ID));
 
         // macOS (MoltenVK): default on unless explicitly disabled
-        assert!(AsyncPresenter::wanted_for(None, false, false, true, 0x106B)); // Apple
-        assert!(!AsyncPresenter::wanted_for(Some("0"), false, false, true, 0x106B));
+        assert!(AsyncPresenter::wanted_for(None, false, false, true, false, 0x106B)); // Apple
+        assert!(!AsyncPresenter::wanted_for(Some("0"), false, false, true, false, 0x106B));
+
+        // Android (Adreno / Mali / Turnip): default on unless explicitly disabled
+        assert!(AsyncPresenter::wanted_for(None, false, false, false, true, 0x5143)); // Qualcomm
+        assert!(AsyncPresenter::wanted_for(None, false, false, false, true, 0x13B5)); // ARM Mali
+        assert!(!AsyncPresenter::wanted_for(Some("0"), false, false, false, true, 0x5143));
 
         // Other platforms: opt-in by default
-        assert!(!AsyncPresenter::wanted_for(None, false, false, false, NVIDIA_VENDOR_ID));
+        assert!(!AsyncPresenter::wanted_for(None, false, false, false, false, NVIDIA_VENDOR_ID));
 
         // Explicit opt-in enables on any platform/vendor
-        assert!(AsyncPresenter::wanted_for(Some("1"), false, true, false, AMD_VENDOR_ID));
-        assert!(AsyncPresenter::wanted_for(Some("true"), true, false, false, AMD_VENDOR_ID));
+        assert!(AsyncPresenter::wanted_for(Some("1"), false, true, false, false, AMD_VENDOR_ID));
+        assert!(AsyncPresenter::wanted_for(Some("true"), true, false, false, false, AMD_VENDOR_ID));
     }
 
     #[test]

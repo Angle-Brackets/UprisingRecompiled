@@ -48,6 +48,7 @@ const FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/raster.frag.spv");
 const FRAGMENT_DEPTH_SPIRV: &[u8] = include_bytes!("../../shaders/raster_depth.frag.spv");
 const TRANSFER_SPIRV: &[u8] = include_bytes!("../../shaders/transfer.comp.spv");
 const DEPTH_SPIRV: &[u8] = include_bytes!("../../shaders/depth.comp.spv");
+const DEPTH_DOWNSCALE_SPIRV: &[u8] = include_bytes!("../../shaders/depth_downscale.comp.spv");
 const UPRIGHT_SPIRV: &[u8] = include_bytes!("../../shaders/upright.comp.spv");
 /// upright.comp built with TO_IMAGE, for a presenter sharing the device.
 const UPRIGHT_IMAGE_SPIRV: &[u8] = include_bytes!("../../shaders/upright_image.comp.spv");
@@ -584,6 +585,9 @@ struct Image {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
+    /// Separate single-aspect `(depth, stencil)` views for GPU compute depth downscaling
+    /// on drivers that omit `VK_FORMAT_FEATURE_BLIT_DST_BIT` on depth formats.
+    depth_views: Option<(vk::ImageView, vk::ImageView)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -943,7 +947,7 @@ fn surface_image(kind: Kind, depth_format: vk::Format) -> (vk::Format, vk::Image
         ),
         Kind::Depth(_) => (
             depth_format,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
             vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
         ),
     };
@@ -2028,6 +2032,8 @@ impl Compiler {
             2
         } else if cfg!(target_os = "macos") {
             thread::available_parallelism().map_or(2, |cores| cores.get().saturating_sub(2).clamp(2, 6))
+        } else if cfg!(target_os = "android") {
+            thread::available_parallelism().map_or(2, |cores| cores.get().saturating_sub(2).clamp(2, 4))
         } else {
             thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(2).clamp(1, 3))
         };
@@ -2734,6 +2740,10 @@ pub struct Hardware {
     sync2: Option<ash::khr::synchronization2::Device>,
     extended_dynamic_state: Option<ash::ext::extended_dynamic_state::Device>,
     cache_control: bool,
+    /// Consecutive/accumulated slow (`>= 2 ms`) `FAIL_ON_PIPELINE_COMPILE_REQUIRED` misses
+    /// on drivers without pipeline libraries; trips a circuit breaker after 2 slow misses so
+    /// stock mobile drivers (e.g. Adreno) stop stalling the render thread for 12–18 ms per miss.
+    slow_cache_misses: u8,
     queue: vk::Queue,
     /// see SharedDevice::queue_lock.
     queue_lock: Arc<std::sync::Mutex<()>>,
@@ -2811,6 +2821,10 @@ pub struct Hardware {
     /// made the first time a texture is read out of a depth buffer, with
     /// where the samples go on the way.
     depth: Option<Compute>,
+    /// made the first time a scaled depth buffer is read back on a GPU that
+    /// cannot blit depth formats (e.g. stock Adreno), downscaling directly into
+    /// the 1x readback buffer on the GPU.
+    depth_downscale: Option<Compute>,
     /// made the first time a scaled screen is captured.
     upright: Option<Compute>,
     /// the same writing an image, made the first time it is needed.
@@ -3127,13 +3141,19 @@ impl Hardware {
             // same, to tell the two apart
             let depth_blits = blits_into(depth_format) && std::env::var("ZAKURO_DEPTH_BLITS").map_or(true, |v| v != "0");
             if !depth_blits {
-                log::info!("the GPU can't blit depth buffers, they are scaled on the CPU on their way to and from memory");
+                log::info!("the GPU can't blit depth buffers; readbacks use GPU compute downscaling and uploads scale on the CPU");
             }
             let timestamps = instance.get_physical_device_queue_family_properties(physical)[family as usize].timestamp_valid_bits > 0;
             let shades = match (std::env::var_os("ZAKURO_CPU_SHADERS"), std::env::var_os("ZAKURO_GPU_SHADERS")) {
                 (Some(_), _) => false,
                 (None, Some(_)) => true,
-                (None, None) => properties.device_type != vk::PhysicalDeviceType::INTEGRATED_GPU,
+                // Discrete GPUs always shade vertices on the GPU. On Android, enable GPU vertex
+                // shading automatically when the driver exposes dynamic blend or pipeline libraries
+                // (e.g. Turnip on Adreno), avoiding monolithic pipeline explosions on stock drivers.
+                (None, None) => {
+                    properties.device_type != vk::PhysicalDeviceType::INTEGRATED_GPU
+                        || (cfg!(target_os = "android") && (dynamic.blend || dynamic.libraries))
+                }
             };
             let translates = std::env::var_os("ZAKURO_INTERPRET_SHADERS").is_none();
             let waits = cfg!(test) || std::env::var_os("ZAKURO_WAIT_FOR_SHADERS").is_some();
@@ -3142,6 +3162,11 @@ impl Hardware {
             let cache_missing = kept_pipelines.as_deref().is_some_and(|p| !p.exists());
             // the driver checks the data is for this GPU and ignores it if not
             let (saved, migrated) = kept_pipelines.as_deref().and_then(read_pipeline_cache).unwrap_or_default();
+            // On drivers without pipeline libraries, an empty on-disk pipeline cache cannot hit on
+            // synchronous `FAIL_ON_PIPELINE_COMPILE_REQUIRED` lookups, yet stock mobile drivers
+            // (Adreno) can still spend 12–18 ms per miss before failing. Skip cache-only lookups
+            // until a populated cache exists on disk.
+            let cache_control = cache_control && (libraries.is_some() || !saved.is_empty());
             let pipeline_cache_dirty = migrated || cache_missing;
             let t_cache = std::time::Instant::now();
             let pipeline_cache = device
@@ -3202,7 +3227,7 @@ impl Hardware {
                         descriptor_pools: Vec::new(),
                     })
                     .collect(),
-                blank: Image { image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null() },
+                blank: Image { image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), depth_views: None },
                 _shared: shared,
                 direct,
                 device,
@@ -3211,6 +3236,7 @@ impl Hardware {
                 sync2,
                 extended_dynamic_state,
                 cache_control,
+                slow_cache_misses: 0,
                 queue,
                 queue_lock,
                 memory_types,
@@ -3251,6 +3277,7 @@ impl Hardware {
                 last_pipeline: None,
                 transfer: None,
                 depth: None,
+                depth_downscale: None,
                 upright: None,
                 upright_image: None,
                 samples: None,
@@ -3816,6 +3843,34 @@ impl Hardware {
                     return Err(error);
                 }
             };
+            let depth_views = if usage.contains(vk::ImageUsageFlags::SAMPLED)
+                && aspect.contains(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+            {
+                let make_aspect_view = |a: vk::ImageAspectFlags| {
+                    self.device.create_image_view(
+                        &vk::ImageViewCreateInfo::default()
+                            .image(image)
+                            .view_type(vk::ImageViewType::TYPE_2D)
+                            .format(format)
+                            .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(a).level_count(levels).layer_count(1)),
+                        None,
+                    )
+                };
+                match (make_aspect_view(vk::ImageAspectFlags::DEPTH), make_aspect_view(vk::ImageAspectFlags::STENCIL)) {
+                    (Ok(dv), Ok(sv)) => Some((dv, sv)),
+                    (Ok(dv), Err(_)) => {
+                        self.device.destroy_image_view(dv, None);
+                        None
+                    }
+                    (Err(_), Ok(sv)) => {
+                        self.device.destroy_image_view(sv, None);
+                        None
+                    }
+                    (Err(_), Err(_)) => None,
+                }
+            } else {
+                None
+            };
             let barrier = [vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::NONE)
                 .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -3825,7 +3880,7 @@ impl Hardware {
                 .image(image)
                 .subresource_range(range)];
             self.cmd_pipeline_barrier2(&vk::DependencyInfo::default().image_memory_barriers(&barrier));
-            Ok(Image { image, memory, view })
+            Ok(Image { image, memory, view, depth_views })
         }
     }
 
@@ -3886,6 +3941,10 @@ impl Hardware {
     fn destroy_image(&self, image: &Image) {
         // SAFETY: only called once the GPU is done with the image
         unsafe {
+            if let Some((dv, sv)) = image.depth_views {
+                self.device.destroy_image_view(dv, None);
+                self.device.destroy_image_view(sv, None);
+            }
             if image.view != vk::ImageView::null() {
                 self.device.destroy_image_view(image.view, None);
             }
@@ -5467,6 +5526,16 @@ impl Hardware {
             let took = started.elapsed().as_secs_f64() * 1000.0;
             if took >= 2.0 {
                 log::warn!(target: "zakuro_gpu::pipelines", "asking the cache for a pipeline it lacked took {took:.1} ms");
+                if self.libraries.is_none() {
+                    self.slow_cache_misses = self.slow_cache_misses.saturating_add(1);
+                    if self.slow_cache_misses >= 2 {
+                        self.cache_control = false;
+                        log::info!(
+                            target: "zakuro_gpu::pipelines",
+                            "disabling synchronous pipeline cache-only lookups after slow misses ({took:.1} ms); compiling asynchronously"
+                        );
+                    }
+                }
             }
             return None;
         };
@@ -7416,6 +7485,10 @@ impl Hardware {
         let overlapping: Vec<usize> =
             (0..self.surfaces.len()).filter(|&i| kept(&self.surfaces[i]) && self.surfaces[i].overlaps(addr, len)).collect();
         let dirty: Vec<usize> = overlapping.iter().copied().filter(|&i| self.surfaces[i].dirty_overlaps(addr, len)).collect();
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skip_sync = self.skip_screen_sync || *SKIP.get_or_init(|| std::env::var_os("ZAKURO_SKIP_SCREEN_SYNC").is_some());
+        let skipped_screen_sync = len == 0x5dc00 && skip_sync;
+        let dirty = if skipped_screen_sync { Vec::new() } else { dirty };
         crate::stats::write_back(crate::stats::BACK_SYNC, dirty.len());
         if !dirty.is_empty() {
             static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -7425,16 +7498,15 @@ impl Hardware {
                 log::info!(target: "zakuro_gpu::diag", "{why} sync write-back for {addr:08x}+{len:x}: [{}]", what.join(", "));
             }
         }
-        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let skip_sync = self.skip_screen_sync || *SKIP.get_or_init(|| std::env::var_os("ZAKURO_SKIP_SCREEN_SYNC").is_some());
-        let dirty = if len == 0x5dc00 && skip_sync { Vec::new() } else { dirty };
         self.write_back(memory, dirty)?;
-        let had_overlapping = !overlapping.is_empty();
-        for i in overlapping {
-            self.surfaces[i].checked = cfg!(target_os = "horizon");
-        }
-        if cfg!(target_os = "horizon") && had_overlapping {
-            self.checked_epoch += 1;
+        if !skipped_screen_sync {
+            let had_overlapping = !overlapping.is_empty();
+            for i in overlapping {
+                self.surfaces[i].checked = cfg!(target_os = "horizon");
+            }
+            if cfg!(target_os = "horizon") && had_overlapping {
+                self.checked_epoch += 1;
+            }
         }
         Ok(())
     }
@@ -9317,6 +9389,21 @@ impl Hardware {
         Ok((depth.layout, depth.set_layout, depth.pipeline))
     }
 
+    /// Compute pipeline that downscales a supersampled depth+stencil surface directly
+    /// into a 1x readback buffer on GPUs without depth `BLIT_DST` support.
+    fn depth_downscale_pipeline(&mut self) -> Result<(vk::PipelineLayout, vk::DescriptorSetLayout, vk::Pipeline), String> {
+        if self.depth_downscale.is_none() {
+            let bindings = [
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                vk::DescriptorType::STORAGE_BUFFER,
+            ];
+            self.depth_downscale = Some(self.compute(DEPTH_DOWNSCALE_SPIRV, &bindings, 6 * 4)?);
+        }
+        let compute = self.depth_downscale.as_ref().expect("made above");
+        Ok((compute.layout, compute.set_layout, compute.pipeline))
+    }
+
     /// a compute pipeline running spirv, with a pushed descriptor per
     /// binding and push constants of push bytes.
     fn compute(&self, spirv: &[u8], bindings: &[vk::DescriptorType], push: u32) -> Result<Compute, String> {
@@ -10036,10 +10123,24 @@ impl Hardware {
         self.end_rendering();
 
         // room for every surface to write back, colors as RGBA, depth as a
-        // word and stencil as a byte per sample. one with no image at the
-        // console's resolution, a depth buffer on a GPU that can't blit them,
-        // comes back at its scaled size and is scaled down here
-        let factor = |s: &Surface| if s.scale > 1 && s.native.is_none() && matches!(s.kind, Kind::Depth(_)) { s.scale } else { 1 };
+        // word and stencil as a byte per sample. on GPUs that can't blit depth
+        // buffers, downscale directly into a 1x readback buffer via compute
+        // shader when possible (25x less bandwidth at 5x), falling back to CPU
+        // `scale_down_depth` only if width isn't 4-pixel aligned or views failed.
+        let gpu_downscales_depth = |s: &Surface| {
+            s.scale > 1
+                && s.native.is_none()
+                && matches!(s.kind, Kind::Depth(_))
+                && s.image.depth_views.is_some()
+                && s.width.is_multiple_of(4)
+        };
+        let factor = |s: &Surface| {
+            if s.scale > 1 && s.native.is_none() && matches!(s.kind, Kind::Depth(_)) && !gpu_downscales_depth(s) {
+                s.scale
+            } else {
+                1
+            }
+        };
         let size_of = |s: &Surface| {
             let pixels = (s.width * s.height * factor(s) * factor(s)) as u64;
             match s.kind {
@@ -10047,7 +10148,8 @@ impl Hardware {
                 Kind::Depth(_) => pixels * 5,
             }
         };
-        let total: u64 = dirty.iter().map(|&i| size_of(&self.surfaces[i])).sum();
+        let stride_of = |s: &Surface| (size_of(s) + 3) & !3;
+        let total: u64 = dirty.iter().map(|&i| stride_of(&self.surfaces[i])).sum();
         if total > self.readback.as_ref().map_or(0, |b| b.size) {
             if let Some(old) = self.readback.take() {
                 // SAFETY: the old buffer was last used by a batch already
@@ -10057,14 +10159,18 @@ impl Hardware {
                     self.device.free_memory(old.memory, None);
                 }
             }
-            self.readback = Some(self.buffer(total.next_power_of_two(), vk::BufferUsageFlags::TRANSFER_DST, true)?);
+            self.readback = Some(self.buffer(
+                total.next_power_of_two(),
+                vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
+                true,
+            )?);
         }
 
         let mut offsets = Vec::with_capacity(dirty.len());
         self.barrier();
         let mut blitted = false;
         for &i in &dirty {
-            if self.surfaces[i].scale > 1 {
+            if self.surfaces[i].scale > 1 && self.surfaces[i].native.is_some() {
                 self.blit(i, false);
                 blitted = true;
             }
@@ -10073,8 +10179,59 @@ impl Hardware {
             self.barrier();
         }
         let readback = self.readback.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
-        let mut offset = 0;
+        let mut offset = 0u64;
         for &i in &dirty {
+            let use_gpu_downscale = gpu_downscales_depth(&self.surfaces[i]);
+            if use_gpu_downscale {
+                let (width, height, scale, (depth_view, stencil_view)) = {
+                    let s = &self.surfaces[i];
+                    (s.width, s.height, s.scale, s.image.depth_views.expect("checked above"))
+                };
+                let (layout, set_layout, pipeline) = self.depth_downscale_pipeline()?;
+                let depth_info = [vk::DescriptorImageInfo::default()
+                    .sampler(self.default_sampler)
+                    .image_view(depth_view)
+                    .image_layout(vk::ImageLayout::GENERAL)];
+                let stencil_info = [vk::DescriptorImageInfo::default()
+                    .sampler(self.default_sampler)
+                    .image_view(stencil_view)
+                    .image_layout(vk::ImageLayout::GENERAL)];
+                let out_info = [vk::DescriptorBufferInfo::default().buffer(readback).offset(0).range(vk::WHOLE_SIZE)];
+                let writes = [
+                    vk::WriteDescriptorSet::default()
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&depth_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&stencil_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&out_info),
+                ];
+                let pixels = width * height;
+                let depth_word_offset = (offset / 4) as u32;
+                let stencil_word_offset = depth_word_offset + pixels;
+                let floats = (self.depth_format == FLOAT_DEPTH_FORMAT) as u32;
+                let constants = [width, height, scale, floats, depth_word_offset, stencil_word_offset];
+                let constants: Vec<u8> = constants.iter().flat_map(|c| c.to_le_bytes()).collect();
+                // SAFETY: recording, outside rendering; views live for this batch and
+                // `readback` is sized to hold all surfaces at their aligned offsets.
+                unsafe {
+                    self.last_draw_state = None;
+                    self.pushed_descriptors = [None; 9];
+                    self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
+                    self.push.push_or_bind(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, set_layout, &writes)?;
+                    self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
+                    self.unfenced = true;
+                    self.device.cmd_dispatch(self.commands, width.div_ceil(8), height.div_ceil(8), 1);
+                }
+                offsets.push(offset);
+                offset += stride_of(&self.surfaces[i]);
+                continue;
+            }
             let s = &self.surfaces[i];
             let n = factor(s);
             let extent = vk::Extent3D { width: s.width * n, height: s.height * n, depth: 1 };
@@ -10098,7 +10255,7 @@ impl Hardware {
             self.unfenced = true;
             unsafe { self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, readback, &regions) };
             offsets.push(offset);
-            offset += size_of(s);
+            offset += stride_of(s);
         }
         let to_host = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -10375,7 +10532,7 @@ impl Drop for Hardware {
                 self.device.destroy_buffer(buffer.buffer, None);
                 self.device.free_memory(buffer.memory, None);
             }
-            for compute in [&self.transfer, &self.depth, &self.upright, &self.upright_image].into_iter().flatten() {
+            for compute in [&self.transfer, &self.depth, &self.depth_downscale, &self.upright, &self.upright_image].into_iter().flatten() {
                 self.device.destroy_pipeline(compute.pipeline, None);
                 self.device.destroy_pipeline_layout(compute.layout, None);
                 self.device.destroy_descriptor_set_layout(compute.set_layout, None);
@@ -10571,16 +10728,28 @@ fn renders_on(instance: &ash::Instance, device: vk::PhysicalDevice) -> bool {
 /// one of the two, AMD's only the floats. ZAKURO_FLOAT_DEPTH set has the
 /// floats wherever the GPU does them, to tell the two apart.
 fn depth_format(instance: &ash::Instance, device: vk::PhysicalDevice) -> Option<vk::Format> {
-    let draws_into = |format| {
+    let features = |format| {
         // SAFETY: a query on a GPU of the instance
-        let features = unsafe { instance.get_physical_device_format_properties(device, format) }.optimal_tiling_features;
-        features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+        unsafe { instance.get_physical_device_format_properties(device, format) }.optimal_tiling_features
+    };
+    let draws_into = |format| features(format).contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT);
+    let draws_and_blits = |format| {
+        features(format).contains(
+            vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::FormatFeatureFlags::BLIT_SRC
+                | vk::FormatFeatureFlags::BLIT_DST,
+        )
     };
     let mut formats = [DEPTH_FORMAT, FLOAT_DEPTH_FORMAT];
     if std::env::var_os("ZAKURO_FLOAT_DEPTH").is_some() {
         formats.reverse();
     }
-    formats.into_iter().find(|&format| draws_into(format))
+    // Prefer a format that supports both depth/stencil rendering AND hardware blits
+    // so drivers that only support blitting D32F_S8 don't fall back to unblitted depth.
+    formats
+        .into_iter()
+        .find(|&format| draws_and_blits(format))
+        .or_else(|| formats.into_iter().find(|&format| draws_into(format)))
 }
 
 /// whether the renderer can draw on a GPU through a family of its queues,
@@ -11045,7 +11214,7 @@ mod tests {
         let kinds = [Kind::Color(ColorFormat::Rgba8), Kind::Color(ColorFormat::Rgb8), Kind::Color(ColorFormat::Rgb565), Kind::Depth(2), Kind::Depth(3), Kind::Depth(4)];
         for kind in kinds {
             let (width, height) = (16, 24);
-            let nothing = Image { image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null() };
+            let nothing = Image { image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), depth_views: None };
             let mut surface = Surface {
                 image: nothing,
                 addr: 0,
