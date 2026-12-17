@@ -9257,7 +9257,8 @@ impl App {
             }
             let tap_dodge_held = self.keyboard.dodge_held() || self.gamepads.dodge_held();
             self.sprint.step_tap_dodge(
-                in_dodge_battle,
+                on_foot,
+                want_flight_bindings,
                 tap_dodge_held,
                 &mut game.system.memory.host_mailbox[kiu_common::MAILBOX_SPRINT_WORD],
             );
