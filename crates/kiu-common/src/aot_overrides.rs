@@ -3463,6 +3463,35 @@ pub fn reset_menu_hover_override_state() {
     DIALOG_HOVER_SEQ.store(0, Ordering::Relaxed);
     FRONTEND_HOVER_SEQ.store(0, Ordering::Relaxed);
     FRONTEND_HOVER_TARGET.store(0, Ordering::Relaxed);
+    FILE_SELECT_CURRENT_SLOT.store(u8::MAX, Ordering::Relaxed);
+}
+
+/// Extracts the save slot index (`0..=2`) for File Select's three 3D book targets
+/// (`book_01`/`Book01`, `book_02`/`Book02`, `book_03`/`Book03`).
+///
+/// In KIU's File Select scene, dispatching `OnClick(0x01)` (`fn_menu_dispatch_down`)
+/// on the *already-focused* save book immediately confirms and opens the save file
+/// (identical to pressing `A`), so synthetic hover must skip already-focused books.
+#[inline]
+pub fn file_select_book_slot(body_name: &str, entry_name: &str) -> Option<u8> {
+    let parse = |s: &str| -> Option<u8> {
+        let low = s.to_ascii_lowercase();
+        let rest = low.strip_prefix("book_").or_else(|| low.strip_prefix("book"))?;
+        match rest.trim_start_matches('0') {
+            "1" => Some(0),
+            "2" => Some(1),
+            "3" => Some(2),
+            _ => None,
+        }
+    };
+    parse(body_name).or_else(|| parse(entry_name))
+}
+
+/// Returns `true` when synthetic hover dispatch onto `book_slot` is safe (i.e. the
+/// book is *not* already the focused File Select slot, and the current slot is known).
+#[inline]
+pub fn file_select_book_hover_safe(book_slot: u8, current_slot: u8) -> bool {
+    current_slot < 3 && book_slot != current_slot
 }
 
 /// Pure decision helper for `override_0060dc7c` (`PauseMenu::UpdateInput`).
@@ -3970,7 +3999,21 @@ def_override!(fn override_00a395e0<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                     let safe = is_safe_frontend_hover_target(body_name, entry_name, hover.x, hover.y);
                     if safe {
                         target_key = frontend_hover_target_key(actor, hit_part, body_name, hover.y);
-                        if target_key != FRONTEND_HOVER_TARGET.load(Ordering::Relaxed) {
+                        if let Some(book_slot) = file_select_book_slot(body_name, entry_name) {
+                            let current_slot = FILE_SELECT_CURRENT_SLOT.load(Ordering::Relaxed);
+                            if file_select_book_hover_safe(book_slot, current_slot) {
+                                if target_key != FRONTEND_HOVER_TARGET.load(Ordering::Relaxed) {
+                                    dispatch_safe = true;
+                                    // Optimistically advance tracked slot so rapid hover ticks
+                                    // before `override_003011bc` runs cannot double-tap it open.
+                                    FILE_SELECT_CURRENT_SLOT.store(book_slot, Ordering::Relaxed);
+                                }
+                            } else {
+                                // Already-focused save book (or unknown slot): never dispatch
+                                // touch-down on hover, because File Select opens it immediately.
+                                FRONTEND_HOVER_TARGET.store(target_key, Ordering::Relaxed);
+                            }
+                        } else if target_key != FRONTEND_HOVER_TARGET.load(Ordering::Relaxed) {
                             dispatch_safe = true;
                         }
                     } else {
@@ -5283,6 +5326,8 @@ const FILE_CTRL_FLAGS_OFF: u32 = 0x278;
 const FILE_CTRL_FLAG_CHORD_DONE: u8 = 0x04;
 const FILE_CTRL_FLAGS_BUSY: u8 = 0x42;
 
+/// Currently focused save book index (`0`, `1`, or `2`) on File Select, or `u8::MAX` when inactive.
+static FILE_SELECT_CURRENT_SLOT: AtomicU8 = AtomicU8::new(u8::MAX);
 /// Currently deletable save book index (`0`, `1`, or `2`), or `u8::MAX` when none.
 static FILE_SELECT_DELETABLE_SLOT: AtomicU8 = AtomicU8::new(u8::MAX);
 /// Host UI request (trash icon click or keyboard `Delete`) awaiting the next File Select tick.
@@ -5307,6 +5352,7 @@ pub fn request_file_select_delete() {
 
 /// Clears transient File Select delete UI state when leaving File Select or unloading a game.
 pub fn clear_file_select_delete_state() {
+    FILE_SELECT_CURRENT_SLOT.store(u8::MAX, Ordering::Relaxed);
     FILE_SELECT_DELETABLE_SLOT.store(u8::MAX, Ordering::Relaxed);
     FILE_SELECT_DELETE_REQUESTED.store(false, Ordering::Relaxed);
     FILE_SELECT_DELETE_BYPASS.store(false, Ordering::Relaxed);
@@ -5335,6 +5381,7 @@ def_override!(fn override_003011bc<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
             let delete_state = mem_read32(ctx, ctrl.wrapping_add(FILE_CTRL_DELETE_STATE_OFF));
             let flags = mem_read8(ctx, ctrl.wrapping_add(FILE_CTRL_FLAGS_OFF));
             let slot = mem_read8(ctx, ctrl.wrapping_add(FILE_CTRL_SLOT_OFF));
+            FILE_SELECT_CURRENT_SLOT.store(if slot < 3 { slot } else { u8::MAX }, Ordering::Relaxed);
             let save_mgr = mem_read32(ctx, R::ADDRS.bss(SAVE_DATA_MGR_GLOBAL));
             let populated = valid_guest_ptr(save_mgr)
                 && slot < 3
@@ -6271,6 +6318,25 @@ mod tests {
             frontend_hover_target_key(0x1404_3758, 1, "SinglePlay", 40),
             frontend_hover_target_key(0x1404_3758, 1, "SinglePlay", 55)
         );
+    }
+
+    #[test]
+    fn file_select_book_hover_never_dispatches_on_already_focused_or_unknown_slot() {
+        assert_eq!(file_select_book_slot("book_01", "Book01"), Some(0));
+        assert_eq!(file_select_book_slot("book_02", "BL_B0000"), Some(1));
+        assert_eq!(file_select_book_slot("", "Book03"), Some(2));
+        assert_eq!(file_select_book_slot("SinglePlay", "BL_B0000"), None);
+
+        // Already-focused book or unknown slot must be blocked so hover never opens the file.
+        assert!(!file_select_book_hover_safe(0, 0));
+        assert!(!file_select_book_hover_safe(1, 1));
+        assert!(!file_select_book_hover_safe(2, 2));
+        assert!(!file_select_book_hover_safe(0, u8::MAX));
+
+        // Moving hover onto a *different* save book is safe (focuses it without opening).
+        assert!(file_select_book_hover_safe(1, 0));
+        assert!(file_select_book_hover_safe(2, 0));
+        assert!(file_select_book_hover_safe(0, 2));
     }
 
     #[test]

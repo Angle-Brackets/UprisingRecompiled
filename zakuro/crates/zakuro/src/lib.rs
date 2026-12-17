@@ -631,6 +631,7 @@ fn init_app(
         menu_hover: input::MenuHoverTracker::default(),
         gyro_pointer: gyro_pointer::GyroPointer::default(),
         gyro_pointer_on: false,
+        gyro_pointer_tap_blocked: false,
         practice_touch_pulse: None,
         last_relative_motion: None,
         absolute_pointer_aim: false,
@@ -2036,6 +2037,9 @@ struct App {
     gyro_pointer: gyro_pointer::GyroPointer,
     /// the gyro pointer may act: set each frame for the next (a game menu, the setting on).
     gyro_pointer_on: bool,
+    /// Suppresses gyro-pointer `ZR` tap until released after pointer wake, entering menus,
+    /// or transitioning between menu layouts so a held trigger never auto-clicks a new screen.
+    gyro_pointer_tap_blocked: bool,
     /// Queued touch pulse `(bx, by, unpause_delay, hold_frames)` triggered by Practice Range
     /// Pause-menu `Lobby Players` / `Lobby Options` buttons.
     practice_touch_pulse: Option<(u16, u16, u8, u8)>,
@@ -2883,6 +2887,19 @@ fn step_land_camera_zoom(current: f32, wheel_dy: f32) -> f32 {
         kiu_common::LAND_CAMERA_DISTANCE_MIN,
         kiu_common::LAND_CAMERA_DISTANCE_MAX,
     )
+}
+
+/// Cycles the on-foot Land Battle camera distance through Default (`100%`),
+/// Far (`135%`), and Very Far (`170%`) on a single controller button.
+fn cycle_land_camera_zoom(current: f32) -> f32 {
+    let base = if current.is_finite() { current } else { 1.0 };
+    if base < 1.20 {
+        1.35
+    } else if base < 1.55 {
+        1.70
+    } else {
+        1.0
+    }
 }
 
 impl ApplicationHandler for App {
@@ -4998,6 +5015,7 @@ impl App {
         self.game = None;
         self.menu_hover.clear();
         self.gyro_pointer_on = false;
+        self.gyro_pointer_tap_blocked = false;
         self.gyro_pointer.hide();
         self.gamepads.set_menu_pointer(false);
         self.gamepads.set_menu_dpad(false);
@@ -5413,6 +5431,17 @@ impl App {
     fn apply_land_camera_zoom_step(&mut self, wheel_dy: f32) {
         self.settings.land_camera_distance =
             step_land_camera_zoom(self.settings.land_camera_distance, wheel_dy);
+        kiu_common::set_land_camera_distance(self.settings.land_camera_distance);
+        self.zoom_save_deadline = Some(Instant::now() + Duration::from_millis(600));
+        self.menus.toast = Some((
+            format!("Land camera zoom: {:.0}%", self.settings.land_camera_distance * 100.0),
+            Instant::now(),
+        ));
+    }
+
+    fn apply_land_camera_zoom_cycle(&mut self) {
+        self.settings.land_camera_distance =
+            cycle_land_camera_zoom(self.settings.land_camera_distance);
         kiu_common::set_land_camera_distance(self.settings.land_camera_distance);
         self.zoom_save_deadline = Some(Instant::now() + Duration::from_millis(600));
         self.menus.toast = Some((
@@ -5881,6 +5910,20 @@ impl App {
                     nav_input.show_tip = true;
                 }
             } else if button != gilrs::Button::Unknown
+                && !keyboard_open
+                && self.in_kiu_land_battle()
+                && (button == self.live_pad.camera_zoom_in
+                    || button == self.live_pad.camera_zoom_out
+                    || button == self.live_pad.camera_zoom_cycle)
+            {
+                if button == self.live_pad.camera_zoom_cycle {
+                    self.apply_land_camera_zoom_cycle();
+                } else if button == self.live_pad.camera_zoom_in {
+                    self.apply_land_camera_zoom_step(1.0);
+                } else {
+                    self.apply_land_camera_zoom_step(-1.0);
+                }
+            } else if button != gilrs::Button::Unknown
                 && button == self.live_pad.toggle_team_bars
                 && self.in_together_match_hud()
             {
@@ -5888,6 +5931,9 @@ impl App {
             } else if button == gilrs::Button::RightThumb
                 && self.live_pad.free_camera != gilrs::Button::RightThumb
                 && self.live_pad.center_camera != gilrs::Button::RightThumb
+                && self.live_pad.camera_zoom_in != gilrs::Button::RightThumb
+                && self.live_pad.camera_zoom_out != gilrs::Button::RightThumb
+                && self.live_pad.camera_zoom_cycle != gilrs::Button::RightThumb
                 && !(self.settings.pad_sprint_mode.is_dedicated()
                     && self.live_pad.sprint == gilrs::Button::RightThumb)
             {
@@ -9132,13 +9178,14 @@ impl App {
             self.gamepads.set_menu_pointer(self.gyro_pointer_on);
             // Update gyro pointer after `gyro_pointer_on` is decided for this frame so entering
             // battle never steals a frame of battle gyro aim.
-            let gyro_touch = if !self.gyro_pointer_on {
+            let (gyro_touch, gyro_moved) = if !self.gyro_pointer_on {
                 let was_visible = self.gyro_pointer.position().is_some();
                 self.gyro_pointer.hide();
+                self.gyro_pointer_tap_blocked = true;
                 if was_visible {
                     self.menu_hover.clear();
                 }
-                None
+                (None, false)
             } else if let Some(size) = win_size {
                 let was_visible = self.gyro_pointer.position().is_some();
                 let eye_w = match self.settings.stereo().mode {
@@ -9148,12 +9195,13 @@ impl App {
                 let eye_h = size.height.max(1);
                 let delta = self.gamepads.take_gyro_delta();
                 let (_, recenter) = self.gamepads.menu_pointer_buttons();
-                if self.gyro_pointer.update(
+                let moved = self.gyro_pointer.update(
                     delta,
                     (eye_w as f32, eye_h as f32),
                     self.settings.pad_gyro_speed,
                     recenter,
-                ) {
+                );
+                if moved {
                     self.gamepad_hid_cursor = true;
                     if self.cursor_visible {
                         if let Some(window) = &self.window {
@@ -9163,10 +9211,16 @@ impl App {
                     }
                 }
                 let pos = self.gyro_pointer.position();
+                if !was_visible && pos.is_some() {
+                    // Pointer just woke up: require a fresh ZR press before tapping so
+                    // a trigger held beforehand never auto-clicks on wake.
+                    self.gyro_pointer_tap_blocked = true;
+                }
                 if was_visible && pos.is_none() {
                     self.menu_hover.clear();
+                    self.gyro_pointer_tap_blocked = true;
                 }
-                pos.and_then(|p| {
+                let touch = pos.and_then(|p| {
                     let screens = if self.layout == Screens::Auto {
                         self.layout.screens_in(game.out_of_play <= IN_PLAY_QUIET)
                     } else {
@@ -9191,9 +9245,10 @@ impl App {
                             )
                         })
                     }
-                })
+                });
+                (touch, moved)
             } else {
-                None
+                (None, false)
             };
             let kb_state = self.keyboard.state_for(kb_sprint_dedicated);
             let kb_moving = kb_state.circle_x.hypot(kb_state.circle_y) >= 0.2;
@@ -9398,8 +9453,13 @@ impl App {
                     game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] = 0;
                 } else if self.gyro_pointer.position().is_some() && self.gyro_pointer_on {
                     // the gyro pointer always hovers (no select-then-confirm), and its tap
-                    // button touches where it points, held to drag
-                    let (tap, _) = self.gamepads.menu_pointer_buttons();
+                    // button touches where it points, held to drag (armed only after release
+                    // across pointer wake / menu transitions so a held trigger never auto-taps).
+                    let (raw_tap, _) = self.gamepads.menu_pointer_buttons();
+                    if !raw_tap {
+                        self.gyro_pointer_tap_blocked = false;
+                    }
+                    let tap = raw_tap && !self.gyro_pointer_tap_blocked;
                     if input
                         .buttons
                         .intersects(PadState::UP | PadState::DOWN | PadState::LEFT | PadState::RIGHT)
@@ -9408,10 +9468,13 @@ impl App {
                     {
                         // button navigation takes over until the controller points again
                         self.gyro_pointer.hide();
+                        self.gyro_pointer_tap_blocked = true;
                         self.menu_hover.on_non_mouse_nav();
                         game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] = 0;
                     } else {
-                        self.menu_hover.on_pointer_move(gyro_touch);
+                        if gyro_moved {
+                            self.menu_hover.on_pointer_move(gyro_touch);
+                        }
                         if tap && gyro_touch.is_some() {
                             input.touch = gyro_touch;
                         }
@@ -9669,6 +9732,13 @@ impl App {
                         log::info!("kiu: layout -> {:?} at frame {}", target_layout, game.frame);
                         backend.set_layout(target_layout);
                     }
+                }
+                if post.layout_changed {
+                    // Entering a new menu screen must never immediately fire a held gyro-pointer
+                    // tap or inject a stationary hover event until the user moves again.
+                    self.gyro_pointer_tap_blocked = true;
+                    self.menu_hover.on_non_mouse_nav();
+                    kiu_common::aot_overrides::reset_menu_hover_override_state();
                 }
                 // Allow both TopOnly and LargeTop during active battle so toggling the
                 // bottom screen (F2) or playing sections/practice with bottom-screen UI
@@ -11664,6 +11734,15 @@ mod tests {
             egui::Event::Key { key: egui::Key::Enter, pressed: false, .. }
         ));
         assert!(matches!(&events[3], egui::Event::Text(s) if s == "00100004 00000002"));
+    }
+
+    #[test]
+    fn cycle_land_camera_zoom_steps_through_default_far_and_very_far() {
+        assert!((cycle_land_camera_zoom(0.85) - 1.35).abs() < 1e-6);
+        assert!((cycle_land_camera_zoom(1.0) - 1.35).abs() < 1e-6);
+        assert!((cycle_land_camera_zoom(1.35) - 1.70).abs() < 1e-6);
+        assert!((cycle_land_camera_zoom(1.70) - 1.0).abs() < 1e-6);
+        assert!((cycle_land_camera_zoom(f32::NAN) - 1.35).abs() < 1e-6);
     }
 
     #[test]

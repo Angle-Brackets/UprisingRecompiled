@@ -1958,6 +1958,12 @@ pub struct PadButtons {
     /// Dedicated Tap Dodge button for Land Battles (dash/dodge flick) and Air Battles
     /// (barrel roll), default South (Xbox A / Switch B / DualSense Cross).
     pub dodge: Button,
+    /// Optional on-foot Land Battle camera zoom-in button (5% closer per press, default Unbound).
+    pub camera_zoom_in: Button,
+    /// Optional on-foot Land Battle camera zoom-out button (5% farther per press, default Unbound).
+    pub camera_zoom_out: Button,
+    /// Optional single-button on-foot Land Battle camera distance cycle (`100% -> 135% -> 170%`, default Unbound).
+    pub camera_zoom_cycle: Button,
 }
 
 impl Default for PadButtons {
@@ -1984,6 +1990,9 @@ impl Default for PadButtons {
             vehicle_special: Button::East,
             center_camera: Button::LeftThumb,
             dodge: Button::South,
+            camera_zoom_in: Button::Unknown,
+            camera_zoom_out: Button::Unknown,
+            camera_zoom_cycle: Button::Unknown,
         }
     }
 }
@@ -2008,7 +2017,7 @@ impl PadButtons {
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 21] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 24] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -2031,11 +2040,14 @@ impl PadButtons {
             ("Vehicle special", &mut self.vehicle_special),
             ("Center camera", &mut self.center_camera),
             ("Tap dodge", &mut self.dodge),
+            ("Camera zoom in", &mut self.camera_zoom_in),
+            ("Camera zoom out", &mut self.camera_zoom_out),
+            ("Cycle camera zoom", &mut self.camera_zoom_cycle),
         ]
     }
 
     /// Ground movement & combat actions `(index_in_all_mut, label, optional)` for the parchment UI.
-    pub const KIU_GROUND_ACTIONS: [(usize, &'static str, bool); 14] = [
+    pub const KIU_GROUND_ACTIONS: [(usize, &'static str, bool); 17] = [
         (14, "Sprint / Dodge", true),
         (20, "Tap Dodge (Land)", true),
         (4, "Fire / Attack (L)", false),
@@ -2044,6 +2056,9 @@ impl PadButtons {
         (5, "Z-Target / Recenter (R)", false),
         (15, "Free Camera Pan", true),
         (19, "Center Camera", true),
+        (21, "Camera Zoom In (Land)", true),
+        (22, "Camera Zoom Out (Land)", true),
+        (23, "Cycle Camera Zoom (Land)", true),
         (3, "Recenter Reticle (Y)", false),
         (10, "Power Left (D-Left)", false),
         (11, "Power Right (D-Right)", false),
@@ -2078,9 +2093,9 @@ impl PadButtons {
         (16, "Toggle Match Team Bars", true),
     ];
 
-    /// Ground-only actions (Z-target, free camera, Menu / Dodge, vehicles, center camera, Land Tap Dodge), see
-    /// [`Keys::for_flight`]. In flight, Center Camera recenters the reticle on its Ground button.
-    const GROUND_ONLY: [usize; 7] = [2, 5, 15, 17, 18, 19, 20];
+    /// Ground-only actions (Z-target, free camera, Menu / Dodge, vehicles, center camera, Land Tap Dodge,
+    /// Land camera zoom), see [`Keys::for_flight`]. In flight, Center Camera recenters the reticle on its Ground button.
+    const GROUND_ONLY: [usize; 10] = [2, 5, 15, 17, 18, 19, 20, 21, 22, 23];
 
     /// The buttons in effect during Air Battles: these Ground buttons with the Flight
     /// actions taken from `flight`.
@@ -6476,5 +6491,29 @@ subtitle_offset = [-500.0, 400.0]
         let alt_f2 = KeyBind::combo([InputAtom::Key(KeyCode::AltLeft), InputAtom::Key(KeyCode::F2)]);
         assert!(alt_f2.has_no_extra_cmd_modifiers(ModifiersState::ALT));
         assert!(!alt_f2.has_no_extra_cmd_modifiers(ModifiersState::ALT | ModifiersState::CONTROL));
+    }
+
+    #[test]
+    fn pad_camera_zoom_bindings_default_unbound_and_roundtrip() {
+        let def = PadButtons::default();
+        assert_eq!(def.camera_zoom_in, Button::Unknown);
+        assert_eq!(def.camera_zoom_out, Button::Unknown);
+        assert_eq!(def.camera_zoom_cycle, Button::Unknown);
+
+        // Legacy TOML without camera_zoom_* fields defaults to Unknown (unbound).
+        let legacy = Settings::from_toml_str("[pad]\na = \"East\"\n").unwrap();
+        assert_eq!(legacy.pad.camera_zoom_in, Button::Unknown);
+        assert_eq!(legacy.pad.camera_zoom_out, Button::Unknown);
+        assert_eq!(legacy.pad.camera_zoom_cycle, Button::Unknown);
+
+        let mut custom = Settings::default();
+        custom.pad.camera_zoom_in = Button::DPadUp;
+        custom.pad.camera_zoom_out = Button::DPadDown;
+        custom.pad.camera_zoom_cycle = Button::RightThumb;
+        let toml_str = toml::to_string_pretty(&custom).unwrap();
+        let loaded = Settings::from_toml_str(&toml_str).unwrap();
+        assert_eq!(loaded.pad.camera_zoom_in, Button::DPadUp);
+        assert_eq!(loaded.pad.camera_zoom_out, Button::DPadDown);
+        assert_eq!(loaded.pad.camera_zoom_cycle, Button::RightThumb);
     }
 }

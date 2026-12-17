@@ -6311,6 +6311,7 @@ fn binding_action_hint(action_name: &str) -> &'static str {
         "Center Camera" => "Instantly centers both the camera and reticle directly behind Pit without locking onto an enemy.",
         "Camera Zoom In (Land)" => "Zooms the on-foot camera closer to Pit in 5% steps.",
         "Camera Zoom Out (Land)" => "Zooms the on-foot camera further behind Pit in 5% steps.",
+        "Cycle Camera Zoom (Land)" => "Cycles the on-foot camera distance through Default (100%), Far (135%), and Very Far (170%) on a single button.",
         "Center Reticle (Y)" | "Recenter Reticle (Y)" => "Centers only the aiming reticle (and pauses gyro aim while held so you can recenter your wrists).",
         "Exit Vehicle" => "Dismounts from the Exo Tank, Cherubot, or Aether Ring directly without tapping the bottom touch screen.",
         "Vehicle Special (Dash / Jump / Shield)" => "Triggers the Exo Tank dash, Cherubot jump/hover, or Aether Ring shield directly without tapping the touch screen.",
