@@ -3266,7 +3266,14 @@ fn air_barrel_roll_override_decision(
     if (ctrl & SPRINT_FLAG_AIR_SUPPRESS_ROLL) == 0 {
         return (KIU_AIR_ROLL_NONE, ctrl, None);
     }
-    if (ctrl & SPRINT_FLAG_AIR_TRIGGER_ROLL) == 0 || (ctrl & SPRINT_FLAG_AIR_ROLL_CONSUMED) != 0 {
+    // Do NOT bail on `SPRINT_FLAG_AIR_ROLL_CONSUMED` while `SPRINT_FLAG_AIR_TRIGGER_ROLL`
+    // is still buffered: KIU invokes `0x004E3774` from all 7 Air Battle states including
+    // `StAirShootRapid`, `StAirShootRapidStart`, `StAirShootCharge`, and `0x003FD514`, which
+    // never read `[roll_state + 0x18]`, and at 30 FPS a tick can invoke it more than once.
+    // Keeping the roll write active across the short host buffer (~166 ms) ensures it lands
+    // on the first `StGlide` / `StAirShootWait` / `StAirShootEnd` frame while `StPerform`
+    // (~500 ms) prevents any double-roll.
+    if (ctrl & SPRINT_FLAG_AIR_TRIGGER_ROLL) == 0 {
         return (KIU_AIR_ROLL_NONE, ctrl, None);
     }
     if !cooldown.is_finite() || cooldown > 0.0 {
@@ -6015,10 +6022,12 @@ mod tests {
             (KIU_AIR_ROLL_LEFT, consumed, None)
         );
 
-        // Already consumed does NOT re-trigger.
+        // Repeated calls while the short host trigger buffer is active (e.g. non-rolling
+        // Air shoot/charge states or duplicate sub-samples) keep emitting roll_cmd so
+        // `StAirShootWait` / `StGlide` never misses the press.
         assert_eq!(
             air_barrel_roll_override_decision(consumed, 1.0, 0.0, (-1.0, 0.0), 0.0, 10.0, 0.0, 0.0),
-            (KIU_AIR_ROLL_NONE, consumed, None)
+            (KIU_AIR_ROLL_RIGHT, consumed, None)
         );
 
         // Native cooldown > 0 blocks trigger without consuming (allows buffered press).

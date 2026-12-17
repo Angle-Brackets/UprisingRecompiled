@@ -136,13 +136,15 @@ impl SprintController {
         &mut self,
         enabled: bool,
         button_held: bool,
+        button_pressed: bool,
         mailbox_word: &mut u32,
     ) {
-        /// 6 host 60 Hz frames (~100 ms) guarantees the rising edge spans at least
-        /// two 30 Hz KIU flight logic ticks and buffers slightly across the tail end
-        /// of a barrel-roll cooldown, while `SPRINT_FLAG_AIR_ROLL_CONSUMED` cancels
-        /// any remaining frames as soon as KIU accepts the barrel roll.
-        const AIR_ROLL_TRIGGER_BUFFER_FRAMES: u8 = 6;
+        /// 10 host 60 Hz frames (~166 ms): bridges rapid-fire / charge-shot states
+        /// (`StAirShootRapid` / `StAirShootCharge`, which invoke `0x004E3774` without
+        /// consuming `[roll_state + 0x18]`) and buffers across the tail end of a roll
+        /// animation, while staying far shorter than a full `StPerform` barrel roll
+        /// (~30 frames / ~500 ms) so one press can never double-roll.
+        const AIR_ROLL_TRIGGER_BUFFER_FRAMES: u8 = 10;
 
         let tap_dodge_consumed = *mailbox_word & kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED;
         if !enabled {
@@ -160,12 +162,7 @@ impl SprintController {
             self.trigger_sent = false;
         }
 
-        if self.trigger_sent && (*mailbox_word & kiu_common::SPRINT_FLAG_AIR_ROLL_CONSUMED) != 0 {
-            self.trigger_ttl = 0;
-            self.trigger_sent = false;
-        }
-
-        let pressed_edge = button_held && !self.prev_held;
+        let pressed_edge = button_pressed || (button_held && !self.prev_held);
         if pressed_edge {
             self.trigger_ttl = AIR_ROLL_TRIGGER_BUFFER_FRAMES;
         }
@@ -187,7 +184,13 @@ impl SprintController {
     /// ORs the Dedicated Tap Dodge bit (`SPRINT_FLAG_TAP_DODGE`) into `mailbox_word`
     /// on the press edge of the Dodge binding during Land Battles, without disturbing
     /// Sprint / Manual Air Barrel Roll bits.
-    pub fn step_tap_dodge(&mut self, on_foot: bool, dodge_held: bool, mailbox_word: &mut u32) {
+    pub fn step_tap_dodge(
+        &mut self,
+        on_foot: bool,
+        dodge_held: bool,
+        dodge_pressed: bool,
+        mailbox_word: &mut u32,
+    ) {
         let consumed = (*mailbox_word & kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED) != 0;
         *mailbox_word &= !(kiu_common::SPRINT_FLAG_TAP_DODGE | kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED);
         if !on_foot {
@@ -200,7 +203,7 @@ impl SprintController {
             self.dodge_ttl = 0;
             self.dodge_sent = false;
         }
-        if dodge_held && !self.dodge_prev_held {
+        if dodge_pressed || (dodge_held && !self.dodge_prev_held) {
             self.dodge_ttl = SPRINT_TRIGGER_BUFFER_FRAMES;
         }
         self.dodge_prev_held = dodge_held;
@@ -254,12 +257,17 @@ pub struct Keyboard {
     fire: bool,
     /// Shift, which pushes the circle pad halfway, to walk (Classic mode, or unbound Shift).
     walk: bool,
-    /// Dedicated on-foot Sprint / Dodge key currently held.
+    /// Dedicated on-foot Sprint / Air Barrel Roll key currently held.
     sprint_held: bool,
+    /// Latched rising edge of Sprint / Air Barrel Roll so quick taps completing between
+    /// emulated frames (e.g. during shader hitches or fast mashing) are never dropped.
+    sprint_pending: bool,
     /// Remaining frames for a scroll-wheel-bound Sprint / Dodge pulse.
     wheel_sprint: u8,
-    /// Dedicated Tap Dodge (Land & Air) key currently held.
+    /// Dedicated Land Tap Dodge key currently held.
     dodge_held: bool,
+    /// Latched rising edge of Land Tap Dodge so quick taps between frames are never dropped.
+    dodge_pending: bool,
     /// Remaining frames for a scroll-wheel-bound Tap Dodge pulse.
     wheel_dodge: u8,
     /// Remaining frames for scroll-wheel-bound circle pad / C-stick pulses.
@@ -812,8 +820,16 @@ impl Keyboard {
         self.sprint_held || self.wheel_sprint > 0
     }
 
+    pub fn take_sprint_press(&mut self) -> bool {
+        std::mem::take(&mut self.sprint_pending)
+    }
+
     pub fn dodge_held(&self) -> bool {
         self.dodge_held || self.wheel_dodge > 0
+    }
+
+    pub fn take_dodge_press(&mut self) -> bool {
+        std::mem::take(&mut self.dodge_pending)
     }
 
     /// The live KIU battle aim mode reported by the game overrides, even when mouse aim
@@ -849,8 +865,10 @@ impl Keyboard {
         self.held = false;
         self.walk = false;
         self.sprint_held = false;
+        self.sprint_pending = false;
         self.wheel_sprint = 0;
         self.dodge_held = false;
+        self.dodge_pending = false;
         self.wheel_dodge = 0;
         self.wheel_circle = [0; 4];
         self.wheel_c_stick = [0; 4];
@@ -1347,8 +1365,16 @@ impl Keyboard {
             self.c_stick[i] = self.is_bind_active_held(bound);
         }
 
+        let prev_sprint = self.sprint_held;
+        let prev_dodge = self.dodge_held;
         self.sprint_held = self.is_bind_active_held(keys.sprint);
         self.dodge_held = self.is_bind_active_held(keys.dodge);
+        if self.sprint_held && !prev_sprint {
+            self.sprint_pending = true;
+        }
+        if self.dodge_held && !prev_dodge {
+            self.dodge_pending = true;
+        }
 
         // Vehicle touch buttons, tapped on the press.
         let exit_now = self.in_vehicle && self.is_bind_active_held(self.keys.exit_vehicle);
@@ -2464,37 +2490,45 @@ mod tests {
         // Enter Air Battle with manual barrel roll enabled and button released:
         // stick-reversal rolls are suppressed via dedicated Air bits, no trigger
         // is emitted yet, and Land toggle stays latched.
-        sc.step_air_barrel_roll(true, false, &mut word);
+        sc.step_air_barrel_roll(true, false, false, &mut word);
         assert_eq!(word, kiu_common::SPRINT_FLAG_AIR_SUPPRESS_ROLL);
         assert!(sc.is_toggled());
 
-        // Pressing Sprint / Dodge emits AIR_TRIGGER_ROLL alongside AIR_SUPPRESS_ROLL.
-        sc.step_air_barrel_roll(true, true, &mut word);
+        // Pressing Sprint / Dodge emits AIR_TRIGGER_ROLL alongside AIR_SUPPRESS_ROLL
+        // and stays buffered for 10 frames even if a non-rolling Air state sets CONSUMED.
+        sc.step_air_barrel_roll(true, true, true, &mut word);
         assert_eq!(
             word,
             kiu_common::SPRINT_FLAG_AIR_SUPPRESS_ROLL | kiu_common::SPRINT_FLAG_AIR_TRIGGER_ROLL
         );
-
-        // Once the guest AOT override marks AIR_ROLL_CONSUMED, holding the button does NOT double-roll.
         word |= kiu_common::SPRINT_FLAG_AIR_ROLL_CONSUMED;
-        sc.step_air_barrel_roll(true, true, &mut word);
+        for _ in 0..9 {
+            sc.step_air_barrel_roll(true, true, false, &mut word);
+            assert_eq!(
+                word,
+                kiu_common::SPRINT_FLAG_AIR_SUPPRESS_ROLL | kiu_common::SPRINT_FLAG_AIR_TRIGGER_ROLL
+            );
+        }
+        // After the 10-frame buffer expires, holding the button does NOT re-trigger.
+        sc.step_air_barrel_roll(true, true, false, &mut word);
         assert_eq!(word, kiu_common::SPRINT_FLAG_AIR_SUPPRESS_ROLL);
 
         // Releasing and pressing again triggers a fresh barrel roll cleanly.
-        sc.step_air_barrel_roll(true, false, &mut word);
+        sc.step_air_barrel_roll(true, false, false, &mut word);
         assert_eq!(word, kiu_common::SPRINT_FLAG_AIR_SUPPRESS_ROLL);
-        sc.step_air_barrel_roll(true, true, &mut word);
+        sc.step_air_barrel_roll(true, true, true, &mut word);
         assert_eq!(
             word,
             kiu_common::SPRINT_FLAG_AIR_SUPPRESS_ROLL | kiu_common::SPRINT_FLAG_AIR_TRIGGER_ROLL
         );
 
         // Turning manual barrel roll off clears the mailbox word cleanly.
-        sc.step_air_barrel_roll(false, false, &mut word);
+        sc.step_air_barrel_roll(false, false, false, &mut word);
         assert_eq!(word, 0);
         assert!(sc.is_toggled());
 
-        // Keyboard with Classic Land sprint + Air Manual Barrel Roll does not slow Left Shift to 0.5x walk.
+        // Keyboard with Classic Land sprint + Air Manual Barrel Roll does not slow Left Shift to 0.5x walk,
+        // and a fast press+release between frames is preserved by `take_sprint_press()`.
         let mut kb = Keyboard::new(Keys::default());
         kb.set_sprint_mode(SprintMode::Classic);
         kb.set_air_manual_barrel_roll(true);
@@ -2503,6 +2537,12 @@ mod tests {
         let st = kb.state_for(true);
         assert_eq!(st.circle_x, -1.0);
         assert!(kb.sprint_held());
+        kb.key(PhysicalKey::Code(KeyCode::ShiftLeft), false);
+        assert!(!kb.sprint_held());
+        assert!(kb.take_sprint_press(), "fast Shift tap between frames must latch");
+        assert!(!kb.take_sprint_press(), "latch drains once consumed");
+        sc.step_air_barrel_roll(true, false, true, &mut word);
+        assert_ne!(word & kiu_common::SPRINT_FLAG_AIR_TRIGGER_ROLL, 0);
     }
 
     #[test]
@@ -2790,7 +2830,7 @@ mod tests {
 
         // Frame 1: press Tap Dodge in Classic mode on foot -> SPRINT_FLAG_TAP_DODGE set.
         sc.step(SprintMode::Classic, true, false, false, &mut word);
-        sc.step_tap_dodge(true, true, &mut word);
+        sc.step_tap_dodge(true, true, true, &mut word);
         assert_ne!(word & kiu_common::SPRINT_FLAG_TAP_DODGE, 0);
 
         // Guest override consumes Tap Dodge on Tick 1.
@@ -2799,13 +2839,17 @@ mod tests {
         // Frame 2: `step()` runs before `step_tap_dodge()` and must preserve CONSUMED
         // so `step_tap_dodge()` immediately cancels the remaining TTL buffer.
         sc.step(SprintMode::Classic, true, false, false, &mut word);
-        sc.step_tap_dodge(true, true, &mut word);
+        sc.step_tap_dodge(true, true, false, &mut word);
         assert_eq!(word & kiu_common::SPRINT_FLAG_TAP_DODGE, 0, "must not re-fire after guest consumed");
         assert_eq!(word & kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED, 0, "consumed ack must be cleared");
 
+        // Fast press+release between frames still fires via `dodge_pressed = true`.
+        sc.step_tap_dodge(true, false, true, &mut word);
+        assert_ne!(word & kiu_common::SPRINT_FLAG_TAP_DODGE, 0);
+
         // Off-foot (e.g. Air Battle), Tap Dodge stays inactive (Air uses Barrel Roll).
-        sc.step_tap_dodge(false, false, &mut word);
-        sc.step_tap_dodge(false, true, &mut word);
+        sc.step_tap_dodge(false, false, false, &mut word);
+        sc.step_tap_dodge(false, true, true, &mut word);
         assert_eq!(word & kiu_common::SPRINT_FLAG_TAP_DODGE, 0);
     }
 }

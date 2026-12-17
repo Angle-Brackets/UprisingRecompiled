@@ -9389,12 +9389,14 @@ impl App {
                 &mut self.aim_untaken,
                 merged_aim,
             );
+            let kb_sprint_pressed = self.keyboard.take_sprint_press();
+            let kb_dodge_pressed = self.keyboard.take_dodge_press();
             let (active_sprint_mode, sprint_button_held) = resolve_active_sprint(
                 self.settings.sprint_mode,
                 self.settings.pad_sprint_mode,
                 kb_moving,
                 pad_moving,
-                self.keyboard.sprint_held(),
+                self.keyboard.sprint_held() || kb_sprint_pressed,
                 self.gamepads.sprint_held(),
                 &mut self.last_move_source,
             );
@@ -9422,6 +9424,7 @@ impl App {
                 self.sprint.step_air_barrel_roll(
                     true,
                     air_dodge_held,
+                    kb_sprint_pressed,
                     &mut game.system.memory.host_mailbox[kiu_common::MAILBOX_SPRINT_WORD],
                 );
             } else if let Some(latched) = self.sprint.step(
@@ -9442,6 +9445,7 @@ impl App {
             self.sprint.step_tap_dodge(
                 on_foot,
                 tap_dodge_held,
+                kb_dodge_pressed,
                 &mut game.system.memory.host_mailbox[kiu_common::MAILBOX_SPRINT_WORD],
             );
             if input.touch.is_none()
