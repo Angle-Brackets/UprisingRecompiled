@@ -2914,8 +2914,8 @@ fn split_columns<'a>(sections: &'a [(&'a str, Vec<ControlRow>)], count: usize) -
 /// rectangle, in points, and however many columns suit it, up to its full
 /// size, and nowhere when it would be too small to read. it only paints, so
 /// clicks go through to the screens.
-// ponytail: a switch for the panel and its setting; set false to hide both.
-pub const CONTROLS_HINT_ENABLED: bool = true;
+// ponytail: a switch for the keyboard/mouse controls panel and its setting; disabled on Android.
+pub const CONTROLS_HINT_ENABLED: bool = !cfg!(target_os = "android");
 
 pub fn controls_hint(ctx: &egui::Context, free: &[egui::Rect], keys: &Keys, active: &str) {
     const SMALLEST: f32 = 0.6;

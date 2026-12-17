@@ -5830,9 +5830,12 @@ fn tab_audio_window(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, act
                 ui.checkbox(&mut settings.show_fps, "")
             });
             if CONTROLS_HINT_ENABLED {
-                row(ui, "Show controls panel", "Show the parchment controls guide beside the screens when space allows.", |ui| {
-                    ui.checkbox(&mut settings.show_controls, "")
-                });
+                row(
+                    ui,
+                    "Show keyboard controls panel",
+                    "Show the parchment keyboard & mouse controls guide beside the screens when space allows.",
+                    |ui| ui.checkbox(&mut settings.show_controls, ""),
+                );
             }
         });
 }
