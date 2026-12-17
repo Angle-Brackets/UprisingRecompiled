@@ -108,20 +108,21 @@ impl UiSfxBank {
     }
 
     /// Parses the resident `02.snd` (`CSAR`) sound archive and decodes `CWAR[0]`
-    /// waves 0, 1, 4, and 18.
+    /// waves 0, 1, 4, and 18. Individual wave failures degrade silently to `None`
+    /// so partial or modded sound archives never crash.
     pub fn parse_from_csar(csar: &[u8]) -> Result<Self, String> {
         let cwar0 = find_first_cwar_in_csar(csar)
             .ok_or_else(|| "could not locate CWAR[0] inside resident/02.snd".to_string())?;
-        let click = decode_cwar_wave(cwar0, 4, 1.0)?;
-        let confirm = decode_cwar_wave(cwar0, 1, 1.0)?;
-        let back = decode_cwar_wave(cwar0, 0, 1.0)?;
+        let click = decode_cwar_wave(cwar0, 4, 1.0).ok();
+        let confirm = decode_cwar_wave(cwar0, 1, 1.0).ok();
+        let back = decode_cwar_wave(cwar0, 0, 1.0).ok();
         // KIU's CWSD[0] entry 25 pitches wave 18 (20000 Hz) by 1.2x -> 24000 Hz.
-        let scroll = decode_cwar_wave(cwar0, 18, 1.2)?;
+        let scroll = decode_cwar_wave(cwar0, 18, 1.2).ok();
         Ok(Self {
-            click: Some(click),
-            confirm: Some(confirm),
-            back: Some(back),
-            scroll: Some(scroll),
+            click,
+            confirm,
+            back,
+            scroll,
         })
     }
 }
@@ -483,13 +484,25 @@ fn decode_cwar_wave(cwar: &[u8], wave_index: usize, pitch_scale: f64) -> Result<
     let info_off = info_off.ok_or("CWAR missing INFO block")?;
     let file_off = file_off.ok_or("CWAR missing FILE block")?;
 
-    let wave_count = read_u32_le(cwar, info_off + 8).ok_or("CWAR missing wave count")? as usize;
+    let wave_count = info_off
+        .checked_add(8)
+        .and_then(|o| read_u32_le(cwar, o))
+        .ok_or("CWAR missing wave count")? as usize;
     if wave_index >= wave_count {
         return Err(format!("CWAR wave {wave_index} out of range ({wave_count})"));
     }
-    let ref_base = info_off + 12 + wave_index * 12;
-    let wav_rel = read_u32_le(cwar, ref_base + 4).ok_or("CWAR missing wave offset")? as usize;
-    let wav_size = read_u32_le(cwar, ref_base + 8).ok_or("CWAR missing wave size")? as usize;
+    let ref_base = info_off
+        .checked_add(12)
+        .and_then(|o| o.checked_add(wave_index.checked_mul(12)?))
+        .ok_or("CWAR wave ref overflow")?;
+    let wav_rel = ref_base
+        .checked_add(4)
+        .and_then(|o| read_u32_le(cwar, o))
+        .ok_or("CWAR missing wave offset")? as usize;
+    let wav_size = ref_base
+        .checked_add(8)
+        .and_then(|o| read_u32_le(cwar, o))
+        .ok_or("CWAR missing wave size")? as usize;
     if wav_rel == 0xFFFF_FFFF || wav_size == 0 {
         return Err(format!("CWAR wave {wave_index} is empty"));
     }
@@ -530,26 +543,49 @@ pub fn decode_cwav(wav: &[u8], pitch_scale: f64) -> Result<UiSfxClip, String> {
     let info_off = info_off.ok_or("CWAV missing INFO block")?;
     let data_off = data_off.ok_or("CWAV missing DATA block")?;
 
-    let encoding = *wav.get(info_off + 8).ok_or("CWAV missing encoding")?;
-    let sample_rate = read_u32_le(wav, info_off + 12).ok_or("CWAV missing sample rate")?;
-    let sample_count = read_u32_le(wav, info_off + 20).ok_or("CWAV missing sample count")? as usize;
+    let encoding = *info_off
+        .checked_add(8)
+        .and_then(|o| wav.get(o))
+        .ok_or("CWAV missing encoding")?;
+    let sample_rate = info_off
+        .checked_add(12)
+        .and_then(|o| read_u32_le(wav, o))
+        .ok_or("CWAV missing sample rate")?;
+    let sample_count = info_off
+        .checked_add(20)
+        .and_then(|o| read_u32_le(wav, o))
+        .ok_or("CWAV missing sample count")? as usize;
     if sample_rate == 0 || sample_count == 0 || sample_count > 480_000 {
         return Err(format!("invalid CWAV params rate={sample_rate} count={sample_count}"));
     }
 
-    let ch_table_off = info_off + 0x1C;
+    let ch_table_off = info_off.checked_add(0x1C).ok_or("CWAV ch table overflow")?;
     let ch_count = read_u32_le(wav, ch_table_off).ok_or("CWAV missing channel count")?;
     if ch_count == 0 {
         return Err("CWAV has 0 channels".into());
     }
-    let ch0_rel = read_i32_le(wav, ch_table_off + 8).ok_or("CWAV missing ch0 ref")?;
-    let ch0_off = usize::try_from(ch_table_off as isize + ch0_rel as isize)
-        .map_err(|_| "CWAV invalid ch0 offset")?;
-    let samp_rel = read_i32_le(wav, ch0_off + 4).ok_or("CWAV missing sample offset")?;
-    let adpcm_rel = read_i32_le(wav, ch0_off + 12).ok_or("CWAV missing ADPCM offset")?;
+    let ch0_rel = ch_table_off
+        .checked_add(8)
+        .and_then(|o| read_i32_le(wav, o))
+        .ok_or("CWAV missing ch0 ref")?;
+    let ch0_off = (ch_table_off as i64)
+        .checked_add(ch0_rel as i64)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or("CWAV invalid ch0 offset")?;
+    let samp_rel = ch0_off
+        .checked_add(4)
+        .and_then(|o| read_i32_le(wav, o))
+        .ok_or("CWAV missing sample offset")?;
+    let adpcm_rel = ch0_off
+        .checked_add(12)
+        .and_then(|o| read_i32_le(wav, o))
+        .ok_or("CWAV missing ADPCM offset")?;
 
-    let raw_start = usize::try_from(data_off as isize + 8 + samp_rel as isize)
-        .map_err(|_| "CWAV invalid sample data offset")?;
+    let raw_start = (data_off as i64)
+        .checked_add(8)
+        .and_then(|v| v.checked_add(samp_rel as i64))
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or("CWAV invalid sample data offset")?;
     let data_end = data_off
         .checked_add(data_size)
         .ok_or("CWAV data end overflow")?
@@ -576,13 +612,19 @@ pub fn decode_cwav(wav: &[u8], pitch_scale: f64) -> Result<UiSfxClip, String> {
             if adpcm_rel < 0 {
                 return Err("CWAV DSP-ADPCM missing AdpcmInfo".into());
             }
-            let adpcm_off = (ch0_off as isize + adpcm_rel as isize) as usize;
+            let adpcm_off = (ch0_off as i64)
+                .checked_add(adpcm_rel as i64)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or("CWAV invalid ADPCM offset")?;
             let mut coefs = [0i16; 16];
             for (i, slot) in coefs.iter_mut().enumerate() {
-                *slot = read_i16_le(wav, adpcm_off + i * 2).ok_or("CWAV truncated ADPCM coefs")?;
+                *slot = adpcm_off
+                    .checked_add(i * 2)
+                    .and_then(|o| read_i16_le(wav, o))
+                    .ok_or("CWAV truncated ADPCM coefs")?;
             }
-            let yn1 = read_i16_le(wav, adpcm_off + 34).unwrap_or(0);
-            let yn2 = read_i16_le(wav, adpcm_off + 36).unwrap_or(0);
+            let yn1 = adpcm_off.checked_add(34).and_then(|o| read_i16_le(wav, o)).unwrap_or(0);
+            let yn2 = adpcm_off.checked_add(36).and_then(|o| read_i16_le(wav, o)).unwrap_or(0);
             decode_dsp_adpcm(raw, sample_count, &coefs, yn1, yn2)
         }
         other => return Err(format!("unsupported CWAV encoding {other}")),
@@ -627,9 +669,13 @@ pub fn decode_dsp_adpcm(
                 if out.len() >= count {
                     break;
                 }
-                let raw_nib = ((byte >> shift) & 0x0F) as i32;
+                let raw_nib = ((byte >> shift) & 0x0F) as i64;
                 let nib = if raw_nib >= 8 { raw_nib - 16 } else { raw_nib };
-                let sample = (((nib * scale) << 11) + 1024 + c1 * (yn1 as i32) + c2 * (yn2 as i32)) >> 11;
+                let sample = (((nib * (scale as i64)) << 11)
+                    + 1024
+                    + (c1 as i64) * (yn1 as i64)
+                    + (c2 as i64) * (yn2 as i64))
+                    >> 11;
                 let clamped = sample.clamp(-32768, 32767) as i16;
                 yn2 = yn1;
                 yn1 = clamped;
@@ -726,5 +772,21 @@ mod tests {
         // Huge programmatic jump -> suppressed.
         track_scroll(&ctx, sid, 500.0);
         assert!(take_pending(&ctx).is_empty());
+    }
+
+    #[test]
+    fn missing_or_corrupt_data_falls_back_silently_without_panicking() {
+        let empty = UiSfxBank::default();
+        assert_eq!(empty.loaded_count(), 0);
+        assert!(empty.clip(UiSfxKind::Click).is_none());
+        assert!(empty.clip(UiSfxKind::Scroll).is_none());
+        assert!(UiSfxBank::parse_from_csar(&[]).is_err());
+        assert!(UiSfxBank::parse_from_csar(b"CSAR\xFF\xFE\xFF\xFF").is_err());
+        assert!(decode_cwav(b"CWAV\xFF\xFE\x40\x00\x00\x00\x00\x00", 1.0).is_err());
+        // Extreme ADPCM coefficients must never overflow.
+        let extreme = [i16::MIN; 16];
+        let samples = decode_dsp_adpcm(&[0x0F, 0x88, 0x77, 0x88, 0x77, 0x88, 0x77, 0x88], 14, &extreme, i16::MIN, i16::MIN);
+        assert_eq!(samples.len(), 14);
+        assert!(samples.iter().all(|s| s.is_finite() && *s >= -1.0 && *s <= 1.0));
     }
 }
