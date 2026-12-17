@@ -5148,7 +5148,34 @@ impl App {
         if game.is_kiu {
             kiu_common::reset_60fps_runtime_state();
             self.ensure_hud_preview_assets_for_rom(path);
-            self.ensure_ui_sfx_for_rom(path);
+            if self.ui_sfx_loaded_rom.as_deref() != Some(path) {
+                if let Some((title, romfs)) = game
+                    .system
+                    .title
+                    .as_ref()
+                    .and_then(|t| t.romfs.as_ref().map(|r| (t, r)))
+                {
+                    let started = Instant::now();
+                    match ui_sfx::UiSfxBank::load_from_romfs(title.image(), romfs) {
+                        Ok(bank) => {
+                            log::info!(
+                                "ui_sfx: extracted {}/4 KIU menu SFX from ROM in {:.1} ms",
+                                bank.loaded_count(),
+                                started.elapsed().as_secs_f64() * 1000.0
+                            );
+                            self.ui_sfx_bank = bank;
+                            self.ui_sfx_loaded_rom = Some(path.to_path_buf());
+                            self.ui_sfx_extract_rx = None;
+                        }
+                        Err(err) => {
+                            log::warn!("ui_sfx: ROM extraction skipped ({err})");
+                            self.ui_sfx_loaded_rom = Some(path.to_path_buf());
+                        }
+                    }
+                } else {
+                    self.ensure_ui_sfx_for_rom(path);
+                }
+            }
             #[cfg(not(target_os = "horizon"))]
             self.ensure_achievement_portraits_for_rom(path);
         }
@@ -10925,7 +10952,13 @@ impl App {
             menus.message(ui.ctx());
             #[cfg(not(target_os = "horizon"))]
             menus.achievement_toast(ui.ctx());
-            pending_ui_sfx = ui_sfx::take_pending(ui.ctx());
+            // Accumulate across multi-pass egui frames (e.g. first-time tab layout
+            // sizing passes) so pass 2 never overwrites sounds emitted during pass 1.
+            for kind in ui_sfx::take_pending(ui.ctx()) {
+                if !pending_ui_sfx.contains(&kind) {
+                    pending_ui_sfx.push(kind);
+                }
+            }
         });
         for kind in pending_ui_sfx {
             self.play_ui_sfx(kind);
