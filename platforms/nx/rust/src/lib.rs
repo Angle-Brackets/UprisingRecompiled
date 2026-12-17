@@ -1187,6 +1187,7 @@ pub unsafe extern "C" fn unx_create(nwindow: *mut c_void, rom: *const c_char, da
         Err(notice) => return make_notice(presenter, menu, notice),
     };
     let program_id = title.program_id();
+    kiu_common::set_kiu_bss_shift_for_program(program_id);
     let rom = rom_path.to_string_lossy().into_owned();
 
     let force_interpret = std::env::var("UNX_INTERPRET").is_ok_and(|v| v == "1");

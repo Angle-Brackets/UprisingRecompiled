@@ -140,6 +140,7 @@ struct BridgeState {
     launch_rom: Option<PathBuf>,
     rl_session: Option<String>,
     ime_events: Vec<AndroidImeEvent>,
+    ime_dismissed: bool,
     back_pressed: bool,
     picked_files: HashMap<i32, Option<PathBuf>>,
     custom_driver_result: Option<(Option<PathBuf>, Option<String>)>,
@@ -159,6 +160,7 @@ impl BridgeState {
             launch_rom: None,
             rl_session: None,
             ime_events: Vec::new(),
+            ime_dismissed: false,
             back_pressed: false,
             picked_files: HashMap::new(),
             custom_driver_result: None,
@@ -323,6 +325,16 @@ pub fn on_special_key(code: i32) {
 /// Drains all queued Android IME text chunks and special keycodes in exact FIFO order.
 pub fn take_ime_events() -> Vec<AndroidImeEvent> {
     with_state(|s| std::mem::take(&mut s.ime_events))
+}
+
+/// Records that the Android soft keyboard was dismissed by the user or `onPause()`.
+pub fn on_ime_dismissed() {
+    with_state(|s| s.ime_dismissed = true);
+}
+
+/// Returns and clears the pending Android IME-dismissed notification.
+pub fn take_ime_dismissed() -> bool {
+    with_state(|s| std::mem::take(&mut s.ime_dismissed))
 }
 
 pub fn poll_back_pressed() -> bool {
@@ -857,6 +869,15 @@ mod imp {
     ) {
         register_activity(&mut env, &thiz);
         on_special_key(code);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeOnImeDismissed(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+    ) {
+        register_activity(&mut env, &thiz);
+        on_ime_dismissed();
     }
 
     #[unsafe(no_mangle)]

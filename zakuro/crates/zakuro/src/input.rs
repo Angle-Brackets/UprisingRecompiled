@@ -765,7 +765,13 @@ impl Keyboard {
     pub fn swap_keys(&mut self, keys: Keys) {
         if self.keys != keys {
             self.keys = keys;
+            // Preserve pre-existing pending taps without fabricating a spurious rising edge
+            // if a key was already held across a Ground <-> Flight transition.
+            let prev_sprint_pending = self.sprint_pending;
+            let prev_dodge_pending = self.dodge_pending;
             self.recompute_held_actions(None);
+            self.sprint_pending = prev_sprint_pending;
+            self.dodge_pending = prev_dodge_pending;
         }
     }
 
@@ -1421,6 +1427,7 @@ impl Keyboard {
                 && !(self.in_vehicle && is_vehicle_key)
                 && bind != self.keys.free_camera
                 && bind != self.keys.center_camera
+                && bind != self.keys.dodge
                 && !((self.sprint_mode.is_dedicated() || self.air_manual_barrel_roll) && is_sprint_key)
         });
     }
@@ -1502,10 +1509,12 @@ impl Keyboard {
         let is_sprint = active(self.keys.sprint);
         if is_sprint {
             self.wheel_sprint = WHEEL_FRAMES;
+            self.sprint_pending = true;
         }
         let is_dodge = active(self.keys.dodge);
         if is_dodge {
             self.wheel_dodge = WHEEL_FRAMES;
+            self.dodge_pending = true;
         }
         let mut matched = PadState::default();
         for (bound, button) in [
@@ -1551,7 +1560,7 @@ impl Keyboard {
                 stick_matched = true;
             }
         }
-        if active(self.keys.center_camera) && matched.is_empty() && !is_sprint && !stick_matched {
+        if active(self.keys.center_camera) && matched.is_empty() && !is_sprint && !is_dodge && !stick_matched {
             self.center_camera(true);
             self.center_camera(false);
         }

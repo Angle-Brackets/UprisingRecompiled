@@ -4468,12 +4468,25 @@ fn convert_scheduler_queue(
     Some((new_pending, new_remainder))
 }
 
+/// Syncs `NATIVE_60FPS_ACTIVE` from guest `[present + 0x54]` once after boot or `load_state()`
+/// (`reset_60fps_runtime_state()` clears `SCHEDULER_RATE_SYNCED`), so hooks running before the
+/// first `apply_frame_policy` (`fn_step_apply`, `fn_sched_update_batch`) observe the loaded
+/// save-state's true cadence instead of stale `false`.
+#[inline]
+unsafe fn sync_60fps_from_present(ctx: &mut Context, present: u32) {
+    if valid_kiu_ptr(present) && !SCHEDULER_RATE_SYNCED.swap(true, Ordering::Relaxed) {
+        let guest_60fps = unsafe { mem_read32(ctx, present.wrapping_add(0x54)) } == 1;
+        NATIVE_60FPS_ACTIVE.store(guest_60fps, Ordering::Relaxed);
+    }
+}
+
 /// Applies KIU's dynamic 30/60 FPS policy (Darkshade v331/v379):
 /// - Real-time demo states `21, 24, 25` stay at 60 FPS (v379 stage-entry policy).
 /// - Forces 30 FPS when `!native_60fps_wanted()`, Together Mode is active (host or guest
 ///   `OnlineManager::initialized`), or a foreground 30 FPS movie is active (host `movie_active()`
 ///   or guest movie owner `0x00D4_9450` outside title/menu states `3`/`4`).
-/// - Defers rate transitions while a scheduler batch is in flight (`[sched + 8] != 0`).
+/// - Defers rate transitions until `SCHEDULER_PTR` is known and no batch is in flight
+///   (`[sched + 8] == 0`), so save-state loads never flip rates without converting the queue.
 unsafe fn apply_frame_policy<R: KiuRegion>(ctx: &mut Context, present: u32) {
     let mut want = native_60fps_wanted();
 
@@ -4512,26 +4525,21 @@ unsafe fn apply_frame_policy<R: KiuRegion>(ctx: &mut Context, present: u32) {
         }
     }
 
-    if valid_kiu_ptr(present) && !SCHEDULER_RATE_SYNCED.swap(true, Ordering::Relaxed) {
-        let guest_60fps = unsafe { mem_read32(ctx, present.wrapping_add(0x54)) } == 1;
-        NATIVE_60FPS_ACTIVE.store(guest_60fps, Ordering::Relaxed);
-    }
+    unsafe { sync_60fps_from_present(ctx, present) };
 
     let cur_active = native_60fps_active();
     let sched = SCHEDULER_PTR.load(Ordering::Relaxed);
     let sched_valid = valid_kiu_ptr(sched);
-    if want != cur_active && (!sched_valid || unsafe { mem_read32(ctx, sched.wrapping_add(8)) } == 0) {
-        if sched_valid {
-            let pending = unsafe { mem_read32(ctx, sched.wrapping_add(4)) };
-            let rem = SCHEDULER_REMAINDER.load(Ordering::Relaxed);
-            let Some((new_pending, new_rem)) =
-                convert_scheduler_queue(cur_active, want, pending, rem)
-            else {
-                return;
-            };
-            unsafe { mem_write32(ctx, sched.wrapping_add(4), new_pending) };
-            SCHEDULER_REMAINDER.store(new_rem, Ordering::Relaxed);
-        }
+    if want != cur_active && sched_valid && unsafe { mem_read32(ctx, sched.wrapping_add(8)) } == 0 {
+        let pending = unsafe { mem_read32(ctx, sched.wrapping_add(4)) };
+        let rem = SCHEDULER_REMAINDER.load(Ordering::Relaxed);
+        let Some((new_pending, new_rem)) =
+            convert_scheduler_queue(cur_active, want, pending, rem)
+        else {
+            return;
+        };
+        unsafe { mem_write32(ctx, sched.wrapping_add(4), new_pending) };
+        SCHEDULER_REMAINDER.store(new_rem, Ordering::Relaxed);
         NATIVE_60FPS_ACTIVE.store(want, Ordering::Relaxed);
     }
 
@@ -4779,10 +4787,13 @@ def_override!(fn override_0091669c<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
 // `fn_step_apply` (`0x0060_7A4C` USA / `0x0060_7B98` EUR)
 def_override!(fn override_00607a4c<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
-        let clock = (*aot_ctx).ctx.r[0];
+        let ctx = &mut (*aot_ctx).ctx;
+        let present = mem_read32(ctx, R::ADDRS.bss(KIU_PRESENT_GLOBAL));
+        sync_60fps_from_present(ctx, present);
+        let clock = ctx.r[0];
         if valid_kiu_ptr(clock) {
             let step: f32 = if native_60fps_active() { 1.0 } else { 2.0 };
-            mem_write32(&mut (*aot_ctx).ctx, clock.wrapping_add(32), step.to_bits());
+            mem_write32(ctx, clock.wrapping_add(32), step.to_bits());
         }
         let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_step_apply);
     }
@@ -4796,10 +4807,11 @@ def_override!(fn override_00828e34<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
         if valid_kiu_ptr(sched) {
             SCHEDULER_PTR.store(sched, Ordering::Relaxed);
         }
+        let present = mem_read32(&mut (*aot_ctx).ctx, R::ADDRS.bss(KIU_PRESENT_GLOBAL));
+        sync_60fps_from_present(&mut (*aot_ctx).ctx, present);
         let mut orig_pending: Option<u32> = None;
         if arg1 == 0 && native_60fps_active() && valid_kiu_ptr(sched) {
             let ctx = &mut (*aot_ctx).ctx;
-            let present = mem_read32(ctx, R::ADDRS.bss(KIU_PRESENT_GLOBAL));
             if valid_kiu_ptr(present) {
                 let vblanks = mem_read32(ctx, present.wrapping_add(0xB0));
                 let extra = vblanks.wrapping_sub(vblanks >> 1);
@@ -6671,6 +6683,32 @@ mod tests {
             mem_write8(&mut ctx, world.wrapping_add(0x12C), 10);
             apply_frame_policy::<Usa>(&mut ctx, present);
             assert!(!native_60fps_active(), "foreground movie in state 10 must drop to 30 FPS");
+
+            // Case 4: Save-state load clears SCHEDULER_PTR to 0; if apply_frame_policy runs
+            // before fn_sched_update_batch recaptures SCHEDULER_PTR, it must sync active from
+            // guest [present + 0x54] and DEFER flipping until SCHEDULER_PTR is captured so the
+            // scheduler queue is never left unconverted.
+            reset_60fps_runtime_state();
+            set_movie_active(false);
+            set_native_60fps_wanted(false);
+            mem_write32(&mut ctx, present.wrapping_add(0x50), 60);
+            mem_write32(&mut ctx, present.wrapping_add(0x54), 1);
+            mem_write32(&mut ctx, sched.wrapping_add(4), 7);
+            mem_write32(&mut ctx, sched.wrapping_add(8), 0);
+
+            apply_frame_policy::<Usa>(&mut ctx, present);
+            assert!(native_60fps_active(), "must stay synced to 60 FPS until SCHEDULER_PTR is recaptured");
+            assert_eq!(mem_read32(&mut ctx, sched.wrapping_add(4)), 7, "queue must not convert yet");
+            assert_eq!(mem_read32(&mut ctx, present.wrapping_add(0x54)), 1);
+
+            // Once fn_sched_update_batch recaptures SCHEDULER_PTR and finishes its batch,
+            // apply_frame_policy converts 7 -> (3, rem 1) and flips to 30 FPS cleanly.
+            SCHEDULER_PTR.store(sched, Ordering::Relaxed);
+            apply_frame_policy::<Usa>(&mut ctx, present);
+            assert!(!native_60fps_active(), "must transition to 30 FPS once SCHEDULER_PTR is known");
+            assert_eq!(mem_read32(&mut ctx, sched.wrapping_add(4)), 3);
+            assert_eq!(SCHEDULER_REMAINDER.load(Ordering::Relaxed), 1);
+            assert_eq!(mem_read32(&mut ctx, present.wrapping_add(0x54)), 2);
         }
 
         // Restore clean default state for other tests.

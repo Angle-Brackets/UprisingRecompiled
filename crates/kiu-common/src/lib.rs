@@ -521,11 +521,14 @@ pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
         };
     }
 
-    // Any active 3D stage where `OnlineManager` is inactive is a Solo stage (Chapter,
-    // Solo Practice Range, or Solo Boss Battles). Never fall through to stale `MenuManager`
-    // or `.bss` archive IDs, which would otherwise overlay the Together bottom screen on
-    // top of Solo Boss Battles and drop Native 60 FPS back to 30 FPS.
-    if matches!(read_guest_flow_kind(memory), Some(GuestFlowKind::Stage)) {
+    // Any active 3D stage or scene transition where `OnlineManager` is inactive is a Solo
+    // scene (Chapter, Solo Practice Range, Solo Boss Battles, or mid-stage load). Never
+    // fall through to stale `MenuManager` or `.bss` archive IDs, which would otherwise
+    // flash/overlay the Together bottom screen and drop Native 60 FPS back to 30 FPS.
+    if matches!(
+        read_guest_flow_kind(memory),
+        Some(GuestFlowKind::Stage | GuestFlowKind::Transition)
+    ) {
         return None;
     }
 
@@ -2085,6 +2088,7 @@ impl KiuUiState {
                     }
                 }
             }
+            return None;
         }
         touch_on_bottom(
             win_w,
@@ -3514,6 +3518,15 @@ mod tests {
             read_guest_together_state(&mut mem),
             None,
             "Solo Boss Battles must not fall through to stale Together menu IDs"
+        );
+
+        // Transition (`active_flow == 0`) with `OnlineManager` inactive must also ignore stale `.bss` IDs.
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &0u32.to_le_bytes());
+        assert_eq!(read_guest_flow_kind(&mut mem), Some(GuestFlowKind::Transition));
+        assert_eq!(
+            read_guest_together_state(&mut mem),
+            None,
+            "Solo stage transitions must not flash Together on stale .bss IDs"
         );
 
         // Genuine Together menu inside `MenuFlow` still detects `TOGETHER_SUB_GEAR_SETS`.

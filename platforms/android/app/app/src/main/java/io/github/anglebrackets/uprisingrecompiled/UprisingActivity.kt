@@ -102,6 +102,7 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
     private external fun nativeSetRlSession(session: String?)
     private external fun nativeOnTextInput(text: String)
     private external fun nativeOnSpecialKey(code: Int)
+    private external fun nativeOnImeDismissed()
     private external fun nativeSetGamepadConnected(connected: Boolean, name: String?)
     private external fun nativeOnGamepadButton(keycode: Int, down: Boolean)
     private external fun nativeOnGamepadAxes(
@@ -252,7 +253,11 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
     }
 
     override fun onPause() {
-        imeActive = false
+        if (imeActive) {
+            imeActive = false
+            lastImeText = ""
+            nativeOnImeDismissed()
+        }
         setGameTextInputSoftKeyboardActive(false)
         unregisterActiveGyro()
         dismissSecondaryPresentation()
@@ -341,7 +346,22 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         }
         if (!fromGamepad && imeActive) {
             when (event.keyCode) {
-                KeyEvent.KEYCODE_DEL,
+                KeyEvent.KEYCODE_DEL -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) {
+                        if (lastImeText.isNotEmpty()) {
+                            val cut = lastImeText.offsetByCodePoints(lastImeText.length, -1)
+                            lastImeText = lastImeText.substring(0, cut)
+                            try {
+                                setTextInputState(
+                                    GameTextState(lastImeText, lastImeText.length, lastImeText.length, -1, -1)
+                                )
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        nativeOnSpecialKey(event.keyCode)
+                    }
+                    return true
+                }
                 KeyEvent.KEYCODE_ENTER,
                 KeyEvent.KEYCODE_NUMPAD_ENTER,
                 KeyEvent.KEYCODE_ESCAPE -> {
@@ -355,6 +375,13 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
             if (event.action == KeyEvent.ACTION_MULTIPLE) {
                 val chars = event.characters
                 if (!chars.isNullOrEmpty()) {
+                    lastImeText += chars
+                    try {
+                        setTextInputState(
+                            GameTextState(lastImeText, lastImeText.length, lastImeText.length, -1, -1)
+                        )
+                    } catch (_: Throwable) {
+                    }
                     nativeOnTextInput(chars)
                     return true
                 }
@@ -364,6 +391,13 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
                 if (unicode != 0 && (unicode and KeyCharacterMap.COMBINING_ACCENT) == 0 && !Character.isISOControl(unicode)) {
                     val text = String(Character.toChars(unicode))
                     if (text.isNotEmpty()) {
+                        lastImeText += text
+                        try {
+                            setTextInputState(
+                                GameTextState(lastImeText, lastImeText.length, lastImeText.length, -1, -1)
+                            )
+                        } catch (_: Throwable) {
+                        }
                         nativeOnTextInput(text)
                         return true
                     }
@@ -376,6 +410,11 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
     override fun stateChanged(newState: GameTextState?, dismissed: Boolean) {
         if (imeActive && newState != null) {
             syncImeStateDelta(newState.text ?: "")
+        }
+        if (dismissed) {
+            imeActive = false
+            lastImeText = ""
+            nativeOnImeDismissed()
         }
         super.stateChanged(newState, dismissed)
     }
@@ -888,12 +927,19 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN,
                 MotionEvent.ACTION_MOVE -> {
-                    val r = dstRect
-                    val w = r.width()
-                    val h = r.height()
+                    val left: Int
+                    val top: Int
+                    val w: Int
+                    val h: Int
+                    synchronized(drawLock) {
+                        left = dstRect.left
+                        top = dstRect.top
+                        w = dstRect.width()
+                        h = dstRect.height()
+                    }
                     if (w > 0 && h > 0) {
-                        val nx = ((ev.x - r.left) / w.toFloat()).coerceIn(0f, 1f)
-                        val ny = ((ev.y - r.top) / h.toFloat()).coerceIn(0f, 1f)
+                        val nx = ((ev.x - left) / w.toFloat()).coerceIn(0f, 1f)
+                        val ny = ((ev.y - top) / h.toFloat()).coerceIn(0f, 1f)
                         onTouchNormalized(true, nx, ny)
                     }
                 }

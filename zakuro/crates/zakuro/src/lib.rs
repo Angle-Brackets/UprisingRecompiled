@@ -629,6 +629,8 @@ fn init_app(
         window: None,
         surface_suspended: false,
         android_ime_open: false,
+        android_ime_focus: None,
+        android_ime_dismissed: false,
         android_orientation_code: -1,
         android_secondary_mode_code: -1,
         android_secondary_active: None,
@@ -2003,8 +2005,13 @@ struct App {
     window: Option<Window>,
     /// True after Android `suspended()` until next `resumed()` restores Vulkan surface.
     surface_suspended: bool,
-    /// Tracks whether the Android soft keyboard (IME) is currently shown for 3DS `swkbd`.
+    /// Tracks whether the Android soft keyboard (IME) is currently shown for 3DS `swkbd` or egui.
     android_ime_open: bool,
+    /// Tracks which egui `TextEdit` ID last opened the Android IME so switching directly
+    /// between fields resets the Kotlin `GameTextState` shadow buffer.
+    android_ime_focus: Option<egui::Id>,
+    /// True after Android reports the IME was dismissed until focus clears or the app resumes.
+    android_ime_dismissed: bool,
     /// Last Android screen-orientation code pushed to `UprisingActivity` (`-1` = unset).
     android_orientation_code: i32,
     /// Last Android secondary-display mode code pushed to `UprisingActivity` (`-1` = unset).
@@ -2924,6 +2931,7 @@ impl ApplicationHandler for App {
         self.surface_suspended = true;
         if self.android_ime_open {
             self.android_ime_open = false;
+            self.android_ime_focus = None;
             android_bridge::set_soft_keyboard_visible(false);
         }
         self.focused = false;
@@ -2970,6 +2978,7 @@ impl ApplicationHandler for App {
             self.next_frame = Instant::now();
             self.next_present = Instant::now();
             if cfg!(target_os = "android") {
+                self.android_ime_dismissed = false;
                 self.android_secondary_mode_code = -1;
                 self.apply_layout();
             }
@@ -3395,6 +3404,9 @@ impl ApplicationHandler for App {
             WindowEvent::Moved(_) => {
                 if let Some(window) = &self.window {
                     self.monitor_refresh_mhz = window.current_monitor().and_then(|m| safe_monitor_refresh_mhz(&m));
+                }
+                if self.pending_windowed_restore.as_ref().is_some_and(|p| Instant::now() >= p.until) {
+                    self.pending_windowed_restore = None;
                 }
             }
             WindowEvent::Resized(size) => {
@@ -5950,7 +5962,9 @@ impl App {
                 && self.live_pad.camera_zoom_in != gilrs::Button::RightThumb
                 && self.live_pad.camera_zoom_out != gilrs::Button::RightThumb
                 && self.live_pad.camera_zoom_cycle != gilrs::Button::RightThumb
-                && !(self.settings.pad_sprint_mode.is_dedicated()
+                && self.live_pad.dodge != gilrs::Button::RightThumb
+                && !((self.settings.pad_sprint_mode.is_dedicated()
+                    || self.settings.air_manual_barrel_roll)
                     && self.live_pad.sprint == gilrs::Button::RightThumb)
             {
                 if let Some(game) = &mut self.game {
@@ -6162,10 +6176,32 @@ impl App {
         if !cfg!(target_os = "android") {
             return;
         }
+        if android_bridge::take_ime_dismissed() {
+            self.android_ime_open = false;
+            self.android_ime_focus = None;
+            self.android_ime_dismissed = true;
+            if !self.keyboard_open() {
+                if let Some(gui) = &self.gui {
+                    gui.surrender_focus();
+                }
+            }
+            return;
+        }
+        let focused_id = self.gui.as_ref().and_then(Gui::focused_id);
         let want = self.keyboard_open() || self.gui.as_ref().is_some_and(Gui::wants_keyboard);
+        if !want {
+            self.android_ime_dismissed = false;
+        }
+        if self.android_ime_dismissed {
+            return;
+        }
         if want != self.android_ime_open {
             self.android_ime_open = want;
+            self.android_ime_focus = if want { focused_id } else { None };
             android_bridge::set_soft_keyboard_visible(want);
+        } else if want && focused_id != self.android_ime_focus {
+            self.android_ime_focus = focused_id;
+            android_bridge::set_soft_keyboard_visible(true);
         }
     }
 
@@ -6510,6 +6546,9 @@ impl App {
         // Snapshot current windowed geometry when leaving Windowed mode (skip overwriting
         // if a previous un-fullscreen restore is still settling so a transient bounce can't clobber it).
         if prev == WindowMode::Windowed && mode.is_fullscreen_like() {
+            if self.pending_windowed_restore.as_ref().is_some_and(|p| Instant::now() >= p.until) {
+                self.pending_windowed_restore = None;
+            }
             if self.pending_windowed_restore.is_none() {
                 self.maximized_before_full_screen = window.is_maximized();
                 if !self.maximized_before_full_screen {
@@ -9278,6 +9317,7 @@ impl App {
                     suppress_select,
                     pad_sprint_dedicated,
                     in_dodge_battle,
+                    on_foot,
                 ),
             };
             if kiu_pre.is_some_and(|pre| pre.on_title) && (!input.buttons.is_empty() || self.mouse_down) {

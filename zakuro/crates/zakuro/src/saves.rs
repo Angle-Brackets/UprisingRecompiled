@@ -172,16 +172,25 @@ fn is_zip_file(path: &Path) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
 }
 
-fn extract_sav_files_from_zip(data_dir: &Path, zip_path: &Path) -> Result<Vec<PathBuf>, String> {
+fn direct_zip_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| is_zip_file(p))
+        .collect();
+    files.sort();
+    files
+}
+
+fn extract_sav_files_from_zip(extract_dir: &Path, zip_path: &Path) -> Result<Vec<PathBuf>, String> {
     let file = fs::File::open(zip_path)
         .map_err(|e| format!("Could not open save archive '{}': {e}", zip_path.display()))?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| format!("Invalid .zip save archive '{}': {e}", zip_path.display()))?;
-    let extract_dir = data_dir.join("imported").join("save_zip_extract");
-    if extract_dir.exists() {
-        let _ = fs::remove_dir_all(&extract_dir);
-    }
-    fs::create_dir_all(&extract_dir)
+    fs::create_dir_all(extract_dir)
         .map_err(|e| format!("Could not prepare save extract folder: {e}"))?;
 
     let mut extracted = Vec::new();
@@ -234,11 +243,29 @@ pub fn collect_import_files_for(
     inputs: &[PathBuf],
 ) -> Result<Vec<PathBuf>, String> {
     let mut source_files: Vec<PathBuf> = Vec::new();
+    let extract_root = data_dir.join("imported").join("save_zip_extract");
+    let mut zip_root_prepared = false;
+    let mut zip_idx: usize = 0;
+    let mut extract_zip = |zip_path: &Path, out: &mut Vec<PathBuf>| -> Result<(), String> {
+        if !zip_root_prepared {
+            if extract_root.exists() {
+                let _ = fs::remove_dir_all(&extract_root);
+            }
+            zip_root_prepared = true;
+        }
+        let sub = extract_root.join(format!("zip_{zip_idx}"));
+        zip_idx += 1;
+        out.extend(extract_sav_files_from_zip(&sub, zip_path)?);
+        Ok(())
+    };
     for path in inputs {
         if path.is_dir() {
             source_files.extend(find_sav_files_recursive(path, 3));
+            for zip_in_dir in direct_zip_files(path) {
+                extract_zip(&zip_in_dir, &mut source_files)?;
+            }
         } else if is_zip_file(path) {
-            source_files.extend(extract_sav_files_from_zip(data_dir, path)?);
+            extract_zip(path, &mut source_files)?;
         } else if is_valid_sav_file(path) {
             source_files.push(path.clone());
         }
@@ -562,6 +589,45 @@ mod tests {
         assert_eq!(fs::read(live_format_file(&fresh)).unwrap(), KIU_SAVE_FORMAT_BYTES);
 
         let _ = fs::remove_dir_all(&data);
+        let _ = fs::remove_dir_all(&fresh);
+    }
+
+    #[test]
+    fn import_multiple_zips_and_dir_with_zip_preserves_all_files() {
+        let data = temp_dir("multi-zip-data");
+        let batch = temp_dir("multi-zip-batch");
+
+        let write_zip = |path: &Path, name: &str, bytes: &[u8]| {
+            let f = fs::File::create(path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file(name, opts).unwrap();
+            zw.write_all(bytes).unwrap();
+            zw.finish().unwrap();
+        };
+
+        let z0 = batch.join("part0.zip");
+        let z1 = batch.join("part1.zip");
+        write_zip(&z0, "00.SAV", b"from-zip-0");
+        write_zip(&z1, "01.SAV", b"from-zip-1");
+
+        // Passing both .zip files directly must not wipe zip_0 when extracting zip_1.
+        let report = import_from_paths(&data, &[z0.clone(), z1.clone()]).unwrap();
+        assert_eq!(report.files, vec!["00.SAV", "01.SAV"]);
+        assert_eq!(fs::read(live_save_dir(&data).join("00.SAV")).unwrap(), b"from-zip-0");
+        assert_eq!(fs::read(live_save_dir(&data).join("01.SAV")).unwrap(), b"from-zip-1");
+
+        // Passing a directory containing mixed .zip + .SAV files (e.g. Android batch dir) works too.
+        let fresh = temp_dir("dir-zip-fresh");
+        fs::write(batch.join("02.SAV"), b"direct-sav-2").unwrap();
+        let report2 = import_from_paths(&fresh, &[batch.clone()]).unwrap();
+        assert_eq!(report2.files, vec!["00.SAV", "01.SAV", "02.SAV"]);
+        assert_eq!(fs::read(live_save_dir(&fresh).join("00.SAV")).unwrap(), b"from-zip-0");
+        assert_eq!(fs::read(live_save_dir(&fresh).join("01.SAV")).unwrap(), b"from-zip-1");
+        assert_eq!(fs::read(live_save_dir(&fresh).join("02.SAV")).unwrap(), b"direct-sav-2");
+
+        let _ = fs::remove_dir_all(&data);
+        let _ = fs::remove_dir_all(&batch);
         let _ = fs::remove_dir_all(&fresh);
     }
 }

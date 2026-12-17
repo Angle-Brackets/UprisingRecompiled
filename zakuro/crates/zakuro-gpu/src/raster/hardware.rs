@@ -7487,8 +7487,15 @@ impl Hardware {
         let dirty: Vec<usize> = overlapping.iter().copied().filter(|&i| self.surfaces[i].dirty_overlaps(addr, len)).collect();
         static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let skip_sync = self.skip_screen_sync || *SKIP.get_or_init(|| std::env::var_os("ZAKURO_SKIP_SCREEN_SYNC").is_some());
-        let skipped_screen_sync = len == 0x5dc00 && skip_sync;
-        let dirty = if skipped_screen_sync { Vec::new() } else { dirty };
+        let skipped_screen_sync = why == "memory" && len == 0x5dc00 && skip_sync;
+        let dirty: Vec<usize> = if skipped_screen_sync {
+            dirty
+                .into_iter()
+                .filter(|&i| !matches!(self.surfaces[i].kind, Kind::Color(_)))
+                .collect()
+        } else {
+            dirty
+        };
         crate::stats::write_back(crate::stats::BACK_SYNC, dirty.len());
         if !dirty.is_empty() {
             static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -7499,14 +7506,12 @@ impl Hardware {
             }
         }
         self.write_back(memory, dirty)?;
-        if !skipped_screen_sync {
-            let had_overlapping = !overlapping.is_empty();
-            for i in overlapping {
-                self.surfaces[i].checked = cfg!(target_os = "horizon");
-            }
-            if cfg!(target_os = "horizon") && had_overlapping {
-                self.checked_epoch += 1;
-            }
+        let had_overlapping = !overlapping.is_empty();
+        for i in overlapping {
+            self.surfaces[i].checked = cfg!(target_os = "horizon");
+        }
+        if cfg!(target_os = "horizon") && had_overlapping {
+            self.checked_epoch += 1;
         }
         Ok(())
     }

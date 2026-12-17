@@ -1797,6 +1797,12 @@ impl Presenter for VulkanPresenter {
                     wait_semaphore = acquired.semaphore;
                     Ok((acquired.index, acquired.suboptimal))
                 }
+                Err(vk::Result::TIMEOUT) => {
+                    // Worker is still blocked inside vkAcquireNextImageKHR with sem_0;
+                    // keep async_primed = true so prime_async() does not queue a second
+                    // overlapping Acquire and violate the 1-in-flight semaphore invariant.
+                    Err(vk::Result::TIMEOUT)
+                }
                 Err(vk::Result::NOT_READY) => {
                     // nothing was being acquired: ask again next frame
                     self.async_primed = false;
@@ -1824,7 +1830,7 @@ impl Presenter for VulkanPresenter {
                 self.acquire_timeouts = 0;
                 result
             }
-            Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) if use_async => {
+            Err(vk::Result::NOT_READY) if use_async => {
                 self.defer(overlay);
                 return Ok(());
             }

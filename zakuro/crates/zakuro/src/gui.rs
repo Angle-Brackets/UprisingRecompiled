@@ -168,6 +168,16 @@ impl Gui {
         self.ctx.egui_wants_keyboard_input()
     }
 
+    pub fn focused_id(&self) -> Option<egui::Id> {
+        self.ctx.memory(|m| m.focused())
+    }
+
+    pub fn surrender_focus(&self) {
+        if let Some(id) = self.ctx.memory(|m| m.focused()) {
+            self.ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+    }
+
     pub fn wants_pointer(&self) -> bool {
         self.ctx.egui_wants_pointer_input()
     }
