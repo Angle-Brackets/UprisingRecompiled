@@ -2486,7 +2486,7 @@ mod tests {
         assert!(max_offset > 100.0, "Changelog should overflow vertically: max_offset={max_offset}");
 
         let mut t = 1.0;
-        for _ in 0..150 {
+        for _ in 0..500 {
             focus_state.queue_events(key_tap_events(Key::ArrowDown, Modifiers::NONE));
             step_changelog(t, &mut menus, &mut focus_state);
             t += 0.02;
@@ -2514,7 +2514,7 @@ mod tests {
             ..Default::default()
         };
         let t0 = Instant::now();
-        for i in 0..500 {
+        for i in 0..1500 {
             let out = nav.update(
                 PadNavInput { scroll_y: 1.0, ..Default::default() },
                 nav_ctx,

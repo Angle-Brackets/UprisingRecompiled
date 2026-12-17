@@ -6297,6 +6297,28 @@ fn binding_mode_selector(ui: &mut Ui, menus: &mut Menus) {
     ui.add_space(4.0);
 }
 
+/// Explanatory parchment hover/X-tip descriptions for custom rebindable actions in
+/// **Settings → Keyboard & Mouse** and **Settings → Controller**.
+fn binding_action_hint(action_name: &str) -> &'static str {
+    match action_name {
+        "Tap Dodge (Land & Air)" => "Triggers a 1-tick dash/dodge burst on Land (in your held movement direction, or a quick backstep when standing still) and an instant barrel roll in Air Battles — no stick flick needed.",
+        "Tap Dodge (Barrel Roll)" => "Triggers an instant barrel roll in your held flight direction (or your last flight direction if neutral) without needing to flick or double-tap.",
+        "Sprint / Dodge" => "Used when Sprint / Dodge mode is set to Dedicated Button (Hold or Toggle). Hold to sprint on foot, or press to toggle default movement between Walking and Sprinting.",
+        "Barrel Roll" => "Used when Manual barrel roll is enabled in Air Battles: disables accidental stick-flick rolls and rolls in the held direction when pressed.",
+        "Z-Target / Level Camera (R)" | "Z-Target / Recenter (R)" => "Tap on foot to snap the camera and reticle onto a nearby enemy, or hold to stay locked on while circle-strafing. Outside combat, levels the camera.",
+        "Free Camera Pan (Hold)" | "Free Camera Pan" => "Hold on foot to pan the camera freely without moving Pit's aiming reticle.",
+        "Center Camera" => "Instantly centers both the camera and reticle directly behind Pit without locking onto an enemy.",
+        "Camera Zoom In (Land)" => "Zooms the on-foot camera closer to Pit in 5% steps.",
+        "Camera Zoom Out (Land)" => "Zooms the on-foot camera further behind Pit in 5% steps.",
+        "Center Reticle (Y)" | "Recenter Reticle (Y)" => "Centers only the aiming reticle (and pauses gyro aim while held so you can recenter your wrists).",
+        "Exit Vehicle" => "Dismounts from the Exo Tank, Cherubot, or Aether Ring directly without tapping the bottom touch screen.",
+        "Vehicle Special (Dash / Jump / Shield)" => "Triggers the Exo Tank dash, Cherubot jump/hover, or Aether Ring shield directly without tapping the touch screen.",
+        "Toggle Bottom Screen" => "Shows or hides the classic 3DS bottom screen overlay at any time.",
+        "Toggle Match Team Bars" => "Smoothly slides the Light vs. Dark team healthbars off-screen or back on during Together mode matches.",
+        _ => "",
+    }
+}
+
 fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, col_w: f32) {
     let was_rebinding = menus.rebinding;
     let flight = menus.bind_flight;
@@ -6314,7 +6336,7 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
                 .spacing([16.0, 6.0])
                 .show(ui, |ui| {
                     for &(idx, action_name) in actions {
-                        ui.label(action_name);
+                        let label_rect = ui.label(action_name).rect;
                         let active = menus.rebinding == Some(idx) && menus.rebind_flight == target_flight;
                         let bound = binds[idx];
                         let text = if active {
@@ -6325,9 +6347,10 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
                         } else {
                             bind_name(bound)
                         };
-                        ui.horizontal(|ui| {
+                        let row_resp = ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            if parchment_button(ui, &text, vec2(188.0, 26.0), active).clicked() {
+                            let btn = parchment_button(ui, &text, vec2(188.0, 26.0), active);
+                            if btn.clicked() {
                                 rebind_btn_clicked = true;
                                 if active {
                                     pending_lmb_rebind = Some((idx, target_flight));
@@ -6352,7 +6375,10 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
                                     }
                                 }
                             }
+                            btn
                         });
+                        let hint = if active { "" } else { binding_action_hint(action_name) };
+                        row_tip(ui, action_name, hint, label_rect.union(row_resp.response.rect), &row_resp.inner);
                         ui.end_row();
                     }
                 });
@@ -6818,7 +6844,7 @@ fn tab_controller(
             .spacing([16.0, 6.0])
             .show(ui, |ui| {
                 for &(idx, action_name, optional) in actions {
-                    ui.label(action_name);
+                    let label_rect = ui.label(action_name).rect;
                     let active = menus.rebinding_pad == Some(idx) && menus.rebind_flight == target_flight;
                     let bound = *all[idx].1;
                     let text = if active {
@@ -6826,9 +6852,10 @@ fn tab_controller(
                     } else {
                         button_label(bound, effective_style)
                     };
-                    ui.horizontal(|ui| {
+                    let row_resp = ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if parchment_button(ui, text, vec2(138.0, 26.0), active).clicked() {
+                        let btn = parchment_button(ui, text, vec2(138.0, 26.0), active);
+                        if btn.clicked() {
                             menus.rebinding_pad = Some(idx);
                             menus.rebind_flight = target_flight;
                             menus.rebinding = None;
@@ -6845,7 +6872,10 @@ fn tab_controller(
                                 }
                             }
                         }
+                        btn
                     });
+                    let hint = if active { "" } else { binding_action_hint(action_name) };
+                    row_tip(ui, action_name, hint, label_rect.union(row_resp.response.rect), &row_resp.inner);
                     ui.end_row();
                 }
             });
