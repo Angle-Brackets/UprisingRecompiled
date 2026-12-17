@@ -2814,7 +2814,7 @@ pub fn tap_dodge_land_override_result(
     stick_x: f32,
     stick_y: f32,
 ) -> Option<(u32, u32, bool)> {
-    if (ctrl & SPRINT_FLAG_TAP_DODGE) == 0 {
+    if (ctrl & SPRINT_FLAG_TAP_DODGE) == 0 || (ctrl & SPRINT_FLAG_TAP_DODGE_CONSUMED) != 0 {
         return None;
     }
     let len_sq = if stick_x.is_finite() && stick_y.is_finite() {
@@ -5615,6 +5615,11 @@ mod tests {
         assert_eq!(
             tap_dodge_land_override_result(ded, 0x40, 0.0, 0.0),
             Some((KIU_FLICK_BIT | KIU_DIR_SOUTH_BIT, ded | SPRINT_FLAG_TAP_DODGE_CONSUMED, true))
+        );
+        // Once consumed on the current tick, subsequent 60 Hz sub-samples must NOT re-trigger.
+        assert_eq!(
+            tap_dodge_land_override_result(ded | SPRINT_FLAG_TAP_DODGE_CONSUMED, 0x40, 0.0, 0.0),
+            None
         );
         // Land: no tap dodge flag -> None.
         assert_eq!(tap_dodge_land_override_result(0, 0, 1.0, 0.0), None);

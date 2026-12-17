@@ -49,6 +49,7 @@ impl SprintController {
         moving: bool,
         mailbox_word: &mut u32,
     ) -> Option<bool> {
+        let tap_dodge_consumed = *mailbox_word & kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED;
         if !on_foot || !mode.is_dedicated() {
             if mode != SprintMode::ToggleButton {
                 self.toggled = false;
@@ -58,7 +59,7 @@ impl SprintController {
             self.trigger_ttl = 0;
             self.trigger_sent = false;
             self.prev_held = button_held;
-            *mailbox_word = 0;
+            *mailbox_word = tap_dodge_consumed;
             return None;
         }
         if self.air_mode {
@@ -118,7 +119,7 @@ impl SprintController {
         } else {
             self.trigger_sent = false;
         }
-        *mailbox_word = flags;
+        *mailbox_word = flags | tap_dodge_consumed;
         toggle_flip
     }
 
@@ -143,13 +144,14 @@ impl SprintController {
         /// soon as KIU accepts the barrel roll.
         const AIR_ROLL_TRIGGER_BUFFER_FRAMES: u8 = 4;
 
+        let tap_dodge_consumed = *mailbox_word & kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED;
         if !enabled {
             self.was_moving = false;
             self.air_mode = false;
             self.trigger_ttl = 0;
             self.trigger_sent = false;
             self.prev_held = button_held;
-            *mailbox_word = 0;
+            *mailbox_word = tap_dodge_consumed;
             return;
         }
         if !self.air_mode {
@@ -179,20 +181,22 @@ impl SprintController {
         } else {
             self.trigger_sent = false;
         }
-        *mailbox_word = flags;
+        *mailbox_word = flags | tap_dodge_consumed;
     }
 
     /// ORs the Dedicated Tap Dodge bit (`SPRINT_FLAG_TAP_DODGE`) into `mailbox_word`
     /// on the press edge of the Dodge binding during Land or Air Battles, without
     /// disturbing Sprint / Manual Air Barrel Roll bits.
     pub fn step_tap_dodge(&mut self, in_battle: bool, dodge_held: bool, mailbox_word: &mut u32) {
+        let consumed = (*mailbox_word & kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED) != 0;
+        *mailbox_word &= !(kiu_common::SPRINT_FLAG_TAP_DODGE | kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED);
         if !in_battle {
             self.dodge_prev_held = dodge_held;
             self.dodge_ttl = 0;
             self.dodge_sent = false;
             return;
         }
-        if self.dodge_sent && (*mailbox_word & kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED) != 0 {
+        if self.dodge_sent && consumed {
             self.dodge_ttl = 0;
             self.dodge_sent = false;
         }
@@ -2772,10 +2776,31 @@ mod tests {
         for eye_x in [0.0_f32, 960.0] {
             let (ew, eh, ex, ey) = stereo_unmap_pointer(1920, 1080, hsbs, eye_x + u * 960.0, v * 1080.0);
             let pt = kiu_common::touch_on_bottom(ew, eh, top_w, false, layout, 0, 0, ex, ey).expect("Half-SBS hit");
-            let mut t = MenuHoverTracker::default();
-            t.on_pointer_move(Some(pt));
-            let m = kiu_common::unpack_menu_hover(t.mailbox_word(true, false, true));
-            assert_eq!((m.x, m.y), (m_2d.x, m_2d.y), "Half-SBS hover must match 2D exactly");
+        let mut t = MenuHoverTracker::default();
+        t.on_pointer_move(Some(pt));
+        let m = kiu_common::unpack_menu_hover(t.mailbox_word(true, false, true));
+        assert_eq!((m.x, m.y), (m_2d.x, m_2d.y), "Half-SBS hover must match 2D exactly");
         }
+    }
+
+    #[test]
+    fn sprint_step_preserves_tap_dodge_consumed_so_dodge_fires_once() {
+        let mut sc = SprintController::default();
+        let mut word = 0u32;
+
+        // Frame 1: press Tap Dodge in Classic mode on foot -> SPRINT_FLAG_TAP_DODGE set.
+        sc.step(SprintMode::Classic, true, false, false, &mut word);
+        sc.step_tap_dodge(true, true, &mut word);
+        assert_ne!(word & kiu_common::SPRINT_FLAG_TAP_DODGE, 0);
+
+        // Guest override consumes Tap Dodge on Tick 1.
+        word |= kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED;
+
+        // Frame 2: `step()` runs before `step_tap_dodge()` and must preserve CONSUMED
+        // so `step_tap_dodge()` immediately cancels the remaining TTL buffer.
+        sc.step(SprintMode::Classic, true, false, false, &mut word);
+        sc.step_tap_dodge(true, true, &mut word);
+        assert_eq!(word & kiu_common::SPRINT_FLAG_TAP_DODGE, 0, "must not re-fire after guest consumed");
+        assert_eq!(word & kiu_common::SPRINT_FLAG_TAP_DODGE_CONSUMED, 0, "consumed ack must be cleared");
     }
 }
