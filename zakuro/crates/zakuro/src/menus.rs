@@ -2296,15 +2296,16 @@ impl Menus {
             return;
         };
         let is_prerelease_update = text.starts_with("Test build available");
-        let is_update = is_prerelease_update || text.starts_with("Update available");
-        let total_secs = if is_update { 4.5_f32 } else { 2.5_f32 };
+        let is_beta_update = text.starts_with("Beta update available");
+        let is_update = is_prerelease_update || is_beta_update || text.starts_with("Update available");
+        let total_secs = if is_update { 10.0_f32 } else { 2.5_f32 };
         let elapsed = since.elapsed().as_secs_f32();
         if elapsed >= total_secs {
             self.toast = None;
             return;
         }
         let fade_in = (elapsed / 0.16).clamp(0.0, 1.0);
-        let fade_out = ((total_secs - elapsed) / 0.35).clamp(0.0, 1.0);
+        let fade_out = ((total_secs - elapsed) / if is_update { 0.5 } else { 0.35 }).clamp(0.0, 1.0);
         let alpha = smootherstep(fade_in.min(fade_out));
         let slide_y = (1.0 - smootherstep(fade_in)) * -6.0;
 
@@ -2337,7 +2338,13 @@ impl Menus {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             if is_update {
-                                let badge_label = if is_prerelease_update { "TEST BUILD" } else { "UPDATE" };
+                                let badge_label = if is_prerelease_update {
+                                    "TEST BUILD"
+                                } else if is_beta_update {
+                                    "BETA"
+                                } else {
+                                    "UPDATE"
+                                };
                                 egui::Frame::new()
                                     .fill(RED.gamma_multiply(alpha))
                                     .stroke(egui::Stroke::new(1.0, ORANGE.gamma_multiply(alpha)))

@@ -10629,6 +10629,11 @@ impl App {
                 ui.ctx().request_repaint();
             }
             if show_title_version_badge {
+                let update_title_label = match &menus.update_state {
+                    updater::UpdateState::Available(_) => Some("Update Available!"),
+                    updater::UpdateState::ReadyToRestart { .. } => Some("Update Ready!"),
+                    _ => None,
+                };
                 let badge_text = format!(
                     "v{} — {}",
                     updater::current_version(),
@@ -10638,46 +10643,91 @@ impl App {
                     .order(egui::Order::Foreground)
                     .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -12.0))
                     .show(ui.ctx(), |ui| {
-                        let font = egui::FontId::proportional(13.5);
-                        let galley_size = ui.painter().layout_no_wrap(
-                            badge_text.clone(),
-                            font.clone(),
-                            egui::Color32::WHITE,
-                        ).size();
-                        let pad = egui::vec2(6.0, 3.0);
-                        let (rect, resp) = ui.allocate_exact_size(
-                            galley_size + pad * 2.0,
-                            egui::Sense::click(),
-                        );
-                        let hovered = resp.hovered();
-                        if hovered {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        let text_pos = rect.min + pad;
-                        let shadow_col = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 190);
-                        let fg_col = if hovered {
-                            egui::Color32::from_rgba_unmultiplied(255, 226, 110, 250)
-                        } else {
-                            egui::Color32::from_rgba_unmultiplied(245, 248, 255, 225)
-                        };
-                        let painter = ui.painter();
-                        painter.text(
-                            text_pos + egui::vec2(1.4, 1.4),
-                            egui::Align2::LEFT_TOP,
-                            &badge_text,
-                            font.clone(),
-                            shadow_col,
-                        );
-                        painter.text(
-                            text_pos,
-                            egui::Align2::LEFT_TOP,
-                            &badge_text,
-                            font,
-                            fg_col,
-                        );
-                        if resp.on_hover_text("Click to view changelog").clicked() {
-                            menus.changelog_open = true;
-                        }
+                        ui.with_layout(egui::Layout::top_down(egui::Align::RIGHT), |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let shadow_col = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 190);
+                            if let Some(update_label) = update_title_label {
+                                let ufont = egui::FontId::proportional(13.0);
+                                let usize = ui.painter().layout_no_wrap(
+                                    update_label.to_owned(),
+                                    ufont.clone(),
+                                    egui::Color32::WHITE,
+                                ).size();
+                                let upad = egui::vec2(6.0, 2.0);
+                                let (urect, uresp) = ui.allocate_exact_size(
+                                    usize + upad * 2.0,
+                                    egui::Sense::click(),
+                                );
+                                let uhovered = uresp.hovered();
+                                if uhovered {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let upos = urect.min + upad;
+                                let ufg = if uhovered {
+                                    egui::Color32::from_rgba_unmultiplied(255, 245, 165, 255)
+                                } else {
+                                    egui::Color32::from_rgba_unmultiplied(255, 214, 72, 245)
+                                };
+                                let painter = ui.painter();
+                                painter.text(
+                                    upos + egui::vec2(1.4, 1.4),
+                                    egui::Align2::LEFT_TOP,
+                                    update_label,
+                                    ufont.clone(),
+                                    shadow_col,
+                                );
+                                painter.text(
+                                    upos,
+                                    egui::Align2::LEFT_TOP,
+                                    update_label,
+                                    ufont,
+                                    ufg,
+                                );
+                                if uresp.on_hover_text("Click to open Settings → System to install").clicked() {
+                                    menus.settings_tab = menus::SettingsTab::System;
+                                    menus.options_open = true;
+                                }
+                            }
+                            let font = egui::FontId::proportional(13.5);
+                            let galley_size = ui.painter().layout_no_wrap(
+                                badge_text.clone(),
+                                font.clone(),
+                                egui::Color32::WHITE,
+                            ).size();
+                            let pad = egui::vec2(6.0, 3.0);
+                            let (rect, resp) = ui.allocate_exact_size(
+                                galley_size + pad * 2.0,
+                                egui::Sense::click(),
+                            );
+                            let hovered = resp.hovered();
+                            if hovered {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let text_pos = rect.min + pad;
+                            let fg_col = if hovered {
+                                egui::Color32::from_rgba_unmultiplied(255, 226, 110, 250)
+                            } else {
+                                egui::Color32::from_rgba_unmultiplied(245, 248, 255, 225)
+                            };
+                            let painter = ui.painter();
+                            painter.text(
+                                text_pos + egui::vec2(1.4, 1.4),
+                                egui::Align2::LEFT_TOP,
+                                &badge_text,
+                                font.clone(),
+                                shadow_col,
+                            );
+                            painter.text(
+                                text_pos,
+                                egui::Align2::LEFT_TOP,
+                                &badge_text,
+                                font,
+                                fg_col,
+                            );
+                            if resp.on_hover_text("Click to view changelog").clicked() {
+                                menus.changelog_open = true;
+                            }
+                        });
                     });
             }
             if show_pause_hide_hint {

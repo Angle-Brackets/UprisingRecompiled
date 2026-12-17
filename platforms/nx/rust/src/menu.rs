@@ -386,7 +386,16 @@ const QUIET_AFTER_CLOSE: u32 = 6;
 
 /// how long a hotkey's notice stays, and fades over its end
 const TOAST_SECONDS: f32 = 2.5;
+const UPDATE_TOAST_SECONDS: f32 = 8.0;
 const TOAST_FADE: f32 = 0.5;
+
+fn toast_duration(text: &str) -> f32 {
+    if text.starts_with("Update available") {
+        UPDATE_TOAST_SECONDS
+    } else {
+        TOAST_SECONDS
+    }
+}
 
 struct WingSprite {
     id: u64,
@@ -917,7 +926,7 @@ impl Menu {
     /// whether the menu, a non-expired toast, or the title-screen version
     /// watermark needs drawing this refresh.
     pub fn has_overlay(&mut self, show_version: bool) -> bool {
-        if self.toast.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs_f32() > TOAST_SECONDS) {
+        if self.toast.as_ref().is_some_and(|(text, at)| at.elapsed().as_secs_f32() > toast_duration(text)) {
             self.toast = None;
         }
         self.open || self.toast.is_some() || show_version
@@ -941,7 +950,7 @@ impl Menu {
             overlay.free.push(wing.id);
         }
         let toast = self.toast.as_ref().map(|(text, at)| (text.clone(), at.elapsed().as_secs_f32()));
-        if toast.as_ref().is_some_and(|(_, age)| *age > TOAST_SECONDS) {
+        if toast.as_ref().is_some_and(|(text, age)| *age > toast_duration(text)) {
             self.toast = None;
         }
         if !self.open && self.toast.is_none() && !show_version {
@@ -955,7 +964,8 @@ impl Menu {
         let k = height as f32 / 720.0;
         if !self.open {
             if let Some((text, age)) = toast {
-                let alpha = ((TOAST_SECONDS - age) / TOAST_FADE).clamp(0.0, 1.0);
+                let dur = toast_duration(&text);
+                let alpha = ((dur - age) / TOAST_FADE).clamp(0.0, 1.0);
                 let a = |v: u8| (v as f32 * alpha) as u8;
                 let size = 0.85;
                 let (w, h) = (atlas.width(&text) * size + 36.0 * k, atlas.px * size * 1.7);
