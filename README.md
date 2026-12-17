@@ -507,4 +507,8 @@ This project was developed with the help of AI tools. Pull requests that use AI 
 ## Credits
 
 - **Logo:** [@suirenrose](https://x.com/suirenrose) on Twitter / X
-- **60 FPS Patch & Contributions:** **Darkshade** — for the native 60 FPS patch research/implementation and additional technical insights and contributions (including gyro aiming and gameplay/menu fixes)
+- **Native 60 FPS Patch, Timing/Crash Fixes & Engine Research:** **Darkshade** — for the Kid Icarus: Uprising native 60 FPS engine patch and reverse-engineering handoff, including:
+  - Core vblank-unit 60 FPS engine timing, dynamic 30 ↔ 60 FPS scheduler queue conservation, real-time stage-entry 60 FPS policy, one-way platform lip fix, and script fade completion
+  - 60 FPS gameplay & audio parity fixes: 3D projectile/listener Doppler pitch & velocity-cap compensation, passive/ground item & Daybreak collision cadence, weapon reload/fire-interval boundary quantization, enemy firing cadence/overshoot handling, and item timeout/lifetime repairs
+  - Vanilla engine stability fixes: null-actor component guard, post-match idol award & intrusive-list crash guards, full resource arena guard, and failed resource pool-init leak fix
+  - Regional (USA / EUR / JPN) function address reference and gyro aiming insights (Local vs. Global / World-space gyro)
