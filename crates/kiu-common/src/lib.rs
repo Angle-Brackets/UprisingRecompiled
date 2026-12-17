@@ -472,7 +472,7 @@ pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
     let mp_engine = memory.peek32(0x00EE_30A8);
     if mp_engine == 0x101 && is_online_manager_active(memory) && (scene_valid || has_menu_tag) {
         let info_flags = memory.peek32(0x00EE_3158);
-        let stage_mgr = memory.peek32(KIU_GAME_STAGE_MGR_GLOBAL);
+        let stage_mgr = memory.peek32(kiu_bss(KIU_GAME_STAGE_MGR_GLOBAL));
         if (0x00D0_0000..0x2000_0000).contains(&stage_mgr) && (stage_mgr & 3) == 0 {
             let stage_flags = memory.peek32(stage_mgr + KIU_GAME_STAGE_FLAGS_OFFSET);
             if (stage_flags & KIU_STAGE_FLAG_MATCHING_WAIT) != 0 {
@@ -519,6 +519,14 @@ pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
         } else {
             Some(TOGETHER_SUB_PRACTICE)
         };
+    }
+
+    // Any active 3D stage where `OnlineManager` is inactive is a Solo stage (Chapter,
+    // Solo Practice Range, or Solo Boss Battles). Never fall through to stale `MenuManager`
+    // or `.bss` archive IDs, which would otherwise overlay the Together bottom screen on
+    // top of Solo Boss Battles and drop Native 60 FPS back to 30 FPS.
+    if matches!(read_guest_flow_kind(memory), Some(GuestFlowKind::Stage)) {
+        return None;
     }
 
     if scene_valid {
@@ -3462,5 +3470,63 @@ mod tests {
             last = ui.post_frame(&flags, &mut mem, pre, false, true).layout;
         }
         assert_eq!(last, ScreenLayout::LargeTop);
+    }
+
+    #[test]
+    fn solo_boss_battle_stage_flow_ignores_stale_together_menu_ids() {
+        use zakuro_core::memory::{MemoryState, Permission};
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        mem.map(0x00A3_0000, 0x2000_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00CF_0000, 0x2001_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00D6_0000, 0x2002_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00E6_0000, 0x2003_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00EE_0000, 0x2004_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x0800_0000, 0x2005_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+
+        let fn_noop: u32 = 0x00A3_A110;
+        let fn_work: u32 = 0x00A3_A250;
+        mem.write_bytes(fn_noop, &0xE12F_FF1Eu32.to_le_bytes());
+        mem.write_bytes(fn_work, &0xE590_1000u32.to_le_bytes());
+        let vt_stage: u32 = 0x00CF_C598;
+        mem.write_bytes(vt_stage + 0x10, &fn_work.to_le_bytes());
+        mem.write_bytes(vt_stage + 0x18, &fn_noop.to_le_bytes());
+        let vt_menu: u32 = 0x00CF_C5C0;
+        mem.write_bytes(vt_menu + 0x10, &fn_noop.to_le_bytes());
+        mem.write_bytes(vt_menu + 0x18, &fn_work.to_le_bytes());
+
+        let scene_mgr: u32 = 0x0800_1000;
+        let stage_flow: u32 = 0x0800_2000;
+        let menu_flow: u32 = 0x0800_3000;
+        mem.write_bytes(KIU_SCENE_MGR_GLOBAL, &scene_mgr.to_le_bytes());
+        mem.write_bytes(stage_flow, &vt_stage.to_le_bytes());
+        mem.write_bytes(menu_flow, &vt_menu.to_le_bytes());
+
+        // Populate stale `.bss` menu tag `_m/dl` + `menu_id = 43` (Gear Sets) as left behind
+        // when entering Solo Boss Battles (`BossBattleStage`) with `OnlineManager` inactive.
+        mem.write_bytes(0x00E6_CEB4, &((b'_' as u32) << 24).to_le_bytes());
+        mem.write_bytes(0x00E6_CEB8, b"m/dl");
+        mem.write_bytes(0x00E6_CECC, &43u32.to_le_bytes());
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &stage_flow.to_le_bytes());
+
+        assert_eq!(read_guest_flow_kind(&mut mem), Some(GuestFlowKind::Stage));
+        assert!(!is_online_manager_active(&mut mem));
+        assert_eq!(
+            read_guest_together_state(&mut mem),
+            None,
+            "Solo Boss Battles must not fall through to stale Together menu IDs"
+        );
+
+        // Genuine Together menu inside `MenuFlow` still detects `TOGETHER_SUB_GEAR_SETS`.
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &menu_flow.to_le_bytes());
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_GEAR_SETS));
+
+        // Genuine Together 3D match inside `StageFlow` with `OnlineManager` active still detects `TOGETHER_SUB_MATCH_HUD`.
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &stage_flow.to_le_bytes());
+        let online_mgr: u32 = 0x0800_4000;
+        mem.write_bytes(KIU_ONLINE_MGR_GLOBAL, &online_mgr.to_le_bytes());
+        mem.write_bytes(online_mgr + KIU_ONLINE_MGR_INIT_OFFSET, &1u32.to_le_bytes());
+        mem.write_bytes(0x00EE_30A8, &0x101u32.to_le_bytes());
+        mem.write_bytes(0x00EE_3288, &1u32.to_le_bytes());
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_MATCH_HUD));
     }
 }
