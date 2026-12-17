@@ -357,6 +357,11 @@ fn run(
                     let mut state = shared.lock();
                     match result {
                         Ok(false) => {}
+                        // On Android landscape we intentionally use `IDENTITY` pre-transform so
+                        // SurfaceFlinger handles rotation, which causes `vkQueuePresentKHR` to
+                        // return `VK_SUBOPTIMAL_KHR` (`Ok(true)`) on every frame; rebuilding the
+                        // swapchain on `Ok(true)` would cause an infinite rebuild loop.
+                        Ok(true) if cfg!(target_os = "android") => {}
                         Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => state.stale = true,
                         Err(error) => {
                             state.error.get_or_insert(error);
