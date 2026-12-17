@@ -1449,37 +1449,55 @@ fn import_kiu_rom(
     Ok(dest)
 }
 
-/// Converts queued Android IME text chunks and special keycodes (`DEL`, `ENTER`,
-/// `NUMPAD_ENTER`, `ESCAPE`) into synthetic `egui::Event` entries.
-fn android_ime_egui_events(texts: Vec<String>, special_keys: Vec<i32>) -> Vec<egui::Event> {
-    let mut events = Vec::with_capacity(texts.len() + special_keys.len() * 2);
-    for text in texts {
-        if !text.is_empty() {
-            events.push(egui::Event::Text(text));
-        }
-    }
-    for code in special_keys {
-        let key = match code {
-            android_bridge::keycode::DEL => Some(egui::Key::Backspace),
-            android_bridge::keycode::ENTER | android_bridge::keycode::NUMPAD_ENTER => Some(egui::Key::Enter),
-            android_bridge::keycode::ESCAPE => Some(egui::Key::Escape),
-            _ => None,
-        };
-        if let Some(key) = key {
-            events.push(egui::Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            });
-            events.push(egui::Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed: false,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            });
+/// Converts queued Android IME text deltas and special keycodes (`DEL`, `ENTER`,
+/// `NUMPAD_ENTER`, `ESCAPE`) into synthetic `egui::Event` entries in exact FIFO order.
+/// Newlines inside committed/pasted text become `egui::Key::Enter` press+release pairs
+/// so multiline `egui::TextEdit` widgets (e.g. Cheats) accept multiline paste & Return.
+fn android_ime_egui_events(ime_events: Vec<android_bridge::AndroidImeEvent>) -> Vec<egui::Event> {
+    let push_key = |out: &mut Vec<egui::Event>, key: egui::Key| {
+        out.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        out.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    };
+    let mut events = Vec::with_capacity(ime_events.len() * 2);
+    for ev in ime_events {
+        match ev {
+            android_bridge::AndroidImeEvent::Text(text) => {
+                if text.is_empty() {
+                    continue;
+                }
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                for (idx, part) in normalized.split('\n').enumerate() {
+                    if idx > 0 {
+                        push_key(&mut events, egui::Key::Enter);
+                    }
+                    if !part.is_empty() {
+                        events.push(egui::Event::Text(part.to_owned()));
+                    }
+                }
+            }
+            android_bridge::AndroidImeEvent::SpecialKey(code) => {
+                let key = match code {
+                    android_bridge::keycode::DEL => Some(egui::Key::Backspace),
+                    android_bridge::keycode::ENTER | android_bridge::keycode::NUMPAD_ENTER => Some(egui::Key::Enter),
+                    android_bridge::keycode::ESCAPE => Some(egui::Key::Escape),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    push_key(&mut events, key);
+                }
+            }
         }
     }
     events
@@ -5475,14 +5493,25 @@ impl App {
             && !consumed
             && !self.gui.as_ref().is_some_and(Gui::wants_keyboard);
 
+        // Unmodified single-key shortcuts must not fire when OS/overlay modifier combos
+        // (such as NVIDIA App / ShadowPlay `Alt+F9` record, `Alt+F10` instant replay,
+        // `Alt+F2` Ansel, `Alt+F1` screenshot, `Alt+Tab`, `Ctrl+Shift+Esc`, etc.) are pressed;
+        // only explicit app modifier combos (`Alt+Enter`, `Cmd+Ctrl+F`, or user-bound combos)
+        // take precedence.
+        let no_mods = self.modifiers.is_empty();
+        let no_cmd_mods = !self.modifiers.alt_key()
+            && !self.modifiers.control_key()
+            && !self.modifiers.super_key();
+
         if code == KeyCode::Tab
             && !event.repeat
             && !self.live_keys.binds_outside_together_match(KeyCode::Tab)
             && !combo_matched
             && !self.in_together_match_hud()
         {
-            // fast forward while it is held (never during 3DS software keyboard typing or Together matches)
-            self.fast_forward_key = pressed && self.game.is_some() && !keyboard_open;
+            // fast forward while it is held (never during 3DS software keyboard typing, Together
+            // matches, or OS switcher combos like Alt+Tab; release always clears it)
+            self.fast_forward_key = pressed && no_cmd_mods && self.game.is_some() && !keyboard_open;
         }
         if pressed && to_game && in_land {
             let zoom_in = self.live_keys.camera_zoom_in.contains_atom(atom)
@@ -5512,6 +5541,7 @@ impl App {
         if pressed && !event.repeat {
             if to_game
                 && self.live_keys.toggle_bottom.contains_atom(atom)
+                && self.live_keys.toggle_bottom.has_no_extra_cmd_modifiers(self.modifiers)
                 && self.live_keys.is_active_held(
                     self.live_keys.toggle_bottom,
                     &next_keys,
@@ -5529,6 +5559,7 @@ impl App {
             if to_game
                 && self.in_together_match_hud()
                 && self.live_keys.toggle_team_bars.contains_atom(atom)
+                && self.live_keys.toggle_team_bars.has_no_extra_cmd_modifiers(self.modifiers)
                 && self.live_keys.is_active_held(
                     self.live_keys.toggle_team_bars,
                     &next_keys,
@@ -5542,28 +5573,30 @@ impl App {
             match code {
                 // Escape answers the HUD "replace your Custom HUD?" question (in the settings UI)
                 // and closes nothing.
-                KeyCode::Escape if self.menus.hud_replace_prompt.is_some() => return,
+                KeyCode::Escape if no_cmd_mods && self.menus.hud_replace_prompt.is_some() => return,
                 // Escape inside the Changelog modal closes it first (returning to Title Screen or System tab).
-                KeyCode::Escape if self.menus.changelog_open => {
+                KeyCode::Escape if no_cmd_mods && self.menus.changelog_open => {
                     self.menus.changelog_open = false;
                     self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                     return;
                 }
                 // Escape inside the Achievements modal returns to the Escape pause menu.
                 #[cfg(not(target_os = "horizon"))]
-                KeyCode::Escape if self.menus.achievements_open => {
+                KeyCode::Escape if no_cmd_mods && self.menus.achievements_open => {
                     self.menus.achievements_open = false;
                     self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                     return;
                 }
                 // Escape inside the expanded interactive HUD editor returns to the HUD settings tab.
-                KeyCode::Escape if self.menus.hud_editor_open => {
+                KeyCode::Escape if no_cmd_mods && self.menus.hud_editor_open => {
                     self.menus.hud_editor_open = false;
                     self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                     return;
                 }
                 // the settings/options page goes back to the menu or setup page it came from
-                KeyCode::Escape if self.menus.options_open || (self.kiu_mode && self.menus.settings_open) => {
+                KeyCode::Escape
+                    if no_cmd_mods && (self.menus.options_open || (self.kiu_mode && self.menus.settings_open)) =>
+                {
                     self.menus.options_open = false;
                     self.menus.settings_open = false;
                     self.menus.hud_editor_open = false;
@@ -5574,7 +5607,8 @@ impl App {
                     return;
                 }
                 KeyCode::Escape
-                    if !self.menus.menu_open
+                    if no_cmd_mods
+                        && !self.menus.menu_open
                         && !keyboard_open
                         && self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.how_to_play.is_some()) =>
                 {
@@ -5584,7 +5618,8 @@ impl App {
                     return;
                 }
                 KeyCode::Space | KeyCode::Enter | KeyCode::NumpadEnter
-                    if !self.menus.menu_open
+                    if no_cmd_mods
+                        && !self.menus.menu_open
                         && !self.menus.settings_open
                         && !self.menus.options_open
                         && !keyboard_open
@@ -5596,7 +5631,7 @@ impl App {
                     }
                     return;
                 }
-                KeyCode::Escape if self.game.is_some() && !keyboard_open => {
+                KeyCode::Escape if no_cmd_mods && self.game.is_some() && !keyboard_open => {
                     self.menus.menu_open = !self.menus.menu_open;
                     self.play_ui_sfx(if self.menus.menu_open {
                         ui_sfx::UiSfxKind::Click
@@ -5610,12 +5645,13 @@ impl App {
                     }
                     return;
                 }
-                KeyCode::F1 if !keyboard_open && !self.in_multiplayer_session() => {
+                KeyCode::F1 if no_mods && !keyboard_open && !self.in_multiplayer_session() => {
                     self.paused = !self.paused;
                     log::info!("{}", if self.paused { "paused" } else { "resumed" });
                 }
                 KeyCode::KeyH
-                    if !self.menus.menu_open
+                    if no_cmd_mods
+                        && !self.menus.menu_open
                         && !self.menus.settings_open
                         && !self.menus.options_open
                         && !keyboard_open
@@ -5639,7 +5675,8 @@ impl App {
                     }
                 }
                 KeyCode::Backspace
-                    if !self.menus.menu_open
+                    if no_cmd_mods
+                        && !self.menus.menu_open
                         && !self.menus.settings_open
                         && !self.menus.options_open
                         && !self.menus.multiplayer_open
@@ -5654,21 +5691,25 @@ impl App {
                         return;
                     }
                 }
-                KeyCode::F9 if !keyboard_open => {
+                KeyCode::F9 if no_mods && !keyboard_open => {
                     self.settings.layout = self.settings.layout.next();
                     self.settings.save();
                     self.apply_layout();
                 }
-                KeyCode::F10 if !keyboard_open && self.settings.layout.other_screen() != self.settings.layout => {
+                KeyCode::F10 if no_mods && !keyboard_open && self.settings.layout.other_screen() != self.settings.layout => {
                     self.settings.layout = self.settings.layout.other_screen();
                     self.settings.save();
                     self.apply_layout();
                 }
-                KeyCode::F11 => {
+                KeyCode::F11 if no_mods => {
                     self.toggle_fullscreen();
                     return;
                 }
-                KeyCode::Enter if self.modifiers.alt_key() => {
+                KeyCode::Enter
+                    if self.modifiers.alt_key()
+                        && !self.modifiers.control_key()
+                        && !self.modifiers.super_key() =>
+                {
                     self.toggle_fullscreen();
                     return;
                 }
@@ -5678,7 +5719,8 @@ impl App {
                 }
                 // mouse aim: 1 off, for menus, 2 for flying, 3 on foot
                 KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3
-                    if self.game.is_some()
+                    if no_cmd_mods
+                        && self.game.is_some()
                         && !keyboard_open
                         && !self.menus.menu_open
                         && !self.live_keys.binds(code)
@@ -5692,10 +5734,11 @@ impl App {
                     self.manual_aim_off = mode.is_none();
                     self.pick_aim(mode);
                 }
-                KeyCode::F5 if self.game.is_some() && !keyboard_open => self.save_state(),
+                KeyCode::F5 if no_mods && self.game.is_some() && !keyboard_open => self.save_state(),
                 #[cfg(any(debug_assertions, feature = "dev-tools"))]
                 KeyCode::F6
-                    if !keyboard_open
+                    if no_mods
+                        && !keyboard_open
                         && !self.overlay_open()
                         && !self.paused
                         && self.game.as_ref().is_some_and(|g| g.is_kiu) =>
@@ -5704,16 +5747,18 @@ impl App {
                 }
                 #[cfg(any(debug_assertions, feature = "dev-tools"))]
                 KeyCode::F7
-                    if !keyboard_open
+                    if no_mods
+                        && !keyboard_open
                         && !self.overlay_open()
                         && !self.paused
                         && self.game.as_ref().is_some_and(|g| g.is_kiu) =>
                 {
                     self.debug_step_kiu_segment(1);
                 }
-                KeyCode::F8 if self.game.is_some() && !keyboard_open => self.load_state(),
+                KeyCode::F8 if no_mods && self.game.is_some() && !keyboard_open => self.load_state(),
                 KeyCode::Delete
-                    if !keyboard_open
+                    if no_cmd_mods
+                        && !keyboard_open
                         && !self.overlay_open()
                         && !self.paused
                         && self.game.as_ref().is_some_and(|g| {
@@ -6046,6 +6091,20 @@ impl App {
 
     fn keyboard_open(&self) -> bool {
         self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some())
+    }
+
+    /// Shows or hides Android's native soft keyboard (Gboard / SwiftKey / SwypeType)
+    /// whenever either the 3DS `swkbd` applet OR any `egui::TextEdit` (Cheats, Nickname,
+    /// Multiplayer room fields, etc.) has keyboard focus.
+    fn sync_android_ime(&mut self) {
+        if !cfg!(target_os = "android") {
+            return;
+        }
+        let want = self.keyboard_open() || self.gui.as_ref().is_some_and(Gui::wants_keyboard);
+        if want != self.android_ime_open {
+            self.android_ime_open = want;
+            android_bridge::set_soft_keyboard_visible(want);
+        }
     }
 
     /// whether an active or connecting multiplayer room is locking out cheats/save states/pause.
@@ -8508,10 +8567,7 @@ impl App {
 
         // a game waiting on its keyboard waits for the user, not running
         let typing = self.keyboard_open();
-        if cfg!(target_os = "android") && typing != self.android_ime_open {
-            self.android_ime_open = typing;
-            android_bridge::set_soft_keyboard_visible(typing);
-        }
+        self.sync_android_ime();
         let mp_live = self.in_multiplayer_session();
         if mp_live && self.paused {
             self.paused = false;
@@ -10305,10 +10361,9 @@ impl App {
         let keyboard_open = self.keyboard_open();
         let has_secondary = self.active_secondary_screen().is_some();
         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
-        let ime_texts = android_bridge::take_text_input();
-        let ime_keys = android_bridge::take_special_keys();
-        if (!ime_texts.is_empty() || !ime_keys.is_empty()) && (keyboard_open || gui.wants_keyboard()) {
-            let ime_events = android_ime_egui_events(ime_texts, ime_keys);
+        let queued_ime = android_bridge::take_ime_events();
+        if !queued_ime.is_empty() && (keyboard_open || gui.wants_keyboard()) {
+            let ime_events = android_ime_egui_events(queued_ime);
             if !ime_events.is_empty() {
                 gui.queue_pad_events(ime_events);
             }
@@ -11116,6 +11171,7 @@ impl App {
             }
         }
         self.overlay_was_open = now_overlay_open;
+        self.sync_android_ime();
         overlay
     }
 
@@ -11555,27 +11611,28 @@ mod tests {
 
     #[test]
     fn android_ime_events_map_text_backspace_enter_and_escape() {
-        let events = android_ime_egui_events(
-            vec!["Pit".to_owned(), String::new(), "!".to_owned()],
-            vec![
-                android_bridge::keycode::DEL,
-                android_bridge::keycode::ENTER,
-                android_bridge::keycode::NUMPAD_ENTER,
-                android_bridge::keycode::ESCAPE,
-                9999,
-            ],
-        );
+        use android_bridge::AndroidImeEvent;
+        let events = android_ime_egui_events(vec![
+            AndroidImeEvent::Text("Pit".to_owned()),
+            AndroidImeEvent::Text(String::new()),
+            AndroidImeEvent::SpecialKey(android_bridge::keycode::DEL),
+            AndroidImeEvent::Text("!".to_owned()),
+            AndroidImeEvent::SpecialKey(android_bridge::keycode::ENTER),
+            AndroidImeEvent::SpecialKey(android_bridge::keycode::NUMPAD_ENTER),
+            AndroidImeEvent::SpecialKey(android_bridge::keycode::ESCAPE),
+            AndroidImeEvent::SpecialKey(9999),
+        ]);
         assert_eq!(events.len(), 2 + 4 * 2);
         assert!(matches!(&events[0], egui::Event::Text(s) if s == "Pit"));
-        assert!(matches!(&events[1], egui::Event::Text(s) if s == "!"));
         assert!(matches!(
-            events[2],
+            events[1],
             egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. }
         ));
         assert!(matches!(
-            events[3],
+            events[2],
             egui::Event::Key { key: egui::Key::Backspace, pressed: false, .. }
         ));
+        assert!(matches!(&events[3], egui::Event::Text(s) if s == "!"));
         assert!(matches!(
             events[4],
             egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }
@@ -11588,6 +11645,25 @@ mod tests {
             events[8],
             egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }
         ));
+    }
+
+    #[test]
+    fn android_ime_events_split_multiline_cheat_paste_into_enter_keys() {
+        use android_bridge::AndroidImeEvent;
+        let events = android_ime_egui_events(vec![AndroidImeEvent::Text(
+            "00100000 00000001\r\n00100004 00000002".to_owned(),
+        )]);
+        assert_eq!(events.len(), 4);
+        assert!(matches!(&events[0], egui::Event::Text(s) if s == "00100000 00000001"));
+        assert!(matches!(
+            events[1],
+            egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }
+        ));
+        assert!(matches!(
+            events[2],
+            egui::Event::Key { key: egui::Key::Enter, pressed: false, .. }
+        ));
+        assert!(matches!(&events[3], egui::Event::Text(s) if s == "00100004 00000002"));
     }
 
     #[test]

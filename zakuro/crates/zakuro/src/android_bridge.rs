@@ -122,6 +122,14 @@ impl AndroidGyroState {
     }
 }
 
+/// Ordered Android IME event (text delta or special keycode) so swipe-typing /
+/// autocorrect (`DEL` followed by replacement `Text`) replays in exact order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AndroidImeEvent {
+    Text(String),
+    SpecialKey(i32),
+}
+
 struct BridgeState {
     data_dir: Option<PathBuf>,
     native_lib_dir: Option<PathBuf>,
@@ -131,8 +139,7 @@ struct BridgeState {
     secondary_touch: Option<(u16, u16)>,
     launch_rom: Option<PathBuf>,
     rl_session: Option<String>,
-    text_input: Vec<String>,
-    special_keys: Vec<i32>,
+    ime_events: Vec<AndroidImeEvent>,
     back_pressed: bool,
     picked_files: HashMap<i32, Option<PathBuf>>,
     custom_driver_result: Option<(Option<PathBuf>, Option<String>)>,
@@ -151,8 +158,7 @@ impl BridgeState {
             secondary_touch: None,
             launch_rom: None,
             rl_session: None,
-            text_input: Vec::new(),
-            special_keys: Vec::new(),
+            ime_events: Vec::new(),
             back_pressed: false,
             picked_files: HashMap::new(),
             custom_driver_result: None,
@@ -306,22 +312,17 @@ pub fn on_text_input(text: String) {
     if text.is_empty() {
         return;
     }
-    with_state(|s| s.text_input.push(text));
-}
-
-/// Drains all queued Android IME text chunks in FIFO order.
-pub fn take_text_input() -> Vec<String> {
-    with_state(|s| std::mem::take(&mut s.text_input))
+    with_state(|s| s.ime_events.push(AndroidImeEvent::Text(text)));
 }
 
 /// Queues a special non-gamepad Android keycode (`DEL`, `ENTER`, `NUMPAD_ENTER`, `ESCAPE`).
 pub fn on_special_key(code: i32) {
-    with_state(|s| s.special_keys.push(code));
+    with_state(|s| s.ime_events.push(AndroidImeEvent::SpecialKey(code)));
 }
 
-/// Drains all queued Android IME special keycodes in FIFO order.
-pub fn take_special_keys() -> Vec<i32> {
-    with_state(|s| std::mem::take(&mut s.special_keys))
+/// Drains all queued Android IME text chunks and special keycodes in exact FIFO order.
+pub fn take_ime_events() -> Vec<AndroidImeEvent> {
+    with_state(|s| std::mem::take(&mut s.ime_events))
 }
 
 pub fn poll_back_pressed() -> bool {
@@ -1080,20 +1081,26 @@ mod tests {
 
     #[test]
     fn android_ime_text_and_special_keys_drain_in_fifo_order() {
-        let _ = take_text_input();
-        let _ = take_special_keys();
+        let _ = take_ime_events();
 
         on_text_input(String::new());
         on_text_input("Pit".to_owned());
-        on_text_input("★".to_owned());
         on_special_key(keycode::DEL);
+        on_text_input("★".to_owned());
         on_special_key(keycode::ENTER);
         on_special_key(keycode::ESCAPE);
 
-        assert_eq!(take_text_input(), vec!["Pit".to_owned(), "★".to_owned()]);
-        assert!(take_text_input().is_empty());
-        assert_eq!(take_special_keys(), vec![keycode::DEL, keycode::ENTER, keycode::ESCAPE]);
-        assert!(take_special_keys().is_empty());
+        assert_eq!(
+            take_ime_events(),
+            vec![
+                AndroidImeEvent::Text("Pit".to_owned()),
+                AndroidImeEvent::SpecialKey(keycode::DEL),
+                AndroidImeEvent::Text("★".to_owned()),
+                AndroidImeEvent::SpecialKey(keycode::ENTER),
+                AndroidImeEvent::SpecialKey(keycode::ESCAPE),
+            ]
+        );
+        assert!(take_ime_events().is_empty());
     }
 
     #[test]

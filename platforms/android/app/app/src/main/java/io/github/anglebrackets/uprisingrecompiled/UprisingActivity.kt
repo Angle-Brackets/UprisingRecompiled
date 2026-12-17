@@ -253,6 +253,7 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
 
     override fun onPause() {
         imeActive = false
+        setGameTextInputSoftKeyboardActive(false)
         unregisterActiveGyro()
         dismissSecondaryPresentation()
         super.onPause()
@@ -445,6 +446,24 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         runOnUiThread { updateGyroRegistration(forceRebind = false) }
     }
 
+    private fun setGameTextInputSoftKeyboardActive(active: Boolean): Boolean {
+        val sv = mSurfaceView ?: return false
+        return try {
+            val field = sv.javaClass.getDeclaredField("mInputConnection")
+            field.isAccessible = true
+            val conn = field.get(sv) as? com.google.androidgamesdk.gametextinput.InputConnection
+            if (conn != null) {
+                conn.setSoftKeyboardActive(active, 0)
+                true
+            } else {
+                false
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "setGameTextInputSoftKeyboardActive($active) failed", t)
+            false
+        }
+    }
+
     // Called from Rust JNI (`android_bridge.rs`)
     fun showSoftKeyboard(show: Boolean) {
         runOnUiThread {
@@ -453,9 +472,11 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
                 imeActive = true
                 lastImeText = ""
                 try {
+                    // Use multi-line text input so Cheats and single-line fields alike work
+                    // seamlessly with Gboard, SwiftKey, SwypeType, and clipboard paste.
                     setImeEditorInfoFields(
-                        InputType.TYPE_CLASS_TEXT,
-                        EditorInfo.IME_ACTION_DONE,
+                        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
+                        EditorInfo.IME_ACTION_NONE,
                         EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN,
                     )
                     setTextInputState(GameTextState("", 0, 0, -1, -1))
@@ -465,12 +486,20 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
                 target.isFocusable = true
                 target.isFocusableInTouchMode = true
                 target.requestFocus()
-                if (imm != null && !imm.showSoftInput(target, 0)) {
-                    target.post { imm.showSoftInput(target, 0) }
+                // `GameActivity`'s `InputEnabledSurfaceView.onCreateInputConnection` returns null
+                // unless `mInputConnection.setSoftKeyboardActive(true, 0)` is called first, which
+                // is required for Gboard/SwypeType `commitText`/`setComposingText` to flow.
+                val activated = setGameTextInputSoftKeyboardActive(true)
+                if (!activated && imm != null) {
+                    imm.restartInput(target)
+                    if (!imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT)) {
+                        target.post { imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT) }
+                    }
                 }
             } else {
                 imeActive = false
                 lastImeText = ""
+                setGameTextInputSoftKeyboardActive(false)
                 val target: View = currentFocus ?: mSurfaceView ?: window.decorView
                 imm?.hideSoftInputFromWindow(target.windowToken, 0)
                 applyImmersiveMode()

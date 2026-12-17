@@ -1176,6 +1176,27 @@ impl KeyBind {
             .all(|&atom| atom.is_held(held_keys, held_mouse, modifiers))
     }
 
+    /// Whether no extra OS/overlay command modifiers (`Alt`, `Ctrl`, `Super`) are held
+    /// outside those explicitly included in this binding. Used for UI/screen shortcut
+    /// bindings (like `F2` classic bottom screen) so overlay combos such as `Alt+F2`
+    /// don't accidentally fire unmodified shortcuts while user-defined modifier combos still work.
+    pub fn has_no_extra_cmd_modifiers(self, modifiers: ModifiersState) -> bool {
+        let (parts, len) = self.atoms();
+        let active = &parts[..len];
+        let wants_alt = active
+            .iter()
+            .any(|&a| matches!(a, InputAtom::Key(KeyCode::AltLeft | KeyCode::AltRight)));
+        let wants_ctrl = active
+            .iter()
+            .any(|&a| matches!(a, InputAtom::Key(KeyCode::ControlLeft | KeyCode::ControlRight)));
+        let wants_super = active
+            .iter()
+            .any(|&a| matches!(a, InputAtom::Key(KeyCode::SuperLeft | KeyCode::SuperRight)));
+        (!modifiers.alt_key() || wants_alt)
+            && (!modifiers.control_key() || wants_ctrl)
+            && (!modifiers.super_key() || wants_super)
+    }
+
     /// Whether this wheel binding fires for `wheel` given the currently held keys/mouse buttons.
     pub fn is_satisfied_wheel(
         self,
@@ -6441,5 +6462,19 @@ subtitle_offset = [-500.0, 400.0]
             .unwrap();
         assert!((clamped_dst.pad_deadzone - 0.30).abs() < 1e-6);
         assert!((clamped_dst.reticle_scale - kiu_common::RETICLE_SCALE_MAX).abs() < 1e-6);
+    }
+
+    #[test]
+    fn keybind_extra_cmd_modifier_guard_blocks_overlay_combos_only_when_unrequested() {
+        let plain_f2 = KeyBind::Key(KeyCode::F2);
+        assert!(plain_f2.has_no_extra_cmd_modifiers(ModifiersState::empty()));
+        assert!(plain_f2.has_no_extra_cmd_modifiers(ModifiersState::SHIFT));
+        assert!(!plain_f2.has_no_extra_cmd_modifiers(ModifiersState::ALT));
+        assert!(!plain_f2.has_no_extra_cmd_modifiers(ModifiersState::CONTROL));
+        assert!(!plain_f2.has_no_extra_cmd_modifiers(ModifiersState::SUPER));
+
+        let alt_f2 = KeyBind::combo([InputAtom::Key(KeyCode::AltLeft), InputAtom::Key(KeyCode::F2)]);
+        assert!(alt_f2.has_no_extra_cmd_modifiers(ModifiersState::ALT));
+        assert!(!alt_f2.has_no_extra_cmd_modifiers(ModifiersState::ALT | ModifiersState::CONTROL));
     }
 }
