@@ -1715,7 +1715,7 @@ impl Keys {
         (14, "Move Left (Circle Left)"),
         (15, "Move Right (Circle Right)"),
         (23, "Sprint / Dodge"),
-        (31, "Tap Dodge (Land & Air)"),
+        (31, "Tap Dodge (Land)"),
         (4, "Fire / Attack (L)"),
         (16, "Fire / Attack Alt (ZL)"),
         (5, "Z-Target / Level Camera (R)"),
@@ -2017,7 +2017,7 @@ impl PadButtons {
     /// Ground movement & combat actions `(index_in_all_mut, label, optional)` for the parchment UI.
     pub const KIU_GROUND_ACTIONS: [(usize, &'static str, bool); 14] = [
         (14, "Sprint / Dodge", true),
-        (20, "Tap Dodge (Land & Air)", true),
+        (20, "Tap Dodge (Land)", true),
         (4, "Fire / Attack (L)", false),
         (12, "Fire / Attack Alt (ZL)", true),
         (13, "Fire / Attack Alt (ZR)", true),

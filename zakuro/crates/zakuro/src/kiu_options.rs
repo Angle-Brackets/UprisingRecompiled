@@ -6301,8 +6301,8 @@ fn binding_mode_selector(ui: &mut Ui, menus: &mut Menus) {
 /// **Settings → Keyboard & Mouse** and **Settings → Controller**.
 fn binding_action_hint(action_name: &str) -> &'static str {
     match action_name {
-        "Tap Dodge (Land & Air)" => "Triggers a 1-tick dash/dodge burst on Land (in your held movement direction, or a quick backstep when standing still) and an instant barrel roll in Air Battles — no stick flick needed.",
-        "Tap Dodge (Barrel Roll)" => "Triggers an instant barrel roll in your held flight direction (or your last flight direction if neutral) without needing to flick or double-tap.",
+        "Tap Dodge (Land)" => "Triggers a 1-tick dash/dodge burst on Land in your held movement direction (or a quick backstep when standing still) without flicking the stick. Configure the Air Battle barrel-roll key on the Flight tab.",
+        "Tap Dodge (Barrel Roll)" => "Triggers an instant barrel roll in your held flight direction (or your last flight direction if neutral) — works even while firing, without needing to flick or double-tap.",
         "Sprint / Dodge" => "Used when Sprint / Dodge mode is set to Dedicated Button (Hold or Toggle). Hold to sprint on foot, or press to toggle default movement between Walking and Sprinting.",
         "Barrel Roll" => "Used when Manual barrel roll is enabled in Air Battles: disables accidental stick-flick rolls and rolls in the held direction when pressed.",
         "Z-Target / Level Camera (R)" | "Z-Target / Recenter (R)" => "Tap on foot to snap the camera and reticle onto a nearby enemy, or hold to stay locked on while circle-strafing. Outside combat, levels the camera.",
