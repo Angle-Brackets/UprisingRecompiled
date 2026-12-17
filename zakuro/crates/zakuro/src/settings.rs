@@ -3635,6 +3635,9 @@ pub struct Settings {
     #[serde(default = "default_voice_volume")]
     pub voice_volume: f32,
     pub mute: bool,
+    /// Play ROM-extracted Kid Icarus: Uprising click & scrollbar SFX in pause/settings menus.
+    #[serde(default = "default_true")]
+    pub menu_sfx: bool,
     /// Spoken voice language (requires an imported Japanese Voice Pack for `Japanese`).
     #[serde(default, deserialize_with = "or_default")]
     pub voice_language: VoiceLanguage,
@@ -3902,6 +3905,7 @@ impl Default for Settings {
             volume: 1.0,
             voice_volume: 1.0,
             mute: false,
+            menu_sfx: true,
             voice_language: VoiceLanguage::English,
             show_fps: false,
             show_controls: false,

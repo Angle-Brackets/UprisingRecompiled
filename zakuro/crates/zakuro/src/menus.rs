@@ -659,17 +659,34 @@ pub(crate) fn parchment_frame(margin: i8, alpha: f32) -> egui::Frame {
 }
 
 pub(crate) fn parchment_button(ui: &mut egui::Ui, label: &str, size: Vec2, primary: bool) -> egui::Response {
-    parchment_button_with(ui, None, label, size, primary)
+    parchment_button_with(ui, None, label, size, primary, true)
+}
+
+/// A parchment tab button: silent when clicking the already-active tab, and plays
+/// a crisp KIU menu click when switching to an inactive tab.
+pub(crate) fn parchment_tab_button(ui: &mut egui::Ui, label: &str, size: Vec2, active: bool) -> egui::Response {
+    let resp = parchment_button_with(ui, None, label, size, active, false);
+    if ui.is_enabled() && resp.clicked() && !active {
+        crate::ui_sfx::emit(ui.ctx(), crate::ui_sfx::UiSfxKind::Click);
+    }
+    resp
 }
 
 /// a [`parchment_button`] with a line icon in a slot at its left, in the
 /// label's colour; the label stays centred on the button. a label too long
 /// to clear the slot drops the icon rather than crowd it.
 pub(crate) fn parchment_icon_button(ui: &mut egui::Ui, icon: MenuIcon, label: &str, size: Vec2, primary: bool) -> egui::Response {
-    parchment_button_with(ui, Some(icon), label, size, primary)
+    parchment_button_with(ui, Some(icon), label, size, primary, true)
 }
 
-fn parchment_button_with(ui: &mut egui::Ui, icon: Option<MenuIcon>, label: &str, size: Vec2, primary: bool) -> egui::Response {
+fn parchment_button_with(
+    ui: &mut egui::Ui,
+    icon: Option<MenuIcon>,
+    label: &str,
+    size: Vec2,
+    primary: bool,
+    auto_sfx: bool,
+) -> egui::Response {
     let enabled = ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
@@ -760,6 +777,9 @@ fn parchment_button_with(ui: &mut egui::Ui, icon: Option<MenuIcon>, label: &str,
         }
     }
     if enabled {
+        if auto_sfx && response.clicked() {
+            crate::ui_sfx::emit(ui.ctx(), crate::ui_sfx::button_sfx_kind(label, primary));
+        }
         crate::pad_nav::record_settings_row(ui.ctx(), response.id);
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {

@@ -41,6 +41,7 @@ mod sdl_pad;
 mod settings;
 mod storage;
 mod touch_overlay;
+pub mod ui_sfx;
 mod updater;
 pub mod rom_check;
 pub mod voice_pack;
@@ -576,6 +577,9 @@ fn init_app(
         hud_preview: hud_preview::HudPreviewCache::load_from_data_dir(data_dir.as_deref()),
         hud_preview_extract_rx: None,
         hud_preview_extracted_rom: None,
+        ui_sfx_bank: ui_sfx::UiSfxBank::default(),
+        ui_sfx_extract_rx: None,
+        ui_sfx_loaded_rom: None,
         #[cfg(not(target_os = "horizon"))]
         ach_portrait_extract_rx: None,
         #[cfg(not(target_os = "horizon"))]
@@ -2174,6 +2178,10 @@ struct App {
     hud_preview: hud_preview::HudPreviewCache,
     hud_preview_extract_rx: Option<std::sync::mpsc::Receiver<PathBuf>>,
     hud_preview_extracted_rom: Option<PathBuf>,
+    /// ROM-extracted Kid Icarus: Uprising UI sound effects (button click, confirm, back, scrollbar).
+    ui_sfx_bank: ui_sfx::UiSfxBank,
+    ui_sfx_extract_rx: Option<std::sync::mpsc::Receiver<ui_sfx::UiSfxBank>>,
+    ui_sfx_loaded_rom: Option<PathBuf>,
     #[cfg(not(target_os = "horizon"))]
     ach_portrait_extract_rx: Option<std::sync::mpsc::Receiver<PathBuf>>,
     #[cfg(not(target_os = "horizon"))]
@@ -5140,6 +5148,7 @@ impl App {
         if game.is_kiu {
             kiu_common::reset_60fps_runtime_state();
             self.ensure_hud_preview_assets_for_rom(path);
+            self.ensure_ui_sfx_for_rom(path);
             #[cfg(not(target_os = "horizon"))]
             self.ensure_achievement_portraits_for_rom(path);
         }
@@ -5465,17 +5474,20 @@ impl App {
                 // Escape inside the Changelog modal closes it first (returning to Title Screen or System tab).
                 KeyCode::Escape if self.menus.changelog_open => {
                     self.menus.changelog_open = false;
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                     return;
                 }
                 // Escape inside the Achievements modal returns to the Escape pause menu.
                 #[cfg(not(target_os = "horizon"))]
                 KeyCode::Escape if self.menus.achievements_open => {
                     self.menus.achievements_open = false;
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                     return;
                 }
                 // Escape inside the expanded interactive HUD editor returns to the HUD settings tab.
                 KeyCode::Escape if self.menus.hud_editor_open => {
                     self.menus.hud_editor_open = false;
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                     return;
                 }
                 // the settings/options page goes back to the menu or setup page it came from
@@ -5486,6 +5498,7 @@ impl App {
                     self.menus.rebinding = None;
                     self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                     return;
                 }
                 KeyCode::Escape
@@ -5513,6 +5526,11 @@ impl App {
                 }
                 KeyCode::Escape if self.game.is_some() && !keyboard_open => {
                     self.menus.menu_open = !self.menus.menu_open;
+                    self.play_ui_sfx(if self.menus.menu_open {
+                        ui_sfx::UiSfxKind::Click
+                    } else {
+                        ui_sfx::UiSfxKind::Back
+                    });
                     self.set_mouse_aim(None);
                     self.keyboard.release();
                     if !self.menus.menu_open && !self.last_prompt_gamepad {
@@ -5811,6 +5829,7 @@ impl App {
                     }
                     self.set_mouse_aim(None);
                     self.keyboard.release();
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
                 }
                 pad_nav::PadNavCommand::CloseAll => {
                     self.menus.menu_open = false;
@@ -5833,10 +5852,12 @@ impl App {
                     self.keyboard.release();
                     self.gamepads.suppress_held_until_released();
                     self.gamepads.discard_gyro_delta();
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                 }
                 pad_nav::PadNavCommand::DismissMessage => {
                     self.menus.message = None;
                     self.menus.report = None;
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                 }
                 pad_nav::PadNavCommand::CloseSettings => {
                     self.menus.options_open = false;
@@ -5846,6 +5867,7 @@ impl App {
                     self.menus.rebinding = None;
                     self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                 }
                 pad_nav::PadNavCommand::CloseSubwindow => {
                     if self.menus.changelog_open {
@@ -5866,10 +5888,12 @@ impl App {
                             self.menus.multiplayer_open = false;
                         }
                     }
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                 }
                 pad_nav::PadNavCommand::CancelKeyRebind => {
                     self.menus.rebinding = None;
                     self.menus.rebind_capture.clear();
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                 }
                 pad_nav::PadNavCommand::OpenSettings(tab) => {
                     self.menus.settings_tab = tab;
@@ -5882,6 +5906,7 @@ impl App {
                     self.menus.rebinding = None;
                     self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
                 }
                 pad_nav::PadNavCommand::SelectTab { tab, dir } => {
                     self.menus.tab_dir = dir;
@@ -5890,9 +5915,11 @@ impl App {
                     self.menus.rebinding = None;
                     self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
                 }
                 pad_nav::PadNavCommand::CycleMpTab { dir } => {
                     self.menus.mp_ui.cycle_tab(dir);
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
                 }
             }
         }
@@ -6546,6 +6573,48 @@ impl App {
         if let Err(err) = spawn {
             log::warn!("hud_rom_assets: failed to spawn extractor thread: {err}");
             self.hud_preview_extract_rx = None;
+        }
+    }
+
+    /// Plays a ROM-extracted Kid Icarus: Uprising UI sound effect if Menu SFX is enabled
+    /// and audio is not muted.
+    fn play_ui_sfx(&self, kind: ui_sfx::UiSfxKind) {
+        if !self.settings.menu_sfx || self.settings.mute {
+            return;
+        }
+        let Some(audio) = &self.audio else {
+            return;
+        };
+        if let Some(clip) = self.ui_sfx_bank.clip(kind) {
+            audio.play_ui_sfx(clip, kind.default_gain());
+        }
+    }
+
+    /// Extracts KIU's resident menu SFX waves (`CWAR[0]` in `resident/02.snd`) on a
+    /// lightweight background thread whenever a KIU ROM boots.
+    fn ensure_ui_sfx_for_rom(&mut self, rom_path: &Path) {
+        if self.ui_sfx_extract_rx.is_some()
+            || self.ui_sfx_loaded_rom.as_deref() == Some(rom_path)
+        {
+            return;
+        }
+        self.ui_sfx_loaded_rom = Some(rom_path.to_path_buf());
+        let rom = rom_path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ui_sfx_extract_rx = Some(rx);
+        let spawn = std::thread::Builder::new()
+            .name("kiu-ui-sfx".into())
+            .spawn(move || match ui_sfx::UiSfxBank::load_from_rom(&rom) {
+                Ok(bank) => {
+                    let _ = tx.send(bank);
+                }
+                Err(err) => {
+                    log::warn!("ui_sfx: ROM extraction skipped ({err})");
+                }
+            });
+        if let Err(err) = spawn {
+            log::warn!("ui_sfx: failed to spawn extractor thread: {err}");
+            self.ui_sfx_extract_rx = None;
         }
     }
 
@@ -10324,6 +10393,18 @@ impl App {
                 .then_some(self.menus.settings_tab.index()),
         );
         let pad_snapshot = self.gamepads.snapshot();
+        if let Some(rx) = &self.ui_sfx_extract_rx {
+            match rx.try_recv() {
+                Ok(bank) => {
+                    self.ui_sfx_bank = bank;
+                    self.ui_sfx_extract_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ui_sfx_extract_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(rx) = &self.hud_preview_extract_rx {
             match rx.try_recv() {
                 Ok(dir) => {
@@ -10455,6 +10536,7 @@ impl App {
             zakuro_gpu::set_hud_preview_capture_mask(hud_preview.missing_mask());
         }
         let mut actions = Vec::new();
+        let mut pending_ui_sfx = Vec::new();
         let mut open_android_menu = false;
         let mut open_multiplayer_badge = false;
         let hide_cursor = !self.cursor_visible;
@@ -10843,7 +10925,11 @@ impl App {
             menus.message(ui.ctx());
             #[cfg(not(target_os = "horizon"))]
             menus.achievement_toast(ui.ctx());
+            pending_ui_sfx = ui_sfx::take_pending(ui.ctx());
         });
+        for kind in pending_ui_sfx {
+            self.play_ui_sfx(kind);
+        }
         self.library.changed = false;
         if how_to_play_skip_clicked {
             if let Some(game) = &mut self.game {
@@ -10857,11 +10943,13 @@ impl App {
             self.menus.menu_open = true;
             self.keyboard.release();
             self.touch_overlay.reset();
+            self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
         }
         if open_multiplayer_badge {
             self.menus.multiplayer_open = true;
             self.keyboard.release();
             self.touch_overlay.reset();
+            self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
         }
         for action in actions {
             self.act(action, event_loop);

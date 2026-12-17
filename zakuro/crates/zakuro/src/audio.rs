@@ -20,6 +20,16 @@ const STRETCH_BELOW: usize = TARGET / 2;
 /// the queue near its target, too little to hear.
 const DRIFT: f64 = 0.005;
 
+/// Maximum number of overlapping host UI SFX voices mixed simultaneously.
+const MAX_UI_SFX_VOICES: usize = 8;
+
+struct ActiveUiSfx {
+    samples: Arc<[f32]>,
+    position: f64,
+    step: f64,
+    gain: f32,
+}
+
 /// the console's samples waiting to be played.
 struct Queue {
     samples: VecDeque<[f32; 2]>,
@@ -27,6 +37,8 @@ struct Queue {
     fraction: f64,
     /// console samples per output sample.
     step: f64,
+    /// host output device sample rate in Hz (used to resample host UI SFX).
+    output_rate: f64,
     /// ran dry, and waits to fill up before it plays again.
     starved: bool,
     /// the last sample played, which fades out when the queue runs dry
@@ -36,23 +48,59 @@ struct Queue {
     underruns: u64,
     /// how much a queue that ran dry waits for before it plays again.
     refill: usize,
+    /// host UI sound effects mixed on top of the console stream (including while paused).
+    ui_sfx: Vec<ActiveUiSfx>,
 }
 
 impl Queue {
+    /// advances and mixes all active host UI SFX voices into a mono sample.
+    fn next_ui_sfx(&mut self) -> f32 {
+        if self.ui_sfx.is_empty() {
+            return 0.0;
+        }
+        let mut sum = 0.0f32;
+        self.ui_sfx.retain_mut(|voice| {
+            let idx = voice.position as usize;
+            if idx >= voice.samples.len() {
+                return false;
+            }
+            let a = voice.samples[idx];
+            let b = voice.samples.get(idx + 1).copied().unwrap_or(0.0);
+            let frac = (voice.position - idx as f64) as f32;
+            sum += (a + (b - a) * frac) * voice.gain;
+            voice.position += voice.step;
+            (voice.position as usize) < voice.samples.len()
+        });
+        sum
+    }
+
     /// the next output sample, between two of the console's.
     fn next(&mut self) -> [f32; 2] {
         if !self.starved && self.samples.len() < 2 {
             self.starved = true;
             self.underruns += 1;
         }
-        if self.starved {
+        let out = if self.starved {
             if self.samples.len() < self.refill {
                 self.last = self.last.map(|v| v * 0.995);
-                return self.last;
+                self.last
+            } else {
+                self.starved = false;
+                self.refill = RESUME;
+                self.step_console()
             }
-            self.starved = false;
-            self.refill = RESUME;
+        } else {
+            self.step_console()
+        };
+        if self.ui_sfx.is_empty() {
+            out
+        } else {
+            let sfx = self.next_ui_sfx();
+            [(out[0] + sfx).clamp(-1.0, 1.0), (out[1] + sfx).clamp(-1.0, 1.0)]
         }
+    }
+
+    fn step_console(&mut self) -> [f32; 2] {
         let (a, b) = (self.samples[0], self.samples[1]);
         let t = self.fraction as f32;
         let out = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
@@ -217,15 +265,18 @@ impl Audio {
             samples: VecDeque::new(),
             fraction: 0.0,
             step: rate / 48_000.0,
+            output_rate: 48_000.0,
             starved: true,
             last: [0.0; 2],
             underruns: 0,
             refill: RESUME,
+            ui_sfx: Vec::new(),
         }));
         let needs_reopen = Arc::new(AtomicBool::new(false));
         let (stream, sample_rate) = open_default_stream(queue.clone(), needs_reopen.clone())?;
         if let Ok(mut q) = queue.lock() {
-            q.step = rate / sample_rate as f64;
+            q.output_rate = sample_rate as f64;
+            q.step = rate / q.output_rate;
         }
         Ok(Audio {
             rate,
@@ -279,7 +330,8 @@ impl Audio {
         match open_default_stream(self.queue.clone(), self.needs_reopen.clone()) {
             Ok((new_stream, sample_rate)) => {
                 if let Ok(mut q) = self.queue.lock() {
-                    q.step = self.rate / sample_rate as f64;
+                    q.output_rate = sample_rate as f64;
+                    q.step = self.rate / q.output_rate;
                     q.hold();
                 }
                 self.needs_reopen.store(false, Ordering::Release);
@@ -316,6 +368,27 @@ impl Audio {
 
     pub fn set_volume(&self, volume: f32) {
         self.volume.set(volume.clamp(0.0, 1.0));
+    }
+
+    /// Plays a short mono host UI sound effect (e.g. ROM-extracted KIU menu
+    /// click or scrollbar tick), mixing cleanly even while emulation is paused.
+    pub fn play_ui_sfx(&self, clip: &crate::ui_sfx::UiSfxClip, gain: f32) {
+        let effective_gain = gain * self.volume.get();
+        if effective_gain <= 0.0005 || clip.samples.is_empty() || clip.sample_rate <= 0.0 {
+            return;
+        }
+        self.reopen_if_needed();
+        let Ok(mut queue) = self.queue.lock() else { return };
+        if queue.ui_sfx.len() >= MAX_UI_SFX_VOICES {
+            queue.ui_sfx.remove(0);
+        }
+        let step = clip.sample_rate / queue.output_rate.max(1.0);
+        queue.ui_sfx.push(ActiveUiSfx {
+            samples: clip.samples.clone(),
+            position: 0.0,
+            step,
+            gain: effective_gain,
+        });
     }
 
     /// queues what the console played, stretched when the queue runs low
@@ -408,11 +481,32 @@ mod tests {
             samples: (0..samples).map(|i| [i as f32, -(i as f32)]).collect(),
             fraction: 0.0,
             step,
+            output_rate: 48_000.0,
             starved: false,
             last: [0.0; 2],
             underruns: 0,
             refill: RESUME,
+            ui_sfx: Vec::new(),
         }
+    }
+
+    #[test]
+    fn ui_sfx_plays_while_held_and_resamples() {
+        let mut queue = queue(0, 1.0);
+        queue.hold();
+        queue.ui_sfx.push(ActiveUiSfx {
+            samples: Arc::from(vec![0.5f32, 1.0f32]),
+            position: 0.0,
+            step: 0.5,
+            gain: 0.5,
+        });
+        let s0 = queue.next();
+        let s1 = queue.next();
+        let s2 = queue.next();
+        assert!((s0[0] - 0.25).abs() < 1e-5);
+        assert!((s1[0] - 0.375).abs() < 1e-5);
+        assert!((s2[0] - 0.5).abs() < 1e-5);
+        assert_eq!(queue.underruns, 0);
     }
 
     /// a tone at 440 Hz, the console's rate.

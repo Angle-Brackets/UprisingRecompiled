@@ -289,7 +289,7 @@ impl Menus {
         let avail = ui.available_width();
 
         let draw_tab = |ui: &mut Ui, tab: SettingsTab, w: f32, h: f32, active: bool| -> bool {
-            let mut resp = parchment_button(ui, tab.label(), vec2(w, h), active);
+            let mut resp = crate::menus::parchment_tab_button(ui, tab.label(), vec2(w, h), active);
             crate::pad_nav::record_settings_tab(ui.ctx(), resp.id, active);
             if tab == SettingsTab::System && has_update {
                 let badge_pos = pos2(resp.rect.right() - 4.0, resp.rect.top() + 3.0);
@@ -3669,7 +3669,7 @@ fn draw_expanded_hud_editor(
                         vec2(sidebar_w, body_h),
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
-                            egui::ScrollArea::vertical()
+                            let side_scroll = egui::ScrollArea::vertical()
                                 .id_salt("kiu_hud_ed_side_scroll")
                                 .max_height(body_h)
                                 .auto_shrink([false, false])
@@ -3910,6 +3910,7 @@ fn draw_expanded_hud_editor(
                                         }
                                     });
                                 });
+                            crate::ui_sfx::track_scroll(ui.ctx(), side_scroll.id, side_scroll.state.offset.y);
                         },
                     );
                 });
@@ -4460,7 +4461,7 @@ fn draw_expanded_hud_editor(
 
                 if narrow {
                     let scroll_h = (max_card_h - 118.0).max(160.0);
-                    egui::ScrollArea::vertical()
+                    let narrow_scroll = egui::ScrollArea::vertical()
                         .id_salt("kiu_hud_ed_narrow_scroll")
                         .max_height(scroll_h)
                         .auto_shrink([false, true])
@@ -4468,6 +4469,7 @@ fn draw_expanded_hud_editor(
                             ui.set_width((inner_w - 8.0).max(200.0));
                             draw_body(ui);
                         });
+                    crate::ui_sfx::track_scroll(ui.ctx(), narrow_scroll.id, narrow_scroll.state.offset.y);
                 } else {
                     draw_body(ui);
                 }
@@ -5577,6 +5579,12 @@ fn tab_audio_window(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, act
                 },
             );
             row(ui, "Mute", "Silence all game audio.", |ui| ui.checkbox(&mut settings.mute, ""));
+            row(
+                ui,
+                "Menu sound effects",
+                "Play Kid Icarus: Uprising click and scrollbar sounds in the pause and settings menus (extracted from your ROM).",
+                |ui| ui.checkbox(&mut settings.menu_sfx, ""),
+            );
 
             let has_pack = menus.voice_pack.installed.is_some();
             let busy = menus.voice_pack.worker.is_busy();
@@ -8379,6 +8387,13 @@ fn row(ui: &mut Ui, name: &str, hint: &str, add: impl FnOnce(&mut Ui) -> egui::R
         .response
         .rect;
     let resp = add(ui);
+    if resp.changed() {
+        if resp.dragged() {
+            crate::ui_sfx::emit_slider_tick(ui.ctx());
+        } else {
+            crate::ui_sfx::emit(ui.ctx(), crate::ui_sfx::UiSfxKind::Click);
+        }
+    }
     if resp.enabled() && resp.sense.is_focusable() {
         crate::pad_nav::record_settings_row(ui.ctx(), resp.id);
     }

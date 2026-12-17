@@ -1033,7 +1033,7 @@ fn draw_disconnected_tabs(
             let selected = !disabled && menus.mp_ui.tab == *tab;
             let resp = ui
                 .add_enabled_ui(!disabled, |ui| {
-                    parchment_button(ui, tab.label(), vec2(tab_w, 28.0), selected)
+                    crate::menus::parchment_tab_button(ui, tab.label(), vec2(tab_w, 28.0), selected)
                 })
                 .inner;
             if disabled {
@@ -1445,7 +1445,7 @@ fn draw_room_chat_section(
             .inner_margin(Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical()
+                let chat_scroll = egui::ScrollArea::vertical()
                     .id_salt("mp_room_chat_scroll")
                     .max_height(84.0)
                     .stick_to_bottom(true)
@@ -1467,6 +1467,7 @@ fn draw_room_chat_section(
                             }
                         }
                     });
+                crate::ui_sfx::track_scroll(ui.ctx(), chat_scroll.id, chat_scroll.state.offset.y);
             });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
