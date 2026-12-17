@@ -3107,6 +3107,12 @@ impl ApplicationHandler for App {
                     );
                     if cfg!(target_os = "android") {
                         self.settings.top_shape = crate::settings::TopShape::MatchDisplay;
+                        if !preconfigured.contains("android_secondary_display")
+                            && android_bridge::secondary_display_info().is_some()
+                        {
+                            self.settings.android_secondary_display =
+                                crate::settings::SecondaryDisplayMode::BottomScreen;
+                        }
                     } else if !preconfigured.contains("top_shape")
                         && self.settings.top_shape == crate::settings::TopShape::Wide16x9
                         && monitor_size

@@ -359,9 +359,9 @@ impl SecondaryDisplayMode {
 
     pub fn name(self) -> &'static str {
         match self {
-            SecondaryDisplayMode::Off => "Off (Single display)",
-            SecondaryDisplayMode::BottomScreen => "Bottom screen on 2nd display",
-            SecondaryDisplayMode::TopScreen => "Top screen on 2nd display",
+            SecondaryDisplayMode::Off => "Single Screen",
+            SecondaryDisplayMode::BottomScreen => "Dual Screen (Bottom on 2nd)",
+            SecondaryDisplayMode::TopScreen => "Dual Screen (Top on 2nd)",
         }
     }
 

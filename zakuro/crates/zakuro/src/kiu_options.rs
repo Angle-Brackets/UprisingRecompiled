@@ -680,34 +680,36 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                     },
                 );
                 let sec_info = crate::android_bridge::secondary_display_info();
-                row(
-                    ui,
-                    "Dual-screen display",
-                    "Routes the second 3DS screen (with direct touch) to a secondary physical display on dual-screen devices (AYN Thor, Ayaneo Pocket DS, Retroid Dual Screen, LG Dual Screen, or USB-C/HDMI).",
-                    |ui| {
-                        ui.vertical(|ui| {
-                            egui::ComboBox::from_id_salt("kiu_android_secondary_display")
-                                .width(cw)
-                                .selected_text(settings.android_secondary_display.name())
-                                .show_ui(ui, |ui| {
-                                    for mode in SecondaryDisplayMode::ALL {
-                                        ui.selectable_value(&mut settings.android_secondary_display, mode, mode.name());
-                                    }
-                                });
-                            let status = match sec_info {
-                                Some((w, h)) => format!("2nd display connected ({w}×{h})"),
-                                None => "No 2nd display detected".to_owned(),
-                            };
-                            let color = if sec_info.is_some() {
-                                Color32::from_rgb(36, 118, 56)
-                            } else {
-                                MUTED_INK
-                            };
-                            ui.label(RichText::new(status).small().color(color));
-                        })
-                        .response
-                    },
-                );
+                if sec_info.is_some() || settings.android_secondary_display != SecondaryDisplayMode::Off {
+                    row(
+                        ui,
+                        "Display mode",
+                        "Choose between 16:9 Single Screen mode or native Dual Screen mode on dual-screen Android devices (AYN Thor, Ayaneo Pocket DS, Retroid Dual Screen, LG Dual Screen, or USB-C/HDMI).",
+                        |ui| {
+                            ui.vertical(|ui| {
+                                egui::ComboBox::from_id_salt("kiu_android_secondary_display")
+                                    .width(cw)
+                                    .selected_text(settings.android_secondary_display.name())
+                                    .show_ui(ui, |ui| {
+                                        for mode in SecondaryDisplayMode::ALL {
+                                            ui.selectable_value(&mut settings.android_secondary_display, mode, mode.name());
+                                        }
+                                    });
+                                let status = match sec_info {
+                                    Some((w, h)) => format!("2nd display connected ({w}×{h})"),
+                                    None => "2nd display disconnected (using Single Screen)".to_owned(),
+                                };
+                                let color = if sec_info.is_some() {
+                                    Color32::from_rgb(36, 118, 56)
+                                } else {
+                                    MUTED_INK
+                                };
+                                ui.label(RichText::new(status).small().color(color));
+                            })
+                            .response
+                        },
+                    );
+                }
             }
             row(ui, "Upscaling filter", "How screen pixels are filtered when scaled to your window.", |ui| {
                 egui::ComboBox::from_id_salt("kiu_filter")
