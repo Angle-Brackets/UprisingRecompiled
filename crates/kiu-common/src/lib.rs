@@ -876,6 +876,30 @@ pub fn debug_step_chapter_segment(memory: &mut Memory, delta: i8) -> Result<Stri
         return Err("already at last segment of chapter");
     }
 
+    // Sync next-stage PlayerInfo (`game_info + 0x2008`) exactly like KIU's normal clear path
+    // (`0x00A3A7FC` -> `0x003C27CC(r0 = game_info + 0x2008, r1 = next_stage_type)`).
+    // Sora's built-in `case 8`/`case 9` (`0x00A3A6B8`) updates the stage descriptor but skips
+    // `0x003C27CC`, leaving Pit stuck with Air weapon archetype (`9..17`) and `stage_type = 0`
+    // in Land/Boss stages (causing Pit to spawn invisible and uncontrollable).
+    const KIU_NEXT_PLAYER_INFO_OFFSET: u32 = 0x2008;
+    let next_seg = seq[next_idx];
+    let next_stage_type = next_seg.0;
+    let pinfo = game_info + KIU_NEXT_PLAYER_INFO_OFFSET;
+    let fighter_id = (memory.peek32(pinfo) & 0xFFFF) as u16 as i16;
+    let pinfo_w1 = memory.peek32(pinfo + 4);
+    let weapon_id = ((pinfo_w1 >> 8) & 0xFF) as u8 as i8;
+    if weapon_id != -1 {
+        let wid = weapon_id as i32;
+        let mut archetype = (((wid * 43) >> 9) - (wid >> 31)) as i8;
+        if fighter_id >= 3 {
+            archetype = archetype.wrapping_add(18);
+        } else if next_stage_type == 0 {
+            archetype = archetype.wrapping_add(9);
+        }
+        memory.write_bytes(pinfo + 4, &[archetype as u8]);
+    }
+    memory.write_bytes(pinfo + 6, &[next_stage_type as u8]);
+
     let exit_code: u8 = if delta > 0 { 8 } else { 9 };
     memory.write_bytes(stage_mgr + KIU_STAGE_EXIT_REQUEST_OFFSET, &[exit_code]);
 
@@ -883,7 +907,7 @@ pub fn debug_step_chapter_segment(memory: &mut Memory, delta: i8) -> Result<Stri
         "[DEV] Ch {}: {} -> {} ({}/{})",
         ch as i32 + 1,
         seg_label(cur),
-        seg_label(seq[next_idx]),
+        seg_label(next_seg),
         next_idx + 1,
         seq.len()
     ))
@@ -3286,30 +3310,41 @@ mod tests {
             mem.write_bytes(game_info + 0x3F20, &flags.to_le_bytes());
         };
 
+        // Seed PlayerInfo at `game_info + 0x2008`: Pit (`fighter_id = 0`), weapon_id = 25 (class 2),
+        // starting in Air (`archetype = 2 + 9 = 11`, `stage_type = 0`).
+        mem.write_bytes(game_info + 0x2008, &0i16.to_le_bytes());
+        mem.write_bytes(game_info + 0x200C, &[11u8, 25u8, 0u8, 0u8]);
+
         // Already at first segment (Ch 1 Air): F6 (-1) must fail and leave +0xE8 == 0xFF.
         set_cur(&mut mem, 0, 0, -1, 0, 8);
         assert!(debug_step_chapter_segment(&mut mem, -1).is_err());
         assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 0xFF);
 
-        // F7 (+1) from Ch 1 Air -> Land writes 8.
+        // F7 (+1) from Ch 1 Air -> Land writes 8 and switches PlayerInfo archetype 11 -> 2, stage_type 0 -> 1.
         let msg = debug_step_chapter_segment(&mut mem, 1).unwrap();
         assert_eq!(msg, "[DEV] Ch 1: Air -> Land (2/3)");
         assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 8);
+        assert_eq!(mem.peek32(game_info + 0x200C) & 0xFF, 2);
+        assert_eq!((mem.peek32(game_info + 0x200C) >> 16) & 0xFF, 1);
 
         // Second press while transition pending (+0xE8 != -1) is rejected.
         assert!(debug_step_chapter_segment(&mut mem, 1).is_err());
 
-        // F6 (-1) from Ch 1 Land -> Air writes 9.
+        // F6 (-1) from Ch 1 Land -> Air writes 9 and switches PlayerInfo archetype 2 -> 11, stage_type 1 -> 0.
         set_cur(&mut mem, 0, 1, -1, 0, 0);
         let msg = debug_step_chapter_segment(&mut mem, -1).unwrap();
         assert_eq!(msg, "[DEV] Ch 1: Land -> Air (1/3)");
         assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 9);
+        assert_eq!(mem.peek32(game_info + 0x200C) & 0xFF, 11);
+        assert_eq!((mem.peek32(game_info + 0x200C) >> 16) & 0xFF, 0);
 
-        // F7 (+1) from Ch 1 Land -> Boss writes 8.
+        // F7 (+1) from Ch 1 Land -> Boss writes 8 and sets Land/Boss archetype 2, stage_type 1.
         set_cur(&mut mem, 0, 1, -1, 0, 0);
         let msg = debug_step_chapter_segment(&mut mem, 1).unwrap();
         assert_eq!(msg, "[DEV] Ch 1: Land -> Boss (3/3)");
         assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 8);
+        assert_eq!(mem.peek32(game_info + 0x200C) & 0xFF, 2);
+        assert_eq!((mem.peek32(game_info + 0x200C) >> 16) & 0xFF, 1);
 
         // Already at last segment (Ch 1 Boss): F7 (+1) must fail.
         set_cur(&mut mem, 0, 1, 0, 0, 0);
