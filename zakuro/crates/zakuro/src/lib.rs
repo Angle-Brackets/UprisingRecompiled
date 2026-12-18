@@ -7414,6 +7414,18 @@ impl App {
             self.scale = scale;
             self.layout = self.settings.layout;
             self.top_shape = self.settings.top_shape;
+            if let Some(game) = &self.game {
+                if game.is_kiu {
+                    let bypass_merged = self.layout != Screens::Auto
+                        || sec_active.is_some()
+                        || game.kiu.bottom.menu_override;
+                    game.system
+                        .gpu
+                        .flags()
+                        .menu_override
+                        .store(bypass_merged, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             let screens = self.screens();
             if let Some(backend) = &mut self.backend {
                 backend.set_layout(screens);
@@ -9023,6 +9035,14 @@ impl App {
                 } else {
                     if game.is_kiu {
                         game.system.set_together_state(false, false, 0, false);
+                        // Non-Auto screen layouts (TopOnly, LargeTop, SideBySide, Stacked, BottomOnly)
+                        // and physical dual-screen mode do not run merged 16:9 hub presenters, so
+                        // bypass KIU merged-menu vertex warps and chroma-key canvas rewrites.
+                        game.system
+                            .gpu
+                            .flags()
+                            .menu_override
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
                         let htp = kiu_common::read_guest_how_to_play(&mut game.system.memory);
                         game.kiu.how_to_play = htp;
                         if htp.is_none() {
