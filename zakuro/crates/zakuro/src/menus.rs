@@ -97,6 +97,10 @@ pub enum Action {
     ImportSaveFolder,
     /// export KIU's live save files to a chosen folder.
     ExportSave,
+    /// export controller and/or UI settings as a portable `.toml` preset file.
+    ExportSettingsPreset(crate::settings::PresetExportScope),
+    /// import a portable controller / UI `.toml` settings preset file.
+    ImportSettingsPreset,
     /// open KIU's live save folder in the OS file manager.
     OpenSaveFolder,
     /// toggle Portable / Local mode on the first-run setup screen before ROM import.
@@ -350,6 +354,8 @@ pub struct Menus {
     pub kiu_program_id: Option<u64>,
     /// transient status banner shown under 3DS Save Data in Settings -> System `(is_error, msg)`.
     pub save_notice: Option<(bool, String)>,
+    /// transient status banner shown under Presets & Backup in HUD / Controls tabs `(is_error, msg)`.
+    pub preset_notice: Option<(bool, String)>,
     /// true while a native OS file/folder picker is open in the background.
     pub dialog_open: bool,
     /// active GPU adapter name for diagnostics / Graphics status display.
@@ -653,17 +659,34 @@ pub(crate) fn parchment_frame(margin: i8, alpha: f32) -> egui::Frame {
 }
 
 pub(crate) fn parchment_button(ui: &mut egui::Ui, label: &str, size: Vec2, primary: bool) -> egui::Response {
-    parchment_button_with(ui, None, label, size, primary)
+    parchment_button_with(ui, None, label, size, primary, true)
+}
+
+/// A parchment tab button: silent when clicking the already-active tab, and plays
+/// a crisp KIU menu click when switching to an inactive tab.
+pub(crate) fn parchment_tab_button(ui: &mut egui::Ui, label: &str, size: Vec2, active: bool) -> egui::Response {
+    let resp = parchment_button_with(ui, None, label, size, active, false);
+    if ui.is_enabled() && resp.clicked() && !active {
+        crate::ui_sfx::emit(ui.ctx(), crate::ui_sfx::UiSfxKind::Click);
+    }
+    resp
 }
 
 /// a [`parchment_button`] with a line icon in a slot at its left, in the
 /// label's colour; the label stays centred on the button. a label too long
 /// to clear the slot drops the icon rather than crowd it.
 pub(crate) fn parchment_icon_button(ui: &mut egui::Ui, icon: MenuIcon, label: &str, size: Vec2, primary: bool) -> egui::Response {
-    parchment_button_with(ui, Some(icon), label, size, primary)
+    parchment_button_with(ui, Some(icon), label, size, primary, true)
 }
 
-fn parchment_button_with(ui: &mut egui::Ui, icon: Option<MenuIcon>, label: &str, size: Vec2, primary: bool) -> egui::Response {
+fn parchment_button_with(
+    ui: &mut egui::Ui,
+    icon: Option<MenuIcon>,
+    label: &str,
+    size: Vec2,
+    primary: bool,
+    auto_sfx: bool,
+) -> egui::Response {
     let enabled = ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
@@ -754,6 +777,9 @@ fn parchment_button_with(ui: &mut egui::Ui, icon: Option<MenuIcon>, label: &str,
         }
     }
     if enabled {
+        if auto_sfx && response.clicked() {
+            crate::ui_sfx::emit(ui.ctx(), crate::ui_sfx::button_sfx_kind(label, primary));
+        }
         crate::pad_nav::record_settings_row(ui.ctx(), response.id);
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -853,7 +879,7 @@ impl Menus {
     /// the eased page progress `0.0` (setup/pause) .. `1.0` (settings page).
     pub(crate) fn step_settings_anim(&mut self, ctx: &egui::Context) -> f32 {
         const PAGE_SECS: f32 = 0.28;
-        const TAB_SECS: f32 = 0.16;
+        const TAB_SECS: f32 = 0.34;
         let target = if self.parchment_settings_target() { 1.0 } else { 0.0 };
         let now = ctx.input(|i| i.time);
         match self.settings_anim_time {
@@ -887,6 +913,110 @@ impl Menus {
             ctx.request_repaint();
         }
         smootherstep(self.settings_anim)
+    }
+
+    /// Post-processes shapes painted into `layer_id` from `start_idx` onward so each
+    /// distinct visual row / card flies in individually from the bottom up in a smooth
+    /// cascading wave (`progress` in `0.0..=1.0`).
+    ///
+    /// Shapes whose vertical spans overlap (e.g. a row's label + control, a button's
+    /// shadow + fill + text, or a tall card/preview canvas) are automatically merged
+    /// into a single element group so nothing tears apart mid-flight, while consecutive
+    /// rows cascade upward one by one.
+    pub(crate) fn stagger_fly_in_up(
+        ctx: &egui::Context,
+        layer_id: egui::LayerId,
+        start_idx: egui::layers::ShapeIdx,
+        progress: f32,
+    ) {
+        let t = progress.clamp(0.0, 1.0);
+        if t >= 1.0 {
+            return;
+        }
+        // Per-element stagger timing across the 0.34s tab transition:
+        // each row launches ~13 ms after the one above it and glides up 28 pt over ~197 ms.
+        const STAGGER_STEP: f32 = 0.038;
+        const MAX_DELAY: f32 = 0.42;
+        const ITEM_SPAN: f32 = 0.58;
+        const FLY_DISTANCE: f32 = 28.0;
+        const OVERLAP_MARGIN: f32 = 1.5;
+
+        ctx.graphics_mut(|graphics| {
+            let list = graphics.entry(layer_id);
+            let end_idx = list.next_idx().0;
+            if start_idx.0 >= end_idx {
+                return;
+            }
+
+            // 1. Collect vertical intervals of all painted shapes in this tab pass.
+            let mut spans: Vec<(f32, f32, usize, bool)> = Vec::with_capacity(end_idx - start_idx.0);
+            for (rel, clipped) in list.all_entries().skip(start_idx.0).enumerate() {
+                let abs_idx = start_idx.0 + rel;
+                if abs_idx >= end_idx {
+                    break;
+                }
+                if matches!(clipped.shape, egui::Shape::Noop) {
+                    continue;
+                }
+                let rect = clipped.shape.visual_bounding_rect();
+                if !rect.is_finite() || rect.height() <= 0.0 {
+                    continue;
+                }
+                let clip = clipped.clip_rect;
+                let visible = rect.max.y >= clip.min.y && rect.min.y <= clip.max.y + FLY_DISTANCE;
+                spans.push((rect.min.y, rect.max.y, abs_idx, visible));
+            }
+            if spans.is_empty() {
+                return;
+            }
+
+            // 2. Merge overlapping vertical intervals into cohesive per-row / per-card groups.
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            let mut groups: Vec<(f32, f32, bool, Vec<usize>)> = Vec::new();
+            for (min_y, max_y, idx, visible) in spans {
+                if let Some(last) = groups.last_mut() {
+                    if min_y < last.1 - OVERLAP_MARGIN {
+                        last.1 = last.1.max(max_y);
+                        last.2 |= visible;
+                        last.3.push(idx);
+                        continue;
+                    }
+                }
+                groups.push((min_y, max_y, visible, vec![idx]));
+            }
+
+            // 3. Assign staggered bottom-up fly-in offsets & opacity per visible group.
+            let mut visible_rank = 0usize;
+            for (_, _, visible, indices) in groups {
+                let rank = if visible {
+                    let r = visible_rank;
+                    visible_rank += 1;
+                    r
+                } else {
+                    0
+                };
+                let delay = (rank as f32 * STAGGER_STEP).min(MAX_DELAY);
+                let local_t = ((t - delay) / ITEM_SPAN).clamp(0.0, 1.0);
+                let eased = 1.0 - (1.0 - local_t).powi(3);
+                let dy = (1.0 - eased) * FLY_DISTANCE;
+                let alpha = eased;
+
+                for idx in indices {
+                    list.mutate_shape(egui::layers::ShapeIdx(idx), |clipped| {
+                        if alpha <= 0.005 {
+                            clipped.shape = egui::Shape::Noop;
+                        } else {
+                            if dy > 0.01 {
+                                clipped.shape.translate(egui::vec2(0.0, dy));
+                            }
+                            if alpha < 0.999 {
+                                multiply_shape_opacity(&mut clipped.shape, alpha);
+                            }
+                        }
+                    });
+                }
+            }
+        });
     }
 
     /// Centered KIU-first setup and AOT cache builder UI (replaces generic ROM library).
@@ -940,7 +1070,7 @@ impl Menus {
                             KiuSetupStage::NeedsRom { notice, hovered_file } => {
                                 ui.label(
                                     RichText::new(
-                                        "Provide a decrypted USA or European copy of Kid Icarus: Uprising (.3ds, .cci, .zcci, or .cia) to import and launch.",
+                                        "Provide a decrypted USA, European, or Japanese copy of Kid Icarus: Uprising (.3ds, .cci, .zcci, or .cia) to import and launch.",
                                     )
                                     .color(INK),
                                 );
@@ -1844,11 +1974,11 @@ impl Menus {
                 ui.heading("Graphics");
                 let previous_renderer = settings.renderer;
                 egui::ComboBox::from_label("Presented with")
-                    .selected_text(settings.renderer.name())
+                    .selected_text(settings.renderer.display_name())
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut settings.renderer, Renderer::Vulkan, "Vulkan");
+                        ui.selectable_value(&mut settings.renderer, Renderer::Vulkan, Renderer::Vulkan.display_name());
                         #[cfg(not(target_os = "android"))]
-                        ui.selectable_value(&mut settings.renderer, Renderer::OpenGl, "OpenGL");
+                        ui.selectable_value(&mut settings.renderer, Renderer::OpenGl, Renderer::OpenGl.display_name());
                     });
                 if settings.renderer != previous_renderer {
                     settings.choose_renderer(previous_renderer);
@@ -1892,9 +2022,21 @@ impl Menus {
                     .on_hover_text("Waits for the display refresh. Uncheck for minimum input lag or uncapped FPS above monitor refresh.");
                 ui.add_enabled(settings.hardware_rasterizer, egui::Checkbox::new(&mut settings.texture_packs, "Texture packs"))
                     .on_hover_text("Draw a game's texture pack, made for Citra or Azahar, put in the textures folder of the game's mods folder.");
+                let can_native_60 = settings.recompiled && settings.fps_limit != FpsLimit::Fps30;
+                ui.add_enabled(can_native_60, egui::Checkbox::new(&mut settings.native_60fps, "Native 60 FPS"))
+                    .on_hover_text("Runs Kid Icarus: Uprising's gameplay simulation natively at 60 Hz with 0 frames of interpolation latency (requires Native AOT recompiled code and an FPS limit above 30). Automatically falls back to 30 FPS in Together Mode and during 30 FPS cutscenes/movies. Pairs with Frame interpolation for 90–240/Uncapped FPS.");
                 let interpolates = settings.hardware_rasterizer && settings.renderer == Renderer::Vulkan && settings.fps_limit != FpsLimit::Fps30;
-                ui.add_enabled(interpolates, egui::Checkbox::new(&mut settings.frame_interpolation, "Frame interpolation"))
-                    .on_hover_text("Interpolates 3D motion between 30 fps frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). Adds ~1 game frame (~33 ms) of input latency — disable for snappiest raw aiming at 30 fps. Requires GPU + Vulkan.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled(interpolates, egui::Checkbox::new(&mut settings.frame_interpolation, "Frame interpolation"))
+                        .on_hover_text("Interpolates 3D motion between rendered frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). At 30 FPS base, adds ~1 game frame (~33 ms) of input latency; with Native 60 FPS and an FPS limit above 60, interpolates native 60 Hz frames. Requires GPU + Vulkan.");
+                    if settings.native_60fps && settings.fps_limit == FpsLimit::Fps60 {
+                        ui.label(
+                            RichText::new("(applies to Together Mode 30→60 fallback or >60 FPS limit)")
+                                .small()
+                                .weak(),
+                        );
+                    }
+                });
                 ui.add(egui::Slider::new(&mut settings.scale, 1..=9).text("Window scale"));
                 egui::ComboBox::from_label("Screens").selected_text(settings.layout.name()).show_ui(ui, |ui| {
                     for layout in Screens::ALL {
@@ -2154,15 +2296,16 @@ impl Menus {
             return;
         };
         let is_prerelease_update = text.starts_with("Test build available");
-        let is_update = is_prerelease_update || text.starts_with("Update available");
-        let total_secs = if is_update { 4.5_f32 } else { 2.5_f32 };
+        let is_beta_update = text.starts_with("Beta update available");
+        let is_update = is_prerelease_update || is_beta_update || text.starts_with("Update available");
+        let total_secs = if is_update { 10.0_f32 } else { 2.5_f32 };
         let elapsed = since.elapsed().as_secs_f32();
         if elapsed >= total_secs {
             self.toast = None;
             return;
         }
         let fade_in = (elapsed / 0.16).clamp(0.0, 1.0);
-        let fade_out = ((total_secs - elapsed) / 0.35).clamp(0.0, 1.0);
+        let fade_out = ((total_secs - elapsed) / if is_update { 0.5 } else { 0.35 }).clamp(0.0, 1.0);
         let alpha = smootherstep(fade_in.min(fade_out));
         let slide_y = (1.0 - smootherstep(fade_in)) * -6.0;
 
@@ -2195,7 +2338,13 @@ impl Menus {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             if is_update {
-                                let badge_label = if is_prerelease_update { "TEST BUILD" } else { "UPDATE" };
+                                let badge_label = if is_prerelease_update {
+                                    "TEST BUILD"
+                                } else if is_beta_update {
+                                    "BETA"
+                                } else {
+                                    "UPDATE"
+                                };
                                 egui::Frame::new()
                                     .fill(RED.gamma_multiply(alpha))
                                     .stroke(egui::Stroke::new(1.0, ORANGE.gamma_multiply(alpha)))
@@ -2387,9 +2536,15 @@ impl Menus {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
         let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let seconds = (left.as_secs_f32().ceil() as u64).clamp(1, 15);
+        let is_opengl = trying.starts_with("OpenGL");
+        let trying_display = if is_opengl { "OpenGL (Software)" } else { trying };
         let text = format!(
-            "The game is now drawn with {trying}. If it looks right, keep it. \
+            "The game is now drawn with {trying_display}. If it looks right, keep it. \
              Otherwise this goes back to {back_to} in {seconds} s."
+        );
+        let opengl_warning = is_opengl.then_some(
+            "Warning: OpenGL (Software) is a legacy fallback and is not performant for 3D gameplay. \
+             Use Vulkan whenever your GPU supports it."
         );
         let keep_label = format!("Keep {trying}");
         let back_label = format!("Go Back to {back_to}");
@@ -2417,6 +2572,10 @@ impl Menus {
                 heavy_title(ui.painter(), "KEEP GRAPHICS BACKEND?", title_rect.center().x, title_rect.min.y, 0.85);
                 ui.add_space(6.0);
                 ui.add(egui::Label::new(RichText::new(text.as_str()).color(INK)).wrap());
+                if let Some(warn) = opengl_warning {
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(RichText::new(warn).strong().color(Color32::from_rgb(168, 34, 34))).wrap());
+                }
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     let (keep_w, back_w, gap) = (150.0, 170.0, 10.0);
@@ -2435,6 +2594,9 @@ impl Menus {
                 });
             } else {
                 ui.label(text.as_str());
+                if let Some(warn) = opengl_warning {
+                    ui.colored_label(Color32::from_rgb(220, 80, 70), warn);
+                }
                 ui.horizontal(|ui| {
                     let keep_resp = ui.button(keep_label.as_str());
                     let back_resp = ui.button(back_label.as_str());
@@ -2883,8 +3045,8 @@ fn split_columns<'a>(sections: &'a [(&'a str, Vec<ControlRow>)], count: usize) -
 /// rectangle, in points, and however many columns suit it, up to its full
 /// size, and nowhere when it would be too small to read. it only paints, so
 /// clicks go through to the screens.
-// ponytail: a switch for the panel and its setting; set false to hide both.
-pub const CONTROLS_HINT_ENABLED: bool = true;
+// ponytail: a switch for the keyboard/mouse controls panel and its setting; disabled on Android.
+pub const CONTROLS_HINT_ENABLED: bool = !cfg!(target_os = "android");
 
 pub fn controls_hint(ctx: &egui::Context, free: &[egui::Rect], keys: &Keys, active: &str) {
     const SMALLEST: f32 = 0.6;
@@ -3310,6 +3472,10 @@ mod tests {
         assert!(actions.is_empty());
         assert!(texts.iter().any(|t| t.contains("15 s")), "expected 15 s countdown, got: {texts:?}");
         assert!(!texts.iter().any(|t| t.contains("16 s")), "countdown must never show 16 s");
+        assert!(
+            texts.iter().any(|t| t.contains("OpenGL (Software)") && t.contains("not performant")),
+            "OpenGL trial popup must warn that OpenGL (Software) is not performant, got: {texts:?}"
+        );
 
         // Escape reverts immediately and clears backend_trial.
         let (actions, _) = run(&mut menus, Some(egui::Key::Escape));
@@ -3325,5 +3491,65 @@ mod tests {
         let (actions, _) = run(&mut menus, Some(egui::Key::Enter));
         assert!(matches!(actions.as_slice(), [Action::KeepBackend]));
         assert!(menus.backend_trial.is_none());
+    }
+
+    #[test]
+    fn stagger_fly_in_up_cascades_distinct_rows_and_keeps_same_row_together() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0)));
+        let mut out = ctx.run_ui(raw, |ui| {
+            let layer_id = ui.layer_id();
+            let start = ui.ctx().graphics_mut(|g| g.entry(layer_id).next_idx());
+            let painter = ui.painter();
+            // Row 0: two overlapping rects (label + control on same row) at y = 20..40.
+            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(100.0, 40.0)), 0.0, Color32::WHITE);
+            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(120.0, 22.0), egui::pos2(240.0, 38.0)), 0.0, Color32::WHITE);
+            // Row 1: distinct row below gap at y = 52..72.
+            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(10.0, 52.0), egui::pos2(240.0, 72.0)), 0.0, Color32::WHITE);
+            // Row 2: distinct row further down at y = 84..104.
+            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(10.0, 84.0), egui::pos2(240.0, 104.0)), 0.0, Color32::WHITE);
+            Menus::stagger_fly_in_up(ui.ctx(), layer_id, start, 0.25);
+        });
+        out.textures_delta.clear();
+        let rects: Vec<egui::Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r) => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rects.len(), 4);
+        // Row 0's two elements must translate by the exact same dy.
+        let dy0_a = rects[0].min.y - 20.0;
+        let dy0_b = rects[1].min.y - 22.0;
+        assert!((dy0_a - dy0_b).abs() < 1e-4, "same-row elements split: {dy0_a} vs {dy0_b}");
+        // Row 1 and Row 2 lag progressively further below their target positions than Row 0.
+        let dy1 = rects[2].min.y - 52.0;
+        let dy2 = rects[3].min.y - 84.0;
+        assert!(dy0_a > 0.0 && dy1 > dy0_a && dy2 > dy1, "expected cascading upward stagger: {dy0_a}, {dy1}, {dy2}");
+    }
+}
+
+/// Multiplies a painted `egui::Shape`'s opacity without cloning text galleys.
+fn multiply_shape_opacity(shape: &mut egui::Shape, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    match shape {
+        egui::Shape::Noop | egui::Shape::Callback(_) => {}
+        egui::Shape::Vec(shapes) => {
+            for s in shapes {
+                multiply_shape_opacity(s, a);
+            }
+        }
+        egui::Shape::Text(text) => {
+            text.opacity_factor *= a;
+            text.underline.color = text.underline.color.gamma_multiply(a);
+        }
+        other => {
+            egui::epaint::shape_transform::adjust_colors(other, move |c| {
+                *c = c.gamma_multiply(a);
+            });
+        }
     }
 }

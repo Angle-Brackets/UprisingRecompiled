@@ -480,6 +480,7 @@ mod tests {
             size: 0x1000,
             paddr: block.addr,
             mapped_at: None,
+            owns_physical: false,
         }));
         let handle = system.kernel.handles.create(&mut system.kernel.objects, object, "ir");
         let request = |system: &mut System, words: &[u32]| {

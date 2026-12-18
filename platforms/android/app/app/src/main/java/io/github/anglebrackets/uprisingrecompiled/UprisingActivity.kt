@@ -60,8 +60,17 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         object CustomDriver : PickerRequest()
     }
 
+    private data class ExportRequest(
+        val sourcePath: String,
+        val suggestedName: String,
+        val mimeType: String,
+    )
+
     @Volatile
     private var activePicker: PickerRequest? = null
+
+    @Volatile
+    private var activeExport: ExportRequest? = null
 
     @Volatile
     private var gyroRequestedByGame: Boolean = false
@@ -93,6 +102,7 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
     private external fun nativeSetRlSession(session: String?)
     private external fun nativeOnTextInput(text: String)
     private external fun nativeOnSpecialKey(code: Int)
+    private external fun nativeOnImeDismissed()
     private external fun nativeSetGamepadConnected(connected: Boolean, name: String?)
     private external fun nativeOnGamepadButton(keycode: Int, down: Boolean)
     private external fun nativeOnGamepadAxes(
@@ -108,6 +118,61 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
     private external fun nativeOnGyroSample(gx: Float, gy: Float, gz: Float, dtSec: Float)
     private external fun nativeOnFilePicked(requestId: Int, path: String?)
     private external fun nativeSetCustomDriverResult(path: String?, name: String?)
+
+    private val createDocumentLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val req = activeExport
+            activeExport = null
+            val uri = result.data?.data
+            if (req == null || result.resultCode != RESULT_OK || uri == null) {
+                return@registerForActivityResult
+            }
+            Thread({
+                try {
+                    val src = File(req.sourcePath)
+                    if (!src.isFile) {
+                        Log.w(TAG, "exportFileToUser: missing source ${req.sourcePath}")
+                        return@Thread
+                    }
+                    contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                        src.inputStream().use { inp -> inp.copyTo(out, 262_144) }
+                    }
+                    Log.i(TAG, "Exported ${req.suggestedName} to $uri")
+                } catch (t: Throwable) {
+                    Log.e(TAG, "exportFileToUser failed for ${req.suggestedName}", t)
+                }
+            }, "uprising-saf-export").start()
+        }
+
+    private val openMultipleDocumentsLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
+            val req = activePicker
+            activePicker = null
+            if (req == null) return@registerForActivityResult
+            if (uris.isEmpty()) {
+                when (req) {
+                    is PickerRequest.Document -> nativeOnFilePicked(req.requestId, null)
+                    is PickerRequest.CustomDriver -> nativeSetCustomDriverResult(null, null)
+                }
+                return@registerForActivityResult
+            }
+            Thread({
+                when (req) {
+                    is PickerRequest.Document -> {
+                        val importedPath = if (uris.size == 1) {
+                            importDocumentToAppDir(uris[0], req.subdirHint)
+                        } else {
+                            importDocumentsToBatchDir(uris, req.subdirHint)
+                        }
+                        nativeOnFilePicked(req.requestId, importedPath)
+                    }
+                    is PickerRequest.CustomDriver -> {
+                        val (drvPath, drvName) = installCustomDriverFromUri(uris[0])
+                        nativeSetCustomDriverResult(drvPath, drvName)
+                    }
+                }
+            }, "uprising-saf-import-multi").start()
+        }
 
     private val openDocumentLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -188,7 +253,12 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
     }
 
     override fun onPause() {
-        imeActive = false
+        if (imeActive) {
+            imeActive = false
+            lastImeText = ""
+            nativeOnImeDismissed()
+        }
+        setGameTextInputSoftKeyboardActive(false)
         unregisterActiveGyro()
         dismissSecondaryPresentation()
         super.onPause()
@@ -276,7 +346,22 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         }
         if (!fromGamepad && imeActive) {
             when (event.keyCode) {
-                KeyEvent.KEYCODE_DEL,
+                KeyEvent.KEYCODE_DEL -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) {
+                        if (lastImeText.isNotEmpty()) {
+                            val cut = lastImeText.offsetByCodePoints(lastImeText.length, -1)
+                            lastImeText = lastImeText.substring(0, cut)
+                            try {
+                                setTextInputState(
+                                    GameTextState(lastImeText, lastImeText.length, lastImeText.length, -1, -1)
+                                )
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        nativeOnSpecialKey(event.keyCode)
+                    }
+                    return true
+                }
                 KeyEvent.KEYCODE_ENTER,
                 KeyEvent.KEYCODE_NUMPAD_ENTER,
                 KeyEvent.KEYCODE_ESCAPE -> {
@@ -290,6 +375,13 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
             if (event.action == KeyEvent.ACTION_MULTIPLE) {
                 val chars = event.characters
                 if (!chars.isNullOrEmpty()) {
+                    lastImeText += chars
+                    try {
+                        setTextInputState(
+                            GameTextState(lastImeText, lastImeText.length, lastImeText.length, -1, -1)
+                        )
+                    } catch (_: Throwable) {
+                    }
                     nativeOnTextInput(chars)
                     return true
                 }
@@ -299,6 +391,13 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
                 if (unicode != 0 && (unicode and KeyCharacterMap.COMBINING_ACCENT) == 0 && !Character.isISOControl(unicode)) {
                     val text = String(Character.toChars(unicode))
                     if (text.isNotEmpty()) {
+                        lastImeText += text
+                        try {
+                            setTextInputState(
+                                GameTextState(lastImeText, lastImeText.length, lastImeText.length, -1, -1)
+                            )
+                        } catch (_: Throwable) {
+                        }
                         nativeOnTextInput(text)
                         return true
                     }
@@ -311,6 +410,11 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
     override fun stateChanged(newState: GameTextState?, dismissed: Boolean) {
         if (imeActive && newState != null) {
             syncImeStateDelta(newState.text ?: "")
+        }
+        if (dismissed) {
+            imeActive = false
+            lastImeText = ""
+            nativeOnImeDismissed()
         }
         super.stateChanged(newState, dismissed)
     }
@@ -381,6 +485,24 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
         runOnUiThread { updateGyroRegistration(forceRebind = false) }
     }
 
+    private fun setGameTextInputSoftKeyboardActive(active: Boolean): Boolean {
+        val sv = mSurfaceView ?: return false
+        return try {
+            val field = sv.javaClass.getDeclaredField("mInputConnection")
+            field.isAccessible = true
+            val conn = field.get(sv) as? com.google.androidgamesdk.gametextinput.InputConnection
+            if (conn != null) {
+                conn.setSoftKeyboardActive(active, 0)
+                true
+            } else {
+                false
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "setGameTextInputSoftKeyboardActive($active) failed", t)
+            false
+        }
+    }
+
     // Called from Rust JNI (`android_bridge.rs`)
     fun showSoftKeyboard(show: Boolean) {
         runOnUiThread {
@@ -389,9 +511,11 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
                 imeActive = true
                 lastImeText = ""
                 try {
+                    // Use multi-line text input so Cheats and single-line fields alike work
+                    // seamlessly with Gboard, SwiftKey, SwypeType, and clipboard paste.
                     setImeEditorInfoFields(
-                        InputType.TYPE_CLASS_TEXT,
-                        EditorInfo.IME_ACTION_DONE,
+                        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
+                        EditorInfo.IME_ACTION_NONE,
                         EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN,
                     )
                     setTextInputState(GameTextState("", 0, 0, -1, -1))
@@ -401,12 +525,20 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
                 target.isFocusable = true
                 target.isFocusableInTouchMode = true
                 target.requestFocus()
-                if (imm != null && !imm.showSoftInput(target, 0)) {
-                    target.post { imm.showSoftInput(target, 0) }
+                // `GameActivity`'s `InputEnabledSurfaceView.onCreateInputConnection` returns null
+                // unless `mInputConnection.setSoftKeyboardActive(true, 0)` is called first, which
+                // is required for Gboard/SwypeType `commitText`/`setComposingText` to flow.
+                val activated = setGameTextInputSoftKeyboardActive(true)
+                if (!activated && imm != null) {
+                    imm.restartInput(target)
+                    if (!imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT)) {
+                        target.post { imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT) }
+                    }
                 }
             } else {
                 imeActive = false
                 lastImeText = ""
+                setGameTextInputSoftKeyboardActive(false)
                 val target: View = currentFocus ?: mSurfaceView ?: window.decorView
                 imm?.hideSoftInputFromWindow(target.windowToken, 0)
                 applyImmersiveMode()
@@ -446,7 +578,11 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
             } else {
                 arrayOf("*/*")
             }
-            openDocumentLauncher.launch(mimes)
+            if (subdirHint == "save") {
+                openMultipleDocumentsLauncher.launch(mimes)
+            } else {
+                openDocumentLauncher.launch(mimes)
+            }
         }
     }
 
@@ -456,6 +592,45 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
             if (activePicker != null) return@runOnUiThread
             activePicker = PickerRequest.CustomDriver
             openDocumentLauncher.launch(arrayOf("*/*"))
+        }
+    }
+
+    // Called from Rust JNI (`android_bridge.rs`) — opens Android's native "Save As..."
+    // document picker (ACTION_CREATE_DOCUMENT) so users can save backups or presets
+    // straight to Downloads, Documents, or Drive (falls back to Share sheet if unavailable).
+    fun exportFileToUser(sourcePath: String, suggestedName: String, mimeType: String) {
+        runOnUiThread {
+            val file = File(sourcePath)
+            if (!file.isFile) {
+                Log.w(TAG, "exportFileToUser: missing $sourcePath")
+                return@runOnUiThread
+            }
+            if (activeExport != null) return@runOnUiThread
+            val safeMime = mimeType.ifBlank { "application/octet-stream" }
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = safeMime
+                putExtra(Intent.EXTRA_TITLE, suggestedName.ifBlank { file.name })
+            }
+            try {
+                activeExport = ExportRequest(sourcePath, suggestedName.ifBlank { file.name }, safeMime)
+                createDocumentLauncher.launch(intent)
+            } catch (t: Throwable) {
+                activeExport = null
+                Log.w(TAG, "ACTION_CREATE_DOCUMENT unavailable, falling back to Share sheet", t)
+                try {
+                    val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+                    val share = Intent(Intent.ACTION_SEND).apply {
+                        type = safeMime
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        putExtra(Intent.EXTRA_SUBJECT, suggestedName.ifBlank { file.name })
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(Intent.createChooser(share, "Save ${suggestedName.ifBlank { file.name }}"))
+                } catch (t2: Throwable) {
+                    Log.e(TAG, "Fallback share failed for $sourcePath", t2)
+                }
+            }
         }
     }
 
@@ -690,7 +865,26 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
 
         override fun onCreate(savedInstanceState: Bundle?) {
             super.onCreate(savedInstanceState)
-            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            window?.let { w ->
+                // Keep primary Activity focused so touching the secondary 3DS screen never
+                // steals input focus or interrupts physical gamepad events.
+                w.addFlags(
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    w.attributes = w.attributes.apply {
+                        layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    }
+                }
+                WindowCompat.setDecorFitsSystemWindows(w, false)
+                WindowInsetsControllerCompat(w, w.decorView).apply {
+                    hide(WindowInsetsCompat.Type.systemBars())
+                    systemBarsBehavior =
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            }
             val view = SurfaceView(context)
             view.holder.addCallback(this)
             view.setOnTouchListener { _, ev ->
@@ -733,12 +927,19 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN,
                 MotionEvent.ACTION_MOVE -> {
-                    val r = dstRect
-                    val w = r.width()
-                    val h = r.height()
+                    val left: Int
+                    val top: Int
+                    val w: Int
+                    val h: Int
+                    synchronized(drawLock) {
+                        left = dstRect.left
+                        top = dstRect.top
+                        w = dstRect.width()
+                        h = dstRect.height()
+                    }
                     if (w > 0 && h > 0) {
-                        val nx = ((ev.x - r.left) / w.toFloat()).coerceIn(0f, 1f)
-                        val ny = ((ev.y - r.top) / h.toFloat()).coerceIn(0f, 1f)
+                        val nx = ((ev.x - left) / w.toFloat()).coerceIn(0f, 1f)
+                        val ny = ((ev.y - top) / h.toFloat()).coerceIn(0f, 1f)
                         onTouchNormalized(true, nx, ny)
                     }
                 }
@@ -766,9 +967,17 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
                 }
                 bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba, 0, expected))
                 val canvas = try {
-                    holder.lockCanvas()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        holder.lockHardwareCanvas()
+                    } else {
+                        holder.lockCanvas()
+                    }
                 } catch (_: Throwable) {
-                    null
+                    try {
+                        holder.lockCanvas()
+                    } catch (_: Throwable) {
+                        null
+                    }
                 } ?: return
                 try {
                     canvas.drawColor(Color.BLACK)
@@ -1032,6 +1241,48 @@ class UprisingActivity : GameActivity(), SensorEventListener, InputManager.Input
             destFile.absolutePath
         } catch (t: Throwable) {
             Log.e(TAG, "SAF import failed for $uri", t)
+            null
+        }
+    }
+
+    private fun importDocumentsToBatchDir(uris: List<Uri>, subdirHint: String): String? {
+        return try {
+            val safeSubdir = subdirHint.replace(Regex("[^A-Za-z0-9_-]"), "").ifBlank { "misc" }
+            val parentDir = File(resolveAppDataDir(), "imported/$safeSubdir").apply { mkdirs() }
+            parentDir.listFiles { f -> f.isDirectory && f.name.startsWith("batch-") }?.forEach { old ->
+                old.deleteRecursively()
+            }
+            val batchDir = File(parentDir, "batch-${System.currentTimeMillis()}").apply { mkdirs() }
+            var copied = 0
+            for (uri in uris) {
+                val filename = queryDisplayName(uri)
+                val destFile = File(batchDir, filename)
+                val tmpFile = File(batchDir, "$filename.tmp")
+                try {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            input.copyTo(output, 262_144)
+                        }
+                    } ?: continue
+                    if (destFile.exists()) destFile.delete()
+                    if (!tmpFile.renameTo(destFile)) {
+                        tmpFile.copyTo(destFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+                    copied++
+                } catch (t: Throwable) {
+                    tmpFile.delete()
+                    Log.w(TAG, "SAF multi-import skipped $uri", t)
+                }
+            }
+            if (copied > 0) {
+                batchDir.absolutePath
+            } else {
+                batchDir.deleteRecursively()
+                null
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "SAF multi-import failed", t)
             null
         }
     }

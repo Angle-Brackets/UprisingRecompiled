@@ -20,6 +20,7 @@ const CAULDRON_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_cau
 const CHAPTER_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_chapter.frag.spv");
 const HUB_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_hub.frag.spv");
 const TOGETHER_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_together.frag.spv");
+const FMV_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_fmv.frag.spv");
 
 /// the bytes of push constants the fragment shader reads: where the screen
 /// lies in its image, the bounds its samples keep in and the filter, and
@@ -138,10 +139,14 @@ pub struct VulkanPresenter {
     together_teams_slide: f32,
     together_teams_anim_last: Option<std::time::Instant>,
     profile_sub: u8,
+    file_modal: bool,
+    fmv_upscale: u8,
     hub_pipeline_layout: vk::PipelineLayout,
     hub_pipeline: vk::Pipeline,
     together_pipeline_layout: vk::PipelineLayout,
     together_pipeline: vk::Pipeline,
+    fmv_pipeline_layout: vk::PipelineLayout,
+    fmv_pipeline: vk::Pipeline,
     sampler: vk::Sampler,
     /// a set per frame in flight and screen, pointed at the renderer's
     /// images when screens are drawn straight from them.
@@ -357,6 +362,8 @@ impl VulkanPresenter {
             create_pipeline(&device, render_pass, cauldron_layout, HUB_FRAGMENT_SPIRV, HUB_CONSTANTS)?;
         let (together_pipeline_layout, together_pipeline) =
             create_pipeline(&device, render_pass, cauldron_layout, TOGETHER_FRAGMENT_SPIRV, HUB_CONSTANTS)?;
+        let (fmv_pipeline_layout, fmv_pipeline) =
+            create_pipeline(&device, render_pass, cauldron_layout, FMV_FRAGMENT_SPIRV, HUB_CONSTANTS)?;
         let srgb = matches!(surface_format.format, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB);
         let overlay = OverlayPainter::new(&device, render_pass, FRAMES_IN_FLIGHT, srgb)?;
 
@@ -578,10 +585,14 @@ impl VulkanPresenter {
             together_teams_slide: 0.0,
             together_teams_anim_last: None,
             profile_sub: 1,
+            file_modal: false,
+            fmv_upscale: 0,
             hub_pipeline_layout,
             hub_pipeline,
             together_pipeline_layout,
             together_pipeline,
+            fmv_pipeline_layout,
+            fmv_pipeline,
             sampler,
             gpu_sets,
             shared: ManuallyDrop::into_inner(shared),
@@ -832,7 +843,7 @@ impl VulkanPresenter {
         !self.waits
             && !self.async_disabled
             && AsyncPresenter::wanted(self.vendor_id)
-            && !cfg!(any(target_os = "horizon", target_os = "android"))
+            && !cfg!(target_os = "horizon")
     }
 
     /// has the present thread finish everything it was given, so the
@@ -1030,6 +1041,7 @@ impl VulkanPresenter {
             return;
         }
         self.drain_async();
+        self.acquire_pool_dirty = true;
         let queue_lock = self.shared.as_ref().map(|shared| shared.queue_lock.clone());
         let _queue = queue_lock.as_ref().map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         unsafe {
@@ -1176,7 +1188,8 @@ impl VulkanPresenter {
             Source::Own => Some((self.screens[index].view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)),
             Source::Nothing => None,
         };
-        let (Some(top), Some(bot)) = (view(0), view(1)) else { return false };
+        let Some(top) = view(0) else { return false };
+        let bot = view(1).unwrap_or(top);
         let write_pair = |set: vk::DescriptorSet, top_v: (vk::ImageView, vk::ImageLayout)| {
             let top_info = [vk::DescriptorImageInfo::default().image_view(top_v.0).image_layout(top_v.1)];
             let bot_info = [vk::DescriptorImageInfo::default().image_view(bot.0).image_layout(bot.1)];
@@ -1527,12 +1540,15 @@ impl VulkanPresenter {
                             2 => (0.0, 0.78),
                             3 => (4.0, 0.78),
                             4 => (4.0, -0.80),
+                            6 => (85.33333, 0.80),
                             _ => (4.0, 0.77),
                         }
                     } else if self.arrangement == ScreenLayout::Pause {
                         (self.pause_sub as f32, 0.0)
                     } else if self.arrangement == ScreenLayout::NewFileProfile {
                         (self.profile_sub as f32, 0.0)
+                    } else if self.arrangement == ScreenLayout::FileSelect {
+                        (if self.file_modal { 1.0 } else { 0.0 }, 0.0)
                     } else if self.arrangement == ScreenLayout::Together {
                         let pad1 = super::step_together_teams_slide(
                             &mut self.together_teams_slide,
@@ -1603,6 +1619,41 @@ impl VulkanPresenter {
                         Shown::Right => 2,
                     };
                     let Some((descriptor, area)) = crop(index, uv) else { continue };
+                    if self.fmv_upscale >= 2 && matches!(shown, Shown::Top | Shown::Right) {
+                        let mut constants = [0u8; HUB_CONSTANTS as usize];
+                        let mut off = 0usize;
+                        for &c in &area {
+                            constants[off..off + 4].copy_from_slice(&c.to_le_bytes());
+                            off += 4;
+                        }
+                        let scale = self.fmv_upscale as f32;
+                        constants[64..68].copy_from_slice(&scale.to_le_bytes());
+                        constants[76..80].copy_from_slice(&self.filter.mode().to_le_bytes());
+                        let fmv_set = if shown == Shown::Right {
+                            self.cauldron_right_sets[self.frame]
+                        } else {
+                            self.cauldron_sets[self.frame]
+                        };
+                        set_viewport(device, command_buffer, shift(viewport), self.extent);
+                        device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, self.fmv_pipeline);
+                        device.cmd_bind_descriptor_sets(
+                            command_buffer,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.fmv_pipeline_layout,
+                            0,
+                            &[fmv_set],
+                            &[],
+                        );
+                        device.cmd_push_constants(
+                            command_buffer,
+                            self.fmv_pipeline_layout,
+                            vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            &constants,
+                        );
+                        device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                        continue;
+                    }
                     let mut constants = [0u8; STEREO_CONSTANTS as usize];
                     let mut off = 0usize;
                     for &c in &area {
@@ -1746,6 +1797,12 @@ impl Presenter for VulkanPresenter {
                     wait_semaphore = acquired.semaphore;
                     Ok((acquired.index, acquired.suboptimal))
                 }
+                Err(vk::Result::TIMEOUT) => {
+                    // Worker is still blocked inside vkAcquireNextImageKHR with sem_0;
+                    // keep async_primed = true so prime_async() does not queue a second
+                    // overlapping Acquire and violate the 1-in-flight semaphore invariant.
+                    Err(vk::Result::TIMEOUT)
+                }
                 Err(vk::Result::NOT_READY) => {
                     // nothing was being acquired: ask again next frame
                     self.async_primed = false;
@@ -1773,7 +1830,7 @@ impl Presenter for VulkanPresenter {
                 self.acquire_timeouts = 0;
                 result
             }
-            Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) if use_async => {
+            Err(vk::Result::NOT_READY) if use_async => {
                 self.defer(overlay);
                 return Ok(());
             }
@@ -1819,18 +1876,20 @@ impl Presenter for VulkanPresenter {
         if has_right && matches!(self.stereo.mode, StereoMode::Anaglyph | StereoMode::Interlaced) {
             self.write_stereo_set(&sources);
         }
-        if matches!(
-            self.arrangement,
-            ScreenLayout::FiendsCauldron
-                | ScreenLayout::ChapterSelect
-                | ScreenLayout::ModeSelect
-                | ScreenLayout::SoloHub
-                | ScreenLayout::FileSelect
-                | ScreenLayout::WeaponSelect
-                | ScreenLayout::Pause
-                | ScreenLayout::Together
-                | ScreenLayout::NewFileProfile
-        ) {
+        if self.fmv_upscale >= 2
+            || matches!(
+                self.arrangement,
+                ScreenLayout::FiendsCauldron
+                    | ScreenLayout::ChapterSelect
+                    | ScreenLayout::ModeSelect
+                    | ScreenLayout::SoloHub
+                    | ScreenLayout::FileSelect
+                    | ScreenLayout::WeaponSelect
+                    | ScreenLayout::Pause
+                    | ScreenLayout::Together
+                    | ScreenLayout::NewFileProfile
+            )
+        {
             self.write_cauldron_set(&sources);
         }
 
@@ -1991,6 +2050,14 @@ impl Presenter for VulkanPresenter {
         self.profile_sub = sub;
     }
 
+    fn set_file_modal(&mut self, active: bool) {
+        self.file_modal = active;
+    }
+
+    fn set_fmv_upscale(&mut self, scale: u8) {
+        self.fmv_upscale = scale;
+    }
+
     fn set_safe_area(&mut self, factor: f32) {
         self.safe_area = factor.clamp(0.80, 1.0);
     }
@@ -2040,6 +2107,8 @@ impl Drop for VulkanPresenter {
             self.device.destroy_pipeline(self.stereo_pipeline, None);
             self.device.destroy_pipeline_layout(self.stereo_pipeline_layout, None);
             self.device.destroy_descriptor_set_layout(self.stereo_layout, None);
+            self.device.destroy_pipeline(self.fmv_pipeline, None);
+            self.device.destroy_pipeline_layout(self.fmv_pipeline_layout, None);
             self.device.destroy_pipeline(self.together_pipeline, None);
             self.device.destroy_pipeline_layout(self.together_pipeline_layout, None);
             self.device.destroy_pipeline(self.hub_pipeline, None);
@@ -2981,6 +3050,7 @@ mod tests {
         for (src_rel, spv_rel) in [
             ("shaders/present_hub.frag", "shaders/present_hub.frag.spv"),
             ("shaders/present_together.frag", "shaders/present_together.frag.spv"),
+            ("shaders/present_fmv.frag", "shaders/present_fmv.frag.spv"),
         ] {
             let src_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(src_rel);
             let spv_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(spv_rel);

@@ -43,6 +43,8 @@ pub(crate) enum MenuIcon {
     Report,
     /// the power symbol.
     Quit,
+    /// a trash bin, for deleting a save file on File Select.
+    Trash,
 }
 
 /// the side of the square an icon is drawn in, in points, beside a label of
@@ -73,6 +75,7 @@ pub(crate) fn paint(painter: &Painter, icon: MenuIcon, center: Pos2, size: f32, 
         MenuIcon::ChangeRom => change_rom(&pen),
         MenuIcon::Report => report(&pen),
         MenuIcon::Quit => quit(&pen),
+        MenuIcon::Trash => trash(&pen),
     }
 }
 
@@ -310,12 +313,23 @@ fn quit(pen: &Pen) {
     pen.painter.line_segment([pen.at(0.0, -7.2), pen.at(0.0, 0.4)], pen.stroke);
 }
 
+fn trash(pen: &Pen) {
+    // Lid bar and handle centered at top
+    pen.painter.line_segment([pen.at(-6.2, -4.4), pen.at(6.2, -4.4)], pen.stroke);
+    pen.line(&[(-2.4, -4.4), (-2.0, -6.8), (2.0, -6.8), (2.4, -4.4)]);
+    // Tapered bin body
+    pen.line(&[(-4.8, -4.4), (-4.0, 6.8), (4.0, 6.8), (4.8, -4.4)]);
+    // Two interior vertical slats
+    pen.painter.line_segment([pen.at(-1.7, -1.8), pen.at(-1.4, 4.4)], pen.stroke);
+    pen.painter.line_segment([pen.at(1.7, -1.8), pen.at(1.4, 4.4)], pen.stroke);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::pos2;
 
-    const ALL: [MenuIcon; 16] = [
+    const ALL: [MenuIcon; 17] = [
         MenuIcon::Resume,
         MenuIcon::Settings,
         MenuIcon::Fullscreen,
@@ -332,6 +346,7 @@ mod tests {
         MenuIcon::ChangeRom,
         MenuIcon::Report,
         MenuIcon::Quit,
+        MenuIcon::Trash,
     ];
 
     /// every icon draws something, in its colour, and inside its square.

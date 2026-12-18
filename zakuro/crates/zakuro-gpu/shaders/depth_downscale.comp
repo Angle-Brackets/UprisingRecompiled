@@ -1,0 +1,68 @@
+#version 450
+
+// Downscales a supersampled depth+stencil image by `scale` directly on the GPU
+// for GPUs whose drivers omit VK_FORMAT_FEATURE_BLIT_DST_BIT on depth formats
+// (e.g. stock Qualcomm Adreno). Samples the exact same center texel
+// `(x * scale + scale / 2, y * scale + scale / 2)` as CPU `scale_down_depth`,
+// writing 1x depth words followed by packed 1x stencil bytes into `out_words`.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+layout(set = 0, binding = 1) uniform usampler2D stencil_tex;
+layout(set = 0, binding = 2) writeonly buffer Out { uint out_words[]; };
+
+layout(push_constant) uniform Params {
+    uint width;
+    uint height;
+    uint scale;
+    uint floats;
+    uint depth_word_offset;
+    uint stencil_word_offset;
+} params;
+
+shared uint tile_stencil[8][8];
+
+// Exact 24-bit depth quantization matching `depth.comp` and CPU `d24_from_float`.
+uint d24(float depth) {
+    if (!(depth > 0.0)) {
+        return 0u;
+    }
+    if (depth >= 1.0) {
+        return 0xFFFFFFu;
+    }
+    precise float scaled = depth * 16777216.0;
+    precise float whole = floor(scaled);
+    if (depth >= 0.5) {
+        return uint(whole) - (depth > 0.5 ? 1u : 0u);
+    }
+    return uint(whole) + (scaled - whole > 0.5 ? 1u : 0u);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    uvec2 lid = gl_LocalInvocationID.xy;
+    uint stencil_val = 0u;
+
+    if (gid.x < params.width && gid.y < params.height) {
+        ivec2 src = ivec2(gid * params.scale + (params.scale >> 1u));
+        float d = texelFetch(depth_tex, src, 0).r;
+        uint depth_word = params.floats != 0u ? floatBitsToUint(d) : d24(d);
+        uint idx = gid.y * params.width + gid.x;
+        out_words[params.depth_word_offset + idx] = depth_word;
+        stencil_val = texelFetch(stencil_tex, src, 0).r & 0xFFu;
+    }
+
+    tile_stencil[lid.y][lid.x] = stencil_val;
+    barrier();
+
+    // `width` is guaranteed a multiple of 4 by the caller; pack 4 horizontal
+    // stencil bytes into one little-endian 32-bit word without write races.
+    if ((lid.x & 3u) == 0u && gid.x < params.width && gid.y < params.height) {
+        uint word = tile_stencil[lid.y][lid.x]
+            | (tile_stencil[lid.y][lid.x + 1u] << 8u)
+            | (tile_stencil[lid.y][lid.x + 2u] << 16u)
+            | (tile_stencil[lid.y][lid.x + 3u] << 24u);
+        uint idx = gid.y * params.width + gid.x;
+        out_words[params.stencil_word_offset + (idx >> 2u)] = word;
+    }
+}

@@ -21,7 +21,7 @@ on:
         type: boolean
         default: true
       publish_prerelease:
-        description: "Publish Linux ARM64 to 'beta-builds' Pre-release and post Android APK link to Discussion #37 (never uploads APK to Releases)"
+        description: "Publish to 'beta-builds' Pre-release and post Android APK link to Discussion #37"
         type: boolean
         default: true
       release_notes:
@@ -45,8 +45,6 @@ jobs:
     env:
       ANDROID_ABI: ${{ github.event_name == 'workflow_dispatch' && inputs.android_abi || 'arm64-v8a' }}
       ANDROID_NDK_VERSION: "27.3.13750724"
-      ANDROID_VERSION_CODE: ${{ github.run_number }}
-      HAS_ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_B64 != '' && 'true' || 'false' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -91,15 +89,19 @@ jobs:
           workspaces: platforms/android/rust
           key: android-${{ env.ANDROID_ABI }}
 
-      - name: Decode optional Android signing keystore
-        if: ${{ env.HAS_ANDROID_KEYSTORE == 'true' }}
+      - name: Decode Android release signing keystore
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
         run: |
           set -euo pipefail
-          KEYSTORE_FILE="$RUNNER_TEMP/android-release.jks"
-          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
-          echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+          if [[ -n "${ANDROID_KEYSTORE_B64:-}" ]]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/android-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "Android release keystore decoded to runner temp."
+          else
+            echo "::warning::ANDROID_KEYSTORE_B64 secret is unset; falling back to ephemeral debug signing (in-place Android upgrades will not work)."
+          fi
 
       - name: Build Android Release APK
         env:
@@ -108,6 +110,10 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          # Monotonic 10-second tick counter since Nov 2023 (< i32::MAX for 500+ years)
+          # so every tagged release or beta APK strictly upgrades the previous one in-place.
+          export ANDROID_VERSION_CODE="$(( ($(date +%s) - 1700000000) / 10 ))"
+          echo "Using ANDROID_VERSION_CODE=$ANDROID_VERSION_CODE"
           # Ensure active rust-toolchain.toml toolchain has required Android target(s) installed.
           rustup target add aarch64-linux-android
           if [[ "${ANDROID_ABI}" == "all" ]]; then
@@ -117,11 +123,15 @@ jobs:
           APK_NAME="uprising-recompiled-android-${ANDROID_ABI}.apk"
           mkdir -p beta-out
           cp -f build/android/UprisingRecompiled-android-release.apk "beta-out/$APK_NAME"
+          if [[ -x "${ANDROID_HOME}/build-tools/35.0.1/apksigner" ]]; then
+            echo "==> Verifying APK signature:"
+            "${ANDROID_HOME}/build-tools/35.0.1/apksigner" verify --print-certs "beta-out/$APK_NAME"
+          fi
           echo "APK_NAME=$APK_NAME" >> "$GITHUB_ENV"
           ls -lh "beta-out/$APK_NAME"
 
       - name: Clean up temporary keystore
-        if: ${{ always() && env.HAS_ANDROID_KEYSTORE == 'true' }}
+        if: ${{ always() }}
         run: rm -f "$RUNNER_TEMP/android-release.jks"
 
       - name: Upload Android APK workflow artifact
@@ -229,7 +239,7 @@ jobs:
           path: beta-assets
           merge-multiple: true
 
-      - name: Post Android Beta APK download link to Discussion #37
+      - name: Attach Android APK to tagged GitHub Release & post to Discussion #37
         if: ${{ needs.android-beta.result == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -241,7 +251,7 @@ jobs:
           shopt -s nullglob
           APKS=(beta-assets/*.apk)
           if [[ "${#APKS[@]}" -eq 0 ]]; then
-            echo "No Android APK found; skipping Discussion #37 comment."
+            echo "No Android APK found; skipping Android publish."
             exit 0
           fi
 
@@ -251,8 +261,16 @@ jobs:
           APK_SIZE="$(du -h "${APKS[0]}" | awk '{print $1}')"
           OWNER="${GITHUB_REPOSITORY%%/*}"
           REPO="${GITHUB_REPOSITORY##*/}"
-          NIGHTLY_URL="https://nightly.link/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/beta-android.zip"
           RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          if [[ -n "$TRIGGER_RELEASE" ]]; then
+            gh release upload "$TRIGGER_RELEASE" "${APKS[@]}" --clobber
+            DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TRIGGER_RELEASE}/${APK_BASENAME}"
+            DIRECT_LABEL="Direct APK Download (${TRIGGER_RELEASE})"
+          else
+            DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/beta-builds/${APK_BASENAME}"
+            DIRECT_LABEL="Direct APK Download (beta-builds)"
+          fi
 
           DISC_ID="$(gh api graphql \
             -f query='query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { discussion(number: $number) { id } } }' \
@@ -268,17 +286,17 @@ jobs:
 
           COMMENT_FILE="$RUNNER_TEMP/android-discussion-comment.md"
           cat > "$COMMENT_FILE" <<EOF
-          ### Android Beta APK — \`v${VER}-beta\` (Build #${GITHUB_RUN_NUMBER}, \`${SHORT_SHA}\`$([ -n "$TRIGGER_RELEASE" ] && printf ', synced with `%s`' "$TRIGGER_RELEASE"))
+          ### Android APK — \`v${VER}\` (Build #${GITHUB_RUN_NUMBER}, \`${SHORT_SHA}\`$([ -n "$TRIGGER_RELEASE" ] && printf ', attached to `%s`' "$TRIGGER_RELEASE"))
 
-          - **Direct Download (no GitHub login required):** [**\`beta-android.zip\`** (\`${APK_BASENAME}\`, ${APK_SIZE})](${NIGHTLY_URL}) — unzip and install the \`.apk\`
-          - **GitHub Actions Fallback (signed-in users, retained 90 days):** [Workflow Run #${GITHUB_RUN_NUMBER}](${RUN_URL})
+          - **${DIRECT_LABEL}:** [**\`${APK_BASENAME}\`** (${APK_SIZE})](${DIRECT_URL})
+          - **GitHub Actions Artifact (retained 90 days):** [Workflow Run #${GITHUB_RUN_NUMBER}](${RUN_URL})
           EOF
           if [[ -n "${EXTRA_NOTES}" ]]; then
             printf '\n**Tester Notes:**\n%s\n' "${EXTRA_NOTES}" >> "$COMMENT_FILE"
           fi
           cat >> "$COMMENT_FILE" <<'EOF'
 
-          > Kept off GitHub Releases intentionally while Android is in beta so desktop launchers (RecompLauncher) don't advertise Android as a stable platform yet. Please reply below with your device/SoC, Android version, Vulkan/Turnip driver, and `zakuro.log` (via **Share / Export Log** in Settings → System).
+          > Signed with the persistent release key so future updates install in-place without wiping saves. Please reply below with your device/SoC, Android version, Vulkan/Turnip driver, and `zakuro.log` (via **Share / Export Log** in Settings → System).
           EOF
 
           gh api graphql \
@@ -288,13 +306,13 @@ jobs:
             --jq '.data.addDiscussionComment.comment.url'
 
           {
-            echo "### Android Beta APK Posted to Discussion #${DISCUSSION_NUMBER}"
-            echo "- **Direct download:** ${NIGHTLY_URL}"
-            echo "- **APK:** \`${APK_BASENAME}\` (${APK_SIZE}, NOT uploaded to GitHub Releases)"
+            echo "### Android APK Published"
+            echo "- **Download:** ${DIRECT_URL}"
+            echo "- **APK:** \`${APK_BASENAME}\` (${APK_SIZE})"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Create or update rolling 'beta-builds' Pre-release (Linux ARM64 only — no Android APK)
-        if: ${{ needs.linux-arm64-beta.result == 'success' }}
+      - name: Create or update rolling 'beta-builds' Pre-release (Linux ARM64 & manual Android betas)
+        if: ${{ needs.linux-arm64-beta.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.android-beta.result == 'success') }}
         env:
           GH_TOKEN: ${{ github.token }}
           EXTRA_NOTES: ${{ github.event_name == 'workflow_dispatch' && inputs.release_notes || '' }}
@@ -302,23 +320,26 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          # Intentionally upload ONLY non-APK assets (Linux ARM64) so RecompLauncher never
-          # detects an Android .apk on GitHub Releases while Android remains in beta.
-          FILES=(beta-assets/*.tar.gz)
+          if [[ -n "$TRIGGER_RELEASE" ]]; then
+            # On tagged releases, Android APK is attached directly to $TRIGGER_RELEASE above;
+            # keep beta-builds updated with Linux ARM64.
+            FILES=(beta-assets/*.tar.gz)
+          else
+            FILES=(beta-assets/*.tar.gz beta-assets/*.apk)
+          fi
           if [[ "${#FILES[@]}" -eq 0 ]]; then
-            echo "No Linux ARM64 beta artifacts produced; skipping pre-release update."
+            echo "No beta pre-release artifacts produced; skipping pre-release update."
             exit 0
           fi
 
           VER="$(tr -d ' \r\n' < VERSION)"
           SHORT_SHA="$(git rev-parse --short HEAD)"
           TAG="beta-builds"
-          TITLE="Beta Test Builds — Linux ARM64 (v${VER}-beta · ${SHORT_SHA})"
+          TITLE="Beta Test Builds — Android & Linux ARM64 (v${VER}-beta · ${SHORT_SHA})"
           NOTES_FILE="$RUNNER_TEMP/beta-builds-notes.md"
 
           cat > "$NOTES_FILE" <<EOF
-          > **Pre-release tester builds for Linux ARM64** — kept off stable releases so desktop stable users never install them by mistake.
-          > **Looking for the Android Beta APK?** Android beta builds are posted directly in [Android Beta Testing & Feedback Discussion (#37)](https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37) (kept off GitHub Releases while in beta).
+          > **Pre-release tester builds for Android & Linux ARM64** — stable Android APKs are also attached directly to versioned releases.
 
           - **Base version:** \`v${VER}\` (build #${GITHUB_RUN_NUMBER}, commit \`${SHORT_SHA}\`$([ -n "$TRIGGER_RELEASE" ] && printf ', synced with `%s`' "$TRIGGER_RELEASE"))
           - **Included assets:**
@@ -336,7 +357,7 @@ jobs:
           Please include your device/SoC, OS version, Vulkan driver, and `zakuro.log` (use **Copy Diagnostic Report** in Settings → System).
           EOF
 
-          # Always keep --prerelease and --latest=false so RecompLauncher and stable desktop updaters ignore this release.
+          # Always keep --prerelease and --latest=false so stable desktop updaters ignore this release.
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" \
               --title "$TITLE" \
@@ -356,7 +377,7 @@ jobs:
           gh release upload "$TAG" "${FILES[@]}" --clobber
 
           {
-            echo "### Linux ARM64 Beta Published (\`${TAG}\`)"
+            echo "### Beta Pre-release Published (\`${TAG}\`)"
             echo "- **Base version:** \`v${VER}\` (\`${SHORT_SHA}\`)"
             for f in "${FILES[@]}"; do
               echo "- Uploaded \`$(basename "$f")\`"

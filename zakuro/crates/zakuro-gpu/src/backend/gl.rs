@@ -188,6 +188,7 @@ pub struct GlPresenter {
     chapter_program: glow::Program,
     hub_program: glow::Program,
     together_program: glow::Program,
+    fmv_program: glow::Program,
     vertex_array: glow::VertexArray,
     overlay: GlOverlay,
     /// index 0 is the top screen, 1 the bottom, 2 the top one's picture
@@ -213,6 +214,8 @@ pub struct GlPresenter {
     together_teams_slide: f32,
     together_teams_anim_last: Option<std::time::Instant>,
     profile_sub: u8,
+    file_modal: bool,
+    fmv_upscale: u8,
 }
 
 impl GlPresenter {
@@ -250,10 +253,15 @@ impl GlPresenter {
             include_str!("../../shaders/present_together.frag"),
             "HubCrop",
         );
+        let fmv_frag = vulkan_frag_to_gl330(
+            include_str!("../../shaders/present_fmv.frag"),
+            "FmvCrop",
+        );
         let cauldron_program = unsafe { link_program(&gl, VERTEX_SHADER, &cauldron_frag)? };
         let chapter_program = unsafe { link_program(&gl, VERTEX_SHADER, &chapter_frag)? };
         let hub_program = unsafe { link_program(&gl, VERTEX_SHADER, &hub_frag)? };
         let together_program = unsafe { link_program(&gl, VERTEX_SHADER, &together_frag)? };
+        let fmv_program = unsafe { link_program(&gl, VERTEX_SHADER, &fmv_frag)? };
         let vertex_array = unsafe { gl.create_vertex_array() }
             .map_err(PresentError::Backend)?;
 
@@ -297,6 +305,7 @@ impl GlPresenter {
             chapter_program,
             hub_program,
             together_program,
+            fmv_program,
             vertex_array,
             overlay,
             textures: [textures[0], textures[1], textures[2]],
@@ -318,6 +327,8 @@ impl GlPresenter {
             together_teams_slide: 0.0,
             together_teams_anim_last: None,
             profile_sub: 1,
+            file_modal: false,
+            fmv_upscale: 0,
         })
     }
 
@@ -391,6 +402,29 @@ impl GlPresenter {
     }
 
     fn draw_screen(&self, index: usize, viewport: Viewport, uv: [f32; 4]) {
+        if self.fmv_upscale >= 2 && (index == 0 || index == 2) {
+            let (tw, th) = (self.sizes[index].0 as f32, self.sizes[index].1 as f32);
+            let bounds = [
+                uv[0] + 0.5 / tw,
+                uv[1] + 0.5 / th,
+                uv[0] + uv[2] - 0.5 / tw,
+                uv[1] + uv[3] - 0.5 / th,
+            ];
+            let gl = &self.gl;
+            self.set_viewport(viewport);
+            unsafe {
+                gl.use_program(Some(self.fmv_program));
+                set_uniform_i32(gl, self.fmv_program, "top_screen", 0);
+                set_uniform_vec4(gl, self.fmv_program, "crop.top_area", uv);
+                set_uniform_vec4(gl, self.fmv_program, "crop.top_bounds", bounds);
+                set_uniform_f32(gl, self.fmv_program, "crop.scale", self.fmv_upscale as f32);
+                set_uniform_i32(gl, self.fmv_program, "crop.mode", self.filter.mode());
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[index]));
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            }
+            return;
+        }
         let gl = &self.gl;
         unsafe { gl.use_program(Some(self.program)) };
         self.use_program(self.program, uv);
@@ -594,12 +628,15 @@ impl Presenter for GlPresenter {
                         2 => (0.0, 0.78),
                         3 => (4.0, 0.78),
                         4 => (4.0, -0.80),
+                        6 => (85.33333, 0.80),
                         _ => (4.0, 0.77),
                     }
                 } else if self.arrangement == ScreenLayout::Pause {
                     (self.pause_sub as f32, 0.0)
                 } else if self.arrangement == ScreenLayout::NewFileProfile {
                     (self.profile_sub as f32, 0.0)
+                } else if self.arrangement == ScreenLayout::FileSelect {
+                    (if self.file_modal { 1.0 } else { 0.0 }, 0.0)
                 } else if self.arrangement == ScreenLayout::Together {
                     let pad1 = super::step_together_teams_slide(
                         &mut self.together_teams_slide,
@@ -716,6 +753,14 @@ impl Presenter for GlPresenter {
         self.profile_sub = sub;
     }
 
+    fn set_file_modal(&mut self, active: bool) {
+        self.file_modal = active;
+    }
+
+    fn set_fmv_upscale(&mut self, scale: u8) {
+        self.fmv_upscale = scale;
+    }
+
     fn set_safe_area(&mut self, factor: f32) {
         self.safe_area = factor.clamp(0.80, 1.0);
     }
@@ -730,6 +775,7 @@ impl Drop for GlPresenter {
             self.gl.delete_program(self.chapter_program);
             self.gl.delete_program(self.hub_program);
             self.gl.delete_program(self.together_program);
+            self.gl.delete_program(self.fmv_program);
             self.gl.delete_vertex_array(self.vertex_array);
             self.gl.delete_program(self.overlay.program);
             self.gl.delete_vertex_array(self.overlay.vertex_array);
@@ -1001,6 +1047,7 @@ mod tests {
             ("chapter", vulkan_frag_to_gl330(include_str!("../../shaders/present_chapter.frag"), "ChapterCrop")),
             ("hub", vulkan_frag_to_gl330(include_str!("../../shaders/present_hub.frag"), "HubCrop")),
             ("together", vulkan_frag_to_gl330(include_str!("../../shaders/present_together.frag"), "HubCrop")),
+            ("fmv", vulkan_frag_to_gl330(include_str!("../../shaders/present_fmv.frag"), "FmvCrop")),
         ]
     }
 

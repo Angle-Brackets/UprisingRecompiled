@@ -236,6 +236,7 @@ mod tests {
             size: 0x1000,
             paddr: block.addr,
             mapped_at: None,
+            owns_physical: false,
         }));
         system.memory.write_physical(block.addr, &[0x4C, 0, 0x69, 0, 0, 0]);
         let mut config = vec![0u8; 0x400];

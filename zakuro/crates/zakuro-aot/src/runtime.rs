@@ -26,8 +26,8 @@ pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOTA2";
 pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOTX2";
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOT00";
-pub const FORMAT_VERSION: u32 = 9;
-pub const MAX_OVERRIDES: usize = 32;
+pub const FORMAT_VERSION: u32 = 11;
+pub const MAX_OVERRIDES: usize = 64;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CompileOptions {
@@ -79,9 +79,9 @@ pub struct AotExecContext {
     pub fn_media_parallel: usize,    // 256
     pub fn_vfp_vector: usize,        // 264
     pub fn_vfp_to_int: usize,        // 272
-    pub overrides: [usize; MAX_OVERRIDES], // 280..536
-    pub plugin_state: PluginState,         // 536..568
-    pub stale_ptr: *const u8,              // 568..576
+    pub overrides: [usize; MAX_OVERRIDES], // 280..792
+    pub plugin_state: PluginState,         // 792..824
+    pub stale_ptr: *const u8,              // 824..832
 }
 
 pub mod offsets {
@@ -123,7 +123,7 @@ pub mod offsets {
     pub const FN_VFP_VECTOR: u16 = 264;
     pub const FN_VFP_TO_INT: u16 = 272;
     pub const OVERRIDES_BASE: u16 = 280;
-    pub const STALE_PTR: u16 = 568;
+    pub const STALE_PTR: u16 = 824;
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -1162,7 +1162,15 @@ impl LoadedAot {
         }
 
         let exec = alloc_exec(code_len, &mut |dst| {
-            r.read_exact(dst).map_err(|e| e.to_string())
+            if cfg!(target_os = "macos") {
+                // On Apple Silicon macOS, XNU's `read(2)` `copyout()` rejects `MAP_JIT`
+                // destinations with `EFAULT` (`Bad address (os error 14)`). Stream via a
+                // normal heap staging buffer and copy into `dst` from userspace while
+                // `pthread_jit_write_protect_np(0)` is active.
+                read_exact_staged(&mut r, dst).map_err(|e| e.to_string())
+            } else {
+                r.read_exact(dst).map_err(|e| e.to_string())
+            }
         })?;
 
         Ok(Self::new(
@@ -1412,4 +1420,35 @@ mod tests {
         let err = ExecBuffer::mmap_stream(16, |_| Err("simulated fill failure".to_owned()));
         assert!(err.is_err());
     }
+
+    #[test]
+    fn read_exact_staged_handles_multi_chunk_and_short_eof() {
+        let src: Vec<u8> = (0..(2 * 1024 * 1024 + 137))
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
+        let mut dst = vec![0u8; src.len()];
+        let mut cursor = std::io::Cursor::new(&src);
+        read_exact_staged(&mut cursor, &mut dst).expect("multi-chunk staged read succeeds");
+        assert_eq!(dst, src);
+
+        let mut short_dst = vec![0u8; 64];
+        let mut short_src = std::io::Cursor::new(&src[..32]);
+        let err = read_exact_staged(&mut short_src, &mut short_dst).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+}
+
+/// Streams `dst.len()` bytes from `r` through a reusable 1 MiB heap buffer before
+/// copying into `dst` from userspace (avoiding `EFAULT` when `dst` is `MAP_JIT` on macOS).
+fn read_exact_staged<R: Read>(r: &mut R, dst: &mut [u8]) -> std::io::Result<()> {
+    const STAGE_BYTES: usize = 1 << 20;
+    let mut stage = vec![0u8; STAGE_BYTES.min(dst.len())];
+    let mut offset = 0;
+    while offset < dst.len() {
+        let chunk_len = stage.len().min(dst.len() - offset);
+        r.read_exact(&mut stage[..chunk_len])?;
+        dst[offset..offset + chunk_len].copy_from_slice(&stage[..chunk_len]);
+        offset += chunk_len;
+    }
+    Ok(())
 }

@@ -286,6 +286,24 @@ impl Backend {
         }
     }
 
+    pub fn set_file_modal(&mut self, active: bool) {
+        match self {
+            #[cfg(not(target_os = "android"))]
+            Backend::OpenGl { presenter, .. } => presenter.set_file_modal(active),
+            Backend::Vulkan(presenter) => presenter.set_file_modal(active),
+            Backend::None => {}
+        }
+    }
+
+    pub fn set_fmv_upscale(&mut self, scale: u8) {
+        match self {
+            #[cfg(not(target_os = "android"))]
+            Backend::OpenGl { presenter, .. } => presenter.set_fmv_upscale(scale),
+            Backend::Vulkan(presenter) => presenter.set_fmv_upscale(scale),
+            Backend::None => {}
+        }
+    }
+
     pub fn present(
         &mut self,
         top: ScreenImage<'_>,

@@ -9,7 +9,7 @@ use crate::input::{
     AimContribution, MOUSE_AIM, MOUSE_AIM_RECENTER, MOUSE_LOOK, MOUSE_LOOK_CENTER,
     MOUSE_LOOK_FREE, MOUSE_LOOK_HOLD, MOUSE_LOOK_RECENTER, MOUSE_RETICLE_CENTER,
 };
-use crate::settings::{ButtonLabels, CameraPanMode, PadButtons, SprintMode};
+use crate::settings::{ButtonLabels, CameraPanMode, GyroSpace, PadButtons, SprintMode};
 
 /// On Windows, `gilrs` WGI `RawGameController` drops wired DualSense input and misreads
 /// Switch Pro / 8BitDo Switch-mode `0x30` full-mode stick packets. On macOS, `gilrs` uses
@@ -457,6 +457,7 @@ pub struct Gamepads {
     /// Opt-in SDL3 controller + gyro backend (`Settings::use_sdl_controller`).
     use_sdl_controller: bool,
     gyro_enabled: bool,
+    gyro_space: GyroSpace,
     dsu_prefer: bool,
     #[cfg(not(target_os = "android"))]
     sdl_pad: Option<crate::sdl_pad::SdlGamepadBackend>,
@@ -533,6 +534,7 @@ impl Gamepads {
             test_hid_state: None,
             use_sdl_controller: false,
             gyro_enabled: true,
+            gyro_space: GyroSpace::Local,
             dsu_prefer: false,
             #[cfg(not(target_os = "android"))]
             sdl_pad: None,
@@ -770,6 +772,14 @@ impl Gamepads {
         }
     }
 
+    /// Selects Local (controller-relative) vs Global (world/gravity-aligned) gyro aiming space.
+    pub fn set_gyro_space(&mut self, space: GyroSpace) {
+        self.gyro_space = space;
+        if let Some(gyro) = &self.gyro {
+            gyro.set_gyro_space(space);
+        }
+    }
+
     /// Updates Cemuhook / DSU UDP gyro server settings (DS4Windows, BetterJoy, etc.).
     pub fn set_dsu_config(&mut self, config: crate::gyro::DsuConfig) {
         self.dsu_prefer = config.prefer;
@@ -917,7 +927,7 @@ impl Gamepads {
         #[cfg(not(target_os = "android"))]
         if self.use_sdl_controller {
             if let Some(sdl) = self.sdl_pad.as_mut() {
-                let state = sdl.poll(self.gyro_enabled);
+                let state = sdl.poll(self.gyro_enabled, self.gyro_space);
                 let native_gyro = steam_virtual_needs_native_gyro(&state);
                 if native_gyro != self.steam_native_gyro {
                     self.steam_native_gyro = native_gyro;
@@ -1182,8 +1192,12 @@ impl Gamepads {
             Button::DPadLeft,
             Button::DPadRight,
             self.buttons.sprint,
+            self.buttons.dodge,
             self.buttons.free_camera,
             self.buttons.center_camera,
+            self.buttons.camera_zoom_in,
+            self.buttons.camera_zoom_out,
+            self.buttons.camera_zoom_cycle,
             self.buttons.toggle_team_bars,
             self.buttons.vehicle_special,
             self.buttons.exit_vehicle,
@@ -1199,6 +1213,12 @@ impl Gamepads {
     /// suppressed after closing a menu).
     pub fn sprint_held(&self) -> bool {
         self.holding_gameplay(self.buttons.sprint)
+    }
+
+    /// Whether the bound controller Tap Dodge button is currently held (and not
+    /// suppressed after closing a menu).
+    pub fn dodge_held(&self) -> bool {
+        self.holding_gameplay(self.buttons.dodge)
     }
 
     /// Clears suppressed buttons once the player has released them.
@@ -1610,24 +1630,52 @@ impl Gamepads {
     /// what the controllers hold down, over what the keyboard does.
     #[cfg(test)]
     pub fn apply(&self, state: InputState) -> InputState {
-        self.apply_filtered(state, false, false)
+        self.apply_filtered(state, false, false, false, false)
     }
 
     /// Applies controller buttons and sticks to `state`, optionally suppressing the physical
     /// `Button::Select` (Minus / View / Share) button when it is reserved for the KIU menu,
-    /// and optionally suppressing `buttons.sprint` when dedicated Sprint / Dodge mode is active
-    /// on foot so rebinding Sprint to LB / RB / B does not simultaneously fire or cancel.
+    /// `buttons.sprint` when dedicated Sprint / Dodge mode is active, `buttons.dodge`
+    /// during Land Battles so Tap Dodge (default South / B) does not also fire/cancel, and
+    /// `buttons.camera_zoom_*` during Land Battles so zoom bindings do not double-fire a 3DS button.
     pub fn apply_filtered(
         &self,
         mut state: InputState,
         suppress_select_button: bool,
         suppress_sprint_button: bool,
+        suppress_dodge_button: bool,
+        suppress_zoom_buttons: bool,
     ) -> InputState {
         let dz = self.deadzone.max(0.05);
         let mut best_l = (state.circle_x, state.circle_y);
         let mut best_l_mag = best_l.0.hypot(best_l.1).max(dz);
         let mut best_r = (state.c_stick_x, state.c_stick_y);
         let mut best_r_mag = best_r.0.hypot(best_r.1).max(dz);
+        let is_suppressed = |bound: Button| -> bool {
+            if suppress_select_button && bound == Button::Select {
+                return true;
+            }
+            if suppress_sprint_button
+                && self.buttons.sprint != Button::Unknown
+                && bound == self.buttons.sprint
+            {
+                return true;
+            }
+            if suppress_dodge_button
+                && self.buttons.dodge != Button::Unknown
+                && bound == self.buttons.dodge
+            {
+                return true;
+            }
+            if suppress_zoom_buttons
+                && ((self.buttons.camera_zoom_in != Button::Unknown && bound == self.buttons.camera_zoom_in)
+                    || (self.buttons.camera_zoom_out != Button::Unknown && bound == self.buttons.camera_zoom_out)
+                    || (self.buttons.camera_zoom_cycle != Button::Unknown && bound == self.buttons.camera_zoom_cycle))
+            {
+                return true;
+            }
+            self.suppress_until_released.contains(&bound)
+        };
         let apply_btns_and_sticks = |state: &mut InputState,
                                      best_l: &mut (f32, f32),
                                      best_l_mag: &mut f32,
@@ -1637,16 +1685,7 @@ impl Gamepads {
                                      lstick: (f32, f32),
                                      rstick: (f32, f32)| {
             for (button, bound) in self.live_map() {
-                if suppress_select_button && bound == Button::Select {
-                    continue;
-                }
-                if suppress_sprint_button
-                    && self.buttons.sprint != Button::Unknown
-                    && bound == self.buttons.sprint
-                {
-                    continue;
-                }
-                if self.suppress_until_released.contains(&bound) {
+                if is_suppressed(bound) {
                     continue;
                 }
                 if btns.contains(bound) {
@@ -1699,16 +1738,7 @@ impl Gamepads {
                     continue;
                 }
                 for (button, bound) in self.live_map() {
-                    if suppress_select_button && bound == Button::Select {
-                        continue;
-                    }
-                    if suppress_sprint_button
-                        && self.buttons.sprint != Button::Unknown
-                        && bound == self.buttons.sprint
-                    {
-                        continue;
-                    }
-                    if self.suppress_until_released.contains(&bound) {
+                    if is_suppressed(bound) {
                         continue;
                     }
                     if holding_on(pad, bound) || self.gilrs_held.contains(bound) {
@@ -1723,13 +1753,7 @@ impl Gamepads {
                     (Button::DPadDown, pad.value(Axis::DPadY) < -0.5),
                 ];
                 for (dpad_btn, held) in dpad {
-                    if !held || self.suppress_until_released.contains(&dpad_btn) {
-                        continue;
-                    }
-                    if suppress_sprint_button
-                        && self.buttons.sprint != Button::Unknown
-                        && dpad_btn == self.buttons.sprint
-                    {
+                    if !held || is_suppressed(dpad_btn) {
                         continue;
                     }
                     for (button, bound) in self.live_map() {
@@ -2130,7 +2154,7 @@ mod tests {
         assert_eq!(pads.left_stick(0.1), (0.90, 0.20));
         assert_eq!(pads.right_stick(0.1), (-0.50, 0.60));
 
-        let mut input = pads.apply_filtered(InputState::default(), false, false);
+        let mut input = pads.apply_filtered(InputState::default(), false, false, false, false);
         assert!(input.buttons.contains(PadState::ZR));
         assert!(input.buttons.contains(PadState::B));
         assert!((input.circle_x - 0.90).abs() < 1e-4 && (input.circle_y - 0.20).abs() < 1e-4);
@@ -2394,7 +2418,7 @@ mod tests {
         assert!((pads.left_stick(0.10).0 - 0.85).abs() < 1e-3);
         assert!((pads.right_stick(0.10).1 - 0.60).abs() < 1e-3);
 
-        let mut input = pads.apply_filtered(InputState::default(), false, false);
+        let mut input = pads.apply_filtered(InputState::default(), false, false, false, false);
         assert!(input.buttons.contains(PadState::ZR));
         assert!(input.buttons.contains(PadState::A));
         assert!((input.circle_x - 0.85).abs() < 1e-3);
@@ -2445,7 +2469,7 @@ mod tests {
         });
         let _ = pads.poll();
 
-        let mut input = pads.apply_filtered(InputState::default(), false, false);
+        let mut input = pads.apply_filtered(InputState::default(), false, false, false, false);
         let contrib = pads
             .take_kiu_aim_contribution(kiu_common::GAME_ON_FOOT, PadAimSettings::default(), &mut input)
             .expect("active gamepad in battle");
@@ -2465,7 +2489,7 @@ mod tests {
             }
             pads.xinput.slots[0] = Some(XInputPadState { buttons, left_stick: (0.0, 0.0), right_stick: (0.0, 0.0) });
             let _ = pads.poll();
-            let mut input = pads.apply_filtered(InputState::default(), false, false);
+            let mut input = pads.apply_filtered(InputState::default(), false, false, false, false);
             let contrib = pads.take_kiu_aim_contribution(game, aim, &mut input).expect("active gamepad in battle");
             (contrib.mark, input.buttons)
         }
@@ -2529,7 +2553,7 @@ mod tests {
         });
         let _ = pads.poll();
 
-        let mut input = pads.apply_filtered(InputState::default(), false, false);
+        let mut input = pads.apply_filtered(InputState::default(), false, false, false, false);
         let contrib = pads
             .take_kiu_aim_contribution(kiu_common::GAME_ON_FOOT, PadAimSettings::default(), &mut input)
             .expect("active gamepad in battle");

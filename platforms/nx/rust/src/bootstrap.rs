@@ -54,7 +54,7 @@ impl SetupNotice {
         Self {
             heading: "ROM Required".to_owned(),
             paragraphs: vec![
-                "Place a decrypted USA or European copy of Kid Icarus: Uprising (.cia, .3ds, or .cci) in:".to_owned(),
+                "Place a decrypted USA, European, or Japanese copy of Kid Icarus: Uprising (.cia, .3ds, or .cci) in:".to_owned(),
                 "sdmc:/switch/uprisingnx/rom/".to_owned(),
                 String::new(),
                 "Any filename works (for example: baserom.cia, baserom.3ds, or baserom.cci).".to_owned(),
@@ -86,7 +86,7 @@ impl SetupNotice {
                 format!("Found '{name}' with Title ID {found_id:016X}{region_hint}."),
                 String::new(),
                 "UprisingNX supports the USA (0004000000030100, CTR-P-AKDE) and European (0004000000030200, CTR-P-AKDP) releases of Kid Icarus: Uprising.".to_owned(),
-                "Place your decrypted USA or European .cia, .3ds, or .cci in:".to_owned(),
+                "Place your decrypted USA, European, or Japanese .cia, .3ds, or .cci in:".to_owned(),
                 "sdmc:/switch/uprisingnx/rom/".to_owned(),
             ],
         }
@@ -125,7 +125,7 @@ fn rom_priority(path: &Path) -> (u8, String) {
     (rank, name)
 }
 
-/// Discovers and validates a decrypted USA or European Kid Icarus: Uprising ROM on the SD card.
+/// Discovers and validates a decrypted USA, European, or Japanese Kid Icarus: Uprising ROM on the SD card.
 pub fn discover_rom(explicit_rom: Option<&str>) -> Result<(PathBuf, Title), SetupNotice> {
     ensure_sd_layout();
 

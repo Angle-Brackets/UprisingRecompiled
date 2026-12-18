@@ -180,9 +180,9 @@ impl MpUiState {
         self.locked_join_password.clear();
     }
 
-    /// Advances the tab transition animation once per frame and returns eased progress `0.0..=1.0`.
+    /// Advances the tab transition animation once per frame and returns linear progress `0.0..=1.0`.
     fn step_tab_anim(&mut self, ctx: &egui::Context) -> f32 {
-        const TAB_SECS: f32 = 0.18;
+        const TAB_SECS: f32 = 0.34;
         let now = ctx.input(|i| i.time);
         match self.tab_anim_time {
             None => {
@@ -201,7 +201,7 @@ impl MpUiState {
         if self.tab_anim < 1.0 {
             ctx.request_repaint();
         }
-        crate::menus::smootherstep(self.tab_anim)
+        self.tab_anim.clamp(0.0, 1.0)
     }
 }
 
@@ -1033,7 +1033,7 @@ fn draw_disconnected_tabs(
             let selected = !disabled && menus.mp_ui.tab == *tab;
             let resp = ui
                 .add_enabled_ui(!disabled, |ui| {
-                    parchment_button(ui, tab.label(), vec2(tab_w, 28.0), selected)
+                    crate::menus::parchment_tab_button(ui, tab.label(), vec2(tab_w, 28.0), selected)
                 })
                 .inner;
             if disabled {
@@ -1047,9 +1047,7 @@ fn draw_disconnected_tabs(
     });
     ui.add_space(10.0);
 
-    let tab_eased = menus.mp_ui.step_tab_anim(ui.ctx());
-    let tab_alpha = (0.18 + 0.82 * tab_eased).clamp(0.0, 1.0);
-    let tab_shift = ((1.0 - tab_eased) * 22.0 * menus.mp_ui.tab_dir).clamp(-22.0, 22.0);
+    let tab_progress = menus.mp_ui.step_tab_anim(ui.ctx());
 
     let min_scroll_h = match menus.mp_ui.tab {
         MpTab::InviteFriends | MpTab::Lan | MpTab::PublicRooms => scroll_max_h.min(390.0),
@@ -1061,30 +1059,23 @@ fn draw_disconnected_tabs(
         .max_height(scroll_max_h)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            ui.multiply_opacity(tab_alpha);
+            let layer_id = ui.layer_id();
+            let start_idx = ui.ctx().graphics_mut(|g| g.entry(layer_id).next_idx());
             let content_w = ui.available_width();
-            let base_rect = ui.available_rect_before_wrap();
-            let shifted_rect = egui::Rect::from_min_size(
-                egui::pos2(base_rect.min.x + tab_shift, base_rect.min.y),
-                vec2(content_w, base_rect.height().max(1.0)),
-            );
-            let inner_resp = ui.scope_builder(egui::UiBuilder::new().max_rect(shifted_rect), |ui| {
-                ui.set_width(content_w);
-                match menus.mp_ui.tab {
-                    MpTab::InviteFriends => draw_invite_friends_tab(ui, menus, settings, actions),
-                    MpTab::Lan => draw_lan_tab(ui, menus, settings, lan_rooms, actions),
-                    MpTab::PublicRooms => {
-                        if !menus.mp_ui.ws_rooms_fetched && !menus.mp_ui.ws_rooms_loading {
-                            menus.mp_ui.ws_rooms_fetched = true;
-                            actions.push(Action::RefreshWsPublicRooms);
-                        }
-                        draw_public_rooms_tab(ui, menus, settings, actions);
+            ui.set_width(content_w);
+            match menus.mp_ui.tab {
+                MpTab::InviteFriends => draw_invite_friends_tab(ui, menus, settings, actions),
+                MpTab::Lan => draw_lan_tab(ui, menus, settings, lan_rooms, actions),
+                MpTab::PublicRooms => {
+                    if !menus.mp_ui.ws_rooms_fetched && !menus.mp_ui.ws_rooms_loading {
+                        menus.mp_ui.ws_rooms_fetched = true;
+                        actions.push(Action::RefreshWsPublicRooms);
                     }
-                    MpTab::PretendoOnline => draw_pretendo_tab(ui, menus, settings),
+                    draw_public_rooms_tab(ui, menus, settings, actions);
                 }
-            });
-            let used_h = (inner_resp.response.rect.max.y - base_rect.min.y).max(0.0);
-            ui.allocate_space(vec2(content_w, (used_h - (ui.cursor().min.y - base_rect.min.y)).max(0.0)));
+                MpTab::PretendoOnline => draw_pretendo_tab(ui, menus, settings),
+            }
+            crate::menus::Menus::stagger_fly_in_up(ui.ctx(), layer_id, start_idx, tab_progress);
         });
     crate::pad_nav::record_active_scroll(
         ui.ctx(),

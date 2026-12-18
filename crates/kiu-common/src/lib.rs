@@ -1,12 +1,12 @@
-//! Shared Kid Icarus: Uprising (USA `0004000000030100` & Europe
-//! `0004000000030200`) single-screen 16:9 UI state machine, guest pause-menu
-//! inspection, and screen-to-3DS touch coordinate mapping.
+//! Shared Kid Icarus: Uprising (USA `0004000000030100`, Europe
+//! `0004000000030200`, & Japan `0004000000030000`) single-screen 16:9 UI state
+//! machine, guest pause-menu inspection, and screen-to-3DS touch coordinate mapping.
 //!
 //! Used by both the Nintendo Switch frontend (`uprising_nx`) and the desktop PC
 //! frontend (`zakuro`) so all 10 merged 16:9 hubs, touch hitboxes, and battle
 //! presentation transitions stay in lockstep across platforms.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use zakuro_core::memory::Memory;
 use zakuro_gpu::backend::{FUSE_DECK_WIDTH, TOP_WIDTH};
@@ -19,13 +19,16 @@ pub mod rom;
 
 pub use aot_overrides::{
     aot_compile_options, default_plugin_state, expand_land_pitch, land_camera_distance,
-    land_fov_offset, multiplayer_active, overrides_for, reposition_dash_lock_on_only,
-    reticle_scale, set_expand_land_pitch, set_land_camera_distance, set_land_fov_offset,
-    set_multiplayer_active, set_reposition_dash_lock_on_only, set_reticle_scale, set_target_aspect,
-    target_aspect, CLASSIC_4X3_ASPECT, CONSOLE_ASPECT, KIU_EUR_OVERRIDE_ADDRS,
-    KIU_USA_OVERRIDE_ADDRS, LAND_CAMERA_DISTANCE_MAX, LAND_CAMERA_DISTANCE_MIN,
-    LAND_FOV_OFFSET_MAX_DEG, LAND_FOV_OFFSET_MIN_DEG, RETICLE_SCALE_MAX, RETICLE_SCALE_MIN,
-    WIDE_16X10_ASPECT, WIDE_16X9_ASPECT, WIDE_21X9_ASPECT,
+    land_fov_offset, movie_active, multiplayer_active, native_60fps_active, native_60fps_wanted,
+    overrides_for, reposition_dash_lock_on_only, reset_60fps_runtime_state, reticle_scale,
+    set_expand_land_pitch, set_land_camera_distance, set_land_fov_offset, set_movie_active,
+    set_multiplayer_active, set_native_60fps_wanted, set_reposition_dash_lock_on_only,
+    set_reticle_scale, set_target_aspect, set_together_active, target_aspect, together_active,
+    CLASSIC_4X3_ASPECT, CONSOLE_ASPECT, KIU_EUR_OVERRIDE_ADDRS, KIU_JPN_OVERRIDE_ADDRS,
+    KIU_USA_OVERRIDE_ADDRS,
+    LAND_CAMERA_DISTANCE_MAX, LAND_CAMERA_DISTANCE_MIN, LAND_FOV_OFFSET_MAX_DEG,
+    LAND_FOV_OFFSET_MIN_DEG, RETICLE_SCALE_MAX, RETICLE_SCALE_MIN, WIDE_16X10_ASPECT,
+    WIDE_16X9_ASPECT, WIDE_21X9_ASPECT,
 };
 pub use hints::{
     builtin_hints, canonical_kiu_product_code, canonical_kiu_program_id, default_text_hash,
@@ -36,7 +39,7 @@ pub use releases::{identify_release, KnownRelease, ReleaseMatch, KIU_KNOWN_RELEA
 pub use rom::{validate_kiu_rom, validate_kiu_usa_rom, RomNotice};
 
 /// Release tagline displayed beside the version stamp on the Title Screen and in Settings.
-pub const VERSION_TAGLINE: &str = "Autoreticle";
+pub const VERSION_TAGLINE: &str = "Lightweight";
 
 /// Logical top-screen width at 240p for `4:3` CRT (`320.0`).
 pub const CLASSIC_4X3_WIDTH: f32 = 240.0 * CLASSIC_4X3_ASPECT;
@@ -124,6 +127,14 @@ pub const SPRINT_FLAG_AIR_TRIGGER_ROLL: u32 = 1 << 5;
 /// written into `[roll_state + 0x18]` so the host stops re-sending the trigger
 /// immediately and a single button press never double-rolls.
 pub const SPRINT_FLAG_AIR_ROLL_CONSUMED: u32 = 1 << 6;
+/// One-shot Dedicated Tap Dodge trigger for Land Battles (`override_0060f94c` /
+/// `override_004bbf34`). Works in both Classic and Dedicated Sprint modes: triggers
+/// KIU's native dash/dodge flick in the held movement direction (or backward when
+/// neutral), breaking out of continuous `StDash` sprint if Pit is already sprinting.
+pub const SPRINT_FLAG_TAP_DODGE: u32 = 1 << 7;
+/// Set by `override_0060f94c` once Land Tap Dodge has been consumed on the current
+/// game tick so a single tap never double-dodges.
+pub const SPRINT_FLAG_TAP_DODGE_CONSUMED: u32 = 1 << 8;
 
 /// Host mailbox sixth and seventh words (`HOST_MAILBOX_VADDR + 20` / `+ 24`)
 /// holding direct on-foot free-camera pan deltas `(dx, dy)` in bottom-screen pixels.
@@ -228,10 +239,49 @@ pub const fn menu_hover_frontend_safe(layout: ScreenLayout, on_title: bool) -> b
     )
 }
 
+/// Active `.bss` address shift for KIU globals in `0x00D4_9DE4..0x00DC_5000`
+/// (`0` for USA/EUR, `-0x68` for JPN). Set when a KIU ROM boots via
+/// [`set_kiu_bss_shift_for_program`].
+static KIU_BSS_SHIFT: AtomicI32 = AtomicI32::new(0);
+
+/// Configures the active KIU `.bss` global offset shift for the booted title ID
+/// (`-0x68` for JPN `0004000000030000`, `0` for USA/EUR).
+pub fn set_kiu_bss_shift_for_program(program_id: u64) {
+    let shift = if program_id == KIU_JPN_PROGRAM_ID {
+        -0x68
+    } else {
+        0
+    };
+    KIU_BSS_SHIFT.store(shift, Ordering::Relaxed);
+}
+
+/// Translates a USA/EUR `.bss` address in `0x00D4_9DE4..0x00DC_5000` to the
+/// active region's address (shifted by `-0x68` on JPN).
+#[inline]
+pub(crate) fn kiu_bss(usa_addr: u32) -> u32 {
+    usa_addr.wrapping_add_signed(KIU_BSS_SHIFT.load(Ordering::Relaxed))
+}
+
+/// Returns `true` when KIU's native Moflex movie player (`0x00D4_9450`, unshifted across
+/// USA/EUR/JPN) is actively decoding a video (`dec_state in 1..=3`, not stopping).
+pub fn read_guest_movie_active(memory: &mut Memory) -> bool {
+    let valid_ptr = |p: u32| (0x0010_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let owner = memory.peek32(0x00D4_9450);
+    if !valid_ptr(owner) || (memory.peek32(owner.wrapping_add(0x14)) & 0xFF) != 0 {
+        return false;
+    }
+    let decoder = memory.peek32(owner);
+    if !valid_ptr(decoder) {
+        return false;
+    }
+    let dec_state = (memory.peek32(decoder.wrapping_add(0xEC)) & 0xFF) as u8;
+    (1..=3).contains(&dec_state)
+}
+
 /// Reads KIU in-battle PauseMenu state from guest RAM.
 ///
-/// Addresses (`0x00D6_36C0`, `0x00EE_3158`, `0x00EE_31D8`) are identical across
-/// both USA (`0004000000030100`) and Europe (`0004000000030200`) releases.
+/// Addresses (`0x00D6_36C0` shifted by [`kiu_bss`], plus `0x00EE_3158` and
+/// `0x00EE_31D8` which are unshifted across USA, EUR, and JPN).
 ///
 /// Returns `Some(sub)` strictly while the in-battle Pause menu is open
 /// (`InfoManager+0xC0` bit 16):
@@ -240,7 +290,7 @@ pub const fn menu_hover_frontend_safe(layout: ScreenLayout, on_title: bool) -> b
 /// - `5, 6, 7` = Options / Controls / Volume
 /// - `9` = Remove Display (photo mode, `info_btl + 0x243C` bit 30)
 pub fn read_guest_pause_state(memory: &mut Memory) -> Option<u8> {
-    if (memory.peek32(0x00D6_36C0) & 1) == 0 {
+    if (memory.peek32(kiu_bss(0x00D6_36C0)) & 1) == 0 {
         return None;
     }
     if (memory.peek32(0x00EE_3158) & 0x0001_0000) == 0 {
@@ -278,12 +328,71 @@ pub const TOGETHER_SUB_BONUS: u8 = 9;
 pub const TOGETHER_SUB_MATCH_HUD: u8 = 10;
 pub const TOGETHER_SUB_STANDINGS: u8 = 11;
 
-/// Global `.bss` pointer to KIU's `OnlineManager` singleton (identical across USA & EUR).
+/// Global `.bss` pointer to KIU's `OnlineManager` singleton (USA/EUR base; `-0x68` on JPN).
 pub const KIU_ONLINE_MGR_GLOBAL: u32 = 0x00D6_35C0;
 /// `OnlineManager::initialized` (`u8`, `1` while Together Mode is active, `0` on shutdown).
 pub(crate) const KIU_ONLINE_MGR_INIT_OFFSET: u32 = 0xB0;
-/// Global `.bss` pointer to KIU's `GameInfo` / `GameStageMgr` singleton (`0x00EB_7858`, identical across USA & EUR).
+/// Global `.bss` pointer to KIU's `SceneManager` singleton (USA/EUR base; `-0x68` on JPN).
+pub const KIU_SCENE_MGR_GLOBAL: u32 = 0x00D6_3608;
+/// `SceneManager::active_flow` (`StageFlow*` / `MenuFlow*` heap pointer, `0` during scene loads).
+const KIU_SCENE_MGR_FLOW_OFFSET: u32 = 0x64;
+/// Global `.bss` pointer to KIU's `GameInfo` / `GameStageMgr` singleton (USA/EUR base; `-0x68` on JPN).
 pub const KIU_GAME_STAGE_MGR_GLOBAL: u32 = 0x00D6_36B4;
+
+/// Active scene flow controller kind read from KIU's `SceneManager` (`[[kiu_bss(0x00D6_3608)] + 0x64]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestFlowKind {
+    /// One of KIU's 8 battle/stage scenes (`Stage`, `ShootStage`, `TryStage`,
+    /// `BossBattleStage`, `ReverseTrialStage`, `MatchingStage`, `HowToPlayStage*`).
+    Stage,
+    /// One of KIU's 57 menu scenes (`Title`, `FileSelect`, `ModeSelect`, `SoloHub`,
+    /// `ChapterSelect`, `FiendsCauldron`, `Continue` Game Over, `Results`, `Vault`, `Options`, etc.).
+    Menu,
+    /// `SceneManager` is initialized, but `active_flow == 0` (mid-stage loading / scene handoff).
+    Transition,
+}
+
+/// Reads KIU's active scene flow controller kind from guest RAM (region-independent across
+/// USA, EUR, and JPN via [`kiu_bss`] and `StageFlow` vs `MenuFlow` vtable signatures).
+///
+/// Returns `None` when `SceneManager` is not yet initialized (e.g. boot or synthetic unit tests).
+pub fn read_guest_flow_kind(memory: &mut Memory) -> Option<GuestFlowKind> {
+    const ARM_BX_LR: u32 = 0xE12F_FF1E;
+    let valid_ptr = |p: u32| (0x00D0_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let valid_code = |p: u32| (0x0010_0000..0x00D0_0000).contains(&p) && (p & 3) == 0;
+
+    let scene_mgr = memory.peek32(kiu_bss(KIU_SCENE_MGR_GLOBAL));
+    if !valid_ptr(scene_mgr) {
+        return None;
+    }
+    let flow = memory.peek32(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET);
+    if flow == 0 {
+        return Some(GuestFlowKind::Transition);
+    }
+    if !valid_ptr(flow) {
+        return None;
+    }
+    let vtable = memory.peek32(flow);
+    if !valid_code(vtable) {
+        return None;
+    }
+    // `StageFlow` vtable (`0x00CFC598` USA): slot +0x10 (`Tick`) is non-trivial, slot +0x18 (`OnEvent`) is `bx lr`.
+    // `MenuFlow`  vtable (`0x00CFC5C0` USA): slot +0x10 (`Tick`) is `bx lr`, slot +0x18 (`OnEvent`) is non-trivial.
+    let tick_fn = memory.peek32(vtable + 0x10);
+    let event_fn = memory.peek32(vtable + 0x18);
+    if !valid_code(tick_fn) || !valid_code(event_fn) {
+        return None;
+    }
+    let tick_is_noop = memory.peek32(tick_fn) == ARM_BX_LR;
+    let event_is_noop = memory.peek32(event_fn) == ARM_BX_LR;
+    if !tick_is_noop && event_is_noop {
+        Some(GuestFlowKind::Stage)
+    } else if tick_is_noop && !event_is_noop {
+        Some(GuestFlowKind::Menu)
+    } else {
+        None
+    }
+}
 /// `GameStageMgr::stage_flags` (`u32`, cleared to `0` on every stage exit).
 const KIU_GAME_STAGE_FLAGS_OFFSET: u32 = 0x3F20;
 /// Bit 1: `TryStage` (Solo Practice Range / Weapon Try Out).
@@ -305,7 +414,7 @@ pub const KIU_MP_NAME_MAX_CHARS: usize = 10;
 /// preventing `InfoManager` (`0x00EE_30A8 == 0x101`) from misclassifying Solo
 /// 3D gameplay as Together Mode.
 pub fn is_online_manager_active(memory: &mut Memory) -> bool {
-    let online_mgr = memory.peek32(KIU_ONLINE_MGR_GLOBAL);
+    let online_mgr = memory.peek32(kiu_bss(KIU_ONLINE_MGR_GLOBAL));
     (0x00D0_0000..0x2000_0000).contains(&online_mgr)
         && (online_mgr & 3) == 0
         && (memory.peek32(online_mgr + KIU_ONLINE_MGR_INIT_OFFSET) & 0xFF) != 0
@@ -363,7 +472,7 @@ pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
     let mp_engine = memory.peek32(0x00EE_30A8);
     if mp_engine == 0x101 && is_online_manager_active(memory) && (scene_valid || has_menu_tag) {
         let info_flags = memory.peek32(0x00EE_3158);
-        let stage_mgr = memory.peek32(KIU_GAME_STAGE_MGR_GLOBAL);
+        let stage_mgr = memory.peek32(kiu_bss(KIU_GAME_STAGE_MGR_GLOBAL));
         if (0x00D0_0000..0x2000_0000).contains(&stage_mgr) && (stage_mgr & 3) == 0 {
             let stage_flags = memory.peek32(stage_mgr + KIU_GAME_STAGE_FLAGS_OFFSET);
             if (stage_flags & KIU_STAGE_FLAG_MATCHING_WAIT) != 0 {
@@ -412,6 +521,17 @@ pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
         };
     }
 
+    // Any active 3D stage or scene transition where `OnlineManager` is inactive is a Solo
+    // scene (Chapter, Solo Practice Range, Solo Boss Battles, or mid-stage load). Never
+    // fall through to stale `MenuManager` or `.bss` archive IDs, which would otherwise
+    // flash/overlay the Together bottom screen and drop Native 60 FPS back to 30 FPS.
+    if matches!(
+        read_guest_flow_kind(memory),
+        Some(GuestFlowKind::Stage | GuestFlowKind::Transition)
+    ) {
+        return None;
+    }
+
     if scene_valid {
         let menu_ptr = memory.peek32(scene_ptr + 0x0C);
         if valid_heap(menu_ptr) {
@@ -422,7 +542,7 @@ pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
                 27 | 28 => Some(TOGETHER_SUB_MODE_SELECT),
                 31 => Some(TOGETHER_SUB_RULES),
                 32 => {
-                    if memory.peek32(0x00DB_7B40) != 0 {
+                    if memory.peek32(kiu_bss(0x00DB_7B40)) != 0 {
                         Some(TOGETHER_SUB_LOBBY)
                     } else {
                         Some(TOGETHER_SUB_GEAR_SETS)
@@ -464,7 +584,7 @@ pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
             }
         }
         43 => {
-            if memory.peek32(0x00DB_7B40) != 0 {
+            if memory.peek32(kiu_bss(0x00DB_7B40)) != 0 {
                 Some(TOGETHER_SUB_LOBBY)
             } else {
                 Some(TOGETHER_SUB_GEAR_SETS)
@@ -602,13 +722,13 @@ pub enum HowToPlayMode {
 ///
 /// Also returns `None` unconditionally while any Together Mode screen is active.
 pub fn read_guest_how_to_play(memory: &mut Memory) -> Option<HowToPlayMode> {
-    if (memory.peek32(0x00D6_36B8) & 1) == 0 {
+    if (memory.peek32(kiu_bss(0x00D6_36B8)) & 1) == 0 {
         return None;
     }
     if read_guest_together_state(memory).is_some() {
         return None;
     }
-    let stage_mgr = memory.peek32(KIU_GAME_STAGE_MGR_GLOBAL);
+    let stage_mgr = memory.peek32(kiu_bss(KIU_GAME_STAGE_MGR_GLOBAL));
     let flags_addr = if (0x00D0_0000..0x2000_0000).contains(&stage_mgr) && (stage_mgr & 3) == 0 {
         stage_mgr + KIU_GAME_STAGE_FLAGS_OFFSET
     } else {
@@ -623,6 +743,174 @@ pub fn read_guest_how_to_play(memory: &mut Memory) -> Option<HowToPlayMode> {
     } else {
         Some(HowToPlayMode::Standalone)
     }
+}
+
+/// Dev-only helper: steps forward (`delta = +1`) or backward (`delta = -1`) through
+/// the active solo chapter's segment sequence (Air ↔ Land ↔ Boss) using Sora's
+/// built-in `StageFlow::Update` (`0x00A3B2FC` USA) transition codes `8` (`+1`) and
+/// `9` (`-1`) on `StageManager + 0xE8` (`*[kiu_bss(0x00D6_35E0)] + 0xE8`).
+///
+/// Strictly excluded from release/dist builds (`#[cfg(any(debug_assertions, feature = "dev-tools"))]`).
+#[cfg(any(debug_assertions, feature = "dev-tools"))]
+pub fn debug_step_chapter_segment(memory: &mut Memory, delta: i8) -> Result<String, &'static str> {
+    /// Global `.bss` pointer to KIU's `StageManager` singleton (USA/EUR base; `-0x68` on JPN).
+    const KIU_STAGE_MANAGER_GLOBAL: u32 = 0x00D6_35E0;
+    /// `StageManager::exit_request` (`i8`, `-1` during play; `8` = next segment, `9` = prev segment).
+    const KIU_STAGE_EXIT_REQUEST_OFFSET: u32 = 0xE8;
+    /// Current stage descriptor inside `GameInfo`:
+    /// `+0x1EFC`: `chapter_id: i8`, `+0x1EFD`: `stage_type: i8` (`0` = Air, `1` = Land/Boss),
+    /// `+0x1F00`: `stage_id: i32` (`-1` = normal Air/Land, `0..` = Boss/sub), `+0x1F04`: `area_id: u32`.
+    const KIU_GAME_INFO_CUR_STAGE_OFFSET: u32 = 0x1EFC;
+    /// Special non-chapter stage flags in `GameInfo + 0x3F20`:
+    /// TryStage (`1<<1`), MatchingStage (`1<<2`), ReverseTrial (`1<<4`),
+    /// BossBattleStage (`1<<9`), HowToPlay (`1<<14` | `1<<16`).
+    const KIU_NON_CHAPTER_STAGE_FLAGS: u32 =
+        (1 << 1) | (1 << 2) | (1 << 4) | (1 << 9) | (1 << 14) | (1 << 16);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Seg(i8, i32, u32); // (stage_type: 0=Air/1=Land, stage_id, area_id)
+
+    const STD: &[Seg] = &[Seg(0, -1, 0), Seg(1, -1, 0), Seg(1, 0, 0)];
+    const CH09: &[Seg] = &[
+        Seg(0, -1, 0),
+        Seg(1, 4, 0),
+        Seg(1, 0, 0),
+        Seg(1, 1, 0),
+        Seg(1, 2, 0),
+        Seg(1, -1, 0),
+        Seg(0, 0, 0),
+    ];
+    const CH18: &[Seg] = &[Seg(1, -1, 0), Seg(1, 0, 0), Seg(0, -1, 0)];
+    const CH19: &[Seg] = &[Seg(0, -1, 0), Seg(1, -1, 0), Seg(1, -1, 1), Seg(1, 0, 0)];
+    const CH21: &[Seg] = &[
+        Seg(0, -1, 0),
+        Seg(1, -1, 0),
+        Seg(1, -1, 1),
+        Seg(1, 0, 0),
+        Seg(0, -1, 1),
+    ];
+    const CH22: &[Seg] = &[Seg(0, -1, 0), Seg(0, -1, 1), Seg(1, 0, 0)];
+    const CH24: &[Seg] = &[
+        Seg(0, -1, 0),
+        Seg(1, -1, 0),
+        Seg(1, 0, 0),
+        Seg(1, 1, 0),
+        Seg(1, 2, 0),
+        Seg(1, 3, 0),
+        Seg(1, 4, 0),
+    ];
+    const CH25: &[Seg] = &[
+        Seg(0, -1, 0),
+        Seg(0, -1, 1),
+        Seg(0, -1, 2),
+        Seg(0, -1, 3),
+        Seg(0, -1, 4),
+    ];
+
+    fn seg_label(s: Seg) -> String {
+        match (s.0, s.1, s.2) {
+            (0, -1, 0) => "Air".to_string(),
+            (0, -1, a) => format!("Air {}", a + 1),
+            (0, id, _) => format!("Air Boss {}", id + 1),
+            (1, -1, 0) => "Land".to_string(),
+            (1, -1, a) => format!("Land {}", a + 1),
+            (1, 0, _) => "Boss".to_string(),
+            (1, id, _) => format!("Boss {}", id + 1),
+            _ => format!("Stage({}/{}/{})", s.0, s.1, s.2),
+        }
+    }
+
+    if delta != 1 && delta != -1 {
+        return Err("invalid segment delta");
+    }
+    if is_online_manager_active(memory) || read_guest_together_state(memory).is_some() {
+        return Err("disabled in multiplayer");
+    }
+
+    let valid_ptr = |p: u32| (0x00D0_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let stage_mgr = memory.peek32(kiu_bss(KIU_STAGE_MANAGER_GLOBAL));
+    let game_info = memory.peek32(kiu_bss(KIU_GAME_STAGE_MGR_GLOBAL));
+    if !valid_ptr(stage_mgr) || !valid_ptr(game_info) {
+        return Err("not in an active chapter");
+    }
+
+    let stage_flags = memory.peek32(game_info + KIU_GAME_STAGE_FLAGS_OFFSET);
+    if (stage_flags & KIU_NON_CHAPTER_STAGE_FLAGS) != 0 {
+        return Err("only available in solo story chapters");
+    }
+
+    let cur_exit = (memory.peek32(stage_mgr + KIU_STAGE_EXIT_REQUEST_OFFSET) & 0xFF) as u8 as i8;
+    if cur_exit != -1 {
+        return Err("stage transition already in progress");
+    }
+
+    let ch_and_type = memory.peek32(game_info + KIU_GAME_INFO_CUR_STAGE_OFFSET);
+    let ch = (ch_and_type & 0xFF) as u8 as i8;
+    let stage_type = ((ch_and_type >> 8) & 0xFF) as u8 as i8;
+    let stage_id = memory.peek32(game_info + KIU_GAME_INFO_CUR_STAGE_OFFSET + 4) as i32;
+    let area_id = memory.peek32(game_info + KIU_GAME_INFO_CUR_STAGE_OFFSET + 8);
+
+    if !(0..=24).contains(&ch) {
+        return Err("not in a solo story chapter");
+    }
+    let seq: &[Seg] = match ch {
+        8 => CH09,
+        17 => CH18,
+        18 => CH19,
+        20 => CH21,
+        21 => CH22,
+        23 => CH24,
+        24 => CH25,
+        _ => STD,
+    };
+    let cur = Seg(stage_type, stage_id, area_id);
+    let Some(idx) = seq.iter().position(|&s| s == cur) else {
+        return Err("unknown chapter segment");
+    };
+    let next_idx = idx as isize + delta as isize;
+    if next_idx < 0 {
+        return Err("already at first segment of chapter");
+    }
+    let next_idx = next_idx as usize;
+    if next_idx >= seq.len() {
+        return Err("already at last segment of chapter");
+    }
+
+    // Sync next-stage PlayerInfo (`game_info + 0x2008`) exactly like KIU's normal clear path
+    // (`0x00A3A7FC` -> `0x003C27CC(r0 = game_info + 0x2008, r1 = next_stage_type)`).
+    // Sora's built-in `case 8`/`case 9` (`0x00A3A6B8`) updates the stage descriptor but skips
+    // `0x003C27CC`, leaving Pit stuck with Air weapon archetype (`9..17`) and `stage_type = 0`
+    // in Land/Boss stages (causing Pit to spawn invisible and uncontrollable).
+    const KIU_NEXT_PLAYER_INFO_OFFSET: u32 = 0x2008;
+    let next_seg = seq[next_idx];
+    let next_stage_type = next_seg.0;
+    let pinfo = game_info + KIU_NEXT_PLAYER_INFO_OFFSET;
+    let fighter_id = (memory.peek32(pinfo) & 0xFFFF) as u16 as i16;
+    let pinfo_w1 = memory.peek32(pinfo + 4);
+    let weapon_id = ((pinfo_w1 >> 8) & 0xFF) as u8 as i8;
+    if weapon_id != -1 {
+        let wid = weapon_id as i32;
+        let mut archetype = (((wid * 43) >> 9) - (wid >> 31)) as i8;
+        if fighter_id >= 3 {
+            archetype = archetype.wrapping_add(18);
+        } else if next_stage_type == 0 {
+            archetype = archetype.wrapping_add(9);
+        }
+        memory.write_bytes(pinfo + 4, &[archetype as u8]);
+    }
+    memory.write_bytes(pinfo + 6, &[next_stage_type as u8]);
+
+    let exit_code: u8 = if delta > 0 { 8 } else { 9 };
+    memory.write_bytes(stage_mgr + KIU_STAGE_EXIT_REQUEST_OFFSET, &[exit_code]);
+
+    Ok(format!(
+        "[DEV] Ch {}: {} -> {} ({}/{})",
+        ch as i32 + 1,
+        seg_label(cur),
+        seg_label(next_seg),
+        next_idx + 1,
+        seq.len()
+    ))
 }
 
 /// Maps a pointer/touch position `(x, y)` in host window pixels `(win_w x win_h)`
@@ -865,13 +1153,18 @@ pub fn touch_on_bottom(
         }
         let wx = u * 426.66666;
         let wy = v * 240.0;
-        let (bot_x0, bot_s) = match weapon_sub {
-            2 => (0.0, 0.78),
-            3 => (4.0, 0.78),
-            4 => (4.0, 0.80),
-            _ => (4.0, 0.77),
+        let (bot_x0, bot_s, centered) = match weapon_sub {
+            2 => (0.0, 0.78, false),
+            3 => (4.0, 0.78, false),
+            4 => (4.0, 0.80, false),
+            6 => (85.33333, 0.80, true),
+            _ => (4.0, 0.77, false),
         };
-        let bot_y0 = 240.0 - 240.0 * bot_s;
+        let bot_y0 = if centered {
+            0.5 * (240.0 - 240.0 * bot_s)
+        } else {
+            240.0 - 240.0 * bot_s
+        };
         let bx = (wx - bot_x0) / bot_s;
         let by = (wy - bot_y0) / bot_s;
         if !(0.0..320.0).contains(&bx) || !(0.0..240.0).contains(&by) {
@@ -1001,6 +1294,7 @@ pub struct PreFrame {
     pub in_battle: bool,
     pub res_battle: bool,
     pub bottom_shown: bool,
+    pub toggle_bottom_pressed: bool,
     pub in_play: bool,
     pub reset_interpolation: bool,
     /// In-band Together state snapshot for `System::set_together_state(...)` before `run_frame()`.
@@ -1040,6 +1334,23 @@ impl PreFrame {
         }
         true
     }
+
+    /// Whether the caller should drain `gpu_thread` (`gpu.wait_idle()`) before `post_frame()`
+    /// so Frame N's exact rasterized menu/hub flags are visible before configuring the 16:9
+    /// presenter. Runs on frontend menus (where frames rasterize in <1 ms) and Together menu
+    /// transitions, while returning `false` during live Solo/Multiplayer 3D gameplay so async
+    /// GPU pipelining runs at full speed.
+    pub fn needs_frontend_gpu_sync(
+        &self,
+        prev_layout: ScreenLayout,
+        prev_sub: u8,
+        memory: &mut Memory,
+    ) -> bool {
+        if self.needs_together_gpu_sync(prev_layout, prev_sub, memory) {
+            return true;
+        }
+        !self.in_battle && !self.in_play && !self.res_battle && !self.on_pause
+    }
 }
 
 /// Presenter and layout updates emitted after `run_frame()`.
@@ -1051,6 +1362,7 @@ pub struct PostFrame {
     pub on_pause: bool,
     pub pause_state: Option<u8>,
     pub profile_state: Option<u8>,
+    pub file_modal: bool,
     pub how_to_play: Option<HowToPlayMode>,
     pub chapter_title_right: Option<f32>,
     pub chapter_palutena: bool,
@@ -1091,6 +1403,11 @@ pub struct KiuUiState {
     /// Short black-screen transition holdover frames preventing `LargeTop` flash while leaving
     /// `ScreenLayout::Together` into `ModeSelect` / `WeaponSelect` / `Mystery Bonus`.
     pub together_hold: u8,
+    /// Consecutive frames that an automatic `ScreenLayout::LargeTop` fallback has been requested
+    /// while transitioning out of a single-screen layout (`TopOnly` or a merged 16:9 hub).
+    /// Prevents 1-6 frame dual-screen flashes during menu fade/load handoffs while letting genuine
+    /// un-merged dual-screen menus (`Vault`, `Options`, `Treasure Hunt`, etc.) open cleanly.
+    pub large_top_debounce: u8,
     /// Whether the user hid compact team HP strips during Live Multiplayer Combat (`Tab`/`H`).
     pub together_hide_teams: bool,
     pub cauldron_cursor_x: f32,
@@ -1129,6 +1446,7 @@ impl KiuUiState {
             together_dialog_active: false,
             together_drawer: false,
             together_hold: 0,
+            large_top_debounce: 0,
             together_hide_teams: false,
             cauldron_cursor_x: 0.0,
             cauldron_opacity: 0.48,
@@ -1235,7 +1553,7 @@ impl KiuUiState {
     /// If `nickname` is blank, restores the original save-file profile name that
     /// `OnlineProfile::InitLocalProfile` loaded when entering Together Mode.
     pub fn sync_multiplayer_nickname(&mut self, memory: &mut Memory, nickname: &str) {
-        let online_mgr = memory.peek32(KIU_ONLINE_MGR_GLOBAL);
+        let online_mgr = memory.peek32(kiu_bss(KIU_ONLINE_MGR_GLOBAL));
         if !(0x00D0_0000..0x2000_0000).contains(&online_mgr) || (online_mgr & 3) != 0 {
             self.mp_orig_save_name = None;
             return;
@@ -1305,9 +1623,30 @@ impl KiuUiState {
             self.pause_sub = sub;
         }
 
+        let guest_flow = read_guest_flow_kind(memory);
+        let guest_stage_battle = matches!(guest_flow, Some(GuestFlowKind::Stage))
+            && guest_together.is_none()
+            && how_to_play.is_none();
+        // While transitioning between segments of an active chapter (e.g. Air -> Midstage Progress -> Land/Boss/Air 2),
+        // `active_flow` is temporarily `0` (`Transition`) while `self.bottom.played` is still `true` (until KIU
+        // actually enters a `MenuFlow` such as Continue / Results / SoloHub). Hold `in_battle` across that load
+        // so the 3DS battery icon never flips `BottomToggle` into 2-screen `LargeTop` mid-chapter!
+        let guest_midstage_load = matches!(guest_flow, Some(GuestFlowKind::Transition))
+            && self.bottom.played
+            && guest_together.is_none()
+            && how_to_play.is_none();
+        let guest_menu_flow = matches!(guest_flow, Some(GuestFlowKind::Menu));
+
         let big_portrait = gpu_flags.big_portrait.swap(false, Ordering::Relaxed);
-        self.out_of_play = if said != 0 || big_portrait || on_together_play {
+        self.out_of_play = if said != 0
+            || big_portrait
+            || on_together_play
+            || guest_stage_battle
+            || guest_midstage_load
+        {
             0
+        } else if guest_menu_flow {
+            u32::MAX
         } else {
             self.out_of_play.saturating_add(1)
         };
@@ -1335,11 +1674,20 @@ impl KiuUiState {
             || on_profile_pre)
             && !in_battle;
 
-        let res_battle = said != 0 || on_together_play || (self.bottom.played && !in_frontend_menu && !on_special_pre);
+        let effective_said = if said != 0 {
+            said
+        } else if guest_stage_battle {
+            1
+        } else {
+            0
+        };
+        let res_battle = effective_said != 0
+            || on_together_play
+            || (self.bottom.played && !in_frontend_menu && !on_special_pre);
         let on_tutorial_movie = how_to_play.is_some() || (in_battle && !res_battle);
         let bottom_shown = self.bottom.update(
             toggle_bottom_pressed,
-            said,
+            effective_said,
             on_special_pre || on_together_hud,
             on_pause,
             on_tutorial_movie,
@@ -1370,6 +1718,7 @@ impl KiuUiState {
             in_battle,
             res_battle,
             bottom_shown,
+            toggle_bottom_pressed,
             in_play,
             reset_interpolation,
             together_menu,
@@ -1500,7 +1849,7 @@ impl KiuUiState {
 
         self.in_together_practice = guest_together_post == Some(TOGETHER_SUB_PRACTICE);
 
-        let desired_layout = if on_pause_post {
+        let raw_desired_layout = if on_pause_post {
             merged(ScreenLayout::Pause)
         } else if on_fuse_post {
             merged(ScreenLayout::FuseSplitDeck)
@@ -1530,6 +1879,41 @@ impl KiuUiState {
             ScreenLayout::TopOnly
         } else {
             ScreenLayout::LargeTop
+        };
+
+        // Debounce automatic fallbacks from single-screen layouts into dual-screen `LargeTop`
+        // so brief hub-handoff / fade-out / `solo_pending_active` gaps stay in clean 16:9
+        // `TopOnly` instead of flashing side-by-side dual screens. While KIU's SceneManager
+        // is mid-load (`GuestFlowKind::Transition`, `active_flow == 0` — e.g. launching a
+        // chapter from Fiend's Cauldron), no genuine dual-screen menu (`Vault`, `Options`,
+        // `Continue?`) is loaded yet, so hold `TopOnly` across the entire load instead of
+        // letting the 8-frame debounce expire mid-transition!
+        const LARGE_TOP_DEBOUNCE_FRAMES: u8 = 8;
+        let guest_flow_post = read_guest_flow_kind(memory);
+        let desired_layout = if raw_desired_layout == ScreenLayout::LargeTop {
+            let bypass = self.layout == ScreenLayout::LargeTop
+                || !supports_merged_hubs
+                || self.bottom.menu_override
+                || self.bottom.tutorial_override
+                || pre.toggle_bottom_pressed
+                || in_battle;
+            if bypass {
+                self.large_top_debounce = LARGE_TOP_DEBOUNCE_FRAMES;
+                ScreenLayout::LargeTop
+            } else if matches!(guest_flow_post, Some(GuestFlowKind::Transition)) {
+                self.large_top_debounce = 0;
+                ScreenLayout::TopOnly
+            } else {
+                self.large_top_debounce = self.large_top_debounce.saturating_add(1);
+                if self.large_top_debounce >= LARGE_TOP_DEBOUNCE_FRAMES {
+                    ScreenLayout::LargeTop
+                } else {
+                    ScreenLayout::TopOnly
+                }
+            }
+        } else {
+            self.large_top_debounce = 0;
+            raw_desired_layout
         };
 
         let mut reset_interpolation = pre.reset_interpolation;
@@ -1677,6 +2061,7 @@ impl KiuUiState {
             on_pause: on_pause_post,
             pause_state,
             profile_state,
+            file_modal: self.file_modal,
             how_to_play: how_to_play_post,
             chapter_title_right,
             chapter_palutena,
@@ -1720,13 +2105,14 @@ impl KiuUiState {
                 if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
                     let wx = u * 426.66666;
                     let wy = v * 240.0;
-                    let sx = 160.0 + (wx - 213.33333) / 0.50;
-                    let sy = 120.0 + (wy - 179.0) / 0.50;
+                    let sx = 160.0 + (wx - 213.33333) / 0.65;
+                    let sy = 120.0 + (wy - 120.0) / 0.65;
                     if (0.0..=319.0).contains(&sx) && (0.0..=239.0).contains(&sy) {
                         return Some((sx as u16, sy as u16));
                     }
                 }
             }
+            return None;
         }
         touch_on_bottom(
             win_w,
@@ -1889,15 +2275,15 @@ mod tests {
     }
 
     #[test]
-    fn file_modal_touch_maps_lower_center_coordinates_without_bottom_crop() {
+    fn file_modal_touch_maps_centered_coordinates_without_bottom_crop() {
         let mut ui = KiuUiState::new();
         ui.layout = ScreenLayout::FileSelect;
         ui.file_modal = true;
-        // Center of 1280x720 lower half (`wx = 213.333`, `wy = 179.0`) maps to bottom `(160, 120)`.
-        let center = ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 640.0, 179.0 * 3.0);
+        // Center of 1280x720 (`wx = 213.333`, `wy = 120.0`) maps to bottom `(160, 120)`.
+        let center = ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 640.0, 120.0 * 3.0);
         assert_eq!(center, Some((160, 120)));
-        // Bottom Confirm/Cancel band (`sy = 220` -> `wy = 229`) remains inside 240p and hits cleanly!
-        let bottom_btn = ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 640.0, 229.0 * 3.0);
+        // Bottom Confirm/Cancel band (`sy = 220` -> `wy = 185.0`) remains inside 240p and hits cleanly!
+        let bottom_btn = ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 640.0, 185.0 * 3.0);
         assert_eq!(bottom_btn, Some((160, 220)));
     }
 
@@ -2326,6 +2712,88 @@ mod tests {
             !post_to_top.reset_interpolation,
             "LargeTop -> TopOnly F2 toggle during battle must not reset interpolation"
         );
+    }
+
+    #[test]
+    fn menu_transition_debounces_spurious_large_top_flash_but_allows_real_dual_screen_and_f2() {
+        let flags = zakuro_gpu::Flags::default();
+        let mut mem = zakuro_core::memory::Memory::new(false, 0x0400_0000);
+        let mut ui = KiuUiState::new();
+
+        // Start in ModeSelect.
+        flags.on_mode.store(true, Ordering::Relaxed);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(pre.needs_frontend_gpu_sync(ui.layout, ui.together_sub, &mut mem));
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::ModeSelect);
+
+        // Leave ModeSelect with a 3-frame handoff gap (simulating `solo_pending_active` / unload)
+        // while `bottom_blank` is false: must hold `TopOnly` and NEVER flash `LargeTop`.
+        flags.on_mode.store(false, Ordering::Relaxed);
+        for frame in 0..3 {
+            let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+            let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+            assert_eq!(
+                post.layout,
+                ScreenLayout::TopOnly,
+                "handoff frame {frame} must stay TopOnly, not flash LargeTop"
+            );
+        }
+
+        // SoloHub latches on frame 3 -> switches directly from TopOnly to SoloHub.
+        flags.on_solo.store(true, Ordering::Relaxed);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::SoloHub);
+
+        // Now leave SoloHub into a genuine un-merged dual-screen menu (e.g. Vault / Options):
+        // holds TopOnly during the 7-frame debounce window, then reveals LargeTop on frame 8.
+        flags.on_solo.store(false, Ordering::Relaxed);
+        for _ in 0..7 {
+            let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+            let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+            assert_eq!(post.layout, ScreenLayout::TopOnly);
+        }
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::LargeTop);
+
+        // Re-enter SoloHub and verify manual F2 (`toggle_bottom_pressed`) bypasses debounce immediately.
+        flags.on_solo.store(true, Ordering::Relaxed);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::SoloHub);
+
+        let pre_f2 = ui.pre_frame(&flags, &mut mem, 0, true);
+        let post_f2 = ui.post_frame(&flags, &mut mem, pre_f2, false, true);
+        assert_eq!(post_f2.layout, ScreenLayout::LargeTop);
+    }
+
+    #[test]
+    fn read_guest_movie_active_detects_moflex_player_states() {
+        use zakuro_core::memory::{MemoryState, Permission};
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        mem.map(0x00D4_0000, 0x2000_0000, 0x0002_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x1400_0000, 0x2002_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+
+        assert!(!read_guest_movie_active(&mut mem));
+
+        let owner = 0x1400_1000u32;
+        let decoder = 0x1400_2000u32;
+        mem.write_bytes(0x00D4_9450, &owner.to_le_bytes());
+        mem.write_bytes(owner, &decoder.to_le_bytes());
+        mem.write_bytes(owner + 0x14, &0u32.to_le_bytes());
+        mem.write_bytes(decoder + 0xEC, &2u32.to_le_bytes());
+        assert!(read_guest_movie_active(&mut mem));
+
+        // Stopping flag at owner+0x14 disables movie-active detection.
+        mem.write_bytes(owner + 0x14, &1u32.to_le_bytes());
+        assert!(!read_guest_movie_active(&mut mem));
+
+        // Idle dec_state (0) disables movie-active detection.
+        mem.write_bytes(owner + 0x14, &0u32.to_le_bytes());
+        mem.write_bytes(decoder + 0xEC, &0u32.to_le_bytes());
+        assert!(!read_guest_movie_active(&mut mem));
     }
 
     #[test]
@@ -2817,5 +3285,296 @@ mod tests {
         ui.sync_multiplayer_nickname(&mut mem, "");
         assert_eq!(read_22(&mut mem, name_addr), orig_pit);
         assert_eq!(read_22(&mut mem, goco_addr), goco_sentinel);
+    }
+
+    #[cfg(any(debug_assertions, feature = "dev-tools"))]
+    #[test]
+    fn debug_step_chapter_segment_steps_and_bounds_checks() {
+        use zakuro_core::memory::{MemoryState, Permission};
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        // Map BSS globals (0x00D6_0000..0x00D7_0000) and mock heap objects (0x0800_0000..0x0801_0000).
+        mem.map(0x00D6_0000, 0x2000_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x0800_0000, 0x2001_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+
+        let stage_mgr: u32 = 0x0800_1000;
+        let game_info: u32 = 0x0800_2000;
+        mem.write_bytes(0x00D6_35E0, &stage_mgr.to_le_bytes());
+        mem.write_bytes(0x00D6_36B4, &game_info.to_le_bytes());
+
+        // Ch 1 Air: (ch=0, type=0, id=-1, area=0), exit=-1, stage_flags=8 (ShootStage).
+        let set_cur = |mem: &mut Memory, ch: i8, ty: i8, id: i32, area: u32, flags: u32| {
+            mem.write_bytes(stage_mgr + 0xE8, &[0xFF]);
+            mem.write_bytes(game_info + 0x1EFC, &[ch as u8, ty as u8, 0, 0]);
+            mem.write_bytes(game_info + 0x1F00, &id.to_le_bytes());
+            mem.write_bytes(game_info + 0x1F04, &area.to_le_bytes());
+            mem.write_bytes(game_info + 0x3F20, &flags.to_le_bytes());
+        };
+
+        // Seed PlayerInfo at `game_info + 0x2008`: Pit (`fighter_id = 0`), weapon_id = 25 (class 2),
+        // starting in Air (`archetype = 2 + 9 = 11`, `stage_type = 0`).
+        mem.write_bytes(game_info + 0x2008, &0i16.to_le_bytes());
+        mem.write_bytes(game_info + 0x200C, &[11u8, 25u8, 0u8, 0u8]);
+
+        // Already at first segment (Ch 1 Air): F6 (-1) must fail and leave +0xE8 == 0xFF.
+        set_cur(&mut mem, 0, 0, -1, 0, 8);
+        assert!(debug_step_chapter_segment(&mut mem, -1).is_err());
+        assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 0xFF);
+
+        // F7 (+1) from Ch 1 Air -> Land writes 8 and switches PlayerInfo archetype 11 -> 2, stage_type 0 -> 1.
+        let msg = debug_step_chapter_segment(&mut mem, 1).unwrap();
+        assert_eq!(msg, "[DEV] Ch 1: Air -> Land (2/3)");
+        assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 8);
+        assert_eq!(mem.peek32(game_info + 0x200C) & 0xFF, 2);
+        assert_eq!((mem.peek32(game_info + 0x200C) >> 16) & 0xFF, 1);
+
+        // Second press while transition pending (+0xE8 != -1) is rejected.
+        assert!(debug_step_chapter_segment(&mut mem, 1).is_err());
+
+        // F6 (-1) from Ch 1 Land -> Air writes 9 and switches PlayerInfo archetype 2 -> 11, stage_type 1 -> 0.
+        set_cur(&mut mem, 0, 1, -1, 0, 0);
+        let msg = debug_step_chapter_segment(&mut mem, -1).unwrap();
+        assert_eq!(msg, "[DEV] Ch 1: Land -> Air (1/3)");
+        assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 9);
+        assert_eq!(mem.peek32(game_info + 0x200C) & 0xFF, 11);
+        assert_eq!((mem.peek32(game_info + 0x200C) >> 16) & 0xFF, 0);
+
+        // F7 (+1) from Ch 1 Land -> Boss writes 8 and sets Land/Boss archetype 2, stage_type 1.
+        set_cur(&mut mem, 0, 1, -1, 0, 0);
+        let msg = debug_step_chapter_segment(&mut mem, 1).unwrap();
+        assert_eq!(msg, "[DEV] Ch 1: Land -> Boss (3/3)");
+        assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 8);
+        assert_eq!(mem.peek32(game_info + 0x200C) & 0xFF, 2);
+        assert_eq!((mem.peek32(game_info + 0x200C) >> 16) & 0xFF, 1);
+
+        // Already at last segment (Ch 1 Boss): F7 (+1) must fail.
+        set_cur(&mut mem, 0, 1, 0, 0, 0);
+        assert!(debug_step_chapter_segment(&mut mem, 1).is_err());
+        assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 0xFF);
+
+        // Non-chapter stage (e.g. Boss Rush bit 9 or Practice bit 1) must reject.
+        set_cur(&mut mem, 0, 1, -1, 0, 1 << 9);
+        assert!(debug_step_chapter_segment(&mut mem, -1).is_err());
+        assert_eq!(mem.peek32(stage_mgr + 0xE8) & 0xFF, 0xFF);
+    }
+
+    #[test]
+    fn guest_flow_kind_prevents_mid_battle_largetop_and_exits_cleanly_to_menus() {
+        use zakuro_core::memory::{MemoryState, Permission};
+        let mut ui = KiuUiState::new();
+        let flags = Flags::default();
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        // Map mock code/rodata vtable pages (0x00A3_0000, 0x00CF_0000), BSS (0x00D6_0000), and heap (0x0800_0000).
+        mem.map(0x00A3_0000, 0x2000_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00CF_0000, 0x2001_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00D6_0000, 0x2002_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x0800_0000, 0x2003_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+
+        let fn_noop: u32 = 0x00A3_A110;
+        let fn_work: u32 = 0x00A3_A250;
+        mem.write_bytes(fn_noop, &0xE12F_FF1Eu32.to_le_bytes()); // bx lr
+        mem.write_bytes(fn_work, &0xE590_1000u32.to_le_bytes()); // ldr r1, [r0]
+
+        let vt_stage: u32 = 0x00CF_C598;
+        mem.write_bytes(vt_stage + 0x10, &fn_work.to_le_bytes());
+        mem.write_bytes(vt_stage + 0x18, &fn_noop.to_le_bytes());
+
+        let vt_menu: u32 = 0x00CF_C5C0;
+        mem.write_bytes(vt_menu + 0x10, &fn_noop.to_le_bytes());
+        mem.write_bytes(vt_menu + 0x18, &fn_work.to_le_bytes());
+
+        let scene_mgr: u32 = 0x0800_1000;
+        let stage_flow: u32 = 0x0800_2000;
+        let menu_flow: u32 = 0x0800_3000;
+        mem.write_bytes(KIU_SCENE_MGR_GLOBAL, &scene_mgr.to_le_bytes());
+        mem.write_bytes(stage_flow, &vt_stage.to_le_bytes());
+        mem.write_bytes(menu_flow, &vt_menu.to_le_bytes());
+
+        let set_flow = |m: &mut Memory, ptr: u32| {
+            m.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &ptr.to_le_bytes());
+        };
+
+        // 1. Entering StageFlow switches straight to TopOnly even before `said != 0`.
+        set_flow(&mut mem, stage_flow);
+        assert_eq!(read_guest_flow_kind(&mut mem), Some(GuestFlowKind::Stage));
+        flags.bottom_blank.store(false, Ordering::Relaxed);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(pre.in_battle);
+        assert!(!pre.bottom_shown);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::TopOnly);
+
+        // 2. 240 consecutive frames of `said == 0` + `!big_portrait` + `on_frontend_menu = true`
+        //    (Chaos Kin cutscene / Air 2 Dark Pit dive + 3DS battery icon) inside StageFlow:
+        //    must NEVER pop into LargeTop!
+        for frame in 0..240 {
+            flags.on_frontend_menu.store(true, Ordering::Relaxed);
+            let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+            assert!(pre.in_battle, "frame {frame} must stay in_battle inside StageFlow");
+            assert!(!pre.bottom_shown, "frame {frame} must not reset bottom_shown");
+            let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+            assert_eq!(post.layout, ScreenLayout::TopOnly, "frame {frame} must stay TopOnly");
+        }
+
+        // 3. Long Midstage Progress load (`active_flow == 0`, 240 frames) between segments
+        //    holds TopOnly and NEVER pops into LargeTop!
+        set_flow(&mut mem, 0);
+        assert_eq!(read_guest_flow_kind(&mut mem), Some(GuestFlowKind::Transition));
+        for frame in 0..240 {
+            flags.on_frontend_menu.store(true, Ordering::Relaxed);
+            let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+            assert!(pre.in_battle, "midstage load frame {frame} must hold in_battle");
+            let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+            assert_eq!(post.layout, ScreenLayout::TopOnly, "midstage load frame {frame} must stay TopOnly");
+        }
+
+        // 4. Manual F2 toggle during StageFlow still works cleanly.
+        set_flow(&mut mem, stage_flow);
+        let pre_f2_on = ui.pre_frame(&flags, &mut mem, 1, true);
+        let post_f2_on = ui.post_frame(&flags, &mut mem, pre_f2_on, false, true);
+        assert_eq!(post_f2_on.layout, ScreenLayout::LargeTop);
+        let pre_f2_off = ui.pre_frame(&flags, &mut mem, 1, true);
+        let post_f2_off = ui.post_frame(&flags, &mut mem, pre_f2_off, false, true);
+        assert_eq!(post_f2_off.layout, ScreenLayout::TopOnly);
+
+        // 5. Exiting StageFlow to MenuFlow (Continue? Game Over / Results / SoloHub)
+        //    immediately clears `in_battle` on Frame 0 (no 90-frame stall!).
+        set_flow(&mut mem, menu_flow);
+        assert_eq!(read_guest_flow_kind(&mut mem), Some(GuestFlowKind::Menu));
+        flags.on_frontend_menu.store(true, Ordering::Relaxed);
+        let pre_go = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(!pre_go.in_battle, "MenuFlow must clear in_battle immediately");
+        assert!(pre_go.bottom_shown, "MenuFlow must re-enable bottom screen");
+        let mut last_layout = ScreenLayout::TopOnly;
+        for _ in 0..8 {
+            let p = ui.pre_frame(&flags, &mut mem, 0, false);
+            last_layout = ui.post_frame(&flags, &mut mem, p, false, true).layout;
+        }
+        assert_eq!(last_layout, ScreenLayout::LargeTop);
+    }
+
+    #[test]
+    fn menu_to_stage_transition_holds_top_only_instead_of_flashing_largetop() {
+        use zakuro_core::memory::{MemoryState, Permission};
+        let mut ui = KiuUiState::new();
+        let flags = Flags::default();
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        mem.map(0x00A3_0000, 0x2000_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00CF_0000, 0x2001_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00D6_0000, 0x2002_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x0800_0000, 0x2003_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+
+        let fn_noop: u32 = 0x00A3_A110;
+        let fn_work: u32 = 0x00A3_A250;
+        mem.write_bytes(fn_noop, &0xE12F_FF1Eu32.to_le_bytes());
+        mem.write_bytes(fn_work, &0xE590_1000u32.to_le_bytes());
+
+        let vt_menu: u32 = 0x00CF_C5C0;
+        mem.write_bytes(vt_menu + 0x10, &fn_noop.to_le_bytes());
+        mem.write_bytes(vt_menu + 0x18, &fn_work.to_le_bytes());
+
+        let scene_mgr: u32 = 0x0800_1000;
+        let menu_flow: u32 = 0x0800_3000;
+        mem.write_bytes(KIU_SCENE_MGR_GLOBAL, &scene_mgr.to_le_bytes());
+        mem.write_bytes(menu_flow, &vt_menu.to_le_bytes());
+
+        // 1. Start on Fiend's Cauldron inside MenuFlow.
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &menu_flow.to_le_bytes());
+        flags.on_cauldron.store(true, Ordering::Relaxed);
+        flags.bottom_blank.store(false, Ordering::Relaxed);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::FiendsCauldron);
+
+        // 2. Player hits Move Out!: SceneManager clears active_flow to 0 (`Transition`)
+        //    and cauldron unloads for ~22-30 frames before StageFlow mounts.
+        //    Must hold `TopOnly` across the whole transition (never flash `LargeTop`)!
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &0u32.to_le_bytes());
+        flags.on_cauldron.store(false, Ordering::Relaxed);
+        for frame in 0..30 {
+            let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+            let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+            assert_eq!(
+                post.layout,
+                ScreenLayout::TopOnly,
+                "transition frame {frame} must stay TopOnly instead of flashing LargeTop"
+            );
+        }
+
+        // 3. When a genuine un-merged dual-screen MenuFlow screen mounts (e.g. Vault/Options),
+        //    8 frames of debounce still open `LargeTop` cleanly.
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &menu_flow.to_le_bytes());
+        let mut last = ScreenLayout::TopOnly;
+        for _ in 0..8 {
+            let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+            last = ui.post_frame(&flags, &mut mem, pre, false, true).layout;
+        }
+        assert_eq!(last, ScreenLayout::LargeTop);
+    }
+
+    #[test]
+    fn solo_boss_battle_stage_flow_ignores_stale_together_menu_ids() {
+        use zakuro_core::memory::{MemoryState, Permission};
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        mem.map(0x00A3_0000, 0x2000_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00CF_0000, 0x2001_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00D6_0000, 0x2002_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00E6_0000, 0x2003_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00EE_0000, 0x2004_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x0800_0000, 0x2005_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+
+        let fn_noop: u32 = 0x00A3_A110;
+        let fn_work: u32 = 0x00A3_A250;
+        mem.write_bytes(fn_noop, &0xE12F_FF1Eu32.to_le_bytes());
+        mem.write_bytes(fn_work, &0xE590_1000u32.to_le_bytes());
+        let vt_stage: u32 = 0x00CF_C598;
+        mem.write_bytes(vt_stage + 0x10, &fn_work.to_le_bytes());
+        mem.write_bytes(vt_stage + 0x18, &fn_noop.to_le_bytes());
+        let vt_menu: u32 = 0x00CF_C5C0;
+        mem.write_bytes(vt_menu + 0x10, &fn_noop.to_le_bytes());
+        mem.write_bytes(vt_menu + 0x18, &fn_work.to_le_bytes());
+
+        let scene_mgr: u32 = 0x0800_1000;
+        let stage_flow: u32 = 0x0800_2000;
+        let menu_flow: u32 = 0x0800_3000;
+        mem.write_bytes(KIU_SCENE_MGR_GLOBAL, &scene_mgr.to_le_bytes());
+        mem.write_bytes(stage_flow, &vt_stage.to_le_bytes());
+        mem.write_bytes(menu_flow, &vt_menu.to_le_bytes());
+
+        // Populate stale `.bss` menu tag `_m/dl` + `menu_id = 43` (Gear Sets) as left behind
+        // when entering Solo Boss Battles (`BossBattleStage`) with `OnlineManager` inactive.
+        mem.write_bytes(0x00E6_CEB4, &((b'_' as u32) << 24).to_le_bytes());
+        mem.write_bytes(0x00E6_CEB8, b"m/dl");
+        mem.write_bytes(0x00E6_CECC, &43u32.to_le_bytes());
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &stage_flow.to_le_bytes());
+
+        assert_eq!(read_guest_flow_kind(&mut mem), Some(GuestFlowKind::Stage));
+        assert!(!is_online_manager_active(&mut mem));
+        assert_eq!(
+            read_guest_together_state(&mut mem),
+            None,
+            "Solo Boss Battles must not fall through to stale Together menu IDs"
+        );
+
+        // Transition (`active_flow == 0`) with `OnlineManager` inactive must also ignore stale `.bss` IDs.
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &0u32.to_le_bytes());
+        assert_eq!(read_guest_flow_kind(&mut mem), Some(GuestFlowKind::Transition));
+        assert_eq!(
+            read_guest_together_state(&mut mem),
+            None,
+            "Solo stage transitions must not flash Together on stale .bss IDs"
+        );
+
+        // Genuine Together menu inside `MenuFlow` still detects `TOGETHER_SUB_GEAR_SETS`.
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &menu_flow.to_le_bytes());
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_GEAR_SETS));
+
+        // Genuine Together 3D match inside `StageFlow` with `OnlineManager` active still detects `TOGETHER_SUB_MATCH_HUD`.
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &stage_flow.to_le_bytes());
+        let online_mgr: u32 = 0x0800_4000;
+        mem.write_bytes(KIU_ONLINE_MGR_GLOBAL, &online_mgr.to_le_bytes());
+        mem.write_bytes(online_mgr + KIU_ONLINE_MGR_INIT_OFFSET, &1u32.to_le_bytes());
+        mem.write_bytes(0x00EE_30A8, &0x101u32.to_le_bytes());
+        mem.write_bytes(0x00EE_3288, &1u32.to_le_bytes());
+        assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_MATCH_HUD));
     }
 }

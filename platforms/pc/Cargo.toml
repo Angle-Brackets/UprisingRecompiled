@@ -10,6 +10,10 @@ description = "Kid Icarus: Uprising Recompiled — Native PC & Steam Deck port"
 name = "uprising-recompiled"
 path = "src/main.rs"
 
+[features]
+# Dev-only debugging helpers (e.g. F6/F7 chapter segment stepping). Never enabled in dist builds.
+dev-tools = ["kiu-common/dev-tools", "zakuro/dev-tools"]
+
 [dependencies]
 kiu-common.workspace = true
 zakuro.workspace = true

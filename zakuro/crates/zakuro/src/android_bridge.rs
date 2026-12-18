@@ -25,6 +25,7 @@ pub const PICK_SAVE_FILES: i32 = 6;
 pub const PICK_MOD_FOLDER: i32 = 7;
 pub const PICK_VOICE_PACK: i32 = 8;
 pub const PICK_FONT: i32 = 9;
+pub const PICK_SETTINGS_PRESET: i32 = 10;
 
 const TRIGGER_AXIS_THRESHOLD: f32 = 0.40;
 const AXIS_WAKE_THRESHOLD: f32 = 0.15;
@@ -121,6 +122,14 @@ impl AndroidGyroState {
     }
 }
 
+/// Ordered Android IME event (text delta or special keycode) so swipe-typing /
+/// autocorrect (`DEL` followed by replacement `Text`) replays in exact order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AndroidImeEvent {
+    Text(String),
+    SpecialKey(i32),
+}
+
 struct BridgeState {
     data_dir: Option<PathBuf>,
     native_lib_dir: Option<PathBuf>,
@@ -130,8 +139,8 @@ struct BridgeState {
     secondary_touch: Option<(u16, u16)>,
     launch_rom: Option<PathBuf>,
     rl_session: Option<String>,
-    text_input: Vec<String>,
-    special_keys: Vec<i32>,
+    ime_events: Vec<AndroidImeEvent>,
+    ime_dismissed: bool,
     back_pressed: bool,
     picked_files: HashMap<i32, Option<PathBuf>>,
     custom_driver_result: Option<(Option<PathBuf>, Option<String>)>,
@@ -150,8 +159,8 @@ impl BridgeState {
             secondary_touch: None,
             launch_rom: None,
             rl_session: None,
-            text_input: Vec::new(),
-            special_keys: Vec::new(),
+            ime_events: Vec::new(),
+            ime_dismissed: false,
             back_pressed: false,
             picked_files: HashMap::new(),
             custom_driver_result: None,
@@ -305,22 +314,27 @@ pub fn on_text_input(text: String) {
     if text.is_empty() {
         return;
     }
-    with_state(|s| s.text_input.push(text));
-}
-
-/// Drains all queued Android IME text chunks in FIFO order.
-pub fn take_text_input() -> Vec<String> {
-    with_state(|s| std::mem::take(&mut s.text_input))
+    with_state(|s| s.ime_events.push(AndroidImeEvent::Text(text)));
 }
 
 /// Queues a special non-gamepad Android keycode (`DEL`, `ENTER`, `NUMPAD_ENTER`, `ESCAPE`).
 pub fn on_special_key(code: i32) {
-    with_state(|s| s.special_keys.push(code));
+    with_state(|s| s.ime_events.push(AndroidImeEvent::SpecialKey(code)));
 }
 
-/// Drains all queued Android IME special keycodes in FIFO order.
-pub fn take_special_keys() -> Vec<i32> {
-    with_state(|s| std::mem::take(&mut s.special_keys))
+/// Drains all queued Android IME text chunks and special keycodes in exact FIFO order.
+pub fn take_ime_events() -> Vec<AndroidImeEvent> {
+    with_state(|s| std::mem::take(&mut s.ime_events))
+}
+
+/// Records that the Android soft keyboard was dismissed by the user or `onPause()`.
+pub fn on_ime_dismissed() {
+    with_state(|s| s.ime_dismissed = true);
+}
+
+/// Returns and clears the pending Android IME-dismissed notification.
+pub fn take_ime_dismissed() -> bool {
+    with_state(|s| std::mem::take(&mut s.ime_dismissed))
 }
 
 pub fn poll_back_pressed() -> bool {
@@ -469,10 +483,10 @@ mod imp {
     use jni::{JNIEnv, JavaVM};
 
     use super::{
-        on_gamepad_axes, on_gamepad_button, on_gyro_sample, on_secondary_touch, on_special_key,
-        on_text_input, record_custom_driver_result, record_picked_file, set_data_dir,
-        set_driver_dirs, set_gamepad_connection, set_launch_rom, set_rl_session, set_safe_insets,
-        set_secondary_display_info,
+        on_gamepad_axes, on_gamepad_button, on_gyro_sample, on_ime_dismissed, on_secondary_touch,
+        on_special_key, on_text_input, record_custom_driver_result, record_picked_file,
+        set_data_dir, set_driver_dirs, set_gamepad_connection, set_launch_rom, set_rl_session,
+        set_safe_insets, set_secondary_display_info,
     };
 
     struct JvmHandle {
@@ -582,6 +596,21 @@ mod imp {
         with_activity(|env, act| {
             let p = env.new_string(path.to_string_lossy().as_ref())?;
             env.call_method(act, "shareLogFile", "(Ljava/lang/String;)V", &[JValue::Object(&p)])?;
+            Ok(())
+        })
+    }
+
+    pub fn export_file_to_user(path: &Path, suggested_name: &str, mime_type: &str) -> bool {
+        with_activity(|env, act| {
+            let p = env.new_string(path.to_string_lossy().as_ref())?;
+            let name = env.new_string(suggested_name)?;
+            let mime = env.new_string(mime_type)?;
+            env.call_method(
+                act,
+                "exportFileToUser",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&p), JValue::Object(&name), JValue::Object(&mime)],
+            )?;
             Ok(())
         })
     }
@@ -843,6 +872,15 @@ mod imp {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeOnImeDismissed(
+        mut env: JNIEnv<'_>,
+        thiz: JObject<'_>,
+    ) {
+        register_activity(&mut env, &thiz);
+        on_ime_dismissed();
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "system" fn Java_io_github_anglebrackets_uprisingrecompiled_UprisingActivity_nativeSetGamepadConnected(
         mut env: JNIEnv<'_>,
         thiz: JObject<'_>,
@@ -960,6 +998,10 @@ mod imp {
         false
     }
 
+    pub fn export_file_to_user(_path: &Path, _suggested_name: &str, _mime_type: &str) -> bool {
+        false
+    }
+
     pub fn copy_to_clipboard(_text: &str) -> bool {
         false
     }
@@ -994,10 +1036,10 @@ mod imp {
 }
 
 pub use imp::{
-    app_installed_unix_secs, copy_to_clipboard, finish_and_exit, http_get_text, open_custom_driver_picker,
-    open_saf_document, open_url, push_secondary_screen_frame, set_gyro_enabled, set_orientation_mode,
-    set_secondary_display_mode, set_soft_keyboard_visible, set_task_icon, share_log_file, system_property,
-    vibrate_ms,
+    app_installed_unix_secs, copy_to_clipboard, export_file_to_user, finish_and_exit, http_get_text,
+    open_custom_driver_picker, open_saf_document, open_url, push_secondary_screen_frame,
+    set_gyro_enabled, set_orientation_mode, set_secondary_display_mode, set_soft_keyboard_visible,
+    set_task_icon, share_log_file, system_property, vibrate_ms,
 };
 
 #[cfg(test)]
@@ -1060,20 +1102,26 @@ mod tests {
 
     #[test]
     fn android_ime_text_and_special_keys_drain_in_fifo_order() {
-        let _ = take_text_input();
-        let _ = take_special_keys();
+        let _ = take_ime_events();
 
         on_text_input(String::new());
         on_text_input("Pit".to_owned());
-        on_text_input("★".to_owned());
         on_special_key(keycode::DEL);
+        on_text_input("★".to_owned());
         on_special_key(keycode::ENTER);
         on_special_key(keycode::ESCAPE);
 
-        assert_eq!(take_text_input(), vec!["Pit".to_owned(), "★".to_owned()]);
-        assert!(take_text_input().is_empty());
-        assert_eq!(take_special_keys(), vec![keycode::DEL, keycode::ENTER, keycode::ESCAPE]);
-        assert!(take_special_keys().is_empty());
+        assert_eq!(
+            take_ime_events(),
+            vec![
+                AndroidImeEvent::Text("Pit".to_owned()),
+                AndroidImeEvent::SpecialKey(keycode::DEL),
+                AndroidImeEvent::Text("★".to_owned()),
+                AndroidImeEvent::SpecialKey(keycode::ENTER),
+                AndroidImeEvent::SpecialKey(keycode::ESCAPE),
+            ]
+        );
+        assert!(take_ime_events().is_empty());
     }
 
     #[test]

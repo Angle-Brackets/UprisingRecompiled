@@ -561,17 +561,42 @@ impl Title {
             return Err(FsError::Encrypted(ncch.crypto_method()));
         }
 
-        let exheader_raw = &ncch_data[NcchHeader::SIZE..NcchHeader::SIZE + ExHeader::HASHED_SIZE];
-        let exheader = ExHeader::parse(exheader_raw)?;
+        // Pre-7.x games (like Kid Icarus: Uprising) use crypto_method 0x00 (Slot 0x2C), so
+        // `!ncch.is_decrypted()` alone may still be an encrypted dump (while some plaintext
+        // tools omit the NoCrypto flag). If ExHeader, ExeFS, or RomFS fails to parse when
+        // NoCrypto is clear, report `FsError::Encrypted` instead of a cryptic magic error.
+        let encrypted_flag = !ncch.is_decrypted();
+        let exheader_raw = ncch_data
+            .get(NcchHeader::SIZE..NcchHeader::SIZE + ExHeader::HASHED_SIZE)
+            .ok_or(FsError::NoExecutablePartition)?;
+        let exheader = ExHeader::parse(exheader_raw).map_err(|err| {
+            if encrypted_flag {
+                FsError::Encrypted(ncch.crypto_method())
+            } else {
+                err
+            }
+        })?;
 
         let exefs_offset = ncch_offset + ncch.exefs_offset;
-        let exefs = ExeFs::parse(&data[exefs_offset as usize..])?;
+        let exefs_slice = data.get(exefs_offset as usize..).ok_or(FsError::NoExecutablePartition)?;
+        let exefs = ExeFs::parse(exefs_slice).map_err(|err| {
+            if encrypted_flag {
+                FsError::Encrypted(ncch.crypto_method())
+            } else {
+                err
+            }
+        })?;
 
         // a game reads its data from the RomFS, without one that reads it
         // stops on its first file
         let romfs = if ncch.has_romfs() {
-            let fs = RomFs::parse(data, ncch_offset + ncch.romfs_offset)
-                .map_err(|error| FsError::UnreadableRomFs(error.to_string()))?;
+            let fs = RomFs::parse(data, ncch_offset + ncch.romfs_offset).map_err(|error| {
+                if encrypted_flag {
+                    FsError::Encrypted(ncch.crypto_method())
+                } else {
+                    FsError::UnreadableRomFs(error.to_string())
+                }
+            })?;
             Some(fs)
         } else {
             None

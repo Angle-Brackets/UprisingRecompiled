@@ -269,11 +269,25 @@ void main() {
             }
         } else {
             // Prep stage over bright visible Parchment Mural:
+            // Sync bottom-screen intensity with top-screen mural fade-in so Move Out!, the
+            // 0..9 slider, and the cauldron fade in together with the room instead of popping
+            // at 100% brightness over pitch black on the first frames after Chapter Select.
+            // Dividing by `bot_norm` avoids double-darkening during normal fade-outs where
+            // KIU already fades both screens to black together.
+            float mural_norm = smoothstep(0.02, 0.55, mural_peak);
+            float bot_peak = max(
+                max3(sample_bot_fast(vec2(160.0 / 320.0, 212.0 / 240.0))),
+                max3(sample_bot_fast(vec2(160.0 / 320.0, 224.0 / 240.0)))
+            );
+            float bot_norm = clamp(bot_peak / 0.85, 0.0, 1.0);
+            float bot_sync = (bot_norm > 0.01) ? min(1.0, mural_norm / bot_norm) : mural_norm;
+            vec3 synced_bot = bot_col * bot_sync;
+            float synced_lum = bot_lum * bot_sync;
             // (a) Premultiplied Fire Over blend keeps crimson/orange/cyan flames rich and saturated
             //     over bright parchment without washing out to white or creating dark fringes.
-            float fade_w = mix(m_fade * m_fade, 1.0, smoothstep(0.04, 0.12, bot_lum));
-            float fire_a = smoothstep(0.035, 0.52, bot_lum) * fade_w;
-            col = clamp(col * (1.0 - fire_a * 0.84) + bot_col * fade_w, 0.0, 1.0);
+            float fade_w = mix(m_fade * m_fade, 1.0, smoothstep(0.04, 0.12, synced_lum));
+            float fire_a = smoothstep(0.035, 0.52, synced_lum) * fade_w;
+            col = clamp(col * (1.0 - fire_a * 0.84) + synced_bot * fade_w, 0.0, 1.0);
 
             // (b) Crisp 100%-solid 3D Cauldron pot, Copper Pan, Handles, Piled Hearts, Pointer Line & UI
             if (!in_orig_back) {
@@ -296,9 +310,9 @@ void main() {
                     float thresh_lo = (in_hearts && !in_3d_core) ? 0.12 : 0.045;
                     float thresh_hi = (in_hearts && !in_3d_core) ? 0.25 : 0.14;
                     float solid_a = (in_slider_core || in_wager_core)
-                        ? 1.0
-                        : smoothstep(thresh_lo, thresh_hi, bot_lum);
-                    col = mix(col, bot_col, solid_a);
+                        ? bot_sync
+                        : smoothstep(thresh_lo, thresh_hi, bot_lum) * bot_sync;
+                    col = mix(col, synced_bot, solid_a);
                 }
             }
         }
@@ -325,15 +339,24 @@ void main() {
     }
 
     // 6. Back button tucked cleanly into 16:9 bottom-left corner
+    float back_mural_norm = smoothstep(0.02, 0.55, mural_peak);
+    float back_bot_peak = max(
+        max3(sample_bot_fast(vec2(160.0 / 320.0, 212.0 / 240.0))),
+        max3(sample_bot_fast(vec2(160.0 / 320.0, 224.0 / 240.0)))
+    );
+    float back_bot_norm = clamp(back_bot_peak / 0.85, 0.0, 1.0);
+    float back_sync = hud_vis
+        ? ((back_bot_norm > 0.01) ? min(1.0, back_mural_norm / back_bot_norm) : back_mural_norm)
+        : 1.0;
     vec2 bk_min = vec2(10.5, 201.0);
     vec2 bk_max = vec2(43.0, 232.0);
     vec2 bk_size = bk_max - bk_min;
-    if (p.x >= bk_min.x - 2.0 && p.x <= bk_max.x + 2.0 && p.y >= bk_min.y - 2.0 && p.y <= bk_max.y + 3.0) {
+    if (back_sync > 0.001 && p.x >= bk_min.x - 2.0 && p.x <= bk_max.x + 2.0 && p.y >= bk_min.y - 2.0 && p.y <= bk_max.y + 3.0) {
         vec2 sh_uv = (p - vec2(0.0, 1.2) - bk_min) / bk_size;
         if (sh_uv.x >= 0.0 && sh_uv.x <= 1.0 && sh_uv.y >= 0.0 && sh_uv.y <= 1.0) {
             vec2 sh_b = vec2(1.3, 204.0) + sh_uv * vec2(34.7, 33.3);
             vec3 sh_c = sample_bot_fast(sh_b / vec2(320.0, 240.0));
-            float sh_a = smoothstep(0.09, 0.22, max3(sh_c));
+            float sh_a = smoothstep(0.09, 0.22, max3(sh_c)) * back_sync;
             col = mix(col, vec3(0.0), sh_a * 0.65);
         }
         vec2 bk_uv = (p - bk_min) / bk_size;
@@ -341,8 +364,8 @@ void main() {
             vec2 b_px = vec2(1.3, 204.0) + bk_uv * vec2(34.7, 33.3);
             vec2 bk_duv = (dp / bk_size) * (vec2(34.7, 33.3) / vec2(320.0, 240.0));
             vec3 bk_col = sample_bot(b_px / vec2(320.0, 240.0), bk_duv);
-            float bk_a = smoothstep(0.09, 0.22, max3(bk_col));
-            col = mix(col, bk_col, bk_a);
+            float bk_a = smoothstep(0.09, 0.22, max3(bk_col)) * back_sync;
+            col = mix(col, bk_col * back_sync, bk_a);
         }
     }
 

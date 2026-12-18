@@ -6,14 +6,15 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect
 use crate::gamepad::{button_label, GamepadSnapshot};
 use crate::hud_preview::{HudPreviewCache, PreviewAssetKind};
 use crate::menus::{
-    bind_name, heavy_title, parchment_button, parchment_frame, smootherstep, vine, Action, Menus, SettingsTab,
+    bind_name, heavy_title, parchment_button, parchment_frame, vine, Action, Menus, SettingsTab,
     CONTROLS_HINT_ENABLED, INK, ORANGE, PAPER, PAPER_LINE, PAPER_SHADOW, RED, SHADOW,
 };
 use crate::settings::{
     AchievementPopupMode, AndroidOrientation, ButtonLabels, ButtonPromptStyle, CameraPanMode,
+    GyroSpace,
     CameraSource, Filter,
     FpsLimit, HudCombatMode, HudCorner, HudPowerLabel, HudPreset, HudSettings, InputAtom, KeyBind,
-    Keys, Language, MouseBind, PadButtons, Renderer, Screens, SecondaryDisplayMode, Settings,
+    Keys, Language, MouseBind, PadButtons, PresetExportScope, Renderer, Screens, SecondaryDisplayMode, Settings,
     SprintMode, Stereo3d, TopShape, TouchOverlayMode, VoiceLanguage, WindowMode,
 };
 
@@ -115,9 +116,7 @@ impl Menus {
                 // Scrollable tab content sized to leave room for header + wrapped tab bar + pinned footer.
                 let scroll_max_h = (max_height - 185.0 - tabs_h).max(110.0);
                 let scroll_min_h = scroll_max_h.min(340.0);
-                let tab_eased = smootherstep(self.tab_anim);
-                let tab_alpha = (0.18 + 0.82 * tab_eased).clamp(0.0, 1.0);
-                let tab_shift = ((1.0 - tab_eased) * 22.0 * self.tab_dir).clamp(-22.0, 22.0);
+                let tab_progress = self.tab_anim.clamp(0.0, 1.0);
 
                 let scroll_out = egui::ScrollArea::vertical()
                     .id_salt(("kiu_settings_scroll", self.settings_tab.index()))
@@ -126,39 +125,29 @@ impl Menus {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         crate::pad_nav::set_settings_nav_in_scroll(ui.ctx(), true);
-                        ui.multiply_opacity(tab_alpha);
+                        let layer_id = ui.layer_id();
+                        let start_idx = ui.ctx().graphics_mut(|g| g.entry(layer_id).next_idx());
                         let content_w = (ui.available_width() - 8.0).max(240.0);
-                        let base_rect = ui.available_rect_before_wrap();
-                        let shifted_rect = egui::Rect::from_min_size(
-                            pos2(base_rect.min.x + tab_shift, base_rect.min.y),
-                            vec2(content_w, base_rect.height().max(1.0)),
-                        );
-                        let inner_resp = ui.scope_builder(
-                            egui::UiBuilder::new().max_rect(shifted_rect),
-                            |ui| {
-                                ui.set_width(content_w);
-                                match self.settings_tab {
-                                    SettingsTab::Graphics => tab_graphics(ui, self, settings, &mut actions),
-                                    SettingsTab::Hud => tab_hud(
-                                        ui,
-                                        settings,
-                                        &mut self.hud_combat_mode,
-                                        hud_preview,
-                                        &mut open_hud_editor,
-                                    ),
-                                    SettingsTab::AudioWindow => tab_audio_window(ui, self, settings, &mut actions),
-                                    SettingsTab::Controls => tab_controls(ui, self, settings),
-                                    SettingsTab::Controller => tab_controller(ui, self, settings, pad_snapshot, &mut actions),
-                                    SettingsTab::Mods => tab_mods(ui, self, settings, &mut actions),
-                                    SettingsTab::System => tab_system(ui, self, settings, &mut actions),
-                                    SettingsTab::Community => tab_community(ui, &mut actions),
-                                }
-                                ui.add_space(6.0);
-                            },
-                        );
-                        // Ensure the ScrollArea tracks the true vertical extent even while sliding horizontally.
-                        let used_h = (inner_resp.response.rect.max.y - base_rect.min.y).max(0.0);
-                        ui.allocate_space(vec2(content_w, (used_h - (ui.cursor().min.y - base_rect.min.y)).max(0.0)));
+                        ui.set_width(content_w);
+                        match self.settings_tab {
+                            SettingsTab::Graphics => tab_graphics(ui, self, settings, &mut actions),
+                            SettingsTab::Hud => tab_hud(
+                                ui,
+                                self,
+                                settings,
+                                hud_preview,
+                                &mut open_hud_editor,
+                                &mut actions,
+                            ),
+                            SettingsTab::AudioWindow => tab_audio_window(ui, self, settings, &mut actions),
+                            SettingsTab::Controls => tab_controls(ui, self, settings, &mut actions),
+                            SettingsTab::Controller => tab_controller(ui, self, settings, pad_snapshot, &mut actions),
+                            SettingsTab::Mods => tab_mods(ui, self, settings, &mut actions),
+                            SettingsTab::System => tab_system(ui, self, settings, &mut actions),
+                            SettingsTab::Community => tab_community(ui, &mut actions),
+                        }
+                        ui.add_space(6.0);
+                        Menus::stagger_fly_in_up(ui.ctx(), layer_id, start_idx, tab_progress);
                         crate::pad_nav::set_settings_nav_in_scroll(ui.ctx(), false);
                     });
                 crate::pad_nav::record_settings_scroll(
@@ -287,7 +276,7 @@ impl Menus {
         let avail = ui.available_width();
 
         let draw_tab = |ui: &mut Ui, tab: SettingsTab, w: f32, h: f32, active: bool| -> bool {
-            let mut resp = parchment_button(ui, tab.label(), vec2(w, h), active);
+            let mut resp = crate::menus::parchment_tab_button(ui, tab.label(), vec2(w, h), active);
             crate::pad_nav::record_settings_tab(ui.ctx(), resp.id, active);
             if tab == SettingsTab::System && has_update {
                 let badge_pos = pos2(resp.rect.right() - 4.0, resp.rect.top() + 3.0);
@@ -364,7 +353,7 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
             row(
                 ui,
                 "Backend",
-                "Graphics API used to present frames. Takes effect after a restart; the new one must then be kept, or it goes back on its own after 15 seconds.",
+                "Graphics API used to present frames. Vulkan is strongly recommended; OpenGL (Software) is a legacy fallback and is not performant. Takes effect after a restart; the new one must then be kept, or it goes back on its own after 15 seconds.",
                 |ui| {
                     #[cfg(target_os = "android")]
                     {
@@ -375,21 +364,36 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                     {
                         let previous = settings.renderer;
                         let response = ui
-                            .horizontal(|ui| {
-                                let combo = egui::ComboBox::from_id_salt("kiu_renderer")
-                                    .width(cw)
-                                    .selected_text(settings.renderer.name())
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut settings.renderer, Renderer::Vulkan, "Vulkan");
-                                        ui.selectable_value(&mut settings.renderer, Renderer::OpenGl, "OpenGL");
+                            .vertical(|ui| {
+                                let combo = ui
+                                    .horizontal(|ui| {
+                                        let combo = egui::ComboBox::from_id_salt("kiu_renderer")
+                                            .width(cw)
+                                            .selected_text(settings.renderer.display_name())
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(&mut settings.renderer, Renderer::Vulkan, Renderer::Vulkan.display_name());
+                                                ui.selectable_value(&mut settings.renderer, Renderer::OpenGl, Renderer::OpenGl.display_name());
+                                            })
+                                            .response;
+                                        if menus.active_renderer.is_some_and(|active| active != settings.renderer)
+                                            && parchment_button(ui, "Restart Now", vec2(120.0, 26.0), true)
+                                                .on_hover_text("Restarts with the new backend. You will be asked to keep it.")
+                                                .clicked()
+                                        {
+                                            actions.push(Action::RestartForBackend);
+                                        }
+                                        combo
                                     })
-                                    .response;
-                                if menus.active_renderer.is_some_and(|active| active != settings.renderer)
-                                    && parchment_button(ui, "Restart Now", vec2(120.0, 26.0), true)
-                                        .on_hover_text("Restarts with the new backend. You will be asked to keep it.")
-                                        .clicked()
-                                {
-                                    actions.push(Action::RestartForBackend);
+                                    .inner;
+                                if settings.renderer == Renderer::OpenGl {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Warning: OpenGL (Software) is a legacy fallback and is not performant for 3D gameplay.")
+                                                .small()
+                                                .color(Color32::from_rgb(168, 34, 34)),
+                                        )
+                                        .wrap(),
+                                    );
                                 }
                                 combo
                             })
@@ -464,7 +468,7 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                 ui.checkbox(&mut settings.hardware_rasterizer, "")
             });
             let gpu = settings.hardware_rasterizer;
-            row(ui, "Internal resolution", "Internal 3D rendering resolution (changes live; up to 16x = 6400x3840).", |ui| {
+            row(ui, "Internal resolution", "Internal 3D rendering resolution (changes live; up to 16x = 6400x3840). Values above 1x also enable edge-directed upscaling for intro and cutscene FMVs.", |ui| {
                 ui.add_enabled(
                     gpu,
                     egui::Slider::new(&mut settings.resolution, 1..=zakuro_gpu::MAX_SCALE).custom_formatter(|v, _| {
@@ -499,10 +503,35 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                     })
                     .response
             });
+            let can_native_60 = settings.recompiled && settings.fps_limit != FpsLimit::Fps30;
+            row(
+                ui,
+                "Native 60 FPS",
+                "Runs Kid Icarus: Uprising's gameplay simulation natively at 60 Hz with 0 frames of interpolation latency (requires Native AOT recompiled code and an FPS limit above 30). Automatically falls back to 30 FPS in Together Mode and during 30 FPS cutscenes/movies. Pairs with Frame interpolation for 90–240/Uncapped FPS.",
+                |ui| {
+                    ui.add_enabled(can_native_60, egui::Checkbox::new(&mut settings.native_60fps, ""))
+                },
+            );
             let interpolates = gpu && settings.renderer == Renderer::Vulkan && settings.fps_limit != FpsLimit::Fps30;
-            row(ui, "Frame interpolation", "Interpolates 3D motion between Kid Icarus's 30 fps frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). Adds ~1 game frame (~33 ms) of input latency — disable for snappiest raw aiming at 30 fps. Requires GPU + Vulkan.", |ui| {
-                ui.add_enabled(interpolates, egui::Checkbox::new(&mut settings.frame_interpolation, ""))
-            });
+            row(
+                ui,
+                "Frame interpolation",
+                "Interpolates 3D motion between rendered frames to match your FPS limit (60, 90, 120, 144, 165, 240, or Uncapped). At 30 FPS base, adds ~1 game frame (~33 ms) of input latency; with Native 60 FPS and an FPS limit above 60, interpolates native 60 Hz frames. Requires GPU + Vulkan.",
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let resp = ui.add_enabled(interpolates, egui::Checkbox::new(&mut settings.frame_interpolation, ""));
+                        if settings.native_60fps && settings.fps_limit == FpsLimit::Fps60 {
+                            ui.label(
+                                RichText::new("Applies to Together Mode (30→60 fallback) or >60 FPS limit")
+                                    .small()
+                                    .color(MUTED_INK),
+                            );
+                        }
+                        resp
+                    })
+                    .inner
+                },
+            );
             row(ui, "VSync", "Syncs frames to display refresh. Disable for lowest mouse-aim latency or uncapped FPS above your monitor's refresh rate.", |ui| {
                 ui.checkbox(&mut settings.vsync, "")
             });
@@ -651,34 +680,36 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                     },
                 );
                 let sec_info = crate::android_bridge::secondary_display_info();
-                row(
-                    ui,
-                    "Dual-screen display",
-                    "Routes the second 3DS screen (with direct touch) to a secondary physical display on dual-screen devices (AYN Thor, Ayaneo Pocket DS, Retroid Dual Screen, LG Dual Screen, or USB-C/HDMI).",
-                    |ui| {
-                        ui.vertical(|ui| {
-                            egui::ComboBox::from_id_salt("kiu_android_secondary_display")
-                                .width(cw)
-                                .selected_text(settings.android_secondary_display.name())
-                                .show_ui(ui, |ui| {
-                                    for mode in SecondaryDisplayMode::ALL {
-                                        ui.selectable_value(&mut settings.android_secondary_display, mode, mode.name());
-                                    }
-                                });
-                            let status = match sec_info {
-                                Some((w, h)) => format!("2nd display connected ({w}×{h})"),
-                                None => "No 2nd display detected".to_owned(),
-                            };
-                            let color = if sec_info.is_some() {
-                                Color32::from_rgb(36, 118, 56)
-                            } else {
-                                MUTED_INK
-                            };
-                            ui.label(RichText::new(status).small().color(color));
-                        })
-                        .response
-                    },
-                );
+                if sec_info.is_some() || settings.android_secondary_display != SecondaryDisplayMode::Off {
+                    row(
+                        ui,
+                        "Display mode",
+                        "Choose between 16:9 Single Screen mode or native Dual Screen mode on dual-screen Android devices (AYN Thor, Ayaneo Pocket DS, Retroid Dual Screen, LG Dual Screen, or USB-C/HDMI).",
+                        |ui| {
+                            ui.vertical(|ui| {
+                                egui::ComboBox::from_id_salt("kiu_android_secondary_display")
+                                    .width(cw)
+                                    .selected_text(settings.android_secondary_display.name())
+                                    .show_ui(ui, |ui| {
+                                        for mode in SecondaryDisplayMode::ALL {
+                                            ui.selectable_value(&mut settings.android_secondary_display, mode, mode.name());
+                                        }
+                                    });
+                                let status = match sec_info {
+                                    Some((w, h)) => format!("2nd display connected ({w}×{h})"),
+                                    None => "2nd display disconnected (using Single Screen)".to_owned(),
+                                };
+                                let color = if sec_info.is_some() {
+                                    Color32::from_rgb(36, 118, 56)
+                                } else {
+                                    MUTED_INK
+                                };
+                                ui.label(RichText::new(status).small().color(color));
+                            })
+                            .response
+                        },
+                    );
+                }
             }
             row(ui, "Upscaling filter", "How screen pixels are filtered when scaled to your window.", |ui| {
                 egui::ComboBox::from_id_salt("kiu_filter")
@@ -820,6 +851,9 @@ struct HudProfileView {
     portrait_scale: f32,
     subtitle_scale: f32,
     subtitle_offset: [f32; 2],
+    subtitle_color: [u8; 3],
+    power_label_offset: [f32; 2],
+    power_label_color: [u8; 3],
     hud_scale: f32,
     hud_opacity: f32,
     health_scale: f32,
@@ -849,6 +883,9 @@ impl HudProfileView {
                 portrait_scale: hud.portrait_scale,
                 subtitle_scale: hud.subtitle_scale,
                 subtitle_offset: hud.subtitle_offset,
+                subtitle_color: hud.subtitle_color,
+                power_label_offset: hud.power_label_offset,
+                power_label_color: hud.power_label_color,
                 hud_scale: hud.hud_scale,
                 hud_opacity: hud.hud_opacity,
                 health_scale: hud.health_scale,
@@ -874,6 +911,9 @@ impl HudProfileView {
                 portrait_scale: hud.air.portrait_scale,
                 subtitle_scale: hud.air.subtitle_scale,
                 subtitle_offset: hud.air.subtitle_offset,
+                subtitle_color: hud.air.subtitle_color,
+                power_label_offset: zakuro_gpu::hud::DEFAULT_POWER_LABEL_OFFSET,
+                power_label_color: hud.power_label_color,
                 hud_scale: hud.air.hud_scale,
                 hud_opacity: hud.air.hud_opacity,
                 health_scale: hud.air.health_scale,
@@ -909,6 +949,8 @@ struct HudPreviewLayout {
     portrait_right: [f32; 4],
     subtitles: [f32; 4],
     subtitles_eff_scale: f32,
+    power_label: [f32; 4],
+    power_label_eff_scale: f32,
     health: [f32; 4],
     score: [f32; 4],
     counters: [f32; 4],
@@ -968,6 +1010,21 @@ impl HudPreviewLayout {
             zakuro_gpu::hud::resolve_island_for_config(zakuro_gpu::hud::HudIslandKind::Powers, &gpu_cfg, sx);
         let (subtitles_eff_scale, subtitles) =
             zakuro_gpu::hud::resolve_subtitle_rect(p.subtitle_scale, p.subtitle_offset, sx);
+        let (power_label_eff_scale, mut power_label) = zakuro_gpu::hud::resolve_power_label_rect(
+            p.hud_scale,
+            p.powers_scale,
+            p.power_label_offset,
+            sx,
+        );
+        if p.power_label_offset[0].abs() < 0.5
+            && p.power_label_offset[1].abs() < 0.5
+            && p.show_subtitles
+            && subtitles[1] > 140.0
+        {
+            // Match in-game `flush_portraits` automatic lift above subtitles when using the default position.
+            let lifted_center_y = (subtitles[1] - 11.0).clamp(40.0, 214.0);
+            power_label[1] = (lifted_center_y - power_label[3] * 0.5).clamp(0.0, (240.0 - power_label[3]).max(0.0));
+        }
 
         let powers_above_bar = mode == HudCombatMode::Ground && p.power_label == HudPowerLabel::AboveBar;
         let (powers_tray_y, powers_tray_w, powers_tray_h, powers_bubble_h) = if powers_above_bar {
@@ -986,6 +1043,8 @@ impl HudPreviewLayout {
             portrait_right,
             subtitles,
             subtitles_eff_scale,
+            power_label,
+            power_label_eff_scale,
             health,
             score,
             counters,
@@ -1320,21 +1379,23 @@ fn paint_hud_scene(
                 draw_preview_powers(painter, c, x, layout.powers_tray_y, layout.powers_tray_w, layout.powers_tray_h, op);
             }
             if layout.powers_above_bar {
-                draw_preview_power_bubble(painter, c, x, y, w, layout.powers_bubble_h, op);
+                draw_preview_power_bubble(painter, c, x, y, w, layout.powers_bubble_h, op, p.power_label_color);
             } else if p.power_label == HudPowerLabel::Bottom {
-                let lift_y = if p.show_subtitles && layout.subtitles[1] > 140.0 {
-                    (layout.subtitles[1] - 11.0).clamp(40.0, 214.0)
-                } else {
-                    222.0
-                };
-                draw_preview_power_bottom_label(painter, c, op, powers_eff_scale, lift_y);
+                draw_preview_power_bottom_label(
+                    painter,
+                    c,
+                    layout.power_label,
+                    op,
+                    layout.power_label_eff_scale.min(powers_eff_scale),
+                    p.power_label_color,
+                );
             }
         }
     }
 
     // 9. Dialogue Subtitles (centered between portraits, drawn over portraits with dark drop shadow).
     if p.show_subtitles {
-        draw_preview_subtitles(painter, c, layout.subtitles, layout.subtitles_eff_scale);
+        draw_preview_subtitles(painter, c, layout.subtitles, layout.subtitles_eff_scale, p.subtitle_color);
     }
 }
 
@@ -1609,6 +1670,7 @@ fn draw_hud_preview(
 enum EditorWidget {
     Counters,
     Powers,
+    PowerLabel,
     Buffs,
     ItemCard,
     Health,
@@ -1618,9 +1680,10 @@ enum EditorWidget {
 }
 
 impl EditorWidget {
-    const ALL: [EditorWidget; 8] = [
+    const ALL: [EditorWidget; 9] = [
         EditorWidget::Counters,
         EditorWidget::Powers,
+        EditorWidget::PowerLabel,
         EditorWidget::Buffs,
         EditorWidget::ItemCard,
         EditorWidget::Health,
@@ -1640,11 +1703,12 @@ impl EditorWidget {
     ];
 
     /// Display order for the visibility toggle pills strip beneath the preview canvas.
-    const TOGGLE_ORDER: [EditorWidget; 8] = [
+    const TOGGLE_ORDER: [EditorWidget; 9] = [
         EditorWidget::Health,
         EditorWidget::Score,
         EditorWidget::Counters,
         EditorWidget::Powers,
+        EditorWidget::PowerLabel,
         EditorWidget::Buffs,
         EditorWidget::ItemCard,
         EditorWidget::Portraits,
@@ -1679,6 +1743,7 @@ impl EditorWidget {
         match self {
             EditorWidget::Counters => "hud_ed_counters",
             EditorWidget::Powers => "hud_ed_powers",
+            EditorWidget::PowerLabel => "hud_ed_power_label",
             EditorWidget::Buffs => "hud_ed_buffs",
             EditorWidget::ItemCard => "hud_ed_item_card",
             EditorWidget::Health => "hud_ed_health",
@@ -1692,6 +1757,7 @@ impl EditorWidget {
         match (self, mode) {
             (EditorWidget::Powers, HudCombatMode::Air) => "Special Orbs",
             (EditorWidget::Powers, HudCombatMode::Ground) => "Powers",
+            (EditorWidget::PowerLabel, _) => "Power Name",
             (EditorWidget::Counters, _) => "Counters",
             (EditorWidget::Buffs, _) => "Buffs",
             (EditorWidget::ItemCard, _) => "Pickups",
@@ -1707,10 +1773,23 @@ impl EditorWidget {
             self,
             EditorWidget::Counters
                 | EditorWidget::Powers
+                | EditorWidget::PowerLabel
                 | EditorWidget::Buffs
                 | EditorWidget::ItemCard
                 | EditorWidget::Subtitles
         )
+    }
+
+    fn is_movable_in(self, hud: &HudSettings, mode: HudCombatMode) -> bool {
+        match (self, mode) {
+            (EditorWidget::PowerLabel, HudCombatMode::Ground) => hud.power_label == HudPowerLabel::Bottom,
+            (EditorWidget::PowerLabel, HudCombatMode::Air) => false,
+            _ => self.is_movable(),
+        }
+    }
+
+    fn is_resizable(self) -> bool {
+        self != EditorWidget::PowerLabel
     }
 
     fn scale_range(self) -> std::ops::RangeInclusive<f32> {
@@ -1727,7 +1806,7 @@ impl EditorWidget {
                 EditorWidget::Health => hud.health_scale,
                 EditorWidget::Score => hud.score_scale,
                 EditorWidget::Counters => hud.counters_scale,
-                EditorWidget::Powers => hud.powers_scale,
+                EditorWidget::Powers | EditorWidget::PowerLabel => hud.powers_scale,
                 EditorWidget::Buffs => hud.buffs_scale,
                 EditorWidget::ItemCard => hud.item_card_scale,
                 EditorWidget::Portraits => hud.portrait_scale,
@@ -1741,13 +1820,16 @@ impl EditorWidget {
                 EditorWidget::ItemCard => hud.air.item_card_scale,
                 EditorWidget::Portraits => hud.air.portrait_scale,
                 EditorWidget::Subtitles => hud.air.subtitle_scale,
-                EditorWidget::Buffs => 1.0,
+                EditorWidget::Buffs | EditorWidget::PowerLabel => 1.0,
             },
         }
     }
 
-    fn scale_mut_in<'a>(self, hud: &'a mut HudSettings, mode: HudCombatMode) -> &'a mut f32 {
-        match mode {
+    fn scale_mut_in<'a>(self, hud: &'a mut HudSettings, mode: HudCombatMode) -> Option<&'a mut f32> {
+        if !self.is_resizable() {
+            return None;
+        }
+        Some(match mode {
             HudCombatMode::Ground => match self {
                 EditorWidget::Health => &mut hud.health_scale,
                 EditorWidget::Score => &mut hud.score_scale,
@@ -1757,6 +1839,7 @@ impl EditorWidget {
                 EditorWidget::ItemCard => &mut hud.item_card_scale,
                 EditorWidget::Portraits => &mut hud.portrait_scale,
                 EditorWidget::Subtitles => &mut hud.subtitle_scale,
+                EditorWidget::PowerLabel => unreachable!(),
             },
             HudCombatMode::Air => match self {
                 EditorWidget::Health => &mut hud.air.health_scale,
@@ -1767,23 +1850,27 @@ impl EditorWidget {
                 EditorWidget::Portraits => &mut hud.air.portrait_scale,
                 EditorWidget::Subtitles => &mut hud.air.subtitle_scale,
                 EditorWidget::Buffs => &mut hud.buffs_scale,
+                EditorWidget::PowerLabel => unreachable!(),
             },
-        }
+        })
     }
 
     fn set_scale_in(self, hud: &mut HudSettings, mode: HudCombatMode, val: f32) {
+        let Some(slot) = self.scale_mut_in(hud, mode) else {
+            return;
+        };
         let range = self.scale_range();
         let clamped = if val.is_finite() {
             val.clamp(*range.start(), *range.end())
         } else {
             1.0
         };
-        *self.scale_mut_in(hud, mode) = clamped;
+        *slot = clamped;
     }
 
     /// This element's own opacity (multiplied by the profile's HUD opacity), for the
-    /// mirrored islands the HUD opacity fades; `None` for Health, Score, Portraits and
-    /// Subtitles, which it does not touch, and for Buffs in Air Combat.
+    /// mirrored islands the HUD opacity fades; `None` for Health, Score, Portraits,
+    /// PowerLabel, and Subtitles, which it does not touch, and for Buffs in Air Combat.
     fn opacity_mut_in<'a>(self, hud: &'a mut HudSettings, mode: HudCombatMode) -> Option<&'a mut f32> {
         match mode {
             HudCombatMode::Ground => match self {
@@ -1807,6 +1894,7 @@ impl EditorWidget {
             HudCombatMode::Ground => match self {
                 EditorWidget::Counters => hud.show_counters,
                 EditorWidget::Powers => hud.show_powers,
+                EditorWidget::PowerLabel => hud.show_powers && hud.power_label != HudPowerLabel::Off,
                 EditorWidget::Buffs => hud.show_buffs,
                 EditorWidget::ItemCard => hud.show_item_cards,
                 EditorWidget::Health => hud.show_health,
@@ -1822,13 +1910,26 @@ impl EditorWidget {
                 EditorWidget::Score => hud.air.show_score,
                 EditorWidget::Portraits => hud.air.show_portraits,
                 EditorWidget::Subtitles => hud.air.show_subtitles,
-                EditorWidget::Buffs => false,
+                EditorWidget::Buffs | EditorWidget::PowerLabel => false,
             },
         }
     }
 
-    fn visible_mut_in<'a>(self, hud: &'a mut HudSettings, mode: HudCombatMode) -> &'a mut bool {
-        match mode {
+    fn set_visible_in(self, hud: &mut HudSettings, mode: HudCombatMode, visible: bool) {
+        if self == EditorWidget::PowerLabel {
+            if mode == HudCombatMode::Ground {
+                if visible {
+                    hud.show_powers = true;
+                    if hud.power_label == HudPowerLabel::Off {
+                        hud.power_label = HudPowerLabel::Bottom;
+                    }
+                } else {
+                    hud.power_label = HudPowerLabel::Off;
+                }
+            }
+            return;
+        }
+        let flag = match mode {
             HudCombatMode::Ground => match self {
                 EditorWidget::Counters => &mut hud.show_counters,
                 EditorWidget::Powers => &mut hud.show_powers,
@@ -1838,6 +1939,7 @@ impl EditorWidget {
                 EditorWidget::Score => &mut hud.show_score,
                 EditorWidget::Portraits => &mut hud.show_portraits,
                 EditorWidget::Subtitles => &mut hud.show_subtitles,
+                EditorWidget::PowerLabel => unreachable!(),
             },
             HudCombatMode::Air => match self {
                 EditorWidget::Counters => &mut hud.air.show_counters,
@@ -1848,19 +1950,22 @@ impl EditorWidget {
                 EditorWidget::Portraits => &mut hud.air.show_portraits,
                 EditorWidget::Subtitles => &mut hud.air.show_subtitles,
                 EditorWidget::Buffs => &mut hud.show_buffs,
+                EditorWidget::PowerLabel => unreachable!(),
             },
-        }
+        };
+        *flag = visible;
     }
 
     fn toggle_visible_in(self, hud: &mut HudSettings, mode: HudCombatMode) {
-        let flag = self.visible_mut_in(hud, mode);
-        *flag = !*flag;
+        let next = !self.is_visible_in(hud, mode);
+        self.set_visible_in(hud, mode, next);
     }
 
     fn rect_400(self, layout: &HudPreviewLayout) -> [f32; 4] {
         match self {
             EditorWidget::Counters => layout.counters,
             EditorWidget::Powers => layout.powers,
+            EditorWidget::PowerLabel => layout.power_label,
             EditorWidget::Buffs => layout.buffs,
             EditorWidget::ItemCard => layout.item_card,
             EditorWidget::Health => layout.health,
@@ -1917,6 +2022,13 @@ impl EditorWidget {
             }
             return;
         }
+        if self == EditorWidget::PowerLabel {
+            if mode == HudCombatMode::Ground {
+                hud.power_label = HudPowerLabel::Bottom;
+                hud.power_label_offset = zakuro_gpu::hud::screen_pos_to_power_label_offset(screen_pos, screen_size);
+            }
+            return;
+        }
         let w_5x3 = (screen_size[0] / PREVIEW_SCALE_X).max(0.0);
         let canon_x = zakuro_gpu::hud::screen_x_to_custom_x(screen_pos[0], w_5x3, PREVIEW_SCALE_X);
         self.set_custom_pos_in(hud, mode, [canon_x, screen_pos[1]]);
@@ -1944,7 +2056,8 @@ impl EditorWidget {
                 EditorWidget::Health
                 | EditorWidget::Score
                 | EditorWidget::Portraits
-                | EditorWidget::Subtitles => {}
+                | EditorWidget::Subtitles
+                | EditorWidget::PowerLabel => {}
             },
             HudCombatMode::Air => match self {
                 EditorWidget::Counters => {
@@ -1963,13 +2076,14 @@ impl EditorWidget {
                 | EditorWidget::Health
                 | EditorWidget::Score
                 | EditorWidget::Portraits
-                | EditorWidget::Subtitles => {}
+                | EditorWidget::Subtitles
+                | EditorWidget::PowerLabel => {}
             },
         }
     }
 
     /// Resets this element's per-element scale and opacity (back to `100%`) and its
-    /// position/anchor (back to `Default` if movable).
+    /// position/anchor/text color (back to `Default` if movable or tinted).
     fn reset_element_in(self, hud: &mut HudSettings, mode: HudCombatMode) {
         self.set_scale_in(hud, mode, 1.0);
         if let Some(opacity) = self.opacity_mut_in(hud, mode) {
@@ -1985,6 +2099,10 @@ impl EditorWidget {
                     hud.powers_anchor = HudCorner::Default;
                     hud.powers_pos = HudSettings::DEFAULT_POWERS_POS;
                 }
+                EditorWidget::PowerLabel => {
+                    hud.power_label_offset = zakuro_gpu::hud::DEFAULT_POWER_LABEL_OFFSET;
+                    hud.power_label_color = zakuro_gpu::hud::DEFAULT_TEXT_COLOR;
+                }
                 EditorWidget::Buffs => {
                     hud.buffs_anchor = HudCorner::Default;
                     hud.buffs_pos = HudSettings::DEFAULT_BUFFS_POS;
@@ -1999,6 +2117,7 @@ impl EditorWidget {
                 }
                 EditorWidget::Subtitles => {
                     hud.subtitle_offset = zakuro_gpu::hud::DEFAULT_SUBTITLE_OFFSET;
+                    hud.subtitle_color = zakuro_gpu::hud::DEFAULT_TEXT_COLOR;
                 }
                 EditorWidget::Health | EditorWidget::Score | EditorWidget::Portraits => {}
             },
@@ -2021,8 +2140,10 @@ impl EditorWidget {
                 }
                 EditorWidget::Subtitles => {
                     hud.air.subtitle_offset = zakuro_gpu::hud::DEFAULT_SUBTITLE_OFFSET;
+                    hud.air.subtitle_color = zakuro_gpu::hud::DEFAULT_TEXT_COLOR;
                 }
                 EditorWidget::Buffs
+                | EditorWidget::PowerLabel
                 | EditorWidget::Health
                 | EditorWidget::Score
                 | EditorWidget::Portraits => {}
@@ -2051,6 +2172,12 @@ impl EditorWidget {
             (EditorWidget::Portraits, _) => "Pinned Bottom".to_owned(),
             (EditorWidget::Subtitles, HudCombatMode::Ground) => fmt_sub_offset(hud.subtitle_offset),
             (EditorWidget::Subtitles, HudCombatMode::Air) => fmt_sub_offset(hud.air.subtitle_offset),
+            (EditorWidget::PowerLabel, HudCombatMode::Ground) => match hud.power_label {
+                HudPowerLabel::Bottom => fmt_sub_offset(hud.power_label_offset),
+                HudPowerLabel::AboveBar => "Above Powers Bar".to_owned(),
+                HudPowerLabel::Off => "Hidden".to_owned(),
+            },
+            (EditorWidget::PowerLabel, HudCombatMode::Air) => "Ground only".to_owned(),
             (EditorWidget::Counters, HudCombatMode::Ground) => fmt_anchor(hud.counters_anchor, hud.counters_pos),
             (EditorWidget::Powers, HudCombatMode::Ground) => fmt_anchor(hud.powers_anchor, hud.powers_pos),
             (EditorWidget::Buffs, HudCombatMode::Ground) => fmt_anchor(hud.buffs_anchor, hud.buffs_pos),
@@ -2182,6 +2309,7 @@ fn compute_corner_resize(
         }
         EditorWidget::Counters
         | EditorWidget::Powers
+        | EditorWidget::PowerLabel
         | EditorWidget::Buffs
         | EditorWidget::ItemCard
         | EditorWidget::Subtitles => corner.opposite(),
@@ -2367,7 +2495,7 @@ fn hud_element_toggle_pill(
     select_tip: &str,
 ) -> HudElementPillAction {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let check_zone_w = (size.y + 4.0).clamp(24.0, 32.0).min(size.x * 0.45);
+    let check_zone_w = (size.y - 1.0).clamp(22.0, 26.0).min(size.x * 0.42);
     let check_hit_rect = Rect::from_min_max(rect.min, pos2(rect.min.x + check_zone_w, rect.max.y));
     let label_hit_rect = Rect::from_min_max(pos2(rect.min.x + check_zone_w, rect.min.y), rect.max);
 
@@ -2472,10 +2600,10 @@ fn hud_element_toggle_pill(
             );
         }
 
-        let font = FontId::proportional(if size.x < 92.0 { 11.2 } else { 12.0 });
+        let font = FontId::proportional(if size.x < 88.0 { 10.6 } else if size.x < 104.0 { 11.2 } else { 12.0 });
         let galley = painter.layout_no_wrap(label.to_owned(), font, text_color);
-        let text_x = sep_x + if size.x < 92.0 { 5.0 } else { 7.0 };
-        let text_clip = Rect::from_min_max(pos2(sep_x + 2.0, btn_rect.min.y), pos2(btn_rect.max.x - 4.0, btn_rect.max.y));
+        let text_x = sep_x + if size.x < 88.0 { 4.5 } else { 6.5 };
+        let text_clip = Rect::from_min_max(pos2(sep_x + 2.0, btn_rect.min.y), pos2(btn_rect.max.x - 3.0, btn_rect.max.y));
         painter.with_clip_rect(text_clip).galley(
             pos2(text_x, btn_rect.center().y - galley.size().y * 0.5),
             galley,
@@ -2579,6 +2707,148 @@ fn draw_resize_handle(painter: &egui::Painter, center: Pos2, active_or_hovered: 
 }
 
 /// Draws a crisp dark-ink & gold floating percentage pill (e.g. `125%`) while corner-resizing.
+/// Curated high-contrast text color swatches for dialogue subtitles and power names.
+const TEXT_COLOR_PRESETS: [(&str, [u8; 3]); 6] = [
+    ("White (Default)", [255, 255, 255]),
+    ("Warm Gold", [255, 224, 102]),
+    ("Sky Cyan", [135, 232, 255]),
+    ("Mint", [145, 255, 175]),
+    ("Coral Pink", [255, 165, 195]),
+    ("Lavender", [205, 175, 255]),
+];
+
+/// Compact row of KIU parchment-framed color swatches, an `egui` RGB picker button, and a
+/// one-click Default reset when non-white. Returns `true` when `color` changed.
+fn draw_text_color_picker(ui: &mut Ui, id_salt: &str, color: &mut [u8; 3], compact: bool) -> bool {
+    let mut changed = false;
+    ui.push_id(id_salt, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(if compact { 4.0 } else { 5.0 }, 4.0);
+            let sz = if compact { 16.0 } else { 18.0 };
+            for (name, rgb) in TEXT_COLOR_PRESETS {
+                let selected = *color == rgb;
+                let (rect, resp) = ui.allocate_exact_size(vec2(sz, sz), Sense::click());
+                if ui.is_rect_visible(rect) {
+                    let painter = ui.painter();
+                    let fill = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                    let round = CornerRadius::same(4);
+                    painter.rect_filled(rect, round, fill);
+                    let stroke = if selected {
+                        Stroke::new(2.0, RED)
+                    } else if resp.hovered() {
+                        Stroke::new(1.5, INK)
+                    } else {
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(36, 30, 28, 170))
+                    };
+                    painter.rect_stroke(rect, round, stroke, StrokeKind::Inside);
+                }
+                if resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if *color != rgb {
+                        *color = rgb;
+                        changed = true;
+                    }
+                }
+            }
+            if ui
+                .color_edit_button_srgb(color)
+                .on_hover_text("Pick any custom RGB text color.")
+                .changed()
+            {
+                changed = true;
+            }
+            if *color != zakuro_gpu::hud::DEFAULT_TEXT_COLOR {
+                let reset_w = if compact { 44.0 } else { 56.0 };
+                let reset_h = if compact { 20.0 } else { 22.0 };
+                if parchment_button(ui, "Reset", vec2(reset_w, reset_h), false)
+                    .on_hover_text("Restore default white text color.")
+                    .clicked()
+                {
+                    *color = zakuro_gpu::hud::DEFAULT_TEXT_COLOR;
+                    changed = true;
+                }
+            }
+        });
+    });
+    changed
+}
+
+/// Reusable "PRESETS & BACKUP" section for exporting/importing portable `.toml` controller and UI presets.
+fn draw_preset_transfer_section(
+    ui: &mut Ui,
+    menus: &Menus,
+    actions: &mut Vec<Action>,
+    primary_scope: PresetExportScope,
+    id_salt: &str,
+) {
+    let col_w = label_col_width(ui);
+    ui.add_space(12.0);
+    plate(ui, "PRESETS & BACKUP");
+    if let Some((is_err, msg)) = &menus.preset_notice {
+        let (fill, stroke, fg) = if *is_err {
+            (Color32::from_rgb(252, 232, 230), RED, RED)
+        } else {
+            (PAPER_LINE, PAPER_SHADOW, INK)
+        };
+        egui::Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(1.1, stroke))
+            .corner_radius(6)
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(msg).small().color(fg));
+            });
+        ui.add_space(6.0);
+    }
+    let primary_label = match primary_scope {
+        PresetExportScope::Controls => "Export Controls...",
+        PresetExportScope::Ui => "Export UI & HUD...",
+        PresetExportScope::Both => "Export Controls + UI...",
+    };
+    egui::Grid::new(id_salt)
+        .num_columns(2)
+        .min_col_width(col_w)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            row(
+                ui,
+                "Export preset",
+                "Save your bindings, sensitivities, gyro, and/or HUD layout as a portable .toml file to share or back up (ROM paths and saves are never included).",
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        let primary_btn = parchment_button(ui, primary_label, vec2(158.0, 28.0), false);
+                        if primary_btn.clicked() {
+                            actions.push(Action::ExportSettingsPreset(primary_scope));
+                        }
+                        if primary_scope != PresetExportScope::Both {
+                            if parchment_button(ui, "Export Controls + UI...", vec2(174.0, 28.0), false)
+                                .on_hover_text("Export both controller/keyboard controls and HUD/UI layout in one .toml file.")
+                                .clicked()
+                            {
+                                actions.push(Action::ExportSettingsPreset(PresetExportScope::Both));
+                            }
+                        }
+                        primary_btn
+                    })
+                    .inner
+                },
+            );
+            row(
+                ui,
+                "Import preset",
+                "Load a shared Controls, UI & HUD, or combined .toml preset file. Only the sections inside the file are updated; ROM path, graphics, audio, and saves stay untouched.",
+                |ui| {
+                    let resp = parchment_button(ui, "Import Preset (.toml)...", vec2(174.0, 28.0), false);
+                    if resp.clicked() {
+                        actions.push(Action::ImportSettingsPreset);
+                    }
+                    resp
+                },
+            );
+        });
+}
+
 fn draw_live_scale_pill(painter: &egui::Painter, anchor: Pos2, canvas_rect: Rect, scale: f32) {
     let text = format!("{:.0}%", scale * 100.0);
     let font = FontId::proportional(12.0);
@@ -2694,12 +2964,12 @@ fn draw_expanded_hud_editor(
                 sel.reset_element_in(hud, *mode);
                 manual_change = true;
             }
-            if scale_delta != 0.0 {
+            if scale_delta != 0.0 && sel.is_resizable() {
                 let cur = sel.scale_in(hud, *mode);
                 sel.set_scale_in(hud, *mode, cur + scale_delta);
                 manual_change = true;
             }
-            if (nudge_x != 0.0 || nudge_y != 0.0) && sel.is_movable() {
+            if (nudge_x != 0.0 || nudge_y != 0.0) && sel.is_movable_in(hud, *mode) {
                 let [cx, cy, cw, ch] = sel.rect_400(&key_layout);
                 let next = clamp_island_pos([cx + nudge_x, cy + nudge_y], [cw, ch], 0.0);
                 sel.set_custom_screen_pos_in(hud, *mode, next, [cw, ch]);
@@ -2881,7 +3151,7 @@ fn draw_expanded_hud_editor(
                     let mut hovered_handle: Option<(EditorWidget, ResizeCorner, bool)> = None;
                     let mut resizing_active = false;
                     if let Some(sel) = state.selected {
-                        if active_list.contains(&sel) {
+                        if active_list.contains(&sel) && sel.is_resizable() {
                             let boxes: Vec<([f32; 4], bool)> = if sel == EditorWidget::Portraits {
                                 vec![(hit_layout.portrait_left, false), (hit_layout.portrait_right, true)]
                             } else {
@@ -2959,9 +3229,18 @@ fn draw_expanded_hud_editor(
                     let mut dragged_flags = [false; EditorWidget::ALL.len()];
 
                     for (idx, widget) in active_list.iter().copied().enumerate() {
+                        // When Power Name is attached inside the Powers speech bubble (`AboveBar`),
+                        // it is not a separate free-floating element on the canvas.
+                        if widget == EditorWidget::PowerLabel
+                            && cur_mode == HudCombatMode::Ground
+                            && hud.power_label == HudPowerLabel::AboveBar
+                        {
+                            continue;
+                        }
                         let [wx, wy, ww, wh] = widget.rect_400(&hit_layout);
                         let w_rect = c.box_rect(wx, wy, ww, wh);
-                        let sense = if widget.is_movable() {
+                        let movable = widget.is_movable_in(hud, cur_mode);
+                        let sense = if movable {
                             Sense::click_and_drag()
                         } else {
                             Sense::click()
@@ -2997,7 +3276,7 @@ fn draw_expanded_hud_editor(
                             *manual_change = true;
                         }
 
-                        if widget.is_movable() && !resizing_active {
+                        if movable && !resizing_active {
                             if resp.drag_started() {
                                 state.selected = Some(widget);
                                 state.drag_widget = Some(widget);
@@ -3037,7 +3316,7 @@ fn draw_expanded_hud_editor(
                         if hovered_flags[idx] && hovered_handle.is_none() && !resizing_active {
                             ui.ctx().set_cursor_icon(if resp.dragged() {
                                 egui::CursorIcon::Grabbing
-                            } else if widget.is_movable() {
+                            } else if movable {
                                 egui::CursorIcon::Grab
                             } else {
                                 egui::CursorIcon::PointingHand
@@ -3056,6 +3335,12 @@ fn draw_expanded_hud_editor(
                     // Paint ghost outlines for hidden widgets + bounding box + 4 corner resize handles
                     // + KIU parchment floating selection pill (or live `%` pill while resizing).
                     for (idx, widget) in active_list.iter().copied().enumerate() {
+                        if widget == EditorWidget::PowerLabel
+                            && cur_mode == HudCombatMode::Ground
+                            && hud.power_label == HudPowerLabel::AboveBar
+                        {
+                            continue;
+                        }
                         let visible = widget.is_visible_in(hud, cur_mode);
                         let elem_scale = widget.scale_in(hud, cur_mode);
                         let [wx, wy, ww, wh] = widget.rect_400(&layout);
@@ -3070,6 +3355,8 @@ fn draw_expanded_hud_editor(
                         let w_label = widget.label_for(cur_mode);
                         let tag_text = if !visible {
                             format!("{w_label} · Hidden")
+                        } else if !widget.is_resizable() {
+                            w_label.to_owned()
                         } else {
                             format!("{w_label} · {:.0}%", elem_scale * 100.0)
                         };
@@ -3157,10 +3444,12 @@ fn draw_expanded_hud_editor(
                                 Stroke::new(border_w, border_col),
                                 StrokeKind::Outside,
                             );
-                            for corner in ResizeCorner::ALL {
-                                let active = hovered_handle == Some((widget, corner, false))
-                                    || state.resize_widget == Some((widget, corner, false));
-                                draw_resize_handle(&painter, corner.point(draw_rect), active);
+                            if widget.is_resizable() {
+                                for corner in ResizeCorner::ALL {
+                                    let active = hovered_handle == Some((widget, corner, false))
+                                        || state.resize_widget == Some((widget, corner, false));
+                                    draw_resize_handle(&painter, corner.point(draw_rect), active);
+                                }
                             }
 
                             if let Some(r_rect) = right_rect {
@@ -3432,15 +3721,17 @@ fn draw_expanded_hud_editor(
                                                     },
                                                 );
                                             });
-                                            if hud_slider_control(
-                                                ui,
-                                                sel_slider_label,
-                                                sel.scale_mut_in(hud, cur_mode),
-                                                sel_range.clone(),
-                                                &sel_hint,
-                                                box_w,
-                                            ) {
-                                                manual_change = true;
+                                            if let Some(scale_mut) = sel.scale_mut_in(hud, cur_mode) {
+                                                if hud_slider_control(
+                                                    ui,
+                                                    sel_slider_label,
+                                                    scale_mut,
+                                                    sel_range.clone(),
+                                                    &sel_hint,
+                                                    box_w,
+                                                ) {
+                                                    manual_change = true;
+                                                }
                                             }
                                             if let Some(opacity) = sel.opacity_mut_in(hud, cur_mode) {
                                                 if hud_slider_control(
@@ -3455,9 +3746,9 @@ fn draw_expanded_hud_editor(
                                                 }
                                             }
                                             if sel == EditorWidget::Subtitles {
-                                                let off = match cur_mode {
-                                                    HudCombatMode::Ground => &mut hud.subtitle_offset,
-                                                    HudCombatMode::Air => &mut hud.air.subtitle_offset,
+                                                let (off, color) = match cur_mode {
+                                                    HudCombatMode::Ground => (&mut hud.subtitle_offset, &mut hud.subtitle_color),
+                                                    HudCombatMode::Air => (&mut hud.air.subtitle_offset, &mut hud.air.subtitle_color),
                                                 };
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -3489,6 +3780,70 @@ fn draw_expanded_hud_editor(
                                                         )
                                                         .changed()
                                                     {
+                                                        manual_change = true;
+                                                    }
+                                                });
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new("Color").small().color(INK));
+                                                    if draw_text_color_picker(ui, "hud_ed_sub_col_sb", color, true) {
+                                                        manual_change = true;
+                                                    }
+                                                });
+                                            } else if sel == EditorWidget::PowerLabel && cur_mode == HudCombatMode::Ground {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new("Style").small().color(INK));
+                                                    egui::ComboBox::from_id_salt("hud_ed_pl_mode_sb")
+                                                        .width(106.0)
+                                                        .selected_text(hud.power_label.name())
+                                                        .show_ui(ui, |ui| {
+                                                            for pl_mode in HudPowerLabel::ALL {
+                                                                if ui
+                                                                    .selectable_value(&mut hud.power_label, pl_mode, pl_mode.name())
+                                                                    .changed()
+                                                                {
+                                                                    manual_change = true;
+                                                                }
+                                                            }
+                                                        });
+                                                });
+                                                if hud.power_label == HudPowerLabel::Bottom {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                        ui.label(RichText::new("Offset X").small().color(INK));
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut hud.power_label_offset[0])
+                                                                    .speed(1.0)
+                                                                    .range(
+                                                                        HudSettings::POWER_LABEL_OFFSET_X_MIN
+                                                                            ..=HudSettings::POWER_LABEL_OFFSET_X_MAX,
+                                                                    )
+                                                                    .max_decimals(0),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            manual_change = true;
+                                                        }
+                                                        ui.label(RichText::new("Y").small().color(INK));
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut hud.power_label_offset[1])
+                                                                    .speed(1.0)
+                                                                    .range(
+                                                                        HudSettings::POWER_LABEL_OFFSET_Y_MIN
+                                                                            ..=HudSettings::POWER_LABEL_OFFSET_Y_MAX,
+                                                                    )
+                                                                    .max_decimals(0),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            manual_change = true;
+                                                        }
+                                                    });
+                                                }
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new("Color").small().color(INK));
+                                                    if draw_text_color_picker(ui, "hud_ed_pl_col_sb", &mut hud.power_label_color, true) {
                                                         manual_change = true;
                                                     }
                                                 });
@@ -3629,14 +3984,35 @@ fn draw_expanded_hud_editor(
                     let toggle_list = EditorWidget::toggle_order(cur_mode);
                     if !narrow {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0;
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             plate_inline(ui, "ELEMENTS");
-                            ui.add_space(2.0);
+                            ui.add_space(1.0);
                             let count = toggle_list.len() as f32;
-                            let remaining = (ui.available_width() - (count - 1.0) * 5.0).max(280.0);
-                            let pill_w = (remaining / count).clamp(66.0, 132.0);
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            for &widget in toggle_list {
+                            let gap = 4.0_f32;
+                            let remaining = (ui.available_width() - (count - 1.0) * gap).max(280.0);
+                            // Measure each pill's label so longer names ("Power Name", "Portraits")
+                            // get proportional room instead of clipping at a uniform narrow width.
+                            let min_widths: Vec<f32> = toggle_list
+                                .iter()
+                                .map(|&w| {
+                                    let text_w = ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            w.label_for(cur_mode).to_owned(),
+                                            FontId::proportional(11.0),
+                                            INK,
+                                        )
+                                        .size()
+                                        .x;
+                                    (24.0 + 11.0 + text_w).clamp(56.0, 128.0)
+                                })
+                                .collect();
+                            let sum_min: f32 = min_widths.iter().sum::<f32>().max(1.0);
+                            let extra_each = ((remaining - sum_min) / count).max(0.0);
+                            let scale_down = if sum_min > remaining { remaining / sum_min } else { 1.0 };
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for (&widget, min_w) in toggle_list.iter().zip(min_widths) {
+                                let pill_w = (min_w * scale_down + extra_each).clamp(52.0, 132.0);
                                 render_element_pill(
                                     ui,
                                     widget,
@@ -3696,7 +4072,9 @@ fn draw_expanded_hud_editor(
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 10.0;
                                     plate_inline(ui, &sel_label.to_uppercase());
-                                    if ui.checkbox(sel.visible_mut_in(hud, cur_mode), "Show").changed() {
+                                    let mut show = sel.is_visible_in(hud, cur_mode);
+                                    if ui.checkbox(&mut show, "Show").changed() {
+                                        sel.set_visible_in(hud, cur_mode, show);
                                         manual_change = true;
                                     }
                                     let right_reserve = if sel == EditorWidget::Subtitles { 280.0 } else { 235.0 };
@@ -3706,15 +4084,17 @@ fn draw_expanded_hud_editor(
                                     } else {
                                         (ui.available_width() - right_reserve).clamp(168.0, 290.0)
                                     };
-                                    if hud_slider_control(
-                                        ui,
-                                        sel_slider_label,
-                                        sel.scale_mut_in(hud, cur_mode),
-                                        sel_range.clone(),
-                                        &sel_hint,
-                                        slider_col_w,
-                                    ) {
-                                        manual_change = true;
+                                    if let Some(scale_mut) = sel.scale_mut_in(hud, cur_mode) {
+                                        if hud_slider_control(
+                                            ui,
+                                            sel_slider_label,
+                                            scale_mut,
+                                            sel_range.clone(),
+                                            &sel_hint,
+                                            slider_col_w,
+                                        ) {
+                                            manual_change = true;
+                                        }
                                     }
                                     if let Some(opacity) = sel.opacity_mut_in(hud, cur_mode) {
                                         if hud_slider_control(
@@ -3766,13 +4146,67 @@ fn draw_expanded_hud_editor(
                                         {
                                             manual_change = true;
                                         }
+                                    } else if sel == EditorWidget::PowerLabel && cur_mode == HudCombatMode::Ground {
+                                        egui::ComboBox::from_id_salt("hud_ed_pl_mode")
+                                            .width(96.0)
+                                            .selected_text(hud.power_label.name())
+                                            .show_ui(ui, |ui| {
+                                                for pl_mode in HudPowerLabel::ALL {
+                                                    if ui
+                                                        .selectable_value(&mut hud.power_label, pl_mode, pl_mode.name())
+                                                        .changed()
+                                                    {
+                                                        manual_change = true;
+                                                    }
+                                                }
+                                            });
+                                        if hud.power_label == HudPowerLabel::Bottom {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            ui.label(RichText::new("X").small().color(MUTED_INK));
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut hud.power_label_offset[0])
+                                                        .speed(1.0)
+                                                        .range(
+                                                            HudSettings::POWER_LABEL_OFFSET_X_MIN
+                                                                ..=HudSettings::POWER_LABEL_OFFSET_X_MAX,
+                                                        )
+                                                        .max_decimals(0),
+                                                )
+                                                .on_hover_text("Horizontal power-name offset in top-screen pixels (0 = centered).")
+                                                .changed()
+                                            {
+                                                manual_change = true;
+                                            }
+                                            ui.label(RichText::new("Y").small().color(MUTED_INK));
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut hud.power_label_offset[1])
+                                                        .speed(1.0)
+                                                        .range(
+                                                            HudSettings::POWER_LABEL_OFFSET_Y_MIN
+                                                                ..=HudSettings::POWER_LABEL_OFFSET_Y_MAX,
+                                                        )
+                                                        .max_decimals(0),
+                                                )
+                                                .on_hover_text("Vertical power-name offset in top-screen pixels (negative lifts up).")
+                                                .changed()
+                                            {
+                                                manual_change = true;
+                                            }
+                                        } else {
+                                            ui.label(RichText::new(&sel_pos).small().color(MUTED_INK));
+                                        }
+                                        if draw_text_color_picker(ui, "hud_ed_pl_col", &mut hud.power_label_color, true) {
+                                            manual_change = true;
+                                        }
                                     } else {
                                         ui.label(RichText::new(&sel_pos).small().color(MUTED_INK));
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if parchment_button(ui, "Reset Element", vec2(104.0, 24.0), false)
                                             .on_hover_text(
-                                                "Reset this element's size and opacity to 100% and position to Default (shortcut: R).",
+                                                "Reset this element's size, color, and opacity to default and position to Default (shortcut: R).",
                                             )
                                             .clicked()
                                         {
@@ -3781,22 +4215,40 @@ fn draw_expanded_hud_editor(
                                         }
                                     });
                                 });
+                                if sel == EditorWidget::Subtitles {
+                                    let sub_col = match cur_mode {
+                                        HudCombatMode::Ground => &mut hud.subtitle_color,
+                                        HudCombatMode::Air => &mut hud.air.subtitle_color,
+                                    };
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.label(RichText::new("Text color").small().color(MUTED_INK));
+                                        if draw_text_color_picker(ui, "hud_ed_sub_col", sub_col, true) {
+                                            manual_change = true;
+                                        }
+                                    });
+                                }
                             } else {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
                                     plate_inline(ui, &sel_label.to_uppercase());
-                                    if ui.checkbox(sel.visible_mut_in(hud, cur_mode), "Show").changed() {
+                                    let mut show = sel.is_visible_in(hud, cur_mode);
+                                    if ui.checkbox(&mut show, "Show").changed() {
+                                        sel.set_visible_in(hud, cur_mode, show);
                                         manual_change = true;
                                     }
-                                    if hud_slider_control(
-                                        ui,
-                                        sel_slider_label,
-                                        sel.scale_mut_in(hud, cur_mode),
-                                        sel_range.clone(),
-                                        &sel_hint,
-                                        (inner_w - 30.0).max(160.0),
-                                    ) {
-                                        manual_change = true;
+                                    if let Some(scale_mut) = sel.scale_mut_in(hud, cur_mode) {
+                                        if hud_slider_control(
+                                            ui,
+                                            sel_slider_label,
+                                            scale_mut,
+                                            sel_range.clone(),
+                                            &sel_hint,
+                                            (inner_w - 30.0).max(160.0),
+                                        ) {
+                                            manual_change = true;
+                                        }
                                     }
                                     if let Some(opacity) = sel.opacity_mut_in(hud, cur_mode) {
                                         if hud_slider_control(
@@ -3811,9 +4263,9 @@ fn draw_expanded_hud_editor(
                                         }
                                     }
                                     if sel == EditorWidget::Subtitles {
-                                        let off = match cur_mode {
-                                            HudCombatMode::Ground => &mut hud.subtitle_offset,
-                                            HudCombatMode::Air => &mut hud.air.subtitle_offset,
+                                        let (off, color) = match cur_mode {
+                                            HudCombatMode::Ground => (&mut hud.subtitle_offset, &mut hud.subtitle_color),
+                                            HudCombatMode::Air => (&mut hud.air.subtitle_offset, &mut hud.air.subtitle_color),
                                         };
                                         ui.label(RichText::new("X").small().color(MUTED_INK));
                                         if ui
@@ -3843,6 +4295,60 @@ fn draw_expanded_hud_editor(
                                             )
                                             .changed()
                                         {
+                                            manual_change = true;
+                                        }
+                                        if draw_text_color_picker(ui, "hud_ed_sub_col_narrow", color, true) {
+                                            manual_change = true;
+                                        }
+                                    } else if sel == EditorWidget::PowerLabel && cur_mode == HudCombatMode::Ground {
+                                        egui::ComboBox::from_id_salt("hud_ed_pl_mode_narrow")
+                                            .width(96.0)
+                                            .selected_text(hud.power_label.name())
+                                            .show_ui(ui, |ui| {
+                                                for pl_mode in HudPowerLabel::ALL {
+                                                    if ui
+                                                        .selectable_value(&mut hud.power_label, pl_mode, pl_mode.name())
+                                                        .changed()
+                                                    {
+                                                        manual_change = true;
+                                                    }
+                                                }
+                                            });
+                                        if hud.power_label == HudPowerLabel::Bottom {
+                                            ui.label(RichText::new("X").small().color(MUTED_INK));
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut hud.power_label_offset[0])
+                                                        .speed(1.0)
+                                                        .range(
+                                                            HudSettings::POWER_LABEL_OFFSET_X_MIN
+                                                                ..=HudSettings::POWER_LABEL_OFFSET_X_MAX,
+                                                        )
+                                                        .max_decimals(0),
+                                                )
+                                                .changed()
+                                            {
+                                                manual_change = true;
+                                            }
+                                            ui.label(RichText::new("Y").small().color(MUTED_INK));
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut hud.power_label_offset[1])
+                                                        .speed(1.0)
+                                                        .range(
+                                                            HudSettings::POWER_LABEL_OFFSET_Y_MIN
+                                                                ..=HudSettings::POWER_LABEL_OFFSET_Y_MAX,
+                                                        )
+                                                        .max_decimals(0),
+                                                )
+                                                .changed()
+                                            {
+                                                manual_change = true;
+                                            }
+                                        } else {
+                                            ui.label(RichText::new(&sel_pos).small().color(MUTED_INK));
+                                        }
+                                        if draw_text_color_picker(ui, "hud_ed_pl_col_narrow", &mut hud.power_label_color, true) {
                                             manual_change = true;
                                         }
                                     } else {
@@ -4243,7 +4749,16 @@ fn draw_preview_powers(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, y:
     }
 }
 
-fn draw_preview_power_bubble(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, y: f32, w: f32, h: f32, op: f32) {
+fn draw_preview_power_bubble(
+    painter: &egui::Painter,
+    c: &HudPreviewCanvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    op: f32,
+    text_rgb: [u8; 3],
+) {
     let rect = c.box_rect(x + w * 0.08, y, w * 0.84, h);
     let rr = c.u((h * 0.34).clamp(2.0, 5.0)) as u8;
     painter.rect_filled(rect, CornerRadius::same(rr), rgba_mul(252, 249, 242, 232, op));
@@ -4261,12 +4776,17 @@ fn draw_preview_power_bubble(painter: &egui::Painter, c: &HudPreviewCanvas, x: f
         Stroke::NONE,
     ));
     let font_sz = c.u((h * 0.54).clamp(5.2, 9.2)).max(5.8);
+    let text_col = if text_rgb == zakuro_gpu::hud::DEFAULT_TEXT_COLOR {
+        rgba_mul(24, 20, 18, 245, op)
+    } else {
+        rgba_mul(text_rgb[0], text_rgb[1], text_rgb[2], 248, op)
+    };
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
         "Auto Reticle",
         FontId::proportional(font_sz),
-        rgba_mul(24, 20, 18, 245, op),
+        text_col,
     );
 }
 
@@ -4320,17 +4840,43 @@ fn draw_preview_air_orbs(painter: &egui::Painter, c: &HudPreviewCanvas, x: f32, 
     }
 }
 
-fn draw_preview_power_bottom_label(painter: &egui::Painter, c: &HudPreviewCanvas, op: f32, eff_scale: f32, y_400: f32) {
+fn draw_preview_power_bottom_label(
+    painter: &egui::Painter,
+    c: &HudPreviewCanvas,
+    rect_400: [f32; 4],
+    op: f32,
+    eff_scale: f32,
+    text_rgb: [u8; 3],
+) {
+    let [x, y, w, h] = rect_400;
     let font = FontId::proportional(c.u((9.6 * eff_scale).clamp(5.5, 18.0)).max(6.5));
-    let pos = c.pt(200.0, y_400);
-    // Crisp dark shadow + white label (matching `draw_power_label_outline` in raster.rs).
+    let pos = c.pt(x + w * 0.5, y + h * 0.5);
+    // Crisp dark shadow + tinted label (matching `draw_power_label_outline` in raster.rs).
     for &(dx, dy) in &[(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (0.0, 1.4)] {
-        painter.text(pos + vec2(dx, dy), Align2::CENTER_CENTER, "Auto Reticle", font.clone(), rgba_mul(12, 16, 24, 215, op));
+        painter.text(
+            pos + vec2(dx, dy),
+            Align2::CENTER_CENTER,
+            "Auto Reticle",
+            font.clone(),
+            rgba_mul(12, 16, 24, 215, op),
+        );
     }
-    painter.text(pos, Align2::CENTER_CENTER, "Auto Reticle", font, rgba_mul(255, 255, 255, 248, op));
+    painter.text(
+        pos,
+        Align2::CENTER_CENTER,
+        "Auto Reticle",
+        font,
+        rgba_mul(text_rgb[0], text_rgb[1], text_rgb[2], 248, op),
+    );
 }
 
-fn draw_preview_subtitles(painter: &egui::Painter, c: &HudPreviewCanvas, rect_400: [f32; 4], eff_scale: f32) {
+fn draw_preview_subtitles(
+    painter: &egui::Painter,
+    c: &HudPreviewCanvas,
+    rect_400: [f32; 4],
+    eff_scale: f32,
+    text_rgb: [u8; 3],
+) {
     let [x, y, w, h] = rect_400;
     let cx = x + w * 0.5;
     let line1_y = y + h * 0.28;
@@ -4341,7 +4887,7 @@ fn draw_preview_subtitles(painter: &egui::Painter, c: &HudPreviewCanvas, rect_40
     let outline_d = (shadow_d * 0.65).max(0.6);
     let shadow_col = Color32::from_rgba_unmultiplied(8, 10, 16, 220);
     let outline_col = Color32::from_rgba_unmultiplied(12, 16, 24, 155);
-    let text_col = Color32::WHITE;
+    let text_col = Color32::from_rgb(text_rgb[0], text_rgb[1], text_rgb[2]);
 
     for (line, ly) in [
         ("Ready to take to the skies, Pit?", line1_y),
@@ -4451,11 +4997,13 @@ fn draw_preview_item_card_condensed(painter: &egui::Painter, c: &HudPreviewCanva
 
 fn tab_hud(
     ui: &mut Ui,
+    menus: &mut Menus,
     settings: &mut Settings,
-    combat_mode: &mut HudCombatMode,
     hud_preview: &mut HudPreviewCache,
     open_hud_editor: &mut bool,
+    actions: &mut Vec<Action>,
 ) {
+    let combat_mode = &mut menus.hud_combat_mode;
     let col_w = label_col_width(ui);
     let cw = combo_width(ui);
     let avail_w = ui.available_width();
@@ -4859,7 +5407,7 @@ fn tab_hud(
                 row(
                     ui,
                     "Power name label",
-                    "Where the selected land-battle power's name appears (centered at Bottom, in a bubble Above Bar, or Off).",
+                    "Where the selected land-battle power's name appears (centered at Bottom, in a bubble Above Bar, or Off). In Bottom mode, drag Power Name anywhere in the HUD Designer.",
                     |ui| {
                         ui.add_enabled_ui(settings.hud.show_powers, |ui| {
                             egui::ComboBox::from_id_salt("kiu_hud_power_label")
@@ -4876,7 +5424,45 @@ fn tab_hud(
                         .response
                     },
                 );
+                row(
+                    ui,
+                    "Power name color",
+                    "Tint the scrolled power-name label text (both Bottom and Above Bar modes) with any preset swatch or custom RGB color.",
+                    |ui| {
+                        ui.add_enabled_ui(settings.hud.show_powers && settings.hud.power_label != HudPowerLabel::Off, |ui| {
+                            if draw_text_color_picker(ui, "kiu_hud_power_label_color", &mut settings.hud.power_label_color, false) {
+                                manual_change = true;
+                            }
+                        })
+                        .response
+                    },
+                );
             }
+            let (show_subtitles_cur, subtitle_color_mut) = match mode {
+                HudCombatMode::Ground => (settings.hud.show_subtitles, &mut settings.hud.subtitle_color),
+                HudCombatMode::Air => (settings.hud.air.show_subtitles, &mut settings.hud.air.subtitle_color),
+            };
+            row(
+                ui,
+                "Dialogue text color",
+                "Tint battle and hub dialogue subtitles with any preset swatch or custom RGB color.",
+                |ui| {
+                    ui.add_enabled_ui(show_subtitles_cur, |ui| {
+                        if draw_text_color_picker(
+                            ui,
+                            match mode {
+                                HudCombatMode::Ground => "kiu_hud_subtitle_color_g",
+                                HudCombatMode::Air => "kiu_hud_subtitle_color_a",
+                            },
+                            subtitle_color_mut,
+                            false,
+                        ) {
+                            manual_change = true;
+                        }
+                    })
+                    .response
+                },
+            );
             let (show_items, condensed_mut) = match mode {
                 HudCombatMode::Ground => (settings.hud.show_item_cards, &mut settings.hud.item_card_condensed),
                 HudCombatMode::Air => (settings.hud.air.show_item_cards, &mut settings.hud.air.item_card_condensed),
@@ -4948,6 +5534,8 @@ fn tab_hud(
             .small()
             .color(MUTED_INK),
     );
+
+    draw_preset_transfer_section(ui, menus, actions, PresetExportScope::Ui, "kiu_hud_presets");
 }
 
 fn tab_audio_window(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: &mut Vec<Action>) {
@@ -4978,6 +5566,12 @@ fn tab_audio_window(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, act
                 },
             );
             row(ui, "Mute", "Silence all game audio.", |ui| ui.checkbox(&mut settings.mute, ""));
+            row(
+                ui,
+                "Menu sound effects",
+                "Play Kid Icarus: Uprising click, slider, and back sounds in the pause and settings menus (extracted from your ROM).",
+                |ui| ui.checkbox(&mut settings.menu_sfx, ""),
+            );
 
             let has_pack = menus.voice_pack.installed.is_some();
             let busy = menus.voice_pack.worker.is_busy();
@@ -5231,9 +5825,12 @@ fn tab_audio_window(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, act
                 ui.checkbox(&mut settings.show_fps, "")
             });
             if CONTROLS_HINT_ENABLED {
-                row(ui, "Show controls panel", "Show the parchment controls guide beside the screens when space allows.", |ui| {
-                    ui.checkbox(&mut settings.show_controls, "")
-                });
+                row(
+                    ui,
+                    "Show keyboard controls panel",
+                    "Show the parchment keyboard & mouse controls guide beside the screens when space allows.",
+                    |ui| ui.checkbox(&mut settings.show_controls, ""),
+                );
             }
         });
 }
@@ -5392,7 +5989,7 @@ fn tab_community(ui: &mut Ui, actions: &mut Vec<Action>) {
         });
 }
 
-fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
+fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: &mut Vec<Action>) {
     let col_w = label_col_width(ui);
     let cw = combo_width(ui);
 
@@ -5646,6 +6243,14 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                     "Only trigger Pit's close-range blue reposition dash while actively locked onto a target (prevents accidental reposition dashes when sweeping the reticle over nearby enemies).",
                     |ui| ui.checkbox(&mut settings.reposition_dash_lock_on_only, ""),
                 );
+                if !cfg!(target_os = "android") {
+                    row(
+                        ui,
+                        "Walk by default",
+                        "Move at walking pace with WASD on foot by default. Hold Shift (Classic) or use Sprint (Dedicated) to move at full speed.",
+                        |ui| ui.checkbox(&mut settings.walk_by_default, ""),
+                    );
+                }
             }
         });
 
@@ -5660,6 +6265,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
                 ui.add_space(4.0);
                 draw_keyboard_rebind_sections(ui, menus, settings, col_w);
             });
+        draw_preset_transfer_section(ui, menus, actions, PresetExportScope::Controls, "kiu_controls_presets_android");
         return;
     }
 
@@ -5670,6 +6276,8 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings) {
         ui.add_space(12.0);
         draw_touch_section(ui, settings);
     }
+
+    draw_preset_transfer_section(ui, menus, actions, PresetExportScope::Controls, "kiu_controls_presets");
 }
 
 /// Ground / Flight selector for the bindings tabs; switching drops any rebind in progress.
@@ -5691,6 +6299,91 @@ fn binding_mode_selector(ui: &mut Ui, menus: &mut Menus) {
     ui.add_space(4.0);
 }
 
+/// Explanatory parchment hover/X-tip descriptions and active state for custom rebindable
+/// actions in **Settings → Keyboard & Mouse** and **Settings → Controller**.
+/// Returns `(inactive, hint)`: when `inactive` is true (e.g. `Barrel Roll` while `Manual barrel roll`
+/// is off, or `Sprint / Dodge` while `Sprint / Dodge mode` is `Classic`), the row is dimmed and
+/// hovering/pressing X explicitly warns the player to enable the parent toggle above.
+fn binding_action_state(
+    action_name: &str,
+    manual_barrel_roll: bool,
+    dedicated_sprint: bool,
+    is_keyboard: bool,
+) -> (bool, &'static str) {
+    match action_name {
+        "Barrel Roll" => {
+            if !manual_barrel_roll {
+                let warn = if is_keyboard {
+                    "Inactive — enable \"Manual barrel roll\" above to use this binding! While off, Air Battles use classic opposite-direction snap rolls and Left Shift acts as slow-walk."
+                } else {
+                    "Inactive — enable \"Manual barrel roll\" above to use this binding! While off, Air Battles use classic Left Stick flick rolls and this button does not trigger a roll."
+                };
+                (true, warn)
+            } else {
+                (
+                    false,
+                    "Triggers a barrel roll in your held flight direction (or your last direction if neutral) in Air Battles, even while firing. Stick-flick barrel rolls are disabled.",
+                )
+            }
+        }
+        "Sprint / Dodge" => {
+            if !dedicated_sprint {
+                let warn = if is_keyboard {
+                    "Inactive — set \"Sprint / Dodge mode\" above to Dedicated Button (Hold or Toggle) to use this binding! In Classic mode, double-tap WASD to dash and hold Shift to walk."
+                } else {
+                    "Inactive — set \"Sprint / Dodge mode\" above to Dedicated Button (Hold or Toggle) to use this binding! In Classic mode, flick the Left Stick to dash."
+                };
+                (true, warn)
+            } else {
+                (
+                    false,
+                    "Hold to sprint on foot (Hold mode), or press to toggle default movement between Walking and Sprinting (Toggle mode).",
+                )
+            }
+        }
+        "Tap Dodge (Land)" => (
+            false,
+            "Triggers an instant dash/dodge burst on Land in your held movement direction (or a quick backstep when standing still) without flicking the stick — works even while sprinting.",
+        ),
+        "Z-Target / Level Camera (R)" | "Z-Target / Recenter (R)" => (
+            false,
+            "Tap on foot to snap the camera and reticle onto a nearby enemy, or hold to stay locked on while circle-strafing. Outside combat, levels the camera.",
+        ),
+        "Free Camera Pan (Hold)" | "Free Camera Pan" => (
+            false,
+            "Hold on foot to pan the camera freely without moving Pit's aiming reticle.",
+        ),
+        "Center Camera" => (
+            false,
+            "Instantly centers both the camera and reticle directly behind Pit without locking onto an enemy.",
+        ),
+        "Camera Zoom In (Land)" => (false, "Zooms the on-foot camera closer to Pit in 5% steps."),
+        "Camera Zoom Out (Land)" => (false, "Zooms the on-foot camera further behind Pit in 5% steps."),
+        "Cycle Camera Zoom (Land)" => (
+            false,
+            "Cycles the on-foot camera distance through Default (100%), Far (135%), and Very Far (170%) on a single button.",
+        ),
+        "Center Reticle (Y)" | "Recenter Reticle (Y)" => (
+            false,
+            "Centers only the aiming reticle (and pauses gyro aim while held so you can recenter your wrists).",
+        ),
+        "Exit Vehicle" => (
+            false,
+            "Dismounts from the Exo Tank, Cherubot, or Aether Ring directly without tapping the bottom touch screen.",
+        ),
+        "Vehicle Special (Dash / Jump / Shield)" => (
+            false,
+            "Triggers the Exo Tank dash, Cherubot jump/hover, or Aether Ring shield directly without tapping the touch screen.",
+        ),
+        "Toggle Bottom Screen" => (false, "Shows or hides the classic 3DS bottom screen overlay at any time."),
+        "Toggle Match Team Bars" => (
+            false,
+            "Smoothly slides the Light vs. Dark team healthbars off-screen or back on during Together mode matches.",
+        ),
+        _ => (false, ""),
+    }
+}
+
 fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, col_w: f32) {
     let was_rebinding = menus.rebinding;
     let flight = menus.bind_flight;
@@ -5700,6 +6393,8 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
     {
         let ground_binds = settings.keys.all();
         let flight_binds = settings.flight_keys.all();
+        let manual_barrel_roll = settings.air_manual_barrel_roll;
+        let dedicated_sprint = settings.sprint_mode.is_dedicated();
         let mut draw_action_grid = |ui: &mut Ui, menus: &mut Menus, id: &str, actions: &[(usize, &str)], target_flight: bool| {
             let binds = if target_flight { &flight_binds } else { &ground_binds };
             egui::Grid::new(id)
@@ -5708,7 +6403,13 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
                 .spacing([16.0, 6.0])
                 .show(ui, |ui| {
                     for &(idx, action_name) in actions {
-                        ui.label(action_name);
+                        let (inactive, action_hint) =
+                            binding_action_state(action_name, manual_barrel_roll, dedicated_sprint, true);
+                        let label_rect = if inactive {
+                            ui.label(RichText::new(action_name).color(MUTED_INK)).rect
+                        } else {
+                            ui.label(action_name).rect
+                        };
                         let active = menus.rebinding == Some(idx) && menus.rebind_flight == target_flight;
                         let bound = binds[idx];
                         let text = if active {
@@ -5719,9 +6420,13 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
                         } else {
                             bind_name(bound)
                         };
-                        ui.horizontal(|ui| {
+                        let row_resp = ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            if parchment_button(ui, &text, vec2(188.0, 26.0), active).clicked() {
+                            if inactive && !active {
+                                ui.multiply_opacity(0.55);
+                            }
+                            let btn = parchment_button(ui, &text, vec2(188.0, 26.0), active);
+                            if btn.clicked() {
                                 rebind_btn_clicked = true;
                                 if active {
                                     pending_lmb_rebind = Some((idx, target_flight));
@@ -5746,7 +6451,10 @@ fn draw_keyboard_rebind_sections(ui: &mut Ui, menus: &mut Menus, settings: &mut 
                                     }
                                 }
                             }
+                            btn
                         });
+                        let hint = if active { "" } else { action_hint };
+                        row_tip(ui, action_name, hint, label_rect.union(row_resp.response.rect), &row_resp.inner);
                         ui.end_row();
                     }
                 });
@@ -6087,6 +6795,26 @@ fn tab_controller(
             row(ui, "Gyro aiming", "Enable motion / IR aiming on DualSense, DualShock 4, Switch Pro, Joy-Con, Wii Remote, Steam Deck, or DS4Windows / Cemuhook DSU UDP. Both modes.", |ui| {
                 ui.checkbox(&mut settings.pad_gyro, "")
             });
+            row(
+                ui,
+                "Gyro space",
+                "Local uses controller-local yaw with a slight roll blend. Global (World) aligns horizontal turning to real-world gravity so aiming feels consistent whether you hold the controller flat, tilted back, or upright (requires accelerometer; falls back to Local if unavailable).",
+                |ui| {
+                    ui.add_enabled_ui(settings.pad_gyro, |ui| {
+                        let cw = 186.0f32.min(ui.available_width());
+                        egui::ComboBox::from_id_salt("kiu_pad_gyro_space_combo")
+                            .width(cw)
+                            .selected_text(settings.pad_gyro_space.name())
+                            .show_ui(ui, |ui| {
+                                for space in GyroSpace::ALL {
+                                    ui.selectable_value(&mut settings.pad_gyro_space, space, space.name());
+                                }
+                            })
+                            .response
+                    })
+                    .inner
+                },
+            );
             #[cfg(not(target_os = "android"))]
             row(
                 ui,
@@ -6184,6 +6912,8 @@ fn tab_controller(
 
     ui.add_space(12.0);
     plate(ui, "ACTION BINDINGS");
+    let manual_barrel_roll = settings.air_manual_barrel_roll;
+    let pad_dedicated_sprint = settings.pad_sprint_mode.is_dedicated();
     let draw_pad_grid = |ui: &mut Ui, menus: &mut Menus, id: &str, actions: &[(usize, &str, bool)], pad: &mut PadButtons, target_flight: bool| {
         let mut all = pad.all_mut();
         egui::Grid::new(id)
@@ -6192,7 +6922,13 @@ fn tab_controller(
             .spacing([16.0, 6.0])
             .show(ui, |ui| {
                 for &(idx, action_name, optional) in actions {
-                    ui.label(action_name);
+                    let (inactive, action_hint) =
+                        binding_action_state(action_name, manual_barrel_roll, pad_dedicated_sprint, false);
+                    let label_rect = if inactive {
+                        ui.label(RichText::new(action_name).color(MUTED_INK)).rect
+                    } else {
+                        ui.label(action_name).rect
+                    };
                     let active = menus.rebinding_pad == Some(idx) && menus.rebind_flight == target_flight;
                     let bound = *all[idx].1;
                     let text = if active {
@@ -6200,9 +6936,13 @@ fn tab_controller(
                     } else {
                         button_label(bound, effective_style)
                     };
-                    ui.horizontal(|ui| {
+                    let row_resp = ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if parchment_button(ui, text, vec2(138.0, 26.0), active).clicked() {
+                        if inactive && !active {
+                            ui.multiply_opacity(0.55);
+                        }
+                        let btn = parchment_button(ui, text, vec2(138.0, 26.0), active);
+                        if btn.clicked() {
                             menus.rebinding_pad = Some(idx);
                             menus.rebind_flight = target_flight;
                             menus.rebinding = None;
@@ -6219,7 +6959,10 @@ fn tab_controller(
                                 }
                             }
                         }
+                        btn
                     });
+                    let hint = if active { "" } else { action_hint };
+                    row_tip(ui, action_name, hint, label_rect.union(row_resp.response.rect), &row_resp.inner);
                     ui.end_row();
                 }
             });
@@ -6266,6 +7009,8 @@ fn tab_controller(
             .small()
             .color(MUTED_INK),
     );
+
+    draw_preset_transfer_section(ui, menus, actions, PresetExportScope::Controls, "kiu_controller_presets");
 }
 
 fn format_mod_size(bytes: u64) -> String {
@@ -6830,7 +7575,7 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
             if kiu_mode {
-                row(ui, "Imported ROM", "Your decrypted USA or European Kid Icarus: Uprising ROM copied into app data.", |ui| {
+                row(ui, "Imported ROM", "Your decrypted USA, European, or Japanese Kid Icarus: Uprising ROM copied into app data.", |ui| {
                     ui.vertical(|ui| {
                         match &settings.rom_path {
                             Some(path) => {
@@ -6895,15 +7640,26 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                 row(
                     ui,
                     "Import 3DS save",
-                    "Import decrypted 00.SAV–03.SAV files or a Checkpoint / JKSM / Citra / Azahar / Switch save folder. Replaces active save after backing it up to save_backups/.",
+                    if cfg!(target_os = "android") {
+                        "Pick a save backup .zip or multi-select decrypted 00.SAV–03.SAV files (Checkpoint / Citra / Azahar / Switch). Replaces active save after backing it up to save_backups/."
+                    } else {
+                        "Import decrypted 00.SAV–03.SAV files, a .zip backup, or a Checkpoint / JKSM / Citra / Azahar / Switch save folder. Replaces active save after backing it up to save_backups/."
+                    },
                     |ui| {
                         ui.add_enabled_ui(!menus.dialog_open, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
-                                if parchment_button(ui, "Import .SAV Files...", vec2(152.0, 28.0), true).clicked() {
+                                let import_label = if cfg!(target_os = "android") {
+                                    "Import .SAV / .zip..."
+                                } else {
+                                    "Import .SAV Files..."
+                                };
+                                if parchment_button(ui, import_label, vec2(158.0, 28.0), true).clicked() {
                                     actions.push(Action::ImportSaveFiles);
                                 }
-                                if parchment_button(ui, "Import Folder...", vec2(146.0, 28.0), false).clicked() {
+                                if !cfg!(target_os = "android")
+                                    && parchment_button(ui, "Import Folder...", vec2(146.0, 28.0), false).clicked()
+                                {
                                     actions.push(Action::ImportSaveFolder);
                                 }
                             });
@@ -6913,17 +7669,28 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                 );
                 row(
                     ui,
-                    "Backup & folder",
-                    "Export a 3DS/Switch-compatible backup or open the live save folder.",
+                    if cfg!(target_os = "android") { "Export backup" } else { "Backup & folder" },
+                    if cfg!(target_os = "android") {
+                        "Save a 3DS/Switch/PC-compatible .zip backup of your live save via Android's Save As picker."
+                    } else {
+                        "Export a 3DS/Switch-compatible backup or open the live save folder."
+                    },
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             ui.add_enabled_ui(!menus.dialog_open, |ui| {
-                                if parchment_button(ui, "Export Backup...", vec2(152.0, 28.0), false).clicked() {
+                                let export_label = if cfg!(target_os = "android") {
+                                    "Export Backup (.zip)..."
+                                } else {
+                                    "Export Backup..."
+                                };
+                                if parchment_button(ui, export_label, vec2(158.0, 28.0), false).clicked() {
                                     actions.push(Action::ExportSave);
                                 }
                             });
-                            if parchment_button(ui, "Open Save Folder", vec2(146.0, 28.0), false).clicked() {
+                            if !cfg!(target_os = "android")
+                                && parchment_button(ui, "Open Save Folder", vec2(146.0, 28.0), false).clicked()
+                            {
                                 actions.push(Action::OpenSaveFolder);
                             }
                         })
@@ -7201,13 +7968,18 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                     Language::kiu_supported_for_program(Some(pid)),
                     settings.language.clamp_for_kiu_program(pid),
                 ),
+                Some(pid) if pid == kiu_common::KIU_JPN_PROGRAM_ID => (
+                    "In-game text and subtitles (Japanese ROM uses Japanese text and voiceovers). Applies on next launch or Reset.",
+                    Language::kiu_supported_for_program(Some(pid)),
+                    settings.language.clamp_for_kiu_program(pid),
+                ),
                 Some(pid) => (
                     "In-game text and subtitles (European ROM supports English, French, German, Italian, and Spanish). Applies on next launch or Reset.",
                     Language::kiu_supported_for_program(Some(pid)),
                     settings.language.clamp_for_kiu_program(pid),
                 ),
                 None => (
-                    "In-game text and subtitles (USA ROM supports EN/FR/ES; European ROM supports EN/FR/DE/IT/ES). Applies on next launch or Reset.",
+                    "In-game text and subtitles (USA ROM supports EN/FR/ES; European ROM supports EN/FR/DE/IT/ES; Japanese ROM uses JA). Applies on next launch or Reset.",
                     Language::kiu_supported_for_program(None),
                     settings.language.clamp_for_kiu_eur(),
                 ),
@@ -7739,6 +8511,13 @@ fn row(ui: &mut Ui, name: &str, hint: &str, add: impl FnOnce(&mut Ui) -> egui::R
         .response
         .rect;
     let resp = add(ui);
+    if resp.changed() {
+        if resp.dragged() {
+            crate::ui_sfx::emit_slider_tick(ui.ctx());
+        } else {
+            crate::ui_sfx::emit(ui.ctx(), crate::ui_sfx::UiSfxKind::Click);
+        }
+    }
     if resp.enabled() && resp.sense.is_focusable() {
         crate::pad_nav::record_settings_row(ui.ctx(), resp.id);
     }
@@ -11601,6 +12380,62 @@ mod tests {
     }
 
     #[test]
+    fn hud_designer_power_label_move_color_and_reset() {
+        let mut hud = HudSettings::default();
+        let empty_tex = ResolvedHudTextures {
+            is_rom_extracted: false,
+            backdrop: None,
+            health: None,
+            score: None,
+            counters: None,
+            powers: None,
+            air_orbs: None,
+            buffs: None,
+            item_card: None,
+            portrait_left: None,
+            portrait_right: None,
+        };
+
+        assert!(EditorWidget::for_mode(HudCombatMode::Ground).contains(&EditorWidget::PowerLabel));
+        assert!(EditorWidget::toggle_order(HudCombatMode::Ground).contains(&EditorWidget::PowerLabel));
+        assert!(!EditorWidget::for_mode(HudCombatMode::Air).contains(&EditorWidget::PowerLabel));
+        assert!(EditorWidget::PowerLabel.is_movable_in(&hud, HudCombatMode::Ground));
+        assert!(!EditorWidget::PowerLabel.is_resizable());
+        assert!(EditorWidget::PowerLabel.is_visible_in(&hud, HudCombatMode::Ground));
+
+        // Dragging updates power_label_offset and roundtrips through HudPreviewLayout.
+        let base_layout = HudPreviewLayout::compute(&hud, HudCombatMode::Ground, &empty_tex);
+        let [rx, ry, rw, rh] = base_layout.power_label;
+        EditorWidget::PowerLabel.set_custom_screen_pos_in(
+            &mut hud,
+            HudCombatMode::Ground,
+            [rx + 36.0, ry - 40.0],
+            [rw, rh],
+        );
+        let moved_layout = HudPreviewLayout::compute(&hud, HudCombatMode::Ground, &empty_tex);
+        assert!((moved_layout.power_label[0] - (rx + 36.0)).abs() < 0.75);
+        assert!((moved_layout.power_label[1] - (ry - 40.0)).abs() < 0.75);
+
+        // Toggling visibility hides PowerLabel (`Off`) and toggling back restores `Bottom`.
+        EditorWidget::PowerLabel.toggle_visible_in(&mut hud, HudCombatMode::Ground);
+        assert_eq!(hud.power_label, HudPowerLabel::Off);
+        assert!(!EditorWidget::PowerLabel.is_visible_in(&hud, HudCombatMode::Ground));
+        EditorWidget::PowerLabel.toggle_visible_in(&mut hud, HudCombatMode::Ground);
+        assert_eq!(hud.power_label, HudPowerLabel::Bottom);
+        assert!(EditorWidget::PowerLabel.is_visible_in(&hud, HudCombatMode::Ground));
+
+        // Reset Element restores offset and color back to defaults.
+        hud.power_label_color = [135, 232, 255];
+        EditorWidget::PowerLabel.reset_element_in(&mut hud, HudCombatMode::Ground);
+        assert_eq!(hud.power_label_offset, [0.0, 0.0]);
+        assert_eq!(hud.power_label_color, [255, 255, 255]);
+        assert_eq!(
+            EditorWidget::PowerLabel.position_readout_in(&hud, HudCombatMode::Ground),
+            "Bottom-Center"
+        );
+    }
+
+    #[test]
     #[ignore = "renders HUD Designer with Subtitles selected at 135% scale for visual QA"]
     fn render_hud_designer_text_scale_qa() {
         use std::collections::HashMap;
@@ -11793,5 +12628,205 @@ mod tests {
         let raw: Vec<u8> = fb.into_iter().flat_map(|p| p).collect();
         let img = image::RgbaImage::from_raw(W, H, raw).expect("valid 1280x720 buffer");
         img.save(&out_path).expect("saved QA HUD Designer PNG");
+    }
+
+    #[test]
+    #[ignore = "renders HUD Designer with Power Name selected and tinted text + HUD tab presets for visual QA"]
+    fn render_hud_power_label_and_presets_qa() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        const W: u32 = 1280;
+        const H: u32 = 720;
+
+        let out_dir = PathBuf::from(
+            std::env::var("KIU_PRESETS_QA_DIR").expect("set KIU_PRESETS_QA_DIR to output directory"),
+        );
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        let render_scene = |out_file: &std::path::Path,
+                            hud_editor: bool,
+                            scroll_y: f32,
+                            selected: Option<EditorWidget>| {
+            let ctx = egui::Context::default();
+            for candidate in [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ] {
+                if let Ok(bytes) = std::fs::read(candidate) {
+                    let mut fonts = egui::FontDefinitions::default();
+                    fonts
+                        .font_data
+                        .insert("sys_fallback".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                        fonts.families.entry(family).or_default().push("sys_fallback".to_owned());
+                    }
+                    ctx.set_fonts(fonts);
+                    break;
+                }
+            }
+            if let Some(sel) = selected {
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::new("kiu_hud_editor_state"),
+                        HudEditorState { selected: Some(sel), ..HudEditorState::default() },
+                    );
+                });
+            }
+
+            let mut settings = Settings::default();
+            settings.hud.subtitle_color = [255, 224, 102];
+            settings.hud.power_label_color = [135, 232, 255];
+            settings.hud.power_label_offset = [34.0, -44.0];
+            settings.hud.sync_preset();
+
+            let mut menus = Menus::default();
+            menus.kiu_mode = true;
+            menus.settings_open = true;
+            menus.settings_anim = 1.0;
+            menus.settings_tab = SettingsTab::Hud;
+            menus.hud_editor_open = hud_editor;
+            menus.hud_combat_mode = HudCombatMode::Ground;
+            let mut hud_preview = HudPreviewCache::default();
+
+            let mut textures: HashMap<egui::TextureId, (u32, u32, Vec<[u8; 4]>)> = HashMap::new();
+            let mut final_primitives = Vec::new();
+            for frame in 0..7 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W as f32, H as f32))),
+                    time: Some(frame as f64 * 0.15),
+                    ..Default::default()
+                };
+                if scroll_y != 0.0 && (2..=5).contains(&frame) {
+                    input.events.push(egui::Event::PointerMoved(pos2(640.0, 420.0)));
+                    input.events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, scroll_y),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let mut out = ctx.run_ui(input, |ui| {
+                    let _ = menus.options(ui.ctx(), &mut settings, None, &mut hud_preview);
+                });
+                for (id, deltas) in std::mem::take(&mut out.textures_delta.set) {
+                    for delta in deltas {
+                        let egui::ImageData::Color(img) = delta.image;
+                        let (tw, th) = (img.width() as u32, img.height() as u32);
+                        if let Some([ox, oy]) = delta.pos {
+                            if let Some((ew, _eh, pix)) = textures.get_mut(&id) {
+                                for y in 0..th {
+                                    for x in 0..tw {
+                                        let src = img.pixels[(y * tw + x) as usize].to_array();
+                                        let idx = ((oy as u32 + y) * *ew + (ox as u32 + x)) as usize;
+                                        if idx < pix.len() {
+                                            pix[idx] = src;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let pix: Vec<[u8; 4]> = img.pixels.iter().map(|c| c.to_array()).collect();
+                            textures.insert(id, (tw, th, pix));
+                        }
+                    }
+                }
+                let _ = std::mem::take(&mut out.textures_delta.free);
+                if frame == 6 {
+                    final_primitives = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+                }
+            }
+
+            let mut fb = vec![[22u8, 26, 36, 255]; (W * H) as usize];
+            let sample_tex = |id: egui::TextureId, u: f32, v: f32| -> [f32; 4] {
+                let Some((tw, th, pix)) = textures.get(&id) else {
+                    return [1.0, 1.0, 1.0, 1.0];
+                };
+                let fx = (u.clamp(0.0, 1.0) * (*tw as f32) - 0.5).clamp(0.0, (*tw - 1) as f32);
+                let fy = (v.clamp(0.0, 1.0) * (*th as f32) - 0.5).clamp(0.0, (*th - 1) as f32);
+                let x0 = fx.floor() as u32;
+                let y0 = fy.floor() as u32;
+                let x1 = (x0 + 1).min(*tw - 1);
+                let y1 = (y0 + 1).min(*th - 1);
+                let tx = fx - x0 as f32;
+                let ty = fy - y0 as f32;
+                let p00 = pix[(y0 * *tw + x0) as usize];
+                let p10 = pix[(y0 * *tw + x1) as usize];
+                let p01 = pix[(y1 * *tw + x0) as usize];
+                let p11 = pix[(y1 * *tw + x1) as usize];
+                let mut out = [0.0f32; 4];
+                for c in 0..4 {
+                    let top = p00[c] as f32 * (1.0 - tx) + p10[c] as f32 * tx;
+                    let bot = p01[c] as f32 * (1.0 - tx) + p11[c] as f32 * tx;
+                    out[c] = (top * (1.0 - ty) + bot * ty) / 255.0;
+                }
+                out
+            };
+
+            for clipped in final_primitives {
+                let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive else {
+                    continue;
+                };
+                let cx0 = (clipped.clip_rect.min.x.floor() as i32).clamp(0, W as i32);
+                let cy0 = (clipped.clip_rect.min.y.floor() as i32).clamp(0, H as i32);
+                let cx1 = (clipped.clip_rect.max.x.ceil() as i32).clamp(0, W as i32);
+                let cy1 = (clipped.clip_rect.max.y.ceil() as i32).clamp(0, H as i32);
+                for tri in mesh.indices.chunks_exact(3) {
+                    let v0 = mesh.vertices[tri[0] as usize];
+                    let v1 = mesh.vertices[tri[1] as usize];
+                    let v2 = mesh.vertices[tri[2] as usize];
+                    let bx0 = (v0.pos.x.min(v1.pos.x).min(v2.pos.x).floor() as i32).max(cx0);
+                    let bx1 = (v0.pos.x.max(v1.pos.x).max(v2.pos.x).ceil() as i32).min(cx1 - 1);
+                    let by0 = (v0.pos.y.min(v1.pos.y).min(v2.pos.y).floor() as i32).max(cy0);
+                    let by1 = (v0.pos.y.max(v1.pos.y).max(v2.pos.y).ceil() as i32).min(cy1 - 1);
+                    if bx0 > bx1 || by0 > by1 {
+                        continue;
+                    }
+                    let area = (v1.pos.x - v0.pos.x) * (v2.pos.y - v0.pos.y)
+                        - (v2.pos.x - v0.pos.x) * (v1.pos.y - v0.pos.y);
+                    if area.abs() < 1e-5 {
+                        continue;
+                    }
+                    let inv_area = 1.0 / area;
+                    let c0 = v0.color.to_array();
+                    let c1 = v1.color.to_array();
+                    let c2 = v2.color.to_array();
+                    for py in by0..=by1 {
+                        let y = py as f32 + 0.5;
+                        for px in bx0..=bx1 {
+                            let x = px as f32 + 0.5;
+                            let w0 = ((v1.pos.x - x) * (v2.pos.y - y) - (v2.pos.x - x) * (v1.pos.y - y)) * inv_area;
+                            let w1 = ((v2.pos.x - x) * (v0.pos.y - y) - (v0.pos.x - x) * (v2.pos.y - y)) * inv_area;
+                            let w2 = 1.0 - w0 - w1;
+                            if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                                continue;
+                            }
+                            let u = w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x;
+                            let v = w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y;
+                            let tex = sample_tex(mesh.texture_id, u, v);
+                            let mut sr = [0.0f32; 4];
+                            for i in 0..4 {
+                                let vc = (w0 * c0[i] as f32 + w1 * c1[i] as f32 + w2 * c2[i] as f32) / 255.0;
+                                sr[i] = vc * tex[i];
+                            }
+                            let dst = &mut fb[(py as u32 * W + px as u32) as usize];
+                            let inv_a = (1.0 - sr[3]).clamp(0.0, 1.0);
+                            dst[0] = ((sr[0] + (dst[0] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[1] = ((sr[1] + (dst[1] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[2] = ((sr[2] + (dst[2] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            dst[3] = 255;
+                        }
+                    }
+                }
+            }
+            let raw: Vec<u8> = fb.into_iter().flat_map(|p| p).collect();
+            image::RgbaImage::from_raw(W, H, raw)
+                .expect("valid buffer")
+                .save(out_file)
+                .expect("saved QA PNG");
+        };
+
+        render_scene(&out_dir.join("hud_editor_power_label.png"), true, 0.0, Some(EditorWidget::PowerLabel));
+        render_scene(&out_dir.join("hud_tab_colors_and_presets.png"), false, -450.0, None);
     }
 }

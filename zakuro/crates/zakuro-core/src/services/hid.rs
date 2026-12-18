@@ -178,6 +178,7 @@ fn ensure_resources(system: &mut System) {
             size: SHARED_MEMORY_SIZE,
             paddr: block.addr,
             mapped_at: None,
+            owns_physical: false,
         }));
     let handle = system
         .kernel

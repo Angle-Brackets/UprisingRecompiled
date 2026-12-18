@@ -28,6 +28,23 @@ pub const SUBTITLE_PREVIEW_BASE_W: f32 = 196.0;
 pub const SUBTITLE_PREVIEW_BASE_H: f32 = 36.0;
 pub const SUBTITLE_PREVIEW_BASE_BOTTOM: f32 = 226.0;
 
+/// Clamp bounds for [`HudConfig::power_label_offset`] in `400x240` top-screen coordinates
+/// (`[dx, dy]`, where `+dx` shifts right and `+dy` shifts down from bottom-center).
+pub const POWER_LABEL_OFFSET_X_MIN: f32 = -160.0;
+pub const POWER_LABEL_OFFSET_X_MAX: f32 = 160.0;
+pub const POWER_LABEL_OFFSET_Y_MIN: f32 = -205.0;
+pub const POWER_LABEL_OFFSET_Y_MAX: f32 = 10.0;
+pub const DEFAULT_POWER_LABEL_OFFSET: [f32; 2] = [0.0, 0.0];
+
+/// Canonical `5:3` width/height and bottom-edge baseline for KIU's scrolled power-name
+/// label (`PowerLabelMode::Bottom`) in `400x240` top-screen coordinates.
+pub const POWER_LABEL_PREVIEW_BASE_W: f32 = 136.0;
+pub const POWER_LABEL_PREVIEW_BASE_H: f32 = 18.0;
+pub const POWER_LABEL_PREVIEW_BASE_BOTTOM: f32 = 228.0;
+
+/// Default RGB tint for dialogue subtitles and power-name labels (`[255, 255, 255]` = untouched default).
+pub const DEFAULT_TEXT_COLOR: [u8; 3] = [255, 255, 255];
+
 /// Clamp bounds for per-element battle HUD scales (`health_scale`, `score_scale`,
 /// `counters_scale`, `powers_scale`, `buffs_scale`, `item_card_scale`).
 pub const ELEMENT_SCALE_MIN: f32 = 0.50;
@@ -354,6 +371,47 @@ pub fn screen_pos_to_subtitle_offset(screen_pos: [f32; 2], size: [f32; 2]) -> [f
     clamp_subtitle_offset([dx, dy])
 }
 
+/// Shared widescreen-aware placement solver for KIU's scrolled power-name label
+/// (`PowerLabelMode::Bottom`) in `400x240` top-screen coordinates.
+///
+/// Returns `(effective_scale, [x, y, w, h])` in `400x240` top-screen space.
+pub fn resolve_power_label_rect(
+    hud_scale: f32,
+    powers_scale: f32,
+    power_label_offset: [f32; 2],
+    scale_x: f32,
+) -> (f32, [f32; 4]) {
+    let hs = clamp_finite(hud_scale, HUD_SCALE_MIN, HUD_SCALE_MAX, 1.0);
+    let ps = clamp_finite(powers_scale, ELEMENT_SCALE_MIN, ELEMENT_SCALE_MAX, 1.0);
+    let scale = (hs * ps).clamp(0.40, 2.0);
+    let scale_x = clamp_finite(scale_x, 0.4, 1.30, 1.0);
+    let offset = clamp_power_label_offset(power_label_offset);
+
+    let desired_w = POWER_LABEL_PREVIEW_BASE_W * scale * scale_x;
+    const MAX_W: f32 = 384.0;
+    let fit = if desired_w > MAX_W { MAX_W / desired_w } else { 1.0 };
+    let eff_scale = scale * fit;
+    let w = POWER_LABEL_PREVIEW_BASE_W * eff_scale * scale_x;
+    let h = POWER_LABEL_PREVIEW_BASE_H * eff_scale;
+
+    let min_cx = (8.0 + w * 0.5).min(200.0);
+    let max_cx = (392.0 - w * 0.5).max(200.0);
+    let cx = (200.0 + offset[0]).clamp(min_cx, max_cx);
+
+    let min_bottom = (4.0 + h).min(236.0);
+    let bottom = (POWER_LABEL_PREVIEW_BASE_BOTTOM + offset[1]).clamp(min_bottom, 236.0);
+
+    (eff_scale, [cx - w * 0.5, bottom - h, w, h])
+}
+
+/// Converts a dragged top-left power-name label position `[x, y]` and size `[w, h]`
+/// (in `400x240` top-screen coordinates) into a clamped `[dx, dy]` [`HudConfig::power_label_offset`].
+pub fn screen_pos_to_power_label_offset(screen_pos: [f32; 2], size: [f32; 2]) -> [f32; 2] {
+    let dx = (screen_pos[0] + size[0] * 0.5) - 200.0;
+    let dy = (screen_pos[1] + size[1]) - POWER_LABEL_PREVIEW_BASE_BOTTOM;
+    clamp_power_label_offset([dx, dy])
+}
+
 /// Where the selected land-battle power's name is displayed on the top screen.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -411,6 +469,9 @@ pub struct HudConfig {
     pub portrait_scale: f32,       // clamped 0.50..=1.40, default 1.0
     pub subtitle_scale: f32,       // clamped 0.50..=1.75, default 1.0
     pub subtitle_offset: [f32; 2], // clamped [-150..150, -195..20], default [0.0, 0.0]
+    pub power_label_offset: [f32; 2], // clamped [-160..160, -205..10], default [0.0, 0.0]
+    pub subtitle_color: [u8; 3],      // RGB text tint, default [255, 255, 255]
+    pub power_label_color: [u8; 3],   // RGB text tint, default [255, 255, 255]
     pub hud_scale: f32,            // clamped 0.60..=1.40, default 1.0
     pub hud_opacity: f32,          // clamped 0.30..=1.00, default 1.0
     pub health_scale: f32,         // clamped 0.50..=1.60, default 1.0
@@ -450,6 +511,9 @@ impl Default for HudConfig {
             portrait_scale: 1.0,
             subtitle_scale: 1.0,
             subtitle_offset: DEFAULT_SUBTITLE_OFFSET,
+            power_label_offset: DEFAULT_POWER_LABEL_OFFSET,
+            subtitle_color: DEFAULT_TEXT_COLOR,
+            power_label_color: DEFAULT_TEXT_COLOR,
             hud_scale: 1.0,
             hud_opacity: 1.0,
             health_scale: 1.0,
@@ -509,6 +573,12 @@ static HUD_SUBTITLE_OFFSET: [AtomicU32; 2] = [
     AtomicU32::new(DEFAULT_SUBTITLE_OFFSET[0].to_bits()),
     AtomicU32::new(DEFAULT_SUBTITLE_OFFSET[1].to_bits()),
 ];
+static HUD_POWER_LABEL_OFFSET: [AtomicU32; 2] = [
+    AtomicU32::new(DEFAULT_POWER_LABEL_OFFSET[0].to_bits()),
+    AtomicU32::new(DEFAULT_POWER_LABEL_OFFSET[1].to_bits()),
+];
+static HUD_SUBTITLE_COLOR: AtomicU32 = AtomicU32::new(0x00FF_FFFF);
+static HUD_POWER_LABEL_COLOR: AtomicU32 = AtomicU32::new(0x00FF_FFFF);
 static HUD_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static HUD_OPACITY: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static HUD_HEALTH_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
@@ -571,6 +641,49 @@ pub fn clamp_subtitle_offset(offset: [f32; 2]) -> [f32; 2] {
         clamp_finite(offset[0], SUBTITLE_OFFSET_X_MIN, SUBTITLE_OFFSET_X_MAX, DEFAULT_SUBTITLE_OFFSET[0]),
         clamp_finite(offset[1], SUBTITLE_OFFSET_Y_MIN, SUBTITLE_OFFSET_Y_MAX, DEFAULT_SUBTITLE_OFFSET[1]),
     ]
+}
+
+#[inline]
+pub fn clamp_power_label_offset(offset: [f32; 2]) -> [f32; 2] {
+    [
+        clamp_finite(
+            offset[0],
+            POWER_LABEL_OFFSET_X_MIN,
+            POWER_LABEL_OFFSET_X_MAX,
+            DEFAULT_POWER_LABEL_OFFSET[0],
+        ),
+        clamp_finite(
+            offset[1],
+            POWER_LABEL_OFFSET_Y_MIN,
+            POWER_LABEL_OFFSET_Y_MAX,
+            DEFAULT_POWER_LABEL_OFFSET[1],
+        ),
+    ]
+}
+
+#[inline]
+fn store_power_label_offset(dst: &[AtomicU32; 2], offset: [f32; 2]) {
+    let clamped = clamp_power_label_offset(offset);
+    dst[0].store(clamped[0].to_bits(), Ordering::Relaxed);
+    dst[1].store(clamped[1].to_bits(), Ordering::Relaxed);
+}
+
+#[inline]
+fn load_power_label_offset(src: &[AtomicU32; 2]) -> [f32; 2] {
+    clamp_power_label_offset([
+        f32::from_bits(src[0].load(Ordering::Relaxed)),
+        f32::from_bits(src[1].load(Ordering::Relaxed)),
+    ])
+}
+
+#[inline]
+fn pack_rgb(rgb: [u8; 3]) -> u32 {
+    (rgb[0] as u32) | ((rgb[1] as u32) << 8) | ((rgb[2] as u32) << 16)
+}
+
+#[inline]
+fn unpack_rgb(packed: u32) -> [u8; 3] {
+    [(packed & 0xFF) as u8, ((packed >> 8) & 0xFF) as u8, ((packed >> 16) & 0xFF) as u8]
 }
 
 #[inline]
@@ -663,6 +776,9 @@ pub fn set_hud_config(cfg: HudConfig) {
     HUD_PORTRAIT_SCALE.store(portrait_scale.to_bits(), Ordering::Relaxed);
     HUD_SUBTITLE_SCALE.store(subtitle_scale.to_bits(), Ordering::Relaxed);
     store_subtitle_offset(&HUD_SUBTITLE_OFFSET, cfg.subtitle_offset);
+    store_power_label_offset(&HUD_POWER_LABEL_OFFSET, cfg.power_label_offset);
+    HUD_SUBTITLE_COLOR.store(pack_rgb(cfg.subtitle_color), Ordering::Relaxed);
+    HUD_POWER_LABEL_COLOR.store(pack_rgb(cfg.power_label_color), Ordering::Relaxed);
     HUD_SCALE.store(hud_scale.to_bits(), Ordering::Relaxed);
     HUD_OPACITY.store(hud_opacity.to_bits(), Ordering::Relaxed);
     HUD_HEALTH_SCALE.store(health_scale.to_bits(), Ordering::Relaxed);
@@ -741,6 +857,9 @@ pub fn hud_config() -> HudConfig {
         portrait_scale,
         subtitle_scale,
         subtitle_offset: load_subtitle_offset(&HUD_SUBTITLE_OFFSET),
+        power_label_offset: load_power_label_offset(&HUD_POWER_LABEL_OFFSET),
+        subtitle_color: unpack_rgb(HUD_SUBTITLE_COLOR.load(Ordering::Relaxed)),
+        power_label_color: unpack_rgb(HUD_POWER_LABEL_COLOR.load(Ordering::Relaxed)),
         hud_scale,
         hud_opacity,
         health_scale: load_elem_scale(&HUD_HEALTH_SCALE),
@@ -1011,6 +1130,9 @@ mod tests {
             portrait_scale: 1.25,
             subtitle_scale: 1.45,
             subtitle_offset: [-24.5, -36.0],
+            power_label_offset: [22.0, -48.0],
+            subtitle_color: [255, 224, 102],
+            power_label_color: [135, 232, 255],
             hud_scale: 0.85,
             hud_opacity: 0.65,
             health_scale: 1.35,
@@ -1319,5 +1441,37 @@ mod tests {
         let recovered = screen_pos_to_subtitle_offset([r_off[0], r_off[1]], [r_off[2], r_off[3]]);
         assert!((recovered[0] - offset[0]).abs() < 1e-3);
         assert!((recovered[1] - offset[1]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn resolve_power_label_rect_and_atomic_text_colors_roundtrip() {
+        let _guard = HudTestGuard::lock();
+        let sx = 15.0 / 16.0;
+        let (eff0, r0) = resolve_power_label_rect(1.0, 1.0, [0.0, 0.0], sx);
+        assert!((eff0 - 1.0).abs() < 1e-6);
+        assert!((r0[0] + r0[2] * 0.5 - 200.0).abs() < 1e-4, "centered horizontally");
+        assert!((r0[1] + r0[3] - POWER_LABEL_PREVIEW_BASE_BOTTOM).abs() < 1e-4, "bottom anchored");
+
+        let offset = [-42.0, -55.0];
+        let (_, r_off) = resolve_power_label_rect(1.0, 1.0, offset, sx);
+        let recovered = screen_pos_to_power_label_offset([r_off[0], r_off[1]], [r_off[2], r_off[3]]);
+        assert!((recovered[0] - offset[0]).abs() < 1e-3);
+        assert!((recovered[1] - offset[1]).abs() < 1e-3);
+
+        let mut cfg = HudConfig::default();
+        cfg.power_label_offset = [32.0, -48.0];
+        cfg.subtitle_color = [255, 224, 102];
+        cfg.power_label_color = [135, 232, 255];
+        set_hud_config(cfg);
+        let got = hud_config();
+        assert_eq!(got.power_label_offset, [32.0, -48.0]);
+        assert_eq!(got.subtitle_color, [255, 224, 102]);
+        assert_eq!(got.power_label_color, [135, 232, 255]);
+
+        // Extreme / NaN offsets clamp safely.
+        cfg.power_label_offset = [f32::NAN, -999.0];
+        set_hud_config(cfg);
+        let clamped = hud_config();
+        assert_eq!(clamped.power_label_offset, [0.0, POWER_LABEL_OFFSET_Y_MIN]);
     }
 }

@@ -47,8 +47,24 @@ pub struct Y2rState {
     output: Buffer,
     /// signalled at the end of each conversion.
     event: Option<ObjectId>,
+    /// VBlank countdown bumped on `StartConversion` (`0x0026`) so the frontend
+    /// can detect active 30 FPS Moflex / Y2R movie playback and pause native 60 FPS.
+    #[serde(skip)]
+    active_ticks: u8,
     #[serde(skip)]
     scratch: Scratch,
+}
+
+impl Y2rState {
+    /// Decrements the movie-activity countdown once per emulated VBlank.
+    pub fn tick_frame(&mut self) {
+        self.active_ticks = self.active_ticks.saturating_sub(1);
+    }
+
+    /// Returns `true` while Y2R hardware conversions have recently run (e.g. Moflex cutscenes).
+    pub fn is_movie_active(&self) -> bool {
+        self.active_ticks > 0
+    }
 }
 
 /// what a conversion works in, kept from one to the next, a movie
@@ -89,6 +105,7 @@ impl Default for Y2rState {
             yuyv: Buffer::default(),
             output: Buffer::default(),
             event: None,
+            active_ticks: 0,
             scratch: Scratch::default(),
         }
     }
@@ -239,6 +256,12 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         0x0025 => reply(system, &[0; 8]),
         // StartConversion
         0x0026 => {
+            // Only planar YUV formats (0..=3: 4:2:2 / 4:2:0 Indiv8 & Indiv16) are
+            // used by Moflex/hardware movie playback; packed YUYV (4) is camera capture.
+            let y2r = state(system);
+            if matches!(y2r.input_format, 0..=3) {
+                y2r.active_ticks = 8;
+            }
             convert(system);
             let object = event(system);
             system.kernel.signal_event(object);

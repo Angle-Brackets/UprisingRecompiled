@@ -41,6 +41,7 @@ mod sdl_pad;
 mod settings;
 mod storage;
 mod touch_overlay;
+pub mod ui_sfx;
 mod updater;
 pub mod rom_check;
 pub mod voice_pack;
@@ -115,9 +116,25 @@ pub fn run_kiu_with_icon(window_icon: Option<&'static [u8]>) {
 
 /// Runs Kid Icarus: Uprising Recompiled on Android using `GameActivity`.
 #[cfg(target_os = "android")]
+fn android_thread_role(role: &str, _index: usize) {
+    if role == "compiler" {
+        // Lower background shader compiler thread priority so pipeline compilation
+        // does not starve the CPU/GPU emulation or shading threads on big.LITTLE SoCs.
+        unsafe extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        const PRIO_PROCESS: i32 = 0;
+        unsafe {
+            setpriority(PRIO_PROCESS, 0, 6);
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
 pub fn run_android(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
+    let _ = zakuro_gpu::THREAD_ROLE.set(android_thread_role);
     report::init();
     if let Some(prop) = android_bridge::system_property("debug.zakuro.force_vk11") {
         if matches!(prop.trim(), "1" | "true" | "yes" | "TRUE") {
@@ -547,6 +564,7 @@ fn init_app(
             let mut kb = Keyboard::new(settings.keys.clone());
             kb.set_sprint_mode(settings.sprint_mode);
             kb.set_air_manual_barrel_roll(settings.air_manual_barrel_roll);
+            kb.set_walk_by_default(settings.walk_by_default);
             kb
         },
         sprint: input::SprintController::default(),
@@ -559,6 +577,7 @@ fn init_app(
         pad_nav: pad_nav::PadNavigator::new(),
         overlay_was_open: false,
         scale: options.scale.unwrap_or(settings.scale).max(1),
+        fmv_upscale_active: 0,
         layout: settings.layout,
         top_shape: settings.top_shape,
         options,
@@ -574,6 +593,9 @@ fn init_app(
         hud_preview: hud_preview::HudPreviewCache::load_from_data_dir(data_dir.as_deref()),
         hud_preview_extract_rx: None,
         hud_preview_extracted_rom: None,
+        ui_sfx_bank: ui_sfx::UiSfxBank::default(),
+        ui_sfx_extract_rx: None,
+        ui_sfx_loaded_rom: None,
         #[cfg(not(target_os = "horizon"))]
         ach_portrait_extract_rx: None,
         #[cfg(not(target_os = "horizon"))]
@@ -607,6 +629,8 @@ fn init_app(
         window: None,
         surface_suspended: false,
         android_ime_open: false,
+        android_ime_focus: None,
+        android_ime_dismissed: false,
         android_orientation_code: -1,
         android_secondary_mode_code: -1,
         android_secondary_active: None,
@@ -625,6 +649,7 @@ fn init_app(
         menu_hover: input::MenuHoverTracker::default(),
         gyro_pointer: gyro_pointer::GyroPointer::default(),
         gyro_pointer_on: false,
+        gyro_pointer_tap_blocked: false,
         practice_touch_pulse: None,
         last_relative_motion: None,
         absolute_pointer_aim: false,
@@ -991,6 +1016,8 @@ struct Running {
     kiu_sound_engine_ptr: Option<u32>,
     /// True once host Voice Lines volume scaling has modified `nw::snd::SoundPlayer::mVolume`.
     kiu_voice_vol_active: bool,
+    /// Last observed `kiu_common::native_60fps_active()` state so transitions reset interpolation pacing cleanly.
+    prev_native_60fps_active: bool,
 }
 
 impl Running {
@@ -1046,6 +1073,7 @@ impl Running {
             kiu_save_tracker: recomp_ach::KiuSaveTracker::new(),
             kiu_sound_engine_ptr,
             kiu_voice_vol_active: false,
+            prev_native_60fps_active: false,
         }
     }
 
@@ -1440,37 +1468,55 @@ fn import_kiu_rom(
     Ok(dest)
 }
 
-/// Converts queued Android IME text chunks and special keycodes (`DEL`, `ENTER`,
-/// `NUMPAD_ENTER`, `ESCAPE`) into synthetic `egui::Event` entries.
-fn android_ime_egui_events(texts: Vec<String>, special_keys: Vec<i32>) -> Vec<egui::Event> {
-    let mut events = Vec::with_capacity(texts.len() + special_keys.len() * 2);
-    for text in texts {
-        if !text.is_empty() {
-            events.push(egui::Event::Text(text));
-        }
-    }
-    for code in special_keys {
-        let key = match code {
-            android_bridge::keycode::DEL => Some(egui::Key::Backspace),
-            android_bridge::keycode::ENTER | android_bridge::keycode::NUMPAD_ENTER => Some(egui::Key::Enter),
-            android_bridge::keycode::ESCAPE => Some(egui::Key::Escape),
-            _ => None,
-        };
-        if let Some(key) = key {
-            events.push(egui::Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            });
-            events.push(egui::Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed: false,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            });
+/// Converts queued Android IME text deltas and special keycodes (`DEL`, `ENTER`,
+/// `NUMPAD_ENTER`, `ESCAPE`) into synthetic `egui::Event` entries in exact FIFO order.
+/// Newlines inside committed/pasted text become `egui::Key::Enter` press+release pairs
+/// so multiline `egui::TextEdit` widgets (e.g. Cheats) accept multiline paste & Return.
+fn android_ime_egui_events(ime_events: Vec<android_bridge::AndroidImeEvent>) -> Vec<egui::Event> {
+    let push_key = |out: &mut Vec<egui::Event>, key: egui::Key| {
+        out.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        out.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    };
+    let mut events = Vec::with_capacity(ime_events.len() * 2);
+    for ev in ime_events {
+        match ev {
+            android_bridge::AndroidImeEvent::Text(text) => {
+                if text.is_empty() {
+                    continue;
+                }
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                for (idx, part) in normalized.split('\n').enumerate() {
+                    if idx > 0 {
+                        push_key(&mut events, egui::Key::Enter);
+                    }
+                    if !part.is_empty() {
+                        events.push(egui::Event::Text(part.to_owned()));
+                    }
+                }
+            }
+            android_bridge::AndroidImeEvent::SpecialKey(code) => {
+                let key = match code {
+                    android_bridge::keycode::DEL => Some(egui::Key::Backspace),
+                    android_bridge::keycode::ENTER | android_bridge::keycode::NUMPAD_ENTER => Some(egui::Key::Enter),
+                    android_bridge::keycode::ESCAPE => Some(egui::Key::Escape),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    push_key(&mut events, key);
+                }
+            }
         }
     }
     events
@@ -1516,6 +1562,7 @@ fn attach_kiu_overrides(
         });
         return loaded;
     }
+    kiu_common::set_kiu_bss_shift_for_program(program_id);
     let overrides = kiu_common::overrides_for(program_id, text_hash);
     if overrides.is_empty() && kiu_common::is_kiu_program_id(program_id) {
         log::warn!(
@@ -1958,8 +2005,13 @@ struct App {
     window: Option<Window>,
     /// True after Android `suspended()` until next `resumed()` restores Vulkan surface.
     surface_suspended: bool,
-    /// Tracks whether the Android soft keyboard (IME) is currently shown for 3DS `swkbd`.
+    /// Tracks whether the Android soft keyboard (IME) is currently shown for 3DS `swkbd` or egui.
     android_ime_open: bool,
+    /// Tracks which egui `TextEdit` ID last opened the Android IME so switching directly
+    /// between fields resets the Kotlin `GameTextState` shadow buffer.
+    android_ime_focus: Option<egui::Id>,
+    /// True after Android reports the IME was dismissed until focus clears or the app resumes.
+    android_ime_dismissed: bool,
     /// Last Android screen-orientation code pushed to `UprisingActivity` (`-1` = unset).
     android_orientation_code: i32,
     /// Last Android secondary-display mode code pushed to `UprisingActivity` (`-1` = unset).
@@ -1975,6 +2027,7 @@ struct App {
     audio: Option<audio::Audio>,
     /// the window's size, times the console's.
     scale: u32,
+    fmv_upscale_active: u8,
     /// how the screens are arranged.
     layout: Screens,
     /// how wide the top screen shows.
@@ -2007,6 +2060,9 @@ struct App {
     gyro_pointer: gyro_pointer::GyroPointer,
     /// the gyro pointer may act: set each frame for the next (a game menu, the setting on).
     gyro_pointer_on: bool,
+    /// Suppresses gyro-pointer `ZR` tap until released after pointer wake, entering menus,
+    /// or transitioning between menu layouts so a held trigger never auto-clicks a new screen.
+    gyro_pointer_tap_blocked: bool,
     /// Queued touch pulse `(bx, by, unpause_delay, hold_frames)` triggered by Practice Range
     /// Pause-menu `Lobby Players` / `Lobby Options` buttons.
     practice_touch_pulse: Option<(u16, u16, u8, u8)>,
@@ -2129,9 +2185,10 @@ struct App {
     saved_windowed_size: Option<winit::dpi::PhysicalSize<u32>>,
     /// last windowed outer position before entering fullscreen / borderless.
     saved_windowed_pos: Option<winit::dpi::PhysicalPosition<i32>>,
-    /// target windowed size + expiry deadline requested when leaving fullscreen/borderless
-    /// (guards against asynchronous Wayland `0x0` or `2x1` configure events collapsing the window).
-    pending_windowed_restore: Option<(winit::dpi::Size, Instant)>,
+    /// target windowed geometry + expiry deadline requested when leaving fullscreen/borderless
+    /// (guards against asynchronous Wayland `0x0`/`2x1` collapses and Windows/Wine/WM fullscreen-exit
+    /// bounces back to monitor dimensions overwriting `saved_windowed_size`).
+    pending_windowed_restore: Option<PendingWindowedRestore>,
     /// active keyboard modifiers (for Alt+Enter / Cmd+Ctrl+F fullscreen).
     modifiers: ModifiersState,
     /// true on first launch before hardware-aware KIU quality defaults have been selected.
@@ -2166,6 +2223,10 @@ struct App {
     hud_preview: hud_preview::HudPreviewCache,
     hud_preview_extract_rx: Option<std::sync::mpsc::Receiver<PathBuf>>,
     hud_preview_extracted_rom: Option<PathBuf>,
+    /// ROM-extracted Kid Icarus: Uprising UI sound effects (button click, confirm, back, scrollbar).
+    ui_sfx_bank: ui_sfx::UiSfxBank,
+    ui_sfx_extract_rx: Option<std::sync::mpsc::Receiver<ui_sfx::UiSfxBank>>,
+    ui_sfx_loaded_rom: Option<PathBuf>,
     #[cfg(not(target_os = "horizon"))]
     ach_portrait_extract_rx: Option<std::sync::mpsc::Receiver<PathBuf>>,
     #[cfg(not(target_os = "horizon"))]
@@ -2174,10 +2235,19 @@ struct App {
     zoom_save_deadline: Option<Instant>,
 }
 
+struct PendingWindowedRestore {
+    target: winit::dpi::Size,
+    pos: Option<winit::dpi::PhysicalPosition<i32>>,
+    until: Instant,
+    retries_left: u8,
+}
+
 enum PendingDialogKind {
     ImportSaveFiles,
     ImportSaveFolder,
     ExportSave,
+    ExportSettingsPreset(settings::PresetExportScope),
+    ImportSettingsPreset,
     ImportModArchive,
     ImportModFolder,
     ImportVoicePack,
@@ -2193,6 +2263,7 @@ enum DialogMode {
     PickFile,
     PickFiles,
     PickFolder,
+    SaveFile,
 }
 
 enum DialogOutcome {
@@ -2388,6 +2459,28 @@ fn present_interval_for(limit: FpsLimit, playing: bool) -> Option<Duration> {
             }
         }
         other => other.hz().map(|hz| Duration::from_nanos(1_000_000_000 / hz as u64)),
+    }
+}
+
+/// Whether GPU 3D frame interpolation should be enabled for the given settings
+/// and live native-60 Hz simulation state.
+///
+/// - At `30 FPS`, interpolation is always off.
+/// - At `60 FPS`, native 60 Hz gameplay simulation already produces 60 unique
+///   frames/sec with 0-frame latency, so GPU interpolation is only active when
+///   native 60 Hz is inactive (e.g. Together Mode 30 FPS fallback or disabled).
+/// - Above `60 FPS` (`90..=240`, `Uncapped`), GPU arbitrary-`t` replay
+///   interpolation runs on top of either 30 Hz (2-VBlank span) or native 60 Hz
+///   (1-VBlank span) gameplay whenever `frame_interpolation` is enabled.
+fn wants_gpu_interpolation(
+    frame_interpolation: bool,
+    fps_limit: FpsLimit,
+    native_60fps_active: bool,
+) -> bool {
+    match fps_limit {
+        FpsLimit::Fps30 => false,
+        FpsLimit::Fps60 => frame_interpolation && !native_60fps_active,
+        _ => frame_interpolation,
     }
 }
 
@@ -2819,12 +2912,26 @@ fn step_land_camera_zoom(current: f32, wheel_dy: f32) -> f32 {
     )
 }
 
+/// Cycles the on-foot Land Battle camera distance through Default (`100%`),
+/// Far (`135%`), and Very Far (`170%`) on a single controller button.
+fn cycle_land_camera_zoom(current: f32) -> f32 {
+    let base = if current.is_finite() { current } else { 1.0 };
+    if base < 1.20 {
+        1.35
+    } else if base < 1.55 {
+        1.70
+    } else {
+        1.0
+    }
+}
+
 impl ApplicationHandler for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         log::info!("android lifecycle: suspended — tearing down Vulkan surface and pausing audio");
         self.surface_suspended = true;
         if self.android_ime_open {
             self.android_ime_open = false;
+            self.android_ime_focus = None;
             android_bridge::set_soft_keyboard_visible(false);
         }
         self.focused = false;
@@ -2870,6 +2977,11 @@ impl ApplicationHandler for App {
             }
             self.next_frame = Instant::now();
             self.next_present = Instant::now();
+            if cfg!(target_os = "android") {
+                self.android_ime_dismissed = false;
+                self.android_secondary_mode_code = -1;
+                self.apply_layout();
+            }
             self.poll_android_launch_rom();
             return;
         }
@@ -2985,11 +3097,16 @@ impl ApplicationHandler for App {
                 self.settings.renderer = now;
                 self.ensure_data_dir_initialized();
                 self.settings.save();
+                let warning = if now == Renderer::OpenGl {
+                    "\n\nWarning: OpenGL (Software) is a legacy fallback and is not performant for 3D gameplay. Updating your GPU drivers may enable Vulkan."
+                } else {
+                    ""
+                };
                 self.menus.message = Some(format!(
                     "{} could not start on this computer, so the game is drawn with {} instead \
-                     (Settings > Graphics > Backend).\n\n{error}",
-                    failed.name(),
-                    now.name()
+                     (Settings > Graphics > Backend).{warning}\n\n{error}",
+                    failed.display_name(),
+                    now.display_name()
                 ));
             }
             (Ok(_), None, settings::RendererTrial::Trying { back_to }) => {
@@ -3050,6 +3167,12 @@ impl ApplicationHandler for App {
                     );
                     if cfg!(target_os = "android") {
                         self.settings.top_shape = crate::settings::TopShape::MatchDisplay;
+                        if !preconfigured.contains("android_secondary_display")
+                            && android_bridge::secondary_display_info().is_some()
+                        {
+                            self.settings.android_secondary_display =
+                                crate::settings::SecondaryDisplayMode::BottomScreen;
+                        }
                     } else if !preconfigured.contains("top_shape")
                         && self.settings.top_shape == crate::settings::TopShape::Wide16x9
                         && monitor_size
@@ -3123,6 +3246,7 @@ impl ApplicationHandler for App {
                 self.gamepads.set_use_sdl_controller(self.settings.use_sdl_controller);
                 self.gamepads.start_gyro();
                 self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
+                self.gamepads.set_gyro_space(self.settings.pad_gyro_space);
                 self.gamepads.set_dsu_config(gyro::DsuConfig {
                     enabled: self.settings.dsu_gyro,
                     host: self.settings.dsu_host.clone(),
@@ -3141,6 +3265,9 @@ impl ApplicationHandler for App {
                     // windowed configure; force a proper size when later returning to Windowed.
                     self.resize_after_full_screen = true;
                     self.apply_window_mode(launch_window_mode);
+                }
+                if cfg!(target_os = "android") {
+                    self.apply_layout();
                 }
                 // the game the command line names starts on the device the
                 // presenter may lend the renderer, once there is one
@@ -3278,6 +3405,9 @@ impl ApplicationHandler for App {
                 if let Some(window) = &self.window {
                     self.monitor_refresh_mhz = window.current_monitor().and_then(|m| safe_monitor_refresh_mhz(&m));
                 }
+                if self.pending_windowed_restore.as_ref().is_some_and(|p| Instant::now() >= p.until) {
+                    self.pending_windowed_restore = None;
+                }
             }
             WindowEvent::Resized(size) => {
                 if let Some(window) = &self.window {
@@ -3294,8 +3424,8 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
-                // Expire any stale post-fullscreen restore window once its 500ms guard elapses.
-                if self.pending_windowed_restore.is_some_and(|(_, until)| Instant::now() >= until) {
+                // Expire any stale post-fullscreen restore guard once its settle window elapses.
+                if self.pending_windowed_restore.as_ref().is_some_and(|p| Instant::now() >= p.until) {
                     self.pending_windowed_restore = None;
                 }
                 // Detect external OS/WM un-fullscreen (e.g. clicking a titlebar/compositor shrink action).
@@ -3313,19 +3443,31 @@ impl ApplicationHandler for App {
                         }
                     }
                 }
+                let minimized = self.window.as_ref().is_some_and(|w| w.is_minimized() == Some(true));
                 // Guard against degenerate 0x0 / 2x1 sizes sent by Wayland/GNOME Mutter during
                 // un-fullscreen or CSD transitions (never collapse the swapchain to 2x1).
                 if size.width < 200 || size.height < 150 {
-                    let minimized = self.window.as_ref().is_some_and(|w| w.is_minimized() == Some(true));
                     if !minimized && self.active_window_mode == WindowMode::Windowed {
                         if let Some(window) = &self.window {
-                            let restore = self
-                                .pending_windowed_restore
-                                .map(|(s, _)| s)
-                                .or_else(|| self.saved_windowed_size.map(winit::dpi::Size::Physical))
-                                .unwrap_or_else(|| self.clamped_window_size(window));
-                            self.pending_windowed_restore = Some((restore, Instant::now() + Duration::from_millis(500)));
+                            let (restore, restore_pos) = match self.pending_windowed_restore.as_ref() {
+                                Some(p) => (p.target, p.pos),
+                                None => (
+                                    self.saved_windowed_size
+                                        .map(winit::dpi::Size::Physical)
+                                        .unwrap_or_else(|| self.clamped_window_size(window)),
+                                    self.saved_windowed_pos,
+                                ),
+                            };
+                            self.pending_windowed_restore = Some(PendingWindowedRestore {
+                                target: restore,
+                                pos: restore_pos,
+                                until: Instant::now() + Duration::from_millis(600),
+                                retries_left: 4,
+                            });
                             let _ = window.request_inner_size(restore);
+                            if let Some(pos) = restore_pos {
+                                window.set_outer_position(pos);
+                            }
                             window.set_visible(true);
                             window.focus_window();
                             window.request_redraw();
@@ -3333,7 +3475,30 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
+                // Guard against stale async fullscreen-exit resizes (e.g. Win32 `SWP_ASYNCWINDOWPOS` /
+                // Wine / X11 WM bouncing back to full monitor dimensions right after `set_fullscreen(None)`).
+                if !minimized && self.active_window_mode == WindowMode::Windowed {
+                    if let Some(pending) = self.pending_windowed_restore.as_mut() {
+                        if let Some(window) = &self.window {
+                            let target_phys = pending.target.to_physical::<u32>(window.scale_factor().max(1.0));
+                            let drifted = size.width.abs_diff(target_phys.width) > 32
+                                || size.height.abs_diff(target_phys.height) > 32;
+                            if drifted && pending.retries_left > 0 {
+                                pending.retries_left -= 1;
+                                if window.is_maximized() {
+                                    window.set_maximized(false);
+                                }
+                                let _ = window.request_inner_size(pending.target);
+                                if let Some(pos) = pending.pos {
+                                    window.set_outer_position(pos);
+                                }
+                                window.request_redraw();
+                            }
+                        }
+                    }
+                }
                 if self.active_window_mode == WindowMode::Windowed
+                    && self.pending_windowed_restore.is_none()
                     && self.window.as_ref().is_some_and(|w| !w.is_maximized())
                 {
                     self.saved_windowed_size = Some(size);
@@ -3835,6 +4000,7 @@ impl App {
         let hardware_renderer = self.options.hardware_rasterizer.unwrap_or(self.settings.hardware_rasterizer);
         let (aot_overrides, aot_plugin_state, aot_hints) = if self.kiu_mode && !interpret {
             let pid = self.active_mod_program_id();
+            kiu_common::set_kiu_bss_shift_for_program(pid);
             let hash = kiu_common::default_text_hash(pid);
             #[cfg(not(target_os = "horizon"))]
             let skip_overrides = zakuro_core::lockstep::is_enabled();
@@ -4269,12 +4435,61 @@ impl App {
                 PendingDialogKind::ImportSaveFiles => {
                     (android_bridge::PICK_SAVE_FILES, "*/*", "save")
                 }
-                PendingDialogKind::ImportSaveFolder
-                | PendingDialogKind::ExportSave
-                | PendingDialogKind::ChooseFolder => {
+                PendingDialogKind::ImportSettingsPreset => {
+                    (android_bridge::PICK_SETTINGS_PRESET, "*/*", "presets")
+                }
+                PendingDialogKind::ExportSettingsPreset(scope) => {
+                    let Some(data_dir) = self.data_dir.clone() else {
+                        self.menus.preset_notice =
+                            Some((true, "No data directory configured.".to_owned()));
+                        return;
+                    };
+                    let dir = data_dir.join("presets");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let suggested = scope.default_filename();
+                    let dest = dir.join(suggested);
+                    if self.export_settings_preset(scope, &dest) {
+                        let _ = android_bridge::export_file_to_user(&dest, suggested, "application/toml");
+                    }
+                    return;
+                }
+                PendingDialogKind::ExportSave => {
+                    let Some(data_dir) = self.data_dir.clone() else {
+                        self.menus.save_notice =
+                            Some((true, "No data directory configured.".to_owned()));
+                        return;
+                    };
+                    let program_id = self.active_mod_program_id();
+                    let suggested = format!("uprising-save-{}.zip", saves::title_id_hex(program_id));
+                    let dest_zip = data_dir.join("save_backups").join(&suggested);
+                    match saves::export_to_zip_for(&data_dir, program_id, &dest_zip) {
+                        Ok(files) => {
+                            if android_bridge::export_file_to_user(&dest_zip, &suggested, "application/zip") {
+                                self.menus.save_notice = Some((
+                                    false,
+                                    format!(
+                                        "Prepared {} save file(s) ({}) — choose where to save {suggested}.",
+                                        files.len(),
+                                        files.join(", ")
+                                    ),
+                                ));
+                            } else {
+                                self.menus.save_notice = Some((
+                                    true,
+                                    "Could not open Android file saver for save backup.".to_owned(),
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            self.menus.save_notice = Some((true, err));
+                        }
+                    }
+                    return;
+                }
+                PendingDialogKind::ImportSaveFolder | PendingDialogKind::ChooseFolder => {
                     self.menus.save_notice = Some((
                         true,
-                        "Select individual files (.SAV / .zip) on Android instead of folders.".to_owned(),
+                        "Select a .zip backup or .SAV files via Import .SAV Files on Android.".to_owned(),
                     ));
                     return;
                 }
@@ -4292,8 +4507,8 @@ impl App {
             let (dialog, mode) = match kind {
                 PendingDialogKind::ImportSaveFiles => (
                     rfd::FileDialog::new()
-                        .set_title("Select Decrypted 3DS Save Files (.SAV)")
-                        .add_filter("3DS Save Files (.SAV)", &["sav", "SAV"]),
+                        .set_title("Select Decrypted 3DS Save Files (.SAV or .zip Backup)")
+                        .add_filter("3DS Saves (.SAV / .zip)", &["sav", "SAV", "zip", "ZIP"]),
                     DialogMode::PickFiles,
                 ),
                 PendingDialogKind::ImportSaveFolder => (
@@ -4304,6 +4519,19 @@ impl App {
                 PendingDialogKind::ExportSave => (
                     rfd::FileDialog::new().set_title("Choose Folder for 3DS Save Backup Export"),
                     DialogMode::PickFolder,
+                ),
+                PendingDialogKind::ExportSettingsPreset(scope) => (
+                    rfd::FileDialog::new()
+                        .set_title(format!("Export {} Preset", scope.label()))
+                        .set_file_name(scope.default_filename())
+                        .add_filter("Uprising Preset (.toml)", &["toml"]),
+                    DialogMode::SaveFile,
+                ),
+                PendingDialogKind::ImportSettingsPreset => (
+                    rfd::FileDialog::new()
+                        .set_title("Import Controller / UI Settings Preset (.toml)")
+                        .add_filter("Uprising Preset (.toml)", &["toml", "TOML"]),
+                    DialogMode::PickFile,
                 ),
                 PendingDialogKind::ImportModArchive => (
                     rfd::FileDialog::new()
@@ -4384,6 +4612,7 @@ impl App {
                         DialogMode::PickFile => DialogOutcome::File(dialog.pick_file()),
                         DialogMode::PickFiles => DialogOutcome::Files(dialog.pick_files()),
                         DialogMode::PickFolder => DialogOutcome::File(dialog.pick_folder()),
+                        DialogMode::SaveFile => DialogOutcome::File(dialog.save_file()),
                     };
                     let _ = tx.send(outcome);
                 });
@@ -4496,6 +4725,7 @@ impl App {
                 DialogMode::PickFile => DialogOutcome::File(dialog.pick_file()),
                 DialogMode::PickFiles => DialogOutcome::Files(dialog.pick_files()),
                 DialogMode::PickFolder => DialogOutcome::File(dialog.pick_folder()),
+                DialogMode::SaveFile => DialogOutcome::File(dialog.save_file()),
             };
             self.next_frame = Instant::now();
             self.finish_file_dialog(kind, outcome);
@@ -4538,6 +4768,15 @@ impl App {
             }
             (PendingDialogKind::ExportSave, DialogOutcome::File(Some(dest))) => {
                 self.export_kiu_saves(&dest);
+            }
+            (PendingDialogKind::ExportSettingsPreset(scope), DialogOutcome::File(Some(mut dest))) => {
+                if dest.extension().is_none() {
+                    dest.set_extension("toml");
+                }
+                self.export_settings_preset(scope, &dest);
+            }
+            (PendingDialogKind::ImportSettingsPreset, DialogOutcome::File(Some(path))) => {
+                self.import_settings_preset(&path);
             }
             (PendingDialogKind::ImportModArchive, DialogOutcome::File(Some(path)))
             | (PendingDialogKind::ImportModFolder, DialogOutcome::File(Some(path))) => {
@@ -4657,6 +4896,86 @@ impl App {
         }
     }
 
+    fn export_settings_preset(&mut self, scope: settings::PresetExportScope, dest: &Path) -> bool {
+        let toml_text = match self.settings.export_preset_toml(scope) {
+            Ok(text) => text,
+            Err(err) => {
+                self.menus.preset_notice = Some((true, err));
+                return false;
+            }
+        };
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        match std::fs::write(dest, toml_text) {
+            Ok(()) => {
+                let name = dest
+                    .file_name()
+                    .map_or_else(|| dest.display().to_string(), |n| n.to_string_lossy().into_owned());
+                let msg = format!("Exported {} preset to {}", scope.label(), dest.display());
+                log::info!("kiu: {msg}");
+                self.menus.preset_notice = Some((false, msg));
+                self.menus.toast = Some((format!("Exported {} preset ({name}).", scope.label()), Instant::now()));
+                true
+            }
+            Err(err) => {
+                let msg = format!("Could not save preset to {}: {err}", dest.display());
+                log::warn!("kiu: {msg}");
+                self.menus.preset_notice = Some((true, msg));
+                false
+            }
+        }
+    }
+
+    fn import_settings_preset(&mut self, path: &Path) {
+        const MAX_PRESET_BYTES: u64 = 2 * 1024 * 1024;
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.len() > MAX_PRESET_BYTES => {
+                self.menus.preset_notice = Some((
+                    true,
+                    "Selected file is too large to be a settings preset (.toml).".to_owned(),
+                ));
+                return;
+            }
+            Err(err) => {
+                self.menus.preset_notice = Some((
+                    true,
+                    format!("Could not read preset {}: {err}", path.display()),
+                ));
+                return;
+            }
+            Ok(_) => {}
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) => {
+                self.menus.preset_notice = Some((
+                    true,
+                    format!("Could not read preset as UTF-8 text: {err}"),
+                ));
+                return;
+            }
+        };
+        match self.settings.import_preset_str(&text) {
+            Ok(summary) => {
+                self.apply_settings();
+                let name = path
+                    .file_name()
+                    .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                let msg = format!("{summary} from {name}.");
+                log::info!("kiu: {msg}");
+                self.menus.preset_notice = Some((false, msg.clone()));
+                self.menus.toast = Some((msg, Instant::now()));
+            }
+            Err(err) => {
+                log::warn!("kiu: preset import failed ({}): {err}", path.display());
+                self.menus.preset_notice = Some((true, err));
+            }
+        }
+    }
+
     fn import_kiu_saves(&mut self, inputs: &[PathBuf]) {
         let Some(data_dir) = self.data_dir.clone() else {
             self.menus.save_notice = Some((true, "No data directory configured.".to_owned()));
@@ -4724,6 +5043,7 @@ impl App {
         self.game = None;
         self.menu_hover.clear();
         self.gyro_pointer_on = false;
+        self.gyro_pointer_tap_blocked = false;
         self.gyro_pointer.hide();
         self.gamepads.set_menu_pointer(false);
         self.gamepads.set_menu_dpad(false);
@@ -4737,11 +5057,19 @@ impl App {
             self.prompts_stale = true;
         }
         kiu_common::aot_overrides::reset_menu_hover_override_state();
+        kiu_common::reset_60fps_runtime_state();
+        kiu_common::set_together_active(false);
+        kiu_common::set_movie_active(false);
+        self.fmv_upscale_active = 0;
+        if let Some(backend) = &mut self.backend {
+            backend.set_fmv_upscale(0);
+        }
+        kiu_common::set_native_60fps_wanted(false);
         #[cfg(not(target_os = "horizon"))]
         {
             self.menus.achievements.rl_connected = false;
         }
-        zakuro_gpu::set_dual_screen_active(false);
+        zakuro_gpu::set_dual_screen_active(self.active_secondary_screen().is_some());
         if let Some(window) = &self.window {
             window.set_window_icon(None);
         }
@@ -4796,6 +5124,7 @@ impl App {
                 config.extra_mod_dirs.push(overlay);
             }
         }
+        kiu_common::set_kiu_bss_shift_for_program(program_id);
         if !self.options.interpreter && self.settings.recompiled {
             #[cfg(not(target_os = "horizon"))]
             let skip_overrides = zakuro_core::lockstep::is_enabled();
@@ -4926,7 +5255,36 @@ impl App {
             window.set_window_icon(None);
         }
         if game.is_kiu {
+            kiu_common::reset_60fps_runtime_state();
             self.ensure_hud_preview_assets_for_rom(path);
+            if self.ui_sfx_loaded_rom.as_deref() != Some(path) {
+                if let Some((title, romfs)) = game
+                    .system
+                    .title
+                    .as_ref()
+                    .and_then(|t| t.romfs.as_ref().map(|r| (t, r)))
+                {
+                    let started = Instant::now();
+                    match ui_sfx::UiSfxBank::load_from_romfs(title.image(), romfs) {
+                        Ok(bank) => {
+                            log::info!(
+                                "ui_sfx: extracted {}/4 KIU menu SFX from ROM in {:.1} ms",
+                                bank.loaded_count(),
+                                started.elapsed().as_secs_f64() * 1000.0
+                            );
+                            self.ui_sfx_bank = bank;
+                            self.ui_sfx_loaded_rom = Some(path.to_path_buf());
+                            self.ui_sfx_extract_rx = None;
+                        }
+                        Err(err) => {
+                            log::warn!("ui_sfx: ROM extraction skipped ({err})");
+                            self.ui_sfx_loaded_rom = Some(path.to_path_buf());
+                        }
+                    }
+                } else {
+                    self.ensure_ui_sfx_for_rom(path);
+                }
+            }
             #[cfg(not(target_os = "horizon"))]
             self.ensure_achievement_portraits_for_rom(path);
         }
@@ -4935,7 +5293,11 @@ impl App {
             // during active TopOnly battles so 16:9 merged hubs never flicker.
             game.system.set_interpolation(false);
         } else if !game.is_kiu {
-            let want_interp = self.settings.frame_interpolation && self.settings.fps_limit != FpsLimit::Fps30;
+            let want_interp = wants_gpu_interpolation(
+                self.settings.frame_interpolation,
+                self.settings.fps_limit,
+                false,
+            );
             if game.system.gpu.interpolates() != want_interp {
                 game.system.set_interpolation(want_interp);
             }
@@ -5105,6 +5467,17 @@ impl App {
         ));
     }
 
+    fn apply_land_camera_zoom_cycle(&mut self) {
+        self.settings.land_camera_distance =
+            cycle_land_camera_zoom(self.settings.land_camera_distance);
+        kiu_common::set_land_camera_distance(self.settings.land_camera_distance);
+        self.zoom_save_deadline = Some(Instant::now() + Duration::from_millis(600));
+        self.menus.toast = Some((
+            format!("Land camera zoom: {:.0}%", self.settings.land_camera_distance * 100.0),
+            Instant::now(),
+        ));
+    }
+
     fn key(&mut self, event: KeyEvent, consumed: bool) {
         let pressed = event.state == ElementState::Pressed;
         let PhysicalKey::Code(code) = event.physical_key else { return };
@@ -5177,14 +5550,25 @@ impl App {
             && !consumed
             && !self.gui.as_ref().is_some_and(Gui::wants_keyboard);
 
+        // Unmodified single-key shortcuts must not fire when OS/overlay modifier combos
+        // (such as NVIDIA App / ShadowPlay `Alt+F9` record, `Alt+F10` instant replay,
+        // `Alt+F2` Ansel, `Alt+F1` screenshot, `Alt+Tab`, `Ctrl+Shift+Esc`, etc.) are pressed;
+        // only explicit app modifier combos (`Alt+Enter`, `Cmd+Ctrl+F`, or user-bound combos)
+        // take precedence.
+        let no_mods = self.modifiers.is_empty();
+        let no_cmd_mods = !self.modifiers.alt_key()
+            && !self.modifiers.control_key()
+            && !self.modifiers.super_key();
+
         if code == KeyCode::Tab
             && !event.repeat
             && !self.live_keys.binds_outside_together_match(KeyCode::Tab)
             && !combo_matched
             && !self.in_together_match_hud()
         {
-            // fast forward while it is held (never during 3DS software keyboard typing or Together matches)
-            self.fast_forward_key = pressed && self.game.is_some() && !keyboard_open;
+            // fast forward while it is held (never during 3DS software keyboard typing, Together
+            // matches, or OS switcher combos like Alt+Tab; release always clears it)
+            self.fast_forward_key = pressed && no_cmd_mods && self.game.is_some() && !keyboard_open;
         }
         if pressed && to_game && in_land {
             let zoom_in = self.live_keys.camera_zoom_in.contains_atom(atom)
@@ -5214,6 +5598,7 @@ impl App {
         if pressed && !event.repeat {
             if to_game
                 && self.live_keys.toggle_bottom.contains_atom(atom)
+                && self.live_keys.toggle_bottom.has_no_extra_cmd_modifiers(self.modifiers)
                 && self.live_keys.is_active_held(
                     self.live_keys.toggle_bottom,
                     &next_keys,
@@ -5231,6 +5616,7 @@ impl App {
             if to_game
                 && self.in_together_match_hud()
                 && self.live_keys.toggle_team_bars.contains_atom(atom)
+                && self.live_keys.toggle_team_bars.has_no_extra_cmd_modifiers(self.modifiers)
                 && self.live_keys.is_active_held(
                     self.live_keys.toggle_team_bars,
                     &next_keys,
@@ -5244,35 +5630,42 @@ impl App {
             match code {
                 // Escape answers the HUD "replace your Custom HUD?" question (in the settings UI)
                 // and closes nothing.
-                KeyCode::Escape if self.menus.hud_replace_prompt.is_some() => return,
+                KeyCode::Escape if no_cmd_mods && self.menus.hud_replace_prompt.is_some() => return,
                 // Escape inside the Changelog modal closes it first (returning to Title Screen or System tab).
-                KeyCode::Escape if self.menus.changelog_open => {
+                KeyCode::Escape if no_cmd_mods && self.menus.changelog_open => {
                     self.menus.changelog_open = false;
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                     return;
                 }
                 // Escape inside the Achievements modal returns to the Escape pause menu.
                 #[cfg(not(target_os = "horizon"))]
-                KeyCode::Escape if self.menus.achievements_open => {
+                KeyCode::Escape if no_cmd_mods && self.menus.achievements_open => {
                     self.menus.achievements_open = false;
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                     return;
                 }
                 // Escape inside the expanded interactive HUD editor returns to the HUD settings tab.
-                KeyCode::Escape if self.menus.hud_editor_open => {
+                KeyCode::Escape if no_cmd_mods && self.menus.hud_editor_open => {
                     self.menus.hud_editor_open = false;
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                     return;
                 }
                 // the settings/options page goes back to the menu or setup page it came from
-                KeyCode::Escape if self.menus.options_open || (self.kiu_mode && self.menus.settings_open) => {
+                KeyCode::Escape
+                    if no_cmd_mods && (self.menus.options_open || (self.kiu_mode && self.menus.settings_open)) =>
+                {
                     self.menus.options_open = false;
                     self.menus.settings_open = false;
                     self.menus.hud_editor_open = false;
                     self.menus.rebinding = None;
                     self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                     return;
                 }
                 KeyCode::Escape
-                    if !self.menus.menu_open
+                    if no_cmd_mods
+                        && !self.menus.menu_open
                         && !keyboard_open
                         && self.game.as_ref().is_some_and(|g| g.is_kiu && g.kiu.how_to_play.is_some()) =>
                 {
@@ -5282,7 +5675,8 @@ impl App {
                     return;
                 }
                 KeyCode::Space | KeyCode::Enter | KeyCode::NumpadEnter
-                    if !self.menus.menu_open
+                    if no_cmd_mods
+                        && !self.menus.menu_open
                         && !self.menus.settings_open
                         && !self.menus.options_open
                         && !keyboard_open
@@ -5294,8 +5688,13 @@ impl App {
                     }
                     return;
                 }
-                KeyCode::Escape if self.game.is_some() && !keyboard_open => {
+                KeyCode::Escape if no_cmd_mods && self.game.is_some() && !keyboard_open => {
                     self.menus.menu_open = !self.menus.menu_open;
+                    self.play_ui_sfx(if self.menus.menu_open {
+                        ui_sfx::UiSfxKind::Click
+                    } else {
+                        ui_sfx::UiSfxKind::Back
+                    });
                     self.set_mouse_aim(None);
                     self.keyboard.release();
                     if !self.menus.menu_open && !self.last_prompt_gamepad {
@@ -5303,12 +5702,13 @@ impl App {
                     }
                     return;
                 }
-                KeyCode::F1 if !keyboard_open && !self.in_multiplayer_session() => {
+                KeyCode::F1 if no_mods && !keyboard_open && !self.in_multiplayer_session() => {
                     self.paused = !self.paused;
                     log::info!("{}", if self.paused { "paused" } else { "resumed" });
                 }
                 KeyCode::KeyH
-                    if !self.menus.menu_open
+                    if no_cmd_mods
+                        && !self.menus.menu_open
                         && !self.menus.settings_open
                         && !self.menus.options_open
                         && !keyboard_open
@@ -5332,7 +5732,8 @@ impl App {
                     }
                 }
                 KeyCode::Backspace
-                    if !self.menus.menu_open
+                    if no_cmd_mods
+                        && !self.menus.menu_open
                         && !self.menus.settings_open
                         && !self.menus.options_open
                         && !self.menus.multiplayer_open
@@ -5347,21 +5748,25 @@ impl App {
                         return;
                     }
                 }
-                KeyCode::F9 if !keyboard_open => {
+                KeyCode::F9 if no_mods && !keyboard_open => {
                     self.settings.layout = self.settings.layout.next();
                     self.settings.save();
                     self.apply_layout();
                 }
-                KeyCode::F10 if !keyboard_open && self.settings.layout.other_screen() != self.settings.layout => {
+                KeyCode::F10 if no_mods && !keyboard_open && self.settings.layout.other_screen() != self.settings.layout => {
                     self.settings.layout = self.settings.layout.other_screen();
                     self.settings.save();
                     self.apply_layout();
                 }
-                KeyCode::F11 => {
+                KeyCode::F11 if no_mods => {
                     self.toggle_fullscreen();
                     return;
                 }
-                KeyCode::Enter if self.modifiers.alt_key() => {
+                KeyCode::Enter
+                    if self.modifiers.alt_key()
+                        && !self.modifiers.control_key()
+                        && !self.modifiers.super_key() =>
+                {
                     self.toggle_fullscreen();
                     return;
                 }
@@ -5371,7 +5776,8 @@ impl App {
                 }
                 // mouse aim: 1 off, for menus, 2 for flying, 3 on foot
                 KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3
-                    if self.game.is_some()
+                    if no_cmd_mods
+                        && self.game.is_some()
                         && !keyboard_open
                         && !self.menus.menu_open
                         && !self.live_keys.binds(code)
@@ -5385,8 +5791,41 @@ impl App {
                     self.manual_aim_off = mode.is_none();
                     self.pick_aim(mode);
                 }
-                KeyCode::F5 if self.game.is_some() && !keyboard_open => self.save_state(),
-                KeyCode::F8 if self.game.is_some() && !keyboard_open => self.load_state(),
+                KeyCode::F5 if no_mods && self.game.is_some() && !keyboard_open => self.save_state(),
+                #[cfg(any(debug_assertions, feature = "dev-tools"))]
+                KeyCode::F6
+                    if no_mods
+                        && !keyboard_open
+                        && !self.overlay_open()
+                        && !self.paused
+                        && self.game.as_ref().is_some_and(|g| g.is_kiu) =>
+                {
+                    self.debug_step_kiu_segment(-1);
+                }
+                #[cfg(any(debug_assertions, feature = "dev-tools"))]
+                KeyCode::F7
+                    if no_mods
+                        && !keyboard_open
+                        && !self.overlay_open()
+                        && !self.paused
+                        && self.game.as_ref().is_some_and(|g| g.is_kiu) =>
+                {
+                    self.debug_step_kiu_segment(1);
+                }
+                KeyCode::F8 if no_mods && self.game.is_some() && !keyboard_open => self.load_state(),
+                KeyCode::Delete
+                    if no_cmd_mods
+                        && !keyboard_open
+                        && !self.overlay_open()
+                        && !self.paused
+                        && self.game.as_ref().is_some_and(|g| {
+                            g.is_kiu
+                                && g.kiu.layout == zakuro_gpu::ScreenLayout::FileSelect
+                                && !g.kiu.file_modal
+                        }) =>
+                {
+                    kiu_common::aot_overrides::request_file_select_delete();
+                }
                 _ => {}
             }
         }
@@ -5499,6 +5938,20 @@ impl App {
                     nav_input.show_tip = true;
                 }
             } else if button != gilrs::Button::Unknown
+                && !keyboard_open
+                && self.in_kiu_land_battle()
+                && (button == self.live_pad.camera_zoom_in
+                    || button == self.live_pad.camera_zoom_out
+                    || button == self.live_pad.camera_zoom_cycle)
+            {
+                if button == self.live_pad.camera_zoom_cycle {
+                    self.apply_land_camera_zoom_cycle();
+                } else if button == self.live_pad.camera_zoom_in {
+                    self.apply_land_camera_zoom_step(1.0);
+                } else {
+                    self.apply_land_camera_zoom_step(-1.0);
+                }
+            } else if button != gilrs::Button::Unknown
                 && button == self.live_pad.toggle_team_bars
                 && self.in_together_match_hud()
             {
@@ -5506,7 +5959,12 @@ impl App {
             } else if button == gilrs::Button::RightThumb
                 && self.live_pad.free_camera != gilrs::Button::RightThumb
                 && self.live_pad.center_camera != gilrs::Button::RightThumb
-                && !(self.settings.pad_sprint_mode.is_dedicated()
+                && self.live_pad.camera_zoom_in != gilrs::Button::RightThumb
+                && self.live_pad.camera_zoom_out != gilrs::Button::RightThumb
+                && self.live_pad.camera_zoom_cycle != gilrs::Button::RightThumb
+                && self.live_pad.dodge != gilrs::Button::RightThumb
+                && !((self.settings.pad_sprint_mode.is_dedicated()
+                    || self.settings.air_manual_barrel_roll)
                     && self.live_pad.sprint == gilrs::Button::RightThumb)
             {
                 if let Some(game) = &mut self.game {
@@ -5564,6 +6022,7 @@ impl App {
                     }
                     self.set_mouse_aim(None);
                     self.keyboard.release();
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
                 }
                 pad_nav::PadNavCommand::CloseAll => {
                     self.menus.menu_open = false;
@@ -5586,10 +6045,12 @@ impl App {
                     self.keyboard.release();
                     self.gamepads.suppress_held_until_released();
                     self.gamepads.discard_gyro_delta();
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                 }
                 pad_nav::PadNavCommand::DismissMessage => {
                     self.menus.message = None;
                     self.menus.report = None;
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                 }
                 pad_nav::PadNavCommand::CloseSettings => {
                     self.menus.options_open = false;
@@ -5599,6 +6060,7 @@ impl App {
                     self.menus.rebinding = None;
                     self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                 }
                 pad_nav::PadNavCommand::CloseSubwindow => {
                     if self.menus.changelog_open {
@@ -5619,10 +6081,12 @@ impl App {
                             self.menus.multiplayer_open = false;
                         }
                     }
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                 }
                 pad_nav::PadNavCommand::CancelKeyRebind => {
                     self.menus.rebinding = None;
                     self.menus.rebind_capture.clear();
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                 }
                 pad_nav::PadNavCommand::OpenSettings(tab) => {
                     self.menus.settings_tab = tab;
@@ -5635,6 +6099,7 @@ impl App {
                     self.menus.rebinding = None;
                     self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
                 }
                 pad_nav::PadNavCommand::SelectTab { tab, dir } => {
                     self.menus.tab_dir = dir;
@@ -5643,9 +6108,11 @@ impl App {
                     self.menus.rebinding = None;
                     self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
                 }
                 pad_nav::PadNavCommand::CycleMpTab { dir } => {
                     self.menus.mp_ui.cycle_tab(dir);
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
                 }
             }
         }
@@ -5700,6 +6167,42 @@ impl App {
 
     fn keyboard_open(&self) -> bool {
         self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some())
+    }
+
+    /// Shows or hides Android's native soft keyboard (Gboard / SwiftKey / SwypeType)
+    /// whenever either the 3DS `swkbd` applet OR any `egui::TextEdit` (Cheats, Nickname,
+    /// Multiplayer room fields, etc.) has keyboard focus.
+    fn sync_android_ime(&mut self) {
+        if !cfg!(target_os = "android") {
+            return;
+        }
+        if android_bridge::take_ime_dismissed() {
+            self.android_ime_open = false;
+            self.android_ime_focus = None;
+            self.android_ime_dismissed = true;
+            if !self.keyboard_open() {
+                if let Some(gui) = &self.gui {
+                    gui.surrender_focus();
+                }
+            }
+            return;
+        }
+        let focused_id = self.gui.as_ref().and_then(Gui::focused_id);
+        let want = self.keyboard_open() || self.gui.as_ref().is_some_and(Gui::wants_keyboard);
+        if !want {
+            self.android_ime_dismissed = false;
+        }
+        if self.android_ime_dismissed {
+            return;
+        }
+        if want != self.android_ime_open {
+            self.android_ime_open = want;
+            self.android_ime_focus = if want { focused_id } else { None };
+            android_bridge::set_soft_keyboard_visible(want);
+        } else if want && focused_id != self.android_ime_focus {
+            self.android_ime_focus = focused_id;
+            android_bridge::set_soft_keyboard_visible(true);
+        }
     }
 
     /// whether an active or connecting multiplayer room is locking out cheats/save states/pause.
@@ -6032,17 +6535,30 @@ impl App {
         {
             let Some(window) = &self.window else { return };
         let prev = self.active_window_mode;
+        log::info!(
+            "window mode: {prev:?} -> {mode:?} (maximized={}, decorated={}, inner={}x{})",
+            window.is_maximized(),
+            window.is_decorated(),
+            window.inner_size().width,
+            window.inner_size().height,
+        );
 
-        // Snapshot current windowed geometry when leaving Windowed mode.
+        // Snapshot current windowed geometry when leaving Windowed mode (skip overwriting
+        // if a previous un-fullscreen restore is still settling so a transient bounce can't clobber it).
         if prev == WindowMode::Windowed && mode.is_fullscreen_like() {
-            self.maximized_before_full_screen = window.is_maximized();
-            if !self.maximized_before_full_screen {
-                let inner = window.inner_size();
-                if inner.width >= 200 && inner.height >= 150 {
-                    self.saved_windowed_size = Some(inner);
-                }
-                if let Ok(pos) = window.outer_position() {
-                    self.saved_windowed_pos = Some(pos);
+            if self.pending_windowed_restore.as_ref().is_some_and(|p| Instant::now() >= p.until) {
+                self.pending_windowed_restore = None;
+            }
+            if self.pending_windowed_restore.is_none() {
+                self.maximized_before_full_screen = window.is_maximized();
+                if !self.maximized_before_full_screen {
+                    let inner = window.inner_size();
+                    if inner.width >= 200 && inner.height >= 150 {
+                        self.saved_windowed_size = Some(inner);
+                    }
+                    if let Ok(pos) = window.outer_position() {
+                        self.saved_windowed_pos = Some(pos);
+                    }
                 }
             }
             self.resize_after_full_screen = false;
@@ -6075,17 +6591,25 @@ impl App {
                     } else {
                         self.clamped_window_size(window)
                     };
-                    self.pending_windowed_restore = Some((target, Instant::now() + Duration::from_millis(500)));
+                    let restore_pos = self.saved_windowed_pos.or_else(|| {
+                        window.current_monitor().or_else(|| window.primary_monitor()).map(|monitor| {
+                            let mon_pos = monitor.position();
+                            let mon_size = monitor.size();
+                            let phys = target.to_physical::<u32>(window.scale_factor().max(1.0));
+                            let x = mon_pos.x + (mon_size.width.saturating_sub(phys.width) / 2) as i32;
+                            let y = mon_pos.y + (mon_size.height.saturating_sub(phys.height) / 2) as i32;
+                            winit::dpi::PhysicalPosition::new(x, y)
+                        })
+                    });
+                    self.pending_windowed_restore = Some(PendingWindowedRestore {
+                        target,
+                        pos: restore_pos,
+                        until: Instant::now() + Duration::from_millis(600),
+                        retries_left: 4,
+                    });
                     let _ = window.request_inner_size(target);
-                    if let Some(pos) = self.saved_windowed_pos {
+                    if let Some(pos) = restore_pos {
                         window.set_outer_position(pos);
-                    } else if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
-                        let mon_pos = monitor.position();
-                        let mon_size = monitor.size();
-                        let phys = target.to_physical::<u32>(window.scale_factor().max(1.0));
-                        let x = mon_pos.x + (mon_size.width.saturating_sub(phys.width) / 2) as i32;
-                        let y = mon_pos.y + (mon_size.height.saturating_sub(phys.height) / 2) as i32;
-                        window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
                     }
                 }
                 self.resize_after_full_screen = false;
@@ -6116,8 +6640,21 @@ impl App {
                 }
                 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 {
+                    // On Windows (winit 0.30), entering fullscreen while `WS_MAXIMIZE` is still
+                    // set (and especially after `set_decorations(false)`) triggers winit's
+                    // `WM_NCCALCSIZE` maximized clamp to `rcWork` (e.g. 1920x1040 instead of
+                    // 1920x1080), leaving black bars where the hidden taskbar was plus 16:9
+                    // pillarboxes. Clear maximize first (`maximized_before_full_screen` is
+                    // already snapshotted above) and keep `MARKER_DECORATIONS` intact because
+                    // `set_fullscreen` strips `WS_OVERLAPPEDWINDOW` on its own without the
+                    // undecorated-shadow `WM_NCCALCSIZE` offset.
+                    if window.is_maximized() {
+                        window.set_maximized(false);
+                    }
+                    if !window.is_decorated() {
+                        window.set_decorations(true);
+                    }
                     let monitor = window.current_monitor().or_else(|| window.primary_monitor());
-                    window.set_decorations(false);
                     window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
                 }
             }
@@ -6152,7 +6689,15 @@ impl App {
                 }
                 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 {
-                    window.set_decorations(false);
+                    // Clear maximize before entering exclusive fullscreen and keep winit's
+                    // `MARKER_DECORATIONS` intact so `WM_NCCALCSIZE` never clamps the
+                    // fullscreen client rect to the taskbar work area (`rcWork`).
+                    if window.is_maximized() {
+                        window.set_maximized(false);
+                    }
+                    if !window.is_decorated() {
+                        window.set_decorations(true);
+                    }
                     let monitor = window.current_monitor().or_else(|| window.primary_monitor());
                     if let Some(exclusive) = Self::best_exclusive_mode(window) {
                         window.set_fullscreen(Some(Fullscreen::Exclusive(exclusive)));
@@ -6195,7 +6740,12 @@ impl App {
         flags.anisotropy.store(self.settings.anisotropy.clamp(1, 16) as u8, Relaxed);
         flags.skip_right_eye.store(self.settings.stereo == settings::Stereo3d::Off, Relaxed);
         let is_vulkan = self.backend.as_ref().is_some_and(Backend::is_vulkan);
-        flags.skip_screen_sync.store(game.is_kiu && is_vulkan, Relaxed);
+        let sec_active = self.active_secondary_screen();
+        zakuro_gpu::set_dual_screen_active(sec_active.is_some());
+        flags.skip_screen_sync.store(
+            game.is_kiu && is_vulkan && sec_active != Some(Screen::Top),
+            Relaxed,
+        );
         flags.self_chunks.store(if game.is_kiu { 8 } else { 1 }, Relaxed);
     }
 
@@ -6260,6 +6810,48 @@ impl App {
         if let Err(err) = spawn {
             log::warn!("hud_rom_assets: failed to spawn extractor thread: {err}");
             self.hud_preview_extract_rx = None;
+        }
+    }
+
+    /// Plays a ROM-extracted Kid Icarus: Uprising UI sound effect if Menu SFX is enabled
+    /// and audio is not muted.
+    fn play_ui_sfx(&self, kind: ui_sfx::UiSfxKind) {
+        if !self.settings.menu_sfx || self.settings.mute {
+            return;
+        }
+        let Some(audio) = &self.audio else {
+            return;
+        };
+        if let Some(clip) = self.ui_sfx_bank.clip(kind) {
+            audio.play_ui_sfx(clip, kind.default_gain());
+        }
+    }
+
+    /// Extracts KIU's resident menu SFX waves (`CWAR[0]` in `resident/02.snd`) on a
+    /// lightweight background thread whenever a KIU ROM boots.
+    fn ensure_ui_sfx_for_rom(&mut self, rom_path: &Path) {
+        if self.ui_sfx_extract_rx.is_some()
+            || self.ui_sfx_loaded_rom.as_deref() == Some(rom_path)
+        {
+            return;
+        }
+        self.ui_sfx_loaded_rom = Some(rom_path.to_path_buf());
+        let rom = rom_path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ui_sfx_extract_rx = Some(rx);
+        let spawn = std::thread::Builder::new()
+            .name("kiu-ui-sfx".into())
+            .spawn(move || match ui_sfx::UiSfxBank::load_from_rom(&rom) {
+                Ok(bank) => {
+                    let _ = tx.send(bank);
+                }
+                Err(err) => {
+                    log::warn!("ui_sfx: ROM extraction skipped ({err})");
+                }
+            });
+        if let Err(err) = spawn {
+            log::warn!("ui_sfx: failed to spawn extractor thread: {err}");
+            self.ui_sfx_extract_rx = None;
         }
     }
 
@@ -6559,7 +7151,17 @@ impl App {
         let wanted_res = self.settings.resolution.clamp(1, zakuro_gpu::MAX_SCALE);
         let cli_res_pinned = self.options.resolution.is_some();
         let slider = self.settings.slider_3d();
-        let interp = self.settings.frame_interpolation && self.settings.fps_limit != FpsLimit::Fps30;
+        kiu_common::set_native_60fps_wanted(
+            self.settings.native_60fps
+                && self.settings.fps_limit != FpsLimit::Fps30
+                && !kiu_common::together_active(),
+        );
+        let native_60_active = self.game.as_ref().is_some_and(|g| g.is_kiu) && kiu_common::native_60fps_active();
+        let interp = wants_gpu_interpolation(
+            self.settings.frame_interpolation,
+            self.settings.fps_limit,
+            native_60_active,
+        );
         if let Some(game) = &mut self.game {
             if let Some(ptr) = game.kiu_sound_engine_ptr {
                 sync_kiu_voice_volume(
@@ -6622,11 +7224,13 @@ impl App {
         self.keyboard.set_keys(self.live_keys.clone());
         self.keyboard.set_sprint_mode(self.settings.sprint_mode);
         self.keyboard.set_air_manual_barrel_roll(self.settings.air_manual_barrel_roll);
+        self.keyboard.set_walk_by_default(self.settings.walk_by_default);
         self.sprint.reset();
         self.gamepads.set_buttons(self.live_pad.clone());
         self.gamepads.set_deadzone(self.settings.pad_deadzone);
         self.gamepads.set_use_sdl_controller(self.settings.use_sdl_controller);
         self.gamepads.set_gyro_enabled(self.settings.pad_gyro);
+        self.gamepads.set_gyro_space(self.settings.pad_gyro_space);
         self.gamepads.set_dsu_config(gyro::DsuConfig {
             enabled: self.settings.dsu_gyro,
             host: self.settings.dsu_host.clone(),
@@ -6782,6 +7386,9 @@ impl App {
             }
         }
         zakuro_gpu::set_dual_screen_active(sec_active.is_some());
+        if sec_changed {
+            self.sync_gpu_flags();
+        }
         let eff_width = self.effective_top_width();
         let eff_aspect = eff_width / 240.0;
         let cur_screens = sec_changed.then(|| self.screens());
@@ -7096,6 +7703,14 @@ impl App {
                     return;
                 }
                 self.open_picker(PendingDialogKind::ExportSave);
+            }
+            Action::ExportSettingsPreset(scope) => {
+                self.menus.preset_notice = None;
+                self.open_picker(PendingDialogKind::ExportSettingsPreset(scope));
+            }
+            Action::ImportSettingsPreset => {
+                self.menus.preset_notice = None;
+                self.open_picker(PendingDialogKind::ImportSettingsPreset);
             }
             Action::OpenSaveFolder => {
                 if let Some(data_dir) = &self.data_dir {
@@ -8053,10 +8668,7 @@ impl App {
 
         // a game waiting on its keyboard waits for the user, not running
         let typing = self.keyboard_open();
-        if cfg!(target_os = "android") && typing != self.android_ime_open {
-            self.android_ime_open = typing;
-            android_bridge::set_soft_keyboard_visible(typing);
-        }
+        self.sync_android_ime();
         let mp_live = self.in_multiplayer_session();
         if mp_live && self.paused {
             self.paused = false;
@@ -8184,23 +8796,21 @@ impl App {
             // If a capped high-FPS present is already due right when an emulation
             // tick also becomes due, present first so a heavy even-VBlank `emulate()`
             // cannot delay this present into the next present tick and overwrite it in MAILBOX.
+            // Skip the pre-emulate present once emulation is already >= half a frame
+            // behind so heavy 60 Hz gameplay frames never starve emulation/audio on
+            // MAILBOX/IMMEDIATE swapchains.
             if playing && fps_limit.is_high_fps() && interval.is_some() {
                 let now = Instant::now();
-                if now >= self.next_present {
-                    let behind = now > self.next_frame + FRAME_TIME / 2;
-                    if skips_showing(playing, behind, waits, self.skipped) {
-                        self.skipped += 1;
-                    } else {
-                        self.skipped = 0;
-                        let start = Instant::now();
-                        if self.present(event_loop, true) {
-                            presented = true;
-                            if let Some(iv) = interval {
-                                self.next_present = advance_present_deadline(self.next_present, start, Instant::now(), iv);
-                            }
-                            self.spent.showing.add(start.elapsed());
-                            self.shown += 1;
+                if now >= self.next_present && now < self.next_frame + FRAME_TIME / 2 {
+                    self.skipped = 0;
+                    let start = Instant::now();
+                    if self.present(event_loop, true) {
+                        presented = true;
+                        if let Some(iv) = interval {
+                            self.next_present = advance_present_deadline(self.next_present, start, Instant::now(), iv);
                         }
+                        self.spent.showing.add(start.elapsed());
+                        self.shown += 1;
                     }
                 }
             }
@@ -8317,8 +8927,11 @@ impl App {
                     if was_throttled {
                         if let Some(game) = &mut self.game {
                             if !game.is_kiu
-                                && self.settings.frame_interpolation
-                                && self.settings.fps_limit != FpsLimit::Fps30
+                                && wants_gpu_interpolation(
+                                    self.settings.frame_interpolation,
+                                    self.settings.fps_limit,
+                                    false,
+                                )
                             {
                                 let on = game.system.set_interpolation(true);
                                 game.system.set_interpolation_replay(on && self.settings.fps_limit.is_high_fps());
@@ -8355,8 +8968,11 @@ impl App {
                         // (KIU restores automatically on the next battle frame in `emulate()`).
                         if let Some(game) = &mut self.game {
                             if !game.is_kiu
-                                && self.settings.frame_interpolation
-                                && self.settings.fps_limit != FpsLimit::Fps30
+                                && wants_gpu_interpolation(
+                                    self.settings.frame_interpolation,
+                                    self.settings.fps_limit,
+                                    false,
+                                )
                             {
                                 let on = game.system.set_interpolation(true);
                                 game.system.set_interpolation_replay(on && self.settings.fps_limit.is_high_fps());
@@ -8381,6 +8997,9 @@ impl App {
 
     /// runs one frame of the game.
     fn emulate(&mut self) {
+        if cfg!(target_os = "android") && self.active_secondary_screen() != self.android_secondary_active {
+            self.apply_layout();
+        }
         // what game overrides say the game is doing picks the mouse aim mode,
         // see input::GAME_ON_FOOT; not while the window or a menu has it
         let has_secondary = self.active_secondary_screen().is_some();
@@ -8459,6 +9078,7 @@ impl App {
         let win_size = self.window.as_ref().map(|w| w.inner_size());
         let preferred_top_w = self.preferred_top_width();
         let supports_merged = self.backend.as_ref().is_some_and(Backend::supports_merged_hubs);
+        let in_mp_session = self.in_multiplayer_session();
         let mut post_paused = false;
 
         let outcome = {
@@ -8588,6 +9208,7 @@ impl App {
                 && self.settings.air_manual_barrel_roll;
             let kb_sprint_dedicated = (on_foot && self.settings.sprint_mode.is_dedicated()) || air_barrel_roll;
             let pad_sprint_dedicated = (on_foot && self.settings.pad_sprint_mode.is_dedicated()) || air_barrel_roll;
+            let in_dodge_battle = on_foot;
             // Ground <-> Flight bindings follow active combat mode (menus/lobby always use Ground).
             if want_flight_bindings != self.bindings_flying {
                 self.bindings_flying = want_flight_bindings;
@@ -8598,6 +9219,8 @@ impl App {
                 self.prompts_stale = true;
             }
             self.keyboard.set_in_vehicle(in_battle_controls && game.game_mode == input::GAME_VEHICLE);
+            self.keyboard.set_on_foot(on_foot);
+            self.keyboard.set_sprint_latched(self.sprint.is_toggled());
             self.gamepads.set_menu_dpad(is_kiu && !in_battle_controls);
             // the gyro points at the game's menus (not at this app's own windows)
             self.gyro_pointer_on = is_kiu
@@ -8610,13 +9233,14 @@ impl App {
             self.gamepads.set_menu_pointer(self.gyro_pointer_on);
             // Update gyro pointer after `gyro_pointer_on` is decided for this frame so entering
             // battle never steals a frame of battle gyro aim.
-            let gyro_touch = if !self.gyro_pointer_on {
+            let (gyro_touch, gyro_moved) = if !self.gyro_pointer_on {
                 let was_visible = self.gyro_pointer.position().is_some();
                 self.gyro_pointer.hide();
+                self.gyro_pointer_tap_blocked = true;
                 if was_visible {
                     self.menu_hover.clear();
                 }
-                None
+                (None, false)
             } else if let Some(size) = win_size {
                 let was_visible = self.gyro_pointer.position().is_some();
                 let eye_w = match self.settings.stereo().mode {
@@ -8626,12 +9250,13 @@ impl App {
                 let eye_h = size.height.max(1);
                 let delta = self.gamepads.take_gyro_delta();
                 let (_, recenter) = self.gamepads.menu_pointer_buttons();
-                if self.gyro_pointer.update(
+                let moved = self.gyro_pointer.update(
                     delta,
                     (eye_w as f32, eye_h as f32),
                     self.settings.pad_gyro_speed,
                     recenter,
-                ) {
+                );
+                if moved {
                     self.gamepad_hid_cursor = true;
                     if self.cursor_visible {
                         if let Some(window) = &self.window {
@@ -8641,10 +9266,16 @@ impl App {
                     }
                 }
                 let pos = self.gyro_pointer.position();
+                if !was_visible && pos.is_some() {
+                    // Pointer just woke up: require a fresh ZR press before tapping so
+                    // a trigger held beforehand never auto-clicks on wake.
+                    self.gyro_pointer_tap_blocked = true;
+                }
                 if was_visible && pos.is_none() {
                     self.menu_hover.clear();
+                    self.gyro_pointer_tap_blocked = true;
                 }
-                pos.and_then(|p| {
+                let touch = pos.and_then(|p| {
                     let screens = if self.layout == Screens::Auto {
                         self.layout.screens_in(game.out_of_play <= IN_PLAY_QUIET)
                     } else {
@@ -8669,9 +9300,10 @@ impl App {
                             )
                         })
                     }
-                })
+                });
+                (touch, moved)
             } else {
-                None
+                (None, false)
             };
             let kb_state = self.keyboard.state_for(kb_sprint_dedicated);
             let kb_moving = kb_state.circle_x.hypot(kb_state.circle_y) >= 0.2;
@@ -8684,6 +9316,8 @@ impl App {
                     kb_state,
                     suppress_select,
                     pad_sprint_dedicated,
+                    in_dodge_battle,
+                    on_foot,
                 ),
             };
             if kiu_pre.is_some_and(|pre| pre.on_title) && (!input.buttons.is_empty() || self.mouse_down) {
@@ -8795,12 +9429,14 @@ impl App {
                 &mut self.aim_untaken,
                 merged_aim,
             );
+            let kb_sprint_pressed = self.keyboard.take_sprint_press();
+            let kb_dodge_pressed = self.keyboard.take_dodge_press();
             let (active_sprint_mode, sprint_button_held) = resolve_active_sprint(
                 self.settings.sprint_mode,
                 self.settings.pad_sprint_mode,
                 kb_moving,
                 pad_moving,
-                self.keyboard.sprint_held(),
+                self.keyboard.sprint_held() || kb_sprint_pressed,
                 self.gamepads.sprint_held(),
                 &mut self.last_move_source,
             );
@@ -8828,6 +9464,7 @@ impl App {
                 self.sprint.step_air_barrel_roll(
                     true,
                     air_dodge_held,
+                    kb_sprint_pressed,
                     &mut game.system.memory.host_mailbox[kiu_common::MAILBOX_SPRINT_WORD],
                 );
             } else if let Some(latched) = self.sprint.step(
@@ -8844,6 +9481,13 @@ impl App {
                 };
                 self.menus.toast = Some((msg.to_owned(), Instant::now()));
             }
+            let tap_dodge_held = self.keyboard.dodge_held() || self.gamepads.dodge_held();
+            self.sprint.step_tap_dodge(
+                on_foot,
+                tap_dodge_held,
+                kb_dodge_pressed,
+                &mut game.system.memory.host_mailbox[kiu_common::MAILBOX_SPRINT_WORD],
+            );
             if input.touch.is_none()
                 && !menu_blocks_pad
                 && self.android_secondary_active == Some(Screen::Bottom)
@@ -8869,8 +9513,13 @@ impl App {
                     game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] = 0;
                 } else if self.gyro_pointer.position().is_some() && self.gyro_pointer_on {
                     // the gyro pointer always hovers (no select-then-confirm), and its tap
-                    // button touches where it points, held to drag
-                    let (tap, _) = self.gamepads.menu_pointer_buttons();
+                    // button touches where it points, held to drag (armed only after release
+                    // across pointer wake / menu transitions so a held trigger never auto-taps).
+                    let (raw_tap, _) = self.gamepads.menu_pointer_buttons();
+                    if !raw_tap {
+                        self.gyro_pointer_tap_blocked = false;
+                    }
+                    let tap = raw_tap && !self.gyro_pointer_tap_blocked;
                     if input
                         .buttons
                         .intersects(PadState::UP | PadState::DOWN | PadState::LEFT | PadState::RIGHT)
@@ -8879,10 +9528,13 @@ impl App {
                     {
                         // button navigation takes over until the controller points again
                         self.gyro_pointer.hide();
+                        self.gyro_pointer_tap_blocked = true;
                         self.menu_hover.on_non_mouse_nav();
                         game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] = 0;
                     } else {
-                        self.menu_hover.on_pointer_move(gyro_touch);
+                        if gyro_moved {
+                            self.menu_hover.on_pointer_move(gyro_touch);
+                        }
                         if tap && gyro_touch.is_some() {
                             input.touch = gyro_touch;
                         }
@@ -8955,6 +9607,46 @@ impl App {
             if is_kiu {
                 game.kiu
                     .sync_multiplayer_nickname(&mut game.system.memory, &self.settings.nickname);
+                let in_together = in_mp_session
+                    || game.system.services.uds.is_initialized()
+                    || kiu_common::is_online_manager_active(&mut game.system.memory)
+                    || kiu_common::read_guest_together_state(&mut game.system.memory).is_some();
+                let wanted = self.settings.native_60fps
+                    && self.settings.fps_limit != FpsLimit::Fps30
+                    && !in_together
+                    && game.kiu.how_to_play.is_none();
+                kiu_common::set_together_active(in_together);
+                let y2r_movie = game.system.services.y2r.is_movie_active();
+                let guest_movie = kiu_common::read_guest_movie_active(&mut game.system.memory);
+                let title_sizzle = game
+                    .system
+                    .gpu
+                    .flags()
+                    .on_title_sizzle
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                kiu_common::set_movie_active(y2r_movie);
+                if let Some(backend) = &mut self.backend {
+                    let res_scale = self
+                        .options
+                        .resolution
+                        .unwrap_or(self.settings.resolution)
+                        .clamp(1, zakuro_gpu::MAX_SCALE);
+                    let fmv_active = y2r_movie || guest_movie || title_sizzle || game.kiu.how_to_play.is_some();
+                    let fmv_scale = if fmv_active && res_scale > 1 {
+                        res_scale.min(6) as u8
+                    } else {
+                        0
+                    };
+                    if fmv_scale != self.fmv_upscale_active {
+                        self.fmv_upscale_active = fmv_scale;
+                        log::info!(
+                            "kiu: FMV upscaler -> {}x (res={res_scale}x, y2r={y2r_movie}, moflex={guest_movie}, sizzle={title_sizzle})",
+                            fmv_scale
+                        );
+                    }
+                    backend.set_fmv_upscale(fmv_scale);
+                }
+                kiu_common::set_native_60fps_wanted(wanted);
             }
             game.system.set_input(input);
             let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
@@ -8966,6 +9658,20 @@ impl App {
             if is_kiu {
                 game.kiu
                     .sync_multiplayer_nickname(&mut game.system.memory, &self.settings.nickname);
+            }
+            let now_native_60 = game.is_kiu && kiu_common::native_60fps_active();
+            if now_native_60 != game.prev_native_60fps_active {
+                game.prev_native_60fps_active = now_native_60;
+                log::info!(
+                    "kiu: native 60 FPS -> {}",
+                    if now_native_60 { "active" } else { "inactive" }
+                );
+                game.system.reset_interpolation();
+                game.system.clear_replay_showing();
+                self.last_replay_rendered = None;
+                self.replay_epoch = game.system.replay_epoch();
+                self.replay_start = Instant::now();
+                self.last_coupled_present = None;
             }
             // a frame far over its 16.7 ms is a hitch the player feels; the log
             // around it says what the game was doing
@@ -9026,13 +9732,13 @@ impl App {
                             self.cursor.1,
                         )
                     });
-                if pre.needs_together_gpu_sync(
+                if pre.needs_frontend_gpu_sync(
                     game.kiu.layout,
                     game.kiu.together_sub,
                     &mut game.system.memory,
                 ) {
-                    // Drain Frame N's GPU queue before `post_frame()` so `present_hub.frag`
-                    // receives the exact `(layout, sub, modal, drawer)` rasterized into Frame N.
+                    // Drain Frame N's GPU queue before `post_frame()` so 16:9 menu presenters
+                    // receive the exact layout and sub-state rasterized into Frame N.
                     game.system.gpu.wait_idle();
                 }
                 let flags = game.system.gpu.flags();
@@ -9063,6 +9769,7 @@ impl App {
                     if let Some(sub) = post.profile_state {
                         backend.set_profile_state(sub);
                     }
+                    backend.set_file_modal(post.file_modal);
                     if let Some(title_r) = post.chapter_title_right {
                         backend.set_chapter_state(title_r);
                         backend.set_chapter_palutena(post.chapter_palutena);
@@ -9077,9 +9784,21 @@ impl App {
                         backend.set_together_state(sub, flags);
                     }
                     if post.layout_changed {
-                        log::info!("kiu: layout -> {:?} at frame {}", post.layout, game.frame);
-                        backend.set_layout(post.layout);
+                        let target_layout = match self.android_secondary_active {
+                            Some(Screen::Bottom) => zakuro_gpu::ScreenLayout::TopOnly,
+                            Some(Screen::Top) => zakuro_gpu::ScreenLayout::BottomOnly,
+                            None => post.layout,
+                        };
+                        log::info!("kiu: layout -> {:?} at frame {}", target_layout, game.frame);
+                        backend.set_layout(target_layout);
                     }
+                }
+                if post.layout_changed {
+                    // Entering a new menu screen must never immediately fire a held gyro-pointer
+                    // tap or inject a stationary hover event until the user moves again.
+                    self.gyro_pointer_tap_blocked = true;
+                    self.menu_hover.on_non_mouse_nav();
+                    kiu_common::aot_overrides::reset_menu_hover_override_state();
                 }
                 // Allow both TopOnly and LargeTop during active battle so toggling the
                 // bottom screen (F2) or playing sections/practice with bottom-screen UI
@@ -9087,9 +9806,11 @@ impl App {
                 // ~8 refreshes (~133 ms) of hysteresis so a single [3, 1] cadence slip
                 // never resets interpolation into a 6-refresh warmup dead zone.
                 let mp_throttled = self.room.is_some() && self.interp_load_guard.is_throttled(Instant::now());
-                let interp_allowed = self.settings.frame_interpolation
-                    && self.settings.fps_limit != FpsLimit::Fps30
-                    && !mp_throttled;
+                let interp_allowed = wants_gpu_interpolation(
+                    self.settings.frame_interpolation,
+                    self.settings.fps_limit,
+                    now_native_60,
+                ) && !mp_throttled;
                 let effective_smooth = interp_allowed
                     && pre.res_battle
                     && game.kiu.out_of_play <= 8
@@ -9110,9 +9831,11 @@ impl App {
                 // Manual screen layout (non-Auto) on KIU honors the user's frame
                 // interpolation setting whenever battle aim overrides report active gameplay.
                 let mp_throttled = self.room.is_some() && self.interp_load_guard.is_throttled(Instant::now());
-                let effective_smooth = self.settings.frame_interpolation
-                    && self.settings.fps_limit != FpsLimit::Fps30
-                    && !mp_throttled
+                let effective_smooth = wants_gpu_interpolation(
+                    self.settings.frame_interpolation,
+                    self.settings.fps_limit,
+                    now_native_60,
+                ) && !mp_throttled
                     && game.out_of_play <= IN_PLAY_QUIET;
                 if game.system.gpu.interpolates() != effective_smooth {
                     game.system.set_interpolation(effective_smooth);
@@ -9656,6 +10379,36 @@ impl App {
         self.next_frame = Instant::now();
     }
 
+    /// Dev-only hotkey handler (`F6` = prev segment, `F7` = next segment) that
+    /// steps through the active Kid Icarus: Uprising solo chapter sequence
+    /// (Air ↔ Land ↔ Boss). Compiled out of dist/release builds.
+    #[cfg(any(debug_assertions, feature = "dev-tools"))]
+    fn debug_step_kiu_segment(&mut self, delta: i8) {
+        if self.in_multiplayer_session() {
+            self.menus.toast = Some(("[DEV] Stage step disabled in multiplayer".into(), Instant::now()));
+            return;
+        }
+        let Some(game) = &mut self.game else { return };
+        if !game.is_kiu {
+            return;
+        }
+        if game.kiu.out_of_play > 90 {
+            self.menus.toast = Some(("[DEV] Enter a solo chapter first".into(), Instant::now()));
+            return;
+        }
+        match kiu_common::debug_step_chapter_segment(&mut game.system.memory, delta) {
+            Ok(msg) => {
+                log::info!("{msg}");
+                self.menus.toast = Some((msg, Instant::now()));
+            }
+            Err(reason) => {
+                let msg = format!("[DEV] Stage step skipped: {reason}");
+                log::info!("{msg}");
+                self.menus.toast = Some((msg, Instant::now()));
+            }
+        }
+    }
+
     /// loads the running game's state from the slot chosen.
     fn load_state(&mut self) {
         if self.in_multiplayer_session() {
@@ -9683,6 +10436,14 @@ impl App {
                 }
                 game.kiu.on_state_loaded();
                 game.game_mode = 0;
+                game.prev_native_60fps_active = false;
+                if game.is_kiu {
+                    kiu_common::reset_60fps_runtime_state();
+                }
+                self.replay_epoch = game.system.replay_epoch();
+                self.replay_start = Instant::now();
+                self.last_replay_rendered = None;
+                self.last_coupled_present = None;
                 self.keyboard.clear_game();
                 self.gamepads.clear_kiu_game();
                 self.manual_aim_off = false;
@@ -9730,10 +10491,9 @@ impl App {
         let keyboard_open = self.keyboard_open();
         let has_secondary = self.active_secondary_screen().is_some();
         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
-        let ime_texts = android_bridge::take_text_input();
-        let ime_keys = android_bridge::take_special_keys();
-        if (!ime_texts.is_empty() || !ime_keys.is_empty()) && (keyboard_open || gui.wants_keyboard()) {
-            let ime_events = android_ime_egui_events(ime_texts, ime_keys);
+        let queued_ime = android_bridge::take_ime_events();
+        if !queued_ime.is_empty() && (keyboard_open || gui.wants_keyboard()) {
+            let ime_events = android_ime_egui_events(queued_ime);
             if !ime_events.is_empty() {
                 gui.queue_pad_events(ime_events);
             }
@@ -9906,6 +10666,18 @@ impl App {
                 .then_some(self.menus.settings_tab.index()),
         );
         let pad_snapshot = self.gamepads.snapshot();
+        if let Some(rx) = &self.ui_sfx_extract_rx {
+            match rx.try_recv() {
+                Ok(bank) => {
+                    self.ui_sfx_bank = bank;
+                    self.ui_sfx_extract_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ui_sfx_extract_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(rx) = &self.hud_preview_extract_rx {
             match rx.try_recv() {
                 Ok(dir) => {
@@ -9958,6 +10730,21 @@ impl App {
             && !self.menus.cheats_open
             && !self.menus.hud_editor_open
             && keyboard.is_none();
+        let show_file_select_delete_slot = if self.game.as_ref().is_some_and(|g| {
+            g.is_kiu
+                && g.kiu.layout == zakuro_gpu::ScreenLayout::FileSelect
+                && !g.kiu.file_modal
+        }) {
+            if !self.paused && practice_ui_clear {
+                kiu_common::aot_overrides::file_select_deletable_slot()
+            } else {
+                None
+            }
+        } else {
+            kiu_common::aot_overrides::clear_file_select_delete_state();
+            None
+        };
+        let mut file_select_delete_clicked = false;
         let show_practice_pause_bar = in_together_practice
             && practice_ui_clear
             && self
@@ -10022,6 +10809,7 @@ impl App {
             zakuro_gpu::set_hud_preview_capture_mask(hud_preview.missing_mask());
         }
         let mut actions = Vec::new();
+        let mut pending_ui_sfx = Vec::new();
         let mut open_android_menu = false;
         let mut open_multiplayer_badge = false;
         let hide_cursor = !self.cursor_visible;
@@ -10087,6 +10875,11 @@ impl App {
                 ui.ctx().request_repaint();
             }
             if show_title_version_badge {
+                let update_title_label = match &menus.update_state {
+                    updater::UpdateState::Available(_) => Some("Update Available!"),
+                    updater::UpdateState::ReadyToRestart { .. } => Some("Update Ready!"),
+                    _ => None,
+                };
                 let badge_text = format!(
                     "v{} — {}",
                     updater::current_version(),
@@ -10096,46 +10889,91 @@ impl App {
                     .order(egui::Order::Foreground)
                     .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -12.0))
                     .show(ui.ctx(), |ui| {
-                        let font = egui::FontId::proportional(13.5);
-                        let galley_size = ui.painter().layout_no_wrap(
-                            badge_text.clone(),
-                            font.clone(),
-                            egui::Color32::WHITE,
-                        ).size();
-                        let pad = egui::vec2(6.0, 3.0);
-                        let (rect, resp) = ui.allocate_exact_size(
-                            galley_size + pad * 2.0,
-                            egui::Sense::click(),
-                        );
-                        let hovered = resp.hovered();
-                        if hovered {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        let text_pos = rect.min + pad;
-                        let shadow_col = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 190);
-                        let fg_col = if hovered {
-                            egui::Color32::from_rgba_unmultiplied(255, 226, 110, 250)
-                        } else {
-                            egui::Color32::from_rgba_unmultiplied(245, 248, 255, 225)
-                        };
-                        let painter = ui.painter();
-                        painter.text(
-                            text_pos + egui::vec2(1.4, 1.4),
-                            egui::Align2::LEFT_TOP,
-                            &badge_text,
-                            font.clone(),
-                            shadow_col,
-                        );
-                        painter.text(
-                            text_pos,
-                            egui::Align2::LEFT_TOP,
-                            &badge_text,
-                            font,
-                            fg_col,
-                        );
-                        if resp.on_hover_text("Click to view changelog").clicked() {
-                            menus.changelog_open = true;
-                        }
+                        ui.with_layout(egui::Layout::top_down(egui::Align::RIGHT), |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let shadow_col = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 190);
+                            if let Some(update_label) = update_title_label {
+                                let ufont = egui::FontId::proportional(13.0);
+                                let usize = ui.painter().layout_no_wrap(
+                                    update_label.to_owned(),
+                                    ufont.clone(),
+                                    egui::Color32::WHITE,
+                                ).size();
+                                let upad = egui::vec2(6.0, 2.0);
+                                let (urect, uresp) = ui.allocate_exact_size(
+                                    usize + upad * 2.0,
+                                    egui::Sense::click(),
+                                );
+                                let uhovered = uresp.hovered();
+                                if uhovered {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let upos = urect.min + upad;
+                                let ufg = if uhovered {
+                                    egui::Color32::from_rgba_unmultiplied(255, 245, 165, 255)
+                                } else {
+                                    egui::Color32::from_rgba_unmultiplied(255, 214, 72, 245)
+                                };
+                                let painter = ui.painter();
+                                painter.text(
+                                    upos + egui::vec2(1.4, 1.4),
+                                    egui::Align2::LEFT_TOP,
+                                    update_label,
+                                    ufont.clone(),
+                                    shadow_col,
+                                );
+                                painter.text(
+                                    upos,
+                                    egui::Align2::LEFT_TOP,
+                                    update_label,
+                                    ufont,
+                                    ufg,
+                                );
+                                if uresp.on_hover_text("Click to open Settings → System to install").clicked() {
+                                    menus.settings_tab = menus::SettingsTab::System;
+                                    menus.options_open = true;
+                                }
+                            }
+                            let font = egui::FontId::proportional(13.5);
+                            let galley_size = ui.painter().layout_no_wrap(
+                                badge_text.clone(),
+                                font.clone(),
+                                egui::Color32::WHITE,
+                            ).size();
+                            let pad = egui::vec2(6.0, 3.0);
+                            let (rect, resp) = ui.allocate_exact_size(
+                                galley_size + pad * 2.0,
+                                egui::Sense::click(),
+                            );
+                            let hovered = resp.hovered();
+                            if hovered {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let text_pos = rect.min + pad;
+                            let fg_col = if hovered {
+                                egui::Color32::from_rgba_unmultiplied(255, 226, 110, 250)
+                            } else {
+                                egui::Color32::from_rgba_unmultiplied(245, 248, 255, 225)
+                            };
+                            let painter = ui.painter();
+                            painter.text(
+                                text_pos + egui::vec2(1.4, 1.4),
+                                egui::Align2::LEFT_TOP,
+                                &badge_text,
+                                font.clone(),
+                                shadow_col,
+                            );
+                            painter.text(
+                                text_pos,
+                                egui::Align2::LEFT_TOP,
+                                &badge_text,
+                                font,
+                                fg_col,
+                            );
+                            if resp.on_hover_text("Click to view changelog").clicked() {
+                                menus.changelog_open = true;
+                            }
+                        });
                     });
             }
             if show_pause_hide_hint {
@@ -10195,6 +11033,74 @@ impl App {
                                         .color(egui::Color32::from_rgb(243, 235, 221)),
                                 );
                             });
+                    });
+            }
+            if let Some(slot) = show_file_select_delete_slot {
+                let right_offset = if show_android_menu_btn {
+                    -(16.0 + android_menu_insets[2] + 48.0)
+                } else {
+                    -16.0
+                };
+                let top_offset = if show_android_menu_btn {
+                    14.0 + android_menu_insets[1]
+                } else {
+                    14.0
+                };
+                egui::Area::new(egui::Id::new("kiu_file_select_delete_btn"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(right_offset, top_offset))
+                    .show(ui.ctx(), |ui| {
+                        let btn_size = egui::vec2(38.0, 34.0);
+                        let (rect, resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
+                        let (fill, stroke_col, icon_col) = if resp.is_pointer_button_down_on() {
+                            (
+                                egui::Color32::from_rgba_unmultiplied(112, 30, 26, 240),
+                                egui::Color32::from_rgba_unmultiplied(244, 152, 134, 240),
+                                egui::Color32::from_rgb(255, 240, 232),
+                            )
+                        } else if resp.hovered() {
+                            (
+                                egui::Color32::from_rgba_unmultiplied(84, 26, 24, 228),
+                                egui::Color32::from_rgba_unmultiplied(238, 168, 132, 225),
+                                egui::Color32::from_rgb(252, 234, 224),
+                            )
+                        } else {
+                            (
+                                egui::Color32::from_rgba_unmultiplied(20, 15, 12, 192),
+                                egui::Color32::from_rgba_unmultiplied(228, 198, 114, 180),
+                                egui::Color32::from_rgb(243, 235, 221),
+                            )
+                        };
+                        let painter = ui.painter();
+                        painter.rect(
+                            rect,
+                            egui::CornerRadius::same(7),
+                            fill,
+                            egui::Stroke::new(1.2, stroke_col),
+                            egui::StrokeKind::Inside,
+                        );
+                        menu_icons::paint(
+                            painter,
+                            menu_icons::MenuIcon::Trash,
+                            rect.center(),
+                            17.0,
+                            icon_col,
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp
+                            .on_hover_ui(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("Delete File {} (Del)", slot + 1))
+                                        .small()
+                                        .color(egui::Color32::from_rgb(245, 238, 224)),
+                                );
+                            })
+                            .clicked()
+                        {
+                            file_select_delete_clicked = true;
+                        }
                     });
             }
             if show_how_to_play_skip_hint {
@@ -10342,22 +11248,37 @@ impl App {
             menus.message(ui.ctx());
             #[cfg(not(target_os = "horizon"))]
             menus.achievement_toast(ui.ctx());
+            // Accumulate across multi-pass egui frames (e.g. first-time tab layout
+            // sizing passes) so pass 2 never overwrites sounds emitted during pass 1.
+            for kind in ui_sfx::take_pending(ui.ctx()) {
+                if !pending_ui_sfx.contains(&kind) {
+                    pending_ui_sfx.push(kind);
+                }
+            }
         });
+        for kind in pending_ui_sfx {
+            self.play_ui_sfx(kind);
+        }
         self.library.changed = false;
         if how_to_play_skip_clicked {
             if let Some(game) = &mut self.game {
                 game.kiu.request_how_to_play_skip();
             }
         }
+        if file_select_delete_clicked {
+            kiu_common::aot_overrides::request_file_select_delete();
+        }
         if open_android_menu {
             self.menus.menu_open = true;
             self.keyboard.release();
             self.touch_overlay.reset();
+            self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
         }
         if open_multiplayer_badge {
             self.menus.multiplayer_open = true;
             self.keyboard.release();
             self.touch_overlay.reset();
+            self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
         }
         for action in actions {
             self.act(action, event_loop);
@@ -10380,24 +11301,25 @@ impl App {
             }
         }
         self.overlay_was_open = now_overlay_open;
+        self.sync_android_ime();
         overlay
     }
 
     fn present(&mut self, event_loop: &ActiveEventLoop, high_fps_replay: bool) -> bool {
         let replay_start = self.replay_start;
         let replay_epoch = self.replay_epoch;
-        let mut last_replay_rendered = self.last_replay_rendered;
+        let last_replay_rendered = self.last_replay_rendered;
         let uncapped_nonblocking = self.settings.fps_limit == FpsLimit::Uncapped
             && !self.backend.as_ref().is_some_and(Backend::waits_for_display);
         // In Uncapped + MAILBOX/IMMEDIATE mode, skip redundant `backend.present()`
         // calls while the replay fraction `t` has not advanced by at least `min_step`
-        // (0.03 ~= 1.0 ms = ~1000 Hz ceiling, smooth on 240/360/480 Hz displays while
+        // (~1.0 ms = ~1000 Hz ceiling, smooth on 240/360/480 Hz displays while
         // preventing 2500-3500 Hz queue spin and `queue_lock` starvation).
-        let min_step = if uncapped_nonblocking { 0.03 } else { 0.002 };
         if uncapped_nonblocking && high_fps_replay && !self.menus.menu_open && !self.paused {
             if let Some(game) = &self.game {
                 if game.system.replay_ready() {
-                    let span = (FRAME_TIME * 2).as_secs_f32();
+                    let span = (FRAME_TIME * u32::from(game.system.replay_span_vblanks())).as_secs_f32();
+                    let min_step = (0.001 / span).min(0.06);
                     let t = (Instant::now().saturating_duration_since(replay_start).as_secs_f32() / span).clamp(0.0, 1.0);
                     if last_replay_rendered
                         .is_some_and(|(ep, prev_t)| ep == replay_epoch && (t - prev_t).abs() < min_step)
@@ -10411,6 +11333,13 @@ impl App {
         let probe = zakuro_gpu::stats::probe_start();
         let overlay = self.interface(event_loop);
         zakuro_gpu::stats::probe(zakuro_gpu::stats::P_UI, probe);
+        // Re-read replay anchors after `interface()` so mutations from
+        // `apply_settings()` or `load_state()` are never overwritten by stale locals.
+        let replay_start = self.replay_start;
+        let replay_epoch = self.replay_epoch;
+        let mut last_replay_rendered = self.last_replay_rendered;
+        let uncapped_nonblocking = self.settings.fps_limit == FpsLimit::Uncapped
+            && !self.backend.as_ref().is_some_and(Backend::waits_for_display);
         let blank = |screen: Screen| ((std::sync::Arc::new(Vec::new()), screen.width(), screen.height()), None);
         // the right eye's picture only while the 3D shows
         let stereo = self.settings.stereo != settings::Stereo3d::Off;
@@ -10418,7 +11347,8 @@ impl App {
         let (top, bottom, right) = match &mut self.game {
             Some(game) => {
                 if high_fps_replay && game.system.replay_ready() {
-                    let span = (FRAME_TIME * 2).as_secs_f32();
+                    let span = (FRAME_TIME * u32::from(game.system.replay_span_vblanks())).as_secs_f32();
+                    let min_step = if uncapped_nonblocking { (0.001 / span).min(0.06) } else { 0.002 };
                     let t = (Instant::now().saturating_duration_since(replay_start).as_secs_f32() / span).clamp(0.0, 1.0);
                     let reuse = last_replay_rendered
                         .is_some_and(|(ep, prev_t)| ep == replay_epoch && (t - prev_t).abs() < min_step);
@@ -10811,27 +11741,28 @@ mod tests {
 
     #[test]
     fn android_ime_events_map_text_backspace_enter_and_escape() {
-        let events = android_ime_egui_events(
-            vec!["Pit".to_owned(), String::new(), "!".to_owned()],
-            vec![
-                android_bridge::keycode::DEL,
-                android_bridge::keycode::ENTER,
-                android_bridge::keycode::NUMPAD_ENTER,
-                android_bridge::keycode::ESCAPE,
-                9999,
-            ],
-        );
+        use android_bridge::AndroidImeEvent;
+        let events = android_ime_egui_events(vec![
+            AndroidImeEvent::Text("Pit".to_owned()),
+            AndroidImeEvent::Text(String::new()),
+            AndroidImeEvent::SpecialKey(android_bridge::keycode::DEL),
+            AndroidImeEvent::Text("!".to_owned()),
+            AndroidImeEvent::SpecialKey(android_bridge::keycode::ENTER),
+            AndroidImeEvent::SpecialKey(android_bridge::keycode::NUMPAD_ENTER),
+            AndroidImeEvent::SpecialKey(android_bridge::keycode::ESCAPE),
+            AndroidImeEvent::SpecialKey(9999),
+        ]);
         assert_eq!(events.len(), 2 + 4 * 2);
         assert!(matches!(&events[0], egui::Event::Text(s) if s == "Pit"));
-        assert!(matches!(&events[1], egui::Event::Text(s) if s == "!"));
         assert!(matches!(
-            events[2],
+            events[1],
             egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. }
         ));
         assert!(matches!(
-            events[3],
+            events[2],
             egui::Event::Key { key: egui::Key::Backspace, pressed: false, .. }
         ));
+        assert!(matches!(&events[3], egui::Event::Text(s) if s == "!"));
         assert!(matches!(
             events[4],
             egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }
@@ -10844,6 +11775,34 @@ mod tests {
             events[8],
             egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }
         ));
+    }
+
+    #[test]
+    fn android_ime_events_split_multiline_cheat_paste_into_enter_keys() {
+        use android_bridge::AndroidImeEvent;
+        let events = android_ime_egui_events(vec![AndroidImeEvent::Text(
+            "00100000 00000001\r\n00100004 00000002".to_owned(),
+        )]);
+        assert_eq!(events.len(), 4);
+        assert!(matches!(&events[0], egui::Event::Text(s) if s == "00100000 00000001"));
+        assert!(matches!(
+            events[1],
+            egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }
+        ));
+        assert!(matches!(
+            events[2],
+            egui::Event::Key { key: egui::Key::Enter, pressed: false, .. }
+        ));
+        assert!(matches!(&events[3], egui::Event::Text(s) if s == "00100004 00000002"));
+    }
+
+    #[test]
+    fn cycle_land_camera_zoom_steps_through_default_far_and_very_far() {
+        assert!((cycle_land_camera_zoom(0.85) - 1.35).abs() < 1e-6);
+        assert!((cycle_land_camera_zoom(1.0) - 1.35).abs() < 1e-6);
+        assert!((cycle_land_camera_zoom(1.35) - 1.70).abs() < 1e-6);
+        assert!((cycle_land_camera_zoom(1.70) - 1.0).abs() < 1e-6);
+        assert!((cycle_land_camera_zoom(f32::NAN) - 1.35).abs() < 1e-6);
     }
 
     #[test]
@@ -11581,5 +12540,36 @@ mod tests {
         assert!(!guard.is_throttled(resume + Duration::from_secs(30)));
         assert_eq!(guard.record_sample(resume + Duration::from_secs(31), true, true, 5, Some(38.0)), None);
         assert_eq!(guard.record_sample(resume + Duration::from_secs(32), true, true, 5, Some(38.0)), Some(15));
+    }
+
+    #[test]
+    fn wants_gpu_interpolation_respects_fps_limit_and_native_60fps() {
+        // 30 FPS never interpolates.
+        for interp in [false, true] {
+            for native_60 in [false, true] {
+                assert!(!wants_gpu_interpolation(interp, FpsLimit::Fps30, native_60));
+            }
+        }
+
+        // 60 FPS interpolates only when frame_interpolation is on AND native 60 Hz is inactive.
+        assert!(!wants_gpu_interpolation(false, FpsLimit::Fps60, false));
+        assert!(!wants_gpu_interpolation(false, FpsLimit::Fps60, true));
+        assert!(wants_gpu_interpolation(true, FpsLimit::Fps60, false));
+        assert!(!wants_gpu_interpolation(true, FpsLimit::Fps60, true));
+
+        // >60 FPS limits always follow frame_interpolation regardless of native 60 Hz state.
+        for limit in [
+            FpsLimit::Fps90,
+            FpsLimit::Fps120,
+            FpsLimit::Fps144,
+            FpsLimit::Fps165,
+            FpsLimit::Fps240,
+            FpsLimit::Uncapped,
+        ] {
+            assert!(!wants_gpu_interpolation(false, limit, false));
+            assert!(!wants_gpu_interpolation(false, limit, true));
+            assert!(wants_gpu_interpolation(true, limit, false));
+            assert!(wants_gpu_interpolation(true, limit, true));
+        }
     }
 }

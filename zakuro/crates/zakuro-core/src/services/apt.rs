@@ -135,6 +135,7 @@ fn shared_font(system: &mut System) -> Option<(u32, u32)> {
                 size,
                 paddr: block.addr,
                 mapped_at: None,
+                owns_physical: false,
             },
         ));
     let handle = system
@@ -563,10 +564,23 @@ fn capture_block(system: &mut System, size: u32) -> Option<ObjectId> {
         size,
         paddr: block.addr,
         mapped_at: None,
+        owns_physical: true,
     }));
     // APT holds on to it, a title closing every handle it was given must not
     // take it away from the next applet.
     system.kernel.objects.add_ref(object);
-    system.services.apt.capture_block = Some((object, size));
+    if let Some((old, _)) = system.services.apt.capture_block.replace((object, size)) {
+        if let Some(KObject::SharedMemory(old_block)) = system.kernel.objects.release(old) {
+            if old_block.owns_physical {
+                if let Some(mapped) = old_block.mapped_at {
+                    system.memory.unmap(mapped, old_block.size);
+                }
+                system.memory.phys.free(crate::memory::PhysicalBlock {
+                    addr: old_block.paddr,
+                    size: old_block.size,
+                });
+            }
+        }
+    }
     Some(object)
 }

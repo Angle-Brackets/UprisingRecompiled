@@ -211,6 +211,8 @@ fn is_same_file(a: &Path, b: Option<&Path>) -> bool {
 fn target_region_prefix(program_id: u64) -> &'static str {
     if program_id == kiu_common::KIU_EUR_PROGRAM_ID {
         "eu"
+    } else if program_id == kiu_common::KIU_JPN_PROGRAM_ID {
+        "jp"
     } else {
         "us"
     }

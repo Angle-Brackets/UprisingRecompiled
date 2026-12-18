@@ -1609,7 +1609,7 @@ pub(crate) struct Portraits {
     /// consecutive top-screen transfers without a title-screen logo draw.
     title_sky_missed: u8,
     /// whether the title screen's sizzle-reel attract video is playing.
-    title_sizzle_active: bool,
+    pub(crate) title_sizzle_active: bool,
     /// whether the bottom-screen title sky was seen since the last flush during the sizzle reel.
     title_sizzle_seen: bool,
     /// consecutive flushes without bottom-screen title sky during the sizzle reel.
@@ -1770,6 +1770,8 @@ pub(crate) struct Portraits {
     pub(crate) profile_sub: u8,
     /// state machine step (`0..=2`) matching Weapon Select / Category Select's top pass.
     weapon_step: u8,
+    /// state machine step (`0..=2`) matching Convert to Hearts top pass (`128x64 Etc1A4` bowl -> `256x256 Etc1` parchment).
+    c2h_step: u8,
     /// state machine step (`0..=3`) matching Gear Hub's top pass
     /// (`1` = Viridi `256x256 L4`, `3` = Palutena `128x256 L4`, `2` = matched `MenEqipUp0005`).
     gear_step: u8,
@@ -1788,9 +1790,9 @@ pub(crate) struct Portraits {
     power_set_shift: f32,
     /// whether `~Power Set X~` has 8+ powers populating its second pill column.
     power_set_two_cols: bool,
-    /// sub-screen (`1` = Weapon List, `2` = Category, `3` = Gear Hub, `4` = Power Configurator) seen since flush.
+    /// sub-screen (`1` = Weapon List, `2` = Category, `3` = Gear Hub, `4` = Power Configurator, `5` = Convert to Hearts) seen since flush.
     weapon_sub_seen: u8,
-    /// active sub-screen (`1` = Weapon List, `2` = Category, `3` = Gear Hub, `4` = Power Configurator).
+    /// active sub-screen (`1` = Weapon List, `2` = Category, `3` = Gear Hub, `4` = Power Configurator, `5` = Convert to Hearts).
     pub(crate) weapon_sub: u8,
     /// consecutive top-screen transfers without Weapon / Category / Gear Hub draws.
     weapon_missed: u8,
@@ -1800,6 +1802,11 @@ pub(crate) struct Portraits {
     pub(crate) weapon_bot_painted: bool,
     /// whether Weapon List's bottom modal dimmer (`Try It! / Equip It! / Back`) has drawn this frame.
     weapon_bot_modal: bool,
+    /// Convert to Hearts confirmation modal observed during the current bottom pass (`0` = none,
+    /// `1` = `Return without converting?` parchment dialog, `2` = `Convert all selected items?` dialog).
+    pub(crate) c2h_modal_seen: u8,
+    /// latched Convert to Hearts confirmation modal kind (`0` = none, `1` = Return, `2` = Convert).
+    pub(crate) c2h_modal_active: u8,
     /// whether `Try It! / Equip It! / Back` modal banner is active on Weapon List's top screen.
     weapon_modal_top: bool,
     /// horizontal slide delta keeping `Ranged / Melee / Value` text aligned with the Stars Plaque.
@@ -3310,6 +3317,12 @@ fn adjust_chapter_bot(registers: &[u32], mut shaded: Vec<Vertex>) -> Option<Vec<
     // 1. Omit the 3DS book-unroll page cylinder, gutter shadow, and dark sanctuary-floor
     //    backing (`256x256 Etc1`, `height > 200`) across the entire transition & idle state
     //    so all Chapter Cards appear cleanly without a 0.45x-compressed black floor slab!
+    if !textured && (right - left) >= 310.0 && (lower - upper) >= 230.0 {
+        // Keep full-screen fade-to-black / clear quads at full 0..320 width so fade-out
+        // transitions darken the entire 16:9 chapter carousel evenly instead of shrinking
+        // into a 0.45x center box!
+        return Some(shaded);
+    }
     if !textured && (lower - upper) > 180.0 && (right - left) < 310.0 {
         return None;
     }
@@ -3722,6 +3735,8 @@ fn adjust_solo_top(
                 .subtitle_scale
                 .clamp(crate::hud::SUBTITLE_SCALE_MIN, crate::hud::SUBTITLE_SCALE_MAX);
             let [off_x, off_y] = crate::hud::clamp_subtitle_offset(cfg.subtitle_offset);
+            let sub_rgb = rgb_u8_to_f32(cfg.subtitle_color);
+            let tint_sub = cfg.subtitle_color != crate::hud::DEFAULT_TEXT_COLOR;
             let is_identity = (sub_scale - 1.0).abs() <= 1e-4 && off_x.abs() <= 1e-4 && off_y.abs() <= 1e-4;
             if is_identity {
                 for tri in shaded.chunks_exact_mut(3) {
@@ -3729,6 +3744,11 @@ fn adjust_solo_top(
                     if pts.iter().all(|&[x, y]| x < 420.0 && y >= 180.0) {
                         for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
                             set_top_xy(v, TALK_DST_X + (sx - TALK_SRC_X) * talk_sx, sy);
+                            if tint_sub {
+                                v.color[0] *= sub_rgb[0];
+                                v.color[1] *= sub_rgb[1];
+                                v.color[2] *= sub_rgb[2];
+                            }
                         }
                     }
                 }
@@ -3776,6 +3796,11 @@ fn adjust_solo_top(
                             let nx = anchor_x + (base_x - anchor_x) * eff_scale + clamped_dx;
                             let ny = anchor_y + (sy - anchor_y) * eff_scale + clamped_dy;
                             set_top_xy(v, nx, ny);
+                            if tint_sub {
+                                v.color[0] *= sub_rgb[0];
+                                v.color[1] *= sub_rgb[1];
+                                v.color[2] *= sub_rgb[2];
+                            }
                         }
                     }
                 }
@@ -4040,6 +4065,13 @@ fn draw_solo_bot<M: GpuMemory>(
 pub const FILE_BOT_SCALE: f32 = 0.66;
 /// vertical destination center (in `240p` space) for Tome shelf center `(160.0, 95.0)`.
 pub const FILE_BOT_TOMES_Y: f32 = 178.0;
+/// 1:1 unstretched scale factor for File Select sub-prompt modals (e.g. `"Delete this file?"`)
+/// centered on the full `426.67x240` widescreen stage.
+pub const FILE_MODAL_SCALE: f32 = 0.65;
+/// Horizontal destination center (in `426.67x240` space) for File Select modals.
+pub const FILE_MODAL_CENTER_X: f32 = 213.33333;
+/// Vertical destination center (in `426.67x240` space) for File Select modals.
+pub const FILE_MODAL_CENTER_Y: f32 = 120.0;
 
 fn needs_file_top_adjust(registers: &[u32]) -> bool {
     if registers[REG_TEXTURE_CONFIG] & 1 == 0 {
@@ -4248,9 +4280,17 @@ fn draw_file_bot<M: GpuMemory>(
         lower = lower.max(sy);
     }
 
-    // 2. Pass full-screen fade quads through unmodified so `present_hub.frag` normalizes
-    //    transitions seamlessly, and detect semi-transparent modal dimmers so subsequent
-    //    sub-prompt dialogs & buttons fit inside `[wy = 119..239]`.
+    // 2. Omit oversized untextured delete-screen backdrops (`MenSelfileBt0100` `len=12`
+    //    black+red dual-panel quad and `len=66` red starburst mesh). Otherwise `draw_file_bot`
+    //    shrinks them onto the `#00FFFF` chroma canvas where `present_hub.frag` composites them
+    //    as opaque black/red blocks clipped at `y = 114`.
+    if !textured && shaded.len() != 6 && (right - left) >= 400.0 && (lower - upper) >= 240.0 {
+        return Some(0);
+    }
+
+    // 2b. Pass full-screen fade quads through unmodified so `present_hub.frag` normalizes
+    //     transitions seamlessly, and detect semi-transparent modal dimmers so subsequent
+    //     sub-prompt dialogs & buttons fit inside `[wy = 119..239]`.
     if !textured && shaded.len() == 6 && (right - left) >= 300.0 && (lower - upper) >= 220.0 {
         let alpha = shaded[0].color[3];
         if alpha > 0.05 && alpha < 0.90 {
@@ -4281,8 +4321,24 @@ fn draw_file_bot<M: GpuMemory>(
     }
 
     // 4. Omit draws parked off-screen (`upper > 350` or `right < -50`).
+    //    Must run before `MenCmnWindowBt0000` modal detection because KIU keeps its dialog
+    //    parked off-screen to the left (`right ~ -143`) on idle File Select.
     if upper > 350.0 || right < -50.0 {
         return Some(0);
+    }
+
+    // 4b. Ignore `MenCmnWindowBt0000` draws parked off-screen on any side (left before
+    //     opening, right after dismissing `No`, or below the viewport), and omit its
+    //     oversized `128x64 Etc1A4` modal dimmer quad (`~405x303`) once on-screen so
+    //     `present_hub.frag` applies a clean full-screen scrim behind the centered modal.
+    if textured && dims == (128 << 16 | 64) && fmt == TextureFormat::Etc1A4 {
+        if right <= 0.0 || left >= 320.0 || lower <= 0.0 || upper >= 240.0 {
+            return Some(0);
+        }
+        if shaded.len() == 6 && (right - left) >= 340.0 && (lower - upper) >= 260.0 {
+            resources.portraits.file_modal_seen = true;
+            return Some(0);
+        }
     }
 
     let triggers_modal = resources.portraits.file_modal_seen
@@ -4298,7 +4354,11 @@ fn draw_file_bot<M: GpuMemory>(
         resources.portraits.file_modal_seen = true;
         for v in &mut shaded {
             let [sx, sy] = to_bot_xy(v);
-            set_wide_xy(v, 213.33333 + (sx - 160.0) * 0.50, 179.0 + (sy - 120.0) * 0.50);
+            set_wide_xy(
+                v,
+                FILE_MODAL_CENTER_X + (sx - 160.0) * FILE_MODAL_SCALE,
+                FILE_MODAL_CENTER_Y + (sy - 120.0) * FILE_MODAL_SCALE,
+            );
         }
         resources.portraits.adding = true;
         let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
@@ -4308,6 +4368,9 @@ fn draw_file_bot<M: GpuMemory>(
 
     // 5. Bottom-left `Back` button (`64x32 La4`, `[3.2, 197.9 .. 50.7, 239.5]`).
     if textured && dims == (64 << 16 | 32) && fmt == TextureFormat::La4 {
+        if resources.portraits.file_modal_active {
+            return Some(0);
+        }
         for v in &mut shaded {
             let [sx, sy] = to_bot_xy(v);
             set_wide_xy(v, 26.0 + (sx - 27.0) * 0.85, 219.5 + (sy - 218.7) * 0.85);
@@ -4323,6 +4386,9 @@ fn draw_file_bot<M: GpuMemory>(
         && ((dims == (128 << 16 | 64) && fmt == TextureFormat::L4)
             || (dims == (32 << 16 | 32) && fmt == TextureFormat::Rgba4 && upper >= 180.0))
     {
+        if resources.portraits.file_modal_active {
+            return Some(0);
+        }
         for v in &mut shaded {
             let [sx, sy] = to_bot_xy(v);
             set_wide_xy(v, 370.0 + (sx - 258.0) * 0.78, 221.0 + (sy - 220.0) * 0.78);
@@ -4739,6 +4805,16 @@ fn needs_weapon_top_adjust(registers: &[u32], sub: u8, vertex_count: usize) -> b
                 || (dims == (8 << 16 | 8) && fmt == TextureFormat::La4)
                 || (dims == (16 << 16 | 16) && fmt == TextureFormat::Etc1A4)
                 || (dims == (256 << 16 | 32) && fmt == TextureFormat::Etc1A4)
+        }
+        5 => {
+            (dims == (16 << 16 | 16) && fmt == TextureFormat::Etc1 && vertex_count >= 100)
+                || (dims == (128 << 16 | 64) && fmt == TextureFormat::Etc1A4 && vertex_count >= 100)
+                || (dims == (128 << 16 | 64) && fmt == TextureFormat::L4)
+                || (dims == (32 << 16 | 64) && fmt == TextureFormat::Etc1A4 && vertex_count >= 50)
+                || (dims == (256 << 16 | 128) && matches!(fmt, TextureFormat::La4 | TextureFormat::Etc1A4))
+                || (dims == (128 << 16 | 32) && fmt == TextureFormat::La4)
+                || (dims == (64 << 16 | 64) && matches!(fmt, TextureFormat::L4 | TextureFormat::Rgba4))
+                || (dims == (256 << 16 | 256) && fmt == TextureFormat::A4)
         }
         _ => false,
     }
@@ -5294,6 +5370,184 @@ fn draw_weapon_top<M: GpuMemory>(
                 }
             }
         }
+    } else if sub == 5 {
+        // Convert to Hearts (Single-Screen 16:9: Heart Converter Bar Top-Left | Armory List Bottom-Left | Weapon Inspector Right):
+        const BAR_X0: f32 = 2.0;
+        const BAR_Y0: f32 = 9.0;
+        const BAR_SX: f32 = 0.62;
+        const BAR_SY: f32 = 0.56;
+        const PLAQUE_X_S: f32 = 0.80;
+        const PLAQUE_S: f32 = 0.76;
+        const MOD_S: f32 = 0.75;
+        const MOD_Y0: f32 = 79.0;
+
+        let map_bar = |sx: f32, sy: f32| -> (f32, f32) {
+            (BAR_X0 + sx * BAR_SX, BAR_Y0 + (sy - 173.0) * BAR_SY)
+        };
+
+        if dims == (128 << 16 | 64) && fmt == TextureFormat::L4 {
+            // Omit giant Back-hover arrow watermark on the top screen.
+            return Some(0);
+        } else if (dims == (128 << 16 | 64) && fmt == TextureFormat::Etc1A4 && shaded.len() >= 100)
+            || (dims == (16 << 16 | 16) && fmt == TextureFormat::Etc1 && shaded.len() >= 100)
+            || (dims == (32 << 16 | 64) && fmt == TextureFormat::Etc1A4 && shaded.len() >= 50)
+        {
+            if upper < 150.0 && lower > 0.0 && right > 0.0 && left < 420.0 {
+                // During the `Convert all selected items into hearts?` confirmation & grinding
+                // cutscene, KIU raises the 3D Heart Grinder + press to center-stage.
+                // Center it prominently at 1:1 on the full 16:9 canvas during the grinding
+                // animation, or frame it cleanly to the right while the confirmation modal is open.
+                let (cx_dst, cy_dst, scale) = if resources.portraits.c2h_modal_active == 2 {
+                    (340.0, 138.0, 0.72)
+                } else {
+                    (220.0, 132.0, 0.96)
+                };
+                for v in &mut shaded {
+                    let [sx, sy] = to_top_xy(v);
+                    set_wide_top(
+                        v,
+                        cx_dst + (sx - 200.0) * scale,
+                        cy_dst + (sy - 120.0) * scale,
+                    );
+                }
+            } else {
+                // Idle: 3D Heart Grinder Bowl docked at far-left of the Top-Left Heart Converter Bar:
+                for v in &mut shaded {
+                    let [sx, sy] = to_top_xy(v);
+                    let (wx, wy) = map_bar(sx, sy);
+                    set_wide_top(v, wx, wy);
+                }
+            }
+        } else if dims == (128 << 16 | 32) && fmt == TextureFormat::La4 {
+            // Crimson Heart Converter ribbon, pink selected-value pill, and 3 pink `>>>` arrows:
+            for v in &mut shaded {
+                let [sx, sy] = to_top_xy(v);
+                let (wx, wy) = map_bar(sx.clamp(-10.0, 400.0), sy.clamp(169.0, 241.0));
+                set_wide_top(v, wx, wy);
+            }
+        } else if dims == (64 << 16 | 64) && fmt == TextureFormat::Rgba4 && shaded.len() == 6 {
+            if left > 500.0 || right < -100.0 {
+                return Some(0);
+            }
+            if upper >= 150.0 {
+                // Total Hearts pouch at right end of the Top-Left Heart Converter Bar:
+                for v in &mut shaded {
+                    let [sx, sy] = to_top_xy(v);
+                    let (wx, wy) = map_bar(sx, sy);
+                    set_wide_top(v, wx, wy);
+                }
+            } else {
+                // Big floating gold-rimmed Heart emblem (shown when `CONVERT!` is focused):
+                for v in &mut shaded {
+                    let [sx, sy] = to_top_xy(v);
+                    set_wide_top(v, 340.0 + (sx - 200.25), 126.0 + (sy - 97.15));
+                }
+            }
+        } else if dims == (256 << 16 | 128) && fmt == TextureFormat::La4 && shaded.len() == 18 {
+            if right < 180.0 {
+                // `Ranged / Melee / Value` cream Stars Plaque: mirror & right-align flush to `wx = 426.67`:
+                if right < -10.0 {
+                    return Some(0);
+                }
+                disable_cull = true;
+                for v in &mut shaded {
+                    let [sx, sy] = to_top_xy(v);
+                    set_wide_top(
+                        v,
+                        426.66666 - sx * PLAQUE_X_S,
+                        24.0 + (sy - 24.0) * PLAQUE_S,
+                    );
+                }
+            } else {
+                // 6 staggered Modifier pills + curved black-thorn spine, right-aligned at `wx = 426.67`:
+                if left > 395.0 {
+                    return Some(0);
+                }
+                for v in &mut shaded {
+                    let [sx, sy] = to_top_xy(v);
+                    set_wide_top(
+                        v,
+                        426.66666 + (sx - 400.0) * MOD_S,
+                        MOD_Y0 + (sy - 24.6) * MOD_S,
+                    );
+                }
+            }
+        } else if dims == (64 << 16 | 64) && fmt == TextureFormat::L4 && shaded.len() == 6 {
+            // Circular Weapon-Type Medallion placed to the left of the mirrored Stars Plaque:
+            if left > 395.0 {
+                return Some(0);
+            }
+            const MED_S: f32 = 0.66;
+            for v in &mut shaded {
+                let [sx, sy] = to_top_xy(v);
+                set_wide_top(
+                    v,
+                    264.0 + (sx - 274.95) * MED_S,
+                    51.5 + (sy - 174.15) * MED_S,
+                );
+            }
+        } else if dims == (256 << 16 | 128) && fmt == TextureFormat::Etc1A4 && shaded.len() == 6 {
+            // 3D Weapon showcase & shadow below the 6 Modifier pills on the Right Inspector:
+            if right < 10.0 {
+                return Some(0);
+            }
+            const WEP_S: f32 = 0.68;
+            let cx = 0.5 * (left + right);
+            let slide_out = (115.45 - cx).max(0.0);
+            for v in &mut shaded {
+                let [sx, sy] = to_top_xy(v);
+                set_wide_top(
+                    v,
+                    340.0 + (sx - 115.45) * WEP_S + slide_out * 1.6,
+                    195.0 + (sy - 145.65) * WEP_S,
+                );
+            }
+        } else if dims == (256 << 16 | 256)
+            && fmt == TextureFormat::A4
+            && (registers[REG_PRIMITIVE_CONFIG] >> 8 & 3) == 0
+        {
+            for tri in shaded.chunks_exact_mut(3) {
+                let pts = [to_top_xy(&tri[0]), to_top_xy(&tri[1]), to_top_xy(&tri[2])];
+                let cx = (pts[0][0] + pts[1][0] + pts[2][0]) / 3.0;
+                let cy = (pts[0][1] + pts[1][1] + pts[2][1]) / 3.0;
+                if cy >= 195.0 {
+                    // Heart Converter Bar numbers (selected weapon value + Total Hearts pouch count):
+                    for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                        let (wx, wy) = map_bar(sx, sy);
+                        set_wide_top(v, wx, wy);
+                    }
+                } else if cy < 23.0 {
+                    // Header weapon name (`"Bear Claws"`), centered over Right Inspector:
+                    for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                        set_wide_top(v, 340.0 + (sx - 156.0) * 0.92, sy);
+                    }
+                } else if cx < 168.0 {
+                    // `Ranged / Melee / Value` + stars inside mirrored Stars Plaque:
+                    if cx < -10.0 {
+                        for (v, [_, sy]) in tri.iter_mut().zip(pts) {
+                            set_wide_top(v, 500.0, sy);
+                        }
+                    } else {
+                        for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                            set_wide_top(
+                                v,
+                                323.0 + (sx - 23.0) * PLAQUE_S,
+                                24.0 + (sy - 24.0) * PLAQUE_S,
+                            );
+                        }
+                    }
+                } else {
+                    // 6 Modifier pill labels:
+                    for (v, [sx, sy]) in tri.iter_mut().zip(pts) {
+                        set_wide_top(
+                            v,
+                            426.66666 + (sx - 400.0) * MOD_S,
+                            MOD_Y0 + (sy - 24.6) * MOD_S,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     resources.portraits.adding = true;
@@ -5401,10 +5655,11 @@ fn draw_weapon_bot<M: GpuMemory>(
         return Some(0);
     }
 
-    // On Weapon List (`sub == 1`), `64x8 Rgb565` (`v == 12`) is KIU's top & bottom scroll-clip
-    // mask over scrolled weapon rows — paint as `#FF00FF`; omit `64x8 Rgb565` wallpaper otherwise.
+    // On Weapon List (`sub == 1`) and Convert to Hearts (`sub == 5`), `64x8 Rgb565` (`v == 12`)
+    // is KIU's top & bottom scroll-clip mask over scrolled weapon rows — paint as `#FF00FF`;
+    // omit `64x8 Rgb565` wallpaper otherwise.
     if textured && dims == (64 << 16 | 8) && fmt == TextureFormat::Rgb565 {
-        if sub == 1 && shaded.len() >= 12 {
+        if matches!(sub, 1 | 5) && shaded.len() >= 12 {
             return rasterize_magenta_mask(registers, memory, resources, &mut shaded);
         }
         return Some(0);
@@ -5476,17 +5731,95 @@ fn draw_weapon_bot<M: GpuMemory>(
             let [sx, sy] = to_bot_xy(v);
             set_bot_xy(v, sx + dx, sy);
         }
-    } else if sub == 1 {
-        if textured && dims == (256 << 16 | 128) && fmt == TextureFormat::L4 {
+    } else if matches!(sub, 1 | 5) {
+        if sub == 5
+            && textured
+            && dims == (128 << 16 | 64)
+            && fmt == TextureFormat::Etc1A4
+            && shaded.len() == 6
+            && left < 20.0
+            && right > 300.0
+            && upper < 20.0
+            && lower > 220.0
+        {
+            // Convert to Hearts `Return without converting?` modal dimmer (`Draw 116`):
+            // omit the raw 3DS dimmer quad (the 16:9 presenter dims the whole top screen)
+            // and latch centered modal mode (`c2h_modal_seen = 1`).
+            resources.portraits.weapon_bot_modal = true;
+            resources.portraits.c2h_modal_seen = 1;
+            return Some(0);
+        } else if sub == 5
+            && textured
+            && dims == (128 << 16 | 64)
+            && fmt == TextureFormat::Rgba4
+            && shaded.len() == 6
+            && left < 20.0
+            && right > 300.0
+            && upper < 20.0
+            && lower > 220.0
+        {
+            // Convert to Hearts `Convert all selected items into hearts?` charcoal modal backdrop
+            // (`Draw 124`): wipe earlier weapon-list/button draws to `#FF00FF` and omit the flat
+            // black box itself so the gold header, filigree divider, `No`/`Yes` buttons, and
+            // heart counter float cleanly over the dimmed 16:9 backdrop (and the 3D Heart Grinder
+            // cutscene plays completely unobstructed once `No`/`Yes` vanish).
+            resources.portraits.weapon_bot_modal = true;
+            let mut cover: [Vertex; 3] = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]].map(|[x, y]| Vertex {
+                clip: [x, y, 0.0, 1.0],
+                color: [1.0, 0.0, 1.0, 1.0],
+                quaternion: [0.0, 0.0, 0.0, 1.0],
+                ..Default::default()
+            });
+            let _ = rasterize_magenta_mask(registers, memory, resources, &mut cover);
+            return Some(0);
+        } else if sub == 5
+            && resources.portraits.weapon_bot_modal
+            && textured
+            && dims == (256 << 16 | 128)
+            && fmt == TextureFormat::L4
+            && shaded.len() == 54
+            && left >= -10.0
+            && right <= 330.0
+            && upper >= 70.0
+            && lower <= 185.0
+        {
+            // `No` / `Yes` button frames inside `Convert all selected items into hearts?`:
+            // confirms the confirmation dialog (not just the grinding countdown) is active.
+            resources.portraits.c2h_modal_seen = 2;
+        } else if sub == 5 && resources.portraits.c2h_modal_active == 1 {
+            // While the `Return without converting?` parchment modal is centered, drop the
+            // underlying weapon list, `Equipped` / `Order Used` bar, `[Back]`, and `CONVERT!`
+            // so only the crisp parchment dialog card (`128x64 Etc1A4`) and its text render.
+            let is_modal_card = textured && dims == (128 << 16 | 64) && fmt == TextureFormat::Etc1A4;
+            let is_modal_text = textured
+                && dims == (256 << 16 | 256)
+                && fmt == TextureFormat::A4
+                && (registers[REG_PRIMITIVE_CONFIG] >> 8 & 3) == 0;
+            if is_modal_text {
+                let mut kept = Vec::with_capacity(shaded.len());
+                for tri in shaded.chunks_exact(3) {
+                    let ys = [to_bot_xy(&tri[0])[1], to_bot_xy(&tri[1])[1], to_bot_xy(&tri[2])[1]];
+                    if ys.into_iter().all(|y| (28.0..=210.0).contains(&y)) {
+                        kept.extend_from_slice(tri);
+                    }
+                }
+                if kept.is_empty() {
+                    return Some(0);
+                }
+                shaded = kept;
+            } else if !is_modal_card {
+                return Some(0);
+            }
+        } else if textured && dims == (256 << 16 | 128) && fmt == TextureFormat::L4 {
             // Clamp the dark well (`v == 24`) and header/side/bottom frame (`v == 39`) strictly
-            // to `[3.0..315.0, 0.0..194.5]` so `[Back]` and `[< ALL Page >]` float cleanly on `#FF00FF`.
+            // to `[3.0..315.0, 0.0..194.5]` so `[Back]` and `[< ALL Page >]` / `[CONVERT!]` float cleanly on `#FF00FF`.
             let y_min = if shaded.len() <= 24 { 29.0 } else { 0.0 };
             for v in &mut shaded {
                 let [sx, sy] = to_bot_xy(v);
                 set_bot_xy(v, sx.clamp(3.0, 315.0), sy.clamp(y_min, 194.5));
             }
         } else if !textured && (right - left) > 340.0 {
-            if shaded.len() == 6 {
+            if sub == 1 && shaded.len() == 6 {
                 resources.portraits.weapon_bot_modal = true;
             }
             for v in &mut shaded {
@@ -5498,10 +5831,10 @@ fn draw_weapon_bot<M: GpuMemory>(
             && fmt == TextureFormat::A4
             && (registers[REG_PRIMITIVE_CONFIG] >> 8 & 3) == 0
             && !resources.portraits.weapon_bot_modal
-            && !(lower <= 24.0 || (upper >= 208.0 && lower <= 227.0))
+            && !(lower <= 24.0 || (upper >= 205.0 && lower <= 235.0))
         {
             // Clip partially scrolled weapon-row names & values (`"Viridi Palm 282"`) strictly inside
-            // `[30.0..192.5]` while preserving `"Equipped"`, `"Strength"`, `"1/33"`, and modal text.
+            // `[30.0..192.5]` while preserving `"Equipped"`, `"Strength"`, `"1/33"`, `CONVERT!` heart total, and modal text.
             let mut kept = Vec::with_capacity(shaded.len());
             for tri in shaded.chunks_exact(3) {
                 let ys = [to_bot_xy(&tri[0])[1], to_bot_xy(&tri[1])[1], to_bot_xy(&tri[2])[1]];
@@ -7497,6 +7830,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
         portraits.profile_sub = 0;
         portraits.profile_missed = 0;
         portraits.weapon_step = 0;
+        portraits.c2h_step = 0;
         portraits.gear_step = 0;
         portraits.last_top_color_addr = 0;
         portraits.power_step = 0;
@@ -7509,6 +7843,8 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
         portraits.weapon_sub = 0;
         portraits.weapon_active = false;
         portraits.weapon_bot_modal = false;
+        portraits.c2h_modal_seen = 0;
+        portraits.c2h_modal_active = 0;
         portraits.weapon_missed = 0;
         portraits.weapon_modal_top = false;
         return;
@@ -7532,6 +7868,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
             portraits.mode_top_step = 0;
             portraits.solo_top_step = 0;
             portraits.weapon_step = 0;
+            portraits.c2h_step = 0;
             portraits.gear_step = 0;
             portraits.power_step = 0;
         }
@@ -7909,6 +8246,44 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
                 portraits.solo_top_step = 0;
             }
 
+            // Convert to Hearts (`128x64 Etc1A4` 3D Heart Grinder Bowl `v >= 500` -> `256x256 Etc1` parchment `v >= 100`):
+            if dims == (128 << 16 | 64) && fmt == TextureFormat::Etc1A4 && vertex_count >= 500 {
+                portraits.c2h_step = 1;
+            } else if portraits.c2h_step == 1
+                && dims == (256 << 16 | 256)
+                && fmt == TextureFormat::Etc1
+                && vertex_count >= 100
+            {
+                portraits.c2h_step = 2;
+                portraits.weapon_sub_seen = 5;
+                portraits.weapon_sub = 5;
+                portraits.weapon_active = true;
+                portraits.weapon_missed = 0;
+                portraits.weapon_modal_top = false;
+                portraits.cauldron_active = false;
+                portraits.cauldron_hud_active = false;
+                portraits.chapter_active = false;
+                portraits.chapter_palutena = false;
+                portraits.mode_active = false;
+                portraits.mode_top_latched = false;
+                portraits.solo_active = false;
+                portraits.solo_pending_active = false;
+                portraits.solo_bot_seen = false;
+                portraits.solo_top_latched = false;
+                portraits.solo_top_missed = 0;
+                portraits.solo_missed = 0;
+                portraits.file_active = false;
+                portraits.profile_active = false;
+                portraits.profile_sub = 0;
+                portraits.profile_missed = 0;
+                portraits.power_set_overlay = false;
+                portraits.power_set_two_cols = false;
+                portraits.together_suppressed = true;
+                portraits.frontend_menu_seen = true;
+            } else {
+                portraits.c2h_step = 0;
+            }
+
             // Weapon List (`512x256 Etc1` -> `256x128 La4`) & Weapon Category (`512x256 Etc1` -> `128x128 L4`):
             if dims == (512 << 16 | 256) && fmt == TextureFormat::Etc1 {
                 portraits.weapon_step = 1;
@@ -8073,6 +8448,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
             portraits.mode_top_step = 0;
             portraits.solo_top_step = 0;
             portraits.weapon_step = 0;
+            portraits.c2h_step = 0;
             portraits.gear_step = 0;
             portraits.power_step = 0;
         }
@@ -8260,6 +8636,33 @@ fn on_bottom(registers: &[u32]) -> bool {
 
 /// Kid Icarus Uprising's subtitles: its 512x128 RGBA8 text buffer drawn on
 /// the top screen.
+#[inline]
+fn rgb_u8_to_f32(rgb: [u8; 3]) -> [f32; 3] {
+    [rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0]
+}
+
+/// Applies an RGB tint to a PICA200 text draw by modulating `Previous` with
+/// `Constant` on TEV stage 5 (`0x0F8`) when stage 5 is pass-through. Leaves
+/// `DEFAULT_TEXT_COLOR` (`[255, 255, 255]`) completely untouched.
+fn apply_tev_rgb_tint(registers: &mut [u32], rgb: [u8; 3]) {
+    if rgb == crate::hud::DEFAULT_TEXT_COLOR {
+        return;
+    }
+    if registers.len() > 0x0FC
+        && (registers[0x0F8] & 0x000F_000F) == 0x000F_000F
+        && registers[0x0FA] == 0
+    {
+        registers[0x0F8] = 0x000F_00EF;
+        registers[0x0F9] = 0x0000_0000;
+        registers[0x0FA] = 0x0000_0001;
+        registers[0x0FB] = (rgb[0] as u32)
+            | ((rgb[1] as u32) << 8)
+            | ((rgb[2] as u32) << 16)
+            | 0xFF00_0000;
+        registers[0x0FC] = 0x0000_0000;
+    }
+}
+
 fn is_subtitle(registers: &[u32]) -> bool {
     let base = TEXTURE_UNIT_BASES[0];
     registers[REG_TEXTURE_CONFIG] & 1 != 0
@@ -9739,8 +10142,16 @@ fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[
     let scale_x = crate::widescreen_scale_x();
     // the label belongs to the Power bar, so it fades with that element's opacity
     let hud_opacity = cfg.island_opacity(crate::hud::HudIslandKind::Powers);
+    let [off_x, off_y] = crate::hud::clamp_power_label_offset(cfg.power_label_offset);
+    let label_rgb = rgb_u8_to_f32(cfg.power_label_color);
     let pop_slide = ((low[0] - 61.5) * 0.35).clamp(-6.0, 2.0);
-    let target_low_x = 12.0 + pop_slide;
+    let src_h = (high[0] - low[0]).max(1.0);
+    let h_scaled = src_h * scale;
+    let target_low_x = if off_x.abs() <= 1e-4 && off_y.abs() <= 1e-4 {
+        12.0 + pop_slide
+    } else {
+        (12.0 + pop_slide - off_y).clamp(4.0, (236.0 - h_scaled).max(4.0))
+    };
     let mid_y = (low[1] + high[1]) * 0.5;
     let mut moved: Vec<Vertex> = vertices
         .iter()
@@ -9755,8 +10166,13 @@ fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[
             vertex.clip[0] = (above[0] / 120.0 - 1.0) * w;
             vertex.clip[1] = (above[1] / 200.0 - 1.0) * w;
             // KIU tints the bottom-screen speech-bubble text black; on the top
-            // screen's open scene it draws crisp white over draw_subtitle_shadow.
-            vertex.color = [1.0, 1.0, 1.0, (vertex.color[3] * 0.92 * hud_opacity).clamp(0.0, 1.0)];
+            // screen's open scene it draws crisp white (or user-picked RGB) over draw_power_label_outline.
+            vertex.color = [
+                label_rgb[0],
+                label_rgb[1],
+                label_rgb[2],
+                (vertex.color[3] * 0.92 * hud_opacity).clamp(0.0, 1.0),
+            ];
             vertex
         })
         .collect();
@@ -9764,6 +10180,25 @@ fn mirror_power_label(registers: &[u32], resources: &mut Resources, vertices: &[
     let buf_lines = resources.portraits.text_lines_for(tex_addr);
     if let Some(centered) = centered_subtitle(&moved, &buf_lines) {
         moved = centered;
+    }
+    if off_x.abs() > 1e-4 {
+        let (mut min_ndc_y, mut max_ndc_y) = (f32::MAX, f32::MIN);
+        for v in &moved {
+            if v.clip[3].abs() > 1e-6 {
+                let ny = v.clip[1] / v.clip[3];
+                min_ndc_y = min_ndc_y.min(ny);
+                max_ndc_y = max_ndc_y.max(ny);
+            }
+        }
+        if min_ndc_y <= max_ndc_y {
+            let want_shift = -(off_x / 200.0);
+            let min_shift = (-0.96 - min_ndc_y).min(0.0);
+            let max_shift = (0.96 - max_ndc_y).max(0.0);
+            let shift = want_shift.clamp(min_shift, max_shift);
+            for v in &mut moved {
+                v.clip[1] += shift * v.clip[3];
+            }
+        }
     }
     let mut registers = onto_top(registers, top, 1.0, 0.0, 0.0);
     registers[REG_VIEWPORT_HEIGHT] = float24(200.0);
@@ -9808,8 +10243,9 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
                 && lower <= cb + SLACK
         },
     );
+    let power_label_draw = is_subtitle(registers) && is_power_label_text(&resources.portraits, &vertices);
     let is_item_card = in_item_card_region
-        && !is_power_label_text(&resources.portraits, &vertices)
+        && !power_label_draw
         && (is_item_card_backing
             || inside_active_item_card
             || right >= 230.0
@@ -10050,6 +10486,18 @@ fn mirror_hud(registers: &[u32], resources: &mut Resources, vertices: Vertices) 
             vertex.color[3] *= hud_opacity;
         }
     }
+    // Custom text color for `PowerLabelMode::AboveBar` speech-bubble power name.
+    if kind == HudKind::Powers
+        && power_label_draw
+        && cfg.power_label_color != crate::hud::DEFAULT_TEXT_COLOR
+    {
+        let rgb = rgb_u8_to_f32(cfg.power_label_color);
+        for vertex in &mut vertices {
+            vertex.color[0] = rgb[0];
+            vertex.color[1] = rgb[1];
+            vertex.color[2] = rgb[2];
+        }
+    }
     resources.portraits.hud.push(PortraitDraw { registers, vertices });
 }
 
@@ -10151,6 +10599,9 @@ fn mirror_dialogue(registers: &[u32], resources: &mut Resources, vertices: Verti
     let mut registers = onto_top(registers, top, 1.0, 0.0, 0.0);
     registers[REG_VIEWPORT_HEIGHT] = float24(200.0);
     registers[TEXTURE_UNIT_BASES[0] + 2] |= 0x6;
+    if !tutorial {
+        apply_tev_rgb_tint(&mut registers, cfg.subtitle_color);
+    }
     resources.portraits.dialogue_shadow_scale = shadow_scale;
     resources.portraits.dialogue.push(PortraitDraw { registers, vertices });
 }
@@ -10513,7 +10964,9 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         resources.portraits.file_missed = 0;
     } else if file_top {
         resources.portraits.file_active = true;
-        resources.portraits.file_modal_active = std::mem::take(&mut resources.portraits.file_modal_seen);
+        if std::mem::take(&mut resources.portraits.file_modal_seen) {
+            resources.portraits.file_modal_active = true;
+        }
         resources.portraits.file_missed = 0;
     } else if resources.portraits.file_active {
         resources.portraits.file_missed = resources.portraits.file_missed.saturating_add(1);
@@ -10568,10 +11021,16 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         resources.portraits.weapon_sub = 0;
         resources.portraits.weapon_missed = 0;
         resources.portraits.weapon_modal_top = false;
+        resources.portraits.c2h_modal_seen = 0;
+        resources.portraits.c2h_modal_active = 0;
         resources.portraits.power_bot_latched = false;
         resources.portraits.power_set_overlay = false;
     } else if weapon_sub_seen != 0 {
         resources.portraits.weapon_active = true;
+        if weapon_sub_seen != 5 {
+            resources.portraits.c2h_modal_seen = 0;
+            resources.portraits.c2h_modal_active = 0;
+        }
         resources.portraits.weapon_sub = weapon_sub_seen;
         resources.portraits.weapon_missed = 0;
     } else if resources.portraits.weapon_active {
@@ -10580,6 +11039,8 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
             resources.portraits.weapon_active = false;
             resources.portraits.weapon_sub = 0;
             resources.portraits.weapon_modal_top = false;
+            resources.portraits.c2h_modal_seen = 0;
+            resources.portraits.c2h_modal_active = 0;
             resources.portraits.power_bot_latched = false;
             resources.portraits.power_set_overlay = false;
         }
@@ -10897,7 +11358,9 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     } else {
         1.0
     };
-    let lift_power_label = hud_cfg.show_subtitles && (subtitle_up || !dialogue.is_empty());
+    let power_label_custom = hud_cfg.power_label_offset[0].abs() > 1e-4
+        || hud_cfg.power_label_offset[1].abs() > 1e-4;
+    let lift_power_label = !power_label_custom && hud_cfg.show_subtitles && (subtitle_up || !dialogue.is_empty());
     let power_label_lift = if lift_power_label {
         let sub_s = hud_cfg
             .subtitle_scale
@@ -12929,9 +13392,14 @@ struct Pending {
 }
 
 /// whether draws shade ahead, ZAKURO_SHADE_AHEAD=0 for one at a time.
+/// Enabled by default on Android so stock mobile GPUs using CPU vertex shading
+/// pipeline shading across Snapdragon/big.LITTLE cores instead of stalling the GPU thread.
 fn shade_ahead_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZAKURO_SHADE_AHEAD").is_ok_and(|value| value != "0"))
+    *ON.get_or_init(|| match std::env::var("ZAKURO_SHADE_AHEAD") {
+        Ok(value) => value != "0",
+        Err(_) => cfg!(target_os = "android"),
+    })
 }
 
 /// whether a draw has anything of its own to do before its vertices are
@@ -13889,7 +14357,14 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                         None => vertices,
                     };
                     draw_subtitle_shadow_scaled(registers, memory, resources, draw_vertices, shadow_scale);
-                    rasterize(registers, memory, resources, draw_vertices);
+                    if hud_cfg.subtitle_color != crate::hud::DEFAULT_TEXT_COLOR {
+                        let mut tinted_buf = copy_regs(registers);
+                        let tinted = &mut tinted_buf[..registers.len()];
+                        apply_tev_rgb_tint(tinted, hud_cfg.subtitle_color);
+                        rasterize(tinted, memory, resources, draw_vertices);
+                    } else {
+                        rasterize(registers, memory, resources, draw_vertices);
+                    }
                     resources.portraits.adding = false;
                     return Some(0);
                 }
@@ -18917,6 +19392,83 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn mirror_power_label_applies_custom_offset_and_text_color() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        let mut cfg = crate::HudConfig::default();
+        cfg.power_label = PowerLabelMode::Bottom;
+        cfg.power_label_offset = [40.0, -50.0];
+        cfg.power_label_color = [135, 232, 255];
+        crate::set_hud_config(cfg);
+
+        let mut registers = target_registers();
+        sized(&mut registers, 240, 320);
+        let tex_base = TEXTURE_UNIT_BASES[0];
+        let tex_addr = 0x1810_0000u32;
+        registers[REG_TEXTURE_CONFIG] = 1;
+        registers[tex_base + 1] = (512 << 16) | 128;
+        registers[tex_base + 4] = tex_addr >> 3;
+        registers[tex_base + 13] = 0; // Rgba8
+        let mut resources = Resources::default();
+        resources.portraits.top = Some([0x1F08_0000 >> 3, 0, 256 | (511 << 12)]);
+        resources.portraits.text_lines.push(TextLine {
+            bottom: 83.0,
+            top: 95.0,
+            left: 9.0,
+            right: 98.0,
+        });
+        resources.portraits.text_line_addrs.push(tex_addr);
+
+        let bsize = (240.0, 320.0);
+        let bc = |x: f32, y: f32, u: f32, v: f32| at(x, y, bsize, [u, v]);
+        let (u0, u1, v0, v1) = (6.0 / 512.0, 91.5 / 512.0, 82.5 / 128.0, 95.0 / 128.0);
+        let pquad = [
+            bc(58.0, 298.0, u0, v1),
+            bc(58.0, 212.5, u1, v1),
+            bc(45.5, 298.0, u0, v0),
+            bc(58.0, 212.5, u1, v1),
+            bc(45.5, 212.5, u1, v0),
+            bc(45.5, 298.0, u0, v0),
+        ];
+        mirror_power_label(&registers, &mut resources, &pquad);
+        let [draw] = &resources.portraits.power_label[..] else {
+            panic!("expected 1 mirrored power label draw");
+        };
+        // Custom RGB tint applied to vertex colors.
+        let v0 = draw.vertices[0];
+        assert!((v0.color[0] - 135.0 / 255.0).abs() < 1e-3);
+        assert!((v0.color[1] - 232.0 / 255.0).abs() < 1e-3);
+        assert!((v0.color[2] - 1.0).abs() < 1e-3);
+
+        // Positive X offset shifts center right (negative clip[1] in 3DS top framebuffer coords).
+        let avg_ndc_y: f32 =
+            draw.vertices.iter().map(|v| v.clip[1] / v.clip[3]).sum::<f32>() / draw.vertices.len() as f32;
+        assert!(avg_ndc_y < -0.1, "expected rightward shift (negative ndc_y), got {avg_ndc_y}");
+
+        // Negative Y offset lifts label upward (higher clip[0] than default ~ -0.85).
+        let min_ndc_x = draw.vertices.iter().map(|v| v.clip[0] / v.clip[3]).fold(f32::MAX, f32::min);
+        assert!(min_ndc_x > -0.6, "expected upward lift (higher min_ndc_x), got {min_ndc_x}");
+
+        // TEV RGB tint helper: white is a zero-cost no-op; custom RGB programs pass-through TEV stage 5
+        // and leaves an already-occupied TEV stage 5 untouched.
+        let mut regs_white = vec![0u32; 0x300];
+        regs_white[0x0F8] = 0x000F_000F;
+        apply_tev_rgb_tint(&mut regs_white, [255, 255, 255]);
+        assert_eq!(regs_white[0x0F8], 0x000F_000F);
+        assert_eq!(regs_white[0x0FB], 0);
+
+        let mut regs_busy = vec![0u32; 0x300];
+        apply_tev_rgb_tint(&mut regs_busy, [255, 224, 102]);
+        assert_eq!(regs_busy[0x0F8], 0);
+
+        let mut regs_gold = vec![0u32; 0x300];
+        regs_gold[0x0F8] = 0x000F_000F;
+        apply_tev_rgb_tint(&mut regs_gold, [255, 224, 102]);
+        assert_eq!(regs_gold[0x0F8], 0x000F_00EF);
+        assert_eq!(regs_gold[0x0FA], 0x0000_0001);
+        assert_eq!(regs_gold[0x0FB], 0xFF00_0000 | (102 << 16) | (224 << 8) | 255);
+    }
+
     /// a portrait fades in over 8 frames, the next picture fades in over it
     /// while it fades out, and one the game stops drawing fades out.
     #[test]
@@ -21676,5 +22228,16 @@ pub(crate) mod tests {
         note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut p2, 6);
         note_title_draw(&top_tex_regs(128, 64, TextureFormat::L4), &mut p2, 6);
         assert!(p2.weapon_active && p2.weapon_sub == 4 && p2.power_bot_latched && p2.together_suppressed);
+
+        // 4. Convert to Hearts (`128x64 Etc1A4` 3D Heart Grinder Bowl `v >= 500` -> `256x256 Etc1`
+        //    parchment `v >= 100`) latches `weapon_sub == 5` cleanly without false-triggering on
+        //    small quads (`v = 6`).
+        let mut p3 = Portraits::default();
+        note_title_draw(&top_tex_regs(128, 64, TextureFormat::Etc1A4), &mut p3, 6);
+        note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut p3, 6);
+        assert!(!p3.weapon_active && p3.weapon_sub == 0, "small quads must not trigger Convert to Hearts");
+        note_title_draw(&top_tex_regs(128, 64, TextureFormat::Etc1A4), &mut p3, 1530);
+        note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut p3, 186);
+        assert!(p3.weapon_active && p3.weapon_sub == 5 && p3.together_suppressed);
     }
 }

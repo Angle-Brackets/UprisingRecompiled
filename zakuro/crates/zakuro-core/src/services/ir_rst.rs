@@ -95,6 +95,7 @@ fn resources(system: &mut System) -> (ObjectId, ObjectId) {
         size: SHARED_MEMORY_SIZE,
         paddr: block.addr,
         mapped_at: None,
+        owns_physical: false,
     }));
     let event = kernel.objects.insert(KObject::Event(crate::kernel::sync::Event::new(ResetType::OneShot, "IRRST:Update")));
     // the service keeps both, a title closing its handles must not take

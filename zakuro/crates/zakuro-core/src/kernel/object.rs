@@ -64,6 +64,10 @@ pub struct SharedMemory {
     /// physical address backing it, so it can be mapped elsewhere.
     pub paddr: u32,
     pub mapped_at: Option<VAddr>,
+    /// true when this object owns freshly allocated FCRAM pages that should
+    /// be freed when its last handle closes.
+    #[serde(default)]
+    pub owns_physical: bool,
 }
 
 /// the game's end of a connection to a service.
@@ -126,15 +130,18 @@ impl ObjectStore {
         }
     }
 
-    /// counts one holder less, freeing the object with the last.
-    pub(crate) fn release(&mut self, id: ObjectId) {
+    /// counts one holder less, freeing the object with the last and returning it.
+    pub(crate) fn release(&mut self, id: ObjectId) -> Option<KObject> {
         let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) else {
-            return;
+            return None;
         };
         slot.refcount = slot.refcount.saturating_sub(1);
         if slot.refcount == 0 {
-            self.slots[id.0 as usize] = None;
+            let removed = self.slots[id.0 as usize].take().map(|slot| slot.object);
             self.free.push(id.0);
+            removed
+        } else {
+            None
         }
     }
 
@@ -197,13 +204,20 @@ impl HandleTable {
     }
 
     pub fn close(&mut self, store: &mut ObjectStore, handle: Handle) -> bool {
+        self.close_returning(store, handle).0
+    }
+
+    pub(crate) fn close_returning(
+        &mut self,
+        store: &mut ObjectStore,
+        handle: Handle,
+    ) -> (bool, Option<KObject>) {
         match self.entries.remove(&handle) {
             Some(id) => {
                 self.labels.remove(&handle);
-                store.release(id);
-                true
+                (true, store.release(id))
             }
-            None => false,
+            None => (false, None),
         }
     }
 

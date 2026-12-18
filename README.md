@@ -57,7 +57,7 @@ No emulator setup, no external C compiler, and no copyrighted game files shipped
 
 ## What You Need Before Installing
 
-> **Game File Required (All Platforms):** You need a legally dumped, **decrypted USA or European** copy of *Kid Icarus: Uprising* (`.3ds`, `.cci`, `.zcci`, or `.cia` — USA Title ID `0004000000030100`, EU Title ID `0004000000030200`).
+> **Game File Required (All Platforms):** You need a legally dumped, **decrypted USA, European, or Japanese** copy of *Kid Icarus: Uprising* (`.3ds`, `.cci`, `.zcci`, or `.cia` — USA Title ID `0004000000030100`, EU Title ID `0004000000030200`, JP Title ID `0004000000030000`).
 > - Encrypted dumps won't work—decrypt them on your 3DS first using GodMode9.
 > - **Japanese Voices (Undub) Supported:** While standalone Japanese ROMs aren't supported as the base game yet, you can import a decrypted **Undub ROM**, retail **Japanese KIU ROM** (`0004000000030000`), or **LayerFS voice archive** in **Settings → Audio & Window → Voice Language** to toggle cleanly between English and Japanese voiceovers.
 
@@ -104,7 +104,7 @@ No emulator setup, no external C compiler, and no copyrighted game files shipped
 > **Beta Status:** Android support is currently in **Beta** — performance and visual accuracy vary across SoCs and Vulkan drivers. Please share device compatibility notes, feedback, and bug reports in the **[Android Beta Testing & Feedback Discussion (#37)](https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37)**.
 
 1. **Download the Beta APK:** Grab the latest `uprising-recompiled-android-arm64-v8a.apk` (Android 11+, `arm64-v8a`, 16 KB page-size aligned) from the direct download link posted in **[Android Beta Testing & Feedback Discussion (#37)](https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37)** *(kept off GitHub Releases intentionally while Android remains in beta)*.
-2. **Install & import your ROM:** Open the `.apk` on your Android phone or handheld, launch **Kid Icarus: Uprising Recompiled**, and select your legally dumped, **decrypted USA or European** ROM (`.cci`, `.3ds`, `.zcci`, or `.cia`) through the file picker—it compiles once on first launch.
+2. **Install & import your ROM:** Open the `.apk` on your Android phone or handheld, launch **Kid Icarus: Uprising Recompiled**, and select your legally dumped, **decrypted USA, European, or Japanese** ROM (`.cci`, `.3ds`, `.zcci`, or `.cia`) through the file picker—it compiles once on first launch.
 3. *(Optional — Snapdragon / Adreno devices)* Open **`☰` → Settings → Graphics → Pick Custom Driver (`.zip` / `.so`)** to load a Mesa Turnip driver via `libadrenotools`.
 
 **What's supported in the Android Beta:**
@@ -507,3 +507,8 @@ This project was developed with the help of AI tools. Pull requests that use AI 
 ## Credits
 
 - **Logo:** [@suirenrose](https://x.com/suirenrose) on Twitter / X
+- **Native 60 FPS Patch, Timing/Crash Fixes & Engine Research:** **Darkshade** — for the Kid Icarus: Uprising native 60 FPS engine patch and reverse-engineering handoff, including:
+  - Core vblank-unit 60 FPS engine timing, dynamic 30 ↔ 60 FPS scheduler queue conservation, real-time stage-entry 60 FPS policy, one-way platform lip fix, and script fade completion
+  - 60 FPS gameplay & audio parity fixes: 3D projectile/listener Doppler pitch & velocity-cap compensation, passive/ground item & Daybreak collision cadence, weapon reload/fire-interval boundary quantization, enemy firing cadence/overshoot handling, and item timeout/lifetime repairs
+  - Vanilla engine stability fixes: null-actor component guard, post-match idol award & intrusive-list crash guards, full resource arena guard, and failed resource pool-init leak fix
+  - Regional (USA / EUR / JPN) function address reference and gyro aiming insights (Local vs. Global / World-space gyro)
