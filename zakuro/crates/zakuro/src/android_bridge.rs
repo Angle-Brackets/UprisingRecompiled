@@ -483,10 +483,10 @@ mod imp {
     use jni::{JNIEnv, JavaVM};
 
     use super::{
-        on_gamepad_axes, on_gamepad_button, on_gyro_sample, on_secondary_touch, on_special_key,
-        on_text_input, record_custom_driver_result, record_picked_file, set_data_dir,
-        set_driver_dirs, set_gamepad_connection, set_launch_rom, set_rl_session, set_safe_insets,
-        set_secondary_display_info,
+        on_gamepad_axes, on_gamepad_button, on_gyro_sample, on_ime_dismissed, on_secondary_touch,
+        on_special_key, on_text_input, record_custom_driver_result, record_picked_file,
+        set_data_dir, set_driver_dirs, set_gamepad_connection, set_launch_rom, set_rl_session,
+        set_safe_insets, set_secondary_display_info,
     };
 
     struct JvmHandle {
