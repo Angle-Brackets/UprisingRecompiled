@@ -2,6 +2,75 @@
 
 All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
 
+## [0.4.2] - 2026-12-17 — Lightweight
+
+### Added
+- **Native 60 FPS Simulation & 60→N High-Refresh Interpolation (PC + Android + NX):**
+  - Added a toggleable **Native 60 FPS** mode (off by default; ported from Darkshade's v406 engine research and patch, credited in the README) that runs *Kid Icarus: Uprising*'s simulation natively at **60 Hz** (`1/60 s` step) with half the input latency of 30 FPS — while seamlessly combining with Zakuro's GPU frame interpolation for **90 / 120 / 144 / 165 / 240 FPS / Uncapped** displays (`60→N` replay).
+  - Includes atomic dynamic **30 ↔ 60 FPS** scheduler queue conservation (including seamless cross-rate save-state loading, and automatically dropping to 30 FPS during foreground Moflex movies and Together Mode online matches so multiplayer peers stay 100% in sync), real-time stage-entry 60 FPS, one-way platform lip correction, script fade completion, 3D projectile/listener Doppler audio compensation, paired 30 Hz passive/ground item & Daybreak collision cadence, weapon reload/fire-interval quantization, enemy firing cadence/overshoot handling, and item lifetime/timeout parity fixes.
+  - Added an experimental **Native 60 fps** toggle with automatic 30 FPS fallback on **Nintendo Switch**.
+- **Android Dual-Screen Support, `.zip` Save Backups & Signed Release APKs (Android):**
+  - Added an Android **Display mode** setting (**Single Screen** vs. **Dual Screen**, auto-defaulting to **Dual Screen** on dual-screen handhelds/foldables) that renders the live 3DS bottom screen — including battle portraits, powers, and menus — on the secondary display with hotplug and lifecycle support.
+  - Added native **`.zip` save backup export** and **multi-file / multi-`.zip` / mixed-folder save import** in Settings so players on Android 11+ (including Galaxy S25 and other scoped-storage devices) can back up and restore saves directly in-app.
+  - Signed Android APKs with a persistent release keystore and monotonic `versionCode`, and attached Android APKs directly to GitHub Releases for seamless in-place updates without losing saves.
+- **Japanese ROM Support (`CTR-P-AKDJ` / `0004000000030000`, PC + Android + NX):**
+  - Added support for decrypted Japanese *Shin Hikari Shinwa: Palutena no Kagami* ROMs alongside USA and European dumps, including updated ROM setup prompts and documentation.
+- **ROM-Extracted KIU Menu Sound Effects & Cascading Tab Animations (PC + Android):**
+  - Extracts authentic *Kid Icarus: Uprising* UI click, confirm chime, back/cancel, and slider tick sounds directly from the user's loaded ROM (`resident/02.snd`) synchronously at boot (~0.4 ms, zero copyrighted audio shipped; silently no-ops if unavailable) and plays them cleanly even while paused in the Escape and Settings menus, with a **Menu sound effects** toggle under **Settings → Audio & Window**.
+  - Replaced horizontal tab sliding in **Settings** and **Multiplayer** with a crisp bottom-up cascading fly-in where individual rows and cards glide into place one by one without scrollbar jitter.
+- **Runtime FMV Upscaler (PC + Android):**
+  - Added a runtime edge-directed upscaler for pre-rendered Moflex FMV cutscenes (including the intro movie), automatically scaled to match your **Internal resolution** setting.
+- **HUD Designer Upgrades & Controller / UI Preset Sharing (PC + Android):**
+  - Made the on-foot **Power Name** label independently movable, scalable, and tintable inside the visual **HUD Layout Designer**.
+  - Added customizable RGB text colors for **dialogue subtitles** and **power names**.
+  - Added **Import / Export Preset (`.toml`)** buttons to back up or share your Controller bindings and HUD/UI settings.
+- **Expanded Controls: Dedicated Tap Dodge, Camera Zoom Bindings, Walk-by-Default & Global Gyro Aiming (#89, PC + Android):**
+  - Added **Dedicated Tap Dodge (Land)** for instant 1-button directional dash-dodges (even while walking or already sprinting) or quick backsteps from idle, keeping **Manual Barrel Roll** as the dedicated Air Battle roll action.
+  - Added optional Ground-only controller bindings for **Camera Zoom In**, **Camera Zoom Out**, and **Cycle Camera Zoom** (`100% → 135% → 170%`, unbound by default) under **Settings → Controller → Ground**.
+  - Added a **Walk by default** keyboard movement option and a **Local vs. Global (World / Gravity)** gyro aiming space selector under **Settings → Controller**.
+  - Added parchment hover / `X` hint cards to custom control bindings, and dimmed inactive **Barrel Roll** / **Sprint / Dodge** bindings with hover warnings when their parent toggles above are disabled.
+- **Single-Screen 16:9 Convert to Hearts & File Select Delete UI (PC + Android + NX):**
+  - Rebuilt **Convert to Hearts** for single-screen 16:9 play with centered confirmation modals over a dark scrim while keeping the 3D grinding animation unobstructed.
+  - Added a trash-icon delete button (and `Delete` key shortcut) directly to the 16:9 **File Select** screen with cleanly composited, centered confirmation modals.
+
+### Changed
+- **Update Notice Visibility, OpenGL (Software) Warning & Android Controls Cleanup (PC + Android + NX):**
+  - Kept the **Update Available** notice visible longer and persisted the title-screen update badge.
+  - Labeled the legacy fallback renderer as **OpenGL (Software)** with a clear performance warning in both Settings and the backend confirmation popup.
+  - Hid the keyboard controls helper panel on Android and renamed the desktop toggle to **Show keyboard controls panel** for clarity.
+
+### Performance
+- **Android Vulkan Performance Overhaul (Android):**
+  - Enabled the dedicated `zakuro-present` async present thread on Android (with landscape `VK_SUBOPTIMAL_KHR` handling and clean background suspend/resume).
+  - Eliminated periodic `1f080000+5dc00` GPU→CPU memory sync write-back stalls during gameplay and bypassed 12–18 ms stock-Adreno pipeline cache-miss stalls with a miss circuit breaker and `2–4` lowered-priority background compiler threads.
+  - Enabled multi-threaded `shade_ahead` CPU vertex shading by default on stock Android GPUs, enabled GPU vertex shading on Turnip/dynamic-state drivers, and added a Vulkan compute depth-downscale shader (`depth_downscale.comp`) replacing CPU depth readback scaling.
+  - Stripped release symbols and pruned unused dependency `.so` libraries on Android to shrink APK size.
+- **Async Vulkan Present Thread on Windows & macOS + Lower RAM Footprint (PC + Android + NX):**
+  - Enabled the dedicated `zakuro-present` thread by default on **macOS** and **non-AMD Windows** GPUs for significantly higher uncapped/interpolated frame rates, and fixed a `MAP_JIT` `EFAULT` when reloading AOT caches on Apple Silicon macOS.
+  - Lazy-grew Vulkan staging rings and reclaimed `SharedMemory` FCRAM to cut baseline host RAM usage.
+
+### Fixed
+- **Air Barrel Roll & Land Tap Dodge Reliability (PC + Android):**
+  - Fixed Air **Manual Barrel Roll** dropping presses during rapid-fire and charge-shot states (`StAirShootRapid` / `StAirShootRapidStart` / `StAirShootCharge`), fixed fast `Shift` / Tap Dodge taps completing between frames via rising-edge latches, and seeded velocity on neutral-stick and screen-edge presses so barrel rolls fire consistently even while firing.
+  - Fixed Land **Tap Dodge** staying active across both 60 Hz HID sub-samples in a tick, cleanly interrupting continuous sprint (`StDash`) into a fresh directional dodge burst, and properly suppressing shared controller/keyboard bindings across `gilrs` controllers, Land camera zoom, `R3` bottom-screen toggle, `Shift` walk, scroll wheel, and Air ↔ Land swaps.
+- **Menu Hover & Gyro Pointer Auto-Confirm (#87, PC):**
+  - Fixed hovering an already-focused save book on File Select or waking the Gyro Pointer on a menu from immediately auto-confirming `A`, and added edge-arming across pointer wake and layout transitions.
+- **Desktop Overlay Hotkey Collisions & Android Soft Keyboard Input (PC + Android):**
+  - Guarded unmodified single-key app shortcuts (`F1`, `F2`, `F9`, `F10`, `F11`, `Tab`, `Esc`, etc.) when OS/overlay modifier combos (such as NVIDIA App / ShadowPlay `Alt+F1`/`Alt+F2`/`Alt+F9`/`Alt+F10` or `Alt+Tab`) are held so recording shortcuts no longer pop up the bottom screen.
+  - Fixed Android soft keyboards (Gboard, SwypeType, SwiftKey) failing to appear, re-open after dismissal, reset cleanly when switching between text fields, or commit text in the **Cheats** menu and other `TextEdit` fields.
+- **Vanilla KIU Engine Crash & Leak Guards (PC + Android + NX):**
+  - Ported five vanilla stability guards from Darkshade's v406 research (active at both 30 and 60 FPS): null-actor component lookup guard, post-match idol award readiness & intrusive-list null-owner guards, full resource arena guard, and failed resource pool-init leak fix.
+- **Menu Transition Flashes, Mid-Battle 2-Screen Pop-Ins & Replay Clipping (PC + Android + NX):**
+  - Eliminated brief dual-screen unload flashes when transitioning between **Move Out!**, **Chapter Select**, **Fiend's Cauldron**, and launching chapters.
+  - Switched mid-battle layout detection to ground-truth `StageFlow`/`MenuFlow` state, stopping random 2-screen pop-ins during battles (such as the Chaos Vortex / Chaos Kin fight), fixed Solo Boss Battles (`BossBattleStage`) and scene transitions being misclassified as Together Mode due to stale menu IDs (which overlaid the bottom screen mid-fight and dropped Native 60 FPS back to 30 FPS), and isolated File Select modal clicks from hidden save slots behind the scrim.
+  - Clipped CPU-shaded placed vertices after clip-space interpolation in replay mode to prevent off-screen stretch artifacts on integrated GPUs.
+- **Sky Jump / Jump-Pad Camera Lock (#83, PC + Android + NX):**
+  - Released jump-pad / Sky Jump mode 8 camera control cleanly as soon as the player steers.
+- **Windows Fullscreen Framing & Windowed Size Restore (PC):**
+  - Fixed entering Fullscreen from a maximized/windowed window leaving black borders around a smaller viewport on Windows, and fixed exiting Fullscreen back to Windowed so the previous (and newly moved) window size and position are reliably restored across async resize bounces.
+- **Pre-7.x Slot 0x2C Encrypted ROM Detection (PC + Android):**
+  - Properly detected pre-7.x Slot `0x2C` (`crypto_method == 0x00`) encrypted dumps and updated the notice to clearly state that the ROM is encrypted and a decrypted dump is required.
+
 ## [0.4.1] - 2026-12-11 — Autoreticle
 
 ### Added
