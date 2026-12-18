@@ -2326,8 +2326,23 @@ fn apply_hardware_kiu_defaults(
         || lower.contains("xclipse")
         || lower.contains("powervr");
     if is_mobile_gpu {
-        settings.resolution = 2;
-        settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(4));
+        // Entry-level / 2-core mobile GPUs (e.g. Mali-G57 MC2, Mali-G52, PowerVR, Adreno 61x)
+        // or devices forced onto Vulkan's compatibility fallback path saturate fillrate at
+        // 2x + 4x AF; start them at native 1x + 1x AF so battles stay smooth out of the box.
+        let low_tier_mobile = profile.compat.using_compat_fallback
+            || profile.compat.using_descriptor_pool_fallback
+            || lower.contains("mali-g5")
+            || lower.contains("mali-g3")
+            || lower.contains("mali-t")
+            || lower.contains("powervr")
+            || lower.contains("adreno (tm) 61")
+            || lower.contains("adreno 61");
+        settings.resolution = if low_tier_mobile { 1 } else { 2 };
+        settings.anisotropy = if low_tier_mobile {
+            1
+        } else {
+            snap_anisotropy(profile.max_anisotropy.min(4))
+        };
         settings.frame_interpolation = false;
         return;
     }
@@ -2928,6 +2943,7 @@ fn cycle_land_camera_zoom(current: f32) -> f32 {
 impl ApplicationHandler for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         log::info!("android lifecycle: suspended — tearing down Vulkan surface and pausing audio");
+        android_bridge::adpf_close();
         self.surface_suspended = true;
         if self.android_ime_open {
             self.android_ime_open = false;
@@ -5288,7 +5304,7 @@ impl App {
             #[cfg(not(target_os = "horizon"))]
             self.ensure_achievement_portraits_for_rom(path);
         }
-        if game.is_kiu && game.system.gpu.interpolates() {
+        if game.is_kiu && game.system.gpu.interpolating() {
             // Keep frame interpolation off in KIU menus; emulate() enables it automatically
             // during active TopOnly battles so 16:9 merged hubs never flicker.
             game.system.set_interpolation(false);
@@ -5298,7 +5314,7 @@ impl App {
                 self.settings.fps_limit,
                 false,
             );
-            if game.system.gpu.interpolates() != want_interp {
+            if game.system.gpu.interpolating() != want_interp {
                 game.system.set_interpolation(want_interp);
             }
             game.system.set_interpolation_replay(want_interp && self.settings.fps_limit.is_high_fps());
@@ -7183,14 +7199,14 @@ impl App {
             let effective_interp = interp && !mp_throttled;
             let effective_replay = effective_interp && self.settings.fps_limit.is_high_fps();
             if !game.is_kiu {
-                if game.system.gpu.interpolates() != effective_interp {
+                if game.system.gpu.interpolating() != effective_interp {
                     let on = game.system.set_interpolation(effective_interp);
                     log::info!("frame interpolation {}", if on { "on" } else { "off" });
                 }
                 game.system.set_interpolation_replay(effective_replay);
-            } else if !effective_interp && game.system.gpu.interpolates() {
+            } else if !effective_interp && game.system.gpu.interpolating() {
                 game.system.set_interpolation(false);
-            } else if game.system.gpu.interpolates() {
+            } else if game.system.gpu.interpolating() {
                 game.system.set_interpolation_replay(effective_replay);
             }
             // games read the 3D slider every frame
@@ -8753,7 +8769,7 @@ impl App {
             // with 60 Hz frame interpolation active, allow one FRAME_TIME of
             // odd/even pair slack so FIFO VSync does not drop every t = 0.5 frame.
             let interpolating = self.settings.frame_interpolation
-                && self.game.as_ref().is_some_and(|g| g.system.gpu.interpolates());
+                && self.game.as_ref().is_some_and(|g| g.system.gpu.interpolating());
             let showing_between = self.game.as_ref().is_some_and(|g| g.system.shows_between());
             let unshown = if fast {
                 // nothing to wait for
@@ -8956,7 +8972,7 @@ impl App {
                     let currently_interpolating = self
                         .game
                         .as_ref()
-                        .is_some_and(|g| g.system.gpu.interpolates());
+                        .is_some_and(|g| g.system.gpu.interpolating());
                     let was_throttled = self.interp_load_guard.is_throttled(now);
                     if let Some(secs) = self.interp_load_guard.record_sample(
                         now,
@@ -8970,7 +8986,7 @@ impl App {
                             emu_fps.unwrap_or(0.0)
                         );
                         if let Some(game) = &mut self.game {
-                            if game.system.gpu.interpolates() {
+                            if game.system.gpu.interpolating() {
                                 game.system.set_interpolation(false);
                                 game.system.set_interpolation_replay(false);
                             }
@@ -9197,7 +9213,7 @@ impl App {
             }
             if kiu_pre.is_none() {
                 let in_play = game.out_of_play <= IN_PLAY_QUIET;
-                game.system.gpu.set_in_play(in_play);
+                game.system.gpu.set_in_play_atomic(in_play);
                 // the automatic layout shows the bottom screen over the top one in
                 // menus, where the game is played on it
                 if in_play != was_in_play && self.layout == Screens::Auto {
@@ -9672,7 +9688,12 @@ impl App {
             let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
             let before = interpreted(&game.system);
             let faults = warm::page_faults();
-            zakuro_gpu::stats::set_timing_enabled(self.settings.show_fps);
+            let barrier_before: u64 = zakuro_gpu::stats::BARRIER_NS
+                .iter()
+                .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                .sum();
+            let detailed_timers = self.settings.show_fps;
+            zakuro_gpu::stats::set_timing_enabled(detailed_timers);
             let started = Instant::now();
             let outcome = game.system.run_frame();
             if is_kiu {
@@ -9697,33 +9718,67 @@ impl App {
             // around it says what the game was doing
             let took = started.elapsed();
             let gpu = zakuro_gpu::stats::take();
+            let barrier_after: u64 = zakuro_gpu::stats::BARRIER_NS
+                .iter()
+                .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                .sum();
+            let barrier_ms = barrier_after.saturating_sub(barrier_before) as f64 / 1e6;
             // and the whole time since the last frame, showing it included, which
             // catches a stall outside the emulation too; a pause or the menu is no hitch
             let since = self.last_emulated.replace(started).map(|last| started - last).unwrap_or_default();
             let menu = self.paused || self.menus.menu_open;
-            if !menu && (took.as_millis() >= 50 || since.as_millis() >= 100) {
-                log::warn!(
-                    "hitch: frame {} took {:.0} ms, {:.0} ms since the last, {} instructions interpreted, \
-                     {} draws in {:.0} ms: vertices {:.0} ms, textures {:.0} ms, waiting for the GPU {:.0} ms; \
-                     recompiled code {:.0} ms, services {:.0} ms, frame end {:.0} ms, sound {:.0} ms, \
-                     {} syncs with the GPU in {:.0} ms, {} pages brought in",
-                    game.frame,
-                    took.as_secs_f64() * 1000.0,
-                    since.as_secs_f64() * 1000.0,
-                    interpreted(&game.system) - before,
-                    gpu.draws,
-                    gpu.drawing,
-                    gpu.shading,
-                    gpu.textures,
-                    gpu.waiting,
-                    gpu.recompiled,
-                    gpu.services,
-                    gpu.frame_end,
-                    gpu.audio,
-                    gpu.syncs,
-                    gpu.sync,
-                    warm::page_faults() - faults
+            if !menu {
+                let target_ns = if self.settings.fps_limit == settings::FpsLimit::Fps30 {
+                    33_333_333
+                } else {
+                    16_666_667
+                };
+                android_bridge::adpf_report_frame(
+                    game.system.gpu.worker_tid(),
+                    took.as_nanos().min(i64::MAX as u128) as i64,
+                    target_ns,
                 );
+            }
+            if !menu && (took.as_millis() >= 50 || since.as_millis() >= 100) {
+                if detailed_timers {
+                    log::warn!(
+                        "hitch: frame {} took {:.0} ms, {:.0} ms since the last, {} instructions interpreted, \
+                         {} draws in {:.0} ms: vertices {:.0} ms, textures {:.0} ms, waiting for the GPU {:.0} ms; \
+                         gpu thread wait {:.0} ms, recompiled code {:.0} ms, services {:.0} ms, frame end {:.0} ms, \
+                         sound {:.0} ms, {} syncs with the GPU in {:.0} ms, {} pages brought in",
+                        game.frame,
+                        took.as_secs_f64() * 1000.0,
+                        since.as_secs_f64() * 1000.0,
+                        interpreted(&game.system) - before,
+                        gpu.draws,
+                        gpu.drawing,
+                        gpu.shading,
+                        gpu.textures,
+                        gpu.waiting,
+                        barrier_ms,
+                        gpu.recompiled,
+                        gpu.services,
+                        gpu.frame_end,
+                        gpu.audio,
+                        gpu.syncs,
+                        gpu.sync,
+                        warm::page_faults() - faults
+                    );
+                } else {
+                    log::warn!(
+                        "hitch: frame {} took {:.0} ms, {:.0} ms since the last, {} instructions interpreted, \
+                         {} draws (enable Show FPS for per-phase breakdown), gpu thread wait {:.0} ms, \
+                         recompiled code {:.0} ms, {} pages brought in",
+                        game.frame,
+                        took.as_secs_f64() * 1000.0,
+                        since.as_secs_f64() * 1000.0,
+                        interpreted(&game.system) - before,
+                        gpu.draws,
+                        barrier_ms,
+                        gpu.recompiled,
+                        warm::page_faults() - faults
+                    );
+                }
             }
             if let Some(pre) = kiu_pre {
                 let cur_screens = if self.layout == Screens::Auto {
@@ -9752,13 +9807,10 @@ impl App {
                             self.cursor.1,
                         )
                     });
-                if pre.needs_frontend_gpu_sync(
-                    game.kiu.layout,
-                    game.kiu.together_sub,
-                    &mut game.system.memory,
-                ) {
-                    // Drain Frame N's GPU queue before `post_frame()` so 16:9 menu presenters
-                    // receive the exact layout and sub-state rasterized into Frame N.
+                if game.kiu.needs_frontend_gpu_sync(&pre, &mut game.system.memory) {
+                    // Drain Frame N's GPU queue before `post_frame()` on transitions and
+                    // settling frames so 16:9 menu presenters receive the exact layout and
+                    // sub-state rasterized into Frame N without stalling steady-state menus.
                     game.system.gpu.wait_idle();
                 }
                 let flags = game.system.gpu.flags();
@@ -9843,7 +9895,7 @@ impl App {
                             game.kiu.together_sub,
                             kiu_common::TOGETHER_SUB_PRACTICE | kiu_common::TOGETHER_SUB_MATCH_HUD
                         )));
-                if game.system.gpu.interpolates() != effective_smooth {
+                if game.system.gpu.interpolating() != effective_smooth {
                     game.system.set_interpolation(effective_smooth);
                 }
                 game.system.set_interpolation_replay(effective_smooth && self.settings.fps_limit.is_high_fps());
@@ -9857,7 +9909,7 @@ impl App {
                     now_native_60,
                 ) && !mp_throttled
                     && game.out_of_play <= IN_PLAY_QUIET;
-                if game.system.gpu.interpolates() != effective_smooth {
+                if game.system.gpu.interpolating() != effective_smooth {
                     game.system.set_interpolation(effective_smooth);
                 }
                 game.system.set_interpolation_replay(effective_smooth && self.settings.fps_limit.is_high_fps());
@@ -11967,11 +12019,36 @@ mod tests {
         let mut s = Settings::default();
         apply_hardware_kiu_defaults(
             &mut s,
-            &GpuProfile { tier: GpuTier::Software, device_local_mb: 0, max_anisotropy: 1, name: "llvmpipe".into(), compat },
+            &GpuProfile { tier: GpuTier::Software, device_local_mb: 0, max_anisotropy: 1, name: "llvmpipe".into(), compat: compat.clone() },
             Some(1080),
             Some(1080),
         );
         assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (2, 1, false));
+
+        // High-tier mobile GPU (Mali-G715, native Vulkan 1.3) -> 2x (480p), 4x AF, interp off.
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 7258, max_anisotropy: 16, name: "Mali-G715".into(), compat: compat.clone() },
+            Some(2400),
+            Some(2400),
+        );
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (2, 4, false));
+
+        // Low-tier / compatibility-fallback mobile GPU (Mali-G57 MC2) -> 1x (240p), 1x AF, interp off.
+        let mut s = Settings::default();
+        let fallback_compat = zakuro_gpu::VulkanCompatInfo {
+            using_compat_fallback: true,
+            using_descriptor_pool_fallback: true,
+            ..compat
+        };
+        apply_hardware_kiu_defaults(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 7622, max_anisotropy: 16, name: "Mali-G57 MC2".into(), compat: fallback_compat },
+            Some(2388),
+            Some(2388),
+        );
+        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (1, 1, false));
     }
 
     #[test]
