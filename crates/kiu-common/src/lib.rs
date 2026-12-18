@@ -1337,37 +1337,19 @@ impl PreFrame {
 
     /// Whether the caller should drain `gpu_thread` (`gpu.wait_idle()`) before `post_frame()`
     /// so Frame N's exact rasterized menu/hub flags are visible before configuring the 16:9
-    /// presenter. Runs on Together menu transitions, SceneManager transitions, settling frames
-    /// right after a layout/sub-state change, and un-merged `TopOnly` / `LargeTop` frontend
-    /// layouts waiting to detect a merged hub, while returning `false` during live gameplay and
-    /// steady-state merged 16:9 menus (e.g. 3D Arsenal / `WeaponSelect`, `SoloHub`,
-    /// `ChapterSelect`, `FiendsCauldron`) so async GPU pipelining runs without per-frame stalls.
+    /// presenter. Runs on frontend menus (where frames rasterize in <1 ms) and Together menu
+    /// transitions, while returning `false` during live Solo/Multiplayer 3D gameplay so async
+    /// GPU pipelining runs at full speed.
     pub fn needs_frontend_gpu_sync(
         &self,
         prev_layout: ScreenLayout,
         prev_sub: u8,
-        settle_frames: u8,
-        large_top_debounce: u8,
-        together_hold: u8,
         memory: &mut Memory,
     ) -> bool {
         if self.needs_together_gpu_sync(prev_layout, prev_sub, memory) {
             return true;
         }
-        if self.in_battle || self.in_play || self.res_battle || self.on_pause {
-            return false;
-        }
-        if settle_frames > 0
-            || large_top_debounce > 0
-            || together_hold > 0
-            || self.toggle_bottom_pressed
-        {
-            return true;
-        }
-        if matches!(prev_layout, ScreenLayout::TopOnly | ScreenLayout::LargeTop) {
-            return true;
-        }
-        matches!(read_guest_flow_kind(memory), Some(GuestFlowKind::Transition))
+        !self.in_battle && !self.in_play && !self.res_battle && !self.on_pause
     }
 }
 
@@ -1426,9 +1408,6 @@ pub struct KiuUiState {
     /// Prevents 1-6 frame dual-screen flashes during menu fade/load handoffs while letting genuine
     /// un-merged dual-screen menus (`Vault`, `Options`, `Treasure Hunt`, etc.) open cleanly.
     pub large_top_debounce: u8,
-    /// Remaining frames to keep synchronous `gpu.wait_idle()` active after a frontend layout
-    /// or sub-screen change so multi-frame fades/modals lock tightly before switching to async.
-    pub layout_settle_frames: u8,
     /// Whether the user hid compact team HP strips during Live Multiplayer Combat (`Tab`/`H`).
     pub together_hide_teams: bool,
     pub cauldron_cursor_x: f32,
@@ -1468,7 +1447,6 @@ impl KiuUiState {
             together_drawer: false,
             together_hold: 0,
             large_top_debounce: 0,
-            layout_settle_frames: 6,
             together_hide_teams: false,
             cauldron_cursor_x: 0.0,
             cauldron_opacity: 0.48,
@@ -1557,24 +1535,10 @@ impl KiuUiState {
     pub fn on_state_loaded(&mut self) {
         self.out_of_play = u32::MAX;
         self.together_hold = 0;
-        self.layout_settle_frames = 6;
         self.together_modal = false;
         self.together_dialog_active = false;
         self.together_drawer = false;
         self.mp_orig_save_name = None;
-    }
-
-    /// Convenience wrapper around [`PreFrame::needs_frontend_gpu_sync`] using this state's
-    /// active layout, settle window, debounce, and Together hold counters.
-    pub fn needs_frontend_gpu_sync(&self, pre: &PreFrame, memory: &mut Memory) -> bool {
-        pre.needs_frontend_gpu_sync(
-            self.layout,
-            self.together_sub,
-            self.layout_settle_frames,
-            self.large_top_debounce,
-            self.together_hold,
-            memory,
-        )
     }
 
     /// Syncs the user's Multiplayer nickname into KIU's `OnlineProfile` name
@@ -1964,14 +1928,12 @@ impl KiuUiState {
             self.pause_hidden = false;
         }
 
-        let mut sub_changed = false;
         let mut profile_state = None;
         if on_profile_post {
             let sub = gpu_flags.profile_sub.load(Ordering::Relaxed).max(1);
             if sub != self.profile_sub {
                 self.profile_sub = sub;
                 reset_interpolation = true;
-                sub_changed = true;
             }
             profile_state = Some(sub);
         }
@@ -1990,7 +1952,6 @@ impl KiuUiState {
             if sub != self.weapon_sub {
                 self.weapon_sub = sub;
                 reset_interpolation = true;
-                sub_changed = true;
             }
             weapon_state = Some(sub);
         }
@@ -2089,19 +2050,9 @@ impl KiuUiState {
                 reset_interpolation = true;
             }
         }
-        let prev_file_modal = self.file_modal;
         self.file_modal = on_file_post
             && desired_layout == ScreenLayout::FileSelect
             && gpu_flags.on_file_modal.load(Ordering::Relaxed);
-        if layout_changed
-            || sub_changed
-            || self.file_modal != prev_file_modal
-            || pre.toggle_bottom_pressed
-        {
-            self.layout_settle_frames = 6;
-        } else {
-            self.layout_settle_frames = self.layout_settle_frames.saturating_sub(1);
-        }
 
         PostFrame {
             layout: desired_layout,
@@ -2772,23 +2723,9 @@ mod tests {
         // Start in ModeSelect.
         flags.on_mode.store(true, Ordering::Relaxed);
         let pre = ui.pre_frame(&flags, &mut mem, 0, false);
-        assert!(ui.needs_frontend_gpu_sync(&pre, &mut mem));
+        assert!(pre.needs_frontend_gpu_sync(ui.layout, ui.together_sub, &mut mem));
         let post = ui.post_frame(&flags, &mut mem, pre, false, true);
         assert_eq!(post.layout, ScreenLayout::ModeSelect);
-
-        // Steady-state merged hub (e.g. ModeSelect / WeaponSelect) stops stalling `gpu_thread`
-        // once the 6-frame post-transition settle window elapses.
-        for _ in 0..6 {
-            let p = ui.pre_frame(&flags, &mut mem, 0, false);
-            assert!(ui.needs_frontend_gpu_sync(&p, &mut mem));
-            let _ = ui.post_frame(&flags, &mut mem, p, false, true);
-        }
-        let steady = ui.pre_frame(&flags, &mut mem, 0, false);
-        assert!(
-            !ui.needs_frontend_gpu_sync(&steady, &mut mem),
-            "steady-state merged menu should not stall gpu_thread every frame"
-        );
-        let _ = ui.post_frame(&flags, &mut mem, steady, false, true);
 
         // Leave ModeSelect with a 3-frame handoff gap (simulating `solo_pending_active` / unload)
         // while `bottom_blank` is false: must hold `TopOnly` and NEVER flash `LargeTop`.

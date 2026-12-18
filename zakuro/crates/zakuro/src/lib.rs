@@ -9807,10 +9807,13 @@ impl App {
                             self.cursor.1,
                         )
                     });
-                if game.kiu.needs_frontend_gpu_sync(&pre, &mut game.system.memory) {
-                    // Drain Frame N's GPU queue before `post_frame()` on transitions and
-                    // settling frames so 16:9 menu presenters receive the exact layout and
-                    // sub-state rasterized into Frame N without stalling steady-state menus.
+                if pre.needs_frontend_gpu_sync(
+                    game.kiu.layout,
+                    game.kiu.together_sub,
+                    &mut game.system.memory,
+                ) {
+                    // Drain Frame N's GPU queue before `post_frame()` so 16:9 menu presenters
+                    // receive the exact layout and sub-state rasterized into Frame N.
                     game.system.gpu.wait_idle();
                 }
                 let flags = game.system.gpu.flags();
