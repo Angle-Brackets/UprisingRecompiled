@@ -16,7 +16,7 @@
 
 **Kid Icarus: Uprising Recompiled** (`Angle-Brackets/UprisingRecompiled`) is an open-source, native static recompilation PC, macOS, Linux / Steam Deck, Nintendo Switch, and Android port of *Kid Icarus: Uprising* (Nintendo 3DS).
 
-No emulator setup, no external C compiler, and no copyrighted game files shipped—just drop in your own legally dumped, decrypted **USA** or **European** ROM on first launch and it compiles to native machine code in seconds.
+No emulator setup, no external C compiler, and no copyrighted game files shipped—just drop in your own legally dumped, decrypted **USA**, **European**, or **Japanese** ROM on first launch and it compiles to native machine code in seconds.
 
 - **Widescreen & Ultra HD:** Native **16:9 Widescreen** & **21:9 Ultrawide**, **Land Battle FOV & camera zoom-out**, native **3D reticle scaling**, single-screen menus/HUD, **4× vector HD fonts**, and up to **16× resolution (6400×3840)** with **16× AF**
 - **Online & Local Multiplayer (Together Mode):** Play **Light vs. Dark** and **Free-for-All** with up to **6 players** across Windows, macOS, Linux / Steam Deck, and Android (**USA ↔ EUR cross-region**, zero port forwarding) via **IP-protected Public Rooms**, **Invite Codes**, **LAN**, or legacy **Citra / Azahar** servers — complete with a rebuilt 16:9 Together UI & HUD
@@ -59,7 +59,7 @@ No emulator setup, no external C compiler, and no copyrighted game files shipped
 
 > **Game File Required (All Platforms):** You need a legally dumped, **decrypted USA, European, or Japanese** copy of *Kid Icarus: Uprising* (`.3ds`, `.cci`, `.zcci`, or `.cia` — USA Title ID `0004000000030100`, EU Title ID `0004000000030200`, JP Title ID `0004000000030000`).
 > - Encrypted dumps won't work—decrypt them on your 3DS first using GodMode9.
-> - **Japanese Voices (Undub) Supported:** While standalone Japanese ROMs aren't supported as the base game yet, you can import a decrypted **Undub ROM**, retail **Japanese KIU ROM** (`0004000000030000`), or **LayerFS voice archive** in **Settings → Audio & Window → Voice Language** to toggle cleanly between English and Japanese voiceovers.
+> - **Japanese ROM & Undub Voices Supported:** Standalone decrypted **Japanese** ROMs (*Shin Hikari Shinwa: Palutena no Kagami*, `0004000000030000`) work directly as the base game across PC, Android, and Switch. You can also import a decrypted **Undub ROM**, retail **Japanese KIU ROM**, or **LayerFS voice archive** in **Settings → Audio & Window → Voice Language** to toggle cleanly between English and Japanese voiceovers on USA/EUR ROMs.
 
 ---
 
@@ -75,7 +75,7 @@ No emulator setup, no external C compiler, and no copyrighted game files shipped
    | **macOS (Apple Silicon M1/M2/M3/M4)** | `uprising-recompiled-macos-arm64.dmg` | Open the `.dmg`, drag **Kid Icarus Uprising Recompiled.app** to **Applications**, and launch |
    | **Linux / Steam Deck / SteamOS (64-bit)** | `uprising-recompiled-linux-x64.tar.gz` | Extract the archive and run `./uprising-recompiled` *(built for `GLIBC <= 2.31`; works natively on SteamOS 3.4+ & Steam Linux Runtime)* |
 
-2. **Drop in your ROM (one-time setup):** On first launch, click **Select Decrypted USA ROM**—or just drag and drop your `.3ds`, `.cci`, or `.cia` file right onto the window. Want everything kept in one folder? Toggle **Portable / Local Mode** right on the setup screen before importing.
+2. **Drop in your ROM (one-time setup):** On first launch, click **Select Decrypted ROM**—or just drag and drop your `.3ds`, `.cci`, `.zcci`, or `.cia` file (USA, European, or Japanese) right onto the window. Want everything kept in one folder? Toggle **Portable / Local Mode** right on the setup screen before importing.
 3. **Play!** Resolution and graphics presets are automatically tuned for your GPU on first launch, with **16:9 Widescreen** enabled by default.
    - Press **`Esc`** (or controller **`Select` / `Minus` / `Home`**) at any time to open **Pause & Settings** (graphics, widescreen, FPS limit, window mode, controls, **Mods & Texture Packs**, saves, portable storage, and updates).
    - Press **`F11`** to toggle fullscreen, **`F2`** to peek at the 3DS bottom screen, and **`P`** (or controller **`Start`**) to pause or skip cutscenes.
@@ -254,7 +254,7 @@ Open **Settings → Mods** to install and organize RomFS mods, ExeFS/IPS/BPS pat
 
 ### Portable Mode, 3DS Saves & One-Click Updates
 - **Portable / Local Storage Mode (Desktop):** Keep everything (ROM, saves, caches, logs, and settings) in a single portable folder with zero AppData writes—toggleable on first launch, via **Settings → System → Storage** (with safe background migration and optional AppData cleanup), or via `portable.txt` / `--portable`.
-- **3DS Save Import & Export:** Decrypted USA saves (`00.SAV`, `01.SAV`, etc.) from **Checkpoint**, **JKSM**, **Citra**, and **Azahar** work directly on all platforms—with automatic backups before overwriting anything.
+- **3DS Save Import & Export:** Decrypted 3DS saves (`00.SAV`, `01.SAV`, etc.) from **Checkpoint**, **JKSM**, **Citra**, and **Azahar** work directly on all platforms—with automatic backups before overwriting anything.
   - **PC / macOS / Steam Deck:** Open **Settings → System → Save Data** (`Import Save Files`, `Import Save Folder`, or `Export Save`).
   - **Nintendo Switch:** Drop `.SAV` files (or a Checkpoint folder) into `sdmc:/switch/uprisingnx/save/import/` or manage them in **Settings → Save & System**.
 - **Built-In Auto-Updater:** Checks GitHub Releases automatically and installs new versions with one click right from **Settings → System → Updates** (desktop) or **Settings → Save & System** (Switch)—including an optional snapshot/pre-release toggle for early builds.
@@ -327,7 +327,7 @@ On Nintendo Switch, Handheld and Docked settings are stored separately and switc
 - **Which platforms and GPUs are supported?**
   **Windows** (10/11 64-bit), **macOS** (Apple Silicon, macOS 13+), **Linux & Steam Deck / SteamOS** (x86-64), **Nintendo Switch** (homebrew `.nro`), and **Android** (Beta APK in [Discussion #37](https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37)). Windows and Linux require a **Vulkan 1.3**-capable GPU driver (with an OpenGL fallback); macOS Apple Silicon bundles MoltenVK over Metal 3 automatically.
 - **Which ROM regions and file formats work?**
-  Decrypted **USA** (`0004000000030100`) and **European** (`0004000000030200`, Multi-5) dumps in `.3ds`, `.cci`, `.zcci`, `.cia`, or `.cxi` format. Japanese ROMs are not supported as the base ROM yet, though you can import Japanese voices (from a decrypted Japanese ROM, Undub ROM, or LayerFS voice pack) in **Settings → Audio & Window** and switch between English and Japanese audio anytime.
+  Decrypted **USA** (`0004000000030100`), **European** (`0004000000030200`, Multi-5), and **Japanese** (`0004000000030000`) dumps in `.3ds`, `.cci`, `.zcci`, `.cia`, or `.cxi` format. On USA/EUR ROMs, you can also import Japanese voices (from a decrypted Japanese ROM, Undub ROM, or LayerFS voice pack) in **Settings → Audio & Window** and switch between English and Japanese audio anytime.
 - **Does it support mouse & keyboard, controllers, gyro, and Steam Deck?**
   Yes. It supports full mouse & keyboard aiming (with multi-key combo bindings), twin-stick gamepads, and native SDL3/HID/DSU gyro for **DualSense, DualShock 4, Switch Pro, Joy-Con (L+R), Nintendo Switch 2 USB controllers, Wii Remote + Nunchuk, and Steam Deck**.
 - **Can I import my 3DS / Citra / Azahar saves and install mods?**
