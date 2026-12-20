@@ -36,6 +36,7 @@ mod recomp_ach;
 mod recompile;
 mod report;
 mod saves;
+mod screen_awake;
 #[cfg(not(target_os = "android"))]
 mod sdl_pad;
 mod settings;
@@ -680,6 +681,7 @@ fn init_app(
         away: Away::default(),
         fast_forward_key: false,
         focused: true,
+        screen_awake: screen_awake::ScreenAwake::new(if kiu_mode { KIU_WINDOW_TITLE } else { "Zakuro" }),
         fast_forwarding: false,
         next_shown: Instant::now(),
         stop: false,
@@ -2135,6 +2137,8 @@ struct App {
     fast_forward_key: bool,
     /// the window has the keyboard, so mouse aim may take the pointer.
     focused: bool,
+    /// keeps the display awake while a controller is played, which the OS cannot see.
+    screen_awake: screen_awake::ScreenAwake,
     /// the game runs as fast as it can, its sound left out.
     fast_forwarding: bool,
     /// when fast forward shows its next frame, on a grid at the console's
@@ -5861,6 +5865,11 @@ impl App {
     fn poll_gamepads(&mut self) {
         let pressed = self.gamepads.poll();
         self.gamepads.refresh_suppressed();
+        let deadzone = self.settings.pad_deadzone;
+        let pad_input = !pressed.is_empty()
+            || self.gamepads.left_stick(deadzone) != (0.0, 0.0)
+            || self.gamepads.right_stick(deadzone) != (0.0, 0.0);
+        self.screen_awake.update(self.focused, pad_input, Instant::now());
 
         // Raw HID / gilrs reads bypass OS window focus; silently drain events & discard gyro
         // while unfocused so controller presses in another app/overlay never navigate our menus.
