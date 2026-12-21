@@ -3919,7 +3919,7 @@ impl Default for Settings {
             texture_packs: true,
             dump_textures: false,
             native_60fps: false,
-            frame_interpolation: false,
+            frame_interpolation: !cfg!(target_os = "android"),
             recompiled: true,
             scale: 3,
             window_mode: WindowMode::Windowed,

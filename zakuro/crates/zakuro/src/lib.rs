@@ -486,7 +486,7 @@ fn init_app(
             settings.scale = 3;
         }
         if !preconfigured_keys.contains("frame_interpolation") {
-            settings.frame_interpolation = false;
+            settings.frame_interpolation = !cfg!(target_os = "android");
         }
         if !preconfigured_keys.contains("show_controls") {
             settings.show_controls = false;
@@ -2304,6 +2304,24 @@ fn snap_anisotropy(limit: u32) -> u32 {
     1
 }
 
+const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+/// Returns whether Native 60 FPS should default on for this hardware profile:
+/// enabled on NVIDIA GPUs across all platforms and on macOS (non-software).
+fn default_native_60fps_for_gpu(profile: &zakuro_gpu::GpuProfile, is_macos: bool) -> bool {
+    if profile.tier == zakuro_gpu::GpuTier::Software {
+        return false;
+    }
+    let lower = profile.name.to_ascii_lowercase();
+    let is_nvidia = profile.vendor_id == NVIDIA_VENDOR_ID
+        || lower.contains("nvidia")
+        || lower.contains("geforce")
+        || lower.contains("quadro")
+        || lower.contains("rtx")
+        || lower.contains("gtx");
+    is_nvidia || is_macos
+}
+
 /// Selects safe, hardware-appropriate first-launch KIU quality defaults from the active
 /// GPU profile, physical monitor height, and logical monitor height.
 fn apply_hardware_kiu_defaults(
@@ -2312,6 +2330,22 @@ fn apply_hardware_kiu_defaults(
     monitor_height_px: Option<u32>,
     monitor_logical_height: Option<u32>,
 ) {
+    apply_hardware_kiu_defaults_for_platform(
+        settings,
+        profile,
+        monitor_height_px,
+        monitor_logical_height,
+        cfg!(target_os = "macos"),
+    );
+}
+
+fn apply_hardware_kiu_defaults_for_platform(
+    settings: &mut Settings,
+    profile: &zakuro_gpu::GpuProfile,
+    monitor_height_px: Option<u32>,
+    monitor_logical_height: Option<u32>,
+    is_macos: bool,
+) {
     let display_scale = monitor_height_px.map(|h| h.div_ceil(240).clamp(2, 9)).unwrap_or(4);
     let window_scale = monitor_logical_height
         .map(|h| ((h * 3) / 4 / 240).clamp(3, 6))
@@ -2319,6 +2353,7 @@ fn apply_hardware_kiu_defaults(
     settings.layout = Screens::Auto;
     settings.scale = window_scale;
     settings.show_controls = false;
+    settings.native_60fps = default_native_60fps_for_gpu(profile, is_macos);
     let lower = profile.name.to_ascii_lowercase();
     let is_mobile_gpu = cfg!(target_os = "android")
         || lower.contains("adreno")
@@ -3166,6 +3201,7 @@ impl ApplicationHandler for App {
                     let saved_resolution = self.settings.resolution;
                     let saved_anisotropy = self.settings.anisotropy;
                     let saved_scale = self.settings.scale;
+                    let saved_native_60fps = self.settings.native_60fps;
                     let saved_interp = self.settings.frame_interpolation;
                     let saved_top_shape = self.settings.top_shape;
                     let monitor = window.current_monitor().or_else(|| window.primary_monitor());
@@ -3205,6 +3241,9 @@ impl ApplicationHandler for App {
                     if preconfigured.contains("scale") {
                         self.settings.scale = saved_scale;
                     }
+                    if preconfigured.contains("native_60fps") {
+                        self.settings.native_60fps = saved_native_60fps;
+                    }
                     if preconfigured.contains("frame_interpolation") {
                         self.settings.frame_interpolation = saved_interp;
                     }
@@ -3222,15 +3261,17 @@ impl ApplicationHandler for App {
                         }
                     }
                     log::info!(
-                        "first-launch KIU defaults for {} ({:?}, {} MiB VRAM, monitor {}): {}x ({}p), window {}x, {}x AF, 60fps interp={}",
+                        "first-launch KIU defaults for {} ({:?}, vendor=0x{:04x}, {} MiB VRAM, monitor {}): {}x ({}p), window {}x, {}x AF, native_60fps={}, 60fps interp={}",
                         profile.name,
                         profile.tier,
+                        profile.vendor_id,
                         profile.device_local_mb,
                         monitor_height.map_or_else(|| "unknown".to_owned(), |h| format!("{h}p")),
                         self.settings.resolution,
                         self.settings.resolution * 240,
                         self.settings.scale,
                         self.settings.anisotropy,
+                        self.settings.native_60fps,
                         self.settings.frame_interpolation,
                     );
                 }
@@ -9174,6 +9215,19 @@ impl App {
                         game.kiu_save_tracker
                             .handle_event(event, game.frame, &game.recomp_ach)
                     {
+                        if let Some((chapter, intensity)) = update.cleared_chapter {
+                            let coins = zakuro_core::services::fs::play_coins_for_intensity(intensity);
+                            if let Some((old_coins, new_coins)) =
+                                zakuro_core::services::fs::award_play_coins(
+                                    &game.system.services.fs.user_dir,
+                                    coins,
+                                )
+                            {
+                                log::info!(
+                                    "kiu: awarded +{coins} Play Coin(s) for clearing Chapter {chapter} at Intensity {intensity:.1} ({old_coins} -> {new_coins})"
+                                );
+                            }
+                        }
                         self.menus
                             .achievements
                             .store
@@ -11884,93 +11938,107 @@ mod tests {
     fn hardware_kiu_defaults_scale_by_gpu_tier_and_display() {
         use zakuro_gpu::{GpuProfile, GpuTier, VulkanCompatInfo};
         let compat = VulkanCompatInfo::default();
+        const NVIDIA: u32 = 0x10DE;
+        const AMD: u32 = 0x1002;
+        const INTEL: u32 = 0x8086;
+        const APPLE: u32 = 0x106B;
+        const ARM: u32 = 0x13B5;
 
-        // High-VRAM discrete GPU on 4K monitor -> capped at 6x (1440p) auto-default, 16x AF, 60fps interp, 6x window.
+        // High-VRAM NVIDIA discrete GPU on 4K monitor -> capped at 6x (1440p) auto-default, 16x AF, native 60 FPS + interp, 6x window.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Discrete, vendor_id: NVIDIA, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into(), compat: compat.clone() },
             Some(2160),
             Some(2160),
+            false,
         );
-        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (6, 6, 16, true));
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.native_60fps, s.frame_interpolation), (6, 6, 16, true, true));
 
-        // High-VRAM discrete GPU on 1440p monitor -> 6x (1440p), 4x window, 16x AF, 60fps interp.
+        // High-VRAM NVIDIA discrete GPU on 1440p monitor -> 6x (1440p), 4x window, 16x AF, native 60 FPS + interp.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Discrete, vendor_id: NVIDIA, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into(), compat: compat.clone() },
             Some(1440),
             Some(1440),
+            false,
         );
-        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (6, 4, 16, true));
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.native_60fps, s.frame_interpolation), (6, 4, 16, true, true));
 
-        // High-VRAM discrete GPU on 1080p monitor -> 5x (1200p), 3x window, 16x AF, 60fps interp.
+        // High-VRAM AMD discrete GPU on 1080p monitor -> 5x (1200p), 3x window, 16x AF, interp on, native 60 FPS off.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Discrete, vendor_id: AMD, device_local_mb: 8192, max_anisotropy: 16, name: "AMD Radeon RX 7800 XT".into(), compat: compat.clone() },
             Some(1080),
             Some(1080),
+            false,
         );
-        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (5, 3, 16, true));
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.native_60fps, s.frame_interpolation), (5, 3, 16, false, true));
 
-        // Entry-level 2 GiB discrete GPU on 1440p monitor -> capped at 4x, 8x AF.
+        // Entry-level 2 GiB NVIDIA discrete GPU on 1440p monitor -> capped at 4x, 8x AF, native 60 FPS + interp on.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 2048, max_anisotropy: 16, name: "GT 1030".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Discrete, vendor_id: NVIDIA, device_local_mb: 2048, max_anisotropy: 16, name: "GT 1030".into(), compat: compat.clone() },
             Some(1440),
             Some(1440),
+            false,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (4, 8, true, true));
 
-        // Apple Silicon M-series Pro/Max/Ultra unified memory (>=8 GiB integrated) on Retina display -> 6x, 16x AF, 60fps interp.
+        // Apple Silicon M-series Pro/Max/Ultra unified memory (>=8 GiB integrated) on macOS Retina -> 6x, 16x AF, native 60 FPS + interp.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M2 Pro".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: APPLE, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M2 Pro".into(), compat: compat.clone() },
             Some(1800),
             Some(900),
+            true,
         );
-        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (6, 3, 16, true));
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.native_60fps, s.frame_interpolation), (6, 3, 16, true, true));
 
-        // Base Apple M1-M4 (7-10 GPU cores / fanless laptops over MoltenVK) -> 3x (720p), 8x AF, 60fps interp.
+        // Base Apple M1-M4 on macOS -> 3x (720p), 8x AF, native 60 FPS + interp.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 8192, max_anisotropy: 16, name: "Apple M1".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: APPLE, device_local_mb: 8192, max_anisotropy: 16, name: "Apple M1".into(), compat: compat.clone() },
             Some(1600),
             Some(800),
+            true,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (3, 8, true, true));
 
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M3".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: APPLE, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M3".into(), compat: compat.clone() },
             Some(1964),
             Some(982),
+            true,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (3, 8, true, true));
 
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M4".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: APPLE, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M4".into(), compat: compat.clone() },
             Some(1964),
             Some(982),
+            true,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (3, 8, true, true));
 
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 24576, max_anisotropy: 16, name: "Apple M4 Pro".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: APPLE, device_local_mb: 24576, max_anisotropy: 16, name: "Apple M4 Pro".into(), compat: compat.clone() },
             Some(1964),
             Some(982),
+            true,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (6, 16, true));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (6, 16, true, true));
 
         assert_eq!(macos_qos_for_role("gpu"), MACOS_QOS_USER_INTERACTIVE);
         assert_eq!(macos_qos_for_role("shader"), MACOS_QOS_USER_INTERACTIVE);
@@ -11978,80 +12046,87 @@ mod tests {
         assert_eq!(macos_qos_for_role("compiler"), MACOS_QOS_USER_INITIATED);
 
         // High-RAM Windows laptop with older generic Radeon Vega iGPU exposing >=8 GiB WDDM memory
-        // must stay at 3x (720p) + 8x AF instead of getting pushed to 5x-6x + 16x AF.
+        // must stay at 3x (720p) + 8x AF, native 60 FPS off, interp on.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 15360, max_anisotropy: 16, name: "AMD Radeon(TM) Graphics".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: AMD, device_local_mb: 15360, max_anisotropy: 16, name: "AMD Radeon(TM) Graphics".into(), compat: compat.clone() },
             Some(1080),
             Some(1080),
+            false,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (3, 8, false, true));
 
-        // Modern RDNA3 iGPU (780M) with >=8 GiB unified memory scales to 5x on 1080p, 16x AF.
+        // Modern RDNA3 iGPU (780M) with >=8 GiB unified memory scales to 5x on 1080p, 16x AF, native 60 FPS off, interp on.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "AMD Radeon 780M Graphics".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: AMD, device_local_mb: 16384, max_anisotropy: 16, name: "AMD Radeon 780M Graphics".into(), compat: compat.clone() },
             Some(1080),
             Some(1080),
+            false,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (5, 16, true));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (5, 16, false, true));
 
-        // Integrated GPU (e.g. Steam Deck 800p / Ryzen iGPU) -> 3x (720p), 8x AF, interp on.
+        // Integrated GPU (e.g. Steam Deck 800p / Ryzen iGPU) -> 3x (720p), 8x AF, interp on, native 60 FPS off.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 1024, max_anisotropy: 16, name: "RADV VANGOGH".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: AMD, device_local_mb: 1024, max_anisotropy: 16, name: "RADV VANGOGH".into(), compat: compat.clone() },
             Some(800),
             Some(800),
+            false,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (3, 8, false, true));
 
-        // Low-VRAM integrated GPU (<512 MiB) -> 3x, interp off.
+        // Low-VRAM integrated GPU (<512 MiB) -> 3x, native 60 FPS off, interp off.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 256, max_anisotropy: 4, name: "Intel UHD".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: INTEL, device_local_mb: 256, max_anisotropy: 4, name: "Intel UHD".into(), compat: compat.clone() },
             Some(1080),
             Some(1080),
+            false,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 4, false));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (3, 4, false, false));
 
-        // Software / OpenGL fallback -> conservative 2x (480p), 1x AF, interp off.
+        // Software / OpenGL fallback -> conservative 2x (480p), 1x AF, native 60 FPS off, interp off (even on macOS).
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Software, device_local_mb: 0, max_anisotropy: 1, name: "llvmpipe".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Software, vendor_id: 0, device_local_mb: 0, max_anisotropy: 1, name: "llvmpipe".into(), compat: compat.clone() },
             Some(1080),
             Some(1080),
+            true,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (2, 1, false));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (2, 1, false, false));
 
-        // High-tier mobile GPU (Mali-G715, native Vulkan 1.3) -> 2x (480p), 4x AF, interp off.
+        // High-tier mobile GPU (Mali-G715, native Vulkan 1.3) -> 2x (480p), 4x AF, native 60 FPS off, interp off.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 7258, max_anisotropy: 16, name: "Mali-G715".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: ARM, device_local_mb: 7258, max_anisotropy: 16, name: "Mali-G715".into(), compat: compat.clone() },
             Some(2400),
             Some(2400),
+            false,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (2, 4, false));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (2, 4, false, false));
 
-        // Low-tier / compatibility-fallback mobile GPU (Mali-G57 MC2) -> 1x (240p), 1x AF, interp off.
+        // Low-tier / compatibility-fallback mobile GPU (Mali-G57 MC2) -> 1x (240p), 1x AF, native 60 FPS off, interp off.
         let mut s = Settings::default();
         let fallback_compat = zakuro_gpu::VulkanCompatInfo {
             using_compat_fallback: true,
             using_descriptor_pool_fallback: true,
             ..compat
         };
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 7622, max_anisotropy: 16, name: "Mali-G57 MC2".into(), compat: fallback_compat },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: ARM, device_local_mb: 7622, max_anisotropy: 16, name: "Mali-G57 MC2".into(), compat: fallback_compat },
             Some(2388),
             Some(2388),
+            false,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (1, 1, false));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (1, 1, false, false));
     }
 
     #[test]
