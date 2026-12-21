@@ -5865,11 +5865,10 @@ impl App {
     fn poll_gamepads(&mut self) {
         let pressed = self.gamepads.poll();
         self.gamepads.refresh_suppressed();
-        let deadzone = self.settings.pad_deadzone;
-        let pad_input = !pressed.is_empty()
-            || self.gamepads.left_stick(deadzone) != (0.0, 0.0)
-            || self.gamepads.right_stick(deadzone) != (0.0, 0.0);
-        self.screen_awake.update(self.focused, pad_input, Instant::now());
+        let (ls_x, ls_y) = self.gamepads.left_stick(self.settings.pad_deadzone);
+        let (rs_x, rs_y) = self.gamepads.right_stick(self.settings.pad_deadzone);
+        let stick_active = ls_x.abs() > 0.25 || ls_y.abs() > 0.25 || rs_x.abs() > 0.25 || rs_y.abs() > 0.25;
+        self.screen_awake.update(self.focused, !pressed.is_empty() || stick_active, Instant::now());
 
         // Raw HID / gilrs reads bypass OS window focus; silently drain events & discard gyro
         // while unfocused so controller presses in another app/overlay never navigate our menus.
@@ -5911,9 +5910,6 @@ impl App {
         } else {
             (false, false, false, false)
         };
-        let (ls_x, ls_y) = self.gamepads.left_stick(self.settings.pad_deadzone);
-        let (rs_x, rs_y) = self.gamepads.right_stick(self.settings.pad_deadzone);
-        let stick_active = ls_x.abs() > 0.25 || ls_y.abs() > 0.25 || rs_x.abs() > 0.25 || rs_y.abs() > 0.25;
         if !pressed.is_empty() || up || down || left || right || stick_active {
             self.gamepad_hid_cursor = true;
             self.last_prompt_gamepad = true;

@@ -52,7 +52,7 @@ impl ScreenAwake {
 
 fn spawn_worker(app_name: &'static str) -> Option<Sender<bool>> {
     let (tx, rx) = channel::<bool>();
-    let spawned = std::thread::Builder::new().name("screen-awake".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("zakuro-screen-awake".into()).spawn(move || {
         let mut inhibit: Option<sys::Inhibit> = None;
         let mut warned = false;
         // Exits, dropping (releasing) any inhibit, once `ScreenAwake` is dropped.
@@ -62,11 +62,11 @@ fn spawn_worker(app_name: &'static str) -> Option<Sender<bool>> {
             } else if inhibit.is_none() {
                 match sys::Inhibit::acquire(app_name) {
                     Ok(held) => inhibit = Some(held),
-                    Err(err) if !warned => {
-                        warned = true;
-                        log::warn!("screen_awake: could not keep the display awake: {err}");
+                    Err(err) => {
+                        if !std::mem::replace(&mut warned, true) {
+                            log::warn!("screen_awake: could not keep the display awake: {err}");
+                        }
                     }
-                    Err(_) => {}
                 }
             }
         }
@@ -112,63 +112,78 @@ mod sys {
     }
 }
 
+/// An `NSProcessInfo` activity with `NSActivityIdleDisplaySleepDisabled`, sent the same way as
+/// `MacOsPerfGuard`'s.
 #[cfg(target_os = "macos")]
 mod sys {
+    use crate::macos_objc;
     use std::ffi::{c_char, c_void, CString};
 
-    type CFStringRef = *const c_void;
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const K_IOPM_ASSERTION_LEVEL_ON: u32 = 255;
+    /// NSActivityIdleDisplaySleepDisabled
+    const ACTIVITY_OPTIONS: u64 = 1 << 40;
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, encoding: u32) -> CFStringRef;
-        fn CFRelease(cf: *const c_void);
+    pub struct Inhibit {
+        process_info: *mut c_void,
+        activity: *mut c_void,
     }
-
-    #[link(name = "IOKit", kind = "framework")]
-    extern "C" {
-        fn IOPMAssertionCreateWithName(assertion_type: CFStringRef, level: u32, name: CFStringRef, id: *mut u32)
-            -> i32;
-        fn IOPMAssertionRelease(id: u32) -> i32;
-    }
-
-    fn cf_string(s: &str) -> CFStringRef {
-        let c = CString::new(s).unwrap_or_default();
-        unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), K_CF_STRING_ENCODING_UTF8) }
-    }
-
-    pub struct Inhibit(u32);
 
     impl Inhibit {
         pub fn acquire(app_name: &str) -> Result<Self, String> {
-            let kind = cf_string("PreventUserIdleDisplaySleep");
-            let name = cf_string(&format!("{app_name}: playing with a controller"));
-            if kind.is_null() || name.is_null() {
-                for s in [kind, name] {
-                    if !s.is_null() {
-                        unsafe { CFRelease(s) };
+            type MsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+            type MsgSend1Ptr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
+            type MsgSendU64Ptr = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, *mut c_void) -> *mut c_void;
+
+            let reason = CString::new(format!("{app_name}: playing with a controller")).unwrap_or_default();
+            // SAFETY: as in `MacOsPerfGuard::acquire`, non-variadic `objc_msgSend` casts inside an
+            // explicit autorelease pool.
+            unsafe {
+                let pool = macos_objc::objc_autoreleasePoolPush();
+                let msg_send = macos_objc::objc_msgSend as *const c_void;
+                let send0: MsgSend0 = std::mem::transmute(msg_send);
+                let send_cstr: MsgSend1Ptr = std::mem::transmute(msg_send);
+                let send_begin: MsgSendU64Ptr = std::mem::transmute(msg_send);
+                let mut activity = std::ptr::null_mut();
+                let process_info = send0(
+                    macos_objc::objc_getClass(c"NSProcessInfo".as_ptr()),
+                    macos_objc::sel_registerName(c"processInfo".as_ptr()),
+                );
+                let reason = send_cstr(
+                    macos_objc::objc_getClass(c"NSString".as_ptr()),
+                    macos_objc::sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                    reason.as_ptr(),
+                );
+                if !process_info.is_null() && !reason.is_null() {
+                    let sel_begin = macos_objc::sel_registerName(c"beginActivityWithOptions:reason:".as_ptr());
+                    let tok = send_begin(process_info, sel_begin, ACTIVITY_OPTIONS, reason);
+                    if !tok.is_null() {
+                        activity = send0(tok, macos_objc::sel_registerName(c"retain".as_ptr()));
                     }
                 }
-                return Err("CFStringCreateWithCString failed".into());
-            }
-            let mut id = 0u32;
-            let res = unsafe { IOPMAssertionCreateWithName(kind, K_IOPM_ASSERTION_LEVEL_ON, name, &mut id) };
-            unsafe {
-                CFRelease(kind);
-                CFRelease(name);
-            }
-            if res == 0 {
-                Ok(Self(id))
-            } else {
-                Err(format!("IOPMAssertionCreateWithName returned {res:#x}"))
+                macos_objc::objc_autoreleasePoolPop(pool);
+                if activity.is_null() {
+                    Err("beginActivityWithOptions:reason: failed".into())
+                } else {
+                    Ok(Self { process_info, activity })
+                }
             }
         }
     }
 
     impl Drop for Inhibit {
         fn drop(&mut self) {
-            unsafe { IOPMAssertionRelease(self.0) };
+            type MsgSendVoid = unsafe extern "C" fn(*mut c_void, *mut c_void);
+            type MsgSendVoidPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+
+            // SAFETY: matches the retained activity token from `beginActivityWithOptions:reason:`.
+            unsafe {
+                let pool = macos_objc::objc_autoreleasePoolPush();
+                let msg_send = macos_objc::objc_msgSend as *const c_void;
+                let send_end: MsgSendVoidPtr = std::mem::transmute(msg_send);
+                let send_release: MsgSendVoid = std::mem::transmute(msg_send);
+                send_end(self.process_info, macos_objc::sel_registerName(c"endActivity:".as_ptr()), self.activity);
+                send_release(self.activity, macos_objc::sel_registerName(c"release".as_ptr()));
+                macos_objc::objc_autoreleasePoolPop(pool);
+            }
         }
     }
 }
@@ -279,6 +294,13 @@ mod sys {
             Ok(reply)
         }
 
+        fn close(&self, conn: *mut c_void) {
+            unsafe {
+                (self.connection_close)(conn);
+                (self.connection_unref)(conn);
+            }
+        }
+
         fn method(&self, method: &CStr) -> Result<*mut c_void, String> {
             let msg = unsafe {
                 (self.message_new_method_call)(SERVICE.as_ptr(), PATH.as_ptr(), SERVICE.as_ptr(), method.as_ptr())
@@ -305,14 +327,10 @@ mod sys {
             if conn.is_null() {
                 return Err(api.take_error(&mut err, "no D-Bus session bus"));
             }
-            let close = |api: &Api| unsafe {
-                (api.connection_close)(conn);
-                (api.connection_unref)(conn);
-            };
             match Self::inhibit(&api, conn, app_name) {
                 Ok(cookie) => Ok(Self { api, conn, cookie }),
                 Err(e) => {
-                    close(&api);
+                    api.close(conn);
                     Err(e)
                 }
             }
@@ -358,10 +376,7 @@ mod sys {
                     unsafe { (self.api.message_unref)(reply) };
                 }
             }
-            unsafe {
-                (self.api.connection_close)(self.conn);
-                (self.api.connection_unref)(self.conn);
-            }
+            self.api.close(self.conn);
         }
     }
 }
