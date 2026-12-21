@@ -186,6 +186,15 @@ static MOVIE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SCHEDULER_PTR: AtomicU32 = AtomicU32::new(0);
 static SCHEDULER_REMAINDER: AtomicU32 = AtomicU32::new(0);
 static SCHEDULER_RATE_SYNCED: AtomicBool = AtomicBool::new(false);
+/// Remaining 60 Hz half-steps during which Continue's initial 2-console-frame checkpoint
+/// script window stays open so boss spawns (e.g. Ch. 25 Hades after Continue) are not
+/// suppressed when Native 60 FPS halves the initial update step from 2.0 to 1.0.
+static CHECKPOINT_OPEN_STEPS: AtomicU32 = AtomicU32::new(0);
+/// Live manager pointer (`r5` at `fn_checkpoint_set`) holding the suppression byte at `+0xAC4`.
+static CHECKPOINT_MGR_PTR: AtomicU32 = AtomicU32::new(0);
+/// Safety-net flag if `fn_event_dispatch` is ever preempted while `[mgr + 0xAC4]` is temporarily 0.
+static CHECKPOINT_RESTORE_PENDING: AtomicBool = AtomicBool::new(false);
+const CHECKPOINT_SUPPRESS_OFF: u32 = 0xAC4;
 
 #[derive(Clone, Copy, Default)]
 struct GroundCarrySlot {
@@ -339,6 +348,9 @@ pub fn reset_60fps_runtime_state() {
     SCHEDULER_PTR.store(0, Ordering::Relaxed);
     SCHEDULER_REMAINDER.store(0, Ordering::Relaxed);
     SCHEDULER_RATE_SYNCED.store(false, Ordering::Relaxed);
+    CHECKPOINT_OPEN_STEPS.store(0, Ordering::Relaxed);
+    CHECKPOINT_MGR_PTR.store(0, Ordering::Relaxed);
+    CHECKPOINT_RESTORE_PENDING.store(false, Ordering::Relaxed);
     if let Ok(mut table) = GROUND_CARRY.lock() {
         table.clear();
     }
@@ -441,6 +453,9 @@ struct KiuAddresses {
     fn_file_select_delete_chord: u32,
     // Chapter 25 Great Sacred Treasure (`TruthShooter`) barrel roll input handler
     fn_truth_shooter_barrel_roll: u32,
+    // Native 60 FPS Continue checkpoint window preservation (Ch. 25 Hades after Continue)
+    fn_checkpoint_set: u32,
+    fn_event_dispatch: u32,
     // Non-overridden guest helpers & return-address / data constants
     fn_menu_raycast: u32,
     fn_menu_dispatch_down: u32,
@@ -474,7 +489,7 @@ impl KiuAddresses {
         usa_addr.wrapping_add_signed(self.bss_delta)
     }
 
-    const fn override_addrs(self) -> [u32; 47] {
+    const fn override_addrs(self) -> [u32; 49] {
         [
             self.fn_on_foot_mode,
             self.fn_flying_mode,
@@ -523,6 +538,8 @@ impl KiuAddresses {
             self.fn_file_select_delete_tick,
             self.fn_file_select_delete_chord,
             self.fn_truth_shooter_barrel_roll,
+            self.fn_checkpoint_set,
+            self.fn_event_dispatch,
         ]
     }
 }
@@ -575,6 +592,8 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     fn_file_select_delete_tick: 0x0030_11BC,
     fn_file_select_delete_chord: 0x0033_7FD0,
     fn_truth_shooter_barrel_roll: 0x004A_C364,
+    fn_checkpoint_set: 0x006E_28CC,
+    fn_event_dispatch: 0x0075_6D70,
     fn_menu_raycast: 0x00A3_8324,
     fn_menu_dispatch_down: 0x00A3_8728,
     fn_item_get_state: 0x0054_A3A0,
@@ -647,6 +666,8 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     fn_file_select_delete_tick: 0x0030_1254,
     fn_file_select_delete_chord: 0x0033_8068,
     fn_truth_shooter_barrel_roll: 0x004A_C3FC,
+    fn_checkpoint_set: 0x006E_2A18,
+    fn_event_dispatch: 0x0075_6F08,
     fn_menu_raycast: 0x00A3_85A8,
     fn_menu_dispatch_down: 0x00A3_89AC,
     fn_item_get_state: 0x0054_A470,
@@ -719,6 +740,8 @@ const JPN_ADDRS: KiuAddresses = KiuAddresses {
     fn_file_select_delete_tick: 0x0030_10C0,
     fn_file_select_delete_chord: 0x0033_7EC8,
     fn_truth_shooter_barrel_roll: 0x004A_C25C,
+    fn_checkpoint_set: 0x006E_27CC,
+    fn_event_dispatch: 0x0075_6BE8,
     fn_menu_raycast: 0x00A3_8410,
     fn_menu_dispatch_down: 0x00A3_8814,
     fn_item_get_state: 0x0054_A298,
@@ -762,9 +785,9 @@ impl KiuRegion for Jpn {
     const ADDRS: KiuAddresses = JPN_ADDRS;
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 47] = USA_ADDRS.override_addrs();
-pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 47] = EUR_ADDRS.override_addrs();
-pub const KIU_JPN_OVERRIDE_ADDRS: [u32; 47] = JPN_ADDRS.override_addrs();
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 49] = USA_ADDRS.override_addrs();
+pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 49] = EUR_ADDRS.override_addrs();
+pub const KIU_JPN_OVERRIDE_ADDRS: [u32; 49] = JPN_ADDRS.override_addrs();
 
 pub fn default_plugin_state() -> PluginState {
     let mut state = PluginState::default();
@@ -781,7 +804,7 @@ pub fn aot_compile_options(program_id: u64) -> CompileOptions {
     }
 }
 
-const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 47] {
+const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 49] {
     [
         (R::ADDRS.fn_on_foot_mode, override_006ea040::<R>),
         (R::ADDRS.fn_flying_mode, override_00a3edcc::<R>),
@@ -830,12 +853,14 @@ const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 47] {
         (R::ADDRS.fn_file_select_delete_tick, override_003011bc::<R>),
         (R::ADDRS.fn_file_select_delete_chord, override_00337fd0::<R>),
         (R::ADDRS.fn_truth_shooter_barrel_roll, override_004ac364::<R>),
+        (R::ADDRS.fn_checkpoint_set, override_006e28cc::<R>),
+        (R::ADDRS.fn_event_dispatch, override_00756d70::<R>),
     ]
 }
 
-const USA_OVERRIDES: [(u32, OverrideFn); 47] = overrides_for_region::<Usa>();
-const EUR_OVERRIDES: [(u32, OverrideFn); 47] = overrides_for_region::<Eur>();
-const JPN_OVERRIDES: [(u32, OverrideFn); 47] = overrides_for_region::<Jpn>();
+const USA_OVERRIDES: [(u32, OverrideFn); 49] = overrides_for_region::<Usa>();
+const EUR_OVERRIDES: [(u32, OverrideFn); 49] = overrides_for_region::<Eur>();
+const JPN_OVERRIDES: [(u32, OverrideFn); 49] = overrides_for_region::<Jpn>();
 
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
     match (program_id, text_hash) {
@@ -5067,18 +5092,84 @@ def_override!(fn override_0091669c<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
     }
 });
 
+/// Advances Continue's 2-console-frame checkpoint open window once per game step.
+/// At Native 60 FPS (`step = 1.0`), keeps `fn_event_dispatch` open through the second half-step
+/// (`2 -> 1 -> 0`) so checkpoint boss spawns (e.g. Ch. 25 Hades) run just like stock 30 FPS.
+#[inline]
+unsafe fn step_checkpoint_open_window(ctx: &mut Context, sixty_fps: bool) {
+    let prev = CHECKPOINT_OPEN_STEPS.load(Ordering::Relaxed);
+    let next = if sixty_fps { prev.saturating_sub(1) } else { 0 };
+    if next != prev {
+        CHECKPOINT_OPEN_STEPS.store(next, Ordering::Relaxed);
+    }
+    if next == 0 && CHECKPOINT_RESTORE_PENDING.swap(false, Ordering::Relaxed) {
+        let mgr = CHECKPOINT_MGR_PTR.load(Ordering::Relaxed);
+        if valid_kiu_ptr(mgr) && mem_read8(ctx, mgr.wrapping_add(CHECKPOINT_SUPPRESS_OFF)) == 0 {
+            mem_write8(ctx, mgr.wrapping_add(CHECKPOINT_SUPPRESS_OFF), 1);
+        }
+    }
+}
+
 // `fn_step_apply` (`0x0060_7A4C` USA / `0x0060_7B98` EUR)
 def_override!(fn override_00607a4c<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let ctx = &mut (*aot_ctx).ctx;
         let present = mem_read32(ctx, R::ADDRS.bss(KIU_PRESENT_GLOBAL));
         sync_60fps_from_present(ctx, present);
+        let sixty = native_60fps_active();
+        step_checkpoint_open_window(ctx, sixty);
         let clock = ctx.r[0];
         if valid_kiu_ptr(clock) {
-            let step: f32 = if native_60fps_active() { 1.0 } else { 2.0 };
+            let step: f32 = if sixty { 1.0 } else { 2.0 };
             mem_write32(ctx, clock.wrapping_add(32), step.to_bits());
         }
         let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_step_apply);
+    }
+});
+
+// `fn_checkpoint_set` (mid-function, non-loop, idempotent: `strb r0, [r5, #0xAC4]`
+// at `0x006E_28CC` USA / `0x006E_2A18` EUR / `0x006E_27CC` JPN).
+// Continue sets the checkpoint suppression flag after the first script dispatch. At stock 30 FPS
+// that first dispatch already spanned 2 console frames; at Native 60 FPS (1 console frame/step)
+// we keep `fn_event_dispatch` open for the remaining half-step so Ch. 25 Hades still spawns.
+def_override!(fn override_006e28cc<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        if native_60fps_active() {
+            let mgr = (*aot_ctx).ctx.r[5];
+            if valid_kiu_ptr(mgr) {
+                CHECKPOINT_MGR_PTR.store(mgr, Ordering::Relaxed);
+                CHECKPOINT_OPEN_STEPS.store(2, Ordering::Relaxed);
+                CHECKPOINT_RESTORE_PENDING.store(false, Ordering::Relaxed);
+            }
+        }
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_checkpoint_set);
+    }
+});
+
+// `fn_event_dispatch` (clean function entry: `0x0075_6D70` USA / `0x0075_6F08` EUR / `0x0075_6BE8` JPN).
+// While `CHECKPOINT_OPEN_STEPS > 0` under Native 60 FPS, temporarily hides `[mgr + 0xAC4]` from
+// this dispatcher's loop (leaving the stored flag intact for all other callers after return).
+def_override!(fn override_00756d70<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        if native_60fps_active() && CHECKPOINT_OPEN_STEPS.load(Ordering::Relaxed) > 0 {
+            let mgr = CHECKPOINT_MGR_PTR.load(Ordering::Relaxed);
+            if valid_kiu_ptr(mgr) {
+                let flag_addr = mgr.wrapping_add(CHECKPOINT_SUPPRESS_OFF);
+                let saved = mem_read8(&mut (*aot_ctx).ctx, flag_addr);
+                if saved != 0 {
+                    mem_write8(&mut (*aot_ctx).ctx, flag_addr, 0);
+                    CHECKPOINT_RESTORE_PENDING.store(true, Ordering::Relaxed);
+                    let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_event_dispatch);
+                    if completed && CHECKPOINT_RESTORE_PENDING.swap(false, Ordering::Relaxed) {
+                        if mem_read8(&mut (*aot_ctx).ctx, flag_addr) == 0 {
+                            mem_write8(&mut (*aot_ctx).ctx, flag_addr, saved);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_event_dispatch);
     }
 });
 
@@ -6486,8 +6577,8 @@ mod tests {
 
     #[test]
     fn menu_hover_override_addrs_match_usa_and_eur() {
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 47);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 47);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 49);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 49);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[13], 0x0060_DC7C);
         assert_eq!(KIU_EUR_OVERRIDE_ADDRS[13], 0x0060_DDC8);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[14], 0x0072_26C4);
@@ -6662,8 +6753,8 @@ mod tests {
     #[test]
     fn native_60fps_and_crash_guard_override_tables_unique_and_within_limit() {
         use std::collections::BTreeSet;
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 47);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 47);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 49);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 49);
         assert!(KIU_USA_OVERRIDE_ADDRS.len() <= zakuro_aot::runtime::MAX_OVERRIDES);
         assert!(KIU_EUR_OVERRIDE_ADDRS.len() <= zakuro_aot::runtime::MAX_OVERRIDES);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[44], 0x0030_11BC);
@@ -7055,5 +7146,39 @@ mod tests {
         assert!(dy30_melee <= ZTARGET_MELEE_MAX_STEP + 1e-5);
         assert!(dy60_melee <= ZTARGET_MELEE_MAX_STEP * 0.5 + 1e-5);
         assert!(dy60_melee < dy30_melee);
+    }
+
+    #[test]
+    fn checkpoint_continue_window_stays_open_for_two_60hz_half_steps() {
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[47], 0x006E_28CC);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[47], 0x006E_2A18);
+        assert_eq!(KIU_JPN_OVERRIDE_ADDRS[47], 0x006E_27CC);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[48], 0x0075_6D70);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[48], 0x0075_6F08);
+        assert_eq!(KIU_JPN_OVERRIDE_ADDRS[48], 0x0075_6BE8);
+
+        reset_60fps_runtime_state();
+        CHECKPOINT_OPEN_STEPS.store(2, Ordering::Relaxed);
+        let mut ctx: Context = unsafe { std::mem::zeroed() };
+        // Frame K+1 (second 1.0-frame half-step): 2 -> 1 (still open!)
+        unsafe { step_checkpoint_open_window(&mut ctx, true) };
+        assert_eq!(CHECKPOINT_OPEN_STEPS.load(Ordering::Relaxed), 1);
+        // Frame K+2 (third 1.0-frame step): 1 -> 0 (now closed!)
+        unsafe { step_checkpoint_open_window(&mut ctx, true) };
+        assert_eq!(CHECKPOINT_OPEN_STEPS.load(Ordering::Relaxed), 0);
+
+        // At 30 FPS, any pending open window closes immediately on the next step.
+        CHECKPOINT_OPEN_STEPS.store(2, Ordering::Relaxed);
+        unsafe { step_checkpoint_open_window(&mut ctx, false) };
+        assert_eq!(CHECKPOINT_OPEN_STEPS.load(Ordering::Relaxed), 0);
+
+        // Reset on load clears everything.
+        CHECKPOINT_OPEN_STEPS.store(2, Ordering::Relaxed);
+        CHECKPOINT_MGR_PTR.store(0x0800_1000, Ordering::Relaxed);
+        CHECKPOINT_RESTORE_PENDING.store(true, Ordering::Relaxed);
+        reset_60fps_runtime_state();
+        assert_eq!(CHECKPOINT_OPEN_STEPS.load(Ordering::Relaxed), 0);
+        assert_eq!(CHECKPOINT_MGR_PTR.load(Ordering::Relaxed), 0);
+        assert!(!CHECKPOINT_RESTORE_PENDING.load(Ordering::Relaxed));
     }
 }

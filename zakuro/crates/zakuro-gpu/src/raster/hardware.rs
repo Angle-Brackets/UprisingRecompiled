@@ -42,6 +42,9 @@ mod hasher;
 
 const SHADE_SPIRV: &[u8] = include_bytes!("../../shaders/shade.vert.spv");
 const VERTEX_SPIRV: &[u8] = include_bytes!("../../shaders/raster.vert.spv");
+/// raster.vert built with PORTABLE_DEPTH, clamping clip Z in the vertex shader
+/// for mobile/budget GPUs that lack hardware `depthClamp`.
+const PORTABLE_VERTEX_SPIRV: &[u8] = include_bytes!("../../shaders/raster_portable.vert.spv");
 const FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/raster.frag.spv");
 /// raster.frag built with WRITES_DEPTH, for the draws whose depth the
 /// rasterizer can't work out.
@@ -1620,6 +1623,8 @@ const WRITES_DEPTH: u32 = 4;
 /// for as long as the driver took, up to a third of a second.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Dynamic {
+    /// hardware depth clamping is enabled (false uses `PORTABLE_VERTEX_SPIRV` clamp).
+    pub(crate) depth_clamp: bool,
     /// blending on or off, its equation, and the color write mask.
     pub(crate) blend: bool,
     /// the logic op on or off, and which.
@@ -2480,7 +2485,7 @@ fn make_pipeline(
     // the images run bottom up, so a triangle wound counter-clockwise
     // with y up is wound clockwise to Vulkan, which culls per draw
     let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
-        .depth_clamp_enable(key.vertex == VertexStage::Placed)
+        .depth_clamp_enable(dynamic.depth_clamp && key.vertex == VertexStage::Placed)
         .polygon_mode(vk::PolygonMode::FILL)
         .cull_mode(vk::CullModeFlags::NONE)
         .front_face(vk::FrontFace::CLOCKWISE)
@@ -3116,7 +3121,7 @@ impl Hardware {
                     .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
                     .map_err(vk_error("create a shader module"))
             };
-            let vertex_shader = module(VERTEX_SPIRV)?;
+            let vertex_shader = module(if dynamic.depth_clamp { VERTEX_SPIRV } else { PORTABLE_VERTEX_SPIRV })?;
             let fragment_shader = module(FRAGMENT_SPIRV)?;
             let depth_fragment_shader = module(FRAGMENT_DEPTH_SPIRV)?;
             let shade_shader = module(SHADE_SPIRV)?;
@@ -10680,19 +10685,18 @@ fn has_extension(extensions: &[vk::ExtensionProperties], name: &std::ffi::CStr) 
 }
 
 /// whether the renderer can draw on a GPU: Vulkan 1.3 native OR Vulkan 1.1+ with
-/// `VK_KHR_dynamic_rendering` + `VK_KHR_synchronization2` + `VK_EXT_extended_dynamic_state`,
-/// depth clamping, and a depth format. `VK_KHR_push_descriptor` is preferred when present
-/// and falls back to rotating descriptor pools when absent.
+/// `VK_KHR_dynamic_rendering` + `VK_KHR_synchronization2` + `VK_EXT_extended_dynamic_state`
+/// and a supported depth format. Hardware `depthClamp` and `VK_KHR_push_descriptor` are
+/// preferred when present and fall back to portable shader clamping / rotating descriptor pools.
 fn renders_on(instance: &ash::Instance, device: vk::PhysicalDevice) -> bool {
     // SAFETY: queries on a GPU of the instance
-    let (properties, features, extensions) = unsafe {
+    let (properties, extensions) = unsafe {
         (
             instance.get_physical_device_properties(device),
-            instance.get_physical_device_features(device),
             instance.enumerate_device_extension_properties(device).unwrap_or_default(),
         )
     };
-    if features.depth_clamp != vk::TRUE || depth_format(instance, device).is_none() {
+    if depth_format(instance, device).is_none() {
         return false;
     }
     let force_compat = crate::device::force_vk11_fallback();
@@ -10868,12 +10872,15 @@ pub(crate) fn render_device(
     let has_aniso = supported.sampler_anisotropy == vk::TRUE;
     let max_anisotropy = if has_aniso { properties.limits.max_sampler_anisotropy } else { 1.0 };
     log::info!(
-        "device features: geometry shaders {}, shader clip distance {}, max anisotropy {:.0}x",
+        "device features: depth clamp {}, geometry shaders {}, shader clip distance {}, max anisotropy {:.0}x",
+        supported.depth_clamp == vk::TRUE,
         supported.geometry_shader == vk::TRUE,
         supported.shader_clip_distance == vk::TRUE,
         max_anisotropy
     );
     let mut dynamic = dynamic_state(instance, physical, logic_ops);
+    dynamic.depth_clamp =
+        supported.depth_clamp == vk::TRUE && std::env::var_os("ZAKURO_PORTABLE_DEPTH").is_none();
     dynamic.libraries = links_libraries(instance, physical);
     if dynamic.libraries {
         extensions.push(ash::khr::pipeline_library::NAME.as_ptr());
@@ -10895,7 +10902,7 @@ pub(crate) fn render_device(
     // what the GPU shades counted along with its times
     let statistics = std::env::var_os("ZAKURO_GPU_TIMES").is_some() && supported.pipeline_statistics_query == vk::TRUE;
     let features = vk::PhysicalDeviceFeatures::default()
-        .depth_clamp(true)
+        .depth_clamp(dynamic.depth_clamp)
         .logic_op(logic_ops)
         .sampler_anisotropy(has_aniso)
         .pipeline_statistics_query(statistics);
@@ -11038,7 +11045,7 @@ fn dynamic_state(instance: &ash::Instance, physical: vk::PhysicalDevice, logic_o
         && supported2.extended_dynamic_state2_logic_op == vk::TRUE
         && supported3.extended_dynamic_state3_logic_op_enable == vk::TRUE;
     log::info!("blend state set as draws go: {blend}, logic op too: {logic_op}, so pipelines warm up at start: {blend}");
-    Dynamic { blend, logic_op, libraries: false }
+    Dynamic { depth_clamp: false, blend, logic_op, libraries: false }
 }
 
 /// whether the device makes pipelines out of libraries, with them linked
