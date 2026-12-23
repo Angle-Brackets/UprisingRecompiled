@@ -618,6 +618,7 @@ fn init_app(
         },
         storage: storage_paths,
         defer_first_run_writes,
+        preconfigured_keys,
         log_file_opened,
         storage_migration: None,
         storage_size_rx: None,
@@ -2193,6 +2194,10 @@ struct App {
     modifiers: ModifiersState,
     /// true on first launch before hardware-aware KIU quality defaults have been selected.
     fresh_kiu_defaults: bool,
+    /// Top-level keys present in `settings.toml` before startup (captured before
+    /// `console_id` or first-run writes touch disk) so hardware auto-defaults never
+    /// mistake our own initial `settings.save()` for user-preconfigured values.
+    preconfigured_keys: std::collections::HashSet<String>,
     /// Optional embedded icon image bytes (JPG/PNG/ICO) for the desktop window.
     window_icon: Option<&'static [u8]>,
     /// Active (non-blocking) or deferred native OS file/folder dialog.
@@ -3197,7 +3202,7 @@ impl ApplicationHandler for App {
                 );
                 if self.fresh_kiu_defaults {
                     self.fresh_kiu_defaults = false;
-                    let preconfigured = settings::existing_top_level_keys();
+                    let preconfigured = &self.preconfigured_keys;
                     let saved_resolution = self.settings.resolution;
                     let saved_anisotropy = self.settings.anisotropy;
                     let saved_scale = self.settings.scale;
