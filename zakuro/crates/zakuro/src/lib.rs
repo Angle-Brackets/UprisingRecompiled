@@ -5805,11 +5805,13 @@ impl App {
                         return;
                     }
                 }
+                #[cfg(any(debug_assertions, feature = "dev-tools"))]
                 KeyCode::F9 if no_mods && !keyboard_open => {
                     self.settings.layout = self.settings.layout.next();
                     self.settings.save();
                     self.apply_layout();
                 }
+                #[cfg(any(debug_assertions, feature = "dev-tools"))]
                 KeyCode::F10 if no_mods && !keyboard_open && self.settings.layout.other_screen() != self.settings.layout => {
                     self.settings.layout = self.settings.layout.other_screen();
                     self.settings.save();

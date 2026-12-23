@@ -274,12 +274,14 @@ impl Screens {
     }
 
     /// the one after it, going round.
+    #[allow(dead_code)]
     pub fn next(self) -> Screens {
         let at = Screens::ALL.iter().position(|&layout| layout == self).unwrap_or(0);
         Screens::ALL[(at + 1) % Screens::ALL.len()]
     }
 
     /// with one screen showing, the other one alone, else the same.
+    #[allow(dead_code)]
     pub fn other_screen(self) -> Screens {
         match self {
             Screens::TopOnly => Screens::BottomOnly,
