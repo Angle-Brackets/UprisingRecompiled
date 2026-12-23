@@ -153,6 +153,15 @@ pub fn run_android(app: winit::platform::android::activity::AndroidApp) {
         .inspect_err(|error| log::warn!("no sound, {error}"))
         .ok();
     state.apply_volume();
+    if let Some(audio) = &state.audio {
+        log::info!(
+            "audio: opened at {} Hz (mute={}, volume={:.0}%, voice={:.0}%)",
+            audio.output_rate(),
+            state.settings.mute,
+            state.settings.volume * 100.0,
+            state.settings.voice_volume * 100.0,
+        );
+    }
 
     let mut builder = EventLoop::builder();
     builder.with_android_app(app);
@@ -398,11 +407,23 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         }
     }
     app.audio = if app.options.mute {
+        log::info!("audio: disabled by --mute CLI flag");
         None
     } else {
-        audio::Audio::open(zakuro_core::AUDIO_SAMPLE_RATE).inspect_err(|error| log::warn!("no sound, {error}")).ok()
+        audio::Audio::open(zakuro_core::AUDIO_SAMPLE_RATE)
+            .inspect_err(|error| log::warn!("no sound, {error}"))
+            .ok()
     };
     app.apply_volume();
+    if let Some(audio) = &app.audio {
+        log::info!(
+            "audio: opened at {} Hz (mute={}, volume={:.0}%, voice={:.0}%)",
+            audio.output_rate(),
+            app.settings.mute,
+            app.settings.volume * 100.0,
+            app.settings.voice_volume * 100.0,
+        );
+    }
 
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "android"))), allow(unused_mut))]
     let mut builder = EventLoop::builder();
