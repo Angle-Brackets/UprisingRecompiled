@@ -36,6 +36,7 @@ mod recomp_ach;
 mod recompile;
 mod report;
 mod saves;
+mod screen_awake;
 #[cfg(not(target_os = "android"))]
 mod sdl_pad;
 mod settings;
@@ -232,19 +233,91 @@ fn macos_thread_role(role: &str, _index: usize) {
 }
 
 #[cfg(target_os = "macos")]
-mod macos_objc {
-    use std::ffi::{c_char, c_void};
+pub(crate) mod macos_objc {
+    use std::ffi::{CStr, c_char, c_void};
 
     #[link(name = "Foundation", kind = "framework")]
     extern "C" {}
 
     #[link(name = "objc")]
     extern "C" {
-        pub fn objc_getClass(name: *const c_char) -> *mut c_void;
-        pub fn sel_registerName(name: *const c_char) -> *mut c_void;
-        pub fn objc_msgSend();
-        pub fn objc_autoreleasePoolPush() -> *mut c_void;
-        pub fn objc_autoreleasePoolPop(pool: *mut c_void);
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    /// RAII wrapper around `NSProcessInfo`'s `beginActivityWithOptions:reason:`
+    /// / `endActivity:` assertion.
+    pub(crate) struct ActivityGuard {
+        process_info: *mut c_void,
+        activity: *mut c_void,
+    }
+
+    impl ActivityGuard {
+        pub(crate) fn acquire(options: u64, reason: &CStr) -> Option<Self> {
+            type MsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+            type MsgSend1Ptr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
+            type MsgSendU64Ptr = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, *mut c_void) -> *mut c_void;
+
+            // SAFETY: All Objective-C runtime lookups and non-variadic `objc_msgSend` casts follow
+            // Apple's Foundation ABI inside an explicit autorelease pool.
+            unsafe {
+                let pool = objc_autoreleasePoolPush();
+                let mut process_info = std::ptr::null_mut();
+                let mut activity = std::ptr::null_mut();
+
+                let ns_process_info_cls = objc_getClass(c"NSProcessInfo".as_ptr());
+                let ns_string_cls = objc_getClass(c"NSString".as_ptr());
+                if !ns_process_info_cls.is_null() && !ns_string_cls.is_null() {
+                    let msg_send = objc_msgSend as *const c_void;
+                    let send0: MsgSend0 = std::mem::transmute(msg_send);
+                    let send_cstr: MsgSend1Ptr = std::mem::transmute(msg_send);
+                    let send_begin: MsgSendU64Ptr = std::mem::transmute(msg_send);
+
+                    let sel_process_info = sel_registerName(c"processInfo".as_ptr());
+                    let sel_str = sel_registerName(c"stringWithUTF8String:".as_ptr());
+                    let sel_begin = sel_registerName(c"beginActivityWithOptions:reason:".as_ptr());
+                    let sel_retain = sel_registerName(c"retain".as_ptr());
+
+                    process_info = send0(ns_process_info_cls, sel_process_info);
+                    let reason_str = send_cstr(ns_string_cls, sel_str, reason.as_ptr());
+                    if !process_info.is_null() && !reason_str.is_null() {
+                        let tok = send_begin(process_info, sel_begin, options, reason_str);
+                        if !tok.is_null() {
+                            activity = send0(tok, sel_retain);
+                        }
+                    }
+                }
+                objc_autoreleasePoolPop(pool);
+                if process_info.is_null() || activity.is_null() {
+                    None
+                } else {
+                    Some(Self { process_info, activity })
+                }
+            }
+        }
+    }
+
+    impl Drop for ActivityGuard {
+        fn drop(&mut self) {
+            type MsgSendVoid = unsafe extern "C" fn(*mut c_void, *mut c_void);
+            type MsgSendVoidPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+
+            // SAFETY: Matches the retained activity token returned by `beginActivityWithOptions:reason:`.
+            unsafe {
+                let pool = objc_autoreleasePoolPush();
+                let msg_send = objc_msgSend as *const c_void;
+                let send_end: MsgSendVoidPtr = std::mem::transmute(msg_send);
+                let send_release: MsgSendVoid = std::mem::transmute(msg_send);
+                let sel_end = sel_registerName(c"endActivity:".as_ptr());
+                let sel_release = sel_registerName(c"release".as_ptr());
+                send_end(self.process_info, sel_end, self.activity);
+                send_release(self.activity, sel_release);
+                objc_autoreleasePoolPop(pool);
+            }
+        }
     }
 }
 
@@ -252,85 +325,21 @@ mod macos_objc {
 /// `NSProcessInfo` `NSActivityUserInitiated | NSActivityLatencyCritical` assertion against App Nap.
 #[cfg(target_os = "macos")]
 struct MacOsPerfGuard {
-    process_info: *mut std::ffi::c_void,
-    activity: *mut std::ffi::c_void,
+    _activity: Option<macos_objc::ActivityGuard>,
 }
 
 #[cfg(target_os = "macos")]
 impl MacOsPerfGuard {
     fn acquire() -> Self {
-        use std::ffi::{c_char, c_void};
-
-        type MsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
-        type MsgSend1Ptr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
-        type MsgSendU64Ptr = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, *mut c_void) -> *mut c_void;
-
         macos_set_current_thread_qos(MACOS_QOS_USER_INTERACTIVE);
         let _ = zakuro_gpu::THREAD_ROLE.set(macos_thread_role);
-
-        // SAFETY: All Objective-C runtime lookups and non-variadic `objc_msgSend` casts follow
-        // Apple's Foundation ABI inside an explicit autorelease pool.
-        unsafe {
-            let pool = macos_objc::objc_autoreleasePoolPush();
-            let mut process_info = std::ptr::null_mut();
-            let mut activity = std::ptr::null_mut();
-
-            let ns_process_info_cls = macos_objc::objc_getClass(c"NSProcessInfo".as_ptr());
-            let ns_string_cls = macos_objc::objc_getClass(c"NSString".as_ptr());
-            if !ns_process_info_cls.is_null() && !ns_string_cls.is_null() {
-                let msg_send = macos_objc::objc_msgSend as *const c_void;
-                let send0: MsgSend0 = std::mem::transmute(msg_send);
-                let send_cstr: MsgSend1Ptr = std::mem::transmute(msg_send);
-                let send_begin: MsgSendU64Ptr = std::mem::transmute(msg_send);
-
-                let sel_process_info = macos_objc::sel_registerName(c"processInfo".as_ptr());
-                let sel_str = macos_objc::sel_registerName(c"stringWithUTF8String:".as_ptr());
-                let sel_begin = macos_objc::sel_registerName(c"beginActivityWithOptions:reason:".as_ptr());
-                let sel_retain = macos_objc::sel_registerName(c"retain".as_ptr());
-
-                process_info = send0(ns_process_info_cls, sel_process_info);
-                let reason = send_cstr(
-                    ns_string_cls,
-                    sel_str,
-                    c"Kid Icarus: Uprising Recompiled emulation".as_ptr(),
-                );
-                if !process_info.is_null() && !reason.is_null() {
-                    // NSActivityUserInitiated (0x00FFFFFF) | NSActivityLatencyCritical (0xFF00000000)
-                    const ACTIVITY_OPTIONS: u64 = 0x0000_00FF_00FF_FFFF;
-                    let tok = send_begin(process_info, sel_begin, ACTIVITY_OPTIONS, reason);
-                    if !tok.is_null() {
-                        activity = send0(tok, sel_retain);
-                    }
-                }
-            }
-            macos_objc::objc_autoreleasePoolPop(pool);
-            Self { process_info, activity }
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for MacOsPerfGuard {
-    fn drop(&mut self) {
-        use std::ffi::c_void;
-
-        type MsgSendVoid = unsafe extern "C" fn(*mut c_void, *mut c_void);
-        type MsgSendVoidPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
-
-        if self.process_info.is_null() || self.activity.is_null() {
-            return;
-        }
-        // SAFETY: Matches the retained activity token returned by `beginActivityWithOptions:reason:`.
-        unsafe {
-            let pool = macos_objc::objc_autoreleasePoolPush();
-            let msg_send = macos_objc::objc_msgSend as *const c_void;
-            let send_end: MsgSendVoidPtr = std::mem::transmute(msg_send);
-            let send_release: MsgSendVoid = std::mem::transmute(msg_send);
-            let sel_end = macos_objc::sel_registerName(c"endActivity:".as_ptr());
-            let sel_release = macos_objc::sel_registerName(c"release".as_ptr());
-            send_end(self.process_info, sel_end, self.activity);
-            send_release(self.activity, sel_release);
-            macos_objc::objc_autoreleasePoolPop(pool);
+        // NSActivityUserInitiated (0x00FFFFFF) | NSActivityLatencyCritical (0xFF00000000)
+        const ACTIVITY_OPTIONS: u64 = 0x0000_00FF_00FF_FFFF;
+        Self {
+            _activity: macos_objc::ActivityGuard::acquire(
+                ACTIVITY_OPTIONS,
+                c"Kid Icarus: Uprising Recompiled emulation",
+            ),
         }
     }
 }
@@ -694,6 +703,7 @@ fn init_app(
         lan_browser: None,
         dlp_guest: None,
         presence: discord::Presence::new(),
+        screen_awake: screen_awake::ScreenAwake::new(if kiu_mode { KIU_WINDOW_TITLE } else { "Zakuro" }),
         dlp_own: None,
         wireless_reboot: None,
         maximized_before_full_screen: false,
@@ -2166,6 +2176,8 @@ struct App {
     dlp_guest: Option<zakuro_core::download_play::Guest>,
     /// what the game is doing, on the player's Discord profile.
     presence: discord::Presence,
+    /// keeps the display awake while focused with recent gamepad activity.
+    screen_awake: screen_awake::ScreenAwake,
     /// the player's own copy of the child joined for, played in place of
     /// one sent.
     dlp_own: Option<PathBuf>,
@@ -3449,6 +3461,7 @@ impl ApplicationHandler for App {
                 self.pad_nav.reset_repeaters();
                 self.sprint.reset();
                 self.gamepads.discard_gyro_delta();
+                self.screen_awake.on_focus_lost();
             }
             WindowEvent::Focused(true) => {
                 self.focused = true;
@@ -5931,12 +5944,14 @@ impl App {
         if !self.focused {
             self.gamepads.discard_gyro_delta();
             self.pad_nav.reset_repeaters();
+            self.screen_awake.on_focus_lost();
             return;
         }
 
         // While rebinding a controller button, pause PadNavigator completely so
         // the next button press binds cleanly to the selected slot.
         if self.menus.rebinding_pad.is_some() {
+            self.screen_awake.update(true, !pressed.is_empty());
             self.pad_nav.reset_repeaters();
             if let Some(button) = pressed.into_iter().next() {
                 if let Some(index) = self.menus.rebinding_pad.take() {
@@ -5969,7 +5984,9 @@ impl App {
         let (ls_x, ls_y) = self.gamepads.left_stick(self.settings.pad_deadzone);
         let (rs_x, rs_y) = self.gamepads.right_stick(self.settings.pad_deadzone);
         let stick_active = ls_x.abs() > 0.25 || ls_y.abs() > 0.25 || rs_x.abs() > 0.25 || rs_y.abs() > 0.25;
-        if !pressed.is_empty() || up || down || left || right || stick_active {
+        let pad_active = !pressed.is_empty() || up || down || left || right || stick_active;
+        self.screen_awake.update(true, pad_active);
+        if pad_active {
             self.gamepad_hid_cursor = true;
             self.last_prompt_gamepad = true;
         }
