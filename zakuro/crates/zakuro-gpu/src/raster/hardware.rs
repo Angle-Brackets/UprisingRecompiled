@@ -941,7 +941,7 @@ fn configured_twin_scale(scale: u32, mixed: bool) -> u32 {
 
 /// the format, the uses and the aspects of the image a surface of a kind
 /// draws into, depth buffers in the depth format given.
-fn surface_image(kind: Kind, depth_format: vk::Format) -> (vk::Format, vk::ImageUsageFlags, vk::ImageAspectFlags) {
+fn surface_image(kind: Kind, depth_format: vk::Format, depth_samples: bool) -> (vk::Format, vk::ImageUsageFlags, vk::ImageAspectFlags) {
     let (format, usage, aspect) = match kind {
         Kind::Color(_) => (
             COLOR_FORMAT,
@@ -950,7 +950,11 @@ fn surface_image(kind: Kind, depth_format: vk::Format) -> (vk::Format, vk::Image
         ),
         Kind::Depth(_) => (
             depth_format,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            if depth_samples {
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED
+            } else {
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            },
             vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
         ),
     };
@@ -2969,6 +2973,8 @@ pub struct Hardware {
     /// CPU on its way to and from memory, which is rare, and it has no image
     /// at the console's resolution.
     depth_blits: bool,
+    /// whether depth surfaces may carry `VK_IMAGE_USAGE_SAMPLED_BIT` for GPU compute downscaling.
+    depth_samples: bool,
     #[cfg(test)]
     pub(super) mixed_twin_scale: bool,
     timing: Option<Timing>,
@@ -3145,8 +3151,16 @@ impl Hardware {
             // ZAKURO_DEPTH_BLITS=0 scales depth buffers the other way all the
             // same, to tell the two apart
             let depth_blits = blits_into(depth_format) && std::env::var("ZAKURO_DEPTH_BLITS").map_or(true, |v| v != "0");
+            let depth_features = instance.get_physical_device_format_properties(physical, depth_format).optimal_tiling_features;
+            let depth_samples = !depth_blits
+                && depth_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+                && std::env::var("ZAKURO_DEPTH_DOWNSCALE").map_or(true, |v| v != "0");
             if !depth_blits {
-                log::info!("the GPU can't blit depth buffers; readbacks use GPU compute downscaling and uploads scale on the CPU");
+                if depth_samples {
+                    log::info!("the GPU can't blit depth buffers; readbacks use GPU compute downscaling and uploads scale on the CPU");
+                } else {
+                    log::info!("the GPU can't blit depth buffers; they are scaled on the CPU on their way to and from memory");
+                }
             }
             let timestamps = instance.get_physical_device_queue_family_properties(physical)[family as usize].timestamp_valid_bits > 0;
             let shades = match (std::env::var_os("ZAKURO_CPU_SHADERS"), std::env::var_os("ZAKURO_GPU_SHADERS")) {
@@ -3346,6 +3360,7 @@ impl Hardware {
                 depth_format,
                 blits,
                 depth_blits,
+                depth_samples,
                 #[cfg(test)]
                 mixed_twin_scale: false,
                 // the queue has to count time for timestamps to mean anything
@@ -4570,7 +4585,7 @@ impl Hardware {
                 self.end_rendering();
                 let scale = self.surface_scale(width, height, tiled);
                 let twin_scale = self.surface_twin_scale(scale);
-                let (format, usage, aspect) = surface_image(kind, self.depth_format);
+                let (format, usage, aspect) = surface_image(kind, self.depth_format, self.depth_samples);
                 let image = self.image(width * scale, height * scale, format, usage, aspect)?;
                 let native = match scale {
                     1 => None,
@@ -4843,7 +4858,7 @@ impl Hardware {
             (s.width * s.scale, s.height * s.scale, s.width * s.twin_scale, s.height * s.twin_scale, s.kind)
         };
         if self.surfaces[index].twin.is_none() {
-            let (format, usage, aspect) = surface_image(kind, self.depth_format);
+            let (format, usage, aspect) = surface_image(kind, self.depth_format, self.depth_samples);
             let image = self.image(width, height, format, usage, aspect)?;
             self.surfaces[index].twin = Some(image);
         }
@@ -8530,7 +8545,7 @@ impl Hardware {
             (s.width * s.scale, s.height * s.scale, s.width * s.twin_scale, s.height * s.twin_scale, s.kind)
         };
         if self.surfaces[index].twin.is_none() {
-            let (format, usage, aspect) = surface_image(kind, self.depth_format);
+            let (format, usage, aspect) = surface_image(kind, self.depth_format, self.depth_samples);
             let image = self.image(width, height, format, usage, aspect)?;
             self.surfaces[index].twin = Some(image);
         }
@@ -8545,7 +8560,7 @@ impl Hardware {
             self.end_rendering();
             let init_idx = self.replay_slots[slot_idx].twin_init_count(index);
             if init_idx >= self.surfaces[index].twin_init[slot_idx].len() {
-                let (format, usage, aspect) = surface_image(kind, self.depth_format);
+                let (format, usage, aspect) = surface_image(kind, self.depth_format, self.depth_samples);
                 let init_img = self.image(width, height, format, usage, aspect)?;
                 self.surfaces[index].twin_init[slot_idx].push(init_img);
             }

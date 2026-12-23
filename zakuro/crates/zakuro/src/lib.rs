@@ -9716,13 +9716,19 @@ impl App {
                     .load(std::sync::atomic::Ordering::Relaxed);
                 kiu_common::set_movie_active(y2r_movie);
                 if let Some(backend) = &mut self.backend {
+                    static FMV_UPSCALE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let fmv_allowed = *FMV_UPSCALE_ENABLED.get_or_init(|| {
+                        std::env::var("ZAKURO_FMV_UPSCALE")
+                            .ok()
+                            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+                    });
                     let res_scale = self
                         .options
                         .resolution
                         .unwrap_or(self.settings.resolution)
                         .clamp(1, zakuro_gpu::MAX_SCALE);
                     let fmv_active = y2r_movie || guest_movie || title_sizzle || game.kiu.how_to_play.is_some();
-                    let fmv_scale = if fmv_active && res_scale > 1 {
+                    let fmv_scale = if fmv_allowed && fmv_active && res_scale > 1 {
                         res_scale.min(6) as u8
                     } else {
                         0

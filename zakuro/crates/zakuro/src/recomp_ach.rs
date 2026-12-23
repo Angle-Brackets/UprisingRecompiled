@@ -653,6 +653,7 @@ impl KiuSaveTracker {
     /// Compares a newly committed save slot against its stored baseline, updating
     /// the baseline and emitting only live positive transitions. Returns the list
     /// of event names emitted for this commit.
+    #[cfg(test)]
     pub fn on_commit_snapshot(
         &mut self,
         slot: &Path,
