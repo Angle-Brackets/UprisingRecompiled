@@ -2,6 +2,7 @@
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
   "name": "Kid Icarus: Uprising Recompiled",
+  "handles_discord_presence": true,
   "repo": "Angle-Brackets/UprisingRecompiled",
   "inputs": [
     {
