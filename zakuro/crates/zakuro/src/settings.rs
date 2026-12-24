@@ -274,12 +274,14 @@ impl Screens {
     }
 
     /// the one after it, going round.
+    #[allow(dead_code)]
     pub fn next(self) -> Screens {
         let at = Screens::ALL.iter().position(|&layout| layout == self).unwrap_or(0);
         Screens::ALL[(at + 1) % Screens::ALL.len()]
     }
 
     /// with one screen showing, the other one alone, else the same.
+    #[allow(dead_code)]
     pub fn other_screen(self) -> Screens {
         match self {
             Screens::TopOnly => Screens::BottomOnly,
@@ -3919,7 +3921,7 @@ impl Default for Settings {
             texture_packs: true,
             dump_textures: false,
             native_60fps: false,
-            frame_interpolation: false,
+            frame_interpolation: !cfg!(target_os = "android"),
             recompiled: true,
             scale: 3,
             window_mode: WindowMode::Windowed,
