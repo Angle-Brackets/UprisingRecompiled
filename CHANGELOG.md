@@ -6,7 +6,7 @@ All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **Uprising
 
 ### Added
 - **Play Coins Awarded on Chapter Clear (PC + Android):**
-  - Clearing a Solo chapter now awards **Play Coins** equal to the chapter's intensity rounded up (`+0` to `+10` per clear, capped at the 3DS maximum of `300`) and persists them directly to `gamecoin.dat`, letting you earn coins naturally for the **Idol Toss** egg machine.
+  - Clearing a Solo chapter now awards **Play Coins** equal to the chapter's intensity rounded up (`+0` to `+9` per clear, capped at the 3DS maximum of `300`) and persists them directly to `gamecoin.dat`, letting you earn coins naturally for the **Idol Toss** egg machine.
 - **Keep Display Awake on Controller Input (PC, co-authored with @allie-hawthorne):**
   - Prevents the OS display sleep timer / screensaver from triggering while the window is focused and a gamepad has been active within the last 10 minutes across Windows (`SetThreadExecutionState`), macOS (`NSProcessInfo` `NSActivityIdleDisplaySleepDisabled`), and Linux (D-Bus `ScreenSaver` / `PowerManagement.Inhibit`), releasing immediately on focus loss or idle timeout.
 - **Startup Audio Diagnostics (PC + Android):**
