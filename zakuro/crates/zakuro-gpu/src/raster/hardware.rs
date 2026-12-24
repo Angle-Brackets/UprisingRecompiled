@@ -2040,7 +2040,9 @@ impl Compiler {
         let count = if cfg!(target_os = "horizon") {
             2
         } else if cfg!(target_os = "macos") {
-            thread::available_parallelism().map_or(2, |cores| cores.get().saturating_sub(2).clamp(2, 6))
+            // Keep 2–3 background Metal PSO compiles in flight without
+            // saturating M1/M2 P-cores and starving CPU vertex-shading workers.
+            thread::available_parallelism().map_or(2, |cores| cores.get().saturating_sub(2).clamp(2, 3))
         } else if cfg!(target_os = "android") {
             thread::available_parallelism().map_or(2, |cores| cores.get().saturating_sub(2).clamp(2, 4))
         } else {
@@ -3183,9 +3185,13 @@ impl Hardware {
             let (saved, migrated) = kept_pipelines.as_deref().and_then(read_pipeline_cache).unwrap_or_default();
             // On drivers without pipeline libraries, an empty on-disk pipeline cache cannot hit on
             // synchronous `FAIL_ON_PIPELINE_COMPILE_REQUIRED` lookups, yet stock mobile drivers
-            // (Adreno) can still spend 12–18 ms per miss before failing. Skip cache-only lookups
-            // until a populated cache exists on disk.
-            let cache_control = cache_control && (libraries.is_some() || !saved.is_empty());
+            // (Adreno) can still spend 12–18 ms per miss before failing. On macOS (MoltenVK),
+            // `VkPipelineCache` only caches SPIR-V -> MSL and still runs synchronous Metal PSO
+            // compilation (`newRenderPipelineStateWithDescriptor:`) for 35–95 ms per specialization
+            // even when returning `VK_SUCCESS`, bypassing the background shader compiler threads.
+            let cache_control = cache_control
+                && !cfg!(target_os = "macos")
+                && (libraries.is_some() || !saved.is_empty());
             let pipeline_cache_dirty = migrated || cache_missing;
             let t_cache = std::time::Instant::now();
             let pipeline_cache = device
@@ -5559,12 +5565,30 @@ impl Hardware {
             }
             return None;
         };
-        log::debug!(
-            target: "zakuro_gpu::pipelines",
-            "took pipeline {} from the cache in {:.1} ms",
-            self.pipelines.len() + 1,
-            started.elapsed().as_secs_f64() * 1000.0
-        );
+        let took = started.elapsed().as_secs_f64() * 1000.0;
+        if took >= 2.0 {
+            log::warn!(
+                target: "zakuro_gpu::pipelines",
+                "took pipeline {} from the cache in {took:.1} ms",
+                self.pipelines.len() + 1,
+            );
+            if self.libraries.is_none() {
+                self.slow_cache_misses = self.slow_cache_misses.saturating_add(1);
+                if self.slow_cache_misses >= 2 {
+                    self.cache_control = false;
+                    log::info!(
+                        target: "zakuro_gpu::pipelines",
+                        "disabling synchronous pipeline cache-only lookups after slow hits ({took:.1} ms); compiling asynchronously"
+                    );
+                }
+            }
+        } else {
+            log::debug!(
+                target: "zakuro_gpu::pipelines",
+                "took pipeline {} from the cache in {took:.1} ms",
+                self.pipelines.len() + 1,
+            );
+        }
         if let Some((since, _)) = self.stand_ins.remove(&key) {
             log::info!(target: "zakuro_gpu::pipelines", "generic stand-in ends: its pipeline came after {:.0} ms", since.elapsed().as_secs_f64() * 1000.0);
         }

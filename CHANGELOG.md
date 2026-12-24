@@ -22,6 +22,8 @@ All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **Uprising
   - Marked `"handles_discord_presence": true` in `recomplauncher.json` so launchers defer Discord Rich Presence directly to the game, and updated README architecture/multiplayer diagrams and Japanese ROM documentation.
 
 ### Performance
+- **macOS MoltenVK Shader Compilation Hitch Fix (macOS):**
+  - Disabled synchronous `FAIL_ON_PIPELINE_COMPILE_REQUIRED` pipeline cache lookups on MoltenVK (which still compiled Metal PSOs synchronously on the draw thread for 35–95 ms per lighting specialization instead of using the background compiler pool), added a slow-hit circuit breaker for non-library Vulkan drivers, and capped macOS background compiler threads (`2–3`) to avoid saturating Apple Silicon P-cores during CPU vertex shading.
 - **Android Game Mode, ADPF & Per-Frame GPU Overhead Reduction (Android + PC):**
   - Integrated Android **Game Mode** and **ADPF** (Performance Hint Manager), tuned low-tier mobile defaults, and removed redundant per-frame `GpuCell` barriers.
 
