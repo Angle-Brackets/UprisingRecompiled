@@ -213,6 +213,7 @@ impl System {
             let flags = self.gpu.flags();
             flags.on_together_modal_gpu.store(false, Relaxed);
             flags.on_together_drawer_gpu.store(false, Relaxed);
+            flags.on_together_bonus_choice_gpu.store(false, Relaxed);
             flags.together_rendered_active.store(false, Relaxed);
             flags.together_rendered_valid.store(false, Release);
         }

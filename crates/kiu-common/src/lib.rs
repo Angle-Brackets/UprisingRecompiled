@@ -1400,6 +1400,8 @@ pub struct KiuUiState {
     pub together_dialog_active: bool,
     /// True while Lobby's Set `WEAPONS`/`POWERS` drawer is open (`sub == 3 | 4`).
     pub together_drawer: bool,
+    /// True while Mystery Bonus (`sub == 9`) shows `TAKE` / `CONVERT TO HEARTS` weapon-choice buttons.
+    pub together_bonus_choice: bool,
     /// Short black-screen transition holdover frames preventing `LargeTop` flash while leaving
     /// `ScreenLayout::Together` into `ModeSelect` / `WeaponSelect` / `Mystery Bonus`.
     pub together_hold: u8,
@@ -1445,6 +1447,7 @@ impl KiuUiState {
             together_modal: false,
             together_dialog_active: false,
             together_drawer: false,
+            together_bonus_choice: false,
             together_hold: 0,
             large_top_debounce: 0,
             together_hide_teams: false,
@@ -1528,6 +1531,9 @@ impl KiuUiState {
         if self.together_drawer {
             flags |= 4;
         }
+        if self.together_bonus_choice {
+            flags |= 8;
+        }
         (self.together_sub, flags)
     }
 
@@ -1538,6 +1544,7 @@ impl KiuUiState {
         self.together_modal = false;
         self.together_dialog_active = false;
         self.together_drawer = false;
+        self.together_bonus_choice = false;
         self.mp_orig_save_name = None;
     }
 
@@ -1995,6 +2002,7 @@ impl KiuUiState {
                 // (`sub 0`, flags `0`) so non-native subs (`1 | 5`) never paint borders over black.
                 self.together_modal = false;
                 self.together_drawer = false;
+                self.together_bonus_choice = false;
                 Some((TOGETHER_SUB_ROOT, 0))
             } else {
                 let sub = if gpu_rendered_active {
@@ -2030,11 +2038,15 @@ impl KiuUiState {
                     && !self.together_modal
                     && (!gpu_rendered_valid || gpu_rendered_active)
                     && gpu_flags.on_together_drawer_gpu.load(Ordering::Relaxed);
+                self.together_bonus_choice = sub == TOGETHER_SUB_BONUS
+                    && (!gpu_rendered_valid || gpu_rendered_active)
+                    && gpu_flags.on_together_bonus_choice_gpu.load(Ordering::Relaxed);
                 Some(self.effective_together_state())
             }
         } else {
             self.together_modal = false;
             self.together_drawer = false;
+            self.together_bonus_choice = false;
             None
         };
 

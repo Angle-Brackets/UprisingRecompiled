@@ -604,6 +604,24 @@ impl KiuSaveTracker {
         Self::default()
     }
 
+    /// Pre-seeds per-slot baselines from any existing `01.SAV`–`03.SAV` files on disk
+    /// at KIU boot so loading straight into a mid-chapter save state still detects the
+    /// very first chapter clear delta (awarding Play Coins and achievements live).
+    pub fn seed_existing_slots(&mut self, user_dir: &Path, program_id: u64) {
+        let archive = zakuro_core::services::host_archive::HostArchive::save_data(user_dir, program_id);
+        for slot in ["01.SAV", "02.SAV", "03.SAV"] {
+            let Ok(path) = archive.resolve(slot) else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if let Some(snap) = KiuSaveSnapshot::parse(&bytes) {
+                self.baselines.entry(path).or_insert(snap);
+            }
+        }
+    }
+
     /// Processes a single [`SaveFsEvent`] drained from `fs:USER`, forwarding
     /// events to RecompLauncher (`client`) and returning any snapshot/unlocks
     /// for the local standalone achievement store & toast queue.
@@ -1373,5 +1391,40 @@ mod tests {
             &client,
         );
         assert_eq!(win_clear, Some((5, 7.3)));
+    }
+
+    #[test]
+    fn tracker_seed_existing_slots_detects_first_clear_without_prior_read() {
+        let set_u32 = |buf: &mut [u8], offset: usize, val: u32| {
+            buf[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        let pid = kiu_common::KIU_USA_PROGRAM_ID;
+        let dir = std::env::temp_dir().join(format!("zakuro_seed_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let archive = zakuro_core::services::host_archive::HostArchive::save_data(&dir, pid);
+        let slot_path = archive.resolve("01.SAV").unwrap();
+        std::fs::create_dir_all(slot_path.parent().unwrap()).unwrap();
+
+        let mut s0 = blank_save();
+        set_u32(&mut s0, SOLO_CHAPTERS_CLEARED_OFFSET, 10);
+        std::fs::write(&slot_path, &s0).unwrap();
+
+        let mut tracker = KiuSaveTracker::new();
+        tracker.seed_existing_slots(&dir, pid);
+
+        let mut s1 = s0.clone();
+        set_u32(&mut s1, SOLO_CHAPTERS_CLEARED_OFFSET, 11);
+        set_u32(&mut s1, LAST_SOLO_CHAPTER_OFFSET, 0);
+        set_f32(&mut s1, LAST_SOLO_INTENSITY_OFFSET, 9.0);
+        s1[LAST_SOLO_FLAGS_OFFSET] = 0x03;
+        std::fs::write(&slot_path, &s1).unwrap();
+
+        let client = Client::disabled();
+        let update = tracker
+            .handle_event(SaveFsEvent::CommittedSlot(slot_path), 100, &client)
+            .expect("tracker update");
+        assert_eq!(update.cleared_chapter, Some((1, 9.0)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

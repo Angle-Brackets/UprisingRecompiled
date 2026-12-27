@@ -284,6 +284,7 @@ pub struct Flags {
     pub together_modal: std::sync::atomic::AtomicBool,
     pub on_together_modal_gpu: std::sync::atomic::AtomicBool,
     pub on_together_drawer_gpu: std::sync::atomic::AtomicBool,
+    pub on_together_bonus_choice_gpu: std::sync::atomic::AtomicBool,
     pub together_rendered_valid: std::sync::atomic::AtomicBool,
     pub together_rendered_active: std::sync::atomic::AtomicBool,
     pub together_rendered_sub: std::sync::atomic::AtomicU8,
@@ -690,6 +691,11 @@ impl Gpu {
                 .on_together_drawer_gpu
                 .store(self.resources.portraits.together_drawer_open, Relaxed);
             self.flags
+                .on_together_bonus_choice_gpu
+                .store(self.resources.portraits.together_bonus_choice_seen, Relaxed);
+            self.resources.portraits.together_bonus_choice_active =
+                self.resources.portraits.together_bonus_choice_seen;
+            self.flags
                 .together_rendered_sub
                 .store(self.resources.portraits.together_sub, Relaxed);
             self.flags
@@ -722,6 +728,7 @@ impl Gpu {
             self.resources.portraits.together_bot_painted = false;
             self.resources.portraits.together_modal_seen = false;
             self.resources.portraits.together_drawer_open = false;
+            self.resources.portraits.together_bonus_choice_seen = false;
             self.resources.portraits.item_card_box = None;
         }
         if !dual_screen_active()
@@ -1155,6 +1162,10 @@ impl Gpu {
         p.together_sub = sub;
         p.together_modal = dialog_active;
         p.together_suppressed = false;
+        if !menu_active || sub != 9 {
+            p.together_bonus_choice_seen = false;
+            p.together_bonus_choice_active = false;
+        }
         // Direct entry into Power Configurator (`180.zrc`) from Together Lobby (`sub 3`)
         // or Gear Sets (`sub 4`) bypasses Solo Gear Hub; keep `power_bot_latched` armed
         // while in `sub 3 | 4` (surviving the black load frames into `180.zrc`) and disarm

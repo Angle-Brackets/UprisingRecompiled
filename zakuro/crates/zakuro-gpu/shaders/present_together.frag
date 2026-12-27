@@ -604,13 +604,15 @@ void main() {
             float tx = mix(17.0, 383.0, (p.x - 18.0) / (W - 36.0));
             col = sample_top(vec2(tx / 400.0, uv.y), dp / vec2(W, 240.0));
         }
-        vec3 ref_bg = sample_bot_fast(vec2(160.0 / 320.0, 108.0 / 240.0));
+        vec3 ref_bg = sample_bot_fast(vec2(4.0 / 320.0, 236.0 / 240.0));
         float ref_blue = ref_bg.b - max(ref_bg.r, ref_bg.g);
-        const vec2 probes[2] = vec2[2](
+        const vec2 probes[4] = vec2[4](
+            vec2(160.0 / 320.0, 108.0 / 240.0),
             vec2(160.0 / 320.0, 8.0 / 240.0),
-            vec2(8.0 / 320.0, 120.0 / 240.0)
+            vec2(8.0 / 320.0, 120.0 / 240.0),
+            vec2(316.0 / 320.0, 236.0 / 240.0)
         );
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < 4; i++) {
             vec3 cand = sample_bot_fast(probes[i]);
             float b = cand.b - max(cand.r, cand.g);
             if (b > ref_blue) {
@@ -620,13 +622,17 @@ void main() {
         }
         if (ref_blue > 0.05) {
             float vis = clamp(ref_blue, 0.0, 1.0);
-            // Upper-right yellow description banner (exact 1:1, uncropped, clear of
-            // `MYSTERY BONUS`, player name, center 3D reward icon, and right gold border).
-            vec2 d_lo = vec2(252.0, 40.0);
-            vec2 d_hi = vec2(410.0, 69.6);
+            bool weapon_choice = (tflags & 8) != 0;
+            // Upper-right card/banner:
+            // - Weapon choice (`TAKE` / `CONVERT TO HEARTS` active): full 320x156 Weapon
+            //   Stats Card (Ranged/Melee stars, Value, up to 6 modifiers) at exact 1:1
+            //   aspect ratio, aligned flush above the choice buttons (`y = 40..128.7`).
+            // - Power / Idol reward: 320x60 yellow description banner (`y = 40..69.6`).
+            vec2 d_lo = weapon_choice ? vec2(230.0, 40.0) : vec2(252.0, 40.0);
+            vec2 d_hi = weapon_choice ? vec2(412.0, 128.7) : vec2(410.0, 69.6);
             if (p.x >= d_lo.x && p.x <= d_hi.x && p.y >= d_lo.y && p.y <= d_hi.y) {
-                vec2 src_lo = vec2(0.0, 21.0);
-                vec2 src_hi = vec2(320.0, 81.0);
+                vec2 src_lo = weapon_choice ? vec2(0.0, 0.0) : vec2(0.0, 21.0);
+                vec2 src_hi = weapon_choice ? vec2(320.0, 156.0) : vec2(320.0, 81.0);
                 vec2 d_px = mix(src_lo, src_hi, (p - d_lo) / (d_hi - d_lo));
                 vec2 d_uv = d_px / vec2(320.0, 240.0);
                 vec2 d_duv = dp * ((src_hi - src_lo) / (d_hi - d_lo)) / vec2(320.0, 240.0);

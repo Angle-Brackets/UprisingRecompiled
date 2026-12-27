@@ -1046,6 +1046,9 @@ struct Running {
     kiu_save_tracker: recomp_ach::KiuSaveTracker,
     /// Guest address of KIU's `SoundEngine*` singleton (resolved via `.text` scan at boot).
     kiu_sound_engine_ptr: Option<u32>,
+    /// Guest address of KIU's `PlayCoinManager` singleton (`[addr + 0]` holds the live `u16`
+    /// Play Coin count cached from `gamecoin.dat`, resolved via `.text` scan at boot).
+    kiu_play_coin_singleton: Option<u32>,
     /// True once host Voice Lines volume scaling has modified `nw::snd::SoundPlayer::mVolume`.
     kiu_voice_vol_active: bool,
     /// Last observed `kiu_common::native_60fps_active()` state so transitions reset interpolation pacing cleanly.
@@ -1067,12 +1070,21 @@ impl Running {
         } else {
             discord::RomChapterIndex::default()
         };
-        let kiu_sound_engine_ptr = if is_kiu {
+        let (kiu_sound_engine_ptr, kiu_play_coin_singleton) = if is_kiu {
             let text = system.title.as_ref().map(|t| (t.exheader.text.address, t.exheader.text.size));
-            text.and_then(|(addr, size)| find_kiu_sound_engine_ptr(&mut system.memory, addr, size))
+            (
+                text.and_then(|(addr, size)| find_kiu_sound_engine_ptr(&mut system.memory, addr, size)),
+                text.and_then(|(addr, size)| find_kiu_play_coin_singleton(&mut system.memory, addr, size)),
+            )
         } else {
-            None
+            (None, None)
         };
+        #[cfg(not(target_os = "horizon"))]
+        let mut kiu_save_tracker = recomp_ach::KiuSaveTracker::new();
+        #[cfg(not(target_os = "horizon"))]
+        if is_kiu {
+            kiu_save_tracker.seed_existing_slots(&system.services.fs.user_dir, system.kernel.program_id);
+        }
         #[cfg(not(target_os = "horizon"))]
         let mut recomp_ach = recomp_ach::Client::from_env();
         #[cfg(not(target_os = "horizon"))]
@@ -1102,8 +1114,9 @@ impl Running {
             #[cfg(not(target_os = "horizon"))]
             recomp_ach,
             #[cfg(not(target_os = "horizon"))]
-            kiu_save_tracker: recomp_ach::KiuSaveTracker::new(),
+            kiu_save_tracker,
             kiu_sound_engine_ptr,
+            kiu_play_coin_singleton,
             kiu_voice_vol_active: false,
             prev_native_60fps_active: false,
         }
@@ -1161,6 +1174,74 @@ fn find_kiu_sound_engine_ptr(
             }
         }
         off += 4;
+    }
+    None
+}
+
+/// Scans KIU's loaded `.text` segment once to locate the guest address of KIU's
+/// `PlayCoinManager` singleton (e.g. `0x00D636B0` on USA, region-independent across
+/// USA/EUR/JPN), whose first `u16` caches the `gamecoin.dat` Play Coin balance.
+fn find_kiu_play_coin_singleton(
+    memory: &mut zakuro_core::memory::Memory,
+    text_addr: u32,
+    text_size: u32,
+) -> Option<u32> {
+    // Unique 44-byte sequence: tail of `PlayCoinManager::ReloadFromDisk` immediately
+    // followed by `PlayCoinManager::PlayCoinManager` (`mov r1, #0; strh r1, [r0]; bx lr`).
+    const SIG: [u8; 44] = [
+        0x02, 0x01, 0x00, 0xE2, // and r0, r0, #0x80000000
+        0x00, 0x00, 0x50, 0xE3, // cmp r0, #0
+        0xB0, 0x00, 0xDD, 0xA1, // ldrhge r0, [sp]
+        0x00, 0x00, 0xA0, 0xB3, // movlt r0, #0
+        0xB0, 0x00, 0xC4, 0xE1, // strh r0, [r4]
+        0x00, 0x00, 0xA0, 0xB3, // movlt r0, #0
+        0x01, 0x00, 0xA0, 0xA3, // movge r0, #1
+        0x38, 0x80, 0xBD, 0xE8, // pop {r3, r4, r5, pc}
+        0x00, 0x10, 0xA0, 0xE3, // mov r1, #0
+        0xB0, 0x10, 0xC0, 0xE1, // strh r1, [r0]
+        0x1E, 0xFF, 0x2F, 0xE1, // bx lr
+    ];
+    let size = usize::try_from(text_size).ok()?;
+    if size < SIG.len() + 8 || size > 32 * 1024 * 1024 {
+        return None;
+    }
+    let mut code = vec![0u8; size];
+    memory.read_bytes(text_addr, &mut code);
+    let mut ctor_addr = None;
+    let mut off = 0usize;
+    while off + SIG.len() <= code.len() {
+        if code[off..off + SIG.len()] == SIG {
+            ctor_addr = Some(text_addr.wrapping_add((off + 32) as u32));
+            break;
+        }
+        off += 4;
+    }
+    let ctor_addr = ctor_addr?;
+    // Find `ldr r0, [pc, #imm]; bl <ctor_addr>` inside `PlayCoinManager::GetInstance()`.
+    let mut scan = 4usize;
+    while scan + 4 <= code.len() {
+        let word = u32::from_le_bytes(code[scan..scan + 4].try_into().ok()?);
+        if (word & 0xFF00_0000) == 0xEB00_0000 {
+            let mut imm = (word & 0x00FF_FFFF) as i32;
+            if (imm & 0x0080_0000) != 0 {
+                imm |= !0x00FF_FFFF_u32 as i32;
+            }
+            let target = text_addr.wrapping_add(scan as u32).wrapping_add(8).wrapping_add((imm * 4) as u32);
+            if target == ctor_addr {
+                let prev = u32::from_le_bytes(code[scan - 4..scan].try_into().ok()?);
+                if (prev & 0xFFFF_F000) == 0xE59F_0000 {
+                    let lit_off = (scan - 4) + 8 + (prev & 0x0FFF) as usize;
+                    if lit_off + 4 <= code.len() {
+                        let singleton = u32::from_le_bytes(code[lit_off..lit_off + 4].try_into().ok()?);
+                        if (0x0010_0000..0x4000_0000).contains(&singleton) && (singleton & 1) == 0 {
+                            log::info!("kiu: resolved PlayCoinManager singleton at 0x{singleton:08X}");
+                            return Some(singleton);
+                        }
+                    }
+                }
+            }
+        }
+        scan += 4;
     }
     None
 }
@@ -9268,6 +9349,12 @@ impl App {
                                     coins,
                                 )
                             {
+                                // KIU caches `gamecoin.dat` inside `PlayCoinManager` at boot and
+                                // only reloads on Home Menu / sleep resume, so update the live
+                                // `u16` in guest RAM immediately for Vault -> Idol Toss.
+                                if let Some(singleton) = game.kiu_play_coin_singleton {
+                                    game.system.memory.write_bytes(singleton, &new_coins.to_le_bytes());
+                                }
                                 log::info!(
                                     "kiu: awarded +{coins} Play Coin(s) for clearing Chapter {chapter} at Intensity {intensity:.1} ({old_coins} -> {new_coins})"
                                 );

@@ -2999,6 +2999,10 @@ pub struct Hardware {
     pushed_descriptors: [Option<PushedBinding>; 9],
     /// the index buffer currently bound at offset 0 (`UINT32`) on `self.commands`.
     bound_index_buffer: Option<vk::Buffer>,
+    /// True on Intel Windows Vulkan drivers (`vendor_id == 0x8086`), which hit
+    /// `VK_ERROR_DEVICE_LOST` on partial push-descriptor updates, reused index
+    /// buffer bindings with non-zero `first_index`, or batched tiled transfers.
+    intel_windows: bool,
     /// cached `(key, resolved_height, color_idx, depth_idx)` for the last draw
     /// target lookup, cleared whenever `self.surfaces` changes length/order.
     last_target: Option<(TargetKey, u32, usize, Option<usize>)>,
@@ -3402,6 +3406,7 @@ impl Hardware {
                 last_draw_state: None,
                 pushed_descriptors: [None; 9],
                 bound_index_buffer: None,
+                intel_windows: cfg!(target_os = "windows") && properties.vendor_id == 0x8086,
                 last_target: None,
                 checked_epoch: 1,
                 vertex_scratch: Vec::new(),
@@ -7242,13 +7247,15 @@ impl Hardware {
             }
         }
         let is_push = self.push.is_push();
-        let any_changed = (0..9).any(|b| wanted[b].is_some() && self.pushed_descriptors[b] != wanted[b]);
+        let skip_unchanged_push = is_push && !self.intel_windows;
+        let any_changed = self.intel_windows
+            || (0..9).any(|b| wanted[b].is_some() && self.pushed_descriptors[b] != wanted[b]);
         let mut writes = [vk::WriteDescriptorSet::default(); 9];
         let mut count = 0usize;
         if any_changed {
             for b in 0..9 {
                 let Some(binding) = wanted[b] else { continue };
-                if is_push && self.pushed_descriptors[b] == Some(binding) {
+                if skip_unchanged_push && self.pushed_descriptors[b] == Some(binding) {
                     continue;
                 }
                 writes[count] = match b {
@@ -7412,7 +7419,7 @@ impl Hardware {
                 }
             };
             debug_assert_eq!(index_offset % 4, 0);
-            if index_offset % 4 == 0 {
+            if !self.intel_windows && index_offset % 4 == 0 {
                 if self.bound_index_buffer != Some(index_buf) {
                     device.cmd_bind_index_buffer(commands, index_buf, 0, vk::IndexType::UINT32);
                     self.bound_index_buffer = Some(index_buf);
@@ -7441,6 +7448,8 @@ impl Hardware {
     fn begin_rendering_into(&mut self, color: usize, color_view: vk::ImageView, depth_view: Option<vk::ImageView>, scale: u32) {
         self.renderings += 1;
         self.last_draw_state = None;
+        self.pushed_descriptors = [None; 9];
+        self.bound_index_buffer = None;
         let surface = &self.surfaces[color];
         let area = vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
@@ -7759,6 +7768,8 @@ impl Hardware {
             if twinned && self.direct {
                 self.upright_image(target, true)?;
             }
+            self.submit()?;
+        } else if self.intel_windows {
             self.submit()?;
         }
         Ok(true)

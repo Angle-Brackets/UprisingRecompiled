@@ -1467,6 +1467,10 @@ pub struct Resources {
     /// the draw whose vertices a helper is shading, which is drawn once the
     /// next one has gone to shade too, see finish_pending.
     pending: std::collections::VecDeque<Pending>,
+    /// true while inside `rasterize_now`, preventing recursive `rasterize` calls
+    /// (such as HUD/menu transforms with `portraits.adding = true` or software
+    /// fallbacks) from draining newer draws out of `pending` out of order.
+    rasterizing: bool,
     pub textures: TextureCache,
     pub light_tables: Tables,
     pub proctex_tables: crate::proctex::Tables,
@@ -1859,6 +1863,9 @@ pub(crate) struct Portraits {
     pub(crate) together_drawer_open: bool,
     /// whether Mystery Bonus (`sub == 9`) drew on-screen `TAKE` / `CONVERT TO HEARTS` buttons this frame.
     pub(crate) together_bonus_choice_seen: bool,
+    /// whether Mystery Bonus (`sub == 9`) had active weapon-choice buttons on the previous frame
+    /// (latched so the tall Weapon Stats Card drawn BEFORE the choice buttons isn't clipped).
+    pub(crate) together_bonus_choice_active: bool,
     /// whether the bottom screen drew a large dialogue portrait since the
     /// frontend last asked, see note_big_portrait: a conversation in a
     /// battle, before the player has control, that the game's overrides say
@@ -7683,11 +7690,13 @@ fn draw_together_bonus_bot<M: GpuMemory>(
     }
 
     // 4. Per-triangle filter:
-    //    - Always keep the yellow weapon/power/idol description banner & text (`cy < 105.0`).
-    //    - In the lower half (`cy >= 105.0`), drop the 6-player reward list completely; keep ONLY
-    //      weapon-choice button glow / heart-value bubble / heart-value text (`cy >= 150.0` and
-    //      inset `tl >= 10.0 && tr <= 310.0`) when `TAKE` / `CONVERT TO HEARTS` are active!
-    let choice_active = resources.portraits.together_bonus_choice_seen;
+    //    - On Power/Idol rewards, keep the yellow description banner & text (`cy = 10..105`).
+    //    - On Weapon rewards (`TAKE` / `CONVERT TO HEARTS` active), keep the full tall
+    //      Weapon Stats Card (`cy = 0..156`: Ranged/Melee stars, Value, and all 6 modifiers)
+    //      plus the weapon-choice button glow / heart-value bubble (`cy >= 150`, inset `10..310`).
+    //    - Drop the 6-player reward list in the lower half (`cy >= 105`) when choice buttons are absent.
+    let choice_active = resources.portraits.together_bonus_choice_seen
+        || resources.portraits.together_bonus_choice_active;
     let is_heart_bubble = textured
         && ((dims == (64 << 16 | 32) && fmt == TextureFormat::Etc1A4)
             || (dims == (64 << 16 | 64) && fmt == TextureFormat::Etc1A4))
@@ -7702,7 +7711,11 @@ fn draw_together_bonus_bot<M: GpuMemory>(
         let tl = pts[0][0].min(pts[1][0]).min(pts[2][0]);
         let tr = pts[0][0].max(pts[1][0]).max(pts[2][0]);
         let cy = (pts[0][1] + pts[1][1] + pts[2][1]) / 3.0;
-        let keep_banner = cy >= 10.0 && cy < 105.0;
+        let keep_banner = if choice_active {
+            cy >= 0.0 && cy < 156.0
+        } else {
+            cy >= 10.0 && cy < 105.0
+        };
         let keep_choice = choice_active && cy >= 150.0 && tl >= 10.0 && tr <= 310.0;
         if keep_banner || keep_choice || (choice_active && is_heart_bubble) {
             kept.extend_from_slice(&tri);
@@ -14073,11 +14086,21 @@ fn clip_and_place_hardware(
 /// CPU decodes then.
 /// draws vertices, after the draw before them, which may still wait for its.
 fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Resources, vertices: Vertices) -> Option<u32> {
-    finish_pending(memory, resources);
+    if !resources.rasterizing {
+        finish_pending(memory, resources);
+    }
     rasterize_now(registers, memory, resources, vertices)
 }
 
 fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Resources, vertices: Vertices) -> Option<u32> {
+    let prev = resources.rasterizing;
+    resources.rasterizing = true;
+    let res = rasterize_now_inner(registers, memory, resources, vertices);
+    resources.rasterizing = prev;
+    res
+}
+
+fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Resources, vertices: Vertices) -> Option<u32> {
     if portraits_on() && !resources.portraits.adding {
         if read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0 && read_float24(registers, REG_VIEWPORT_HEIGHT) == 200.0 {
             note_top_buffer(registers, resources);
@@ -22239,5 +22262,132 @@ pub(crate) mod tests {
         note_title_draw(&top_tex_regs(128, 64, TextureFormat::Etc1A4), &mut p3, 1530);
         note_title_draw(&top_tex_regs(256, 256, TextureFormat::Etc1), &mut p3, 186);
         assert!(p3.weapon_active && p3.weapon_sub == 5 && p3.together_suppressed);
+    }
+
+    #[test]
+    fn shade_ahead_pending_health_draws_all_scale_without_skipping() {
+        let prev_aspect = crate::top_aspect();
+        let prev_scale = crate::hud_scale();
+        let prev_cfg = hud_config();
+
+        crate::set_top_aspect(5.0 / 3.0);
+        crate::set_hud_scale(1.0);
+        set_hud_config(HudConfig {
+            show_health: true,
+            show_score: true,
+            health_scale: 0.5,
+            ..HudConfig::default()
+        });
+
+        let mut top_regs = target_registers();
+        sized(&mut top_regs, 240, 400);
+        let color_paddr = 0x1808_0000u32;
+        top_regs[REG_COLOR_BUFFER_ADDRESS] = color_paddr >> 3;
+
+        let make_quad = |x0: f32, y0: f32, x1: f32, y1: f32, color: [f32; 4]| -> Vec<Vertex> {
+            let v = |sx: f32, sy: f32| {
+                let bx = 240.0 - sy;
+                let by = 400.0 - sx;
+                Vertex {
+                    clip: [bx / 120.0 - 1.0, by / 200.0 - 1.0, -0.5, 1.0],
+                    color,
+                    ..Vertex::default()
+                }
+            };
+            vec![v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y0), v(x1, y1), v(x0, y1)]
+        };
+
+        // Two consecutive Health Bar draws queued into `resources.pending` (Android shade-ahead):
+        // Draw 1: red fill (`x=20..120, y=12..24`), Draw 2: green frame (`x=20..120, y=24..36`).
+        // Both must shrink by 0.5x (`x=10..60, y=6..18`), leaving `(80, 30)` completely unpainted!
+        let draw1 = make_quad(20.0, 12.0, 120.0, 24.0, [1.0, 0.0, 0.0, 1.0]);
+        let draw2 = make_quad(20.0, 24.0, 120.0, 36.0, [0.0, 1.0, 0.0, 1.0]);
+
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+        resources.portraits.in_battle = true;
+        resources.portraits.active_battle = true;
+        resources.portraits.top = Some([
+            top_regs[REG_COLOR_BUFFER_ADDRESS],
+            top_regs[REG_COLOR_BUFFER_FORMAT],
+            top_regs[REG_FRAMEBUFFER_DIMENSIONS],
+        ]);
+        resources.refresh_hud_cfg();
+
+        for verts in [draw1, draw2] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(std::sync::Arc::new(verts)).unwrap();
+            resources.pending.push_back(Pending {
+                registers: top_regs.clone(),
+                shaded: rx,
+                order: None,
+                cache_key: None,
+                signature: None,
+            });
+        }
+
+        finish_pending(&mut memory, &mut resources);
+
+        let sample_top = |mem: &mut ConsoleMemory, sx: u32, sy: u32| -> [u8; 4] {
+            let bx = 239 - sy;
+            let by = 399 - sx;
+            let at = mem.translate(color_paddr) + crate::format::morton_offset(bx, 399 - by, 240, 4);
+            let mut raw = [0u8; 4];
+            mem.read(at, &mut raw);
+            ColorFormat::Rgba8.decode(&raw)
+        };
+
+        // Draw 1 shrunk to x=10..60, y=6..12 -> (30, 9) should be red.
+        let p1 = sample_top(&mut memory, 30, 9);
+        assert!(p1[3] > 200 && p1[0] > 200, "Draw 1 should land at shrunk (30, 9), got {p1:?}");
+        // Draw 2 shrunk to x=10..60, y=12..18 -> (30, 15) should be green.
+        let p2 = sample_top(&mut memory, 30, 15);
+        assert!(p2[3] > 200 && p2[1] > 200, "Draw 2 should land at shrunk (30, 15), got {p2:?}");
+        // Unscaled Draw 2 location (80, 30) MUST remain empty (previously leaked at 1.0x!).
+        let unscaled = sample_top(&mut memory, 80, 30);
+        assert_eq!(unscaled, [0, 0, 0, 0], "Draw 2 must NOT render unscaled at (80, 30), got {unscaled:?}");
+
+        crate::set_top_aspect(prev_aspect);
+        crate::set_hud_scale(prev_scale);
+        set_hud_config(prev_cfg);
+    }
+
+    #[test]
+    fn together_bonus_weapon_choice_preserves_full_weapon_stats_card() {
+        let mut regs = target_registers();
+        sized(&mut regs, 240, 320);
+        regs[REG_COLOR_BUFFER_ADDRESS] = 0x1808_0000 >> 3;
+
+        let make_bot_quad = |x0: f32, y0: f32, x1: f32, y1: f32| -> Vec<Vertex> {
+            let v = |sx: f32, sy: f32| {
+                let bx = 240.0 - sy;
+                let by = 320.0 - sx;
+                Vertex {
+                    clip: [bx / 120.0 - 1.0, by / 160.0 - 1.0, -0.5, 1.0],
+                    color: [1.0, 1.0, 0.0, 1.0],
+                    ..Vertex::default()
+                }
+            };
+            vec![v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y0), v(x1, y1), v(x0, y1)]
+        };
+
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+        resources.portraits.together_menu_active = true;
+        resources.portraits.together_sub = 9;
+        // Latched from previous frame's TAKE / CONVERT TO HEARTS buttons:
+        resources.portraits.together_bonus_choice_active = true;
+
+        // Lower modifier row of Weapon Stats Card (by = 110..150, previously clipped at cy < 105!).
+        let card_bottom = make_bot_quad(20.0, 110.0, 300.0, 150.0);
+        let drawn = draw_together_bonus_bot(&regs, &mut memory, &mut resources, card_bottom);
+        assert!(drawn.unwrap_or(0) > 0, "weapon stats card lower half (by=110..150) must be kept when choice buttons are active");
+
+        // When choice buttons are NOT active (Power/Idol reward), the 6-player list at by=110..150 is dropped.
+        resources.portraits.together_bonus_choice_active = false;
+        resources.portraits.together_bonus_choice_seen = false;
+        let list_row = make_bot_quad(20.0, 110.0, 300.0, 150.0);
+        let dropped = draw_together_bonus_bot(&regs, &mut memory, &mut resources, list_row);
+        assert_eq!(dropped, Some(0), "6-player list row must remain dropped on Power/Idol reward");
     }
 }
