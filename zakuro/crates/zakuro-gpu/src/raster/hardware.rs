@@ -10885,7 +10885,12 @@ pub(crate) fn render_device(
             use_compat_khr = true;
         }
     }
-    let use_push_descriptor = !force_compat && has_extension(&available, ash::khr::push_descriptor::NAME);
+    let intel_windows = cfg!(target_os = "windows") && properties.vendor_id == 0x8086;
+    // Intel Windows Vulkan drivers (Arc Alchemist A580 #104, Battlemage B390 #101)
+    // corrupt textures/meshes or hit VK_ERROR_DEVICE_LOST with VK_KHR_push_descriptor;
+    // use standard descriptor pools on Intel Windows while keeping native Vulkan 1.3.
+    let use_push_descriptor =
+        !force_compat && !intel_windows && has_extension(&available, ash::khr::push_descriptor::NAME);
     let mut extensions = Vec::new();
     if use_push_descriptor {
         extensions.push(ash::khr::push_descriptor::NAME.as_ptr());
@@ -11033,7 +11038,7 @@ pub(crate) fn render_device(
             vk::api_version_major(effective_ver),
             vk::api_version_minor(effective_ver),
         ),
-        using_compat_fallback: use_compat_khr || !use_push_descriptor,
+        using_compat_fallback: use_compat_khr || (!use_push_descriptor && !intel_windows),
         using_descriptor_pool_fallback: !use_push_descriptor,
         custom_driver_name: crate::device::active_custom_driver_name(),
         driver_name,
