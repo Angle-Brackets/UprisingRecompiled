@@ -11026,6 +11026,8 @@ pub(crate) fn render_device(
     // SAFETY: a queue the device was made with
     let queue = unsafe { device.get_device_queue(family, 0) };
     let (_entry, instance) = (entry.clone(), instance.clone());
+    let (driver_name, driver_info, driver_version_raw, driver_version_label) =
+        crate::device::query_driver_metadata(&instance, physical, &properties, &available);
     let compat = crate::device::VulkanCompatInfo {
         api_version: (
             vk::api_version_major(effective_ver),
@@ -11034,6 +11036,10 @@ pub(crate) fn render_device(
         using_compat_fallback: use_compat_khr || !use_push_descriptor,
         using_descriptor_pool_fallback: !use_push_descriptor,
         custom_driver_name: crate::device::active_custom_driver_name(),
+        driver_name,
+        driver_info,
+        driver_version_raw,
+        driver_version_label,
     };
     log::info!(
         "Vulkan renderer path: {} (push_descriptor={use_push_descriptor}, compat_khr={use_compat_khr}, cache_control={cache_control})",

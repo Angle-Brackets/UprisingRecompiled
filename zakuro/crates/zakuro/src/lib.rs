@@ -3308,12 +3308,48 @@ impl ApplicationHandler for App {
                 self.menus.gpu_name = profile.name.clone();
                 self.menus.vulkan_compat = Some(profile.compat.clone());
                 log::info!(
-                    "GPU adapter: {} ({:?}, {} MiB VRAM) — {}",
+                    "GPU adapter: {} ({:?}, {} MiB VRAM) — {}{}",
                     profile.name,
                     profile.tier,
                     profile.device_local_mb,
-                    profile.compat.summary()
+                    profile.compat.summary(),
+                    profile
+                        .compat
+                        .driver_summary()
+                        .map(|d| format!(" · driver: {d}"))
+                        .unwrap_or_default()
                 );
+                let forced_vk11 = std::env::var("ZAKURO_FORCE_VK11_FALLBACK")
+                    .ok()
+                    .as_deref()
+                    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+                if let Some(reason) = profile.compat.outdated_driver_reason(
+                    profile.vendor_id,
+                    cfg!(target_os = "windows"),
+                    !cfg!(any(target_os = "android", target_os = "macos", target_os = "horizon")),
+                    forced_vk11,
+                ) {
+                    log::warn!(
+                        "outdated GPU driver detected on {}: {reason}{}",
+                        profile.name,
+                        profile
+                            .compat
+                            .driver_summary()
+                            .map(|d| format!(" (driver: {d})"))
+                            .unwrap_or_default()
+                    );
+                    let fp = profile.compat.driver_fingerprint(profile.vendor_id);
+                    if self.menus.message.is_none() && self.settings.dismissed_driver_warning != fp {
+                        self.menus.message = Some(format!(
+                            "Outdated GPU driver detected on {}: {reason}.\n\n\
+                             You can still play, but updating your graphics driver is strongly \
+                             recommended to avoid missing textures, flickering, or crashes.",
+                            profile.name
+                        ));
+                        self.settings.dismissed_driver_warning = fp;
+                        self.settings.save();
+                    }
+                }
                 if self.fresh_kiu_defaults {
                     self.fresh_kiu_defaults = false;
                     let preconfigured = &self.preconfigured_keys;

@@ -3902,6 +3902,9 @@ pub struct Settings {
     /// Dual-screen Android handheld / external monitor routing (Bottom or Top on 2nd display).
     #[serde(default)]
     pub android_secondary_display: SecondaryDisplayMode,
+    /// Fingerprint of the outdated GPU driver notice already shown to the user once.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dismissed_driver_warning: String,
 }
 
 impl Default for Settings {
@@ -4028,6 +4031,7 @@ impl Default for Settings {
             android_custom_driver_name: None,
             android_orientation: AndroidOrientation::Auto,
             android_secondary_display: SecondaryDisplayMode::Off,
+            dismissed_driver_warning: String::new(),
         }
     }
 }

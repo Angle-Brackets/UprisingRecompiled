@@ -524,6 +524,10 @@ impl VulkanPresenter {
         let compat = shared.as_deref().map_or_else(
             || {
                 let effective_ver = properties.api_version.min(api_version);
+                let available = unsafe { instance.enumerate_device_extension_properties(physical_device) }
+                    .unwrap_or_default();
+                let (driver_name, driver_info, driver_version_raw, driver_version_label) =
+                    crate::device::query_driver_metadata(&instance, physical_device, &properties, &available);
                 super::VulkanCompatInfo {
                     api_version: (
                         vk::api_version_major(effective_ver),
@@ -532,6 +536,10 @@ impl VulkanPresenter {
                     using_compat_fallback: effective_ver < vk::API_VERSION_1_3,
                     using_descriptor_pool_fallback: false,
                     custom_driver_name: crate::device::active_custom_driver_name(),
+                    driver_name,
+                    driver_info,
+                    driver_version_raw,
+                    driver_version_label,
                 }
             },
             |s| s.compat.clone(),

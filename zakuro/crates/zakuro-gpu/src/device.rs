@@ -427,6 +427,64 @@ pub(crate) fn query_fifo_latest_ready_extension(
     (feat.present_mode_fifo_latest_ready == vk::TRUE).then_some(ext_name)
 }
 
+/// Decodes `VkPhysicalDeviceProperties::driverVersion` according to vendor convention.
+pub(crate) fn format_driver_version(vendor_id: u32, raw: u32, is_windows: bool) -> Option<String> {
+    if raw == 0 {
+        return None;
+    }
+    match vendor_id {
+        0x10DE => {
+            let maj = (raw >> 22) & 0x3FF;
+            let min = (raw >> 14) & 0xFF;
+            let sub = (raw >> 6) & 0xFF;
+            let patch = raw & 0x3F;
+            if sub == 0 && patch == 0 {
+                Some(format!("{maj}.{min:02}"))
+            } else {
+                Some(format!("{maj}.{min:02}.{sub}.{patch}"))
+            }
+        }
+        0x8086 if is_windows => Some(format!("{}.{}", raw >> 14, raw & 0x3FFF)),
+        _ => Some(format!(
+            "{}.{}.{}",
+            vk::api_version_major(raw),
+            vk::api_version_minor(raw),
+            vk::api_version_patch(raw),
+        )),
+    }
+}
+
+/// Queries `VK_KHR_driver_properties` (when supported) and vendor-decoded driver version
+/// for logging and outdated-driver diagnostics.
+pub(crate) fn query_driver_metadata(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    props: &vk::PhysicalDeviceProperties,
+    available_extensions: &[vk::ExtensionProperties],
+) -> (Option<String>, Option<String>, u32, Option<String>) {
+    let raw = props.driver_version;
+    let label = format_driver_version(props.vendor_id, raw, cfg!(target_os = "windows"));
+    let has_driver_props = props.api_version >= vk::API_VERSION_1_2
+        || available_extensions
+            .iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::driver_properties::NAME));
+    if !has_driver_props {
+        return (None, None, raw, label);
+    }
+    let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
+    let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver_props);
+    // SAFETY: `physical` came from `instance`, and Vulkan >= 1.2 or `VK_KHR_driver_properties` is advertised.
+    unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
+    let parse_cstr = |bytes: &[std::ffi::c_char]| -> Option<String> {
+        let cstr = unsafe { std::ffi::CStr::from_ptr(bytes.as_ptr()) };
+        let s = cstr.to_string_lossy().trim().to_owned();
+        (!s.is_empty()).then_some(s)
+    };
+    let name = parse_cstr(&driver_props.driver_name);
+    let info = parse_cstr(&driver_props.driver_info);
+    (name, info, raw, label)
+}
+
 /// Appends `VK_KHR_portability_subset` to `extensions` whenever the physical
 /// device advertises it (required by the Vulkan spec for MoltenVK devices).
 pub(crate) fn enable_portability_subset(
@@ -503,6 +561,7 @@ mod tests {
                 using_compat_fallback: true,
                 using_descriptor_pool_fallback: true,
                 custom_driver_name: None,
+                ..VulkanCompatInfo::default()
             }
             .summary(),
             "Vulkan 1.1 (compatibility fallback)"
@@ -513,10 +572,85 @@ mod tests {
                 using_compat_fallback: false,
                 using_descriptor_pool_fallback: false,
                 custom_driver_name: Some("Turnip".into()),
+                ..VulkanCompatInfo::default()
             }
             .summary(),
             "Custom driver: Turnip (Vulkan 1.3)"
         );
+    }
+
+    #[test]
+    fn driver_version_formatting_and_outdated_detection() {
+        use super::{format_driver_version, VulkanCompatInfo};
+
+        // NVIDIA 560.94 (raw = 560<<22 | 94<<14) -> fresh
+        let nv_new = (560u32 << 22) | (94u32 << 14);
+        assert_eq!(format_driver_version(0x10DE, nv_new, true).as_deref(), Some("560.94"));
+        let info_nv_new = VulkanCompatInfo {
+            driver_version_raw: nv_new,
+            driver_name: Some("NVIDIA".into()),
+            driver_info: Some("560.94".into()),
+            ..VulkanCompatInfo::default()
+        };
+        assert!(info_nv_new.outdated_driver_reason(0x10DE, true, true, false).is_none());
+
+        // NVIDIA 512.15 -> outdated on desktop, exempt on mobile/forced fallback
+        let nv_old = (512u32 << 22) | (15u32 << 14);
+        let info_nv_old = VulkanCompatInfo {
+            driver_version_raw: nv_old,
+            ..VulkanCompatInfo::default()
+        };
+        assert!(info_nv_old.outdated_driver_reason(0x10DE, true, true, false).is_some());
+        assert!(info_nv_old.outdated_driver_reason(0x10DE, true, false, false).is_none());
+        assert!(info_nv_old.outdated_driver_reason(0x10DE, true, true, true).is_none());
+
+        // Intel Windows 101.6647 -> fresh; 101.3790 -> outdated
+        let intel_new = (101u32 << 14) | 6647;
+        let intel_old = (101u32 << 14) | 3790;
+        assert_eq!(format_driver_version(0x8086, intel_new, true).as_deref(), Some("101.6647"));
+        assert!(VulkanCompatInfo { driver_version_raw: intel_new, ..VulkanCompatInfo::default() }
+            .outdated_driver_reason(0x8086, true, true, false)
+            .is_none());
+        assert!(VulkanCompatInfo { driver_version_raw: intel_old, ..VulkanCompatInfo::default() }
+            .outdated_driver_reason(0x8086, true, true, false)
+            .is_some());
+
+        // AMD Windows Adrenalin 22.11.2 -> outdated; 24.10.1 -> fresh
+        assert!(VulkanCompatInfo {
+            driver_info: Some("22.11.2".into()),
+            ..VulkanCompatInfo::default()
+        }
+        .outdated_driver_reason(0x1002, true, true, false)
+        .is_some());
+        assert!(VulkanCompatInfo {
+            driver_info: Some("24.10.1".into()),
+            ..VulkanCompatInfo::default()
+        }
+        .outdated_driver_reason(0x1002, true, true, false)
+        .is_none());
+
+        // Mesa 22.3 -> outdated; Mesa 24.3 -> fresh
+        assert!(VulkanCompatInfo {
+            driver_info: Some("Mesa 22.3.6".into()),
+            ..VulkanCompatInfo::default()
+        }
+        .outdated_driver_reason(0x1002, false, true, false)
+        .is_some());
+        assert!(VulkanCompatInfo {
+            driver_info: Some("Mesa 24.3.0".into()),
+            ..VulkanCompatInfo::default()
+        }
+        .outdated_driver_reason(0x1002, false, true, false)
+        .is_none());
+
+        // Desktop Vulkan 1.1 fallback -> outdated unless forced
+        let vk11 = VulkanCompatInfo {
+            api_version: (1, 1),
+            using_compat_fallback: true,
+            ..VulkanCompatInfo::default()
+        };
+        assert!(vk11.outdated_driver_reason(0x1002, true, true, false).is_some());
+        assert!(vk11.outdated_driver_reason(0x1002, true, true, true).is_none());
     }
 
     #[test]

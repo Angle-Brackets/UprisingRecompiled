@@ -25,6 +25,14 @@ pub struct VulkanCompatInfo {
     pub using_compat_fallback: bool,
     pub using_descriptor_pool_fallback: bool,
     pub custom_driver_name: Option<String>,
+    /// Driver name reported by `VK_KHR_driver_properties` (e.g. `"NVIDIA"`, `"radv"`).
+    pub driver_name: Option<String>,
+    /// Driver version/info string reported by `VK_KHR_driver_properties` (e.g. `"560.94"`, `"Mesa 24.3.0"`).
+    pub driver_info: Option<String>,
+    /// Raw `VkPhysicalDeviceProperties::driverVersion` bitfield.
+    pub driver_version_raw: u32,
+    /// Vendor-decoded human-readable driver version (e.g. `"560.94"`, `"101.6647"`).
+    pub driver_version_label: Option<String>,
 }
 
 impl Default for VulkanCompatInfo {
@@ -34,6 +42,10 @@ impl Default for VulkanCompatInfo {
             using_compat_fallback: false,
             using_descriptor_pool_fallback: false,
             custom_driver_name: None,
+            driver_name: None,
+            driver_info: None,
+            driver_version_raw: 0,
+            driver_version_label: None,
         }
     }
 }
@@ -53,6 +65,133 @@ impl VulkanCompatInfo {
         } else {
             format!("Vulkan {maj}.{min} (native)")
         }
+    }
+
+    /// Detailed driver identification string for logs and diagnostics.
+    pub fn driver_summary(&self) -> Option<String> {
+        let name = self.driver_name.as_deref().filter(|s| !s.is_empty());
+        let info = self.driver_info.as_deref().filter(|s| !s.is_empty());
+        let label = self.driver_version_label.as_deref().filter(|s| !s.is_empty());
+        let text = match (name, info, label) {
+            (Some(n), Some(i), _) => format!("{n} ({i})"),
+            (Some(n), None, Some(l)) => format!("{n} ({l})"),
+            (Some(n), None, None) => n.to_owned(),
+            (None, Some(i), _) => i.to_owned(),
+            (None, None, Some(l)) => l.to_owned(),
+            (None, None, None) => return None,
+        };
+        if self.driver_version_raw != 0 {
+            Some(format!("{text} [0x{:08X}]", self.driver_version_raw))
+        } else {
+            Some(text)
+        }
+    }
+
+    /// Stable identifier for deduplicating one-time outdated-driver notices in settings.
+    pub fn driver_fingerprint(&self, vendor_id: u32) -> String {
+        let info = self
+            .driver_info
+            .as_deref()
+            .or(self.driver_version_label.as_deref())
+            .unwrap_or("");
+        format!(
+            "{vendor_id:04x}:{:08x}:{}.{}:{info}",
+            self.driver_version_raw, self.api_version.0, self.api_version.1
+        )
+    }
+
+    /// Returns a human-readable warning reason when a desktop Vulkan driver is
+    /// known to be several years out of date (never hard-blocks launching).
+    pub fn outdated_driver_reason(
+        &self,
+        vendor_id: u32,
+        is_windows: bool,
+        is_desktop: bool,
+        forced_vk11: bool,
+    ) -> Option<String> {
+        if !is_desktop || forced_vk11 {
+            return None;
+        }
+        if self.driver_version_raw == 0 && self.driver_info.is_none() && !self.using_compat_fallback {
+            return None;
+        }
+        if self.api_version < (1, 3) {
+            return Some(format!(
+                "your GPU driver only supports Vulkan {}.{} (Vulkan 1.3 or newer is recommended)",
+                self.api_version.0, self.api_version.1
+            ));
+        }
+
+        // Check Mesa version across radv / anv / nvk / lavapipe.
+        if let Some(info) = self.driver_info.as_deref() {
+            if let Some(rest) = info.split("Mesa ").nth(1) {
+                let mut parts = rest.split('.');
+                if let (Some(maj_s), Some(min_s)) = (parts.next(), parts.next()) {
+                    let maj_digits: String = maj_s.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    let min_digits: String = min_s.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let (Ok(maj), Ok(min)) = (maj_digits.parse::<u32>(), min_digits.parse::<u32>()) {
+                        if maj > 0 && maj < 23 {
+                            return Some(format!(
+                                "Mesa {maj}.{min} is outdated (Mesa 23.0 or newer is recommended)"
+                            ));
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+
+        let raw = self.driver_version_raw;
+        match vendor_id {
+            // NVIDIA: (major:10, minor:8, sub:8, patch:6)
+            0x10DE if raw != 0 => {
+                let maj = (raw >> 22) & 0x3FF;
+                let min = (raw >> 14) & 0xFF;
+                if maj > 0 && maj < 535 {
+                    return Some(format!(
+                        "NVIDIA driver {maj}.{min:02} is outdated (535 or newer is recommended)"
+                    ));
+                }
+            }
+            // Intel Windows: (major:18, minor:14) -> e.g. 101.6647 (older: 100.xxxx or 101.<4500)
+            0x8086 if is_windows && raw != 0 => {
+                let maj = raw >> 14;
+                let min = raw & 0x3FFF;
+                if (maj > 0 && maj < 101) || (maj == 101 && min < 4500) {
+                    return Some(format!(
+                        "Intel graphics driver {maj}.{min} is outdated (101.4500 or newer is recommended)"
+                    ));
+                }
+            }
+            // AMD proprietary Windows: `driver_info` starts with Adrenalin `"YY.M.x"` (e.g. `"24.10.1"`),
+            // or raw Vulkan packing `2.0.xxx` (`< 240` is pre-2023).
+            0x1002 if is_windows => {
+                if let Some(info) = self.driver_info.as_deref() {
+                    let first = info.split('.').next().unwrap_or("");
+                    let digits: String = first.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(year) = digits.parse::<u32>() {
+                        if (15..23).contains(&year) {
+                            return Some(format!(
+                                "AMD Adrenalin driver {info} is outdated (23.x or newer is recommended)"
+                            ));
+                        }
+                        return None;
+                    }
+                }
+                if raw != 0 {
+                    let maj = (raw >> 22) & 0x3FF;
+                    let min = (raw >> 12) & 0x3FF;
+                    let patch = raw & 0xFFF;
+                    if maj == 2 && min == 0 && patch > 0 && patch < 240 {
+                        return Some(format!(
+                            "AMD Vulkan driver {maj}.{min}.{patch} is outdated (updating AMD Adrenalin is recommended)"
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
     }
 }
 
