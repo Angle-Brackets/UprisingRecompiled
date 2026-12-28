@@ -952,6 +952,18 @@ pub fn register_builtin(
     });
 }
 
+/// Kicks off non-blocking background generation for a registered built-in HD texture
+/// (e.g. core ASCII/Latin/prompt 4× HD font sheets at boot) so it is already ready
+/// before the first loading screen or menu draws it.
+pub fn prewarm_builtin(hash: u64) {
+    let material = BUILTIN_REPLACEMENTS
+        .get()
+        .and_then(|map| map.lock().unwrap_or_else(|p| p.into_inner()).get(&hash).cloned());
+    if let Some(material) = material {
+        let _ = material.picture(4096);
+    }
+}
+
 /// Registers (or replaces) a dynamic built-in HD replacement for `slot_key` (e.g. a
 /// shared-font sheet index containing live-swapped button prompts), evicting any
 /// previous dynamic hash for that slot so repeated device/binding switches never leak.
@@ -966,20 +978,21 @@ pub fn register_builtin_dynamic(
         let mut s = slots.lock().unwrap_or_else(|p| p.into_inner());
         s.insert(slot_key, hash)
     };
-    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(old_hash) = prev {
-        if old_hash != hash {
-            guard.remove(&old_hash);
-        }
-    }
-    guard.insert(
+    let material = Arc::new(Material {
         hash,
-        Arc::new(Material {
-            hash,
-            source: MaterialSource::Generated(generator),
-            state: Mutex::new(State::OnDisk),
-        }),
-    );
+        source: MaterialSource::Generated(generator),
+        state: Mutex::new(State::OnDisk),
+    });
+    {
+        let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(old_hash) = prev {
+            if old_hash != hash {
+                guard.remove(&old_hash);
+            }
+        }
+        guard.insert(hash, Arc::clone(&material));
+    }
+    let _ = material.picture(4096);
 }
 
 fn is_inside_dynamic_input_dir(path: &Path, root: &Path) -> bool {

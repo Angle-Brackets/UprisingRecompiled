@@ -226,12 +226,20 @@ fn write(base: u32, face: &Face) -> Vec<u8> {
                     .enumerate()
                     .map(|(cell, g)| (cell as u16, g.code, g.left))
                     .collect();
+                let prewarm = entries.iter().any(|&(_, code, _)| {
+                    code <= 0x00FF
+                        || (0x2000..=0x206F).contains(&code)
+                        || (0xE000..=0xE07F).contains(&code)
+                });
                 let font_src = std::sync::Arc::clone(hd_font);
                 let default_prompts = PromptGlyphSet::original_3ds();
                 zakuro_gpu::pack::register_builtin(
                     sheet_hash,
                     std::sync::Arc::new(move || render_hd_sheet(&font_src, &entries, Some(&default_prompts))),
                 );
+                if prewarm {
+                    zakuro_gpu::pack::prewarm_builtin(sheet_hash);
+                }
             }
         }
     }
