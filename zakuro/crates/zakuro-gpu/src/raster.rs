@@ -5580,12 +5580,13 @@ fn draw_weapon_top<M: GpuMemory>(
     res
 }
 
-/// Paints opaque `#FF00FF` exterior/scroll-clip mask geometry on bottom chroma menus.
-fn rasterize_magenta_mask<M: GpuMemory>(
+/// Paints opaque solid-color exterior/well/scroll-clip mask geometry on bottom chroma menus.
+fn rasterize_solid_mask<M: GpuMemory>(
     registers: &[u32],
     memory: &mut M,
     resources: &mut Resources,
     shaded: &mut [Vertex],
+    abgr: u32,
 ) -> Option<u32> {
     let mut mask_buf = copy_regs(registers);
     let mask_regs = &mut mask_buf[..registers.len()];
@@ -5601,18 +5602,34 @@ fn rasterize_magenta_mask<M: GpuMemory>(
     mask_regs[REG_DEPTH_COLOR_MASK] = 0xF << 8;
     for (stage, &stage_base) in TEV_STAGES.iter().enumerate() {
         let vals = match stage {
-            0 => [0x000E_000E, 0, 0, 0xFFFF_00FF, 0],
+            0 => [0x000E_000E, 0, 0, abgr, 0],
             _ => [0x000F_000F, 0, 0, 0, 0],
         };
         mask_regs[stage_base..stage_base + 5].copy_from_slice(&vals);
     }
+    let color = [
+        (abgr & 0xFF) as f32 / 255.0,
+        ((abgr >> 8) & 0xFF) as f32 / 255.0,
+        ((abgr >> 16) & 0xFF) as f32 / 255.0,
+        ((abgr >> 24) & 0xFF) as f32 / 255.0,
+    ];
     for v in shaded.iter_mut() {
-        v.color = [1.0, 0.0, 1.0, 1.0];
+        v.color = color;
     }
     resources.portraits.adding = true;
     let res = rasterize(mask_regs, memory, resources, Vertices::Shaded(shaded));
     resources.portraits.adding = false;
     res
+}
+
+/// Paints opaque `#FF00FF` exterior/scroll-clip mask geometry on bottom chroma menus.
+fn rasterize_magenta_mask<M: GpuMemory>(
+    registers: &[u32],
+    memory: &mut M,
+    resources: &mut Resources,
+    shaded: &mut [Vertex],
+) -> Option<u32> {
+    rasterize_solid_mask(registers, memory, resources, shaded, 0xFFFF_00FF)
 }
 
 fn draw_weapon_bot<M: GpuMemory>(
@@ -5631,6 +5648,20 @@ fn draw_weapon_bot<M: GpuMemory>(
             ..Default::default()
         });
         let _ = rasterize_magenta_mask(registers, memory, resources, &mut cover);
+        let sub = resources.portraits.weapon_sub;
+        if matches!(sub, 1 | 5) && !(sub == 5 && resources.portraits.c2h_modal_active != 0) {
+            let mk = |nx: f32, ny: f32| Vertex {
+                clip: [(240.0 - ny) / 120.0 - 1.0, (320.0 - nx) / 160.0 - 1.0, 0.0, 1.0],
+                color: [0.0, 0.0, 0.0, 1.0],
+                quaternion: [0.0, 0.0, 0.0, 1.0],
+                ..Default::default()
+            };
+            let mut well = [
+                mk(3.0, 29.0), mk(315.0, 29.0), mk(315.0, 194.5),
+                mk(3.0, 29.0), mk(315.0, 194.5), mk(3.0, 194.5),
+            ];
+            let _ = rasterize_solid_mask(registers, memory, resources, &mut well, 0xFF00_0000);
+        }
     }
 
     if shaded.iter().any(|v| !v.clip[3].is_finite() || v.clip[3] <= 1e-4) {
@@ -22534,5 +22565,46 @@ pub(crate) mod tests {
     fn pack_tev_const_abgr_encodes_cyan_and_pastel_correctly() {
         assert_eq!(pack_tev_const_abgr([0.0, 1.0, 1.0, 1.0]), 0xFFFF_FF00);
         assert_eq!(pack_tev_const_abgr([0.92, 0.94, 0.97, 1.0]), 0xFFF7_F0EB);
+    }
+
+    #[test]
+    fn weapon_list_and_convert_to_hearts_paint_black_well_backing_without_touching_footer() {
+        let color_paddr = 0x1808_0000u32;
+        let mut regs = target_registers();
+        sized(&mut regs, 240, 320);
+        regs[REG_COLOR_BUFFER_ADDRESS] = color_paddr >> 3;
+
+        let sample_bot = |mem: &mut ConsoleMemory, sx: u32, sy: u32| -> [u8; 4] {
+            let bx = 239 - sy;
+            let by = 319 - sx;
+            let at = mem.translate(color_paddr) + crate::format::morton_offset(bx, 319 - by, 240, 4);
+            let mut raw = [0u8; 4];
+            mem.read(at, &mut raw);
+            ColorFormat::Rgba8.decode(&raw)
+        };
+
+        // Pass an off-screen dummy draw so only the initial cover + optional black well backing paint.
+        let offscreen = vec![Vertex {
+            clip: [5.0, 5.0, 0.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            ..Vertex::default()
+        }];
+
+        for (sub, modal, expect_black) in [(1, 0, true), (5, 0, true), (5, 1, false)] {
+            let mut memory = ConsoleMemory::default();
+            let mut resources = Resources::default();
+            resources.portraits.weapon_active = true;
+            resources.portraits.weapon_sub = sub;
+            resources.portraits.c2h_modal_active = modal;
+            resources.portraits.weapon_bot_painted = false;
+
+            let _ = draw_weapon_bot(&regs, &mut memory, &mut resources, offscreen.clone());
+
+            let expected_well = if expect_black { [0, 0, 0, 255] } else { [255, 0, 255, 255] };
+            assert_eq!(sample_bot(&mut memory, 6, 170), expected_well, "sub={sub} modal={modal} at (6, 170)");
+            assert_eq!(sample_bot(&mut memory, 40, 193), expected_well, "sub={sub} modal={modal} at (40, 193)");
+            assert_eq!(sample_bot(&mut memory, 1, 170), [255, 0, 255, 255], "sub={sub} modal={modal} exterior (1, 170) stays magenta");
+            assert_eq!(sample_bot(&mut memory, 20, 215), [255, 0, 255, 255], "sub={sub} modal={modal} footer (20, 215) stays magenta");
+        }
     }
 }
