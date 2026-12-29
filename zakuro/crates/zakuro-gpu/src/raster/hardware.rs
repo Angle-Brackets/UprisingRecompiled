@@ -1881,7 +1881,7 @@ fn generic_keys_static_blend(shades: bool) -> Vec<PipelineKey> {
     } else {
         &[VertexStage::Placed]
     };
-    let mut keys = Vec::with_capacity(blends.len() * vertices.len() * 4);
+    let mut keys = Vec::with_capacity(blends.len() * vertices.len() * 4 + 1);
     for &blend in &blends {
         for &vertex in vertices {
             for depth in [true, false] {
@@ -1895,6 +1895,21 @@ fn generic_keys_static_blend(shades: bool) -> Vec<PipelineKey> {
             }
         }
     }
+    // Pre-warm `ConstantAlpha / OneMinusConstantAlpha` (`0x01DC_0000`) used by Fiend's Cauldron
+    // mural tier crossfades (`rasterize_cauldron_faded`) on stock Android GPUs without EDS3.
+    const BLEND_CONST_ALPHA_INV: u32 = 0x01DC_0000;
+    let mut fragment = GENERIC;
+    fragment[25] = 0;
+    fragment[26] = 0;
+    fragment[28] = 0;
+    keys.push(PipelineKey {
+        blend: Some(BLEND_CONST_ALPHA_INV),
+        logic_op: None,
+        mask: 0xF,
+        depth: false,
+        vertex: VertexStage::Placed,
+        fragment,
+    });
     keys
 }
 

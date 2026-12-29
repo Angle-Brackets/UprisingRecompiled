@@ -4597,6 +4597,15 @@ fn adjust_profile_top(
     Some(shaded)
 }
 
+#[inline]
+fn pack_tev_const_abgr(color: [f32; 4]) -> u32 {
+    let r = (color[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (color[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (color[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = (color[3].clamp(0.0, 1.0) * 255.0).round() as u32;
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
 fn paint_profile_bot_cover<M: GpuMemory>(
     registers: &[u32],
     memory: &mut M,
@@ -4615,9 +4624,10 @@ fn paint_profile_bot_cover<M: GpuMemory>(
     clear_regs[REG_BLEND_FUNC] = 0x0101_0000;
     clear_regs[REG_COLOR_BUFFER_WRITE] = 0xF;
     clear_regs[REG_DEPTH_COLOR_MASK] = 0xF << 8;
+    let abgr = pack_tev_const_abgr(color);
     for (stage, &stage_base) in TEV_STAGES.iter().enumerate() {
         let vals = match stage {
-            0 => [0x000E_000E, 0, 0, 0xFFFF_FF00, 0],
+            0 => [0x000E_000E, 0, 0, abgr, 0],
             _ => [0x000F_000F, 0, 0, 0, 0],
         };
         clear_regs[stage_base..stage_base + 5].copy_from_slice(&vals);
@@ -13416,12 +13426,29 @@ fn shade_ahead_wanted() -> bool {
 }
 
 /// whether a draw has anything of its own to do before its vertices are
-/// shaded, the portraits and text of the bottom screen and the subtitles,
-/// which look at them.
-fn looks_at_vertices(registers: &[u32]) -> bool {
+/// shaded: all frontend/menu/overlay top-screen draws, subtitles, and the
+/// portraits/text of the bottom screen, which look at vertices or mutate
+/// `resources.portraits` in draw order.
+fn looks_at_vertices(registers: &[u32], portraits: &Portraits) -> bool {
     let top = read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0 && read_float24(registers, REG_VIEWPORT_HEIGHT) == 200.0;
     if top {
-        is_subtitle(registers)
+        if !portraits_on() {
+            return false;
+        }
+        !portraits.in_battle
+            || portraits.pause_active
+            || portraits.together_hud_active
+            || portraits.fuse_active
+            || portraits.cauldron_active
+            || portraits.cauldron_hud_active
+            || portraits.chapter_active
+            || portraits.mode_active
+            || portraits.solo_active
+            || portraits.file_active
+            || portraits.profile_active
+            || portraits.weapon_active
+            || together_menu_live(portraits)
+            || is_subtitle(registers)
     } else {
         is_text_buffer(registers) || on_bottom(registers) || is_bottom(registers)
     }
@@ -13512,6 +13539,9 @@ pub fn draw<M: GpuMemory>(
                 );
             }
         }
+    }
+    if !resources.pending.is_empty() && looks_at_vertices(registers, &resources.portraits) {
+        finish_pending(memory, resources);
     }
     note_title_draw(registers, &mut resources.portraits, vertex_count);
     let on_title = is_on_title(&resources.portraits);
@@ -13688,7 +13718,7 @@ pub fn draw<M: GpuMemory>(
         && vcache_enabled()
         && !resources.twins()
         && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2
-        && !looks_at_vertices(registers)
+        && !looks_at_vertices(registers, &resources.portraits)
         && !gpu_shades
     {
         let n = scratch.unique.len();
@@ -13752,7 +13782,7 @@ pub fn draw<M: GpuMemory>(
         && shade_ahead_wanted()
         && resources.hardware.as_ref().is_some_and(|hardware| !hardware.shades())
         && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2
-        && !looks_at_vertices(registers);
+        && !looks_at_vertices(registers, &resources.portraits);
     #[cfg(not(feature = "vulkan"))]
     let ahead = false;
     if ahead {
@@ -13827,6 +13857,9 @@ pub fn draw_immediate<M: GpuMemory>(
     resources: &mut Resources,
     vertices: &[[Vec4; 16]],
 ) -> u32 {
+    if !resources.pending.is_empty() {
+        finish_pending(memory, resources);
+    }
     note_title_draw(registers, &mut resources.portraits, vertices.len() as u32);
     let on_title = is_on_title(&resources.portraits);
     let capturing_title = is_capturing_title(&resources.portraits);
@@ -15028,7 +15061,7 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
         Vertices::Shaded(shaded) => (shaded, None),
         Vertices::ShadedOrdered { shaded, order } => (shaded, order),
         Vertices::Unshaded { vertex_shader, geometry_shader, inputs, order } => {
-            let signature = (vcache_enabled() && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2 && inputs.len() >= 128 && !looks_at_vertices(registers))
+            let signature = (vcache_enabled() && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2 && inputs.len() >= 128 && !looks_at_vertices(registers, &resources.portraits))
                 .then(|| draw_signature(vertex_shader, inputs));
             // 1. what shading reads is exactly as some recent frame had it
             let cache_key = signature.filter(|&signature| vcache_worth(&mut resources.vcache_score, signature)).map(|_| shading_key(registers, vertex_shader, inputs));
@@ -19556,6 +19589,7 @@ pub(crate) mod tests {
 
     fn raw_tex_fmt(fmt: TextureFormat) -> u32 {
         match fmt {
+            TextureFormat::Rgba8 => 0,
             TextureFormat::Rgb565 => 3,
             TextureFormat::Rgba4 => 4,
             TextureFormat::La4 => 9,
@@ -22389,5 +22423,116 @@ pub(crate) mod tests {
         let list_row = make_bot_quad(20.0, 110.0, 300.0, 150.0);
         let dropped = draw_together_bonus_bot(&regs, &mut memory, &mut resources, list_row);
         assert_eq!(dropped, Some(0), "6-player list row must remain dropped on Power/Idol reward");
+    }
+
+    #[test]
+    fn looks_at_vertices_bypasses_shade_ahead_and_vreuse_on_menus_but_not_3d_battle() {
+        let mut top_regs = target_registers();
+        sized(&mut top_regs, 240, 400);
+        top_regs[REG_TEXTURE_CONFIG] = 0;
+
+        // Default Portraits has `in_battle = false` -> all frontend/menu draws bypass shade-ahead & vreuse.
+        let mut p = Portraits::default();
+        assert!(looks_at_vertices(&top_regs, &p), "non-battle top draw must bypass shade-ahead and vreuse");
+
+        // In active 3D battle with no overlay/menu flags, normal top-screen geometry stays pipelined.
+        p.in_battle = true;
+        assert!(!looks_at_vertices(&top_regs, &p), "normal 3D battle draw must remain eligible for shade-ahead and vreuse");
+
+        // Overlays and subtitles bypass even while `in_battle = true`.
+        let mut sub_regs = top_regs.clone();
+        sub_regs[REG_TEXTURE_CONFIG] = 1;
+        sub_regs[TEXTURE_UNIT_BASES[0] + 1] = 512 << 16 | 128;
+        sub_regs[TEXTURE_UNIT_BASES[0] + 13] = raw_tex_fmt(TextureFormat::Rgba8);
+        assert!(looks_at_vertices(&sub_regs, &p), "subtitle draw must bypass shade-ahead and vreuse");
+
+        for (name, set_flag) in [
+            ("pause_active", (|q: &mut Portraits| q.pause_active = true) as fn(&mut Portraits)),
+            ("together_hud_active", |q| q.together_hud_active = true),
+            ("fuse_active", |q| q.fuse_active = true),
+            ("cauldron_active", |q| q.cauldron_active = true),
+            ("cauldron_hud_active", |q| q.cauldron_hud_active = true),
+            ("chapter_active", |q| q.chapter_active = true),
+            ("mode_active", |q| q.mode_active = true),
+            ("solo_active", |q| q.solo_active = true),
+            ("file_active", |q| q.file_active = true),
+            ("profile_active", |q| q.profile_active = true),
+            ("weapon_active", |q| q.weapon_active = true),
+            ("together_menu_active", |q| {
+                q.together_menu_active = true;
+                q.together_suppressed = false;
+            }),
+        ] {
+            let mut q = Portraits::default();
+            q.in_battle = true;
+            set_flag(&mut q);
+            assert!(looks_at_vertices(&top_regs, &q), "{name} must bypass shade-ahead and vreuse");
+        }
+    }
+
+    #[test]
+    fn menu_draws_do_not_populate_vreuse_or_defer_behind_note_title_draw() {
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+        let color_paddr = 0x1808_0000u32;
+
+        // Top-screen textured draw mimicking Fiend's Cauldron 10-panel mural paper (128x64 Etc1, 300 verts).
+        let mut regs = target_registers();
+        sized(&mut regs, 240, 400);
+        regs[REG_COLOR_BUFFER_ADDRESS] = color_paddr >> 3;
+        regs[REG_TEXTURE_CONFIG] = 1;
+        regs[TEXTURE_UNIT_BASES[0] + 1] = 128 << 16 | 64;
+        regs[TEXTURE_UNIT_BASES[0] + 13] = raw_tex_fmt(TextureFormat::Etc1);
+        regs[REG_VERTEX_COUNT] = 300;
+        regs[REG_VERTEX_OFFSET] = 0;
+
+        // Queue a pending draw (simulating an in-flight draw before a menu transition).
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut pending_regs = target_registers();
+        sized(&mut pending_regs, 240, 400);
+        pending_regs[REG_COLOR_BUFFER_ADDRESS] = color_paddr >> 3;
+        let qv = |sx: f32, sy: f32| {
+            let bx = 240.0 - sy;
+            let by = 400.0 - sx;
+            Vertex {
+                clip: [bx / 120.0 - 1.0, by / 200.0 - 1.0, -0.5, 1.0],
+                color: [1.0, 0.0, 0.0, 1.0],
+                ..Vertex::default()
+            }
+        };
+        tx.send(std::sync::Arc::new(vec![
+            qv(10.0, 10.0), qv(30.0, 10.0), qv(30.0, 30.0),
+            qv(10.0, 10.0), qv(30.0, 30.0), qv(10.0, 30.0),
+        ])).unwrap();
+        resources.pending.push_back(Pending {
+            registers: pending_regs,
+            shaded: rx,
+            order: None,
+            cache_key: None,
+            signature: None,
+        });
+
+        let unit = ShaderUnit::default();
+        let fixed = [shader::ZERO; 16];
+        draw(&regs, &unit, &unit, &fixed, &mut memory, &mut resources, false, true);
+
+        assert!(resources.pending.is_empty(), "pending draw must flush before note_title_draw runs");
+        assert!(resources.vreuse.is_empty(), "menu draw with >= 128 verts must not populate vreuse");
+        assert_eq!(resources.portraits.cauldron_mural_step, 1, "note_title_draw still tracks cauldron mural step");
+
+        // Confirm the queued draw actually rasterized before note_title_draw mutated menu state.
+        let bx = 239 - 20;
+        let by = 399 - 20;
+        let at = memory.translate(color_paddr) + crate::format::morton_offset(bx, 399 - by, 240, 4);
+        let mut raw = [0u8; 4];
+        memory.read(at, &mut raw);
+        let px = ColorFormat::Rgba8.decode(&raw);
+        assert!(px[0] > 200 && px[3] > 200, "flushed pending draw should have painted red pixel, got {px:?}");
+    }
+
+    #[test]
+    fn pack_tev_const_abgr_encodes_cyan_and_pastel_correctly() {
+        assert_eq!(pack_tev_const_abgr([0.0, 1.0, 1.0, 1.0]), 0xFFFF_FF00);
+        assert_eq!(pack_tev_const_abgr([0.92, 0.94, 0.97, 1.0]), 0xFFF7_F0EB);
     }
 }

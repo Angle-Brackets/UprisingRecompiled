@@ -666,6 +666,7 @@ fn init_app(
         android_secondary_mode_code: -1,
         android_secondary_active: None,
         touch_overlay: touch_overlay::TouchOverlay::default(),
+        active_menu_touch: None,
         audio: None,
         mouse_down: false,
         tilting_from: None,
@@ -2133,6 +2134,8 @@ struct App {
     android_secondary_active: Option<Screen>,
     /// Multi-touch battle overlay (Android virtual left stick, Fire+Aim ring, power pills).
     touch_overlay: touch_overlay::TouchOverlay,
+    /// Single active finger ID driving menu touches when `touch_overlay` is hidden.
+    active_menu_touch: Option<u64>,
     keyboard: Keyboard,
     sprint: input::SprintController,
     last_move_source: MoveSource,
@@ -3554,6 +3557,7 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::Touch(touch) => {
                 if self.touch_overlay.is_visible() {
+                    self.active_menu_touch = None;
                     let scale = self
                         .gui
                         .as_ref()
@@ -3562,12 +3566,20 @@ impl ApplicationHandler for App {
                         .unwrap_or(1.0);
                     let _ = self.touch_overlay.handle_winit_touch(touch, scale);
                 } else {
-                    self.cursor = (touch.location.x as f32, touch.location.y as f32);
-                    self.cursor_inside = true;
-                    let down = matches!(touch.phase, TouchPhase::Started | TouchPhase::Moved)
-                        && !self.pointer_taken(consumed);
-                    self.mouse_down = down;
-                    self.touch();
+                    let taken = self.pointer_taken(consumed);
+                    if let Some(down) = step_menu_touch(
+                        &mut self.active_menu_touch,
+                        touch.id,
+                        touch.phase,
+                        taken,
+                    ) {
+                        if down {
+                            self.cursor = (touch.location.x as f32, touch.location.y as f32);
+                            self.cursor_inside = true;
+                        }
+                        self.mouse_down = down;
+                        self.touch();
+                    }
                 }
             }
             WindowEvent::CloseRequested => {
@@ -3591,6 +3603,7 @@ impl ApplicationHandler for App {
                 }
                 self.fast_forward_key = false;
                 self.mouse_down = false;
+                self.active_menu_touch = None;
                 self.tilting_from = None;
                 self.set_mouse_aim(None);
                 self.modifiers = ModifiersState::empty();
@@ -5254,6 +5267,7 @@ impl App {
 
     fn stop_active_game(&mut self) {
         self.game = None;
+        self.active_menu_touch = None;
         self.menu_hover.clear();
         self.gyro_pointer_on = false;
         self.gyro_pointer_tap_blocked = false;
@@ -8731,6 +8745,9 @@ impl App {
             show_free_cam_pill: self.settings.touch_show_free_cam_pill,
             powers_hud_rect,
         };
+        if visible {
+            self.active_menu_touch = None;
+        }
         self.touch_overlay.sync_state(visible, logical_size, game_mode, touch_layout);
     }
 
@@ -10936,12 +10953,13 @@ impl App {
                 }
             }
             && keyboard.is_none();
-        let show_pause_hide_hint = self.game.as_ref().is_some_and(|g| {
-            g.is_kiu
-                && g.kiu.layout == zakuro_gpu::ScreenLayout::Pause
-                && !g.kiu.pause_hidden
-                && g.kiu.pause_sub < 9
-        }) && !self.menus.menu_open
+        let show_pause_hide_hint = !cfg!(target_os = "android")
+            && self.game.as_ref().is_some_and(|g| {
+                g.is_kiu
+                    && g.kiu.layout == zakuro_gpu::ScreenLayout::Pause
+                    && !g.kiu.pause_hidden
+                    && g.kiu.pause_sub < 9
+            }) && !self.menus.menu_open
             && !self.menus.settings_open
             && !self.menus.options_open
             && !self.live_keys.binds(KeyCode::KeyH);
@@ -11300,9 +11318,14 @@ impl App {
             }
             if show_practice_pause_bar {
                 let top_offset = if room.is_some() { 42.0 } else { 12.0 };
+                let (bar_right, bar_top) = if show_android_menu_btn {
+                    (-(12.0 + android_menu_insets[2] + 48.0), top_offset + android_menu_insets[1])
+                } else {
+                    (-12.0, top_offset)
+                };
                 egui::Area::new(egui::Id::new("kiu_practice_pause_bar"))
                     .order(egui::Order::Foreground)
-                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, top_offset))
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(bar_right, bar_top))
                     .show(ui.ctx(), |ui| {
                         menus::parchment_frame(6, 0.96).show(ui, |ui| {
                             if menus::parchment_button(
@@ -11417,7 +11440,11 @@ impl App {
                             .inner_margin(egui::Margin::symmetric(10, 5))
                             .show(ui, |ui| {
                                 ui.label(
-                                    egui::RichText::new("Skip · Start / Space / Esc")
+                                    egui::RichText::new(if cfg!(target_os = "android") {
+                                        "Tap to Skip"
+                                    } else {
+                                        "Skip · Start / Space / Esc"
+                                    })
                                         .small()
                                         .color(egui::Color32::from_rgb(245, 238, 224)),
                                 );
@@ -11810,6 +11837,46 @@ fn shown_right(system: &mut System) -> Option<(zakuro_core::Screen, Option<GpuSc
 
 /// keeps the renderer kind referenced even when a backend feature is off.
 const _: RendererKind = RendererKind::Software;
+
+/// Tracks a single active touch pointer while in menus so secondary fingers or palm
+/// contacts never jump the cursor or cancel an in-progress slider/scrollbar drag.
+fn step_menu_touch(
+    active: &mut Option<u64>,
+    touch_id: u64,
+    phase: TouchPhase,
+    pointer_taken: bool,
+) -> Option<bool> {
+    match phase {
+        TouchPhase::Started => {
+            if active.is_none() && !pointer_taken {
+                *active = Some(touch_id);
+                Some(true)
+            } else {
+                None
+            }
+        }
+        TouchPhase::Moved => {
+            if *active == Some(touch_id) {
+                if pointer_taken {
+                    *active = None;
+                    Some(false)
+                } else {
+                    Some(true)
+                }
+            } else {
+                None
+            }
+        }
+        TouchPhase::Ended | TouchPhase::Cancelled => {
+            if *active == Some(touch_id) {
+                *active = None;
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -12920,5 +12987,33 @@ mod tests {
             assert!(wants_gpu_interpolation(true, limit, false));
             assert!(wants_gpu_interpolation(true, limit, true));
         }
+    }
+
+    #[test]
+    fn menu_touch_ignores_secondary_finger_during_drag() {
+        let mut active = None;
+        assert_eq!(step_menu_touch(&mut active, 1, TouchPhase::Started, false), Some(true));
+        assert_eq!(active, Some(1));
+
+        // Secondary finger touching, moving, or lifting must be ignored completely.
+        assert_eq!(step_menu_touch(&mut active, 2, TouchPhase::Started, false), None);
+        assert_eq!(step_menu_touch(&mut active, 2, TouchPhase::Moved, false), None);
+        assert_eq!(step_menu_touch(&mut active, 2, TouchPhase::Ended, false), None);
+        assert_eq!(step_menu_touch(&mut active, 2, TouchPhase::Cancelled, false), None);
+        assert_eq!(active, Some(1));
+
+        // Original finger continues dragging and releases cleanly.
+        assert_eq!(step_menu_touch(&mut active, 1, TouchPhase::Moved, false), Some(true));
+        assert_eq!(step_menu_touch(&mut active, 1, TouchPhase::Ended, false), Some(false));
+        assert_eq!(active, None);
+
+        // Started while pointer is taken must not capture the finger.
+        assert_eq!(step_menu_touch(&mut active, 3, TouchPhase::Started, true), None);
+        assert_eq!(active, None);
+
+        // Moving into a taken overlay releases the active finger cleanly.
+        assert_eq!(step_menu_touch(&mut active, 4, TouchPhase::Started, false), Some(true));
+        assert_eq!(step_menu_touch(&mut active, 4, TouchPhase::Moved, true), Some(false));
+        assert_eq!(active, None);
     }
 }
