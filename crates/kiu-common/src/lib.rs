@@ -656,6 +656,19 @@ pub fn read_active_menu_id(memory: &mut Memory) -> Option<(u32, u8)> {
     Some((menu_ptr, (memory.peek32(menu_ptr + 0x72C) & 0xFF) as u8))
 }
 
+/// Returns `true` for known KIU offline dual-screen menus that do not have a
+/// merged 16:9 layout (and are not declared in `menu_boards.toml`), so
+/// transitions from a merged hub (e.g. Vault -> Idols) switch directly into
+/// `ScreenLayout::LargeTop` during the black fade instead of lingering in
+/// `TopOnly` for `LARGE_TOP_DEBOUNCE_FRAMES` and snapping mid-fade-in.
+#[inline]
+fn is_known_unmerged_dual_menu(menu_id: u8) -> bool {
+    matches!(
+        menu_id,
+        7 | 10..=13 | 19..=25 | 30 | 35 | 38..=41 | 46..=48 | 50 | 52 | 54 | 56..=58
+    )
+}
+
 /// Returns `true` strictly while KIU's `CommonWindow` is showing the Midstage Progress
 /// loading screen (Air -> Land / Boss Battles stats on the bottom screen, excluding
 /// blank-bottom loads and confirmation/system dialogs).
@@ -2567,12 +2580,17 @@ impl KiuUiState {
         const LARGE_TOP_DEBOUNCE_FRAMES: u8 = 8;
         let guest_flow_post = read_guest_flow_kind(memory);
         let desired_layout = if raw_desired_layout == ScreenLayout::LargeTop {
+            let known_unmerged_menu = !matches!(guest_flow_post, Some(GuestFlowKind::Transition))
+                && read_active_menu_id(memory).is_some_and(|(_, id)| {
+                    is_known_unmerged_dual_menu(id) && menu_board::lookup_board(id).is_none()
+                });
             let bypass = self.layout == ScreenLayout::LargeTop
                 || !supports_merged_hubs
                 || self.bottom.menu_override
                 || self.bottom.tutorial_override
                 || pre.toggle_bottom_pressed
-                || in_battle;
+                || in_battle
+                || known_unmerged_menu;
             if bypass {
                 self.large_top_debounce = LARGE_TOP_DEBOUNCE_FRAMES;
                 ScreenLayout::LargeTop
@@ -4752,6 +4770,56 @@ mod tests {
             // Bottom-left pinned Back button maps to native bottom coords.
             assert!(ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 72.0, 660.0).is_some());
         }
+        aot_overrides::set_menu_board_tagging_active(false);
+        aot_overrides::set_menu_board_blocked_hover_bodies(&[]);
+    }
+
+    #[test]
+    fn vault_to_idols_switches_to_large_top_immediately_without_top_only_snap() {
+        use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
+
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        let flow = mem.phys.allocate(MemoryRegion::Base, 0x1000).unwrap();
+        let menu = mem.phys.allocate(MemoryRegion::Base, 0x1000).unwrap();
+        mem.map(0x0820_0000, flow.addr, 0x1000, Permission::READ | Permission::WRITE, MemoryState::Private);
+        mem.map(0x0821_0000, menu.addr, 0x1000, Permission::READ | Permission::WRITE, MemoryState::Private);
+        let scene_p = mem.phys.allocate(MemoryRegion::Base, 0x1000).unwrap();
+        mem.map(0x00D6_3000, scene_p.addr, 0x1000, Permission::READ | Permission::WRITE, MemoryState::Private);
+        let scene_obj_p = mem.phys.allocate(MemoryRegion::Base, 0x1000).unwrap();
+        mem.map(0x0822_0000, scene_obj_p.addr, 0x1000, Permission::READ | Permission::WRITE, MemoryState::Private);
+        mem.write_bytes(kiu_bss(KIU_SCENE_MGR_GLOBAL), &0x0822_0000u32.to_le_bytes());
+        mem.write_bytes(0x0822_0000 + KIU_SCENE_MGR_FLOW_OFFSET, &0x0820_0000u32.to_le_bytes());
+        mem.write_bytes(0x0820_0000 + 0x0C, &0x0821_0000u32.to_le_bytes());
+
+        let flags = Flags::default();
+        // Start settled in Vault (`MenuID = 16`, `ScreenLayout::MenuBoard`).
+        mem.write_bytes(0x0821_0000 + 0x72C, &16u32.to_le_bytes());
+        flags.on_menu_board_gpu_id.store(16, Ordering::Release);
+        let mut ui = KiuUiState::new();
+        let pre_v = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post_v = ui.post_frame(&flags, &mut mem, pre_v, false, true);
+        assert_eq!(post_v.layout, ScreenLayout::MenuBoard);
+
+        // Transitioning Vault (16) -> Idols (46) switches straight to `LargeTop` on Frame 0.
+        mem.write_bytes(0x0821_0000 + 0x72C, &46u32.to_le_bytes());
+        flags.on_menu_board_gpu_id.store(0, Ordering::Release);
+        let pre_i = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post_i = ui.post_frame(&flags, &mut mem, pre_i, false, true);
+        assert_eq!(post_i.layout, ScreenLayout::LargeTop);
+
+        // Transitioning Vault (16) -> ModeSelect (4) before `on_mode` latches still debounces via `TopOnly`.
+        mem.write_bytes(0x0821_0000 + 0x72C, &16u32.to_le_bytes());
+        flags.on_menu_board_gpu_id.store(16, Ordering::Release);
+        let pre_v2 = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post_v2 = ui.post_frame(&flags, &mut mem, pre_v2, false, true);
+        assert_eq!(post_v2.layout, ScreenLayout::MenuBoard);
+
+        mem.write_bytes(0x0821_0000 + 0x72C, &4u32.to_le_bytes());
+        flags.on_menu_board_gpu_id.store(0, Ordering::Release);
+        let pre_m = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post_m = ui.post_frame(&flags, &mut mem, pre_m, false, true);
+        assert_eq!(post_m.layout, ScreenLayout::TopOnly);
+
         aot_overrides::set_menu_board_tagging_active(false);
         aot_overrides::set_menu_board_blocked_hover_bodies(&[]);
     }

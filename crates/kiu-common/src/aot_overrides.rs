@@ -5982,12 +5982,20 @@ struct BufferBucket {
     spans: Vec<zakuro_gpu::CommandTagSpan>,
 }
 
+struct PendingOpenSpan {
+    start_paddr: u32,
+    tag: zakuro_gpu::DrawTag,
+    /// `(prefix, suffix)` formatted around `[{start:08X}..{end:08X})` only when dump is armed.
+    dump_parts: Option<(String, String)>,
+}
+
 struct CommandTagStaging {
     buckets: Vec<BufferBucket>,
     bucket_seq: u64,
     names: std::collections::HashMap<u64, String>,
     cached: Option<std::sync::Arc<zakuro_gpu::CommandTagTable>>,
     dirty: bool,
+    pending_open_span: Option<PendingOpenSpan>,
     text_layer: i32,
     last_text_target: u8,
     pending_body: String,
@@ -6006,6 +6014,7 @@ impl CommandTagStaging {
             names: std::collections::HashMap::new(),
             cached: None,
             dirty: false,
+            pending_open_span: None,
             text_layer: -1,
             last_text_target: 0xFF,
             pending_body: String::new(),
@@ -6029,8 +6038,60 @@ impl CommandTagStaging {
         self.names.clear();
         self.cached = None;
         self.dirty = false;
+        self.pending_open_span = None;
         self.text_layer = -1;
         self.clear_pending_text();
+    }
+
+    fn record_span_with_dump(
+        &mut self,
+        start_paddr: u32,
+        end_paddr: u32,
+        tag: zakuro_gpu::DrawTag,
+        dump_parts: Option<(String, String)>,
+    ) {
+        if end_paddr <= start_paddr {
+            return;
+        }
+        self.record_span(zakuro_gpu::CommandTagSpan {
+            start_paddr,
+            end_paddr,
+            tag,
+        });
+        if let Some((prefix, suffix)) = dump_parts {
+            if MENU_BOARD_DUMP_ARMED.load(Ordering::Relaxed) && self.dump_lines.len() < 512 {
+                self.dump_lines
+                    .push(format!("{prefix} [{start_paddr:08X}..{end_paddr:08X}) {suffix}"));
+            }
+        }
+    }
+
+    fn close_open_span_at(&mut self, cur_paddr: u32) {
+        let Some(open) = self.pending_open_span.take() else {
+            return;
+        };
+        if cur_paddr > open.start_paddr && cur_paddr.saturating_sub(open.start_paddr) <= 0x20000 {
+            self.record_span_with_dump(open.start_paddr, cur_paddr, open.tag, open.dump_parts);
+        }
+    }
+
+    fn snapshot_for_list(
+        &mut self,
+        list_paddr: u32,
+        list_size: u32,
+    ) -> Option<std::sync::Arc<zakuro_gpu::CommandTagTable>> {
+        let list_end = list_paddr.saturating_add(list_size);
+        if list_size > 0
+            && self
+                .pending_open_span
+                .as_ref()
+                .is_some_and(|o| o.start_paddr >= list_paddr && o.start_paddr < list_end)
+        {
+            if let Some(open) = self.pending_open_span.take() {
+                self.record_span_with_dump(open.start_paddr, list_end, open.tag, open.dump_parts);
+            }
+        }
+        self.snapshot()
     }
 
     fn record_span(&mut self, span: zakuro_gpu::CommandTagSpan) {
@@ -6040,8 +6101,7 @@ impl CommandTagStaging {
             span.start_paddr >= b.base_paddr.saturating_sub(0x4000)
                 && span.start_paddr <= b.max_paddr.saturating_add(0x8000)
         }) {
-            let rewound = span.start_paddr.saturating_add(0x1000) < b.last_end
-                || (span.start_paddr <= b.base_paddr && span.end_paddr < b.last_end);
+            let rewound = span.start_paddr < b.last_end;
             if rewound {
                 // Command buffer rewound to start a new frame: replace only this buffer's spans.
                 b.spans.clear();
@@ -6170,21 +6230,24 @@ pub fn begin_frame_command_tags() {
                 }
             }
         }
-        // Keep per-buffer `buckets` and `names` alive across 60 Hz host ticks because KIU
-        // renders menus at 30 Hz into ping-pong double buffers; buffers rewind individually.
-        st.text_layer = -1;
-        st.clear_pending_text();
+        // Keep per-buffer `buckets`, `names`, and in-flight text/span state alive across
+        // 60 Hz host ticks because KIU renders menus at 30 Hz into ping-pong double buffers;
+        // buffers rewind individually and `clear_all()` / `RenderLayer` / `DispStringBuffer::Draw`
+        // reset text state cleanly.
     }
 }
 
 /// Returns an immutable snapshot of the current frame's recorded PICA command-buffer
 /// draw-tag spans for in-band attachment to `Gx::List`. Zero allocations when idle or unchanged.
-pub fn snapshot_frame_command_tags() -> Option<std::sync::Arc<zakuro_gpu::CommandTagTable>> {
+pub fn snapshot_frame_command_tags(
+    list_paddr: u32,
+    list_size: u32,
+) -> Option<std::sync::Arc<zakuro_gpu::CommandTagTable>> {
     if !MENU_BOARD_HOVER_ACTIVE.load(Ordering::Relaxed) {
         return None;
     }
     let mut st = tag_staging().lock().ok()?;
-    st.snapshot()
+    st.snapshot_for_list(list_paddr, list_size)
 }
 
 #[inline]
@@ -6305,31 +6368,42 @@ def_override!(fn override_mesh_render<R: KiuRegion>(aot_ctx: *mut AotExecContext
             }
         }
 
+        if let Some(start) = paddr_start {
+            if let Ok(mut st) = tag_staging().lock() {
+                st.close_open_span_at(start);
+                if !model_name.is_empty() || !node_name.is_empty() {
+                    let mh = st.record_name(&model_name);
+                    let nh = st.record_name(&node_name);
+                    let ath = st.record_name(&mat_name);
+                    let dump_parts = MENU_BOARD_DUMP_ARMED.load(Ordering::Relaxed).then(|| {
+                        (
+                            format!("MESH t={target_id}"),
+                            format!("model={model_name} node={node_name} mat={mat_name}"),
+                        )
+                    });
+                    st.pending_open_span = Some(PendingOpenSpan {
+                        start_paddr: start,
+                        tag: zakuro_gpu::DrawTag {
+                            model_hash: mh,
+                            node_hash: nh,
+                            mat_hash: ath,
+                            is_text: false,
+                            target_id,
+                        },
+                        dump_parts,
+                    });
+                }
+            }
+        }
+
         let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_mesh_render);
         if completed {
             let paddr_end = read_cmd_cursor_paddr::<R>(&mut (*aot_ctx).ctx);
-            if let (Some(start), Some(end)) = (paddr_start, paddr_end) {
-                if end > start && (!model_name.is_empty() || !node_name.is_empty()) {
-                    if let Ok(mut st) = tag_staging().lock() {
-                        let mh = st.record_name(&model_name);
-                        let nh = st.record_name(&node_name);
-                        let ath = st.record_name(&mat_name);
-                        st.record_span(zakuro_gpu::CommandTagSpan {
-                            start_paddr: start,
-                            end_paddr: end,
-                            tag: zakuro_gpu::DrawTag {
-                                model_hash: mh,
-                                node_hash: nh,
-                                mat_hash: ath,
-                                is_text: false,
-                                target_id,
-                            },
-                        });
-                        if MENU_BOARD_DUMP_ARMED.load(Ordering::Relaxed) && st.dump_lines.len() < 512 {
-                            st.dump_lines.push(format!(
-                                "MESH t={target_id} [{start:08X}..{end:08X}) model={model_name} node={node_name} mat={mat_name}"
-                            ));
-                        }
+            if let Ok(mut st) = tag_staging().lock() {
+                let open = st.pending_open_span.take();
+                if let (Some(open), Some(end)) = (open, paddr_end) {
+                    if end > open.start_paddr {
+                        st.record_span_with_dump(open.start_paddr, end, open.tag, open.dump_parts);
                     }
                 }
             }
@@ -6436,48 +6510,52 @@ def_override!(fn override_disp_string_draw<R: KiuRegion>(aot_ctx: *mut AotExecCo
         let ctx = &mut (*aot_ctx).ctx;
         let paddr_start = read_cmd_cursor_paddr::<R>(ctx);
         let target_id = read_render_target_id::<R>(ctx);
+        if let Ok(mut st) = tag_staging().lock() {
+            if let Some(start) = paddr_start {
+                st.close_open_span_at(start);
+                let body = st.pending_body.clone();
+                let anchor = st.pending_anchor.clone();
+                let msg = st.pending_msg.clone();
+                let layer = st.text_layer;
+                let mh = st.record_name(&body);
+                let nh = st.record_name(&anchor);
+                let ath = st.record_name(&msg);
+                let dump_parts = MENU_BOARD_DUMP_ARMED.load(Ordering::Relaxed).then(|| {
+                    (
+                        format!("TEXT t={target_id} L={layer}"),
+                        format!("body={body} anchor={anchor} msg={msg}"),
+                    )
+                });
+                st.pending_open_span = Some(PendingOpenSpan {
+                    start_paddr: start,
+                    tag: zakuro_gpu::DrawTag {
+                        model_hash: mh,
+                        node_hash: nh,
+                        mat_hash: ath,
+                        is_text: true,
+                        target_id,
+                    },
+                    dump_parts,
+                });
+            }
+            // On Top screen, DispStringBuffer::Draw runs for Right Eye (2) first, then Left Eye (0).
+            if target_id == 2 && st.last_text_target != 2 {
+                st.last_text_target = 2;
+            } else {
+                st.clear_pending_text();
+            }
+        }
         let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_disp_string_draw);
         if completed {
             let paddr_end = read_cmd_cursor_paddr::<R>(&mut (*aot_ctx).ctx);
-            if let (Some(start), Some(end)) = (paddr_start, paddr_end) {
-                if end > start {
-                    if let Ok(mut st) = tag_staging().lock() {
-                        let body = st.pending_body.clone();
-                        let anchor = st.pending_anchor.clone();
-                        let msg = st.pending_msg.clone();
-                        let layer = st.text_layer;
-                        let mh = st.record_name(&body);
-                        let nh = st.record_name(&anchor);
-                        let ath = st.record_name(&msg);
-                        st.record_span(zakuro_gpu::CommandTagSpan {
-                            start_paddr: start,
-                            end_paddr: end,
-                            tag: zakuro_gpu::DrawTag {
-                                model_hash: mh,
-                                node_hash: nh,
-                                mat_hash: ath,
-                                is_text: true,
-                                target_id,
-                            },
-                        });
-                        if MENU_BOARD_DUMP_ARMED.load(Ordering::Relaxed) && st.dump_lines.len() < 512 {
-                            st.dump_lines.push(format!(
-                                "TEXT t={target_id} L={layer} [{start:08X}..{end:08X}) body={body} anchor={anchor} msg={msg}"
-                            ));
-                        }
-                        // On Top screen, DispStringBuffer::Draw runs for Right Eye (2) first, then Left Eye (0).
-                        if target_id == 2 && st.last_text_target != 2 {
-                            st.last_text_target = 2;
-                        } else {
-                            st.clear_pending_text();
-                        }
+            if let Ok(mut st) = tag_staging().lock() {
+                let open = st.pending_open_span.take();
+                if let (Some(open), Some(end)) = (open, paddr_end) {
+                    if end > open.start_paddr {
+                        st.record_span_with_dump(open.start_paddr, end, open.tag, open.dump_parts);
                     }
-                } else if let Ok(mut st) = tag_staging().lock() {
-                    st.clear_pending_text();
                 }
             }
-        } else if let Ok(mut st) = tag_staging().lock() {
-            st.clear_pending_text();
         }
     }
 });
@@ -7910,6 +7988,92 @@ mod tests {
         assert_eq!(
             snap2.lookup_with_hint(0x20FF_C100, &mut hint),
             zakuro_gpu::TagLookup::InArena(Some(b2.tag))
+        );
+    }
+
+    #[test]
+    fn command_tag_staging_recovers_preempted_spans_on_next_draw_and_list_submit() {
+        let mut st = CommandTagStaging::new();
+        let h_bg = st.record_name("MenCmnBg0000");
+        let h_tile = st.record_name("MenCollectionTopBt0001");
+        let h_last = st.record_name("MenCollectionTopUp0001");
+        let mk_tag = |model_hash: u64| zakuro_gpu::DrawTag {
+            model_hash,
+            node_hash: 0,
+            mat_hash: 0,
+            is_text: false,
+            target_id: 1,
+        };
+
+        // 1. Open span preempted mid-list -> closed at exact `next_start` by `close_open_span_at`.
+        st.pending_open_span = Some(PendingOpenSpan {
+            start_paddr: 0x20FB_2150,
+            tag: mk_tag(h_bg),
+            dump_parts: None,
+        });
+        st.close_open_span_at(0x20FB_2C70);
+        assert!(st.pending_open_span.is_none());
+        let snap1 = st.snapshot().expect("mid-list recovered span");
+        let mut hint = 0;
+        assert_eq!(
+            snap1.lookup_with_hint(0x20FB_2500, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(mk_tag(h_bg)))
+        );
+
+        // 2. Culled 0-byte preempted span is discarded without corrupting adjacent spans.
+        st.pending_open_span = Some(PendingOpenSpan {
+            start_paddr: 0x20FB_2C70,
+            tag: mk_tag(h_tile),
+            dump_parts: None,
+        });
+        st.close_open_span_at(0x20FB_2C70);
+        assert!(st.pending_open_span.is_none());
+        let snap2 = st.snapshot().expect("still valid after 0-byte close");
+        assert_eq!(
+            snap2.lookup_with_hint(0x20FB_2C70, &mut hint),
+            zakuro_gpu::TagLookup::OutsideArena
+        );
+
+        // 3. Open span preempted on last draw of a list is NOT closed by an unrelated small setup list,
+        //    and IS closed at `list_paddr + list_size` by its owning list submit.
+        st.pending_open_span = Some(PendingOpenSpan {
+            start_paddr: 0x20FB_5000,
+            tag: mk_tag(h_last),
+            dump_parts: None,
+        });
+        let _ = st.snapshot_for_list(0x20FA_EE50, 0x230);
+        assert!(st.pending_open_span.is_some());
+        let snap3 = st
+            .snapshot_for_list(0x20FB_2000, 0x4000)
+            .expect("list-end recovered span");
+        assert!(st.pending_open_span.is_none());
+        assert_eq!(
+            snap3.lookup_with_hint(0x20FB_5800, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(mk_tag(h_last)))
+        );
+
+        // 4. Small buffer (< 0x1000 bytes) rewinds cleanly when `span.start_paddr < b.last_end`.
+        let mut small = CommandTagStaging::new();
+        let h_s1 = small.record_name("SmallOld");
+        let h_s2 = small.record_name("SmallNew");
+        small.record_span(zakuro_gpu::CommandTagSpan {
+            start_paddr: 0x20FA_0000,
+            end_paddr: 0x20FA_0400,
+            tag: mk_tag(h_s1),
+        });
+        small.record_span(zakuro_gpu::CommandTagSpan {
+            start_paddr: 0x20FA_0000,
+            end_paddr: 0x20FA_0200,
+            tag: mk_tag(h_s2),
+        });
+        let snap4 = small.snapshot().expect("small rewind");
+        assert_eq!(
+            snap4.lookup_with_hint(0x20FA_0100, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(mk_tag(h_s2)))
+        );
+        assert_eq!(
+            snap4.lookup_with_hint(0x20FA_0300, &mut hint),
+            zakuro_gpu::TagLookup::OutsideArena
         );
     }
 }

@@ -373,7 +373,7 @@ pub struct System {
     pub(crate) dynamic_input_state: zakuro_gpu::pack::DynamicInputState,
     /// Optional provider returning the current frame's immutable `CommandTagTable` snapshot
     /// for in-band attachment to every `Gx::List` submitted while a `MenuBoard` is active.
-    pub menu_board_tag_snapshot: Option<fn() -> Option<std::sync::Arc<zakuro_gpu::CommandTagTable>>>,
+    pub menu_board_tag_snapshot: Option<fn(u32, u32) -> Option<std::sync::Arc<zakuro_gpu::CommandTagTable>>>,
 }
 
 /// UprisingNX diagnostics: whether a title drawing every other refresh does
@@ -1373,7 +1373,7 @@ impl System {
         if interrupt == Some(services::gsp::InterruptId::P3d) {
             self.p3d_submits.push_back((self.cpu.cycles, self.frames));
         }
-        let tags = self.menu_board_tag_snapshot.and_then(|f| f());
+        let tags = self.menu_board_tag_snapshot.and_then(|f| f(paddr, size));
         self.queue_gx(Gx::List { paddr, size, tags }, interrupt);
     }
 
