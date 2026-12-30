@@ -245,6 +245,424 @@ impl Stretch {
 /// switch, Android suspend/resume, or scrcpy audio attach).
 const REOPEN_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Safety-net polling interval for default audio output changes on desktop
+/// platforms where cpal does not reliably report route changes via callbacks.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+struct OpenedStream {
+    stream: cpal::Stream,
+    sample_rate: u32,
+    device_name: Option<String>,
+}
+
+fn safe_device_name(device: &cpal::Device) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.name().ok()))
+        .ok()
+        .flatten()
+}
+
+#[cfg(target_os = "windows")]
+fn default_output_device_name() -> Option<String> {
+    let device = cpal::default_host().default_output_device()?;
+    safe_device_name(&device)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn should_reopen_for_device_name_change(opened: Option<&str>, current: Option<&str>) -> bool {
+    current.is_some() && current != opened
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn should_reopen_for_macos_state(
+    opened_id: Option<u32>,
+    current_default_id: Option<u32>,
+    opened_was_alive: bool,
+    current_alive: Option<bool>,
+    opened_nominal_rate: Option<u32>,
+    current_nominal_rate: Option<u32>,
+) -> Option<&'static str> {
+    if current_default_id.is_some() && current_default_id != opened_id {
+        Some("default output device changed")
+    } else if opened_id.is_some() && opened_was_alive && current_alive == Some(false) {
+        Some("output device disconnected")
+    } else if opened_nominal_rate.is_some()
+        && current_nominal_rate.is_some()
+        && current_nominal_rate != opened_nominal_rate
+    {
+        Some("output sample rate changed")
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod route_monitor {
+    use std::ffi::c_void;
+    use std::mem;
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    const K_AUDIO_OBJECT_UNKNOWN: u32 = 0;
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = 0x676c_6f62; // 'glob'
+    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+    const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = 0x644f_7574; // 'dOut'
+    const K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE: u32 = 0x6c69_766e; // 'livn'
+    const K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE: u32 = 0x6e73_7274; // 'nsrt'
+    const K_AUDIO_HARDWARE_NO_ERROR: i32 = 0;
+    const K_AUDIO_HARDWARE_BAD_OBJECT_ERROR: i32 = 0x216f_626a; // '!obj'
+    const K_AUDIO_HARDWARE_BAD_DEVICE_ERROR: i32 = 0x2164_6576; // '!dev'
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AudioObjectPropertyAddress {
+        m_selector: u32,
+        m_scope: u32,
+        m_element: u32,
+    }
+
+    type AudioObjectPropertyListenerProc = unsafe extern "C" fn(
+        object_id: u32,
+        num_addresses: u32,
+        addresses: *const AudioObjectPropertyAddress,
+        client_data: *mut c_void,
+    ) -> i32;
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectGetPropertyData(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            io_data_size: *mut u32,
+            out_data: *mut c_void,
+        ) -> i32;
+
+        fn AudioObjectAddPropertyListener(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_listener: AudioObjectPropertyListenerProc,
+            in_client_data: *mut c_void,
+        ) -> i32;
+
+        fn AudioObjectRemovePropertyListener(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_listener: AudioObjectPropertyListenerProc,
+            in_client_data: *mut c_void,
+        ) -> i32;
+    }
+
+    unsafe extern "C" fn coreaudio_flag_listener(
+        _object_id: u32,
+        _num_addresses: u32,
+        _addresses: *const AudioObjectPropertyAddress,
+        client_data: *mut c_void,
+    ) -> i32 {
+        if !client_data.is_null() {
+            unsafe { &*(client_data as *const AtomicBool) }.store(true, Ordering::Release);
+        }
+        0
+    }
+
+    struct CoreAudioListener {
+        object_id: u32,
+        address: AudioObjectPropertyAddress,
+        flag_ptr: *const AtomicBool,
+    }
+
+    impl CoreAudioListener {
+        fn new(object_id: u32, selector: u32, flag: Arc<AtomicBool>) -> Option<Self> {
+            let address = AudioObjectPropertyAddress {
+                m_selector: selector,
+                m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let flag_ptr = Arc::into_raw(flag);
+            let status = unsafe {
+                AudioObjectAddPropertyListener(
+                    object_id,
+                    &address,
+                    coreaudio_flag_listener,
+                    flag_ptr as *mut c_void,
+                )
+            };
+            if status != K_AUDIO_HARDWARE_NO_ERROR {
+                unsafe { drop(Arc::from_raw(flag_ptr)) };
+                log::debug!(
+                    "audio: CoreAudio listener add failed (object={object_id}, selector={selector:#x}, status={status})"
+                );
+                return None;
+            }
+            Some(Self {
+                object_id,
+                address,
+                flag_ptr,
+            })
+        }
+    }
+
+    impl Drop for CoreAudioListener {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = AudioObjectRemovePropertyListener(
+                    self.object_id,
+                    &self.address,
+                    coreaudio_flag_listener,
+                    self.flag_ptr as *mut c_void,
+                );
+                drop(Arc::from_raw(self.flag_ptr));
+            }
+        }
+    }
+
+    fn default_output_device_id() -> Option<u32> {
+        let address = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut device_id: u32 = K_AUDIO_OBJECT_UNKNOWN;
+        let mut data_size = mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &address,
+                0,
+                ptr::null(),
+                &mut data_size,
+                (&mut device_id as *mut u32).cast(),
+            )
+        };
+        (status == K_AUDIO_HARDWARE_NO_ERROR && device_id != K_AUDIO_OBJECT_UNKNOWN)
+            .then_some(device_id)
+    }
+
+    fn device_is_alive(id: u32) -> Option<bool> {
+        let address = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut alive: u32 = 0;
+        let mut data_size = mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                id,
+                &address,
+                0,
+                ptr::null(),
+                &mut data_size,
+                (&mut alive as *mut u32).cast(),
+            )
+        };
+        match status {
+            K_AUDIO_HARDWARE_NO_ERROR => Some(alive != 0),
+            K_AUDIO_HARDWARE_BAD_OBJECT_ERROR | K_AUDIO_HARDWARE_BAD_DEVICE_ERROR => Some(false),
+            _ => None,
+        }
+    }
+
+    fn device_nominal_sample_rate(id: u32) -> Option<u32> {
+        let address = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut rate: f64 = 0.0;
+        let mut data_size = mem::size_of::<f64>() as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                id,
+                &address,
+                0,
+                ptr::null(),
+                &mut data_size,
+                (&mut rate as *mut f64).cast(),
+            )
+        };
+        (status == K_AUDIO_HARDWARE_NO_ERROR && rate.is_finite() && rate > 0.0)
+            .then_some(rate.round() as u32)
+    }
+
+    pub(super) struct RouteMonitor {
+        needs_reopen: Arc<AtomicBool>,
+        sample_rate_dirty: Arc<AtomicBool>,
+        _default_output_listener: Option<CoreAudioListener>,
+        device_alive_listener: Option<CoreAudioListener>,
+        sample_rate_listener: Option<CoreAudioListener>,
+        pre_open_device_id: Option<u32>,
+        opened_device_id: Option<u32>,
+        opened_was_alive: bool,
+        opened_nominal_rate: Option<u32>,
+        last_poll: Instant,
+    }
+
+    impl RouteMonitor {
+        pub(super) fn new(needs_reopen: Arc<AtomicBool>) -> Self {
+            let default_output_listener = CoreAudioListener::new(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+                needs_reopen.clone(),
+            );
+            Self {
+                needs_reopen,
+                sample_rate_dirty: Arc::new(AtomicBool::new(false)),
+                _default_output_listener: default_output_listener,
+                device_alive_listener: None,
+                sample_rate_listener: None,
+                pre_open_device_id: None,
+                opened_device_id: None,
+                opened_was_alive: false,
+                opened_nominal_rate: None,
+                last_poll: Instant::now(),
+            }
+        }
+
+        pub(super) fn prepare_open(&mut self) {
+            self.detach_device();
+            self.pre_open_device_id = default_output_device_id();
+        }
+
+        pub(super) fn on_opened(&mut self, _device_name: Option<&str>) -> bool {
+            let post_id = default_output_device_id();
+            self.opened_device_id = post_id;
+            self.sample_rate_dirty.store(false, Ordering::Release);
+            self.last_poll = Instant::now();
+            if let Some(id) = post_id {
+                self.opened_was_alive = device_is_alive(id) == Some(true);
+                self.opened_nominal_rate = device_nominal_sample_rate(id);
+                self.device_alive_listener = CoreAudioListener::new(
+                    id,
+                    K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE,
+                    self.needs_reopen.clone(),
+                );
+                self.sample_rate_listener = CoreAudioListener::new(
+                    id,
+                    K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE,
+                    self.sample_rate_dirty.clone(),
+                );
+            }
+            self.pre_open_device_id.is_some()
+                && post_id.is_some()
+                && self.pre_open_device_id != post_id
+        }
+
+        pub(super) fn detach_device(&mut self) {
+            self.device_alive_listener = None;
+            self.sample_rate_listener = None;
+            self.opened_device_id = None;
+            self.opened_was_alive = false;
+            self.opened_nominal_rate = None;
+            self.sample_rate_dirty.store(false, Ordering::Release);
+        }
+
+        pub(super) fn poll_change(&mut self, now: Instant) -> Option<&'static str> {
+            if self.sample_rate_dirty.swap(false, Ordering::AcqRel) {
+                if let (Some(id), Some(opened_rate)) =
+                    (self.opened_device_id, self.opened_nominal_rate)
+                {
+                    if device_nominal_sample_rate(id).is_some_and(|rate| rate != opened_rate) {
+                        return Some("output sample rate changed");
+                    }
+                }
+            }
+            if now.saturating_duration_since(self.last_poll) < super::ROUTE_POLL_INTERVAL {
+                return None;
+            }
+            self.last_poll = now;
+            let current_default_id = default_output_device_id();
+            let current_alive = self.opened_device_id.and_then(device_is_alive);
+            let current_rate = self.opened_device_id.and_then(device_nominal_sample_rate);
+            super::should_reopen_for_macos_state(
+                self.opened_device_id,
+                current_default_id,
+                self.opened_was_alive,
+                current_alive,
+                self.opened_nominal_rate,
+                current_rate,
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod route_monitor {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    pub(super) struct RouteMonitor {
+        opened_device_name: Option<String>,
+        last_poll: Instant,
+    }
+
+    impl RouteMonitor {
+        pub(super) fn new(_needs_reopen: Arc<AtomicBool>) -> Self {
+            Self {
+                opened_device_name: None,
+                last_poll: Instant::now(),
+            }
+        }
+
+        pub(super) fn prepare_open(&mut self) {}
+
+        pub(super) fn on_opened(&mut self, device_name: Option<&str>) -> bool {
+            self.opened_device_name = device_name.map(str::to_owned);
+            self.last_poll = Instant::now();
+            false
+        }
+
+        pub(super) fn detach_device(&mut self) {
+            self.opened_device_name = None;
+        }
+
+        pub(super) fn poll_change(&mut self, now: Instant) -> Option<&'static str> {
+            if now.saturating_duration_since(self.last_poll) < super::ROUTE_POLL_INTERVAL {
+                return None;
+            }
+            self.last_poll = now;
+            let current = super::default_output_device_name();
+            super::should_reopen_for_device_name_change(
+                self.opened_device_name.as_deref(),
+                current.as_deref(),
+            )
+            .then_some("default output device changed")
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+mod route_monitor {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    pub(super) struct RouteMonitor;
+
+    impl RouteMonitor {
+        pub(super) fn new(_needs_reopen: Arc<AtomicBool>) -> Self {
+            Self
+        }
+
+        pub(super) fn prepare_open(&mut self) {}
+
+        pub(super) fn on_opened(&mut self, _device_name: Option<&str>) -> bool {
+            false
+        }
+
+        pub(super) fn detach_device(&mut self) {}
+
+        pub(super) fn poll_change(&mut self, _now: Instant) -> Option<&'static str> {
+            None
+        }
+    }
+}
+
 pub struct Audio {
     rate: f64,
     queue: Arc<Mutex<Queue>>,
@@ -252,9 +670,14 @@ pub struct Audio {
     volume: std::cell::Cell<f32>,
     stretch: std::cell::RefCell<Stretch>,
     /// Set by the cpal error callback (e.g. Oboe/AAudio `DeviceNotAvailable`)
-    /// so the next `push()` or lifecycle resume seamlessly rebuilds the stream.
+    /// or CoreAudio route listeners so the next `reopen_if_needed()` seamlessly
+    /// rebuilds the stream.
     needs_reopen: Arc<AtomicBool>,
     last_reopen_attempt: std::cell::Cell<Option<Instant>>,
+    reopen_failed: std::cell::Cell<bool>,
+    device_name: std::cell::RefCell<Option<String>>,
+    /// Kept before `stream` so route listeners detach before the stream drops.
+    route_monitor: std::cell::RefCell<route_monitor::RouteMonitor>,
     stream: std::cell::RefCell<Option<cpal::Stream>>,
 }
 
@@ -273,9 +696,14 @@ impl Audio {
             ui_sfx: Vec::new(),
         }));
         let needs_reopen = Arc::new(AtomicBool::new(false));
-        let (stream, sample_rate) = open_default_stream(queue.clone(), needs_reopen.clone())?;
+        let mut route_monitor = route_monitor::RouteMonitor::new(needs_reopen.clone());
+        route_monitor.prepare_open();
+        let opened = open_default_stream(queue.clone(), needs_reopen.clone())?;
+        if route_monitor.on_opened(opened.device_name.as_deref()) {
+            needs_reopen.store(true, Ordering::Release);
+        }
         if let Ok(mut q) = queue.lock() {
-            q.output_rate = sample_rate as f64;
+            q.output_rate = opened.sample_rate as f64;
             q.step = rate / q.output_rate;
         }
         Ok(Audio {
@@ -285,8 +713,16 @@ impl Audio {
             stretch: std::cell::RefCell::new(Stretch::new()),
             needs_reopen,
             last_reopen_attempt: std::cell::Cell::new(None),
-            stream: std::cell::RefCell::new(Some(stream)),
+            reopen_failed: std::cell::Cell::new(false),
+            device_name: std::cell::RefCell::new(opened.device_name),
+            route_monitor: std::cell::RefCell::new(route_monitor),
+            stream: std::cell::RefCell::new(Some(opened.stream)),
         })
+    }
+
+    /// Name of the currently opened host output device, if reported.
+    pub fn device_name(&self) -> Option<String> {
+        self.device_name.borrow().clone()
     }
 
     /// Host output stream sample rate in Hz.
@@ -298,16 +734,25 @@ impl Audio {
     }
 
     /// Rebuilds the output stream on the current default audio device if a
-    /// previous stream disconnected (or was torn down during suspend).
+    /// previous stream disconnected, was torn down during suspend, or the OS
+    /// default output route / sample rate changed.
     pub fn reopen_if_needed(&self) {
-        if !self.needs_reopen.load(Ordering::Acquire) {
-            return;
-        }
         let now = Instant::now();
+        let mut reason = None;
+        if !self.needs_reopen.load(Ordering::Acquire) {
+            let Some(why) = self.route_monitor.borrow_mut().poll_change(now) else {
+                return;
+            };
+            self.needs_reopen.store(true, Ordering::Release);
+            reason = Some(why);
+        }
         if let Some(last) = self.last_reopen_attempt.get() {
             if now.saturating_duration_since(last) < REOPEN_RETRY_INTERVAL {
                 return;
             }
+        }
+        if let Some(why) = reason {
+            log::info!("sound output {why}; reopening default device");
         }
         self.last_reopen_attempt.set(Some(now));
         self.reopen_now();
@@ -326,28 +771,47 @@ impl Audio {
     pub fn suspend(&self) {
         self.hold();
         self.clear();
+        self.route_monitor.borrow_mut().detach_device();
         self.stream.borrow_mut().take();
         self.needs_reopen.store(true, Ordering::Release);
         self.last_reopen_attempt.set(None);
     }
 
     fn reopen_now(&self) {
+        // Clear before opening so any route-change notification arriving while
+        // `open_default_stream` is in flight triggers a follow-up reopen.
+        self.needs_reopen.store(false, Ordering::Release);
+        self.route_monitor.borrow_mut().detach_device();
         // Drop the stale/disconnected stream before opening the replacement so
         // Oboe/AAudio releases its audio focus and hardware route cleanly.
         self.stream.borrow_mut().take();
+        self.route_monitor.borrow_mut().prepare_open();
         match open_default_stream(self.queue.clone(), self.needs_reopen.clone()) {
-            Ok((new_stream, sample_rate)) => {
+            Ok(opened) => {
+                if self
+                    .route_monitor
+                    .borrow_mut()
+                    .on_opened(opened.device_name.as_deref())
+                {
+                    self.needs_reopen.store(true, Ordering::Release);
+                }
                 if let Ok(mut q) = self.queue.lock() {
-                    q.output_rate = sample_rate as f64;
+                    q.output_rate = opened.sample_rate as f64;
                     q.step = self.rate / q.output_rate;
                     q.hold();
                 }
-                self.needs_reopen.store(false, Ordering::Release);
-                *self.stream.borrow_mut() = Some(new_stream);
-                log::info!("sound output reopened at {sample_rate} Hz");
+                self.reopen_failed.set(false);
+                let label = opened.device_name.as_deref().unwrap_or("default device");
+                log::info!("sound output reopened on \"{label}\" at {} Hz", opened.sample_rate);
+                *self.device_name.borrow_mut() = opened.device_name;
+                *self.stream.borrow_mut() = Some(opened.stream);
             }
             Err(err) => {
-                log::warn!("sound output reopen failed: {err}");
+                if !self.reopen_failed.replace(true) {
+                    log::warn!("sound output reopen failed: {err}");
+                } else {
+                    log::debug!("sound output reopen still failing: {err}");
+                }
                 self.needs_reopen.store(true, Ordering::Release);
             }
         }
@@ -413,9 +877,10 @@ impl Audio {
 fn open_default_stream(
     queue: Arc<Mutex<Queue>>,
     needs_reopen: Arc<AtomicBool>,
-) -> Result<(cpal::Stream, u32), String> {
+) -> Result<OpenedStream, String> {
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or("there is no sound output device")?;
+    let device_name = safe_device_name(&device);
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
@@ -428,7 +893,11 @@ fn open_default_stream(
         other => return Err(format!("the output takes {other} samples, which Zakuro does not make")),
     }?;
     stream.play().map_err(|e| e.to_string())?;
-    Ok((stream, sample_rate))
+    Ok(OpenedStream {
+        stream,
+        sample_rate,
+        device_name,
+    })
 }
 
 /// adds what the console played to the queue, stretched by how far the
@@ -737,5 +1206,48 @@ mod tests {
         }
         assert!(TARGET * 2 - long.samples.len() > 1000, "the long queue went through more than it played");
         assert!(TARGET - short.samples.len() < 1000, "the short queue went through less than it played");
+    }
+
+    #[test]
+    fn macos_route_state_detects_default_switch_disconnect_and_sample_rate_without_loops() {
+        // Default output ID switched to another device.
+        assert_eq!(
+            should_reopen_for_macos_state(Some(42), Some(99), true, Some(true), Some(48_000), Some(48_000)),
+            Some("default output device changed")
+        );
+        // Unknown default ID while current device is still alive does not churn.
+        assert_eq!(
+            should_reopen_for_macos_state(Some(42), None, true, Some(true), Some(48_000), Some(48_000)),
+            None
+        );
+        // Live -> dead transition triggers disconnect reopen.
+        assert_eq!(
+            should_reopen_for_macos_state(Some(42), Some(42), true, Some(false), Some(48_000), Some(48_000)),
+            Some("output device disconnected")
+        );
+        // Virtual device that never reported alive does not reopen in a loop.
+        assert_eq!(
+            should_reopen_for_macos_state(Some(42), Some(42), false, Some(false), Some(48_000), Some(48_000)),
+            None
+        );
+        // Nominal sample rate change triggers reopen.
+        assert_eq!(
+            should_reopen_for_macos_state(Some(42), Some(42), true, Some(true), Some(48_000), Some(44_100)),
+            Some("output sample rate changed")
+        );
+        // Unchanged nominal sample rate does not loop.
+        assert_eq!(
+            should_reopen_for_macos_state(Some(42), Some(42), true, Some(true), Some(48_000), Some(48_000)),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_route_state_detects_default_name_change_only_when_present() {
+        assert!(!should_reopen_for_device_name_change(Some("Speakers"), Some("Speakers")));
+        assert!(should_reopen_for_device_name_change(Some("Speakers"), Some("Headphones")));
+        assert!(should_reopen_for_device_name_change(None, Some("Headphones")));
+        assert!(!should_reopen_for_device_name_change(Some("Speakers"), None));
+        assert!(!should_reopen_for_device_name_change(None, None));
     }
 }

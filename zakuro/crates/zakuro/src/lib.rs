@@ -154,8 +154,10 @@ pub fn run_android(app: winit::platform::android::activity::AndroidApp) {
         .ok();
     state.apply_volume();
     if let Some(audio) = &state.audio {
+        let device_label = audio.device_name();
         log::info!(
-            "audio: opened at {} Hz (mute={}, volume={:.0}%, voice={:.0}%)",
+            "audio: opened on \"{}\" at {} Hz (mute={}, volume={:.0}%, voice={:.0}%)",
+            device_label.as_deref().unwrap_or("default device"),
             audio.output_rate(),
             state.settings.mute,
             state.settings.volume * 100.0,
@@ -416,8 +418,10 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
     };
     app.apply_volume();
     if let Some(audio) = &app.audio {
+        let device_label = audio.device_name();
         log::info!(
-            "audio: opened at {} Hz (mute={}, volume={:.0}%, voice={:.0}%)",
+            "audio: opened on \"{}\" at {} Hz (mute={}, volume={:.0}%, voice={:.0}%)",
+            device_label.as_deref().unwrap_or("default device"),
             audio.output_rate(),
             app.settings.mute,
             app.settings.volume * 100.0,
@@ -8832,6 +8836,9 @@ impl App {
         }
         if self.surface_suspended {
             return;
+        }
+        if let Some(audio) = &self.audio {
+            audio.reopen_if_needed();
         }
         let now = Instant::now();
         if self.zoom_save_deadline.is_some_and(|d| now >= d) {
