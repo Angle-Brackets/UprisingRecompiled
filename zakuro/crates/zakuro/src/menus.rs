@@ -437,6 +437,8 @@ pub struct Menus {
     pub in_multiplayer: bool,
     /// true while in KIU's Together Practice Range waiting room (exposes Players & Options in Pause).
     pub in_together_practice: bool,
+    /// true while Idol Toss single-screen layout is active (moves FPS badge below the Play Coin pill).
+    pub in_idol_toss: bool,
     /// the window is fullscreen (or borderless), so the pause menu's Fullscreen button offers the way back out.
     pub fullscreen: bool,
     pub room_password: String,
@@ -2422,8 +2424,21 @@ impl Menus {
     fn draw_fps_badge(&self, ctx: &egui::Context, fps: f32) {
         // Clicks go through to the screen under it; `TextWrapMode::Extend` prevents the
         // cached Area width from wrapping "fps" onto a second line when digits expand (e.g. 60 -> 120).
+        let pos = if self.in_idol_toss {
+            let screen = ctx.content_rect();
+            let aspect = 16.0_f32 / 9.0;
+            let (game_y0, game_h) = if screen.width() / screen.height().max(1.0) > aspect {
+                (screen.top(), screen.height())
+            } else {
+                let gh = screen.width() / aspect;
+                (screen.top() + (screen.height() - gh) * 0.5, gh)
+            };
+            egui::pos2(screen.left() + 10.0, game_y0 + game_h * (70.0 / 240.0))
+        } else {
+            egui::pos2(10.0, 10.0)
+        };
         egui::Area::new(egui::Id::new("fps"))
-            .fixed_pos(egui::pos2(10.0, 10.0))
+            .fixed_pos(pos)
             .order(egui::Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| {
@@ -3430,6 +3445,30 @@ mod tests {
             "FPS badge must not wrap onto a second line when digits grow (60={h60}, 120={h120}, 240={h240})"
         );
         assert!(toast_h > 0.0 && toast_h < 44.0, "update toast must stay compact single-line, got height {toast_h}");
+    }
+
+    #[test]
+    fn fps_badge_moves_below_play_coin_pill_in_idol_toss() {
+        let render_y = |in_idol_toss: bool| -> f32 {
+            let ctx = egui::Context::default();
+            let menus = Menus { kiu_mode: true, in_idol_toss, ..Menus::default() };
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1280.0, 720.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                menus.draw_fps_badge(ui.ctx(), 240.0);
+            })
+            .drop_without_applying_deltas();
+            ctx.memory(|m| m.area_rect(egui::Id::new("fps")))
+                .map(|r| r.top())
+                .unwrap_or(-1.0)
+        };
+
+        let normal_y = render_y(false);
+        let idol_y = render_y(true);
+        assert!((normal_y - 10.0).abs() < 0.5, "expected normal FPS badge at y=10, got {normal_y}");
+        assert!(idol_y >= 200.0, "expected Idol Toss FPS badge cleanly below Play Coin pill (>=200), got {idol_y}");
     }
 
     #[test]

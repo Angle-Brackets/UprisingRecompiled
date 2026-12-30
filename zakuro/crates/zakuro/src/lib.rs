@@ -11070,6 +11070,10 @@ impl App {
             .game
             .as_ref()
             .is_some_and(|g| g.is_kiu && g.kiu.in_together_practice);
+        let in_idol_toss = self
+            .game
+            .as_ref()
+            .is_some_and(|g| g.is_kiu && g.kiu.layout == zakuro_gpu::ScreenLayout::IdolToss);
         let window_fullscreen = self.active_window_mode.is_fullscreen_like();
         let practice_ui_clear = !self.menus.menu_open
             && !self.menus.settings_open
@@ -11498,6 +11502,7 @@ impl App {
                 Some((name, fps, recompiled)) => {
                     menus.in_multiplayer = room.is_some() || room_connecting;
                     menus.in_together_practice = in_together_practice;
+                    menus.in_idol_toss = in_idol_toss;
                     menus.fullscreen = window_fullscreen;
                     if menus.in_multiplayer {
                         menus.cheats_open = false;

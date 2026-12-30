@@ -1788,6 +1788,8 @@ pub(crate) struct Portraits {
     pub(crate) idol_toss_modal_seen: bool,
     /// whether the Reveal sky curtain wiped the bottom buffer to `#00FF00` in this pass.
     pub(crate) idol_toss_curtain_seen: bool,
+    /// `(min_xy, min_uv)` of `NEW:` bar glyphs already drawn this frame, to collapse KIU's ~0.9px faux-bold pass.
+    pub(crate) idol_toss_new_bar_glyphs: Vec<([f32; 2], [f32; 2])>,
     /// state machine step (`0..=2`) matching Weapon Select / Category Select's top pass.
     weapon_step: u8,
     /// state machine step (`0..=2`) matching Convert to Hearts top pass (`128x64 Etc1A4` bowl -> `256x256 Etc1` parchment).
@@ -5681,6 +5683,7 @@ fn draw_idol_toss_bot<M: GpuMemory>(
         resources.portraits.idol_toss_fg_seen = false;
         resources.portraits.idol_toss_modal_seen = false;
         resources.portraits.idol_toss_curtain_seen = false;
+        resources.portraits.idol_toss_new_bar_glyphs.clear();
         let _ = paint_green_clear(registers, memory, resources);
     }
     if shaded.iter().any(|v| !v.clip[3].is_finite() || v.clip[3] <= 1e-4) {
@@ -5841,6 +5844,59 @@ fn draw_idol_toss_bot<M: GpuMemory>(
             set_wide_xy(v, sx + IDOL_STACK_SHIFT_X, sy);
         }
     } else if is_top_left_hud {
+        // Deduplicate per-quad because KIU can batch a `NEW:` glyph (e.g. `N` in `?.?` state)
+        // together with lower Play Coin / off-screen text (`lower > 32.0`) in the same draw call.
+        if textured
+            && dims == (256 << 16 | 256)
+            && fmt == TextureFormat::A4
+            && upper <= 32.0
+            && shaded.len() % 6 == 0
+        {
+            let mut kept = Vec::with_capacity(shaded.len());
+            for quad in shaded.chunks_exact(6) {
+                let (mut min_x, mut min_y) = (f32::MAX, f32::MAX);
+                let mut max_y = f32::MIN;
+                let (mut min_u, mut min_v) = (f32::MAX, f32::MAX);
+                for v in quad {
+                    let [sx, sy] = to_bot_xy(v);
+                    min_x = min_x.min(sx);
+                    min_y = min_y.min(sy);
+                    max_y = max_y.max(sy);
+                    min_u = min_u.min(v.texcoords[0][0]);
+                    min_v = min_v.min(v.texcoords[0][1]);
+                }
+                if max_y <= 32.0 {
+                    let is_dup = resources.portraits.idol_toss_new_bar_glyphs.iter().any(
+                        |&([px, py], [pu, pv])| {
+                            (min_u - pu).abs() < 1e-3
+                                && (min_v - pv).abs() < 1e-3
+                                && (min_y - py).abs() < 1.0
+                                && (min_x - px).abs() <= 2.2
+                        },
+                    );
+                    if is_dup {
+                        continue;
+                    }
+                    resources
+                        .portraits
+                        .idol_toss_new_bar_glyphs
+                        .push(([min_x, min_y], [min_u, min_v]));
+                }
+                for v in quad {
+                    let mut nv = *v;
+                    let [sx, sy] = to_bot_xy(&nv);
+                    set_wide_xy(&mut nv, sx, sy);
+                    kept.push(nv);
+                }
+            }
+            if kept.is_empty() {
+                return Some(0);
+            }
+            resources.portraits.adding = true;
+            let res = rasterize(registers, memory, resources, Vertices::Shaded(&kept));
+            resources.portraits.adding = false;
+            return res;
+        }
         for v in &mut shaded {
             let [sx, sy] = to_bot_xy(v);
             set_wide_xy(v, sx, sy);
@@ -8176,6 +8232,7 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
         portraits.idol_toss_fg_seen = false;
         portraits.idol_toss_modal_seen = false;
         portraits.idol_toss_curtain_seen = false;
+        portraits.idol_toss_new_bar_glyphs.clear();
         portraits.weapon_step = 0;
         portraits.c2h_step = 0;
         portraits.gear_step = 0;
@@ -23018,6 +23075,54 @@ pub(crate) mod tests {
         assert_eq!(sample_bot(&mut memory, 20, 220), [255, 0, 255, 255]);
         // Modal-scaled location `(IDOL_MODAL_X0 + 3*0.80) * 0.75` is NOT hit.
         assert_ne!(sample_bot(&mut memory, 60, 200), [255, 0, 255, 255]);
+
+        // `NEW:` bar faux-bold deduplication (`256x256 A4`, per-quad `max_y <= 32.0`):
+        // - Duplicate same-UV glyph offset by dx=0.9 or -1.0 is dropped (intra-draw and across draws,
+        //   even when the first copy is batched with lower Play Coin text so the draw's `lower > 32.0`).
+        // - Distinct same-UV glyph spaced dx=6.0 apart (e.g. "?.?") is kept.
+        // - Lower Play Coin glyphs (`max_y > 32.0`) are passed through and not recorded.
+        resources.portraits.idol_toss_modal_seen = false;
+        resources.portraits.idol_toss_new_bar_glyphs.clear();
+        let mut text_regs = back_regs.clone();
+        text_regs[TEXTURE_UNIT_BASES[0] + 1] = 256 << 16 | 256;
+        text_regs[TEXTURE_UNIT_BASES[0] + 13] = raw_tex_fmt(TextureFormat::A4);
+        let mk_glyph = |x0: f32, y0: f32, u0: f32, v0: f32| -> [Vertex; 6] {
+            let v = |sx: f32, sy: f32, u: f32, tv: f32| {
+                let mut vert = mk_bot(sx, sy);
+                vert.texcoords[0] = [u, tv];
+                vert
+            };
+            [
+                v(x0, y0, u0, v0),
+                v(x0 + 6.0, y0, u0 + 0.05, v0),
+                v(x0 + 6.0, y0 + 10.0, u0 + 0.05, v0 + 0.05),
+                v(x0, y0, u0, v0),
+                v(x0 + 6.0, y0 + 10.0, u0 + 0.05, v0 + 0.05),
+                v(x0, y0 + 10.0, u0, v0 + 0.05),
+            ]
+        };
+        let mut first_draw = Vec::new();
+        first_draw.extend_from_slice(&mk_glyph(10.0, 10.0, 0.25, 0.50));
+        first_draw.extend_from_slice(&mk_glyph(10.9, 10.0, 0.25, 0.50)); // faux-bold dup
+        first_draw.extend_from_slice(&mk_glyph(16.0, 10.0, 0.25, 0.50)); // distinct char dx=6.0
+        let _ = draw_idol_toss_bot(&text_regs, &mut memory, &mut resources, first_draw);
+        assert_eq!(resources.portraits.idol_toss_new_bar_glyphs.len(), 2);
+
+        let second_draw = mk_glyph(10.9, 10.0, 0.25, 0.50).to_vec(); // cross-draw dup
+        assert_eq!(draw_idol_toss_bot(&text_regs, &mut memory, &mut resources, second_draw), Some(0));
+        assert_eq!(resources.portraits.idol_toss_new_bar_glyphs.len(), 2);
+
+        // Mixed-Y batch matching KIU's `?.?` state where `N` (`y=8.1..20.1`) shares a draw call
+        // with Play Coin text (`y=37.1..53.9`, so batch `lower > 32.0`), followed by its `-1.0` dup.
+        resources.portraits.idol_toss_new_bar_glyphs.clear();
+        let mut mixed_draw = Vec::new();
+        mixed_draw.extend_from_slice(&mk_glyph(36.0, 37.1, 0.78, 0.12)); // lower Play Coin glyph
+        mixed_draw.extend_from_slice(&mk_glyph(7.65, 8.1, 0.59, 0.51));  // `N` in `NEW:`
+        let _ = draw_idol_toss_bot(&text_regs, &mut memory, &mut resources, mixed_draw);
+        assert_eq!(resources.portraits.idol_toss_new_bar_glyphs.len(), 1);
+        let n_dup_draw = mk_glyph(6.65, 8.1, 0.59, 0.51).to_vec(); // cross-draw `-1.0` faux-bold dup
+        assert_eq!(draw_idol_toss_bot(&text_regs, &mut memory, &mut resources, n_dup_draw), Some(0));
+        assert_eq!(resources.portraits.idol_toss_new_bar_glyphs.len(), 1);
     }
 
     #[test]

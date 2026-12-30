@@ -723,6 +723,7 @@ impl Gpu {
             self.resources.portraits.idol_toss_fg_seen = false;
             self.resources.portraits.idol_toss_modal_seen = false;
             self.resources.portraits.idol_toss_curtain_seen = false;
+            self.resources.portraits.idol_toss_new_bar_glyphs.clear();
             let c2h_modal_now = if self.resources.portraits.weapon_active
                 && self.resources.portraits.weapon_sub == 5
             {
@@ -1206,6 +1207,7 @@ impl Gpu {
             p.idol_toss_fg_seen = false;
             p.idol_toss_modal_seen = false;
             p.idol_toss_curtain_seen = false;
+            p.idol_toss_new_bar_glyphs.clear();
         }
     }
 
