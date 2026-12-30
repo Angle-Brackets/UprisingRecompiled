@@ -6561,8 +6561,14 @@ fn adjust_together_top(
         // -------------------------------------------------------------------------
         0 => {
             // Keep full-screen parchment, globe watermark, outer vines/wings/wave, and black footer bar.
-            if (textured && dims == (8 << 16 | 256) && fmt == TextureFormat::Etc1A4)
-                || (textured && dims == (128 << 16 | 256) && fmt == TextureFormat::Etc1A4)
+            if textured && dims == (8 << 16 | 256) && fmt == TextureFormat::Etc1A4 {
+                portraits.together_top_parchment_seen = true;
+                return Some((shaded, false));
+            }
+            if !portraits.together_top_parchment_seen {
+                return Some((shaded, false));
+            }
+            if (textured && dims == (128 << 16 | 256) && fmt == TextureFormat::Etc1A4)
                 || (textured && dims == (128 << 16 | 256) && fmt == TextureFormat::L4)
                 || (!textured && upper >= 200.0)
             {
@@ -6653,8 +6659,14 @@ fn adjust_together_top(
         // -------------------------------------------------------------------------
         2 => {
             // Keep parchment, watermark, outer flourishes, and black footer bar.
-            if (textured && dims == (8 << 16 | 256) && fmt == TextureFormat::Etc1A4)
-                || (textured && dims == (128 << 16 | 256) && fmt == TextureFormat::Etc1A4)
+            if textured && dims == (8 << 16 | 256) && fmt == TextureFormat::Etc1A4 {
+                portraits.together_top_parchment_seen = true;
+                return Some((shaded, false));
+            }
+            if !portraits.together_top_parchment_seen {
+                return Some((shaded, false));
+            }
+            if (textured && dims == (128 << 16 | 256) && fmt == TextureFormat::Etc1A4)
                 || (textured && dims == (128 << 16 | 256) && fmt == TextureFormat::L4)
                 || (!textured && upper >= 200.0)
             {
@@ -9760,7 +9772,16 @@ fn transform_top_battle_hud_triangles(
     show_score: bool,
     scale_x: f32,
 ) -> TopHudFilter {
-    transform_top_battle_hud_triangles_with_cfg(shaded, topology, show_health, show_score, scale_x, hud_config(), false)
+    transform_top_battle_hud_triangles_with_cfg(
+        shaded,
+        topology,
+        show_health,
+        show_score,
+        scale_x,
+        hud_config(),
+        false,
+        false,
+    )
 }
 
 fn transform_top_battle_hud_triangles_with_cfg(
@@ -9771,6 +9792,7 @@ fn transform_top_battle_hud_triangles_with_cfg(
     scale_x: f32,
     hud_cfg: HudConfig,
     skip_top_bar: bool,
+    is_a4_font: bool,
 ) -> TopHudFilter {
     let scale_x = if scale_x.is_finite() { scale_x.clamp(0.4, 1.15) } else { 1.0 };
     let hud_s = crate::hud_scale();
@@ -9866,7 +9888,7 @@ fn transform_top_battle_hud_triangles_with_cfg(
             None => {
                 // Keep full-width fades / sky backdrops / letterbox bars spanning
                 // the full 400-px top buffer width (never shrunk).
-                if (tr - tl) >= 350.0 || (tl <= 4.0 && tr >= 396.0) {
+                if !is_a4_font && ((tr - tl) >= 350.0 || (tl <= 4.0 && tr >= 396.0)) {
                     items.push((tri, TriRole::Untouched));
                 } else {
                     other_l = other_l.min(tl);
@@ -9890,7 +9912,9 @@ fn transform_top_battle_hud_triangles_with_cfg(
     // If the non-Health/Score triangles collectively span nearly the full
     // screen width (e.g., a tiled full-screen fade or vignette), leave them
     // untouched so fades never leave gaps at the sides.
-    let other_is_fullscreen = has_other && ((other_r - other_l) >= 350.0 || (other_l <= 4.0 && other_r >= 396.0));
+    let other_is_fullscreen = !is_a4_font
+        && has_other
+        && ((other_r - other_l) >= 350.0 || (other_l <= 4.0 && other_r >= 396.0));
     let other_pivot_sx = if has_other && !other_is_fullscreen {
         let cx = (other_l + other_r) * 0.5;
         let width = other_r - other_l;
@@ -9929,6 +9953,7 @@ fn transform_top_battle_hud_triangles_with_cfg(
             let params = match role {
                 TriRole::Health => Some((0.0, 0.0, scale_x * health_s, health_s)),
                 TriRole::Score => Some((400.0, 0.0, scale_x * score_s, score_s)),
+                TriRole::Other if is_a4_font => Some((200.0, 120.0, scale_x, 1.0)),
                 TriRole::Other if !other_is_fullscreen => {
                     Some((other_pivot_sx, other_pivot_sy, scale_x * hud_s, hud_s))
                 }
@@ -14873,6 +14898,9 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
                         if !hud_cfg.show_health || !hud_cfg.show_score || need_top_transform {
                             let skip_top_bar = resources.portraits.together_hud_active
                                 && resources.portraits.together_sub == 7;
+                            let is_a4_font = (registers[REG_TEXTURE_CONFIG] & 1) != 0
+                                && registers[TEXTURE_UNIT_BASES[0] + 1] == (256 << 16 | 256)
+                                && TextureFormat::from_raw(registers[TEXTURE_UNIT_BASES[0] + 13]) == TextureFormat::A4;
                             match transform_top_battle_hud_triangles_with_cfg(
                                 &shaded,
                                 topology,
@@ -14881,6 +14909,7 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
                                 scale_x,
                                 hud_cfg,
                                 skip_top_bar,
+                                is_a4_font,
                             ) {
                                 TopHudFilter::KeepAll => {}
                                 TopHudFilter::CullAll => return Some(0),
@@ -22617,26 +22646,96 @@ pub(crate) mod tests {
             );
         }
 
-        // Black loading screen after leaving Lobby (`sub 3`, no parchment drawn): loading tip
-        // `256x256 A4` text straddling `y = 216` must pass through 100% unmodified & unsplit!
+        // Black loading screen (`sub 0`, `sub 2`, `sub 3`, no parchment drawn): loading tip
+        // `256x256 A4` text straddling `y = 200..226` must pass through 100% unmodified & unsplit!
         let tip_regs = top_tex_regs(256, 256, TextureFormat::A4);
-        let mut loading_portraits = Portraits::default();
-        loading_portraits.together_menu_active = true;
-        loading_portraits.together_sub = 3;
-        let tip_quad = top_quad_vertices(60.0, 212.0, 340.0, 226.0);
-        let (tip_out, tip_unpacked) =
-            adjust_together_top(&tip_regs, tip_quad, &mut loading_portraits).unwrap();
-        assert!(!tip_unpacked, "loading screen tip text must not be split across cy=216");
-        let (mut tu, mut td) = (f32::MAX, f32::MIN);
-        for v in &tip_out {
-            let [_, y] = to_top_xy(v);
-            tu = tu.min(y);
-            td = td.max(y);
+        for sub in [0u8, 2, 3] {
+            let mut loading_portraits = Portraits::default();
+            loading_portraits.together_menu_active = true;
+            loading_portraits.together_sub = sub;
+            let tip_quad = top_quad_vertices(60.0, 200.0, 340.0, 226.0);
+            let (tip_out, tip_unpacked) =
+                adjust_together_top(&tip_regs, tip_quad, &mut loading_portraits).unwrap();
+            assert!(!tip_unpacked, "sub {sub}: loading screen tip text must not be split");
+            let (mut tu, mut td) = (f32::MAX, f32::MIN);
+            for v in &tip_out {
+                let [_, y] = to_top_xy(v);
+                tu = tu.min(y);
+                td = td.max(y);
+            }
+            assert!(
+                (tu - 200.0).abs() < 0.05 && (td - 226.0).abs() < 0.05,
+                "sub {sub}: loading screen tip text shifted/shrunk to y={tu}..{td}"
+            );
         }
-        assert!(
-            (tu - 212.0).abs() < 0.05 && (td - 226.0).abs() < 0.05,
-            "loading screen tip text shifted/shrunk to y={tu}..{td}"
-        );
+    }
+
+    #[test]
+    fn transform_top_battle_hud_keeps_multi_batch_a4_text_continuous() {
+        let _guard = crate::hud::HudTestGuard::lock();
+        set_hud_config(HudConfig::default());
+        crate::set_hud_scale(0.75);
+
+        let bounds = |verts: &[Vertex]| -> (f32, f32, f32, f32) {
+            let (mut l, mut u, mut r, mut d) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for v in verts {
+                let bx = (v.clip[0] / v.clip[3] * 0.5 + 0.5) * 240.0;
+                let by = (v.clip[1] / v.clip[3] * 0.5 + 0.5) * 400.0;
+                let (sx, sy) = (400.0 - by, 240.0 - bx);
+                l = l.min(sx);
+                u = u.min(sy);
+                r = r.max(sx);
+                d = d.max(sy);
+            }
+            (l, u, r, d)
+        };
+
+        for scale_x in [400.0_f32 / 426.66666, (5.0_f32 / 3.0) / (21.0 / 9.0)] {
+            let b1 = top_quad_vertices(100.0, 197.0, 177.0, 209.0);
+            let b2 = top_quad_vertices(182.0, 197.0, 281.0, 209.0);
+            let mut b3 = top_quad_vertices(286.0, 197.0, 298.0, 209.0);
+            b3.extend(top_quad_vertices(100.0, 212.0, 160.0, 224.0));
+            let b4 = top_quad_vertices(20.0, 197.0, 380.0, 224.0);
+
+            let run = |v: &[Vertex]| match transform_top_battle_hud_triangles_with_cfg(
+                v,
+                0,
+                true,
+                true,
+                scale_x,
+                HudConfig::default(),
+                false,
+                true,
+            ) {
+                TopHudFilter::KeepSubset(out) => out,
+                _ => panic!("expected KeepSubset for A4 font batch at scale_x={scale_x}"),
+            };
+
+            let o1 = run(&b1);
+            let o2 = run(&b2);
+            let o3 = run(&b3);
+            let o4 = run(&b4);
+
+            let (l1, u1, r1, d1) = bounds(&o1);
+            let (l2, u2, r2, d2) = bounds(&o2);
+            let (l3_via, u3_via, _r3_via, d3_via) = bounds(&o3[..6]);
+            let (l3_st, u3_st, _r3_st, d3_st) = bounds(&o3[6..]);
+            let (l4, u4, r4, d4) = bounds(&o4);
+
+            let expected_gap = 5.0 * scale_x;
+            assert!(((l2 - r1) - expected_gap).abs() < 1e-2, "gap12={} expected={expected_gap}", l2 - r1);
+            assert!(((l3_via - r2) - expected_gap).abs() < 1e-2, "gap23={} expected={expected_gap}", l3_via - r2);
+            assert!((l1 - l3_st).abs() < 1e-2, "line1_left={l1} != line2_left={l3_st}");
+            assert!((u1 - 197.0).abs() < 1e-2 && (d1 - 209.0).abs() < 1e-2, "b1 y={u1}..{d1}");
+            assert!((u2 - 197.0).abs() < 1e-2 && (d2 - 209.0).abs() < 1e-2, "b2 y={u2}..{d2}");
+            assert!((u3_via - 197.0).abs() < 1e-2 && (d3_via - 209.0).abs() < 1e-2, "b3_via y={u3_via}..{d3_via}");
+            assert!((u3_st - 212.0).abs() < 1e-2 && (d3_st - 224.0).abs() < 1e-2, "b3_st y={u3_st}..{d3_st}");
+            assert!(((r4 - l4) - 360.0 * scale_x).abs() < 1e-2, "wide batch width={} expected={}", r4 - l4, 360.0 * scale_x);
+            assert!((((l4 + r4) * 0.5) - 200.0).abs() < 1e-2, "wide batch center={}", (l4 + r4) * 0.5);
+            assert!((u4 - 197.0).abs() < 1e-2 && (d4 - 224.0).abs() < 1e-2, "b4 y={u4}..{d4}");
+        }
+
+        crate::set_hud_scale(1.0);
     }
 
     #[test]
