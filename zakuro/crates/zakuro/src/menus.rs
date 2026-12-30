@@ -2791,6 +2791,7 @@ fn controls_sections(k: &Keys) -> Vec<(&'static str, Vec<ControlRow>)> {
             row(vec![n(k.x), n(k.y)], "X, Y"),
             row(vec![n(k.start), n(k.select)], "Start, Select"),
             row(vec![n(k.up)], "D-pad up"),
+            row(vec![n(k.idol_toss_play_coin)], "Idol Toss: Use Play Coin"),
             row(vec![text("Esc")], "Emulator menu"),
         ]),
     ]

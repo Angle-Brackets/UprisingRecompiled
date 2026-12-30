@@ -6393,6 +6393,10 @@ fn binding_action_state(
             false,
             "Smoothly slides the Light vs. Dark team healthbars off-screen or back on during Together mode matches.",
         ),
+        "Idol Toss: Use Play Coin" => (
+            false,
+            "Opens the Play Coin prompt in Idol Toss so you can buy eggs without reaching for the touch screen or mouse.",
+        ),
         _ => (false, ""),
     }
 }

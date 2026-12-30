@@ -1337,6 +1337,8 @@ pub struct Keys {
     /// Dedicated Tap Dodge binding for Land Battles (dash/dodge flick) and Air Battles
     /// (barrel roll), default Left Ctrl.
     pub dodge: KeyBind,
+    /// Tap the Play Coin button in Idol Toss without clicking it (default X). Only acts in Idol Toss.
+    pub idol_toss_play_coin: KeyBind,
 }
 
 impl Default for Keys {
@@ -1383,13 +1385,14 @@ impl Default for Keys {
             exit_vehicle: KeyBind::Key(KeyCode::KeyF),
             vehicle_special: KeyBind::Key(KeyCode::ShiftLeft),
             dodge: KeyBind::Key(KeyCode::ControlLeft),
+            idol_toss_play_coin: KeyBind::Key(KeyCode::KeyX),
         }
     }
 }
 
 impl Keys {
-    /// All 32 configured bindings (indices match [`Self::all_mut`]).
-    pub fn all(&self) -> [KeyBind; 32] {
+    /// All 33 configured bindings (indices match [`Self::all_mut`]).
+    pub fn all(&self) -> [KeyBind; 33] {
         [
             self.a,
             self.b,
@@ -1423,12 +1426,13 @@ impl Keys {
             self.exit_vehicle,
             self.vehicle_special,
             self.dodge,
+            self.idol_toss_play_coin,
         ]
     }
 
     /// Iterates configured bindings active in the current context (skips Land Battle camera
-    /// zoom slots `26..=27` when `include_zoom` is `false`, and vehicle action slots `29..=30`
-    /// when `include_vehicle` is `false`).
+    /// zoom slots `26..=27` when `include_zoom` is `false`, vehicle action slots `29..=30`
+    /// when `include_vehicle` is `false`, and Idol Toss-only slot `32`).
     pub fn active_slots_in(
         &self,
         include_zoom: bool,
@@ -1440,6 +1444,7 @@ impl Keys {
             .filter(move |&(i, _)| {
                 (include_zoom || (i != 26 && i != 27))
                     && (include_vehicle || (i != 29 && i != 30))
+                    && i != 32
             })
             .map(|(_, b)| b)
     }
@@ -1678,7 +1683,7 @@ impl Keys {
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyBind); 32] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut KeyBind); 33] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -1712,12 +1717,13 @@ impl Keys {
             ("Exit vehicle", &mut self.exit_vehicle),
             ("Vehicle special", &mut self.vehicle_special),
             ("Tap dodge", &mut self.dodge),
+            ("Idol Toss: Use Play Coin", &mut self.idol_toss_play_coin),
         ]
     }
 
     /// Whether keyboard/mouse binding `index` (matching [`Self::all_mut`]) is optional and can be cleared to `Unbound`.
     pub const fn is_optional(index: usize) -> bool {
-        matches!(index, 16 | 17 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31)
+        matches!(index, 16 | 17 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32)
     }
 
     /// Rebinds action `index` (matching [`Self::all_mut`]) to `bind`.
@@ -1754,7 +1760,7 @@ impl Keys {
     ];
 
     /// Action-first Kid Icarus menu & screen keyboard bindings `(index_in_all_mut, label)`.
-    pub const KIU_MENU_ACTIONS: [(usize, &'static str); 7] = [
+    pub const KIU_MENU_ACTIONS: [(usize, &'static str); 8] = [
         (22, "Toggle Bottom Screen"),
         (28, "Toggle Match Team Bars"),
         (0, "Confirm / Special (A)"),
@@ -1762,6 +1768,7 @@ impl Keys {
         (2, "Menu / Dodge (X)"),
         (6, "Pause (Start)"),
         (7, "Select"),
+        (32, "Idol Toss: Use Play Coin"),
     ];
 
     /// Vehicle actions, listed with the Ground bindings (vehicles are part of land battles).
@@ -1966,6 +1973,8 @@ pub struct PadButtons {
     pub camera_zoom_out: Button,
     /// Optional single-button on-foot Land Battle camera distance cycle (`100% -> 135% -> 170%`, default Unbound).
     pub camera_zoom_cycle: Button,
+    /// Tap the Play Coin button in Idol Toss without using the touch screen (default North: Xbox Y / Switch X / PS Triangle).
+    pub idol_toss_play_coin: Button,
 }
 
 impl Default for PadButtons {
@@ -1995,6 +2004,7 @@ impl Default for PadButtons {
             camera_zoom_in: Button::Unknown,
             camera_zoom_out: Button::Unknown,
             camera_zoom_cycle: Button::Unknown,
+            idol_toss_play_coin: Button::North,
         }
     }
 }
@@ -2019,7 +2029,7 @@ impl PadButtons {
     }
 
     /// every binding with the name it goes by, to show and change them.
-    pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 24] {
+    pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 25] {
         [
             ("A", &mut self.a),
             ("B", &mut self.b),
@@ -2045,6 +2055,7 @@ impl PadButtons {
             ("Camera zoom in", &mut self.camera_zoom_in),
             ("Camera zoom out", &mut self.camera_zoom_out),
             ("Cycle camera zoom", &mut self.camera_zoom_cycle),
+            ("Idol Toss: Use Play Coin", &mut self.idol_toss_play_coin),
         ]
     }
 
@@ -2087,12 +2098,13 @@ impl PadButtons {
     ];
 
     /// Menu & screen actions, shared by both modes.
-    pub const KIU_SHARED_ACTIONS: [(usize, &'static str, bool); 5] = [
+    pub const KIU_SHARED_ACTIONS: [(usize, &'static str, bool); 6] = [
         (0, "Confirm / Special (A)", false),
         (1, "Cancel (B)", false),
         (6, "Pause (Start)", false),
         (7, "Select", false),
         (16, "Toggle Match Team Bars", true),
+        (24, "Idol Toss: Use Play Coin", true),
     ];
 
     /// Ground-only actions (Z-target, free camera, Menu / Dodge, vehicles, center camera, Land Tap Dodge,
@@ -6521,5 +6533,33 @@ subtitle_offset = [-500.0, 400.0]
         assert_eq!(loaded.pad.camera_zoom_in, Button::DPadUp);
         assert_eq!(loaded.pad.camera_zoom_out, Button::DPadDown);
         assert_eq!(loaded.pad.camera_zoom_cycle, Button::RightThumb);
+    }
+
+    #[test]
+    fn idol_toss_play_coin_binding_defaults_optional_roundtrip_and_legacy() {
+        assert_eq!(Keys::default().idol_toss_play_coin, KeyBind::Key(KeyCode::KeyX));
+        assert_eq!(PadButtons::default().idol_toss_play_coin, Button::North);
+        assert!(Keys::is_optional(32));
+        assert!(PadButtons::KIU_SHARED_ACTIONS.contains(&(24, "Idol Toss: Use Play Coin", true)));
+
+        // Legacy TOML missing idol_toss_play_coin loads the defaults.
+        let legacy = Settings::from_toml_str("[keys]\na = \"Enter\"\n[pad]\na = \"East\"\n").unwrap();
+        assert_eq!(legacy.keys.idol_toss_play_coin, KeyBind::Key(KeyCode::KeyX));
+        assert_eq!(legacy.pad.idol_toss_play_coin, Button::North);
+
+        // Custom and unbound values round-trip cleanly.
+        let mut custom = Settings::default();
+        custom.keys.idol_toss_play_coin = KeyBind::Key(KeyCode::KeyC);
+        custom.pad.idol_toss_play_coin = Button::Select;
+        let loaded = Settings::from_toml_str(&toml::to_string_pretty(&custom).unwrap()).unwrap();
+        assert_eq!(loaded.keys.idol_toss_play_coin, KeyBind::Key(KeyCode::KeyC));
+        assert_eq!(loaded.pad.idol_toss_play_coin, Button::Select);
+
+        let mut unbound = Settings::default();
+        unbound.keys.idol_toss_play_coin = KeyBind::Unbound;
+        unbound.pad.idol_toss_play_coin = Button::Unknown;
+        let loaded_unbound = Settings::from_toml_str(&toml::to_string_pretty(&unbound).unwrap()).unwrap();
+        assert_eq!(loaded_unbound.keys.idol_toss_play_coin, KeyBind::Unbound);
+        assert_eq!(loaded_unbound.pad.idol_toss_play_coin, Button::Unknown);
     }
 }

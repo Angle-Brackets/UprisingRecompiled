@@ -320,6 +320,65 @@ pub struct Keyboard {
 /// frames a vehicle touch button tap takes, its lift frame included.
 const VEHICLE_TAP_FRAMES: u8 = 4;
 
+/// frames an Idol Toss Play Coin touch button tap takes (1 lift frame + 3 held frames).
+const IDOL_TOSS_TAP_FRAMES: u8 = 4;
+
+/// Edge-triggered touch pulse generator for Idol Toss's top-left Play Coin button.
+#[derive(Debug, Default)]
+pub struct IdolTossPlayCoinPulse {
+    active: bool,
+    pad_held: bool,
+    kb_held: bool,
+    tap_frames: u8,
+}
+
+impl IdolTossPlayCoinPulse {
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.pad_held = false;
+        self.kb_held = false;
+        self.tap_frames = 0;
+    }
+
+    pub fn step(
+        &mut self,
+        in_idol_toss: bool,
+        pad_now: bool,
+        kb_now: bool,
+        pad_mask: PadState,
+        kb_mask: PadState,
+        input: &mut InputState,
+    ) {
+        if !in_idol_toss {
+            self.reset();
+            return;
+        }
+        if pad_now {
+            input.buttons.remove(pad_mask);
+        }
+        if kb_now {
+            input.buttons.remove(kb_mask);
+        }
+        if !self.active {
+            self.active = true;
+            self.pad_held = pad_now;
+            self.kb_held = kb_now;
+            self.tap_frames = 0;
+        } else {
+            if (pad_now && !self.pad_held) || (kb_now && !self.kb_held) {
+                self.tap_frames = IDOL_TOSS_TAP_FRAMES;
+            }
+            self.pad_held = pad_now;
+            self.kb_held = kb_now;
+        }
+        if self.tap_frames > 0 {
+            input.touch = (self.tap_frames < IDOL_TOSS_TAP_FRAMES)
+                .then_some(kiu_common::IDOL_TOSS_PLAY_COIN_TOUCH);
+            self.tap_frames -= 1;
+        }
+    }
+}
+
 /// frames a wheel notch holds its button, enough for a game to see it.
 const WHEEL_FRAMES: u8 = 4;
 
@@ -836,6 +895,27 @@ impl Keyboard {
 
     pub fn take_dodge_press(&mut self) -> bool {
         std::mem::take(&mut self.dodge_pending)
+    }
+
+    /// Whether the bound Idol Toss Play Coin key/combo is currently held and not consumed
+    /// by a longer active combo.
+    pub fn idol_toss_play_coin_held(&self) -> bool {
+        let bind = self.keys.idol_toss_play_coin;
+        if bind == KeyBind::Unbound
+            || !bind.is_satisfied_held(&self.held_keys, &self.held_mouse, self.modifiers)
+        {
+            return false;
+        }
+        match bind {
+            KeyBind::Key(code) => !self.combo_consumed_keys.contains(&code),
+            KeyBind::Mouse(mb) => !self.combo_consumed_mouse.contains(&mb),
+            _ => true,
+        }
+    }
+
+    /// Returns the 3DS button bits currently sharing the Idol Toss Play Coin key binding.
+    pub fn buttons_matching_idol_toss_play_coin(&self) -> PadState {
+        self.buttons_matching(self.keys.idol_toss_play_coin)
     }
 
     /// The live KIU battle aim mode reported by the game overrides, even when mouse aim
@@ -2860,5 +2940,65 @@ mod tests {
         sc.step_tap_dodge(false, false, false, &mut word);
         sc.step_tap_dodge(false, true, true, &mut word);
         assert_eq!(word & kiu_common::SPRINT_FLAG_TAP_DODGE, 0);
+    }
+
+    #[test]
+    fn idol_toss_play_coin_pulse_behavior() {
+        let mut pulse = IdolTossPlayCoinPulse::default();
+        let coin_touch = Some(kiu_common::IDOL_TOSS_PLAY_COIN_TOUCH);
+
+        // Outside Idol Toss: does nothing, does not strip buttons or inject touch.
+        let mut inp = InputState { buttons: PadState::X | PadState::A, touch: Some((10, 20)), ..Default::default() };
+        pulse.step(false, true, true, PadState::X, PadState::X, &mut inp);
+        assert_eq!(inp.buttons, PadState::X | PadState::A);
+        assert_eq!(inp.touch, Some((10, 20)));
+
+        // Button held across entry: seeds held state, strips bit, does NOT fire on frame 1.
+        let mut inp = InputState { buttons: PadState::X | PadState::A, ..Default::default() };
+        pulse.step(true, true, false, PadState::X, PadState::Y, &mut inp);
+        assert_eq!(inp.buttons, PadState::A);
+        assert_eq!(inp.touch, None);
+
+        // Release then press on pad: lift frame (None), then 3 frames of Play Coin touch, then stops.
+        let mut inp = InputState::default();
+        pulse.step(true, false, false, PadState::X, PadState::Y, &mut inp);
+        assert_eq!(inp.touch, None);
+
+        let mut seen_touches = Vec::new();
+        for frame in 0..5 {
+            let mut inp = InputState {
+                buttons: PadState::X | PadState::B,
+                touch: Some((99, 99)),
+                ..Default::default()
+            };
+            pulse.step(true, frame == 0, false, PadState::X, PadState::Y, &mut inp);
+            assert_eq!(
+                inp.buttons,
+                if frame == 0 { PadState::B } else { PadState::X | PadState::B },
+                "frame {frame} button stripping mismatch"
+            );
+            seen_touches.push(inp.touch);
+        }
+        assert_eq!(
+            seen_touches,
+            vec![None, coin_touch, coin_touch, coin_touch, Some((99, 99))]
+        );
+
+        // Keyboard rising edge strips kb_mask only and emits the same pulse sequence.
+        let mut inp = InputState { buttons: PadState::Y | PadState::A, ..Default::default() };
+        pulse.step(true, false, true, PadState::X, PadState::Y, &mut inp);
+        assert_eq!(inp.buttons, PadState::A);
+        assert_eq!(inp.touch, None); // lift frame
+
+        // Leaving Idol Toss mid-pulse immediately cancels remaining frames.
+        let mut inp = InputState { buttons: PadState::Y, touch: Some((5, 5)), ..Default::default() };
+        pulse.step(false, false, false, PadState::X, PadState::Y, &mut inp);
+        assert_eq!(inp.buttons, PadState::Y);
+        assert_eq!(inp.touch, Some((5, 5)));
+
+        // Re-entering Idol Toss with nothing held does not emit leftover touch.
+        let mut inp = InputState::default();
+        pulse.step(true, false, false, PadState::X, PadState::Y, &mut inp);
+        assert_eq!(inp.touch, None);
     }
 }

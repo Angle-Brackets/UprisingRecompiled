@@ -683,6 +683,7 @@ fn init_app(
         gyro_pointer_on: false,
         gyro_pointer_tap_blocked: false,
         practice_touch_pulse: None,
+        idol_toss_play_coin: input::IdolTossPlayCoinPulse::default(),
         last_relative_motion: None,
         absolute_pointer_aim: false,
         abs_pointer_streak: 0,
@@ -2182,6 +2183,8 @@ struct App {
     /// Queued touch pulse `(bx, by, unpause_delay, hold_frames)` triggered by Practice Range
     /// Pause-menu `Lobby Players` / `Lobby Options` buttons.
     practice_touch_pulse: Option<(u16, u16, u8, u8)>,
+    /// Edge-triggered Play Coin touch pulse while inside Idol Toss.
+    idol_toss_play_coin: input::IdolTossPlayCoinPulse,
     /// Last timestamp a raw relative `DeviceEvent::MouseMotion` arrived; used to distinguish
     /// regular mice from absolute pointing devices (Wii Remote IR / DolphinBar, `xwiimote`,
     /// Steam Input Mouse Region, lightguns, tablets) that only emit `WindowEvent::CursorMoved`.
@@ -9864,6 +9867,20 @@ impl App {
                     self.practice_touch_pulse = None;
                 }
             }
+            let in_idol_toss = is_kiu
+                && !in_battle_controls
+                && !menu_blocks_pad
+                && self.focused
+                && game.replay.is_none()
+                && kiu_common::read_guest_idol_toss_active(&mut game.system.memory);
+            self.idol_toss_play_coin.step(
+                in_idol_toss,
+                self.gamepads.idol_toss_play_coin_held(),
+                self.keyboard.idol_toss_play_coin_held(),
+                self.gamepads.buttons_matching_pad(self.live_pad.idol_toss_play_coin),
+                self.keyboard.buttons_matching_idol_toss_play_coin(),
+                &mut input,
+            );
             let trimmed_nick = self.settings.nickname.trim();
             let live_username = if trimmed_nick.is_empty() {
                 "Player"

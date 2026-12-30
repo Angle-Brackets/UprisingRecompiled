@@ -1201,6 +1201,7 @@ impl Gamepads {
             self.buttons.toggle_team_bars,
             self.buttons.vehicle_special,
             self.buttons.exit_vehicle,
+            self.buttons.idol_toss_play_coin,
         ] {
             if extra != Button::Unknown && self.holding(extra) && !held.contains(&extra) {
                 held.push(extra);
@@ -1219,6 +1220,26 @@ impl Gamepads {
     /// suppressed after closing a menu).
     pub fn dodge_held(&self) -> bool {
         self.holding_gameplay(self.buttons.dodge)
+    }
+
+    /// Whether the bound Idol Toss Play Coin button is currently held (and not
+    /// suppressed after closing a menu).
+    pub fn idol_toss_play_coin_held(&self) -> bool {
+        self.holding_gameplay(self.buttons.idol_toss_play_coin)
+    }
+
+    /// Returns the 3DS button bits currently mapped to `target` in the live menu/play map.
+    pub fn buttons_matching_pad(&self, target: Button) -> PadState {
+        if target == Button::Unknown {
+            return PadState::default();
+        }
+        let mut mask = PadState::default();
+        for (pad_btn, bound) in self.live_map() {
+            if bound == target {
+                mask.insert(pad_btn);
+            }
+        }
+        mask
     }
 
     /// Clears suppressed buttons once the player has released them.

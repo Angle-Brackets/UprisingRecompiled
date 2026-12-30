@@ -594,6 +594,49 @@ pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
     }
 }
 
+/// Live `MenuManager + 0x72C` ID for Idol Toss (`SceneSettingMenuCollectionVision` /
+/// `MENUID_COLLECTION_VISION`), unshifted across USA, EUR, and JPN.
+pub const KIU_MENU_ID_IDOL_TOSS: u8 = 44;
+
+/// Center of Idol Toss's top-left Play Coin pill on the 3DS bottom screen (`320 x 240`,
+/// widget bounds `x = 0..75, y = 31..62`).
+pub const IDOL_TOSS_PLAY_COIN_TOUCH: (u16, u16) = (38, 46);
+
+/// Returns `true` strictly while KIU's live `MenuManager` (`[MenuFlow + 0x0C] + 0x72C`)
+/// is inside **Idol Toss** (`SceneSettingMenuCollectionVision`, ID `44`).
+///
+/// Prefers `MenuFlow` directly from `SceneManager` (`[[kiu_bss(0x00D6_3608)] + 0x64]`),
+/// falling back to `0x00E6_F98C` when `SceneManager` is uninitialized. Intentionally does
+/// not fall back to the background archive preloader (`0x00E6_CECC`), which changes ~14
+/// frames early during transitions and stays stale afterward.
+pub fn read_guest_idol_toss_active(memory: &mut Memory) -> bool {
+    if matches!(
+        read_guest_flow_kind(memory),
+        Some(GuestFlowKind::Stage | GuestFlowKind::Transition)
+    ) {
+        return false;
+    }
+    if is_online_manager_active(memory) {
+        return false;
+    }
+    let valid_ptr = |p: u32| (0x00D0_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let valid_heap = |p: u32| (0x0800_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let scene_mgr = memory.peek32(kiu_bss(KIU_SCENE_MGR_GLOBAL));
+    let flow_ptr = if valid_ptr(scene_mgr) {
+        memory.peek32(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET)
+    } else {
+        memory.peek32(0x00E6_F98C)
+    };
+    if !valid_heap(flow_ptr) {
+        return false;
+    }
+    let menu_ptr = memory.peek32(flow_ptr + 0x0C);
+    if !valid_heap(menu_ptr) {
+        return false;
+    }
+    (memory.peek32(menu_ptr + 0x72C) & 0xFF) as u8 == KIU_MENU_ID_IDOL_TOSS
+}
+
 /// Maps a pointer/touch position `(x, y)` in host window pixels `(win_w x win_h)`
 /// onto KIU's 3DS bottom screen (`320 x 240`) for `ScreenLayout::Together`,
 /// inverting `present_hub.frag` (`layout_kind == 6`) for each sub-state `0..=11`.
@@ -3588,5 +3631,88 @@ mod tests {
         mem.write_bytes(0x00EE_30A8, &0x101u32.to_le_bytes());
         mem.write_bytes(0x00EE_3288, &1u32.to_le_bytes());
         assert_eq!(read_guest_together_state(&mut mem), Some(TOGETHER_SUB_MATCH_HUD));
+    }
+
+    #[test]
+    fn idol_toss_detection_checks_live_menu_id_and_guards() {
+        use zakuro_core::memory::{MemoryState, Permission};
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        mem.map(0x00A3_0000, 0x2000_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00CF_0000, 0x2001_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00D6_0000, 0x2002_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00E6_0000, 0x2003_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x0800_0000, 0x2004_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+
+        let fn_noop: u32 = 0x00A3_A110;
+        let fn_work: u32 = 0x00A3_A250;
+        mem.write_bytes(fn_noop, &0xE12F_FF1Eu32.to_le_bytes());
+        mem.write_bytes(fn_work, &0xE590_1000u32.to_le_bytes());
+        let vt_stage: u32 = 0x00CF_C598;
+        mem.write_bytes(vt_stage + 0x10, &fn_work.to_le_bytes());
+        mem.write_bytes(vt_stage + 0x18, &fn_noop.to_le_bytes());
+        let vt_menu: u32 = 0x00CF_C5C0;
+        mem.write_bytes(vt_menu + 0x10, &fn_noop.to_le_bytes());
+        mem.write_bytes(vt_menu + 0x18, &fn_work.to_le_bytes());
+
+        let scene_mgr: u32 = 0x0800_1000;
+        let stage_flow: u32 = 0x0800_2000;
+        let menu_flow: u32 = 0x0800_3000;
+        let scene_ptr: u32 = 0x0800_5000;
+        let menu_ptr: u32 = 0x0800_6000;
+        let online_mgr: u32 = 0x0800_7000;
+
+        // Invalid/zero pointers return false.
+        assert!(!read_guest_idol_toss_active(&mut mem));
+
+        mem.write_bytes(0x00E6_F98C, &scene_ptr.to_le_bytes());
+        mem.write_bytes(scene_ptr + 0x0C, &menu_ptr.to_le_bytes());
+        mem.write_bytes(menu_ptr + 0x72C, &(KIU_MENU_ID_IDOL_TOSS as u32).to_le_bytes());
+
+        // Uninitialized SceneManager falls back to 0x00E6_F98C and accepts live MenuManager ID 44.
+        assert!(read_guest_idol_toss_active(&mut mem));
+
+        // Explicit MenuFlow via SceneManager reads menu_flow + 0x0C (even if 0x00E6_F98C is stale/zero).
+        mem.write_bytes(0x00E6_F98C, &0u32.to_le_bytes());
+        mem.write_bytes(KIU_SCENE_MGR_GLOBAL, &scene_mgr.to_le_bytes());
+        mem.write_bytes(stage_flow, &vt_stage.to_le_bytes());
+        mem.write_bytes(menu_flow, &vt_menu.to_le_bytes());
+        mem.write_bytes(menu_flow + 0x0C, &menu_ptr.to_le_bytes());
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &menu_flow.to_le_bytes());
+        assert!(read_guest_idol_toss_active(&mut mem));
+
+        // Other menu IDs (including 48 = MENUID_COLLECTION_GIFT / Offering) return false.
+        for other in [4u32, 15, 16, 43, 45, 48] {
+            mem.write_bytes(menu_ptr + 0x72C, &other.to_le_bytes());
+            assert!(!read_guest_idol_toss_active(&mut mem), "menu id {other} must not match Idol Toss");
+        }
+        mem.write_bytes(menu_ptr + 0x72C, &(KIU_MENU_ID_IDOL_TOSS as u32).to_le_bytes());
+
+        // Stage / Transition flows return false even if MenuManager still holds 44.
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &stage_flow.to_le_bytes());
+        assert!(!read_guest_idol_toss_active(&mut mem));
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &0u32.to_le_bytes());
+        assert!(!read_guest_idol_toss_active(&mut mem));
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &menu_flow.to_le_bytes());
+        assert!(read_guest_idol_toss_active(&mut mem));
+
+        // Active OnlineManager returns false.
+        mem.write_bytes(KIU_ONLINE_MGR_GLOBAL, &online_mgr.to_le_bytes());
+        mem.write_bytes(online_mgr + KIU_ONLINE_MGR_INIT_OFFSET, &1u32.to_le_bytes());
+        assert!(!read_guest_idol_toss_active(&mut mem));
+        mem.write_bytes(online_mgr + KIU_ONLINE_MGR_INIT_OFFSET, &0u32.to_le_bytes());
+
+        // Invalid menu_flow + 0x0C returns false.
+        mem.write_bytes(menu_flow + 0x0C, &0x0000_0003u32.to_le_bytes());
+        assert!(!read_guest_idol_toss_active(&mut mem));
+        mem.write_bytes(menu_flow + 0x0C, &0u32.to_le_bytes());
+        assert!(!read_guest_idol_toss_active(&mut mem));
+
+        // Invalid scene_ptr + 0x0C on fallback path also returns false.
+        mem.write_bytes(KIU_SCENE_MGR_GLOBAL, &0u32.to_le_bytes());
+        mem.write_bytes(0x00E6_F98C, &scene_ptr.to_le_bytes());
+        mem.write_bytes(scene_ptr + 0x0C, &0x0000_0003u32.to_le_bytes());
+        assert!(!read_guest_idol_toss_active(&mut mem));
+        mem.write_bytes(scene_ptr + 0x0C, &0u32.to_le_bytes());
+        assert!(!read_guest_idol_toss_active(&mut mem));
     }
 }
