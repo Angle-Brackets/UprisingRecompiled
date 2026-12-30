@@ -19,6 +19,8 @@ const STEREO_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_stere
 const CAULDRON_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_cauldron.frag.spv");
 const CHAPTER_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_chapter.frag.spv");
 const HUB_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_hub.frag.spv");
+const FRONTEND_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_frontend.frag.spv");
+const BOARD_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_board.frag.spv");
 const TOGETHER_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_together.frag.spv");
 const FMV_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_fmv.frag.spv");
 
@@ -29,7 +31,8 @@ const CONSTANTS: u32 = 36;
 const STEREO_CONSTANTS: u32 = 80;
 const CAULDRON_CONSTANTS: u32 = 80;
 const CHAPTER_CONSTANTS: u32 = 80;
-const HUB_CONSTANTS: u32 = 96;
+const HUB_CONSTANTS: u32 = 80;
+const BOARD_CONSTANTS: u32 = 96;
 const TOGETHER_CONSTANTS: u32 = 80;
 
 /// how many frames may be recorded before waiting on the oldest.
@@ -148,6 +151,10 @@ pub struct VulkanPresenter {
     fmv_upscale: u8,
     hub_pipeline_layout: vk::PipelineLayout,
     hub_pipeline: vk::Pipeline,
+    frontend_pipeline_layout: vk::PipelineLayout,
+    frontend_pipeline: vk::Pipeline,
+    board_pipeline_layout: vk::PipelineLayout,
+    board_pipeline: vk::Pipeline,
     together_pipeline_layout: vk::PipelineLayout,
     together_pipeline: vk::Pipeline,
     fmv_pipeline_layout: vk::PipelineLayout,
@@ -365,6 +372,10 @@ impl VulkanPresenter {
             create_pipeline(&device, render_pass, cauldron_layout, CHAPTER_FRAGMENT_SPIRV, CHAPTER_CONSTANTS)?;
         let (hub_pipeline_layout, hub_pipeline) =
             create_pipeline(&device, render_pass, cauldron_layout, HUB_FRAGMENT_SPIRV, HUB_CONSTANTS)?;
+        let (frontend_pipeline_layout, frontend_pipeline) =
+            create_pipeline(&device, render_pass, cauldron_layout, FRONTEND_FRAGMENT_SPIRV, HUB_CONSTANTS)?;
+        let (board_pipeline_layout, board_pipeline) =
+            create_pipeline(&device, render_pass, cauldron_layout, BOARD_FRAGMENT_SPIRV, BOARD_CONSTANTS)?;
         let (together_pipeline_layout, together_pipeline) =
             create_pipeline(&device, render_pass, cauldron_layout, TOGETHER_FRAGMENT_SPIRV, TOGETHER_CONSTANTS)?;
         let (fmv_pipeline_layout, fmv_pipeline) =
@@ -606,6 +617,10 @@ impl VulkanPresenter {
             fmv_upscale: 0,
             hub_pipeline_layout,
             hub_pipeline,
+            frontend_pipeline_layout,
+            frontend_pipeline,
+            board_pipeline_layout,
+            board_pipeline,
             together_pipeline_layout,
             together_pipeline,
             fmv_pipeline_layout,
@@ -1601,10 +1616,14 @@ impl VulkanPresenter {
                         self.together_teams_anim_last = None;
                         (0.0, 0.0)
                     };
-                    let (pipe, pipe_layout) = if self.arrangement == ScreenLayout::Together {
-                        (self.together_pipeline, self.together_pipeline_layout)
-                    } else {
-                        (self.hub_pipeline, self.hub_pipeline_layout)
+                    let (pipe, pipe_layout) = match self.arrangement {
+                        ScreenLayout::Together => (self.together_pipeline, self.together_pipeline_layout),
+                        ScreenLayout::MenuBoard => (self.board_pipeline, self.board_pipeline_layout),
+                        ScreenLayout::ModeSelect
+                        | ScreenLayout::FileSelect
+                        | ScreenLayout::NewFileProfile
+                        | ScreenLayout::IdolToss => (self.frontend_pipeline, self.frontend_pipeline_layout),
+                        _ => (self.hub_pipeline, self.hub_pipeline_layout),
                     };
                     device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipe);
                     for (stage_vp, use_right) in stereo_stage_viewports(
@@ -1620,7 +1639,7 @@ impl VulkanPresenter {
                             (true, Some(area)) => (area, self.cauldron_right_sets[self.frame]),
                             _ => (left_top_area, self.cauldron_sets[self.frame]),
                         };
-                        let mut constants = [0u8; HUB_CONSTANTS as usize];
+                        let mut constants = [0u8; BOARD_CONSTANTS as usize];
                         let mut off = 0usize;
                         for &c in top_area.iter().chain(bot_area.iter()) {
                             constants[off..off + 4].copy_from_slice(&c.to_le_bytes());
@@ -1630,13 +1649,13 @@ impl VulkanPresenter {
                         constants[off + 4..off + 8].copy_from_slice(&pad1.to_le_bytes());
                         constants[off + 8..off + 12].copy_from_slice(&kind.to_le_bytes());
                         constants[off + 12..off + 16].copy_from_slice(&self.filter.mode().to_le_bytes());
-                        let push_bytes: &[u8] = if self.arrangement == ScreenLayout::Together {
-                            &constants[..TOGETHER_CONSTANTS as usize]
-                        } else {
+                        let push_bytes: &[u8] = if self.arrangement == ScreenLayout::MenuBoard {
                             let rect = self.menu_board_params.bot_rect;
                             for (i, &c) in rect.iter().enumerate() {
                                 constants[80 + i * 4..84 + i * 4].copy_from_slice(&c.to_le_bytes());
                             }
+                            &constants[..BOARD_CONSTANTS as usize]
+                        } else {
                             &constants[..HUB_CONSTANTS as usize]
                         };
                         set_viewport(device, command_buffer, shift(stage_vp), self.extent);
@@ -2178,6 +2197,10 @@ impl Drop for VulkanPresenter {
             self.device.destroy_pipeline_layout(self.fmv_pipeline_layout, None);
             self.device.destroy_pipeline(self.together_pipeline, None);
             self.device.destroy_pipeline_layout(self.together_pipeline_layout, None);
+            self.device.destroy_pipeline(self.board_pipeline, None);
+            self.device.destroy_pipeline_layout(self.board_pipeline_layout, None);
+            self.device.destroy_pipeline(self.frontend_pipeline, None);
+            self.device.destroy_pipeline_layout(self.frontend_pipeline_layout, None);
             self.device.destroy_pipeline(self.hub_pipeline, None);
             self.device.destroy_pipeline_layout(self.hub_pipeline_layout, None);
             self.device.destroy_pipeline(self.chapter_pipeline, None);
@@ -3116,6 +3139,8 @@ mod tests {
 
         for (src_rel, spv_rel) in [
             ("shaders/present_hub.frag", "shaders/present_hub.frag.spv"),
+            ("shaders/present_frontend.frag", "shaders/present_frontend.frag.spv"),
+            ("shaders/present_board.frag", "shaders/present_board.frag.spv"),
             ("shaders/present_together.frag", "shaders/present_together.frag.spv"),
             ("shaders/present_fmv.frag", "shaders/present_fmv.frag.spv"),
         ] {

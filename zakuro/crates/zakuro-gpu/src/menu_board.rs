@@ -213,7 +213,7 @@ impl ChromaKey {
         }
     }
 
-    /// Integer code passed to `present_hub.frag` (`layout_kind == 11`).
+    /// Integer code passed to `present_board.frag` (`crop.pad0`).
     #[inline]
     pub const fn shader_code(self) -> u8 {
         match self {

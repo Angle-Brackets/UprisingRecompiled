@@ -187,6 +187,8 @@ pub struct GlPresenter {
     cauldron_program: glow::Program,
     chapter_program: glow::Program,
     hub_program: glow::Program,
+    frontend_program: glow::Program,
+    board_program: glow::Program,
     together_program: glow::Program,
     fmv_program: glow::Program,
     vertex_array: glow::VertexArray,
@@ -253,6 +255,14 @@ impl GlPresenter {
             include_str!("../../shaders/present_hub.frag"),
             "HubCrop",
         );
+        let frontend_frag = vulkan_frag_to_gl330(
+            include_str!("../../shaders/present_frontend.frag"),
+            "HubCrop",
+        );
+        let board_frag = vulkan_frag_to_gl330(
+            include_str!("../../shaders/present_board.frag"),
+            "BoardCrop",
+        );
         let together_frag = vulkan_frag_to_gl330(
             include_str!("../../shaders/present_together.frag"),
             "HubCrop",
@@ -264,6 +274,8 @@ impl GlPresenter {
         let cauldron_program = unsafe { link_program(&gl, VERTEX_SHADER, &cauldron_frag)? };
         let chapter_program = unsafe { link_program(&gl, VERTEX_SHADER, &chapter_frag)? };
         let hub_program = unsafe { link_program(&gl, VERTEX_SHADER, &hub_frag)? };
+        let frontend_program = unsafe { link_program(&gl, VERTEX_SHADER, &frontend_frag)? };
+        let board_program = unsafe { link_program(&gl, VERTEX_SHADER, &board_frag)? };
         let together_program = unsafe { link_program(&gl, VERTEX_SHADER, &together_frag)? };
         let fmv_program = unsafe { link_program(&gl, VERTEX_SHADER, &fmv_frag)? };
         let vertex_array = unsafe { gl.create_vertex_array() }
@@ -308,6 +320,8 @@ impl GlPresenter {
             cauldron_program,
             chapter_program,
             hub_program,
+            frontend_program,
+            board_program,
             together_program,
             fmv_program,
             vertex_array,
@@ -688,10 +702,14 @@ impl Presenter for GlPresenter {
                     self.stereo,
                     has_right,
                 ) {
-                    let program = if self.arrangement == ScreenLayout::Together {
-                        self.together_program
-                    } else {
-                        self.hub_program
+                    let program = match self.arrangement {
+                        ScreenLayout::Together => self.together_program,
+                        ScreenLayout::MenuBoard => self.board_program,
+                        ScreenLayout::ModeSelect
+                        | ScreenLayout::FileSelect
+                        | ScreenLayout::NewFileProfile
+                        | ScreenLayout::IdolToss => self.frontend_program,
+                        _ => self.hub_program,
                     };
                     self.draw_merged(
                         program,
@@ -700,9 +718,10 @@ impl Presenter for GlPresenter {
                         |gl, program| unsafe {
                             set_uniform_f32(gl, program, "crop.pad0", pad0);
                             set_uniform_f32(gl, program, "crop.pad1", pad1);
-                            set_uniform_i32(gl, program, "crop.layout_kind", kind);
-                            if self.arrangement != ScreenLayout::Together {
+                            if self.arrangement == ScreenLayout::MenuBoard {
                                 set_uniform_vec4(gl, program, "crop.bot_rect", self.menu_board_params.bot_rect);
+                            } else if self.arrangement != ScreenLayout::Together {
+                                set_uniform_i32(gl, program, "crop.layout_kind", kind);
                             }
                         },
                     );
@@ -820,6 +839,8 @@ impl Drop for GlPresenter {
             self.gl.delete_program(self.cauldron_program);
             self.gl.delete_program(self.chapter_program);
             self.gl.delete_program(self.hub_program);
+            self.gl.delete_program(self.frontend_program);
+            self.gl.delete_program(self.board_program);
             self.gl.delete_program(self.together_program);
             self.gl.delete_program(self.fmv_program);
             self.gl.delete_vertex_array(self.vertex_array);
@@ -1079,7 +1100,24 @@ mod tests {
         assert!(hub.contains("float pad0;"));
         assert!(hub.contains("float pad1;"));
         assert!(hub.contains("int layout_kind;"));
-        assert!(hub.contains("vec4 bot_rect;"));
+
+        let frontend = vulkan_frag_to_gl330(
+            include_str!("../../shaders/present_frontend.frag"),
+            "HubCrop",
+        );
+        assert_common_gl330(&frontend, "HubCrop");
+        assert!(frontend.contains("float pad0;"));
+        assert!(frontend.contains("float pad1;"));
+        assert!(frontend.contains("int layout_kind;"));
+
+        let board = vulkan_frag_to_gl330(
+            include_str!("../../shaders/present_board.frag"),
+            "BoardCrop",
+        );
+        assert_common_gl330(&board, "BoardCrop");
+        assert!(board.contains("float pad0;"));
+        assert!(board.contains("float pad1;"));
+        assert!(board.contains("vec4 bot_rect;"));
     }
 
     /// Every shader the OpenGL backend compiles, as it compiles them.
@@ -1093,6 +1131,8 @@ mod tests {
             ("cauldron", vulkan_frag_to_gl330(include_str!("../../shaders/present_cauldron.frag"), "CauldronCrop")),
             ("chapter", vulkan_frag_to_gl330(include_str!("../../shaders/present_chapter.frag"), "ChapterCrop")),
             ("hub", vulkan_frag_to_gl330(include_str!("../../shaders/present_hub.frag"), "HubCrop")),
+            ("frontend", vulkan_frag_to_gl330(include_str!("../../shaders/present_frontend.frag"), "HubCrop")),
+            ("board", vulkan_frag_to_gl330(include_str!("../../shaders/present_board.frag"), "BoardCrop")),
             ("together", vulkan_frag_to_gl330(include_str!("../../shaders/present_together.frag"), "HubCrop")),
             ("fmv", vulkan_frag_to_gl330(include_str!("../../shaders/present_fmv.frag"), "FmvCrop")),
         ]
@@ -1193,6 +1233,8 @@ mod tests {
             (include_str!("../../shaders/present_cauldron.frag"), "CauldronCrop"),
             (include_str!("../../shaders/present_chapter.frag"), "ChapterCrop"),
             (include_str!("../../shaders/present_hub.frag"), "HubCrop"),
+            (include_str!("../../shaders/present_frontend.frag"), "HubCrop"),
+            (include_str!("../../shaders/present_board.frag"), "BoardCrop"),
             (include_str!("../../shaders/present_together.frag"), "HubCrop"),
         ] {
             let gl330 = vulkan_frag_to_gl330(src, crop);
@@ -1409,9 +1451,23 @@ mod tests {
             for name in [
                 "top_screen", "bot_screen", "crop.top_area", "crop.top_bounds",
                 "crop.bot_area", "crop.bot_bounds", "crop.pad0", "crop.pad1",
-                "crop.layout_kind", "crop.mode", "crop.bot_rect",
+                "crop.layout_kind", "crop.mode",
             ] {
                 assert!(gl.get_uniform_location(presenter.hub_program, name).is_some(), "missing hub uniform {name}");
+            }
+            for name in [
+                "top_screen", "bot_screen", "crop.top_area", "crop.top_bounds",
+                "crop.bot_area", "crop.bot_bounds", "crop.pad0", "crop.pad1",
+                "crop.layout_kind", "crop.mode",
+            ] {
+                assert!(gl.get_uniform_location(presenter.frontend_program, name).is_some(), "missing frontend uniform {name}");
+            }
+            for name in [
+                "top_screen", "bot_screen", "crop.top_area", "crop.top_bounds",
+                "crop.bot_area", "crop.bot_bounds", "crop.pad0", "crop.pad1",
+                "crop.mode", "crop.bot_rect",
+            ] {
+                assert!(gl.get_uniform_location(presenter.board_program, name).is_some(), "missing board uniform {name}");
             }
             for name in [
                 "top_screen", "bot_screen", "crop.top_area", "crop.top_bounds",

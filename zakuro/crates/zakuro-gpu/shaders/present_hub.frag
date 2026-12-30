@@ -1,32 +1,17 @@
 #version 450
-// Unified 16:9 Single-Screen Frontend Hub Presenter:
-//   layout_kind == 0 (ModeSelect):
-//     Lifts KIU's native bottom-screen interlocking mode buttons (`Solo / StreetPass /
-//     Vault / Together / Options / Back / AR / Manual`) at 1:1 pixel aspect over its
-//     full-width pastel backdrop, and composites KIU's native top-screen undulating
-//     black-wave description banner along the bottom.
-//   layout_kind == 1 (SoloHub — Option B Perimeter Frame):
+// Unified 16:9 Single-Screen Solo/Gameplay Hub Presenter:
+//   Frontend screens (`ModeSelect`, `FileSelect`, `NewFileProfile`, `IdolToss`) live in
+//   `present_frontend.frag`; generic declarative `MenuBoard` screens live in `present_board.frag`.
+//   layout_kind == 1 (SoloHub — Option B Perimeter Frame, default fallthrough):
 //     Displays the full-bleed 16:9 3D Sanctuary camera (with KIU's native Total Hearts
 //     pouch relocated at 1:1 aspect to top-left and lower-right black swirl omitted),
 //     framed around the perimeter by KIU's 7 repurposed bottom-screen station sprites.
-//   layout_kind == 2 (FileSelect — Option A Vertical Connected Speech-Bubble Stack):
-//     Displays KIU's full-bleed lined rainbow parchment + outer ink filigree + centered
-//     1:1 Speech-Bubble Summary above the 3 leather-bound Tomes (`I / II / III`), with
-//     KIU's native speech-bubble pointer tail connecting into the selected Tome.
 //   layout_kind == 3 (WeaponSelect — Unified 16:9 Gear Hub, Category Select, & Armory):
 //     Displays KIU's full-bleed 16:9 rose-damask & crimson-thorn stage with right-aligned
 //     weapon inspector / showcase and left-aligned 1:1 interactive Armory panel (`pad0` =
 //     `bot_x0`, `pad1` = `bot_scale`), analytically chroma-keyed from `#FF00FF`.
 //   layout_kind == 4 (Pause):
 //     In-battle Pause menu / Options / Photo mode.
-//   layout_kind == 5 (NewFileProfile — 16:9 Side-by-Side Profile Card + Controls):
-//     Displays KIU's full-bleed lined rainbow parchment with the Profile Card anchored
-//     on the left (`wx ≈ 6..228`) and either chroma-keyed `#00FFFF` `YES / NO` pills +
-//     bottom-left `Back` (`pad0 < 1.5`) or a gilded 4:3 framed card (`180x135` at
-//     `(238, 37)`) for Birthday Entry (`pad0 == 2`) & Notice dialogs (`pad0 == 3`).
-//   layout_kind == 7 (IdolToss — Unified 16:9 Idol Toss):
-//     Full-bleed 16:9 sky/reveal view with bottom layer chroma-keyed from `#00FF00`
-//     (preserving interior warm yellow-green eggs/leaves and de-spilling magenta edges).
 //   layout_kind == 8 (MidstageProgress — Unified 16:9 Midstage Loading Screen):
 //     Left spinning spiral, right 1:1 Midstage Progress header + stats rows, and
 //     full-width 1:1 bottom gray tip banner.
@@ -36,7 +21,7 @@
 //   layout_kind == 10 (Restart — Unified 16:9 Continue Revival Cutscene):
 //     Full-bleed top stage with screen-blended cauldron & roaring flames + top-right
 //     Intensity badge.
-// Compiled via naga (glsl-in -> spv-out):
+// Compiled via naga (glsl-in -> spv-out) and converted to GLSL 330 for OpenGL via `vulkan_frag_to_gl330`:
 //   binding 0: top_screen (SAMPLED_IMAGE)
 //   binding 1: bot_screen (SAMPLED_IMAGE)
 //   binding 2: screen_sampler (SAMPLER)
@@ -57,7 +42,6 @@ layout(push_constant) uniform HubCrop {
     float pad1;
     int layout_kind;
     int mode;
-    vec4 bot_rect;
 } crop;
 
 vec3 sample_top(vec2 local_uv, vec2 local_duv) {
@@ -152,65 +136,6 @@ void main() {
     vec2 p = uv * vec2(W, H);
     vec2 dp = max(fwidth(p), vec2(0.05));
     vec2 duv = dp / vec2(W, H);
-
-    if (crop.layout_kind == 0) {
-        // ModeSelect:
-        // 1. Native Top-Screen lined parchment + color-shifting wings/vines + undulating
-        //    black bottom wave + 1:1 white description blurb (with redundant top-left
-        //    header omitted in `adjust_mode_top`).
-        vec3 col = sample_top(uv, duv);
-
-        // 2. Superimpose KIU's lifted 1:1 bottom-screen mode buttons keyed from `#0000FF`,
-        //    normalized against `(4, 4)` so full-screen fades transition seamlessly.
-        vec3 ref_bg = sample_bot_fast(vec2(4.0 / W, 4.0 / H));
-        float ref_blue = ref_bg.b - max(ref_bg.r, ref_bg.g);
-        if (ref_blue > 0.05 && p.y < 202.0) {
-            vec3 b_col = sample_bot(uv, duv);
-            vec3 c_norm = clamp((b_col - ref_bg) / ref_blue + vec3(0.0, 0.0, 1.0), 0.0, 1.0);
-            float bg_amt = clamp(
-                (c_norm.b - max(1.45 * c_norm.r, 1.65 * c_norm.g) - 0.06) / 0.94,
-                0.0,
-                1.0
-            );
-            float fg_a = (1.0 - bg_amt) * clamp(ref_blue, 0.0, 1.0);
-            vec3 premul_fg = clamp(c_norm - bg_amt * vec3(0.0, 0.0, 1.0), 0.0, 1.0) * clamp(ref_blue, 0.0, 1.0);
-            col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
-        }
-        colour = vec4(clamp(col, 0.0, 1.0), 1.0);
-        return;
-    }
-
-    if (crop.layout_kind == 2) {
-        // FileSelect (Option A — Vertical Connected Speech-Bubble Stack):
-        // 1. Native Top-Screen lined rainbow parchment + outer corner vines/wings/wave +
-        //    1:1 Speech-Bubble Save Summary in the upper half.
-        vec3 col = sample_top(uv, duv);
-        bool file_modal = crop.pad0 > 0.5;
-        if (file_modal) {
-            col *= 0.55;
-        }
-
-        // 2. Superimpose KIU's 3 leather-bound Tomes (`I / II / III`), connected speech-bubble
-        //    pointer tail (`p.y >= 114.0`, emerging from the black Speech Bubble below text),
-        //    `Back`, `How to Play`, and centered sub-prompt modals (`file_modal` unclips `p.y`)
-        //    keyed analytically from `#00FFFF` (`0, 1, 1`).
-        vec3 ref_bg = sample_bot_fast(vec2(4.0 / W, 4.0 / H));
-        float ref_cyan = min(ref_bg.g, ref_bg.b) - ref_bg.r;
-        if (ref_cyan > 0.05 && (file_modal || p.y >= 114.0)) {
-            vec3 b_col = sample_bot(uv, duv);
-            vec3 c_norm = clamp((b_col - ref_bg) / ref_cyan + vec3(0.0, 1.0, 1.0), 0.0, 1.0);
-            float bg_amt = clamp(
-                min(c_norm.g, c_norm.b) - c_norm.r - 1.2 * abs(c_norm.g - c_norm.b),
-                0.0,
-                1.0
-            );
-            float fg_a = (1.0 - bg_amt) * clamp(ref_cyan, 0.0, 1.0);
-            vec3 premul_fg = clamp(c_norm - bg_amt * vec3(0.0, 1.0, 1.0), 0.0, 1.0) * clamp(ref_cyan, 0.0, 1.0);
-            col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
-        }
-        colour = vec4(clamp(col, 0.0, 1.0), 1.0);
-        return;
-    }
 
     if (crop.layout_kind == 3) {
         // WeaponSelect (Gear Hub, Weapon Category Select, Weapon List, Power Configurator, & Convert to Hearts):
@@ -343,147 +268,6 @@ void main() {
             col = mix(col, card_col, card_mask);
         }
 
-        colour = vec4(clamp(col, 0.0, 1.0), 1.0);
-        return;
-    }
-
-    if (crop.layout_kind == 5) {
-        // NewFileProfile (New File Profile Confirmation, Notice Dialogs, Name/Mii, & Birthday Entry):
-        //   pad0 < 1.5 -> Chroma-keyed `#00FFFF` `YES / NO` pills on right + bottom-left `Back`
-        //                 (blank pastel screens during Name/Mii entry key out cleanly to transparent).
-        //   pad0 >= 1.5 -> Uncropped `320x240` Birthday Entry picker (`2`) or Notice dialog (`3`)
-        //                  framed cleanly at exact 4:3 (`180x135`) at `(238, 37)` beside the Profile Card.
-        vec3 col = sample_top(uv, duv);
-
-        if (crop.pad0 < 1.5) {
-            vec3 ref_bg = sample_bot_fast(vec2(4.0 / W, 4.0 / H));
-            float ref_cyan = min(ref_bg.g, ref_bg.b) - ref_bg.r;
-            if (ref_cyan > 0.05) {
-                vec3 b_col = sample_bot(uv, duv);
-                vec3 c_norm = clamp((b_col - ref_bg) / ref_cyan + vec3(0.0, 1.0, 1.0), 0.0, 1.0);
-                float bg_amt = clamp(
-                    min(c_norm.g, c_norm.b) - c_norm.r - 1.2 * abs(c_norm.g - c_norm.b),
-                    0.0,
-                    1.0
-                );
-                float fg_a = (1.0 - bg_amt) * clamp(ref_cyan, 0.0, 1.0);
-                vec3 premul_fg = clamp(c_norm - bg_amt * vec3(0.0, 1.0, 1.0), 0.0, 1.0) * clamp(ref_cyan, 0.0, 1.0);
-                col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
-            }
-            colour = vec4(clamp(col, 0.0, 1.0), 1.0);
-            return;
-        }
-
-        vec2 card_min = vec2(238.0, 37.0);
-        vec2 card_size = vec2(180.0, 135.0);
-        vec2 card_max = card_min + card_size;
-        float radius = 4.0;
-
-        vec2 card_center = 0.5 * (card_min + card_max);
-        vec2 card_half = 0.5 * card_size;
-        vec2 q = abs(p - card_center) - (card_half - vec2(radius));
-        float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
-
-        // Fade border/shadow smoothly to zero during full-screen black transitions.
-        float fade = smoothstep(0.02, 0.14, max3(sample_bot_fast(vec2(0.5, 0.5))));
-
-        vec2 qs = abs((p - vec2(0.0, 2.5)) - card_center) - (card_half - vec2(radius));
-        float sdist = length(max(qs, vec2(0.0))) + min(max(qs.x, qs.y), 0.0) - radius - 2.5;
-        if (sdist > 0.0 && sdist < 10.0) {
-            float shadow = (1.0 - smoothstep(0.0, 10.0, sdist)) * 0.45 * fade;
-            col *= (1.0 - shadow);
-        }
-
-        float aa = max(dp.x, dp.y) * 0.75;
-        float rim_mask = (1.0 - smoothstep(2.6 - aa, 2.6 + aa, dist)) * fade;
-        if (rim_mask > 0.0) {
-            col = mix(col, vec3(0.10, 0.07, 0.06), rim_mask * 0.92);
-        }
-        float gold_mask = (1.0 - smoothstep(1.8 - aa, 1.8 + aa, dist)) * fade;
-        if (gold_mask > 0.0) {
-            float sheen = clamp((p.y - card_min.y) / card_size.y, 0.0, 1.0);
-            vec3 gold_col = mix(vec3(0.95, 0.85, 0.54), vec3(0.75, 0.60, 0.28), sheen);
-            col = mix(col, gold_col, gold_mask);
-        }
-        float inset_mask = (1.0 - smoothstep(0.55 - aa, 0.55 + aa, dist)) * fade;
-        if (inset_mask > 0.0) {
-            col = mix(col, vec3(0.14, 0.10, 0.08), inset_mask);
-        }
-        float card_mask = 1.0 - smoothstep(-aa, aa, dist);
-        if (card_mask > 0.0) {
-            vec2 local = clamp((p - card_min) / card_size, vec2(0.0), vec2(1.0));
-            vec2 buv = (crop.pad0 >= 2.5)
-                ? vec2(mix(16.0 / 320.0, 304.0 / 320.0, local.x), mix(18.0 / 240.0, 222.0 / 240.0, local.y))
-                : local;
-            vec2 bduv = (crop.pad0 >= 2.5)
-                ? (dp / card_size) * vec2(288.0 / 320.0, 204.0 / 240.0)
-                : (dp / card_size);
-            vec3 card_col = sample_bot(buv, bduv);
-            col = mix(col, card_col, card_mask);
-        }
-
-        colour = vec4(clamp(col, 0.0, 1.0), 1.0);
-        return;
-    }
-
-    if (crop.layout_kind == 7) {
-        // IdolToss (Unified 16:9 Idol Toss):
-        //   pad0 > 0.5 -> Play Coin modal open (dim backdrop to 0.55x)
-        //   pad1 > 0.5 -> 3D Idol Reveal active (curtain wiped to #00FF00 + L/R: Details pill)
-        vec2 top_uv = vec2(max(uv.x, 0.003), uv.y);
-        vec3 col = sample_top(top_uv, duv);
-        bool modal_open = crop.pad0 > 0.5;
-        bool reveal_active = crop.pad1 > 0.5;
-        if (modal_open) {
-            col *= 0.55;
-        }
-
-        vec3 ref_bg = sample_bot_fast(vec2(160.0 / W, 12.0 / H));
-        float ref_green = ref_bg.g - max(ref_bg.r, ref_bg.b);
-        const vec2 probes[3] = vec2[3](
-            vec2(340.0 / W, 12.0 / H),
-            vec2(8.0 / W, 120.0 / H),
-            vec2(340.0 / W, 120.0 / H)
-        );
-        for (int i = 0; i < 3; i++) {
-            vec3 cand = sample_bot_fast(probes[i]);
-            float g = cand.g - max(cand.r, cand.b);
-            if (g > ref_green) {
-                ref_bg = cand;
-                ref_green = g;
-            }
-        }
-        if (ref_green > 0.05) {
-            vec3 b_col = sample_bot(uv, duv);
-            vec3 c_norm = clamp((b_col - ref_bg) / ref_green + vec3(0.0, 1.0, 0.0), 0.0, 1.0);
-            vec2 bot_size = max(vec2(textureSize(sampler2D(bot_screen, screen_sampler), 0)), vec2(1.0));
-            vec2 step_uv = vec2(0.75) / bot_size;
-            vec3 n0 = clamp((sample_bot_fast(uv + vec2(step_uv.x, 0.0)) - ref_bg) / ref_green + vec3(0.0, 1.0, 0.0), 0.0, 1.0);
-            vec3 n1 = clamp((sample_bot_fast(uv - vec2(step_uv.x, 0.0)) - ref_bg) / ref_green + vec3(0.0, 1.0, 0.0), 0.0, 1.0);
-            vec3 n2 = clamp((sample_bot_fast(uv + vec2(0.0, step_uv.y)) - ref_bg) / ref_green + vec3(0.0, 1.0, 0.0), 0.0, 1.0);
-            vec3 n3 = clamp((sample_bot_fast(uv - vec2(0.0, step_uv.y)) - ref_bg) / ref_green + vec3(0.0, 1.0, 0.0), 0.0, 1.0);
-            bool near_chroma =
-                (n0.g - max(n0.r, n0.b) > 0.72) ||
-                (n1.g - max(n1.r, n1.b) > 0.72) ||
-                (n2.g - max(n2.r, n2.b) > 0.72) ||
-                (n3.g - max(n3.r, n3.b) > 0.72);
-            bool in_new_bar = (p.x < 150.0 && p.y < 28.0 && !reveal_active);
-            bool protect_warm_green = !in_new_bar && !near_chroma && (c_norm.r > c_norm.b + 0.06);
-            float bg_amt = protect_warm_green
-                ? 0.0
-                : clamp(c_norm.g - max(c_norm.r, c_norm.b), 0.0, 1.0);
-            float fg_a = (1.0 - bg_amt) * clamp(ref_green, 0.0, 1.0);
-            vec3 premul_fg = clamp(c_norm - bg_amt * vec3(0.0, 1.0, 0.0), 0.0, 1.0) * clamp(ref_green, 0.0, 1.0);
-            if (modal_open) {
-                float mx = smoothstep(97.0, 100.0, p.x) * (1.0 - smoothstep(326.5, 329.5, p.x));
-                float my = smoothstep(35.5, 38.5, p.y) * (1.0 - smoothstep(193.0, 195.0, p.y));
-                float in_modal = mx * my;
-                bool in_coin_pill = (p.x <= 78.0 && p.y >= 28.0 && p.y <= 64.0);
-                float dim = in_coin_pill ? 1.0 : mix(0.55, 1.0, in_modal);
-                premul_fg *= dim;
-            }
-            col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
-        }
         colour = vec4(clamp(col, 0.0, 1.0), 1.0);
         return;
     }
@@ -651,98 +435,6 @@ void main() {
             col = mix(col, b_col, ba);
         }
 
-        colour = vec4(clamp(col, 0.0, 1.0), 1.0);
-        return;
-    }
-
-    if (crop.layout_kind == 11) {
-        // MenuBoard (generic declarative 16:9 single-screen menu board):
-        //   crop.pad0     = chroma mode (0=opaque rect, 1=magenta, 2=cyan, 3=green, 4=blue)
-        //   crop.pad1     = modal top-screen dimming (0.0..1.0)
-        //   crop.bot_rect = placement rectangle (x, y, w, h) inside 426.66666 x 240.0
-        vec3 col = sample_top(uv, duv);
-        float dim = clamp(crop.pad1, 0.0, 1.0);
-        col *= (1.0 - dim);
-
-        vec2 b_min = crop.bot_rect.xy;
-        vec2 b_size = max(crop.bot_rect.zw, vec2(1.0));
-        vec2 b_max = b_min + b_size;
-        if (p.x >= b_min.x && p.x <= b_max.x && p.y >= b_min.y && p.y <= b_max.y) {
-            vec2 local_uv = (p - b_min) / b_size;
-            vec2 local_duv = dp / b_size;
-            int cmode = int(floor(crop.pad0 + 0.5));
-            if (cmode == 0) {
-                col = sample_bot(local_uv, local_duv);
-            } else {
-                const vec2 probes[8] = vec2[8](
-                    vec2(318.0 / 320.0, 2.0 / 240.0),
-                    vec2(2.0 / 320.0, 2.0 / 240.0),
-                    vec2(318.0 / 320.0, 238.0 / 240.0),
-                    vec2(72.0 / 320.0, 236.0 / 240.0),
-                    vec2(160.0 / 320.0, 2.0 / 240.0),
-                    vec2(160.0 / 320.0, 238.0 / 240.0),
-                    vec2(2.0 / 320.0, 120.0 / 240.0),
-                    vec2(318.0 / 320.0, 120.0 / 240.0)
-                );
-                vec3 ref_bg = vec3(0.0);
-                float ref_amt = 0.0;
-                for (int i = 0; i < 8; i++) {
-                    vec3 cand = sample_bot_fast(probes[i]);
-                    float amt = 0.0;
-                    if (cmode == 1) {
-                        amt = min(cand.r, cand.b) - cand.g;
-                    } else if (cmode == 2) {
-                        amt = min(cand.g, cand.b) - cand.r;
-                    } else if (cmode == 3) {
-                        amt = cand.g - max(cand.r, cand.b);
-                    } else {
-                        amt = cand.b - max(cand.r, cand.g);
-                    }
-                    if (amt > ref_amt) {
-                        ref_bg = cand;
-                        ref_amt = amt;
-                    }
-                }
-                if (ref_amt > 0.04) {
-                    vec3 b_col = sample_bot(local_uv, local_duv);
-                    vec3 key_rgb = vec3(1.0, 0.0, 1.0);
-                    if (cmode == 2) {
-                        key_rgb = vec3(0.0, 1.0, 1.0);
-                    } else if (cmode == 3) {
-                        key_rgb = vec3(0.0, 1.0, 0.0);
-                    } else if (cmode == 4) {
-                        key_rgb = vec3(0.0, 0.0, 1.0);
-                    }
-                    vec3 cn = clamp((b_col - ref_bg) / ref_amt + key_rgb, 0.0, 1.0);
-                    float raw_key = 0.0;
-                    if (cmode == 1) {
-                        raw_key = min(cn.r, cn.b) - cn.g - 1.8 * abs(cn.r - cn.b);
-                    } else if (cmode == 2) {
-                        raw_key = min(cn.g, cn.b) - cn.r - 1.2 * abs(cn.g - cn.b);
-                    } else if (cmode == 3) {
-                        raw_key = cn.g - max(cn.r, cn.b);
-                    } else {
-                        raw_key = cn.b - max(1.45 * cn.r, 1.65 * cn.g);
-                    }
-                    float bg_amt = clamp((raw_key - 0.01) / 0.99, 0.0, 1.0);
-                    float ref_clamped = clamp(ref_amt, 0.0, 1.0);
-                    float fg_a = (1.0 - bg_amt) * ref_clamped;
-                    vec3 fg_unpremul = clamp(cn - bg_amt * key_rgb, 0.0, 1.0);
-                    if (bg_amt > 0.01) {
-                        if (cmode == 1) {
-                            float sp = max(min(fg_unpremul.r, fg_unpremul.b) - fg_unpremul.g, 0.0);
-                            fg_unpremul.r -= sp * 0.65;
-                            fg_unpremul.b -= sp * 0.65;
-                        } else if (cmode == 3) {
-                            float sp = max(fg_unpremul.g - max(fg_unpremul.r, fg_unpremul.b), 0.0);
-                            fg_unpremul.g -= sp;
-                        }
-                    }
-                    vec3 premul_fg = clamp(fg_unpremul, 0.0, 1.0) * ref_clamped;
-                    col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
-                }
-            }
-        }
         colour = vec4(clamp(col, 0.0, 1.0), 1.0);
         return;
     }
